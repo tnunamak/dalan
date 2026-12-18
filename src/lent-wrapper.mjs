@@ -1,7 +1,9 @@
 // Runs inside the transient systemd unit of a lent run. It spawns the command with output going straight to out.log (stdout and
-// stderr interleaved, raw), and writes exit.json atomically when the command ends. If the manager stops the unit (timeout or
-// cancel), SIGTERM reaches this process: it forwards the signal, waits for the command, and records wrapper_terminated so the
-// bridge can tell a stop from a failure by the manager's own result.
+// stderr interleaved, raw), writes exit.json when the command ends, and exits with the command's own status (128 plus the signal
+// number for a signal), so the manager independently records what exit.json claims: the command can write exit.json too, and the
+// bridge believes it only where the manager agrees. If the manager stops the unit (timeout or cancel), SIGTERM reaches this process:
+// it forwards the signal, waits for the command, and records wrapper_terminated so the bridge can tell a stop from a failure by the
+// manager's own result.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -42,11 +44,18 @@ function main() {
   const dir = path.dirname(process.argv[2]);
   const log = fs.openSync(path.join(dir, 'out.log'), 'a', 0o600);
   let terminated = false;
+  // Written in place: under a hidden home exit.json is its own mount in a read-only run directory, so it cannot be renamed over.
+  // The bridge reads it only once the unit is inactive, after this write.
+  // A record that cannot be written (the command replaced exit.json with a link) is skipped. A failure still reaches the manager as the unit's
+  // result; a success does not, so the bridge marks that run lost with cause exit_record_unusable instead of calling it succeeded.
   const writeExit = record => {
-    const file = path.join(dir, 'exit.json');
-    fs.writeFileSync(`${file}.tmp`, JSON.stringify({ ...record, ended_at: new Date().toISOString() }), { mode: 0o600 });
-    fs.renameSync(`${file}.tmp`, file);
+    const { O_WRONLY, O_CREAT, O_TRUNC, O_NOFOLLOW } = fs.constants;
+    try {
+      const fd = fs.openSync(path.join(dir, 'exit.json'), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600);
+      try { fs.writeSync(fd, JSON.stringify({ ...record, ended_at: new Date().toISOString() })); } finally { fs.closeSync(fd); }
+    } catch (error) { try { fs.writeSync(log, `dalan: cannot write exit.json: ${error.code ?? error.message}\n`); } catch { /* output gone too */ } }
   };
+  const statusOf = (code, signal) => code ?? 128 + (os.constants.signals[signal] ?? 0);
   const failure = isolationFailure(launch.expect) ?? hiddenFailure(launch.expect?.hide);
   if (failure) {
     fs.writeSync(log, failure.startsWith('the publisher credential')
@@ -55,7 +64,7 @@ function main() {
       : `dalan: isolation was requested but this computer did not apply it (${failure}); the command was not run. `
         + (failure.startsWith('a publisher credential') ? 'The user service manager did not apply UnsetEnvironment.\n'
           : 'On Linux this usually means unprivileged user namespaces are restricted for the user service manager.\n'));
-    writeExit({ code: 126, signal: null, isolation_unavailable: true }); process.exit(0);
+    writeExit({ code: 126, signal: null, isolation_unavailable: true }); process.exit(126);
   }
   let child;
   try {
@@ -63,15 +72,15 @@ function main() {
     child = spawn(argv[0], argv.slice(1), { cwd: launch.cwd, stdio: ['ignore', log, log], env: process.env });
   } catch (error) {
     fs.writeSync(log, `dalan: cannot start the command: ${error.message}\n`);
-    writeExit({ code: 127, signal: null }); process.exit(0);
+    writeExit({ code: 127, signal: null }); process.exit(127);
   }
   child.on('error', error => {
     fs.writeSync(log, `dalan: cannot start the command: ${error.code ?? error.message}\n`);
-    writeExit({ code: 127, signal: null }); process.exit(0);
+    writeExit({ code: 127, signal: null }); process.exit(127);
   });
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => { terminated = true; try { child.kill(signal); } catch { /* already gone */ } });
   child.on('exit', (code, signal) => {
     writeExit({ code, signal, ...(terminated ? { wrapper_terminated: true } : {}) });
-    process.exit(terminated ? 143 : 0);
+    process.exit(terminated ? 143 : statusOf(code, signal));
   });
 }

@@ -22,7 +22,10 @@ export function migrateW2ReturnJournal(db) {
       seconds INTEGER NOT NULL CHECK(seconds BETWEEN 1 AND 2592000),
       minimum_seconds INTEGER NOT NULL CHECK(minimum_seconds>=seconds),
       mode TEXT NOT NULL DEFAULT 'inbox_only' CHECK(mode IN ('inbox_only','native_followed')),
-      explicit INTEGER NOT NULL DEFAULT 1 CHECK(explicit IN (0,1)));
+      explicit INTEGER NOT NULL DEFAULT 1 CHECK(explicit IN (0,1)),
+      metadata_seconds INTEGER NOT NULL DEFAULT 2592000 CHECK(metadata_seconds>=2592000),
+      owner_hash TEXT,
+      relationship TEXT NOT NULL DEFAULT 'owner_inbox');
     CREATE TABLE IF NOT EXISTS w2_return_terminal(
       request_id TEXT PRIMARY KEY REFERENCES w2_return_binding(request_id) ON DELETE CASCADE,
       receipt_id TEXT, outcome TEXT NOT NULL, occurred_ms INTEGER NOT NULL,
@@ -35,6 +38,22 @@ export function migrateW2ReturnJournal(db) {
   const have=new Set(db.prepare("SELECT name FROM pragma_table_info('w2_return_binding')").all().map(c=>c.name));
   if(!have.has('mode'))db.exec("ALTER TABLE w2_return_binding ADD COLUMN mode TEXT NOT NULL DEFAULT 'inbox_only' CHECK(mode IN ('inbox_only','native_followed'))");
   if(!have.has('explicit'))db.exec('ALTER TABLE w2_return_binding ADD COLUMN explicit INTEGER NOT NULL DEFAULT 1 CHECK(explicit IN (0,1))');
+  // M-358: metadata floor stored apart from byte horizon; record carries owner + relationship.
+  if(!have.has('metadata_seconds'))db.exec('ALTER TABLE w2_return_binding ADD COLUMN metadata_seconds INTEGER NOT NULL DEFAULT 2592000 CHECK(metadata_seconds>=2592000)');
+  if(!have.has('owner_hash'))db.exec('ALTER TABLE w2_return_binding ADD COLUMN owner_hash TEXT');
+  if(!have.has('relationship'))db.exec("ALTER TABLE w2_return_binding ADD COLUMN relationship TEXT NOT NULL DEFAULT 'owner_inbox'");
+  db.exec('DROP TRIGGER IF EXISTS w2_return_binding_no_update');
+  db.exec(`UPDATE w2_return_binding SET owner_hash=(SELECT owner_hash FROM assignments WHERE assignments.request_id=w2_return_binding.request_id)
+    WHERE owner_hash IS NULL AND EXISTS(SELECT 1 FROM assignments WHERE assignments.request_id=w2_return_binding.request_id AND assignments.owner_hash IS NOT NULL)`);
+  db.exec(`CREATE TRIGGER IF NOT EXISTS w2_return_binding_owner_fill AFTER INSERT ON w2_return_binding
+    WHEN NEW.owner_hash IS NULL AND EXISTS(SELECT 1 FROM assignments WHERE request_id=NEW.request_id AND owner_hash IS NOT NULL)
+    BEGIN UPDATE w2_return_binding SET owner_hash=(SELECT owner_hash FROM assignments WHERE request_id=NEW.request_id)
+      WHERE request_id=NEW.request_id AND owner_hash IS NULL; END;
+    CREATE TRIGGER w2_return_binding_no_update BEFORE UPDATE ON w2_return_binding
+    WHEN NOT (OLD.owner_hash IS NULL AND NEW.owner_hash IS NOT NULL AND OLD.request_id=NEW.request_id
+      AND OLD.seconds=NEW.seconds AND OLD.minimum_seconds=NEW.minimum_seconds AND OLD.mode=NEW.mode
+      AND OLD.explicit=NEW.explicit AND OLD.metadata_seconds=NEW.metadata_seconds AND OLD.relationship=NEW.relationship)
+    BEGIN SELECT RAISE(ABORT,'w2_return_binding_immutable'); END;`);
   migrateW2ReturnImmutability(db);
 }
 
@@ -84,33 +103,46 @@ function witnessedCutoff(row) {
   return bound!==null&&row.expires_ms===bound?bound:null;
 }
 
-/** The opt-in W2 submit binds its declared horizon; the Store admission path seals the default (explicit:false). */
-export function bindW2Return(db,id,horizon,{mode=W2_DEFAULT_RETURN_MODE,explicit=true}={}) {
+/** The `relationship` value of a record whose job was admitted under no worker relationship (v3:62 "the original request relationship"). */
+export const W2_UNBOUND_RELATIONSHIP='owner_inbox';
+/** The opt-in W2 submit binds its declared horizon; the Store admission path seals the default (explicit:false). `relationship` is
+ *  the validated relationship id the request was admitted under, sealed once with the rest of the record (R-072); null seals the
+ *  unbound value. The inbox route is a separate fact (`inbox` in w2ReturnRecord), not this field. */
+export function bindW2Return(db,id,horizon,{mode=W2_DEFAULT_RETURN_MODE,explicit=true,relationship=null}={}) {
   if(!horizon)return;
   assertTransaction(db);
   if(!W2_RETURN_MODES.includes(mode))throw new Error('w2_return_mode_unsupported');
-  db.prepare('INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds,mode,explicit) VALUES(?,?,?,?,?)')
-    .run(id,horizon.seconds,horizon.minimum_seconds,mode,explicit?1:0);
+  if(relationship!==null&&(typeof relationship!=='string'||relationship===''))throw new Error('w2_return_relationship_invalid');
+  db.prepare('INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds,mode,explicit,relationship) VALUES(?,?,?,?,?,?)')
+    .run(id,horizon.seconds,horizon.minimum_seconds,mode,explicit?1:0,relationship??W2_UNBOUND_RELATIONSHIP);
 }
 
 /** One plain sentence for a submit receipt: nobody is woken, and the result still waits. */
 export function w2ReturnStatement(record) {
   if(!record||!Number.isSafeInteger(record.retention_seconds))return null;
   const days=Math.round(record.retention_seconds/86400);
-  return `No wake is registered by this submit; the result waits in your inbox (dalan inbox, dalan get) for at least ${days} day${days===1?'':'s'} after the job finishes.`;
+  const meta=Number.isSafeInteger(record.metadata_retention_seconds)?Math.max(30,Math.round(record.metadata_retention_seconds/86400)):30;
+  return `No wake is registered by this submit; the result waits in your inbox (dalan inbox, dalan get) for at least ${days} day${days===1?'':'s'} after the job finishes; its metadata and receipt wait at least ${meta} days.`;
 }
 
-export const defaultW2Horizon=()=>({kind:'owner-report',seconds:W2_DEFAULT_RETENTION_SECONDS,minimum_seconds:W2_DEFAULT_RETENTION_SECONDS});
+export const defaultW2Horizon=()=>({kind:'owner-report',seconds:W2_DEFAULT_RETENTION_SECONDS,minimum_seconds:W2_DEFAULT_RETENTION_SECONDS,metadata_seconds:W2_DEFAULT_RETENTION_SECONDS});
 
 /** What a submit tells the requester about where the result waits and for how long. */
 export function w2ReturnRecord(db,id) {
-  const b=db.prepare('SELECT seconds,mode FROM w2_return_binding WHERE request_id=?').get(id);
-  return b?{mode:b.mode,retention_seconds:b.seconds,retention_from:'terminal_settlement',inbox:'owner_inbox'}:null;
+  const b=db.prepare(`SELECT b.seconds,b.mode,b.metadata_seconds,b.owner_hash,b.relationship,a.owner_hash AS assignment_owner_hash
+    FROM w2_return_binding b LEFT JOIN assignments a ON a.request_id=b.request_id WHERE b.request_id=?`).get(id);
+  return b?{mode:b.mode,retention_seconds:b.seconds,byte_retention_seconds:b.seconds,
+    metadata_retention_seconds:Math.max(W2_DEFAULT_RETENTION_SECONDS,b.metadata_seconds??W2_DEFAULT_RETENTION_SECONDS),
+    owner_hash:b.owner_hash??b.assignment_owner_hash??null,relationship:b.relationship??W2_UNBOUND_RELATIONSHIP,
+    retention_from:'terminal_settlement',inbox:'owner_inbox'}:null;
 }
 
 export function w2ReturnIntent(identity,horizon) {
-  return horizon?{assignment:identity,w2_return:horizon}:identity;
+  return horizon?{assignment:identity,w2_return:{metadata_seconds:W2_DEFAULT_RETENTION_SECONDS,relationship:'owner_inbox',...horizon}}:identity;
 }
+/** The identity encoding before the server defaults were added to it (R-071). Used only to recognise an exact retry of a request
+ *  admitted under it; nothing new is ever hashed this way. */
+export const w2ReturnLegacyIntent=(identity,horizon)=>horizon?{assignment:identity,w2_return:horizon}:identity;
 
 // The report's own pointer, for a promised archive whose bytes cannot be verified now.
 const referencedArtifact=ref=>ref&&typeof ref.artifact_id==='string'&&Number.isSafeInteger(ref.size)&&ref.size>0&&
@@ -193,7 +225,7 @@ function matchesOriginalAdmission(row,id,{requireDerivedKey=false}={}) {
     if(requireDerivedKey&&row.key_digest!==createHash('sha256').update(consent.command_key).digest('hex'))return false;
     const receipt=JSON.parse(row.receipt);
     if(receipt?.duplicate!==false)return false;
-    assertW2SubmitReceipt(consent,receipt);
+    assertW2SubmitReceipt(consent,receipt,{allowLaterStates:false}); // admission proof is the original pending receipt only
     return true;
   } catch {return false;}
 }
@@ -316,10 +348,10 @@ export function appendW2ExpiryNotices(db,nowMs,{limit=500}={}) {
   if(!epochMs(nowMs))throw new Error('invalid clock');
   const rows=db.prepare(`SELECT t.request_id AS id,b.seconds,t.occurred_ms FROM w2_return_terminal t
     JOIN w2_return_binding b ON b.request_id=t.request_id JOIN assignments a ON a.request_id=t.request_id
-    WHERE t.occurred_ms>? AND t.outcome<>'cancelled'
+    WHERE t.occurred_ms>? AND t.occurred_ms+b.seconds*1000>? AND t.outcome<>'cancelled'
       AND NOT EXISTS(SELECT 1 FROM job_deletions d WHERE d.request_id=t.request_id)
       AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=t.request_id AND c.consumer=a.consumer)
-    ORDER BY t.occurred_ms LIMIT ?`).all(nowMs-W2_DEFAULT_RETENTION_SECONDS*1000,limit);
+    ORDER BY t.occurred_ms+b.seconds*1000 LIMIT ?`).all(nowMs-W2_DEFAULT_RETENTION_SECONDS*1000,nowMs,limit);
   const append=db.prepare(`INSERT OR IGNORE INTO continuing_events(request_id,claim_id,epoch,kind,at,source,reason)
     VALUES(?,NULL,NULL,'result_expiring',?,'live',?)`);
   const at=new Date(nowMs).toISOString();

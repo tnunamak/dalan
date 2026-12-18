@@ -51,6 +51,8 @@ const corpus = () => [
   ['path_conflict', tar(member('x', Buffer.from('1')), member('x/y', Buffer.from('2')))],
   ['path_conflict', tar(member('x/y', Buffer.from('1')), member('x', Buffer.from('2')))],
   ['path_conflict', tar(member('x', Buffer.from('1')), member('x', Buffer.alloc(0), '5'))],
+  ['path_conflict', tar(member('x', Buffer.from('1')), member('x/y', Buffer.alloc(0), '5'))],
+  ['path_conflict', tar(member('x', Buffer.from('1')), member('x/y/z/', Buffer.alloc(0), '5'))],
   ['bad_checksum', tar(member('a', Buffer.from('x'), '0', { badSum: true }))],
   ['not_ustar', tar(member('a', Buffer.from('x'), '0', { magic: 'xxxxx' }))],
   ['truncated', member('a', Buffer.alloc(2048)).subarray(0, 1024)],
@@ -130,6 +132,9 @@ test('ArchiveInputIsAdmittedAndReadOnlyThroughItsAliasUnderScope', () => {
     assert.equal(code(() => boundedArchiveRead({ store: s, request_id: 'job', alias: 'bundle', scopeHolds: () => false })), 'bounded_archive_read_scope_unknown');
     assert.equal(code(() => read({ alias: 'other' })), 'bounded_archive_read_scope_unknown');
     assert.equal(code(() => read({ request_id: 'producer' })), 'bounded_archive_read_scope_unknown', 'another job cannot name this alias');
+    assert.equal(code(() => read({ entry: 'docs/a.txt', offset: -1 })), 'invalid_arguments');
+    assert.equal(code(() => read({ entry: 'docs/a.txt', max_bytes: ARCHIVE_LIMITS.maxReadBytes + 1 })), 'invalid_arguments');
+    assert.equal(code(() => read({ entry: 42 })), 'invalid_arguments');
     // Bytes changed after admission: the read re-verifies and refuses.
     writeFileSync(join(home, 'art_ok'), tar(member('docs/a.txt', Buffer.from('omega\n'))));
     assert.equal(code(() => read({ entry: 'docs/a.txt' })), 'input_unverified');

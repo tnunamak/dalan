@@ -7,6 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { Store } from './store.mjs';
 import { defaultPath } from './paths.mjs';
 import { readPage } from './read-api.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { setupAdmissionAccuracy, recordSubmitAdmission, readAdmissionAccuracy } from './admission-accuracy.mjs';
 
 test('operator sees exact first admission versus attempt-fenced starts, not replay forecasts or heartbeat', () => {
   const home=mkdtempSync(join(tmpdir(),'dalan-admission-'));
@@ -101,4 +103,78 @@ test('operator sees exact first admission versus attempt-fenced starts, not repl
     assert.equal(project().missing_forecast,9);
     assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='submit_admission_evidence'").get().n,0);
   } finally { store.db.close(); rmSync(home,{recursive:true,force:true}); }
+});
+
+test('forecast evidence survives an assignments rebuild, unknown start values cannot fail recording, median is centred, skewed starts count',()=>{
+  const db=new DatabaseSync(':memory:');
+  const base=Date.UTC(2026,0,1), iso=ms=>new Date(base+ms).toISOString();
+  db.exec(`PRAGMA foreign_keys=ON;
+    CREATE TABLE assignments(request_id TEXT PRIMARY KEY,created_at TEXT,status TEXT,cancelled_at TEXT,target_worker TEXT);
+    CREATE TABLE lifecycle_events(request_id TEXT,claim_id TEXT,epoch INTEGER,worker TEXT,type TEXT,at TEXT,outcome TEXT,source TEXT);
+    CREATE TABLE submit_admission_evidence(
+      request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+      at TEXT NOT NULL, start TEXT NOT NULL CHECK(start IN ('now','queued')),
+      queued_start_p50_ms INTEGER CHECK(queued_start_p50_ms >= 0));`);
+  const job=(id,startedMs)=>{
+    db.prepare('INSERT INTO assignments(request_id,created_at,status,cancelled_at,target_worker) VALUES(?,?,?,?,?)').run(id,iso(0),'claimed',null,'dot');
+    db.prepare('INSERT INTO lifecycle_events VALUES(?,?,?,?,?,?,?,?)').run(id,'c-'+id,1,'dot','claimed',iso(0),null,'live');
+    if(startedMs!==null) db.prepare('INSERT INTO lifecycle_events VALUES(?,?,?,?,?,?,?,?)').run(id,'c-'+id,1,'dot','work_started',iso(startedMs),null,'live');
+  };
+  job('q1',200); job('q2',600); job('skew',5000); job('odd',100);
+  db.prepare('INSERT INTO submit_admission_evidence VALUES(?,?,?,?)').run('q1',iso(0),'queued',100);
+  // Upgrading an existing home must migrate the old CASCADE/CHECK table in place, keeping its rows.
+  setupAdmissionAccuracy(db);
+  const forecast=(start,p50,at=0)=>({at:iso(at),start,latency:{started:{p50_ms:p50,insufficient_history:p50===null}}});
+  recordSubmitAdmission(db,'q2',forecast('queued',300));
+  recordSubmitAdmission(db,'skew',forecast('now',null,10_000));
+  // A start value this build does not know is evidence to record, not a reason to fail the submit.
+  recordSubmitAdmission(db,'odd',forecast('later',null));
+  const r=readAdmissionAccuracy(db,{since:null,now:base+3_600_000});
+  assert.equal(r.missing_forecast,1);
+  assert.equal(r.start_now.jobs,1);
+  assert.equal(r.start_now.within_five_minutes,1); // started before the forecast stamp (skew): counted, clamped to 0
+  assert.equal(r.queued.paired_n,2);
+  assert.equal(r.queued.median_predicted_start_p50_ms,200);
+  assert.equal(r.queued.median_observed_start_ms,400);
+  assert.equal(r.queued.median_signed_error_ms,200);
+  // A table-rebuild migration drops assignments; forecast evidence must not cascade away with it.
+  db.exec('DROP TABLE assignments');
+  assert.equal(db.prepare('SELECT count(*) n FROM submit_admission_evidence').get().n,4);
+  db.close();
+});
+
+test('R-099 the evidence-table rebuild is atomic and a leftover _next table cannot stop startup',()=>{
+  const db=new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE submit_admission_evidence(
+      request_id TEXT PRIMARY KEY, at TEXT NOT NULL, start TEXT NOT NULL CHECK(start IN ('now','queued')),
+      queued_start_p50_ms INTEGER CHECK(queued_start_p50_ms >= 0));
+    INSERT INTO submit_admission_evidence VALUES('a','2026-01-01T00:00:00.000Z','queued',100);
+    CREATE TABLE submit_admission_evidence_next(stale INTEGER);`);
+  setupAdmissionAccuracy(db);
+  assert.deepEqual(db.prepare('SELECT request_id,queued_start_p50_ms FROM submit_admission_evidence').all().map(r=>({...r})),[{request_id:'a',queued_start_p50_ms:100}]);
+  assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='submit_admission_evidence_next'").get().n,0);
+  assert.doesNotThrow(()=>db.prepare("INSERT INTO submit_admission_evidence VALUES('b','x','later',NULL)").run(),'the rebuilt table has no start CHECK');
+  // A failure part-way keeps the old table and every row, and leaves no savepoint open.
+  const bad=new DatabaseSync(':memory:');
+  bad.exec(`CREATE TABLE submit_admission_evidence(
+      request_id TEXT PRIMARY KEY, at TEXT NOT NULL, start TEXT NOT NULL CHECK(start IN ('now','queued')),
+      queued_start_p50_ms INTEGER CHECK(queued_start_p50_ms >= 0));
+    INSERT INTO submit_admission_evidence VALUES('a','t','queued',1);
+    CREATE VIEW submit_admission_evidence_next AS SELECT 1 AS x;`);
+  assert.throws(()=>setupAdmissionAccuracy(bad));
+  assert.equal(bad.prepare('SELECT count(*) n FROM submit_admission_evidence').get().n,1);
+  assert.equal(bad.isTransaction,false);
+  db.close(); bad.close();
+});
+
+test('recovers forecasts left after a legacy migration dropped the old table',()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec("CREATE TABLE submit_admission_evidence_next(request_id TEXT PRIMARY KEY, at TEXT NOT NULL, start TEXT NOT NULL, queued_start_p50_ms INTEGER)");
+    db.prepare("INSERT INTO submit_admission_evidence_next VALUES(?,?,?,?)").run('fixture','2026-12-17T00:00:00Z','queued',123);
+    setupAdmissionAccuracy(db);
+    setupAdmissionAccuracy(db);
+    assert.equal(db.prepare("SELECT queued_start_p50_ms FROM submit_admission_evidence WHERE request_id='fixture'").get()?.queued_start_p50_ms,123);
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='submit_admission_evidence_next'").get(),undefined);
+  } finally { db.close(); }
 });

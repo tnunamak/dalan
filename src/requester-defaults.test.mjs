@@ -6,7 +6,7 @@ import { completeRequest, pinRepositoryInputs } from './requester-defaults.mjs';
 import { requesterErrorFields } from './requester-advice.mjs';
 import { createRequesterWorkRoute, workOfferRepositoryRefusal } from './mcp-stdio.mjs';
 import { isCommitSha } from './assignment-input.mjs';
-import { validPrBase } from './publication-binding.mjs';
+import { bindingMismatch, validPrBase } from './publication-binding.mjs';
 
 const SHA = 'b'.repeat(40);
 const resolve = async (repo, ref) => { assert.equal(repo, 'o/r'); return ref === 'missing' ? Promise.reject(Object.assign(new Error('nope'), { code: 'base_unresolved' })) : SHA; };
@@ -285,4 +285,14 @@ test('the offer preflight treats the older repository entry as a repository', ()
   assert.equal(workOfferRepositoryRefusal({ repo: 'o/r', assignment: { inputs: [alias] } })?.code, 'invalid_repository_inputs');
   // An entry that is not the older shape still needs a repository before scoped work is sent.
   assert.equal(offer([{ kind: 'repo', repo: 'o/r', ref: 'main', note: 'x' }], { scope_paths: ['src'] })?.code, 'invalid_repository_inputs');
+});
+
+test('a re-reserve refuses when audience or qualification receipt changed, not when only the credential rotated', () => {
+  const stored = { forge: 'github.com', base: { repo_id: 1 }, head: { repo_id: 1 }, policy_revision: null, base_advance: 'refuse',
+    publisher: { principal: 'Bot', credential_id: 'cred-1' }, audience: { visibility: 'private' }, qualification: { receipt_id: 'receipt-1' } };
+  assert.deepEqual(bindingMismatch(stored, structuredClone(stored)), []);
+  const changed = (mutate) => { const fresh = structuredClone(stored); mutate(fresh); return bindingMismatch(stored, fresh); };
+  assert.deepEqual(changed(f => { f.audience.visibility = 'public'; }), ['audience.visibility']);
+  assert.deepEqual(changed(f => { f.qualification.receipt_id = 'receipt-2'; }), ['qualification.receipt_id']);
+  assert.deepEqual(changed(f => { f.publisher.credential_id = 'cred-2'; }), []);
 });

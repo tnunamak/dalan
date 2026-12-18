@@ -12,6 +12,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { assignmentInput, validRepo } from './assignment-input.mjs';
 import { normalizeCompanion } from './check-companions.mjs';
+import { setupInputsOk } from './prepared-env.mjs';
 
 export { assignmentInput };
 
@@ -90,10 +91,32 @@ export function githubAuthRecovery(error) {
 
 
 
-export function loadCapacity(file = defaultPath(os.homedir(),'.config/dot-bridge/limits.json')) {
-  if (!fs.existsSync(file)) return 1;
-  if ((fs.statSync(file).mode & 0o777) !== 0o600) throw new Error('limits policy must be mode 0600');
-  const value = JSON.parse(fs.readFileSync(file, 'utf8')).max_claimed_outer_assignments ?? 1;
+export function loadCapacity(file = defaultPath(os.homedir(),'.config/dot-bridge/limits.json'), ownerUid = process.getuid?.()) {
+  // Same owner-file checks as ownerChecks (M-208): lstat, O_NOFOLLOW open, then
+  // re-verify the opened file; parse failures are a typed LimitsPolicyError.
+  const typed = (message, cause) => Object.assign(new Error(message, cause ? { cause } : undefined), { name: 'LimitsPolicyError', code: 'LIMITS_POLICY_INVALID' });
+  let entry;
+  try { entry = fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return 1; throw typed('cannot read limits policy', error); }
+  if (!entry.isFile() || entry.isSymbolicLink() || entry.uid !== ownerUid) throw typed('limits policy must be an owner-owned mode-0600 regular file');
+  if ((entry.mode & 0o777) !== 0o600) throw typed('limits policy must be mode 0600');
+  let fd, policy;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== ownerUid || stat.dev !== entry.dev || stat.ino !== entry.ino) throw typed('limits policy must be an owner-owned mode-0600 regular file');
+    if ((stat.mode & 0o777) !== 0o600) throw typed('limits policy must be mode 0600');
+    if (stat.size > 1024 * 1024) throw typed('limits policy exceeds the size limit');
+    const bytes = Buffer.alloc(stat.size + 1);
+    const count = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    if (count > 1024 * 1024) throw typed('limits policy exceeds the size limit');
+    try { policy = JSON.parse(bytes.subarray(0, count).toString('utf8')); } catch (error) { throw typed('invalid limits policy JSON', error); }
+    if (!policy || Array.isArray(policy) || typeof policy !== 'object') throw typed('invalid limits policy JSON');
+  } catch (error) {
+    if (error.code === 'LIMITS_POLICY_INVALID') throw error;
+    if (error.code === 'ELOOP') throw typed('limits policy must be an owner-owned mode-0600 regular file', error);
+    throw typed('cannot read limits policy', error);
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
+  const value = policy.max_claimed_outer_assignments ?? 1;
   if (!Number.isInteger(value) || value < 1 || value > 10) throw new Error('invalid max_claimed_outer_assignments');
   return value;
 }
@@ -137,10 +160,17 @@ const COMPLETENESS_MAX_BUFFER = 32 * 1024 * 1024;
 
 // Proves the pinned commit and every tree and blob under it are present in the mirror. A commit object alone is not
 // enough: a mirror can hold the commit and lack an object below it, and the job then fails later in the scope scan.
-export function verifyFetchedCommit(mirror, sha, label) {
+// `remainingMs`, when given, is the time left of the caller's one overall deadline: each Git probe gets at most that
+// much (and never more than its own 30 s), and none starts once it is spent (reported as verification unavailable).
+export function verifyFetchedCommit(mirror, sha, label, remainingMs = null) {
   // A promisor remote must not fetch lazily inside admission; a missing object stays missing.
-  const options = { encoding: 'utf8', timeout: 30000, maxBuffer: COMPLETENESS_MAX_BUFFER, env: { ...gitEnv(), GIT_NO_REPLACE_OBJECTS: '1' } };
-  const result = spawnSync('git', ['-C', mirror, 'rev-parse', '--quiet', '--verify', `${sha}^{commit}`], { ...options, maxBuffer: 1024 });
+  const base = { encoding: 'utf8', maxBuffer: COMPLETENESS_MAX_BUFFER, env: { ...gitEnv(), GIT_NO_REPLACE_OBJECTS: '1' } };
+  const probe = () => {
+    const timeout = Math.floor(Math.min(30000, remainingMs === null ? Infinity : remainingMs()));
+    if (!(timeout >= 1)) throw Object.assign(new Error('GitHub revision verification unavailable: the overall time limit was reached'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
+    return { ...base, timeout };
+  };
+  const result = spawnSync('git', ['-C', mirror, 'rev-parse', '--quiet', '--verify', `${sha}^{commit}`], { ...probe(), maxBuffer: 1024 });
   if (!result.error && (result.status === 1 || result.status === 0 && result.stdout.trim() !== sha)) throw Object.assign(new Error(`${label} SHA does not identify a fetched GitHub commit`), { code: 'DOT_BRIDGE_INVALID_INPUT' });
   if (result.error || result.status !== 0) throw Object.assign(new Error('GitHub revision verification unavailable'), { code: 'DOT_BRIDGE_INFRASTRUCTURE' });
   const unavailable = error => Object.assign(new Error(error?.code === 'ENOBUFS' || error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
@@ -151,7 +181,7 @@ export function verifyFetchedCommit(mirror, sha, label) {
   const missing = (type, oid, file) => Object.assign(new Error(`${label} SHA ${sha}: the bridge's mirror is incomplete: missing ${type} ${oid} for ${file} under the pinned commit.`), { code: 'DOT_BRIDGE_INFRASTRUCTURE', mirrorIncomplete: true });
   // -z preserves paths with whitespace; -t includes tree OIDs for diagnostics. Gitlinks belong to another repository;
   // symlinks are ordinary blob objects, never filesystem targets to follow.
-  const listing = spawnSync('git', ['-C', mirror, 'ls-tree', '-r', '-t', '-z', sha], options);
+  const listing = spawnSync('git', ['-C', mirror, 'ls-tree', '-r', '-t', '-z', sha], probe());
   if (listing.error) throw unavailable(listing.error);
   const entries = (listing.stdout || '').split('\0').filter(Boolean).map(entry => {
     const match = /^(\d{6}) (blob|tree|commit) ([a-f0-9]{40})\t([\s\S]*)$/.exec(entry);
@@ -169,7 +199,7 @@ export function verifyFetchedCommit(mirror, sha, label) {
   const unique = [...new Map(entries.map(entry => [entry.oid, entry])).values()];
   if (!unique.length) return;
   // One batch process, fed through stdin rather than one process per object.
-  const batch = spawnSync('git', ['-C', mirror, 'cat-file', '--batch-check'], { ...options, input: unique.map(entry => entry.oid).join('\n') + '\n' });
+  const batch = spawnSync('git', ['-C', mirror, 'cat-file', '--batch-check'], { ...probe(), input: unique.map(entry => entry.oid).join('\n') + '\n' });
   if (batch.error || batch.status !== 0) throw unavailable(batch.error);
   const lines = batch.stdout.trimEnd().split('\n');
   if (lines.length !== unique.length) throw unavailable();
@@ -295,7 +325,7 @@ function normalizePrerequisites(p, id) {
   if (binaries !== null && (!Array.isArray(binaries) || binaries.some(b => typeof b !== 'string' || !/^[A-Za-z0-9._+-]+$/.test(b)))) throw new Error(`invalid prerequisite binaries ${id}`);
   if (lockfile !== null && lockfile !== true && !(relPath(lockfile))) throw new Error(`invalid prerequisite lockfile ${id}`);
   if (runtime !== null && !(typeof runtime === 'string' && runtimeSpec.test(runtime))) throw new Error(`invalid prerequisite runtime ${id}`);
-  return binaries === null && lockfile === null && runtime === null ? null : { binaries, lockfile, runtime };
+  return binaries === null && lockfile === null && runtime === null ? null : { binaries: binaries === null ? null : [...binaries], lockfile, runtime };
 }
 
 // A declared test path counts as named when argv holds it as a whole element or as a whole word inside one (a `bash -c` script).
@@ -330,16 +360,28 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
       !Array.isArray(assignment.checks) || assignment.checks.length > 8) return null;
   const target = namedCheckPath(assignment.checks[Number(id.at(-1)) - 1]);
   if (!target) return null;
-  const { install_argv, timeout_ms, output_bytes, prerequisites, host_budget, companion } = defaultSpec;
+  const { install_argv, timeout_ms, output_bytes, prerequisites, host_budget, companion, setup, dependencies, first_party_build } = defaultSpec;
+  // The inherited setup and first-party build pass the rule owner checks do (normalizeOwnerCheck): a setup beside the obsolete install command, or
+  // one that is not valid, would give a named spec the owner-verification path refuses or one that runs both commands, so there is no named check.
+  let checkedSetup = null, checkedBuild = null, checkedCompanion = null;
+  try {
+    if (setup !== undefined && install_argv != null) return null;
+    if (setup !== undefined) checkedSetup = normalizeSetup(setup, id);
+    if (first_party_build !== undefined) checkedBuild = normalizeFirstPartyBuild(first_party_build);
+    if (companion !== undefined) checkedCompanion = normalizeCompanion(companion);
+  } catch { return null; }
   const named = normalizeCheck({
     argv: ['node', target], timeout_ms, output_bytes,
     ...(install_argv ? { install_argv } : {}),
     ...(prerequisites ? { prerequisites } : {}),
     ...(host_budget ? { host_budget } : {}),
+    ...(dependencies ? { dependencies } : {}),
     test_paths: [target],
   }, id);
-  // The owner approved the companion for this repository's check; a test the requester names runs under the same approval, and prepareEnvironment verifies it the same way.
-  return companion ? { ...named, companion } : named;
+  // The owner approved the companion, setup and first-party build for this repository's check; a test the
+  // requester names runs under the same approval and in the same prepared environment, verified the same way.
+  return { ...named, ...(checkedCompanion ? { companion: checkedCompanion } : {}), ...(checkedSetup ? { setup: checkedSetup } : {}),
+    ...(checkedBuild ? { first_party_build: checkedBuild } : {}) };
 }
 
 const TEST_SLOT='{test_files}', MAX_SELECTED_TESTS=16;
@@ -400,11 +442,11 @@ export function normalizeCheck(check, id = 'default', derived = {}) {
   const prerequisites = normalizePrerequisites(check.prerequisites ?? derived.prerequisites, id);
   const test_paths = (check.test_paths ?? derived.test_paths)?.map(p => p === './...' ? p : p.replace(/^\.\//, '').replace(/\/$/, '')) ?? null;
   return {
-    id, argv: check.argv, install_argv: check.install_argv ?? null, timeout_ms, output_bytes,
+    id, argv: [...check.argv], install_argv: check.install_argv ? [...check.install_argv] : null, timeout_ms, output_bytes,
     dependencies: check.dependencies ?? null,
     ...(check.host_budget === undefined ? {} : { host_budget: parseHostBudget(check.host_budget) }),
     prerequisites, prerequisites_reason: prerequisites ? null : derived.prerequisites_reason || 'not declared',
-    readiness_argv: check.readiness_argv || null,
+    readiness_argv: check.readiness_argv ? [...check.readiness_argv] : null,
     ...(check.no_tests_exit_code === undefined ? {} : { no_tests_exit_code: check.no_tests_exit_code }),
     ...normalizeTestTemplate(check,id),
     test_paths, test_paths_reason: test_paths ? null : derived.test_paths_reason || 'not declared',
@@ -473,17 +515,20 @@ export function ownerCheck(repo, checkId) {
 }
 
 // Network setup is owner-only authority: a repository's own check file never carries it, so normalizeCheck ignores the key.
-const SETUP_KEYS=['argv','inputs'], MAX_SETUP_INPUTS=16;
+const SETUP_KEYS=['argv','inputs'];
 function normalizeSetup(setup,id) {
-  if(!setup||typeof setup!=='object'||Array.isArray(setup)||Object.keys(setup).some(k=>!SETUP_KEYS.includes(k))||!argvOk(setup.argv)||
-      !Array.isArray(setup.inputs)||!setup.inputs.length||setup.inputs.length>MAX_SETUP_INPUTS||!setup.inputs.every(p=>relPath(p)&&!p.startsWith('-'))||new Set(setup.inputs).size!==setup.inputs.length)
-    throw new Error(`invalid setup ${id}`);
-  return {argv:setup.argv,inputs:[...setup.inputs]};
+  if(!setup||typeof setup!=='object'||Array.isArray(setup)) throw new Error(`invalid setup ${id}`);
+  if(Object.keys(setup).some(k=>!SETUP_KEYS.includes(k))) throw new Error(`invalid setup keys ${id}`);
+  if(!argvOk(setup.argv)) throw new Error(`invalid setup argv ${id}`);
+  if(!setupInputsOk(setup.inputs)) throw new Error(`invalid setup inputs ${id}`);
+  return {argv:[...setup.argv],inputs:[...setup.inputs]};
 }
 
 export function normalizeOwnerCheck(check, id) {
   try {
     const companion=normalizeCompanion(check.companion);
+    // A setup prepares the environment; the obsolete install command beside it would run as well, and owner verification refuses it.
+    if(check.setup!==undefined&&check.install_argv!=null) throw new Error(`invalid install ${id}`);
     const normalized={...normalizeCheck(check,id),...(check.setup===undefined?{}:{setup:normalizeSetup(check.setup,id)}),...(companion?{companion}:{})};
     return check.first_party_build===undefined ? normalized :
       {...normalized,first_party_build:normalizeFirstPartyBuild(check.first_party_build)};
@@ -496,9 +541,17 @@ export function normalizeOwnerCheck(check, id) {
       ['invalid check ', 'argv'], ['invalid install ', 'install_argv'], ['invalid dependencies ', 'dependencies'],
       ['invalid timeout ', 'timeout_ms'], ['invalid output cap ', 'output_bytes'], ['invalid readiness ', 'readiness_argv'],
       ['invalid test_paths ', 'test_paths'], ['invalid no_tests_exit_code ', 'no_tests_exit_code'], ['test_paths ', 'test_paths'], ['invalid prerequisite', 'prerequisites'],
+      ['invalid setup argv ', 'setup.argv'], ['invalid setup keys ', 'setup keys'], ['invalid setup inputs ', 'setup.inputs'],
       ['invalid setup ', 'setup'], ['companion', 'companion'], ['invalid test-file template ', 'test_path_globs'], ['host_budget requires ', 'host_budget'],
     ].find(([prefix]) => message.startsWith(prefix))?.[1];
-    const detail = budget ? `${budget[1]}: ${budget[2]}` : setting ? `review ${setting}` : 'review its command and limits';
+    // M-250: the setup inputs follow one strict rule (prepared-env setupInputsOk), so the error says the form it takes.
+    // Split by cause so a bad argv or unknown key is not sent to fix valid inputs, and name every input rejection.
+    const detail = budget ? `${budget[1]}: ${budget[2]}` :
+      setting === 'setup.argv' ? 'review setup.argv (it must be a valid command argv)' :
+      setting === 'setup keys' ? 'review setup (only the argv and inputs keys are allowed)' :
+      setting === 'setup.inputs' ? 'review setup.inputs (inputs must be 1 to 16 distinct repository-relative paths written plainly, such as package-lock.json: no leading -, no backslash, no trailing /, no absolute path, no ./ prefix, no //, no . or .. segment)' :
+      setting === 'setup' ? 'review setup (it must be an object with only argv and inputs keys)' :
+      setting ? `review ${setting}` : 'review its command and limits';
     const name = /^[A-Za-z0-9_.\/-]{1,128}$/.test(id) ? `"${id}"` : 'with an unsupported id';
     throw Object.assign(new Error(`owner_check_invalid: check ${name} is invalid; ${detail} in owner configuration`), {code:'owner_check_invalid'});
   }

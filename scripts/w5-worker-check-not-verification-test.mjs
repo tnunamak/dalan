@@ -5,6 +5,8 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { workerCheckPin } from '../src/worker-check-pin.mjs';
 import { deriveResultFields, describeHostCheckObservations, HOST_CHECK_EVIDENCE_SCOPE } from '../src/delegated-result-fields.mjs';
 import { verificationEvidence, verificationLines, readJobVerification } from '../src/forge-verification.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
@@ -80,4 +82,22 @@ test('publication refuses a job whose only evidence is the worker\'s own check',
   assert.equal(out.published, false);
   assert.equal(out.decision.needs_approval, false);
   assert.equal(out.reason, 'check_receipt_absent');
+});
+
+test('exact pin checks floor a fractional budget without exceeding it',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-pin-budget-'));
+  try {
+    const git=(...args)=>execFileSync('git',['-C',dir,...args],{encoding:'utf8'}).trim();
+    git('init','-q');
+    fs.writeFileSync(path.join(dir,'fixture.txt'),'fixture');
+    git('add','fixture.txt');
+    git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgSign=false','commit','-qm','fixture');
+    const pin=git('rev-parse','HEAD'), fields={request_id:'req_fixture',claim_id:'claim_fixture',repository:'example/fixture',selector:'fixture'};
+    let calls=0;
+    const result=workerCheckPin(dir,pin,{...fields,deadlineMs:10_000,now:()=>calls++?0.25:0});
+    assert.equal(result.state,'exact_source_resolved');
+    calls=0;
+    const spent=workerCheckPin(dir,pin,{...fields,deadlineMs:1,now:()=>calls++?0.25:0});
+    assert.equal(spent.state,'worker_checkout_verification_unavailable');
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });

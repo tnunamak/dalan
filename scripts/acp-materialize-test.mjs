@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as bridge from '../src/acp-bridge.mjs';
+import { freezePublication, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { testLedger } from './lib/test-ledger.mjs';
 import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
@@ -65,7 +66,7 @@ try {
   installFixturePublisher(grant);
   const setGrant=(mode='standing')=>fs.writeFileSync(grant,JSON.stringify({policy_revision:'fixture-1',mode,draft:true,grant:['org:example-owner']}),{mode:0o600});
   const rawRow={request_id:'materialize_acp_1',status:'finished',publication_authority:{relationship_id:'rel_fixture',ended:false,publish_grant:['org:example-owner']},assignment:{brief:'Build task: change a.txt',inputs:[{github_repo:'example-owner/example-repo',base_sha:base}]},
-    worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{delegated_result:{requirements:{publication:'draft'},verification:{state:'passed',checks:[{check_id:'unit',state:'passed'}]}},outcome:'completed',receipt_id:'receipt_fixture',created_at:reportTime,summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
+    worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{delegated_result:{requirements:{publication:'draft',pr_base:'main'},verification:{state:'passed',checks:[{check_id:'unit',state:'passed'}]}},outcome:'completed',receipt_id:'receipt_fixture',created_at:reportTime,summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
   const row=bindCheckReceipts(rawRow);
   const answer=async(r=row,cwd=work)=>bridge.materializeBuildResult
     ? bridge.materializeBuildResult(r,'Changed a.txt',patch,null,{ledger:testLedger(),cwd,getCurrent:async()=>r})
@@ -122,8 +123,9 @@ try {
   assert.notEqual(spawnSync('git',['-C',behind,'cat-file','-e',base]).status,0);
   const fetched=await answer(bindCheckReceipts({...rawRow,request_id:'materialize_acp_fetch'}),behind);
   assert.ok(/Branch: dalan\/v1\/[0-9a-f]{40}/.test(fetched),fetched);
-  assert.equal(git(behind,'rev-parse',base),base); assert.equal(git(behind,'rev-parse','HEAD'),oldBase);
-  assert.ok(fs.readFileSync(trace,'utf8').split('\n').some(l=>l.includes('"fetch","--no-tags",'+JSON.stringify(remote)+','+JSON.stringify(base))));
+  // M-019: the missing base is fetched into Dalan's private repository, so the owner's clone is left exactly as it was.
+  assert.notEqual(spawnSync('git',['-C',behind,'cat-file','-e',base]).status,0); assert.equal(git(behind,'rev-parse','HEAD'),oldBase);
+  assert.ok(fs.readFileSync(trace,'utf8').split('\n').some(l=>l.includes('"fetch","--no-tags","--no-write-fetch-head",'+JSON.stringify(remote)+','+JSON.stringify(base))));
   const badCheckout=await answer(row,root);
   assert.match(badCheckout,/Not published: could not verify publication/);
   assert.doesNotMatch(badCheckout,/verify checkout failed/);
@@ -180,6 +182,21 @@ try {
   const draftBodies=fs.readFileSync(forgeTrace,'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line)).filter(args=>args[0]==='pr'&&args[1]==='create').map(args=>args[args.indexOf('--body')+1]);
   assert.ok(draftBodies.length>1,'expected several draft pull requests in this test');
   for (const draftBody of draftBodies) assert.match(draftBody,/Dalan verification \(bridge_verified/,'every draft pull request names the owner check it was gated on');
+  // M-509: a build started from an editor session on branch feature/x carries that branch as its explicit target. The bridge freezes it
+  // at admission (base_ref -> pr_base), and publication sends the pull request to it, never to main and never via a default branch.
+  git(work,'push',bare,'HEAD:refs/heads/feature/x'); git(work,'update-ref','refs/remotes/origin/feature/x','HEAD'); git(work,'checkout','-q','-b','feature/x'); // origin holds the session branch too (R-090)
+  const producer=path.join(root,'producer.json'); fs.writeFileSync(producer,JSON.stringify({repo_selection:{exclude:[]},deny_path_terms:[]}));
+  const prepared=await bridge.prepareAssignmentWithContext({cwd:work,requestId:'materialize_acp_session',brief:'[dot-build]\nChange a.txt',validUntil:'2099-01-01T00:00:00Z'},{},
+    {DALAN_ACP_BUILD_OWNERS:'example-owner',DALAN_ACP_REPO_CONFIG:producer});
+  git(work,'checkout','-q','main');
+  assert.equal(prepared.assignment.inputs[0].base_ref,'feature/x','the session\'s branch is sent as the target');
+  const frozen=publicFrozenRequirements(null,freezePublication(prepared.assignment));
+  assert.equal(frozen.pr_base,'feature/x'); assert.equal(frozen.publication,'branch');
+  // draft here only so the fake forge records the pull request base it was asked for.
+  const sessionRow=bindCheckReceipts({...rawRow,request_id:'materialize_acp_session',assignment:{...rawRow.assignment,inputs:prepared.assignment.inputs},
+    report:{...rawRow.report,delegated_result:{...rawRow.report.delegated_result,requirements:{...frozen,publication:'draft'}}}});
+  assert.match(await answer(sessionRow),/Draft PR:/);
+  assert.equal(JSON.parse(fs.readFileSync(pull,'utf8')).base,'feature/x','the pull request targets the session\'s branch');
   console.log('PASS ACP materialize: grant, fallback, gh failure, fetch, idempotence, remote ambiguity, stale result');
 } finally {
   for(const key of Object.keys(process.env)) if(!(key in saved)) delete process.env[key];

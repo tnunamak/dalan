@@ -47,6 +47,9 @@ test('the first step refuses an unsupported Node, and the minimum is the one pac
   assert.match(unsupportedRuntime({ nodeVersion: '22.11.0' }), /needs Node\.js 24 or newer; this is Node\.js 22\.11\.0/);
   assert.match(unsupportedRuntime({ nodeVersion: '24.0.0', platform: 'win32' }), /Linux and macOS only/);
   assert.equal(unsupportedRuntime({ nodeVersion: '24.0.0', platform: 'linux' }), null);
+  assert.equal(unsupportedRuntime({ nodeVersion: '24.0.0', platform: 'darwin' }), null);
+  assert.match(unsupportedRuntime({ nodeVersion: '24.0.0', platform: 'freebsd' }), /Linux and macOS only/);
+  assert.match(unsupportedRuntime({ nodeVersion: '24.0.0', platform: 'aix' }), /Linux and macOS only/);
   // The launcher asks before it loads anything that needs Node 24.
   const launcher = fs.readFileSync(path.join(repo, 'bin/dalan.mjs'), 'utf8');
   assert.ok(launcher.indexOf('unsupportedRuntime()') > 0 && launcher.indexOf('unsupportedRuntime()') < launcher.indexOf('resolveHelp('), 'the Node check runs first');

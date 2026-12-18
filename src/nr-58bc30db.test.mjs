@@ -9,8 +9,11 @@ test('readiness refuses a late success from a probe that ignored its timeout', a
   const helper = source.match(/async function probeReady\([\s\S]*?\n}/)?.[0];
   assert.ok(helper);
   let now = 0;
-  const probeReady = new Function('performance', 'setTimeout', 'clearTimeout', helper + '\nreturn probeReady;')(
-    { now: () => now }, () => 1, () => {},
+  // Supply the helper's per-attempt cap as well as its clock; the fixture's caller budget is smaller.
+  const probeReady = new Function(
+    'performance', 'setTimeout', 'clearTimeout', 'HEALTH_PROBE_ATTEMPT_TIMEOUT_MS', helper + '\nreturn probeReady;',
+  )(
+    { now: () => now }, () => 1, () => {}, 1000,
   );
   await assert.rejects(probeReady(async () => { now = 80; return {}; }, '/fixture', {}, 20),
     /service health check timed out/);

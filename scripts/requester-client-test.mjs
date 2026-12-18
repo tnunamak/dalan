@@ -13,7 +13,7 @@ import { advertisedToolNames, handleFrame } from '../src/mcp-stdio.mjs';
 import {
   REQUESTER_CLIENTS, configFilePath, requesterClientIds, requesterClientProfile, serverEntry,
 } from '../src/requester-client-profile.mjs';
-import { mergeClientConfig, parseClientSetupArgs, runClientSetup } from '../src/requester-client-setup.mjs';
+import { mergeClientConfig, parseClientSetupArgs, runClientSetup, snapshotConfigFile, writeAtomically } from '../src/requester-client-setup.mjs';
 
 const repo = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const bin = path.join(repo, 'bin', 'dalan.mjs');
@@ -91,6 +91,12 @@ test('server entries carry the client launch shape and only an explicit home', (
   assert.deepEqual(homed.environment, { DALAN_HOME: '/b/home' });
   assert.deepEqual(serverEntry(requesterClientProfile('zed'), { env: { DALAN_HOME: '/e/home' }, command: '/usr/bin/dalan' }),
     { command: '/usr/bin/dalan', args: ['mcp', '--client', 'zed'], env: { DALAN_HOME: '/e/home' } });
+  // DALAN_HOME gets the same literal-path check as --home: clients such as VS Code expand ${...}.
+  assert.throws(() => serverEntry(requesterClientProfile('vscode-copilot'), { env: { DALAN_HOME: '/x/${HOME}' } }), /DALAN_HOME ".*" needs a literal absolute path; set DALAN_HOME to a plain absolute path or pass --home/);
+  assert.throws(() => serverEntry(requesterClientProfile('cursor'), { env: { DALAN_HOME: '/x/\u0007' } }), /DALAN_HOME ".*" needs a literal absolute path; set DALAN_HOME to a plain absolute path or pass --home/);
+  // R-147: a home that did not come from DALAN_HOME (a detected one) is checked the same way, and the message names it.
+  assert.throws(() => serverEntry(requesterClientProfile('cursor'), { env: {}, home: '/srv/${HOME}/dalan' }), /--home "\/srv\/\$\{HOME\}\/dalan" needs a literal absolute path; set DALAN_HOME/);
+  assert.deepEqual(serverEntry(requesterClientProfile('cursor'), { env: { DALAN_HOME: 'relative-home' } }).env, { DALAN_HOME: path.resolve('relative-home') });
   // Apps that start servers without a shell or a PATH lookup get this Node and this launcher by absolute path.
   for (const id of ['zed', 'claude-desktop']) {
     const absolute = serverEntry(requesterClientProfile(id), { env: {} });
@@ -112,6 +118,7 @@ test('print mode shows a mergeable fragment for each client and touches nothing'
       assert.match(printed.stdout, /^args = \["mcp", "--client", "codex-cli"\]$/m);
       assert.match(printed.stdout, /^tool_timeout_sec = 340$/m);
       assert.match(printed.stdout, /^# .*different.*name/im);
+      assert.match(printed.stdout, /^# Replace "dalan" with its absolute executable path/m);
       assert.doesNotMatch(printed.stdout, /bearer_token_env_var|https?:\/\//u);
     } else {
       const fragment = JSON.parse(printed.stdout);
@@ -137,6 +144,9 @@ test('print mode takes the bridge home and executable from flags or the environm
   const toml = cli(home, ['setup', '--client', 'codex-cli', '--home', bridge]).stdout;
   assert.match(toml, /^\[mcp_servers\.dalan\.env\]$/m);
   assert.match(toml, new RegExp(`^DALAN_HOME = ${JSON.stringify(bridge).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
+  const tomlAbsolute = cli(home, ['setup', '--client', 'codex-cli', '--command', bin]).stdout;
+  assert.ok(tomlAbsolute.includes(`command = ${JSON.stringify(bin)}`));
+  assert.doesNotMatch(tomlAbsolute, /Replace "dalan"/);
 });
 
 test('option errors fail before any output, file or connection', () => {
@@ -154,6 +164,9 @@ test('option errors fail before any output, file or connection', () => {
     assert.notEqual(run.status, 89, `${args.join(' ')} must not try a connection`);
     assert.equal(run.stdout, '');
   }
+  const badEnvHome = cli(home, ['setup', '--client', 'vscode-copilot', '--write'], { DALAN_HOME: '/x/${HOME}' });
+  assert.notEqual(badEnvHome.status, 0);
+  assert.equal(badEnvHome.stdout, '');
   assert.deepEqual(fs.readdirSync(home), []);
   assert.throws(() => parseClientSetupArgs(['--client', 'zed', '--write=1']), /takes no value/);
   assert.throws(() => parseClientSetupArgs(['--client', 'zed', '--replace-existing']), /requires --write/);
@@ -262,6 +275,66 @@ test('--write refuses a file it cannot merge and leaves it untouched', () => {
   assert.equal(cannotReplace.stderr, `dalan: ${settings} is not plain JSON; add the entry by hand\n`);
   assert.equal(fs.readFileSync(settings, 'utf8'), broken);
   assert.equal(mergeClientConfig('', requesterClientProfile('zed'), { command: 'dalan' }).action, 'added', 'an empty file merges cleanly');
+});
+
+test('--write follows a symlinked settings file to its target and refuses a dangling link', () => {
+  const home = scratch();
+  const real = path.join(home, 'dotfiles', 'settings.json');
+  fs.mkdirSync(path.dirname(real), { recursive: true });
+  fs.writeFileSync(real, '{"theme":"dark"}\n');
+  const link = path.join(home, 'settings.json');
+  fs.symlinkSync(real, link);
+  const lines = [];
+  const result = runClientSetup({ argv: ['--client', 'zed', '--write', '--path', link], env: fixtureEnv(home), out: { write() {} }, say: line => lines.push(line) });
+  assert.equal(result.action, 'added');
+  assert.ok(fs.lstatSync(link).isSymbolicLink(), 'the symlink itself is preserved');
+  assert.equal(JSON.parse(fs.readFileSync(real, 'utf8')).theme, 'dark');
+  assert.ok(JSON.parse(fs.readFileSync(real, 'utf8')).context_servers.dalan, 'entry landed in the symlink target');
+  assert.match(lines.join('\n'), /Added the dalan entry to/);
+  const dangling = path.join(home, 'dangling.json');
+  fs.symlinkSync(path.join(home, 'nowhere.json'), dangling);
+  assert.throws(
+    () => runClientSetup({ argv: ['--client', 'zed', '--write', '--path', dangling], env: fixtureEnv(home), out: { write() {} }, say() {} }),
+    /dangling symlink/,
+  );
+  assert.ok(fs.lstatSync(dangling).isSymbolicLink(), 'the dangling link is left alone');
+  assert.equal(fs.existsSync(path.join(home, 'nowhere.json')), false, 'nothing is created at the dangling target');
+});
+
+test('compare-and-replace refuses when the file changed after the snapshot', () => {
+  const home = scratch();
+  const file = path.join(home, 'settings.json');
+  fs.writeFileSync(file, '{"theme":"dark"}\n');
+  const snapshot = snapshotConfigFile(file);
+  fs.writeFileSync(file, '{"theme":"light"}\n');
+  assert.throws(() => writeAtomically(file, '{"theme":"merged"}\n', snapshot), /changed while setup was running; nothing was written/);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{"theme":"light"}\n', "the client's newer save survives");
+  const fresh = snapshotConfigFile(file);
+  writeAtomically(file, '{"theme":"merged"}\n', fresh);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{"theme":"merged"}\n', 'an unchanged file is replaced');
+  const absent = path.join(home, 'absent.json');
+  const absentSnapshot = snapshotConfigFile(absent);
+  fs.writeFileSync(absent, '{"theme":"dark"}\n');
+  assert.throws(() => writeAtomically(absent, '{}\n', absentSnapshot), /changed while setup was running/);
+  assert.equal(fs.readFileSync(absent, 'utf8'), '{"theme":"dark"}\n', 'a file created meanwhile survives');
+});
+
+test('removing only a stale entry is reported as a removal, not a replacement', () => {
+  const profile = requesterClientProfile('opencode');
+  assert.deepEqual(profile.config.staleKey, ['mcp'], 'opencode moved its server list under mcp.servers');
+  const entry = serverEntry(profile, { env: {} });
+  const text = JSON.stringify({ mcp: { dalan: entry, servers: { dalan: entry, other: { command: 'other' } } } });
+  const merged = mergeClientConfig(text, profile, entry);
+  assert.equal(merged.action, 'removed-stale');
+  assert.deepEqual(JSON.parse(merged.text), { mcp: { servers: { dalan: entry, other: { command: 'other' } } } });
+  const home = scratch();
+  const file = path.join(home, 'opencode.json');
+  fs.writeFileSync(file, text);
+  const lines = [];
+  const result = runClientSetup({ argv: ['--client', 'opencode', '--write', '--path', file], env: fixtureEnv(home), out: { write() {} }, say: line => lines.push(line) });
+  assert.equal(result.action, 'removed-stale');
+  assert.match(lines.join('\n'), /Removed the old entry from/);
+  assert.doesNotMatch(lines.join('\n'), /Replaced the dalan entry/);
 });
 
 test('TOML clients are print-only and --write says why', () => {

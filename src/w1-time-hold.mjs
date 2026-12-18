@@ -65,7 +65,7 @@ export function createW1TimeHoldFixture({enabled=false,maxWidth=8,drift=5}={}) {
     },
     clear(x) {
       const h=holds.find(r=>r.id===x?.id && r.realm===x.realm);
-      if(!h || x.issuer!=='fixture-provider-observer'||x.authorized!==true) return shape('unverified');
+      if(!h || x.issuer!=='fixture-provider-observer'||x.authorized!==true||!interval()) return shape('unverified');
       h.cleared=true;
       return shape('cleared');
     },

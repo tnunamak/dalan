@@ -76,3 +76,58 @@ test('wrong principal is rejected and revocation after ACK does not publish late
     }finally{clearTimeout(keeper);}
   }finally{db.close();}
 });
+test('maxActive cap rejects with 503 while a listener is open and frees the slot on close',{timeout:2000},async()=>{
+  const db=new DatabaseSync(':memory:');
+  try{
+    const release=createWorkerInstructionRelease(db,{version:identity.version,tools:[],activation:'activation-a'});
+    const boundary=createWorkerListenBoundary({identity,workerRelease:release,maxActive:1,maxStreamMs:500});
+    const first=await boundary({rpc,headers,principal,stillAuthorized:async()=>true});
+    assert.equal(first.response.status,200);
+    const capped=await boundary({rpc,headers,principal,stillAuthorized:async()=>true});
+    assert.equal(capped.response.status,503);
+    await capped.close();
+    await first.close();
+    const reopened=await boundary({rpc,headers,principal,stillAuthorized:async()=>true});
+    assert.equal(reopened.response.status,200);
+    await reopened.close();
+  }finally{db.close();}
+});
+test('maxStreamMs timeout closes the stream and frees the active slot',{timeout:2000},async()=>{
+  const db=new DatabaseSync(':memory:');
+  try{
+    const release=createWorkerInstructionRelease(db,{version:identity.version,tools:[],activation:'activation-a'});
+    const boundary=createWorkerListenBoundary({identity,workerRelease:release,maxActive:1,maxStreamMs:40});
+    const keeper=setTimeout(()=>{},1000);
+    try{
+      const opened=await boundary({rpc,headers,principal,stillAuthorized:async()=>true});
+      assert.equal(opened.response.status,200);
+      const out=await frames(opened.response,10);
+      assert(out.some(f=>f.method==='notifications/subscriptions/acknowledged'));
+      const reopened=await boundary({rpc,headers,principal,stillAuthorized:async()=>true});
+      assert.equal(reopened.response.status,200);
+      await reopened.close();
+    }finally{clearTimeout(keeper);}
+  }finally{db.close();}
+});
+test('abort before open delivers no catalog frame and leaves the boundary usable',{timeout:2000},async()=>{
+  const db=new DatabaseSync(':memory:');
+  try{
+    const release=createWorkerInstructionRelease(db,{version:identity.version,tools:[{name:'claim',inputSchema:{type:'object'}}],activation:'activation-a'});
+    const boundary=createWorkerListenBoundary({identity,workerRelease:release,maxActive:1,maxStreamMs:60});
+    const controller=new AbortController();controller.abort();
+    const keeper=setTimeout(()=>{},1000);
+    try{
+      let opened=null,failure=null;
+      try{opened=await boundary({rpc,headers,principal,signal:controller.signal,stillAuthorized:async()=>true});}
+      catch(error){failure=error;}
+      if(opened){
+        const out=await frames(opened.response,10);
+        assert(!out.some(f=>f.method==='notifications/tools/list_changed'));
+        await opened.close();
+      }else assert(failure);
+      const reopened=await boundary({rpc,headers,principal,stillAuthorized:async()=>true});
+      assert.equal(reopened.response.status,200);
+      await reopened.close();
+    }finally{clearTimeout(keeper);}
+  }finally{db.close();}
+});

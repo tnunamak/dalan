@@ -84,10 +84,10 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
     for(const item of all) { validRow(item,seq); seq=item.sequence; }
     // Without a ledger a held event ends the page just before it. With one it passes, recorded as held.
     const heldAt=ledger?-1:all.slice(0,limit).findIndex(r=>r.held), held=heldAt<0?null:all[heldAt];
-    const rows=all.slice(0,heldAt<0?limit:heldAt), through=rows.at(-1)?.sequence??start;
+    const offered=all.slice(0,heldAt<0?limit:heldAt);
     // Held entries from earlier pages come back first, re-checked now; those that settled show once as normal items.
     const back=[], standing=[];
-    let moreHeld=false, parkedMore=false;
+    let moreHeld=false, parkedCount=0;
     if(ledger) {
       const kept=db.prepare(`SELECT seq,event_id,request_id FROM w2_inbox_dispositions WHERE ${where} AND disposition='held' ORDER BY seq LIMIT ?`)
         .all(...ledgerKey(fields),limit+1);
@@ -100,17 +100,22 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
       }
       // v3:411 parks a bounded set: the oldest PARKED_LIST_LIMIT are listed on every page whatever its size, and
       // parked_truncated says when more exist (all stay in the ledger and in the owner's held count).
+      const parkedTotal=db.prepare(`SELECT count(*) AS n FROM w2_inbox_dispositions WHERE ${where} AND disposition='parked'`)
+        .get(...ledgerKey(fields)).n;
       const parked=db.prepare(`SELECT seq,event_id,request_id,reason FROM w2_inbox_dispositions WHERE ${where} AND disposition='parked' ORDER BY seq LIMIT ?`)
-        .all(...ledgerKey(fields),PARKED_LIST_LIMIT+1);
-      parkedMore=parked.length>PARKED_LIST_LIMIT;
-      for(const p of parked.slice(0,PARKED_LIST_LIMIT))
+        .all(...ledgerKey(fields),PARKED_LIST_LIMIT);
+      parkedCount=parkedTotal;
+      for(const p of parked)
         standing.push({sequence:p.seq,eventId:p.event_id,reason:p.reason,...(p.request_id?{requestId:p.request_id}:{}),standing:true});
     }
+    // Reserve space for settled carryovers before advancing over any new rows.
+    const rows=offered.slice(0,limit-back.filter(r=>!r.held).length);
+    const through=rows.at(-1)?.sequence??start;
     const all2=[...back,...rows];
     const mark=r=>[r.sequence,r.kind,r.eventId,r.visible!==false,...(r.gap?[r.gap]:[]),...(r.held?['held',r.held]:[])];
     const witness=createHash('sha256').update(JSON.stringify([fields,start,limit,rows.map(mark),
       ...(held?[['held',held.sequence,held.eventId,held.held]]:[]),
-      ...(ledger?[back.map(mark),standing.map(p=>[p.sequence,p.eventId,p.reason]),parkedMore]:[])])).digest('hex');
+      ...(ledger?[back.map(mark),standing.map(p=>[p.sequence,p.eventId,p.reason]),parkedCount>standing.length]:[])])).digest('hex');
     // An event the owner feed cannot project is passed over, never delivered; the page says why.
     // A typed gap is never skipped silently either: it is listed beside the events with its own reason.
     const gaps=[...all2.filter(r=>r.gap).map(({sequence,eventId,gap,requestId})=>({sequence,eventId,reason:gap,...(requestId?{requestId}:{})})),...standing];
@@ -118,11 +123,11 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
     const heldList=[...new Map(all2.filter(r=>r.held).map(r=>[r.requestId+'\0'+r.held,{request_id:r.requestId,reason:r.held}])).values()];
     const writes=ledger?all2.filter(r=>!(back.includes(r)&&r.held)).map(r=>({...project(r),disposition:dispositionOf(fields,r)})).map(w=>({sequence:w.sequence,eventId:w.eventId,requestId:w.requestId,disposition:w.disposition[0],reason:w.disposition[1]})):[];
     const shown=all2.filter(r=>r.visible!==false&&!r.held&&(fields[3]==='*'||r.kind===fields[3]));
-    const page={position:start,through,limit,witness,hasMore:all.length>limit||held!==null||moreHeld,
+    const page={position:start,through,limit,witness,hasMore:rows.length<offered.length||all.length>limit||held!==null||moreHeld,
       skipped:all2.filter(r=>r.visible===false&&!r.gap&&!r.held).map(({sequence})=>({sequence,reason:'w2_inbox_unprojectable_event'})),
       events:shown.map(project),
       ...(gaps.length?{gaps}:{}),
-      ...(parkedMore?{parked_truncated:true}:{}),
+      ...(ledger?{parked_total:parkedCount,...(parkedCount>standing.length?{parked_truncated:true}:{})}:{}),
       ...(held?{held:[{request_id:held.requestId,reason:held.held}]}:heldList.length?{held:heldList}:{})};
     return {page,writes};
   }
@@ -161,7 +166,9 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
       if(current.page.through!==receipt.through||current.page.witness!==receipt.witness)throw new Error('w2_inbox_snapshot_changed');
       // Dispositions commit with the position in the caller's one transaction: a failure below undoes both.
       for(const w of current.writes)record(fields,w);
-      if(current.page.through!==current.page.position) {
+      // Store an empty-page witness for an existing position. Do not create a
+      // position on a first empty ack: the legacy key still aliases request scopes.
+      if(row||current.page.through!==current.page.position) {
         const changed=db.prepare(`
         INSERT INTO w2_inbox_positions(owner_ref,installation_ref,stream_ref,filter,request_id,after_seq,last_witness) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(owner_ref,installation_ref,stream_ref,filter) DO UPDATE

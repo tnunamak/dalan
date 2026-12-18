@@ -58,9 +58,32 @@ try {
   await test('the install text states the same-UID, not-tenant-isolated plan (v3 619)', async () => {
     const lines = [];
     await service.serviceMain(['install', '--public-url', 'https://text.example.test', '--port', '8788', '--target', '127.0.0.1:8788',
-      '--home', path.join(root, 'text-home'), '--worker', 'dot', '--gozar'], seams(lines));
+      '--home', path.join(root, 'text-home'), '--worker', 'dot', '--gozar', '--accept-same-uid'], seams(lines));
     assert.ok(lines.includes(SAME_UID_PLAN_LINE));
     assert.match(SAME_UID_PLAN_LINE, /^Same-UID standalone, operator-trusted: model tools running as this user can reach the bridge's owner key\. Not tenant-isolated\.$/);
+  });
+
+  await test('the caveat is shown before anything is written and the install is refused without an explicit opt-in (v3 619)', async () => {
+    const refusedHome = path.join(root, 'refused-home');
+    const args = ['install', '--public-url', 'https://refuse.example.test', '--port', '8790', '--target', '127.0.0.1:8790', '--home', refusedHome, '--worker', 'dot', '--gozar'];
+    const lines = [];
+    await assert.rejects(service.serviceMain(args, seams(lines)), /Same-UID standalone, operator-trusted.*Nothing was installed.*--accept-same-uid/);
+    assert.equal(lines[0], SAME_UID_PLAN_LINE);
+    assert.equal(fs.existsSync(refusedHome), false);
+    await assert.rejects(service.serviceMain(args, { ...seams(), sameUidOptIn: async () => false }), /Nothing was installed/);
+    assert.equal(fs.existsSync(refusedHome), false);
+  });
+
+  await test('the answer is recorded in the receipt and bound into the plan digest (v3 619)', async () => {
+    const answered = path.join(root, 'answered-home');
+    await service.serviceMain(['install', '--public-url', 'https://answer.example.test', '--port', '8791', '--target', '127.0.0.1:8791', '--home', answered, '--worker', 'dot', '--gozar'],
+      { ...seams(), sameUidOptIn: async () => true });
+    const receipt = receiptOf(answered);
+    assert.equal(receipt.opt_in, 'prompt');
+    assert.equal(installPlanBindingMatches(receipt), true);
+    assert.equal(installPlanBindingMatches({ ...receipt, opt_in: 'flag' }), false);
+    const flagged = receiptOf(path.join(root, 'text-home'));
+    assert.equal(flagged.opt_in, 'flag');
   });
 
   await test('re-running install on an install from before the opt-in keeps it working and reads recorded:false (upgrade)', async () => {

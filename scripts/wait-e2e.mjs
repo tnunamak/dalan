@@ -7,6 +7,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { turnWakeOn } from './lib/wake-on-fixture.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(tmpdir(),'dalan-bridge-wait-'));
@@ -45,6 +46,8 @@ try {
   await waitFor(()=>port||serviceOutcome,'service');
   assert.equal(serviceOutcome,undefined,`service exited before readiness: ${JSON.stringify(serviceOutcome)}`);
   assert.ok(port>0,'service did not report its bound port');
+  // The raced request's fallback goes to a T3 thread, which is a wake: the owner turns wake on first (scripts/lib/wake-on-fixture.mjs).
+  await turnWakeOn({home,caps:{chain:2,binding24h:8,owner24h:8}});
   const secret=(await readFile(join(home,'.config','dot-bridge','env'),'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   async function rpc(name,arguments_) { const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:arguments_}})});const body=await response.json();assert(!body.result.isError,body.result.content[0].text);return JSON.parse(body.result.content[0].text); }
   async function submit() { const request_id=`req_${randomUUID()}`,payload={schema_version:1,request_id,brief:'wait test',inputs:[],expected_output:'wait outcome',execution_scope:'read-only'};const result=await run([process.execPath,'bin/dalan.mjs','submit','--thread',threadId,'--stdin','--json'],JSON.stringify(payload));assert.equal(result.code,0,result.stderr);const claim=await rpc('claim',{request_id,claimant:'wait-test'});return {request_id,claim_id:claim.claim_id}; }

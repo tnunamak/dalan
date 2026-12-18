@@ -78,14 +78,34 @@ export function pinnedBaseRef(assignment) {
   if(!validPrBase(value)) throw refuse('invalid_base_ref','base_ref must be one branch name such as main (the branch the work was made on).');
   return value;
 }
+// M-509 (v3:577): a job that asks for a branch or a draft must carry a target someone selected: the branch the requester named
+// (base_ref, frozen as pr_base), or the owner's enrolled binding for the repository (steward.json pr_base, `ownerPrBase`). Neither
+// is refused here, at admission, never discovered at publication; nothing infers a target from the repository's default branch.
+// A job that declares patch_only, or nothing, needs no target and stays patch-only.
+export const PUBLICATION_TARGET_FIX = 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input; ACP: use a named checkout branch or ask the owner for pr_base; steward: set pr_base in steward.json';
+export const OWNER_BINDING_INVALID_FIX = 'owner: set pr_base in steward.json to one branch name such as main; requester, meanwhile: ' + PUBLICATION_TARGET_FIX;
+export function requirePublicationTarget(assignment,{ownerPrBase}={}) {
+  const publication=publicationIntent(assignment);
+  if(publication!=='branch'&&publication!=='draft') return;
+  if(pinnedBaseRef(assignment)!==undefined||(typeof ownerPrBase==='string'&&validPrBase(ownerPrBase))) return;
+  // An owner binding that exists but is not one valid branch name is the owner's to fix: say so, rather than "this job names none".
+  if(ownerPrBase!==undefined&&ownerPrBase!==null)
+    throw Object.assign(refuse('publication_binding_unavailable',`publication ${publication} needs a target branch, and the owner binding pr_base in steward.json (${JSON.stringify(String(ownerPrBase).slice(0,60))}) is not one valid branch name; Dalan never targets the repository's default branch on its own, so the job was not admitted`),{fix:OWNER_BINDING_INVALID_FIX});
+  throw Object.assign(refuse('publication_binding_unavailable',`publication ${publication} needs a target branch, and this job names none; Dalan never targets the repository's default branch on its own, so the job was not admitted`),{fix:PUBLICATION_TARGET_FIX});
+}
 // pure: {publication?, base_ref?, base_advance}. `baseAdvance` is the owner's choice for this repository at this moment
 // (steward.json), or undefined when the owner chose nothing; then v3:595's displayed default applies.
-export function freezePublication(assignment,{baseAdvance}={}) {
+// `ownerPrBase` (R-084, v3:577): a branch/draft job that named no branch was admitted on the owner's enrolled binding, so that
+// binding is frozen with the job as its target; materialize and dalan_publish read it from the job, never from steward.json later.
+export function freezePublication(assignment,{baseAdvance,ownerPrBase}={}) {
   const publication=publicationIntent(assignment);
-  const baseRef=pinnedBaseRef(assignment);
+  const owned=(publication==='branch'||publication==='draft')&&typeof ownerPrBase==='string'&&validPrBase(ownerPrBase)?ownerPrBase:undefined;
+  const baseRef=pinnedBaseRef(assignment)??owned;
   const advance=baseAdvance??DEFAULT_BASE_ADVANCE;
   if(!BASE_ADVANCE.includes(advance)) throw refuse('invalid_base_advance','base_advance must be allow_same_ref, archive_only or refuse.');
-  return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),base_advance:advance};
+  // M-509 (R-143): when the target came from the owner's binding, not the requester, the record also says so (owner_pr_base).
+  const ownerBase=pinnedBaseRef(assignment)===undefined?owned:undefined;
+  return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),...(ownerBase!==undefined?{owner_pr_base:ownerBase}:{}),base_advance:advance};
 }
 export function recordFrozenPublication(db, requestId, frozen) {
   if (!db.isTransaction) throw new Error('frozen publication requires the admission transaction');
@@ -169,6 +189,15 @@ export function evaluateFrozenAdmission(assignment,options) {
   // Without a frozen plan nothing commits it: the work still runs, and publication later refuses check_receipt_absent.
   return frozenPlan(assignment,options);
 }
+// A host job whose owner plan could not be read or validated at admission freezes this marker instead of a plan: no checks, and
+// the reason the job's result gives (v3:48: a plan the owner approved is never reported as absent). Readers of the plan see none.
+const PLAN_UNAVAILABLE_REASONS = Object.freeze({
+  owner_verification_config_unavailable:'owner_verification_config_unavailable', owner_verification_plan_invalid:'owner_plan_invalid' });
+const planUnavailable = (repo,code) => ({repo,plan_unavailable:PLAN_UNAVAILABLE_REASONS[code]});
+// The reason when `value` is one of the typed reasons above, else null (a stale or foreign string is not a reason any reader recognizes).
+export const knownPlanUnavailable = value => Object.values(PLAN_UNAVAILABLE_REASONS).includes(value) ? value : null;
+// What a receipt records when an owner plan was frozen but its record cannot be read: the plan exists, so it is never reported as absent.
+export const UNREADABLE_PLAN_REASON = PLAN_UNAVAILABLE_REASONS.owner_verification_plan_invalid;
 function frozenPlan(assignment,{execution,readConfig,onWarning=()=>{}}) {
   const acceptance=acceptanceList(assignment);
   if(!acceptance.length&&(execution!=='host'||!pinnedImplementationRepo(assignment))) return null;
@@ -178,13 +207,13 @@ function frozenPlan(assignment,{execution,readConfig,onWarning=()=>{}}) {
   catch {
     if(acceptance.length) throw refuse('owner_verification_config_unavailable','The owner verification configuration could not authorize the named acceptance checks.');
     onWarning('owner_verification_config_unavailable');
-    return null;
+    return planUnavailable(pinnedImplementationRepo(assignment),'owner_verification_config_unavailable');
   }
   try { return freezeRequirements(assignment,config); }
   catch(error) {
     if(acceptance.length||error.code!=='owner_verification_plan_invalid') throw error;
     onWarning(error.code);
-    return null;
+    return planUnavailable(pinnedImplementationRepo(assignment),error.code);
   }
 }
 
@@ -194,23 +223,43 @@ export function recordFrozenRequirements(db, requestId, frozen) {
     .run(requestId, JSON.stringify(frozen));
 }
 
-export function readFrozenRequirements(db, requestId) {
+const readFrozenRecord = (db, requestId) => {
   const row = db.prepare('SELECT fields FROM frozen_requirements WHERE request_id=?').get(requestId);
   return row ? JSON.parse(row.fields) : null;
+};
+// The frozen plan, or null when none was frozen, including a plan_unavailable marker: it holds no checks to run or permit.
+export function readFrozenRequirements(db, requestId) {
+  const frozen = readFrozenRecord(db, requestId);
+  return frozen && Object.hasOwn(frozen, 'plan_unavailable') ? null : frozen;
+}
+// The typed reason a host job's owner plan could not be frozen at admission, or null. A marker whose reason is not a known typed
+// reason still proves a plan was frozen unavailable, so it reads as the generic unreadable reason, never as no plan.
+export function readFrozenPlanUnavailable(db, requestId) {
+  const frozen=readFrozenRecord(db, requestId);
+  if(!frozen||!Object.hasOwn(frozen,'plan_unavailable')) return null;
+  return knownPlanUnavailable(frozen.plan_unavailable)??UNREADABLE_PLAN_REASON;
 }
 
 // What a reader of the job sees of the frozen record: the owner plan (when there is one) and what publication needs. A job admitted
 // before frozen_publication existed has no such record: its intent is the one its plan froze, it has no recorded base branch and no
 // base_advance, which publishes as `refuse` (v3:595, unbound legacy intent gets no automatic widening).
-export function publicFrozenRequirements(frozen, publication=null) {
+// `planUnavailable` is the typed reason readFrozenPlanUnavailable gives when readFrozenRequirements returned null for a marker record; a marker
+// record passed as `frozen` is read the same way. Either shows as `plan_unavailable` (no plan, no acceptance), never as a plan that is absent.
+export function publicFrozenRequirements(frozen, publication=null, planUnavailable=null) {
+  const marker=frozen&&Object.hasOwn(frozen,'plan_unavailable');
+  const unavailable=marker
+    ? knownPlanUnavailable(frozen.plan_unavailable)??knownPlanUnavailable(planUnavailable)??UNREADABLE_PLAN_REASON
+    : knownPlanUnavailable(planUnavailable);
+  if(marker) frozen=null;
   const intent=publication ? publication.publication : frozen?.publication;
   const parts={
     ...(intent!==undefined?{publication:intent}:{}),
     ...(publication?.base_ref!==undefined?{pr_base:publication.base_ref}:{}),
+    ...(publication?.owner_pr_base!==undefined?{owner_pr_base:publication.owner_pr_base}:{}),
     ...(publication?.base_advance!==undefined?{base_advance:publication.base_advance}:{}),
   };
-  if(!frozen&&!publication) return null;
-  return {...(frozen?{plan:frozen.plan,acceptance:frozen.acceptance}:{}),...parts};
+  if(!frozen&&!publication&&!unavailable) return null;
+  return {...(frozen?{plan:frozen.plan,acceptance:frozen.acceptance}:{}),...(!frozen&&unavailable?{plan_unavailable:unavailable}:{}),...parts};
 }
 
 // The receipt must name the frozen plan version. Current policy can keep

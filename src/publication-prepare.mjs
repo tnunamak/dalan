@@ -65,7 +65,14 @@ export function preparePublication(input){
      receipt.issuer_id===expected.worker_id||receipt.issuer_id===expected.owner_id||
      receipt.binding_sha256!==binding||!time(receipt.observed_ms)||receipt.observed_ms>now||
      !live(receipt.expires_ms))return refuse('verification_not_exact');
-  if(receipt.status==='blocked'&&approval.allow_blocked!==true)return refuse('blocked_result_not_approved');
+  if(receipt.status==='blocked'){
+    const rule=approval.blocked_rule;
+    const never=['other','safety_refusal','scope_refusal','revoked_authority','authority_revoked','unmet_requirement','requirement_unmet'];
+    if(!ident(receipt.cause)||never.includes(receipt.cause)||!ident(rule?.rule_id)||
+       rule.owner_id!==expected.owner_id||rule.cause!==receipt.cause||
+       rule.policy_revision!==expected.policy_revision||rule.binding_sha256!==binding||
+       rule.current!==true||!live(rule.expires_ms))return refuse('blocked_result_not_approved');
+  }
   if(!['passed','blocked'].includes(receipt.status))return refuse('verification_not_exact');
   if(!Array.isArray(receipt.checks)||receipt.checks.length>128)return refuse('mandatory_check_missing');
   const observed=new Map();
@@ -75,6 +82,8 @@ export function preparePublication(input){
   }
   if(expected.required_checks.some(id=>observed.get(id)?.status!=='passed'||observed.get(id)?.binding_sha256!==binding))
     return refuse('mandatory_check_missing');
+  if(object?.tree_oid===expected.base_tree_oid&&expected.tree_oid===expected.base_tree_oid)
+    return refuse('no_change');
   const commit=encodePreparedCommit(object);
   if(!commit||object.parent_oid!==expected.base_oid||object.tree_oid!==expected.tree_oid||
      object.tree_oid===expected.base_tree_oid||actor(object.author)!==actor(expected.enrolled_author)||
@@ -87,6 +96,6 @@ export function preparePublication(input){
      scan.binding_sha256!==binding||scan.selection_sha256!==closure.sha256||
      scan.destination_id!==expected.destination_id||scan.audience_id!==expected.audience_id||!live(scan.expires_ms))
     return refuse('content_approval_not_exact');
-  return Object.freeze({state:'prepared',authorized_to_publish:false,binding_sha256:binding,
+  return Object.freeze({state:'prepared',authorized_to_publish:false,verification_status:receipt.status,binding_sha256:binding,
     content_sha256:closure.sha256,commit});
 }

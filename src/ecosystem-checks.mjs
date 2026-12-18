@@ -10,14 +10,90 @@ const isDir = (dir, name) => { try { return fs.lstatSync(path.join(dir, name)).i
 const text = (dir, name) => { try { return isFile(dir, name) ? fs.readFileSync(path.join(dir, name), 'utf8').slice(0, 1048576) : ''; } catch { return ''; } };
 const present = (dir, names) => names.filter(name => isFile(dir, name));
 const rootFiles = dir => { try { return fs.readdirSync(dir); } catch { return []; } };
-const result = (ecosystem, argv, setupArgv, inputs, note) =>
-  ({ ecosystem, argv, setup: setupArgv ? { argv: setupArgv, inputs } : null, inputs, note });
+const MAX_INPUTS = 16; // the owner-check normalizer rejects more setup inputs than this
+const safeRel = rel => {
+  const clean = String(rel || '').trim().replace(/^\.\//, '').replace(/\/$/, '');
+  return clean && !clean.startsWith('/') && !clean.split('/').includes('..') ? clean : null;
+};
+// A repository-relative setup argv[0] (e.g. ./gradlew, ./scripts/bootstrap.sh) is itself an
+// input: editing it must not reuse a stale prepared environment.
+const result = (ecosystem, argv, setupArgv, inputs, note) => {
+  const declared = [...inputs];
+  const argv0 = setupArgv?.[0];
+  if (argv0 && argv0.includes('/') && !argv0.startsWith('/')) {
+    const rel = safeRel(argv0);
+    if (rel && !declared.includes(rel)) declared.push(rel);
+  }
+  // Never drop an input silently: a lock file or member manifest left out of the list is one whose edits would reuse a stale prepared environment.
+  if (declared.length > MAX_INPUTS)
+    return { ecosystem, argv, setup: null, inputs: [], note,
+      refused: { reason: 'too_many_setup_inputs', message: `the ${ecosystem} setup reads ${declared.length} files, and an owner check names at most ${MAX_INPUTS}; pass --argv JSON, --setup JSON and --inputs for the files that matter` } };
+  return { ecosystem, argv, setup: setupArgv ? { argv: setupArgv, inputs: declared } : null, inputs: declared, note };
+};
+
+// Expand one workspace-member pattern (literal path or single-segment * / ? globs) to
+// existing member directories, sorted.
+function expandMember(dir, pattern) {
+  const rel = safeRel(pattern);
+  if (!rel) return [];
+  let dirs = [''];
+  for (const segment of rel.split('/')) {
+    const next = [];
+    for (const base of dirs) {
+      if (!/[*?]/.test(segment)) { next.push(base ? `${base}/${segment}` : segment); continue; }
+      const re = new RegExp(`^${segment.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]')}$`);
+      for (const name of rootFiles(path.join(dir, base)).sort())
+        if (re.test(name) && isDir(dir, base ? `${base}/${name}` : name)) next.push(base ? `${base}/${name}` : name);
+    }
+    dirs = next;
+  }
+  return dirs;
+}
+
+function cargoMemberManifests(dir) {
+  const toml = text(dir, 'Cargo.toml');
+  const workspace = toml.match(/^\s*\[workspace\]\s*$([\s\S]*?)(?=^\s*\[|(?![\s\S]))/m)?.[1] || '';
+  const list = key => {
+    const body = workspace.match(new RegExp(`^\\s*${key}\\s*=\\s*\\[([\\s\\S]*?)\\]`, 'm'))?.[1] || '';
+    return [...body.matchAll(/"([^"]+)"|'([^']+)'/g)].map(m => m[1] ?? m[2]);
+  };
+  const excluded = new Set(list('exclude').flatMap(pattern => expandMember(dir, pattern)));
+  const manifests = [];
+  for (const pattern of list('members'))
+    for (const member of expandMember(dir, pattern)) {
+      if (excluded.has(member)) continue;
+      const manifest = `${member}/Cargo.toml`;
+      if (isFile(dir, manifest) && !manifests.includes(manifest)) manifests.push(manifest);
+    }
+  return manifests;
+}
+
+function mavenModulePoms(dir) {
+  const poms = [];
+  const visit = rel => {
+    if (poms.includes(rel) || poms.length > MAX_INPUTS || !isFile(dir, rel)) return;
+    poms.push(rel);
+    const base = path.posix.dirname(rel) === '.' ? '' : path.posix.dirname(rel);
+    for (const match of text(dir, rel).matchAll(/<module>\s*([^<]+?)\s*<\/module>/g)) {
+      const module = safeRel(match[1]);
+      if (module) visit(base ? `${base}/${module}/pom.xml` : `${module}/pom.xml`);
+    }
+  };
+  visit('pom.xml');
+  return poms;
+}
 
 function node(dir) {
   const spec = isFile(dir, 'package.json') ? detectFromFiles(dir, 'default') : null;
   if (!spec || !/^(?:\/runtime\/node|npm|pnpm|yarn)$/.test(spec.argv[0])) return null;
-  return { ...result('node', spec.argv, null, present(dir, ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock']),
-    'dependencies come from the existing npm or pnpm preparer'), install_argv: spec.install_argv };
+  // install_argv is retained only so checks-enable can refuse layouts with no preparer (yarn, lockless npm);
+  // the note must not claim those dependencies are prepared.
+  const prepared = !spec.install_argv || spec.install_argv.includes('ci') || spec.install_argv[0] === 'pnpm';
+  const note = !spec.install_argv ? 'no dependencies to prepare'
+    : prepared ? 'dependencies come from the existing npm or pnpm preparer'
+    : spec.argv[0] === 'yarn' ? 'yarn dependencies are not prepared by Dalan; commit package-lock.json or pnpm-lock.yaml, or pass --argv and --setup'
+    : 'no package-lock.json, so npm dependencies are not pinned or prepared by Dalan; commit package-lock.json or pnpm-lock.yaml, or pass --argv and --setup';
+  return { ...result('node', spec.argv, null, present(dir, ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock']), note), install_argv: spec.install_argv };
 }
 
 function python(dir) {
@@ -28,7 +104,8 @@ function python(dir) {
   if (!hasProject && !reqs.length) return null;
   const pyproject = text(dir, 'pyproject.toml');
   const installable = isFile(dir, 'setup.py') || /^\s*\[(?:project|build-system)\]/m.test(pyproject);
-  const wanted = ['requirements.txt', 'requirements-dev.txt', 'requirements-test.txt'].filter(n => reqs.includes(n));
+  const preferred = ['requirements.txt', 'requirements-dev.txt', 'requirements-test.txt'].filter(n => reqs.includes(n));
+  const wanted = preferred.length ? preferred : reqs.slice(0, MAX_INPUTS - 4);
   const pip = ['/cache/venv/bin/pip install', ...wanted.map(n => `-r ${n}`)].join(' ');
   const steps = ['python3 -m venv /cache/venv', ...(wanted.length ? [pip] : []), ...(installable ? ['/cache/venv/bin/pip install -e .'] : []),
     ...(!wanted.length && !installable ? ['/cache/venv/bin/pip install pytest'] : [])];
@@ -39,37 +116,46 @@ function python(dir) {
 
 function cargo(dir) {
   if (!isFile(dir, 'Cargo.toml')) return null;
-  return result('rust', ['cargo', 'test', '--offline'], ['cargo', 'fetch', ...(isFile(dir, 'Cargo.lock') ? ['--locked'] : [])], present(dir, ['Cargo.toml', 'Cargo.lock']), null);
+  const locked = isFile(dir, 'Cargo.lock');
+  return result('rust', ['cargo', 'test', '--offline'], ['cargo', 'fetch', ...(locked ? ['--locked'] : [])],
+    ['Cargo.toml', ...cargoMemberManifests(dir), ...present(dir, ['Cargo.lock'])],
+    locked ? null : 'no Cargo.lock, so cargo fetch is not pinned to exact crate versions; commit Cargo.lock to pin them');
 }
 
 const golang = dir => isFile(dir, 'go.mod') ? result('go', ['go', 'test', './...'], null, present(dir, ['go.mod', 'go.sum']), 'the existing Go preparer downloads modules') : null;
-const maven = dir => isFile(dir, 'pom.xml') ? result('maven', ['mvn', '-B', '-o', 'test'], ['mvn', '-B', 'dependency:go-offline'], ['pom.xml'], null) : null;
+const maven = dir => isFile(dir, 'pom.xml') ? result('maven', ['mvn', '-B', '-o', 'test'], ['mvn', '-B', 'dependency:go-offline'], mavenModulePoms(dir),
+  'setup downloads dependencies and plugins over the network; versions not pinned in the pom files may change between setups, after which the check runs offline') : null;
 
 function gradle(dir) {
   if (!(isFile(dir, 'build.gradle') || isFile(dir, 'build.gradle.kts')) || !isFile(dir, 'gradlew')) return null;
   return result('gradle', ['./gradlew', '--no-daemon', '--offline', 'test'], ['./gradlew', '--no-daemon', 'dependencies'],
-    present(dir, ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties', 'gradle.lockfile']), null);
+    present(dir, ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties', 'gradle.lockfile']),
+    isFile(dir, 'gradle.lockfile') ? null : 'no gradle.lockfile, so setup dependency resolution is not pinned to exact versions; enable dependency locking to pin them');
 }
 
 function bundler(dir) {
   if (!isFile(dir, 'Gemfile.lock')) return null;
   const rake = /Rake::TestTask|^\s*task\s*[(]?\s*(?::test\b|['"]test['"])|^\s*task\s+default\b.*\btest\b/m.test(text(dir, 'Rakefile'));
   const argv = rake ? ['bundle', 'exec', 'rake', 'test'] : isDir(dir, 'spec') ? ['bundle', 'exec', 'rspec'] : null;
-  return argv ? result('ruby', argv, ['bundle', 'install'], present(dir, ['Gemfile', 'Gemfile.lock']), null) : null;
+  return argv ? result('ruby', argv, ['bundle', 'install'], present(dir, ['Gemfile', 'Gemfile.lock']),
+    'setup runs bundle install over the network against Gemfile.lock; gems or platforms not pinned there may change between setups') : null;
 }
 
 function dotnet(dir) {
   const projects = rootFiles(dir).filter(n => /\.(?:sln|csproj)$/.test(n) && isFile(dir, n)).sort();
   if (!projects.length) return null;
   return result('dotnet', ['dotnet', 'test', '--no-restore'], ['dotnet', 'restore'],
-    [...projects, ...present(dir, ['Directory.Packages.props', 'Directory.Build.props', 'packages.lock.json', 'global.json', 'NuGet.config'])].slice(0, 16), null);
+    [...projects, ...present(dir, ['Directory.Packages.props', 'Directory.Build.props', 'packages.lock.json', 'global.json', 'NuGet.config'])],
+    isFile(dir, 'packages.lock.json') ? 'setup restores over the network from packages.lock.json; the check itself runs with --no-restore'
+      : 'no packages.lock.json, so dotnet restore is not pinned to exact package versions; enable RestorePackagesWithLockFile to pin them');
 }
 
 const make = dir => /^test:/m.test(text(dir, 'Makefile')) ? result('make', ['make', 'test'], null, ['Makefile'], null) : null;
 
 const DETECTORS = [node, python, cargo, golang, maven, gradle, bundler, dotnet, make];
 
-// `{ecosystem, argv, setup|null, inputs, note}` for the first ecosystem the checkout's root files show, or null.
+// `{ecosystem, argv, setup|null, inputs, note}` for the first ecosystem the checkout's root files show, or null. A detection whose setup
+// would need more than MAX_INPUTS input files carries `refused: {reason, message}` instead of a cut list.
 export function defaultOwnerCheck(dir) {
   for (const detect of DETECTORS) { const found = detect(dir); if (found) return found; }
   return null;

@@ -1,5 +1,5 @@
 import { deriveResultFields, explainUnrunVerification, withCheckEvidence } from './delegated-result-fields.mjs';
-import { readFrozenRequirements } from './delegated-frozen-requirements.mjs';
+import { readFrozenPlanUnavailable, readFrozenRequirements } from './delegated-frozen-requirements.mjs';
 import { blockedReportReason } from './finish-result.mjs';
 
 // A finish names an unordered set of artifact IDs. The finalized patch digest
@@ -117,6 +117,23 @@ function bridgeVerificationFacts(db, requestId, receipt, finalDiff) {
   return {execution:identity.execution,checks:[...latest.values()],skipped,lateFinish};
 }
 
+// One mapping from a verification leg to its obligation state, for intake and for the owner check's follow-up. A busy or unavailable
+// host, a refused plan and a changed candidate are not a failed worker. `terminal` is a leg that no later run can settle (intake of a
+// job with nothing to check or no candidate): it never stays 'unresolved', which would hold the job's workspace open for good.
+const REFUSED_REASONS=new Set(['permission_withdrawn','verification_permission_changed','check_not_allowlisted',
+  'host_execution_not_admitted','owner_plan_not_recorded','owner_plan_empty','owner_requirements_invalid',
+  'owner_plan_invalid','owner_verification_sensitive_paths_present','sensitive_policy_unavailable']);
+const INDETERMINATE_REASONS=new Set(['host_stop_unverified','candidate_changed','candidate_digest_unavailable',
+  'host_execution_input_mismatch','candidate_identity_not_recorded']);
+export function verificationObligationState(verification,{terminal=false}={}) {
+  if(verification.state==='passed') return 'done';
+  if(verification.state==='failed') return 'failed';
+  const reasons=[verification.reason,...(verification.checks??[]),...(verification.acceptance??[])]
+    .map(entry=>typeof entry==='string'?entry:entry?.reason).filter(Boolean);
+  return reasons.some(reason=>REFUSED_REASONS.has(reason))?'refused'
+    :reasons.some(reason=>INDETERMINATE_REASONS.has(reason))?'indeterminate':terminal?'refused':'unresolved';
+}
+
 export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate,materializedCandidate,replay}) {
   if(typeof requestId!=='string'||!requestId) throw new Error('delegated result requires its request id');
   if(!db.isTransaction) throw new Error('delegated result requires the report transaction');
@@ -128,12 +145,14 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
     evidence.diff_omissions_total===0 && !evidence.diff_unavailable;
   // Current check_runs lack a frozen owner plan and materialization identity.
   // Neither an E4 worker-loop check nor the legacy finish check attests to E5.
+  // A host job whose owner plan was unreadable or invalid at admission says so, not that no plan exists.
+  const planUnavailable=readFrozenPlanUnavailable(db,requestId);
   const fields=deriveResultFields({
     legacyOutcome:outcome,
     ...(outcome==='blocked'?{legacyReason:reason}:{}),
     ...candidate,
     noChange,
-    plan:null,
+    plan:planUnavailable?{plan_unavailable:planUnavailable}:null,
     bridgeChecks:[],
     notApplied:candidateDigest?[{result_id:receipt,reason:'landing_not_requested'}]:[]
   });
@@ -143,16 +162,26 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
   const frozen=readFrozenRequirements(db,requestId);
   if(typeof replay?.attachmentSet==='string')
     fields._busy_finish_replay={version:1,attachment_set:replay.attachmentSet,outcome:replay.outcome};
-  if(frozen) fields.verification={...fields.verification,state:'not_run',reason:'verification_pending'};
+  // The owner check runs on a candidate (Amendment 3 item 4). Without a sealed
+  // change, or with a candidate known not to have materialized, there is
+  // nothing to check: settle here as typed not_run, never as pending.
+  const unmaterialized=candidateDigest&&materializedCandidate&&materializedCandidate.state!=='materialized'
+    ? materializedCandidate.reason??'candidate_materialization_failed' : null;
+  const checkable=!!frozen&&!!candidateDigest&&!unmaterialized;
+  if(checkable) fields.verification={...fields.verification,state:'not_run',reason:'verification_pending'};
+  else if(frozen&&unmaterialized) fields.verification={...fields.verification,state:'not_run',reason:unmaterialized};
   // A job that sealed no change has nothing for any plan to check. Say so,
   // rather than blaming a missing owner plan that may well exist (Amendment 3).
-  else if(!candidateDigest&&(!implementation||noChange))
+  else if(!candidateDigest&&(!implementation||noChange||frozen))
     fields.verification={state:'not_run',reason:'no_change_to_check',plan:null,checks:[],acceptance:[]};
   db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run(receipt,requestId,JSON.stringify(fields));
   const insert=db.prepare(`INSERT INTO delegated_result_obligations
     (report_id,request_id,kind,state,operation_id,receipt,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
   // A status with no planned work is a result field, not a terminal obligation.
-  if(frozen) insert.run(receipt,requestId,'verification','open',receipt+':verification',null,at,at);
+  if(checkable) insert.run(receipt,requestId,'verification','open',receipt+':verification',null,at,at);
+  // Settled with the same state mapping as the owner check's follow-up: an unrun check is not a failed one.
+  else if(frozen) insert.run(receipt,requestId,'verification',verificationObligationState(fields.verification,{terminal:true}),receipt+':verification',
+    JSON.stringify({state:'not_run',reason:fields.verification.reason}),at,at);
   else if(fields.verification.state!=='not_run') insert.run(receipt,requestId,'verification',
     fields.verification.state==='passed'?'done':'failed',receipt+':verification',JSON.stringify(fields.verification),at,at);
   if(fields.landing.state!=='not_requested') insert.run(receipt,requestId,'landing','done',
@@ -208,7 +237,18 @@ export function readDelegatedResult(db,receipt) {
     const {materialized_path,...publicCandidate}=fields.candidate;
     fields.candidate=publicCandidate;
   }
-  return {...fields,obligations,...(receipts?{receipts:JSON.parse(receipts.body)}:{})};
+  const receiptBody=receipts?JSON.parse(receipts.body):null;
+  // The settled owner leg lives on its obligation row; the intake result and receipts are never rewritten.
+  // What a reader sees is the settled leg over the intake record, so a passed check reads as passed and
+  // publication finds the per-check receipts (v3:48).
+  const leg=obligations.find(({kind,operation_id,state,receipt:body})=>kind==='verification'&&operation_id===receipt+':verification'&&
+    state!=='open'&&body?.verification&&typeof body.verification==='object'&&!Array.isArray(body.verification)&&
+    ['passed','failed','not_run'].includes(body.verification.state));
+  if(leg) {
+    fields.verification=withCheckEvidence(leg.receipt.verification);
+    if(receiptBody&&Array.isArray(leg.receipt.receipts)) receiptBody.e5_check_runs=leg.receipt.receipts;
+  }
+  return {...fields,obligations,...(receiptBody?{receipts:receiptBody}:{})};
 }
 
 export function readPrivateMaterializedCandidate(db,requestId) {

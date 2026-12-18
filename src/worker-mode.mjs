@@ -27,13 +27,14 @@ function observe(db, worker, now, declared) {
   const sub = db.prepare("SELECT id,verified_at FROM subscriptions WHERE worker=? AND state='active' AND expires_at>? AND verified_at IS NOT NULL ORDER BY verified_at DESC,id DESC LIMIT 1")
     .get(worker, new Date(now).toISOString());
   if (sub) return { mode: 'push', evidence: `subscription ${sub.id} answered its callback challenge at ${sub.verified_at}` };
-  const minutes = db.prepare("SELECT DISTINCT minute FROM worker_calls WHERE worker=? AND tool='list_pending' ORDER BY minute DESC LIMIT ?").all(worker, POLL_MIN_PULLS).map(r => r.minute);
+  const minutes = db.prepare("SELECT DISTINCT minute FROM worker_calls WHERE worker=? AND tool='list_pending' AND count>0 ORDER BY minute DESC LIMIT ?").all(worker, POLL_MIN_PULLS).map(r => r.minute);
   const nowMinute = Math.floor(now / 60000);
   if (minutes.length === POLL_MIN_PULLS) {
     const gaps = minutes.slice(1).map((m, i) => minutes[i] - m);
     if (gaps.every(g => g <= POLL_MAX_GAP_MIN) && nowMinute - minutes[0] <= POLL_FRESH_MIN)
       return { mode: 'poll', evidence: `${POLL_MIN_PULLS} list_pending calls in distinct minutes at most ${POLL_MAX_GAP_MIN} minutes apart, latest at ${new Date(minutes[0] * 60000).toISOString()}` };
     if (gaps.every(g => g <= POLL_MAX_GAP_MIN)) return { mode: 'unknown', evidence: `pulls stopped: the latest list_pending was at ${new Date(minutes[0] * 60000).toISOString()}` };
+    return { mode: 'unknown', evidence: `pulls are irregular: ${POLL_MIN_PULLS} recent list_pending calls in distinct minutes, but a gap exceeds ${POLL_MAX_GAP_MIN} minutes, latest at ${new Date(minutes[0] * 60000).toISOString()}` };
   }
   return { mode: 'unknown', evidence: 'no verified subscription and no repeated pulls recorded' };
 }
@@ -57,12 +58,17 @@ export function declareWorkerMode(db, worker, mode, now = Date.now()) {
   return refreshWorkerMode(db, worker, now);
 }
 
+// One view shape for every caller, so a submit preview cannot drift from the real submit.
+function workerModeViewOf(declared_mode, evidenced_mode, evidence, since) {
+  return { declared_mode, evidenced_mode, evidence, since,
+    unattended: evidenced_mode === 'push' || evidenced_mode === 'poll',
+    ...(evidenced_mode === 'manual' || evidenced_mode === 'unknown' ? { unattended_note: evidenced_mode === 'manual' ? 'manual: someone must start this worker; it is not unattended' : 'unknown: nothing shows this worker runs without someone starting it' } : {}) };
+}
+
 export function workerModeView(db, worker) {
   const row = db.prepare('SELECT * FROM worker_modes WHERE worker=?').get(worker);
-  const evidenced = row?.evidenced_mode ?? 'unknown';
-  return { declared_mode: row?.declared_mode ?? null, evidenced_mode: evidenced, evidence: row?.evidence ?? 'no verified subscription and no repeated pulls recorded',
-    since: row?.since ?? null, unattended: evidenced === 'push' || evidenced === 'poll',
-    ...(evidenced === 'manual' || evidenced === 'unknown' ? { unattended_note: evidenced === 'manual' ? 'manual: someone must start this worker; it is not unattended' : 'unknown: nothing shows this worker runs without someone starting it' } : {}) };
+  return workerModeViewOf(row?.declared_mode ?? null, row?.evidenced_mode ?? 'unknown',
+    row?.evidence ?? 'no verified subscription and no repeated pulls recorded', row?.since ?? null);
 }
 
 // The same view refreshWorkerMode would return, computed without writing worker_modes: a submit
@@ -70,6 +76,6 @@ export function workerModeView(db, worker) {
 export function readOnlyWorkerMode(db, worker, now = Date.now()) {
   const row = db.prepare('SELECT * FROM worker_modes WHERE worker=?').get(worker);
   const seen = observe(db, worker, now, row?.declared_mode ?? null);
-  return { declared_mode: row?.declared_mode ?? null, evidenced_mode: seen.mode, evidence: seen.evidence,
-    since: row?.evidenced_mode === seen.mode ? row.since : null, unattended: seen.mode === 'push' || seen.mode === 'poll' };
+  return workerModeViewOf(row?.declared_mode ?? null, seen.mode, seen.evidence,
+    row?.evidenced_mode === seen.mode ? row.since : null);
 }

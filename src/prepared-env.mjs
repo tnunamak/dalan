@@ -19,14 +19,20 @@ export const preparedEnvStore = options => path.resolve(options.cacheDir ?? defa
 // Setup output lives on the owner's disk, not in the sandbox's tmpfs; this caps what one entry may publish.
 export const PREPARED_ENV_MAX_BYTES = 8 * 1024 ** 3;
 
+// The one rule for setup inputs. The owner-config reader (projects.mjs) uses it too, so an entry that loads also runs.
+// Each input is a distinct, already-normalized relative path inside the repository that cannot be read as an option.
+// '.' and 'dir/' normalize to themselves but name a directory, never a file setup can read, so they do not load.
+const setupInput = name => typeof name === 'string' && name !== '' && !name.includes('\0') && !name.includes('\\') && !name.startsWith('/') &&
+  !name.startsWith('-') && path.posix.normalize(name) === name && name !== '..' && !name.startsWith('../') && name !== '.' && !name.endsWith('/');
+export const setupInputsOk = inputs => Array.isArray(inputs) && inputs.length > 0 && inputs.length <= 16 && inputs.every(setupInput) && new Set(inputs).size === inputs.length;
+
 export function normalizeSetup(setup) {
   if (setup === undefined || setup === null) return null;
   const argv = setup.argv, inputs = setup.inputs ?? [];
   if (!Array.isArray(argv) || !argv.length || !argv.every(arg => typeof arg === 'string' && arg && !arg.includes('\0')))
     throw failure('owner_check_invalid', 'setup.argv must be a non-empty array of strings');
-  if (!Array.isArray(inputs) || !inputs.length || inputs.length > 16 || !inputs.every(name => typeof name === 'string' && name && !name.startsWith('/') &&
-      path.posix.normalize(name) === name && name !== '..' && !name.startsWith('../')))
-    throw failure('owner_check_invalid', 'setup.inputs must list 1 to 16 relative paths inside the repository: the lock and manifest files setup reads');
+  if (!setupInputsOk(inputs))
+    throw failure('owner_check_invalid', 'setup.inputs must list 1 to 16 distinct relative paths inside the repository: the lock and manifest files setup reads');
   return { argv: [...argv], inputs: [...inputs].sort() };
 }
 
@@ -58,7 +64,38 @@ function unwrap(name, file, cwd, env) {
   return found && path.isAbsolute(found) && executable(found) ? fs.realpathSync(found) : null;
 }
 
-const fileIdentity = (name, real) => { const st = fs.statSync(real); return { name, path: real, size: st.size, mtime_ms: Math.trunc(st.mtimeMs) }; };
+// A toolchain binary is hashed once per (path, size, mtime, ctime, inode): resolveToolchain runs on every check, and node or git is tens of
+// megabytes. ctime moves on every write and utimes cannot set it, so a same-size, same-mtime edit still changes the key; and, as git does for
+// "racily clean" files, nothing changed in the last RACY_MS is cached, because a second write within the clock's granularity could share its ctime.
+// One the bridge can run but not read (mode 0111) is identified by those stat fields instead of failing the check.
+const IDENTITY_CACHE_MAX = 64, RACY_MS = 2000;
+const identityCache = new Map();
+const toolStamp = st => `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+const changingTool = () => Object.assign(new Error('Toolchain binary changed while its identity was read; retry'), { code: 'TOOL_IDENTITY_CHANGED' });
+export const fileIdentity = (name, real, now = Date.now()) => {
+  const st = fs.statSync(real), stamp = toolStamp(st), hit = identityCache.get(real);
+  if (hit?.stamp === stamp) { identityCache.delete(real); identityCache.set(real, hit); return { name, ...hit.identity }; }
+  let identity, fd;
+  try {
+    fd = fs.openSync(real, 'r');
+    if (toolStamp(fs.fstatSync(fd)) !== stamp) throw changingTool();
+    const bytes = fs.readFileSync(fd);
+    if (toolStamp(fs.fstatSync(fd)) !== stamp || toolStamp(fs.statSync(real)) !== stamp || bytes.length !== st.size) throw changingTool();
+    identity = { path: real, size: st.size, sha256: hash(bytes) };
+  } catch (error) {
+    if (error.code !== 'EACCES' && error.code !== 'EPERM') throw error;
+    if (toolStamp(fs.statSync(real)) !== stamp) throw changingTool();
+    identity = { path: real, size: st.size, sha256: null, mtime_ms: st.mtimeMs, ctime_ms: st.ctimeMs, ino: st.ino };
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  if (now - Math.max(st.mtimeMs, st.ctimeMs) > RACY_MS) {
+    identityCache.delete(real);
+    identityCache.set(real, { stamp, identity });
+    if (identityCache.size > IDENTITY_CACHE_MAX) identityCache.delete(identityCache.keys().next().value);
+  }
+  return { name, ...identity };
+};
 // The operating system release: a system upgrade replaces the interpreters a prepared environment links to.
 let osRelease;
 const systemIdentity = () => osRelease ??= (() => { try { return hash(fs.readFileSync('/etc/os-release')); } catch { return null; } })();
@@ -104,18 +141,23 @@ export function toolchainMissingError(missing) {
   return failure('toolchain_missing', `${missing.join(', ')} not found on the bridge computer; install it, or add its directory to DALAN_TOOL_PATH in the bridge service environment (dalan checks enable records your PATH there)`);
 }
 
-// The key: the repository, the bytes of each input file at the base commit (read), the setup command, the toolchain and the system.
-// `read(name)` returns the base commit's bytes or null; the default reads the files in dir, for callers that hold a base export.
-function inputs(dir, setup, toolchain, { repo = null, read } = {}) {
+// The key: the repository, the bytes of each input file at the base commit (read), the setup command, the toolchain, the system,
+// and the sorted mask set: setup without masks may copy a tracked sensitive file into /cache, so a job masking that file must
+// never reuse (mount) that copy. `read(name)` returns the base commit's bytes, or null only when the path is absent; a read
+// failure throws setup_input_unverified rather than publishing under the absent key. The default reads the files in dir.
+function inputs(dir, setup, toolchain, { repo = null, read, masks = [] } = {}) {
   const root = path.resolve(dir);
   read ??= name => readRegular(path.join(root, name), true);
   const files = {};
   for (const name of setup.inputs) {
-    const bytes = read(name);
-    files[name] = bytes ? hash(bytes) : null;
+    let bytes;
+    try { bytes = read(name); }
+    catch (error) { throw failure('setup_input_unverified', `could not read setup input ${name} at the base commit (${error?.message ?? error}); no environment was prepared or reused`); }
+    files[name] = bytes === null || bytes === undefined ? null : hash(bytes);
   }
-  const identity = { repo, inputs: files, argv: setup.argv, toolchain: toolchain.identity, system: systemIdentity(), platform: process.platform, arch: process.arch };
-  return { root, identity, name: hash(JSON.stringify({ repo, files })), key: hash(JSON.stringify({ argv: identity.argv, toolchain: identity.toolchain, system: identity.system, platform: identity.platform, arch: identity.arch })) };
+  const maskSet = [...new Set((masks ?? []).filter(name => typeof name === 'string' && name))].sort();
+  const identity = { repo, inputs: files, argv: setup.argv, masks: maskSet, toolchain: toolchain.identity, system: systemIdentity(), platform: process.platform, arch: process.arch };
+  return { root, identity, name: hash(JSON.stringify({ repo, files })), key: hash(JSON.stringify({ argv: identity.argv, masks: maskSet, toolchain: identity.toolchain, system: identity.system, platform: identity.platform, arch: identity.arch })) };
 }
 const entryPath = (base, input) => path.join(base, input.name, input.key);
 
@@ -172,15 +214,21 @@ export function setupNetworkMissing(exists = fs.existsSync) {
   return ['pasta', 'ip'].filter(name => !SYSTEM_BIN.some(dir => exists(path.join(dir, name))));
 }
 
-export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, budgets, exportBase, run, maskPaths = () => [], cancelled, cacheDir, maxBytes = PREPARED_ENV_MAX_BYTES }) {
-  const input = inputs(dir, setup, toolchain, { repo, read }), base = preparedEnvStore({ cacheDir });
+export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, budgets, exportBase, run, maskPaths = () => [], masks = [], cancelled, cacheDir, maxBytes = PREPARED_ENV_MAX_BYTES, _sharedRetry = false }) {
+  const input = inputs(dir, setup, toolchain, { repo, read, masks }), base = preparedEnvStore({ cacheDir });
   const found = lookup(input, base);
   if (found) return Promise.resolve({ ...found, state: 'reused' });
   const missingNetwork = setupNetworkMissing();
   if (missingNetwork.length) return Promise.reject(failure('setup_network_unavailable',
     `setup needs ${missingNetwork.join(' and ')} on the bridge computer, for a network that reaches public addresses only; install passt and iproute2 (for example \`sudo apt install passt iproute2\`)`));
-  const flight = `${input.name}/${input.key}`;
-  if (inFlight.has(flight)) return inFlight.get(flight);
+  const flight = `${base}\0${input.name}/${input.key}`;
+  if (inFlight.has(flight)) return inFlight.get(flight).catch(error => {
+    // The shared run carried the first job's cancel, budgets and masks. A waiter still live must not inherit a rejection
+    // caused by that job (its cancellation, a busy host, or its smaller budget): retry once under its own signal/budgets.
+    const firstJobOnly = ['setup_cancelled', 'host_busy'].includes(error?.code) || /budget exceeded/.test(error?.message ?? '');
+    if (_sharedRetry || !firstJobOnly || cancelled?.()) throw error;
+    return preparePreparedEnv({ dir, setup, toolchain, repo, read, budgets, exportBase, run, maskPaths, masks, cancelled, cacheDir, maxBytes, _sharedRetry: true });
+  });
   const work = (async () => {
     fs.mkdirSync(base, { recursive: true, mode: 0o700 });
     checkParents(base); checkDirectory(base, true);
@@ -192,6 +240,10 @@ export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, b
       exportBase(source);
       const result = await run({ dir: source, budgets, phases: [{ name: 'setup', argv: setup.argv }], setupCache: env, setupMaxBytes: maxBytes, toolchain, maskPaths: maskPaths(source), cancelled });
       const phase = result.phases?.find(p => p.name === 'setup');
+      if (result.cancelled || result.error === 'cancelled')
+        throw failure('setup_cancelled', `setup ${JSON.stringify(setup.argv.join(' '))} was cancelled before it finished; no environment published${tail(result.bytes)}`);
+      if (result.check_busy || result.error === 'check_busy')
+        throw failure('host_busy', `setup ${JSON.stringify(setup.argv.join(' '))} could not run because the host is busy; no environment published${tail(result.bytes)}`);
       if (result.error || phase?.exit?.code !== 0) {
         if (result.error === 'budget exceeded: setup disk')
           throw failure('dependencies_install_failed', `setup wrote more than the ${Math.floor(maxBytes / 1024 ** 3)} GiB limit for a prepared environment to /cache and was stopped; no environment published${tail(result.bytes)}`);

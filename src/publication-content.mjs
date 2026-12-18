@@ -10,6 +10,19 @@ const filePath=value=>typeof value==='string'&&value.length>0&&value.length<=512
   &&!/[\\\u0000-\u001f\u007f]/u.test(value)
   &&value.split('/').every(segment=>segment&&segment!=='.'&&segment!=='..'&&segment.toLowerCase()!=='.git');
 
+// A conservative collision key for case/normalization-insensitive targets. Upcase the prior normalized lowercase key
+// so names such as final sigma and ordinary sigma cannot become separate paths on an upcasing filesystem.
+const folded=value=>value.normalize('NFD').toLowerCase().normalize('NFD').toUpperCase().normalize('NFD');
+// A path collides with another when their folded names are the same, or when one is a directory prefix of the other (a file `A` beside `a/b`).
+const collides=names=>{
+  const all=new Set(names);
+  for(const name of names) {
+    const parts=name.split('/');
+    for(let n=1;n<parts.length;n++) if(all.has(parts.slice(0,n).join('/'))) return true;
+  }
+  return false;
+};
+
 export function inspectPublicationContent(content) {
   if(content?.closure_complete!==true||content.destination_ancestry!=='complete'||content.hidden_transformations!==false||
      !Array.isArray(content.entries)||content.entries.length<1||content.entries.length>1024) return null;
@@ -18,8 +31,9 @@ export function inspectPublicationContent(content) {
   for(const entry of content.entries){
     if(!entry||!simple(entry.key)||keys.has(entry.key)||!kinds.has(entry.kind))return null;
     if(entry.kind==='blob'){
-      if(!modes.has(entry.mode)||!filePath(entry.path)||paths.has(entry.path))return null;
-      paths.add(entry.path);
+      // Case-only or normalization-only path duplicates collide on case-insensitive filesystems.
+      if(!modes.has(entry.mode)||!filePath(entry.path)||paths.has(folded(entry.path)))return null;
+      paths.add(folded(entry.path));
     }else if(entry.mode!==null||entry.path!==null)return null;
     const raw=entry.bytes_base64;
     if(typeof raw!=='string'||raw.length>MAX_BYTES*2||raw.length%4!==0)return null;
@@ -34,6 +48,7 @@ export function inspectPublicationContent(content) {
     keys.add(entry.key);
     manifest.push([entry.key,entry.kind,entry.mode,entry.path,bytes.length,sha256]);
   }
+  if(collides([...paths]))return null;
   manifest.sort((a,b)=>order(a[0],b[0]));
   // Only fingerprints leave the content boundary. No raw canary or selected bytes in diagnostics.
   return {sha256:digest(JSON.stringify(['dalan-outgoing-content/v1',manifest])),commit_sha256:commit};

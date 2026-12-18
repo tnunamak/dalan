@@ -167,3 +167,36 @@ test('SettledRowsReleaseCapacity',t=>{
   status(add(i,'a',[row('third',9)]),'reserved');
   assert.equal(add(i,'a',[row('fourth',9)]).reason,'tenant-full');
 });
+
+test('PausedProfileDrainWaitsAndOtherProfilesContinue',t=>{
+  const {db,index:i}=fixture(t);
+  status(add(i,'a',[row('old-one',2,'unsupported'),row('old-two',3,'unsupported'),row('waiting',4)]),'reserved');
+  status(add(i,'b',[row('healthy',2)]),'reserved');
+  assert.deepEqual(turn(i,0,'a',5).removed,['old-one','old-two']);
+  assert.deepEqual(turn(i,1,'b',5).removed,['healthy']);
+  const paused=turn(i,2,'a',5);
+  assert.equal(paused.status,'paused');
+  assert.deepEqual(paused.removed,[]);
+  assert.deepEqual(turn(i,2,'a',5),paused);
+  assert.equal(byId(db,'waiting')[0].state,'open');
+  assert.deepEqual(result(db,'ordinary'),[['b','healthy']]);
+  assert.deepEqual(turn(i,3,'b',5).removed,[]);
+});
+
+test('PauseMidRoundStopsRemainingRows',t=>{
+  const {db,index:i}=fixture(t,config({profiles:[profile('a',{skewLimit:1}),profile('b')]}));
+  status(add(i,'a',[row('bad',2,'unsupported'),row('waiting',3)]),'reserved');
+  const round=turn(i,0,'a',5);
+  assert.deepEqual(round.removed,['bad']);
+  assert.equal(round.paused,true);
+  assert.equal(byId(db,'waiting')[0].state,'open');
+});
+
+test('FaultNoticeHasIndependentNamespaceFromOrdinary',t=>{
+  const {db,index:i}=fixture(t);
+  status(add(i,'a',[row('one',2,'unreadable-business')]),'reserved');
+  db.prepare("INSERT INTO w4r_notice VALUES('a','one','ordinary')").run();
+  assert.deepEqual(turn(i,0,'a',5).removed,['one']);
+  assert.deepEqual(result(db,'fault'),[['a','one']]);
+  assert.deepEqual(result(db,'ordinary'),[['a','one']]);
+});

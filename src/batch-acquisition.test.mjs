@@ -216,6 +216,81 @@ test('the original connection is required even when the sealed receipt has no li
   await assert.rejects(store.claimBatch(connected,impossible),/claimant connection is not live/);
 });
 
+// M-513, measured on the live bridge 12-17: a hosted worker batch-claimed five jobs at 02:46:54Z, opened each with one read_file within
+// seconds (that first workspace call is what marks work_started), then worked only one. The rest sat claimed until the
+// 45-minute silence rule reaped them. limits.json worker_start_window_ms is that worker's start window (120000 live).
+const startWindow={leaseMs:3_600_000,laneCapacity:8,workerStartWindowMs:{[worker]:120_000}};
+const lifecycleReasons=(store,id)=>store.db.prepare("SELECT reason FROM lifecycle_events WHERE request_id=? AND type='abandoned'").all(id).map(r=>r.reason);
+
+test('claims opened with one read and then left go back to the queue, and the next claim waits (M-513)',async t=>{
+  const ids=['hoard_a_fixture','hoard_b_fixture','hoard_c_fixture','hoard_d_fixture','hoard_next_fixture'];
+  const [a,b,c,d,next]=ids;
+  const {store,advance}=fixture(t,ids,{limits:startWindow});
+  const claim=take(store,{leaseMs:3_600_000});
+  const batch=await store.claimBatch({...options,next:4,available:4,acquisitionId:'hoard-batch'},claim);
+  assert.deepEqual(batch.claims.map(x=>x.request_id),[a,b,c,d]);
+  const held=Object.fromEntries(batch.claims.map(x=>[x.request_id,x]));
+  advance(4_000);
+  for(const id of [a,b,c,d]) assert.equal(store.recordSuccessfulClaimWork(id,held[id].claim_id,subject,worker),true,'one opening read_file on every claim');
+  advance(56_000);
+  assert.equal(store.recordSuccessfulClaimWork(a,held[a].claim_id,subject,worker),true);
+  advance(90_000); // 150 s after the claims: past the start window
+  assert.equal(store.recordSuccessfulClaimWork(a,held[a].claim_id,subject,worker),true,'A keeps working past the window');
+
+  // A further claim is refused while the left claims are held.
+  assert.throws(()=>claim(next,'next-single','queued'),e=>e.code==='unstarted_claim_limit'&&/post progress on it, finish it or release it/.test(e.message));
+  assert.equal(store.batchClaimRoom(subject,worker,8,8).unstarted_claim_limited,true);
+
+  // The sweep hands B, C and D back at once: no silence wait, and no expiry counted against the job.
+  const swept=store.sweepStaleLeases();
+  assert.deepEqual([...swept].sort(),[b,c,d]);
+  assert.deepEqual(ids.map(id=>store.get(id).status),['claimed','queued','queued','queued','queued']);
+  for(const id of [b,c,d]) {
+    assert.match(lifecycleReasons(store,id)[0],/^unworked: /);
+    assert.equal(store.claimExpiries(id),0,'a hand-back is not a lease or silence expiry');
+    assert.equal(store.recordSuccessfulClaimWork(id,held[id].claim_id,subject,worker),false,'the old grant is fenced');
+  }
+  // With only the working claim held, the worker may take the next job.
+  assert.ok(claim(next,'next-after','queued').claim_id);
+});
+
+test('a single quiet claim is not handed back, but blocks the next claim until it shows work (M-513)',t=>{
+  const ids=['quiet_a_fixture','quiet_next_fixture'];
+  const [a,next]=ids;
+  const {store,advance}=fixture(t,ids,{limits:startWindow});
+  const claim=take(store,{leaseMs:3_600_000});
+  const held=claim(a,'quiet-run','queued');
+  advance(4_000);
+  assert.equal(store.recordSuccessfulClaimWork(a,held.claim_id,subject,worker),true);
+  assert.ok(claim(next,'quiet-burst','queued').claim_id,'inside the start window a second claim is still allowed');
+  store.releaseWorkerClaim(next,store.get(next).claim.claim_id,store.get(next).claim.epoch,'Not now.',{subject,worker});
+  advance(150_000);
+  assert.deepEqual([...store.sweepStaleLeases()],[],'one quiet job is left to the silence rule; its worker may be thinking');
+  assert.throws(()=>claim(next,'quiet-next','queued'),e=>e.code==='unstarted_claim_limit');
+  store.progress(a,held.claim_id,'Read the store; writing the patch next.',subject,false,worker);
+  assert.ok(claim(next,'quiet-next-2','queued').claim_id,'a progress note naming the claim is work evidence');
+});
+
+test('a worker with no configured start window is unchanged (M-513)',t=>{
+  const ids=['plain_a','plain_b'];
+  const {store,advance}=fixture(t,ids,{limits:{leaseMs:3_600_000,laneCapacity:8}});
+  const claim=take(store,{leaseMs:3_600_000});
+  claim(ids[0],'plain-a','queued');
+  advance(600_000);
+  assert.ok(claim(ids[1],'plain-b','queued').claim_id);
+  assert.deepEqual([...store.sweepStaleLeases()],[]);
+});
+
+test('a worker with only worker_post_start_hold_ms set gets no start-window behaviour (M-513b)',t=>{
+  const ids=['hold_only_a','hold_only_b'];
+  const {store,advance}=fixture(t,ids,{limits:{leaseMs:3_600_000,laneCapacity:8,workerPostStartHoldMs:{[worker]:120_000}}});
+  const claim=take(store,{leaseMs:3_600_000});
+  claim(ids[0],'hold-only-a','queued');
+  advance(600_000); // well past what was the braided start window
+  assert.ok(claim(ids[1],'hold-only-b','queued').claim_id,'no unstarted_claim_limit from the post-start hold alone');
+  assert.deepEqual([...store.sweepStaleLeases()],[],'no unworked hand-back from the post-start hold alone');
+});
+
 function startupCreditFixture(t,ids) {
   const store=new Store(':memory:',{w1QualifiedReservationWidth:8,now:()=>start,limits:{leaseMs:3600000,laneCapacity:6,maxUnstartedClaims:1}});
   t.after(()=>store.db.close());

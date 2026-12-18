@@ -146,6 +146,22 @@ test('W1-08: Store.resume of an expired claim takes a new tail sequence and pass
   assert.equal(f.store.db.prepare("SELECT epoch FROM claims WHERE request_id='job-1'").get().epoch, 2);
 });
 
+test('M-239: Store.resume of an expired claim is refused by a verified allocator hold, like a claim', t => {
+  withW1(t, true);
+  const f = ordinary(t, { resumeIdleMs: 1 }, 1);
+  f.store.claim('job-1', 'run', subject, 8, null, worker, 'acq-held', 60000);
+  f.tick(60000 + 1000);
+  f.store.listPending(worker, { generation: pollGeneration({ subject }) });
+  const capability = f.store.db.prepare("SELECT execution FROM assignments WHERE request_id='job-1'").get().execution ?? 'none';
+  const hold = f.store.recordAllocatorHold({ pool: worker, realm: worker, capability, issuer: 'provider-observer', authority: 'auth-1',
+    until: new Date(start + 3600000).toISOString() });
+  assert.equal(code(() => f.store.resume('job-1', subject)), 'allocator_hold', 'expired resume must not skip the allocator gate');
+  assert.equal(f.store.db.prepare("SELECT epoch FROM claims WHERE request_id='job-1'").get().epoch, 1, 'a refused resume changes nothing');
+  f.store.clearAllocatorHold(hold.id, { issuer: 'provider-observer', authority: 'auth-1' });
+  assert.equal(code(() => f.store.resume('job-1', subject)), 'granted', 'resume proceeds once the hold clears');
+  assert.equal(f.store.db.prepare("SELECT epoch FROM claims WHERE request_id='job-1'").get().epoch, 2);
+});
+
 // ---- Review 3 P2-3: with the go-live switch off every new gate is inert (today's behaviour holds) ---------------------------------
 test('W1 off, W1-08: Store.resume of an expired claim keeps its sequence and is granted at once, as before W1', t => {
   withW1(t, false);

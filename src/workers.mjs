@@ -32,6 +32,8 @@ export function startWorkerRelationshipAfterApproval(db,worker,pattern='outbound
 // finish_handoff: true | {wait_ms, max_jobs, idle_lease_ms, lease, only_when_empty, on_poll}.
 // idle_lease_ms (1000..120000, default 120000) is how long a handed job may stay untouched before it returns to the queue.
 // max_jobs (1..8, default 1) is how many jobs one finish may hand over: it refills every lane the finish frees, up to the free lanes.
+// declaredMaxJobs is present only when max_jobs was written explicitly: it is the worker's declared bound for route width (M-084);
+// finish_handoff:true or an object without max_jobs declares nothing, so the default 1 must not narrow a route.
 // only_when_empty (default false): hand a job over only when nothing was queued at the finish, that is, after the wait. With work queued the
 // reply is the plain list hint, and the worker claims for itself. A worker that lists and claims by itself after every finish ignores a handed
 // job most of the time, and the ignored claim hides the job for idle_lease_ms.
@@ -53,7 +55,7 @@ function parseFinishHandoff(value,name) {
   if(value.only_when_empty!==undefined&&typeof value.only_when_empty!=='boolean') fail(`${name}.finish_handoff.only_when_empty must be true or false`);
   if(value.on_poll!==undefined&&typeof value.on_poll!=='boolean') fail(`${name}.finish_handoff.on_poll must be true or false`);
   if(value.on_poll&&lease!=='working') fail(`${name}.finish_handoff.on_poll requires lease 'working'`);
-  return {waitMs,maxJobs,...(lease==='working'?{lease}:{idleLeaseMs}),...(value.only_when_empty?{onlyWhenEmpty:true}:{}),...(value.on_poll?{onPoll:true}:{})};
+  return {waitMs,maxJobs,...(value.max_jobs!==undefined?{declaredMaxJobs:maxJobs}:{}),...(lease==='working'?{lease}:{idleLeaseMs}),...(value.only_when_empty?{onlyWhenEmpty:true}:{}),...(value.on_poll?{onPoll:true}:{})};
 }
 const repoPart=/^[A-Za-z0-9_.-]+$/;
 function validRepoName(repo) {

@@ -20,6 +20,7 @@ import { readablePath } from './path-syntax.mjs';
 import { readOrCreateSecret, ownerToken } from './owner-capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity, delegatedRole } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
 import { resolveGithubCommit } from './requester-defaults.mjs';
+import { validPrBase } from './publication-binding.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 export { adminRequest, adminRequestThroughRestart, BridgeError, transient } from './admin-http-client.mjs';
 
@@ -167,7 +168,8 @@ export function unnamedWorkerRefusal(status, worker) {
   return `${available.length ? 'Choose one of these available workers: '+available.join(', ')+'.' : 'No worker is currently available.'} Re-file with --worker NAME.`;
 }
 
-export function expectedWait(status, worker, { includeSelf = false } = {}) {
+// `queued` is the number of jobs ahead of a new one: the same count the minutes estimate uses.
+export function expectedWait(status, worker) {
   const live = status?.by_worker?.[worker], dispatch = status?.dispatch?.by_worker?.[worker];
   const count = (...values) => values.find(value => Number.isSafeInteger(value) && value >= 0) ?? null;
   const queued = count(dispatch?.queued_ahead, live?.queued_normal, dispatch?.queued_normal);
@@ -175,21 +177,23 @@ export function expectedWait(status, worker, { includeSelf = false } = {}) {
   const state = live?.paused || dispatch?.paused || status?.paused ? 'paused' : dispatch?.state ?? live?.state ?? 'unknown';
   const median = status?.median_job_minutes;
   let minutes_estimate = null;
-  const counted = queued === null ? null : queued + (includeSelf ? 1 : 0);
-  if (state !== 'paused' && free_lanes > 0 && counted !== null) {
-    if (counted === 0) minutes_estimate = 0;
+  // The wait is for the jobs ahead of this one; counting the job itself would
+  // estimate a full median job even on an empty queue with a free lane.
+  const ahead = queued;
+  if (state !== 'paused' && free_lanes > 0 && ahead !== null) {
+    if (ahead === 0) minutes_estimate = 0;
     else if (Number.isFinite(median) && median > 0) {
-      const estimate = Math.floor(counted / free_lanes) * median;
+      const estimate = Math.floor(ahead / free_lanes) * median;
       if (Number.isFinite(estimate)) minutes_estimate = estimate;
     }
   }
-  return {queued: counted, free_lanes, state, minutes_estimate};
+  return {queued, free_lanes, state, minutes_estimate};
 }
 
-export function withExpectedWait(acknowledgement, status, worker, { includeSelf = false } = {}) {
+export function withExpectedWait(acknowledgement, status, worker) {
   const workers = Object.keys(status?.by_worker ?? {});
   const target = worker ?? status?.default_worker ?? (workers.length === 1 ? workers[0] : undefined);
-  const wait = expectedWait(status, target, { includeSelf });
+  const wait = expectedWait(status, target);
   const label = wait.state === 'paused' ? 'paused' : wait.minutes_estimate === null ? 'unknown' :
     wait.minutes_estimate === 0 ? '0 minutes' : `about ${Math.ceil(wait.minutes_estimate)} min`;
   return `${acknowledgement}\nExpected wait: ${label}.`;
@@ -300,6 +304,25 @@ export async function repoInputs(cwd, { repoOf = githubRepoOf } = {}) {
   const history = await git(cwd, ['rev-list', '--topo-order', '--boundary', 'HEAD', '--not', '--remotes=origin']);
   const base = onOrigin ? head.out : history.ok && history.out.split('\n').find(line => /^-[a-f0-9]{40}$/.test(line))?.slice(1);
   return base ? { inputs: [{ github_repo: repo, base_sha: base, head_sha: base }], packBase: base } : { inputs: [], note: NO_REPO_NOTE };
+}
+
+// The branch the editor session's checkout is on, read once when a build's assignment is made (M-509, v3:577). It is the
+// requester's explicit selection of where the published patch goes: sent as the repository input's base_ref, frozen with the job
+// at admission and never looked up again. Only a checkout of the pinned repository whose current branch tip is exactly the pinned
+// commit, with origin holding that branch at the same commit, selects it. A detached HEAD, another repository or a branch at another commit selects nothing; the bridge then refuses
+// the build at submit with its one-line fix. The repository's default branch is never used.
+export async function sessionBranch(cwd, input, { repoOf = githubRepoOf } = {}) {
+  if (!cwd || !input?.github_repo || !/^[a-f0-9]{40}$/.test(input.base_sha ?? '') || !fs.existsSync(cwd)) return null;
+  if (!(await checkoutMatchesInput(cwd, input, repoOf))) return null;
+  const ref = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD']);
+  if (!ref.ok || !ref.out.startsWith('refs/heads/')) return null;
+  const name = ref.out.slice('refs/heads/'.length);
+  const tip = await git(cwd, ['rev-parse', '--verify', '--quiet', `${ref.out}^{commit}`]);
+  if (!(tip.ok && tip.out === input.base_sha && validPrBase(name))) return null;
+  // The publication targets this branch on the remote: origin must hold it at the same commit (read from the remote-tracking ref, no fetch).
+  // A branch that exists only locally selects nothing, so the build is refused at submit with its one-line fix, not after the build cost.
+  const remote = await git(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${name}^{commit}`]);
+  return remote.ok && remote.out === input.base_sha ? name : null;
 }
 
 // This is requester-side evidence only. Report counts without putting local paths into the assignment.
@@ -457,7 +480,11 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   }
   let denyPathTerms;
   let brief=request.brief;
+  let target = null;
   if (build) {
+    // A build is published as a branch (ACP_BUILD_PUBLICATION), so it carries the session's branch as its explicit target.
+    target = await sessionBranch(cwd, context.inputs[0], options);
+    if (target) context = { ...context, inputs: [{ ...context.inputs[0], base_ref: target }] };
     const policy = buildRepositoryPolicy(context.inputs[0].github_repo, env);
     if (policy.reason) throw new Refusal(policy.reason);
     denyPathTerms = policy.terms;
@@ -491,7 +518,9 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   // A build of another repository cannot be applied to this checkout; say where it applies.
   const elsewhere = build && selected && !matchesCheckout
     ? ` The current directory is not a checkout of ${input.github_repo}; apply the result with dalan apply <id> --dir <a checkout of ${input.github_repo}>.` : '';
-  return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${base}. ${visibility}${readOnly}${elsewhere}${localChanges}` };
+  // The receipt says where the build's patch is published: the session's branch, or none (the bridge then refuses the build).
+  const targetLine = build ? (target ? ` Target branch: ${target} (this session's branch).` : ' Target branch: none.') : '';
+  return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${base}. ${visibility}${readOnly}${elsewhere}${targetLine}${localChanges}` };
 }
 
 // The repository a build works in (v3, native-route build input). The brief names repositories with a full-SHA pin, a pull
@@ -756,7 +785,7 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
   try {
     const result=await materialize({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
       grantFile:defaultPath(os.homedir(),'.config/dot-bridge/materialize.json'),
-      download:async()=>patch, standingOnly:true, fetchBase:true, timeoutMs, ledger});
+      download:async()=>patch, standingOnly:true, timeoutMs, ledger});
     publication=result;
   } catch(error) {
     publication={published:false,reason:publicationFailureText(error),

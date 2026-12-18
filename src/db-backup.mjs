@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { PRE_UPGRADE_SUFFIX, stampOf } from './pre-migration-backup.mjs';
+import { PRE_UPGRADE_SUFFIX, discardScratch, stampOf } from './pre-migration-backup.mjs';
 import { isSealed, openSealed, readOwnerKey, readSealedHeader, sealFile, snapshotKey } from './upgrade-snapshot.mjs';
 import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness } from './restore-witness.mjs';
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
@@ -34,20 +34,6 @@ export function inspectDatabase(file, { integrity = false } = {}) {
   } catch (error) {
     return { error: error.message, size: fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0 };
   } finally { db?.close(); }
-}
-
-// Overwrite the plain scratch copy in 1 MiB chunks, without following a link, then remove it. The removal runs even when the overwrite fails
-// (a full or copy-on-write disk), so no plain copy is left behind.
-function discardScratch(file) {
-  try {
-    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
-    try {
-      const size = fs.fstatSync(fd).size, zeros = Buffer.alloc(Math.min(size, 1 << 20));
-      for (let at = 0; at < size; at += zeros.length) fs.writeSync(fd, zeros, 0, Math.min(zeros.length, size - at), at);
-      fs.fsyncSync(fd);
-    } finally { fs.closeSync(fd); }
-  } catch { /* the removal below still runs */ }
-  try { fs.unlinkSync(file); } catch { /* already gone */ }
 }
 
 // `dalan backup`: a consistent copy of the live database at `out`, mode 0600, sealed to the owner's storage key like a pre-upgrade copy
@@ -101,7 +87,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
   }
   // A copy with no checkpoint could never be restored, so a checkpoint that cannot be recorded removes the copy.
   let witness;
-  try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile), homeIdOf(dbFile), { kind: 'backup', state, issuer, copy: path.basename(dest) }); }
+  try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile, { adopt: true }), homeIdOf(dbFile), { kind: 'backup', state, issuer, copy: path.basename(dest) }); }
   catch (error) { try { fs.unlinkSync(dest); } catch { /* ignore */ } throw fail(error.code ?? 'backup_failed', `${error.message} The copy at ${dest} was removed.`); }
   return { path: dest, size: fs.statSync(dest).size, schema: info.schema, encrypted: true, witness_generation: witness.witness_generation };
 }
@@ -137,8 +123,26 @@ export function listCopies(dbFile, supported, { extraDirs = [] } = {}) {
 // The fix sentence for a database that is newer than this Dalan, used by the refusal in store.mjs. Never throws.
 export function schemaRefusalFix(dbFile, supported) {
   try {
-    const copy = dbFile ? listCopies(dbFile, supported).find(entry => entry.openable) : null;
-    if (copy) return `Fix: stop the service, then run \`dalan restore ${copy.path}\` to go back to the copy made at ${copy.at} (schema ${copy.schema}); \`dalan restore --list\` shows every copy. Or install the Dalan version that upgraded this database, or a newer one.`;
+    const copies = dbFile ? listCopies(dbFile, supported).filter(entry => entry.openable) : [];
+    // Recommend a copy only when the plan-mode witness check `dalan restore` runs would pass for it: work committed
+    // after the copy (or a copy the newest checkpoint does not record) makes that restore refuse, so naming it
+    // would send the owner to a dead end.
+    const dir = path.dirname(path.resolve(dbFile)), share = path.dirname(dir);
+    const inHome = ['dalan', 'dot-bridge'].includes(path.basename(dir)) && path.basename(share) === 'share' && path.basename(path.dirname(share)) === '.local';
+    const issuer = issuerGeneration(inHome ? path.join(path.dirname(path.dirname(share)), '.config', 'dalan') : null);
+    for (const copy of copies) {
+      let stage = null;
+      try {
+        const file = isSealed(copy.path) ? (stage = stageCopy(copy.path, dbFile)).staged : copy.path;
+        const candidate = historyState(file), header = readSealedHeader(copy.path)?.header;
+        if (header && header.history_digest !== candidate.history_digest) continue;
+        let live = null;
+        try { live = historyState(dbFile, { shape: candidate.fact_shape }); } catch { /* checkRestore refuses an unreadable live database */ }
+        checkRestore({ witnessRoot: defaultWitnessRoot(dbFile), homeId: homeIdOf(dbFile), candidate, issuer, live });
+        return `Fix: stop the service, then run \`dalan restore ${copy.path}\` to go back to the copy made at ${copy.at} (schema ${copy.schema}); \`dalan restore --list\` shows every copy. Or install the Dalan version that upgraded this database, or a newer one.`;
+      } catch { /* not restorable in place; try the next copy */ } finally { stage?.discard(); }
+    }
+    if (copies.length) return `Fix: no copy this Dalan can open can be restored in place (the restore witness check would refuse it, e.g. work was committed after the copy was made). Read one read-only with \`dalan restore ${copies[0].path} --archive OUT\`, or install the Dalan version that upgraded this database, or a newer one. \`dalan restore --list\` shows every copy.`;
   } catch { /* fall through to the general fix */ }
   return 'Fix: stop the service, then run `dalan restore --list` to see the copies this Dalan can open, or install the Dalan version that upgraded this database, or a newer one.';
 }
@@ -163,7 +167,8 @@ function takeFence(dbFile, waitMs) {
     catch (error) {
       try { live?.close(); } catch { /* ignore */ }
       live = null;
-      // An unreadable database is the disaster this tool exists for; only a writer that will not let go is a refusal.
+      // An unreadable live database does not stop the fence: the restore check then refuses it as `live_state_unreadable`, so the copy is archive-only.
+      // Only a writer that will not let go is a refusal here.
       if (/locked|busy/i.test(error.message)) { storage.release(); throw fail('restore_fence_busy', `restore_fence_busy: another process is writing to ${dbFile}, so nothing was changed. Stop the Dalan service and any other program using this home, then run this command again.`); }
     }
   }
@@ -188,7 +193,7 @@ function stageCopy(file, dbFile) {
 const liveState = dbFile => { try { return historyState(dbFile); } catch { return null; } };
 
 // `dalan restore FILE`: check it and describe the plan; with `apply`, put it in place and keep the database it replaces.
-// A copy is restored only when it matches the newest witness checkpoint and the live database holds nothing newer (see restore-witness.mjs);
+// A copy is restored only when it matches the newest witness checkpoint and the covered live history (see restore-witness.mjs);
 // otherwise it is `restore_unverified` and archive-only, and `archive` writes it read-only to a folder outside the home. Every check runs against a staged copy before
 // anything is moved. `isRunning`, `stopHelp` and `startHelp` come from the caller, which knows how this home is served.
 export function restoreDatabase(dbFile, source, { supported, apply = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now() } = {}) {
@@ -211,7 +216,9 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
     const current = fs.existsSync(dbFile) ? { path: dbFile, ...countJobs(dbFile) } : null;
     const plan = { backup, current, jobs_not_in_backup: current && current.jobs != null ? (backup.newest ? countJobs(dbFile, backup.newest) : current.jobs) : null, applied: false };
     const issuer = issuerGeneration(configRoot), homeId = homeIdOf(dbFile);
-    const verdict = live => { try { const witness = checkRestore({ witnessRoot: root, homeId, candidate, issuer, live }); return { ok: true, generation: witness.witness_generation, at: witness.at }; } catch (error) { if (!error.code) throw error; return { ok: false, code: error.code, message: error.message, error }; } };
+    // The live database's covered tables are read over the copy's shape, so an upgrade's new tables and columns are not a difference (restore-witness.mjs).
+    const overCopy = live => { if (!live) return null; try { const facts = historyState(dbFile, { shape: candidate.fact_shape }); return { ...live, fact_digest: facts.fact_digest, fact_tables: facts.fact_tables }; } catch { return null; } };
+    const verdict = live => { try { const witness = checkRestore({ witnessRoot: root, homeId, candidate, issuer, live: overCopy(live) }); return { ok: true, generation: witness.witness_generation, at: witness.at }; } catch (error) { if (!error.code) throw error; return { ok: false, code: error.code, message: error.message, error }; } };
     if (!apply) {
       const seen = verdict(fs.existsSync(dbFile) ? liveState(dbFile) : null);
       plan.witness = { ok: seen.ok, ...(seen.ok ? { generation: seen.generation, at: seen.at } : { code: seen.code, message: seen.message }) };
@@ -224,6 +231,9 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
       const seen = verdict(liveState(dbFile));
       if (!seen.ok) throw seen.error;
       plan.witness = { ok: true, generation: seen.generation, at: seen.at };
+      // The standalone restore check cannot verify the witness, so its own report stays archive-only
+      // (v3 Slice 3 MissingOrStaleWitnessIsArchiveOnly); this in-place restore did verify it.
+      plan.restore_qualification = { status: 'verified_in_place', witness_generation: seen.generation, witness_at: seen.at };
       // The copy keeps the live sequence high-water and gets a new Store incarnation before it is checked and swapped in (v3 W4.2).
       try { plan.carried = carryLiveHighWater(stage.staged, dbFile); }
       catch (error) { throw fail('restore_failed', `could not carry the live database's sequence high-water into the copy: ${error.message}. Nothing was changed.`); }
@@ -234,7 +244,14 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
         const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', stage.stageDir, configRoot], { encoding: 'utf8' });
         const output = (check.status === 0 ? check.stdout : check.stderr || check.stdout).trim();
         if (check.status !== 0) throw fail('restore_check_failed', `restore_check_failed: restore-check FAILED on the copy: ${output}\nNothing was changed; the current database is still in place. Fix what the check names (a missing or wrong key, a damaged authorization store), or try another copy.`);
-        plan.restore_check = { ok: true, output };
+        // Embed the check report with this restore's qualification, not the standalone check's
+        // archive-only label: the witness verdict above is what qualifies the restored home.
+        let reportOutput = output;
+        try {
+          const report = JSON.parse(output);
+          if (report && typeof report === 'object') { report.restore_qualification = plan.restore_qualification; reportOutput = JSON.stringify(report); }
+        } catch { /* a non-JSON check output is embedded verbatim */ }
+        plan.restore_check = { ok: true, output: reportOutput };
         fs.rmSync(`${stage.staged}.secrets`, { recursive: true, force: true });
       }
       let aside = path.join(dir, `${base}.replaced-${stamp}`);

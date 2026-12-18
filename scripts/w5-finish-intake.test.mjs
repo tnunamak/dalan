@@ -249,20 +249,28 @@ test('RevocationAndTerminalCommitOrder: a copied candidate exit is usable only u
     assert.deepEqual(calls,['first','last']);
     const saved=view(), replay=f.store.get(requestId).report.receipt_id;
     const obligation=saved.obligations.find(o=>o.kind==='verification');
+    // fw-F1-06 (218909764): settling the owner leg is recorded on the obligation row; the result and receipts
+    // accepted at intake are never rewritten.
+    const row=f.store.db.prepare(`SELECT state,receipt FROM delegated_result_obligations
+      WHERE report_id=? AND request_id=? AND kind='verification'`).get(reportId,requestId);
+    const leg=JSON.parse(row.receipt);
     assert.equal(replay,reportId);
+    const stored=JSON.parse(f.store.db.prepare('SELECT fields FROM delegated_results WHERE report_id=? AND request_id=?').get(reportId,requestId).fields);
+    assert.equal(stored.verification.reason,'verification_pending','the stored intake verification is not rewritten');
+    assert.equal(f.store.db.prepare('SELECT json_extract(body,\'$.e5_check_runs\') r FROM delegated_result_receipts WHERE report_id=? AND request_id=?').get(reportId,requestId).r??'[]','[]','the stored intake receipts are not rewritten');
     if(change==='after commit') {
       assert.equal(result.verification.state,'passed');
-      assert.equal(saved.verification.state,'passed');
-      assert.equal(obligation.state,'done');
-      assert.equal(saved.receipts.e5_check_runs.length,2);
+      assert.equal(row.state,'done');
+      assert.equal(leg.verification.state,'passed');
+      assert.equal(leg.receipts.length,2);
       changePolicy();
       assert.deepEqual(view(),saved,'a lawful earlier commit remains historical');
     } else {
-      assert.equal(saved.verification.state,'not_run');
-      assert.equal(saved.verification.reason,change==='unavailable'?
+      assert.equal(leg.state,'not_run');
+      assert.equal(leg.reason,change==='unavailable'?
         'verification_permission_unavailable':'verification_permission_changed');
-      assert.equal(obligation.state,'unresolved');
-      assert.deepEqual(saved.receipts.e5_check_runs??[],[]);
+      // A withdrawn or changed permission is refused by the owner; an unreadable policy stays unresolved.
+      assert.equal(row.state,change==='unavailable'?'unresolved':'refused');
     }
     assert.equal(f.store.db.prepare('SELECT count(*) n FROM check_runs').get().n,0);
   });

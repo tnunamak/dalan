@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { Store } from '../src/store.mjs';
-import { normalizedEntryName, readConfinedFile } from '../src/w4-inputs.mjs';
+import { normalizedEntryName, readConfinedFile, createInputs } from '../src/w4-inputs.mjs';
 
 const home = mkdtempSync(join(tmpdir(), 'dalan-w4-inputs-'));
 test.after(() => rmSync(home, { recursive: true, force: true }));
@@ -60,6 +60,13 @@ test('ManifestBindsRepoAndArtifactAliasesWithTheJob', () => {
   assert.equal(notes.confinement.object, 'regular_file');
   assert.match(m.manifest_sha256, /^[a-f0-9]{64}$/);
   assert.equal(s.db.prepare("SELECT state FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id).state, 'open');
+  s.db.close();
+});
+
+test('TrailingSlashScopeAdmitsRepoFile', () => {
+  const s = open();
+  submit(s, repoJob('slash-scope', [{ alias: 'spec', kind: 'repo_file', repo: REPO, commit: BASE, path: 'docs/spec.md' }], { scope_paths: ['docs/'] }));
+  assert.equal(s.inputs.manifest('slash-scope').entries[0].path, 'docs/spec.md');
   s.db.close();
 });
 
@@ -221,4 +228,50 @@ test('LocalAttachmentSendBindsItsSealedPatchBeforeCommit', () => {
 test('EntryNamesAreNormalizedBeforeUse', () => {
   assert.equal(normalizedEntryName('docs/a.md'), 'docs/a.md');
   for (const bad of ['', '/a', 'a//b', './a', 'a/./b', 'a/../b', '..', 'a\\b', '.git/x', 'a/.GIT/b', 'café', 'a\nb']) assert.equal(normalizedEntryName(bad), null, JSON.stringify(bad));
+});
+
+test('RepoFileObjectMustBeARegularBlob', () => {
+  const objects = { 'docs/spec.md': { mode: '100644', type: 'blob' }, 'docs/run.sh': { mode: '100755', type: 'blob' },
+    'docs/link': { mode: '120000', type: 'blob' }, 'docs/sub': { mode: '160000', type: 'commit' }, 'docs/dir': { mode: '040000', type: 'tree' } };
+  const s = new Store(join(home, `s${++n}.db`), { capacity: 6, inputRepoObject: ({ path }) => objects[path] ?? { mode: '000000', type: 'missing' } });
+  submit(s, repoJob('obj-ok', [{ alias: 'spec', kind: 'repo_file', repo: REPO, commit: BASE, path: 'docs/spec.md' }]));
+  assert.deepEqual([s.inputs.manifest('obj-ok').entries[0].confinement.object, s.inputs.manifest('obj-ok').entries[0].confinement.mode], ['regular_blob', '100644']);
+  submit(s, repoJob('obj-exec', [{ alias: 'spec', kind: 'repo_file', repo: REPO, commit: BASE, path: 'docs/run.sh' }]));
+  for (const [id, path] of [['obj-link', 'docs/link'], ['obj-sub', 'docs/sub'], ['obj-dir', 'docs/dir'], ['obj-gone', 'docs/gone.md']]) {
+    assert.equal(refusal(() => submit(s, repoJob(id, [{ alias: 'spec', kind: 'repo_file', repo: REPO, commit: BASE, path }])))?.code, 'input_unverified', id);
+    nothingLeft(s, id);
+  }
+  s.db.close();
+});
+
+test('LocalAttachmentSharesTheTotalByteBudget', () => {
+  const s = open();
+  const patch = Buffer.from('diff --git a/docs/a.md b/docs/a.md\nindex 0000000..1111111 100644\n--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1 +1 @@\n-a\n+b\n');
+  // Each entry fits maxFileBytes and the patch alone fits maxTotalBytes; together they exceed it.
+  s.inputs = createInputs(s, { limits: { maxEntries: 32, maxFileBytes: 1000, maxTotalBytes: patch.length + 4, maxPathBytes: 1024 } });
+  const art = sealed(s, { bytes: Buffer.from('12345678') });
+  const entry = { alias: 'edits', kind: 'artifact_file', from: 'local_attachment', producer_kind: 'upload', generation: 1, projection: 'bytes/v1',
+    sha256: sha(patch), size: patch.length, media_type: 'text/x-diff' };
+  const dir = join(home, 'la-budget'); mkdirSync(dir);
+  const e = refusal(() => s.transaction(() => {
+    s.submitInTransaction(payload('la-over', { brief: '[[input:notes]] [[input:edits]]', input_files: [artifactEntry(art), entry] }), { mode: 'none' }, '', 'owner');
+    const f = join(dir, 'patch'); writeFileSync(f, patch);
+    s.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at) VALUES('art_la-over','la-over','owner:local-attachment','local_attachment',?,?,?,1,?)")
+      .run(f, patch.length, sha(patch), new Date().toISOString());
+  }));
+  assert.equal(e?.code, 'input_unverified');
+  nothingLeft(s, 'la-over');
+  s.db.close();
+});
+
+test('ManifestWithoutBindingsBlocksAssertUsable', () => {
+  const s = open();
+  submit(s, repoJob('unbound-manifest', [{ alias: 'spec', kind: 'repo_file', repo: REPO, commit: BASE, path: 'docs/spec.md' }]));
+  s.transaction(() => s.inputAuthority.assertUsableInTransaction('unbound-manifest'));
+  s.db.prepare('DELETE FROM job_input_bindings WHERE request_id=?').run('unbound-manifest');
+  const e = refusal(() => s.transaction(() => s.inputAuthority.assertUsableInTransaction('unbound-manifest')));
+  assert.equal(e?.code, 'input_scope_revoked');
+  submit(s, payload('plain-usable'));
+  s.transaction(() => s.inputAuthority.assertUsableInTransaction('plain-usable'));
+  s.db.close();
 });

@@ -18,6 +18,9 @@ import { dispatchT3Result, resultDeliveryIds } from '../src/t3-transport.mjs';
 import { classifyThread } from '../src/t3.mjs';
 import { r4ThreadStates } from './fixtures/t3-r4-thread-states.mjs';
 import { emitFixtureEvidence } from './lib/fixture-evidence.mjs';
+import { turnWakeOn } from './lib/wake-on-fixture.mjs';
+// The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
+const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
 const repo = resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = join(os.homedir(), '.tmp');
@@ -136,6 +139,9 @@ if(sub==='inspect'||sub==='read') {
   Object.assign(env, t3Fixture.env);
   Object.assign(process.env, t3Fixture.env);
   await start();
+  // A question or result sent to the parent thread starts a turn there, so it is a wake: the owner turns wake on, with --clarify
+  // for questions, before any job is submitted. A job sends at most its question and its result (a chain of 2); all go to one thread.
+  await turnWakeOn({ home, clarify: true, caps: { chain: 2, binding24h: 64, owner24h: 64 } });
   secret = (await readFile(join(home, '.config/dalan/env'), 'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
 
   // 1. Submit records the parent generation T3 reported: thread, environment, latest run and ordinal.
@@ -541,7 +547,7 @@ if(sub==='inspect'||sub==='read') {
   try {
     const { createT3Destination } = await import('../src/destinations/t3.mjs');
     const t3api = await import('../src/t3.mjs');
-    const destination = createT3Destination({ store: keyStore, callT3: t3api.callT3, inspectThread: async () => ({ state: 'active' }), quiet: () => null, mainThreadIds: () => [], env: {} });
+    const destination = createT3Destination({ w2Wake: openT3Gate, store: keyStore, callT3: t3api.callT3, inspectThread: async () => ({ state: 'active' }), quiet: () => null, mainThreadIds: () => [], env: {} });
     const settled = query('SELECT * FROM notifications WHERE id=?', doneNotice.id)[0];
     assert(settled.state === 'delivered' && settled.request_id === doneLost, `settled completion setup: ${JSON.stringify(settled)}`);
     const otherJob = doneBlind;
@@ -569,7 +575,7 @@ if(sub==='inspect'||sub==='read') {
     // The Store keeps the string as given and never parses it: text that is not JSON reads back unchanged.
     reopened.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run('opaque, not json', first);
     assert(reopened.get(first).parent_generation === 'opaque, not json', 'the Store changed or parsed the opaque generation');
-    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 88, 'schema version is not 88');
+    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 89, 'schema version is not 89');
   } finally { reopened.db.close(); }
   log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 84');
   t3Fixture.beginPassedTeardown();

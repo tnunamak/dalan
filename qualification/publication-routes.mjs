@@ -8,8 +8,12 @@ export const PUBLICATION_ROUTE_FILE = new URL('./publication-routes/github-creat
 export const ROUTE_EFFECTS = ['branch_create_once', 'draft_pr'];
 export const ROUTE_NAMESPACE = 'refs/heads/dalan/v1/';
 export const RECEIPT_KINDS = ['amendment', 'live'];
-// An amendment receipt fences drafts only when it names the v3:476 one-owner amendment.
-export const FENCE_AMENDMENT = /\bv3:476\b/;
+// An amendment receipt fences drafts only when its record states the Amendment 8 takeover-disabled sentence, exactly, or carries
+// the structured equivalent (takeover: 'disabled', services: 1, logins: 1). Naming v3:476 alone does not fence.
+export const FENCE_STATEMENT = 'takeover disabled: one owner service, one gh login';
+export const fencesDrafts = receipt => receipt?.kind === 'amendment' &&
+  (typeof receipt.evidence_ref === 'string' && receipt.evidence_ref.includes(FENCE_STATEMENT) ||
+   receipt.takeover === 'disabled' && receipt.services === 1 && receipt.logins === 1);
 export const ROUTE_STATES = ['qualified_fenced', 'qualified', 'not_run'];
 const text = value => typeof value === 'string' && value.trim() !== '';
 
@@ -28,7 +32,7 @@ export function receiptProblems(record, receipt) {
   return out;
 }
 
-/** {qualified, fenced, reasons}. Qualified for branch_create_once with an amendment or a live receipt; fenced (drafts) only with the v3:476 amendment. */
+/** {qualified, fenced, reasons}. Qualified for branch_create_once with an amendment or a live receipt; fenced (drafts) only with the takeover-disabled statement. */
 export function publicationRouteDecision(record) {
   const reasons = [];
   if (record?.route_id !== PUBLICATION_ROUTE_ID) reasons.push(`route_id must be ${PUBLICATION_ROUTE_ID}`);
@@ -40,7 +44,7 @@ export function publicationRouteDecision(record) {
   const usable = receipts.filter(r => !receiptProblems(record, r).length);
   for (const r of receipts) reasons.push(...receiptProblems(record, r));
   if (reasons.length) return {qualified: false, fenced: false, reasons};
-  const fenced = usable.some(r => r.kind === 'amendment' && FENCE_AMENDMENT.test(r.evidence_ref));
+  const fenced = usable.some(fencesDrafts);
   const qualified = usable.some(r => r.kind === 'amendment' || r.kind === 'live');
   return {qualified, fenced: qualified && fenced, reasons: qualified ? [] : ['not_run']};
 }
@@ -60,7 +64,7 @@ export function publicationRouteReceipt(repo, {recordFile = PUBLICATION_ROUTE_FI
   let record;
   try { record = JSON.parse(fs.readFileSync(recordFile, 'utf8')); } catch { return {state: 'not_run', receipt_id: null}; }
   const usable = (Array.isArray(record?.receipts) ? record.receipts : []).filter(r => !receiptProblems(record, r).length);
-  const earning = (decision.fenced ? usable.find(r => r.kind === 'amendment' && FENCE_AMENDMENT.test(r.evidence_ref)) : null) ?? usable[0];
+  const earning = (decision.fenced ? usable.find(fencesDrafts) : null) ?? usable[0];
   return {state: stateFor(decision), receipt_id: earning?.receipt_id ?? null};
 }
 

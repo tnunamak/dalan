@@ -27,7 +27,12 @@ import {canonicalDigest} from './comparison-freeze.mjs';
 const root = new URL('..', import.meta.url);
 const ajv = new Ajv({allErrors: true}); addFormats(ajv);
 const validate = ajv.compile(JSON.parse(fs.readFileSync(new URL('contracts/adapter-qualification.schema.json', root), 'utf8')));
-const records = loadRouteRecords();
+// The committed T3 child records carry the 2026-12-17 live wave. Fixture waves start from those routes as they were
+// before it (scripts/fixtures/route-records-prewave), so a fixture receipt never merges with a live one.
+const committedRecords = loadRouteRecords();
+const LIVE_QUALIFIED = ['t3-child-worker-a', 't3-child-worker-b'];
+const prewave = id => JSON.parse(fs.readFileSync(new URL(`fixtures/route-records-prewave/${id}.json`, import.meta.url), 'utf8'));
+const records = committedRecords.map(r => LIVE_QUALIFIED.includes(r.route.route_id) ? prewave(r.route.route_id) : r);
 // Generic packet fixtures omit activation. Production assertions below use the committed declarations.
 const fixtureRecords = structuredClone(records);
 const fixtureDot = fixtureRecords.find(r => r.route.route_id === 'chatgpt-dots');
@@ -102,7 +107,7 @@ test('committed Dots requires T14 and committed Muse stays poll-only', () => {
   assert.deepEqual(muse.route.required_scenarios, PACKET);
   assert.doesNotMatch(qualificationDecision(muse).reasons.join(), /activation mechanism|activated-run receipt/);
 
-  const wave = ingestObserved({observation: observation(), dbFile});
+  const wave = ingestObserved({records, observation: observation(), dbFile});
   assert.equal(byId(wave.records, 'chatgpt-dots').route.activation_claimed, true);
   assert.equal(wave.decisions.find(d => d.route === 'chatgpt-dots').qualified, false);
   assert.equal(byId(wave.records, 'muse-hosted').activation, 'poll');
@@ -440,11 +445,16 @@ test('dry run against the existing fixtures writes valid fixture receipts and qu
   const run = spawnSync(process.execPath, ['scripts/live-trial/route-wave.mjs', '--dry-run', '--out', out],
     {cwd: root, encoding: 'utf8', timeout: 900_000, maxBuffer: 16 * 1024 * 1024});
   assert.equal(run.status, 0, run.stdout + run.stderr);
-  assert.match(run.stdout, /no route qualified/);
+  assert.match(run.stdout, /no route qualified by it/);
   const written = loadRouteRecords(new URL(`file://${out}/`));
   assert.deepEqual(written.map(r => r.route.route_id).sort(), [...ROUTE_IDS].sort());
   for (const r of written) {
     assert(validate(r), JSON.stringify(validate.errors));
+    if (LIVE_QUALIFIED.includes(r.route.route_id)) { // a live-qualified record is left as committed, with no fixture receipt
+      assert.deepEqual(r, byId(committedRecords, r.route.route_id));
+      assert(r.receipts.every(x => x.outcome_kind === 'live'));
+      continue;
+    }
     const reserved = Boolean(RESERVED_ROUTES[r.route.route_id]); // no fixture or live run is made for a reserved caller (Codex, hosts)
     assert.equal(r.route.outcomes.fixture, reserved ? 'not_run' : 'passed');
     assert.equal(r.route.outcomes.live, 'not_run');
@@ -871,7 +881,7 @@ test('(g) mergeReceipts is append-only: the first receipt, an idempotent repeat,
 });
 
 // ---- pairingQualified requires the activation receipt a worker route claims ---------------------------------------------
-const committedWave = (extra = []) => ingestObserved({observation: observation({runs: [...runs, ...extra]}), dbFile});
+const committedWave = (extra = []) => ingestObserved({records, observation: observation({runs: [...runs, ...extra]}), dbFile});
 const dotActivation = (pair = {}) => activationRuns().filter(r => r.worker === 'chatgpt-dots' && (!pair.requester || r.requester === pair.requester))
   .map(r => ({...r, activated_run: {...r.activated_run, target: 'dot'}}));
 test('pairingQualified needs a live activated-run receipt for this caller when the worker route claims activation', () => {
@@ -1076,4 +1086,14 @@ test('a citation to a blank line fails, and text that is not a repository path i
 
 test('every committed route record cites source lines that still say what they said', () => {
   assert.deepEqual(checkCitations({root: fileURLToPath(root)}), []);
+});
+
+test('the committed T3 child records carry a complete live wave and qualify', () => {
+  for (const id of LIVE_QUALIFIED) {
+    const r = committedRecords.find(x => x.route.route_id === id);
+    assert(validate(r), JSON.stringify(validate.errors));
+    assert.equal(r.qualification.state, 'passed_for_declared_scope');
+    assert.deepEqual(stateProblems(r), []);
+    assert(qualificationDecision(r).qualified, id);
+  }
 });

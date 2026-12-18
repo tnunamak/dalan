@@ -71,7 +71,7 @@ try {
   const bridgeVerified = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };
   const makeRow = (id, publication = 'draft') => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
-    report: { outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { requirements: { publication }, verification: bridgeVerified },
+    report: { outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { requirements: { publication, pr_base: 'main' }, verification: bridgeVerified },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
@@ -81,7 +81,7 @@ try {
   const reset = (target = { visibility: 'private' }, mode = 'ok') => { setTarget(target); setPrs([]); fs.writeFileSync(createFile, mode); };
   // `recheck` hands the same row back, and lets a test change the world between two reads: steps[n] runs on the nth recheck.
   const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
-    recheck: async () => { steps[n++]?.(); return row; }, fetchBase: true, ledger: testLedger(), ...extra }); };
+    recheck: async () => { steps[n++]?.(); return row; }, ledger: testLedger(), ...extra }); };
   const writes = async (label, fn) => {
     const pushed = pushes(), made = creates(), branches = remoteBranches();
     const error = await fn().then(() => assert.fail(label + ': should have been refused'), e => e);

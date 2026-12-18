@@ -36,10 +36,9 @@ import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-rec
 import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
-import { instructionBytes, isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
+import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
 import { consumerCandidates, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
-import { withPriorResult } from './held-followups.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
 const MODERN_VERSION = '2026-07-28';
@@ -78,7 +77,8 @@ const submitProperties = {
   action: { type: 'string', minLength: 1, maxLength: 280, description: 'What the consumer will do with the result, one line (for example: merge into v3-all if tests pass, or read and answer the owner\'s question). Required on job format version 2; a job that says nothing about it is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
   repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository and a build defaults to host execution, so its tests run.' },
-  base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch.' },
+  base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch. A branch named here is also the target branch a published patch goes to.' },
+  base_ref: { type: 'string', maxLength: 200, description: 'The target branch a published patch goes to, such as main, recorded with the job at submit (with repo and base). A job with publication branch or draft and no target branch is refused at submit, unless the owner set pr_base for the repository; the default branch is never used as a target.' },
   worker: { type: 'string', description: 'Name of the worker to queue for. Optional with a one-worker profile.' },
   return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
   execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Leave out for a repository change: it then runs the change\'s tests on the owner\'s machine before the result returns (host). worker or none turns those tests off.' }
@@ -102,7 +102,8 @@ export const TOOLS = [
       on_failure: { type: 'string', enum: ['cancel', 'run'], description: 'With after: when the earlier job did not complete, cancel this job (default) or run it anyway.' },
       dry_run: { type: 'boolean', description: 'Check the assignment and store nothing.' },
       queue_anyway: { type: 'boolean', description: 'Queue even when the bridge would defer or warn.' },
-      refuse_defer: { type: 'boolean', description: 'Fail instead of deferring.' } } },
+      refuse_defer: { type: 'boolean', description: 'Fail instead of deferring.' },
+      worker_push: { type: 'boolean', description: 'Ask for worker push for this implementation job (the same as dalan submit --worker-push). If the worker\'s push setting is on and the repository is on its allowlist, the worker may also push its own branch and open a draft pull request under its own access; Dalan labels it worker_published. Left out, the job returns a sealed patch only.' } } },
     annotations: { title: 'Submit a job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_forecast', title: 'Forecast a job',
     description: 'Check a bounded job and estimate its admission without submitting it or reserving capacity. Returns the same verdict as a submit dry run, plus available queue and worker estimates.',
@@ -239,8 +240,6 @@ const offerFingerprintInput = {type:'string',pattern:'^[a-f0-9]{64}$',
   description:'Exact fingerprint returned in recovery.arguments for an unconfirmed offer; do not guess it.'};
 patternMessages.set(submitProperties.return_to,'is not none or resume:<harness>:<session-id>');
 patternMessages.set(offerFingerprintInput,'is not the fingerprint returned for an unconfirmed offer');
-// Default for a v3-silent point: dalan_work_follow appends the predecessor's report to a literal brief. Set false to send briefs as written.
-const FOLLOW_CARRIES_PRIOR_RESULT = true;
 const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,overlap:{type:'boolean',default:false,description:'Set true only to deliberately start new work on this handle while its previous offer is still open. Default: Dalan refuses with subagent_offer_unresolved.'},...localSelectionProps},['assignment']),
@@ -464,6 +463,7 @@ function expandShorthand(args) {
 function normalizedAssignment(args) {
   if (args.worker?.startsWith('-') || args.worker?.includes('\u0000')) throw fail('worker name must not start with a dash or contain NUL');
   if ((args.repo === undefined) !== (args.base === undefined)) throw fail('repo and base must be supplied together');
+  if (args.base_ref !== undefined && args.repo === undefined) throw fail('base_ref goes with repo and base; with assignment.inputs, set base_ref on the repository input instead');
   if (taskInstructionFields(args).length) throw fail('supply task or assignment brief/objective/stop_rule, not both');
   if (args.repo !== undefined && (!Array.isArray(args.assignment.inputs) || args.assignment.inputs.length)) throw fail('repo and base require empty assignment.inputs');
   const assignment = { ...args.assignment, ...(args.task !== undefined ? { brief: args.task } : {}),
@@ -565,7 +565,8 @@ const readQuestions = id => readCli('questions', id);
 const submitJob = (args, flags = []) => {
   if (args.after === undefined && (args.pass_result !== undefined || args.on_failure !== undefined)) throw fail('pass_result and on_failure need after (the request ID of the job to wait for)');
   return submit(args, [...flags, ...(args.follows ? ['--follows', args.follows] : []), ...(args.after ? ['--after', args.after] : []),
-    ...(args.pass_result === true ? ['--pass-result'] : []), ...(args.on_failure ? ['--on-failure', args.on_failure] : [])]);
+    ...(args.pass_result === true ? ['--pass-result'] : []), ...(args.on_failure ? ['--on-failure', args.on_failure] : []),
+    ...(args.worker_push === true ? ['--worker-push'] : [])]);
 };
 
 const handlers = {
@@ -681,11 +682,20 @@ const handlers = {
     const run = await runCli(['materialize', id, '--dir', args.dir, ...(dryRun ? ['--dry-run'] : [])], { timeoutMs: 90_000 });
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
     if (value === undefined) return asResult(cliError(run, 'materialize', id));
-    if (dryRun) return asResult({ value: { ...value, dry_run: true, next: value.decision?.push ? 'Call dalan_publish again with dry_run false to open the draft pull request.'
-      : value.decision?.needs_approval ? 'The owner approves each pull request: they run `dalan materialize ' + id + ' --dir ' + shellWord(args.dir) + ' --approve`.'
-      : publicationReasonHelp(value.decision?.reason, id, shellWord(args.dir)) } });
-    if (value.pr_url) return asResult({ value });
     const decision = value.decision ?? {};
+    if (dryRun) return asResult({ value: { ...value, dry_run: true, next: decision.push
+      ? (decision.draft_pr && value.publication !== 'branch'
+        ? 'Call dalan_publish again with dry_run false to open the draft pull request.'
+        : 'Call dalan_publish again with dry_run false to publish the branch' + ((value.branch ?? decision.branch) ? ' ' + (value.branch ?? decision.branch) : '') + '.')
+      : decision.needs_approval ? 'The owner approves each pull request: they run `dalan materialize ' + id + ' --dir ' + shellWord(args.dir) + ' --approve`.'
+      : publicationReasonHelp(decision.reason, id, shellWord(args.dir)) } });
+    // A branch-only publication has no PR: the CLI deletes `published` and keeps the
+    // verified head, so that (or a kept `published`) is success, not "Not published".
+    if (value.pr_url || value.verified_head_sha || value.published) return asResult({ value: { ...value,
+      ...((value.branch ?? decision.branch) ? { branch: value.branch ?? decision.branch } : {}),
+      ...('draft_refused' in value ? { draft_refused: value.draft_refused } : {}),
+      ...('stale' in value ? { stale: value.stale } : {}),
+      ...('owner_narrowing' in value ? { owner_narrowing: value.owner_narrowing } : {}) } });
     const command = 'dalan materialize ' + id + ' --dir ' + shellWord(args.dir) + ' --approve';
     if (decision.needs_approval) return asResult({ isError: true, value: { code: 'owner_approval_required', request_id: id,
       error: 'The owner approves each pull request for ' + value.repo + '. Nothing was pushed.', fix: [command] } });
@@ -867,7 +877,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
   }
   return async (name,rawArgs) => {
     let mutationSent=false;
-    let pendingOffer=null;
+    let pendingOffer=null, pendingWithdraw=null;
     const correcting=name==='dalan_work_correct';
     let args=rawArgs, filled=[];
     try {
@@ -994,17 +1004,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         // On an older /submit, an unknown field might be ignored and work would
         // still be queued. Prove the owner endpoint first; do not fall back.
         const priorHistory=await history(handle,token,0,prior===undefined);
-        // v3 is silent on what a follow-up carries. A worker that sees only the new brief cannot work from "the original report",
-        // so a literal-brief follow-up gets the predecessor's summary and result appended, bounded like --pass-result (64 KiB).
-        if(name==='dalan_work_follow'&&FOLLOW_CARRIES_PRIOR_RESULT&&prior&&typeof a.brief==='string'&&a.objective===undefined) {
-          let before=null;
-          try { before=await sendOwner(prior,'/get?id='+esc(prior)+'&peek=1&receive=recover&subagent_id='+esc(handle),token,'GET',undefined,{token}); } catch { /* an unreadable predecessor leaves the brief as written */ }
-          if(before?.report&&typeof before.report.result==='string') {
-            const carried=withPriorResult(a,prior,{summary:before.report.summary??'',result:before.report.result},before.report.outcome??before.status);
-            // A brief already near its limit (for example with attached text) is sent as written rather than refused.
-            if(Buffer.byteLength(carried.brief)<=submissionLimits.brief&&instructionBytes(carried)<=submissionLimits.instructions) a=carried;
-          }
-        }
+        // The bridge adds the predecessor's result to a follow-up at admission (v3 Amendment 10), once for every route, and
+        // says whether it did; the brief is sent as written so a retry is the same offer.
         // A retry keeps the disposition sealed at admission instead of deciding again: the session's class (or its
         // record) may have changed since, and the same request must not flip between inbox, native-followed and wake.
         const sealed=priorHistory?.work?.find(w=>w.request_id===a.request_id);
@@ -1036,7 +1037,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','return_record','return_binding']),...(name==='dalan_work_follow'?{continuity:continuityLabel()}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','return_record','return_binding']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
@@ -1098,6 +1099,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(name==='dalan_work_withdraw') {
         const view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder);
         if(view?.request_id!==work||!isRecord(view.offer)) throw ownerUnsupported();
+        pendingWithdraw={subagent_id:handle,request_id:work,command_key:args.command_key};
         mutationSent=true;
         const result=await sendOwner(work,'/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key},holder);
         if(result?.request_id!==work||!['withdrawn_while_queued','already_accepted','already_terminal','acceptance_unresolved'].includes(result.disposition))
@@ -1106,9 +1108,12 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       }
       throw fail('unknown continuing work operation');
     } catch(e) {
-      const recoveryFor=fields=>pendingOffer&&fields.request_certainty==='unconfirmed'
-        ?{subagent_id:pendingOffer.subagent_id,request_id:pendingOffer.request_id,
-          recovery:{tool:'dalan_work_recover',arguments:pendingOffer}}:{};
+      // A lost reply names the exact safe retry: recover the offer, or withdraw again with the same command_key.
+      const recoveryFor=fields=>fields.request_certainty!=='unconfirmed'?{}
+        :pendingOffer?{subagent_id:pendingOffer.subagent_id,request_id:pendingOffer.request_id,
+          recovery:{tool:'dalan_work_recover',arguments:pendingOffer}}
+        :pendingWithdraw?{subagent_id:pendingWithdraw.subagent_id,request_id:pendingWithdraw.request_id,
+          recovery:{tool:'dalan_work_withdraw',arguments:pendingWithdraw}}:{};
       if(e?.kind==='work_error'){
         const fields={code:e.code,error:e.message,...(e.detail??{}),request_certainty:mutationSent?'unconfirmed':'not_sent',selected_worker:null,
           ...(mutationSent?{requester_advice:requesterErrorFields(null,{mutationSent}).requester_advice}:{})};
@@ -1130,7 +1135,10 @@ const tasks = createTaskRoute({
   // Stock Tasks auto-follow cannot furnish a dispatch permit, so it is "exclusive native compatibility" (v3:434): the route is marked
   // in the original submit as `none`, which means no receiver continuation is ever armed for these events. The inbox shows the result.
   submit: args => submitJob({ ...args, return_to: 'none' }, [...(args.priority_class === 'background' ? [] : ['--caller-waiting']), '--consumer-waits', '--native-tasks']), readJob, readQuestions,
-  answer: args => callTool('dalan_answer', args), cancel: requestId => callTool('dalan_cancel', { request_id: requestId }), asResult,
+  answer: args => callTool('dalan_answer', args),
+  // A declined form ends the question (v3 W2.3); tasks/cancel withdraws only unaccepted work, keyed so a requeued job that was accepted before stays.
+  decline: (requestId, questionId) => cliMutation('decline', [requestId, questionId], requestId),
+  withdraw: requestId => cliMutation('cancel-if-queued', [requestId, '--command-key', 'mcp-tasks-cancel'], requestId), asResult,
 });
 
 async function invokeTool(tool, rawArgs, call) {
@@ -1208,9 +1216,9 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
   const advertiseTasks = tasksMode === 'negotiated' ? hasTasks : offersTasks;
   const missingTasks = () => offersTasks
     ? rpcError(id, -32021, 'Dalan delegation requires the MCP Tasks extension', { requiredCapabilities: TASKS_CAPABILITIES })
-    : rpcError(id, -32021, 'This requester profile uses ordinary tools. Use dalan_submit and dalan_wait or dalan_result.');
+    : rpcError(id, -32021, 'This requester profile uses ordinary tools. Use dalan_submit and dalan_wait or dalan_result.', { requiredCapabilities: TASKS_CAPABILITIES, reason: 'requester_profile_tasks_off' });
   try {
-    if (taskMethods.has(method) && modern) {
+    if (taskMethods.has(method)) {
       return hasTasks ? ok(await tasks.request(method, params, capabilities)) : missingTasks();
     }
     switch (method) {

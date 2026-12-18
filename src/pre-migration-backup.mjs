@@ -8,6 +8,59 @@ const KEEP = 3;
 export const stampOf = ms => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 export const PRE_UPGRADE_SUFFIX = /\.pre-v(\d+)-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 
+// Overwrite a plain scratch copy in 1 MiB chunks, without following a link, then remove it. The removal runs even when the overwrite fails
+// (a full or copy-on-write disk), so no plain copy is left behind. Shared by the pre-upgrade copy and `dalan backup` (db-backup.mjs).
+// The overwrite advances by the bytes `writeSync` reports, so a short write leaves nothing un-overwritten, and re-reads the size once
+// past the initial size, so a file that grew is covered too. The chase is bounded to that one re-check: a writer that keeps appending
+// cannot hang this (and with it Store open or the backup `finally`) forever; whatever it appends after the re-check is removed by the
+// unlink below rather than overwritten. A removal that fails is retried; if the file is still there, this throws `scratch_not_removed`
+// naming it.
+export function discardScratch(file) {
+  try {
+    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
+    try {
+      const zeros = Buffer.alloc(1 << 20);
+      let size = fs.fstatSync(fd).size, rechecked = false;
+      for (let at = 0; at < size || !rechecked; ) {
+        if (at >= size) { rechecked = true; size = fs.fstatSync(fd).size; continue; }
+        const wrote = fs.writeSync(fd, zeros, 0, Math.min(zeros.length, size - at), at);
+        if (wrote <= 0) break;
+        at += wrote;
+      }
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+  } catch { /* the removal below still runs */ }
+  let failure = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try { fs.unlinkSync(file); return; } catch (error) { if (error.code === 'ENOENT') return; failure = error; }
+  }
+  throw Object.assign(new Error(`scratch_not_removed: the plain scratch copy ${file} could not be removed (${failure.message}). Remove it by hand.`), { code: 'scratch_not_removed' });
+}
+
+// A sealing run takes seconds to minutes. A scratch copy whose name stamps a start time older than this is stale whatever process now holds its pid
+// (a pid is reused by any long-lived process, which would otherwise keep a plain copy of the database forever). A stamp implausibly far in the
+// future (clock set ahead at creation, then corrected) is likewise stale, or it would not become "old" until wall time passed stamp + this.
+export const SCRATCH_STALE_MS = 24 * 3600e3;
+
+// The scratch copies a process that stopped mid-copy left beside `filename` (`.bridge.db.sealing-<pid>-<ms>` from the pre-upgrade copy,
+// `.bridge.db.backup-sealing-<pid>-<ms>` from `dalan backup`) are plain copies of the database that nothing else removes. The Store removes them
+// when it opens. A copy whose process still runs (or is this one) and whose stamp is recent is being written now and is kept.
+export function sweepStaleScratch(filename, { now = Date.now() } = {}) {
+  const dir = path.dirname(filename), pattern = new RegExp(`^\\.${path.basename(filename).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.(?:backup-)?sealing-(\\d+)-(\\d+)$`);
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    const found = pattern.exec(name), pid = Number(found?.[1] ?? 0), stamp = Number(found?.[2] ?? 0);
+    if (!pid) continue;
+    const old = now - stamp > SCRATCH_STALE_MS || stamp - now > SCRATCH_STALE_MS;
+    if (!old) {
+      if (pid === process.pid) continue;
+      try { process.kill(pid, 0); continue; } catch (error) { if (error.code !== 'ESRCH') continue; }
+    }
+    try { discardScratch(path.join(dir, name)); } catch { /* retried at the next open */ }
+  }
+}
+
 // A consistent, encrypted copy of the database, taken before an upgrade changes its schema: `bridge.db.pre-v<old>-<UTC stamp>.bak`, mode 0600.
 // `key` is the owner's snapshot key (see upgrade-snapshot.mjs); with none this refuses with `owner_key_required` and writes nothing, never a plain copy.
 // The copy is made with VACUUM INTO into a private scratch file in the same folder, checked (integrity_check and the history digest), sealed, and the
@@ -28,13 +81,13 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     const check = new DatabaseSync(scratch, { readOnly: true });
     try { const result = check.prepare('PRAGMA integrity_check').get().integrity_check; if (result !== 'ok') throw new Error(`the copy failed integrity_check (${result})`); } finally { check.close(); }
     sealFile(scratch, dest, key, { kind: 'pre-upgrade', schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
-    writeWitness(witnessRoot ?? defaultWitnessRoot(filename), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
+    writeWitness(witnessRoot ?? defaultWitnessRoot(filename, { adopt: true }), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
   } catch (error) {
     try { fs.unlinkSync(dest); } catch { /* nothing was created */ }
     if (error.code === 'witness_unavailable' || error.code === 'owner_key_required') throw Object.assign(new Error(`pre_upgrade_backup_failed: ${error.message} The database was not upgraded.`), { code: error.code });
     throw new Error(`pre_upgrade_backup_failed: could not copy the database (schema ${oldVersion}) to ${dest} before upgrading it, so it was not upgraded: ${error.message}. Free disk space in ${dir} or make it writable, then start again.`);
   } finally {
-    try { const size = fs.statSync(scratch).size; fs.writeFileSync(scratch, Buffer.alloc(size)); fs.unlinkSync(scratch); } catch { /* none */ }
+    discardScratch(scratch);
   }
   const copies = fs.readdirSync(dir).filter(name => name.startsWith(`${base}.pre-v`)).map(name => ({ name, m: PRE_UPGRADE_SUFFIX.exec(name.slice(base.length)) }))
     .filter(entry => entry.m).sort((a, b) => b.m[2].localeCompare(a.m[2]) || Number(b.m[3] ?? 0) - Number(a.m[3] ?? 0));

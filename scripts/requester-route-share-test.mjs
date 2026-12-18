@@ -17,6 +17,7 @@ import { ownerToken, readOrCreateSecret } from '../src/owner-capability.mjs';
 import { beginPairing, openSession, DEMO_REDIRECT } from '../src/demo-worker.mjs';
 import { updateWorkerRepoPolicy } from '../src/workers.mjs';
 import { ENTRY_ROUTE_HEADER, REQUESTER_ROUTES, ROUTE_UNLABELLED, ROUTE_UNRECORDED } from '../src/requester-route.mjs';
+import { markTestHuman } from '../src/human-confirmation.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const WORKER = 'acme';
@@ -25,8 +26,8 @@ const secretFile = path.join(home, 'acp-secret');
 const secret = readOrCreateSecret(secretFile);
 const dataDir = path.join(home, '.local/share/dalan');
 const env = { DOT_ACP_SOCKET: adminSocketPath(dataDir), PATH: process.env.PATH, HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DOT_ACP_SECRET_FILE: secretFile };
-const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo, timeout: 30_000 },
-  (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
+const dalan = args => { markTestHuman(home); return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: env, cwd: repo, timeout: 30_000 },
+  (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout))); };
 const job = brief => ({ schema_version: 1, request_id: `req_${randomUUID()}`, brief, inputs: [], expected_output: 'Text report.', execution_scope: 'read-only' });
 let server, mcp;
 const pending = new Map();
@@ -134,6 +135,24 @@ try {
     writer.exec('PRAGMA busy_timeout=5000');
     writer.prepare('UPDATE assignments SET requester_route=NULL WHERE request_id=?').run(legacy.request_id);
     writer.close();
+  }
+
+  // 5b. A requeued job (R-148): claims holds one row per job, so a job whose claim was abandoned is not served; one with an active claim is, under that worker.
+  {
+    const { routeShareReport } = await import('../src/requester-route.mjs');
+    const mem = new DatabaseSync(':memory:');
+    mem.exec('CREATE TABLE assignments (request_id TEXT, requester_route TEXT, target_worker TEXT, delivery_adapter TEXT, created_at TEXT); CREATE TABLE claims (request_id TEXT PRIMARY KEY, worker TEXT, state TEXT);');
+    for (const id of ['req_requeued', 'req_served']) mem.prepare('INSERT INTO assignments VALUES (?,?,?,?,?)').run(id, 'cli', 'target', 'none', '2026-01-01T00:00:00Z');
+    mem.prepare('INSERT INTO claims VALUES (?,?,?)').run('req_requeued', 'worker-a', 'abandoned');
+    mem.prepare('INSERT INTO claims VALUES (?,?,?)').run('req_served', 'worker-b', 'active');
+    const report = routeShareReport(mem, '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+    assert.equal(report.total, 2, 'each job counts once');
+    assert.deepEqual(report.by_route, { cli: 2 });
+    const bucket = (worker, served) => report.buckets.find(b => b.worker === worker && b.served === served);
+    assert.equal(bucket('target', false)?.jobs, 1, 'the requeued job shows its target worker, not served');
+    assert.equal(bucket('worker-b', true)?.jobs, 1, 'the active claim serves its job');
+    assert.equal(report.buckets.find(b => b.worker === 'worker-a'), undefined, 'an abandoned claim serves nothing');
+    mem.close();
   }
 
   // 6. The report.

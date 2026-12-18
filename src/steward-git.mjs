@@ -8,10 +8,10 @@ import path from 'node:path';
 import { gitEnv } from './git-env.mjs';
 import { ghEnv } from './gh-env.mjs';
 import { githubPushRepo, listPatchFiles, publicationBudget, scanPublicationText, verifyPreparedBlobs, verifyPreparedEntries } from './patch-apply.mjs';
+import { publisherCommitIdentity } from './publisher-credential.mjs';
 
 const sha40 = /^[a-f0-9]{40}$/;
 const branchName = /^dalan\/(?:[-\w]{8,128}|v1\/[a-f0-9]{40})$/;
-const identityKeys = new Set(['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_COMMITTER_DATE']);
 
 function run(clone, args, { input, env, label, timeout = 60000, encoding = 'utf8' }) {
   const result = spawnSync(process.env.DALAN_GIT || 'git', ['-C', clone, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
@@ -38,19 +38,28 @@ export function remoteForRepo(clone, repo) {
   return matching[0];
 }
 
-// The author and committer the owner's own git would use; the date is fixed so a repeat builds the identical commit.
-function commitIdentity(clone, commitDate) {
-  const base = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_') || identityKeys.has(key)));
-  const env = { ...gitEnv(), GIT_TERMINAL_PROMPT: '0' };
-  for (const role of ['AUTHOR', 'COMMITTER']) {
-    const text = must(clone, ['var', `GIT_${role}_IDENT`], { env: { ...base, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' }, label: 'read the local commit identity' });
-    const parts = /^([^<>\u0000-\u001f\u007f]{1,250}) <([^<>\u0000-\u001f\u007f]{1,250})> (\d{1,16}) ([+-]\d{4})$/u.exec(text);
-    if (!parts) throw new Error('steward: the clone needs a git user.name and user.email to commit with');
-    env[`GIT_${role}_NAME`] = parts[1];
-    env[`GIT_${role}_EMAIL`] = parts[2];
-    env[`GIT_${role}_DATE`] = commitDate ?? `${parts[3]} ${parts[4]}`;
-  }
-  return env;
+// A refusal that is the owner's configuration, not the job's: it names what is wrong and the repair, and carries a closed local_code the
+// steward treats as terminal (it does not spend its automatic retry budget on a setting only the owner can change).
+const CONFIG_REFUSALS = {
+  publisher_credential_missing: repo => ['no dedicated publisher login is installed, so no fix commit was built for ' + repo,
+    'install the publisher login in the publisher-gh folder beside materialize.json and record it in publisher.json'],
+  publisher_credential_scope: repo => ['the dedicated publisher login does not cover ' + repo + ', so no fix commit was built',
+    'add the repository to the publisher token and to the repositories in publisher.json'],
+  publisher_identity_unusable: repo => ['the publisher login for ' + repo + ' names no usable commit identity (principal or commit_email in publisher.json), so no fix commit was built',
+    'correct principal or commit_email in publisher.json'],
+};
+export function publisherRefusal(code, repo) {
+  const [message, fix] = CONFIG_REFUSALS[code](repo);
+  return Object.assign(new Error('steward: ' + code + ': ' + message + '. Fix: ' + fix), { local_code: code });
+}
+
+// The bridge steward identity: the dedicated publisher login's author and committer, as on every publication commit. The clone
+// owner's own git identity is never read, so a kept fix is never attributed to the owner. No usable publisher identity, no commit.
+function commitIdentity(publisher, commitDate, repo) {
+  if (!publisher) throw publisherRefusal('publisher_credential_missing', repo);
+  const identity = publisherCommitIdentity(publisher, commitDate ?? undefined);
+  if (!identity) throw publisherRefusal('publisher_identity_unusable', repo);
+  return { ...gitEnv(), GIT_TERMINAL_PROMPT: '0', ...identity };
 }
 
 function remoteTip(clone, remote, ref, env) {
@@ -64,9 +73,13 @@ function remoteTip(clone, remote, ref, env) {
 // Returns {sha, ready:true} when the commit was built (and is held under refs/dalan/fix-ready/ in the clone), {sha, already:true}
 // when it was built before, or {stale:true} when the branch no longer points at the commit the patch was made against. The only
 // remote calls are reads: ls-remote and fetch.
-export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes, message, commitDate = null, timeoutMs = 120000 }) {
+export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes, message, commitDate = null, timeoutMs = 120000, publisher = null, repo = 'this repository' }) {
   if (typeof clone !== 'string' || !path.isAbsolute(clone)) throw new Error('steward: a fix needs an absolute clone path');
   if (!branchName.test(branch) || !sha40.test(expectedSha)) throw new Error('steward: a fix needs a dalan branch and the exact commit it was made against');
+  // The publisher and its commit identity are judged before any local preparation, so a configuration refusal costs nothing else.
+  const commitEnv = commitIdentity(publisher, commitDate, repo);
+  // R-109: the coverage check lives here, not only in the CLI caller, so no caller can build a fix commit with a login that does not cover the repository.
+  if (typeof publisher.covers !== 'function' || !publisher.covers(repo)) throw publisherRefusal('publisher_credential_scope', repo);
   const body = Buffer.isBuffer(patchBytes) ? patchBytes : Buffer.from(patchBytes);
   const ref = `refs/heads/${branch}`;
   const budget = publicationBudget(timeoutMs);
@@ -97,7 +110,6 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
     for (const name of prepared.paths) scanPublicationText(Buffer.from(name), budget);
     scanPublicationText(Buffer.from(message), budget);
     verifyPreparedBlobs(clone, prepared.objects, budget, localEnv);
-    const commitEnv = commitIdentity(clone, commitDate);
     const sha = must(clone, ['commit-tree', tree, '-p', expectedSha, '-m', message], { env: commitEnv, label: 'commit the patched tree' });
     if (!sha40.test(sha)) throw new Error('steward: git did not return a commit');
     // A read, not a write: has the branch moved since the patch was made?

@@ -36,22 +36,22 @@ const code = fn => { try { fn(); return 'ok'; } catch (error) { return error.cod
 
 test('W1-12: the queued positions of a domain never exceed the settlement capacity, and discovery reports that bound as N', t => {
   withW1(t, true);
-  const f = fixture(t, 3);
+  const f = fixture(t, 9); // M-514: each admitted job holds 3 units (itself plus 2 reserved transition slots), so 3 jobs fill 9
   for (const id of ['q1', 'q2', 'q3']) f.submit(f.store, id);
   assert.equal(code(() => f.submit(f.store, 'q4')), 'settlement_capacity_full', 'the next submit past N is refused');
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued'").get().n, 3);
   const d = domain(f.store);
-  assert.ok(d.queued <= 3);
+  assert.ok(d.queued <= 9);
   assert.deepEqual({ qualified: d.discovery.qualified, state: d.discovery.state, n: d.discovery.n, n_source: d.discovery.n_source, capacity: d.discovery.capacity },
-    { qualified: true, state: 'discovery_qualified', n: 3, n_source: W1_DISCOVERY_N_SOURCE, capacity: 3 });
+    { qualified: true, state: 'discovery_qualified', n: 9, n_source: W1_DISCOVERY_N_SOURCE, capacity: 9 });
   // Each pass completes in at most ceil(N/M) x ceil(M/S) progressing slices; a target just beyond H waits for the rest of the pass and one more.
-  assert.equal(d.discovery.max_slices_per_pass, Math.ceil(3 / d.discovery.window_m) * Math.ceil(d.discovery.window_m / d.discovery.min_slice_s));
+  assert.equal(d.discovery.max_slices_per_pass, Math.ceil(9 / d.discovery.window_m) * Math.ceil(d.discovery.window_m / d.discovery.min_slice_s));
   assert.equal(d.discovery.max_slices_to_target, 2 * d.discovery.max_slices_per_pass);
 });
 
 test('W1-12: a capacity cut below the queue reports unqualified (queued_exceeds_capacity) and never inflates N', t => {
   withW1(t, true);
-  const f = fixture(t, 3);
+  const f = fixture(t, 9); // M-514: 3 jobs fill 9 units
   for (const id of ['q1', 'q2', 'q3']) f.submit(f.store, id);
   f.store.db.close();
   const cut = f.open(2); // v3 W4.1: a cap cut discards nothing
@@ -132,4 +132,46 @@ test('W1-12: w1AllocationStatus reuses a settlement snapshot instead of reading 
   assert.equal(d.discovery.n, 5);
   f.store.w1AllocationStatus();
   assert.equal(reads, 1, 'without one it reads the settlement itself');
+});
+
+// M-166/M-167 (fw-W1-5b): a persisted discovery pass keeps its high-water when a found head goes
+// stale, and its candidates are not trusted under another route's selectable rules. Driven directly
+// through w1DiscoverInTransaction with in-memory sources; the w1_scan row is the persisted pass.
+function discoverFixture(t, scan) {
+  const f = fixture(t, 3);
+  const key = JSON.stringify(['dot', 'p_test']);
+  f.store.db.prepare('INSERT INTO w1_scan(domain,high_water,cursor,best_h,best_l,slices,pass_started_at) VALUES(?,?,?,?,?,?,?)')
+    .run(key, scan.high_water, scan.cursor, scan.best_h ?? null, scan.best_l ?? null, 1, scan.pass_started_at);
+  return { store: f.store, key };
+}
+const row = (request_id, service_sequence, priority = 'normal') => ({ request_id, service_sequence, priority });
+
+test('M-166: a stale found head rescans inside the same high-water instead of capturing a new one', t => {
+  const { store, key } = discoverFixture(t, { high_water: 5000, cursor: 2100, best_l: 'stale-l', pass_started_at: '2026-12-15T00:00:00.000Z#route:single' });
+  const rows = [row('early-l', 100, 'background'), row('stale-l', 2100, 'background'), row('arrival', 5100, 'background')];
+  const pages = [];
+  const found = store.w1DiscoverInTransaction(key, 3, { // pointer 3: the ring class is L
+    one: id => rows.find(r => r.request_id === id) ?? null,
+    page: (after, high, limit) => { pages.push([after, high]); return rows.filter(r => r.service_sequence > after && r.service_sequence <= high).slice(0, limit); },
+    highWater: () => 5200,
+    selectable: r => r.request_id !== 'stale-l',
+    routeKey: 'single',
+  });
+  assert.equal(found.best.L.request_id, 'early-l', 'the rescan finds the next selectable L head in the prefix');
+  assert.ok(pages.length > 0 && pages.every(([, high]) => high === 5000), 'no page reads past the persisted high-water; the arrival at 5100 does not join the pass');
+});
+
+test('M-167: a pass persisted under one route is rescanned, not trusted, under another route', t => {
+  const { store, key } = discoverFixture(t, { high_water: 5000, cursor: 2100, best_h: 'newer-y', pass_started_at: '2026-12-15T00:00:00.000Z#route:single+handoff' });
+  // Under the handoff route older-x was excluded and newer-y was persisted as the H head; on the
+  // ordinary route older-x is selectable and must be served first.
+  const rows = [row('older-x', 100), row('newer-y', 2000)];
+  const found = store.w1DiscoverInTransaction(key, 0, {
+    one: id => rows.find(r => r.request_id === id) ?? null,
+    page: (after, high, limit) => rows.filter(r => r.service_sequence > after && r.service_sequence <= high).slice(0, limit),
+    highWater: () => 5200,
+    selectable: () => true,
+    routeKey: 'single',
+  });
+  assert.equal(found.best.H.request_id, 'older-x', 'the ordinary route rescans the prefix instead of granting the handoff route head');
 });

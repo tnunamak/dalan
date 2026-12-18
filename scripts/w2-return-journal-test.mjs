@@ -374,10 +374,18 @@ test('explicit W2 retention consent never weakens or resubmits the saved origina
   assert.deepEqual(opted.payload.w2_return,chosen.w2_return);
   assert.equal(opted.payload.command_key,chosen.command_key);
   assert.equal(w2SubmitEnvelope('/submit-preview',request,resumed).path,'/owner/v1/job/preview-w2');
-  assert.equal(w2SubmitEnvelope('/admission?id='+id,null,resumed).payload,null);
+  assert.throws(()=>w2SubmitEnvelope('/admission?id='+id,null,resumed),
+    error=>error.local_code==='w2_submit_receipt_conflict','W2 consent is never silently dropped on another path');
+  assert.throws(()=>w2SubmitEnvelope('/submit',{...request,caller_waiting:true},resumed),
+    /while the caller is waiting/u,'a waiting caller is told about waiting, not delivery');
   const accepted={request_id:id,w2_return:{state:'pending',
     horizon:{kind:'owner-report',seconds:Number(shorter),minimum_seconds:Number(required)}}};
   assert.doesNotThrow(()=>assertW2SubmitReceipt(chosen,accepted));
+  for(const state of ['admitted','gap','terminal'])
+    assert.doesNotThrow(()=>assertW2SubmitReceipt(chosen,
+      {...accepted,w2_return:{...accepted.w2_return,state}}),'lost-reply replay accepts later state '+state);
+  assert.throws(()=>assertW2SubmitReceipt(chosen,
+    {...accepted,w2_return:{...accepted.w2_return,state:'not_requested'}}),/exact W2 submit receipt/u);
   assert.throws(()=>assertW2SubmitReceipt(chosen,{request_id:id}),/exact W2 submit receipt/u);
   assert.throws(()=>assertW2SubmitReceipt(chosen,{...accepted,w2_return:{...accepted.w2_return,
     horizon:{...accepted.w2_return.horizon,seconds:60}}}),/exact W2 submit receipt/u);
@@ -968,4 +976,40 @@ test('a W2 report larger than one chunk is read in 256 KiB chunks, each rechecke
   assert.deepEqual(await readW2ReportViaOwner(inbox,archive,id,authority),body);
   assert.deepEqual(offsets,['0',String(W2_REPORT_CHUNK_BYTES),String(2*W2_REPORT_CHUNK_BYTES)]);
   assert.equal(storeReads,3,'every chunk rechecks the exact receipt in the Store');
+});
+
+test('expiry-notice sweep is not starved by expired short-horizon rows (M-169)',t=>{
+  const f=setup(t);
+  f.db.exec(`ALTER TABLE assignments ADD COLUMN consumer TEXT;
+    CREATE TABLE IF NOT EXISTS job_deletions(request_id TEXT);
+    CREATE TABLE IF NOT EXISTS consumption_receipts(request_id TEXT,consumer TEXT);
+    CREATE TABLE IF NOT EXISTS continuing_events(request_id TEXT,claim_id TEXT,epoch INTEGER,kind TEXT,at TEXT,source TEXT,reason TEXT,
+      UNIQUE(request_id,kind,reason));`);
+  const add=(id,occurredMs,seconds)=>f.tx(()=>{
+    f.db.prepare('INSERT INTO assignments(request_id,status,consumer) VALUES(?,?,?)').run(id,'finished','fixture-consumer');
+    f.db.prepare('INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds) VALUES(?,?,?)').run(id,seconds,seconds);
+    f.db.prepare('INSERT INTO w2_return_terminal(request_id,receipt_id,outcome,occurred_ms) VALUES(?,?,?,?)')
+      .run(id,id+'-receipt','completed',occurredMs);
+  });
+  add('expired-short',now-25*DAY_MS,86400);
+  add('normal-due',now-24*DAY_MS,30*86400);
+  const appended=f.tx(()=>journal.appendW2ExpiryNotices(f.db,now,{limit:1}));
+  assert.equal(appended,1,'the unexpired result reaching its 7-day point gets its notice');
+  assert.deepEqual(f.db.prepare("SELECT request_id,reason FROM continuing_events WHERE kind='result_expiring'").all()
+    .map(r=>({request_id:r.request_id,reason:r.reason})),[{request_id:'normal-due',reason:'7d'}]);
+});
+
+test('short byte horizon keeps separate 30-day metadata floor and owner/relationship (M-358)',t=>{
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind({kind:'owner-report',seconds:86400,minimum_seconds:30*86400});});
+  const row=f.db.prepare('SELECT seconds,metadata_seconds,owner_hash,relationship FROM w2_return_binding WHERE request_id=?').get(job);
+  assert.deepEqual({...row},{seconds:86400,metadata_seconds:30*86400,owner_hash:'fixture-journal-owner',relationship:'owner_inbox'});
+  const record=journal.w2ReturnRecord(f.db,job);
+  assert.equal(record.byte_retention_seconds,86400);
+  assert.equal(record.metadata_retention_seconds,30*86400);
+  assert.equal(record.owner_hash,'fixture-journal-owner');
+  assert.equal(record.relationship,'owner_inbox');
+  assert.match(journal.w2ReturnStatement(record),/at least 1 day/);
+  assert.match(journal.w2ReturnStatement(record),/metadata and receipt wait at least 30 days/);
+  assert.throws(()=>f.db.prepare('UPDATE w2_return_binding SET owner_hash=? WHERE request_id=?').run('other',job),/w2_return_binding_immutable/);
 });

@@ -8,7 +8,10 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
-import { buildDoctorLayers } from '../src/doctor-layers.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { buildDoctorLayers, formatDoctorLayers } from '../src/doctor-layers.mjs';
+import { schemaRefusalFix } from '../src/db-backup.mjs';
+import { historyState, homeIdOf, writeWitness } from '../src/restore-witness.mjs';
 
 const cli=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 const sqliteGuard=new URL('./lib/sqlite-open-guard.mjs',import.meta.url).href;
@@ -233,7 +236,10 @@ test('server: /doctor/snapshot needs the operator key, returns only allowlisted 
   const ok=await admin('/doctor/snapshot','doctor-srv-operator');
   assert.equal(ok.status,200,ok.text);
   const body=JSON.parse(ok.text);
-  assert.deepEqual(Object.keys(body).sort(),['captured_at_ms','owner_attention','port_bound','resource_origin','schema_version','update_restore_marker','workers']);
+  assert.deepEqual(Object.keys(body).sort(),['captured_at_ms','clock','expired_grants','owner_attention','port_bound','resource_origin','schema_version','update_restore_marker','update_restore_marker_mode_ok','workers']);
+  assert.deepEqual(Object.keys(body.clock).sort(),['reason','status']);
+  assert.ok(['verified','draining','unverified'].includes(body.clock.status),'M-070: the snapshot carries the bridge clock state');
+  assert.deepEqual(body.expired_grants,[],'M-070: no connection, so no expired grant');
   assert.deepEqual(Object.keys(body.owner_attention).sort(),['channel','reason','state']);
   for(const row of body.workers) { assert.deepEqual(Object.keys(row).sort(),['last_activity_age_ms','name','unmediated_effects']); assert.ok(row.unmediated_effects===null||typeof row.unmediated_effects==='boolean'); }
   assert.equal(body.resource_origin,'https://doctor.example.test');
@@ -244,6 +250,20 @@ test('server: /doctor/snapshot needs the operator key, returns only allowlisted 
   const during=await admin('/doctor/snapshot','doctor-srv-operator');
   assert.equal(during.status,200,during.text);
   assert.equal(JSON.parse(during.text).update_restore_marker,true);
+  assert.equal(JSON.parse(during.text).update_restore_marker_mode_ok,true);
+  // M-252: a marker the updater did not write as 0600 still holds the update window, so the snapshot reports it.
+  fs.chmodSync(path.join(home,'update-transaction.json'),0o644);
+  const loose=JSON.parse((await admin('/doctor/snapshot','doctor-srv-operator')).text);
+  assert.deepEqual([loose.update_restore_marker,loose.update_restore_marker_mode_ok],[true,false]);
+  fs.rmSync(path.join(home,'update-transaction.json'));
+  // M-070: a connection whose grant has expired is named by worker; a live one is not.
+  const asDb=new DatabaseSync(path.join(config,'as.sqlite'));
+  try {
+    asDb.exec('PRAGMA busy_timeout=5000');
+    asDb.prepare("INSERT INTO oidc(model,id,payload,created_at,expires_at) VALUES('Grant','g-old','{}',1,2)").run();
+    asDb.prepare("INSERT INTO connections(connection_id,worker,grant_id,client_id,redirect_uri,resource,scopes,created_at) VALUES('c-old','codex','g-old','cl','https://x.invalid/cb','sealed','dalan.read',1)").run();
+  } finally { asDb.close(); }
+  assert.deepEqual(JSON.parse((await admin('/doctor/snapshot','doctor-srv-operator')).text).expired_grants,['codex']);
   // P3: the call leaves the same admin_call line other admin routes write.
   const lines=fs.readFileSync(path.join(home,'.local','state','dot-bridge','requests.jsonl'),'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line));
   assert.ok(lines.some(row=>row.kind==='admin_call'&&row.route==='/doctor/snapshot'&&row.method==='GET'),'snapshot call is logged');
@@ -284,9 +304,9 @@ test('findings: stale plan, home drift, silent worker, clock and token expiry ca
     assert.match(rows[0].reason,/fixture/);
     assert.match(rows[0].remedy,/"fixture"/);
     assert.equal(getLayer(report,'w2_readiness').status,'blocked');
-    for(const id of ['clock','token_expiry']) {
+    for(const [id,reason] of [['clock','clock_not_observed'],['token_expiry','token_expiry_not_observed']]) {
       const row=allFindings(report).find(entry=>entry.id===id);
-      assert.deepEqual([row.status,row.reason],['unknown','not_observed_in_v1'],`${id} is not invented`);
+      assert.deepEqual([row.status,row.reason],['unknown',reason],`${id} is not invented when the snapshot does not report it`);
     }
     assertActionable(report,'worker');
   });
@@ -307,17 +327,22 @@ test('W6b-02: doctor reports sync markers and unsupported mounts; unobserved sto
     const home=getLayer(marked,'home_platform_service');
     assert.equal(home.facts.home_storage.supported,false);
     assert.match(home.facts.home_storage.sync_markers.join(' '),/Syncthing/);
-    const row=home.findings.find(entry=>entry.id==='home_storage_unsupported');
-    assert.deepEqual([row.status,row.actor,row.remedy],['blocked','owner','move the home to a local, unsynced disk']);
+    const rows=home.findings.filter(entry=>/storage|store/.test(entry.id));
+    assert.equal(rows.length,1,'M-327: one fact, one finding');
+    assert.deepEqual([rows[0].id,rows[0].status,rows[0].reason,rows[0].actor],['store_unsupported','blocked','storage_unsupported','owner']);
+    assert.match(rows[0].remedy,/move the home to a local, unsynced disk/);
+    assert.match(rows[0].detail,/Syncthing/);
     assert.equal(marked.first_blocking,'home_platform_service');
   });
   // Unknown storage is a finding that keeps the layer from being observed; it is never ok.
   const base={homeSelected:true,running:true,snapshot:goodSnapshot(),diskFree:10**12,diskFloor:1,resourceOrigin:null,hostReady:true,workers:[]};
   const unknown=buildDoctorLayers({...base,homeStorage:{fstype:'unknown',sync_markers:[],supported:'unknown'}}).layers[0];
   assert.equal(unknown.status,'unknown');
-  const row=unknown.findings.find(entry=>entry.id==='home_storage_not_observed');
-  assert.deepEqual([row.status,row.actor],['unknown','owner']);
-  assert.ok(row.remedy);
+  const storageRows=unknown.findings.filter(entry=>/storage|store/.test(entry.id));
+  assert.equal(storageRows.length,1,'M-327: unobserved storage is one finding');
+  const row=storageRows[0];
+  assert.deepEqual([row.id,row.status,row.actor],['store_unsupported','unknown','owner']);
+  assert.match(row.remedy,/Linux|by hand/);
   assert.equal(buildDoctorLayers({...base,homeStorage:{fstype:'local',sync_markers:[],supported:true}}).layers[0].status,'observed');
 });
 
@@ -354,4 +379,94 @@ test('W6b-33: store_unsupported names unsupported storage and a newer schema; un
     assert.equal(row.status==='ok',false);
     assert.equal(fs.existsSync(f.opened),false);
   });
+});
+
+// v3 line 801: clock, expired token and unresolved restore are reported with an actor and a remedy, and plain text shows the remedy.
+test('M-070/M-096/M-252/M-327: clock, expired grants, a wrong-mode restore marker; text doctor prints each fix',()=>{
+  const local={fstype:'local',sync_markers:[],supported:true};
+  const base={homeSelected:true,running:true,snapshot:goodSnapshot({clock:{status:'verified',reason:null},expired_grants:[]}),diskFree:10**12,diskFloor:1,
+    resourceOrigin:'https://doctor.invalid',hostReady:true,workers:[],homeStorage:local,serviceSchema:5,supportedSchema:5,cli:'dalan',homeArg:'HOME'};
+  const run=(snapshot={},facts={})=>buildDoctorLayers({...base,...facts,snapshot:{...base.snapshot,...snapshot}});
+  const find=(out,id)=>out.layers.flatMap(layer=>layer.findings.map(row=>({layer:layer.name,...row}))).filter(row=>row.id===id);
+  // M-070 clock: verified is ok; unverified and draining block the home layer with a remedy; absent or unrecognized is unknown.
+  const healthy=run();
+  assert.deepEqual(find(healthy,'clock').map(r=>r.status),['ok']);
+  assert.deepEqual(find(healthy,'token_expiry').map(r=>r.status),['ok']);
+  assert.equal(healthy.first_blocking,null);
+  const broken=run({clock:{status:'unverified',reason:'wall_below_high_water'}});
+  const [clock]=find(broken,'clock');
+  assert.deepEqual([clock.layer,clock.status,clock.reason,clock.actor,clock.detail],['home_platform_service','blocked','clock_unverified','owner','wall_below_high_water']);
+  assert.match(clock.remedy,/host clock/);
+  assert.match(clock.remedy,/pairing/);
+  assert.equal(broken.first_blocking,'home_platform_service');
+  assert.deepEqual(find(run({clock:{status:'draining',reason:'overdue_draining'}}),'clock').map(r=>[r.status,r.reason]),[['blocked','clock_draining']]);
+  for(const bad of [undefined,null,{status:'fine'},{status:'unverified',reason:'<b>not-for-doctor'}]) {
+    const [row]=find(run({clock:bad}),'clock');
+    if(bad?.status==='unverified') assert.deepEqual([row.status,row.detail],['blocked',undefined],'an unsafe reason is dropped, the fault is kept');
+    else { assert.deepEqual([row.status,row.reason],['unknown','clock_not_observed']); assert.ok(row.remedy.length>10); }
+  }
+  // M-070 expired tokens: each worker whose grant expired is a blocked identity finding naming the re-pairing step.
+  const expired=run({expired_grants:['fixture','Bad Name']});
+  const tokens=find(expired,'token_expiry');
+  assert.deepEqual(tokens.map(r=>[r.layer,r.status,r.reason]),[['origin_identity_role','blocked','worker_fixture_grant_expired']],'invalid names are dropped');
+  assert.match(tokens[0].remedy,/dalan connect start --worker fixture/);
+  assert.equal(expired.first_blocking,'origin_identity_role');
+  assert.deepEqual(find(run({expired_grants:undefined}),'token_expiry').map(r=>[r.status,r.reason]),[['unknown','token_expiry_not_observed']]);
+  // M-252: a present marker with the wrong mode is still an unresolved restore, with its own remedy.
+  const loose=run({update_restore_marker:true,update_restore_marker_mode_ok:false});
+  const [restore]=find(loose,'unresolved_restore');
+  assert.deepEqual([restore.status,restore.reason],['blocked','update_restore_marker_wrong_mode']);
+  assert.match(restore.remedy,/dalan service recover --home HOME/);
+  assert.equal(loose.layers[0].facts.update_restore_marker_mode_ok,false);
+  assert.deepEqual(find(run({update_restore_marker:true,update_restore_marker_mode_ok:true}),'unresolved_restore').map(r=>r.reason),['update_restore_marker_present']);
+  // M-327: unsupported storage is one finding.
+  const nfs=run({},{homeStorage:{fstype:'nfs',sync_markers:[],supported:false},homeStorageReason:'/h is on NFS storage'});
+  assert.deepEqual(nfs.layers[0].findings.filter(r=>/storage|store/.test(r.id)).map(r=>[r.id,r.reason,r.detail]),[['store_unsupported','storage_unsupported','/h is on NFS storage']]);
+  // M-096: text doctor prints the actor and remedy under every finding that is not ok, blocked or unknown.
+  const text=formatDoctorLayers(run({clock:{status:'unverified',reason:'x'},expired_grants:['fixture']},{homeStorage:{fstype:'unknown',sync_markers:[],supported:'unknown'}}));
+  for(const remedy of [clock.remedy,tokens[0].remedy]) assert.ok(text.includes(`    fix (owner): ${remedy}`),`missing fix line for ${remedy}`);
+  assert.ok(text.some(line=>/^ {4}fix \(owner\): .*(Linux|by hand)/.test(line)),'an unknown finding also prints its fix');
+  assert.equal(formatDoctorLayers(healthy).some(line=>line.includes('fix (')),false,'ok findings print no fix');
+});
+
+// M-290: the newer-schema refusal must not recommend an in-place restore the witness check would refuse.
+test('schema refusal fix witness-checks the copy before recommending restore',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'d-schema-fix-'));
+  const witness=path.join(dir,'witness');
+  const prior=process.env.DALAN_WITNESS_DIR; process.env.DALAN_WITNESS_DIR=witness;
+  t.after(()=>{ if(prior===undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR=prior; fs.rmSync(dir,{recursive:true,force:true}); });
+  const make=(file,schema,rows)=>{ const db=new DatabaseSync(file);
+    db.exec(`CREATE TABLE assignments (request_id TEXT, payload_hash TEXT, created_at TEXT, cancelled_at TEXT); PRAGMA user_version=${schema};`);
+    for(const id of rows) db.prepare('INSERT INTO assignments VALUES (?,?,?,NULL)').run(id,'h','2026-01-01T00:00:00Z');
+    db.close(); };
+  const live=path.join(dir,'bridge.db'), copy=path.join(dir,'bridge.db.backup-20260101T000000Z.bak');
+  make(copy,1,['a']); make(live,2,['a','b']); // work committed after the copy
+  writeWitness(witness,homeIdOf(live),{kind:'backup',state:historyState(copy),issuer:null,copy:path.basename(copy)});
+  const refused=schemaRefusalFix(live,1);
+  assert.doesNotMatch(refused,new RegExp('dalan restore '+copy.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'`'),'must not recommend a restore the witness refuses');
+  assert.match(refused,/--archive/); assert.match(refused,/install the Dalan version/);
+  // Same history in live and copy: the witness passes, so the copy is recommended.
+  fs.rmSync(live); make(live,2,['a']);
+  assert.match(schemaRefusalFix(live,1),/dalan restore .*bridge\.db\.backup-20260101T000000Z\.bak/);
+});
+
+// R-132: a home's issuer key lives in <home>/.config/dalan, not above the home, so a copy witnessed under that issuer is still recommended.
+test('schema refusal fix reads the issuer key from the home config folder',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'d-schema-fix-home-'));
+  const witness=path.join(dir,'witness');
+  const prior=process.env.DALAN_WITNESS_DIR; process.env.DALAN_WITNESS_DIR=witness;
+  t.after(()=>{ if(prior===undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR=prior; fs.rmSync(dir,{recursive:true,force:true}); });
+  const home=path.join(dir,'home'), data=path.join(home,'.local/share/dalan'), config=path.join(home,'.config/dalan');
+  fs.mkdirSync(data,{recursive:true}); fs.mkdirSync(config,{recursive:true});
+  fs.writeFileSync(path.join(config,'as-jwks.json'),JSON.stringify({signing_kid:'kid-1'}));
+  const make=(file,schema)=>{ const db=new DatabaseSync(file);
+    db.exec(`CREATE TABLE assignments (request_id TEXT, payload_hash TEXT, created_at TEXT, cancelled_at TEXT); PRAGMA user_version=${schema};`);
+    db.prepare('INSERT INTO assignments VALUES (?,?,?,NULL)').run('a','h','2026-01-01T00:00:00Z');
+    db.close(); };
+  const live=path.join(data,'bridge.db'), copy=path.join(data,'bridge.db.backup-20260101T000000Z.bak');
+  make(copy,1); make(live,2);
+  writeWitness(witness,homeIdOf(live),{kind:'backup',state:historyState(copy),issuer:'kid-1',copy:path.basename(copy)});
+  const fix=schemaRefusalFix(live,1);
+  assert.match(fix,/^Fix: stop the service, then run `dalan restore .*bridge\.db\.backup-20260101T000000Z\.bak`/);
+  assert.doesNotMatch(fix,/no copy this Dalan can open/);
 });

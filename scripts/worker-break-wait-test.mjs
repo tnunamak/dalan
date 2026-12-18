@@ -49,7 +49,7 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
     },
     safeRequesterAdvice,
     refuse: (message, details) => Object.assign(new Error(message), details),
-    readRowOrThrow: async () => row(index), resultText: async () => 'synthetic result', trackBuild: () => {},
+    readRowOrThrow: async () => row(index), resultText: async () => 'synthetic result', takeIn: async () => null, trackBuild: () => {},
   });
   const say=async (channel,text)=>{
     seen.push([channel,text]);
@@ -151,7 +151,7 @@ for (const active of [true, 'absent', null]) {
     assert.notEqual(store.admissionAnswer('dot','read-only','normal').worker_state,'break');
     const legacyOpen=store.db.prepare('SELECT id FROM worker_breaks WHERE until IS NULL').get();
     assert.equal(legacyOpen,undefined,'older bridge query cannot mistake the sibling hold for a primary hold');
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,88);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,89);
     store.setBreak('primary new hold');
     store.recordWorkerCall('secondary-fixture','list_pending','lark');
     assert.equal(store.holdingBreak('lark'),null);
@@ -221,7 +221,7 @@ const withdrawalHelpers=source.slice(withdrawalAt,withdrawalEnd);
   let marker=null,backendCancels=0,logs=[];
   const run=new Function('seams',`
     const {readSession,lockSession,cancellationFile,writeJsonPrivate,readJsonPrivate,
-      currentTurn,fs,log,publishPending,readRowOrThrow,resultText,trackBuild,call,sleep,parsePrompt}=seams;
+      currentTurn,fs,log,publishPending,readRowOrThrow,resultTextWithAdvice,terminalEventId,trackBuild,call,sleep,parsePrompt}=seams;
     const CANCEL_BUDGET_MS=1000, CANCEL_GRACE_MS=2000, CONTINUE_PROMPT='Continue', WORKER='dot';
     const isContinuation = text => text.trim().replace(/\s+/g, ' ') === CONTINUE_PROMPT;
     ${withdrawalHelpers}
@@ -233,7 +233,7 @@ const withdrawalHelpers=source.slice(withdrawalAt,withdrawalEnd);
     currentTurn:(s,ctl)=>s.ctl===ctl,fs:{rmSync(){marker=null;}},log:msg=>logs.push(msg),
     publishPending(s,ctl){saved.pending=s.pending=ctl.pending;saved.completed=s.completed;saved.cancelledRid=s.cancelledRid;},
     readRowOrThrow:async rid=>{assert.equal(rid,'live');return {status:'finished',report:{receipt_id:'finished-row'}};},
-    resultText:async ()=>'completed before the stop',trackBuild(){},
+    resultTextWithAdvice:async ()=>'completed before the stop',terminalEventId:row=>row.report?.receipt_id??null,trackBuild(){},
     call:async()=>{backendCancels++;throw new Error('do not cancel a terminal job');},sleep:()=>new Promise(()=>{}),
   });
   await run.cancelYieldedSession(state,'live');

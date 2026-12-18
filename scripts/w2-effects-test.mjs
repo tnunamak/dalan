@@ -25,6 +25,64 @@ function ledger(t,{gates={check:()=>null},ready=()=>T0,root=id=>id}={}) {
   return {db,effects,state,tx,reserve};
 }
 
+test('M-153: rebuilding a pre-retired w2_effects leaves child foreign keys pointing at w2_effects', t => {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  db.exec(`PRAGMA foreign_keys=ON;
+    CREATE TABLE w2_bindings(binding_id TEXT PRIMARY KEY);
+    INSERT INTO w2_bindings VALUES('b1');
+    CREATE TABLE w2_effects(
+      effect_key TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
+      event_id TEXT NOT NULL, action_kind TEXT NOT NULL, binding_id TEXT NOT NULL REFERENCES w2_bindings(binding_id),
+      generation INTEGER NOT NULL, body_digest TEXT NOT NULL, root_ref TEXT NOT NULL, caller TEXT NOT NULL,
+      installation_id TEXT, incarnation INTEGER, session_id TEXT, stop_generation TEXT, cost INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('reserved','sending','used')), reason TEXT, ready_ms INTEGER NOT NULL,
+      expires_ms INTEGER NOT NULL, reserved_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, expiry_noted_ms INTEGER,
+      UNIQUE(owner_ref,request_id,revision,event_id,action_kind));
+    INSERT INTO w2_effects VALUES('eff1','o','job-1',0,'ev-1','continue','b1',1,'d','job-1','receiver',NULL,NULL,NULL,NULL,1,'reserved',NULL,0,1,0,0,NULL);
+    CREATE TABLE child_refs(effect_key TEXT NOT NULL REFERENCES w2_effects(effect_key));
+    INSERT INTO child_refs VALUES('eff1');`);
+  migrateW2Effects(db);
+  assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys,1,'foreign_keys restored after rebuild');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+  const tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r=>r.name);
+  for(const name of tables)
+    for(const fk of db.prepare(`SELECT "table" AS target FROM pragma_foreign_key_list(?)`).all(name))
+      assert.ok(tables.includes(fk.target),`${name} foreign key names missing table ${fk.target}`);
+  assert.equal(db.prepare('SELECT count(*) n FROM child_refs').get().n,1,'child row preserved');
+  db.prepare("INSERT INTO child_refs VALUES('eff1')").run();
+  db.prepare("UPDATE w2_effects SET state='retired' WHERE effect_key='eff1'").run();
+});
+
+
+test('R-188: a pre-retired w2_effects with populated w2_attempts rebuilds inside the migration transaction and commits', t => {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  db.exec(`PRAGMA foreign_keys=ON;
+    CREATE TABLE w2_bindings(binding_id TEXT PRIMARY KEY);
+    INSERT INTO w2_bindings VALUES('b1');
+    CREATE TABLE w2_effects(
+      effect_key TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
+      event_id TEXT NOT NULL, action_kind TEXT NOT NULL, binding_id TEXT NOT NULL REFERENCES w2_bindings(binding_id),
+      generation INTEGER NOT NULL, body_digest TEXT NOT NULL, root_ref TEXT NOT NULL, caller TEXT NOT NULL,
+      installation_id TEXT, incarnation INTEGER, session_id TEXT, stop_generation TEXT, cost INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('reserved','sending','used')), reason TEXT, ready_ms INTEGER NOT NULL,
+      expires_ms INTEGER NOT NULL, reserved_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, expiry_noted_ms INTEGER,
+      UNIQUE(owner_ref,request_id,revision,event_id,action_kind));
+    INSERT INTO w2_effects VALUES('eff1','o','job-1',0,'ev-1','continue','b1',1,'d','job-1','receiver',NULL,NULL,NULL,NULL,1,'reserved',NULL,0,1,0,0,NULL);
+    CREATE TABLE w2_attempts(effect_key TEXT NOT NULL REFERENCES w2_effects(effect_key), n INTEGER NOT NULL CHECK(n>=1), binding_id TEXT NOT NULL,
+      started_ms INTEGER NOT NULL, PRIMARY KEY(effect_key,n));
+    INSERT INTO w2_attempts VALUES('eff1',1,'b1',0);`);
+  // Store.migrate runs every step inside one transaction with foreign keys on; the deferred child-key debt of the rebuild must be paid by COMMIT.
+  db.exec('BEGIN IMMEDIATE');
+  migrateW2Effects(db);
+  db.exec('COMMIT');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_attempts').get().n,1,'child row preserved');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,1,'parent row preserved');
+  assert.deepEqual(db.prepare('SELECT "table" target FROM pragma_foreign_key_list(\'w2_attempts\')').all().map(r=>r.target),['w2_effects']);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name IN ('w2_effects_hold','w2_effects_new')").get(),undefined,'no scratch table left');
+  assert.throws(()=>db.prepare("INSERT INTO w2_attempts VALUES('missing',1,'b1',0)").run(),/FOREIGN KEY/);
+});
+
 test('no binding is no write; a disabled binding is the same (default zero)', t => {
   const {db,effects,tx}=ledger(t);
   const r=tx(()=>effects.reserve({owner:'o',requestId:'job-x',eventId:'ev-x',kind:'continue',route:'resume:claude:none',caller:'receiver',bodyDigest:digest('b'),cost:1}));
@@ -187,7 +245,8 @@ test('real gates: policy, installation and incarnation refuse continuation with 
   assert.equal(cont(good).reason,'inbox_only:quiet_hours');
   assert.equal(attn().reason,'inbox_only:quiet_hours','attention honours quiet hours');
   // re-pair fences the unaccepted reservation and keeps a sending one counted as uncertain
-  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',now:WALL}));
+  // a reseal changes only the fields it names (R-166), so clearing quiet hours must say so
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',quiet:[],now:WALL}));
   const sending=cont(good); effects.markSending(sending.effectKey);
   const second=cont(good); assert.equal(second.state,'reserved');
   db.prepare('UPDATE w2_effects SET installation_id=?,incarnation=1 WHERE effect_key IN (?,?,?)').run(pair.installationId,ok.effectKey,sending.effectKey,second.effectKey);
@@ -293,7 +352,7 @@ test('an attention alert never shows host_accepted or turn_started: only a conti
 
 test('a job sealed native_followed never gets a receiver continuation, on any binding (v3:356, W2a-26)', t => {
   const {db,reserve}=ledger(t);
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, owner_hash TEXT)');
   migrateW2ReturnJournal(db);
   for(const id of ['job-native','job-plain']) db.prepare('INSERT INTO assignments(request_id) VALUES(?)').run(id);
   db.prepare("INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds,mode) VALUES('job-native',3600,3600,'native_followed')").run();
@@ -344,4 +403,25 @@ test('one clock rule: gates judge wall time, the ledger clock judges the effect,
   // A fence stamps ledger time, so the caller must name it: no silent
   // fall-back to the wall clock (Date.now) when it is omitted.
   assert.throws(()=>tx(()=>w2EffectFence(db,{installationId:'inst-1',incarnation:1})),/w2_ledger_time_required/);
+});
+
+test('a route starts at most ROUTE_RETRIES_PER_WINDOW retries in the window, even when all were scheduled together (M-083)', t => {
+  const {db,effects,state,tx,reserve}=ledger(t);
+  const keys=[];
+  for(let job=1;job<=4;job++) {
+    const r=reserve({job}); assert.equal(r.state,'reserved'); keys.push(r.effectKey);
+    assert.equal(effects.markSending(r.effectKey),true);
+    assert.equal(effects.transition(r.effectKey,'sending','rejected_before_accept','preaccept_rejected:host'),true);
+  }
+  // Each schedule sees zero started retries, so all four retries are scheduled together.
+  for(const key of keys) assert.equal(tx(()=>effects.retry(key)).ok,true);
+  state.now+=5000; // the retry backoff
+  const fences=keys.map((key,i)=>reserve({job:i+1,fenced:true}).fence);
+  for(let i=0;i<3;i++) assert.equal(effects.markSending(keys[i],{fence:fences[i]}),true);
+  assert.equal(effects.markSending(keys[3],{fence:fences[3]}),false,'the fourth retry start in the window is refused');
+  // R-075: the refused start is a typed held disposition, not a row left reserved and still counted against the budgets.
+  assert.deepEqual([effects.get(keys[3]).state,effects.get(keys[3]).reason],['held','inbox_only:retry_route_limit']);
+  assert.equal(effects.get(keys[3]).next_attempt_ms,null);
+  assert.equal(effects.markSending(keys[3],{fence:fences[3]}),false,'a held row never starts');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_attempts WHERE n>=2').get().n,3);
 });

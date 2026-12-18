@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ROUTE_NAMESPACE } from '../qualification/publication-routes.mjs';
 
 export const PUBLISHER_CREDENTIAL_DIR = 'publisher-gh';
 export const PUBLISHER_ATTESTATION = 'publisher.json';
@@ -20,6 +21,51 @@ export const publisherCredentialDir = grantFile => path.join(path.dirname(grantF
 export const publisherAttestationFile = grantFile => path.join(path.dirname(grantFile), PUBLISHER_ATTESTATION);
 
 const ownerOnly = (stat, mode) => typeof process.getuid === 'function' && stat.uid === process.getuid() && (stat.mode & 0o777) === mode;
+
+// Amendment 4 item 3: every listed field, with its type, and the reserved namespace bound to the route's. Unknown keys are
+// refused, so a credential secret (token, secret, password, ...) can never ride in the attestation; commit_email is the one
+// documented optional field (publisherCommitIdentity below). Returns the name of the first field that fails (never its value), or null.
+export const PUBLISHER_ATTESTATION_FIELDS = ['schema', 'service', 'custody', 'principal', 'credential_kind', 'credential_id', 'generation', 'repositories', 'permissions', 'reserved_namespace', 'commit_email'];
+export function attestationProblem(attestation) {
+  if (!attestation || typeof attestation !== 'object' || Array.isArray(attestation)) return 'publisher.json (not an object)';
+  const word = value => typeof value === 'string' && value.trim() !== '';
+  const unknown = Object.keys(attestation).find(key => !PUBLISHER_ATTESTATION_FIELDS.includes(key));
+  // A key is named only when it reads as a short field name; anything else (a token pasted as a key) is never echoed.
+  if (unknown !== undefined) return /^[a-z][a-z0-9_]{0,31}$/.test(unknown) ? 'unknown field ' + JSON.stringify(unknown) : 'unknown field';
+  const permissions = attestation.permissions;
+  const permissionsOk = (Array.isArray(permissions) && permissions.length > 0 && permissions.every(word)) ||
+    (permissions !== null && typeof permissions === 'object' && !Array.isArray(permissions) && Object.keys(permissions).length > 0 && Object.values(permissions).every(word));
+  const checks = [
+    ['schema', attestation.schema === PUBLISHER_ATTESTATION_SCHEMA], ['service', word(attestation.service)], ['custody', word(attestation.custody)],
+    ['principal', word(attestation.principal)], ['credential_kind', word(attestation.credential_kind)],
+    ['credential_id', typeof attestation.credential_id === 'string' && /^sha256:[a-f0-9]{16}$/.test(attestation.credential_id)],
+    ['generation', Number.isSafeInteger(attestation.generation) && attestation.generation >= 1],
+    ['repositories', Array.isArray(attestation.repositories) && attestation.repositories.length > 0 && attestation.repositories.every(repo => typeof repo === 'string' && repoName.test(repo))],
+    ['permissions', permissionsOk], ['reserved_namespace', attestation.reserved_namespace === ROUTE_NAMESPACE]];
+  return checks.find(([, ok]) => !ok)?.[0] ?? null;
+}
+
+// For a refusal that says what is wrong with a publisher.json that is there: the failing field, or what is wrong with the file itself
+// (not a regular file, too large, not JSON, unreadable, not owner-only 0600). Null only when the file is absent (the credential is
+// simply not installed, which is a different refusal) or it is valid.
+export function publisherAttestationProblem(grantFile) {
+  if (typeof grantFile !== 'string' || !path.isAbsolute(grantFile)) return null;
+  const file = publisherAttestationFile(grantFile);
+  let stat, attestation;
+  try { stat = fs.lstatSync(file); }
+  catch (error) { return error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? null : 'publisher.json (unreadable)'; }
+  if (!stat.isFile()) return 'publisher.json (not a regular file)';
+  if (stat.size > 16 * 1024) return 'publisher.json (larger than 16 KiB)';
+  try { attestation = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    return error instanceof SyntaxError ? 'publisher.json (not valid JSON)' : 'publisher.json (unreadable)';
+  }
+  const problem = attestationProblem(attestation);
+  if (problem) return problem;
+  if (!ownerOnly(stat, 0o600)) return 'publisher.json (not owner-only, mode 0600)';
+  return null;
+}
 
 // Returns {dir, attestation, covers(repo)}, or null when the credential is not installed in single custody: the folder must be a
 // real owner-only directory (0700) holding an owner-only hosts.yml (0600) that itself holds the token (gh can otherwise keep it in the
@@ -34,10 +80,7 @@ export function readPublisherCredential(grantFile) {
     const file = publisherAttestationFile(grantFile), stat = fs.lstatSync(file);
     if (!stat.isFile() || !ownerOnly(stat, 0o600) || stat.size > 16 * 1024) return null;
     const attestation = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (attestation?.schema !== PUBLISHER_ATTESTATION_SCHEMA || typeof attestation.principal !== 'string' || !attestation.principal ||
-        typeof attestation.credential_id !== 'string' || !/^sha256:[a-f0-9]{16}$/.test(attestation.credential_id) ||
-        !Number.isSafeInteger(attestation.generation) || attestation.generation < 1 ||
-        !Array.isArray(attestation.repositories) || !attestation.repositories.length || !attestation.repositories.every(repo => typeof repo === 'string' && repoName.test(repo))) return null;
+    if (attestationProblem(attestation)) return null;
     const covered = new Set(attestation.repositories.map(repo => repo.toLowerCase()));
     return { dir, attestation, covers: repo => typeof repo === 'string' && covered.has(repo.toLowerCase()) };
   } catch { return null; }

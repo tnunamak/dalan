@@ -36,11 +36,12 @@ test('ExchangeKeepsOneExactSeatAndOpportunity', () => {
   expect(x.exchange.offer({...x.finish,epoch:2}),'unreleased');
   expect(x.exchange.offer(x.finish),'offered');
   expect(x.exchange.offer(x.finish),'offered');
-  x.time.sample(sample(29_999));
-  expect(x.exchange.attempt(x.opts),'too-early');
-  x.time.sample(sample(30_000));
+  // M-325: a normal finish is ready at acceptedAt, with no 30 s delay.
+  assert.equal(x.exchange.observe()[0].readyAt,x.finish.acceptedAt);
   for(const unsafe of [{fixtureExecutor:false},{fixtureWaiter:false},{freshIntent:false},{fact:{...f,seat:'s2'}}]) {
-    expect(x.exchange.attempt({...x.opts,...unsafe}),'continuity-unverified');
+    const refused=x.exchange.attempt({...x.opts,...unsafe});
+    expect(refused,'continuity-unverified');
+    assert.equal(refused.zero,'continuity_unverified','M-413: refusal carries a typed zero');
   }
   const before=x.allocate.observe().domains[0].commits;
   assert.equal(before,1);
@@ -51,6 +52,18 @@ test('ExchangeKeepsOneExactSeatAndOpportunity', () => {
   assert.equal(work.take.id,'new-priority');
   assert.equal(work.take.seat,f.seat);
   assert.deepEqual(x.exchange.attempt(x.opts),work);
+  // M-413: a replay of the stored take is identified by receipt + identity, so a caller that lost the reply learns
+  // what was taken. R-050 (v3:214): once the continuity flags changed it is a typed-zero readback, not a live grant.
+  const replayed=x.exchange.attempt({...x.opts,fixtureExecutor:false,fixtureWaiter:false,freshIntent:false,
+    fact:{...f,authorized:false,qualified:false,configGeneration:99}});
+  expect(replayed,'replayed');
+  assert.equal(replayed.zero,'replayed');
+  assert.equal(replayed.live,false);
+  assert.equal(replayed.reason,'continuity-changed');
+  assert.deepEqual(replayed.take,work.take);
+  const wrongIdentity=x.exchange.attempt({...x.opts,fact:{...f,seat:'s2'}});
+  expect(wrongIdentity,'continuity-unverified');
+  assert.equal(wrongIdentity.zero,'continuity_unverified');
   assert.equal(x.allocate.observe().domains[0].commits,before+1);
   x.store.close();
   const y=fixtures();
@@ -67,7 +80,9 @@ test('ExchangeCannotReallocateHeldWork', () => {
   x.time.sample(sample(31_000));
   expect(x.release('fixture-stop-unknown'),'uncertain');
   expect(x.exchange.offer(x.finish),'unreleased');
-  expect(x.exchange.attempt(x.opts),'no-offer');
+  const noOffer=x.exchange.attempt(x.opts);
+  expect(noOffer,'no-offer');
+  assert.equal(noOffer.zero,'no_offer','M-413: refusal carries a typed zero');
   const old=x.exchange.resume({fact:f,id:x.old.id,epoch:x.old.epoch});
   expect(old,'resumed'); assert.equal(old.id,x.old.id);
   assert.equal(x.allocate.observe().domains[0].commits,1);
@@ -77,4 +92,30 @@ test('ExchangeCannotReallocateHeldWork', () => {
   expect(x.exchange.attempt(x.opts),'exchanged');
   assert.equal(x.allocate.observe().domains[0].commits,2);
   x.store.close();
+});
+
+// M-168: an exchange bound to the released seat's profile does not count a grant in another domain.
+test('ExchangeProfileBindsGrantDomain', async () => {
+  const {DatabaseSync}=await import('node:sqlite');
+  const {W1Exchanges,migrateW1Exchanges,finishKey}=await import('../src/w1-exchange-ledger.mjs');
+  const {w1Domain}=await import('../src/w1-chooser.mjs');
+  const db=new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY,target_worker TEXT,execution TEXT,required_capabilities TEXT);
+    INSERT INTO assignments VALUES('host-job','dot','host',NULL),('container-job','dot','container',NULL);`);
+  migrateW1Exchanges(db);
+  const ledger=new W1Exchanges(db,()=>1_000_000);
+  const hostProfile=w1Domain({target_worker:'dot',execution:'host',required_capabilities:null}).key;
+  const row=ledger.open({requestId:'finished-host',claimId:'c1',epoch:1,worker:'dot',subject:'s',profile:hostProfile});
+  assert.equal(row.profile,hostProfile);
+  // R-043: a grant in another domain is an ordinary poll; the exchange stays open for a grant in its own domain.
+  assert.equal(ledger.dispose(finishKey('finished-host','c1',1),'granted','container-job'),false);
+  const after=ledger.get(row.finish_key);
+  assert.equal(after.disposition,null);
+  assert.equal(after.taken_request_id,null);
+  assert.equal(ledger.mayGrant(after),true);
+  const row2=ledger.open({requestId:'finished-host-2',claimId:'c2',epoch:1,worker:'dot',subject:'s',profile:hostProfile});
+  assert.equal(ledger.dispose(row2.finish_key,'granted','host-job'),true);
+  assert.equal(ledger.get(row2.finish_key).disposition,'granted');
+  assert.equal(ledger.get(row2.finish_key).taken_request_id,'host-job');
+  db.close();
 });

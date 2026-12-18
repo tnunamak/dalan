@@ -59,4 +59,12 @@ try {
   assert.equal(responses.length, 1, 'after one retry the open question is held');
   assert.equal(notices.length, previousNotices + 1);
   assert.equal(readJournal(journalPath(path.join(stateDir, 'answers'), rid, question.question_id), rid, question.question_id), null);
+  // M-431: bridge expires_at is compared with bridge time, not the requester clock.
+  const bridgeNow = Date.now();
+  const parked = expires => ({ question_id: 'parked-skew', park: { state: 'parked', expires_at: new Date(expires).toISOString() } });
+  const queued = bridge_time => ({ status: 'queued', bridge_time: new Date(bridge_time).toISOString() });
+  assert.equal(liveClaimQuestions(queued(bridgeNow + 3_600_000), [parked(bridgeNow + 1_800_000)]).length, 0,
+    'requester clock behind bridge must not offer a question already expired on the bridge');
+  assert.equal(liveClaimQuestions(queued(bridgeNow - 3_600_000), [parked(bridgeNow - 1_800_000)]).length, 1,
+    'requester clock ahead of bridge must not hide a question still live on the bridge');
 } finally { await rm(stateDir, { recursive: true, force: true }); }

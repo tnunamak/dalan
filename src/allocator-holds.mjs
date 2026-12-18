@@ -52,6 +52,10 @@ export const allocatorHoldMethods={
 
   // ---- holds ----
   holdDeadlinePassed(hold) {
+    // M-351: expire only when the trusted lower bound reaches the cutoff; wall/monotonic time at the cutoff
+    // is within clock uncertainty of it and does not prove the cutoff passed.
+    const lower=this.assessClock().lower_ms;
+    if(lower!==null) return lower>=hold.until_wall_ms;
     if(this.leaseBootId&&hold.boot_id===this.leaseBootId&&Number.isFinite(hold.until_monotonic_ms)) return this.monotonicNow()>=hold.until_monotonic_ms;
     return this.nowMs()>=hold.until_wall_ms;
   },
@@ -63,17 +67,36 @@ export const allocatorHoldMethods={
   },
   recordAllocatorHold({pool,realm,capability,issuer,authority,until,provenance='verified'}) { return this.transaction(()=>{
     text(pool,'pool');text(realm,'realm');text(capability,'capability');text(issuer,'issuer');text(authority,'authority');
+    // A worker's realm is its own name (allocatorKey), so a realm naming no configured worker can never match a
+    // grant path and would sit unenforced; refuse it here instead of recording a hold that does nothing.
+    if(this.workers?.workers&&!this.workers.workers.has(realm))
+      throw typed('hold_realm_unknown',{message:`Realm "${realm}" names no configured worker, so this hold would never be enforced; record it under a configured worker's name or configure that worker first.`,pool,realm,capability});
+    // The pool is the worker too (allocatorKey), so a pool that differs from the realm never matches a grant either.
+    if(pool!==realm)
+      throw typed('hold_pool_unknown',{message:`Pool "${pool}" differs from realm "${realm}", and a worker's pool is its own name, so this hold would never be enforced; record it with the pool equal to the worker's name.`,pool,realm,capability});
     if(!HOLD_PROVENANCE.has(provenance)) throw Object.assign(new Error('invalid provenance'),{code:'invalid_hold'});
     const untilMs=Date.parse(until);
     if(!Number.isFinite(untilMs)) throw Object.assign(new Error('until must be an RFC 3339 time'),{code:'invalid_hold'});
-    this.assertTrustedClock();
-    const now=this.nowMs();
-    if(!(untilMs>now)) throw Object.assign(new Error('until must be in the future'),{code:'invalid_hold'});
+    // M-353(b): persist the hold even on an untrusted clock; expiry (liveAllocatorHolds/expireAllocatorHolds)
+    // and clearing (clearAllocatorHold) stay frozen until the clock is verified again. On an untrusted clock
+    // the future check uses the trusted lower bound, not the untrusted wall time.
+    const clock=this.assessClock(), now=this.nowMs();
+    const reference=clock.verified?now:(clock.lower_ms??now);
+    if(!(untilMs>reference)) throw Object.assign(new Error('until must be in the future'),{code:'invalid_hold'});
     // Retire a hold whose deadline already passed so the one-open index does not block its successor.
     this.expireAllocatorHolds();
-    if(this.liveAllocatorHolds().some(h=>h.pool===pool&&h.realm===realm&&h.capability===capability))
-      throw typed('allocator_hold_exists',{message:'A hold is already open for this pool, realm and capability.',pool,realm,capability});
+    const existing=this.liveAllocatorHolds().find(h=>h.pool===pool&&h.realm===realm&&h.capability===capability);
     const boot=this.leaseBootId??null;
+    if(existing) {
+      // M-353(a): a verified hold upgrades an open unknown hold on the same key (only the unknown hold's
+      // issuer could clear it, so it must not block the verified one); anything else still conflicts.
+      if(!(provenance==='verified'&&existing.provenance==='unknown'))
+        throw typed('allocator_hold_exists',{message:'A hold is already open for this pool, realm and capability.',pool,realm,capability});
+      // Replace, not rewrite: a hold row keeps its scope/deadline (w1-store-witness trigger), so the unknown
+      // hold is closed as superseded and the verified hold is inserted below as its successor.
+      this.db.prepare('UPDATE w1_holds SET cleared_at=?,cleared_by=? WHERE id=?')
+        .run(this.stamp(),`superseded-by-verified:${issuer}/${authority}`,existing.id);
+    }
     const {lastInsertRowid}=this.db.prepare(`INSERT INTO w1_holds(pool,realm,capability,issuer,authority,since,until,until_wall_ms,boot_id,until_monotonic_ms,provenance)
       VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(pool,realm,capability,issuer,authority,this.stamp(),new Date(untilMs).toISOString(),untilMs,boot,
       boot?this.monotonicDeadlineFor(untilMs):null,provenance);
@@ -101,10 +124,12 @@ export const allocatorHoldMethods={
     return done;
   },
   // The one gate every allocator path calls. A verified hold refuses its own (pool, realm, capability) only.
-  // An unknown-provenance hold suppresses automatic exchange for that route, not an ordinary poll or grant.
+  // An unknown-provenance hold suppresses automatic exchange for that route, not an ordinary poll or grant. Both automatic
+  // exchanges, the finish exchange and the poll exchange (src/server.mjs runHandoff, handOffOnPoll), are bridge-run
+  // claims on the 'handoff' path, and nothing else claims on it, so 'handoff' is an exchange path here.
   allocatorHoldFor(pool,realm,capability,path='claim') {
     return this.liveAllocatorHolds().find(h=>h.pool===pool&&h.realm===realm&&h.capability===capability&&
-      (h.provenance==='verified'||path==='exchange'))??null;
+      (h.provenance==='verified'||path==='exchange'||path==='handoff'))??null;
   },
   assertNoAllocatorHold(pool,realm,capability,path='claim') {
     if(!HOLD_PATHS.has(path)) throw new Error(`unknown allocator path ${path}`);
@@ -113,7 +138,7 @@ export const allocatorHoldMethods={
       pool,realm,capability,until:hold.until,hold_id:hold.id,path});
   },
   // W1 v3-silent: the product has no provider-realm field on a worker profile, so the realm is the worker's
-  // own name and the capability is the job's execution kind. A hold can be recorded under any other names.
+  // own name and the capability is the job's execution kind. recordAllocatorHold refuses a realm naming no configured worker.
   allocatorKey(worker,execution) { return {pool:worker,realm:worker,capability:execution??'none'}; },
   // Grant gate for one job: the clock first (refuse new rights on an untrusted clock), then the typed hold.
   assertAllocatorGrant(worker,execution,path='claim') {
@@ -121,10 +146,13 @@ export const allocatorHoldMethods={
     const {pool,realm,capability}=this.allocatorKey(worker,execution);
     this.assertNoAllocatorHold(pool,realm,capability,path);
   },
+  // recordAllocatorHold now refuses a pool that differs from the realm. A row recorded by an earlier release can still
+  // differ; it never matches allocatorKey, so status keeps showing it as 'unenforced', not 'active'.
   allocatorStatus() {
     const clock=this.assessClock();
     const holds=this.openAllocatorHolds().map(h=>({id:h.id,pool:h.pool,realm:h.realm,capability:h.capability,issuer:h.issuer,authority:h.authority,
-      since:h.since,until:h.until,provenance:h.provenance,state:clock.releasable&&this.holdDeadlinePassed(h)?'elapsed':'active'}));
+      since:h.since,until:h.until,provenance:h.provenance,state:clock.releasable&&this.holdDeadlinePassed(h)?'elapsed':h.realm!==h.pool?'unenforced':'active',
+      ...(h.realm!==h.pool?{unenforced_reason:'pool_realm_mismatch: a worker\'s pool and realm are both its own name, so a hold whose pool differs from its realm matches no grant path'}:{})}));
     return {allocator_holds:holds,clock:{state:clock.verified?'trusted':clock.state==='draining'?'draining':'clock_unverified',
       ...(clock.verified?{}:{reason:clock.state==='draining'?'overdue_draining':clock.reason}),
       lower:clock.lower_ms===null?null:new Date(clock.lower_ms).toISOString(),source:'settlement.clock'}};

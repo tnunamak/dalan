@@ -209,21 +209,35 @@ const BLOCKER_LIKE=['%BLOCKED:%','%QUESTION:%'];
  * The requests whose inbox state may have changed since `sinceMs`: finished, cancelled, or got a progress note in the window,
  * plus every open request with a blocker note (a question has no age limit) and every held wake. A start-of-session inbox
  * reads these instead of every receipt on the host (v3 R7: "The safe default is inbox only"). Newest first, bounded.
- * `more` says older ones exist beyond the bound.
+ * `more` says older ones exist beyond the bound. Open questions have no age limit and sit outside the caller's `limit`, but
+ * they are bounded too: at most RECENT_INBOX_ID_LIMIT of them, oldest first, and `more_questions` (also folded into `more`)
+ * says newer ones were cut; they surface as the older ones are answered, so no question starves behind newer arrivals.
  */
 export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT}) {
   if(!Number.isFinite(sinceMs))throw new Error('since must be a time in milliseconds');
   const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),RECENT_INBOX_ID_LIMIT);
   const hasPolicy=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get();
-  const rows=db.prepare(`SELECT request_id,max(at) at FROM (
-      SELECT request_id,created_at at FROM reports WHERE created_at>=?1
-      UNION ALL SELECT request_id,cancelled_at FROM assignments WHERE cancelled_at>=?1
-      UNION ALL SELECT request_id,created_at FROM progress WHERE created_at>=?1
-      UNION ALL SELECT a.request_id,a.created_at FROM assignments a WHERE a.status NOT IN ('finished','cancelled')
+  // Open questions page outside the caller's bound: the cap counts only other rows (rn is per open_q partition), so newer
+  // recent ids can never cut an old question; `more` still reports recent rows past the cap. The question partition has its own
+  // bound (RECENT_INBOX_ID_LIMIT), so more than that many unanswered requests cannot make the answer unbounded (R-038).
+  // Within that bound the question partition pages oldest-first (rn ASC by `at`), unlike the recent partition's newest-first:
+  // keeping the newest questions would leave the oldest unreachable forever while newer ones keep arriving.
+  const rows=db.prepare(`SELECT request_id,at,open_q,rn FROM (
+      SELECT request_id,max(at) at,max(open_q) open_q,
+        row_number() OVER (PARTITION BY max(open_q) ORDER BY
+          CASE max(open_q) WHEN 1 THEN max(at) END ASC,
+          CASE max(open_q) WHEN 0 THEN max(at) END DESC, request_id ASC) rn FROM (
+      SELECT request_id,created_at at,0 open_q FROM reports WHERE created_at>=?1
+      UNION ALL SELECT request_id,cancelled_at,0 FROM assignments WHERE cancelled_at>=?1
+      UNION ALL SELECT request_id,created_at,0 FROM progress WHERE created_at>=?1
+      UNION ALL SELECT a.request_id,a.created_at,1 FROM assignments a WHERE a.status NOT IN ('finished','cancelled')
         AND NOT EXISTS(SELECT 1 FROM reports r WHERE r.request_id=a.request_id)
         AND EXISTS(SELECT 1 FROM progress p WHERE p.request_id=a.request_id AND (p.note LIKE ?2 OR p.note LIKE ?3))
-      UNION ALL SELECT request_id,created_at FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
-      ${hasPolicy?'UNION ALL SELECT request_id,created_at FROM policy_work_orders WHERE created_at>=?1 OR cancelled_at>=?1':''}
-    ) GROUP BY request_id ORDER BY at DESC LIMIT ?4`).all(since,BLOCKER_LIKE[0],BLOCKER_LIKE[1],cap+1);
-  return {ids:rows.slice(0,cap).map(r=>r.request_id),more:rows.length>cap};
+      UNION ALL SELECT request_id,created_at,0 FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
+      ${hasPolicy?'UNION ALL SELECT request_id,created_at,0 FROM policy_work_orders WHERE created_at>=?1 OR cancelled_at>=?1':''}
+    ) GROUP BY request_id
+    ) WHERE rn<=CASE open_q WHEN 1 THEN ?5 ELSE ?4 END ORDER BY at DESC`).all(since,BLOCKER_LIKE[0],BLOCKER_LIKE[1],cap+1,RECENT_INBOX_ID_LIMIT+1);
+  const moreQuestions=rows.some(r=>r.open_q&&r.rn>RECENT_INBOX_ID_LIMIT);
+  return {ids:rows.filter(r=>r.open_q?r.rn<=RECENT_INBOX_ID_LIMIT:r.rn<=cap).map(r=>r.request_id),
+    more:moreQuestions||rows.some(r=>!r.open_q&&r.rn>cap),more_questions:moreQuestions};
 }

@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { projectLegacyResult } from '../src/delegated-result-fields.mjs';
 import { Store } from '../src/store.mjs';
 import { Workspace } from '../src/workspace.mjs';
-import { readFrozenRequirements, isCheckStillPermitted } from '../src/delegated-frozen-requirements.mjs';
+import { readFrozenRequirements, readFrozenPlanUnavailable, isCheckStillPermitted } from '../src/delegated-frozen-requirements.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
 import { ownerReportProjection } from '../src/owner-report-return.mjs';
 
@@ -123,7 +123,7 @@ test('opening a v78 store twice preserves the existing result and lifecycle',t=>
     ALTER TABLE check_jobs DROP COLUMN delegated_finish_facts; PRAGMA user_version=78;`);
   for(let i=0;i<2;i++) {
     const store=f.reopen();
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,88);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,89);
     assert.equal(JSON.stringify(rawReport()),reportBefore);
     assert.equal(JSON.stringify(lifecycle()),lifecycleBefore);
     assert.equal(JSON.stringify(store.get(id).report),JSON.stringify(before));
@@ -216,6 +216,7 @@ test('old host jobs tolerate optional bad config; worker jobs do not read it',()
     assert.equal(store.get('optional_bad_plan').status,'queued');
     assert.equal(readFrozenRequirements(store.db,'optional_bad_plan'),null);
     assert.deepEqual(warnings,[['optional_bad_plan','owner_verification_plan_invalid']]);
+    assert.equal(readFrozenPlanUnavailable(store.db,'optional_bad_plan'),'owner_plan_invalid');
     mode='unreadable';
     planSubmit(store,pinnedAcceptance('optional_unreadable_worker'),'worker');
     planSubmit(store,pinnedAcceptance('optional_unreadable_none'),'none');
@@ -223,10 +224,25 @@ test('old host jobs tolerate optional bad config; worker jobs do not read it',()
     planSubmit(store,pinnedAcceptance('optional_unreadable_host'),'host');
     assert.equal(reads,2);
     assert.deepEqual(warnings.at(-1),['optional_unreadable_host','owner_verification_config_unavailable']);
+    assert.equal(readFrozenRequirements(store.db,'optional_unreadable_host'),null);
+    assert.equal(readFrozenPlanUnavailable(store.db,'optional_unreadable_host'),'owner_verification_config_unavailable');
+    assert.equal(readFrozenPlanUnavailable(store.db,'optional_unreadable_worker'),null);
     assert.throws(()=>planSubmit(store,pinnedAcceptance('explicit_unreadable',['unit']),'host'),
       error=>error.code==='owner_verification_config_unavailable'&&!error.message.includes('opaque'));
     assert.equal(store.hasAssignment('explicit_unreadable'),false);
   } finally {store.db.close();}
+});
+
+test('a host job whose owner plan was unreadable at admission settles not_run with that reason, not owner_plan_not_recorded',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'dalan-plan-unavailable-'));
+  const store=new Store(join(dir,'isolated.sqlite'),{readOwnerVerificationConfig:()=>{throw new Error('EACCES');}});
+  t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
+  const id='plan_unreadable_result';
+  planSubmit(store,pinnedAcceptance(id),'host');
+  const claim=store.claim(id,'fixture',subject,10,null,worker,'first',10000).claim_id;
+  finish(store,id,claim,{diff_sha256:finalDiff});
+  const v=store.get(id).report.delegated_result.verification;
+  assert.deepEqual([v.state,v.reason],['not_run','owner_verification_config_unavailable']);
 });
 
 test('preview and submit both gate explicit scope; duplicates and equivalent defaults are not new requirements',()=>{

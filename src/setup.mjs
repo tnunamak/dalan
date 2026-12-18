@@ -15,7 +15,7 @@ export function parseSetupArgs(argv) {
   const out = { route: undefined, cancel: undefined };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--route') { out.route = argv[++i]; if (out.route === undefined) throw new Error('--route needs a name'); } else if (arg.startsWith('--route=')) out.route = arg.slice(8);
+    if (arg === '--route') { out.route = argv[++i]; if (!out.route) throw new Error('--route needs a name'); } else if (arg.startsWith('--route=')) { out.route = arg.slice(8); if (!out.route) throw new Error('--route needs a name'); }
     else if (arg === '--cancel') { out.cancel = argv[++i]; if (!out.cancel) throw new Error('--cancel needs the setup operation ID'); }
     else throw new Error(`unknown option ${arg}; usage: dalan setup [--route NAME | --cancel OPERATION_ID | --client NAME [--write]]`);
   }
@@ -50,6 +50,7 @@ export async function runSetup({
     out.write(question); lines.once('line', finish); lines.once('close', onClose);
   });
   try {
+    if (!cancel && !interactive && !answers) { say('Run `dalan setup` in a terminal to choose a public route.'); return { route: found.setting ?? null, changed: false }; }
     const home = gozarHome ?? gozarHomeFor(env);
     const runtime = gozar ?? await resolveGozar({ env, home });
     if (cancel) return { cancelled: await cancelRouteSetup({ gozar: runtime, home, operationId: cancel, env, say, ask }) };
@@ -65,7 +66,6 @@ export async function runSetup({
       }),
     };
     const wanted = buildQuery({ home, target: targetFor(port), usage: { kind: 'durable', routeId: ROUTE_ID }, address: 'stable', ...(routeName !== undefined ? { route: routeName } : {}) });
-    if (!interactive && !answers) { say('Run `dalan setup` in a terminal to choose a public route.'); return { route: found.setting ?? null, changed: false }; }
     const { query, pick } = await resolveRouteWord({ gozar: runtime, query: wanted });
     const setup = candidate => runRouteSetup({ gozar: runtime, candidate, home, env, ...interaction });
     let candidate;

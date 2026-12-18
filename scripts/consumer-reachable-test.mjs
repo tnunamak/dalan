@@ -9,11 +9,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
-import { assertConsumerReachable, CONSUMER_UNREACHABLE, READER_REACHABILITY } from '../src/consumer.mjs';
+import { assertConsumerReachable, CONSUMER_UNREACHABLE, READER_REACHABILITY, REACHABILITY_ENFORCED } from '../src/consumer.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { recordSession } from '../src/wake.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
-import { createRequesterWorkRoute } from '../src/mcp-stdio.mjs';
+import { cliError, createRequesterWorkRoute } from '../src/mcp-stdio.mjs';
 import { routeQualifications } from '../src/destinations/index.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
@@ -30,6 +30,7 @@ const CLAUDE_ID = '11111111-2222-4333-8444-555555555555';
 const OTHER_CLAUDE_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const HANDLE = 'sg_' + 'a'.repeat(22);
 const OTHER_HANDLE = 'sg_' + 'b'.repeat(22);
+const GO_ON = 'To go on: wait for the result (--wait), or name --consumer owner-digest and read it with dalan get.';
 
 async function bridgeUp(name, { enforced = true } = {}) {
   const home = fresh(name);
@@ -71,9 +72,12 @@ test('the reachability table names one rule per consumer kind', () => {
   assert.deepEqual(Object.keys(READER_REACHABILITY).sort(), ['owner-digest', 'session', 'steward', 'subagent', 't3', 'unnamed-legacy']);
   assert.equal(CONSUMER_UNREACHABLE, 'consumer_unreachable');
   // The T3 route's qualification is the value /status shows; the admitted case is the qualified one.
-  assert.equal(assertConsumerReachable('t3:thread-1234567890', { enforced: true, t3RouteQualified: true }), 't3:thread-1234567890');
-  assert.throws(() => assertConsumerReachable('t3:thread-1234567890', { enforced: true, t3RouteQualified: false }),
-    e => e.code === 'consumer_unreachable' && /--wait/.test(e.fix.join(' ')) && /owner-digest/.test(e.fix.join(' ')) && /qualified T3 route/.test(e.fix.join(' ')));
+  assert.equal(assertConsumerReachable('t3:thread-1234567890', { t3RouteQualified: true }), 't3:thread-1234567890');
+  assert.throws(() => assertConsumerReachable('t3:thread-1234567890', { t3RouteQualified: false, callerWaiting: true }),
+    e => e.code === 'consumer_unreachable' && /route-wave qualification receipts/.test(e.fix[0]));
+  // M-062b: the refusal message itself ends with the one-line way to go on, not only its fix array.
+  assert.throws(() => assertConsumerReachable('steward', { enforced: true }),
+    e => e.code === 'consumer_unreachable' && e.message.endsWith(`\n${GO_ON}`), 'message ends with the go-on line');
   assert.equal(assertConsumerReachable('unnamed-legacy', {}), 'unnamed-legacy', 'legacy admission is unchanged');
   assert.equal(assertConsumerReachable(null, {}), null, 'a retry that omits the consumer is not re-checked');
 });
@@ -95,6 +99,7 @@ test('the bridge admits each reachable consumer and refuses each unreachable one
       assert.equal(out.body.request_certainty, 'declined', label);
       assert.match(out.body.fix.join(' '), /--wait/, `${label}: fix names waiting`);
       assert.match(out.body.fix.join(' '), /--consumer owner-digest/, `${label}: fix names owner-digest`);
+      assert.ok(out.body.error.endsWith(`\n${GO_ON}`), `${label}: refusal message ends with the go-on line: ${out.body.error}`);
       assert.equal(bridge.count(), before, `${label}: a refusal stores nothing`);
       return out;
     };
@@ -123,7 +128,7 @@ test('the bridge admits each reachable consumer and refuses each unreachable one
     const t3Job = { consumer: 't3:thread-1234567890' };
     assert.equal(routeQualifications().find(r => r.name === 't3').qualification, 'compatibility', 'the registry label stays compatibility');
     const t3 = await refused('no T3 route record', t3Job);
-    assert.match(t3.body.fix.join(' '), /qualified T3 route/);
+    assert.match(t3.body.fix.join(' '), /route-wave qualification receipts/);
     bridge.setT3Qualified(false);
     await refused('no T3 record file', t3Job);
     bridge.setT3Qualified(true);
@@ -150,14 +155,61 @@ test('the bridge admits each reachable consumer and refuses each unreachable one
   } finally { await bridge.stop(); }
 });
 
-test('with the switch off the bridge refuses nothing new (admission is as before the check)', async () => {
-  const bridge = await bridgeUp('http-switch-off', { enforced: false });
+test('R-114 production admission requires a qualified T3 route', async () => {
+  assert.deepEqual({ ...REACHABILITY_ENFORCED }, { steward: true, session: true, subagent: true, t3: true });
+  assert.throws(() => assertConsumerReachable(`subagent:${OTHER_HANDLE}`, {}), e => e.code === 'consumer_unreachable', 'the default refuses a subagent with no matching offer');
+  assert.throws(() => assertConsumerReachable('t3:thread-1234567890', {}), e => e.code === 'consumer_unreachable');
+  assert.equal(assertConsumerReachable(`subagent:${OTHER_HANDLE}`, { enforced: false }), `subagent:${OTHER_HANDLE}`, 'enforced false turns every kind off');
+  const bridge = await bridgeUp('http-default', { enforced: false });
   try {
-    for (const extra of [{ consumer: 'steward' }, { consumer: 't3:thread-1234567890' }, { consumer: `session:claude:${CLAUDE_ID}` }, { consumer: `subagent:${HANDLE}` }]) {
+    for (const extra of [{ consumer: 'steward' }, { consumer: `session:claude:${CLAUDE_ID}` }, { consumer: `subagent:${HANDLE}` }, { consumer: 't3:thread-1234567890' }]) {
+      const out = await bridge.call('/submit', 'POST', submitBody(job(), extra));
+      assert.equal(out.status, 400, `${extra.consumer}: ${JSON.stringify(out.body)}`);
+      assert.equal(out.body.code, 'consumer_unreachable', extra.consumer);
+    }
+    // M-147: a placeholder name is refused at admission, before reachability, and stores nothing.
+    const placeholder = await bridge.call('/submit', 'POST', submitBody(job(), { consumer: 'session:claude:current', caller_waiting: true }));
+    assert.equal(placeholder.status, 400, JSON.stringify(placeholder.body));
+    assert.equal(placeholder.body.code, 'invalid_consumer', JSON.stringify(placeholder.body));
+    assert.equal(bridge.count(), 0, 'a refusal stores nothing');
+    bridge.setT3Qualified(true);
+    for (const extra of [{ consumer: 't3:thread-1234567890' }, { consumer: `subagent:${HANDLE}`, subagent_id: HANDLE }, { consumer: `session:claude:${CLAUDE_ID}`, caller_waiting: true }]) {
       const out = await bridge.call('/submit', 'POST', submitBody(job(), extra));
       assert.equal(out.status, 200, `${extra.consumer}: ${JSON.stringify(out.body)}`);
     }
-    assert.equal(bridge.count(), 4);
+    assert.equal(bridge.count(), 3);
+  } finally { await bridge.stop(); }
+});
+
+test('M-062 a session its own Claude host follows (native_followed) is reachable, whether the client sealed it or the bridge decided it', async () => {
+  const bridge = await bridgeUp('http-native-followed', { enforced: false });
+  try {
+    const sent = await bridge.call('/submit', 'POST', submitBody(job(), { consumer: `session:claude:${CLAUDE_ID}`, return_mode: 'native_followed', return_route: 'claude-transcript', return_binding_reason: 'native_follower_exclusive' }));
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    // A resume route to a recorded session that was not started at the terminal (an SDK host follows it): the bridge seals native_followed.
+    const cfg = path.join(bridge.home, 'claude-sdk'), proj = path.join(cfg, 'projects', 'p'); fs.mkdirSync(proj, { recursive: true });
+    const transcriptPath = path.join(proj, `${CLAUDE_ID}.jsonl`);
+    fs.writeFileSync(transcriptPath, JSON.stringify({ type: 'user', entrypoint: 'sdk-cli', timestamp: '2026-01-01T00:00:00.000Z' }) + '\n');
+    recordSession(defaultPath(bridge.home, '.local/share/dot-bridge'), { pid: 2_000_000_302, sessionId: CLAUDE_ID, transcriptPath, configDir: cfg });
+    const decided = await bridge.call('/submit', 'POST', submitBody(job(), { consumer: `session:claude:${CLAUDE_ID}`, delivery: `resume:claude:${CLAUDE_ID}` }));
+    assert.equal(decided.status, 200, JSON.stringify(decided.body));
+    assert.equal(decided.body.return_record?.mode, 'native_followed', JSON.stringify(decided.body));
+    assert.equal(bridge.count(), 2);
+  } finally { await bridge.stop(); }
+});
+
+// R-116: the policy-routing submit never reads a client's return_mode as a verified native decision: any mode but inbox_only is
+// refused before the reachability check runs, so a session consumer with no route and no waiting cannot be admitted through it.
+test('a policy-routed submit naming a session consumer with a client-sealed native_followed mode is refused, storing nothing', async () => {
+  const bridge = await bridgeUp('http-policy-native', { enforced: true });
+  try {
+    const before = bridge.count();
+    for (const route of ['/submit', '/submit-preview']) {
+      const out = await bridge.call(route, 'POST', submitBody(job(), { routing: { allowed_workers: ['dot'] }, consumer: `session:claude:${CLAUDE_ID}`, return_mode: 'native_followed', return_route: 'claude-transcript' }));
+      assert.equal(out.status, 400, `${route}: ${JSON.stringify(out.body)}`);
+      assert.match(out.body.error ?? '', /return_mode_unsupported/, route);
+    }
+    assert.equal(bridge.count(), before, 'nothing was stored');
   } finally { await bridge.stop(); }
 });
 
@@ -211,16 +263,32 @@ test('the CLI in a Claude session: --wait is admitted, --deliver none without wa
     assert.match(none.stderr + none.stdout, /consumer_unreachable/);
     assert.equal(JSON.parse(none.stdout || none.stderr.slice(none.stderr.indexOf('{'))).code, 'consumer_unreachable', 'the JSON error carries the code at top level');
     assert.match(JSON.parse(none.stderr).fix.join(' '), /--consumer owner-digest/, 'the refusal names owner-digest (what dalan_submit return_to none sends)');
+    assert.ok(JSON.parse(none.stderr).error.endsWith(`\n${GO_ON}`), '--json refusal message ends with the go-on line');
+    // The MCP dalan_submit error is this CLI JSON error passed through cliError; it must show the same line.
+    const mcp = cliError({ code: none.code, stdout: none.stdout, stderr: none.stderr }, 'submit', 'req_m062b');
+    assert.equal(mcp.isError, true);
+    assert.ok(mcp.value.error.endsWith(`\n${GO_ON}`), 'MCP dalan_submit refusal ends with the go-on line');
     assert.equal(bridge.count(), before + 1, 'the refusal stored nothing');
+
+    // Terminal (non-JSON) output shows the go-on line in the message itself.
+    const terminal = await cli(bridge, ['submit', '--brief', 'Say hi.', '--execution', 'none', '--deliver', 'none']);
+    assert.notEqual(terminal.code, 0);
+    assert.ok((terminal.stderr + terminal.stdout).includes(`\n${GO_ON}\n`), terminal.stderr + terminal.stdout);
+    assert.equal(bridge.count(), before + 1, 'the terminal refusal stored nothing');
+
+    // M-062b: owner-digest stays always admitted where the same unverifiable-session submit is refused above.
+    const digest = await cli(bridge, [...cliSubmit('--deliver', 'none', '--consumer', 'owner-digest')]);
+    assert.doesNotMatch(digest.stderr + digest.stdout, /consumer_unreachable/, digest.stderr + digest.stdout);
+    assert.equal(bridge.count(), before + 2, 'the owner-digest submit was stored');
 
     const t3 = ['--consumer', 't3:thread-1234567890'];
     const t3Refused = await cli(bridge, cliSubmit(...t3));
     assert.match(t3Refused.stderr + t3Refused.stdout, /consumer_unreachable/);
-    assert.equal(bridge.count(), before + 1);
+    assert.equal(bridge.count(), before + 2);
     bridge.setT3Qualified(true);
     const t3Admitted = await cli(bridge, cliSubmit(...t3));
     assert.doesNotMatch(t3Admitted.stderr + t3Admitted.stdout, /consumer_unreachable/, t3Admitted.stderr + t3Admitted.stdout);
-    assert.equal(bridge.count(), before + 2);
+    assert.equal(bridge.count(), before + 3);
   } finally { await bridge.stop(); }
 });
 

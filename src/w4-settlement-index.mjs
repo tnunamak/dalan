@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS w4r_fault (
 );
 CREATE TABLE IF NOT EXISTS w4r_notice (
   tenant TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('ordinary','fault')),
-  PRIMARY KEY(tenant,id)
+  PRIMARY KEY(tenant,kind,id)
 );
 `;
 
@@ -192,10 +192,20 @@ export function createW4SettlementReference(db,{enabled=false}={}) {
           if(!p||!lane) return {status:'stale'};
           if(lane.last_step===step) return cutoff===lane.last_cutoff?JSON.parse(lane.last_result):{status:'stale'};
           if(step!==current.step+1||cutoff<current.cutoff) return {status:'stale'};
+          if(lane.paused) {
+            const evidence={status:'paused',tenant,step,cutoff,removed:[],
+              empty:due().get(tenant,cutoff,1)===undefined,paused:true};
+            db.prepare('UPDATE w4r_meta SET step=?,cutoff=? WHERE id=1').run(step,cutoff);
+            db.prepare('UPDATE w4r_profile SET last_step=?,last_cutoff=?,last_result=? WHERE tenant=?')
+              .run(step,cutoff,JSON.stringify(evidence),tenant);
+            cut(pause==='before-commit');
+            return evidence;
+          }
           cut(pause==='unreadable-envelope'||pause==='storage-fault');
           const pending=due().all(tenant,cutoff,p.budget);
           const removed=[];
           for(const envelope of pending) {
+            if(profile(tenant).paused) break;
             cut(!trusted(envelope)||pause==='before-savepoint');
             const {id}=envelope;
             const kind=fixture(tenant,id)?.fixture_kind;
@@ -207,7 +217,7 @@ export function createW4SettlementReference(db,{enabled=false}={}) {
               notice(tenant,id,'ordinary');
               cut(settle(tenant,id,'settled').changes!==1);
               if(kind==='notice-collision') {
-                const collision=db.prepare("INSERT INTO w4r_notice VALUES(?,?,'ordinary') ON CONFLICT(tenant,id) DO NOTHING")
+                const collision=db.prepare("INSERT INTO w4r_notice VALUES(?,?,'ordinary') ON CONFLICT(tenant,kind,id) DO NOTHING")
                   .run(tenant,id);
                 cut(collision.changes!==0);
               }
@@ -226,8 +236,9 @@ export function createW4SettlementReference(db,{enabled=false}={}) {
             removed.push(id);
           }
           const empty=due().get(tenant,cutoff,1)===undefined;
-          cut(removed.length<p.budget&&!empty);
-          const evidence={status:'committed',tenant,step,cutoff,removed,empty};
+          const pausedNow=profile(tenant).paused===1;
+          cut(removed.length<p.budget&&!empty&&!pausedNow);
+          const evidence={status:'committed',tenant,step,cutoff,removed,empty,...(pausedNow?{paused:true}:{})};
           db.prepare('UPDATE w4r_meta SET step=?,cutoff=? WHERE id=1').run(step,cutoff);
           db.prepare('UPDATE w4r_profile SET last_step=?,last_cutoff=?,last_result=? WHERE tenant=?')
             .run(step,cutoff,JSON.stringify(evidence),tenant);

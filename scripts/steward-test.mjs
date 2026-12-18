@@ -9,7 +9,7 @@ import { materialize } from '../src/patch-apply.mjs';
 import { loadStewardPolicy, validateStewardPolicy } from '../src/steward-policy.mjs';
 import { acquirePassLock, openRecord, readLastPass } from '../src/steward-record.mjs';
 import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
-import { baseTipOrNull, buildFixCommit, changesOnBase } from '../src/steward-git.mjs';
+import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal } from '../src/steward-git.mjs';
 import { failureBrief, failureExcerpt, isStandIn, normalizeCheck, stripAbsolutePaths } from '../src/steward-github.mjs';
 import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
@@ -437,7 +437,7 @@ test('a merge records applied once for the patch job; a fix kept for the owner i
   w.finishFix(fixId, head);
   await w.pass();
   assert.equal(w.calls.applyFix.length, 1);
-  w.pulls.set(REPO, [pull('job-merge-1', sha('final'), { merged: true, state: 'merged', mergeCommit: sha('merge-commit') })]);
+  w.pulls.set(REPO, [pull('job-merge-1', head, { merged: true, state: 'merged', mergeCommit: sha('merge-commit') })]);
   const merged = await w.pass();
   assert.deepEqual(w.calls.decide.map(call => call[0]), ['job-merge-1']);
   // H-06: the merge is recorded as a use of the result, with the merge commit and the pull request that shows it, once.
@@ -465,7 +465,7 @@ test('a close without a merge records applied only when the base already holds t
   await w.pass();
   assert.equal(w.calls.applyFix.length, 1);
   // Closed, and its changes are not on the base (or git cannot tell): no decision, now or on a later pass.
-  w.pulls.set(REPO, [pull('job-closed-1', sha('x'), { state: 'closed' })]);
+  w.pulls.set(REPO, [pull('job-closed-1', head, { state: 'closed' })]);
   for (const answer of [null, false, false, false]) {
     w.onBase = answer;
     const closed = await w.pass();
@@ -510,7 +510,7 @@ test('a close without a merge records applied only when the base already holds t
   const dry = world({ repos: { [REPO]: repoEntry() } });
   dry.addJob(finishedJob('job-dry-close-1'));
   await dry.pass();
-  dry.pulls.set(REPO, [pull('job-dry-close-1', sha('q'), { state: 'closed' })]);
+  dry.pulls.set(REPO, [pull('job-dry-close-1', sha('head-job-dry-close-1'), { state: 'closed' })]);
   assert.deepEqual((await dry.pass({ dryRun: true })).actions.map(item => item.result), ['would_leave_undecided (closed; its changes are not on the base)']);
   assert.deepEqual((await dry.pass({ dryRun: true })).actions.map(item => item.result), ['would_leave_undecided (closed; its changes are not on the base)'], 'a dry run stores no check');
   dry.onBase = true;
@@ -522,7 +522,7 @@ test('a failed decision is tried again', async () => {
   const w = world({ repos: { [REPO]: repoEntry() } });
   w.addJob(finishedJob('job-decide-1'));
   await w.pass();
-  w.pulls.set(REPO, [pull('job-decide-1', sha('x'), { merged: true, state: 'merged' })]);
+  w.pulls.set(REPO, [pull('job-decide-1', sha('head-job-decide-1'), { merged: true, state: 'merged' })]);
   const original = w.ops.decide;
   w.ops.decide = async () => { throw new Error('bridge is not running'); };
   const failed = await w.pass();
@@ -927,6 +927,29 @@ test('an apply error is final when it cannot change, capped when it might, and n
     assert.equal(w.calls.applyFix.length, 1, code);
     assert.equal(w.calls.submit.length, 1, code);
   }
+  // R-079 / review-2: an owner's publisher setting is handed to the owner once, then tried again when the retry is due, so the fix
+  // is applied after the owner repairs the login. It never spends the automatic retry budget.
+  for (const code of ['publisher_credential_missing', 'publisher_credential_scope', 'publisher_identity_unusable', 'publisher_attestation_invalid']) {
+    const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+    const head = await publishAndWatch(w, `job-pub-${code.length}`, { checks: [check('unit')] });
+    await w.pass();
+    const id = jobId('fix', head);
+    w.finishFix(id, head);
+    w.applyImpl = async () => { throw Object.assign(new Error(`steward: ${code}`), { local_code: code }); };
+    const first = await w.pass();
+    assert.deepEqual(first.errors, [], code);
+    assert.equal(first.counts.needs_owner, 1, code);
+    assert.equal(w.record.get(`apply:${id}`).state, 'retry', code);
+    for (let round = 0; round < 8; round++) { w.advance(61 * 60 * 1000); await w.pass(); }
+    assert.equal(w.record.get(`apply:${id}`).state, 'retry', `${code}: still waiting for the owner, never gave up`);
+    assert.equal(w.calls.submit.length, 1, code);
+    const before = w.calls.applyFix.length;
+    w.applyImpl = async () => ({ sha: 'c'.repeat(40) });
+    w.advance(61 * 60 * 1000);
+    await w.pass();
+    assert.equal(w.calls.applyFix.length, before + 1, `${code}: applied after the owner repaired it`);
+    assert.equal(JSON.parse(w.record.get(`apply:${id}`).detail).reason, 'fix_ready', code);
+  }
   // Any other error is tried again, five times at most, then the owner is told.
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const head = await publishAndWatch(w, 'job-apply-flaky', { checks: [check('unit')] });
@@ -1191,6 +1214,7 @@ test('a preview, a check and a status cannot write to the record', async () => {
 
 // ---------------------------------------------------------------- GitHub helpers on a stand-in gh
 
+const publisherOf = principal => ({ attestation: { principal } });
 function fakeGh(replies) {
   const dir = scratch('gh'), trace = path.join(dir, 'trace.log'), file = path.join(dir, 'gh');
   fs.writeFileSync(file, `#!${process.execPath}
@@ -1199,7 +1223,7 @@ const replies=${JSON.stringify(replies)};
 const hit=replies.find(r=>r.match.every(token=>args.includes(token)));
 if(!hit){ process.stderr.write('no reply for '+args.join(' ')); process.exit(9); }
 if(hit.stderr) process.stderr.write(hit.stderr);
-if(hit.stdout!==undefined) process.stdout.write(typeof hit.stdout==='string'?hit.stdout:JSON.stringify(hit.stdout));
+if(hit.stdout!==undefined) fs.writeSync(1,typeof hit.stdout==='string'?hit.stdout:JSON.stringify(hit.stdout));
 process.exit(hit.status??0);`, { mode: 0o700 });
   const calls = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   const use = async work => {
@@ -1211,30 +1235,38 @@ process.exit(hit.status??0);`, { mode: 0o700 });
 }
 
 test('every open pull request is listed, then the recently closed and merged ones', async () => {
-  const row = (number, state = 'OPEN') => ({ number, headRefName: `dalan/job-list-${String(number).padStart(4, '0')}`, headRefOid: sha(number), baseRefName: 'main', state, mergedAt: state === 'MERGED' ? '2026-12-01T00:00:00Z' : null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [] });
+  const row = (number, state = 'OPEN') => ({ number, headRefName: `dalan/job-list-${String(number).padStart(4, '0')}`, headRefOid: sha(number), baseRefName: 'main', state, mergedAt: state === 'MERGED' ? '2026-12-01T00:00:00Z' : null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [], author: { login: 'acme' }, headRepositoryOwner: { login: 'acme' }, isCrossRepository: false });
   const open = Array.from({ length: 450 }, (_, i) => row(i + 1));
   const gh = fakeGh([
+    { match: ['api', 'user'], stdout: 'owner-ambient\n' },
     { match: ['open'], stdout: [...open, { ...row(9999), headRefName: 'feature/not-ours' }] },
     { match: ['closed'], stdout: [row(500, 'CLOSED'), row(1, 'CLOSED')] },
     { match: ['merged'], stdout: [row(501, 'MERGED')] },
   ]);
   const { listDalanPulls } = await import('../src/steward-github.mjs');
-  const pulls = await gh.use(() => listDalanPulls(REPO));
+  const pulls = await gh.use(() => listDalanPulls(REPO, publisherOf('acme')));
   assert.equal(pulls.length, 452, 'older open pull requests are not dropped; a number seen twice counts once');
   assert.deepEqual(pulls.filter(item => item.number > 450).map(item => [item.number, item.state, item.merged]), [[500, 'closed', false], [501, 'merged', true]]);
   assert.equal(pulls.find(item => item.number === 1).state, 'open');
-  const asked = gh.calls().map(args => [args[args.indexOf('--state') + 1], args[args.indexOf('--limit') + 1]]);
+  const asked = gh.calls().filter(args => args[0] === 'pr').map(args => [args[args.indexOf('--state') + 1], args[args.indexOf('--limit') + 1]]);
   assert.deepEqual(asked, [['open', '1000'], ['closed', '200'], ['merged', '200']]);
-  assert.ok(gh.calls().slice(1).every(args => !args.at(-1).includes('statusCheckRollup')), 'decisions need no checks');
+  assert.ok(gh.calls().filter(args => args[0] === 'pr').slice(1).every(args => !args.at(-1).includes('statusCheckRollup')), 'decisions need no checks');
+  assert.ok(gh.calls().filter(args => args[0] === 'pr').every(args => args.at(-1).includes('headRepositoryOwner,isCrossRepository,author')), 'identity fields are requested');
 });
 
 test('pull requests on the old name and on a content-addressed name are both found and repaired; the name is never parsed', async () => {
   const V1 = `dalan/v1/${'c3'.repeat(20)}`, V1_UNKNOWN = `dalan/v1/${'d4'.repeat(20)}`;
   // The listing keeps both shapes and drops a name that is neither.
-  const row = (number, name) => ({ number, headRefName: name, headRefOid: sha(number), baseRefName: 'main', state: 'OPEN', mergedAt: null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [] });
-  const gh = fakeGh([{ match: ['open'], stdout: [row(1, 'dalan/job-legacy-1'), row(2, V1), row(3, 'dalan/v1/short'), row(4, 'dalan/v1/' + 'C3'.repeat(20)), row(5, 'feature/x')] }, { match: ['closed'], stdout: [] }, { match: ['merged'], stdout: [] }]);
+  const row = (number, name, extra = {}) => ({ number, headRefName: name, headRefOid: sha(number), baseRefName: 'main', state: 'OPEN', mergedAt: null, url: `https://github.com/${REPO}/pull/${number}`, mergeable: 'MERGEABLE', statusCheckRollup: [], author: { login: 'acme' }, headRepositoryOwner: { login: 'acme' }, isCrossRepository: false, ...extra });
+  // A fork or another author can reuse a visible Dalan branch name: only same-repository publisher pull requests are listed.
+  const gh = fakeGh([{ match: ['api', 'user'], stdout: 'owner-ambient\n' }, { match: ['open'], stdout: [row(1, 'dalan/job-legacy-1'), row(2, V1), row(3, 'dalan/v1/short'), row(4, 'dalan/v1/' + 'C3'.repeat(20)), row(5, 'feature/x'), row(6, V1, { isCrossRepository: true, headRepositoryOwner: { login: 'mallory' }, author: { login: 'mallory' } }), row(7, V1, { author: { login: 'mallory' } }), row(8, V1, { headRepositoryOwner: { login: 'mallory' } })] }, { match: ['closed'], stdout: [] }, { match: ['merged'], stdout: [] }]);
   const { listDalanPulls } = await import('../src/steward-github.mjs');
-  assert.deepEqual((await gh.use(() => listDalanPulls(REPO))).map(item => item.number).sort(), [1, 2]);
+  assert.deepEqual((await gh.use(() => listDalanPulls(REPO, publisherOf('acme')))).map(item => item.number).sort(), [1, 2]);
+  // R-125: the pull requests are the publisher login's, not the ambient gh login's; the login is the attestation's principal, case aside.
+  assert.deepEqual((await gh.use(() => listDalanPulls(REPO, publisherOf('ACME')))).map(item => item.number).sort(), [1, 2]);
+  assert.deepEqual(await gh.use(() => listDalanPulls(REPO, publisherOf('owner-ambient'))), [], 'the owner login opened none of them');
+  assert.deepEqual(await gh.use(() => listDalanPulls(REPO, null)), [], 'no publisher credential, no Dalan pull requests');
+  assert.equal(gh.calls().filter(args => args[0] === 'api').length, 0, 'the ambient login is not even read');
 
   // A content-addressed branch belongs to the job the steward published it for.
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
@@ -1265,6 +1297,18 @@ test('pull requests on the old name and on a content-addressed name are both fou
   const l = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   await publishAndWatch(l, 'job-legacy-1', { checks: [check('unit')] });
   assert.equal((await l.pass()).counts.fix_submitted, 1);
+});
+
+test('a merged pull request at a head Dalan never recorded decides nothing (M-132)', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  const head = await publishAndWatch(w, 'job-headcheck-1');
+  w.pulls.set(REPO, [pull('job-headcheck-1', sha('someone-elses-head'), { merged: true, state: 'merged', mergeCommit: sha('merge-1') })]);
+  await w.pass();
+  assert.deepEqual(w.calls.decide, []); assert.deepEqual(w.calls.integrated, []);
+  w.pulls.set(REPO, [pull('job-headcheck-1', head, { merged: true, state: 'merged', mergeCommit: sha('merge-1') })]);
+  await w.pass();
+  assert.deepEqual(w.calls.integrated.map(call => call[0]), ['job-headcheck-1']);
+  assert.deepEqual(w.calls.decide.map(call => [call[0], call[1]]), [['job-headcheck-1', 'applied']]);
 });
 
 test('a grant that allows the branch and no draft publishes a branch the steward has nothing to watch on', async () => {
@@ -1430,6 +1474,22 @@ function gitLog(file) {
   return wrapper;
 }
 
+test('R-079 a missing, out-of-scope or unusable publisher is refused by name before any local preparation', () => {
+  const clone = path.join(scratch('nowhere'), 'no-such-clone');
+  const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: 'a'.repeat(40), patchBytes: 'x', message: 'Fix', repo: 'example-owner/example-repo' };
+  // The clone does not exist: only a check made before the clone is touched can produce these refusals.
+  assert.throws(() => buildFixCommit({ ...input, publisher: null }), error => error.local_code === 'publisher_credential_missing' && /no dedicated publisher login/.test(error.message) && /Fix: /.test(error.message));
+  for (const attestation of [{ principal: 'not a login' }, { principal: 'dalan-steward', commit_email: 'bad email' }, {}]) {
+    assert.throws(() => buildFixCommit({ ...input, publisher: { attestation } }), error => error.local_code === 'publisher_identity_unusable' && /example-owner\/example-repo/.test(error.message) && /principal or commit_email/.test(error.message));
+  }
+  assert.throws(() => buildFixCommit({ ...input, publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } }), error => error.local_code === undefined, 'a usable identity reaches the clone check');
+  // R-109: a usable identity that does not cover the repository is refused here too, whoever the caller is (a login with no covers() is no cover).
+  for (const covers of [() => false, undefined])
+    assert.throws(() => buildFixCommit({ ...input, publisher: { attestation: { principal: 'dalan-steward' }, covers } }), error => error.local_code === 'publisher_credential_scope' && /example-owner\/example-repo/.test(error.message));
+  assert.equal(publisherRefusal('publisher_credential_scope', 'a/b').local_code, 'publisher_credential_scope');
+  assert.match(publisherRefusal('publisher_credential_scope', 'a/b').message, /does not cover a\/b.*Fix: add the repository/);
+});
+
 test('a sealed patch becomes a commit kept in the clone; nothing is written to the remote', () => {
   const { bare, clone } = repoFixture('build');
   const base = git(clone, 'rev-parse', 'HEAD');
@@ -1440,13 +1500,13 @@ test('a sealed patch becomes a commit kept in the clone; nothing is written to t
   const previous = process.env.DALAN_GIT; process.env.DALAN_GIT = gitLog(commands);
   try {
     const refsBefore = git(bare, 'for-each-ref');
-    const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: base, patchBytes: patch, message: 'Fix CI', commitDate: '1760000000 +0000' };
+    const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: base, patchBytes: patch, message: 'Fix CI', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } };
     const first = buildFixCommit(input);
     assert.equal(first.ready, true);
     assert.equal(git(clone, 'rev-parse', `refs/dalan/fix-ready/${first.sha}`), first.sha, 'the commit is kept under a local ref');
     assert.equal(git(clone, 'rev-parse', `${first.sha}^`), base);
     assert.equal(git(clone, 'show', `${first.sha}:a.txt`), 'one\ntwo');
-    assert.equal(git(clone, 'log', '-1', '--format=%an <%ae> %s', first.sha), 'Fixture Owner <owner@example.test> Fix CI');
+    assert.equal(git(clone, 'log', '-1', '--format=%an <%ae> %cn <%ce> %s', first.sha), 'dalan-steward <dalan-steward@users.noreply.github.com> dalan-steward <dalan-steward@users.noreply.github.com> Fix CI', 'the fix commit carries the bridge steward (publisher) identity, not the clone owner identity');
     assert.equal(git(clone, 'status', '--porcelain'), '');
     // The remote branch is where it was, and no push reached the remote at all.
     assert.equal(git(bare, 'for-each-ref'), refsBefore);
@@ -1477,7 +1537,7 @@ test('a fix for a branch that moved is stale and is not built over it', () => {
   git(other, 'add', '.'); git(other, 'commit', '-qm', 'theirs');
   git(other, 'push', '-q', 'origin', 'HEAD:refs/heads/dalan/job-stale-1');
   const moved = git(bare, 'rev-parse', 'refs/heads/dalan/job-stale-1');
-  const result = buildFixCommit({ clone, remote: 'origin', branch: 'dalan/job-stale-1', expectedSha: base, patchBytes: patch, message: 'Fix', commitDate: '1760000000 +0000' });
+  const result = buildFixCommit({ clone, remote: 'origin', branch: 'dalan/job-stale-1', expectedSha: base, patchBytes: patch, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } });
   assert.deepEqual(result, { stale: true });
   assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-stale-1'), moved);
 });
@@ -1486,7 +1546,8 @@ test('a sealed patch that does not apply, changes nothing or carries a secret is
   const { bare, clone } = repoFixture('refuse');
   const base = git(clone, 'rev-parse', 'HEAD');
   git(clone, 'push', '-q', 'origin', `${base}:refs/heads/dalan/job-refuse-1`);
-  const input = { clone, remote: 'origin', branch: 'dalan/job-refuse-1', expectedSha: base, message: 'Fix', commitDate: '1760000000 +0000' };
+  // The publisher is judged first now (R-079), so a patch refusal below needs one that is usable.
+  const input = { clone, remote: 'origin', branch: 'dalan/job-refuse-1', expectedSha: base, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } };
   const bad = Buffer.from('diff --git a/zzz.txt b/zzz.txt\n--- a/zzz.txt\n+++ b/zzz.txt\n@@ -1 +1 @@\n-nothing\n+something\n');
   assert.throws(() => buildFixCommit({ ...input, patchBytes: bad }), /does not apply/);
   assert.throws(() => buildFixCommit({ ...input, branch: 'main', patchBytes: bad }), /dalan branch/);
@@ -1585,7 +1646,7 @@ function materializeFixture({ mainHasShip = false } = {}) {
     process.env.DALAN_GIT = path.join(dir, 'git'); process.env.DALAN_GH = path.join(dir, 'gh');
     try {
       const got = job(id, base, patchAtShip);
-      return await materialize({ id, got, grantFile, dir: clone, standingOnly: true, fetchBase: true, prBase, ledger: testLedger(), ...extra, recheck: async () => structuredClone(got), download: async () => patchAtShip });
+      return await materialize({ id, got, grantFile, dir: clone, standingOnly: true, prBase, ledger: testLedger(), ...extra, recheck: async () => structuredClone(got), download: async () => patchAtShip });
     } finally {
       for (const [name, value] of [['DALAN_GIT', previous.git], ['DALAN_GH', previous.gh]]) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
     }
@@ -1653,7 +1714,7 @@ test('the private base ref is removed with hooks off, and a ref that stays is re
   assert.equal(git(f.clone, 'for-each-ref', '--format=%(refname)', 'refs/dalan'), '');
 });
 
-test('an unattended publication leaves FETCH_HEAD alone, and a base branch that cannot be fetched is a wait', async () => {
+test('a publication leaves FETCH_HEAD and the clone alone, and a base branch that cannot be fetched is a wait', async () => {
   const f = materializeFixture({ mainHasShip: true });
   // The job's base commit is only on the remote: drop it from the clone so the publication has to fetch it.
   const forget = fixture => { git(fixture.clone, 'branch', '-D', 'ship'); git(fixture.clone, 'update-ref', '-d', 'refs/remotes/origin/ship'); git(fixture.clone, 'reflog', 'expire', '--expire=now', '--all'); git(fixture.clone, 'gc', '-q', '--prune=now'); };
@@ -1661,15 +1722,17 @@ test('an unattended publication leaves FETCH_HEAD alone, and a base branch that 
   assert.notEqual(spawnSync('git', ['-C', f.clone, 'cat-file', '-e', `${f.shipBase}^{commit}`]).status, 0);
   const fetchHead = path.join(f.clone, '.git', 'FETCH_HEAD');
   fs.writeFileSync(fetchHead, 'the owner\'s own fetch\n');
-  const result = await f.publish('job-quiet-1', f.shipBase, null, { quietFetch: true });
+  const result = await f.publish('job-quiet-1', f.shipBase, 'main');
   assert.equal(result.published, true);
   assert.equal(fs.readFileSync(fetchHead, 'utf8'), 'the owner\'s own fetch\n');
-  // Without the option the manual path is as it was: the fetch writes FETCH_HEAD.
+  // M-019: the manual path too. The base is fetched into Dalan's private repository, never into the clone, so the clone's FETCH_HEAD
+  // stays the owner's and the clone still lacks the commit.
   const g = materializeFixture({ mainHasShip: true });
   forget(g);
   fs.writeFileSync(path.join(g.clone, '.git', 'FETCH_HEAD'), 'the owner\'s own fetch\n');
-  await g.publish('job-loud-1', g.shipBase, null);
-  assert.notEqual(fs.readFileSync(path.join(g.clone, '.git', 'FETCH_HEAD'), 'utf8'), 'the owner\'s own fetch\n');
+  assert.equal((await g.publish('job-loud-1', g.shipBase, 'main')).published, true);
+  assert.equal(fs.readFileSync(path.join(g.clone, '.git', 'FETCH_HEAD'), 'utf8'), 'the owner\'s own fetch\n');
+  assert.notEqual(spawnSync('git', ['-C', g.clone, 'cat-file', '-e', `${g.shipBase}^{commit}`]).status, 0);
   // A transient failure fetching the base branch is not the job's fault: it can be tried again.
   const h = materializeFixture();
   fs.writeFileSync(path.join(h.dir, 'fail-base-fetch'), '');
@@ -1677,17 +1740,15 @@ test('an unattended publication leaves FETCH_HEAD alone, and a base branch that 
   assert.equal(git(h.bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan'), '');
 });
 
-test('materialize still targets the default branch when no base is named, and only for a job made on it', async () => {
+test('materialize never targets the default branch on its own: a job with no named base is refused before any write (M-048)', async () => {
   const f = materializeFixture({ mainHasShip: true });
   const result = await f.publish('job-default-1', f.shipBase, null);
-  assert.equal(result.published, true);
-  const args = JSON.parse(fs.readFileSync(f.trace, 'utf8').trim());
-  assert.equal(args[args.indexOf('--base') + 1], 'main');
-  // A job whose base is not on the default branch would put its unrelated history in the pull request: refused, not opened.
-  const g = materializeFixture();
-  await assert.rejects(() => g.publish('job-default-2', g.shipBase, null), error => error.local_code === 'base_not_on_pr_base' && /not part of the main branch/.test(error.message));
-  assert.equal(git(g.bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan'), '');
-  assert.equal(fs.existsSync(g.trace), false);
+  assert.equal(result.published, false); assert.equal(result.reason, 'publication_binding_unavailable');
+  assert.equal(result.outcome, 'refused_before_write'); assert.equal(result.patch_available, true);
+  assert.equal(git(f.bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan'), '');
+  assert.equal(fs.existsSync(f.trace), false);
+  // Named, the same job publishes there.
+  assert.equal((await f.publish('job-default-1', f.shipBase, 'main')).published, true);
 });
 
 // ---------------------------------------------------------------- adopt
@@ -1754,4 +1815,19 @@ test('adopt makes a pull request published by hand the steward\'s to repair, and
   const release = acquirePassLock(dataDir);
   await assert.rejects(() => stewardCommand(['adopt', `${REPO}#1`], deps, seams), /another steward pass is running/);
   release();
+});
+
+test('a kept fix that cannot be built names the real publisher problem (R-127)', async () => {
+  const dir = scratch('fix-publisher'), grantFile = path.join(dir, 'materialize.json');
+  const ops = () => createStewardOps({ home: dir, receipts: dir, request: async () => ({}), receiptFor: () => ({ token: 't' }), downloadBytes: async () => { throw new Error('the patch was fetched before the publisher was judged'); } }, { policy: { repos: {} }, grantFile });
+  const args = { clone: dir, repo: REPO, branch: `dalan/v1/${'a'.repeat(40)}`, expectedSha: sha('x'), got: { request_id: 'job-fix-pub' }, art: { artifact_id: 'a1' }, message: 'fix' };
+  // No credential at all.
+  await assert.rejects(ops().buildFix(args), /publisher_credential_missing: .*Fix: install the publisher login in the publisher-gh folder/);
+  // A credential for another repository.
+  installFixturePublisher(grantFile, ['acme/other']);
+  await assert.rejects(ops().buildFix(args), /publisher_credential_scope: .*acme\/widget.*Fix: add the repository/);
+  // A publisher.json that no longer matches the shape: the field is named.
+  const file = path.join(dir, 'publisher.json'), good = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...good, custody: undefined }), { mode: 0o600 });
+  await assert.rejects(ops().buildFix(args), error => /publisher_attestation_invalid: publisher\.json fails on custody/.test(error.message) && !/no usable commit identity/.test(error.message));
 });

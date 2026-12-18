@@ -1,5 +1,7 @@
 // W1 finish exchange (v3 W1.1): one 120 s exchange per accepted finish, persisted on the bridge DB.
 // The ledger only records the exchange and its typed disposition. Every grant still goes through Store.claim().
+import { w1Domain } from './w1-chooser.mjs';
+
 export const W1_EXCHANGE_MS=120_000;
 export const W1_RETRY_DELAY_MIN_MS=30_000;
 export const W1_DISPOSITIONS=Object.freeze(['granted','no_matching_work','expired','held','stopped','departed']);
@@ -33,9 +35,13 @@ export function migrateW1Exchanges(db) {
     ends_at TEXT NOT NULL,
     taken_request_id TEXT,
     disposition TEXT CHECK(disposition IN ('granted','no_matching_work','expired','held','stopped','departed')),
+    hold_reason TEXT,
     disposed_at TEXT);
     CREATE INDEX IF NOT EXISTS w1_exchanges_request ON w1_exchanges(request_id);
     CREATE INDEX IF NOT EXISTS w1_exchanges_open ON w1_exchanges(worker,subject) WHERE disposition IS NULL;`);
+  // M-497: a 'held' disposition records why the allocator refused the exchange.
+  if(!db.prepare("SELECT 1 FROM pragma_table_info('w1_exchanges') WHERE name='hold_reason'").get())
+    db.exec('ALTER TABLE w1_exchanges ADD COLUMN hold_reason TEXT');
   if(!db.prepare("SELECT 1 FROM pragma_table_info('start_deadlines') WHERE name='policy'").get()&&
     db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='start_deadlines'").get())
     db.exec('ALTER TABLE start_deadlines ADD COLUMN policy TEXT');
@@ -60,11 +66,30 @@ export class W1Exchanges {
   // True while a job-local-failure exchange is still before its 30 s lower edge: the pull gets no grant yet, and the exchange stays open.
   // Reads the Store clock, the same one that stamped ready_at, never the host clock.
   beforeReady(row,at=this.nowMs()) { return !!row&&row.disposition===null&&at<Date.parse(row.ready_at); }
-  dispose(key,disposition,takenRequestId=null) {
+  dispose(key,disposition,takenRequestId=null,holdReason=null) {
     if(!W1_DISPOSITIONS.includes(disposition)) throw new Error(`unknown exchange disposition ${disposition}`);
+    if(disposition==='granted') {
+      const row=this.get(key);
+      // R-044: a grant that names no taken job, or an exchange with no recorded profile, cannot be verified as this
+      // exchange's grant, so it is recorded as the typed zero no_matching_work, never as granted.
+      if(!takenRequestId||!row?.profile) { disposition='no_matching_work'; takenRequestId=null; }
+      // M-168, R-043 (v3:214,216): a grant in another domain than the released seat's profile is an ordinary poll, not
+      // this exchange. The exchange is left open (no disposition) for a grant in its own domain until it ends.
+      else if(this.domainOf(takenRequestId)!==row.profile) return false;
+    }
     const at=this.nowMs();
-    return this.db.prepare('UPDATE w1_exchanges SET disposition=?,taken_request_id=?,disposed_at=? WHERE finish_key=? AND disposition IS NULL')
-      .run(disposition,takenRequestId,iso(at),key).changes===1;
+    return this.db.prepare('UPDATE w1_exchanges SET disposition=?,taken_request_id=?,hold_reason=?,disposed_at=? WHERE finish_key=? AND disposition IS NULL')
+      .run(disposition,takenRequestId,disposition==='held'?holdReason:null,iso(at),key).changes===1;
+  }
+  // R-042 (v3:210,214): the taken job's full W1 domain, as Store.w1DomainOf computes it, including the protocol-job mark
+  // that w1Domain hashes (a native protocol job has its own profile). null when the job is unknown.
+  domainOf(requestId) {
+    // A ledger database without native protocol jobs (no protocol_jobs table) marks no job as a protocol job.
+    const protocol=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='protocol_jobs'").get();
+    const a=this.db.prepare(`SELECT target_worker,execution,required_capabilities,
+      ${protocol?'EXISTS(SELECT 1 FROM protocol_jobs p WHERE p.request_id=assignments.request_id)':'0'} protocol_job
+      FROM assignments WHERE request_id=?`).get(requestId);
+    return a?w1Domain(a).key:null;
   }
   // The undisposed exchange of this exact worker/subject/connection (a same-run pull).
   openFor(worker,subject,connectionId=null) {
@@ -81,7 +106,7 @@ export class W1Exchanges {
   }
   view(row) {
     return row?{exchange:'w1',opened_at:row.opened_at,ready_at:row.ready_at,ends_at:row.ends_at,
-      disposition:row.disposition??'open',...(row.taken_request_id?{taken_request_id:row.taken_request_id}:{}),
+      disposition:row.disposition??'open',...(row.taken_request_id?{taken_request_id:row.taken_request_id}:{}),...(row.hold_reason?{hold_reason:row.hold_reason}:{}),
       ...(row.disposed_at?{disposed_at:row.disposed_at}:{})}:null;
   }
   viewFor(requestId) {

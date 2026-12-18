@@ -86,6 +86,19 @@ test('LateEvidenceReturnsWithoutSecondTerminal', () => {
   assert.equal(send(observed,{now_ms:104}).effect,null);
 });
 
+test('RefusedObservationRecordsRefusedNotEffectObserved', () => {
+  const refusedOrder=send();
+  const refused=event(refusedOrder.ledger,'observe',{now_ms:31,claim:'dispatch-1',
+    effect_id:refusedOrder.effect.id,outcome:'refused',receipt:'refused-receipt',owner:'owner'});
+  assert.equal(refused.disposition,'linked_observation');
+  assert.equal(refused.ledger.terminal.state,'refused');
+  assert.equal(refused.ledger.observations[0].outcome,'refused');
+  const acceptedOrder=send();
+  const accepted=event(acceptedOrder.ledger,'observe',{now_ms:31,claim:'dispatch-1',
+    effect_id:acceptedOrder.effect.id,outcome:'accepted',receipt:'accepted-receipt',owner:'owner'});
+  assert.equal(accepted.ledger.terminal.state,'effect_observed');
+});
+
 // These native SQLite clients share only a disposable, process-local in-memory database.
 // No real Dalan Store, credential, sender, wall clock, or forge is involved.
 function journalClients(label, run) {

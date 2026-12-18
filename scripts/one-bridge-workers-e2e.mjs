@@ -11,6 +11,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Vendor, CALLBACK } from './live-trial/fake-vendor.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
+import { markTestHuman } from '../src/human-confirmation.mjs';
 
 // BEGIN durable worker policy fixture
 {
@@ -63,9 +64,10 @@ let secret;
 let resource;
 
 function cli(args, input) {
+  markTestHuman(home);
   const result = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], {
     cwd: repo,
-    env: { ...serverEnv, DALAN_HUMAN_SEAM: 'parent' },
+    env: serverEnv,
     input,
     encoding: 'utf8',
     timeout: 15000,

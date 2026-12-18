@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { ghEnv } from './gh-env.mjs';
 import { redactSinkText } from './redaction.mjs';
 import { checkKey } from './steward.mjs';
+import { publisherGhEnv } from './publisher-credential.mjs';
 import { isDalanBranch } from './publication-ref.mjs';
 
 export const MAX_EXCERPT_LINES_PER_CHECK = 25;
@@ -36,10 +37,11 @@ export function normalizePull(raw) {
   return { number: raw.number, head: raw.headRefName, headSha: raw.headRefOid, base: raw.baseRefName, state: String(raw.state).toLowerCase(),
     merged: raw.mergedAt != null || String(raw.state).toUpperCase() === 'MERGED',
     mergeCommit: /^[a-f0-9]{40}$/.test(raw.mergeCommit?.oid ?? '') ? raw.mergeCommit.oid : null, mergeable: String(raw.mergeable ?? 'UNKNOWN').toLowerCase(), url: raw.url,
+    author: raw.author?.login ?? null, headRepositoryOwner: raw.headRepositoryOwner?.login ?? null, isCrossRepository: raw.isCrossRepository === true,
     checks: (raw.statusCheckRollup ?? []).map(normalizeCheck).filter(check => check.name) };
 }
 
-const LIST_FIELDS = 'number,headRefName,headRefOid,baseRefName,state,mergedAt,mergeCommit,url';
+const LIST_FIELDS = 'number,headRefName,headRefOid,baseRefName,state,mergedAt,mergeCommit,url,headRepositoryOwner,isCrossRepository,author';
 const PULL_FIELDS = `${LIST_FIELDS},mergeable,statusCheckRollup`;
 
 // One pull request by number, whoever opened it, or null when there is none.
@@ -50,11 +52,25 @@ export function pullByNumber(repo, number) {
 
 // Every open pull request whose branch Dalan names, however many are open, and the recently closed or merged ones (for decisions,
 // which need no checks). `gh` counts a merged pull request apart from a closed one.
-export function listDalanPulls(repo) {
+export function listDalanPulls(repo, publisher = null) {
+  // A branch name is visible to anyone, so the name alone proves nothing: a fork (or another author) can open a pull request
+  // whose head branch is literally a published Dalan branch. Keep only same-repository pull requests opened by the publisher
+  // credential. The attestation's principal may be a display name (publisherCommitIdentity allows one when commit_email
+  // is set) or stale, so it is not the login: ask the publisher credential itself, through its own gh environment, who
+  // it is. No credential, no Dalan pull requests. Missing identity fields fail closed: a credential with no folder to
+  // ask can only be believed when its principal is login-shaped, never a display name.
+  const principal = String(publisher?.attestation?.principal ?? '').trim();
+  const login = publisher?.dir ? gh(['api', 'user', '--jq', '.login'], { env: publisherGhEnv(publisher) }).trim().toLowerCase()
+    : /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(principal) ? principal.toLowerCase() : '';
+  if (!login) return [];
+  const owner = String(repo).split('/')[0].toLowerCase();
+  const own = row => isDalanBranch(row.headRefName) && row.isCrossRepository === false && login !== '' &&
+    String(row.headRepositoryOwner?.login ?? '').toLowerCase() === owner &&
+    String(row.author?.login ?? '').toLowerCase() === login;
   const ask = (state, limit, fields) => json(['pr', 'list', '--repo', repo, '--state', state, '--limit', String(limit), '--json', fields], { timeout: 180000 }) ?? [];
   const byNumber = new Map();
   for (const row of [...ask('open', 1000, PULL_FIELDS), ...ask('closed', 200, LIST_FIELDS), ...ask('merged', 200, LIST_FIELDS)]) {
-    if (isDalanBranch(row.headRefName) && !byNumber.has(row.number)) byNumber.set(row.number, normalizePull(row));
+    if (own(row) && !byNumber.has(row.number)) byNumber.set(row.number, normalizePull(row));
   }
   return [...byNumber.values()];
 }

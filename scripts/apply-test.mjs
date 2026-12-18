@@ -226,7 +226,7 @@ let reservation = null, dropConfirm = false, correctionAfterReserve = false, rel
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/status') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({default_worker:'dot'})); }
-  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && reservation !== 'applying' ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } }))); }
+  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && (reservation !== 'applying' || url.searchParams.get('peek') === '1') ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } }))); }
   if (url.pathname === '/artifact') { if (artifactSeen) artifactSeen(); if (artifactGate) return artifactGate.then(() => { if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); res.end(served); }); if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); return res.end(served); }
   if (url.pathname === '/decide') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
     const body = JSON.parse(b), json = (code, value) => { res.statusCode = code; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
@@ -312,6 +312,8 @@ try {
   git(checkout,'config','user.name','Materialize Fixture');
   const remote = 'https://github.com/example-owner/example-repo.git';
   git(checkout,'remote','set-url','origin',remote);
+  // The job names main (M-048); the remote holds it, at the job's base.
+  git(checkout,'push','-q',bare,CLI_BASE+':refs/heads/main');
   const gitBin = path.join(base,'materialize-git'), ghBin = path.join(base,'materialize-gh');
   const trace = path.join(base,'materialize-gh.log'), fail = path.join(base,'fail-materialize-push');
   const pull = path.join(base,'draft-pull');
@@ -355,7 +357,7 @@ try {
   const legacyBranch='refs/heads/dalan/'+RID;
   let branch;
   const worktrees=git(checkout,'worktree','list','--porcelain');
-  const empty=()=>assert.equal(git(bare,'for-each-ref','--format=%(refname)','refs/heads'),'');
+  const empty=()=>assert.equal(git(bare,'for-each-ref','--format=%(refname)','refs/heads/dalan'),'');
   const denied=await materialize();
   assert.equal(denied.code,0,denied.stderr);
   assert.equal(JSON.parse(denied.stdout).decision.needs_approval,true);
@@ -416,13 +418,13 @@ try {
   assert.equal(args[args.indexOf('--head')+1],publishedBranch);
   assert.equal(git(checkout,'worktree','list','--porcelain'),worktrees);
   git(checkout,'push','--force',bare,'HEAD:'+branch);
-  // This result carries no timestamp, so a rerun makes a different commit: it gets a new
-  // generation and a new branch name, and never touches the branch someone else moved.
+  // This result carries no timestamp, so a rerun makes a different commit: it gets a new branch name, and never touches the branch
+  // someone else moved. Its generation is the ledger's (M-140), never a count in the local log; this fixture ledger holds no earlier one.
   const reforce=await materialize('--approve');
   assert.equal(reforce.code,0,reforce.stderr);
   const second=JSON.parse(reforce.stdout);
   assert.notEqual(second.branch,publishedBranch);
-  assert.equal(second.generation,2);
+  assert.equal(second.generation,1);
   assert.equal(git(bare,'rev-parse',branch),CLI_BASE);
   assert.equal(git(checkout,'worktree','list','--porcelain'),worktrees);
 
@@ -515,6 +517,26 @@ try {
   assert.equal(fs.readFileSync(path.join(crashed, 'a.txt'), 'utf8'), 'uno\ntwo\n'); assert.equal(reservation, 'applying'); assert.deepEqual(phases(at), ['reserve']);
   r = await run('apply', RID, '--dir', crashed); assert.equal(r.code, 0, r.stderr); assert.match(r.stdout, /already in|already present/);
   assert.deepEqual(phases(at), ['reserve', 'reserve', 'confirm'], 'the re-run reserves again (a new token and a stale check), confirms and writes nothing'); assert.equal(reservation, 'applied');
+  // M-199: an already-present tree is not confirmed when the served patch bytes do not match the recorded digest.
+  const presentBadDigest = clone('present-bad-digest'); write(presentBadDigest, 'a.txt', 'uno\ntwo\n'); write(presentBadDigest, 'new.txt', 'hello\n');
+  reservation = 'applying'; currentAttempt = 'crashed-run'; at = decided.length; evidenceSha = sha('lie');
+  r = await run('apply', RID, '--dir', presentBadDigest); evidenceSha = sha(PATCH);
+  assert.notEqual(r.code, 0); assert.match(r.stderr, /sha256 does not match/);
+  assert.deepEqual(phases(at), [], 'a digest mismatch is not confirmed as already present'); assert.equal(reservation, 'applying');
+  // M-199: nor when the recorded base is not in this checkout, even though the tree holds the patch contents.
+  const presentBadBase = repo('present-bad-base'); write(presentBadBase, 'a.txt', 'uno\ntwo\n'); write(presentBadBase, 'new.txt', 'hello\n'); commit(presentBadBase, 'unrelated');
+  reservation = 'applying'; currentAttempt = 'crashed-run'; at = decided.length;
+  r = await run('apply', RID, '--dir', presentBadBase);
+  assert.notEqual(r.code, 0); assert.match(r.stderr, /not in this checkout|not an ancestor/);
+  assert.deepEqual(phases(at), [], 'a base problem is not confirmed as already present'); assert.equal(reservation, 'applying');
+  // R-202: the initial GET predates a correction that lands during the patch download, and the tree holds the patch but its base is not here.
+  // The owner is told how to undo or release it; the missing base is never offered as the reason it is current. Nothing is reserved or confirmed.
+  correctionLandsDuringDownload = true; at = decided.length;
+  r = await run('apply', RID, '--dir', presentBadBase); correctionLandsDuringDownload = false; corrected = false;
+  assert.notEqual(r.code, 0); assert.match(r.stderr, /stale_revision.*req_correction1/);
+  assert.match(r.stderr, /git -C .* apply -R /); assert.match(r.stderr, /dalan apply .*--release/);
+  const lateUndo = /apply -R (\S+)/.exec(r.stderr)?.[1]; assert.ok(lateUndo && fs.existsSync(lateUndo)); fs.rmSync(lateUndo, { force: true });
+  assert.deepEqual(phases(at), [], 'a freshly observed revision is never reserved or confirmed'); assert.equal(reservation, 'applying');
   // A crash after the reservation and before the write: a re-run resumes the reservation, writes and confirms.
   const early = clone('crash-before-write'); reservation = 'applying'; currentAttempt = 'crashed-run'; at = decided.length;
   r = await run('apply', RID, '--dir', early); assert.equal(r.code, 0, r.stderr);
@@ -522,11 +544,17 @@ try {
   // Crash after the write, then a correction, then a re-run: the tree holds the patch of a job that is now revised. The re-run is
   // refused, records nothing, leaves the reservation open, and says what the tree contains and how to undo it.
   const superseded = clone('superseded-in-tree'); write(superseded, 'a.txt', 'uno\ntwo\n'); write(superseded, 'new.txt', 'hello\n'); reservation = 'applying'; currentAttempt = 'crashed-run'; at = decided.length; corrected = true;
+  // M-200: a symlink planted at the old fixed tmp name must not be followed when the undo patch is written.
+  const fixedKeep = path.join(os.tmpdir(), 'dalan-revised-' + RID + '.diff'), keepVictim = path.join(base, 'keep-victim.txt');
+  fs.rmSync(fixedKeep, { force: true }); write(base, 'keep-victim.txt', 'victim\n'); fs.symlinkSync(keepVictim, fixedKeep);
   r = await run('apply', RID, '--dir', superseded); corrected = false;
   assert.notEqual(r.code, 0); assert.match(r.stderr, /stale_revision/);
   assert.match(r.stderr, new RegExp('working tree contains the superseded patch from request ' + RID)); assert.match(r.stderr, /the correction is req_correction1/);
   assert.match(r.stderr, /git -C .* apply -R /); assert.match(r.stderr, /dalan apply .*--release/);
   const undo = /apply -R (\S+)/.exec(r.stderr)?.[1]; assert.ok(undo && fs.existsSync(undo), 'the undo patch file exists: ' + undo);
+  assert.notEqual(undo, fixedKeep, 'the undo patch is not written to the fixed tmp name');
+  assert.equal(fs.readFileSync(keepVictim, 'utf8'), 'victim\n', 'the planted symlink target is untouched');
+  fs.rmSync(fixedKeep, { force: true });
   assert.deepEqual(phases(at), [], 'nothing is recorded'); assert.equal(reservation, 'applying');
   assert.equal(spawnSync('git', ['-C', superseded, 'apply', '-R', undo]).status, 0, 'the printed command undoes the patch'); assert.equal(git(superseded, 'status', '--porcelain'), '');
   fs.rmSync(undo, { force: true });

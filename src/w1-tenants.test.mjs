@@ -83,9 +83,54 @@ test('a batch poll with two enrolled tenants grants nothing', async t => {
   });
 });
 
-test('with the W1 switch off the second tenant changes nothing (claim order and limits stay as today)', t => withSwitch(null, () => {
+test('with the W1 switch off a second tenant still refuses a fresh grant (M-410: enforced regardless of the switch)', t => withSwitch(null, () => {
   const store = fixture(t);
   submit(store, 'off-1');
   enrollSecondTenant(store);
-  assert.equal(claim(store, 'off-1').duplicate, false);
+  const body = refusal(() => claim(store, 'off-1'), TENANT_PARTITIONS_UNBUILT);
+  assert.equal(body.enrolled_tenants, 2);
+  assert.equal(charges(store), 0, 'nothing was charged');
+  assert.equal(store.freeLanes(subject, worker), 0, 'the advice offers no seat switch-off either');
+}));
+
+test('with the W1 switch off held work is still exempt from the tenant gate', t => withSwitch(null, () => {
+  const store = fixture(t);
+  submit(store, 'off-held-1');
+  const granted = claim(store, 'off-held-1', 'acq-off-held');
+  enrollSecondTenant(store);
+  const retry = claim(store, 'off-held-1', 'acq-off-held');
+  assert.equal(retry.duplicate, true);
+  assert.equal(retry.claim_id, granted.claim_id);
+}));
+
+test('the recorded tenant count alone fails closed, even with no second tenant row (M-410)', t => withSwitch(null, () => {
+  const store = fixture(t);
+  submit(store, 'recorded-1');
+  // What a future enrollment path records in w1_pools before/without a second w1_tenants row.
+  store.withPoolWitness(() => store.db.prepare('UPDATE w1_pools SET enrolled_tenants=2,generation=generation+1 WHERE pool=?').run(worker));
+  assert.deepEqual(enrolledTenants(store), ['owner'], 'only one tenant row exists');
+  const body = refusal(() => claim(store, 'recorded-1'), TENANT_PARTITIONS_UNBUILT);
+  assert.equal(body.enrolled_tenants, 2, 'the refusal reports the recorded count');
+  assert.equal(store.pools().pools.find(p => p.pool === worker).enrolled_tenants, 2, 'the pool view reports the recorded count');
+  assert.equal(store.pools().pools.find(p => p.pool === worker).tenant_partitions_unbuilt, true);
+  assert.equal(store.freeLanes(subject, worker), 0);
+}));
+
+// R-057 (v3:212, Amendment 1 item 4): only a same-epoch held resume is exempt. A charged request whose lease expired and that
+// would take a new epoch is a fresh grant, so with two tenants the tenant gate refuses it before any other check.
+test('two enrolled tenants: a charged request whose lease expired is a fresh grant, not a held resume (R-057)', t => withSwitch('1', () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'dalan-w1-tenants-'));
+  const clock = { now: start };
+  const store = new Store(path.join(root, 'store.db'), { now: () => clock.now, random: () => 0.5, capacity: 10, limits });
+  t.after(() => { if (store.db.isOpen) store.db.close(); rmSync(root, { recursive: true, force: true }); });
+  store.fenceRefusal = () => 'native_protocol_job'; // the expiry holds the run (stop unproved): it stays charged
+  submit(store, 'expired-1');
+  claim(store, 'expired-1', 'acq-expired');
+  enrollSecondTenant(store);
+  claim(store, 'expired-1', 'acq-expired'); // live lease: held resume, still exempt
+  clock.now += 2 * 3600000;
+  assert.deepEqual(store.sweepStaleLeases().held, ['expired-1']);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM stop_unproved_holds WHERE resolved_at IS NULL").get().n, 1, 'the run is held and charged');
+  const body = refusal(() => claim(store, 'expired-1', 'acq-expired-2'), TENANT_PARTITIONS_UNBUILT);
+  assert.equal(body.enrolled_tenants, 2);
 }));

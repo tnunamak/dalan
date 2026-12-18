@@ -8,10 +8,24 @@ import {test} from 'node:test';
 import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {migrateW2HostReceipt} from '../src/w2-host-receipt.mjs';
-import {KEY_OVERLAP_MS,authMessage,authenticateInstallation,migrateW2Installation,verifyInstallation,verifyReceiptSignature} from '../src/w2-installation.mjs';
+import {randomBytes} from 'node:crypto';
+import {KEY_OVERLAP_MS,authMessage,authenticateInstallation,generateReceiptKeyPair,migrateW2Installation,receiptKeyId,rotateMessage,rotateReceiptKey,verifyInstallation,verifyReceiptSignature} from '../src/w2-installation.mjs';
+
+// M-043: `wake pair` always fences with a new incarnation; the 15-minute overlap comes only from the separate key rotation,
+// which the current key must sign. This rotates the fake runner's key that way and returns the reply.
+function rotateRunnerKey({store,db,w}) {
+  const next=generateReceiptKeyPair(), nonce=randomBytes(32).toString('base64url');
+  const {installationId,incarnation,kid}=w.installation;
+  const signature=sign(null,rotateMessage({nonce,installationId,incarnation,kid,newKid:receiptKeyId(next.publicKeyPem)}),createPrivateKey(w.keys.privateKeyPem)).toString('base64url');
+  const reply=store.inTransaction(()=>rotateReceiptKey(db,{installationId,incarnation,kid,nonce,signature,receiptPublicKeyPem:next.publicKeyPem,now:w.clock.now}));
+  if(reply.ok){ w.keys=next; w.installation={...w.installation,kid:reply.kid}; }
+  return reply;
+}
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {CLARIFY_ROUTE,MASTER_ROUTE,WAKE_ROUTE_RECORDS,createW2Wake,isSessionBinding,productionRouteFingerprint,sessionFingerprint} from '../src/w2-wake-service.mjs';
 import {fakeRunner} from './w2-fake-runner.mjs';
+import {W24_CURRENT,W24_PARTS,migrateW2RouteQualification,recordW24Receipt,w24Receipt} from '../src/w2-route-qualification.mjs';
+import {continuationPartsLive,createWakeGate} from '../src/wake.mjs';
 
 const T0=Date.UTC(2026,11,15,3,0,0);
 const SESSION='11111111-2222-4333-8444-555555555555';
@@ -19,7 +33,9 @@ const OTHER_SESSION='66666666-7777-4888-9999-000000000000';
 
 // Tests pass the release switch explicitly: true (default here), false for the refusal, null for the shipped default (now on).
 // The settings-file check is stubbed to pass here (src/w2-resume-permissions.mjs has its own tests); `resume` overrides it.
-function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQualification=autoContinuationEnabled===true}={}) {
+// `w24` records a W2.4 pass for every part (v3:60), as the operator does once a W2.4 run passes; false leaves none recorded.
+const recordW24=(db,parts=W24_PARTS)=>{ for(const part of parts) recordW24Receipt(db,{part,evidenceRef:`fixture-w24-${part}`,now:T0}); };
+function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQualification=autoContinuationEnabled===true,w24=true}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
   db.exec('CREATE TABLE continuing_subagent_jobs(subagent_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE)');
@@ -27,13 +43,19 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
   db.exec('CREATE TABLE lifecycle_events(id INTEGER PRIMARY KEY, request_id TEXT, type TEXT, at TEXT, actor TEXT)'); migrateOwnerUseReceipts(db);
   db.exec('CREATE TABLE notifications(id TEXT PRIMARY KEY, request_id TEXT NOT NULL, created_at TEXT NOT NULL)');
   db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, target_worker TEXT NOT NULL)');
+  db.exec('CREATE TABLE claims(request_id TEXT PRIMARY KEY, claimant TEXT NOT NULL)'); // read for the claiming worker's write tools
   // The route-record decision is stubbed: it passes only while `w.decision` is set and only for the serving release it was set for.
-  const w={clock:{now:T0},wallOffset:0,decision:null,hostOverride:{},releaseId:'fixture-release',decisionRelease:'fixture-release',fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
+  db.exec('CREATE TABLE artifacts(request_id TEXT NOT NULL, sealed INTEGER NOT NULL)');
+  const w={clock:{now:T0},pushGuided:new Set(),publishGrants:new Set(),pushGrants:new Set(),writeTools:{},wallOffset:0,decision:null,hostOverride:{},releaseId:'fixture-release',decisionRelease:'fixture-release',fingerprint:{release:'fixture-release/harness',protocol:'fixture-v1',permission:'fixture-isolated'}};
   const wallClock=()=>w.clock.now+w.wallOffset;
   const authorityNow=()=>({status:'verified',L:w.clock.now,U:w.clock.now});
   const readyOf=(requestId,eventId)=>Date.parse(db.prepare('SELECT created_at FROM notifications WHERE id=? AND request_id=?').get(eventId,requestId)?.created_at);
   const store={db,nowMs:()=>w.clock.now,inTransaction(fn){ if(db.isTransaction) return fn(); db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } },
-    settlement:{readClock:authorityNow},w2Effects:createW2Effects({db,clock:()=>w.clock.now,wallClock,rootOf:id=>id,readyOf})};
+    settlement:{readClock:authorityNow},w2Effects:createW2Effects({db,clock:()=>w.clock.now,wallClock,rootOf:id=>id,readyOf}),
+    // The Store's Amendment 6 grant reads (src/store.mjs): a job in `w.pushGuided` was given push guidance; `w.writeTools` maps a worker to its write tools.
+    workerPushGuided:id=>w.pushGuided.has(id),outsideEffectTools:c=>w.writeTools[c.worker]??[],
+    publicationAuthority:id=>w.publishGrants.has(id)?{publish_grant:{ fixture:true }}:null,
+    workerPushAuthority:id=>w.pushGrants.has(id)?{worker_push_grant:{ fixture:true }}:null};
   const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','w2svc-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const transcript=path.join(dir,'s.jsonl');
   fs.writeFileSync(transcript,JSON.stringify({type:'assistant',uuid:'last-1'})+'\n');
@@ -51,6 +73,7 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
     ...(autoContinuationEnabled===null?{}:{autoContinuationEnabled}),
     resumeConfigs:()=>[{configDir:'/owner/.claude',home:'/owner',configExplicit:false}],checkResumeTools:()=>({ok:true,servers:['dalan']}),...resume,
     inspectSession:async id=>id===SESSION||id===OTHER_SESSION?{state:'active',record:{transcript_path:transcript,cwd:'/owner/proj',config_dir:'/owner/.claude',home:'/owner',config_explicit:false}}:{state:'unknown'}});
+  if(w24) recordW24(db);
   const refs=n=>[{receipt_id:`fixture-r${n}`,scenario:'submit',work_id:`req_fixture_${n}`,attempt_id:`run_fixture_${n}`,evidence_ref:`fixture-ref-${n}`}];
   // These refs exist only in an isolated in-memory fixture. No real route is qualified by this test.
   const qualify=(n=1)=>{ w.decision=refs(n); };
@@ -211,6 +234,40 @@ test('a same-UID pairing works and is shown as unqualified', async t => {
   assert.equal(r.ok,true); assert.equal(r.qualified,false); assert.match(r.qualification,/unqualified: same-UID/);
 });
 
+// M-171, Lead ruling B: a wake is protected when the job it continues has a grant with an outside effect (push guidance or a
+// write tool, Amendment 6). A same-UID installation (v3:490, visibly unqualified) is refused at host accept for such a wake.
+test('a same-UID installation resumes ordinary work but is refused at accept for a job with push guidance or a write tool', async t => {
+  const {wake,runner,deliver,db,w}=bridge(t,{pairUid:1000});
+  wake.policy({timeZone:'UTC'}); assert.equal((await wake.pair({isolation:'same-uid'})).ok,true); assert.equal(wake.on().ok,true);
+  const plain=await deliver('plain','n1');
+  assert.equal(plain.state,'delivered',JSON.stringify(plain)); assert.equal(runner.calls.ownerTurns,1);
+  w.pushGuided.add('pushed');
+  const pushed=await deliver('pushed','n2');
+  assert.equal(pushed.state,'held',JSON.stringify(pushed)); assert.equal(runner.calls.ownerTurns,1);
+  assert.equal(db.prepare("SELECT reason FROM w2_effects WHERE request_id='pushed'").get().reason,'preaccept_rejected:installation_unqualified');
+  w.writeTools.dot=['repo_write'];
+  const tooled=await deliver('tooled','n3');
+  assert.equal(tooled.state,'held'); assert.equal(runner.calls.ownerTurns,1);
+  assert.equal(db.prepare("SELECT reason FROM w2_effects WHERE request_id='tooled'").get().reason,'preaccept_rejected:installation_unqualified');
+});
+
+test('R-196 refuses a same-UID wake with only publish authority', async t => {
+  const {wake,runner,deliver,db,w}=bridge(t,{pairUid:1000});
+  wake.policy({timeZone:'UTC'}); assert.equal((await wake.pair({isolation:'same-uid'})).ok,true); assert.equal(wake.on().ok,true);
+  w.publishGrants.add('publish-only');
+  const offered=await deliver('publish-only','n1');
+  assert.equal(offered.state,'held',JSON.stringify(offered));
+  assert.equal(runner.calls.ownerTurns,0);
+  assert.equal(db.prepare("SELECT reason FROM w2_effects WHERE request_id='publish-only'").get().reason,'preaccept_rejected:installation_unqualified');
+});
+
+test('an isolated-account installation resumes a job whose grant carries an outside effect', async t => {
+  const {wake,runner,deliver,w}=bridge(t);
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
+  w.pushGuided.add('pushed');
+  assert.equal((await deliver('pushed','n1')).state,'delivered'); assert.equal(runner.calls.ownerTurns,1);
+});
+
 test('with everything live, a finished result resumes the session once; off fences the next one', async t => {
   const {wake,runner,deliver,db}=bridge(t);
   wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
@@ -239,6 +296,51 @@ test('quiet hours in the owner\'s zone hold the start; the result stays in the i
   const out=await deliver();
   assert.equal(out.state,'held'); assert.equal(runner.calls.ownerTurns,0);
   assert.equal(db.prepare('SELECT reason FROM w2_effects').get().reason,'inbox_only:quiet_hours');
+});
+
+// v3 Amendment 5 falsifier (v3:64): presence_required with only the session hook as presence must refuse wake on and every start.
+test('presence_required with only the session hook refuses wake on and live; nothing is bound', async t => {
+  const {wake,db}=bridge(t);
+  wake.policy({timeZone:'UTC',presenceRequired:true}); await wake.pair({isolation:'isolated-account'});
+  assert.equal(wake.present().ok,true,'the hook row is recorded as session presence');
+  const refused=wake.on();
+  assert.equal(refused.ok,false); assert.equal(refused.reason,'presence_source_unqualified');
+  assert.match(refused.fix,/dalan wake policy --no-presence-required/);
+  assert.doesNotMatch(refused.fix,/without --presence-required/);
+  assert.equal(wake.policy({presenceRequired:false}).ok,true,'the named flag exists and a sparse reseal accepts it');
+  wake.policy({presenceRequired:true});
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE kind='continue' AND enabled=1").get().n,0);
+  assert.equal(wake.live().reason,'presence_source_unqualified');
+});
+
+test('presence_required sealed after wake on holds the start even with a fresh session-hook row', async t => {
+  const {wake,runner,deliver,db}=bridge(t);
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); assert.equal(wake.on().ok,true);
+  wake.policy({timeZone:'UTC',presenceRequired:true}); assert.equal(wake.present().ok,true);
+  const out=await deliver();
+  assert.equal(out.state,'held'); assert.equal(out.reason,'inbox_only:presence_source_unqualified'); assert.equal(runner.calls.ownerTurns,0);
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0);
+});
+
+test('presence_required sealed between the claim and the host accept is refused at accept', async t => {
+  let wake;
+  const made=bridge(t,()=>({before:{accept:()=>{ wake.policy({timeZone:'UTC',presenceRequired:true}); wake.present(); }}}));
+  ({wake}=made);
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
+  const out=await made.deliver();
+  assert.equal(out.state,'held'); assert.equal(made.runner.calls.ownerTurns,0);
+  assert.equal(made.db.prepare('SELECT reason FROM w2_effects').get().reason,'preaccept_rejected:presence_source_unqualified');
+});
+
+test('a corrupt quiet rule refuses wake on and live as policy_invalid', async t => {
+  const {wake,db}=bridge(t);
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'});
+  db.prepare("UPDATE w2_owner_policy SET quiet_json='not json'").run();
+  assert.equal(wake.on().reason,'policy_invalid');
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE kind='continue' AND enabled=1").get().n,0);
+  db.prepare("UPDATE w2_owner_policy SET quiet_json='[]'").run(); assert.equal(wake.on().ok,true);
+  db.prepare("UPDATE w2_owner_policy SET quiet_json='[{\"start\":\"25:00\",\"end\":\"01:00\"}]'").run();
+  assert.equal(wake.live().reason,'policy_invalid'); assert.equal(wake.status().live,false);
 });
 
 test('a session someone resumed by hand between reservation and accept is not resumed again', async t => {
@@ -290,7 +392,7 @@ test('W2a-50: a credential minted with the old key during the overlap dies with 
   assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
   const first={installation:{...w.installation},keys:w.keys};
   w.clock.now+=1000;
-  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(rotateRunnerKey({store,db,w}).ok,true);
   const T=w.clock.now, id=first.installation.installationId, inc=first.installation.incarnation, kid=first.installation.kid;
   let n=0;
   const mint=(at,old=first)=>store.inTransaction(()=>{
@@ -306,8 +408,7 @@ test('W2a-50: a credential minted with the old key during the overlap dies with 
   assert.equal(mint(T+16*MIN).reason,'receipt_key_retired','at T+16 min the old key is refused');
   assert.equal(verify(early.credential,T+16*MIN).ok,false,'and so is the credential minted at T+14');
   // De-pair refuses the old key and its credential at once, inside the overlap.
-  const repaired=await wake.pair({isolation:'isolated-account'});
-  assert.equal(repaired.ok,true);
+  assert.equal(rotateRunnerKey({store,db,w}).ok,true);
   const T2=w.clock.now;
   const live=mint(T2+MIN,{installation:{...first.installation,kid:w.installation.kid},keys:w.keys});
   assert.equal(live.ok,true);
@@ -324,7 +425,7 @@ test('W2a-50: a credential with no recorded key dies with the key that was curre
   assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
   const id=w.installation.installationId, inc=w.installation.incarnation, issued=w.clock.now;
   w.clock.now+=1000;
-  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(rotateRunnerKey({store,db,w}).ok,true);
   const T=w.clock.now;
   db.prepare('INSERT INTO w2_installation_credentials(credential_hash,installation_id,incarnation,issued_at_ms,expires_at_ms,revoked_at_ms,kid) VALUES(?,?,?,?,?,NULL,NULL)')
     .run(createHash('sha256').update('pre-migration').digest('hex'),id,inc,issued,T+60*MIN);
@@ -497,7 +598,7 @@ test('W2a-40: an unknown acceptance is never retried', async t => {
 });
 
 // v3:374 (W2a-50, audit ruling): one declared verification-overlap window (max 15 minutes) for a re-pair, never after a revocation.
-test('W2a-50: re-pairing keeps the old receipt key valid for the 15 minute overlap; de-pair and a lost machine get none', async t => {
+test('W2a-50: rotating keeps the old receipt key valid for the 15 minute overlap; re-pair, de-pair and a lost machine get none', async t => {
   const {wake,db,w,store}=bridge(t);
   const payload=Buffer.from('a receipt payload');
   const accepts=(old,at=w.clock.now)=>store.inTransaction(()=>verifyReceiptSignature(db,{installationId:old.installation.installationId,
@@ -508,10 +609,9 @@ test('W2a-50: re-pairing keeps the old receipt key valid for the 15 minute overl
   const first={installation:{...w.installation},keys:w.keys};
   assert.equal(accepts(first).ok,true,'the first key verifies');
   w.clock.now+=1000;
-  const repaired=await wake.pair({isolation:'isolated-account'});
-  assert.equal(repaired.ok,true);
+  assert.equal(rotateRunnerKey({store,db,w}).ok,true);
   assert.equal(w.installation.installationId,first.installation.installationId,'the same installation');
-  assert.equal(w.installation.incarnation,first.installation.incarnation,'a re-pair does not fence the predecessor');
+  assert.equal(w.installation.incarnation,first.installation.incarnation,'a rotation does not fence the predecessor');
   assert.notEqual(w.installation.kid,first.installation.kid);
   const second={installation:{...w.installation},keys:w.keys};
   assert.equal(accepts(second).ok,true,'the new key verifies at once');
@@ -528,6 +628,13 @@ test('W2a-50: re-pairing keeps the old receipt key valid for the 15 minute overl
   assert.notEqual(w.installation.installationId,second.installation.installationId);
   assert.equal(accepts(first).reason,'installation_revoked');
   assert.equal(accepts(second).reason,'installation_revoked');
+  // A re-pair in the same isolation is a new incarnation with no overlap (M-043): the key it replaces stops at once.
+  const third={installation:{...w.installation},keys:w.keys};
+  assert.equal(accepts(third).ok,true);
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(w.installation.installationId,third.installation.installationId,'the same installation');
+  assert.notEqual(w.installation.incarnation,third.installation.incarnation,'a re-pair fences the predecessor');
+  assert.equal(accepts(third).reason,'incarnation_superseded');
 });
 
 // v3:434: a continuation only for an explicitly enabled exact requester binding. A job submitted before the first `wake on`
@@ -693,4 +800,206 @@ test('W2b-48: the production fingerprint observer reads the given worker release
   assert.notEqual(observe({...inst,isolation:'same-uid'}).permission,seen.permission);
   assert.equal(observe(null).permission,'unknown','no paired installation fails closed');
   assert.equal(sessionFingerprint(inst).release,'host-receipt:inst-1:1');
+});
+
+// M-340, v3 Amendment 5 items 2 and 5 (v3:60, v3:63): the release switch may be on (v3:62), but each binding is refused until host
+// receipt, installation and incarnation, and quiet hours are live for its route and a W2.4 pass is recorded for them.
+const hostCerts=db=>db.prepare("SELECT count(*) n FROM w2_route_certificates WHERE paired_route='host-receipt'").get().n;
+test('with no W2.4 pass recorded, wake on refuses with a typed reason, no start happens and no session certificate is issued', async t => {
+  const {wake,db,store,deliver,runner}=bridge(t,{},{w24:false});
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  const on=wake.on();
+  assert.deepEqual([on.ok,on.reason,on.detail],[false,'route_unqualified','w24_receipt_missing']);
+  assert.match(on.fix,/W2\.4/);
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE kind='continue' AND enabled=1").get().n,0,'wake on bound nothing');
+  assert.equal(hostCerts(db),0,'no session certificate without a W2.4 receipt');
+  assert.deepEqual([wake.live().ok,wake.status().qualification.master.detail],[false,'w24_receipt_missing'],'status names the missing W2.4 pass');
+  // A switch turned on by any other path still starts nothing: deliver and the destination gate refuse this binding.
+  store.w2Effects.bind({owner:'owner',kind:'continue',route:MASTER_ROUTE,enabled:true,maxUnitCost:1});
+  const route=`resume:claude:${SESSION}`;
+  const gate=createWakeGate({wakeOn:wake.isOn,parts:wake.parts}).check({delivery_mode:route});
+  assert.equal(gate.ok,false); assert.match(gate.reason,/w24_receipt_missing/);
+  assert.deepEqual(await deliver('req-w24','n-w24'),{state:'held',reason:'inbox_only:route_unqualified',detail:'w24_receipt_missing'});
+  assert.equal(runner.calls.ownerTurns,0,'no automatic start');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0,'nothing was reserved');
+  // Two of the three parts recorded is still no pass.
+  recordW24(db,['host_receipt','installation']);
+  assert.equal(wake.on().detail,'w24_receipt_missing');
+  assert.equal(hostCerts(db),0);
+  recordW24(db,['quiet_hours']);
+  assert.equal(wake.on().ok,true,'every part recorded: wake on proceeds');
+  assert.equal(createWakeGate({wakeOn:wake.isOn,parts:wake.parts}).check({delivery_mode:route}).ok,true);
+  assert.equal((await deliver('req-w24b','n-w24b')).state,'delivered');
+  assert.equal(runner.calls.ownerTurns,1);
+  const evidence=db.prepare("SELECT evidence_receipt_id e FROM w2_route_certificates WHERE paired_route='host-receipt' AND superseded_by IS NULL").all().map(r=>r.e);
+  assert.ok(evidence.length>0&&evidence.every(e=>/;w24:[0-9a-f]{32}$/.test(e)),'each session certificate names the W2.4 pass it rests on');
+});
+
+test('a session certificate is not honoured once no W2.4 pass is recorded, as on a bridge whose certificates predate the rule', async t => {
+  const {wake,db,deliver,runner}=bridge(t);
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'});
+  assert.equal(wake.on().ok,true);
+  assert.equal((await deliver('req-pre','n-pre')).state,'delivered');
+  db.exec('DELETE FROM w2_w24_receipts');
+  assert.ok(hostCerts(db)>0,'the earlier certificates are still stored');
+  assert.deepEqual(await deliver('req-pre2','n-pre2'),{state:'held',reason:'inbox_only:route_unqualified',detail:'w24_receipt_missing'});
+  assert.equal(runner.calls.ownerTurns,1,'no second start');
+  assert.equal(wake.live().ok,false);
+});
+
+// M-510 (v3:60, W2.4 P3 at v3:527): the owner records each W2.4 pass through the wake service (`dalan wake w24 record`), bound to
+// the running release and host-receipt protocol. A pass recorded under another release or protocol does not count.
+test('W2.4 passes recorded through the wake service open the gate, bind to the running versions and show in status', async t => {
+  const {wake,db,deliver,runner}=bridge(t,{},{w24:false});
+  wake.policy({timeZone:'UTC'}); assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  const route=`resume:claude:${SESSION}`;
+  assert.deepEqual(wake.status().w24.parts.map(p=>[p.part,p.counts,p.reason]),W24_PARTS.map(part=>[part,false,'w24_receipt_missing']));
+  const bad=wake.w24Record({part:'presence',evidenceRef:'run-1'});
+  assert.deepEqual([bad.ok,bad.reason],[false,'w24_record_invalid'],'only the three W2.4 parts can be recorded');
+  assert.equal(wake.w24Record({part:'host_receipt',evidenceRef:''}).ok,false,'a record names its run');
+  for(const part of W24_PARTS) assert.equal(wake.w24Record({part,evidenceRef:`w24-run-${part}`}).ok,true);
+  const status=wake.status().w24;
+  assert.deepEqual([status.ok,status.release_version,status.protocol_version],[true,W24_CURRENT.release,W24_CURRENT.protocol]);
+  assert.deepEqual(status.parts.map(p=>[p.part,p.evidence_ref,p.counts,p.release_version,p.protocol_version]),
+    W24_PARTS.map(part=>[part,`w24-run-${part}`,true,W24_CURRENT.release,W24_CURRENT.protocol]));
+  assert.equal(wake.on().ok,true,'every part recorded through the service: wake on proceeds');
+  assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:true});
+  assert.equal((await deliver('req-w24r','n-w24r')).state,'delivered');
+  // A pass recorded under another release, as after an upgrade, is stale: the binding refuses and names why.
+  recordW24Receipt(db,{part:'installation',evidenceRef:'old-run',now:T0,release:'0.0.1-other'});
+  assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:false,reason:'host_receipt_not_live',detail:'w24_receipt_stale_release'});
+  assert.deepEqual(wake.parts.w24_receipt(route),{ok:false,reason:'w24_receipt_stale_release',stale:['installation']});
+  assert.match(createWakeGate({wakeOn:wake.isOn,parts:wake.parts}).check({delivery_mode:route}).reason,/w24_receipt_stale_release/);
+  assert.deepEqual(await deliver('req-w24s','n-w24s'),{state:'held',reason:'inbox_only:route_unqualified',detail:'w24_receipt_stale_release'});
+  const stale=wake.on();
+  assert.deepEqual([stale.ok,stale.detail],[false,'w24_receipt_stale_release']); assert.match(stale.fix,/dalan wake w24 record/);
+  const row=wake.status().w24.parts.find(p=>p.part==='installation');
+  assert.deepEqual([row.counts,row.reason,row.release_version],[false,'w24_receipt_stale_release','0.0.1-other']);
+  // So is one recorded under another host-receipt protocol.
+  recordW24Receipt(db,{part:'installation',evidenceRef:'proto-run',now:T0,protocol:'w2-host-receipt-v0'});
+  assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:false,reason:'host_receipt_not_live',detail:'w24_receipt_stale_protocol'});
+  assert.equal(runner.calls.ownerTurns,1,'no start on a stale pass');
+  // Recording the part again under the running versions restores the gate.
+  assert.equal(wake.w24Record({part:'installation',evidenceRef:'new-run'}).ok,true);
+  assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:true});
+});
+
+test('a W2.4 row written before passes were version-bound migrates once and counts as stale', t => {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  db.exec(`CREATE TABLE w2_w24_receipts(part TEXT PRIMARY KEY CHECK(part IN ('host_receipt','installation','quiet_hours')),
+    evidence_ref TEXT NOT NULL CHECK(length(evidence_ref) BETWEEN 1 AND 512), recorded_at_ms INTEGER NOT NULL)`);
+  for(const part of W24_PARTS) db.prepare('INSERT INTO w2_w24_receipts VALUES (?,?,?)').run(part,`hand-${part}`,T0);
+  migrateW2RouteQualification(db); migrateW2RouteQualification(db);
+  const columns=db.prepare("SELECT name FROM pragma_table_info('w2_w24_receipts')").all().map(c=>c.name);
+  assert.deepEqual(columns.filter(c=>c.endsWith('_version')),['release_version','protocol_version'],'each column added once');
+  recordW24(db,['host_receipt','quiet_hours']);
+  const row=db.prepare("SELECT release_version r,protocol_version p FROM w2_w24_receipts WHERE part='installation'").get();
+  assert.deepEqual({...row},{r:'',p:''});
+  assert.deepEqual(w24Receipt(db),{ok:false,reason:'w24_receipt_stale_release',stale:['installation']});
+});
+
+test('the per-binding gate names the first part that is not live for the route, and a missing or throwing part is not live', async t => {
+  const live={ok:true}, all={host_receipt:()=>live,installation:()=>live,quiet_hours:()=>live,presence:()=>live,w24_receipt:()=>live};
+  const route=`resume:claude:${SESSION}`;
+  assert.deepEqual(continuationPartsLive(route,all),{ok:true});
+  for(const [part,reason] of [['host_receipt','host_receipt_not_live'],['installation','installation_not_live'],['quiet_hours','quiet_hours_not_live'],['presence','presence_source_unqualified'],['w24_receipt','w24_receipt_missing']]) {
+    assert.deepEqual(continuationPartsLive(route,{...all,[part]:()=>({ok:false,reason:'fixture'})}),{ok:false,reason,detail:'fixture'});
+    assert.equal(continuationPartsLive(route,{...all,[part]:undefined}).reason,reason,`${part} with no reader`);
+    assert.equal(continuationPartsLive(route,{...all,[part]:()=>{ throw new Error('boom'); }}).reason,reason,`${part} that throws`);
+  }
+  assert.equal(continuationPartsLive(route).ok,false,'no parts: nothing is live');
+  assert.equal(continuationPartsLive(null,all).reason,'binding_unknown');
+  // Against the Store: a quiet rule that no longer parses makes the binding's quiet hours not live, and the gate holds the start.
+  const {wake,db}=bridge(t);
+  wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); assert.equal(wake.on().ok,true);
+  assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:true});
+  db.prepare("UPDATE w2_owner_policy SET quiet_json='not json'").run();
+  assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:false,reason:'quiet_hours_not_live',detail:'policy_invalid'});
+  assert.match(createWakeGate({wakeOn:wake.isOn,parts:wake.parts}).check({delivery_mode:route}).reason,/quiet_hours_not_live:policy_invalid/);
+  db.prepare("UPDATE w2_owner_policy SET quiet_json='[]'").run();
+  // Presence required with only the session hook as its source is refused for the binding too (v3:60).
+  wake.policy({timeZone:'UTC',presenceRequired:true});
+  assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:false,reason:'presence_source_unqualified',detail:'presence_source_unqualified'});
+  wake.policy({timeZone:'UTC',presenceRequired:false}); // R-166: a reseal keeps omitted fields, so name the change.
+  assert.deepEqual(continuationPartsLive(route,wake.parts),{ok:true});
+  wake.depair();
+  assert.equal(continuationPartsLive(route,wake.parts).ok,false,'no paired installation: not live');
+});
+
+// R-156 (v3:61, 64): the T3 start gate takes the same live parts as a resume wake, and depair takes the owner's switches off with it.
+test('R-156 a T3 start is refused after depair, with a held installation, and with a route that drifted', async t => {
+  const {wake,db,w,finished}=bridge(t);
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on().ok,true);
+  w.clock.now+=1000;
+  const claim=(n)=>{ finished(`req-t3-${n}`,`n-t3-${n}`);
+    return wake.claimThread({requestId:`req-t3-${n}`,eventId:`n-t3-${n}`,threadId:'thread-0001',kind:'t3',bodyDigest:createHash('sha256').update(`d${n}`).digest('hex'),submittedAt:new Date(w.clock.now).toISOString()}); };
+  assert.equal(claim(1).state,'sending','live: the start is claimed');
+  // The installation's host release drifted since wake on: not live for the route, so no turn starts.
+  w.hostOverride={release:'host-receipt:successor'};
+  const drifted=claim(2);
+  assert.deepEqual([drifted.state,drifted.reason],['refused','inbox_only:route_unqualified']);
+  w.hostOverride={};
+  // A held installation refuses.
+  db.prepare('INSERT INTO w2_installation_holds VALUES((SELECT installation_id FROM w2_installations),?,?,?)').run('fixture_hold','fixture-effect',w.clock.now);
+  const held=claim(3);
+  assert.deepEqual([held.state,held.reason],['refused','inbox_only:fixture_hold']);
+  db.prepare('DELETE FROM w2_installation_holds').run();
+  assert.equal(claim(4).state,'sending','cleared hold: live again');
+  // De-pair: the master switch and the thread's own binding go off with the pairing.
+  assert.equal(wake.depair().ok,true);
+  assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE kind='continue' AND enabled=1").get().n,0);
+  const gone=claim(5);
+  assert.deepEqual([gone.state,gone.reason],['refused','inbox_only:wake_off']);
+});
+
+// lb91-142: claimThread reads the same gate as deliver's claim: a blocker needs a qualified clarification route, and the job's
+// target worker needs a route record. Both refuse before the thread route is bound or reserved.
+test('lb91-142 a T3 start is refused for a blocker with an unqualified clarify route and for a worker with no route record', async t => {
+  const {wake,db,w,finished}=bridge(t);
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on({clarify:true}).ok,true);
+  w.clock.now+=1000;
+  const claim=(n,kind,worker)=>{ finished(`req-q-${n}`,`n-q-${n}`);
+    if(worker) db.prepare('UPDATE assignments SET target_worker=? WHERE request_id=?').run(worker,`req-q-${n}`);
+    return wake.claimThread({requestId:`req-q-${n}`,eventId:`n-q-${n}`,threadId:'thread-0001',kind,bodyDigest:createHash('sha256').update(`q${n}`).digest('hex'),submittedAt:new Date(w.clock.now).toISOString()}); };
+  const boundRows=()=>db.prepare("SELECT count(*) n FROM w2_bindings WHERE route LIKE 't3:%'").get().n;
+  // A job whose target worker has no route record.
+  const stranger=claim(1,'t3','stranger');
+  assert.deepEqual([stranger.state,stranger.reason,stranger.detail],['refused','inbox_only:route_unqualified','no_route_record']);
+  assert.equal(boundRows(),0,'refused before binding the thread route');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0,'and before reserving');
+  // A blocker whose clarify certificate drifted from the host values it was issued under (an expired one with no drift renews).
+  const cert=db.prepare('SELECT fingerprint_json FROM w2_route_certificates WHERE route=? AND superseded_by IS NULL').get(CLARIFY_ROUTE);
+  assert.ok(cert,'the clarify switch holds a certificate');
+  db.prepare('UPDATE w2_route_certificates SET fingerprint_json=? WHERE route=?').run(JSON.stringify({...JSON.parse(cert.fingerprint_json),permission:'older-mode'}),CLARIFY_ROUTE);
+  const blocked=claim(2,'blocker');
+  assert.deepEqual([blocked.state,blocked.reason],['refused','inbox_only:route_unqualified']);
+  assert.equal(boundRows(),0,'a blocker refused at the clarify route binds nothing');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0);
+  // The same expired certificate does not touch a plain result, which needs only the master route.
+  assert.equal(claim(3,'t3').state,'sending');
+});
+
+// R-160: markSending's refusal carries its own cause, so a retired window reads window_expired and not not_reserved.
+test('R-160 startSending names why a start was refused: window_expired is not reported as not_reserved', async t => {
+  const {wake,w,finished,store}=bridge(t);
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on().ok,true);
+  w.clock.now+=1000;
+  finished('req-sw','n-sw');
+  const effects=store.w2Effects, route='t3:thread-0001';
+  const r=store.inTransaction(()=>{
+    effects.bind({owner:'owner',kind:'continue',route,enabled:true,maxUnitCost:1});
+    return effects.reserve({owner:'owner',requestId:'req-sw',revision:0,eventId:'n-sw',kind:'continue',route,caller:'receiver',bodyDigest:createHash('sha256').update('x').digest('hex'),cost:1,fenced:true});
+  });
+  assert.equal(r.state,'reserved',JSON.stringify(r));
+  w.clock.now+=60*60*1000;
+  assert.deepEqual(effects.startSending(r.effectKey,{fence:r.fence}),{ok:false,reason:'window_expired'});
+  assert.equal(effects.markSending(r.effectKey,{fence:r.fence}),false);
+  assert.deepEqual(effects.startSending(r.effectKey,{fence:r.fence}),{ok:false,reason:'not_reserved'},'the row was retired by the first refusal');
 });

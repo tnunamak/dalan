@@ -13,7 +13,10 @@ export const ROUTE_UNRECORDED = 'unrecorded';
 export const ENTRY_ROUTE_HEADER = 'x-dalan-entry-route';
 // Only entry points that carry no other proof may declare themselves with the header.
 const SIGNED_ROUTES = Object.freeze(['cli', 'mcp_stdio']);
-const ACP_ID = /^(?:acp-[a-f0-9]{24}(?:_r[2-6])?|dec_[A-Za-z0-9_-]{4,124})$/;
+// Every id the ACP facade derives a token for: a keyed [dot-decision:<id>] root kept as-is, an anonymous acp- id,
+// a dec_ id, or an attempt suffix on any of those (attemptId falls back to acp- past 128 chars). The token itself
+// is the proof; this shape only bounds which ids that proof may label.
+const ACP_ID = /^[-\w]{8,128}$/;
 
 const sign = (secret, route, requestId) =>
   createHmac('sha256', secret).update('dalan:entry-route:v1\0' + route + '\0' + requestId).digest('hex');
@@ -42,9 +45,11 @@ export function resolveRequesterRoute({ headers = {}, body = {}, secret }) {
 // Jobs created in the window by requester route x serving worker x delivery adapter. The serving worker is the claim's
 // worker; a job nobody claimed yet shows its target worker with served=false. Not stored: derived from claims at read time.
 export function routeShareReport(db, since, until) {
+  // claims holds one row per job (updated in place on each epoch), so a job joins at most one claim. Only an active claim serves it:
+  // a requeued job's abandoned claim leaves it shown under its target worker with served=false.
   const rows = db.prepare(`SELECT COALESCE(a.requester_route,'${ROUTE_UNRECORDED}') requester_route,
       COALESCE(c.worker,a.target_worker) worker, c.worker IS NOT NULL served, COALESCE(a.delivery_adapter,'unknown') delivery_adapter, count(*) n
-    FROM assignments a LEFT JOIN claims c USING(request_id)
+    FROM assignments a LEFT JOIN claims c ON c.request_id=a.request_id AND c.state='active'
     WHERE a.created_at BETWEEN ? AND ? AND a.target_worker<>'unknown'
     GROUP BY 1,2,3,4 ORDER BY 1,2,3,4`).all(since, until);
   const by = key => { const out = {}; for (const r of rows) out[r[key]] = (out[r[key]] ?? 0) + r.n; return out; };

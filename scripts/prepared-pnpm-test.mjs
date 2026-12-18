@@ -201,7 +201,7 @@ test('lock parser: importers come from the project document of a two-document lo
   assert.deepEqual(parseLock(two).importers, ['.', 'apps/site', 'packages/q']);
   assert.match(parseLock("lockfileVersion: '6.0'\nimporters:\n").error, /version 9/);
   assert.match(parseLock("lockfileVersion: '9.0'\n").error, /importers/);
-  assert.deepEqual(pnpmInputFiles(Buffer.from(lockText())), ['package.json', 'packages/w1/package.json', 'pnpm-lock.yaml']);
+  assert.deepEqual(pnpmInputFiles(Buffer.from(lockText())), ['package.json', 'packages/w1/package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']);
 });
 test('lock parser: an importer written as `{}` is still an importer', () => {
   assert.deepEqual(parseLock("lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/w2: {}\n").importers, ['.', 'packages/w2']);
@@ -317,7 +317,7 @@ test('local pnpm archive aliases, specifiers, overrides and snapshots share pinn
   assert.equal(pnpmUnsupportedReason(name => { opened.push(name); return localRead(files)(name); }), null);
   assert.equal(opened.includes(archivePath), false, 'offer inspection never opens an archive in a mutable checkout');
   assert.equal(opened.includes('packages/w1/package.json'), false);
-  assert.deepEqual(pnpmInputFiles(Buffer.from(lock)), ['package.json', 'packages/w1/package.json', archivePath, 'pnpm-lock.yaml']);
+  assert.deepEqual(pnpmInputFiles(Buffer.from(lock)), ['package.json', 'packages/w1/package.json', archivePath, 'pnpm-lock.yaml', 'pnpm-workspace.yaml']);
   const found = parseLock(lock).archives.get(archivePath);
   assert.deepEqual(found, { name: archiveName, file: archivePath, integrity: archiveSRI(archiveBytes) });
   const multiline = lock.replace('    resolution: {integrity: ' + found.integrity + ', tarball: file:' + archivePath + '}',
@@ -389,6 +389,15 @@ test('bad archive bytes and symlinks cannot reach pnpm or the prepared cache', (
   fs.writeFileSync(outside, archiveBytes);
   fs.symlinkSync(outside, target);
   assert.throws(() => preparePnpm(dir, { cacheDir, env }), { code: 'dependencies_invalid', message: /must not contain links/ });
+  assert.deepEqual(fs.readdirSync(cacheDir), []);
+});
+
+test('an importer directory missing from the checkout is a typed dependencies_invalid, not a raw ENOENT', () => {
+  const dir = path.join(root, 'missing-importer'), cacheDir = cacheOf('missing-importer-cache');
+  put(dir, 'package.json', { name: 'root', version: '1.0.0', private: true, packageManager: 'pnpm@9.15.0' });
+  put(dir, 'pnpm-workspace.yaml', "packages:\n  - 'packages/*'\n");
+  put(dir, 'pnpm-lock.yaml', "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {}\n\n  packages/a: {}\n");
+  assert.throws(() => resolvePreparedPnpm(dir, { cacheDir, env: process.env }), { code: 'dependencies_invalid', message: /cannot resolve importer directory: packages\/a/ });
   assert.deepEqual(fs.readdirSync(cacheDir), []);
 });
 
@@ -630,6 +639,26 @@ test('a pinned checkout prepares in a child; changed pnpm inputs name the first 
   } finally { for (const [key, name] of [['HOME', 'HOME'], ['registry', 'pnpm_config_registry'], ['retries', 'pnpm_config_fetch_retries'], ['path', 'PATH']]) { if (saved[key] === undefined) delete process.env[name]; else process.env[name] = saved[key]; } }
 });
 
+test('a single-package pnpm repository with no pnpm-workspace.yaml prepares; the job changed nothing', real, async () => {
+  const dir = path.join(root, 'repo-single'), home = path.join(root, 'single-home');
+  fs.mkdirSync(path.join(home, '.dalan'), { recursive: true, mode: 0o700 }); fs.chmodSync(home, 0o700);
+  put(dir, 'package.json', { name: 'solo', version: '1.0.0', private: true, packageManager: `pnpm@${pnpmVersion}`, dependencies: { 'tiny-a': '1.0.0' } });
+  const lock = spawnSync('pnpm', ['install', '--lockfile-only', '--ignore-scripts', '--registry', registryUrl, '--store-dir', path.join(root, 'lock-store')], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...fixtureEnv, CI: 'true', npm_config_userconfig: emptyRc } });
+  if (lock.status !== 0) throw new Error(lock.stderr || lock.stdout);
+  assert.equal(fs.existsSync(path.join(dir, 'pnpm-workspace.yaml')), false);
+  const git = (...args) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
+  git('init', '-q'); git('add', '-A'); git('commit', '-q', '-m', 'base');
+  const baseSha = git('rev-parse', 'HEAD');
+  const { Workspace } = await import('../src/workspace.mjs');
+  const saved = { HOME: process.env.HOME, registry: process.env.pnpm_config_registry, retries: process.env.pnpm_config_fetch_retries };
+  Object.assign(process.env, { HOME: home, pnpm_config_registry: registryUrl, pnpm_config_fetch_retries: '0' });
+  try {
+    // Before the fix this threw dependencies_changed_by_job: pnpm-workspace.yaml differs from the base commit.
+    assert.equal(await Workspace.prototype.prepareDependencies.call({}, dir, baseSha), 'prepared');
+    assert.equal(resolvePreparedPnpm(dir, { cacheDir: path.join(home, '.dalan', 'prepared-node-modules'), env: offlineEnv() }).kind, 'pnpm');
+  } finally { for (const [key, name] of [['HOME', 'HOME'], ['registry', 'pnpm_config_registry'], ['retries', 'pnpm_config_fetch_retries']]) { if (saved[key] === undefined) delete process.env[name]; else process.env[name] = saved[key]; } }
+});
+
 // ---- prune ----
 function fakeStore(name, ages, now) {
   const base = cacheOf(name), entries = [];
@@ -719,6 +748,29 @@ test('prune leaves the empty lock directory of a preparation that is still fetch
   pruneNodeStore({ cacheDir: base, keep: 4, now });
   assert(fs.existsSync(fetching), 'a lock directory the publisher just created survives, so its rename can still land');
   assert(!fs.existsSync(idle), 'one that stayed empty for two days is removed');
+});
+test('prune leaves an old empty lock directory while a live stage may publish into it', () => {
+  const now = Date.now(), { base } = fakeStore('prune-live-stage', [10 * D], now);
+  const target = path.join(base, 'a'.repeat(64)); fs.mkdirSync(target, { mode: 0o700 });
+  fs.utimesSync(target, new Date(now - 2 * D), new Date(now - 2 * D)); // predates the preparation; its recursive mkdir does not refresh mtime
+  const stage = path.join(base, '.stage-123-live'); fs.mkdirSync(stage, { mode: 0o700 });
+  pruneNodeStore({ cacheDir: base, keep: 4, now });
+  assert(fs.existsSync(target), 'a live stage may publish into the old empty lock directory, so prune leaves it');
+  fs.rmSync(stage, { recursive: true, force: true });
+  pruneNodeStore({ cacheDir: base, keep: 4, now });
+  assert(!fs.existsSync(target), 'with no live stage the stale empty lock directory is removed');
+});
+test('prune gives an old empty lock directory back when a stage starts just as it is removed (R-022)', () => {
+  const now = Date.now(), { base } = fakeStore('prune-race', [10 * D], now);
+  const target = path.join(base, 'b'.repeat(64)); fs.mkdirSync(target, { mode: 0o700 });
+  fs.utimesSync(target, new Date(now - 2 * D), new Date(now - 2 * D));
+  const stage = path.join(base, '.stage-456-racing'), realRmdir = fs.rmdirSync;
+  // The preparation creates its stage after the scan and the first stage check, before the directory is removed.
+  fs.rmdirSync = (dir, ...rest) => { if (dir === target) fs.mkdirSync(stage, { mode: 0o700 }); return realRmdir(dir, ...rest); };
+  try { pruneNodeStore({ cacheDir: base, keep: 4, now }); } finally { fs.rmdirSync = realRmdir; }
+  assert(fs.existsSync(stage), 'the stage is untouched');
+  assert(fs.existsSync(target), 'the lock directory the new stage publishes into is in place');
+  assert.equal(fs.statSync(target).mode & 0o777, 0o700);
 });
 test('prune ranks by last use: an entry a check resolved lately outlives newer idle ones', () => {
   const now = Date.now(), { base, entries } = fakeStore('prune-last-use', [20 * D, 15 * D, 14 * D, 13 * D], now); // entries 1..3 are newer than 0

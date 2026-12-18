@@ -15,6 +15,13 @@ import { Store } from '../src/store.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
 
+import { plainBranchName } from '../src/publication-binding.mjs';
+
+test('publication base names reject forbidden interior path components', () => {
+  for (const bad of ['topic.lock/review', 'topic./review', '.topic/review', 'topic//review']) assert.equal(plainBranchName(bad), false, bad);
+  assert.equal(plainBranchName('topic/review'), true);
+});
+
 const REPO = 'example-owner/example-repo', REMOTE = 'https://github.com/' + REPO + '.git';
 const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, { mode: 0o700 });
 const lines = n => Array.from({ length: n }, (_, i) => 'line ' + (i + 1)).join('\n') + '\n';
@@ -67,13 +74,13 @@ function fixture(root) {
   const makeRow = (id, over = {}) => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
     report: { outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id,
-      delegated_result: { requirements: { publication: 'draft', base_advance: 'allow_same_ref', ...over }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
+      delegated_result: { requirements: { publication: 'draft', base_advance: 'allow_same_ref', pr_base: 'main', ...over }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
   const remoteBranches = () => gitIn(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan');
   const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
-    recheck: async () => { steps[n++]?.(); return row; }, fetchBase: true, routeQualified: () => true, ...extra }); };
+    recheck: async () => { steps[n++]?.(); return row; }, routeQualified: () => true, ...extra }); };
   const writes = async (label, fn) => {
     const pushed = pushes(), made = creates(), branches = remoteBranches();
     const error = await fn().then(() => assert.fail(label + ': should have been refused'), e => e);
@@ -240,4 +247,53 @@ withFixture('W3-11 a base the requester named stays the publication base when th
   assert.equal(second.branch_ref, first.branch_ref); assert.deepEqual(second.binding.base, first.binding.base);
   assert.equal(f.pushes(), pushed, 'no second push'); assert.equal(f.creates(), made, 'no second pull request');
   assert.equal(f.remoteBranches(), first.branch_ref);
+});
+
+test('CLI relationships refuses malformed and duplicate grants before the bridge call', async () => {
+  const source = fs.readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8');
+  const start = source.indexOf("    case 'relationships': {");
+  const end = source.indexOf("\n    case '", start + 1);
+  assert.ok(start >= 0 && end > start);
+  const AsyncFunction = (async () => {}).constructor;
+  const invoke = new AsyncFunction('args', 'operator', 'request', 'cli', 'json',
+    'let result, plainOutput; switch (' + JSON.stringify('relationships') + ') { ' + source.slice(start, end) + ' } return result;');
+  const calls = [];
+  const run = (action, ...flags) => invoke([action, 'rel-fixture', ...flags], () => 'fixture',
+    async (...call) => { calls.push(call); return {}; }, 'dalan', false);
+  for (const grant of ['repo:owner/.', 'repo:owner/..', 'repo:owner/app.GIT', 'org:foo-', 'org:foo--bar', 'repo:foo--bar/app']) {
+    await assert.rejects(run('publish', '--grant', grant), /is not a grant/);
+  }
+  await assert.rejects(run('worker-push', '--grant', 'repo:Owner/App', '--grant', 'repo:owner/app'), /more than once/);
+  assert.deepEqual(calls, []);
+  await run('publish', '--grant', 'org:foo-bar', '--grant', 'repo:Owner/.config');
+  assert.deepEqual(calls[0][2].grant, ['org:foo-bar', 'repo:Owner/.config']);
+  await run('worker-push', '--revoke');
+  assert.equal(calls[1][2].grant, null);
+});
+
+test('publication show refuses an empty reply before the renderer can crash',async()=>{
+  const src=fs.readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const start=src.indexOf("if(sub==='show') {",src.indexOf("case 'publication':"));
+  const end=src.indexOf("} else if(sub==='nonapplication')",start);
+  assert.ok(start>=0&&end>start);
+  const shape=src.match(/^const publicationOpShape=[\s\S]*?;$/m)?.[0];
+  assert.ok(shape);
+  const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
+  const show=AsyncFunction('request','sub','args','opId','headers','usage',shape+'\nlet result;\n'+src.slice(start,end)+'}\nreturn result;');
+  for(const reply of [{},{op:null}]){
+    await assert.rejects(()=>show(async()=>reply,'show',['show','fixture'],'fixture',{},'usage'),/bridge returned no usable publication operation/);
+  }
+});
+
+test('R-204: a malformed observation or reference does not pass publication reply validation',()=>{
+  const src=fs.readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const shape=src.match(/^const publicationOpShape=[\s\S]*?;$/m)?.[0];
+  assert.ok(shape,'find the actual CLI shape guard');
+  const valid=Function(shape+'\nreturn publicationOpShape')();
+  const op={op_id:'fixture',branch_ref:'refs/heads/dalan/v1/fixture',commit_oid:'a'.repeat(40),observations:[{revision:1,kind:'branch_head'}]};
+  assert.equal(valid({...op,observations:[null]}),false);
+  assert.equal(valid({...op,observations:[[]]}),false);
+  assert.equal(valid({...op,branch_ref:null}),false);
+  assert.equal(valid({...op,commit_oid:0}),false);
+  assert.equal(valid(op),true);
 });

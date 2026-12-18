@@ -85,6 +85,8 @@ test('seccomp installation failure refuses to launch', { skip: !linux && 'Linux 
   assert.equal(r.status,0,r.stderr);
   const copy=fs.mkdtempSync(path.join(os.tmpdir(),'host-budget-no-seccomp-'));
   fs.cpSync(new URL('../src/',import.meta.url),path.join(copy,'src'),{recursive:true});
+  // M-049: src/publisher-credential.mjs binds reserved_namespace to qualification/publication-routes.mjs, so the copy needs it too.
+  fs.cpSync(new URL('../qualification/',import.meta.url),path.join(copy,'qualification'),{recursive:true});
   fs.writeFileSync(path.join(copy,'src','host-budget-seccomp.py'),"def install():\n    raise RuntimeError('seccomp unavailable: simulated failure')\n");
   const backend=await import(path.join(copy,'src','host-budget.mjs'));
   const result=await backend.runHostBudget({dir:home,budgets,enabled:true,phases:[{name:'check',argv:['/usr/bin/true']}]});
@@ -615,7 +617,7 @@ test('workspace check stores bridge evidence, a budget failure, and default-off 
     const good=await ws.check(id,claim,'subject','default');
     assert.equal(good.status,'completed',JSON.stringify(good));assert.equal(good.exit_code,0,JSON.stringify(good));assert.match(good.output_preview,/HOST_VERIFIED/);
     assert.match(good.output_preview,/CHECK_COPY_HAS_NO_GIT_METADATA/);
-    assert.equal(good.trust,'bridge_verified');assert.equal(good.evidence.host_budget.stop.verified,true);assert.deepEqual(good.evidence.host_budget.limits,budgets);
+    assert.equal(good.trust,'bridge_observed');assert.equal(good.evidence.host_budget.stop.verified,true);assert.deepEqual(good.evidence.host_budget.limits,budgets);
     assert.equal(good.evidence.post_run_tree_sha256,null);assert.equal(good.evidence.execution_storage,'private_tmpfs_copy_not_exported');
     assert.equal(fs.existsSync(path.join(dir,'installed')),false);
     fs.writeFileSync(path.join(dir,'oversized-source'),Buffer.alloc(9*1024*1024,1));

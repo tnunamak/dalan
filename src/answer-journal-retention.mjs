@@ -1,8 +1,10 @@
-// Local retention companion. Call only while journal writers and filesystem renames
-// are quiesced by the host; Node's path APIs do not provide portable unlinkat.
+// Local retention companion. Node's path APIs do not provide portable unlinkat, so a prune is safe only for jobs no
+// journal writer may still write: tombstoned jobs, whose answers the bridge refuses. The full preflight, the identity
+// checks and the non-recursive rmdir keep any entry that appears or changes while a prune runs.
 import fs from 'node:fs';
 import path from 'node:path';
 import {inspectJournalFile} from './answer-journal.mjs';
+import {expireDueProtocolRetention} from './protocol-retention.mjs';
 
 const JOB = /^[-\w]{8,128}$/;
 const fail = code => { throw Object.assign(new Error(code), {code}); };
@@ -70,4 +72,10 @@ export function pruneExpiredAnswerJournals({store, receiptsDir}) {
     }
   }
   return result;
+}
+// Bridge maintenance (v3:495, M-170): tombstone the protocol jobs whose retention passed, then prune the answer
+// journals of every tombstoned job, so no plaintext answer outlives its job's retention on disk.
+export function sweepAnswerJournalRetention({store, receiptsDir}) {
+  const {expired, failed} = expireDueProtocolRetention(store);
+  return {expired, failed, ...pruneExpiredAnswerJournals({store, receiptsDir})};
 }

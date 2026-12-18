@@ -334,7 +334,7 @@ test('W4-42 `dalan submit` binds an upload from the requester\'s own earlier job
 });
 
 test('Repair-held capacity refusal carries typed fields, and the operator path repairs the held row', async () => {
-  const b = await startBridge('repair-held', { settlement_capacity: 3 });
+  const b = await startBridge('repair-held', { settlement_capacity: 9 });
   try {
     const held = await b.submit(), gone = await b.submit();
     const original = b.read('SELECT payload FROM assignments WHERE request_id=?', held.id)[0].payload;

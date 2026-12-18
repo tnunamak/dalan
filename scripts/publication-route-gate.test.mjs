@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { inspectPublicationContent } from '../src/publication-content.mjs';
 import { assessOfflinePublicationRoute } from '../src/publication-authority.mjs';
 
 const expected={route:'fixture-route',route_version:2,namespace:'fixture-namespace',principal:'fixture-principal',
@@ -34,4 +35,11 @@ test('RollbackPreservesUnknownAndNoBypass',()=>{
     assert.equal(out.authorized_to_publish,false);
     assert.equal(Object.hasOwn(out,'start_legacy'),false);
   }
+});
+
+test('publication content rejects paths whose Greek sigma variants upcase to one name',()=>{
+  const blob=(key,path)=>({key,path,kind:'blob',mode:'100644',bytes_base64:'YQ=='});
+  const content=entries=>({closure_complete:true,destination_ancestry:'complete',hidden_transformations:false,entries});
+  assert.equal(inspectPublicationContent(content([blob('a','σ.txt'),blob('b','ς.TXT')])),null);
+  assert.ok(inspectPublicationContent(content([blob('a','σ.txt'),blob('b','β.txt')])));
 });

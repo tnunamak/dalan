@@ -6,7 +6,7 @@ import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {CREDENTIAL_TTL_MS,ISOLATION,KEY_OVERLAP_MS,authMessage,authenticateInstallation,depairInstallation,describeInstallation,generateReceiptKeyPair,
-  migrateW2Installation,pairInstallation,readInstallationState,rotateReceiptKey,verifyInstallation,
+  migrateW2Installation,pairInstallation,readInstallationState,receiptKeyId,repairInstallation,rotateMessage,rotateReceiptKey,verifyInstallation,
   verifyReceiptSignature,writeInstallationState} from '../src/w2-installation.mjs';
 
 function store(t) {
@@ -94,7 +94,10 @@ test('receipts verify only under the current incarnation key, unmodified, within
     payload:Buffer.from('{"effect":"e2","stage":"turn_started"}'),signature:signWith(oldKeys,payload),now:1001})).reason,'receipt_signature_invalid');
   // Rotation keeps the previous key valid for one overlap window.
   const rotated=generateReceiptKeyPair();
-  const rot=tx(()=>rotateReceiptKey(db,{installationId:first.installationId,incarnation:1,credential:first.credential,receiptPublicKeyPem:rotated.publicKeyPem,now:2000}));
+  const rotNonce=randomBytes(32).toString('base64url');
+  const rot=tx(()=>rotateReceiptKey(db,{installationId:first.installationId,incarnation:1,kid:first.kid,nonce:rotNonce,
+    signature:signWith(oldKeys,rotateMessage({nonce:rotNonce,installationId:first.installationId,incarnation:1,kid:first.kid,
+      newKid:receiptKeyId(rotated.publicKeyPem)})),receiptPublicKeyPem:rotated.publicKeyPem,now:2000}));
   assert.equal(rot.ok,true);
   assert.equal(check(oldKeys,first.kid,1,2000+KEY_OVERLAP_MS-1).ok,true);
   assert.equal(check(oldKeys,first.kid,1,2000+KEY_OVERLAP_MS).reason,'receipt_key_retired');
@@ -143,4 +146,30 @@ test('every Store function requires a transaction', t => {
   assert.throws(()=>verifyInstallation(db,{installationId:'x',incarnation:1,credential:'c',now:1}),/w2_transaction_required/);
   assert.throws(()=>pairInstallation(db,{owner:'o',harness:'claude',receiptPublicKeyPem:'',isolation:ISOLATION.isolated,now:1}),/w2_transaction_required/);
   assert.throws(()=>depairInstallation(db,{installationId:'x',now:1}),/w2_transaction_required/);
+});
+
+test('M-043: re-pair in the same isolation fences a copied runner; only the current key can rotate', t => {
+  const {db,tx,fence,pair,auth}=store(t);
+  const oldKeys=generateReceiptKeyPair(), first=pair(oldKeys), id=first.installationId;
+  const rotated=generateReceiptKeyPair();
+  const rotate=(signer,kid,now)=>{ const nonce=randomBytes(32).toString('base64url');
+    return tx(()=>rotateReceiptKey(db,{installationId:id,incarnation:1,kid,nonce,
+      signature:signWith(signer,rotateMessage({nonce,installationId:id,incarnation:1,kid,
+        newKid:receiptKeyId(rotated.publicKeyPem)})),receiptPublicKeyPem:rotated.publicKeyPem,now})); };
+  assert.equal(tx(()=>rotateReceiptKey(db,{installationId:id,incarnation:1,credential:first.credential,
+    receiptPublicKeyPem:rotated.publicKeyPem,now:2000})).reason,'auth_nonce_invalid','a credential alone cannot rotate');
+  assert.equal(rotate(generateReceiptKeyPair(),first.kid,2000).reason,'receipt_signature_invalid');
+  const rot=rotate(oldKeys,first.kid,2000);
+  assert.equal(rot.ok,true); assert.equal(rot.kid,receiptKeyId(rotated.publicKeyPem));
+  assert.equal(rotate(oldKeys,first.kid,2001).reason,'receipt_key_retired','overlap key cannot rotate again');
+  const restored=generateReceiptKeyPair();
+  const again=tx(()=>repairInstallation(db,{owner:'owner-1',harness:'claude',receiptPublicKeyPem:restored.publicKeyPem,
+    isolation:ISOLATION.isolated,osUid:2001,now:3000,fence}));
+  assert.equal(again.ok,true); assert.equal(again.installationId,id); assert.equal(again.incarnation,2);
+  assert.equal(again.rotated,undefined);
+  assert.equal(auth(oldKeys,first,3001).reason,'incarnation_superseded','the copied runner is fenced');
+  assert.equal(tx(()=>verifyInstallation(db,{installationId:id,incarnation:1,credential:first.credential,now:3001})).reason,
+    'incarnation_superseded');
+  assert.deepEqual(db.prepare('SELECT incarnation,reason FROM fenced').all().map(r=>({...r})),
+    [{incarnation:1,reason:'incarnation_superseded'}]);
 });

@@ -109,3 +109,37 @@ test('a tool granted after the claim joins the mark; the next epoch starts clean
   assert.equal(row(s, 'late').effect_exposed_at, null, 'a new epoch resets the effect-capable mark');
   assert.ok(row(s, 'late').exposed_at);
 });
+
+test('M-254: cancelling after stop proof writes no false stop_unproved event and frees the lane', () => {
+  const { s, clock } = fixture();
+  submit(s, 'proved-then-cancelled');
+  grantTool(s, 'fixture_publish');
+  claim(s, 'proved-then-cancelled', 'acq-1');
+  s.markWorkerExposure('dot', 'call_tool_write');
+  revoke(s, 'fixture_publish');
+  clock.now += HOUR + MIN;
+  assert.deepEqual(s.sweepStaleLeases().held, ['proved-then-cancelled']);
+  // Stop proof lands, but the sweep has not requeued the job yet when the owner cancels.
+  s.transaction(() => s.resolveStopUnprovedInTransaction('proved-then-cancelled', row(s, 'proved-then-cancelled').claim_id, 'stop_proved', 'observer:fixture'));
+  const events = () => s.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='revoke_grant'").get('proved-then-cancelled').n;
+  const before = events();
+  s.dispatchWake = false;
+  s.cancel('proved-then-cancelled', 'no longer needed');
+  assert.equal(status(s, 'proved-then-cancelled'), 'cancelled');
+  assert.equal(hold(s, 'proved-then-cancelled').resolution, 'stop_proved', 'the stop proof basis is kept');
+  assert.equal(events(), before, 'no false revoke_grant stop_unproved event');
+  assert.equal(s.dispatchWake, true, 'laneFreed fired: nothing charges the lane');
+});
+
+test('M-319: the hold remedy says revocation frees the lane only when the epoch was never exposed', () => {
+  const { s, clock } = fixture();
+  submit(s, 'remedy');
+  grantTool(s, 'fixture_publish');
+  claim(s, 'remedy', 'acq-1');
+  s.markWorkerExposure('dot', 'call_tool_write');
+  revoke(s, 'fixture_publish');
+  clock.now += HOUR + MIN;
+  assert.deepEqual(s.sweepStaleLeases().held, ['remedy'], 'revocation alone did not free the exposed epoch');
+  const remedy = s.get('remedy').claim.stop_unproved.remedy;
+  assert.match(remedy, /only when the epoch was never exposed/);
+});

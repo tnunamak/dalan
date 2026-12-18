@@ -100,3 +100,6 @@ export const repoPolicy = (policy, repo) => {
 // The owner's per-repository choice for a base that moved, read from steward.json; absent means no choice. Read once, at admission,
 // and frozen with the job: a later edit of the file never changes a job already admitted (W3-37).
 export const baseAdvanceOf = policy => repo => (policy ? repoPolicy(policy, repo)?.base_advance : undefined);
+// The owner's enrolled target branch for one repository (pr_base), read at admission so a job that must be published and names no
+// branch of its own is admitted only when the owner has bound one (v3:577, M-509). Publication still reads pr_base itself.
+export const prBaseOf = policy => repo => (policy ? repoPolicy(policy, repo)?.pr_base : undefined);

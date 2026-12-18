@@ -236,6 +236,12 @@ import { rehearseMigration } from '../src/service-update-rehearsal.mjs';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 
 const liveDb = home => path.join(home, '.local/share/dot-bridge/bridge.db');
+// The rehearsal also reports what the candidate's open did to the copy (M-506), for the rollback guard; its contents depend on the Store.
+const assertMigrationEffect = migrated => {
+  assert.equal(typeof migrated?.history_changed, 'boolean', 'the rehearsal reports whether the migration moved the version-1 history');
+  assert.equal(typeof migrated.counts_changed, 'boolean');
+  assert.ok(Array.isArray(migrated.rewritten_tables) && migrated.rewritten_tables.every(table => typeof table === 'string'), 'the rehearsal names the fact tables the open rewrote');
+};
 function seedDatabase(home) {
   fs.mkdirSync(path.dirname(liveDb(home)), { recursive: true, mode: 0o700 });
   const store = new Store(liveDb(home), { allowDefaultHomeMigration: true });
@@ -248,8 +254,9 @@ test('the candidate migrates a private copy; the copy is deleted and the live da
   seedDatabase(home);
   const before = fs.readFileSync(liveDb(home));
   const result = await rehearseMigration({ home, candidate: root });
-  const { migration_ms, ...shape } = result;
+  const { migration_ms, migrated, ...shape } = result;
   assert.deepEqual(shape, { schema_from: SUPPORTED_SCHEMA_VERSION, schema_to: SUPPORTED_SCHEMA_VERSION, ok: true });
+  assertMigrationEffect(migrated);
   assert.ok(Number.isSafeInteger(migration_ms) && migration_ms >= 0, 'the rehearsal reports how long the migration took');
   assert.deepEqual(leftovers(home), [], 'the rehearsal copy is deleted');
   assert.deepEqual(fs.readFileSync(liveDb(home)), before, 'the live database file is unchanged');
@@ -267,8 +274,9 @@ test('an older-schema database with its storage key present migrates on the copy
   assert.ok(fs.existsSync(`${liveDb(home)}.secrets/storage.key`), 'the storage key is present');
   const before = fs.readFileSync(liveDb(home));
   const result = await rehearseMigration({ home, candidate: root });
-  const { migration_ms, ...shape } = result;
+  const { migration_ms, migrated, ...shape } = result;
   assert.deepEqual(shape, { schema_from: OLD, schema_to: SUPPORTED_SCHEMA_VERSION, ok: true });
+  assertMigrationEffect(migrated);
   assert.ok(Number.isSafeInteger(migration_ms) && migration_ms > 0, 'the rehearsal reports how long the migration took');
   assert.deepEqual(fs.readFileSync(liveDb(home)), before, 'the live database is byte-identical');
   assert.deepEqual(leftovers(home), [], 'no rehearsal folder is left under update-backup/');

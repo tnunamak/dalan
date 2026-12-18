@@ -316,7 +316,7 @@ export async function connectCommand(args, { request, operator, option, json, si
       if (args.includes('--minutes') && (!/^\d+$/.test(minutes ?? ''))) throw new Error('--minutes requires an integer');
       const mode = option('--mode');
       if (args.includes('--mode') && !['push', 'poll', 'manual'].includes(mode)) throw new Error('--mode must be push, poll or manual');
-      return { result: await request('/connect/start', 'POST', { worker, ...(minutes ? { minutes: Number(minutes) } : {}), ...(mode ? { mode } : {}) }, headers()) };
+      return { result: await request('/connect/start', 'POST', { worker, ...(args.includes('--minutes') ? { minutes: Number(minutes) } : {}), ...(mode ? { mode } : {}) }, headers()) };
     }
     case 'reset': if (positional.length) throw new Error(USAGE); return { result: await request('/connect/reset', 'POST', {}, headers()) };
     case 'stop': if (positional.length) throw new Error(USAGE); return { result: await request('/connect/stop', 'POST', {}, headers()) };
@@ -333,10 +333,11 @@ export async function connectCommand(args, { request, operator, option, json, si
       return json ? { result } : { result: 'Connected: ' + q(result.connection_id), plain: true };
     }
     case 'approve': {
-      if (positional.length !== 1 || !worker) throw new Error(USAGE);
+      if (positional.length !== 1 || !worker || args.filter(arg => arg === '--worker').length !== 1 ||
+          args.includes('--rotate') || args.includes('--minutes')) throw new Error(USAGE);
       if (preview) {
-        if (args.filter(arg => arg === '--worker').length !== 1 || args.filter(arg => arg === '--preview').length !== 1 ||
-            args.includes('--rotate') || args.includes('--minutes')) throw new Error(USAGE);
+        // The worker, --rotate and --minutes terms are already refused above for every approve call.
+        if (args.filter(arg => arg === '--preview').length !== 1) throw new Error(USAGE);
         const found = {};
         const status = await pairingPreview(positional[0], worker, request, headers, found);
         const message = pairingPreviewMessages[status] + ' Nothing was approved. This preview does not verify client identity.';

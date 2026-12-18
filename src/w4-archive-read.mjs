@@ -58,7 +58,7 @@ export function listTar(bytes, limits = ARCHIVE_LIMITS) {
     if (type === '5') {
       const dir = normalizedEntryName(raw.replace(/\/$/, ''), limits.maxNameBytes);
       if (size !== 0 || !dir) return { refused: 'bad_directory' };
-      if (files.has(fold(dir))) return { refused: 'path_conflict' };
+      if (files.has(fold(dir)) || dir.split('/').slice(0,-1).some((_,i,parts)=>files.has(fold(parts.slice(0,i+1).join('/'))))) return { refused: 'path_conflict' };
       dirs.add(fold(dir)); addParents(dir); at = next; continue;
     }
     if (type === '1') return { refused: 'hardlink' };
@@ -80,7 +80,7 @@ export function listTar(bytes, limits = ARCHIVE_LIMITS) {
 
 // The qualified reader: list, or read one bounded window of one named regular-file entry.
 export function readTar(bytes, { entry, offset = 0, max_bytes = ARCHIVE_LIMITS.maxReadBytes } = {}, limits = ARCHIVE_LIMITS) {
-  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(max_bytes) || max_bytes < 1 || max_bytes > limits.maxReadBytes)
+  if ((entry !== undefined && typeof entry !== 'string') || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(max_bytes) || max_bytes < 1 || max_bytes > limits.maxReadBytes)
     return { refused: 'arguments_out_of_bounds' };
   const listed = listTar(bytes, limits);
   if (listed.refused) return listed;
@@ -123,6 +123,7 @@ export function boundedArchiveRead({ store, request_id, alias, scopeHolds, entry
   if (!row || row.kind !== 'artifact_file' || row.media_type !== ARCHIVE_MEDIA_TYPE) fail('bounded_archive_read_scope_unknown', 'No archive input with that alias on this job.');
   const bytes = store.inputs.verifiedBytes(row, row.size);
   const out = readTar(bytes, { entry, offset, max_bytes });
+  if (out.refused === 'arguments_out_of_bounds') fail('invalid_arguments', 'Archive read arguments are out of bounds: entry must be a string, offset a non-negative integer, max_bytes within the read limit.');
   if (out.refused) fail('input_unverified', `The archive read was refused (${out.refused}).`);
   return out.bytes ? { reader: BOUNDED_ARCHIVE_READ, ...out, bytes: undefined, data_base64: out.bytes.toString('base64') } : { reader: BOUNDED_ARCHIVE_READ, ...out };
 }

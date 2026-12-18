@@ -303,7 +303,9 @@ export function createPublicationPlan(input) {
     body: text(data.presentation.body, 'presentation.body', 20000, true),
   };
   const intentDigest = hash(canonical({ planner_version: PLANNER_VERSION, binding: selected, presentation }));
-  const branchName = `dalan/plan-${intentDigest}`;
+  // Outside dalan/: dalan/<id> is a legacy Dalan job branch, and a plan branch
+  // must never be read back as a job id by the steward.
+  const branchName = `dalan-plan/${intentDigest}`;
   const branchRef = `refs/heads/${branchName}`;
   if (selected.target_base_ref === branchRef) fail('proposed branch must differ from target base ref');
   const verification = evidence(data.candidate, data.selection, selected);

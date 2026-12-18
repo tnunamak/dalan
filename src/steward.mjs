@@ -19,8 +19,11 @@ const SUBMIT_LEAD_MS = 48 * HOUR_MS;
 const MAX_APPLY_ERROR_ATTEMPTS = 5;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
 const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
-// An apply that cannot work however often it is tried.
+// An apply that cannot work however often it is tried: the patch itself.
 const APPLY_REFUSALS = new Set(['patch_does_not_apply', 'patch_empty']);
+// A publisher setting only the owner can change. The owner is told with the repair; the apply is tried again when the retry is due
+// (an hour, or a changed policy), and spends no part of the automatic retry budget.
+const OWNER_SETTING_REFUSALS = new Set(['publisher_credential_missing', 'publisher_credential_scope', 'publisher_identity_unusable', 'publisher_attestation_invalid']);
 // Request IDs stay within the bridge's limit (`/^[-\w]{8,128}$/`).
 const MAX_REQUEST_ID = 128;
 
@@ -272,7 +275,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         // again, up to a cap.
         const message = first(error?.message ?? error);
         if (APPLY_REFUSALS.has(error?.local_code)) stop(applyKey, fixId, 'apply_refused', error.local_code === 'merge_drops_changes' ? message : `fix job ${fixId} cannot be applied: ${message}`);
-        else if (intent.attempts >= MAX_APPLY_ERROR_ATTEMPTS) {
+        else if (OWNER_SETTING_REFUSALS.has(error?.local_code)) {
+          const note = `fix job ${fixId} cannot be applied: ${message}`;
+          write(() => waitRetry(applyKey, error.local_code, { message }));
+          act(obj, 'needs_owner', applyKey, note, 'needs_owner');
+          stopped = stopped ?? note;
+        } else if (intent.attempts >= MAX_APPLY_ERROR_ATTEMPTS) {
           stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied after ${intent.attempts} attempts: ${message}`);
           errors.push({ object: obj, message: `applying ${fixId} gave up after ${intent.attempts} attempts: ${message}` });
         } else {
@@ -376,6 +384,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
           const id = idForBranch(pull.head, name), obj = `${name}#${pull.number}`;
           if (!id) return;
           if (!(record.get(`publish:${id}`)?.state === 'done' || record.byAction('fix_job', obj).length)) return;
+          // The merged (or closed) head must be a head Dalan recorded: the published head, a head it pushed or the owner
+          // adopted, or a built fix. A pull request merged at some other head is manual/external work, not this job's
+          // result, so it records no integrated/applied decision for the job.
+          const recordedHeads = [parse(record.get(`publish:${id}`)?.detail).head,
+            ...record.byAction('apply_fix', obj).map(row => parse(row.detail).sha)];
+          if (!record.isPushed(name, pull.number, pull.headSha) && !recordedHeads.includes(pull.headSha)) return;
           write(() => record.note(`pr:${obj}`, obj, 'pr_state', pull.merged ? 'merged' : 'closed'));
           const jobs = [record.get(`publish:${id}`)?.state === 'done' ? id : null,
             ...record.byAction('apply_fix', obj).filter(row => row.state === 'done').map(row => row.key.slice('apply:'.length))].filter(Boolean);

@@ -91,10 +91,12 @@ test('the default binding is the session the consumer names, and every other cas
 });
 
 test('a resume route is quiet for admission when wake is off, or on and the session was recorded', () => {
-  const configDir = fresh('quiet-config'), dataDir = fresh('quiet-data');
-  const quiet = (harness = 'claude', sessionId = claudeId) => wake.returnRouteIsQuiet({ configDir, dataDir, harness, sessionId });
+  const dataDir = fresh('quiet-data');
+  // The owner's switch as the bridge Store answers it (v3:463).
+  let on = false;
+  const quiet = (harness = 'claude', sessionId = claudeId) => wake.returnRouteIsQuiet({ wakeOn: h => on && h === 'claude', dataDir, harness, sessionId });
   assert.equal(quiet(), true, 'wake off: nothing can start a turn, so the route is inbox-only');
-  wake.setWake(configDir, 'claude', true);
+  on = true;
   assert.equal(quiet(), false, 'wake on and the session was never recorded here');
   wake.recordSession(dataDir, { pid: process.pid, sessionId: claudeId, configDir: terminalConfig('quiet-claude') });
   assert.equal(quiet(), true, 'wake on and recorded');
@@ -119,6 +121,7 @@ test('CLI submit: the calling session is the return binding unless the caller ch
     assert.deepEqual(await sent([], { CODEX_THREAD_ID: 'thr-xyz-9' }), { delivery: 'none', consumer: 'session:codex:thr-xyz-9', reason: 'session_not_resumable' });
     assert.equal((await sent([], { CLAUDE_CODE_SESSION_ID: 'sess-abc-1' })).reason, 'session_not_resumable');
     assert.deepEqual(await sent(['--deliver', 'none'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 'none', consumer: `session:claude:${claudeId}`, reason: 'caller_opted_out' });
+    assert.deepEqual(await sent(['--deliver', 'none', '--caller-waiting'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 'none', consumer: `session:claude:${claudeId}`, reason: 'caller_is_waiting' }, 'M-257: a waiting caller is not an opt-out');
     assert.deepEqual(await sent(['--consumer', 'owner-digest'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 'none', consumer: 'owner-digest', reason: 'consumer_not_a_session' });
     assert.deepEqual(await sent(['--thread', 'thread-1234567890'], { CLAUDE_CODE_SESSION_ID: claudeId }), { delivery: 't3:thread-1234567890', consumer: 't3:thread-1234567890', reason: undefined }, 'a thread is an explicit destination');
     // Changed expectation (W2cont R8): an explicit route to an unrecorded/unverifiable session stays inbox-only.
@@ -194,7 +197,7 @@ test('MCP dalan_work_offer: the recorded session is bound with wake off; return_
   // The session lookup walks up from this process's parent (claudeAncestor), as a hook-recorded Claude process is. Record it
   // there, so the test does not depend on running under a real Claude Code process.
   wake.recordSession(dataDir, { pid: process.ppid, sessionId: claudeId, configDir: terminalConfig('offer-claude') });
-  assert.equal(wake.wakeEnabled(path.join(home, '.config/dot-bridge'), 'claude'), false, 'wake is off here');
+  // Wake is off here: no bridge Store has the owner's switch on.
   const handle = 'sg_' + 'b'.repeat(43), second = 'sg_' + 'c'.repeat(43), owner = 'fixture-owner-token';
   const store = new Store(':memory:'); t.after(() => store.db.close());
   const bodies = [];
@@ -274,7 +277,8 @@ test('the bridge records the binding, answers where the result waits, and never 
 
     // W2cont-R8: a resume route for a session with no record here is not kept; the receipt says why at submit time.
     const ghost = '6c936625-78c8-4f4a-885d-0691534db2e4', unrecorded = job();
-    const u = await bridge.call('/submit', 'POST', body(unrecorded, { delivery: `resume:claude:${ghost}`, consumer: `session:claude:${ghost}` }));
+    // M-062: the downgraded route reaches nobody, so the session must wait to be admitted (reachability is on for sessions).
+    const u = await bridge.call('/submit', 'POST', body(unrecorded, { delivery: `resume:claude:${ghost}`, consumer: `session:claude:${ghost}`, consumer_waits: true }));
     assert.equal(u.status, 200, JSON.stringify(u.body));
     assert.deepEqual(stored(unrecorded.request_id), { delivery: 'none', consumer: `session:claude:${ghost}` }, 'uninspectable route is not stored');
     assert.deepEqual(u.body.return_binding, { route: null, reason: 'session_not_resumable', result_waits: { inbox: true, consumer: `session:claude:${ghost}` } });
@@ -293,7 +297,7 @@ test('the bridge records the binding, answers where the result waits, and never 
     assert.deepEqual(s.body.return_binding, { route: null, reason: 'native_follower_exclusive', result_waits: { inbox: true, consumer: `session:claude:${sdkId}` } });
     assert.equal(s.body.return_record?.mode, 'native_followed', 'the sealed disposition matches the clients');
     const codex = job();
-    const cx = await bridge.call('/submit', 'POST', body(codex, { delivery: 'resume:codex:thr-xyz-9', consumer: 'session:codex:thr-xyz-9' }));
+    const cx = await bridge.call('/submit', 'POST', body(codex, { delivery: 'resume:codex:thr-xyz-9', consumer: 'session:codex:thr-xyz-9', consumer_waits: true }));
     assert.equal(cx.status, 200, JSON.stringify(cx.body));
     assert.equal(stored(codex.request_id).delivery, 'none', 'a harness with no inspector is inbox-only');
     assert.equal(cx.body.return_binding.reason, 'session_not_resumable');
@@ -334,9 +338,10 @@ function effectLedger(gates) {
   const transaction = fn => { db.exec('BEGIN IMMEDIATE'); try { const out = fn(); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } };
   return { db, w2Effects, transaction };
 }
+// The owner's switch is the master binding in the Store (v3:463); the per-binding parts are all live in this fixture.
+const storeSwitchOn = db => db.prepare("SELECT enabled FROM w2_bindings WHERE owner_ref='owner' AND kind='continue' AND route='harness:claude'").get()?.enabled === 1;
+const ALL_LIVE = Object.freeze({ host_receipt: () => ({ ok: true }), installation: () => ({ ok: true }), quiet_hours: () => ({ ok: true }), presence: () => ({ ok: true }), w24_receipt: () => ({ ok: true }) });
 async function boundJob({ wakeOn, gates, kind = 't3', stored = { delivery_mode: claudeRoute, thread_id: null }, inspector = null }) {
-  const configDir = fresh(`gate-config-${Math.random()}`);
-  wake.setWake(configDir, 'claude', wakeOn);
   const home = '/fixture/bridge-home', effects = effectLedger(gates), calls = [], held = new Map();
   // Wake on binds the master route; the job below is submitted after it (v3:434).
   if (wakeOn) effects.w2Effects.bind({ owner: 'owner', kind: 'continue', route: 'harness:claude', enabled: true, maxUnitCost: 1 });
@@ -346,7 +351,7 @@ async function boundJob({ wakeOn, gates, kind = 't3', stored = { delivery_mode: 
     holdDelivery: (id, reason) => held.set(id, reason), quietDelivery: () => {}, heldDeliveries: () => [], retireHeld: () => {}, releaseHeld: () => false };
   const entries = new Set();
   const dest = await createDestinations({ store, ackLedger: { key: (...p) => JSON.stringify(p), has: k => entries.has(k), record: k => entries.add(k) },
-    resumeBridgeHome: home, now: () => 1000, wakeGate: wake.createWakeGate({ configDir }),
+    resumeBridgeHome: home, now: () => 1000, wakeGate: wake.createWakeGate({ wakeOn: harness => harness === 'claude' && storeSwitchOn(effects.db), parts: ALL_LIVE }),
     resumeCommands: { claude: ['/fixture/never-start', '{session_id}', '{prompt}', '{effect_id}'] },
     inspectResumeSession: async () => inspector ?? ({ state: 'active', harness: 'claude', sessionId: claudeId, bridgeHome: home, createdAt: 900, sessionClass: 'terminal', nativeFollower: false }),
     runResume: async args => { calls.push(args); return { state: 'delivered' }; } }).for(parseDelivery(`resume:claude:${claudeId}`));

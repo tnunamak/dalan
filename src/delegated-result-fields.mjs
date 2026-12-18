@@ -47,7 +47,7 @@ export function withCheckEvidence(verification) {
   return {...verification,
     ...(Array.isArray(verification.checks)?{checks:verification.checks.map(label)}:{}),
     ...(Array.isArray(verification.acceptance)?{acceptance:verification.acceptance.map(label)}:{}),
-    evidence:verificationEvidenceClass([...(verification.checks??[])])};
+    evidence:verificationEvidenceClass([...(Array.isArray(verification.checks)?verification.checks:[]),...(Array.isArray(verification.acceptance)?verification.acceptance:[])])};
 }
 
 // Legacy results keep their historical prose. Typed reports keep the raw
@@ -66,7 +66,7 @@ export function describeHostCheckObservations(rows,delegated) {
   const introduction=observedOnly?'Workspace check observations, not candidate verification':"Checks recorded on the owner's machine";
   return {
     checks:observedOnly?checks.map(check=>({...check,evidence_scope:HOST_CHECK_EVIDENCE_SCOPE,
-      evidence:check.status==='completed'&&check.timed_out!==true&&Number.isSafeInteger(check.exit_code)?'attested_exit':'none'})):checks,
+      evidence:check.phase==='check'&&check.status==='completed'&&check.timed_out!==true&&Number.isSafeInteger(check.exit_code)?'attested_exit':'none'})):checks,
     ...(observedOnly?{check_evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{}),
     checks_summary:checks.length?`${introduction}: ${said.join('; ')}.`:"No check ran on the owner's machine for this job. To have tests run on future jobs, the owner can run `dalan checks enable OWNER/REPO`."
   };
@@ -143,6 +143,9 @@ function resultOutcome({ legacyOutcome, hasCandidate, noChange }) {
 
 function normalizePlan(plan) {
   if (plan == null) return { reason: 'owner_plan_not_recorded', plan: null, checks: [] };
+  // Admission could not read or validate the owner's plan and froze only that reason: name it, never "no plan" (v3:48).
+  if (Object.hasOwn(plan, 'plan_unavailable')) return { reason: plan.plan_unavailable === 'owner_verification_config_unavailable'
+    ? 'owner_verification_config_unavailable' : 'owner_plan_invalid', plan: null, checks: [] };
   if (!id(plan.id) || !version(plan.version) || !Array.isArray(plan.checks) ||
       !Array.from(plan.checks).every(id) || new Set(plan.checks).size !== plan.checks.length) {
     return { reason: 'owner_plan_invalid', plan: null, checks: [] };
@@ -221,14 +224,14 @@ function verificationFor({ hasCandidate, candidateDigest, plan: suppliedPlan, br
   });
   const insufficient = observed.some(check => check.evidence_reason === 'evidence_below_minimum');
   const coverage = plan.allow_partial === true && !missingReason ? {
-    covered: observed.filter(check => check.state !== 'not_run').map(check => check.check_id),
+    covered: observed.filter(check => check.state !== 'not_run' && !check.evidence_reason).map(check => check.check_id),
     omitted: observed.filter(check => check.state === 'not_run').map(check => check.check_id)
   } : null;
   const state = observed.some(check => check.state === 'failed') ? 'failed' :
     !insufficient && observed.every(check => check.state === 'passed') ? 'passed' :
     coverage?.covered.length && coverage.omitted.length ? 'partial' : 'not_run';
   const reason = state === 'passed' ? null : state === 'failed' ? 'required_check_failed' :
-    state === 'partial' ? 'required_checks_omitted' :
+    state === 'partial' ? insufficient ? 'evidence_below_minimum' : 'required_checks_omitted' :
     insufficient ? 'evidence_below_minimum' : missingReason ?? 'required_checks_not_run';
   return { state, reason, plan, checks: observed, acceptance: [], ...(coverage ? {coverage} : {}) };
 }

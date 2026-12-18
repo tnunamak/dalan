@@ -10,6 +10,8 @@ import {createResumeDestination} from '../src/destinations/resume.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {migrateW2Installation} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
+// The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
+const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
 const offeredAt=1000, home='/fixture/bridge-home', started={attempt_id:'a1'};
 const item={id:'n_t3job',request_id:'req_t3job_0001',kind:'t3'};
@@ -30,7 +32,7 @@ function fixture() {
   const store={get:()=>row,paused:()=>false,deliveryAttemptIsCurrent:()=>true,breakNoticeMoot:()=>false,quietDelivery(){},
     holdDelivery:(id,reason)=>held.push([id,reason]),db,w2Effects:effects,transaction};
   const sends=[], runs=[];
-  const t3=createT3Destination({store,mainThreadIds:()=>[],callT3:async(...a)=>{sends.push(a);return {};},
+  const t3=createT3Destination({w2Wake:openT3Gate,store,mainThreadIds:()=>[],callT3:async(...a)=>{sends.push(a);return {};},
     inspectThread:async()=>({state:'active',generation})});
   const entries=new Set();
   const resume=createResumeDestination({store,ackLedger:{key:(...a)=>JSON.stringify(a),has:k=>entries.has(k),record:k=>entries.add(k)},

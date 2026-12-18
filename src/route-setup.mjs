@@ -165,10 +165,16 @@ export async function runRouteSetup({ gozar, candidate, home, env, ...interactio
 
 export async function cancelRouteSetup({ gozar, home, operationId, env, say, ask }) {
   const dir = refDirectory(env);
-  const files = fs.readdirSync(dir, { throwIfNoEntry: false }) ?? [];
-  const found = files.filter(name => /^[a-f0-9]{64}\.json$/.test(name)).map(name => {
+  let files;
+  try { files = fs.readdirSync(dir); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    files = [];
+  }
+  const found = files.filter(name => /^[a-f0-9]{64}\.json$/.test(name)).flatMap(name => {
     const file = path.join(dir, name);
-    return { file, ref: readReference(file) };
+    // One unreadable or invalid reference must not block cancelling another operation.
+    try { return [{ file, ref: readReference(file) }]; } catch { return []; }
   }).filter(({ ref }) => ref.home === home && ref.operationId === operationId);
   if (found.length !== 1) throw new Error('No exact Dalan setup reference matches that operation.');
   const { ref, file } = found[0];

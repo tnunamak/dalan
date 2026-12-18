@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createHash} from 'node:crypto';
 import {Store} from '../src/store.mjs';
+import {assertModelAnswer} from '../src/w2-clarify-authority.mjs';
 
 const owner='synthetic-owner';
 const sha=text=>createHash('sha256').update(text).digest('hex');
@@ -74,21 +75,25 @@ function chainTo(store,id,prior,prevClaim,prevQ){
   return store.claim(id,'fixture-worker','local-principal',8).claim_id;
 }
 
-test('W2b-19: an exhausted model budget is refused and the owner can still answer',t=>{
+test('W2b-19: an exhausted model budget is refused, and the cap stops a third clarification',t=>{
   const store=fresh(t);
   open(store);
   const c1=asked(store,'req_c_d1','q1');
   modelAnswer(store,'req_c_d1','q1','one');
   const c2=chainTo(store,'req_c_d2','req_c_d1',c1,'q1');
-  store.askQuestion('req_c_d2',c2,'q1','Which fixture option?');
-  modelAnswer(store,'req_c_d2','q1','two');
+  // fw-W2-2: a reused id on a later job is a new clarification, so the second one gets its own id here
+  store.askQuestion('req_c_d2',c2,'q2','A second clarification?');
+  modelAnswer(store,'req_c_d2','q2','two');
   assert.equal(rows(store).length,2,'two effects reserved on one rooted chain');
-  const c3=chainTo(store,'req_c_d3','req_c_d2',c2,'q1');
-  store.askQuestion('req_c_d3',c3,'q2','A second clarification?');
-  assert.throws(()=>modelAnswer(store,'req_c_d3','q2','three'),{code:'model_answer_budget_exhausted'});
+  const c3=chainTo(store,'req_c_d3','req_c_d2',c2,'q2');
+  // the question cap (two per rooted chain) now stops a third clarification before any model answer is needed
+  assert.throws(()=>store.askQuestion('req_c_d3',c3,'q3','A third clarification?'),{code:'question_limit_reached'});
+  // the model budget is the second guard on the same cap: a model answer with no budget left is refused and writes nothing
+  const root=store.clarificationChain('req_c_d3').root;
+  const exact={request_id:'req_c_d3',question_id:'q3',epoch:1,answer_digest:sha('three')};
+  assert.throws(()=>assertModelAnswer(store.db,{requestId:'req_c_d3',question:{question_id:'q3',epoch:1},rootId:root,digest:sha('three'),authority:exact}),
+    {code:'model_answer_budget_exhausted'});
   assert.equal(rows(store).length,2);
-  assert.equal(store.questions('req_c_d3')[0].answered_at,null,'still parked');
-  assert.equal(store.answerQuestion('req_c_d3','q2','Owner answer',{key:undefined},null,'owner').answered,true);
 });
 
 test('W2b-58: the cap counts distinct clarifications per rooted chain; terminal delivery is not gated',t=>{
@@ -96,26 +101,16 @@ test('W2b-58: the cap counts distinct clarifications per rooted chain; terminal 
   const c1=asked(store,'req_c_e1','q1');
   store.answerQuestion('req_c_e1','q1','a1',{key:undefined},null,'owner');
   const c2=chainTo(store,'req_c_e2','req_c_e1',c1,'q1');
-  // the same clarification asked again on the next job counts once
+  // fw-W2-2: the same id asked again on the next job is a new clarification (counted by job and question), not a replay
   assert.equal(store.askQuestion('req_c_e2',c2,'q1','Which fixture option?').duplicate??false,false);
-  assert.equal(store.questionLimit('req_c_e2').used,1);
+  assert.equal(store.questionLimit('req_c_e2').used,2);
   store.answerQuestion('req_c_e2','q1','a1',{key:undefined},null,'owner');
   const c3=chainTo(store,'req_c_e3','req_c_e2',c2,'q1');
-  assert.equal(store.askQuestion('req_c_e3',c3,'q2','Another?').recorded,true);
+  assert.throws(()=>store.askQuestion('req_c_e3',c3,'q2','Another?'),{code:'question_limit_reached'});
   assert.equal(store.questionLimit('req_c_e3').used,2);
-  store.answerQuestion('req_c_e3','q2','a2',{key:undefined},null,'owner');
-  const n3=resume(store,'req_c_e3',c3,'q2');
-  store.finish('req_c_e3',n3,'completed','Done','Final result');
-  submit(store,'req_c_e4',{follows:{prior_id:'req_c_e3',prior_token:owner}});
-  const c4=store.claim('req_c_e4','fixture-worker','local-principal',8).claim_id;
-  assert.throws(()=>store.askQuestion('req_c_e4',c4,'q3','A third distinct one?'),{code:'question_limit_reached'});
-  // a question already used in the chain is still allowed at the limit
-  assert.equal(store.askQuestion('req_c_e4',c4,'q2','Another?').recorded,true);
-  // the result still reaches the terminal path
-  store.answerQuestion('req_c_e4','q2','a2',{key:undefined},null,'owner');
-  const n4=resume(store,'req_c_e4',c4,'q2');
-  store.finish('req_c_e4',n4,'completed','Done','Result 4');
-  assert.equal(store.db.prepare("SELECT status FROM assignments WHERE request_id='req_c_e4'").get().status,'finished');
+  // terminal delivery is not gated by the cap
+  store.finish('req_c_e3',c3,'completed','Done','Final result');
+  assert.equal(store.db.prepare("SELECT status FROM assignments WHERE request_id='req_c_e3'").get().status,'finished');
 });
 
 test('V2-85: the advertised limit is the refusal count, shared across a rooted chain',t=>{

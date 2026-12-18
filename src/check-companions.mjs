@@ -29,23 +29,35 @@ export function normalizeCompanion(value) {
   return { repo, path: file, digest };
 }
 
-// approved: the owner's companion entry (or null). A repository file's own `companion` is only a proposal: it never reaches a launch, because a check without an owner definition is refused before this point. readBlob(path) returns the bytes at the base commit, or null.
+// approved: the owner's companion entry (or null). A repository file's own `companion` is only a proposal: it never reaches a launch, because a check without an owner definition is refused before this point. readBlob(path) returns the bytes at the base commit, or null only when the path is absent; any other read failure is companion_read_unavailable, never missing.
 export function verifyCompanionBinding({ approved, baseSha, readBlob }) {
   if (!approved) return null;
-  const bytes = readBlob(approved.path);
-  if (!bytes) throw failure('companion_declaration_missing', `the approved companion declaration ${approved.path} is not in the base commit; no setup or command ran`);
+  let bytes;
+  try { bytes = readBlob(approved.path); }
+  catch (error) {
+    if (error?.code === 'companion_read_unavailable') throw error;
+    throw failure('companion_read_unavailable', `could not read the approved companion declaration ${approved.path} at the base commit (${error?.message ?? error}); no setup or command ran`);
+  }
+  if (bytes === null || bytes === undefined) throw failure('companion_declaration_missing', `the approved companion declaration ${approved.path} is not in the base commit; no setup or command ran`);
   const actual = companionDigest(bytes);
   if (actual !== approved.digest)
     throw failure('companion_digest_mismatch', `${approved.path} at the base commit does not match the owner-approved digest; approve the new digest before this check can run; no setup or command ran`);
   return { receipt: { repo: approved.repo, path: approved.path, digest: actual, algorithm: COMPANION_DIGEST_ALGORITHM, base_sha: baseSha }, bytes };
 }
 
-// The receipt names the approved plan (a digest of the owner's normalized check entry, so a changed command or companion is a different plan) and who vouches for it.
+// The receipt names the approved plan and who vouches for it. Its plan_digest is the digest the owner's plan was frozen
+// under: the fingerprint of the normalized check definition, which leaves first_party_build out (the same shape
+// delegated-frozen-requirements normalizedDefinition hashes into frozen checkDigests), so a changed command or
+// companion is a different plan but the build declaration alone is not. On the owner-verification leg the frozen
+// checkDigests entry itself is passed in and named verbatim.
 export const COMPANION_ISSUER = 'owner_host_check';
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
-export const planDigest = spec => createHash('sha256').update(JSON.stringify(canonical(spec))).digest('hex');
-export const companionReceipt = (receipt, spec) => ({ plan_digest: planDigest(spec), base_sha: receipt.base_sha, path: receipt.path, digest: receipt.digest, issuer: COMPANION_ISSUER, repo: receipt.repo, algorithm: receipt.algorithm });
+export const planDigest = spec => {
+  const definition = spec && typeof spec === 'object' ? (({ first_party_build, ...rest }) => rest)(spec) : spec;
+  return createHash('sha256').update(JSON.stringify(canonical(definition))).digest('hex');
+};
+export const companionReceipt = (receipt, spec, frozenDigest) => ({ plan_digest: /^[0-9a-f]{64}$/.test(frozenDigest ?? '') ? frozenDigest : planDigest(spec), base_sha: receipt.base_sha, path: receipt.path, digest: receipt.digest, issuer: COMPANION_ISSUER, repo: receipt.repo, algorithm: receipt.algorithm });
 
 // The verified bytes, frozen where a check can mount them read-only: one owner-owned file in a directory named by its digest.
 // A file already there is used only if its bytes still hash to the name; anything else is replaced.
@@ -54,7 +66,8 @@ export function prepareCompanionFile({ bytes, digest, name, cacheDir }) {
   if (companionDigest(bytes) !== digest) throw failure('companion_digest_mismatch', 'the bytes to freeze do not match the approved digest');
   const base = path.basename(name).replace(/[^A-Za-z0-9._-]/g, '_') || 'companion';
   const dir = path.join(companionStore({ cacheDir }), `${digest}.${base}`), file = path.join(dir, base);
-  const intact = () => { try { const st = fs.lstatSync(file); return st.isFile() && st.uid === process.getuid() && (st.mode & 0o222) === 0 && companionDigest(fs.readFileSync(file)) === digest; } catch { return false; } };
+  const intactAt = candidate => { try { const st = fs.lstatSync(candidate); return st.isFile() && st.uid === process.getuid() && (st.mode & 0o222) === 0 && companionDigest(fs.readFileSync(candidate)) === digest; } catch { return false; } };
+  const intact = () => intactAt(file);
   if (!intact()) {
     fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
     fs.chmodSync(path.dirname(dir), 0o700);
@@ -62,9 +75,30 @@ export function prepareCompanionFile({ bytes, digest, name, cacheDir }) {
     const stage = fs.mkdtempSync(path.join(path.dirname(dir), `.stage-${process.pid}-`));
     fs.writeFileSync(path.join(stage, base), bytes, { mode: 0o400, flag: 'wx' });
     fs.chmodSync(stage, 0o500);
-    if (fs.existsSync(dir)) { const old = `${dir}.replaced-${process.pid}-${Date.now()}`; fs.renameSync(dir, old); fs.chmodSync(old, 0o700); fs.rmSync(old, { recursive: true, force: true }); }
-    try { fs.renameSync(stage, dir); }
-    catch (error) { fs.chmodSync(stage, 0o700); fs.rmSync(stage, { recursive: true, force: true }); if (!intact()) throw error; }
+    const discardStage = () => { try { fs.chmodSync(stage, 0o700); } catch {} fs.rmSync(stage, { recursive: true, force: true }); };
+    try {
+      // A concurrent freeze may have installed a valid directory while we staged; never remove an intact one.
+      // Rename is no-clobber for a non-empty destination, so try it first and only move aside a directory that
+      // still fails validation on a fresh check immediately before replacing it.
+      for (let attempt = 0; ; attempt++) {
+        if (intact()) { discardStage(); break; }
+        try { fs.renameSync(stage, dir); break; }
+        catch (error) {
+          if (intact()) { discardStage(); break; }
+          if (!fs.existsSync(dir) || attempt >= 2) throw error;
+          const old = `${dir}.replaced-${process.pid}-${Date.now()}-${attempt}`;
+          try { fs.renameSync(dir, old); } catch { if (intact()) { discardStage(); break; } if (attempt >= 2) throw error; continue; }
+          if (intactAt(path.join(old, base))) {
+            // It became intact between our check and the rename: put it back rather than deleting a mountable file.
+            try { fs.renameSync(old, dir); } catch { /* another directory is in place; validated below */ }
+            if (intact()) { discardStage(); if (fs.existsSync(old)) { fs.chmodSync(old, 0o700); fs.rmSync(old, { recursive: true, force: true }); } break; }
+            if (attempt >= 2) throw error;
+            continue;
+          }
+          fs.chmodSync(old, 0o700); fs.rmSync(old, { recursive: true, force: true });
+        }
+      }
+    } catch (error) { discardStage(); if (!intact()) throw error; }
     if (!intact()) throw failure('dependencies_invalid', 'the frozen companion file failed validation');
   }
   return { hostPath: file, sandboxPath: `/companions/${base}` };

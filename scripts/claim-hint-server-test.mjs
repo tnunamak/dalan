@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { Store } from '../src/store.mjs';
 import { workerProbePlan } from './worker-probe-canary.mjs';
-import { createPullPacing, describePullOffer, maxBatchPull, pullAdvice } from '../src/pull-pacing.mjs';
+import { describePullOffer, maxBatchPull } from '../src/pull-pacing.mjs';
 import { formatGetSummary, formatGetEndNote } from '../src/get-summary.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
@@ -40,7 +40,7 @@ test_H0338();
   assert.ok(start>=0&&end>start);
   const capacity=(free,slots,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
-    slots,describePullOffer,pullAdvice,pullPacing:{free:()=>1},ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
+    slots,describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
     recordStarvation:step=>step(),workerStarvation:{observe(){},forget(){}},
     store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),ready_queued:queued,available:free+reserved}),paused:()=>false,reservationWidth:()=>width},
   });
@@ -56,30 +56,11 @@ test_H0338();
   assert.equal(capacity(4,4),'claim with next=1 now');
   width=8;
 
-  let at=0;
-  const signals=[];
-  const pacing=createPullPacing({now:()=>at,log:signal=>signals.push(signal)});
-  const worker={worker:'fixture-worker',subject:'synthetic'};
-  assert.equal(pacing.free(worker,0),1);
-  pacing.observe(worker,'completed');
-  assert.equal(pacing.free(worker,1),1);
-  pacing.observe(worker,'completed');
-  assert.equal(pacing.free(worker,0),2,'a finish burst cannot train unlimited advice');
-  pacing.observe(worker,'capacity_rate_limited',90000);
-  assert.equal(pacing.free(worker,0),0);
-  assert.equal(pacing.free({...worker,subject:'other'},0),1);
-  at=90000;
-  assert.equal(pacing.free(worker,0),1);
-  pacing.observe(worker,'completed');
-  assert.equal(pacing.free(worker,0),2);
-  pacing.observe(worker,'live_idle_lease_lost');
-  assert.equal(pacing.free(worker,0),1);
-  assert.deepEqual(signals.map(signal=>signal.signal),['completed','capacity_rate_limited','completed','live_idle_lease_lost']);
   const waiting=['fixture-normal-one','fixture-normal-two','fixture-background'];
   const logged=[],starvationObserved=[];
   const reply=runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{assignments:visible},{worker:"dot",subject:"fixture"},"fixture-list",undefined,2)',{
-    describePullOffer,pullAdvice,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
+    describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
     visible:waiting.map(request_id=>({request_id})),
     store:{batchClaimRoom:()=>({free_lanes:2,available:2,ready:waiting.map(request_id=>({request_id})),ready_queued:waiting.length,reservedId:null}),
       claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false,reservationWidth:()=>8},
@@ -380,7 +361,7 @@ try {
     const claim=async id=>parse(await rpc('claim',{request_id:id,claimant:'fixture-worker'}));
     for(const id of ids)await submit(id);
     const first=await claim(ids[0]);
-    assert.match(first.guidance,/7 of your lanes are free and 2 jobs are waiting\. Claim again now/);
+    assert.match(first.guidance,/7 of your lanes are free and 2 jobs are waiting\. Start this job now\. Before you claim another job, post progress on this one, finish it or release it\./);
     const done=parse(await rpc('finish',{request_id:first.request_id,claim_id:first.claim_id,outcome:'completed',result:'done'}));
     assert.ok(done.guidance.includes(`Claim the oldest listed assignment you can start now (${ids[1]})`));
     assert.match(done.guidance,/8 lanes are free and 2 jobs are waiting/);
@@ -514,6 +495,16 @@ if(!batchFixture&&!plainFixture) {
     assert.deepEqual(batch.claims.map(r=>r.request_id),[ready]);
     const explicit=store.claim(probes[0].request_id,claimant,subject,6,null,worker,'explicit-probe');
     assert.equal(store.get(probes[0].request_id).claim.claim_id,explicit.claim_id);
+    // M-343 (v3:104): an exact-ID claim of an in-domain row the chooser cannot select (here a
+    // stale-PR-blocked row) is refused with allocation_order, not granted by falling through
+    // as if there were no chooser; the release probe above stays claimable by exact ID.
+    const blockedId='req_chooser_unselectable';
+    store.submit(assignment(blockedId),{mode:'none'},null,'owner');
+    store.db.prepare('INSERT INTO pr_claim_blocks(request_id,pinned,observed,checked_at) VALUES(?,?,?,?)')
+      .run(blockedId,'1'.repeat(40),'2'.repeat(40),new Date().toISOString());
+    assert.throws(()=>store.claim(blockedId,claimant,subject,6,null,worker,'explicit-unselectable'),
+      error=>error.code==='allocation_order'&&JSON.parse(error.message).error==='allocation_order');
+    assert.equal(store.get(blockedId).status,'queued','the refused row keeps its queue place');
   } finally {store.db.close();}
 }
 

@@ -13,7 +13,7 @@ process.env.HOME = path.join(root, 'home'); // the default prepared store lives 
 fs.mkdirSync(process.env.HOME, { recursive: true, mode: 0o700 });
 process.on('exit', () => { try { for (const dir of fs.readdirSync(root)) thaw(path.join(root, dir)); } catch {} fs.rmSync(root, { recursive: true, force: true }); });
 const thaw = dir => { try { const st = fs.lstatSync(dir); if (!st.isDirectory() || st.isSymbolicLink()) return; fs.chmodSync(dir, 0o700); for (const name of fs.readdirSync(dir)) thaw(path.join(dir, name)); } catch {} };
-const { prepareGoModules, resolvePreparedGoModules, pruneGoStore, unsupportedGoModules, goModulesUnsupported, verifiedHostGoVersion } = await import('../src/prepared-go-modules.mjs');
+const { prepareGoModules, resolvePreparedGoModules, pruneGoStore, unsupportedGoModules, goModulesUnsupported, verifiedHostGoVersion, memoizeHostGoVersion } = await import('../src/prepared-go-modules.mjs');
 
 test('only a successful Go SDK probe qualifies as prepared-cache runtime', () => {
   assert.equal(typeof verifiedHostGoVersion, 'function');
@@ -24,6 +24,23 @@ test('only a successful Go SDK probe qualifies as prepared-cache runtime', () =>
   assert.equal(verifiedHostGoVersion({ status: null, error: { code: 'ENOENT' } }), null);
   assert.equal(verifiedHostGoVersion({ status: 0, stdout: 'go1.24.1\n' }), 'go1.24.1');
   assert.equal(verifiedHostGoVersion({ status: 0, stdout: 'go1.25rc1\n' }), 'go1.25rc1');
+});
+
+test('host Go version memo expires, and a failed probe expires sooner', () => {
+  assert.equal(typeof memoizeHostGoVersion, 'function');
+  let now = 0, probes = 0;
+  const failing = memoizeHostGoVersion(() => { probes++; return probes < 2 ? null : 'go1.25.0'; }, 60000, () => now);
+  assert.equal(failing(), null);
+  assert.equal(failing(), null, 'failure is briefly memoized');
+  assert.equal(probes, 1);
+  now += 5000;
+  assert.equal(failing(), 'go1.25.0', 'failure is re-probed after its short TTL');
+  now += 59999;
+  assert.equal(failing(), 'go1.25.0');
+  assert.equal(probes, 2, 'success is memoized within its TTL');
+  now += 1;
+  failing();
+  assert.equal(probes, 3, 'success is re-probed after its TTL (e.g. a Go upgrade)');
 });
 const { runHostBudget } = await import('../src/host-budget.mjs');
 // A file named go may not be the Go SDK. Do not bootstrap Go fixtures on that host.
@@ -63,6 +80,12 @@ test('unsupported go.mod shapes are named, and a plain one is not', () => {
   assert.match(unsupportedGoModules('module a\n\nreplace example.org/dep => ../dep\n'), /local replace/);
   assert.match(unsupportedGoModules('module a\n\nreplace (\n\texample.org/dep => /abs/dep\n)\n'), /local replace/);
   assert.equal(unsupportedGoModules('module a\n\nreplace example.org/dep => example.org/fork v1.0.1\n'), null, 'a replace by another module is a download, not a local path');
+  assert.match(unsupportedGoModules('module a\n\nreplace example.org/dep => "../dep"\n'), /local replace/, 'quoted local path');
+  assert.match(unsupportedGoModules("module a\n\nreplace example.org/dep => `./dep`\n"), /local replace/, 'backquoted local path');
+  assert.match(unsupportedGoModules('module a\n\nreplace (\n\texample.org/dep => "./dep" // local\n)\n'), /local replace/, 'quoted local path in a block');
+  assert.equal(unsupportedGoModules('module a\n\n// replace example.org/dep => ../dep\n'), null, 'a commented-out replace is not a directive');
+  assert.equal(unsupportedGoModules('module a\n\nreplace (\n\t// example.org/dep => ../dep\n\texample.org/dep => example.org/fork v1.0.1 // => ../dep\n)\n'), null, 'comments inside a replace block are ignored');
+  assert.equal(unsupportedGoModules('module a\n\nreplace example.org/dep => "example.org/fork" v1.0.1\n'), null, 'a quoted module path is still a download');
   assert.equal(goModulesUnsupported(null, true), null, 'no go.mod: nothing to prepare');
   assert.match(goModulesUnsupported(Buffer.from('module a\n'), true), /go\.work/);
 });

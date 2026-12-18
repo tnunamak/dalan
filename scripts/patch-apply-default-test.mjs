@@ -7,7 +7,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { applyPatch, materializeDecision, publicationVerificationLine, ghLoginCount, checkReceiptProblem, w4DisclosureGate } from '../src/patch-apply.mjs';
-import { readPublicationTarget, judgeTarget } from '../src/publication-target.mjs';
+import { readPublicationTarget, judgeTarget, patternMatches } from '../src/publication-target.mjs';
+import { publicationBase } from '../src/publication-binding.mjs';
 import { publisherCommitIdentity } from '../src/publisher-credential.mjs';
 import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
@@ -140,7 +141,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     },
     report: {
       receipt_id: 'report_fixture', outcome: 'completed', late: false, result_authority: true,
-      delegated_result: { requirements: { publication: 'branch' }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
+      delegated_result: { requirements: { publication: 'branch', pr_base: 'main' }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
       workspace_evidence: {
         base_sha: base, diff_sha256: 'b'.repeat(64),
         patch_artifact: { artifact_id: 'artifact_fixture', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') },
@@ -154,7 +155,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'patchEditedFiles', 'materializePatch', 'publicationError',
     'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential',
-    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'checkReceiptProblem', 'w4DisclosureGate',
+    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'publicationBase', 'checkReceiptProblem', 'w4DisclosureGate',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
     () => gates ? (gates.policy ? { ...gates.policy, revision: { id: 'fixture-1', digest: 'fixture' } } : gates.policy) : ({}),
@@ -177,7 +178,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}), 'refused_before_write',
     () => ({ dir: '/fixture-publisher', covers: () => true }),
-    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, checkReceiptProblem, w4DisclosureGate,
+    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, publicationBase, checkReceiptProblem, w4DisclosureGate,
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({
@@ -429,6 +430,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   let postCheck = false, remoteHead = priorTip === 'exact' ? head : priorTip;
   let remoteReads = 0, disclosed = [];
   const forgeCommands = [];
+  const targetReads = [];
   const gitReply = (args, input, env, encoding) => {
     if (args.includes('--show-object-format')) return row('sha1');
     commands.push(args);
@@ -487,6 +489,10 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
       return row(Buffer.concat(frames));
     }
     if (args.includes('fetch')) return row('');
+    // The named base `main` (M-048): the pinned base is present, and the target branch is still at it, so nothing has moved.
+    if (args[0] === 'cat-file' && args[1] === '-e') return row('');
+    if (args.includes('rev-parse') && args.includes('--verify')) return row(base);
+    if (args.includes('merge-base') || args.includes('update-ref')) return row('');
     if (args.includes('show')) {
       if (args.includes('--format=%P %T')) return row(base + ' ' + tree);
       return row([head, changedParent ? 'e'.repeat(40) : base, changedTree ? 'f'.repeat(40) : tree].join(' '));
@@ -520,8 +526,11 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
       if (args[0] === 'api') {
         const jq = args[args.indexOf('--jq') + 1];
         if (args[1] === 'user') return row('fixture');
+        if (/\/(rules\/branches|branches)\//.test(args[1])) targetReads.push(args[1]);
+        if (args[1] === 'graphql') return row('');
         if (jq.startsWith('.visibility')) return row('public 1001 2002');
         if (jq === 'length') return row('0');
+        if (jq.startsWith('if .protected')) return row('false');
         if (jq === '.user.login') return row('fixture');
       }
       forgeCommands.push(args);
@@ -546,8 +555,8 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   );
   const run = () => producer({
     publisher: { dir: '/fixture-publisher', covers: () => true, attestation: { principal: 'fixture' } }, dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
-    commitDate: '1700000000 +0000', repo: 'fixture/repo', branch: 'dalan/fixture-request', baseAdvance: 'allow_same_ref', title, buildDescription: () => description, generationFor: () => 1, draft: true,
-    introduction, fetchBase: false, budget: {
+    commitDate: '1700000000 +0000', repo: 'fixture/repo', branch: 'dalan/fixture-request', baseAdvance: 'allow_same_ref', title, buildDescription: () => description, prBase: 'main', draft: true,
+    introduction, budget: {
       remaining: () => 100, git: (_dir, args, input, env, encoding) => {
         if (args.includes('apply')) assert.deepEqual(input, body);
         return gitReply(args, input, env, encoding);
@@ -555,7 +564,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     },
     rememberCleanup: () => {}, recheck: stage => { if (stage === 'push') postCheck = true; return selectionCut(stage); },
   });
-  return { run, commands, forgeCommands, head, ref };
+  return { run, commands, forgeCommands, head, ref, targetReads };
 }
 
 test('materialize prepares only the sealed private index and pushes the captured immutable object', async () => {
@@ -567,6 +576,11 @@ test('materialize prepares only the sealed private index and pushes the captured
   assert.ok(fixture.commands.some(args => args.includes('commit') && args.includes('--no-gpg-sign')));
   assert.ok(!fixture.commands.some(args => args.includes('old-working-tree-apply') || args.includes('-A')));
   assert.ok(fixture.commands.filter(args => args.includes('push')).some(args => args.includes(fixture.head + ':' + fixture.ref)));
+  // R-123 (v3:561): the namespace is read for the branch really pushed (dalan/v1/<hash>), never for the legacy dalan/<request id> name.
+  const pushed = fixture.ref.slice('refs/heads/'.length);
+  assert.match(pushed, /^dalan\/v1\/[a-f0-9]{40}$/);
+  assert.ok(fixture.targetReads.length >= 4, 'rules and the branch protected flag are read before and after the push');
+  assert.ok(fixture.targetReads.every(route => route.endsWith('/branches/' + pushed) || route.endsWith('/rules/branches/' + pushed)), fixture.targetReads.join(' '));
 });
 
 test('materialize rejects a changed prepared tree, parent or unapproved path before a remote write', async () => {
@@ -577,12 +591,15 @@ test('materialize rejects a changed prepared tree, parent or unapproved path bef
   }
 });
 
+// The read of the named base `main` into a private ref of prep.git (M-048) is the one fetch a run without a write makes.
+const otherFetch = args => args.includes('fetch') && !args.some(arg => arg.startsWith('+refs/heads/main:refs/dalan/materialize-base/'));
+
 test('materialize an exact existing branch can recover an observed draft without any new write', async () => {
   const f = preparedCommitProbe({ priorTip: 'exact' });
   assert.equal((await f.run()).verified_head_sha, f.head);
   assert.equal(f.forgeCommands.filter(args => args.includes('list')).length, 1);
   assert.equal(f.forgeCommands.filter(args => args.includes('create')).length, 0);
-  assert.equal(f.commands.filter(args => args.includes('push') || args.includes('fetch')).length, 0);
+  assert.equal(f.commands.filter(args => args.includes('push') || otherFetch(args)).length, 0);
 });
 
 function assertUnverifiedBranchReadback(remoteError, expected, text) {
@@ -603,7 +620,7 @@ test('materialize an equivalent but different existing commit never becomes the 
       && error.remote_effect?.branch_state === 'observed' && error.remote_effect.draft_attempted === false;
   });
   assert.ok(!f.forgeCommands.some(args => args.includes('create') || args.includes('list') || args.includes('api')));
-  assert.ok(!f.commands.some(args => args.includes('push') || args.includes('fetch')));
+  assert.ok(!f.commands.some(args => args.includes('push') || otherFetch(args)));
 });
 
 test('materialize an existing branch without visible draft does not start another write', async () => {
@@ -661,7 +678,7 @@ test('materialize preserves an exact independent draft observation after final b
     return error.publicationCode==='identity';
   });
   assert.equal(f.commands.filter(args=>args.includes('ls-remote') && args.at(-1) !== 'refs/heads/main').length,2);
-  assert.ok(!f.commands.some(args=>args.includes('push') || args.includes('fetch')));
+  assert.ok(!f.commands.some(args=>args.includes('push') || otherFetch(args)));
   assert.equal(f.forgeCommands.filter(args=>args.includes('api')).length,1);
   assert.ok(!f.forgeCommands.some(args=>args.includes('create')));
 });
@@ -947,4 +964,149 @@ test('native disposable Git produces the exact unsigned commit layout used for v
       },
     }});
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('the publication branch\'s own protected flag protects the publication namespace (M-142, R-122)', () => {
+  // `branch` is the answer of the branch endpoint's protected flag: 'true', 'false', 'absent' (404) or an error.
+  // R-122: the publisher token has no administration read, so classic protection reads (the protection route, the repository's
+  // patterns) are never made; the rulesets and the branch endpoint's flag are the whole certified read, and the push is the backstop.
+  const reads = [];
+  const ghFor = (branch) => (args) => {
+    const route = args[1];
+    reads.push(route);
+    if (route === 'repos/fixture/repo') return 'public 1001 2002';
+    if (route === 'repos/fixture/repo/rules/branches/dalan/fixture') return '0';
+    if (route === 'repos/fixture/repo/branches/dalan/fixture') {
+      if (branch === 'absent') throw new Error('gh: Not Found (HTTP 404)');
+      if (branch === 'down') throw new Error('gh: HTTP 503');
+      return branch;
+    }
+    if (route === 'user') return 'fixture';
+    throw new Error('unexpected route ' + route);
+  };
+  const target = { repo: 'fixture/repo', branch: 'dalan/fixture' };
+  const protectedRead = readPublicationTarget(ghFor('true'), target);
+  assert.equal(protectedRead.classic_protection, true);
+  assert.equal(judgeTarget(protectedRead, { principal: 'fixture' }).code, 'protected_namespace');
+  const openRead = readPublicationTarget(ghFor('false'), target);
+  assert.equal(openRead.classic_protection, false);
+  assert.equal(judgeTarget(openRead, { principal: 'fixture' }), null);
+  // An absent branch has no readable classic answer: it is recorded as unavailable, not attested unprotected, and may still be created.
+  const absent = readPublicationTarget(ghFor('absent'), target);
+  assert.equal(absent.classic_protection, null);
+  assert.equal(absent.protection_sources.branch, 'absent');
+  assert.equal(judgeTarget(absent, { principal: 'fixture' }), null);
+  // A different failure is unavailable, never "protected" and never silently unprotected.
+  assert.equal(readPublicationTarget(ghFor('down'), target).problem.code, 'namespace_unavailable');
+  assert.equal(readPublicationTarget(ghFor('invalid'), target).problem.code, 'namespace_unavailable');
+  assert.ok(reads.every(route => !route.endsWith('/protection') && route !== 'graphql'), 'no admin-gated classic read is attempted: ' + reads.join(' '));
+
+  // The published branch is the content-addressed one, and a pattern for only that namespace protects it.
+  const v1 = 'dalan/v1/' + 'a1'.repeat(20);
+  assert.equal(patternMatches('dalan/v1/**', v1), true);
+  assert.equal(patternMatches('dalan/v1/*', v1), true);
+  assert.equal(patternMatches('dalan/*', v1), false, '`*` stops at a slash');
+});
+
+// R-112: a resumed apply of an artifact with no recorded digest is not refused for it. The first run wrote the files without a
+// digest to compare (applyPatch skips the check), so the resume must not fail on a missing one and strand a partly applied tree.
+test('a resumed apply confirms an already-present patch whose artifact records no sha256', async () => {
+  const source = fs.readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8')
+    .replaceAll("'../src/patch-apply.mjs'", JSON.stringify(new URL('../src/patch-apply.mjs', import.meta.url).href));
+  const apply = source.indexOf("    case 'apply':"), end = source.indexOf("    case 'integrate':", apply);
+  assert.ok(apply >= 0 && end > apply);
+  const AsyncFunction = (async () => {}).constructor;
+  const cli = new AsyncFunction('command', 'args', 'fakes', `const {
+    fs, os, path, process, request, receipt, positionalRequestId, option, refuseUnknownOptions, indexArtifacts, download,
+    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, createHash,
+  } = fakes;
+  const json = true;
+  let result, plainOutput = false;
+  switch (command) {
+    ${source.slice(apply, end)}
+  }
+  return result;`);
+  const checkout = path.join(fixture, 'resumed');
+  fs.mkdirSync(checkout);
+  const inCheckout = (...argv) => spawnSync('git', ['-C', checkout, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...argv], { encoding: 'utf8' });
+  assert.equal(inCheckout('init', '-q', '-b', 'main').status, 0);
+  fs.writeFileSync(path.join(checkout, 'item.txt'), 'one\n');
+  assert.equal(inCheckout('add', '.').status, 0);
+  assert.equal(inCheckout('commit', '-qm', 'base').status, 0);
+  const base = inCheckout('rev-parse', 'HEAD').stdout.trim();
+  const id = 'resume_fixture_1', events = [];
+  const got = {
+    request_id: id, apply: { state: 'applying' }, publication_authority: null,
+    report: { workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: 'artifact_fixture', size: 5 } } },
+  };
+  const fakes = {
+    fs, os, path, createHash, process: { cwd: () => checkout, stdout: { isTTY: false } },
+    receipt: () => ({}), positionalRequestId: value => value === id, option: () => checkout,
+    refuseUnknownOptions: () => id, indexArtifacts: () => {},
+    download: (artifactId, file) => { fs.writeFileSync(file, 'patch'); },
+    resolveUploadedApplyPatch: () => assert.fail('the recorded patch artifact is downloaded directly'),
+    patchMatchesWorktree: () => true, worktreeRoot: () => checkout, listPatchFiles: () => [],
+    applyPatch: () => assert.fail('an already-present tree is confirmed, never rewritten'),
+    request: async (route, method, body) => {
+      if (route === '/get?id=' + id) return got;
+      assert.equal(route, '/decide');
+      events.push(body.phase);
+      return body.phase === 'reserve' ? { state: 'applying', attempt: 'fixture-attempt' } : { decision: 'applied' };
+    },
+  };
+  const result = await cli('apply', [id, '--dir', checkout], fakes);
+  assert.deepEqual(events, ['reserve', 'confirm']);
+  assert.equal(result.already_present, true);
+  assert.equal(result.decision, 'applied');
+  // A recorded digest that does not match is still refused.
+  got.report.workspace_evidence.patch_artifact.sha256 = 'f'.repeat(64);
+  await assert.rejects(cli('apply', [id, '--dir', checkout], fakes), /sha256 does not match the recorded digest/);
+});
+
+// R-202: the digest and base gate of an already-present tree runs after the revision check, so an open apply keeps its recovery
+// steps: a revised job still gets the undo steps, a partly changed tree still gets the restore steps, and a refused confirm names --release.
+test('an open apply keeps its recovery steps when the base is missing or the job was revised', async () => {
+  const source = fs.readFileSync(new URL('../bin/dot-worker.mjs', import.meta.url), 'utf8')
+    .replaceAll("'../src/patch-apply.mjs'", JSON.stringify(new URL('../src/patch-apply.mjs', import.meta.url).href));
+  const apply = source.indexOf("    case 'apply':"), end = source.indexOf("    case 'integrate':", apply);
+  const AsyncFunction = (async () => {}).constructor;
+  const cli = new AsyncFunction('command', 'args', 'fakes', `const {
+    fs, os, path, process, request, receipt, positionalRequestId, option, refuseUnknownOptions, indexArtifacts, download,
+    applyPatch, resolveUploadedApplyPatch, patchMatchesWorktree, worktreeRoot, listPatchFiles, createHash,
+  } = fakes;
+  const json = true;
+  let result, plainOutput = false;
+  switch (command) {
+    ${source.slice(apply, end)}
+  }
+  return result;`);
+  const checkout = path.join(fixture, 'open-recovery');
+  fs.mkdirSync(checkout);
+  const id = 'recovery_fixture_1', missingBase = 'f'.repeat(40);
+  const run = (patchHere, { revised = false, sha256, applyFails = false } = {}) => cli('apply', [id, '--dir', checkout], {
+    fs, os, path, createHash, process: { cwd: () => checkout, stdout: { isTTY: false } },
+    receipt: () => ({}), positionalRequestId: value => value === id, option: () => checkout,
+    refuseUnknownOptions: () => id, indexArtifacts: () => {},
+    download: (artifactId, file) => { fs.writeFileSync(file, 'patch'); },
+    resolveUploadedApplyPatch: () => assert.fail('the recorded patch artifact is downloaded directly'),
+    patchMatchesWorktree: () => patchHere, worktreeRoot: () => checkout, listPatchFiles: () => ['item.txt'],
+    applyPatch: () => { throw new Error('not applied: git apply --check failed: item.txt does not match'); },
+    request: async (route, method, body) => {
+      if (route === '/get?id=' + id) return {
+        request_id: id, apply: { state: 'applying' }, publication_authority: null, ...(revised ? { revised_by: { request_id: 'correction_fixture' } } : {}),
+        report: { workspace_evidence: { base_sha: missingBase, patch_artifact: { artifact_id: 'artifact_fixture', size: 5, ...(sha256 ? { sha256 } : {}) } } },
+      };
+      assert.equal(route, '/decide');
+      if (body.phase === 'reserve' && revised) throw Object.assign(new Error('stale_revision: revised by correction_fixture;'), { http_status: 400 });
+      return body.phase === 'reserve' ? { state: 'applying', attempt: 'fixture-attempt' } : { decision: 'applied' };
+    },
+  });
+  // (a) A revised job whose superseded patch is in the tree: undo steps, not a bare base error.
+  await assert.rejects(run(true, { revised: true }), error => error.local_code === 'stale_revision' && /To undo it: git -C .* apply -R/.test(error.message) && /--release/.test(error.message));
+  // (b) A partly changed tree with a base that is not here: the restore steps, not a generic base error.
+  await assert.rejects(run(false), /matches neither the patch nor the base[\s\S]*To recover: \(1\) inspect them[\s\S]*--release/);
+  // (c) The patch is in the tree but the base cannot be checked here: refused, and the message names --release.
+  await assert.rejects(run(true), /not applied: [\s\S]*dalan apply recovery_fixture_1 --release/);
+  // (d) A digest that does not match names --release too.
+  await assert.rejects(run(true, { sha256: 'e'.repeat(64) }), /sha256 does not match the recorded digest[\s\S]*--release/);
 });

@@ -45,7 +45,7 @@ process.stdout.write(JSON.stringify(observation));
   const base=git(['-C',fixture,'rev-parse','HEAD']);
   fs.writeFileSync(path.join(fixture,'README.md'),'fixture head\n');git(['-C',fixture,'commit','-am','head']);
   const head=git(['-C',fixture,'rev-parse','HEAD']);
-  const open={state:'open',draft:false,merged:false,head:{sha:head}};
+  const open={state:'open',draft:false,merged:false,head:{sha:head,repo:{full_name:'test/fixture'}},base:{sha:base,repo:{full_name:'test/fixture'}}};
   const assignment=(extra={})=>{const now=Date.now();return {schema_version:1,request_id:`req_${randomUUID()}`,brief:'Inspect README.md',inputs:[{github_repo:'test/fixture',base_sha:base,head_sha:head,pr_number:7}],scope_paths:['README.md'],expected_output:'findings',execution_scope:'read-only',prepared_at:new Date(now-1000).toISOString(),valid_until:new Date(now+3600000).toISOString(),...extra};};
   observe(open);
   service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});let ready=false,output='',stderr='';service.stdout.on('data',b=>{output+=String(b);port=portFromListeningBanner(output);if(port)ready=true;});service.stderr.on('data',b=>stderr+=b);
@@ -68,13 +68,13 @@ process.stdout.write(JSON.stringify(observation));
   try {await rejectSubmit(assignment(),/^admin service unavailable$/,503);}
   finally {fs.unlinkSync(path.join(home,'bin','git'));}
   observe({...open,state:'closed'});await rejectSubmit(assignment(),/open/);
-  observe({...open,head:{sha:'a'.repeat(40)}});await rejectSubmit(assignment(),/mismatch/);
+  observe({...open,head:{...open.head,sha:'a'.repeat(40)}});await rejectSubmit(assignment(),/mismatch/);
   observe(open);await rejectSubmit(assignment({prepared_at:new Date(Date.now()-7201000).toISOString(),valid_until:new Date(Date.now()-1000).toISOString()}),/expired|validity/);
   await rejectSubmit(assignment({objective_resolved:true}),/resolved/);
   for(const value of ['true',1,'yes',null]) await rejectSubmit(assignment({objective_resolved:value}),/boolean/);
   await rejectSubmit(assignment({valid_until:new Date(Date.now()+7201000).toISOString()}),/validity/);
 
-  const moved=assignment();assert.equal((await submit(moved)).code,200);observe({...open,head:{sha:'a'.repeat(40)}});
+  const moved=assignment();assert.equal((await submit(moved)).code,200);observe({...open,head:{...open.head,sha:'a'.repeat(40)}});
   const stale=await rejectClaim(moved,/pr_head_mismatch/,'cancelled');
   assert.equal(stale.cancelled_reason,'pr_head_mismatch');
   assert.equal(stale.lifecycle_events.filter(event=>event.type==='cancelled'&&event.reason==='pr_head_mismatch').length,1);
@@ -94,6 +94,6 @@ process.stdout.write(JSON.stringify(observation));
   // An expired preparation is cancelled as expired (by the sweep or by this claim) and the claim answers assignment_expired, never a generic preflight failure.
   {const result=await rpc('claim',{request_id:expires.request_id,claimant:'pr-test'});assert.match(result.error||'',/^assignment_expired: /,JSON.stringify(result));assert.equal(countRows('claims',expires.request_id),0,'expired claim created claim');const row=await get(expires.request_id);assert.equal(row.body.status,'cancelled');assert.equal(row.body.cancelled_reason,'expired');}
   assert.equal(calls(),beforeExpiredClaim,'expired task fetched PR');
-  const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));assert.equal(db.prepare('PRAGMA user_version').get().user_version,88);db.close();
+  const db=new DatabaseSync(path.join(home,'.local/share/dalan/bridge.db'));assert.equal(db.prepare('PRAGMA user_version').get().user_version,89);db.close();
   console.log('pr-preflight-e2e: PASS');
 } finally {if(service&&service.exitCode===null){service.kill('SIGTERM');await new Promise(resolve=>service.once('exit',resolve));}fs.rmSync(home,{recursive:true,force:true});}

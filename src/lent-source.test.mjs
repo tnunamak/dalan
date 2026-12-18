@@ -91,3 +91,24 @@ test('the mirror provider uses a mirror that already holds the commit and does n
     assert.ok(!fs.existsSync(path.join(f.root, 'lent-mirrors')));
   } finally { f.cleanup(); }
 });
+
+test('the mirror provider initializes a new repo once for concurrent shas and repairs a mirror with no origin', async () => {
+  const f = fixture();
+  try {
+    const root = path.join(f.root, 'lent-mirrors');
+    const provider = createMirrorProvider({ root, cloneUrl: () => f.mirror });
+    const [a, b] = await Promise.all([provider('o/kit', f.base), provider('o/kit', f.second)]);
+    assert.equal(a, b);
+    assert.equal(git(a, 'cat-file', '-t', f.base), 'commit');
+    assert.equal(git(a, 'cat-file', '-t', f.second), 'commit');
+    // A mirror left by a failed init (bare, no origin) is repaired, not trusted forever.
+    const brokenRoot = path.join(f.root, 'broken-mirrors');
+    const broken = path.join(brokenRoot, 'o', 'kit.git');
+    fs.mkdirSync(path.dirname(broken), { recursive: true });
+    git(brokenRoot, 'init', '-q', '--bare', broken);
+    const repairing = createMirrorProvider({ root: brokenRoot, cloneUrl: () => f.mirror });
+    assert.equal(await repairing('o/kit', f.base), broken);
+    assert.equal(git(broken, 'remote', 'get-url', 'origin'), f.mirror);
+    assert.equal(git(broken, 'cat-file', '-t', f.base), 'commit');
+  } finally { f.cleanup(); }
+});

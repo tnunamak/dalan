@@ -283,12 +283,12 @@ export async function sealServiceRestart(home) {
   try { return line?JSON.parse(line.slice('DRAIN_RESULT '.length)):null; } catch { return null; }
 }
 
-function checkLoopback(port, timeout = 1500) {
+export function checkLoopback(port, timeout = 1500) {
   return new Promise((resolve, reject) => {
     const socket = net.connect({ host: '127.0.0.1', port });
-    const timer = setTimeout(() => socket.destroy(new Error('service listener check timed out')), timeout);
+    const timer = setTimeout(() => socket.destroy(timedOut('service listener check timed out')), timeout);
     socket.once('connect', () => { clearTimeout(timer); socket.end(); resolve(); });
-    socket.once('error', error => { clearTimeout(timer); reject(new Error(`reported loopback listener is unavailable: ${error.message}`)); });
+    socket.once('error', error => { clearTimeout(timer); const wrapped = new Error(`reported loopback listener is unavailable: ${error.message}`); if (error.code === 'ETIMEDOUT') wrapped.code = 'ETIMEDOUT'; reject(wrapped); });
   });
 }
 

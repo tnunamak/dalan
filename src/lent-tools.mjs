@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { RegistryError } from './tool-registry.mjs';
 import { LentError, ENV_NAME, RESOURCE_NAME, maskBuffer, readMasked, maxSecretBytes as maxSecret } from './lent-env.mjs';
-import { TERMINAL } from './lent-run.mjs';
+import { TERMINAL, openNoFollow, openAt, openOutDir, listOutFiles } from './lent-run.mjs';
 import { validRepo, validSha } from './lent-source.mjs';
 import { redactOutput } from './redaction.mjs';
 import { createLentSnapshotHandler, snapshotSchema } from './lent-snapshot.mjs';
@@ -74,13 +74,19 @@ export function cutWindow(buffer, max, atEnd) {
 }
 
 // Reads one chunk of a file at a byte offset, masked, and shrinks it until `build(text)` serializes under the reply cap.
-export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chunkBytes, ino, lookahead = 0, preserveRunCursor = false } = {}) {
-  let fd;
-  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch (error) { if (error.code === 'ENOENT') return { text: '', next: offset, size: 0 }; throw error; }
+// `fd`: read the file the caller already opened (and closes) instead of opening `file`.
+export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chunkBytes, fd: held, lookahead = 0, preserveRunCursor = false } = {}) {
+  let fd = held;
+  if (fd === undefined) {
+    try { fd = openNoFollow(file); } catch (error) {
+      if (error.code === 'ENOENT') return { text: '', next: offset, size: 0 };
+      if (error.code === 'ELOOP') throw new RegistryError('invalid_path', 'the file is not a regular file');
+      throw error;
+    }
+  }
   try {
     const stat = fs.fstatSync(fd), size = Math.max(0, stat.size - lookahead);
-    // The file opened is the regular file that was checked, not something swapped in between.
-    if (!stat.isFile() || (ino !== undefined && stat.ino !== ino)) throw new RegistryError('invalid_path', 'the file changed while it was being opened');
+    if (!stat.isFile()) throw new RegistryError('invalid_path', 'the file is not a regular file');
     if (offset >= size) {
       // A live visibility window can trail the physical end. Only a smaller
       // regular-file snapshot proves the cursor is beyond the observed log.
@@ -98,13 +104,21 @@ export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chun
       if (Buffer.byteLength(JSON.stringify(build(text))) <= FOLLOW.replyBytes || want <= 256) return { text, next: offset + skip + bytes.length, size };
       want = Math.floor(want * 0.7);
     }
-  } finally { fs.closeSync(fd); }
+  } finally { if (held === undefined) fs.closeSync(fd); }
 }
 const tailText = (file, lines, secrets, lookahead = 0) => {
-  const size = fs.existsSync(file) ? Math.max(0, fs.statSync(file).size - lookahead) : 0;
-  if (!size) return { text: '', next: 0, size: 0 };
-  const fd = fs.openSync(file, 'r');
+  // One descriptor, opened without following a link: the command can replace out.log with a link to any bridge file.
+  let fd;
+  try { fd = openNoFollow(file); } catch (error) {
+    if (error.code === 'ENOENT') return { text: '', next: 0, size: 0 };
+    if (error.code === 'ELOOP') throw new RegistryError('invalid_path', 'the run output is not a regular file');
+    throw error;
+  }
   try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new RegistryError('invalid_path', 'the run output is not a regular file');
+    const size = Math.max(0, stat.size - lookahead);
+    if (!size) return { text: '', next: 0, size: 0 };
     const start = Math.max(0, size - 65536);
     const text = readMasked(fd, start, size - start, secrets).toString('utf8').split('\n');
     if (text.at(-1) === '') text.pop();
@@ -126,6 +140,8 @@ export function createLentTools({ store, lent, environments, source, claimSource
     catch { throw new RegistryError('redaction_unavailable', 'the run\'s environment cannot be read, so its output cannot be masked; ask the owner to restore lent-exec.json'); }
   };
   const logOf = r => path.join(r.dir, 'out.log');
+  // out.log's own size and time, never those of a file a link named out.log points to: a link or anything else reads as no output.
+  const logStat = r => { try { const stat = fs.lstatSync(logOf(r)); return stat.isFile() ? stat : null; } catch { return null; } };
   const exitOf = r => r.exit_code === null && r.signal === null ? null : { code: r.exit_code, signal: r.signal };
   const ownRun = (worker, id) => {
     const r = typeof id === 'string' ? lent.row(id) : null;
@@ -133,7 +149,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
     return r;
   };
   const view = r => {
-    const log = logOf(r), stat = fs.existsSync(log) ? fs.statSync(log) : null, t = now();
+    const stat = logStat(r), t = now();
     return { run_id: r.id, tool: r.tool, state: r.state, isolation: r.isolation ? JSON.parse(r.isolation) : { home: 'visible', network: 'on' }, ...(r.cause ? { cause: r.cause } : {}), exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at,
       elapsed_ms: r.started_at ? Math.max(0, (r.ended_at ? Date.parse(r.ended_at) : t) - Date.parse(r.started_at)) : 0,
       output_bytes: stat?.size ?? 0, last_output_age_ms: stat && stat.size ? Math.max(0, t - stat.mtimeMs) : null, ...(r.purged_at ? { bytes: 'purged' } : {}) };
@@ -145,7 +161,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
     const secrets = secretsFor(r, { owner });
     for (;;) {
       r = await lent.reconcile(r.id) ?? r;
-      const size = fs.existsSync(logOf(r)) ? fs.statSync(logOf(r)).size : 0;
+      const size = logStat(r)?.size ?? 0;
       if (size > offset || TERMINAL.has(r.state) || now() >= deadline || tail_lines) break;
       await new Promise(done => setTimeout(done, Math.min(250, Math.max(1, deadline - now()))));
     }
@@ -168,78 +184,136 @@ export function createLentTools({ store, lent, environments, source, claimSource
       created_at DESC, rowid DESC LIMIT 20`).all(worker).map(r => ({ ...view(r), request_id: r.request_id })) });
 
   // ---- run_files -----------------------------------------------------------------------------------------------------------
-  const outRoot = r => path.join(r.dir, 'out');
-  function resolveOut(r, rel) {
+  // Opens out/<rel> one part at a time from out/'s own descriptor, never following a link (openAt), so a running command that swaps
+  // a folder for a link mid-call cannot move the read outside out/. Returns the regular file's descriptor (the caller closes it) and
+  // its stat; the same descriptor serves the whole read.
+  function openOut(r, rel) {
     if (typeof rel !== 'string' || !rel || path.isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) throw new RegistryError('invalid_path', 'path must be relative to out/ and stay inside it');
-    const root = fs.realpathSync(outRoot(r));
-    let real;
-    try { real = fs.realpathSync(path.join(root, rel)); } catch { throw new RegistryError('file_not_found', 'no such file'); }
-    if (real !== root && !real.startsWith(root + path.sep)) throw new RegistryError('invalid_path', 'path must stay inside out/');
-    if (!fs.statSync(real).isFile()) throw new RegistryError('invalid_path', 'path is not a file');
-    return real;
+    const parts = rel.split('/').filter(part => part && part !== '.');
+    if (!parts.length) throw new RegistryError('invalid_path', 'path is not a file');
+    let fd;
+    try { fd = openOutDir(r.dir); } catch (error) {
+      if (error.code === 'ENOENT') throw new RegistryError('file_not_found', 'no such file');
+      throw new RegistryError('invalid_path', 'out/ is not a directory');
+    }
+    try {
+      for (const [i, part] of parts.entries()) {
+        let next;
+        try { next = openAt(fd, part, { directory: i < parts.length - 1 }); } catch (error) {
+          // A folder part that is a file is simply not there; one that is a link (ENOTDIR under O_DIRECTORY|O_NOFOLLOW) is refused.
+          const asFile = () => { try { return !fs.lstatSync(`/proc/self/fd/${fd}/${part}`).isSymbolicLink(); } catch { return false; } };
+          if (error.code === 'ENOENT' || (error.code === 'ENOTDIR' && i < parts.length - 1 && asFile())) throw new RegistryError('file_not_found', 'no such file');
+          throw new RegistryError('invalid_path', 'path must stay inside out/ and name a regular file, not a link');
+        }
+        fs.closeSync(fd); fd = next;
+      }
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) throw new RegistryError('invalid_path', 'path is not a file');
+      return { fd, stat };
+    } catch (error) { fs.closeSync(fd); throw error; }
   }
   function listFiles(r) {
     if (r.purged_at) return { files: [], bytes: 'purged' };
-    const files = [];
-    const walk = rel => {
-      let entries = [];
-      try { entries = fs.readdirSync(path.join(outRoot(r), rel), { withFileTypes: true }); } catch { return; }
-      for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-        if (files.length >= FOLLOW.maxFiles) return;
-        const p = path.join(rel, e.name);
-        if (e.isDirectory()) walk(p);
-        else if (e.isFile()) {
-          const full = path.join(outRoot(r), p), stat = fs.statSync(full);
-          files.push({ path: p, bytes: stat.size, sha256: stat.size <= 16 * 1024 ** 2 ? sha256(fs.readFileSync(full)) : null });
-        }
-      }
-    };
-    walk('');
-    return { files };
+    return { files: listOutFiles(r.dir, { max: FOLLOW.maxFiles, hashCap: 16 * 1024 ** 2 }) };
   }
-  function grepFile(r, file, pattern, cursor, pinned, owner) {
+  function grepFile(r, { fd, stat }, pattern, cursor, owner) {
     let regex;
     try { if (pattern.length > 200) throw new Error('long'); regex = new RegExp(pattern); } catch { throw new RegistryError('invalid_arguments', 'grep must be a regular expression of at most 200 characters'); }
-    // One descriptor, opened without following a link and checked against the file that was validated, serves the whole search.
-    let content, secrets, visible;
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-    try {
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.ino !== pinned) throw new RegistryError('invalid_path', 'the file changed while it was being opened');
-      if (stat.size > FOLLOW.grepFileBytes) throw new RegistryError('too_large', 'file is too large to search; read it in chunks');
-      // Mask the whole snapshot first, so a secret that crosses the visibility boundary is seen whole; only then cut the live tail off.
-      secrets = secretsFor(r, { owner });
-      visible = Math.max(0, stat.size - (TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secrets) - 1)));
-      content = Buffer.alloc(stat.size);
-      fs.readSync(fd, content, 0, stat.size, 0);
-    } finally { fs.closeSync(fd); }
+    // The descriptor openOut resolved serves the whole search.
+    if (stat.size > FOLLOW.grepFileBytes) throw new RegistryError('too_large', 'file is too large to search; read it in chunks');
+    // Mask the whole snapshot first, so a secret that crosses the visibility boundary is seen whole; only then cut the live tail off.
+    const secrets = secretsFor(r, { owner });
+    const visible = Math.max(0, stat.size - (TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secrets) - 1)));
+    const content = Buffer.alloc(stat.size);
+    fs.readSync(fd, content, 0, stat.size, 0);
     const lines = maskBuffer(content, secrets).subarray(0, visible).toString('utf8').split('\n');
-    const end = now() + FOLLOW.grepMs, matches = [];
-    let at = cursor ?? 0, next = null, bytes = 0;
-    for (; at < lines.length; at++) {
-      if (now() > end) { next = at; break; }
-      if (!regex.test(lines[at])) continue;
+    // A worker-supplied pattern can backtrack catastrophically on one long line (e.g. (a+)+$ or [ab]?[ab]?...c$ over
+    // ababab...!), and a synchronous RegExp.test cannot be interrupted. Patterns with no repeat operator (+ * ? {}) and
+    // no group cannot backtrack, so they run here under the grepMs budget checked between lines; any other pattern runs in a killable worker thread
+    // under the same budget: on expiry the worker is terminated and the reply carries the matches found so far with
+    // next_cursor at the first unscanned line. Lines are capped before testing so one line cannot be the whole
+    // file; a match lying wholly past the cap on a longer line is not reported.
+    const start = Math.min(Math.max(cursor ?? 0, 0), lines.length);
+    const capped = lines.map(line => line.slice(0, 262144));
+    let found = [], scanned = lines.length, skipped = null;
+    if (!/[+*?{(]/.test(pattern)) {
+      const end = now() + FOLLOW.grepMs;
+      for (let at = start; at < lines.length; at++) {
+        if (now() > end) { scanned = at; break; }
+        if (!regex.test(capped[at])) continue;
+        found.push(at);
+        if (found.length > FOLLOW.maxGrepLines) { scanned = at + 1; break; }
+      }
+    } else {
+      // Shared slots are [done, nextUnscanned, matchCount, began, ...matchLineIndexes]; each match is published before
+      // it is counted, so the indexes read after a kill are whole. nextUnscanned starts at the caller's cursor, so a
+      // worker killed before it stored anything still reports where the search began.
+      const slots = new Int32Array(new SharedArrayBuffer(4 * (4 + FOLLOW.maxGrepLines + 1)));
+      slots[1] = start;
+      const { Worker } = process.getBuiltinModule('node:worker_threads');
+      const worker = new Worker(`const { workerData } = require('node:worker_threads');
+        const slots = new Int32Array(workerData.sab), regex = new RegExp(workerData.pattern);
+        let count = 0, done = true;
+        for (let at = workerData.start; at < workerData.lines.length; at++) {
+          Atomics.store(slots, 1, at); Atomics.store(slots, 3, 1);
+          if (!regex.test(workerData.lines[at])) continue;
+          Atomics.store(slots, 4 + count, at); Atomics.store(slots, 2, ++count);
+          if (count > workerData.max) { Atomics.store(slots, 1, at + 1); done = false; break; }
+        }
+        if (done) Atomics.store(slots, 1, workerData.lines.length);
+        Atomics.store(slots, 0, 1); Atomics.notify(slots, 0);`,
+        { eval: true, workerData: { sab: slots.buffer, pattern, start, max: FOLLOW.maxGrepLines, lines: capped } });
+      worker.unref();
+      const timedOut = Atomics.wait(slots, 0, 0, FOLLOW.grepMs) === 'timed-out';
+      if (timedOut) worker.terminate().catch(() => {});
+      found = Array.from(slots.subarray(4, 4 + Math.min(Atomics.load(slots, 2), FOLLOW.maxGrepLines + 1)));
+      scanned = Atomics.load(slots, 1);
+      // The first line this call tried used the whole budget: offering it again would repeat the same timeout forever,
+      // so it is reported as skipped and the cursor moves past it.
+      if (timedOut && scanned === start && Atomics.load(slots, 3) === 1 && found.length === 0 && start < lines.length) { skipped = start; scanned = start + 1; }
+    }
+    const matches = [];
+    let next = null, bytes = 0;
+    for (const at of found) {
       const hit = { line: at + 1, text: lines[at].slice(0, 500), before: lines.slice(Math.max(0, at - 2), at).map(l => l.slice(0, 500)), after: lines.slice(at + 1, at + 3).map(l => l.slice(0, 500)) };
       bytes += Buffer.byteLength(JSON.stringify(hit));
       if (matches.length >= FOLLOW.maxGrepLines || bytes > FOLLOW.replyBytes - 2000) { next = at; break; }
       matches.push(hit);
     }
-    return { matches, next_cursor: next, total_lines: lines.length };
+    if (next === null && scanned < lines.length) next = scanned;
+    return { matches, next_cursor: next, total_lines: lines.length,
+      ...(skipped === null ? {} : { skipped_lines: [skipped + 1], note: `line ${skipped + 1} was not scanned: the pattern used the whole time budget on it` }) };
   }
   function files(r, { path: rel, offset = 0, length, grep, cursor } = {}, { owner = false } = {}) {
     const head = view(r);
     if (rel === undefined) { const secrets = secretsFor(r, { owner }); const listed = listFiles(r); return { ...head, ...listed, ...(listed.files ? { files: listed.files.map(f => ({ ...f, path: maskBuffer(Buffer.from(f.path), secrets).toString() })) } : {}) }; }
     if (r.purged_at) throw new RegistryError('purged', 'the files of this run were purged; its manifest remains');
-    const file = resolveOut(r, rel);
-    const pinned = fs.lstatSync(file).ino;
-    if (grep !== undefined) return { ...head, path: rel, ...grepFile(r, file, grep, cursor, pinned, owner) };
-    const reply = text => ({ ...head, path: rel, next_offset: 0, size: 0, chunk: text });
-    const got = readChunk(file, offset, secretsFor(r, { owner }), reply, { maxBytes: Math.min(length ?? FOLLOW.chunkBytes, FOLLOW.chunkBytes), ino: pinned, lookahead: TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secretsFor(r, { owner })) - 1) });
-    return { ...head, path: rel, size: got.size, next_offset: got.next, chunk: redactOutput(got.text), eof: got.next >= got.size };
+    const opened = openOut(r, rel);
+    try {
+      if (grep !== undefined) return { ...head, path: rel, ...grepFile(r, opened, grep, cursor, owner) };
+      const reply = text => ({ ...head, path: rel, next_offset: 0, size: 0, chunk: text });
+      const secrets = secretsFor(r, { owner });
+      const got = readChunk(null, offset, secrets, reply, { fd: opened.fd, maxBytes: Math.min(length ?? FOLLOW.chunkBytes, FOLLOW.chunkBytes), lookahead: TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secrets) - 1) });
+      return { ...head, path: rel, size: got.size, next_offset: got.next, chunk: redactOutput(got.text), eof: got.next >= got.size };
+    } finally { fs.closeSync(opened.fd); }
   }
 
   // ---- the owner's views (dalan run ...) -------------------------------------------------------------------------------------
-  const manifestOf = r => { try { return JSON.parse(fs.readFileSync(path.join(r.dir, 'manifest.json'), 'utf8')); } catch { return null; } };
+  // The manifest the bridge wrote, or null: the file must be a regular file whose SHA-256 is the one recorded when it was written,
+  // so a manifest.json the command planted or edited is never served as the run record.
+  const MANIFEST_BYTES = 8 * 1024 ** 2;
+  const manifestOf = r => {
+    if (!r.manifest_sha256) return null;
+    let fd;
+    try { fd = openNoFollow(path.join(r.dir, 'manifest.json')); } catch { return null; }
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > MANIFEST_BYTES) return null;
+      const bytes = Buffer.alloc(stat.size);
+      if (fs.readSync(fd, bytes, 0, stat.size, 0) !== stat.size || sha256(bytes) !== r.manifest_sha256) return null;
+      return JSON.parse(bytes.toString('utf8'));
+    } catch { return null; } finally { fs.closeSync(fd); }
+  };
   const owner = {
     list: () => ({ runs: db.prepare('SELECT * FROM lent_runs ORDER BY created_at DESC LIMIT 50').all().map(r => ({ ...view(r), worker: r.worker, request_id: r.request_id })) }),
     get: id => { const r = ownRun(undefined, id); return { ...view(r), worker: r.worker, request_id: r.request_id, environment: r.env_name, unit: r.unit, sources: JSON.parse(r.sources), manifest: manifestOf(r) }; },

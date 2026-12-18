@@ -9,7 +9,7 @@ const allowFixtureTamper=db=>db.exec(`DROP TRIGGER IF EXISTS w2_return_binding_n
 
 test('two installations advance independent owner recovery positions', t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, owner_hash TEXT)');
   migrateW2ReturnJournal(db);
   migrateW2InboxPositions(db);
   const scope=(owner,installation,filter='notice')=>({owner,installation,stream:'fixture-stream',filter});
@@ -54,7 +54,7 @@ test('two installations advance independent owner recovery positions', t=>{
 
 test('W2 cursor replay binds the entire acknowledged tuple without re-reading or advancing history',t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, owner_hash TEXT)');
   migrateW2ReturnJournal(db);
   migrateW2InboxPositions(db);
   const scope={owner:'owner-fixture',installation:'installation-fixture',stream:'cursor-fixture'};
@@ -84,11 +84,20 @@ test('W2 cursor replay binds the entire acknowledged tuple without re-reading or
   assert.deepEqual(acknowledge(evidence),{position:1,replayed:true});
   assert.equal(reads,beforeReplay,'an exact committed receipt remains read-free after wrapper reconstruction');
   assert.deepEqual(stored(),committed);
+  assert.deepEqual(acknowledge(api.read(scope,{limit:1})),{position:2,replayed:false});
+  const unchanged=api.read(scope,{limit:1});
+  assert.equal(unchanged.position,unchanged.through);
+  assert.deepEqual(acknowledge(unchanged),{position:2,replayed:false});
+  events.push({sequence:3,kind:'notice',eventId:'metadata_3'});
+  api=open();
+  const beforeUnchangedReplay=reads;
+  assert.deepEqual(acknowledge(unchanged),{position:2,replayed:true});
+  assert.equal(reads,beforeUnchangedReplay,'a retry of the no-move acknowledgement does not scan new events');
 });
 
 test('a bare legacy W2 cursor witness preserves position without claiming exact echo verification',t=>{
   const db=new DatabaseSync(':memory:');t.after(()=>db.close());
-  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY)');
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, owner_hash TEXT)');
   migrateW2ReturnJournal(db);
   migrateW2InboxPositions(db);
   const scope={owner:'legacy-fixture',installation:'install-fixture',stream:'legacy-cursor-fixture'};
@@ -199,4 +208,32 @@ test('native W2 recovery pages survive reopen without acknowledging another inst
   store.db.prepare('DELETE FROM w2_return_binding WHERE request_id=?').run(job);
   assert.equal(positions(),0,'cursor metadata is removed with its original W2 binding');
   assert.throws(()=>read(),/w2_inbox_unavailable/u);
+});
+
+test('settled carryovers and newly offered events share one page', t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, owner_hash TEXT)');
+  migrateW2ReturnJournal(db);
+  migrateW2InboxPositions(db);
+  const scope={owner:'owner-a',installation:'installation-1',stream:'fixture-stream'};
+  const event=sequence=>({sequence,kind:'notice',eventId:'e_'+sequence});
+  let events=[{...event(1),visible:false,held:'verification_pending'}];
+  const api=createW2InboxPositions({db,authorize:s=>s===scope,
+    readRows:(_,{after,limit})=>events.filter(e=>e.sequence>after).slice(0,limit),
+    recheck:(_,{sequence})=>events.find(e=>e.sequence===sequence)});
+  const ack=page=>{
+    db.exec('BEGIN');
+    try { api.acknowledge(scope,page);db.exec('COMMIT'); }
+    catch(error) { db.exec('ROLLBACK');throw error; }
+  };
+  ack(api.read(scope,{limit:1}));
+  events=[event(1),event(2)];
+  const carry=api.read(scope,{limit:1});
+  assert.deepEqual(carry.events.map(e=>e.sequence),[1]);
+  assert.equal(carry.through,1);
+  assert.equal(carry.hasMore,true);
+  ack(carry);
+  const fresh=api.read(scope,{limit:1});
+  assert.deepEqual(fresh.events.map(e=>e.sequence),[2]);
+  assert.equal(fresh.through,2);
 });

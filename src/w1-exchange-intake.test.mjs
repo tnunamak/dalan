@@ -28,7 +28,7 @@ function fixture(t) {
   workspace.store=store;workspace.activeChecks=new Set();
   const finish=()=>store.finish('finisher',held.claim_id,'completed','An offline candidate','Exact fictional result',SUBJECT,null,'dot',null,
     rollback=>workspace.snapshotPendingFinishInTransaction('finisher',held.claim_id,SUBJECT,'dot',rollback),null,[]);
-  // Mirrors the server's disposeFinishExchange (src/server.mjs:1627-1637): a refused hand-off with no free lane is 'held'.
+  // Mirrors the server's disposeFinishExchange (src/server.mjs:1781-1789): a refused hand-off with no free lane is 'held'.
   const dispose=(row,job)=>{
     const key=row.finish_key,x=store.w1Exchanges;
     if(job) return x.dispose(key,'granted',job.request_id);

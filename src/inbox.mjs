@@ -63,10 +63,10 @@ export function parseWhen(text,now=Date.now()) {
 }
 const stale=(item,cutoff)=>cutoff!==null&&item.group!=='question'&&Date.parse(item.updated_at)<cutoff;
 
-// Unread finished results older than the window are counted, not listed. Unanswered questions are always listed.
-export function buildInbox(states,scope,{cutoff=null}={}) {
+// Old receipt-only results are counted, not listed. Stream rows and unanswered questions are not age-filtered.
+export function buildInbox(states,scope,{cutoff=null,streamIds=new Set()}={}) {
   const all=states.map(inboxItem).filter(Boolean).sort((a,b)=>String(a.updated_at).localeCompare(String(b.updated_at)));
-  const items=all.filter(i=>!stale(i,cutoff)), hidden_older=all.length-items.length;
+  const items=all.filter(i=>streamIds.has(i.request_id)||!stale(i,cutoff)), hidden_older=all.length-items.length;
   const delivered_t3=states.filter(s=>!s.error&&s.status==='finished'&&s.inbox&&!s.inbox.consumed&&s.inbox.delivered_t3).length;
   const unknown=states.filter(s=>s.error).map(s=>s.request_id);
   const counts=Object.fromEntries(inboxGroups.map(g=>[g,items.filter(i=>i.group===g).length]));

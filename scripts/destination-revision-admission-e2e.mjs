@@ -84,7 +84,7 @@ try {
   git(['-C',fixture,'config','user.email','fixture@example.test']);
   fs.writeFileSync(path.join(fixture,'README.md'),'fixture\n');git(['-C',fixture,'add','README.md']);
   git(['-C',fixture,'commit','-qm','fixture']);const sha=git(['-C',fixture,'rev-parse','HEAD']);
-  fs.writeFileSync(observation,JSON.stringify({state:'open',draft:false,merged:false,head:{sha}}));
+  fs.writeFileSync(observation,JSON.stringify({state:'open',draft:false,merged:false,head:{sha,repo:{full_name:'acme/project'}},base:{sha,repo:{full_name:'acme/project'}}}));
   fs.writeFileSync(path.join(bin,'gh'),'#!/usr/bin/env node\n'+
     "const fs=require('fs'),a=process.argv.slice(2);"+
     "if(a.join(' ')!=='api --hostname github.com repos/acme/project/pulls/7')process.exit(9);"+

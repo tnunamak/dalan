@@ -35,7 +35,7 @@ const hold = (s, id) => s.transaction(() => requireConfirmation(s.db, {
 const scopeRow = (s, id) => s.db.prepare('SELECT * FROM scope_confirmations WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id);
 
 test('ProposalIsReservedWithItsHeldPreviewAndRefusedWhenFull', () => {
-  const { store } = open({ capacity: 2 });
+  const { store } = open({ capacity: 4 });
   const held = hold(store, 'p-1');
   assert.equal(held.admitted, false);
   const row = scopeRow(store, 'p-1');
@@ -103,6 +103,31 @@ test('UnknownDeliveryIsReservedAndReadbackEndsItNormally', () => {
     'the deadline is the existing 30 minute delivery window from the attempt start, plus the readback grace');
   store.db.prepare("UPDATE notifications SET state='delivered' WHERE id=?").run(id);
   assert.deepEqual(ended(store, 'effect_reconcile', `notice:${id}:1`), { state: 'settled', outcome: 'completed' });
+  assert.ok(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='settlement_notice_delete_held'").get(),
+    'migration installed the notice retention guard');
+  store.db.prepare('DELETE FROM notifications WHERE id=?').run(id);
+  assert.ok(!envelope(store, 'effect_reconcile', `notice:${id}:1`), 'settled notices are still eligible for cleanup');
+  store.db.close();
+});
+
+test('NoticeRetentionGuardBindsToTheExactNoticeNotAnIdPrefix', () => {
+  // R-069: a held obligation of a longer notice id that shares a prefix must not block removing a settled notice.
+  const { store } = open();
+  submit(store, 'g-1'); submit(store, 'g-2');
+  const insert = (id, requestId, attempt) => {
+    store.db.prepare("INSERT INTO notifications(id,kind,request_id,created_at,state,attempts,attempt_id,attempt_started_at) VALUES(?,'t3',?,?,'sending',1,?,?)")
+      .run(id, requestId, store.stamp(), attempt, new Date(store.nowMs()).toISOString());
+    store.finishAttempt(id, attempt, 'uncertain', 'no acknowledgement');
+  };
+  insert('evt_x', 'g-1', 'attempt_x'); insert('evt_x:y', 'g-2', 'attempt_xy');
+  store.db.prepare("UPDATE notifications SET state='delivered' WHERE id='evt_x'").run();
+  assert.deepEqual(ended(store, 'effect_reconcile', 'notice:evt_x:1'), { state: 'settled', outcome: 'completed' });
+  assert.equal(envelope(store, 'effect_reconcile', 'notice:evt_x:y:1').state, 'open');
+  store.db.prepare("DELETE FROM notifications WHERE id='evt_x'").run();
+  assert.equal(store.db.prepare("SELECT count(*) n FROM notifications WHERE id='evt_x'").get().n, 0, 'the settled notice is removed');
+  assert.match(refusal(() => store.db.prepare("DELETE FROM notifications WHERE id='evt_x:y'").run())?.message ?? '', /notice_reconciliation_pending/,
+    'its own held obligation still blocks removal');
+  assert.equal(envelope(store, 'effect_reconcile', 'notice:evt_x:y:1').state, 'open');
   store.db.close();
 });
 
@@ -141,10 +166,10 @@ test('AgedUnknownReleaseSettlesTheSameRow', () => {
 });
 
 test('InterruptedSendIsReservedAndANeverRefusedTransition', () => {
-  const { store } = open({ capacity: 1 });
+  const { store } = open({ capacity: 3 });
   submit(store, 'd-4');
   const { id } = notice(store, 'd-4', store.nowMs());
-  // The bridge is full, yet the unknown outcome of a send already made is recorded, not refused.
+  // The bridge is full including reserved transition room (M-514), yet the unknown outcome of a send already made is recorded, not refused.
   store.recoverSends();
   assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(id).state, 'uncertain');
   assert.equal(envelope(store, 'effect_reconcile', `notice:${id}:1`).state, 'open');
@@ -256,5 +281,20 @@ test('DrainBoundIsUnmeasuredBeforeTwoRounds', () => {
   assert.equal(view.label, 'no_sample');
   assert.equal(view.bound_ms, null);
   assert.equal(view.B.source, 'configured');
+  store.db.close();
+});
+
+test('UnknownDeliveryWithColonInNoticeIdEndsUncertainTerminal', () => {
+  const { store, clock } = open();
+  submit(store, 'd-colon');
+  const id = 'evt:d-colon:extra';
+  store.db.prepare("INSERT INTO notifications(id,kind,request_id,created_at,state,attempts,attempt_id,attempt_started_at) VALUES(?,'t3',?,?,'sending',1,?,?)")
+    .run(id, 'd-colon', store.stamp(), 'attempt_d-colon', new Date(store.nowMs()).toISOString());
+  store.finishAttempt(id, 'attempt_d-colon', 'uncertain', 'no acknowledgement');
+  assert.equal(envelope(store, 'effect_reconcile', `notice:${id}:1`).state, 'open');
+  clock.t = UNCERTAIN_DELIVERY_MAX_AGE_MS + NOTICE_RECONCILE_GRACE_MS + MIN;
+  assert.equal(store.settlement.drain().status, 'verified');
+  assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(id).state, 'uncertain_terminal');
+  assert.deepEqual(ended(store, 'effect_reconcile', `notice:${id}:1`), { state: 'settled', outcome: 'effect_uncertain_terminal' });
   store.db.close();
 });

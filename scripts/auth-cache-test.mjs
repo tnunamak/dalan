@@ -83,6 +83,10 @@ try {
   assert.equal(requests,before+2,'expired cache fetches and fails closed');
 
   mode='ok';keys=[original.jwk];
+  // M-228: after a failed fetch of an expired cache, the endpoint is not retried until the cooldown ends.
+  await reject(verify,token(),'jwks_unavailable','refresh_throttled');
+  assert.equal(requests,before+2,'a failed fetch is not retried inside the cooldown');
+  clock+=30001;
   await verify(token(),config);
   assert.equal(requests,before+3,'failed expired refresh can recover on a later request');
   const validation=freshVerifier();

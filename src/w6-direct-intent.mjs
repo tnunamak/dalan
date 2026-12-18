@@ -2,6 +2,7 @@ import { fixtureDirectPlanDigest } from './w6-requester-composer.mjs';
 
 // Pure receipt-contract fixture. No W4 admission transaction, worker or
 // sender is invoked. Report outputs are not conformance or provenance claims.
+export const CONFIRMATION_TTL_MS=15*60_000;
 const refused=Object.freeze({status:'refused'});
 const unobserved=Object.freeze({status:'not-observed'});
 const tick=x=>Number.isSafeInteger(x)&&x>=0;
@@ -48,11 +49,12 @@ export function createIntentFixture(verify,{enabled=false,journal=createIntentJo
 
 export function confirmationFixture(plan,inspected,decision,setup,clock){
   const digest=fixtureDirectPlanDigest(plan);
-  if(!digest||inspected?.status!=='fixture-inspected'||inspected.digest!==digest||
+  if(!digest||inspected?.status!=='fixture-inspected'||inspected.digest!==digest||!tick(inspected.inspectedAt)||
     decision?.digest!==digest||!decision.actor||!setup?.reviewer||!checkedTick(clock)||
     decision.actor.id!==setup.reviewer.id||decision.actor.role!=='reviewer'||
     decision.actor.uid!==setup.reviewer.uid||decision.actor.id===setup.requesterId)return refused;
-  if(clock.now>=plan.expiresAt)return {status:'expired'};
+  if(clock.now<inspected.inspectedAt)return refused;
+  if(clock.now>=plan.expiresAt||clock.now>=inspected.inspectedAt+CONFIRMATION_TTL_MS)return {status:'expired'};
   if(decision.decision==='decline')return {status:'declined'};
   if(decision.decision!=='approve')return refused;
   return {status:'fixture-confirmed-manual'};

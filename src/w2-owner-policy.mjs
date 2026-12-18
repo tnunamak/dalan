@@ -7,9 +7,19 @@ export const MAX_QUIET_INTERVALS=8;
 /** Lead-adopted v3-silent defaults (12-14): no quiet intervals and no presence requirement unless the owner sets them. */
 export const DEFAULT_QUIET_INTERVALS=Object.freeze([]);
 export const DEFAULT_PRESENCE_REQUIRED=false;
-/** The only qualified presence source: a human-typed prompt seen by an interactive client's prompt hook. A model, a scheduler
- *  tick or a CLI call by an agent is not consent. */
+/** Session presence, not human presence (v3 Amendment 5 item 2): the Claude Code prompt hook runs `dalan wake present`, a call
+ *  a model can also make. It is recorded and shown, and is unqualified for anything v3 gates on a human (v3:476). */
 export const PRESENCE_SURFACES=Object.freeze(['user-prompt-hook']);
+/** Presence sources qualified to satisfy `presence_required`. v1 has none, so that rule refuses wake on and every start. */
+export const QUALIFIED_PRESENCE_SURFACES=Object.freeze([]);
+/** False when the policy requires presence that no qualified source can give (v3:61, falsifier v3:64). */
+export const presenceSourceQualified=policy=>policy?.presenceRequired!==true||QUALIFIED_PRESENCE_SURFACES.length>0;
+
+/** The owner's continuation budget pools (v3:476 "owner opt-in sets existing budget pools"): auto-starts per rooted chain, per
+ *  binding (a session or a T3 thread) and per owner in a rolling 24 hours. A policy that names none of a cap gets the v3:476
+ *  proposed ceiling default (W2_LIMITS.continue in src/w2-effects.mjs); a named cap is a positive integer. */
+export const POLICY_CAP_FIELDS=Object.freeze({chain:'cap_chain',binding24h:'cap_binding_24h',owner24h:'cap_owner_24h'});
+const POSITIVE=value=>Number.isSafeInteger(value)&&value>=1;
 
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
 const OWNER=/^[A-Za-z0-9_.:@-]{1,128}$/;
@@ -28,12 +38,17 @@ export function migrateW2OwnerPolicy(db) {
       observed_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
       PRIMARY KEY(owner_ref,policy_generation,surface));
   `);
+  // Policies sealed before the cap fields existed name no cap (NULL): they keep the v3:476 defaults.
+  const columns=new Set(db.prepare("SELECT name FROM pragma_table_info('w2_owner_policy')").all().map(c=>c.name));
+  for(const column of Object.values(POLICY_CAP_FIELDS))
+    if(!columns.has(column)) db.exec(`ALTER TABLE w2_owner_policy ADD COLUMN ${column} INTEGER CHECK(${column} IS NULL OR ${column}>=1)`);
 }
 
-/** A canonical IANA zone under this runtime's tzdata, or null. Aliases that resolve to another name are refused. */
+/** The zone name as typed when this runtime's tzdata knows it, or null. Intl may report a current name under an older alias
+ *  (Asia/Kolkata as Asia/Calcutta), so the typed name is kept. A bare UTC offset is not an IANA zone and is refused. */
 export function canonicalTimeZone(timeZone) {
-  if(typeof timeZone!=='string'||timeZone.length===0||timeZone.length>64) return null;
-  try { return new Intl.DateTimeFormat('en-US',{timeZone}).resolvedOptions().timeZone===timeZone?timeZone:null; }
+  if(typeof timeZone!=='string'||timeZone.length===0||timeZone.length>64||/^[+-]/.test(timeZone)) return null;
+  try { new Intl.DateTimeFormat('en-US',{timeZone}); return timeZone; }
   catch { return null; }
 }
 
@@ -52,24 +67,36 @@ export function parseQuietIntervals(quiet) {
 }
 
 export function currentOwnerPolicy(db,owner) {
-  const row=db.prepare(`SELECT owner_ref,generation,time_zone,quiet_json,presence_required,sealed_at_ms FROM w2_owner_policy
-    WHERE owner_ref=? ORDER BY generation DESC LIMIT 1`).get(owner);
+  const row=db.prepare(`SELECT * FROM w2_owner_policy WHERE owner_ref=? ORDER BY generation DESC LIMIT 1`).get(owner);
   if(!row) return null;
   let quiet=null; try { quiet=JSON.parse(row.quiet_json); } catch {}
+  const caps=Object.fromEntries(Object.entries(POLICY_CAP_FIELDS).map(([cap,column])=>[cap,POSITIVE(row[column])?row[column]:null]));
   return {owner:row.owner_ref,generation:row.generation,timeZone:row.time_zone,quiet,
-    presenceRequired:row.presence_required===1,sealedAt:row.sealed_at_ms};
+    presenceRequired:row.presence_required===1,sealedAt:row.sealed_at_ms,caps};
 }
 
-export function sealOwnerPolicy(db,{owner,timeZone,quiet=DEFAULT_QUIET_INTERVALS,presenceRequired=DEFAULT_PRESENCE_REQUIRED,now}) {
+/** A reseal changes only named policy fields, including each cap (R-166). */
+export function sealOwnerPolicy(db,{owner,timeZone,quiet,presenceRequired,caps={},now}) {
   requireTransaction(db);
   if(typeof owner!=='string'||!OWNER.test(owner)||!NAT(now)) throw new Error('w2_owner_policy_invalid_input');
+  const previous=currentOwnerPolicy(db,owner);
+  if(timeZone===undefined) timeZone=previous?.timeZone;
+  if(quiet===undefined) quiet=previous?.quiet??DEFAULT_QUIET_INTERVALS;
+  if(presenceRequired===undefined) presenceRequired=previous?.presenceRequired??DEFAULT_PRESENCE_REQUIRED;
   if(!canonicalTimeZone(timeZone)) return {ok:false,reason:'invalid_time_zone'};
   if(!parseQuietIntervals(quiet)) return {ok:false,reason:'invalid_quiet_interval'};
   if(typeof presenceRequired!=='boolean') return {ok:false,reason:'invalid_presence_rule'};
-  const generation=(currentOwnerPolicy(db,owner)?.generation??0)+1;
+  if(caps===null||typeof caps!=='object'||Array.isArray(caps)) return {ok:false,reason:'invalid_cap'};
+  for(const [cap,value] of Object.entries(caps)) {
+    if(!Object.hasOwn(POLICY_CAP_FIELDS,cap)) return {ok:false,reason:'invalid_cap',cap};
+    if(value!==undefined&&value!==null&&!POSITIVE(value)) return {ok:false,reason:'invalid_cap',cap};
+  }
+  const generation=(previous?.generation??0)+1;
   const stored=quiet.map(({start,end})=>({start,end}));
-  db.prepare('INSERT INTO w2_owner_policy VALUES(?,?,?,?,?,?)')
-    .run(owner,generation,timeZone,JSON.stringify(stored),presenceRequired?1:0,now);
+  const cap=name=>POSITIVE(caps[name])?caps[name]:previous?.caps?.[name]??null;
+  db.prepare(`INSERT INTO w2_owner_policy(owner_ref,generation,time_zone,quiet_json,presence_required,sealed_at_ms,${Object.values(POLICY_CAP_FIELDS).join(',')})
+    VALUES(?,?,?,?,?,?,?,?,?)`).run(owner,generation,timeZone,JSON.stringify(stored),presenceRequired?1:0,now,
+    ...Object.keys(POLICY_CAP_FIELDS).map(cap));
   return {ok:true,generation};
 }
 
@@ -116,8 +143,9 @@ export function continuationPolicyGate(db,{owner,now}) {
     return {ok:false,reason:'inbox_only:policy_invalid',policyGeneration:policy.generation};
   if(isQuietAt(policy,now)) return {ok:false,reason:'inbox_only:quiet_hours',policyGeneration:policy.generation};
   if(policy.presenceRequired) {
-    const present=db.prepare(`SELECT 1 FROM w2_owner_presence WHERE owner_ref=? AND policy_generation=? AND surface=?
-      AND ?<expires_at_ms`).get(owner,policy.generation,PRESENCE_SURFACES[0],now);
+    if(!presenceSourceQualified(policy)) return {ok:false,reason:'inbox_only:presence_source_unqualified',policyGeneration:policy.generation};
+    const present=QUALIFIED_PRESENCE_SURFACES.some(surface=>db.prepare(`SELECT 1 FROM w2_owner_presence WHERE owner_ref=?
+      AND policy_generation=? AND surface=? AND ?<expires_at_ms`).get(owner,policy.generation,surface,now));
     if(!present) return {ok:false,reason:'inbox_only:presence_missing',policyGeneration:policy.generation};
   }
   return {ok:true,policyGeneration:policy.generation};

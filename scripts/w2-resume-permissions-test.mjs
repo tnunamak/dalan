@@ -272,3 +272,19 @@ test('recordedClaudeConfigs: a record that does not say config_explicit false na
   const out=recordedClaudeConfigs([{config_dir:'/c1',home:'/h'},{config_dir:'/c2',home:'/h',config_explicit:false},{config_dir:'/c1',home:'/h',config_explicit:true}]);
   assert.deepEqual(out,[{configDir:'/c1',home:'/h',configExplicit:true},{configDir:'/c2',home:'/h',configExplicit:false}]);
 });
+
+test('a server name Claude Code normalizes in tool names is matched by its normalized name (M-131)', t => {
+  const entry={command:'dalan',args:['mcp']};
+  // Deny on the normalized name must not fail open under bypassPermissions.
+  let o=owner(t); o.claudeJson({mcpServers:{'dalan.local':entry}});
+  o.user({permissions:{defaultMode:'bypassPermissions',deny:['mcp__dalan_local__*']}});
+  let out=o.check(); assert.equal(out.ok,false); assert.equal(out.reason,NOT_PERMITTED); assert.match(out.detail,/denies or asks/);
+  // A correct allow on the normalized name counts.
+  o=owner(t); o.claudeJson({mcpServers:{'dalan.local':entry}});
+  o.user({permissions:{allow:['mcp__dalan_local__dalan_work_recover']}});
+  assert.equal(o.check().ok,true);
+  // The fix text names the normalized rule Claude Code matches, not the raw server name.
+  o=owner(t); o.claudeJson({mcpServers:{'dalan.local':entry}}); o.user({});
+  out=o.check(); assert.equal(out.ok,false);
+  assert.match(out.fix,/"mcp__dalan_local__dalan_work_recover"/); assert.doesNotMatch(out.fix,/dalan\.local/);
+});

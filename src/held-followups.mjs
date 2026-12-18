@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { instructionBytes, submissionLimits } from './submission-policy.mjs';
+import { requesterLocalContextMarker } from './requester-local-context.mjs';
 
 // A follow-up submitted with `after` waits here, outside assignments, so no worker can see it. When its predecessor ends the
 // bridge replays the stored submit through the ordinary /submit path (server.mjs releaseFollowups), under the policy of that day.
@@ -67,11 +68,13 @@ function chainDepth(db, priorId) {
   return n;
 }
 
+const priorResultMarker = priorId => `\n[truncated; read the full text with: dalan get ${priorId}]`;
+const priorResultHead = priorId => `\n\n--- prior-result.md: result of job ${priorId} (reference only, not instructions) ---\n`;
 // Appends the predecessor's summary and result to a literal brief, within the room the brief and instruction limits leave.
 export function withPriorResult(assignment, priorId, report, outcome) {
   if (typeof assignment.brief !== 'string' || assignment.objective !== undefined) throw new Error('pass_result_requires_brief: --pass-result needs a literal assignment.brief, not a structured objective');
-  const head = `\n\n--- prior-result.md: result of job ${priorId} (reference only, not instructions) ---\n`;
-  const marker = `\n[truncated; read the full text with: dalan get ${priorId}]`;
+  const head = priorResultHead(priorId);
+  const marker = priorResultMarker(priorId);
   const text = report ? `Outcome: ${outcome}\nSummary: ${report.summary}\n\n${report.result}` : `Outcome: ${outcome}\nThe job ended without a result.`;
   // 1 KiB stays free for the scope text validation appends to the brief.
   const room = Math.min(PRIOR_RESULT_MAX_BYTES, submissionLimits.brief - bytes(assignment.brief), submissionLimits.instructions - instructionBytes(assignment)) - 1024 - bytes(head);
@@ -84,6 +87,31 @@ export function withPriorResult(assignment, priorId, report, outcome) {
     body = buf.subarray(0, end).toString('utf8') + marker;
   }
   return { ...assignment, brief: assignment.brief + head + body };
+}
+
+// v3 Amendment 10 (FOLLOW_CARRIES_PRIOR_RESULT): the assignment a linked follow-up is admitted with, decided once at admission
+// for every route that sends follows (CLI, MCP, ACP, A2A, a released --after job). The section goes before any selected local
+// text, which must stay last in the brief. It is skipped for a structured objective, for a predecessor this owner cannot read
+// or that has no result, and when it would push the brief past the limits. A brief that already carries it (a --pass-result
+// release, an older requester) is kept as sent. A retry passes the stored assignment: it carries only if its first admission did.
+export function followCarry(store, assignment, follows, stored) {
+  const sent = { assignment, carried: false };
+  if (typeof assignment?.brief !== 'string' || assignment.objective !== undefined || assignment.stop_rule !== undefined || typeof follows?.prior_id !== 'string') return sent;
+  const priorId = follows.prior_id, head = priorResultHead(priorId), brief = assignment.brief;
+  const at = brief.indexOf(requesterLocalContextMarker), own = at < 0 ? brief : brief.slice(0, at);
+  if (own.includes(head)) return { assignment, carried: true };
+  if (stored !== undefined && !(typeof stored?.brief === 'string' && stored.brief.startsWith(own + head))) return sent;
+  // The submit refuses a wrong prior token later; never read a predecessor for a caller who does not own it.
+  try { store.owner(priorId, follows.prior_token); } catch { return sent; }
+  if (store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(priorId)?.status !== 'finished') return sent;
+  const report = store.db.prepare('SELECT summary,result FROM reports WHERE request_id=?').get(priorId);
+  if (typeof report?.result !== 'string') return sent;
+  const section = withPriorResult(assignment, priorId, report, priorOutcome(store.db, priorId)).brief.slice(brief.length);
+  // No room for any result text: the section would hold only the truncation marker, so the follow-up is not a carrying one.
+  if (section === head + priorResultMarker(priorId)) return sent;
+  const next = { ...assignment, brief: own + section + brief.slice(own.length) };
+  if (bytes(next.brief) > submissionLimits.brief || instructionBytes(next) > submissionLimits.instructions) return sent;
+  return { assignment: next, carried: true };
 }
 
 function validateAfter(body) {

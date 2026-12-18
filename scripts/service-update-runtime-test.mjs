@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { fetchTarball, latestRelease, installRelease, controlService, probeService, probeCandidate, stopChild } from '../src/service-update-runtime.mjs';
+import { fetchTarball, latestRelease, installRelease, controlService, probeService, probeCandidate, stopChild, checkLoopback } from '../src/service-update-runtime.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { defaultPath } from '../src/paths.mjs';
@@ -35,6 +35,20 @@ try {
   assert.equal(unresponsiveChild.listenerCount('close'), 0, 'stopChild must remove its close listener after the bounded wait');
 } finally {
   mock.timers.reset();
+}
+
+// M-274: a loopback check that exhausts the probe deadline must keep ETIMEDOUT
+// through the wrap, so the updater reports live_service_unresponsive, not failed.
+{
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const checking = checkLoopback(9, 10);
+    const rejection = assert.rejects(checking, error => error.code === 'ETIMEDOUT' && /reported loopback listener is unavailable/.test(error.message));
+    mock.timers.tick(10);
+    await rejection;
+  } finally {
+    mock.timers.reset();
+  }
 }
 
 const termResponsiveChild = new EventEmitter();

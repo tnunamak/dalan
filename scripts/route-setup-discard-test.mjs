@@ -101,3 +101,34 @@ for (const mode of ['declined', 'confirmed', 'unknown-resource', 'wrong-operatio
     assert.equal(output.some(line=>line.includes(other.operationId)),false);
   });
 }
+
+test('cancel setup reports no matching reference when the reference directory is missing', async t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-setup-cancel-missing-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  await assert.rejects(cancelRouteSetup({
+    gozar:{async cancelSetupOperation(){throw new Error('must not be called');}},
+    home:path.join(dir,'route-home'),operationId:'fixture-missing-operation',
+    env:{XDG_CONFIG_HOME:dir},ask:async()=>'yes',say:()=>{},
+  }),/No exact Dalan setup reference matches that operation\./);
+});
+
+test('cancel setup skips unreadable reference files beside the exact reference', async t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-setup-cancel-bad-ref-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const home=path.join(dir,'route-home'), refs=path.join(dir,'dalan','route-setup');
+  fs.mkdirSync(refs,{recursive:true,mode:0o700});
+  const target={home,owner:OWNER,providerId:'fixture-provider',operationId:'fixture-cancel-beside-bad'};
+  const exactPath=path.join(refs,'a'.repeat(64)+'.json');
+  fs.writeFileSync(exactPath,JSON.stringify(target),{mode:0o600});
+  fs.writeFileSync(path.join(refs,'c'.repeat(64)+'.json'),'not json',{mode:0o600});
+  fs.writeFileSync(path.join(refs,'d'.repeat(64)+'.json'),JSON.stringify({owner:'someone-else'}),{mode:0o600});
+  const output=[];
+  const result=await cancelRouteSetup({
+    gozar:{async cancelSetupOperation(){throw new Error('must not be called when declined');}},
+    home,operationId:target.operationId,env:{XDG_CONFIG_HOME:dir},
+    ask:async()=>'no',say:line=>output.push(line),
+  });
+  assert.equal(result,false);
+  assert.equal(fs.readFileSync(exactPath,'utf8'),JSON.stringify(target));
+  assert.match(output.at(-1),/No cancellation was requested/);
+});

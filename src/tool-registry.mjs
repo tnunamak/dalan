@@ -420,12 +420,19 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
         return { outcome: 'authorization_failed', error: new RegistryError('authorization_failed', 'the claim changed during the read') };
       return { outcome: 'idempotency_conflict', error: new RegistryError('idempotency_conflict', 'the call no longer belongs to the same claim authority') };
     };
+    // A pending row written before M-041 holds only {binding}; the taker may still adopt it when the binding matches (SQL below).
     const mayRetakePending = callClass === 'read' || (impl?.recoverPendingWrite === true && binding !== undefined);
+    // Every reservation records the argument digest and schema hash, with or without authorizeReplay,
+    // so reusing a key for a different call is a conflict instead of a replay of the first result.
+    // Rows written before this (no digest/hash, pending outcome NULL) cannot be checked and keep legacy behaviour.
+    const identity = { args_digest: digest, schema_hash: row.schema_hash, ...(binding === undefined ? {} : { binding }) };
     const checkBinding = outcome => {
-      if (binding !== undefined && binding !== outcome?.binding)
+      if ((binding !== undefined && binding !== outcome?.binding) ||
+          (outcome?.args_digest !== undefined && outcome.args_digest !== digest) ||
+          (outcome?.schema_hash !== undefined && outcome.schema_hash !== row.schema_hash))
         done('idempotency_conflict', new RegistryError('idempotency_conflict', 'the key already belongs to a different call'));
     };
-    const pending = binding===undefined?null:JSON.stringify({binding});
+    const pending = JSON.stringify(identity);
     const replay = outcome => {
       checkBinding(outcome);
       done('replayed');
@@ -441,7 +448,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
         if (paused) await paused;
         deny(latestAuthority());
         if (stored?.state === 'pending') {
-          if (binding !== undefined) checkBinding(JSON.parse(stored.outcome));
+          checkBinding(stored.outcome ? JSON.parse(stored.outcome) : null);
           if (leaseLive(stored)) inProgress(stored);
           if (!mayRetakePending) {
             const current = readKey();
@@ -467,15 +474,15 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     // overwrite or delete the taker's row.
     const lease = iso(now() + leaseMs(impl));
     const mine = 'WHERE worker=? AND tool=? AND key=? AND state=\'pending\' AND lease_expires_at=?';
-    const settle = outcome => { if (key !== undefined) db.prepare(`UPDATE tool_idempotency SET state='done', outcome=?, completed_at=? ${mine}`).run(JSON.stringify(binding===undefined?outcome:{...outcome,binding}), iso(now()), name, row.name, key, lease); };
+    const settle = outcome => { if (key !== undefined) db.prepare(`UPDATE tool_idempotency SET state='done', outcome=?, completed_at=? ${mine}`).run(JSON.stringify({...outcome,...identity}), iso(now()), name, row.name, key, lease); };
     // Authorize and claim in one transaction. No handler runs with authority from before the lookup pause.
     if (key !== undefined) {
       const stamp = iso(now());
       const reservation = atomically(() => {
         const authority = latestAuthority();
         if (authority.error) return authority;
-        const taken = mayRetakePending && db.prepare("UPDATE tool_idempotency SET lease_expires_at=?, created_at=? WHERE worker=? AND tool=? AND key=? AND state='pending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?) AND (? IS NULL OR outcome=?)")
-          .run(lease, stamp, name, row.name, key, stamp, pending, pending).changes === 1;
+        const taken = mayRetakePending && db.prepare("UPDATE tool_idempotency SET lease_expires_at=?, created_at=?, outcome=? WHERE worker=? AND tool=? AND key=? AND state='pending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?) AND (outcome IS NULL OR outcome=? OR (json_extract(outcome,'$.args_digest') IS NULL AND json_extract(outcome,'$.binding') IS ?))")
+          .run(lease, stamp, pending, name, row.name, key, stamp, pending, binding ?? null).changes === 1;
         if (taken) return {};
         const inserted = db.prepare("INSERT INTO tool_idempotency(worker,tool,key,state,outcome,created_at,lease_expires_at) VALUES(?,?,?,'pending',?,?,?) ON CONFLICT DO NOTHING")
           .run(name, row.name, key, pending, stamp, lease).changes === 1;
@@ -487,7 +494,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
         // The winner may already have finished: replay its result rather than report it as in progress.
         const finished = current?.state === 'done' ? JSON.parse(current.outcome) : null;
         if (finished?.ok) return replay(finished);
-        if (binding !== undefined && current) checkBinding(JSON.parse(current.outcome));
+        if (current) checkBinding(current.outcome ? JSON.parse(current.outcome) : null);
         if (!mayRetakePending && current?.state === 'pending' && !leaseLive(current)) uncertain();
         inProgress(current);
       }

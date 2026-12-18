@@ -158,3 +158,14 @@ test('enforces the UTF-8 argument byte cap independently of character limits', (
   value[2] += 'a';
   assert.deepEqual(validateValue(schema, value), [`value: larger than the ${SUBSET_LIMITS.maxBytes}-byte size cap`]);
 });
+
+test('enum members must match the declared type, so a compiled schema can always validate some value', () => {
+  assert.match(refuses({ type: 'string', enum: [1, 2] }), /enum values must match type string/);
+  assert.match(refuses({ type: 'integer', enum: [1.5] }), /enum values must match type integer/);
+  assert.match(refuses({ type: 'integer', enum: ['1'] }), /enum values must match type integer/);
+  assert.match(refuses({ type: 'number', enum: ['1'] }), /enum values must match type number/);
+  assert.match(refuses({ type: 'number', enum: [Number.NaN] }), /enum values must match type number/);
+  assert.match(refuses({ type: 'boolean', enum: ['true'] }), /enum values must match type boolean/);
+  assert.match(refuses({ type: 'object', properties: { mode: { type: 'string', enum: [1] } } }), /enum values must match type string/, 'nested too');
+  for (const schema of [{ type: 'string', enum: ['a'] }, { type: 'integer', enum: [1, 2] }, { type: 'number', enum: [1.5] }, { type: 'boolean', enum: [true] }]) compileSchema(schema);
+});

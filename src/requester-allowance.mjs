@@ -1,9 +1,9 @@
-import fs from 'node:fs';
 import os from 'node:os';
 import { defaultPath } from './paths.mjs';
+import { readLimitsPolicy } from './limits.mjs';
 
-// v3 W6.2: a requester that does not hold the owner key may have one live text job and start three independently
-// initiated text jobs per ten minutes, unless the owner approves more. Approval is a `requester_allowance` entry in
+// v3 W6.2: requesters that do not hold the owner key share one live text job and three independently
+// initiated text jobs per ten minutes between them (not per requester), unless the owner approves more. Approval is a `requester_allowance` entry in
 // limits.json: an object with any of max_live, max_per_window, window_minutes, or the string "off" to lift the cap.
 export const DEFAULT_REQUESTER_ALLOWANCE = Object.freeze({ maxLive: 1, maxPerWindow: 3, windowMs: 10 * 60_000 });
 
@@ -11,9 +11,9 @@ const whole = (value, low, high) => Number.isSafeInteger(value) && value >= low 
 
 // Returns null when the owner lifted the cap, otherwise the effective limits. Mirrors limits.mjs: mode 0600, loud on bad values.
 export function loadRequesterAllowance(file = defaultPath(os.homedir(), '.config/dot-bridge/limits.json')) {
-  if (!fs.existsSync(file)) return DEFAULT_REQUESTER_ALLOWANCE;
-  if ((fs.statSync(file).mode & 0o777) !== 0o600) throw new Error('limits policy must be mode 0600');
-  const value = JSON.parse(fs.readFileSync(file, 'utf8')).requester_allowance;
+  // The one reader of limits.json (src/limits.mjs): owner-owned, mode 0600, no symlink, size-capped, and a malformed file is a
+  // typed LimitsPolicyError rather than a raw SyntaxError on the submit path.
+  const value = readLimitsPolicy(file)?.requester_allowance;
   if (value === undefined) return DEFAULT_REQUESTER_ALLOWANCE;
   if (value === 'off') return null;
   const known = ['max_live', 'max_per_window', 'window_minutes'];
@@ -42,26 +42,34 @@ const refusal = (code, message, fix, retryAfterSeconds) => Object.assign(new Err
   reasons: [{ code, field: 'requester', message, fix }]
 });
 
+// Events only matter inside the widest configurable window (1440 minutes) or while their job is live; prune the rest
+// so the table stays bounded. Live jobs keep their event however old, so the live count never loses one.
+const pruneRequesterEvents = (db, nowMs) => db.prepare(`DELETE FROM requester_allowance_events
+  WHERE at<=? AND request_id NOT IN (SELECT request_id FROM assignments WHERE status IN ('queued','claimed'))`)
+  .run(nowMs - 1440 * 60_000);
+
 // Call in the same synchronous step as the submit it guards, then record the committed job with recordRequesterJob.
+// This only reads: a dry-run preview calls it too and records nothing. Old events are pruned when a job is recorded.
 export function assertRequesterAllowance(db, allowance, nowMs) {
   if (allowance === null) return;
   const live = db.prepare(`SELECT count(*) n FROM requester_allowance_events e JOIN assignments a ON a.request_id=e.request_id
     WHERE a.status IN ('queued','claimed')`).get().n;
   if (live >= allowance.maxLive) {
-    throw refusal('requester_live_text_job', `a requester without the owner key may have ${allowance.maxLive} live text job${allowance.maxLive === 1 ? '' : 's'} at a time, and ${live} ${live === 1 ? 'is' : 'are'} still running`,
+    throw refusal('requester_live_text_job', `requesters without the owner key share an allowance of ${allowance.maxLive} live text job${allowance.maxLive === 1 ? '' : 's'} at a time (shared by all requesters without the owner key, not per requester), and ${live} ${live === 1 ? 'is' : 'are'} still running`,
       'wait for the live job to finish (dalan wait ID), or ask the bridge owner to approve more with requester_allowance in limits.json', 60);
   }
   const since = nowMs - allowance.windowMs;
   const recent = db.prepare('SELECT count(*) n, min(at) oldest FROM requester_allowance_events WHERE at>?').get(since);
   if (recent.n >= allowance.maxPerWindow) {
     const retry = Math.max(1, Math.ceil((recent.oldest + allowance.windowMs - nowMs) / 1000));
-    throw refusal('requester_rate_limit', `a requester without the owner key may start ${allowance.maxPerWindow} independently initiated text jobs per ${allowance.windowMs / 60_000} minutes, and ${recent.n} started in that time`,
+    throw refusal('requester_rate_limit', `requesters without the owner key share an allowance of ${allowance.maxPerWindow} independently initiated text jobs per ${allowance.windowMs / 60_000} minutes (shared by all requesters without the owner key, not per requester), and ${recent.n} started in that time`,
       `try again in ${retry} s, or ask the bridge owner to approve more with requester_allowance in limits.json`, retry);
   }
 }
 
 export function recordRequesterJob(db, requestId, nowMs) {
   db.prepare('INSERT OR IGNORE INTO requester_allowance_events VALUES(?,?)').run(requestId, nowMs);
+  pruneRequesterEvents(db, nowMs);
 }
 
 // One plain line for `dalan status`: what a requester without the owner key may do right now. A bad setting shows its error.
@@ -70,6 +78,6 @@ export function describeRequesterAllowance(file) {
     const allowance = loadRequesterAllowance(file);
     if (allowance === null) return 'off (the owner lifted the cap)';
     const jobs = n => `${n} text job${n === 1 ? '' : 's'}`;
-    return `${allowance.maxLive} live ${jobs(allowance.maxLive).replace(/^\d+ /, '')}, ${allowance.maxPerWindow} new per ${allowance.windowMs / 60_000} minutes (the owner key is exempt)`;
+    return `${allowance.maxLive} live ${jobs(allowance.maxLive).replace(/^\d+ /, '')}, ${allowance.maxPerWindow} new per ${allowance.windowMs / 60_000} minutes, shared by all requesters without the owner key (the owner key is exempt)`;
   } catch (error) { return `unreadable (${String(error.message).slice(0, 120)})`; }
 }

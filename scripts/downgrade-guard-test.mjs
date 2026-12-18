@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {pathToFileURL} from 'node:url';
-import {recoverService} from '../src/service-update.mjs';
+import {recoverService,snapshotMarker} from '../src/service-update.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
 
@@ -28,7 +28,7 @@ const makeFutureDb = file => {
   const assignment = { schema_version: 1, request_id: 'req_future', brief: 'future schema fixture', inputs: [], expected_output: 'report', execution_scope: 'read-only' };
   store.submit(assignment, { mode: 'none' }, null, 'owner');
   store.claim(assignment.request_id, 'dot', 'owner', 6);
-  store.db.exec("CREATE TABLE future_marker(value TEXT NOT NULL); INSERT INTO future_marker VALUES('preserve'); PRAGMA user_version=89;");
+  store.db.exec("CREATE TABLE future_marker(value TEXT NOT NULL); INSERT INTO future_marker VALUES('preserve'); PRAGMA user_version=90;");
   store.db.close();
 };
 
@@ -36,7 +36,7 @@ try {
   const file = path.join(root, 'bridge.db');
   makeFutureDb(file);
   const before = snapshot(file);
-  assert.equal(before.version, 89);
+  assert.equal(before.version, 90);
   assert.equal(before.claims[0].request_id, 'req_future');
   const home = path.join(root, 'home');
   fs.mkdirSync(path.join(home, '.local/share/dot-bridge'), { recursive: true });
@@ -51,23 +51,23 @@ try {
   assert.ifError(server.error);
   assert.equal(server.signal, null, 'refusal must complete without a timeout or signal');
   assert.equal(server.status, 1, 'server must refuse startup for a future schema');
-  assert.match(output, /schema version 89.*supported version 88/);
+  assert.match(output, /schema version 90.*supported version 89/);
   assert.match(output, /install the Dalan version that upgraded this database, or a newer one|dalan restore --list/);
   assert.doesNotMatch(output, /MCP listening|admin socket/);
   assert.deepEqual(snapshot(path.join(home, '.local/share/dot-bridge/bridge.db')), before, 'startup must not alter schema, claims, lifecycle history, or version');
-  assert.throws(() => new Store(file), /schema version 89.*supported version 88/);
+  assert.throws(() => new Store(file), /schema version 90.*supported version 89/);
   assert.deepEqual(snapshot(file), before, 'refusal must leave future database contents unchanged');
 
   const unknown = path.join(root, 'unknown-schema.db');
   const unknownDb = new DatabaseSync(unknown);
   unknownDb.exec('CREATE TABLE future_only(value TEXT); INSERT INTO future_only VALUES(\'intact\'); PRAGMA user_version=99;');
   unknownDb.close();
-  assert.throws(() => new Store(unknown), /schema version 99.*supported version 88.*Do not reset user_version/);
+  assert.throws(() => new Store(unknown), /schema version 99.*supported version 89.*Do not reset user_version/);
   const unknownAfter = new DatabaseSync(unknown);
   assert.equal(unknownAfter.prepare('PRAGMA user_version').get().user_version, 99);
   assert.equal(unknownAfter.prepare('SELECT value FROM future_only').get().value, 'intact');
   assert.equal(unknownAfter.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='assignments'").get().n, 0, 'guard must run before bootstrap DDL');
-  assert.throws(() => Store.prototype.migrate.call({ db: unknownAfter, transaction: fn => fn() }), /schema version 99.*supported version 88/);
+  assert.throws(() => Store.prototype.migrate.call({ db: unknownAfter, transaction: fn => fn() }), /schema version 99.*supported version 89/);
   unknownAfter.close();
 
   // Draft builds may have installed any subset of schema 60 before recording its version.
@@ -76,7 +76,7 @@ try {
     const draft = new Store(file59);
     const names = ['destination_approvals', 'destination_blocks', 'destination_approvals_immutable', 'destination_approvals_no_delete'];
     const ddl = names.map(name => draft.db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(name).sql);
-    draft.db.exec('DROP TABLE policy_work_orders; DROP TABLE destination_approvals; DROP TABLE destination_blocks; ALTER TABLE claims DROP COLUMN destination_revision; PRAGMA user_version=59;');
+    draft.db.exec('DROP TRIGGER IF EXISTS w1_assignments_service_sequence_forward; DROP TABLE policy_work_orders; DROP TABLE destination_approvals; DROP TABLE destination_blocks; ALTER TABLE claims DROP COLUMN destination_revision; PRAGMA user_version=59;');
     if (objects !== 'none') draft.db.exec(ddl.slice(0, objects === 'tables' ? 2 : 4).join(';') + ';');
     if (column) draft.db.exec('ALTER TABLE claims ADD COLUMN destination_revision TEXT;');
     const id = 'req_draft_59';
@@ -90,7 +90,7 @@ try {
     draft.db.close();
     const migrated = new Store(file59);
     try {
-      assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,88);
+      assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,89);
       assert.equal(migrated.db.prepare("SELECT count(*) n FROM pragma_table_info('claims') WHERE name='destination_revision'").get().n, 1);
       for (const name of names) assert.ok(migrated.db.prepare('SELECT 1 FROM sqlite_schema WHERE name=?').get(name));
       assert.equal(migrated.db.prepare('SELECT payload_hash FROM assignments WHERE request_id=?').get(id).payload_hash, 'draft-fixture');
@@ -102,7 +102,7 @@ try {
       }
     } finally { migrated.db.close(); }
     const again = new Store(file59);
-    assert.equal(again.db.prepare('PRAGMA user_version').get().user_version,88);
+    assert.equal(again.db.prepare('PRAGMA user_version').get().user_version,89);
     again.db.close();
   }
 
@@ -114,12 +114,12 @@ try {
     const id = 'req_v60';
     old.submit({ schema_version: 1, request_id: id, brief: 'v60 fixture', inputs: [], expected_output: 'report', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
     old.claim(id, 'dot', 'owner', 6);
-    old.db.exec('DROP TABLE policy_work_orders; ALTER TABLE claims DROP COLUMN connection_id; PRAGMA user_version=60;');
+    old.db.exec('DROP TRIGGER IF EXISTS w1_assignments_service_sequence_forward; DROP TABLE policy_work_orders; ALTER TABLE claims DROP COLUMN connection_id; PRAGMA user_version=60;');
     if (column) old.db.exec('ALTER TABLE claims ADD COLUMN connection_id TEXT;');
     old.db.close();
     const migrated61 = new Store(file60);
     try {
-      assert.equal(migrated61.db.prepare('PRAGMA user_version').get().user_version,88);
+      assert.equal(migrated61.db.prepare('PRAGMA user_version').get().user_version,89);
       assert.equal(migrated61.db.prepare("SELECT count(*) n FROM pragma_table_info('claims') WHERE name='connection_id'").get().n, 1);
       assert.equal(migrated61.db.prepare('SELECT connection_id FROM claims WHERE request_id=?').get(id).connection_id, null);
     } finally { migrated61.db.close(); }
@@ -127,10 +127,10 @@ try {
 
   const current = path.join(root, 'current.db');
   const store = new Store(current);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,88);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,89);
   store.db.close();
   const reopened = new Store(current);
-  assert.equal(reopened.db.prepare('PRAGMA user_version').get().user_version,88);
+  assert.equal(reopened.db.prepare('PRAGMA user_version').get().user_version,89);
   reopened.db.close();
   {
     // Optional exact previous source is supplied by the offline qualification runner.
@@ -161,10 +161,10 @@ try {
     const folder=path.join(rollbackHome,'update-backup','snapshot');
     fs.mkdirSync(folder,{recursive:true});
     for(const name of ['.config','.local'])fs.cpSync(path.join(rollbackHome,name),path.join(folder,name),{recursive:true});
-    fs.writeFileSync(path.join(folder,'.snapshot-complete.json'),JSON.stringify({complete:true,roots:{'.config':true,'.local':true}}));
+    fs.writeFileSync(path.join(folder, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(folder, {'.config':true,'.local':true})));
     const oldBytes=fs.readFileSync(database);
     const candidate=new Store(database);
-    assert.equal(candidate.db.prepare('PRAGMA user_version').get().user_version,88);
+    assert.equal(candidate.db.prepare('PRAGMA user_version').get().user_version,89);
     assert.deepEqual(candidate.db.prepare('SELECT * FROM reports WHERE request_id=?').get(originalJob.request_id),reportBefore);
     assert.deepEqual(candidate.db.prepare('SELECT receipt FROM owner_submit_commands WHERE request_id=?').get(originalJob.request_id),submitBefore);
     const retry=candidate.submit(originalJob,{mode:'none'},null,'original fixture owner',false,null,
@@ -183,7 +183,7 @@ try {
 
     const candidateBytes=fs.readFileSync(database);
     if(PreviousStore) {
-      assert.throws(()=>new PreviousStore(database),/schema version 88.*supported version 75.*Do not reset/);
+      assert.throws(()=>new PreviousStore(database),/schema version 89.*supported version 75.*Do not reset/);
       assert.deepEqual(fs.readFileSync(database),candidateBytes,'prior executable must not modify the upgraded database');
     }
     const archiveRoot=path.join(root,'candidate-evidence');

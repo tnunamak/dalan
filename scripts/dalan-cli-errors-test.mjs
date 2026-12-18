@@ -122,8 +122,10 @@ test('doctor runs with no bridge home selected and reports that as one finding w
     const run = dalan(['doctor'], extra);
     assert.equal(run.status, 0, run.stderr);
     assert.doesNotMatch(run.stderr, /DALAN_HOME is not set, so/);
-    const findings = run.stdout.split('\n').filter(line => /bridge home/.test(line));
+    // The layer's indented fix line (M-096) is that finding's remedy, not a second finding.
+    const findings = run.stdout.split('\n').filter(line => /bridge home/.test(line) && !/^ +fix \(owner\): /.test(line));
     assert.equal(findings.length, 1, run.stdout);
+    assert.match(run.stdout, /^ {4}fix \(owner\): export DALAN_HOME=DIR for a bridge home, or run: dalan try$/m);
     assert.match(findings[0], /^WARNING: no bridge home selected: DALAN_HOME is not set/);
     assert.ok(run.stdout.includes(`export DALAN_HOME=${quote(trial)}`), run.stdout);
     assert.match(run.stdout, /^host executor: /m);

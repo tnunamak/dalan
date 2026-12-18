@@ -141,3 +141,15 @@ test('native receipt preview shows bounded worker-attested output on a failed re
   assert.match(text, /tail preview truncated/);
   assert.doesNotMatch(text, /discard-me|decide .* accepted/);
 });
+
+test('runner-printed test counts are labelled as reported, not observed fact', async () => {
+  const { formatGetSummary } = await import('../src/get-summary.mjs');
+  const check = count => ({ check_id: 'unit', state: 'passed', evidence: 'attested_exit',
+    selector: { check_id: 'unit', plan: { id: 'frozen', version: 2 } }, toolchain: { node: 'v22.1.0' },
+    candidate: { tree_digest: 'c'.repeat(64) }, started_at: '2026-01-01T00:00:00Z', finished_at: '2026-01-01T00:00:01Z', ...count });
+  const view = count => formatGetSummary({ status: 'finished', report: { outcome: 'completed', delegated_result: { verification: { state: 'passed', evidence: 'attested_exit', checks: [check(count)] } } } }, { id: ID, cli: 'dalan' });
+  const counts = { tests: 240, pass: 240, fail: 0, skipped: 0 };
+  assert.match(view({ runner_reported_test_count: counts }), /240 tests, 240 passed, 0 failed, 0 skipped as reported by the test runner \(not observed\)/);
+  // Records stored before the rename carry test_count; they get the same label.
+  assert.match(view({ test_count: counts }), /240 tests, 240 passed, 0 failed, 0 skipped as reported by the test runner \(not observed\)/);
+});

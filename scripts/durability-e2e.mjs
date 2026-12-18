@@ -14,6 +14,7 @@ import { createFixtureSocketLifecycle, startT3ResultFixture } from '../src/test-
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { emitFixtureEvidence } from './lib/fixture-evidence.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
+import { turnWakeOn } from './lib/wake-on-fixture.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(tmpdir(),'dalan-bridge-durability-'));
 let port=null;
@@ -82,6 +83,9 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   }});
   Object.assign(env,t3Fixture.env);
   await start();
+  // Every T3 result and worker question here starts a turn in the one owner thread, so each is a wake: the owner turns wake on
+  // (--clarify for the questions). One job sends two questions and its result (a chain of 3); every send goes to that one thread.
+  await turnWakeOn({home,clarify:true,caps:{chain:3,binding24h:64,owner24h:64}});
   const secret=(await readFile(join(home,'.config/dalan/env'),'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const events=[];
   webhook=http.createServer(async(req,res)=>{let body='';for await(const chunk of req)body+=chunk;const data=JSON.parse(body);if(data.type==='verification')res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({challenge:data.challenge}));else{events.push(data);res.writeHead(204).end();}});
@@ -212,7 +216,10 @@ else console.log(JSON.stringify({ok:true,data:{}}));
 
   // Pre-accept auth rejection ("invalid session credential") is retried with the same event ID; any other failure stays uncertain.
   const transcriptCount=async needle=>((await readFile(join(home,'transcript.jsonl'),'utf8')).split(needle).length-1);
-  const finishWith=async(label,mode)=>{const rid=`req_${randomUUID()}`;await submit(rid);const c=await tool(secret,'claim',{request_id:rid,claimant:'dot'});await rm(join(home,'auth-fails'),{force:true});await writeFile(join(home,'send-mode'),mode);await tool(secret,'finish',{request_id:rid,claim_id:c.claim_id,outcome:'completed',summary:label,result:label});return rid;};
+  // The owner thread is one W2 binding, and v3 Amendment 5 lets a binding start at most ROUTE_RETRIES_PER_WINDOW (3) retries in
+  // 15 minutes. Each retry scenario below stands for one in a fresh window: earlier attempts are aged past it before it starts.
+  const freshRetryWindow=async()=>{const d=await db();try{d.db.prepare('UPDATE w2_attempts SET started_ms=started_ms-?').run(16*60*1000);}finally{d.db.close();}};
+  const finishWith=async(label,mode)=>{await freshRetryWindow();const rid=`req_${randomUUID()}`;await submit(rid);const c=await tool(secret,'claim',{request_id:rid,claimant:'dot'});await rm(join(home,'auth-fails'),{force:true});await writeFile(join(home,'send-mode'),mode);await tool(secret,'finish',{request_id:rid,claim_id:c.claim_id,outcome:'completed',summary:label,result:label});return rid;};
   const t3Row=async rid=>(await cli('get',rid)).value.delivery.find(n=>n.kind==='t3');
   const retried=await finishWith('auth retry','auth-fail:2');
   await waitFor(async()=>(await t3Row(retried)).state==='delivered','auth-rejection retries then delivers',30000);

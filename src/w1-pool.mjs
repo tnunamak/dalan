@@ -1,4 +1,4 @@
-import { assertSingleTenant, enrolledTenants, tenantPartitionsUnbuilt } from './w1-tenants.mjs';
+import { assertSingleTenant, enrolledTenantCount, tenantPartitionsUnbuilt } from './w1-tenants.mjs';
 // W1 pool cap K and its witnessed configuration (target-architecture-v3 W1.1, W1.3, Amendment 1).
 // Store.claim() and the policy work-order grant call (read only, in the grant transaction) assertPoolCapacity before a new charge;
 // the owner CLI (`dalan pool show|set-cap|enroll-tenant`) reaches the configuration writes through the admin socket.
@@ -25,10 +25,43 @@ const refusal=(error,message,details={})=>Object.assign(new Error(JSON.stringify
 // pool tables. A second connection or a raw sqlite3 writer has no such function or no open witness, so its write aborts.
 export function migrateW1Pools(db,witness) {
   db.function('w1_pool_witness',{deterministic:false},()=>witness()?1:0);
+  // M-410: enrolled_tenants is a recorded count, not the constant 1. Rebuild a pre-M-410 table whose CHECK
+  // pinned it to 1 so a second enrollment can be recorded; rows, keys and the witness/generation triggers
+  // (recreated below) are preserved. legacy_alter_table keeps w1_tenants' foreign key naming w1_pools.
+  const poolsSql=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='w1_pools'").get()?.sql??'';
+  if(poolsSql.includes(`CHECK(enrolled_tenants=${W1_ENROLLED_TENANTS})`)) {
+    // R-054: w1_tenants rows reference w1_pools by name. The Store migrates inside a transaction, where foreign_keys
+    // cannot be switched off, so the parent is never renamed (that would repoint or orphan the children): the rows
+    // are parked in a plain table, the old parent is dropped (its children count as deferred violations), the new
+    // table takes the name, and re-inserting the rows clears every violation before commit.
+    const own=!db.isTransaction;
+    const legacyAlterTable=db.prepare('PRAGMA legacy_alter_table').get()?.legacy_alter_table?1:0;
+    if(own) db.exec('BEGIN');
+    try {
+      db.exec(`PRAGMA defer_foreign_keys=ON; PRAGMA legacy_alter_table=ON;
+        DROP TRIGGER IF EXISTS w1_pools_witness_insert; DROP TRIGGER IF EXISTS w1_pools_witness_update;
+        DROP TRIGGER IF EXISTS w1_pools_no_delete; DROP TRIGGER IF EXISTS w1_pools_generation;
+        CREATE TABLE w1_pools_rows_pre_m410 AS SELECT * FROM w1_pools;
+        CREATE TABLE w1_pools_m410(
+          pool TEXT PRIMARY KEY, cap_k INTEGER CHECK(cap_k IS NULL OR cap_k BETWEEN 0 AND ${MAX_POOL_CAP_K}),
+          enrolled_tenants INTEGER NOT NULL CHECK(enrolled_tenants>=1),
+          generation INTEGER NOT NULL CHECK(generation>=1), profile TEXT NOT NULL,
+          updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
+        DROP TABLE w1_pools;
+        ALTER TABLE w1_pools_m410 RENAME TO w1_pools;
+        INSERT INTO w1_pools(pool,cap_k,enrolled_tenants,generation,profile,updated_by,updated_at)
+          SELECT pool,cap_k,enrolled_tenants,generation,profile,updated_by,updated_at FROM w1_pools_rows_pre_m410;
+        DROP TABLE w1_pools_rows_pre_m410;`);
+      const broken=db.prepare('PRAGMA foreign_key_check').all();
+      if(broken.length) throw new Error(`w1_pools rebuild left ${broken.length} broken foreign key(s) in ${broken[0].table}`);
+      if(own) db.exec('COMMIT');
+    } catch(error) { if(own&&db.isTransaction) db.exec('ROLLBACK'); throw error; }
+    finally { db.exec(`PRAGMA legacy_alter_table=${legacyAlterTable?'ON':'OFF'}`); }
+  }
   // cap_k NULL: K follows the worker's live job limit. enrolled_tenants is the recorded count of Amendment 1 item 2.
   db.exec(`CREATE TABLE IF NOT EXISTS w1_pools(
       pool TEXT PRIMARY KEY, cap_k INTEGER CHECK(cap_k IS NULL OR cap_k BETWEEN 0 AND ${MAX_POOL_CAP_K}),
-      enrolled_tenants INTEGER NOT NULL CHECK(enrolled_tenants=${W1_ENROLLED_TENANTS}),
+      enrolled_tenants INTEGER NOT NULL CHECK(enrolled_tenants>=1),
       generation INTEGER NOT NULL CHECK(generation>=1), profile TEXT NOT NULL,
       updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS w1_tenants(
@@ -68,8 +101,9 @@ function poolCharges(store,pool,stops=null) {
   const charged=new Map();
   for(const row of store.liveWorkerClaimRows(pool)) charged.set(row.request_id,row.subject);
   // W1-05 (v3 W1.1: "migration/legacy claims ... count"): a claim written before claims.worker existed carries the column default
-  // 'unknown'. It is still a held seat, so it counts against the pool its job targets, with the same lease rule as a live claim.
-  for(const claim of store.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker='unknown' AND a.target_worker=?").all(pool))
+  // 'unknown'. It is still a held seat, so it counts against the pool its job targets (the default, first configured
+  // pool when no target is recorded: NULL or the empty migration default), with the same lease rule as a live claim.
+  for(const claim of store.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker='unknown' AND (a.target_worker=? OR (? AND (a.target_worker IS NULL OR a.target_worker='')))").all(pool,pool===store.workers.workers.keys().next().value?1:0))
     if(!store.leaseExpired(claim)||!store.expiredEpochReleasable(claim)) charged.set(claim.request_id,claim.subject);
   const subjectOf=store.db.prepare('SELECT subject FROM claims WHERE request_id=?');
   for(const {request_id} of stops??store.chargesWithoutStopProof(pool))
@@ -86,8 +120,8 @@ function readPool(store,pool) {
   const tenants=store.db.prepare('SELECT tenant,cap_c,generation FROM w1_tenants WHERE pool=? ORDER BY tenant').all(pool);
   const base=row?{...row,recorded:true,tenants}:{pool,cap_k:null,enrolled_tenants:W1_ENROLLED_TENANTS,generation:0,profile:poolProfile(pool),
     updated_by:'default',updated_at:null,recorded:false,tenants:[{tenant:DEFAULT_TENANT,cap_c:null,generation:0}]};
-  const configured=base.cap_k;
-  return {...base,cap_k_configured:configured,cap_k:configured??store.workerClaimLimit(pool),cap_k_source:configured===null?'worker_limit':'configured'};
+  const configured=base.cap_k,live=store.workerClaimLimit(pool);
+  return {...base,cap_k_configured:configured,cap_k:configured??(Number.isFinite(live)?live:W1_DEFAULT_POOL_CAP_K),cap_k_source:configured===null?'worker_limit':'configured'};
 }
 // W1 v3-silent: the pool's approved compatibility profile is its worker; the per-job profile (execution and required
 // capabilities) is the chooser's fairness domain, not a separate cap.
@@ -121,6 +155,24 @@ export function poolRoom(store,pool,stops=null) {
   return Math.max(0,readPool(store,pool).cap_k-poolCharges(store,pool,stops).size);
 }
 
+// R-057 (v3:210, 212; Amendment 1 item 4): the only exemption from the tenant gate is held-work resume: the request's own
+// live claim, lease unexpired, so the same epoch. A charged request that would get a new epoch (requeued after a stop that
+// was not proved, or its lease expired) is a fresh grant and passes the gate; being charged is not an exemption.
+const heldResume=(store,id)=>{
+  const live=store.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
+  return !!live&&!store.leaseExpired(live);
+};
+// M-410: the tenant gate on its own, enforced regardless of the W1 switch (the K cap stays switch-gated).
+export function assertTenantGate(store,id,pool) {
+  if(!store.db.isTransaction) throw new Error('pool admission requires a transaction');
+  const status=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status;
+  if(status!=='queued'&&status!=='claimed') return;
+  if(status==='claimed'&&heldResume(store,id)) return;
+  assertSingleTenant(store,{pool,request_id:id});
+}
+// Lane advice with the switch off: no seat is offered while the tenant condition is unbuilt, else unbounded here.
+export function tenantGateRoom(store) { return tenantPartitionsUnbuilt(store)?0:Infinity; }
+
 // The K gate for a new charge. A request that already holds a charge (an exact retry, a held resume or a takeover of a
 // claim that is still charged) adds none, so it is not tested here. Every other admission check runs as well: conjunctive.
 export function assertPoolCapacity(store,id,pool,subject,capacity) {
@@ -128,10 +180,11 @@ export function assertPoolCapacity(store,id,pool,subject,capacity) {
   const status=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status;
   // A missing, finished or cancelled request gets its own refusal from the claim path.
   if(status!=='queued'&&status!=='claimed') return;
+  // Audit ruling 12-15 R1 (W1-01, W1-02, W1-04): a fresh charge with two or more enrolled tenants fails closed. Only a
+  // same-epoch held resume is exempt (R-057); a charged request that takes a new epoch adds no seat but is still a fresh grant.
+  if(!(status==='claimed'&&heldResume(store,id))) assertSingleTenant(store,{pool,request_id:id});
   const charged=poolCharges(store,pool);
   if(charged.has(id)) return;
-  // Audit ruling 12-15 R1 (W1-01, W1-02, W1-04): a fresh charge with two or more enrolled tenants fails closed. Held work returned above.
-  assertSingleTenant(store,{pool,request_id:id});
   const state=readPool(store,pool), total=charged.size;
   if(total<state.cap_k) return;
   // When K is the worker's own live limit, the existing worker and lane caps enforce that limit too. Where one of them
@@ -158,9 +211,10 @@ function configure(store,pool,expectedGeneration,actor,kind,change) {
     change(next,current);
     const generation=current.generation+1, at=store.stamp();
     store.withPoolWitness(()=>{
-      if(current.recorded) store.db.prepare('UPDATE w1_pools SET cap_k=?,generation=?,updated_by=?,updated_at=? WHERE pool=?').run(next.cap_k_configured,generation,actor,at,pool);
+      // M-410: record the enrolled-tenant count this transition leaves behind, never a constant.
+      if(current.recorded) store.db.prepare('UPDATE w1_pools SET cap_k=?,enrolled_tenants=?,generation=?,updated_by=?,updated_at=? WHERE pool=?').run(next.cap_k_configured,Math.max(current.enrolled_tenants,next.tenants.length),generation,actor,at,pool);
       else store.db.prepare('INSERT INTO w1_pools(pool,cap_k,enrolled_tenants,generation,profile,updated_by,updated_at) VALUES(?,?,?,?,?,?,?)')
-        .run(pool,next.cap_k_configured,W1_ENROLLED_TENANTS,generation,poolProfile(pool),actor,at);
+        .run(pool,next.cap_k_configured,next.tenants.length,generation,poolProfile(pool),actor,at);
       for(const tenant of next.tenants) {
         const was=current.recorded?current.tenants.find(t=>t.tenant===tenant.tenant):null;
         if(!was) store.db.prepare('INSERT INTO w1_tenants(pool,tenant,cap_c,generation) VALUES(?,?,?,?)').run(pool,tenant.tenant,tenant.cap_c,generation);
@@ -190,12 +244,13 @@ export function enrollTenant(store,pool,tenant,capC,expectedGeneration,actor) {
   return configure(store,pool,expectedGeneration,actor,'enroll_tenant',(next,current)=>{
     const row=next.tenants.find(t=>t.tenant===tenant);
     if(row) { row.cap_c=capC; return; }
-    if(current.enrolled_tenants!==W1_ENROLLED_TENANTS||current.tenants.length!==W1_ENROLLED_TENANTS) throw new Error('w1 enrolled tenant count does not match its record');
     const caps=[...next.tenants.map(t=>t.cap_c),capC];
-    const reasons=[...(caps.some(c=>c===null)?['tenant_caps_missing']:[]),
+    // A recorded count that disagrees with the rows (it can only be written outside the Store) is the same typed refusal, with its own reason.
+    const reasons=[...(current.enrolled_tenants!==current.tenants.length?['tenant_count_record_mismatch']:[]),
+      ...(caps.some(c=>c===null)?['tenant_caps_missing']:[]),
       ...(caps.every(c=>c!==null)&&caps.reduce((sum,c)=>sum+c,0)>current.cap_k?['tenant_caps_exceed_k']:[]),
       'tenant_fairness_domain_not_in_chooser','two_principal_approval_not_enforced'];
-    throw refusal('tenant_enrollment_refused',`Pool ${pool} has one enrolled tenant; a second tenant is refused until every rule that partitions it is in force.`,
+    throw refusal('tenant_enrollment_refused',`Pool ${pool} has ${current.enrolled_tenants} enrolled tenant${current.enrolled_tenants===1?'':'s'}; a second tenant is refused until every rule that partitions it is in force.`,
       {pool,enrolled_tenants:current.enrolled_tenants,tenant,cap_k:current.cap_k,tenants:[...next.tenants.map(({tenant,cap_c})=>({tenant,cap_c})),{tenant,cap_c:capC}],reasons});
   });
 }
@@ -205,7 +260,7 @@ export function poolStatus(store,pool) {
   // With one tenant, C_t = K; a recorded C_t is shown but is not a partition in force.
   const tenants=state.tenants.map(t=>({tenant:t.tenant,cap_c:state.cap_k,cap_c_recorded:t.cap_c,generation:t.generation,charges:charged.size}));
   return {pool,cap_k:state.cap_k,cap_k_source:state.cap_k_source,cap_k_configured:state.cap_k_configured,generation:state.generation,recorded:state.recorded,
-    profile:state.profile,enrolled_tenants:enrolledTenants(store).length||state.enrolled_tenants,tenant_partitions_unbuilt:!!tenantPartitionsUnbuilt(store),updated_by:state.updated_by,updated_at:state.updated_at,
+    profile:state.profile,enrolled_tenants:Math.max(enrolledTenantCount(store),state.enrolled_tenants),tenant_partitions_unbuilt:!!tenantPartitionsUnbuilt(store),updated_by:state.updated_by,updated_at:state.updated_at,
     charges:charged.size,over_cap:charged.size>state.cap_k,tenants};
 }
 

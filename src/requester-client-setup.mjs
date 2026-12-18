@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -153,16 +154,42 @@ export function mergeClientConfig(text, profile, entry, file = 'the settings fil
     if (same && !dropStale) return { action: 'unchanged', text };
     if (!same && !replaceExisting) return { action: 'conflict' };
   }
-  const action = Object.hasOwn(holder, 'dalan') ? 'replaced' : 'added';
+  const same = Object.hasOwn(holder, 'dalan') && util.isDeepStrictEqual(holder.dalan, entry);
+  const action = same && dropStale ? 'removed-stale' : Object.hasOwn(holder, 'dalan') ? 'replaced' : 'added';
   holder.dalan = entry;
   return { text: `${JSON.stringify(document, null, 2)}\n`, action };
 }
 
+// Snapshot the file setup is about to merge, resolving a symlink to its target so the link itself
+// (often into a dotfiles repository) survives the write. A dangling symlink is refused by name:
+// following it would create a file wherever it points, replacing it would break the link.
+export function snapshotConfigFile(file) {
+  let link;
+  try { link = fs.lstatSync(file); } catch (error) {
+    if (error.code === 'ENOENT') return { target: file, text: '', ino: null, hash: null };
+    throw error;
+  }
+  let target = file;
+  if (link.isSymbolicLink()) {
+    try { target = fs.realpathSync(file); } catch (error) {
+      if (error.code === 'ENOENT') throw new Error(`${file} is a dangling symlink; fix or remove the link, then rerun setup. Nothing was written.`);
+      throw error;
+    }
+  }
+  const stat = fs.statSync(target);
+  const text = fs.readFileSync(target, 'utf8');
+  return { target, text, ino: stat.ino, hash: crypto.createHash('sha256').update(text).digest('hex') };
+}
+
 // Atomic replace that keeps the permissions of a file that already exists, and is private for a new one.
-function writeAtomically(file, body) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : 0o600;
-  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`);
+// Compare-and-replace: just before the rename, re-resolve and re-read the file and refuse if its
+// inode or content hash moved since the snapshot the merge was based on, so a client's own save
+// in between is never silently overwritten.
+export function writeAtomically(file, body, expected = null) {
+  const target = expected?.target ?? file;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const mode = fs.existsSync(target) ? fs.statSync(target).mode & 0o777 : 0o600;
+  const temporary = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`);
   let fd;
   try {
     fd = fs.openSync(temporary, 'wx', mode);
@@ -171,7 +198,14 @@ function writeAtomically(file, body) {
     fs.closeSync(fd);
     fd = undefined;
     fs.chmodSync(temporary, mode);
-    fs.renameSync(temporary, file);
+    if (expected) {
+      const now = snapshotConfigFile(file);
+      const unchanged = expected.ino === null
+        ? now.ino === null && now.target === target
+        : now.target === target && now.ino === expected.ino && now.hash === expected.hash;
+      if (!unchanged) throw new Error(`${file} changed while setup was running; nothing was written. Rerun setup to merge into the current file.`);
+    }
+    fs.renameSync(temporary, target);
   } catch (error) {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* already failed */ } }
     fs.rmSync(temporary, { force: true });
@@ -209,8 +243,8 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
     throw new Error(`${profile.name} stores servers in ${profile.config.format.toUpperCase()}, which Dalan does not edit. Run \`dalan setup --client ${profile.id}\`, then merge the printed entry by hand.`);
   }
   const file = path.resolve(options.path ?? configFilePath(profile, { env, platform }));
-  const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  const merged = mergeClientConfig(existing, profile, entry, file, options);
+  const snapshot = snapshotConfigFile(file);
+  const merged = mergeClientConfig(snapshot.text, profile, entry, file, options);
   if (merged.action === 'conflict') {
     throw new Error(`The existing dalan entry in ${file} differs. Nothing was written. To preview the proposed entry, rerun with the same client, home and command but without --write or --path. To replace it, add --replace-existing to your original command.`);
   }
@@ -218,7 +252,9 @@ export function runClientSetup({ argv, env = process.env, platform = process.pla
     say(`Already up to date: ${file}. Nothing was written.`);
     return { client: profile.id, changed: false, action: merged.action, written: file };
   }
-  writeAtomically(file, merged.text);
-  say(`${merged.action === 'added' ? 'Added the dalan entry to' : 'Replaced the dalan entry in'} ${file}. Your other servers and settings are unchanged. Restart ${profile.name} to load it.`);
+  writeAtomically(file, merged.text, snapshot);
+  const verb = merged.action === 'added' ? 'Added the dalan entry to'
+    : merged.action === 'removed-stale' ? 'Removed the old entry from' : 'Replaced the dalan entry in';
+  say(`${verb} ${file}. Your other servers and settings are unchanged. Restart ${profile.name} to load it.`);
   return { client: profile.id, changed: true, action: merged.action, written: file };
 }

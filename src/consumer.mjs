@@ -48,10 +48,12 @@ export function consumerPlaceholder(value) {
   const id = value.slice(value.lastIndexOf(':') + 1).trim();
   return /[<>{}[\]]/.test(value) || id === '' || PLACEHOLDER_IDS.has(id.toLowerCase());
 }
-// The agent session this process runs in: the one name it may speak for. Same kind first, else the first detected.
+// The agent session this process runs in: the one name it may speak for. Only a placeholder of that same kind
+// (session:<kind>:...) may stand in for it; a t3:/subagent: placeholder, or one of another harness, names a
+// different kind of reader and must be refused rather than silently becoming this session (M-471).
 const detectedSession = (kind, env) => {
-  const found = consumerCandidates({ env }).filter(name => name.startsWith('session:'));
-  return found.find(name => kind && name.startsWith(`session:${kind}:`)) ?? found[0];
+  if (!kind) return undefined;
+  return consumerCandidates({ env }).find(name => name.startsWith(`session:${kind}:`));
 };
 export const invalidConsumerError = () => Object.assign(
   new Error(`${INVALID_CONSUMER}: that consumer is a placeholder or is not a valid name, and no agent session was detected to use instead`),
@@ -96,6 +98,8 @@ export function assertSameConsumer(admitted, sent) {
 export function admissionConsumer(sent, version, legacyOpen = false) {
   if (sent !== undefined && sent !== null) {
     if (!isConsumerName(sent)) throw Object.assign(new Error(`invalid consumer ${JSON.stringify(String(sent).slice(0, 80))}; expected session:claude:ID, session:codex:ID, subagent:HANDLE, t3:THREAD, steward or owner-digest`), { code: 'invalid_consumer' });
+    // M-147: a well-formed placeholder (session:claude:current, t3:<thread>) names nobody. The bridge cannot stand in a session for it, so it refuses.
+    if (consumerPlaceholder(sent)) throw Object.assign(new Error(`${INVALID_CONSUMER}: consumer ${JSON.stringify(String(sent).slice(0, 80))} is a placeholder, not a real name; nothing was admitted`), { code: INVALID_CONSUMER, fix: invalidConsumerError().fix });
     return sent;
   }
   if (legacyOpen && !(version >= CONSUMER_CONTRACT_VERSION)) return UNNAMED_LEGACY;
@@ -113,15 +117,16 @@ export const READER_REACHABILITY = Object.freeze({
   [UNNAMED_LEGACY]: 'always', // admitted before consumers existed; unchanged
 });
 export const CONSUMER_UNREACHABLE = 'consumer_unreachable';
-// The one switch for the whole refusal (every consumer kind). It stays false until a T3 route is qualified on a live bridge,
-// because the T3 rule would otherwise refuse every t3 consumer. It turns on in the release whose route records carry a
-// qualified T3 route (v3 Amendment 5, W2a-11). While false, admission behaves as before: nothing new is refused. Tests turn it
-// on through the `enforced` option (the bridge reads DALAN_TEST_REACHABILITY_ENFORCED outside production only).
-export const REACHABILITY_ENFORCED = false;
+// Release R-114 enables T3 admission alongside steward, session and subagent. The bridge supplies live qualification.
+// `enforced: true` turns every kind on and `false` every kind off for the test-only bridge override.
+export const REACHABILITY_ENFORCED = Object.freeze({ steward: true, session: true, subagent: true, t3: true });
+const consumerKind = consumer => consumer.includes(':') ? consumer.slice(0, consumer.indexOf(':')) : consumer;
+export const reachabilityEnforcedFor = (consumer, enforced = REACHABILITY_ENFORCED) =>
+  enforced === true || (typeof consumer === 'string' && enforced !== null && typeof enforced === 'object' && enforced[consumerKind(consumer)] === true);
 const WAIT_FIX = 'wait for the result yourself: submit with --wait so this caller takes it in (a later dalan wait does not make an unreturned job reachable)';
 const OWNER_DIGEST_FIX = 'or name --consumer owner-digest and read the result yourself with dalan get / dalan wait';
 export const consumerUnreachableError = (consumer, why, specificFix) => Object.assign(
-  new Error(`${CONSUMER_UNREACHABLE}: consumer ${consumer} cannot receive this job's result: ${why}`),
+  new Error(`${CONSUMER_UNREACHABLE}: consumer ${consumer} cannot receive this job's result: ${why}\nTo go on: wait for the result (--wait), or name --consumer owner-digest and read it with dalan get.`),
   { code: CONSUMER_UNREACHABLE, fix: [...(specificFix ? [specificFix] : []), WAIT_FIX, OWNER_DIGEST_FIX] });
 
 // The delivery a submit records, as one route string ('none', 't3:THREAD', 'resume:HARNESS:ID'), from either the
@@ -134,9 +139,11 @@ const recordedDelivery = delivery => typeof delivery === 'string' ? delivery
 // Refuse a newly admitted consumer with no way to receive or read the result. The caller supplies what only it
 // knows: the recorded delivery, whether the caller waits, the continuing-subagent id on the offer, whether the
 // steward schedule is on for this bridge, and whether the T3 route is qualified on this bridge. A null consumer
-// (a retry that omits it and keeps the admitted one) is not re-checked.
-export function assertConsumerReachable(consumer, { delivery = 'none', callerWaiting = false, subagentId = undefined, stewardEnabled = false, t3RouteQualified = false, enforced = REACHABILITY_ENFORCED } = {}) {
-  if (!enforced || consumer == null || consumer === UNNAMED_LEGACY || consumer === 'owner-digest') return consumer;
+// (a retry that omits it and keeps the admitted one) is not re-checked. `nativeFollowed` is a submit sealed native_followed:
+// the caller's own Claude host follows the job in that session (the clients set it only for the session they run in), so the
+// session takes the result in as a waiting caller does.
+export function assertConsumerReachable(consumer, { delivery = 'none', callerWaiting = false, nativeFollowed = false, subagentId = undefined, stewardEnabled = false, t3RouteQualified = false, enforced = REACHABILITY_ENFORCED } = {}) {
+  if (consumer == null || consumer === UNNAMED_LEGACY || consumer === 'owner-digest' || !reachabilityEnforcedFor(consumer, enforced)) return consumer;
   if (consumer === 'steward') {
     if (READER_REACHABILITY.steward === 'steward-schedule-on' && !stewardEnabled)
       throw consumerUnreachableError(consumer, 'the steward schedule is off for this bridge, so no steward pass will read it',
@@ -146,13 +153,13 @@ export function assertConsumerReachable(consumer, { delivery = 'none', callerWai
   if (consumer.startsWith('t3:')) {
     if (READER_REACHABILITY.t3 === 't3-route-qualified' && !t3RouteQualified)
       throw consumerUnreachableError(consumer, 'the T3 route is not qualified on this bridge, so the result cannot be delivered to that thread',
-        'use a qualified T3 route on this bridge, or deliver to a thread this bridge can reach');
+        'requalify the T3 route for this release: run its live route wave (scripts/live-trial/route-wave.mjs), ship the route-wave qualification receipts in the release records, then submit again');
     return consumer;
   }
   if (consumer.startsWith('session:')) {
     const [, harness, ...rest] = consumer.split(':');
     const route = `resume:${harness}:${rest.join(':')}`;
-    if (callerWaiting !== true && recordedDelivery(delivery) !== route)
+    if (callerWaiting !== true && nativeFollowed !== true && recordedDelivery(delivery) !== route)
       throw consumerUnreachableError(consumer, `this submit records no return route to that session (delivery is ${recordedDelivery(delivery)}, not ${route}) and the caller is not waiting`,
         `record a return route to that same session (delivery ${route}), if that session can be resumed`);
     return consumer;
@@ -178,6 +185,7 @@ export const actionRequiredError = () => Object.assign(
   { code: ACTION_REQUIRED, fix: [ACTION_FIX] });
 
 // The action a request on the wire stores (trimmed text, or null for contract version 1 when none is sent), or a refusal.
+// v3 Amendment 5: action is required on contract v2; contract v1 stores null.
 export function admissionAction(sent, version) {
   if (sent !== undefined && sent !== null) {
     const text = typeof sent === 'string' ? sent.trim() : '';

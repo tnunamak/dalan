@@ -14,22 +14,54 @@ import { hash, failure, markUsed, readRegular, checkDirectory, checkParents, val
 const GO = '/usr/bin/go';
 export const preparedGoStore = options => path.resolve(options.cacheDir ?? defaultPath(os.homedir(), '.dot-bridge/prepared-go-modules'));
 const recovery = source => `dalan prepare-deps ${shellQuote(path.resolve(source))} --go`;
-let hostGo;
+// Memoize the probe briefly, not for the process life: a Go upgrade (or a transient probe failure, or Go being
+// installed after a failure) must be picked up without a restart. Failures expire sooner so recovery is quick.
+export function memoizeHostGoVersion(probe, ttlMs = 60000, now = Date.now) {
+  let cached;
+  return () => {
+    if (cached && now() < cached.expiresAt) return cached.version;
+    const version = probe();
+    cached = { version, expiresAt: now() + (version ? ttlMs : Math.min(ttlMs, 5000)) };
+    return version;
+  };
+}
 export function verifiedHostGoVersion(run) {
   const version = typeof run.stdout === 'string' ? run.stdout.trim() : '';
   return !run.error && run.status === 0 && /^(?:go\d+\.\d+(?:\.\d+|(?:beta|rc)\d+)?|devel go\d+\.\d+(?:\.\d+)?-[^\s]+(?: [^\r\n]+)?)$/.test(version)
     ? version : null;
 }
-const hostGoVersion = () => {
-  if (hostGo !== undefined) return hostGo;
-  const run = spawnSync(GO, ['env', 'GOVERSION'], { env: { PATH: '/usr/bin:/bin', HOME: os.tmpdir(), GOTOOLCHAIN: 'local', GOFLAGS: '' }, encoding: 'utf8', timeout: 20000 });
-  hostGo = verifiedHostGoVersion(run);
-  return hostGo;
-};
+const hostGoVersion = memoizeHostGoVersion(() => verifiedHostGoVersion(
+  spawnSync(GO, ['env', 'GOVERSION'], { env: { PATH: '/usr/bin:/bin', HOME: os.tmpdir(), GOTOOLCHAIN: 'local', GOFLAGS: '' }, encoding: 'utf8', timeout: 20000 })));
 
 // Why the host cannot prepare this go.mod (null when it can). A local `replace` or a go.work file points outside go.mod and go.sum.
 export function unsupportedGoModules(goMod) {
-  for (const match of String(goMod).matchAll(/=>\s*(\S+)/g)) if (/^(\.|\/)/.test(match[1])) return 'a local replace directive is unsupported';
+  // Parse replace directives properly: strip // comments (outside quotes), honour replace blocks, and unquote
+  // the replacement so a quoted local path is caught and a commented-out replace is not.
+  let inReplaceBlock = false;
+  for (const rawLine of String(goMod).split(/\r?\n/)) {
+    let line = '', quote = null;
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i];
+      if (quote) { line += ch; if (ch === '\\' && quote === '"') line += rawLine[++i] ?? ''; else if (ch === quote) quote = null; }
+      else if (ch === '"' || ch === '`') { quote = ch; line += ch; }
+      else if (ch === '/' && rawLine[i + 1] === '/') break;
+      else line += ch;
+    }
+    line = line.trim();
+    if (!line) continue;
+    let entry = null;
+    if (inReplaceBlock) { if (line === ')') { inReplaceBlock = false; continue; } entry = line; }
+    else if (/^replace\s*\($/.test(line)) { inReplaceBlock = true; continue; }
+    else if (/^replace\s+/.test(line)) entry = line.replace(/^replace\s+/, '');
+    if (!entry) continue;
+    const arrow = entry.indexOf('=>');
+    if (arrow < 0) continue;
+    const rhs = entry.slice(arrow + 2).trim().split(/\s+/)[0] ?? '';
+    let target = rhs;
+    if (rhs.startsWith('"')) { try { target = JSON.parse(rhs); } catch { target = rhs.slice(1, -1); } }
+    else if (rhs.startsWith('`') && rhs.endsWith('`')) target = rhs.slice(1, -1);
+    if (/^(\.|\/|~\/|~$|[A-Za-z]:[\\/])/.test(target)) return 'a local replace directive is unsupported';
+  }
   return null;
 }
 function inputs(source) {

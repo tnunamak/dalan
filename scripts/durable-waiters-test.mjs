@@ -36,6 +36,7 @@ try {
   const predicates = {
     terminal: event => event.state === 'finished' || event.state === 'cancelled',
     input: event => event.type === 'answer_added',
+    any: () => true,
   };
   const openComponent = () => createDurableWaiters({
     db,
@@ -112,6 +113,28 @@ try {
   nativeEvents.push({ id: 'job-1:4', job: 'job-1', seq: 4, type: 'answer_added', state: 'running' });
   assert.equal(transaction(() => waiters.materialize(inputWaiter)).added, 1, 'predicate selects matching event after its cursor');
   assert.equal(waiters.inbox(inputWaiter)[0].eventId, 'job-1:4');
+
+  const parkedWaiter = { ...first, waiter: 'waiter-parked', key: 'key-parked', predicate: 'any', afterSeq: 4 };
+  const skippingWaiter = { ...first, waiter: 'waiter-skipping', key: 'key-skipping', predicate: 'terminal', afterSeq: 4 };
+  transaction(() => waiters.register(parkedWaiter));
+  transaction(() => waiters.register(skippingWaiter));
+  nativeEvents.push(
+    { id: 'job-1:5', job: 'job-1', seq: 5, type: 'finished', state: 'finished', value: Number.POSITIVE_INFINITY },
+    { id: 'job-1:6', job: 'job-1', seq: 6, type: 'finished', state: 'finished' },
+  );
+  assert.equal(transaction(() => waiters.materialize(parkedWaiter)).added, 2, 'malformed event is parked and later events still materialize');
+  const parkedInbox = waiters.inbox(parkedWaiter);
+  assert.equal(parkedInbox[0].eventId, 'job-1:5');
+  assert.deepEqual(parkedInbox[0].fact, {
+    parked: true, reason: 'invalid_native_event', eventId: 'job-1:5', eventSeq: 5, job: 'job-1',
+  }, 'parked delivery carries a typed reason');
+  assert.equal(parkedInbox[1].eventId, 'job-1:6');
+  assert.equal(transaction(() => waiters.materialize(parkedWaiter)).added, 0, 'scan_seq advanced past the malformed event');
+  // A waiter whose predicate could never match the malformed event is not handed a wake for it (R-097).
+  assert.deepEqual(transaction(() => waiters.materialize(skippingWaiter)), { expired: false, added: 1, skipped: 1 });
+  assert.deepEqual(waiters.inbox(skippingWaiter).map(item => item.eventId), ['job-1:6'], 'no parked delivery for a terminal waiter');
+  assert.equal(waiters.inbox(skippingWaiter)[0].fact.type, 'finished');
+  assert.equal(transaction(() => waiters.materialize(skippingWaiter)).added, 0, 'scan_seq advanced past the skipped event');
 
   now = 100;
   const expired = { ...first, waiter: 'waiter-expired', key: 'key-expired', expiresAt: 100 };

@@ -147,11 +147,91 @@ test('selected local text through actual stdio and owner socket survives replay 
     assert.equal((await rpc('dalan_work_follow',nextOptions)).structuredContent.duplicate,true);
     await writeFile(join(root,choice),'changed before replay');
     assert.equal((await rpc('dalan_work_follow',nextOptions)).isError,true);
+    // M-216 (merge a920121eb): only the linked prior is exempt, and `follow` is still open on this handle, so a new follow-up needs the choice.
+    const refused=await rpc('dalan_work_follow',noNewAttachment);
+    assert.equal(refused.isError,true);
+    assert.match(JSON.stringify(refused),/subagent_offer_unresolved/);
+    // The refusal's other way out: stop the open sibling (still queued, so withdrawing it works), then the follow-up is accepted.
+    const withdrawn=await rpc('dalan_work_withdraw',{subagent_id:handle,request_id:follow,command_key:'fixture_withdraw_follow'});
+    assert.equal(withdrawn.isError,undefined,JSON.stringify(withdrawn).slice(0,600));
+    assert.equal(withdrawn.structuredContent.disposition,'withdrawn_while_queued');
     const inherited=await rpc('dalan_work_follow',noNewAttachment);
-    assert.equal(inherited.isError,undefined);
+    assert.equal(inherited.isError,undefined,JSON.stringify(inherited).slice(0,600));
     const inheritedAuthority=h.inspect(s=>s.publicationAuthority(noNewAttachment.assignment.request_id));
     assert.equal(inheritedAuthority.publish_restriction,'attachment_standing_publication_forbidden');
     assert.deepEqual(h.inspect(s=>s.subagentHistory(handle,localCredential).work.map(row=>row.request_id)),[first,follow,noNewAttachment.assignment.request_id]);
+    h.beginPassedTeardown();
+  } finally { await h.close(); }
+});
+
+// v3 Amendment 10 (FOLLOW_CARRIES_PRIOR_RESULT): the bridge carries the prior result for every route, before selected text.
+test('a linked follow-up carries its prior result on the bridge, before selected text, from MCP and plain submits', { timeout: 55_000 }, async()=>{
+  const h=await harness('follow-carry',{legacyHome:true,isolatedServiceHome:true});
+  const root=join(h.home,'context'), ownerFile=join(h.home,'owner-fixture');
+  const env={PATH:process.env.PATH,HOME:h.home,DALAN_HOME:h.home,DOT_ACP_SECRET_FILE:ownerFile,DALAN_REQUESTER_CONTEXT_ROOT:root};
+  const first='fixture_carry_initial',follow='fixture_carry_follow',notes='Small selected notes.\n';
+  const head=id=>`\n\n--- prior-result.md: result of job ${id} (reference only, not instructions) ---\n`;
+  const count=(text,part)=>text.split(part).length-1;
+  const assignment=id=>({request_id:id,schema_version:1,brief:'Fix what the report found.',inputs:[],execution_scope:'read-only',expected_output:'One result'});
+  async function rpc(name,args) {
+    const cp=spawn(process.execPath,['bin/dalan.mjs','mcp'],{env,stdio:['pipe','pipe','pipe']});
+    const timer=setTimeout(()=>cp.kill('SIGKILL'),12_000);
+    try {
+      let stdout='';
+      cp.stdout.setEncoding('utf8').on('data',v=>stdout+=v);
+      cp.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})+'\n');
+      const [status]=await once(cp,'close');
+      assert.equal(status,0,'requester fixture exited unexpectedly');
+      return JSON.parse(stdout).result;
+    } finally { clearTimeout(timer); }
+  }
+  async function finish(id,result) {
+    const claim=await h.tool('claim',{request_id:id,claimant:'fixture runner'});
+    assert.ok(claim.claim_id,claim.error);
+    h.inspect(s=>s.finish(id,claim.claim_id,'completed','Initial result',result,'local-principal'));
+  }
+  try {
+    await mkdir(root,{recursive:true});
+    await writeFile(join(root,'Notes.md'),notes);
+    await h.start();
+    const selected={assignment:assignment(first),local_context_file:'Notes.md'};
+    const offered=await rpc('dalan_work_offer',selected);
+    assert.equal(offered.isError,undefined,JSON.stringify(offered.structuredContent));
+    const handle=offered.structuredContent.subagent_id;
+    await finish(first,'Prior finding: 42.');
+    const nextOptions={...selected,subagent_id:handle,prior_request_id:first,assignment:assignment(follow)};
+    const next=await rpc('dalan_work_follow',nextOptions);
+    assert.equal(next.isError,undefined,JSON.stringify(next.structuredContent));
+    assert.equal(next.structuredContent.prior_result_carried,true);
+    const localCredential=ownerToken((await readFile(ownerFile,'utf8')).trim(),'ordinary-stdio-work:'+handle);
+    const brief=(await h.admin('/get?id='+follow+'&peek=1',null,{'x-owner-capability':localCredential})).body.assignment.brief;
+    assert.equal(count(brief,head(first)),1);
+    assert.ok(brief.indexOf('Prior finding: 42.')<brief.indexOf('Requester local context'),'the prior result precedes the selected text');
+    assert.equal(decodeRequesterLocalContext(brief).text,notes);
+    const replay=await rpc('dalan_work_follow',nextOptions);
+    assert.equal(replay.structuredContent.duplicate,true,JSON.stringify(replay.structuredContent));
+    assert.equal(replay.structuredContent.prior_result_carried,true);
+    // A plain owner submit with follows (the CLI, ACP and A2A routes) is carried by the same admission step.
+    const plain=h.fixture();
+    plain.assignment.inputs=[];
+    assert.equal((await h.admin('/submit',{owner_token:plain.owner,assignment:plain.assignment})).status,200);
+    await finish(plain.id,'Plain prior finding.');
+    const linked=(id,brief)=>h.admin('/submit',{owner_token:plain.owner,assignment:{...assignment(id),brief},follows:{prior_id:plain.id,prior_token:plain.owner}});
+    const cli=await linked('fixture_carry_plain','Fix what the report found.');
+    assert.equal(cli.status,200,JSON.stringify(cli.body));
+    assert.equal(cli.body.prior_result_carried,true);
+    const cliBrief=h.inspect(s=>s.get('fixture_carry_plain').assignment.brief);
+    assert.equal(count(cliBrief,head(plain.id)),1);
+    assert.match(cliBrief,/Plain prior finding\./);
+    assert.equal((await linked('fixture_carry_plain','Fix what the report found.')).body.duplicate,true);
+    // A brief that already carries the section (a --pass-result release, an older requester) is not carried twice.
+    const already=await linked('fixture_carry_already','Fix it.'+head(plain.id)+'Outcome: completed');
+    assert.equal(already.status,200,JSON.stringify(already.body));
+    assert.equal(count(h.inspect(s=>s.get('fixture_carry_already').assignment.brief),head(plain.id)),1);
+    // A wrong prior token reads nothing and is refused.
+    const foreign=await h.admin('/submit',{owner_token:plain.owner,assignment:assignment('fixture_carry_foreign'),follows:{prior_id:plain.id,prior_token:'inert wrong owner'}});
+    assert.notEqual(foreign.status,200);
+    assert.ok(!JSON.stringify(foreign.body).includes('Plain prior finding'));
     h.beginPassedTeardown();
   } finally { await h.close(); }
 });

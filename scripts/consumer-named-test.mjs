@@ -159,7 +159,7 @@ test('every internal submit path names a consumer', () => {
   has('bin/dot-worker.mjs', /if\(!consumer&&!dryRun&&admissionConsumer\(undefined,body\.schema_version,!w1LegacyAdmissionClosed\(\)\)===UNNAMED_LEGACY\)/, 'the CLI applies the bridge admission rule to a job with no consumer');
   has('src/mcp-stdio.mjs', /consumer:workConsumer\(args,handle,delivery\)/, 'continuing work offers, follow-ups and corrections');
   has('src/mcp-stdio.mjs', /flags\.push\('--consumer'/, 'dalan_submit, dalan_forecast and dalan_correct pass an explicit consumer to the CLI');
-  has('bin/dot-acp-agent.mjs', /body\.consumer=`subagent:/, 'the editor (ACP) agent');
+  has('bin/dot-acp-agent.mjs', /body\.consumer=continuing\?`subagent:\$\{continuing\.id\}`:'owner-digest'/, 'the editor (ACP) agent');
   has('src/a2a-requester.mjs', /consumer:`subagent:\$\{existing\.context_id\}`/, 'the A2A requester');
   has('src/try.mjs', /'--consumer', 'owner-digest', '--file'/, 'dalan try');
   has('src/try-hosted.mjs', /'--consumer', 'owner-digest', '--file'/, 'the hosted trial');

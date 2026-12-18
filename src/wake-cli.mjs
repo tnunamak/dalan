@@ -2,35 +2,43 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { CONTINUATION_UNAVAILABLE, claudeAncestor, continuationUnavailableReason, inspectClaudeSession, readWakeConfig, recordSession, setWake } from './wake.mjs';
+import { CONTINUATION_UNAVAILABLE, claudeAncestor, continuationUnavailableReason, inspectClaudeSession, recordSession } from './wake.mjs';
 import { W2_LIMITS } from './w2-effects.mjs';
 import { AUTO_CONTINUATION_REFUSAL } from './w2-auto-continuation.mjs';
 
-/** `bridge` is the bridge's `/w2/wake/status`: whether automatic continuation is live there, and why not. The caps are the
- *  ledger's named constants; counters used and remaining, and why each wake was refused, are the bridge's `ledger`. */
-export function wakeStatus({configDir},bridge=null) {
-  const config=readWakeConfig(configDir), {continue:limits}=W2_LIMITS;
+/** `bridge` is the bridge's `/w2/wake/status`: whether automatic continuation is live there, and why not. The owner's switch is
+ *  read only from it (v3:463: one Store owns current authorization), so status cannot disagree with the bridge. The caps are the
+ *  owner's sealed policy's, else the ledger's v3:476 defaults; counters used and remaining, and why each wake was refused, are the
+ *  bridge's `ledger`. */
+export function wakeStatus(bridge=null) {
+  const {continue:limits}=W2_LIMITS, on=bridge?.on===true, policyCaps=bridge?.policy?.caps??null;
   // Qualified means both: continuation is live on this bridge AND its installation is qualified (isolated account, v3:374).
   // A same-UID installation still wakes when on, but its status must never read as qualified.
   const live=bridge?.live===true, qualified=live&&bridge.installation?.qualified===true;
-  return {enabled:live&&bridge.on===true&&config.harnesses.claude?.enabled===true,qualified,
-    ...(bridge&&!live?{reason:bridge.reason??'unknown'}:live&&!qualified?{reason:'installation_unqualified'}:{}),clarify:bridge?.clarify===true,
-    installation:bridge?.installation??null,policy:bridge?.policy??null,ledger:bridge?.ledger??null,harnesses:config.harnesses,
-    ...(bridge?.qualification?{qualification:bridge.qualification}:{}),
-    caps:{per_chain:limits.chain,per_session_24h:limits.binding24h,per_owner_24h:limits.owner24h,event_window_minutes:limits.windowMs/60000}};
+  return {enabled:live&&on,qualified,
+    ...(bridge&&!live?{reason:bridge.reason??'unknown',...(bridge.detail?{detail:bridge.detail}:{})}:live&&!qualified?{reason:'installation_unqualified'}:{}),clarify:bridge?.clarify===true,
+    installation:bridge?.installation??null,policy:bridge?.policy??null,ledger:bridge?.ledger??null,harnesses:on?{claude:{enabled:true}}:{},
+    ...(bridge?.qualification?{qualification:bridge.qualification}:{}),...(bridge?.w24?{w24:bridge.w24}:{}),
+    caps:{per_chain:policyCaps?.per_chain??limits.chain,per_session_24h:policyCaps?.per_binding_24h??limits.binding24h,
+      per_owner_24h:policyCaps?.per_owner_24h??limits.owner24h,event_window_minutes:limits.windowMs/60000,
+      source:policyCaps?.source??{chain:'default',binding24h:'default',owner24h:'default'}}};
 }
 
 // The release switch is off (v3 Amendment 5 item 2): its own code, not "not set up here", since no setup lifts it.
-const unavailable=(reason,fix)=>Object.assign(new Error(reason===AUTO_CONTINUATION_REFUSAL
-  ?`${AUTO_CONTINUATION_REFUSAL}: this release does not start a session by itself`:`${continuationUnavailableReason} (${reason})`),
+const unavailable=(reason,fix,detail)=>Object.assign(new Error(reason===AUTO_CONTINUATION_REFUSAL
+  ?`${AUTO_CONTINUATION_REFUSAL}: this release does not start a session by itself`:`${continuationUnavailableReason} (${reason}${typeof detail==='string'?`:${detail}`:''})`),
   {code:reason===AUTO_CONTINUATION_REFUSAL?AUTO_CONTINUATION_REFUSAL:reason==='route_unqualified'?'route_unqualified':CONTINUATION_UNAVAILABLE,
   fix:[...(fix?[fix]:[]),'read results with: dalan inbox --all (each finished job is kept there)']});
+const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_hours --evidence REF | dalan wake w24 status';
+/** `dalan wake policy` cap flags and the policy cap each sets (src/w2-owner-policy.mjs POLICY_CAP_FIELDS). */
+const CAP_FLAGS=Object.freeze({'--max-per-chain':'chain','--max-per-binding-24h':'binding24h','--max-per-owner-24h':'owner24h'});
+const POLICY_USAGE='usage: dalan wake policy [--zone IANA_ZONE] [--quiet HH:MM-HH:MM[,...]] [--presence-required | --no-presence-required] [--max-per-chain N] [--max-per-binding-24h N] [--max-per-owner-24h N]';
 // "HH:MM-HH:MM,HH:MM-HH:MM" -> [{start,end}]
 const quietIntervals=text=>text===undefined||text===''?[]:text.split(',').map(part=>{ const [start,end]=part.split('-'); return {start,end}; });
 
-/** `dalan wake on|off|status|pair|depair|policy|present|record`. Everything but `record` asks the bridge, which holds the
+/** `dalan wake on|off|status|pair|depair|policy|present|w24|record`. Everything but `record` asks the bridge, which holds the
  *  owner's switch, policy and paired installation in its Store. `request(path,method,body)` reaches the owner routes. */
-export async function wakeCommand(args,{configDir,dataDir,env=process.env,request}) {
+export async function wakeCommand(args,{dataDir,env=process.env,request}) {
   const [action,...rest]=args.filter(a=>a!=='--json');
   const value=flag=>{ const i=rest.indexOf(flag); return i<0?undefined:rest[i+1]; };
   const ask=(path,method='POST',body={})=>request(`/w2/wake/${path}`,method,method==='GET'?null:body);
@@ -39,19 +47,43 @@ export async function wakeCommand(args,{configDir,dataDir,env=process.env,reques
     if(harness!=='claude') throw new Error('only --harness claude can be woken');
     if(action==='on') {
       const result=await ask('on','POST',{clarify:rest.includes('--clarify')});
-      if(!result?.ok) throw unavailable(result?.reason??'bridge_refused',result?.fix);
+      if(!result?.ok) throw unavailable(result?.reason??'bridge_refused',result?.fix,result?.detail);
     } else await ask('off');
-    setWake(configDir,harness,action==='on');
-    return {...wakeStatus({configDir,dataDir},await ask('status','GET')),harness,changed:action,
+    return {...wakeStatus(await ask('status','GET')),harness,changed:action,
       note:action==='on'?'Each wake is a model turn on your own plan. Results stay in the inbox either way.':'Results stay in the inbox.'};
   }
-  if(action==='status'&&!rest.length) return wakeStatus({configDir,dataDir},await ask('status','GET'));
+  if(action==='status'&&!rest.length) return wakeStatus(await ask('status','GET'));
   if(action==='pair') return ask('pair','POST',{isolation:value('--isolation')??'isolated-account'});
   if(action==='depair') return ask('depair');
   if(action==='policy') {
     const zone=value('--zone');
-    if(!zone) throw new Error('usage: dalan wake policy --zone IANA_ZONE [--quiet HH:MM-HH:MM[,...]] [--presence-required]');
-    return ask('policy','POST',{time_zone:zone,quiet:quietIntervals(value('--quiet')),presence_required:rest.includes('--presence-required')});
+    const hasQuiet=rest.includes('--quiet'), requirePresence=rest.includes('--presence-required'), noPresence=rest.includes('--no-presence-required');
+    if((rest.includes('--zone')&&!zone)||(hasQuiet&&value('--quiet')===undefined)||(requirePresence&&noPresence)) throw new Error(POLICY_USAGE);
+    // Omitted cap fields retain their previously sealed values.
+    const caps={};
+    for(const [flag,cap] of Object.entries(CAP_FLAGS)) {
+      if(!rest.includes(flag)) continue;
+      const text=value(flag);
+      if(typeof text!=='string'||!/^[1-9][0-9]{0,8}$/.test(text))
+        throw Object.assign(new Error(`invalid_cap: ${flag} needs a positive whole number, got ${text===undefined?'nothing':JSON.stringify(text)}`),{code:'invalid_cap',fix:POLICY_USAGE});
+      caps[cap]=Number(text);
+    }
+    if(!zone&&!hasQuiet&&!requirePresence&&!noPresence&&!Object.keys(caps).length) throw new Error(POLICY_USAGE);
+    const result=await ask('policy','POST',{...(zone?{time_zone:zone}:{}),...(hasQuiet?{quiet:quietIntervals(value('--quiet'))}:{}),
+      ...(requirePresence||noPresence?{presence_required:requirePresence}:{}),...(Object.keys(caps).length?{caps}:{})});
+    if(result?.ok===false&&result.reason==='invalid_time_zone') throw new Error(POLICY_USAGE);
+    if(result?.ok===false&&result.reason==='invalid_cap') throw Object.assign(new Error(`invalid_cap: ${result.cap??'cap'} must be a positive whole number`),{code:'invalid_cap',fix:POLICY_USAGE});
+    return result;
+  }
+  if(action==='w24') {
+    // The owner records a passing W2.4 run for one part; the bridge binds it to its running release and host-receipt protocol.
+    const [sub,part]=rest;
+    if(sub==='status'&&rest.length===1) return ask('w24','GET');
+    const evidence=value('--evidence');
+    if(sub!=='record'||!part||part.startsWith('--')||!evidence) throw new Error(W24_USAGE);
+    const result=await ask('w24','POST',{part,evidence_ref:evidence});
+    if(!result?.ok) throw Object.assign(new Error(`${result?.reason??'bridge_refused'}: ${result?.detail??'the bridge did not record the W2.4 pass'}`),{code:result?.reason??'bridge_refused'});
+    return result;
   }
   if(action==='present') {
     // Run by the Claude Code UserPromptSubmit hook: the owner typed, so they are present for five minutes. Never fails the prompt.
@@ -65,7 +97,7 @@ export async function wakeCommand(args,{configDir,dataDir,env=process.env,reques
       configDir:env.CLAUDE_CONFIG_DIR||undefined});
     return {recorded:true,session_id:record.session_id};
   }
-  throw new Error('usage: dalan wake on [--clarify]|off|status|pair [--isolation isolated-account|same-uid]|depair|policy --zone Z [--quiet HH:MM-HH:MM]|present');
+  throw new Error('usage: dalan wake on [--clarify]|off|status|pair [--isolation isolated-account|same-uid]|depair|policy --zone Z [--quiet HH:MM-HH:MM]|present|w24 record PART --evidence REF|w24 status');
 }
 
 const text=content=>typeof content==='string'?content:Array.isArray(content)?content.map(part=>part?.text??'').join('\n'):'';
@@ -102,17 +134,20 @@ export async function resumeRun([harness,sessionId,effectId,prompt],{dataDir,env
   const named=explicit!==false&&configDir, {CLAUDE_CONFIG_DIR:_inherited,...base}=env;
   const childEnv={...base,...(home&&path.isAbsolute(home)?{HOME:home}:{}),...(named?{CLAUDE_CONFIG_DIR:configDir}:{})};
   const from=fs.statSync(file).size, marker=wakeMarker(effectId);
-  let failed=null;
+  let failed=null, exited=false;
   const sawMarker=markerWatcher(file,from,marker);
   const child=spawn('claude',[`--resume=${sessionId}`,'-p',`${prompt}\n${marker}`],{detached:true,stdio:'ignore',
     cwd:cwd&&fs.existsSync(cwd)?cwd:undefined,env:childEnv});
   child.once('error',error=>{ failed=error; });
-  child.once('exit',code=>{ if(code!==0) failed=new Error(`claude exited ${code}`); });
+  child.once('exit',code=>{ exited=true; if(code!==0) failed=new Error(`claude exited ${code}`); });
   const deadline=Date.now()+timeoutMs;
   try {
     for(;;) {
+      // Read after the exit is seen, too: a child writes its transcript before it exits.
       if(sawMarker()) return {state:'delivered',session_id:sessionId,effect_id:effectId};
       if(failed) throw failed;
+      // An exit with no marker will never show one: uncertain at once, and the gone child's process group is not touched.
+      if(exited) throw new Error('claude exited and the transcript did not show the wake');
       if(Date.now()>=deadline) {
         // No marker: the child never delivered. Kill exactly that child's process group (it is detached, so its pgid is its pid).
         try { process.kill(-child.pid,'SIGKILL'); } catch {}

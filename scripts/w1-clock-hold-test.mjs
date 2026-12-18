@@ -50,3 +50,22 @@ test('TrustedTimeReconcileDoesNotRenewOrRelease',()=>{
   expect(gate.deadline('fixture-debt'),'uncertain');
   assert.deepEqual(gate.observe().deadlines.map(d=>d.deadline),[30,100,120,180]);
 });
+
+test('ClearRequiresIssuerAuthorityAndVerifiedClock',()=>{
+  const gate=createW1TimeHoldFixture({enabled:true});
+  gate.sample(now(0));
+  expect(gate.hold({id:'fixture-hold',realm:'fixture-throttled',until:300_000}),'recorded');
+  const clear={id:'fixture-hold',realm:'fixture-throttled',issuer:'fixture-provider-observer',authorized:true};
+  expect(gate.clear({...clear,issuer:'other'}),'unverified');
+  expect(gate.clear({...clear,authorized:false}),'unverified');
+  expect(gate.clear({id:clear.id,realm:clear.realm,issuer:clear.issuer}),'unverified');
+  // A bad clock sample makes time unverified; clearing must not succeed then,
+  // and the hold must still block once a trusted clock is restored.
+  expect(gate.sample(now(10,{lower:999_999,upper:999_999})),'clock-unverified');
+  expect(gate.clear(clear),'unverified');
+  const proved={issuer:'fixture-reconcile',previousBoot:'fixture-boot',previousLower:0,previousUpper:0};
+  expect(gate.sample(now(20,{boot:'fixture-new-boot',lower:20,upper:20}),proved),'trusted');
+  expect(gate.newWork('fixture-throttled'),'hold');
+  expect(gate.clear(clear),'cleared');
+  expect(gate.newWork('fixture-throttled'),'select-again');
+});

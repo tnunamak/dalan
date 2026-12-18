@@ -215,6 +215,33 @@ try {
   assert.equal(named.timeout_ms, namedDefault.timeout_ms);
   assert.equal(assignmentNamedCheck(namedInput, 'named/2', namedDefault), null);
   assert.equal(assignmentNamedCheck(namedInput, 'named/1', null), null);
+  // R-025: a present-but-null setup/first_party_build is invalid, not silently dropped.
+  assert.equal(assignmentNamedCheck(namedInput, 'named/1', { timeout_ms: 12345, output_bytes: 4096, setup: null }), null);
+  assert.equal(assignmentNamedCheck(namedInput, 'named/1', { ...namedDefault, first_party_build: null }), null);
+  const setupArgv = ['npm', 'ci'];
+  const withSetup = assignmentNamedCheck(namedInput, 'named/1',
+    { timeout_ms: 12345, output_bytes: 4096, setup: { argv: setupArgv, inputs: ['package-lock.json'] } });
+  assert.notEqual(withSetup.setup.argv, setupArgv);
+  withSetup.setup.argv.push('--ignore-scripts');
+  assert.deepEqual(setupArgv, ['npm', 'ci']);
+  // The named spec is independent of the default spec: mutating its inherited arrays/object must not touch the default.
+  assert.notEqual(named.install_argv, namedDefault.install_argv);
+  named.install_argv.push('--ignore-scripts');
+  assert.deepEqual(namedDefault.install_argv, ['npm', 'ci']);
+  assert.notEqual(named.prerequisites.binaries, namedDefault.prerequisites.binaries);
+  named.prerequisites.binaries.push('git');
+  assert.deepEqual(namedDefault.prerequisites.binaries, ['node']);
+  const companion = { repo: 'owner/repo', path: 'decl.json', digest: 'a'.repeat(64) };
+  const withCompanion = assignmentNamedCheck(namedInput, 'named/1', { timeout_ms: 12345, output_bytes: 4096, companion });
+  assert.deepEqual(withCompanion.companion, companion);
+  assert.notEqual(withCompanion.companion, companion);
+  withCompanion.companion.path = 'other.json';
+  assert.equal(companion.path, 'decl.json');
+  const copyArgv = ['true'], copyInstall = ['npm', 'ci'], copyReadiness = ['true'];
+  const copied = normalizeCheck({ argv: copyArgv, install_argv: copyInstall, readiness_argv: copyReadiness }, 'copy');
+  assert.notEqual(copied.argv, copyArgv);
+  assert.notEqual(copied.install_argv, copyInstall);
+  assert.notEqual(copied.readiness_argv, copyReadiness);
 
   const { submissionNamedCheckPaths, validateNamedCheckTargets } = await import('../src/submission-policy.mjs');
   const { hostCheckAuthorization } = await import('../src/host-execution-policy.mjs');

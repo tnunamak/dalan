@@ -16,7 +16,8 @@ function withRunFacts(check, receipt, seal) {
     issuer: { kind: 'owner_host_check', plan },
     selector: { check_id: receipt.check_id, plan },
     result: { state: check.state, reason: check.reason, exit_code: receipt.exit_code },
-    test_count: receipt.test_count, test_count_reason: receipt.test_count_reason,
+    // Parsed from candidate-produced runner output: a claim by the runner, not an observed count (v3:672).
+    runner_reported_test_count: receipt.test_count, runner_reported_test_count_reason: receipt.test_count_reason,
     toolchain: receipt.toolchain,
     candidate: { tree_digest: seal.tree_digest, patch_sha256: seal.patch_sha256, base_sha: seal.base_sha },
     output_sha256: receipt.output_sha256,
@@ -171,10 +172,11 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       ? sha256(output?.execution_input_sha256)?'host_execution_input_mismatch':'host_immutable_snapshot_unavailable'
       : null;
     const summary = parseTestSummary(output?.output);
-    // A zero exit that ran no tests is not a pass (only when the summary was read and says zero).
+    // A zero exit that ran no tests is not a pass (only when the summary was read and says zero). It did not check the
+    // change, and it is not a test failure either, so it is not run (v3 W5.4: separate test failures from other failures).
     const noTests = exit === 0 && !treeProblem && summary.test_count?.tests === 0;
     const reason = treeProblem ?? attestationReason ?? (exit === null ? 'bridge_check_not_run' : noTests ? 'no_tests_ran' : exit === 0 ? null : 'bridge_check_failed');
-    const state = treeProblem || exit === null ? 'not_run' : exit === 0 && !noTests ? 'passed' : 'failed';
+    const state = treeProblem || exit === null || noTests ? 'not_run' : exit === 0 ? 'passed' : 'failed';
     receipts.push({
       request_id: seal.request_id, report_id: seal.report_id,
       plan_id: planInput.id, plan_version: planInput.version,

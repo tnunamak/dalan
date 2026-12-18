@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { backupDatabase, restoreDatabase } from '../src/db-backup.mjs';
+import { createRecoveryCatchup } from '../src/w4-restore.mjs';
 
 const MIN = 60_000;
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
@@ -60,6 +61,29 @@ test('RollbackPastNewCommit: a copy older than an accepted job is refused and th
   assert.equal(error.reason, 'rollback_past_new_commit');
   assert.equal(sha(h.file), before);
   assert.ok(read(h.file, "SELECT 1 x FROM assignments WHERE request_id='job-new'"));
+});
+
+// Rv3-D (v3 line 437): catch-up is per-owner monotonically sequenced and an old database misses no event. Protocol event numbers are max+1 per
+// job, so a restore that brought back fewer events would hand the same numbers out again with other content. Events recorded after the copy
+// are covered rows (fact_digest), so that restore is refused and the live numbering stays.
+test('a copy taken before later protocol events cannot replace the Store, so no event number is issued twice', () => {
+  const h = home(), store = open(h.file), id = 'protocol-events';
+  const p = { ...payload(id), protocol: { profile: 'job-v0', source: 's', scope: 'scope', policy: 'p', destination: 'owner-inbox', retain_until_ms: store.nowMs() + 60 * MIN } };
+  store.submit(p, { mode: 'none' }, null, 'owner', false, null, 'normal', null, p, null, 'dot', 'worker');
+  for (let i = 0; i < 5; i++) store.transaction(() => store.protocolEventInTransaction(id, 'progress', { i }));
+  const copy = backup(h, 'events.bak'), atCopy = store.protocolFacts(id).length;
+  // Only protocol events are added: no job, claim, report or settlement row moves.
+  assert.deepEqual([8, 9].map(i => store.transaction(() => store.protocolEventInTransaction(id, 'progress', { i }))), [atCopy + 1, atCopy + 2]);
+  store.db.close();
+  const before = sha(h.file);
+  const error = refusal(() => restore(h, copy));
+  assert.equal(error?.code, 'restore_unverified');
+  assert.equal(error.reason, 'rollback_past_new_commit');
+  assert.match(error.message, /protocol_events/);
+  assert.equal(sha(h.file), before, 'the live database is untouched');
+  const again = open(h.file);
+  assert.equal(again.transaction(() => again.protocolEventInTransaction(id, 'progress', { i: 10 })), atCopy + 3, 'the next event follows the live high-water');
+  again.db.close();
 });
 
 test('with no readable live database nothing proves the copy is latest, so it is restore_unverified', () => {
@@ -116,6 +140,9 @@ test('W4-24: deadlines that came due while stopped are settled oldest first befo
   const later = Date.now() + 20 * MIN;
   const store = open(h.file, { now: () => later, settlement: { horizonMs: 10 * MIN, budget: 2 } });
   const state = id => store.db.prepare("SELECT state, outcome FROM settlement_envelopes WHERE request_id=?").get(id);
+  // M-465: intake is held from open, before the first drain arms anything.
+  assert.equal(refusal(() => submit(store, 'fresh-0'))?.reason, 'recovery-backlog', 'held before first drain');
+  assert.deepEqual(store.settlement.status().recovery, { backlog_at_open: 5, bound_ms: 62_000, remaining: 5, elapsed_ms: 0 });
   assert.equal(store.settlement.drain().removed, 2);
   assert.deepEqual(ids.map(id => state(id).state), ['settled', 'settled', 'open', 'open', 'open'], 'the oldest deadlines are served first');
   const held = refusal(() => submit(store, 'fresh-1'));
@@ -125,7 +152,7 @@ test('W4-24: deadlines that came due while stopped are settled oldest first befo
   assert.equal(store.db.prepare("SELECT 1 FROM assignments WHERE request_id='fresh-1'").get(), undefined, 'a held submit leaves no job');
   const slot = refusal(() => store.transaction(() => store.settlement.reserveObligationInTransaction({ kind: 'batch_slot', obligationId: 'slot-1', dueMs: later + 5 * MIN })));
   assert.equal(slot?.reason, 'recovery-backlog', 'a new batch slot is intake too');
-  assert.deepEqual(store.settlement.status().recovery, { backlog_at_open: 5, bound_ms: 0, remaining: 3, elapsed_ms: 0 });
+  assert.deepEqual(store.settlement.status().recovery, { backlog_at_open: 5, bound_ms: 62_000, remaining: 3, elapsed_ms: 0 });
   store.settlement.drain();
   assert.equal(refusal(() => submit(store, 'fresh-1'))?.reason, 'recovery-backlog');
   store.settlement.drain();
@@ -145,4 +172,17 @@ test('W4-24: a bridge that opens with nothing overdue admits at once', () => {
   submit(again, 'next');
   assert.equal(again.settlement.status().recovery, undefined);
   again.db.close();
+});
+
+test('M-465: bound includes clock uncertainty S and requalify time; no missed_by during requalify', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec("CREATE TABLE settlement_envelopes (tenant TEXT, state TEXT, due_ms INTEGER)");
+  for (let i = 0; i < 5; i++) db.prepare("INSERT INTO settlement_envelopes VALUES ('local','open',?)").run(i);
+  const r = createRecoveryCatchup({ db, tenant: 'local', openedMs: 1_000, budget: 2, intervalMs: 5_000, uncertaintyMs: 2_000 });
+  // Held at construction, before any arm()/drain; bound = S 2000 + requalify 60000 + ceil(5/2)*5000.
+  assert.deepEqual(r.held(1_000), { remaining: 5, oldest_due_ms: 0, bound_ms: 77_000 });
+  // A no-boot-id host requalifies for 60s on every restart: that is inside the bound, not a miss.
+  assert.equal(r.status(61_000).missed_by_ms, undefined);
+  assert.equal(r.status(78_001).missed_by_ms, 1);
+  db.close();
 });

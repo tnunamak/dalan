@@ -39,8 +39,8 @@ function boundFact(s, f) {
     'held', 'contended', 'exchangeId', 'exchangeEpoch']) ||
     !label(f.tenant) || !label(f.profile) || !label(f.seat) ||
     f.actor !== `actor-${f.tenant}` ||
-    f.configGeneration !== s.configGeneration || f.authorized !== true || f.qualified !== true ||
-    typeof f.held !== 'boolean' || typeof f.contended !== 'boolean') return null;
+    f.configGeneration !== s.configGeneration || f.authorized !== true || f.qualified !== true) return null;
+  // held/contended are accepted for older callers but never read: acquireIn derives both from allocation state.
   const seat = s.config.seats.find(x => x.id === f.seat && x.tenant === f.tenant && x.profile === f.profile);
   return seat && {seat, domain: key(s.config.pool, f.tenant, f.profile)};
 }
@@ -81,7 +81,12 @@ function discover(s, f, d, pageSize) {
   if (candidates.length > pageSize) return result('scan-pending');
   for (let k = 0; k < order.length; k++) {
     const index = (d.next + k) % order.length;
-    const row = rows.find(x => x.id === cursor[order[index]] && x.eligible);
+    // Re-walk the class if the recorded head went stale during the scan:
+    // a later eligible row inside the frozen high-water is still work, so
+    // do not report no-work on partial discovery.
+    const row = rows.find(x => x.id === cursor[order[index]] && x.eligible) ??
+      rows.filter(x => x.priority === order[index] && x.eligible && x.serviceSequence <= cursor.high)
+        .sort((a, b) => a.serviceSequence - b.serviceSequence)[0];
     if (row) return {status: 'candidate', row, index};
   }
   d.scan = null;
@@ -95,15 +100,30 @@ function acquireIn(s, command, pageSize) {
   const f = command.fact;
   const matchedWitness = boundFact(s, f);
   if (!matchedWitness) return result('unauthorized');
-  if (f.held) return result('hold');
-  if (f.contended) return result('contended');
+  // held/contended are derived from allocation state, never caller flags:
+  // hold = this seat/scope already charges a row; contended = the exact
+  // target is already charged by another seat (allocation_contended).
+  if (s.charges.some(x => x.seat === f.seat && forScope(x, f))) return result('hold');
+  // Only a charge inside the caller's own scope can contend: naming another tenant's charged job must look the same as
+  // naming any other job outside this domain (v3:210: no disclosure of another request), so it falls through to the order.
+  if (command.route === 'exact' &&
+      s.charges.some(x => x.id === command.exact && x.seat !== f.seat && forScope(x, f))) return result('contended');
   let exchange;
   if (command.route === 'exchange') {
     exchange = s.releases.find(x => sameHeld(x, f, f.exchangeId, f.exchangeEpoch) && !x.exchanged &&
       s.jobs.some(job => job.id === x.id && job.epoch === x.epoch && job.state === 'released'));
     if (!exchange) return result('stale');
   }
-  if (!nextAvailable(s, f)) return result('capacity');
+  if (!nextAvailable(s, f)) {
+    // Credit taken by other charges is contention; capacity is only the
+    // no-credit case (e.g. a zero cap nobody has charged against).
+    const tenantCap = s.config.tenants.find(x => x.id === f.tenant)?.cap ?? 0;
+    const tenantCharges = s.charges.filter(x => x.tenant === f.tenant);
+    const takenByOthers =
+      (s.charges.length >= s.config.cap && s.charges.some(x => x.seat !== f.seat)) ||
+      (tenantCharges.length >= tenantCap && tenantCharges.some(x => x.seat !== f.seat));
+    return result(takenByOthers ? 'contended' : 'capacity');
+  }
   const d = openDomain(s, f, matchedWitness.domain);
   const found = discover(s, f, d, pageSize);
   if (found.status !== 'candidate') return found;

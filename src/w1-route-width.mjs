@@ -40,13 +40,18 @@ export function migrateW1RouteWidths(db) {
 
 const record = (store, worker) => store.db.prepare('SELECT * FROM w1_route_widths WHERE worker=?').get(worker) ?? null;
 
+// The worker's explicitly declared finish_handoff.max_jobs, or null when it declares none (no finish_handoff, or
+// finish_handoff without max_jobs). Only an explicit declaration narrows a route (v3 Amendment 6 W1-03, M-084).
+const declaredMaxJobs = (store, worker) => store.workers.workers.get(worker)?.finishHandoff?.declaredMaxJobs ?? null;
+
 // The width one poll of this worker's route may reserve now, and where it comes from. A record is clamped to the
-// worker's current live job limit, so a later lower limit also narrows the route.
+// worker's current live job limit and, when declared, its declared max_jobs, so a later lowering of either narrows it.
 export function routeWidth(store, worker) {
-  const row = record(store, worker), limit = store.workerClaimLimit(worker);
-  if (row?.width == null) return { worker, width: W1_UNQUALIFIED_RESERVATION_WIDTH, source: 'default', generation: row?.generation ?? 0 };
-  return { worker, width: Math.max(W1_UNQUALIFIED_RESERVATION_WIDTH, Math.min(row.width, limit)), source: 'record', recorded_width: row.width,
-    job_limit: limit, evidence: row.evidence, set_by: row.set_by, set_at: row.set_at, generation: row.generation };
+  const row = record(store, worker), limit = store.workerClaimLimit(worker), declared = declaredMaxJobs(store, worker);
+  const bound = declared === null ? limit : Math.min(limit, declared);
+  if (row?.width == null) return { worker, width: W1_UNQUALIFIED_RESERVATION_WIDTH, source: 'default', declared_max_jobs: declared, generation: row?.generation ?? 0 };
+  return { worker, width: Math.max(W1_UNQUALIFIED_RESERVATION_WIDTH, Math.min(row.width, bound)), source: 'record', recorded_width: row.width,
+    job_limit: limit, declared_max_jobs: declared, evidence: row.evidence, set_by: row.set_by, set_at: row.set_at, generation: row.generation };
 }
 
 // R3 (audit ruling 12-15, W1-17): with no pending_start_ms the route reports pending-start unqualified and today's start_deadlines
@@ -75,7 +80,9 @@ export function setRouteWidth(store, worker, width, { evidence, expectedGenerati
     const current = record(store, worker), generation = current?.generation ?? 0;
     if (generation !== expectedGeneration) throw refusal('generation_conflict', `The route width of ${worker} is at generation ${generation}, not ${expectedGeneration}; read it again with dalan pool show.`,
       { worker, generation, expected_generation: expectedGeneration });
-    const limit = store.workerClaimLimit(worker);
+    const limit = store.workerClaimLimit(worker), declared = declaredMaxJobs(store, worker);
+    if (width !== null && declared !== null && width > declared) throw refusal('route_width_above_limit', `Width ${width} is above ${worker}'s declared max_jobs of ${declared}; a route width can never exceed the worker's declared max_jobs.`,
+      { worker, width, declared_max_jobs: declared, job_limit: limit });
     if (width !== null && width > limit) throw refusal('route_width_above_limit', `Width ${width} is above ${worker}'s job limit of ${limit}; a route width can never exceed the jobs the worker may hold.`,
       { worker, width, job_limit: limit });
     const at = store.stamp(), next = generation + 1, note = width === null ? null : evidence.trim();

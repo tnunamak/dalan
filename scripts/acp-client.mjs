@@ -68,6 +68,7 @@ export function startAdapter(env, cwd = process.cwd()) {
     // Legacy result assertions omit admission/cancel notices and the closing decision hint; rawText retains all chunks.
     text: type => updates.filter(u => u.sessionUpdate === type && !/^(?:Work |requester_interrupted:)/.test(u.content.text)).map(u => u.content.text).join('').replace(/\n\ndecide: (?:dalan|dot-worker) decide \S+ accepted\|applied\|useful_no_change\|useful_negative\|not_useful/g, ''),
     kill: signal => child.kill(signal),
+    pid: child.pid,
   };
   return api;
 }

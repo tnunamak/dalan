@@ -2,6 +2,7 @@
 // the CLI must run the version the service runs, or the two drift. This runs the service's `current` package instead of this one.
 import fs from 'node:fs';
 import path from 'node:path';
+import { isatty } from 'node:tty';
 import { spawn } from 'node:child_process';
 import { readDefaultHome } from './default-home.mjs';
 import { resolveHelp } from './cli-help.mjs';
@@ -15,14 +16,31 @@ export function followTarget({ ownBin, env = process.env, argv = [] }) {
   if (env.DALAN_NO_FOLLOW === '1' || env.DALAN_FOLLOWED === '1') return null;
   const separator = argv.indexOf('--');
   const options = separator === -1 ? argv : argv.slice(0, separator);
-  if (options.some(arg => arg === '--home' || arg.startsWith('--home='))) return null;
   const home = env.DALAN_HOME ? path.resolve(env.DALAN_HOME) : readDefaultHome(env);
   if (!home) return null;
+  // An explicit --home naming the selected (default) home still follows current; only a different home stays in this package.
+  let explicitHome;
+  for (let i = 0; i < options.length; i++) {
+    if (options[i] === '--home') explicitHome = options[i + 1] ?? '';
+    else if (options[i].startsWith('--home=')) explicitHome = options[i].slice('--home='.length);
+  }
+  if (explicitHome !== undefined) {
+    const named = explicitHome ? (real(path.resolve(explicitHome)) ?? path.resolve(explicitHome)) : null;
+    if (named !== (real(home) ?? path.resolve(home))) return null;
+  }
   const current = path.join(home, 'current');
   const currentBin = path.join(current, 'bin', 'dalan.mjs');
   // Repair and identification commands run this copy when the pointer is broken, so they stay usable to fix it.
-  const repair = ['--help', '-h', 'help', '--version', '-v', 'doctor', 'service', 'setup'].includes(argv[0])
-    || (argv.some(arg => arg === '--help' || arg === '-h') && resolveHelp(argv, { freeTextCommandHelp: true })?.code === 0);
+  // Scan past global options (e.g. `dalan --json doctor`) for the command word.
+  let command = null;
+  for (let i = 0; i < options.length; i++) {
+    if (options[i] === '--home') { i++; continue; }
+    if (!options[i].startsWith('-')) { command = options[i]; break; }
+  }
+  const lead = options.find((arg, i) => !(arg === '--home' || arg.startsWith('--home=') || options[i - 1] === '--home'));
+  const repair = ['help', 'doctor', 'service', 'setup'].includes(command)
+    || ['--version', '-v'].includes(lead)
+    || (options.some(arg => arg === '--help' || arg === '-h') && resolveHelp(argv, { freeTextCommandHelp: true })?.code === 0);
   const fail = () => {
     if (repair) return null;
     throw Object.assign(new Error(`The service’s current CLI cannot be read at ${JSON.stringify(currentBin)}. ${recovery}`), { code: 'DALAN_CURRENT_UNAVAILABLE' });
@@ -43,7 +61,13 @@ export function followTarget({ ownBin, env = process.env, argv = [] }) {
 // Runs the other package with the same arguments and exits with its status. Never returns.
 export function handOver(target, { argv = process.argv.slice(2), env = process.env } = {}) {
   const child = spawn(process.execPath, [target, ...argv], { stdio: 'inherit', env: { ...env, DALAN_FOLLOWED: '1' } });
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
+  // SIGTERM and SIGHUP are forwarded: a signal sent to this pid alone (kill, a supervisor, a wrapper) would otherwise never reach the CLI
+  // and this process would wait on it forever. A terminal Ctrl-C already reaches the child through the shared process group, so SIGINT is
+  // forwarded only when no standard stream is a terminal (a supervisor or CI run), where no terminal delivers it directly.
+  const interactive = [0, 1, 2].some(fd => isatty(fd));
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(signal, () => { if (signal !== 'SIGINT' || !interactive) child.kill(signal); });
+  }
   child.on('error', error => { process.stderr.write(`dalan: could not run the selected service CLI at ${JSON.stringify(target)} (${error.message}). ${recovery}\n`); process.exit(1); });
   child.on('exit', (code, signal) => { if (signal) { process.removeAllListeners(signal); process.kill(process.pid, signal); } else process.exit(code ?? 1); });
 }

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { backupDatabase, listCopies, restoreDatabase } from './db-backup.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 import { unitName } from './service.mjs';
-import { witnessRootFor } from './restore-witness.mjs';
+import { witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
 
 const usage = {
   backup: 'usage: dalan backup [--out FILE] [--json]',
@@ -32,14 +32,18 @@ export function serviceCommands(bridgeHome, realHome = os.userInfo().homedir) {
 }
 
 // Returns { result, plain }: plain text for people, an object for --json.
-export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome, json, isRunning, witnessRoot = witnessRootFor(bridgeHome) }) {
+export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome, json, isRunning, witnessRoot = null }) {
   if (command === 'backup') {
     const opts = parse('backup', args, { flags: ['--json'], values: ['--out'] });
     if (opts.positional.length) throw new Error(usage.backup);
-    const copy = backupDatabase(dbFile, { out: opts.values['--out'], witnessRoot, configRoot });
-    const note = `This is the bridge database only, encrypted to this bridge's storage key (bridge.db.secrets/storage.key). Keep that key backed up apart from the copy: the copy cannot be opened without it. Keys, receipts and artifacts are not in it; see docs/operations.md#backups for the full set. A witness checkpoint of this state was recorded in ${witnessRoot} (generation ${copy.witness_generation}); a restore needs it.`;
-    return json ? { result: { ...copy, note }, plain: false }
-      : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}\n${note}`, plain: true };
+    const chosenWitness = witnessRoot ?? witnessRootFor(bridgeHome, { adopt: true });
+    const copy = backupDatabase(dbFile, { out: opts.values['--out'], witnessRoot: chosenWitness, configRoot });
+    // A restore replaces the bridge home's data and config; a witness kept inside the home can be overwritten with them.
+    const warnings = witnessInsideHome(chosenWitness, bridgeHome)
+      ? [`Warning: the witness folder ${chosenWitness} is inside the bridge home ${bridgeHome}, where a restore can overwrite it. Point DALAN_WITNESS_DIR at a folder outside the home.`] : [];
+    const note = `This is the bridge database only, encrypted to this bridge's storage key (bridge.db.secrets/storage.key). Keep that key backed up apart from the copy: the copy cannot be opened without it. Keys, receipts and artifacts are not in it; see docs/operations.md#backups for the full set. A witness checkpoint of this state was recorded in ${chosenWitness} (generation ${copy.witness_generation}); a restore needs it.`;
+    return json ? { result: { ...copy, note, ...(warnings.length ? { warnings } : {}) }, plain: false }
+      : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}\n${note}${warnings.map(line => `\n${line}`).join('')}`, plain: true };
   }
   const opts = parse('restore', args, { flags: ['--json', '--list', '--yes'], values: ['--dir', '--archive'] });
   if (opts.flags.has('--list')) {
@@ -53,8 +57,9 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
   if (opts.positional.length !== 1 || opts.values['--dir'] || (opts.values['--archive'] && opts.flags.has('--yes'))) throw new Error(usage.restore);
   const yes = opts.flags.has('--yes'), cmds = serviceCommands(bridgeHome);
   const target = fs.existsSync(opts.positional[0]) ? opts.positional[0] : path.join(path.dirname(dbFile), opts.positional[0]);
-  const plan = restoreDatabase(dbFile, target, { supported: SUPPORTED_SCHEMA_VERSION, apply: yes, archive: opts.values['--archive'] ?? null, isRunning, stopHelp: cmds.stop, startHelp: cmds.start, configRoot, witnessRoot });
-  if (json) return { result: plan, plain: false };
+  const plan = restoreDatabase(dbFile, target, { supported: SUPPORTED_SCHEMA_VERSION, apply: yes, archive: opts.values['--archive'] ?? null, isRunning, stopHelp: cmds.stop, startHelp: cmds.start, configRoot, witnessRoot: witnessRoot ?? witnessRootFor(bridgeHome) });
+  const witnessLimit = 'This single-location witness detects a missing newest checkpoint when its signed head remains, but cannot detect a rollback of the whole witness folder.';
+  if (json) return { result: { ...plan, limits: [witnessLimit] }, plain: false };
   if (plan.archived) return { result: `archive written: ${plan.archived} (read-only)\nschema ${plan.backup.schema}, ${plan.backup.jobs} jobs${plan.backup.encrypted ? ', opened from an encrypted copy' : ''}. It is not the current database and carries no authority; nothing in the bridge home changed.`, plain: true };
   const lost = plan.jobs_not_in_backup;
   const lostLine = lost === null ? 'Jobs made after the backup cannot be counted here; they are not in the restored copy.'
@@ -64,12 +69,14 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
     `${yes ? 'Restored' : 'Plan: restore'} ${plan.backup.path} (schema ${plan.backup.schema}, ${plan.backup.jobs} jobs, ${mb(plan.backup.size)})`,
     plan.current ? `current database: ${plan.current.path} (${plan.current.jobs ?? '?'} jobs)` : 'current database: none',
     lostLine,
-    plan.witness.ok ? `witness: checkpoint generation ${plan.witness.generation} (${plan.witness.at}) matches this copy${yes ? ' and the live database held nothing newer' : ''}.` : `witness: NOT OK. ${plan.witness.message}`,
+    plan.witness.ok ? `witness: checkpoint generation ${plan.witness.generation} (${plan.witness.at}) matches this copy and the covered live history.` : `witness: NOT OK. ${plan.witness.message}`,
+    witnessLimit,
     'Only the bridge database changes; keys, receipts, artifacts and the delivery-acknowledgment ledger are left as they are.',
   ];
   if (!yes) lines.push(...(plan.witness.ok ? [`Nothing was changed. The service must be stopped first. ${cmds.stop}`, 'To go ahead, run the same command with --yes.'] : ['Nothing was changed, and --yes would refuse the same way.']));
   else {
     lines.push(plan.moved_aside ? `The database it replaced is kept at ${plan.moved_aside} (and its -wal/-shm files). Delete it yourself when you no longer need it.` : 'There was no database to move aside.');
+    if (plan.restore_qualification) lines.push(`restore qualification: ${plan.restore_qualification.status} (witness generation ${plan.restore_qualification.witness_generation})`);
     if (plan.restore_check) lines.push(`restore-check (run on the copy before it replaced anything): ok ${plan.restore_check.output}`);
     lines.push(cmds.start);
   }

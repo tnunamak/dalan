@@ -130,3 +130,20 @@ test('an invalid isolation setting is refused like the other environment fields'
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('variables that would steer systemd-run itself are refused, from variables and from env files (R-179)', () => {
+  const dir = scratch();
+  try {
+    const file = path.join(dir, 'lent-exec.json');
+    for (const name of ['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'SYSTEMD_LOG_LEVEL', 'NOTIFY_SOCKET']) {
+      fs.writeFileSync(file, JSON.stringify({ environments: { a: { variables: { [name]: 'x' } } } }));
+      assert.throws(() => createLentEnvironments({ file }).environment('a'), error => error.code === 'lent_exec_invalid' && error.message.includes(name), `variable ${name}`);
+    }
+    const secret = path.join(dir, 'secrets.env');
+    fs.writeFileSync(secret, 'XDG_RUNTIME_DIR=/tmp/elsewhere\n', { mode: 0o600 });
+    fs.writeFileSync(file, JSON.stringify({ environments: { b: { env_files: [secret] } } }));
+    assert.throws(() => createLentEnvironments({ file }).environment('b'), error => error.code === 'lent_exec_invalid' && error.message.includes('XDG_RUNTIME_DIR'));
+    fs.writeFileSync(file, JSON.stringify({ environments: { c: { variables: { PATH: '/usr/bin', LIVE: '1' } } } }));
+    assert.equal(createLentEnvironments({ file }).environment('c').env.LIVE, '1', 'ordinary names stay lendable');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

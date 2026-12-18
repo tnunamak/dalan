@@ -56,8 +56,22 @@ BEGIN
     outcome=CASE NEW.state WHEN 'uncertain_terminal' THEN 'effect_uncertain_terminal' WHEN 'delivered' THEN 'completed' ELSE 'cancelled' END
   WHERE kind='effect_reconcile' AND obligation_id='notice:'||OLD.id||':'||OLD.attempts AND state='open';
 END;
+-- R-069: held means this notice's own obligation: 'notice:<id>:<attempts>' with the attempt count as the whole final
+-- segment (reconciliation parses it the same way). A longer notice id that merely shares the prefix is another notice.
+DROP TRIGGER IF EXISTS settlement_notice_delete_held;
+CREATE TRIGGER IF NOT EXISTS settlement_notice_delete_held BEFORE DELETE ON notifications
+WHEN EXISTS (SELECT 1 FROM settlement_envelopes WHERE kind='effect_reconcile'
+  AND substr(obligation_id,1,length('notice:'||OLD.id||':'))='notice:'||OLD.id||':'
+  AND length(obligation_id)>length('notice:'||OLD.id||':')
+  AND substr(obligation_id,length('notice:'||OLD.id||':')+1) NOT GLOB '*[^0-9]*'
+  AND state<>'settled')
+BEGIN
+  SELECT RAISE(ABORT,'notice_reconciliation_pending');
+END;
+DROP TRIGGER IF EXISTS settlement_notice_deleted;
 CREATE TRIGGER IF NOT EXISTS settlement_notice_deleted AFTER DELETE ON notifications BEGIN
-  DELETE FROM settlement_envelopes WHERE kind='effect_reconcile' AND obligation_id='notice:'||OLD.id||':'||OLD.attempts;
+  DELETE FROM settlement_envelopes WHERE kind='effect_reconcile'
+    AND obligation_id='notice:'||OLD.id||':'||OLD.attempts AND state='settled';
 END;
 CREATE TRIGGER IF NOT EXISTS settlement_w2_effect_reconciled AFTER UPDATE OF state ON w2_effects
 WHEN OLD.state='uncertain' AND NEW.state<>'uncertain'
@@ -67,8 +81,20 @@ BEGIN
 END;`;
 
 // Additive and idempotent; runs after the settlement, notifications, w2_effects and scope_confirmations tables exist.
+// The DROP+CREATE pairs above must be atomic: in autocommit a crash or a concurrent delete between a DROP and
+// its CREATE would delete a notice whose reconciliation is still held. A savepoint starts a transaction when
+// the caller holds none and nests inside the caller's when it does, so neither case needs caller cooperation;
+// on failure only this migration is rolled back, restoring any trigger it had dropped.
 export function migrateObligationKinds(db) {
-  db.exec(triggers);
+  db.exec('SAVEPOINT migrate_obligation_kinds');
+  try {
+    db.exec(triggers);
+    db.exec('RELEASE migrate_obligation_kinds');
+  } catch (err) {
+    db.exec('ROLLBACK TO migrate_obligation_kinds');
+    db.exec('RELEASE migrate_obligation_kinds');
+    throw err;
+  }
 }
 
 // The terminal transition of one aged unknown notice: shared by Store.releaseAgedUncertain and the W4 deadline handler,
@@ -148,7 +174,8 @@ function proposalHandler(store) {
 
 function effectHandler(store) {
   return e => {
-    const notice = /^notice:([^:]+):(\d+)$/.exec(e.obligation_id);
+    // The attempt count is the final segment; a notice id may itself contain ':'.
+    const notice = /^notice:(.+):(\d+)$/.exec(e.obligation_id);
     if (notice) {
       const n = store.db.prepare('SELECT id,kind,request_id,state,attempts FROM notifications WHERE id=?').get(notice[1]);
       if (!n || String(n.attempts) !== notice[2]) throw new Error(`disposition refused: notice ${e.obligation_id} changed or missing`);

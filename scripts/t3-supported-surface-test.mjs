@@ -137,7 +137,7 @@ try {
   threadState = 'archived';
   assert.equal((await t3.inspectThread(thread, env)).state, 'archived');
   assert.deepEqual(await t3.inspectThread('thread-gone', env), { state: 'unavailable' }, 'a missing thread is a definite answer');
-  assert.deepEqual(await t3.inspectThread(thread, 'other-env'), { state: 'unavailable' }, 'another T3 environment is not this thread');
+  assert.deepEqual(await t3.inspectThread(thread, 'other-env'), { state: 'environment_unavailable' }, 'another T3 environment says nothing about this thread');
 
   // 4. Server failures reject; nothing resolves as if it worked.
   threadStatusCode = 500;

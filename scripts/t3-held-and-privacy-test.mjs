@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createT3Destination } from '../src/destinations/t3.mjs';
 import { Store } from '../src/store.mjs';
+// The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
+const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
 const requestId = 'req_held_notice_fixture';
 const thread = 'thread-held-fixture';
@@ -22,7 +24,7 @@ test('a resolved held watch leaves the held-delivery queue even if muted', async
     .run(id, requestId, new Date().toISOString());
   store.holdDelivery(id, 'thread held');
   assert.equal(store.heldDeliveries().length, 1);
-  const destination = createT3Destination({ store, quiet: () => 'assignment delivery muted',
+  const destination = createT3Destination({ w2Wake: openT3Gate, store, quiet: () => 'assignment delivery muted',
     inspectThread: async () => assert.fail('superseded watch does not need inspection') });
   assert.deepEqual(await destination.releaseHeld(), []);
   assert.equal(store.heldDeliveries().length, 0);
@@ -38,7 +40,7 @@ test('a deleted thread clears the hold and keeps the notification available to a
   store.db.prepare('INSERT INTO notifications(id,kind,request_id,body,created_at) VALUES(?,?,?,?,?)')
     .run(blocker.id, blocker.kind, requestId, blocker.body, new Date().toISOString());
   store.holdDelivery(blocker.id, 'thread held');
-  const destination = createT3Destination({ store, quiet: () => null, inspectThread: async () => ({ state: 'deleted' }) });
+  const destination = createT3Destination({ w2Wake: openT3Gate, store, quiet: () => null, inspectThread: async () => ({ state: 'deleted' }) });
   assert.deepEqual(await destination.releaseHeld(), []);
   assert.equal(store.heldDeliveries().length, 0);
   assert.equal(store.claimWaiterDelivery(requestId, 0).id, blocker.id);
@@ -46,7 +48,7 @@ test('a deleted thread clears the hold and keeps the notification available to a
 
 test('permanently malformed stored messages are suppressed before a send', async () => {
   const logs = [];
-  const destination = createT3Destination({ store: { get: () => row, breakNoticeMoot() { assert.fail('malformed break reached store'); } },
+  const destination = createT3Destination({ w2Wake: openT3Gate, store: { get: () => row, breakNoticeMoot() { assert.fail('malformed break reached store'); } },
     callT3: noSend, log: entry => logs.push(entry), env: {} });
   for (const [kind, body] of [['blocker', '{"note":"truncated'], ['blocker', '{"note":7}'], ['break', '{']]) {
     const result = await destination.send({ ...blocker, kind, body }, { started });
@@ -60,12 +62,12 @@ test('dry-run logs, send failures, and reconciliation omit private text', async 
   const logs = [];
   const argv = ['fixture-thread'];
   const store = { get: () => row, paused: () => false };
-  const dry = createT3Destination({ store, env: { DALAN_T3_DRY_RUN: '1' }, callT3: noSend, log: entry => logs.push(entry) });
+  const dry = createT3Destination({ w2Wake: openT3Gate, store, env: { DALAN_T3_DRY_RUN: '1' }, callT3: noSend, log: entry => logs.push(entry) });
   assert.equal((await dry.send(blocker, { started, argv })).state, 'delivered');
   assert.deepEqual(logs, [{ kind: 't3_dry_run', event_id: blocker.id, state: 'delivered' }]);
 
   const backendFailure = async () => { throw new Error('private fixture diagnostic'); };
-  const destination = createT3Destination({ store, env: {}, quiet: () => null, inspectThread: async () => ({ state: 'active' }),
+  const destination = createT3Destination({ w2Wake: openT3Gate, store, env: {}, quiet: () => null, inspectThread: async () => ({ state: 'active' }),
     callT3: backendFailure, reconcileMarker: backendFailure });
   assert.deepEqual(await destination.send(blocker, { started, argv }), { state: 'uncertain', reason: 'T3 send unconfirmed', sendStarted: true });
   assert.deepEqual(await destination.reconcile(blocker, row), { state: 'ambiguous', reason: 'T3 reconciliation unavailable' });

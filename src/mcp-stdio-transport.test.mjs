@@ -189,17 +189,20 @@ test('owned recent jobs sort by creation, bound the first line and never return 
   try {
     db.exec("CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,target_worker TEXT,created_at TEXT,payload TEXT);"+
       "CREATE TABLE claims(request_id TEXT PRIMARY KEY,worker TEXT);"+
-      "CREATE TABLE policy_work_orders(request_id TEXT PRIMARY KEY,state TEXT,worker TEXT,created_at TEXT,payload TEXT,routing TEXT,child_request_id TEXT);");
+      "CREATE TABLE policy_work_orders(request_id TEXT PRIMARY KEY,state TEXT,worker TEXT,created_at TEXT,payload TEXT,routing TEXT,child_request_id TEXT);"+
+      "CREATE TABLE frozen_publication(request_id TEXT PRIMARY KEY,fields TEXT);");
     const old='-request_owned_older', recent='request_owned_recent', long='request_owned_long';
     const expired='request_expired_fixture', denied='request_denied_fixture', failed='request_store_failed';
     const outside='request_outside_recent_fixture';
     const insert=db.prepare('INSERT INTO assignments(request_id,status,target_worker,created_at,payload) VALUES (?,?,?,?,?)');
     insert.run(old,'finished','dot','2026-01-01T00:00:00.000Z',JSON.stringify({brief:'Older notes\nomitted second line'}));
     insert.run(long,'claimed','dot','2026-01-02T00:00:00.000Z',JSON.stringify({brief:'A'.repeat(700)}));
+    // M-509: the target branch frozen at admission is listed with the job; a job that named none lists null.
+    db.prepare('INSERT INTO frozen_publication VALUES (?,?)').run(long,JSON.stringify({publication:'draft',base_ref:'release/1',base_advance:'refuse'}));
     insert.run(outside,'finished','alpha','2025-01-01T00:00:00.000Z',JSON.stringify({brief:'Outside-window fixture text'}));
     insert.run(denied,'queued','alpha','2026-01-04T00:00:00.000Z',JSON.stringify({brief:'Unauthorized fixture text'}));
     db.prepare('INSERT INTO policy_work_orders VALUES (?, ?, NULL, ?, ?, ?, NULL)').run(recent,'queued','2026-01-03T00:00:00.000Z',
-      JSON.stringify({objective:'Newer notes\u2028omitted second line'}),JSON.stringify({deadline_at:'2026-01-05T00:00:00.000Z'}));
+      JSON.stringify({objective:'Newer notes\u2028omitted second line',inputs:[{github_repo:'acme/app',base_sha:'b'.repeat(40),base_ref:'topic'}]}),JSON.stringify({deadline_at:'2026-01-05T00:00:00.000Z'}));
     const authenticated=new Set();
     const store={nowMs:()=>Date.parse('2026-01-04T00:00:00.000Z'),owner(id,token){
       assert.equal(token,proof);
@@ -210,9 +213,9 @@ test('owned recent jobs sort by creation, bound the first line and never return 
     },db:{prepare(sql){const statement=db.prepare(sql);return {get(...binds){assert.ok(authenticated.has(binds.at(-1)));return statement.get(...binds);}};}}};
     const items=[expired,denied,old,recent,long].map(id=>({id,capability:proof}));
     assert.deepEqual(recentOwnedJobs(store,{items,limit:3}).jobs,[
-      {request_id:recent,status:'queued',worker:null,created_at:'2026-01-03T00:00:00.000Z',summary:'Newer notes'},
-      {request_id:long,status:'claimed',worker:'dot',created_at:'2026-01-02T00:00:00.000Z',summary:null},
-      {request_id:old,status:'finished',worker:'dot',created_at:'2026-01-01T00:00:00.000Z',summary:'Older notes'},
+      {request_id:recent,status:'queued',worker:null,created_at:'2026-01-03T00:00:00.000Z',summary:'Newer notes',target_branch:'topic'},
+      {request_id:long,status:'claimed',worker:'dot',created_at:'2026-01-02T00:00:00.000Z',summary:null,target_branch:'release/1'},
+      {request_id:old,status:'finished',worker:'dot',created_at:'2026-01-01T00:00:00.000Z',summary:'Older notes',target_branch:null},
     ]);
     assert.equal(recentOwnedJobs(store,{items,limit:1,filter:'OLDER'}).jobs[0]?.request_id,old);
     assert.deepEqual(recentOwnedJobs(store,{items,filter:'2026-01-03'}).jobs.map(row=>row.request_id),[recent]);

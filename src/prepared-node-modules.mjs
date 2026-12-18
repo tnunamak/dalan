@@ -75,9 +75,15 @@ export function localInputFiles(lock) {
   const tarballs = Object.values(data.packages ?? {}).map(entry => tarballPath(entry?.resolved)).filter(Boolean);
   return [...new Set([...workspaceKeys(data).map(name => `${name}/package.json`), ...tarballs])].sort();
 }
+const INVALID_JSON = 'manifest or lock is not valid JSON';
 export function unsupportedDependencies(manifest, lock) {
   if (!lock) return null;
-  try { return unsupportedReason(JSON.parse(manifest), JSON.parse(lock)); } catch { return null; }
+  let pkg, data;
+  try { pkg = JSON.parse(manifest); data = JSON.parse(lock); }
+  catch { return INVALID_JSON; }
+  if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg) || !data || typeof data !== 'object' || Array.isArray(data))
+    return INVALID_JSON;
+  return unsupportedReason(pkg, data);
 }
 function inputs(source) {
   const root = path.resolve(source);
@@ -86,7 +92,9 @@ function inputs(source) {
   if (!lock) return null;
   const manifest = readRegular(path.join(root, 'package.json'));
   let pkg, data;
-  try { pkg = JSON.parse(manifest); data = JSON.parse(lock); } catch { throw failure('dependencies_invalid', 'invalid manifest or lock JSON'); }
+  // The same reason and code as unsupportedDependencies, which claim and get report for the same bytes.
+  try { pkg = JSON.parse(manifest); data = JSON.parse(lock); } catch { throw failure('dependencies_unsupported', INVALID_JSON); }
+  if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg) || !data || typeof data !== 'object' || Array.isArray(data)) throw failure('dependencies_unsupported', INVALID_JSON);
   const unsupported = unsupportedReason(pkg, data);
   if (unsupported) throw failure('dependencies_unsupported', unsupported);
   const identity = { lock_sha256: hash(lock), manifest_sha256: hash(manifest), runtime: runtime() };
@@ -94,7 +102,10 @@ function inputs(source) {
   const files = new Map(), workspaces = workspaceKeys(data).sort();
   for (const name of localInputFiles(lock)) {
     const dir = path.dirname(path.join(root, name));
-    if (fs.realpathSync(dir) !== dir) throw failure('dependencies_invalid', 'workspace or tarball path must not contain links');
+    // A missing workspace directory is an invalid input like a missing manifest, not an untyped crash.
+    let real;
+    try { real = fs.realpathSync(dir); } catch { throw failure('dependencies_invalid', 'cannot resolve the directory of workspace or tarball input: ' + name); }
+    if (real !== dir) throw failure('dependencies_invalid', 'workspace or tarball path must not contain links');
     files.set(name, readRegular(path.join(root, name)));
   }
   if (workspaces.length) identity.workspaces = Object.fromEntries(workspaces.map(name => [name, hash(files.get(`${name}/package.json`))]));

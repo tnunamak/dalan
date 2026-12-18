@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createSignal} from './signal.mjs';
 import {DatabaseSync} from 'node:sqlite';
-import {ownerBoundPullWorker,pullAdvice,describePullOffer} from './pull-pacing.mjs';
+import {ownerBoundPullWorker,describePullOffer,maxBatchPull} from './pull-pacing.mjs';
 import {createWorkerInstructionRelease,builtinReleaseTargets} from './worker-release-instructions.mjs';
 import {formatStatusSummary} from './status-summary.mjs';
 import {Store} from './store.mjs';
@@ -13,20 +13,21 @@ import {isReleaseProbeRow,RELEASE_PROBE_BRIEF,RELEASE_PROBE_OUTPUT} from './rele
 
 const pin={worker:'dot',issuer:'https://fixture.invalid',subject:'holder',client_id:'client',connection_id:'grant'};
 const principal={...pin,builtin:true,scopes:new Set(['dalan.work'])};
-test('an owner-bound worker with no declared demand is not paced to two slots',()=>{
-  const hint=(p,declared,available=8,ready=8)=>{
-    const advised=pullAdvice({declared,available,ownerBound:ownerBoundPullWorker(p,[pin]),pacing:()=>2});
-    return describePullOffer({declared,advised,free:available,available,ready}).next;
-  };
-  assert.equal(hint(principal),8);
-  assert.equal(hint(principal,0),0);
-  assert.equal(hint(principal,2),2);
-  assert.equal(hint(principal,undefined,0),0);
-  assert.equal(hint(principal,undefined,8,1),1);
-  assert.equal(hint({...principal,connection_id:'borrowed'}),2);
-  assert.equal(hint({...principal,builtin:false}),2);
-  assert.equal(hint({...principal,scopes:new Set(['dalan.read'])}),2);
-  assert.equal(hint({...principal,client_id:'rotated'}),2);
+test('an undeclared pull is advised the available width, capped by describePullOffer and maxBatchPull',()=>{
+  const hint=(declared,available=8,ready=8)=>
+    describePullOffer({declared,advised:available,free:available,available,ready}).next;
+  assert.equal(maxBatchPull,8);
+  assert.equal(ownerBoundPullWorker(principal,[pin]),true);
+  assert.equal(hint(undefined),8);
+  assert.equal(hint(0),0);
+  assert.equal(hint(2),2);
+  assert.equal(hint(undefined,0),0);
+  assert.equal(hint(undefined,8,1),1);
+  assert.equal(hint(undefined,12,12),maxBatchPull);
+  assert.equal(ownerBoundPullWorker({...principal,connection_id:'borrowed'},[pin]),false);
+  assert.equal(ownerBoundPullWorker({...principal,builtin:false},[pin]),false);
+  assert.equal(ownerBoundPullWorker({...principal,scopes:new Set(['dalan.read'])},[pin]),false);
+  assert.equal(ownerBoundPullWorker({...principal,client_id:'rotated'},[pin]),false);
 });
 
 test('the signal count sees fresh committed rows, excludes withdrawn or expired rows, and does not count held work',()=>{

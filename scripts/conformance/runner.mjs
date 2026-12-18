@@ -40,18 +40,36 @@ export const KNOWN_V3_DIVERGENCES = Object.freeze({
   T08: { step: 3, cause: '6d4f324d v3 W1.2 (Lead ruling C): stop observation before expiry' },
   T20: { step: 4, cause: '6d4f324d v3 W1.2 (Lead ruling C): stop observation before expiry; 06f5e6c1 W2b-17 stale_question text mapped' },
   T26: { step: 5, cause: '6d4f324d v3 W1.2 (Lead ruling C): stop observation before expiry' },
+  // M-068 (4358b45e, v3:679,702): a finish is replayed by payload identity and the display summary of an accepted non-blocked
+  // finish is not part of it, so a replay that changes only the summary returns the original receipt. The frozen fixture expects
+  // KEY_CONFLICT for it. The replay must be the same key and revision with only the summary changed, and it must return the
+  // original reply and append no event; any other difference still fails.
+  T29: { step: 3, kind: 'finish-replay', cause: '4358b45e M-068: finish replay keyed on payload identity, display summary not part of it' },
 });
 // The observer journals before expiry changes the job to queued; the
 // store projects the still-held claim's native state at that instant.
 const STOP_STATE_BEFORE_EXPIRY = Object.freeze({
   T08: 'leased', T20: 'awaiting_input', T26: 'result_staged',
 });
+// The one step differs from the fixture only by replaying the earlier accepted finish with a changed display summary: same key,
+// revision, epoch and claim, every other body field equal, and the bridge answers with the first finish's whole reply and no event.
+function finishReplayDivergence(r, index) {
+  const step = r.steps?.find(s => s.index === index);
+  const first = r.steps?.find(s => s.index < index && s.input?.command?.op === 'finish');
+  if (!step || !first || r.steps.some(s => s.index !== index && s.status !== 'PASS')) return false;
+  const a = first.input.command, b = step.input?.command;
+  if (b?.op !== 'finish' || a.key !== b.key || a.job !== b.job || a.revision !== b.revision || a.epoch !== b.epoch || a.claim !== b.claim ||
+      a.body?.summary === b.body?.summary || a.body?.outcome === 'blocked' || !same({ ...a.body, summary: null }, { ...b.body, summary: null })) return false;
+  return same(step.expected, { reply: { ok: false, code: 'KEY_CONFLICT' }, events: [] }) &&
+    first.actual?.reply?.ok === true && same(step.actual?.reply, first.actual.reply) && same(step.actual?.events, []);
+}
 export function knownV3Divergence(r) {
   const known = KNOWN_V3_DIVERGENCES[r.id];
   if (!known || r.status !== 'FAIL' || (r.invariantViolations ?? 0) !== 0) return false;
   if (r.semanticDivergences?.length !== 1 || r.semanticDivergences[0] !== known.step) return false;
   // Every other step ran: none unsupported and every control step passed (control steps never count as semantic divergences).
   if ((r.unsupportedSteps ?? 0) !== 0 || r.steps?.some(s => s.status === 'UNSUPPORTED' || (s.kind === 'control' && s.status !== 'PASS'))) return false;
+  if (known.kind === 'finish-replay') return finishReplayDivergence(r, known.step);
   const step = r.steps?.find(s => s.index === known.step);
   if (step?.input?.command?.op !== 'expire' || step.actual?.reply?.ok !== true ||
       !Array.isArray(step.expected?.events) || step.expected.events.length !== 1 ||

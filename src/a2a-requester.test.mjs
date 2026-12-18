@@ -9,7 +9,7 @@ const endpoint='https://fixture.invalid/a2a', a={issuer:'iss',subject:'owner-a',
 const e=(method,params)=>({jsonrpc:'2.0',id:17,method,params});
 const send=(id,text,contextId)=>e('message/send',{message:{messageId:id,role:'user',parts:[{kind:'text',text}],...(contextId?{contextId}:{})}});
 function fixture(){
-  const db=new DatabaseSync(':memory:'), jobs=new Map(), offers=[];let lose=false,revoked=false;
+  const db=new DatabaseSync(':memory:'), jobs=new Map(), offers=[];let lose=false,revoked=false,getFailure=null;
   const admin=async (route,{token,payload})=>{
     if(route==='/submit'){
       const id=payload.assignment.request_id,old=jobs.get(id);
@@ -22,13 +22,14 @@ function fixture(){
       return {request_id:id,subagent_id:payload.subagent_id};
     }
     const id=payload?.id??new URL(route,endpoint).searchParams.get('id'),row=jobs.get(id);
+    if(getFailure&&route.startsWith('/get'))throw getFailure;
     if(!row||row.token!==token)throw Error('inert denied');
     if(route==='/cancel')row.status='cancelled';
     return row;
   };
   const make=()=>createA2aRequester({db,endpoint,worker:'worker',credential:c=>'synthetic-cap-'+c,admin,
     authorize:p=>!!p&&!revoked&&['a','b'].includes(p.connection_id)});
-  return {db,jobs,offers,make,lost:()=>{lose=true},revoke:()=>{revoked=true}};
+  return {db,jobs,offers,make,lost:()=>{lose=true},revoke:()=>{revoked=true},failGets:error=>{getFailure=error}};
 }
 test('legacy SDK preserves task, context and result across lost reply and restart, denies foreign bindings',async()=>{
   const f=fixture();
@@ -109,4 +110,26 @@ test('startup rule: built-in auth, a pinned connection, and a separate configure
   assertA2aRequesterConfig(ok);
   for(const bad of [{builtin:false},{connection:''},{target:'client'},{target:'missing'},{worker:'missing'}])
     assert.throws(()=>assertA2aRequesterConfig({...ok,...bad}),/A2A requester requires/);
+});
+
+test('an admitted task keeps its ID through a bridge 5xx, and an open worker question reads as input-required',async()=>{
+  const f=fixture();
+  try{
+    const entry=f.make();
+    const {id}=(await entry.dispatch(send('op-5xx','The inert request'),a)).result;
+    f.failGets(Object.assign(Error('synthetic bridge fault'),{kind:'http',http_status:503}));
+    const unavailable=await entry.dispatch(e('tasks/get',{id}),a);
+    assert.equal(unavailable.error,undefined,JSON.stringify(unavailable));
+    assert.equal(unavailable.result.id,id);
+    assert.equal(unavailable.result.metadata.status_unavailable,true);
+    f.failGets(Object.assign(Error('synthetic refusal'),{kind:'http',http_status:403}));
+    assert.ok((await entry.dispatch(e('tasks/get',{id}),a)).error,'a refusal is still not-found');
+    f.failGets(null);
+    const job=f.jobs.get(id);
+    job.status='claimed';
+    job.lifecycle_events=[{type:'working',reason:null},{type:'waiting',reason:'question:ask:q1'}];
+    assert.equal((await entry.dispatch(e('tasks/get',{id}),a)).result.status.state,'input-required');
+    job.lifecycle_events.push({type:'waiting',reason:'question:answer:q1'},{type:'working',reason:'question:consume:q1'});
+    assert.equal((await entry.dispatch(e('tasks/get',{id}),a)).result.status.state,'working');
+  }finally{f.db.close();}
 });

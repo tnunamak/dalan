@@ -99,7 +99,7 @@ try {
   const ctl={pending:{rid:id},abort:new AbortController()};
   const waitLoop=runInNewContext(`(${source.slice(first,last+2)})`,{
     path,P:{stateDir:root},HEARTBEAT_MS:1,sleep:async()=>{},relayProgress:async()=>{},
-    safeRequesterAdvice:()=>[],readRowOrThrow:async()=>({}),resultText:async()=> 'done',trackBuild:()=>{},publishPending:()=>{},
+    safeRequesterAdvice:()=>[],readRowOrThrow:async()=>({}),resultText:async()=> 'done',takeIn:async()=>null,trackBuild:()=>{},publishPending:()=>{},
     recoverAnswers:async()=>recoverAnswers({...resumed,ctl,call:answerCall(false)}),
     handleQuestions:async()=>{
       await prepare(id,'M','JSON',{receiptsDir,readRevision:async()=>store.protocolRevision(id)});

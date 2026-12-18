@@ -1,7 +1,14 @@
 // Additive report receipts. Nothing in this module launches an external effect.
 import { decodeRequesterLocalContext } from './requester-local-context.mjs';
+import { knownPlanUnavailable, UNREADABLE_PLAN_REASON } from './delegated-frozen-requirements.mjs';
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const bytes = value => Number.isSafeInteger(value) && value >= 0;
+// Same shapes freezeRequirements admits (delegated-frozen-requirements.mjs): a plan version
+// is a safe id or a non-negative integer, and check/acceptance lists name safe ids.
+const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_.\/-]{1,128}$/.test(value) &&
+  !['__proto__','constructor','prototype'].includes(value);
+const idList = value => value === undefined || (Array.isArray(value) && value.length <= 64 &&
+  Array.from(value).every(safeId) && new Set(value).size === value.length);
 
 export function migrateDelegatedReceipts(db) {
   db.exec(`
@@ -79,12 +86,35 @@ export function recordDelegatedReceipts(db,{reportId,requestId,claimId,epoch,not
     .get(requestId,claimId,epoch);
   const first=db.prepare('SELECT at FROM offer_start_evidence WHERE request_id=? AND epoch=?').get(requestId,epoch);
   const check=checkFacts(db,requestId,claimId,candidate);
+  // M-477: record the owner plan frozen at admission, or why it could not be frozen;
+  // 'none' only when no frozen record exists for this request.
+  // A database error propagates and fails the report transaction; only a record that is there but unreadable is typed, never 'none'.
+  let plan='none';
+  const frozenRow=db.prepare('SELECT fields FROM frozen_requirements WHERE request_id=?').get(requestId);
+  if(frozenRow) {
+    let frozen=null;
+    try { frozen=JSON.parse(frozenRow.fields); } catch { frozen=null; }
+    const sound=frozen!==null&&typeof frozen==='object'&&!Array.isArray(frozen);
+    const unreadable={repo:sound&&typeof frozen.repo==='string'?frozen.repo:null,plan_unavailable:UNREADABLE_PLAN_REASON};
+    if(!sound) plan=unreadable;
+    else if(frozen.plan) {
+      const p=frozen.plan, shaped=p!==null&&typeof p==='object'&&!Array.isArray(p)&&typeof p.id==='string'&&p.id&&
+        (frozen.repo===undefined||frozen.repo===null||(typeof frozen.repo==='string'&&!!frozen.repo))&&
+        (p.version===undefined||safeId(p.version)||(Number.isSafeInteger(p.version)&&p.version>=0))&&
+        idList(p.checks)&&idList(frozen.acceptance);
+      plan=shaped?{repo:frozen.repo??null,id:p.id,version:p.version,
+        checks:p.checks??[],acceptance:frozen.acceptance??[],
+        ...(p.min_evidence?{min_evidence:p.min_evidence}:{}),
+        ...(p.allow_partial===true?{allow_partial:true}:{})}:unreadable;
+    }
+    else if(Object.hasOwn(frozen,'plan_unavailable')) plan={repo:typeof frozen.repo==='string'?frozen.repo:null,plan_unavailable:knownPlanUnavailable(frozen.plan_unavailable)??UNREADABLE_PLAN_REASON};
+    else plan=unreadable;
+  }
   const body={
     candidate:candidate??'none',
     inputs:assignment?delegatedInputs(assignment.payload):'none',
     environment:check.environment,
-    // No frozen owner plan is stored at admission in step 1.
-    plan:'none',
+    plan,
     preparation:check.preparation,
     queue:{submitted_at:assignment?.created_at??null,claimed_at:claim?.claimed_at??null,
       first_action_at:first?.at??null,finished_at:at},
@@ -97,8 +127,10 @@ export function recordDelegatedReceipts(db,{reportId,requestId,claimId,epoch,not
 
 export function recordDelegatedUse(db,requestId,decision,at) {
   if(!db.isTransaction) throw new Error('delegated use receipt requires the decision transaction');
-  // Old reports without start/finish receipts are intentionally unchanged.
+  // Old reports without start/finish receipts are intentionally unchanged. A decision is per
+  // request (M-477/S-29): record it on every receipt row for the request, never assuming the
+  // single report a scalar subquery would pick.
   db.prepare(`UPDATE delegated_result_receipts SET body=json_set(body,'$.use',json(?))
-    WHERE request_id=? AND report_id=(SELECT receipt_id FROM reports WHERE request_id=?)`)
-    .run(JSON.stringify({decision,at}),requestId,requestId);
+    WHERE request_id=?`)
+    .run(JSON.stringify({decision,at}),requestId);
 }

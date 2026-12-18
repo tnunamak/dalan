@@ -11,7 +11,6 @@ import { parseResumeAddress, resumeRouteOf, validResumeSession } from './destina
 const claudeSession=id=>validResumeSession('claude',id);
 export const wakeDir=dataDir=>path.join(dataDir,'wake');
 const sessionsDir=dataDir=>path.join(wakeDir(dataDir),'sessions');
-export const wakeConfigFile=configDir=>path.join(configDir,'wake.json');
 
 function writePrivate(file,text) {
   fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
@@ -181,14 +180,26 @@ export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Da
     source:same?same.source:fromEnv?'env':'hook',written_at:now});
 }
 
-// Automatic continuation runs only through the W2 parts (v3 Amendment 5, lifted 12-14): host receipt, the paired
-// installation and quiet hours (src/w2-wake-service.mjs). The parts are built, so a requester may put its session on a job once
-// the owner turned wake on; the bridge then checks its Store on every start (`createWakeGate({qualified})` and
-// `w2Wake.live()`), and anything not live there leaves the result in the inbox.
-export const continuationPartsLive=()=>true;
+// The per-binding gate of automatic continuation (v3 Amendment 5 item 2, v3:60; falsifier v3:63). A binding's route may start a turn
+// only while host receipt, the paired installation and its incarnation, and quiet hours are live for that route, and a W2.4 pass
+// is recorded for them. Item 2 also refuses while presence is required and the only presence source is the unqualified session
+// hook. The bridge's Store answers each part (`parts` of src/w2-wake-service.mjs); a part with no answer, or one that
+// throws, is not live. The release switch (src/w2-auto-continuation.mjs, v3:62) is a separate gate and never lifts this one.
+export const CONTINUATION_PARTS=Object.freeze({host_receipt:'host_receipt_not_live',installation:'installation_not_live',
+  quiet_hours:'quiet_hours_not_live',presence:'presence_source_unqualified',w24_receipt:'w24_receipt_missing'});
+export function continuationPartsLive(binding,parts=null) {
+  const route=typeof binding==='string'?binding:binding?.route;
+  if(typeof route!=='string'||!route) return {ok:false,reason:'binding_unknown'};
+  for(const [part,reason] of Object.entries(CONTINUATION_PARTS)) {
+    let answer=null;
+    try { answer=typeof parts?.[part]==='function'?parts[part](route):null; } catch { answer=null; }
+    if(answer?.ok!==true) return {ok:false,reason,...(typeof answer?.reason==='string'?{detail:answer.detail??answer.reason}:{})};
+  }
+  return {ok:true};
+}
 export const CONTINUATION_UNAVAILABLE='continuation_unavailable';
 export const continuationUnavailableDetail='w2_not_live_on_this_bridge';
-export const continuationUnavailableReason=`continuation_unavailable:${continuationUnavailableDetail}: automatic continuation is not set up on this bridge (it needs a sealed owner policy, a paired installation and dalan wake on); the result stays in your inbox`;
+export const continuationUnavailableReason=`continuation_unavailable:${continuationUnavailableDetail}: automatic continuation is not set up on this bridge (it needs a sealed owner policy, a paired installation, a recorded W2.4 pass and dalan wake on); the result stays in your inbox`;
 
 // Where a result belongs is separate from whether Dalan may start a turn there. The binding is always recorded; the W2 gates
 // (owner switch, policy, installation, quiet hours, caps) decide at reserve time and leave a refused wake in the inbox.
@@ -311,33 +322,29 @@ export function inspectClaudeSession({dataDir,sessionId}) {
   return createdAt===null?{state:'unknown',sessionClass,nativeFollower}:{state:'active',sessionClass,nativeFollower,createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,config_explicit:record.config_explicit,home:record.home,transcript_path:found.file}};
 }
 
-// The submit-side test for treating a resume route as quiet. With wake off for the harness nothing can start a turn there, so the
-// route is the inbox. With wake on, only a session recorded here is quiet. Wake itself is still gated at reserve time.
-export const resumeIsQuiet=({configDir,dataDir,harness,sessionId})=>wakeEnabled(configDir,harness)&&
+// The submit-side test for treating a resume route as quiet. With wake confirmed off for the harness nothing can start a turn there,
+// so the route is the inbox. With wake on, only a session recorded here is quiet. Wake itself is still gated at reserve time.
+// `wakeOn(harness)` is the owner's switch as the bridge Store holds it (v3:463: one Store owns current authorization); no file copy.
+// The read has three answers: true (on), false (confirmed off) and null (could not be read, or no authority was given). The wake gate
+// starts only on true; the quiet test calls a route quiet on confirmed off, never on null (R-065).
+const readSwitch=(wakeOn,harness)=>{ try { if(typeof wakeOn!=='function') return null; const on=wakeOn(harness); return on===true?true:on===false?false:null; } catch { return null; } };
+const switchOn=(wakeOn,harness)=>readSwitch(wakeOn,harness)===true;
+export const resumeIsQuiet=({wakeOn,dataDir,harness,sessionId})=>switchOn(wakeOn,harness)&&
   readRecords(dataDir).some(r=>r.harness===harness&&r.session_id===sessionId);
-export const returnRouteIsQuiet=({configDir,dataDir,harness,sessionId})=>!wakeEnabled(configDir,harness)||resumeIsQuiet({configDir,dataDir,harness,sessionId});
+export const returnRouteIsQuiet=({wakeOn,dataDir,harness,sessionId})=>{
+  const on=readSwitch(wakeOn,harness);
+  return on===null?false:on===false||resumeIsQuiet({wakeOn:()=>true,dataDir,harness,sessionId});
+};
 
-// --- the owner's switch ---------------------------------------------------------------------------------------------------
-export function readWakeConfig(configDir) {
-  const saved=readJson(wakeConfigFile(configDir))??{};
-  return {harnesses:Object.fromEntries(Object.entries(saved.harnesses??{}).filter(([,v])=>v?.enabled===true).map(([k])=>[k,{enabled:true}]))};
-}
-export const wakeEnabled=(configDir,harness)=>readWakeConfig(configDir).harnesses[harness]?.enabled===true;
-export function setWake(configDir,harness,enabled) {
-  if(!/^[a-z][a-z0-9-]{0,31}$/.test(harness)) throw new Error('invalid harness name');
-  const saved=readJson(wakeConfigFile(configDir))??{};
-  const harnesses={...saved.harnesses,[harness]:{enabled:!!enabled,changed_at:new Date().toISOString()}};
-  writePrivate(wakeConfigFile(configDir),JSON.stringify({...saved,harnesses},null,2)+'\n');
-}
-
-/** The wake gate the resume destination calls. It only reads the owner's switch and the interim refusal. Permits, caps, the
- *  window and every typed refusal are the Store ledger's (store.w2Effects.reserve), called by the destination. */
-export function createWakeGate({configDir,qualified=continuationPartsLive}) {
-  const harnessOf=row=>String(resumeRouteOf(row)??'').split(':',1)[0];
+/** The wake gate the resume destination calls: the owner's switch in the Store, then the per-binding gate for the row's route.
+ *  Permits, caps, the window and every typed refusal are the Store ledger's (store.w2Effects.reserve), called by the destination. */
+export function createWakeGate({wakeOn,parts}) {
   return {
     check(row) {
-      if(!qualified()) return {ok:false,reason:continuationUnavailableReason};
-      if(!wakeEnabled(configDir,harnessOf(row))) return {ok:false,reason:'wake on result is off for this harness'};
+      const address=resumeRouteOf(row), harness=String(address??'').split(':',1)[0];
+      if(!switchOn(wakeOn,harness)) return {ok:false,reason:'wake on result is off for this harness'};
+      const live=continuationPartsLive(address?`resume:${address}`:null,parts);
+      if(!live.ok) return {ok:false,reason:`${continuationUnavailableReason} (${live.reason}${live.detail?`:${live.detail}`:''})`};
       return {ok:true};
     },
   };

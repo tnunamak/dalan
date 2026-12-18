@@ -15,7 +15,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '../packages/job-core/protocol/canonical.mjs';
 import { refusalText } from './requester-advice.mjs';
-import { readConfinedFile, INPUT_LIMITS } from './w4-inputs.mjs';
+import { readConfinedFile, INPUT_LIMITS, hasBeforeCommitQueue } from './w4-inputs.mjs';
 
 const DAY = 86_400_000;
 // v3 names "the promised recovery/readback horizon" but gives no value. One day after the hard deadline lets the
@@ -136,7 +136,7 @@ export function createInputAuthority(store, { horizonMs = INPUT_RECOVERY_HORIZON
   function admittedInTransaction(requestId) {
     tx();
     if (!store.inputs.manifest(requestId)) return;
-    if (Array.isArray(store.beforeCommitQueue)) store.beforeCommit(() => bindInTransaction(requestId));
+    if (hasBeforeCommitQueue(store)) store.beforeCommit(() => bindInTransaction(requestId));
     else bindInTransaction(requestId);
   }
 
@@ -168,7 +168,14 @@ export function createInputAuthority(store, { horizonMs = INPUT_RECOVERY_HORIZON
   // after the refused claim transaction rolls back.
   function assertUsableInTransaction(requestId, stage = 'start') {
     const bindings = db.prepare('SELECT * FROM job_input_bindings WHERE request_id=? ORDER BY alias').all(requestId);
-    if (!bindings.length) return;
+    if (!bindings.length) {
+      // A job whose manifest names inputs but which has no bindings was never bound (or its bindings are gone):
+      // it must not start as if it had no inputs. Only a job with no manifest entries is unchanged.
+      const manifest = store.inputs.manifest(requestId);
+      if (manifest?.entries?.length)
+        throw typed('input_scope_revoked', `Job ${requestId} names inputs that are not bound. The job keeps its original deadline and will not start.`);
+      return;
+    }
     tx();
     const a = job(requestId), entries = new Map((store.inputs.manifest(requestId)?.entries ?? []).map(e => [e.alias, e]));
     for (const bound of bindings) {

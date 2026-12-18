@@ -37,13 +37,15 @@ test('MigrationBackfillsOpenJobsOnly', () => {
   assert.equal(envelope(again, 'mig-open').due_source, 'backfill');
   assert.equal(envelope(again, 'mig-open').state, 'open');
   assert.equal(envelope(again, 'mig-done'), undefined, 'a finished job is not an open obligation');
+  assert.equal(refusal(() => again.transaction(() => again.settlement.assertClaimableInTransaction('mig-done')))?.message, 'assignment finished', 'a claim check on a finished job with no envelope is refused');
+  assert.equal(envelope(again, 'mig-done'), undefined, 'the refused claim check inserts no envelope for the finished job');
   const created = Date.parse(again.db.prepare("SELECT created_at FROM assignments WHERE request_id='mig-open'").get().created_at);
   assert.equal(envelope(again, 'mig-open').due_ms, created + again.settlement.config.horizonMs, 'backfill keeps the original deadline');
   again.db.close();
 });
 
 test('SubmitReservesEnvelopeInTheAdmittingTransaction', () => {
-  const { store } = open({ capacity: 2 });
+  const { store } = open({ capacity: 6 });
   submit(store, 'res-1');
   const e = envelope(store, 'res-1');
   assert.equal(e.state, 'open'); assert.equal(e.due_source, 'admission'); assert.equal(e.tenant, 'local'); assert.equal(e.generation, 1);
@@ -59,7 +61,7 @@ test('SubmitReservesEnvelopeInTheAdmittingTransaction', () => {
 });
 
 test('SettledRowsReleaseCapacity', () => {
-  const { store } = open({ capacity: 2 });
+  const { store } = open({ capacity: 6 });
   submit(store, 'cap-1'); submit(store, 'cap-2');
   const c = claim(store, 'cap-1');
   assert.equal(envelope(store, 'cap-1').fence_ref, `${c.claim_id}:1`, 'the envelope points at the current claim epoch');
@@ -108,7 +110,7 @@ test('PoisonRowIsIsolatedAndTheDrainContinues', () => {
 test('RepairHeldCapacityIsNamedWhenIsolatedRowsFillTheBridge', () => {
   // v3 W4.1 line 225: when the bridge's own capacity fills with entries held for repair, the refusal is
   // settlement_capacity_full with a repair-held-capacity subreason, and the held row keeps its charge.
-  const { store, clock } = open({ capacity: 3, horizonMs: 10 * MIN });
+  const { store, clock } = open({ capacity: 9, horizonMs: 10 * MIN });
   submit(store, 'held'); submit(store, 'gone');
   store.db.prepare("UPDATE assignments SET payload='{' WHERE request_id='held'").run();
   clock.t = 11 * MIN;
@@ -119,7 +121,7 @@ test('RepairHeldCapacityIsNamedWhenIsolatedRowsFillTheBridge', () => {
   const full = refusal(() => submit(store, 'after-3'));
   assert.equal(full?.code, 'settlement_capacity_full');
   assert.equal(full?.subreason, 'repair_held_capacity');
-  assert.match(full.message, /^settlement_capacity_full: This bridge already holds 3 of 3 open obligations, 1 of them held for repair after a settlement fault\./);
+  assert.match(full.message, /^settlement_capacity_full: This bridge already holds 9 of 9 open obligations \(including reserved blocked-transition room\), 1 of them held for repair after a settlement fault\./);
   assert.equal(store.db.prepare("SELECT 1 FROM assignments WHERE request_id='after-3'").get(), undefined, 'a refused submit leaves no job');
   assert.equal(envelope(store, 'after-3'), undefined);
   assert.deepEqual([store.settlement.status().open, store.settlement.status().isolated], [2, 1]);
@@ -129,7 +131,7 @@ test('RepairHeldCapacityIsNamedWhenIsolatedRowsFillTheBridge', () => {
 
 // A bridge whose capacity is full only because one row is held for repair (the RepairHeldCapacity fixture, reused).
 function repairHeldBridge() {
-  const opened = open({ capacity: 3, horizonMs: 10 * MIN });
+  const opened = open({ capacity: 9, horizonMs: 10 * MIN });
   const { store, clock } = opened;
   submit(store, 'held'); submit(store, 'gone');
   const original = store.db.prepare("SELECT payload FROM assignments WHERE request_id='held'").get().payload;
@@ -196,7 +198,7 @@ test('ReconcileRefusesAStubThatOnlyCarriesTheRequestId', () => {
 test('EnvelopeFromBeforeThePayloadDigestStillDrainsAndReconcilesUnderTheScopeRule', () => {
   // An envelope written before payload_digest existed has none: it drains as before, and reconcile falls back to the
   // scope check and says so in the receipt.
-  const opened = open({ capacity: 3, horizonMs: 10 * MIN });
+  const opened = open({ capacity: 9, horizonMs: 10 * MIN });
   const { store, clock } = opened;
   const oldRow = id => {
     store.db.prepare('UPDATE settlement_envelopes SET payload_digest=NULL WHERE request_id=?').run(id);
@@ -304,11 +306,42 @@ test('AttestUnableReplayAfterReconcileIsNoLongerANonResolution', () => {
   store.db.close();
 });
 
+test('ReconcileClosesFaultIncidentAndAttestUnableOnlyAcknowledgesIt', () => {
+  const incident = s => s.db.prepare("SELECT i.* FROM settlement_incidents i JOIN settlement_faults f ON f.incident_id=i.incident_id WHERE f.request_id='held'").get();
+  { // attest-unable acknowledges (stops paging) but leaves the incident open; reconcile then closes it.
+    const { store, original } = repairHeldBridge();
+    assert.equal(incident(store).acked_at, null); assert.equal(incident(store).closed_at, null);
+    store.settlement.attestUnable('held', 'operator');
+    assert.ok(incident(store).acked_at, 'attest-unable acknowledges the fault incident');
+    assert.equal(incident(store).acked_by, 'operator');
+    assert.equal(incident(store).closed_at, null, 'attest-unable leaves the incident open');
+    assert.equal(store.settlement.pendingIncidentNotices().filter(n => n.incident_id === incident(store).incident_id).length, 0,
+      'an acknowledged incident no longer pages');
+    assert.ok(store.settlement.status().incidents.some(i => i.incident_id === incident(store).incident_id && i.acknowledged),
+      'the still-open incident remains visible in status');
+    store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
+    store.settlement.reconcile('held', 'operator');
+    assert.ok(incident(store).closed_at, 'reconcile closes the fault incident');
+    assert.equal(store.settlement.status().incidents.some(i => i.incident_id === incident(store).incident_id), false,
+      'a repaired row no longer lists an open incident');
+    store.db.close();
+  }
+  { // reconcile without a prior ack both acknowledges and closes.
+    const { store, original } = repairHeldBridge();
+    store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(original, 'held');
+    store.settlement.reconcile('held', 'operator');
+    assert.ok(incident(store).acked_at, 'reconcile acknowledges the fault incident');
+    assert.ok(incident(store).closed_at, 'reconcile closes the fault incident');
+    assert.equal(store.settlement.pendingIncidentNotices().length, 0, 'no reminder or escalation for a repaired row');
+    store.db.close();
+  }
+});
+
 test('IsolatedRowAndAttestationSurviveRestart', () => {
   const { store, file } = repairHeldBridge();
   store.settlement.attestUnable('held', 'operator');
   store.db.close();
-  const { store: again } = open({ capacity: 3, horizonMs: 10 * MIN }, file);
+  const { store: again } = open({ capacity: 9, horizonMs: 10 * MIN }, file);
   assert.deepEqual([envelope(again, 'held').state, envelope(again, 'held').outcome], ['isolated', 'settlement_fault'],
     'persistently unrecoverable cases stay visibly fault-isolated on restart');
   assert.equal(again.settlement.view('held').administrative_non_resolution, true, 'the attestation survives restart');
@@ -407,7 +440,8 @@ test('OlderBinaryTerminalWritesStillSettle', () => {
 });
 
 test('OtherObligationKindsShareCapacityAndNeverOutliveTheirJob', () => {
-  const { store, clock } = open({ horizonMs: 10 * MIN, capacity: 3 });
+  // M-514: the job 'host' holds 3 units (itself plus 2 reserved transition slots, which q1 and r1 use); capacity 4 leaves room for exactly one proposal.
+  const { store, clock } = open({ horizonMs: 10 * MIN, capacity: 4 });
   submit(store, 'host');
   const tx = fn => store.transaction(fn);
   const at = ms => store.nowMs() + ms;
@@ -465,7 +499,8 @@ test('AlertedFaultsAreMarkedByIncident', () => {
 });
 
 // A transient refusal (a delivery still being reconciled) must not cost a lane: the row stays open and charged, the
-// round still verifies, the gate stays open, and the next attempt after the backoff ends the job.
+// gate stays open over a short backoff, and the next attempt after the backoff ends the job. The round that leaves it
+// deferred cannot prove the tenant empty of due work (M-185, v3:330), so it is not a verified round.
 test('TransientCancelRefusalIsRetriedThenSettles', () => {
   const { store, clock } = open({ horizonMs: 10 * MIN, intervalMs: 5_000 });
   submit(store, 'blip'); submit(store, 'steady');
@@ -475,9 +510,13 @@ test('TransientCancelRefusalIsRetriedThenSettles', () => {
     if (id === 'blip' && blips-- > 0) throw new Error('uncertain_delivery: reconcile first');
     return cancel(id, ...rest);
   };
-  clock.t = 11 * MIN;
+  // A running bridge drains every tick: the last verified round was shortly before the deadline.
+  clock.t = 10 * MIN - 10_000;
+  assert.equal(store.settlement.drain().status, 'verified');
+  clock.t = 10 * MIN + 30_000;
   const first = store.settlement.drain();
-  assert.equal(first.status, 'verified', JSON.stringify(first));
+  assert.deepEqual([first.status, first.deferred], ['unverified', 1], JSON.stringify(first));
+  assert.match(first.reason, /^settlement_retry_deferred/);
   assert.deepEqual(first.ended, ['steady']);
   assert.equal(envelope(store, 'blip').state, 'open', 'a transient refusal keeps the obligation open');
   assert.equal(store.db.prepare('SELECT count(*) n FROM settlement_faults').get().n, 0, 'a transient refusal is not a fault');
@@ -496,12 +535,33 @@ test('TransientRefusalIsIsolatedAfterTheRetryLimitAndAlertsByJob', () => {
   submit(store, 'stuck');
   store.cancelInTransaction = () => { throw new Error('uncertain_delivery: reconcile first'); };
   clock.t = 11 * MIN;
+  const rounds = [];
   for (const wait of [0, 5_000, 10_000]) {
     clock.t += wait;
-    assert.equal(store.settlement.drain().status, 'verified');
+    rounds.push(store.settlement.drain());
   }
+  assert.deepEqual(rounds.map(r => [r.status, r.deferred]), [['unverified', 1], ['unverified', 1], ['verified', 0]]);
   assert.deepEqual([envelope(store, 'stuck').state, envelope(store, 'stuck').outcome], ['isolated', 'settlement_fault']);
   assert.deepEqual(store.settlement.unalertedFaults().map(f => [f.request_id, f.repair_class]), [['stuck', 'disposition_refused']]);
+  store.db.close();
+});
+
+// M-185: a row waiting out a retry backoff is still due work. The round does not record the tenant empty, shows the row
+// as deferred, and the oldest-due watchdog ages it from its deadline, not from its next attempt.
+test('RowInRetryBackoffIsDueButDeferredNotHidden', () => {
+  const { store, clock } = open({ horizonMs: 10 * MIN, intervalMs: 5_000, retryLimit: 10 });
+  submit(store, 'stuck');
+  store.cancelInTransaction = () => { throw new Error('uncertain_delivery: reconcile first'); };
+  store.settlement.drain();
+  clock.t = 10 * MIN + 5_000;
+  const first = store.settlement.drain();
+  assert.equal(first.deferred, 1, JSON.stringify(first));
+  assert.equal(store.db.prepare('SELECT empty FROM settlement_service WHERE id=1').get().empty, 0, 'a deferred due row is not an empty tenant');
+  assert.equal(envelope(store, 'stuck').state, 'open');
+  // Drain every interval until the row is overdue past maxOldestDueAgeMs (60 s) while still in backoff.
+  for (let t = 5_000; t <= 65_000; t += 5_000) { clock.t = 10 * MIN + 5_000 + t; store.settlement.drain(); }
+  assert.ok(store.db.prepare('SELECT next_ms FROM settlement_retries').get().next_ms > store.nowMs(), 'still in backoff');
+  assert.equal(store.settlement.gate().reason, 'due-overdue', 'the watchdog sees the overdue row');
   store.db.close();
 });
 

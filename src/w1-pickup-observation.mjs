@@ -10,11 +10,29 @@ const issuerFor={
   recovered:'fixture-qualified-monitor',terminal:'fixture-w4',
 };
 
-export function createW1PickupObservationFixture({enabled=false,threshold=360_000}={}) {
+export function createW1PickupObservationFixture({enabled=false,threshold=180_000,rows:persistedRows=[]}={}) {
   if(enabled!==true) return {status:'disabled'};
   if(!int(threshold)||threshold===0) throw new Error('invalid fixture threshold');
-  const rows=[];
-  const find=x=>rows.find(r=>scopes(r,x));
+  if(!Array.isArray(persistedRows)) throw new Error('invalid fixture rows');
+  // Caller-owned persisted rows survive fixture re-creation (restart).
+  const rows=persistedRows;
+  // R-062: a persisted row is restored caller state. A row of the wrong shape is never used: every operation on its scope
+  // answers 'unavailable' instead of failing later inside advance() or due().
+  const nullableInt=n=>n===null||int(n);
+  const sound=r=>!!r&&typeof r==='object'&&[r.tenant,r.id,r.audience].every(key)&&int(r.epoch)&&r.epoch>=1&&
+    ['poll-only','verified-push'].includes(r.route)&&int(r.cutoff)&&int(r.lastAt)&&typeof r.ready==='boolean'&&
+    typeof r.armed==='boolean'&&[r.eligibleWait,r.confirmedCapacityWait,r.episode,r.episodeWait].every(int)&&
+    [r.lastPoll,r.grantedAt,r.firstWorkAt,r.episodeStartedAt,r.recoveredAt].every(nullableInt)&&
+    (r.transport===null||['ack','lost'].includes(r.transport))&&
+    (r.capacity===null||!!r.capacity&&typeof r.capacity==='object'&&int(r.capacity.available)&&int(r.capacity.until)&&
+      typeof r.capacity.held==='boolean')&&
+    Array.isArray(r.intents)&&r.intents.every(n=>!!n&&typeof n==='object'&&!Array.isArray(n)&&
+      Object.keys(n).length===6&&int(n.episode)&&n.episode>=1&&n.episode<=r.episode&&(n.stage===1||n.stage===2)&&
+      n.audience===r.audience&&n.kind==='fixture-eligible-wait'&&n.transportUse==='unverified'&&
+      n.id===JSON.stringify([r.tenant,r.id,r.epoch,r.audience,'pickup',n.episode,n.stage]))&&
+    new Set(r.intents.map(n=>`${n.episode}:${n.stage}`)).size===r.intents.length;
+  const scoped=x=>rows.find(r=>!!r&&typeof r==='object'&&scopes(r,x));
+  const find=x=>{const r=scoped(x);return sound(r)?r:null;};
   function advance(r,at) {
     const end=Math.min(at,r.cutoff), full=Math.max(0,end-r.lastAt);
     if(r.ready&&r.firstWorkAt===null) {
@@ -49,7 +67,8 @@ export function createW1PickupObservationFixture({enabled=false,threshold=360_00
       if(!x||![x.tenant,x.id,x.audience].every(key)||!int(x.epoch)||x.epoch<1||
         x.issuer!=='fixture-admission'||!int(x.cutoff)||x.cutoff===0||
         !['poll-only','verified-push'].includes(x.route)) return out('unavailable');
-      const old=find(x);
+      const old=scoped(x);
+      if(old&&!sound(old)) return out('unavailable');
       if(old) return out(old.cutoff===x.cutoff&&old.audience===x.audience&&old.route===x.route?'tracked':'unavailable');
       rows.push({tenant:x.tenant,id:x.id,epoch:x.epoch,audience:x.audience,route:x.route,
         cutoff:x.cutoff,lastAt:0,lastPoll:null,ready:false,capacity:null,transport:null,grantedAt:null,firstWorkAt:null,
@@ -79,7 +98,7 @@ export function createW1PickupObservationFixture({enabled=false,threshold=360_00
         case 'recovered':
           r.recoveredAt=e.at;
           r.armed=false;
-          r.ready=false;
+          // Recovery closes the episode, not eligibility: eligible wait (A) keeps accruing while ready.
           r.episodeWait=0;
           r.capacity=null;
           break;
@@ -106,15 +125,22 @@ export function createW1PickupObservationFixture({enabled=false,threshold=360_00
         x.source==='fixture-monitor'&&x.monitor!==true) return out('unavailable');
       if(x.at>=r.cutoff||r.firstWorkAt!==null||!r.armed)return out('not-due');
       advance(r,x.at);
-      const existing=r.intents.find(n=>n.episode===r.episode);
-      if(existing)return out('intent',{notice:structuredClone(existing)});
-      if(!r.ready||r.episodeWait<threshold)return out('not-due');
-      // Stable outbox intent only. No transport operation or recipient change;
-      // receipt/ack/use would be separate qualified W2 facts.
-      const notice={id:JSON.stringify([r.tenant,r.id,r.epoch,'pickup',r.episode]),episode:r.episode,
-        audience:r.audience,kind:'fixture-eligible-wait',transportUse:'unverified'};
-      r.intents.push(notice);
-      return out('intent',{notice:structuredClone(notice)});
+      // R-059: nothing is due for a job that is no longer eligible, even when this episode already holds an intent.
+      if(!r.ready)return out('not-due');
+      // Two eligible-stage thresholds: threshold (default 180s) and twice it (360s).
+      const stage=r.episodeWait>=threshold*2?2:r.episodeWait>=threshold?1:0;
+      if(stage===0)return out('not-due');
+      // R-058 (v3:244): each threshold passed upserts its own scoped intent, in order, even when the first check
+      // comes after both thresholds. notice is the highest stage reached; notices lists every stage reached.
+      for(let s=1;s<=stage;s++) {
+        if(r.intents.some(n=>n.episode===r.episode&&n.stage===s))continue;
+        // Stable outbox intent only. No transport operation or recipient change;
+        // receipt/ack/use would be separate qualified W2 facts.
+        r.intents.push({id:JSON.stringify([r.tenant,r.id,r.epoch,r.audience,'pickup',r.episode,s]),episode:r.episode,stage:s,
+          audience:r.audience,kind:'fixture-eligible-wait',transportUse:'unverified'});
+      }
+      const notices=r.intents.filter(n=>n.episode===r.episode&&n.stage<=stage).sort((a,b)=>a.stage-b.stage);
+      return out('intent',{notice:structuredClone(notices.at(-1)),notices:structuredClone(notices)});
     },
   });
 }

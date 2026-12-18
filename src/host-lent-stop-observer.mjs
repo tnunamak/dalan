@@ -20,9 +20,10 @@ export const unitStopped = shown => !!shown && !(shown.LoadState !== 'not-found'
 
 export function createHostLentStopObserver({ store, systemd, log = () => {}, runEnded: ended = runEnded }) {
   const db = store.db;
-  // A held epoch's job: still claimed, or ended as execution_unknown at its W4 deadline with the hold kept (W1-23). Proof for
-  // the latter frees its lane; the job stays ended.
-  const heldJob = `(a.status='claimed' OR (${store.constructor.EXECUTION_UNKNOWN_JOB}))`;
+  // A held epoch's job: still claimed, or cancelled with the hold kept: ended as execution_unknown at its W4 deadline (W1-23), or
+  // cancelled by its owner (a stop request only; chargesWithoutStopProof keeps charging the lane). Proof for a cancelled job frees
+  // its lane; the job stays ended.
+  const heldJob = `a.status IN ('claimed','cancelled')`;
   const hasRuns = () => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lent_runs'").get();
   // The claim an open hold belongs to, only while it is still the job's current active epoch.
   const currentClaim = hold => db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
@@ -46,24 +47,38 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
     });
   };
   const hostChecksOpen = id => !!db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(id);
+  // Outside effects the host cannot see (v3 lines 69-70, 223; Amendment 12 item 3): a job given worker push guidance may still push, and a
+  // worker that has not declared unmediated_effects may act on its own. Host runs stopping proves nothing about those, so this observer
+  // gives no stop proof for such a job, and the fence cannot free it either (Store.fenceRefusal refuses the same two cases): its held
+  // lane is freed only by the explicit retirement of v3 line 120. This is deliberate, not a gap; docs/operations.md says so.
+  const unseenEffects = claim => store.workerPushGuided(claim.request_id) || typeof store.workerUnmediatedEffects(claim.worker) !== 'boolean';
+  // A worker that declares unmediated effects can still act outside Dalan after its host runs stop: the same residual
+  // recordFencedRecovery records for a fenced release.
+  const residualOf = claim => store.workerUnmediatedEffects(claim.worker) === true ? 'worker_unmediated_effects_possible' : null;
   // Whether the hold may be resolved from these runs and these unit readings. Pure: no write, so it can run twice.
   const provable = (claim, hold, runs, readings) => {
     if (hold.fence_refused?.startsWith('native_protocol_job') || store.isProtocolJob(claim.request_id)) return false;
-    if (!onlyHostCommands(claim) || hostChecksOpen(claim.request_id)) return false;
+    if (!onlyHostCommands(claim) || unseenEffects(claim) || hostChecksOpen(claim.request_id)) return false;
     return runs.every(run => ended(run) && (!run.unit || (readings.has(run.unit) && unitStopped(readings.get(run.unit)))));
   };
 
   // One pass over the open holds. The CROSS JOIN fixes the order: the open holds come first (a partial index), then each one's job by key.
   // Without it the planner walks every cancelled job (9,000 live, 8.5 KB rows) twice a second to find the few that are held.
-  // Returns the request ids it resolved.
+  // Returns the request ids it resolved. Each pass reads the next 50 open holds after the cursor and wraps to the oldest once
+  // a page comes back short, so holds the observer cannot prove never keep a newer one from being read (v3 line 236).
+  const PAGE = 50;
+  const START = { held_at: '', request_id: '', claim_id: '' };
+  let cursor = START;
   async function sweep() {
     const resolved = [];
     const holds = db.prepare(`SELECT h.* FROM stop_unproved_holds h CROSS JOIN assignments a ON a.request_id=h.request_id
-      WHERE h.resolved_at IS NULL AND ${heldJob} ORDER BY h.held_at LIMIT 50`).all();
+      WHERE h.resolved_at IS NULL AND ${heldJob} AND (h.held_at,h.request_id,h.claim_id)>(?,?,?) ORDER BY h.held_at,h.request_id,h.claim_id LIMIT ${PAGE}`)
+      .all(cursor.held_at, cursor.request_id, cursor.claim_id);
+    cursor = holds.length < PAGE ? START : holds.at(-1);
     for (const first of holds) {
       try {
         const claim = currentClaim(first);
-        if (!claim || !onlyHostCommands(claim)) continue;
+        if (!claim || !onlyHostCommands(claim) || unseenEffects(claim)) continue;
         // Read the manager now, after the hold began; the decision below uses only these readings.
         const readings = new Map();
         for (const run of epochRuns(claim)) if (run.unit && !readings.has(run.unit)) readings.set(run.unit, await systemd.show(run.unit));
@@ -76,6 +91,8 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
           // A run started since the readings were taken has no reading, so it blocks until the next pass.
           if (!provable(live, hold, runs, readings)) return false;
           const by = `observer:${HOST_LENT_STOP_OBSERVER}: at ${observedAt}: ${runs.map(run => run.id).join(',') || 'none'}`;
+          // Set while the hold is open: a resolved hold is immutable (w1_holds_transition).
+          db.prepare('UPDATE stop_unproved_holds SET residual=? WHERE request_id=? AND claim_id=? AND resolved_at IS NULL').run(residualOf(live), hold.request_id, hold.claim_id);
           if (!store.resolveStopUnprovedInTransaction(hold.request_id, hold.claim_id, 'stop_proved', by)) return false;
           // W1-22: the disposition is the resolved hold plus this append-only event naming the evidence. W1 v3-silent: no
           // lifecycle type names an observed stop, so it is the revocation's control type with outcome 'confirmed'.

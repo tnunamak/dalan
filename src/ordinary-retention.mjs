@@ -4,6 +4,10 @@ import {createJobRetention} from './job-retention.mjs';
 // the result is stored and shown by `dalan get`. Nothing removes an ordinary result today; the tombstone guard in
 // job-retention.mjs is what refuses a removal before the declared time (its expire() answers deleted:false until then).
 export const ORDINARY_RETENTION_DAYS=30;
+// M-197: rows stored before owner hashes (or by a path that records none) have a NULL owner_hash.
+// The retention guard needs a non-empty owner string, so their floor is bound to this fixed
+// placeholder instead of being skipped; it names no real owner and grants nobody access.
+export const LEGACY_OWNER_PLACEHOLDER='legacy-no-owner-hash';
 const DAY_MS=86_400_000;
 
 export function ordinaryRetentionComponent(store,binding) {
@@ -19,7 +23,7 @@ export function ordinaryRetentionComponent(store,binding) {
 
 export function ordinaryRetentionBinding(store,id) {
   const row=store.db.prepare('SELECT owner_hash,target_worker FROM assignments WHERE request_id=?').get(id);
-  return row?.owner_hash?{job:id,owner:row.owner_hash,worker:row.target_worker??'dot'}:null;
+  return row?{job:id,owner:row.owner_hash||LEGACY_OWNER_PLACEHOLDER,worker:row.target_worker??'dot'}:null;
 }
 
 // Call in the transaction that stores the result. Protocol jobs declare their own retention at submit.
@@ -44,7 +48,7 @@ export function readOrdinaryRetention(store,id) {
 export function backfillOrdinaryRetention(store) {
   return store.transaction(()=>{
     const rows=store.db.prepare(`SELECT a.request_id id, max(r.created_at) stored_at FROM assignments a JOIN reports r ON r.request_id=a.request_id
-      WHERE a.status='finished' AND a.owner_hash IS NOT NULL
+      WHERE a.status='finished'
         AND NOT EXISTS (SELECT 1 FROM job_retention_policy p WHERE p.job=a.request_id)
         AND NOT EXISTS (SELECT 1 FROM protocol_jobs j WHERE j.request_id=a.request_id)
         AND NOT EXISTS (SELECT 1 FROM job_retention_tombstones t WHERE t.job=a.request_id)

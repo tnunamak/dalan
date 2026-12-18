@@ -160,7 +160,9 @@ try {
     s.claim('req_old', 'dot', 'subject_a', 6, null, 'dot', 'run-c');
     const fresh = s.db.prepare("SELECT sql FROM sqlite_master WHERE name='lifecycle_events'").get().sql;
     const before = s.db.prepare('SELECT type,at,actor,source,reason,worker FROM lifecycle_events ORDER BY id').all().map(e => ({ ...e }));
-    const schemaOf = db => Object.fromEntries(db.prepare("SELECT name,sql FROM sqlite_master WHERE tbl_name='lifecycle_events' ORDER BY name").all().map(r => [r.name, r.sql]));
+    // M-153: the rebuild creates a new table and renames it into place, and SQLite then writes the table's own name quoted
+  // in its stored statement. The shape is the same, so the comparison ignores that quoting of the table name.
+  const schemaOf = db => Object.fromEntries(db.prepare("SELECT name,sql FROM sqlite_master WHERE tbl_name='lifecycle_events' ORDER BY name").all().map(r => [r.name, r.sql.replace(/^CREATE TABLE "lifecycle_events"/, 'CREATE TABLE lifecycle_events')]));
     const freshSchema = schemaOf(s.db);
     const version = s.db.prepare('PRAGMA user_version').get().user_version;
     s.db.close();

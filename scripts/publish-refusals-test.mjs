@@ -9,7 +9,8 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { materialize, publicationBudget, publicationReasonHelp, REFUSED_BEFORE_WRITE, verifyDisclosedObjects, w4DisclosureGate } from '../src/patch-apply.mjs';
 import { gitEnv } from '../src/git-env.mjs';
-import { evaluateFrozenAdmission, freezePublication, publicFrozenRequirements } from '../src/delegated-frozen-requirements.mjs';
+import { evaluateFrozenAdmission, freezePublication, publicFrozenRequirements, requirePublicationTarget } from '../src/delegated-frozen-requirements.mjs';
+import { publicationBase } from '../src/publication-binding.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
 import { buildAssignment } from '../src/acp-bridge.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
@@ -38,6 +39,42 @@ import { testLedger } from './lib/test-ledger.mjs';
   for (const [config, execution] of [[{}, 'host'], [owner, 'worker']]) {
     for (const publication of ['patch_only', 'branch', 'draft']) assert.equal(admit(job({ publication }), config, execution), null, publication + ' without a plan is admitted, not committed');
   }
+  // M-509 (v3:577): a branch or a draft needs a selected target: the requester's base_ref or the owner's enrolled pr_base. Neither is
+  // refused at admission with a one-line fix; a job that is not to be published needs none.
+  for (const publication of ['branch', 'draft']) {
+    assert.throws(() => requirePublicationTarget(job({ publication })), error => error.code === 'publication_binding_unavailable' &&
+      error.fix === 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input; ACP: use a named checkout branch or ask the owner for pr_base; steward: set pr_base in steward.json' && /never targets the repository's default branch/.test(error.message), publication);
+    assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: '../x' }), error => error.code === 'publication_binding_unavailable', 'an invalid owner value binds nothing');
+    // R-029: an owner binding that exists but is invalid is named as the owner's to fix, not reported as "this job names none".
+    // lb91-043: an empty pr_base ('') is a binding the owner wrote, so it is invalid like any other present value, not absent.
+    for (const invalid of ['not a branch', '']) assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: invalid }), error => error.code === 'publication_binding_unavailable' &&
+      /pr_base in steward\.json/.test(error.message) && !/names none/.test(error.message) && /owner: set pr_base in steward\.json/.test(error.fix) && /dalan submit --base BRANCH/.test(error.fix), 'an invalid owner binding names the owner config: ' + JSON.stringify(invalid));
+    for (const absent of [undefined, null]) assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: absent }), error => error.fix === 'CLI: dalan submit --base BRANCH; MCP: set base_ref on the repository input; ACP: use a named checkout branch or ask the owner for pr_base; steward: set pr_base in steward.json', 'an absent binding keeps the requester fix');
+    assert.equal(requirePublicationTarget({ ...job({ publication }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }, { ownerPrBase: 'not a branch' }), undefined, 'the requester base still wins');
+    assert.equal(requirePublicationTarget({ ...job({ publication }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }), undefined);
+    assert.equal(requirePublicationTarget(job({ publication }), { ownerPrBase: 'main' }), undefined);
+  }
+  // R-143: the owner binding that admitted the job is frozen with it, so a later steward.json change cannot refuse it at publication.
+  for (const publication of ['branch', 'draft']) {
+    const frozen = freezePublication(job({ publication }), { ownerPrBase: 'release' });
+    assert.equal(frozen.owner_pr_base, 'release', publication);
+    const shown = publicFrozenRequirements(admit(job({ publication })), frozen);
+    assert.equal(publicationBase({ frozen: shown, defaultPrBase: null }), 'release', 'the owner removed pr_base after admission; the job still has its target');
+    assert.equal(publicationBase({ frozen: shown, defaultPrBase: 'main' }), 'release', 'and a changed one does not move it');
+    assert.equal(publicationBase({ prBase: 'hotfix', frozen: shown, defaultPrBase: 'main' }), 'hotfix', '--base stays the owner override');
+  }
+  assert.equal(Object.hasOwn(freezePublication(job({ publication: 'patch_only' }), { ownerPrBase: 'release' }), 'owner_pr_base'), false);
+  assert.equal(Object.hasOwn(freezePublication({ ...job({ publication: 'branch' }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }, { ownerPrBase: 'release' }), 'owner_pr_base'), false, 'a requester-named base needs no owner binding');
+  assert.equal(publicationBase({ frozen: { pr_base: 'main', owner_pr_base: 'release' } }), 'main');
+  assert.equal(publicationBase({ frozen: null, defaultPrBase: 'main' }), 'main', 'a job admitted before the freeze keeps reading the steward');
+  for (const extra of [{ publication: 'patch_only' }, {}]) assert.equal(requirePublicationTarget(job(extra)), undefined);
+  // R-027: a plan_unavailable marker is shown with its reason, as a record or as the reader's separate reason; a plan is unchanged.
+  assert.deepEqual(publicFrozenRequirements({ repo, plan_unavailable: 'owner_plan_invalid' }), { plan_unavailable: 'owner_plan_invalid' });
+  assert.deepEqual(publicFrozenRequirements(null, null, 'owner_verification_config_unavailable'), { plan_unavailable: 'owner_verification_config_unavailable' });
+  assert.deepEqual(publicFrozenRequirements(null, freezePublication(job({ publication: 'branch' })), 'owner_plan_invalid').plan_unavailable, 'owner_plan_invalid');
+  assert.equal(publicFrozenRequirements(null, null, 'stale_foreign'), null, 'a reason no reader recognizes is not shown');
+  assert.equal(publicFrozenRequirements({ repo, plan: { id: 'p', version: 1, checks: [] }, acceptance: [] }, null, 'owner_plan_invalid').plan_unavailable, undefined, 'a real plan wins');
+  assert.throws(() => requirePublicationTarget(job({ publication: 'pull_request' })), error => error.code === 'invalid_publication', 'an unknown intent keeps its own refusal');
   // The editor adapter declares a branch for every build it sends, and nothing for a read-only job.
   assert.equal(buildAssignment({ requestId: 'acp_build_1', brief: '[dot-build] x', inputs: [], build: true }).publication, 'branch');
   assert.equal(Object.hasOwn(buildAssignment({ requestId: 'acp_read_1', brief: 'x', inputs: [] }), 'publication'), false);
@@ -86,7 +123,7 @@ try {
   const makeRow = (id, patch, opts = {}) => bindCheckReceipts(makeRawRow(id, patch, opts));
   const makeRawRow = (id, patch, { outcome = 'completed', verification = passed, base_sha = base, scope = ['a.txt', 'link.txt', 'sub'], publication = 'branch' } = {}) => ({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: scope, title: 'Change a', inputs: [{ github_repo: 'example-owner/example-repo', base_sha }] },
-    report: { outcome, summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { ...(publication === null ? {} : { requirements: { publication } }), verification },
+    report: { outcome, summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { ...(publication === null ? {} : { requirements: { publication, pr_base: 'main' } }), verification },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-' + id, size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const writes = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => /^\["git".*"push"|^\["gh","pr","create"/.test(l)).length : 0;
   const publish = (row, patch, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ledger: testLedger(), timeoutMs: 120000, ...extra });
@@ -194,7 +231,8 @@ try {
       assert.equal(republished.published, true, 'a same-repository republish that adopts its own legacy op is not refused');
       assert.equal(republished.disclosure, 'no W4 record');
     }
-    // A stale resolved earlier op naming another repository is not adopted or linked, so it does not block this publish.
+    // A stale resolved earlier op naming another repository is not adopted, and (M-140) no second, unlinked branch of the same job is
+    // started beside it either: refused before any write, with --new-operation as the fix. That explicit link is gated like any other.
     {
       const id = 'refuse_w4_stale_1', ledger = testLedger();
       const stale = { ...ledger, peek: async payload => payload.op_id === id + '~1'
@@ -202,10 +240,12 @@ try {
             intent_fields: ['example-owner', 'github.com', 'someone-else', 'other-repo', 'someone-else', 'other-repo', 'refs/heads/main', base, id, 1, base],
             binding: { repo_name_at_reserve: 'someone-else/other-repo', effect: { selected: 'branch' } } } }
         : ledger.peek(payload) };
-      const before = writes(), published = await publish(makeRow(id, regular), regular, { ledger: stale, timeoutMs: 120000 });
-      assert.equal(published.published, true, 'a stale resolved op naming another repository does not block');
-      assert.equal(published.disclosure, 'no W4 record');
-      assert.equal(writes(), before + 1, 'the unblocked publish pushed exactly once');
+      const before = writes();
+      await assert.rejects(publish(makeRow(id, regular), regular, { ledger: stale, timeoutMs: 120000 }),
+        error => { refusedShape(error, 'earlier_publication_differs', id); assert.match(error.message, /--new-operation/); return true; }, 'a stale op of the same job');
+      await assert.rejects(publish(makeRow(id, regular), regular, { ledger: stale, timeoutMs: 120000, newOperation: true }),
+        error => { refusedShape(error, 'w4_class_missing', id); return true; }, 'a new operation linked to an op naming another repository');
+      assert.equal(writes(), before, 'zero writes');
     }
     // The push-phase and pr-phase gates re-judge the disclosure state at each write: a record appearing mid-publish
     // (seen at the recheck) refuses that write. Push phase: nothing written. Pr phase: the branch exists, no draft.
@@ -275,6 +315,9 @@ try {
     const cli = spawnSync(process.execPath, [path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'dalan.mjs'), 'materialize', 'refuse_cli_flags_1', '--require-draft', '--branch-only'], { encoding: 'utf8', env: { ...process.env, DALAN_URL: 'http://127.0.0.1:9' } });
     assert.notEqual(cli.status, 0); assert.match(cli.stderr + cli.stdout, /\[--require-draft \| --branch-only\]/, 'the two flags are one choice');
   }
+  // R-089: the two earlier-publication refusals name their fix in the CLI "Not published:" line, as publish-pr.md promises.
+  assert.match(publicationReasonHelp('earlier_publication_unresolved', 'refuse_earlier_1'), /Fix: .*dalan publication resolve.*--new-operation/);
+  assert.match(publicationReasonHelp('earlier_publication_differs', 'refuse_earlier_1'), /Fix: .*--new-operation/);
   // W3-09: publish only what the requester declared at admission.
   await returned(makeRow('refuse_intent_1', regular, { publication: null }), regular, 'publication_intent_not_declared');
   assert.match(publicationReasonHelp('publication_intent_not_declared', 'refuse_intent_1'), /dalan submit --publication branch \(or draft\), or with "publication": "branch" \(or "draft"\) in the assignment or the dalan_submit tool/);
@@ -310,6 +353,12 @@ try {
     fs.writeFileSync(path.join(dir, 'hosts.yml'), hosts, { mode: 0o600 });
     installFixturePublisher(grantFile, ['example-owner/other-repo']);
     await returned(makeRow('refuse_publisher_5', regular), regular, 'publisher_credential_scope');
+    // R-126: a publisher.json written for an older shape is invalid, not missing: the refusal says so and names the field.
+    const older = JSON.parse(kept); delete older.custody; delete older.permissions;
+    fs.writeFileSync(attestation, JSON.stringify(older), { mode: 0o600 });
+    const stale = await publish(makeRow('refuse_publisher_7', regular), regular);
+    assert.equal(stale.reason, 'publisher_attestation_invalid'); assert.equal(stale.decision.field, 'custody');
+    assert.match(publicationReasonHelp('publisher_attestation_invalid', 'refuse_publisher_7'), /custody, principal, credential_kind[^]*permissions/);
     fs.writeFileSync(attestation, kept, { mode: 0o600 });
     assert.ok(readPublisherCredential(grantFile)?.covers('Example-Owner/Example-Repo'), 'repository names compare case-insensitively');
     assert.match(publicationReasonHelp('publisher_credential_missing', 'refuse_publisher_1'), /publisher-gh folder beside materialize\.json/);

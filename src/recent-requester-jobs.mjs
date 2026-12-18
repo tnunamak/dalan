@@ -153,6 +153,15 @@ export function recentOwnedJobs(store,{items,limit,filter}={}) {
     "SELECT substr(head,1,min(COALESCE(NULLIF(instr(head,char(13)),0),length(head)+1),COALESCE(NULLIF(instr(head,char(10)),0),length(head)+1),COALESCE(NULLIF(instr(head,char(8232)),0),length(head)+1),COALESCE(NULLIF(instr(head,char(8233)),0),length(head)+1))-1) AS first_line FROM first_chunk"
   );
   const summary=summarySql('assignments'), pendingSummary=summarySql('policy_work_orders');
+  // The branch the requester selected for publication (M-509): frozen with an admitted job, or the pinned input's base_ref of an
+  // order not yet admitted. null: the job named none.
+  const frozenTarget=store.db.prepare("SELECT json_extract(fields,'$.base_ref') AS target FROM frozen_publication WHERE request_id=?");
+  const orderTarget=store.db.prepare("SELECT CASE WHEN count(*)=1 THEN max(json_extract(value,'$.base_ref')) END AS target FROM policy_work_orders, "+
+    "json_each(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.inputs') END) WHERE request_id=? AND json_extract(value,'$.github_repo') IS NOT NULL");
+  const targetOf=(row,statement)=>{
+    const target=(statement===summary?frozenTarget:orderTarget).get(row.request_id)?.target;
+    return typeof target==='string'?target:null;
+  };
   const seen=new Set(), owned=[], now=new Date(store.nowMs()).toISOString();
   for(const item of items) {
     if(seen.has(item.id)) continue;
@@ -171,11 +180,14 @@ export function recentOwnedJobs(store,{items,limit,filter}={}) {
   for(const {row,statement} of owned) {
     const preview=oneLine(statement.get(lineProbe,row.request_id)?.first_line);
     if(options.filter&&![row.request_id,row.status,row.worker,row.created_at,preview].some(part=>part?.toLowerCase().includes(options.filter))) continue;
-    jobs.push({...row,summary:preview});
+    jobs.push({...row,summary:preview,target_branch:targetOf(row,statement)});
     if(jobs.length===options.limit) break;
   }
   return recentResult(jobs);
 }
+
+// Only an explicit null means the job has no target branch; a row without the field, or with an empty or whitespace-only one, is not known (R-201).
+export const recentJobTargetText = job => job.target_branch === null ? 'none' : typeof job.target_branch === 'string' && job.target_branch.trim() ? job.target_branch : 'unknown';
 
 // The steward reads every receipt header itself (it cannot rely on the newest-80 window above).
 export { readReceiptHeader };

@@ -22,11 +22,11 @@ const root=fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP??os.tmpdir()
 const s=new Store(path.join(root,'bridge.db'));
 const rows=()=>JSON.stringify([s.db.prepare('SELECT count(*) n FROM assignments').get().n,s.db.prepare('SELECT * FROM job_revisions ORDER BY rowid').all().map(r=>({...r})),s.db.prepare('SELECT count(*) n FROM lifecycle_events').get().n]);
 const claim=id=>s.claim(id,'W1','local-principal',100);
-const end=(id)=>s.finish(id,claim(id).claim_id,'completed','ended','no patch');
+const end=(id,outcome='completed')=>s.finish(id,claim(id).claim_id,outcome,outcome==='blocked'?'reason: other, fixture blocked ending':'ended','no patch');
 const refused=(fn,pattern,why)=>{ const before=rows(); assert.throws(fn,pattern,why); assert.equal(rows(),before,`${why}: stored nothing`); };
 try {
   // ---- Allowed: the first replacement of an ended job with no patch.
-  submit(s,'lr_a_prior_0001','oa',{m:meta('r1','ctx:a')}); end('lr_a_prior_0001');
+  submit(s,'lr_a_prior_0001','oa',{m:meta('r1','ctx:a')}); end('lr_a_prior_0001','blocked');
   const first=submit(s,'lr_a_repl_0001','na',{m:meta('r2','ctx:a'),revises:link('lr_a_prior_0001','oa')});
   assert.equal(first.status,'queued');
   assert.equal(s.get('lr_a_prior_0001').revised_by.request_id,'lr_a_repl_0001');
@@ -48,6 +48,23 @@ try {
   pass('a cancelled replacement does not use the one replacement');
   // Clear the queue: the fair service order grants only the job that is next, and later scenarios claim their own priors.
   s.cancel('lr_a_repl_0003','withdrawn');
+
+  // ---- M-214: a T6 correction sent before the job ended does not use the one replacement.
+  submit(s,'lr_g_prior_0001','og',{m:meta('r1','ctx:g')});
+  assert.equal(submit(s,'lr_g_corr_0001','ng',{m:meta('r2','ctx:g'),revises:link('lr_g_prior_0001','og')}).status,'queued');
+  await new Promise(r=>setTimeout(r,5));
+  end('lr_g_prior_0001','blocked');
+  assert.equal(submit(s,'lr_g_repl_0001','ng',{m:meta('r3','ctx:g'),revises:link('lr_g_prior_0001','og')}).status,'queued','first post-terminal correction is the replacement');
+  refused(()=>submit(s,'lr_g_repl_0002','ng',{m:meta('r4','ctx:g'),revises:link('lr_g_prior_0001','og')}),/replacement_already_linked: lr_g_prior_0001 already has the replacement lr_g_repl_0001/,'second post-terminal replacement');
+  pass('M-214: pre-terminal correction does not count; one post-terminal replacement only');
+  s.cancel('lr_g_corr_0001','withdrawn'); s.cancel('lr_g_repl_0001','withdrawn');
+
+  // ---- M-215: a completed (read-only, no patch) job is not terminal-no-patch, so the cap does not apply.
+  submit(s,'lr_h_prior_0001','oh',{m:meta('r1','ctx:h')}); end('lr_h_prior_0001');
+  assert.equal(submit(s,'lr_h_corr_0001','nh',{m:meta('r2','ctx:h'),revises:link('lr_h_prior_0001','oh')}).status,'queued');
+  assert.equal(submit(s,'lr_h_corr_0002','nh',{m:meta('r3','ctx:h'),revises:link('lr_h_prior_0001','oh')}).status,'queued','completed prior: second correction not capped');
+  pass('M-215: completed no-patch prior is not capped (store terminalNoPatch)');
+  s.cancel('lr_h_corr_0001','withdrawn'); s.cancel('lr_h_corr_0002','withdrawn');
 
   // ---- Refused: the ended job's result carries a sealed patch. The patch stays decidable.
   submit(s,'lr_b_prior_0001','ob',{m:meta('r1','ctx:b')}); end('lr_b_prior_0001');

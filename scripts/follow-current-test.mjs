@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,6 +29,10 @@ try {
     argv: ['status', '--', '--home', "the owner's local check"] }),
   fs.realpathSync(target), 'positional --home must not prevent following current');
   assert.equal(followTarget({ ownBin, env: local, argv: ['status'] }), fs.realpathSync(otherTarget));
+  assert.equal(followTarget({ ownBin, env, argv: ['--home', home, 'status'] }), fs.realpathSync(target),
+    'explicit --home equal to the selected home still follows current');
+  assert.equal(followTarget({ ownBin, env: local, argv: [`--home=${otherHome}`, 'status'] }), fs.realpathSync(otherTarget),
+    'explicit --home equal to the default home still follows current');
 
   // The chosen pointer exists but has no entry. A healthy package in another recorded home must not be used.
   fs.unlinkSync(target);
@@ -40,9 +44,16 @@ try {
       return true;
     });
   }
-  for (const argv of [['--version'], ['--help'], ['status', '--help'], ['doctor', '--readiness'], ['service', '--help'], ['setup', '--help']]) {
+  for (const argv of [['--version'], ['--help'], ['status', '--help'], ['doctor', '--readiness'], ['--json', 'doctor'], ['service', '--help'], ['setup', '--help']]) {
     assert.equal(followTarget({ ownBin, env, argv }), null, `broken current must leave ${argv.join(' ')} usable`);
   }
+  // -v and --version identify the package only in command position; elsewhere they are ordinary arguments.
+  for (const argv of [['submit', 'job', '-v'], ['submit', '--version'], ['status', 'x', '-v']]) {
+    assert.throws(() => followTarget({ ownBin, env, argv }), { code: 'DALAN_CURRENT_UNAVAILABLE' }, `${argv.join(' ')} is not a repair command`);
+  }
+  assert.throws(() => followTarget({ ownBin, env, argv: ['nonesuch', '--help'] }), { code: 'DALAN_CURRENT_UNAVAILABLE' },
+    'a help request that does not resolve is not a repair command');
+  assert.equal(followTarget({ ownBin, env, argv: ['--home', home, '-v'] }), null, '-v after --home is still in command position');
   assert.equal(followTarget({ ownBin, env,
     argv: ['status', '--home', "the owner's local check"] }),
   null, 'explicit --home keeps the installed package');
@@ -103,6 +114,33 @@ try {
   assert.throws(() => followTarget({ ownBin, env, argv: ['status'] }), { code: 'DALAN_CURRENT_UNAVAILABLE' });
   fs.unlinkSync(path.join(home, 'current'));
   assert.equal(followTarget({ ownBin, env, argv: ['status'] }), null);
+
+  // A signal sent to the parent pid alone must reach the real CLI (R-092). Standard streams are pipes, as under a supervisor.
+  const logFile = path.join(scratch, 'child-signals.log');
+  const childEntry = path.join(scratch, 'signal-child.mjs');
+  fs.writeFileSync(childEntry, `
+    import fs from 'node:fs';
+    for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, () => { fs.appendFileSync(${JSON.stringify(logFile)}, s + '\\n'); if (s !== 'SIGHUP') process.exit(0); });
+    fs.writeFileSync(${JSON.stringify(logFile + '.ready')}, 'ready');
+    setInterval(() => {}, 1000);
+  `);
+  const parentEntry = path.join(scratch, 'signal-parent.mjs');
+  fs.writeFileSync(parentEntry, `
+    import { handOver } from ${JSON.stringify(new URL('../src/follow-current.mjs', import.meta.url).href)};
+    handOver(${JSON.stringify(childEntry)}, { argv: [], env: process.env });
+  `);
+  const waitFor = async (check, what) => { for (let i = 0; i < 200; i++) { if (check()) return; await new Promise(r => setTimeout(r, 50)); } assert.fail(what); };
+  for (const signal of ['SIGHUP', 'SIGTERM', 'SIGINT']) {
+    fs.rmSync(logFile, { force: true }); fs.rmSync(logFile + '.ready', { force: true });
+    const parent = spawn(process.execPath, [parentEntry], { stdio: 'pipe' });
+    const exited = new Promise(resolve => parent.on('exit', (code, sig) => resolve({ code, sig })));
+    await waitFor(() => fs.existsSync(logFile + '.ready'), 'child started');
+    parent.kill(signal);
+    await waitFor(() => fs.existsSync(logFile) && fs.readFileSync(logFile, 'utf8').includes(signal), `${signal} reached the child`);
+    if (signal === 'SIGHUP') { parent.kill('SIGTERM'); }
+    await exited;
+    assert.equal(fs.readFileSync(logFile, 'utf8').split('\n').filter(l => l === signal).length, 1, `${signal} is delivered to the child once`);
+  }
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }

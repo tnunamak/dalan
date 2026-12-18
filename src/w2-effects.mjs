@@ -2,11 +2,13 @@
 // One reserve() is the single atomic step both the native and the receiver caller take (v3:356). Caps, window and gates are
 // checked in the reservation transaction and a refusal is written as a typed, owner-visible disposition (v3:360, 362).
 import {createHash,randomBytes} from 'node:crypto';
-import {continuationPolicyGate} from './w2-owner-policy.mjs';
+import {continuationPolicyGate,currentOwnerPolicy} from './w2-owner-policy.mjs';
 import {verifyInstallation} from './w2-installation.mjs';
 import {inObligationTransaction,openW2EffectReconcile} from './w4-obligation-kinds.mjs';
 
-/** v3:360 (continuation) and v3:362 (attention). Default without an enabled binding is zero. */
+/** v3:360 (continuation) and v3:362 (attention). Default without an enabled binding is zero. The continuation counts are the v3:476
+ *  proposed ceiling defaults after opt-in: the owner's sealed policy sets the pools (continuationCaps), and these apply only to a
+ *  cap the policy does not name. */
 export const W2_LIMITS=Object.freeze({
   continue:Object.freeze({chain:2,binding24h:4,owner24h:8,windowMs:15*60*1000}),
   attention:Object.freeze({chain24h:2,binding24h:6,owner24h:12}),
@@ -18,6 +20,18 @@ export const W2_LIMITS=Object.freeze({
 export const W2_COST_CEILINGS=Object.freeze({
   continue:Object.freeze({chain:2,binding24h:4,owner24h:8}),
 });
+/** The continuation caps in force for an owner: each cap the owner's current sealed policy names (src/w2-owner-policy.mjs
+ *  POLICY_CAP_FIELDS), else the v3:476 default. `source` says which, per cap. */
+export function continuationCaps(db,owner) {
+  let named={};
+  try { named=currentOwnerPolicy(db,owner)?.caps??{}; } catch { named={}; }
+  const out={source:{}};
+  for(const cap of ['chain','binding24h','owner24h']) {
+    const own=Number.isSafeInteger(named[cap])&&named[cap]>=1;
+    out[cap]=own?named[cap]:W2_LIMITS.continue[cap]; out.source[cap]=own?'policy':'default';
+  }
+  return out;
+}
 /** The bridge has one owner (v3 one-owner bridge); every ledger row names it. */
 export const W2_OWNER='owner';
 export const DAY_MS=24*60*60*1000;
@@ -51,6 +65,8 @@ export const MAX_DELIVERY_ATTEMPTS=3;
 export const RETRY_BACKOFF_BASE_MS=Object.freeze({continue:5*1000,attention:0});
 export const RETRY_BACKOFF_MAX_MS=2*60*1000;
 export const ROUTE_RETRIES_PER_WINDOW=3;
+/** The typed disposition of a scheduled retry that the route's fair share refused at start time (v3:476, Amendment 5 item 2). */
+export const RETRY_ROUTE_LIMIT_HELD='inbox_only:retry_route_limit';
 /** Attention has no backoff of its own: a repeated alert is already spaced by the event that raises it. Its attempt cap and no-retry-after-unknown rules still apply. */
 export const retryBackoffMs=(attemptsMade,kind='continue')=>Math.min(RETRY_BACKOFF_MAX_MS,RETRY_BACKOFF_BASE_MS[kind]*2**Math.max(0,attemptsMade-1));
 
@@ -148,8 +164,24 @@ function upgradeEffectsTable(db) {
     if(!sql.includes('next_attempt_ms')) db.exec('ALTER TABLE w2_effects ADD COLUMN next_attempt_ms INTEGER');
     return;
   }
-  db.exec('DROP INDEX IF EXISTS w2_effects_window; DROP INDEX IF EXISTS w2_effects_root; ALTER TABLE w2_effects RENAME TO w2_effects_pre_retired');
-  db.exec(`CREATE TABLE w2_effects(
+  // Rebuild as hold/drop/create/reinsert: the new table is created under the final name w2_effects and filled from a plain
+  // holding copy, never renamed into place. Renaming the old table first would rewrite child foreign keys to the old name
+  // (M-153); renaming a new table over a dropped parent leaves the drop's deferred child-key debt standing at COMMIT inside
+  // the migration's own transaction (R-188). Re-inserting the parent rows under the child-named table pays that debt.
+  // Dropping the old parent fails while child rows reference it, so foreign keys must be off for the rebuild (SQLite
+  // 12-step procedure); that toggle is a no-op inside a transaction, where deferring is the best available.
+  const fkWasOn=Boolean(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys);
+  const ownTxn=!db.isTransaction;
+  if(db.isTransaction) db.exec('PRAGMA defer_foreign_keys=ON');
+  else if(fkWasOn) db.exec('PRAGMA foreign_keys=OFF');
+  try {
+  if(ownTxn) db.exec('BEGIN IMMEDIATE');
+  db.exec('DROP INDEX IF EXISTS w2_effects_window; DROP INDEX IF EXISTS w2_effects_root');
+  db.exec(`CREATE TABLE w2_effects_hold AS SELECT effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,
+      body_digest,root_ref,caller,installation_id,incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,
+      reserved_ms,updated_ms FROM w2_effects;
+    DROP TABLE w2_effects;
+    CREATE TABLE w2_effects(
       effect_key TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
       event_id TEXT NOT NULL, action_kind TEXT NOT NULL CHECK(action_kind IN ('continue','attention')),
       binding_id TEXT NOT NULL REFERENCES w2_bindings(binding_id), generation INTEGER NOT NULL,
@@ -163,17 +195,31 @@ function upgradeEffectsTable(db) {
     INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,installation_id,
       incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms)
       SELECT effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,installation_id,
-      incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms FROM w2_effects_pre_retired;
-    DROP TABLE w2_effects_pre_retired;`);
+      incarnation,session_id,stop_generation,cost,state,reason,ready_ms,expires_ms,reserved_ms,updated_ms FROM w2_effects_hold;
+    DROP TABLE w2_effects_hold;`);
+  if(ownTxn) db.exec('COMMIT');
+  } catch(e) { if(ownTxn&&db.isTransaction) db.exec('ROLLBACK'); throw e; }
+  finally { if(fkWasOn&&!db.isTransaction) db.exec('PRAGMA foreign_keys=ON'); }
 }
 
 const bindingIdOf=(owner,kind,route)=>'bind_'+sha(JSON.stringify([owner,kind,route])).slice(0,32);
 const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
   'eff_'+sha(JSON.stringify([owner,requestId,revision,eventId,kind,generation])).slice(0,32);
 
+/** A requester's T3 thread as a continuation binding: `t3:<thread>`. A T3 result or question starts a turn in that thread, so it
+ *  is a continuation (v3:61, 64) and takes the same reserve as a resume wake. T3 has no Dalan-paired installation: the T3 host
+ *  is reached through its own authenticated transport, so the installation gate does not apply to this route. */
+export const T3_ROUTE_PREFIX='t3:';
+export const isT3Route=route=>typeof route==='string'&&route.startsWith(T3_ROUTE_PREFIX);
+/** A thread id longer than a route name allows is named by its digest, so every thread has exactly one binding. */
+export const t3RouteOf=threadId=>{
+  const plain=T3_ROUTE_PREFIX+threadId;
+  return NAME.test(plain)?plain:`${T3_ROUTE_PREFIX}sha256:${sha(String(threadId)).slice(0,32)}`;
+};
+
 /** The reservation gates, wired to the owner policy and the paired installation (both transaction-only, both return {ok}|{ok:false,reason}).
- *  Continuation needs quiet hours/presence and a verified installation. Attention is an alert, not a start: only the
- *  quiet-hours part of the policy applies and no installation is needed. */
+ *  Continuation needs quiet hours/presence and a verified installation (a T3 thread route needs no installation: see isT3Route).
+ *  Attention is an alert, not a start: only the quiet-hours part of the policy applies and no installation is needed. */
 export const w2Gates=Object.freeze({
   check(db,{binding,installationId=null,incarnation=null,credential=null,wallNow,needCredential=true}) {
     if(binding.kind==='attention') {
@@ -182,6 +228,7 @@ export const w2Gates=Object.freeze({
     }
     const policy=continuationPolicyGate(db,{owner:binding.owner_ref,now:wallNow});
     if(!policy.ok) return {state:'held',reason:policy.reason};
+    if(isT3Route(binding.route)) return null;
     if(typeof installationId!=='string') return {state:'held',reason:'inbox_only:installation_missing'};
     const installation=verifyInstallation(db,{installationId,incarnation,credential,now:wallNow,needCredential});
     if(!installation.ok) return {state:'held',reason:`inbox_only:${installation.reason}`};
@@ -238,7 +285,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
 
   /** The caps of v3:360/362, counted from the ledger. A typed reason, or null when there is room. */
   function capRefusal({owner,kind,binding,rootRef,now,cost=0}) {
-    const limits=W2_LIMITS[kind];
+    const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
     const count=(where,args)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
       .get(owner,kind,...args).n;
     const since=now-DAY_MS;
@@ -247,7 +294,8 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       if(count('binding_id=? AND reserved_ms>?',[binding.binding_id,since])>=limits.binding24h) return 'inbox_only:budget_exhausted:binding';
       if(count('reserved_ms>?',[since])>=limits.owner24h) return 'inbox_only:budget_exhausted:owner';
       // Summed worst-case cost, over the same scopes. The effect itself is not in a counting state yet, so it is added here.
-      const ceilings=costCeilings.continue;
+      // The default ceilings are the count caps times the unit cost of 1, so they follow the owner's caps.
+      const ceilings=costCeilings===W2_COST_CEILINGS?limits:costCeilings.continue;
       const spent=(where,args)=>db.prepare(`SELECT COALESCE(SUM(cost),0) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND ${where}`)
         .get(owner,kind,...args).n;
       if(spent('root_ref=?',[rootRef])+cost>ceilings.chain) return 'inbox_only:budget_exhausted:cost_chain';
@@ -390,17 +438,31 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
 
   /** reserved -> sending, durable before the first invocation, with the attempt recorded first (a crash between the two over-counts,
    *  never under-counts). False when not reserved, past the window (then retired), out of attempts or before the next attempt time. */
-  function markSending(effectKey,{fence}={}) {
+  function markSending(effectKey,options) { return startSending(effectKey,options).ok; }
+  /** markSending with its cause: {ok:true}, or {ok:false,reason} where reason is the typed refusal (window_expired, retry_route_limit, ...). */
+  function startSending(effectKey,{fence}={}) {
     const now=clock(), refusal=sendRefusal(effectKey,now,{fence});
     if(refusal==='window_expired') {
       db.prepare("UPDATE w2_effects SET state='retired',reason='inbox_only:window_expired',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey);
     }
-    if(refusal) return false;
+    if(refusal) return {ok:false,reason:refusal};
     const current=row(effectKey), n=attemptsOf(current)+1;
+    // M-083: scheduling checked the route share before any of these retries had started, so recheck started
+    // retries (n>=2) at start time; otherwise four retries scheduled together all start inside the window.
+    if(n>=2) {
+      const since=now-(current.action_kind==='continue'?W2_LIMITS.continue.windowMs:ATTENTION_WINDOW_MS);
+      const routeRetries=db.prepare('SELECT count(*) n FROM w2_attempts WHERE binding_id=? AND n>=2 AND started_ms>?').get(current.binding_id,since).n;
+      if(routeRetries>=ROUTE_RETRIES_PER_WINDOW) {
+        // R-075: this start is definitely refused before any host call. Record that as the authoritative typed disposition: the row
+        // leaves `reserved`, so it stops counting against the turn and cost budgets and no longer shows as a pending send.
+        db.prepare("UPDATE w2_effects SET state='held',reason=?,next_attempt_ms=NULL,updated_ms=? WHERE effect_key=? AND state='reserved'").run(RETRY_ROUTE_LIMIT_HELD,now,effectKey);
+        return {ok:false,reason:'retry_route_limit'};
+      }
+    }
     db.prepare('INSERT INTO w2_attempts(effect_key,n,binding_id,started_ms) VALUES(?,?,?,?)').run(effectKey,n,current.binding_id,now);
     const moved=db.prepare("UPDATE w2_effects SET state='sending',next_attempt_ms=NULL,updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey).changes===1;
     if(!moved) db.prepare('DELETE FROM w2_attempts WHERE effect_key=? AND n=?').run(effectKey,n);
-    return moved;
+    return moved?{ok:true}:{ok:false,reason:'not_reserved'};
   }
 
   /** v3:468: try an effect again after a definite pre-accept refusal (rejected_before_accept), never after unknown acceptance. The
@@ -481,7 +543,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     const since=now-DAY_MS;
     const out={};
     for(const kind of ['continue','attention']) {
-      const limits=W2_LIMITS[kind];
+      const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
       const used=db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).get(owner,kind,since).n;
       const ownerLimit=limits.owner24h, bindingLimit=limits.binding24h;
       const bindings=db.prepare('SELECT * FROM w2_bindings WHERE owner_ref=? AND kind=? ORDER BY route').all(owner,kind).map(b=>{
@@ -489,7 +551,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
         return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,bindingLimit-n)};
       });
       out[kind]={owner_24h:{used,limit:ownerLimit,remaining:Math.max(0,ownerLimit-used)},binding_limit_24h:bindingLimit,
-        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:limits.windowMs/60000}:{chain_limit_24h:limits.chain24h}),bindings};
+        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h}),bindings};
     }
     out.recent=db.prepare(`SELECT e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
       JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.owner_ref=? ORDER BY e.updated_ms DESC,e.rowid DESC LIMIT 20`).all(owner)
@@ -497,5 +559,5 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     return out;
   }
 
-  return {bind,reserve,markSending,sendRefusal,retry,transition,startRead,status,retireExpired,get:row};
+  return {bind,reserve,markSending,startSending,sendRefusal,retry,transition,startRead,status,retireExpired,get:row};
 }

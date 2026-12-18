@@ -13,13 +13,74 @@ export function readPublicationTarget(gh, { repo, branch }) {
   const identity = api(`repos/${repo}`, '.visibility + " " + (.id|tostring) + " " + (.owner.id|tostring)', 'read repository visibility and identity');
   const [visibility, repoId, ownerId, ...extra] = identity.split(/\s+/);
   // The rules that would apply to this exact branch name, from every ruleset that reaches it. The branch need not exist yet.
-  const rules = api(`repos/${repo}/rules/branches/${branch}`, 'length', 'read branch rules for the publication namespace');
+  let rules, branchState;
+  try {
+    rules = api(`repos/${repo}/rules/branches/${branch}`, 'length', 'read branch rules for the publication namespace');
+  } catch {
+    return { problem: { code: 'namespace_unavailable', detail: 'GitHub could not certify rules for ' + branch } };
+  }
+  const notFound = error => /\bHTTP 404\b|\(404\)/i.test(String(error?.message ?? error));
+  try {
+    branchState = api(`repos/${repo}/branches/${branch}`, 'if .protected == true then "true" elif .protected == false then "false" else "invalid" end', 'read publication branch protection status');
+  } catch (error) {
+    if (!notFound(error)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub could not certify branch protection for ' + branch } };
+    branchState = 'absent';
+  }
+  if (!['true','false','absent'].includes(branchState)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub gave no readable protected field for ' + branch } };
+  // R-122: publication protection is certified from the two reads above only -- the rulesets that reach this exact
+  // branch name (readable before the branch exists) and the branch endpoint's own protected flag. Classic protection
+  // reads need admin read, which the publisher token (contents and pull requests only) does not have, so they are not
+  // attempted: an unreadable classic pattern (say `dalan/**` on a branch that does not exist yet) is not certified
+  // here and must not be reported as read; the push itself remains the backstop for that case. Failing closed on
+  // the admin-gated classic reads would refuse every publication, which R-122 rules out.
   const login = api('user', '.login', 'read the publisher login');
   if (!VISIBILITIES.has(visibility)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not say whether ' + repo + ' is public or private' } };
   if (!/^[1-9]\d{0,17}$/.test(repoId ?? '') || !/^[1-9]\d{0,17}$/.test(ownerId ?? '') || extra.length) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not give the numeric IDs of ' + repo + ' and its owner' } };
   if (!/^\d{1,6}$/.test(rules)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not answer the branch rules for ' + branch } };
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$/.test(login)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not name the publisher login' } };
-  return { visibility, rules: Number(rules), login, repo_id: Number(repoId), owner_id: Number(ownerId) };
+  // An absent branch has no readable classic-protection answer: record that unavailable state (null /
+  // 'unavailable') instead of attesting the namespace unprotected. R-122 still certifies from the rulesets
+  // read above, with the push as backstop for a classic pattern that only bites on creation.
+  return { visibility, rules: Number(rules), classic_protection: branchState === 'absent' ? null : branchState === 'true',
+    protection_sources: { rulesets: 'read', branch: branchState, classic: branchState === 'absent' ? 'unavailable' : 'read' }, login, repo_id: Number(repoId), owner_id: Number(ownerId) };
+}
+
+// GitHub's branch name pattern: `*` stops at a slash, `**` does not, `?` is one character that is not a slash, and
+// `[...]` is one character from a set or range (`[a-z]`, `[abc]`), negated with a leading `!` (`[!x]`). A negated
+// class does not match a slash either, like `?`; a slash listed in a positive class still matches itself. A `[`
+// with no closing `]` is a literal, and a reversed range reads as its literal characters, so no pattern throws.
+export function patternMatches(pattern, branch) {
+  const text = String(pattern);
+  const literal = ch => ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  const member = ch => ch.replace(/[\\\]^[-]/g, '\\$&');
+  let source = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '*') { source += text[i + 1] === '*' ? (i++, '.*') : '[^/]*'; continue; }
+    if (ch === '?') { source += '[^/]'; continue; }
+    if (ch === '[') {
+      let end = i + 1;
+      const negated = text[end] === '!';
+      if (negated) end++;
+      if (text[end] === ']') end++;
+      while (end < text.length && text[end] !== ']') end++;
+      if (end < text.length) {
+        const body = text.slice(i + (negated ? 2 : 1), end);
+        let cls = '';
+        for (let k = 0; k < body.length; k++) {
+          if (body[k + 1] === '-' && k + 2 < body.length) {
+            cls += body[k] <= body[k + 2] ? member(body[k]) + '-' + member(body[k + 2]) : member(body[k]) + '\\-' + member(body[k + 2]);
+            k += 2;
+          } else cls += member(body[k]);
+        }
+        source += '[' + (negated ? '^' : '') + cls + (negated ? '/' : '') + ']';
+        i = end;
+        continue;
+      }
+    }
+    source += literal(ch);
+  }
+  return new RegExp('^' + source + '$').test(branch);
 }
 
 // The first read is the baseline. A later read must match it. Returns null when the target is as it was and writable, else the cause.
@@ -29,6 +90,12 @@ export function judgeTarget(read, { baseline = null, principal }) {
     return { code: 'publisher_identity_mismatch', detail: 'gh is signed in as ' + read.login + ', but the publisher attestation names ' + principal };
   }
   if (read.rules > 0) return { code: 'protected_namespace', detail: read.rules + ' branch rule' + (read.rules === 1 ? '' : 's') + ' apply to the dalan/ branch namespace' };
+  if (read.classic_protection) return { code: 'protected_namespace', detail: 'classic branch protection applies to the dalan/ branch namespace' };
+  // Only the recorded absent-branch state may proceed without a classic-protection answer (R-122 create-once);
+  // any other missing classic answer is unavailable, never attested as unprotected.
+  if (read.classic_protection !== false && read.protection_sources?.branch !== 'absent') {
+    return { code: 'namespace_unavailable', detail: 'classic branch protection for the dalan/ branch namespace could not be certified' };
+  }
   // The repository is the one first read, by the forge's own IDs: a rename keeps them, a repository deleted and created again does not.
   if (baseline && (read.repo_id !== baseline.repo_id || read.owner_id !== baseline.owner_id)) {
     return { code: 'repository_identity_changed', detail: 'the repository or its owner is not the one first read (GitHub ID ' + baseline.repo_id + ' under owner ' + baseline.owner_id + ' became ' + read.repo_id + ' under ' + read.owner_id + ')' };

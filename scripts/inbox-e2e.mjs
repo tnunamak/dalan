@@ -52,6 +52,12 @@ import { startAdapter } from './acp-client.mjs';
   assert.equal(lookup('already-decided'),undefined);
   assert.equal(lookup('consumed-and-decided'),undefined);
   assert.equal(projected.hidden_older,2,'existing never-notified/older results still count against the window');
+  const withStream=buildInbox(states,'owner fixture',{
+    cutoff:Date.parse(at),streamIds:new Set(['older-notice']),
+  });
+  assert.equal(lookup('older-notice'),undefined);
+  assert.ok(withStream.items.some(item=>item.request_id==='older-notice'),'an old stream row is listed before the page is acknowledged');
+  assert.equal(withStream.hidden_older,1,'the remaining old receipt still follows the age window');
   assert.equal(projected.delivered_t3,3,'legacy aggregate still includes old and decided transport-only rows');
   assert.deepEqual(projected.unknown,['unavailable-owner-state']);
   assert.match(formatInbox(projected),/notice-only .*notice delivered; result read not observed/);
@@ -140,7 +146,7 @@ try {
     const recent=since=>new Promise((resolve,reject)=>{const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:'/owner-inbox/recent?since='+since,method:'GET',headers:{'x-operator-key':key}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end();});
     const inWindow=await recent(Date.now()-3600000); assert.equal(inWindow.status,200);
     for(const id of [a.request_id,b.request_id,foreign.request_id]) assert.ok(inWindow.body.ids.includes(id),'a result finished in the window is named');
-    assert.deepEqual((await recent(Date.now()+3600000)).body,{ids:[],more:false},'nothing changed after a future time');
+    assert.deepEqual((await recent(Date.now()+3600000)).body,{ids:[],more:false,more_questions:false},'nothing changed after a future time');
     // The owner stream route pages and acknowledges per installation: an unpaired installation, and a receipt for another one, are refused.
     const stream=(method,path,body)=>new Promise((resolve,reject)=>{const bytes=body?JSON.stringify(body):'';const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path,method,headers:{'x-operator-key':key,'content-type':'application/json','content-length':Buffer.byteLength(bytes)}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end(bytes);});
     const pageReply=await stream('GET','/owner-inbox'); assert.equal(pageReply.status,200);

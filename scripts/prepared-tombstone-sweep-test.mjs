@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 // The stores resolve under HOME, so the fixture HOME is set before any bridge module loads.
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'prepared-tombstone-test-')));
@@ -122,4 +122,45 @@ test('a store that fails its safety check is reported as a cleanup error, not sk
   const reported = result.logs.find(entry => entry.kind === 'prepared_tombstone_error' && entry.prepared_store === base);
   assert.ok(reported, JSON.stringify(result.logs));
   assert.match(reported.reason, /dependencies_invalid: unsafe cache/);
+});
+
+test('an invalid DALAN_PREPARED_BYTE_CAP logs and falls back to the default instead of disabling pruning', () => {
+  const errors = [];
+  const realError = console.error;
+  console.error = (...args) => errors.push(args.join(' '));
+  try {
+    for (const bad of ['20G', '0', '-1', '1.5', '', 'Infinity']) {
+      assert.equal(bridgePreparedRetentionOptions({ DALAN_PREPARED_BYTE_CAP: bad }).capBytes, 20 * 2 ** 30, bad);
+    }
+    assert.equal(errors.length, 6);
+    assert.match(errors[0], /DALAN_PREPARED_BYTE_CAP/);
+    assert.equal(bridgePreparedRetentionOptions({ DALAN_PREPARED_BYTE_CAP: '12345' }).capBytes, 12345);
+    assert.equal(bridgePreparedRetentionOptions({}).capBytes, 20 * 2 ** 30);
+    assert.equal(errors.length, 6, 'valid and unset caps do not log');
+  } finally { console.error = realError; }
+});
+
+test('attribution past 64 repositories caps to the oldest markers and stays prunable; the limit refuses instead of throwing', () => {
+  const base = fs.mkdtempSync(path.join(root, 'bridge-retention-over-limit-'));
+  const key = 'a'.repeat(64) + '/' + 'b'.repeat(64);
+  const dir = path.join(base, key), tree = path.join(dir, 'node_modules');
+  fs.mkdirSync(tree, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(dir, 'metadata.json'), '{}\n', { mode: 0o400 });
+  const marker = repo => path.join(dir, '.bridge-repository-' + createHash('sha256').update(repo).digest('hex'));
+  const repos = Array.from({ length: 64 }, (_, i) => `local/repo-${i}`);
+  for (const repo of repos) assert.ok(rememberBridgePreparation(tree, repo), repo);
+  // Deterministic marker ages: repo-1 oldest ... repo-63 newest.
+  const epoch = Date.now() / 1000 - 10000;
+  repos.slice(1).forEach((repo, i) => fs.utimesSync(marker(repo), epoch + i, epoch + i));
+  assert.equal(rememberBridgePreparation(tree, 'local/one-too-many'), null, 'typed refusal at the limit, not a throw');
+  // Simulate the concurrent race: two more markers land past the limit, older than the rest.
+  for (const [repo, age] of [['local/extra-1', epoch - 2], ['local/extra-2', epoch - 1]]) {
+    fs.writeFileSync(marker(repo), JSON.stringify({ repo }), { mode: 0o600 });
+    fs.utimesSync(marker(repo), age, age);
+  }
+  const pass = pruneBridgePreparedStore({ bases: [base], capBytes: 2 ** 30, keep: 1, now: Date.now(), mayEvict: () => false });
+  assert.equal(pass.unattributed_entries, 0, 'over-limit entry is attributed, not unprunable forever');
+  assert.ok(pass.live_bytes > 0);
+  assert.ok(rememberBridgePreparation(tree, 'local/extra-1'), 'oldest markers are kept in the capped attribution');
+  assert.equal(rememberBridgePreparation(tree, 'local/repo-63'), null, 'newest markers fall off the 64 cap');
 });

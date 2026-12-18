@@ -6,7 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {Store} from '../src/store.mjs';
-import {REQUESTER_ROUTES as ENTRY_ROUTES} from '../src/requester-route.mjs';
+import {REQUESTER_ROUTES as ENTRY_ROUTES, resolveRequesterRoute} from '../src/requester-route.mjs';
+import {ownerToken} from '../src/owner-capability.mjs';
+import {parsePrompt, attemptId} from '../src/acp-bridge.mjs';
 import {callerRouteFor, callerRouteOfJob} from '../qualification/caller-route.mjs';
 import {REQUESTER_ROUTES, loadRouteRecords} from '../qualification/route-records.mjs';
 import {createSuccessorGate} from '../src/successor-gate.mjs';
@@ -30,6 +32,19 @@ for (const entry of ENTRY_ROUTES) {
   assert.ok(caller === null || REQUESTER_ROUTES.includes(caller), `${entry} maps to a route-record caller`);
 }
 pass('caller route table: entry route and target worker give a route-record caller or none');
+
+// Keyed ACP roots: parsePrompt keeps a [dot-decision:<id>] root as the request id (any [-\w]{8,128}, e.g. a uuid),
+// and the facade derives the owner token for that id, so the bridge must label it t3_child, attempts included.
+{
+  const secret = 'caller-route-test-secret-0123456789abcdef';
+  const keyed = parsePrompt('[dot-decision:123e4567-e89b-12d3-a456-426614174000]\nDo the thing');
+  assert.equal(keyed.requestRoot, '123e4567-e89b-12d3-a456-426614174000');
+  for (const id of [keyed.requestRoot, attemptId(keyed.requestRoot, 2), parsePrompt('Do the thing').requestRoot]) {
+    assert.equal(resolveRequesterRoute({body: {assignment: {request_id: id}, owner_token: ownerToken(secret, id)}, secret}), 't3_child', `${id} with its derived token is t3_child`);
+    assert.equal(resolveRequesterRoute({body: {assignment: {request_id: id}, owner_token: ownerToken(secret, 'some-other-id')}, secret}), 'unlabelled', `${id} with a foreign token is unlabelled`);
+  }
+  pass('keyed ACP roots: a derived owner token labels the job t3_child, a foreign token does not');
+}
 
 // The store read and the gate: a job is offered a successor only through its own recorded entry route.
 const store = new Store(path.join(dir, 'bridge.db'), {now: () => Date.parse('2026-12-15T18:00:00Z'), capacity: 4, resumeIdleMs: 0});

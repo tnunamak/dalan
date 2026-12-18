@@ -57,10 +57,23 @@ export function pruneNodeStore(options = {}) {
     try { fs.renameSync(item.entry, path.join(base, `.pruned-${randomUUID()}`)); result.renamed.push(item.entry); } catch { result.kept.push(item.entry); }
   });
   // An empty lock directory may belong to a preparation that is still fetching (it creates the directory first and publishes last), so
-  // only one that has stayed empty for a day is removed.
+  // only one that has stayed empty for a day is removed. Age alone is not enough: the directory may predate the preparation (a leftover
+  // from an earlier attempt, its mtime untouched by the publisher's recursive mkdir), so while any live `.stage-*` sits in the store a
+  // preparation may be about to publish into one of these directories, and removing it would fail that publish with ENOENT. A stage
+  // does not name its lock, so every empty lock directory waits for a pass with no live stage. A preparation can start a stage at any
+  // moment, so the stage check runs again right before each removal, and a stage that appeared after the removal gets its directory back
+  // (the publish is far later than the stage's creation, so the directory is in place before it).
+  const liveStage = () => list(base).some(name => {
+    if (!name.startsWith('.stage-')) return false;
+    try { return now - fs.lstatSync(path.join(base, name)).mtimeMs < DAY; } catch { return false; }
+  });
   for (const lockName of list(base).filter(name => !name.startsWith('.'))) {
     const dir = path.join(base, lockName);
-    try { if (now - fs.lstatSync(dir).mtimeMs >= DAY) fs.rmdirSync(dir); } catch { /* not empty or gone */ }
+    try {
+      if (now - fs.lstatSync(dir).mtimeMs < DAY || liveStage()) continue;
+      fs.rmdirSync(dir);
+    } catch { continue; /* not empty or gone */ }
+    if (liveStage()) { try { fs.mkdirSync(dir, { mode: 0o700 }); } catch { /* recreated by the preparation */ } }
   }
   const swept = sweepStoreTombstones(base, { now });
   result.deleted.push(...swept.deleted);

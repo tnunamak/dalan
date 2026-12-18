@@ -16,6 +16,7 @@ import { readJournal, readRouteSetting, writeJournal } from '../src/route-settin
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
 import { defaultPath } from '../src/paths.mjs';
+import { markTestHuman } from '../src/human-confirmation.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
@@ -50,7 +51,7 @@ async function legacyInstall() {
   const origin = `https://legacy-${counter}.route.invalid`;
   const host = new URL(origin).host;
   const env = { PATH: process.env.PATH, HOME: home, DALAN_AUTH_MODE: 'builtin', DALAN_GOZAR_SERVICE: '1', DALAN_PORT: String(port) };
-  const run = (...args) => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo, timeout: 30_000 }, (error, stdout, stderr) => error ? reject(new Error(`${args.join(' ')}: ${stderr || stdout}`)) : resolve(stdout)));
+  const run = (...args) => { markTestHuman(home); return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: env, cwd: repo, timeout: 30_000 }, (error, stdout, stderr) => error ? reject(new Error(`${args.join(' ')}: ${stderr || stdout}`)) : resolve(stdout))); };
   await run('init', '--worker', 'hosted', '--public-url', origin);
   const configDir = defaultPath(home, '.config/dot-bridge');
   const log = path.join(home, 'server.log');

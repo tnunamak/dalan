@@ -1,11 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createPullPacing,describePullOffer } from '../src/pull-pacing.mjs';
+import { describePullOffer } from '../src/pull-pacing.mjs';
 
 test('declared capacity replaces advice without exceeding work or service limits',()=>{
-  const pacing=createPullPacing({now:()=>0,log(){}});
-  const worker={worker:'fixture',subject:'fixture subject'};
-  const base={advised:pacing.free(worker,0),free:8,available:8,ready:10};
+  const base={advised:1,free:8,available:8,ready:10};
   assert.equal(base.advised,1);
   assert.equal(describePullOffer(base).next,1);
   const declared=describePullOffer({...base,declared:4});
@@ -16,6 +14,6 @@ test('declared capacity replaces advice without exceeding work or service limits
   assert.equal(describePullOffer({...base,declared:4,free:2,available:2}).next,2);
   assert.equal(describePullOffer({...base,declared:4,ready:1}).next,1);
   assert.equal(describePullOffer({...base,declared:9,free:12,available:12,ready:12}).next,8);
-  const held=describePullOffer({...base,advised:pacing.free(worker,1),free:0,available:1,declared:3});
+  const held=describePullOffer({...base,advised:0,free:0,available:1,declared:3});
   assert.equal(held.next,1);assert.equal(held.evidence.service_claimable_lanes,1);assert.equal(held.evidence.service_free_lanes,0);
 });

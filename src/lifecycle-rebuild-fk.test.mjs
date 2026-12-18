@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {test} from 'node:test';
+import {addControlColumns} from './lifecycle.mjs';
+
+test('M-153 lifecycle rebuild leaves child foreign keys naming lifecycle_events',()=>{
+  const db=new DatabaseSync(':memory:');
+  db.exec(`PRAGMA foreign_keys=ON;
+    CREATE TABLE lifecycle_events (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, claim_id TEXT, epoch INTEGER,
+      type TEXT NOT NULL CHECK(type IN ('queued','claimed')), at TEXT NOT NULL, actor TEXT NOT NULL,
+      source TEXT NOT NULL CHECK(source IN ('live','backfill')), reason TEXT, worker TEXT NOT NULL DEFAULT 'unknown');
+    CREATE INDEX lifecycle_events_request ON lifecycle_events(request_id,id);
+    INSERT INTO lifecycle_events(id,request_id,type,at,actor,source) VALUES(10,'r1','queued','2026-01-01T00:00:00Z','owner','live');
+    UPDATE sqlite_sequence SET seq=20 WHERE name='lifecycle_events';
+    CREATE TABLE lifecycle_child (id INTEGER PRIMARY KEY, event_id INTEGER REFERENCES lifecycle_events(id));
+    INSERT INTO lifecycle_child VALUES(1,10);`);
+  addControlColumns(db);
+  assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys,1);
+  assert.deepEqual({...db.prepare('SELECT id,request_id,scope,outcome FROM lifecycle_events').get()},
+    {id:10,request_id:'r1',scope:null,outcome:null});
+  // No foreign key in the schema names a table that does not exist.
+  const tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r=>r.name);
+  for(const name of tables) for(const fk of db.prepare(`SELECT * FROM pragma_foreign_key_list(?)`).all(name))
+    assert.ok(tables.includes(fk.table),`${name} references missing table ${fk.table}`);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+  assert.equal(db.prepare("SELECT \"table\" FROM pragma_foreign_key_list('lifecycle_child')").get().table,'lifecycle_events');
+  db.exec("INSERT INTO lifecycle_child VALUES(2,10)");
+  // Widened CHECK, reattached index, and the AUTOINCREMENT high-water mark survive.
+  const next=db.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor,source) VALUES('r1','detach','2026-01-01T00:00:01Z','owner','live')").run();
+  assert.equal(Number(next.lastInsertRowid),21);
+  assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='lifecycle_events_request'").get());
+});

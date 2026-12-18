@@ -5,9 +5,10 @@ for any worker without an owner route-width record. Without a record, a worker t
 poll needs one poll per job. Measured on the live bridge from 12-11 to 12-14: `dot` started 554 of 1102 batch jobs, and
 muse 736 of 1249, from the second or later slot of one poll.
 
-Lead ruling (12-14): each hosted worker's route width equals its job limit. `dot` declares `finish_handoff.max_jobs` 8.
-muse declares no `max_jobs`; its job limit is the lane cap (`worker_lane_capacity` 8 in limits.json), which is the cap
-the bridge enforces for a route width (`Store.workerClaimLimit`).
+Lead ruling (12-14): each hosted worker's route width equals its job limit, bounded by its declared `max_jobs` where
+it declares one. `dot` declares `finish_handoff.max_jobs` 8. muse declares no `max_jobs`, so its cap is the job limit
+the bridge enforces for a route width (`Store.workerClaimLimit`): its `worker_max_claims` entry in limits.json if one
+is set, otherwise `max_claimed_outer_assignments`. `worker_lane_capacity` is not that cap and does not bound a width.
 
 Target release: 0.9.82. The 0.9.81 release suite with `DALAN_W1_LIVE=1` was red (run 49417147804), so 0.9.81 ships
 with W1 off and no route-width record is written until this runbook runs on 0.9.82.

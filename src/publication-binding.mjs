@@ -6,6 +6,11 @@ import { createHash } from 'node:crypto';
 // A branch name the pull request can target: one name, no path tricks, no trailing slash or .lock.
 export const validPrBase = name => typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}$/.test(name) && !name.includes('..') && !name.endsWith('/') && !name.endsWith('.lock');
 
+// A branch a person can name as a target: validPrBase plus what git refuses or reads differently (HEAD, a refs/ path, an empty
+// part, a part that starts with a period, a trailing period). namedBranch in requester-defaults excludes HEAD and refs/ too.
+export const plainBranchName = name => validPrBase(name) && name !== 'HEAD' && !name.startsWith('refs/') && !name.endsWith('.') &&
+  name.split('/').every(part => part !== '' && !part.startsWith('.') && !part.endsWith('.') && !part.endsWith('.lock'));
+
 // What the owner may choose per repository for a base that moved (v3:479, v3:595). Frozen with the job at admission.
 export const BASE_ADVANCE = Object.freeze(['allow_same_ref', 'archive_only', 'refuse']);
 // The value v3:595 offers as the default for a new job when the owner chose nothing. A job admitted before the value was frozen has
@@ -47,18 +52,34 @@ export function buildPublicationBinding({ repo, baseRef, baseOid, target, policy
     qualification: { state: qualification?.state ?? 'not_run', receipt_id: qualification?.receipt_id ?? null },
     publisher: { principal: publisher.attestation.principal, credential_id: publisher.attestation.credential_id },
     audience: { visibility: target.visibility },
+    ...(target.protection_sources ? { protection_sources: { ...target.protection_sources } } : {}),
     outgoing: { head_digest: outgoingDigest },
     scan: { rules_version: PUBLICATION_SCAN_RULES_VERSION, epoch: scanEpoch },
   };
 }
 // What must still be true when the same publication is reserved again (the draft after the branch, or a run after a crash): the
 // forge instance, both repositories and their owners by ID (a rename keeps them, a deleted and recreated repository does not), the
-// base ref and commit, the policy revision, the base_advance mode and the publisher principal. Returns the names that differ.
+// base ref and commit, the policy revision, the base_advance mode, the publisher principal (not its credential: rotating the
+// credential under the same principal is not a change of publisher, W3-10), the audience
+// visibility and the qualification state and receipt (v3:593: recheck visibility/protection and qualification at every effect). Branch
+// evidence is stored as provenance for the first read, not compared for branch availability: the exact ref can go from absent
+// to created. judgeTarget in src/publication-target.mjs still refuses protection on every effect.
+// Returns the names that differ.
 export function bindingMismatch(stored, fresh) {
   const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
   return [
     ['forge', stored.forge, fresh.forge], ['base', stored.base, fresh.base], ['head', stored.head, fresh.head],
     ['policy_revision', stored.policy_revision, fresh.policy_revision], ['base_advance', stored.base_advance, fresh.base_advance],
     ['publisher', stored.publisher?.principal?.toLowerCase(), fresh.publisher?.principal?.toLowerCase()],
+    ['audience.visibility', stored.audience?.visibility, fresh.audience?.visibility],
+    ['qualification.state', stored.qualification?.state, fresh.qualification?.state],
+    ['qualification.receipt_id', stored.qualification?.receipt_id, fresh.qualification?.receipt_id],
   ].filter(([, a, b]) => !same(a, b)).map(([name]) => name);
+}
+
+// The pull request base of a publication (W3-11, M-048, M-509): the owner's --base, else the branch the requester named, else the owner's
+// binding frozen at admission, else the steward's current default. Never the repository's default branch.
+export function publicationBase({prBase=null,frozen=null,defaultPrBase=null}={}) {
+  const valid=value=>typeof value==='string'&&validPrBase(value)?value:null;
+  return valid(prBase)??valid(frozen?.pr_base)??valid(frozen?.owner_pr_base)??valid(defaultPrBase);
 }

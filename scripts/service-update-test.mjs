@@ -7,7 +7,11 @@ import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { probeCandidate } from '../src/service-update-runtime.mjs';
-import { updateService, serviceStatus, recoverService, replaceTree, LIVE_PROBE_TIMEOUT_MS } from '../src/service-update.mjs';
+import { updateService, serviceStatus, recoverService, snapshotMarker, replaceTree, LIVE_PROBE_TIMEOUT_MS, switchHealthWindow, MAX_SWITCH_HEALTH_WINDOW_MS, HEALTH_PROBE_ATTEMPT_TIMEOUT_MS } from '../src/service-update.mjs';
+import * as updateModule from '../src/service-update.mjs';
+import { updateWindowOpen } from '../src/service-update-gate.mjs';
+import { readServiceReadiness, formatServiceReadiness } from '../src/service-readiness.mjs';
+import { serviceRestartCommand } from '../src/service.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-update-test-'));
 const release = { name: '@tnunamak/dalan', version: '0.7.0', dist: { integrity: 'sha512-test' } };
@@ -65,7 +69,7 @@ function interruptedSwitch(f, { config = 'present', receiptCommitted = false } =
   const oldReceipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   const txDir = path.join(f.home, 'update-backup'), snapshot = path.join(txDir, 'snapshot');
   fs.mkdirSync(snapshot, { recursive: true }); fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
-  fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify({ complete: true, roots: { '.config': true, '.local': false } }));
+  fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': false })));
   if (receiptCommitted) fs.writeFileSync(receiptFile, JSON.stringify({ ...oldReceipt, repo: candidate, version: '0.7.0' }), { mode: 0o600 });
   if (config === 'missing') fs.rmSync(path.join(f.home, '.config'), { recursive: true, force: true });
   if (config === 'partial') {
@@ -682,4 +686,229 @@ test('a visible but non-durable commit has its own outcome', async t => {
   assert.equal(serviceStatus({home:f.home}).last_result.outcome,'commit_uncertain');
   assert.equal(serviceStatus({home:f.home}).version,release.version);
   assert(fs.existsSync(path.join(f.home,'update-backup','snapshot')));
+});
+
+// fw-deploy-2 M-332: the staged catalog-change path removes old versions through the same seam as a commit.
+test('a staged catalog change prunes versions through the pruneVersions seam', async () => {
+  const calls=[];
+  const f=fixture({pruneVersions:(...args)=>{calls.push(args);}});
+  f.seams.probeCandidate=async()=>({version:'0.7.0',catalogs:{codex:[{name:'pong',inputSchema:{type:'object'}}]}});
+  const r=await updateService({home:f.home},f.seams);
+  assert.equal(r.outcome,'connector_refresh_required');
+  assert.deepEqual(calls,[[fs.realpathSync(f.home),'0.6.0','0.7.0',f.repo]]);
+});
+
+// fw-deploy-2 M-023: the updater keeps its own deadline below the daily timer's limit, so the limit never falls after the switch.
+const drainingFixture=()=>{
+  const f=fixture();
+  const probe=f.seams.probeService;
+  f.seams.probeService=async(home,receipt,options)=>({...await probe(home,receipt,options),restart_drain:true});
+  f.seams.sealServiceRestart=async()=>{f.events.push('sealed');};
+  return f;
+};
+test('an update with too little time left stops before it seals, stops or switches anything', async () => {
+  assert.equal(typeof updateModule.UPDATE_DEADLINE_MS,'number','the updater has its own deadline');
+  const f=drainingFixture();
+  let t=1_000_000; f.seams.now=()=>t;
+  f.seams.rehearseMigration=async()=>{t+=updateModule.UPDATE_DEADLINE_MS-60_000;return null;};
+  await assert.rejects(updateService({home:f.home},f.seams),/not enough time/);
+  assert.deepEqual(f.events,['install'],'no seal, stop or restart');
+  assert.equal(fs.realpathSync(path.join(f.home,'current')),f.repo);
+  assert.equal(fs.existsSync(path.join(f.home,'update-transaction.json')),false);
+  const status=serviceStatus({home:f.home});
+  assert.equal(status.last_result.outcome,'update_deadline_reached');
+  assert.match(status.last_result.message,/nothing was changed/i);
+  assert.equal(status.failed_release,null,'a lack of time does not mark the release as failed');
+});
+test('a snapshot that eats the time left goes back to the old release instead of switching', async () => {
+  assert.equal(typeof updateModule.UPDATE_DEADLINE_MS,'number','the updater has its own deadline');
+  const f=drainingFixture();
+  let t=1_000_000; const start=t; f.seams.now=()=>t;
+  const control=f.seams.controlService;
+  // The stop returns at once; the snapshot copy that follows is what takes the time. Model it as the clock moving on during the stop.
+  f.seams.controlService=async(receipt,action)=>{ if(action==='stop'&&!f.events.includes('stop')) t=start+updateModule.UPDATE_DEADLINE_MS-1000; return control(receipt,action); };
+  await assert.rejects(updateService({home:f.home},f.seams),/not enough time/);
+  assert.deepEqual(f.events,['install','sealed','stop','stop','daemon-reload','restart']);
+  assert.equal(fs.realpathSync(path.join(f.home,'current')),f.repo,'the old release stays selected');
+  assert.equal(fs.existsSync(path.join(f.home,'update-transaction.json')),false);
+  const status=serviceStatus({home:f.home});
+  assert.equal(status.last_result.outcome,'update_deadline_reached');
+  assert.equal(status.failed_release,null);
+});
+
+// fw-deploy-2 M-023 and M-162: a journal whose updater died (lock free) makes the server hand itself to recovery; a live updater's journal does not.
+test('a pending update whose updater died is handed to recovery, and a live one is not', () => {
+  const seen=[];
+  const onAbandoned=(home,phase)=>seen.push(phase);
+  const f=fixture(); interruptedSwitch(f);
+  assert.equal(updateWindowOpen(f.home,{onAbandoned}),true);
+  assert.deepEqual(seen,['switched'],'a switched journal with a free update lock is recovered');
+  const live=fixture(); interruptedSwitch(live);
+  const release=acquireUpdateLock(live.home);
+  try { assert.equal(updateWindowOpen(live.home,{onAbandoned}),true); } finally { release(); }
+  assert.deepEqual(seen,['switched'],'an updater that holds the lock is left alone');
+  const sealed=fixture(); interruptedSwitch(sealed);
+  const marker=path.join(sealed.home,'update-transaction.json');
+  fs.writeFileSync(marker,JSON.stringify({...JSON.parse(fs.readFileSync(marker,'utf8')),phase:'prepared'}),{mode:0o600});
+  assert.equal(updateWindowOpen(sealed.home,{onAbandoned}),false);
+  assert.deepEqual(seen,['switched','prepared'],'a prepared journal left after a drain is recovered too');
+  const bare=fixture();
+  fs.writeFileSync(path.join(bare.home,'update-transaction.json'),JSON.stringify({home:bare.home,phase:'switched'}),{mode:0o600});
+  assert.equal(updateWindowOpen(bare.home,{onAbandoned}),true);
+  assert.deepEqual(seen,['switched','prepared'],'a journal recovery cannot act on stays held');
+});
+test('a recovery that already failed for this journal is not handed over again, so a persistent refusal is a held bridge and not a restart loop', () => {
+  const seen=[]; let clock=1_000_000;
+  const opts={onAbandoned:(home,phase)=>seen.push(phase),now:()=>clock};
+  const f=fixture(); interruptedSwitch(f);
+  assert.equal(updateWindowOpen(f.home,opts),true);
+  assert.deepEqual(seen,['switched']);
+  // The server starts again (a new process, so the probe clock is long past); recovery did not remove the journal.
+  for (let start=0; start<3; start++) { clock+=60_000; assert.equal(updateWindowOpen(f.home,opts),true); }
+  assert.deepEqual(seen,['switched'],'the same journal is handed over once');
+  // A journal the updater writes again is a new transaction.
+  const marker=path.join(f.home,'update-transaction.json');
+  const journal=JSON.parse(fs.readFileSync(marker,'utf8'));
+  fs.writeFileSync(marker,JSON.stringify({...journal,phase:'prepared'}),{mode:0o600});
+  fs.utimesSync(marker,new Date(clock+1000),new Date(clock+1000));
+  clock+=60_000; updateWindowOpen(f.home,opts);
+  assert.deepEqual(seen,['switched','prepared']);
+  // A recovery that completes removes the folder that holds the record.
+  const g=fixture(); interruptedSwitch(g);
+  updateWindowOpen(g.home,opts); assert.equal(recoverService({home:g.home}).outcome,'recovered');
+  assert.equal(fs.existsSync(path.join(g.home,'update-backup')),false);
+});
+test('by default the server exits with an error so its service manager restarts it through recovery', () => {
+  const f=fixture(); interruptedSwitch(f);
+  const gate=new URL('../src/service-update-gate.mjs',import.meta.url).href;
+  const run=spawnSync(process.execPath,['--input-type=module','-e',`const {updateWindowOpen}=await import(${JSON.stringify(gate)}); updateWindowOpen(${JSON.stringify(f.home)}); console.log('still running');`],{encoding:'utf8',timeout:20000});
+  assert.equal(run.status,75,run.stdout+run.stderr);
+  assert.doesNotMatch(run.stdout,/still running/);
+  assert.match(run.stderr,/dalan service recover/);
+});
+
+// fw-deploy-2 M-163: status and readiness name a pending update journal and kept copies, with what to do.
+test('service status and readiness report a pending update and kept copies with the remedy', () => {
+  const clean=fixture();
+  const none=serviceStatus({home:clean.home});
+  assert.equal(none.pending_update,null); assert.deepEqual(none.kept_updates,[]);
+  assert.equal(Object.hasOwn(readServiceReadiness(fs.realpathSync(clean.home)),'pending_update'),false);
+  const f=fixture(); interruptedSwitch(f);
+  let status=serviceStatus({home:f.home});
+  assert.equal(status.pending_update?.phase,'switched');
+  assert.equal(status.pending_update.updater_running,false);
+  assert.equal(typeof status.pending_update.age_s,'number');
+  assert.match(status.pending_update.remedy,/systemctl --user restart dalan-unit\.service/);
+  const release=acquireUpdateLock(f.home);
+  try { status=serviceStatus({home:f.home}); } finally { release(); }
+  assert.equal(status.pending_update.updater_running,true);
+  assert.match(status.pending_update.remedy,/running/);
+  const kept=path.join(f.home,'update-backup.kept-20261214T213045-4242');
+  fs.mkdirSync(path.join(kept,'update-backup','snapshot'),{recursive:true});
+  status=serviceStatus({home:f.home});
+  assert.deepEqual(status.kept_updates.map(entry=>entry.path),[kept]);
+  assert.match(status.kept_updates[0].remedy,/dalan service update[\s\S]*--archive/);
+  const ready=readServiceReadiness(fs.realpathSync(f.home));
+  assert.equal(ready.pending_update?.phase,'switched');
+  assert.deepEqual(ready.kept_updates?.map(entry=>entry.path),[kept]);
+  assert.match(formatServiceReadiness(ready),/update[\s\S]*stopped part way|pending update/i);
+});
+
+// fw-deploy-2 M-276: a receipt that names its home through a link still belongs to that home in every reader.
+test('a receipt that records its home through a link is read as that home', () => {
+  const f=fixture();
+  const home=fs.realpathSync(f.home);
+  const link=path.join(tmp,`link-${Math.random().toString(16).slice(2)}`);
+  fs.symlinkSync(home,link);
+  const file=path.join(home,'.config','dot-bridge','service-install.json');
+  fs.writeFileSync(file,JSON.stringify({...JSON.parse(fs.readFileSync(file,'utf8')),home:link}),{mode:0o600});
+  assert.equal(serviceStatus({home}).version,'0.6.0','update already accepts it');
+  assert.notEqual(readServiceReadiness(home).reason,'installer-record-unusable');
+  assert.equal(serviceRestartCommand(home,{platform:'linux'}),'systemctl --user restart dalan-unit.service');
+});
+test('an update 0.9.89 left half done is recovered by this release (its snapshot marker has no version or entries)', () => {
+  const legacy = f => fs.writeFileSync(path.join(f.home, 'update-backup', 'snapshot', '.snapshot-complete.json'), JSON.stringify({ complete: true, roots: { '.config': true, '.local': false } }));
+  const f = fixture(); interruptedSwitch(f); legacy(f);
+  fs.writeFileSync(path.join(f.home, '.config', 'dot-bridge', 'junk'), 'candidate state');
+  assert.deepEqual(recoverService({ home: f.home }), { outcome: 'recovered' });
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo));
+  assert.equal(fs.existsSync(path.join(f.home, '.config', 'dot-bridge', 'junk')), false);
+  assert.equal(fs.existsSync(path.join(f.home, 'update-transaction.json')), false);
+  // A legacy marker whose roots disagree with the copy is still refused, and a current-format marker still needs its entries.
+  const bad = fixture(); interruptedSwitch(bad);
+  fs.writeFileSync(path.join(bad.home, 'update-backup', 'snapshot', '.snapshot-complete.json'), JSON.stringify({ complete: true, roots: { '.config': true, '.local': true } }));
+  assert.throws(() => recoverService({ home: bad.home }), /incomplete for \.local/);
+  const half = fixture(); interruptedSwitch(half);
+  fs.writeFileSync(path.join(half.home, 'update-backup', 'snapshot', '.snapshot-complete.json'), JSON.stringify({ complete: true, version: 1, roots: { '.config': true, '.local': false } }));
+  assert.throws(() => recoverService({ home: half.home }), /integrity manifest/);
+});
+test('a switched journal without its complete saved copy stays held instead of restarting into a refusal', () => {
+  const seen=[];
+  const f=fixture(); interruptedSwitch(f);
+  fs.rmSync(path.join(f.home,'update-backup','snapshot','.snapshot-complete.json'));
+  assert.equal(updateWindowOpen(f.home,{onAbandoned:(home,phase)=>seen.push(phase)}),true);
+  assert.deepEqual(seen,[]);
+});
+
+test('health window is capped at 270s and probe attempts may exceed 1s (M-205, M-235)', async () => {
+  assert.equal(switchHealthWindow(30_000, { migration_ms: 120_030 }), MAX_SWITCH_HEALTH_WINDOW_MS);
+  assert.equal(switchHealthWindow(60_000, { migration_ms: 120_000 }), MAX_SWITCH_HEALTH_WINDOW_MS);
+  assert.equal(switchHealthWindow(30_000, { migration_ms: 10_000 }), 50_000);
+  assert.ok(HEALTH_PROBE_ATTEMPT_TIMEOUT_MS > 1500);
+  const f = fixture();
+  const healthy = f.seams.probeService;
+  f.seams.probeService = async (home, receipt, options) => {
+    // A candidate answering in 1.5s: only an attempt allowed over 1s can ever see it healthy.
+    if (receipt.repo.includes('/0.7.0/') && !(options?.timeout > 1000)) throw new Error('probe aborted at 1s');
+    return healthy(home, receipt, options);
+  };
+  assert.equal((await updateService({ home: f.home, yes: true }, { ...f.seams, healthTimeoutMs: 5000 })).outcome, 'updated');
+});
+
+test('rewriteUnit preserves ExecStart arguments after server.mjs (M-275)', async () => {
+  const f = fixture();
+  const unitFile = path.join(f.home, 'units', 'dalan-unit.service');
+  fs.writeFileSync(unitFile, `WorkingDirectory=${f.repo}\nExecStart=${process.execPath} ${f.repo}/src/server.mjs --inspect=9230\n`, { mode: 0o600 });
+  assert.equal((await updateService({ home: f.home, yes: true }, f.seams)).outcome, 'updated');
+  const unit = fs.readFileSync(unitFile, 'utf8');
+  assert.ok(unit.includes(`ExecStart=${process.execPath} ${path.join(f.home, 'current')}/src/server.mjs --inspect=9230`), unit);
+});
+
+test('a refusal first seen by restoreFiles closes as forward repair, not rollback_failed', async () => {
+  const f = fixture();
+  let restarts = 0;
+  f.seams.controlService = async (_receipt, action) => { f.events.push(action); if (action === 'restart' && ++restarts === 1) throw new Error('candidate restart failed'); };
+  const journal = path.join(f.home, 'update-transaction.json');
+  const rename = fs.renameSync;
+  let corrupted = false;
+  fs.renameSync = function(source, destination) {
+    const result = rename.call(fs, source, destination);
+    // The fence journal naming the old release is written after the last refusal check and before restoreFiles:
+    // making the live database unreadable there is the race restoreFiles itself then refuses on.
+    if (!corrupted && destination === journal) {
+      try {
+        const tx = JSON.parse(fs.readFileSync(destination, 'utf8'));
+        if (tx.phase === 'switched' && tx.fence_release === '0.6.0') {
+          corrupted = true;
+          const db = path.join(f.home, '.local', 'share', 'dot-bridge', 'bridge.db');
+          fs.mkdirSync(path.dirname(db), { recursive: true });
+          fs.writeFileSync(db, 'not a database');
+        }
+      } catch { /* not a journal write */ }
+    }
+    return result;
+  };
+  let error;
+  try { await updateService({ home: f.home, yes: true }, f.seams); } catch (e) { error = e; } finally { fs.renameSync = rename; }
+  assert.equal(corrupted, true);
+  assert.equal(error?.updateOutcome, 'rollback_unverified');
+  assert.ok(error.kept && fs.existsSync(path.join(error.kept, 'update-backup', 'snapshot', '.snapshot-complete.json')));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(error.kept, 'update-transaction.json'), 'utf8')).fence_release, '0.7.0');
+  assert.equal(fs.existsSync(journal), false);
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(path.join(f.home, 'versions', '0.7.0', 'node_modules', '@tnunamak', 'dalan')));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, '.config', 'dot-bridge', 'service-install.json'), 'utf8')).version, '0.7.0');
+  assert.equal(f.events.at(-1), 'restart');
+  const status = serviceStatus({ home: f.home });
+  assert.equal(status.last_result.outcome, 'rollback_unverified');
+  assert.equal(status.last_result.kept, error.kept);
 });

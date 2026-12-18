@@ -1,14 +1,15 @@
 // Independent SQLite connections in worker threads. Start together, or hold the first write lock before starting rivals.
+// Pass nowMs when the fixture runs on a fixed clock.
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { once } from 'node:events';
 import { Store } from '../src/store.mjs';
 
-export async function competingWrites(file, operations, { firstHoldsLock = false, busyTimeoutMs = 5000 } = {}) {
+export async function competingWrites(file, operations, { firstHoldsLock = false, busyTimeoutMs = 5000, nowMs = null } = {}) {
   if (!Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0) throw new Error('invalid test writer busy timeout');
   const workers = [], results = [];
   try {
     for (const operation of operations) {
-      const worker = new Worker(new URL(import.meta.url), { workerData: { file, operation, busyTimeoutMs } });
+      const worker = new Worker(new URL(import.meta.url), { workerData: { file, operation, busyTimeoutMs, nowMs } });
       workers.push(worker);
       await once(worker, 'message'); // each connection is ready before the start barrier
       results.push(new Promise((resolve, reject) => {
@@ -29,7 +30,9 @@ export async function competingWrites(file, operations, { firstHoldsLock = false
 }
 
 if (!isMainThread) {
-  const store = new Store(workerData.file), op = workerData.operation;
+  // nowMs pins the worker's clock to the fixture's. A worker on the real clock opens a store whose fixture deadlines are already
+  // overdue, so the recovery gate (M-465) holds its intake before the race starts.
+  const store = new Store(workerData.file, workerData.nowMs === null ? undefined : { now: () => workerData.nowMs }), op = workerData.operation;
   store.db.exec(`PRAGMA busy_timeout=${workerData.busyTimeoutMs}`);
   if (op.holdMs) {
     const transaction = store.transaction.bind(store);

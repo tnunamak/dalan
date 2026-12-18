@@ -35,14 +35,8 @@ export function recordPublication(grantFile, { request_id, repo, patch_sha256, b
   fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha, ...(Number.isSafeInteger(generation) ? { generation } : {}), ...(['public', 'private', 'internal'].includes(visibility) ? { visibility } : {}), ...(base_moved ? { base_moved, ...(stale === true ? { stale: true } : {}) } : {}) }) + '\n', { mode: 0o600 });
 }
 
-// Which publication of this job and sealed patch a head is: the generation of the record that already holds this head, else one more
-// than the newest. A republication on a moved base is a new commit, so it gets a new generation and a new branch name; the same head
-// asked for again keeps its name.
-export function nextGeneration(grantFile, { request_id, repo, patch_sha256 }, head_sha) {
-  const rows = readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)).filter(row => row?.request_id === request_id && row.patch_sha256 === patch_sha256
-    && String(row.repo).toLowerCase() === repo.toLowerCase() && Number.isSafeInteger(row.generation) && row.generation >= 1);
-  return rows.find(row => row.head_sha === head_sha)?.generation ?? Math.max(0, ...rows.map(row => row.generation)) + 1;
-}
+// M-140: the generation of a publication is the ledger's (publication-operations.mjs), never counted from this log; a record here only
+// repeats the generation the ledger gave.
 
 // The newest record for this job and, when known, this exact repository and sealed patch. A record for another patch is not this result.
 export function readPublication(grantFile, requestId, { repo = null, patchSha256 = null } = {}) {
@@ -100,7 +94,7 @@ export function headObservation(publication, readHead, now = Date.now()) {
   return current === publication.head_sha ? { state: 'current', ...base, current } : { state: 'stale', ...base, current };
 }
 
-const PASSED = new Set(['success']), SKIPPED = new Set(['neutral', 'skipped']);
+const PASSED = new Set(['success']), SKIPPED = new Set(['neutral', 'skipped', 'stale']);
 // The forge's answer for one commit. Only entries that name this exact SHA count; everything else is ignored, never reused.
 export function forgeVerdict({ checkRuns, status }, { publication, now = Date.now() }) {
   const headSha = publication.head_sha;
@@ -112,12 +106,14 @@ export function forgeVerdict({ checkRuns, status }, { publication, now = Date.no
     ...statuses.map(row => ({ name: text(row?.context), kind: 'status', conclusion: text(row?.state, 40), url: githubUrl(row?.target_url),
       state: row?.state === 'success' ? 'passed' : row?.state === 'pending' ? 'pending' : 'failed' })),
   ];
-  const incomplete = Number.isSafeInteger(checkRuns?.total_count) && checkRuns.total_count > (checkRuns.check_runs?.length ?? 0);
+  const incompleteRuns = Number.isSafeInteger(checkRuns?.total_count) && checkRuns.total_count > (checkRuns.check_runs?.length ?? 0);
+  const incompleteStatuses = status?.sha === headSha && Number.isSafeInteger(status?.total_count) && status.total_count > statuses.length;
+  const incomplete = incompleteRuns || incompleteStatuses;
   const has = state => checks.some(check => check.state === state);
   const state = has('failed') ? 'failed' : incomplete ? null : has('pending') ? 'pending' : has('passed') ? 'passed' : null;
   const base = { head_sha: headSha, pr_url: publication.pr_url, repo: publication.repo, observed_at: new Date(now).toISOString() };
   if (state) return { entry: { label: 'forge_ci', state, by: `${publication.repo} CI on ${headSha.slice(0, 12)} (${publication.pr_url})`, ...base, checks } };
-  if (incomplete) return { reason: 'forge_ci_unreadable', detail: `more than ${checkRuns.check_runs?.length ?? 0} check runs; Dalan read only the first page`, ...base };
+  if (incomplete) return { reason: 'forge_ci_unreadable', detail: incompleteRuns ? `more than ${checkRuns.check_runs?.length ?? 0} check runs; Dalan read only the first page` : `more than ${statuses.length} statuses; Dalan read only the first page`, ...base };
   const age = now - Date.parse(publication.at);
   // Nothing has reported yet on a fresh draft: CI may not have started. Say pending, not "no CI".
   if (!checks.length && Number.isFinite(age) && age >= 0 && age < FORGE_START_GRACE_MS)
@@ -146,12 +142,27 @@ const FIXES = {
   no_check_for_changed_paths: ['No owner check covers the changed files; add one for {repo} (dalan checks enable {repo} --check CHECK --argv JSON).', publish],
   check_not_allowlisted: ['The check is not allowed on the owner host; allow it with dalan checks enable {repo}.', publish],
   inputs_withheld: ['The worker\'s checkout lacked files withheld as sensitive, so its check could not test the change; the owner\'s check or the repository\'s CI checks the sealed result.', publish],
-  host_busy: ['The owner host was busy; dalan get {id} later shows a result if the check runs.', publish],
+  host_busy: ['The owner host was busy, so the owner check did not run for this result. Resubmit, or publish for forge CI.', publish],
+  companion_declaration_missing: ['The owner check for {repo} names a companion declaration that is not in the job\'s base commit, so no setup or command ran. Commit the declaration at the approved path, or update the check\'s companion entry in checks.json, then resubmit.', publish],
+  companion_digest_mismatch: ['The companion declaration in the job\'s base commit differs from the digest the owner approved, so no setup or command ran. If the change is expected, approve the new digest in the check\'s companion entry for {repo} in checks.json, then resubmit.', publish],
+  // R-094: one entry for both moments: at submit (no check plan was frozen) and on the owner host (the check did not run).
+  owner_verification_config_unavailable: ['The owner\'s checks.json could not be read, when this job was submitted (so no check plan was frozen for it) or by the owner host (so the owner check did not run). Make the file readable (owner-only, mode 0600) and valid for {repo}, then resubmit.', publish],
+  setup_cancelled: ['The owner check\'s setup was stopped before it finished, so the check did not run for this result; this is not a test failure. Resubmit, or publish for forge CI.', publish],
+  sensitive_policy_unavailable: ['The owner host could not read your sensitive-paths policy, so the owner check did not run. Restore a valid mode-0600 submission policy, then resubmit.', publish],
+  verification_permission_changed: ['The owner\'s check permissions changed while the check ran, so Dalan did not use its result. If you mean the check to run, allow it with dalan checks enable {repo}, then resubmit.', publish],
+  verification_permission_unavailable: ['Dalan could not read the owner\'s check permissions when the check finished, so it did not use its result. Fix checks.json and the host check allowlist for {repo}, then resubmit.', publish],
+  no_tests_ran: ['The check exited 0 but ran no tests, so it did not check the change; this is not a test failure. Make the owner check for {repo} in checks.json run the tests, then resubmit.', publish],
+  evidence_below_minimum: ['The check ran and did not fail, but the owner plan requires observed test cases and this version of Dalan cannot observe them yet. To accept this check, lower the minimum to attested exit in the verification_plan for {repo}.', publish],
   check_still_running: ['A host check was still running when the worker finished, so its result is not part of this report.', publish],
   ...Object.fromEntries(['host_execution_not_admitted', 'verification_install_unsupported', 'verification_definition_changed', 'host_execution_input_mismatch',
     'host_immutable_snapshot_unavailable', 'host_stop_unverified', 'host_execution_unavailable', 'candidate_changed', 'required_checks_not_run',
     'bridge_check_missing', 'candidate_not_recorded', 'candidate_identity_not_recorded', 'verification_interrupted', 'verification_interrupted_unconfirmed',
-    'verification_materialization_interrupted', 'verification_materialization_not_scheduled', 'verification_materialization_unavailable', 'verification_not_settled', 'verification_session_lost', 'verification_lease_expired_repeatedly'].map(reason => [reason, hostCouldNotRun(reason)])),
+    'verification_materialization_interrupted', 'verification_materialization_not_scheduled', 'verification_materialization_unavailable', 'verification_not_settled', 'verification_session_lost', 'verification_lease_expired_repeatedly',
+    'owner_requirements_invalid', 'verifier_unavailable', 'candidate_digest_unavailable'].map(reason => [reason, hostCouldNotRun(reason)])),
+  // The sealed patch could not be turned into a tree to check (v3 Amendment 3 item 4): nothing ran, and it is not a test failure.
+  patch_does_not_apply: ['The sealed patch does not apply to the job\'s base commit, so the owner check had no changed tree to run on; this is not a test failure. Read the report with dalan get {id}.', publish],
+  ...Object.fromEntries(['candidate_materialization_failed', 'sealed_patch_unavailable', 'sealed_patch_invalid', 'candidate_root_not_private', 'candidate_checkout_unavailable',
+    'candidate_base_unavailable', 'candidate_tree_unavailable'].map(reason => [reason, ['Dalan could not build the changed tree from the sealed patch (' + reason + '), so the owner check did not run for this result; this is not a test failure. Read the report with dalan get {id}.', publish]])),
   not_published: [publish],
   forge_ci_none: ['The repository\'s CI ran no check on the published commit; add a workflow that runs on pull_request, or use owner host checks.', hostPlan],
   forge_ci_unreadable: ['Dalan could not read the forge\'s checks; check gh auth status --hostname github.com, then dalan get {id}.'],
@@ -199,7 +210,7 @@ function bridgeEntry(verification) {
   const pending = verification.state === 'not_run' && verification.reason === 'verification_pending';
   if (!['passed', 'failed'].includes(verification.state) && !pending) return null;
   const plan = verification.plan?.id ? ` (plan ${verification.plan.id} v${verification.plan.version})` : '';
-  return { label: 'bridge_verified', state: pending ? 'pending' : verification.state, by: 'owner host checks' + plan,
+  return { label: pending ? 'bridge_pending' : 'bridge_verified', state: pending ? 'pending' : verification.state, by: 'owner host checks' + plan,
     checks: (verification.checks ?? []).map(check => ({ name: check.check_id, state: check.state, ...(check.reason ? { reason: check.reason } : {}) })) };
 }
 // What the worker said it ran. Data from the worker, labelled so, never the answer to "was it checked".
@@ -219,7 +230,9 @@ export function verificationEvidence(job, { forge = null, repo = jobRepo(job), p
   const verification = job?.report?.delegated_result?.verification ?? null;
   // The published head is always the verified candidate (a moved base is never rebased), so the bridge's verdict is this head's.
   const evidence = [bridgeEntry(verification), forge?.entry ?? null, workerEntry(job)].filter(Boolean);
-  const decisive = evidence.find(entry => entry.label === 'bridge_verified') ?? evidence.find(entry => entry.label === 'forge_ci');
+  const decisive = evidence.find(entry => entry.label === 'bridge_verified')
+    ?? evidence.find(entry => entry.label === 'forge_ci')
+    ?? evidence.find(entry => entry.label === 'bridge_pending');
   if (decisive) return { label: decisive.label, state: decisive.state, by: decisive.by, evidence };
   const reasons = [];
   if (!jobPatchSha256(job)) reasons.push('no_change_to_check');

@@ -1,7 +1,7 @@
 // Apply a worker build patch to a checkout, or observe a matching tree. Used by `dalan apply` and by the ACP
 // adapter's read-only check. Nothing here talks to the bridge.
 import { spawnSync } from 'node:child_process';
-import { publisherGhEnv, publisherCommitIdentity, publisherGitEnv, publisherRemote, readPublisherCredential } from './publisher-credential.mjs';
+import { publisherAttestationProblem, publisherGhEnv, publisherCommitIdentity, publisherGitEnv, publisherRemote, readPublisherCredential } from './publisher-credential.mjs';
 import { gitEnv } from './git-env.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, redactSinkText } from './redaction.mjs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -12,12 +12,12 @@ import { workGrantProblem } from './publication-authority.mjs';
 import { adviceFor } from './requester-advice.mjs';
 import { writableScope, patchEditedFiles } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
-import { PUBLICATION_LOG, nextGeneration, recordPublication } from './forge-verification.mjs';
+import { PUBLICATION_LOG, recordPublication } from './forge-verification.mjs';
 import { publicationOperationId } from './publication-operations.mjs';
 import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
-import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, buildPublicationBinding, grantRevision, sameRevision, validPrBase } from './publication-binding.mjs';
+import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, buildPublicationBinding, grantRevision, publicationBase, sameRevision, validPrBase } from './publication-binding.mjs';
 export { BASE_ADVANCE, validPrBase };
 
 // What Dalan itself established at publication, by its closed reason codes only. The forge's CI on this draft is a separate check.
@@ -49,6 +49,7 @@ const git = (dir, args, input, env, encoding = 'utf8', timeout) => spawnSync((en
   ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env, timeout, killSignal: timeout ? 'SIGKILL' : undefined });
 
 const MAX_MATERIALIZE_PATCH_BYTES = 64 * 1024 * 1024;
+const MAX_PUBLICATION_GENERATION_SCAN = 1024;
 const materializeName = '[A-Za-z0-9][A-Za-z0-9_.-]*';
 const materializeRepo = new RegExp('^' + materializeName + '/' + materializeName + '$');
 const materializeEntry = new RegExp('^(?:org:' + materializeName + '|repo:' + materializeName + '/' + materializeName + ')$');
@@ -132,6 +133,7 @@ const reasonHelp = {
   publication_not_requested: ['the requester asked for the patch only, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
   draft_not_requested: ['the requester asked for a branch only, not a draft pull request', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
   publisher_credential_missing: ['the owner has no dedicated publisher login installed in single custody, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner installs the publisher login in the publisher-gh folder beside materialize.json with GH_CONFIG_DIR=<that folder> gh auth login --insecure-storage --with-token < TOKEN_FILE (folder 0700, hosts.yml 0600 holding the token) and records it in publisher.json'],
+  publisher_attestation_invalid: ['publisher.json does not hold every field this version requires (the decision names the first field that fails), so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner corrects publisher.json: schema, service, custody, principal, credential_kind, credential_id, generation, repositories, permissions and reserved_namespace are required, commit_email is optional, and nothing else is allowed'],
   publisher_credential_scope: ['the dedicated publisher login does not cover this repository, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; to publish here, the owner adds the repository to the publisher token and to the repositories in publisher.json'],
   route_unqualified: ['the GitHub publication route has no qualification record that allows it, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR, or ask the owner to record the route in qualification/publication-routes/github-create-once.json'],
   protected_namespace: ['a branch rule protects the dalan/ branch namespace in this repository, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR, or ask the repository admin to exempt dalan/** from the rule and the publisher login from it, then publish again'],
@@ -139,6 +141,10 @@ const reasonHelp = {
   visibility_changed: ['the repository changed between public and private while Dalan was publishing, so the next write was not made', id => 'check who can see the repository now; if you still mean to publish, run dalan materialize ' + id + ' --dir DIR again'],
   publisher_identity_mismatch: ['the login the publisher folder is signed in as is not the account named in publisher.json, so nothing was pushed', id => 'sign the publisher folder in as the account publisher.json names, or correct publisher.json; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   ledger_missing: ['no publication record is available, so nothing was pushed (the record is mandatory before any write)', id => 'publish through dalan materialize ' + id + ' --dir DIR on a running bridge, or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
+  publication_binding_unavailable: ['no base branch is named for this job, and Dalan never targets the repository\'s default branch on its own, so nothing was pushed', id => 'CLI override: dalan materialize ' + id + ' --dir DIR --base BRANCH; dalan_publish (MCP) has no base option and uses the base_ref frozen at submit; for a steward run the owner sets pr_base in steward.json; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
+  earlier_publication_differs: ['an earlier publication of this job holds another commit on the same base, so no second branch was started and nothing was pushed', id => 'to publish a separate branch anyway, run dalan materialize ' + id + ' --dir DIR --new-operation; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
+  earlier_publication_unresolved: ['an earlier publication of this job is still running, ended without a confirmed result, or ended in a conflict, so a later selection was not started and nothing was pushed', id => 'read it with dalan publication show ' + id + '~N (N is the generation the refusal names); settle an unconfirmed one with dalan publication resolve ' + id + '~N accept_observed|proved_nonapplication|abandon_with_tombstone --reason TEXT; then run dalan materialize ' + id + ' --dir DIR --new-operation for a separate branch'],
+  earlier_publication_scan_exceeded: ['this job already has more earlier publication generations than one materialize run may scan, so the next free generation was not looked for and nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   base_moved_archive_only: ['the branch moved after the worker made this change and this repository\'s base_advance is archive_only, which never opens a draft', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only, or set base_advance to allow_same_ref'],
 };
 // One line: the meaning and the fix for a closed reason code, or '' for a code with no entry.
@@ -147,6 +153,13 @@ export function publicationReasonHelp(reason, requestId, dir = 'DIR') {
   return row ? row[0] + '. Fix: ' + row[1](requestId).replace(/\bDIR\b/g, () => dir) : '';
 }
 
+// R-205: --new-operation only does something when it starts a separate publication (generation 2 or later). Every other outcome, a refusal,
+// a preview or a first publication, says so instead of silently ignoring the flag. Returns null when the flag was not asked for or took effect.
+export function newOperationNote(requested, result) {
+  if (!requested) return null;
+  const started = Boolean(result?.published || result?.pr_url) && Number(result?.generation) > 1;
+  return started ? null : '--new-operation had no effect: no separate publication was started (nothing earlier to publish beside, or nothing was published)';
+}
 
 export const shellWord = text => /^[\w@%+=:,./-]+$/.test(text) ? text : "'" + text.replaceAll("'", "'\\''") + "'";
 const prerequisiteError = (code, message, fix, refusal = code) => refusedBeforeWrite(Object.assign(new Error(code + ': ' + message), { local_code: code, fix: [fix] }), refusal);
@@ -264,7 +277,10 @@ export function w4DisclosureGate(got,{inputRepo,destinations}) {
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export const OWNER_BRANCH_ONLY_NOTE='owner chose branch-only; the requester asked for a draft';
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, fetchBase=false, quietFetch=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null}) {
+  dryRun=false, approve=false, standingOnly=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null, fetchBase=undefined, quietFetch=undefined}) {
+  // R-006: these two options were removed when the base fetch moved into Dalan's private repository (it always fetches there and never writes the
+  // checkout's FETCH_HEAD). A caller that still passes one must hear that it does nothing, not have it silently ignored.
+  if(fetchBase!==undefined||quietFetch!==undefined) throw new TypeError('materialize: fetchBase and quietFetch are no longer options; the base is always fetched into the private repository and the checkout is left alone');
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
   if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   if(defaultPrBase!==null&&!validPrBase(defaultPrBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
@@ -353,7 +369,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(couldWrite && !publicationRouteQualified(repo,{recordFile:routeRecordFile}).qualified) return refused(result,decision,'route_unqualified');
   // v3:571, Amendment 8: every publication write uses the one dedicated publisher login, never the shared gh login or an ssh key.
   const publisher=couldWrite?readPublisherCredential(grantFile):null;
-  if(couldWrite && !publisher) return refused(result,decision,'publisher_credential_missing');
+  if(couldWrite && !publisher) {
+    // A publisher.json that is there but fails (an older shape, a missing field) is a different fix from one that was never installed.
+    const field=publisherAttestationProblem(grantFile);
+    return field?refused(result,decision,'publisher_attestation_invalid',{field}):refused(result,decision,'publisher_credential_missing');
+  }
   if(couldWrite && !publisher.covers(repo)) return refused(result,decision,'publisher_credential_scope');
   // The label and the disclosure-present refusal are judged here; the destinations themselves are read live in
   // materializePatch (checkout push remotes, push URL, PR base/head repository, binding repository) and gated there
@@ -381,6 +401,12 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     const inScope=got.assignment?.execution_scope?writableScope(got.assignment):null;
     const edited=inScope?patchEditedFiles(body.toString('utf8')):null,outside=inScope?result.files.filter(file=>!inScope(file,edited)):[];
     if(outside.length) return refused(result,decision,'patch_outside_scope',{outside_scope:outside});
+    // W3-11: the pull request base is the branch the requester named at submit (frozen with the job). --base (prBase) is the owner's
+    // override on the CLI only; the steward's pr_base is the default for a job that names none. M-048 (v3:577): never the repository's
+    // default branch, which can change between two runs: with no named base there is no binding, so the patch stays a patch.
+    // Judged for a preview and an unapproved decision too (R-003), so the owner sees this blocker before approving, not after.
+    const effectiveBase=publicationBase({prBase,frozen,defaultPrBase});
+    if(couldWrite && !effectiveBase) return refused(result,decision,'publication_binding_unavailable');
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       // The title is the requester's own assignment title, bounded. Worker text never reaches a title or a body.
       const title=String(got.assignment?.title ?? '').split(/\r?\n/,1)[0].trim().slice(0,120) || 'Dalan patch '+id;
@@ -404,16 +430,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       // W3-37: base_advance was frozen with the job at admission. It is read from the job and nowhere else, on every entry point;
       // a job with none (admitted before it was frozen) takes the conservative value.
       const baseAdvance=frozen?.base_advance??LEGACY_BASE_ADVANCE;
-      // W3-11: the pull request base is the branch the requester named at submit (frozen with the job). --base (prBase) is the owner's
-      // override on the CLI only; the steward's pr_base is the default for a job that names none. Last, the repository's default branch.
-      const jobBase=frozen?.pr_base!==undefined&&validPrBase(frozen.pr_base)?frozen.pr_base:null;
-      const effectiveBase=prBase??jobBase??defaultPrBase;
       // W3.3: the route is read again at the dispatch cut and must still be the one the job started on.
       const startRoute=publicationRouteReceipt(repo,{recordFile:routeRecordFile});
       Object.assign(result,await materializePatch({got,publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
-        repo,branch:decision.branch,ownerNarrowing,declaredEffect:intent,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,fetchBase,quietFetch,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
-        qualification:startRoute,
-        generationFor:head=>nextGeneration(grantFile,{request_id:id,repo,patch_sha256:art.sha256},head),budget,
+        repo,branch:decision.branch,ownerNarrowing,declaredEffect:intent,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
+        qualification:startRoute,newOperation,budget,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
@@ -659,7 +680,7 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
   return createHash('sha256').update(read.stdout).digest('hex');
 }
 
-async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, fetchBase, quietFetch=false, prBase, baseAdvance, policyRevision=null, qualification=null, generationFor, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup}) {
+async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, prBase, baseAdvance, policyRevision=null, qualification=null, newOperation=false, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   // `branch` arrives as the legacy name dalan/<request id>; the branch published is named below, once the commit it holds exists.
   const legacyBranch = branch;
@@ -826,17 +847,12 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     try { return await ledgerCall(action,payload); }
     catch(error) { warnings.push('the publication record could not take '+action+' ('+String(error.message).slice(0,120)+'); it will be read back later'); return null; }
   };
-  const haveBase=()=>budget.git(dir,['cat-file','-e',baseSha+'^{commit}']).status===0;
-  if((fetchBase||prBase) && !haveBase()) {
-    // Fetch only from the already matched push URL, even if the remote's fetch URL differs. With a named base, FETCH_HEAD (the owner's own) is not written.
-    // A caller that runs unattended (the steward) asks for `quietFetch`, as a named base does: the owner's FETCH_HEAD stays theirs.
-    try { gitCmd(dir,['fetch','--no-tags',...(prBase||quietFetch?['--no-write-fetch-head']:[]),remote,baseSha],'fetch pinned base commit',undefined,true); }
-    catch(error) { if(!prBase||error.publicationCode) throw error; }
-  }
-  // A repository that builds on a branch other than its default names it; the pinned base must already be part of that branch.
-  const targetBase = prBase ?? ghCmd(['repo','view',ghRepo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name'],'read repository default branch');
-  if(!targetBase || targetBase===branch) throw new Error('materialize cannot target the default branch for a push');
-  gitCmd(dir,['check-ref-format','refs/heads/'+targetBase],prBase?'verify pull request base branch':'verify repository default branch');
+  // M-048 (v3:577): the pull request base is the branch the job, the owner or the steward named; the pinned base must already be part of
+  // it. The repository's default branch is never read: it can change between two runs. No named base is no binding, and nothing is written.
+  if(!prBase) throw refusedBeforeWrite(Object.assign(new Error('materialize: no base branch is named for this job, and the repository\'s default branch is never used; nothing pushed'),{local_code:'publication_binding_unavailable'}),'publication_binding_unavailable');
+  const targetBase = prBase;
+  if(targetBase===branch) throw new Error('materialize cannot target its own branch for a push');
+  gitCmd(dir,['check-ref-format','refs/heads/'+targetBase],'verify pull request base branch');
   // Where the target branch is now. A base that is still its tip, or an ancestor of it, is fine; anything else is refused. The branch is
   // fetched into a private ref and read there, so the clone's FETCH_HEAD is left as the owner had it.
   // A base commit that is missing is told apart from one that is not on the branch: only the second is the job's fault.
@@ -844,16 +860,6 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
   const observeTarget=()=>{
   let targetTip=null, moved=null;
   {
-    let observe=!!prBase;
-    if(!prBase) {
-      // A repository with no such branch yet has nothing that can have moved.
-      let listed;
-      try { listed=gitCmd(prepRepo,['ls-remote','--heads',remote,'refs/heads/'+targetBase],'read the target branch',undefined,true); }
-      catch(error) { if(error.publicationCode) throw error; throw unavailable(`the ${targetBase} branch of ${ghRepo} could not be read`); }
-      // The branch is still at the job's base: nothing moved, and nothing more to read.
-      observe=listed.length>0 && listed.split(/\s+/)[0]!==baseSha;
-    }
-    if(observe) {
       if(!haveBase()) throw unavailable(`the job's base commit ${baseSha.slice(0,12)} could not be fetched from ${ghRepo}`);
       const privateRef=`refs/dalan/materialize-base/${process.pid}-${randomBytes(6).toString('hex')}`;
       let verdict, failure;
@@ -873,9 +879,8 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       catch(error) { warnings.push(`the private ref ${privateRef} could not be removed (${String(error.message).slice(0,150)}); delete it with git update-ref -d`); }
       if(failure) { if(warnings.length) failure.warnings=warnings; throw failure; }
       const withWarnings=error=>{ if(warnings.length) error.warnings=warnings; return error; };
-      if(verdict===1) throw withWarnings(Object.assign(new Error(`materialize: the job's base commit ${baseSha.slice(0,12)} is not part of the ${targetBase} branch of ${ghRepo}, so a pull request into ${targetBase} would carry unrelated history. Pin the job to a commit on ${targetBase}${prBase?', or publish without --base':', or name the branch the job was made on with --base BRANCH (pr_base in steward.json)'}`),{local_code:'base_not_on_pr_base'}));
+      if(verdict===1) throw withWarnings(Object.assign(new Error(`materialize: the job's base commit ${baseSha.slice(0,12)} is not part of the ${targetBase} branch of ${ghRepo}, so a pull request into ${targetBase} would carry unrelated history. Pin the job to a commit on ${targetBase}, or name the branch the job was made on with --base BRANCH (pr_base in steward.json)`),{local_code:'base_not_on_pr_base'}));
       if(verdict!==0) throw withWarnings(unavailable(`git could not compare the job's base commit with the ${targetBase} branch of ${ghRepo}`));
-    }
   }
   if(moved && baseAdvance==='refuse') {
     throw Object.assign(new Error(`materialize: the ${targetBase} branch of ${ghRepo} moved ${moved.commits_behind} commit${moved.commits_behind===1?'':'s'} past the job's base commit ${baseSha.slice(0,12)}, and this repository's base_advance is "refuse"; nothing was pushed`),{local_code:'base_moved_refused',base_moved:moved});
@@ -894,8 +899,16 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     const shallow=place('shallow');
     if(fs.existsSync(shallow)) fs.copyFileSync(shallow,path.join(prepRepo,'shallow'));
   }
-  // A named base needs its commit and its branch before anything is built, as before; the default branch is read once the commit is made.
-  let moved = prBase ? observeTarget() : undefined;
+  // M-019 (v3:583): a missing pinned base is fetched into this private repository, like the target branch, never inside the checkout,
+  // whose .git/config (a proxy, http.sslVerify, http.extraHeader, url rewrites) would otherwise apply to a fetch made with the publisher
+  // login. Only from the already matched push URL; its objects land in prep.git, and the checkout and its FETCH_HEAD stay the owner's.
+  const haveBase=()=>budget.git(prepRepo,['cat-file','-e',baseSha+'^{commit}'],undefined,privateEnv).status===0;
+  if(!haveBase()) {
+    try { gitCmd(prepRepo,['fetch','--no-tags','--no-write-fetch-head',remote,baseSha],'fetch pinned base commit',undefined,true); }
+    catch(error) { if(error.publicationCode) throw error; }
+  }
+  // The named base needs its commit and its branch before anything is built.
+  let moved = observeTarget();
   const worktree = path.join(temp,'checkout');
   // The receipt survives a failed removal. It names only this checkout and its linked worktree.
   fs.writeFileSync(path.join(temp,'cleanup.json'),JSON.stringify({checkout:dir,worktree}),{mode:0o600,flag:'wx'});
@@ -949,8 +962,6 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     return {preparedHead,preparedTree,outgoingDigest};
     };
     const {preparedHead,outgoingDigest}=prepare(baseSha);
-    // Only now, with the commit made and every local check passed, is the target branch read: has it moved since the job's base?
-    if(moved===undefined) moved=observeTarget();
     // A moved base keeps the original verified commit (v3:479 allow_same_ref: "It is not a rebase"). archive_only keeps it too, as a
     // branch only, recorded stale; a request that needs a draft is refused before any write rather than turned into that archive.
     let stale=false;
@@ -962,25 +973,38 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     }
     // The branch is named for what it holds: this change, on this base, as this publication of the job (publication-ref).
     const [namespace,name]=repo.toLowerCase().split('/');
-    let named, refFields, link=null, unresolved=null;
+    let named, refFields, link=null, unresolved=null, differs=null;
     const selectedEffect=draft||requireDraft?'draft':'branch';
     const fieldsFor=generation=>[namespace,'github.com',namespace,name,namespace,name,'refs/heads/'+targetBase,baseSha,id,generation,preparedHead];
     try {
-      refFields=fieldsFor(generationFor(preparedHead));
+      // M-140 (v3:571, v3:594): the generation is the ledger's, never a count in a local log that a lost write or another home resets: the
+      // first intent of a job is 1, an earlier intent that is this very intent keeps its number, and a new one takes the next free number.
+      refFields=fieldsFor(1);
       named=encodePublicationRef(refFields);
       // W3-18: a later owner selection (another --base, or branch-only for a draft) is a new intent under the next free number, linked to the
       // earlier one. An earlier intent of this job that is this very intent is adopted, so the ledger's own state rules apply and nothing is
       // minted again. A new one is made only when every earlier intent is resolved. The earlier ones are only read.
+      // M-218 (v3:609): --new-operation is the owner's explicit choice of a separate publication (after abandon_with_tombstone, say): it adopts
+      // nothing and links a new intent to the latest one. Without it, a different commit on the same base and effect is never a silent second branch.
       if(ledger&&typeof ledger.peek==='function'&&declaredEffect) {
+        // Every earlier generation, to the first absent number: a cap would mint a number that already exists (R-002). Each read is bounded by
+        // the publication budget, and generations are numbered without gaps. The scan itself is bounded, though: at most
+        // MAX_PUBLICATION_GENERATION_SCAN generations, and never more than the remaining budget can pay for at 10 ms a
+        // read (floor 32, so a nearly spent budget still scans a little). Past the bound it refuses by name before any
+        // write instead of minting a taken number or exhausting the budget on sequential reads.
+        const generationScanBound=Math.max(32,Math.min(MAX_PUBLICATION_GENERATION_SCAN,Math.floor(budget.remaining()/10)||0));
         const earlier=[];
-        for(let n=1;earlier.length<16;n++) {
+        for(let n=1;;n++) {
+          if(n>generationScanBound) throw refusedBeforeWrite(Object.assign(publicationError('ledger_refused',
+            'materialize: this job already has '+generationScanBound+' earlier publication generations, so the next free generation was not scanned for and nothing was sent'),
+            {local_code:'earlier_publication_scan_exceeded'}),'earlier_publication_scan_exceeded');
           const reply=await budget.read(signal=>ledger.peek({op_id:publicationOperationId(id,n)},{signal}));
           if(!reply?.op) break;
           earlier.push(reply.op);
         }
         if(earlier.length) {
           let adopted=null, narrowing=false, adoptedOp=null;
-          for(const op of earlier) {
+          if(!newOperation) for(const op of earlier) {
             if(op.intent_sha256!==encodePublicationRef(fieldsFor(op.generation)).sha256) continue;
             if(op.binding?.effect?.selected==='draft'&&selectedEffect==='branch') narrowing=true;
             else { adopted=op.generation; adoptedOp=op; break; }
@@ -996,22 +1020,31 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
           if(adoptedOp) gateEarlier(adoptedOp);
           if(adopted!==null) { refFields=fieldsFor(adopted); named=encodePublicationRef(refFields); }
           else {
-            const first=earlier[0];
-            const sameBase=first.intent_fields[6]==='refs/heads/'+targetBase&&first.intent_fields[7]===baseSha;
-            const reason=!sameBase?'owner_base':narrowing?'owner_narrowed':null;
-            if(reason) gateEarlier(first);
-            if(reason) {
-              // A conflict ends the lineage, and an unresolved indeterminate send may still land late: neither may be followed by a new link.
-              unresolved=earlier.find(op=>!op.terminal||op.terminal==='observed_conflict'||(op.terminal==='publication_indeterminate'&&!op.resolution))?.generation??null;
-              link={from:first.op_id,reason,declared:declaredEffect,selected:selectedEffect};
-              refFields=fieldsFor(Math.max(earlier.length+1,refFields[9]));
+            // R-001: a base change is only a base change when no earlier intent is on this base and commit: a link made after a base change
+            // (gen 1 on A, gen 2 on B) must still meet a later different commit on B as a second branch on one base.
+            const from=earlier.at(-1);
+            const sameBase=earlier.some(op=>op.intent_fields[6]==='refs/heads/'+targetBase&&op.intent_fields[7]===baseSha);
+            const reason=newOperation?'owner_new_target':!sameBase?'owner_base':narrowing?'owner_narrowed':null;
+            if(!reason) differs=earlier.findLast(op=>op.intent_fields[6]==='refs/heads/'+targetBase&&op.intent_fields[7]===baseSha).generation;
+            else {
+              gateEarlier(from);
+              // An unresolved indeterminate send may still land late, so it may not be followed by a new link. A conflict ends its lineage for
+              // good: only the owner's explicit --new-operation (a different ref, R-012) follows one; another selection is sent to that choice.
+              const stuck=earlier.filter(op=>!op.terminal||(op.terminal==='observed_conflict'&&reason!=='owner_new_target')||(op.terminal==='publication_indeterminate'&&!op.resolution));
+              unresolved=stuck.length?stuck.map(op=>({generation:op.generation,terminal:op.terminal??null})):null;
+              link={from:from.op_id,reason,declared:declaredEffect,selected:selectedEffect};
+              refFields=fieldsFor(earlier.length+1);
               named=encodePublicationRef(refFields);
             }
           }
         }
       }
     } catch(error) { if(error?.refusal) throw error; throw publicationError('selection','materialize cannot name a branch for base '+targetBase+': '+error.message,error); }
-    if(unresolved!==null) throw refusedBeforeWrite(Object.assign(publicationError('ledger_refused','materialize: an earlier publication of this job (generation '+unresolved+') is not settled, so a later selection is not started; nothing was sent'),{local_code:'earlier_publication_unresolved'}),'earlier_publication_unresolved');
+    if(differs!==null) throw refusedBeforeWrite(Object.assign(publicationError('ledger_refused','materialize: an earlier publication of this job (generation '+differs+') holds another commit on the same base, so no second branch is started; nothing was sent. To publish a separate branch anyway, run again with --new-operation'),{local_code:'earlier_publication_differs'}),'earlier_publication_differs');
+    if(unresolved!==null) {
+      const describe=({generation,terminal})=>'generation '+generation+(terminal==='observed_conflict'?' ended in a conflict, so a later selection is not started; to publish a separate branch anyway, run again with --new-operation':' is not settled, so a later selection is not started');
+      throw refusedBeforeWrite(Object.assign(publicationError('ledger_refused','materialize: an earlier publication of this job ('+unresolved.map(describe).join('; ')+'); nothing was sent'),{local_code:'earlier_publication_unresolved'}),'earlier_publication_unresolved');
+    }
     branch=named.ref.slice('refs/heads/'.length);
     ref=named.ref;
     if(ledger) { intent={request_id:id,repo,fields:refFields,binding:null,...(link?{link}:{})}; operation=publicationOperationId(id,refFields[9]); }
@@ -1054,7 +1087,13 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       if(ledger&&ownerNarrowing) await evidence('observe',{kind:'owner_consent',consent:'branch_only',declared:'draft',published:'branch',note:ownerNarrowing});
       branchState = 'push_unconfirmed';
       try { gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,preparedHead+':'+ref],'create scoped remote branch',undefined,true); }
-      catch(error) { if(ledger) await evidence('settle',{claim,outcome:'unknown'}); throw error; }
+      catch(error) {
+        if(ledger) await evidence('settle',{claim,outcome:'unknown'});
+        // A forge refusal is not a second permission check: do not retry or infer durable nonapplication from stderr.
+        if(/\bGH006:\s*Protected branch update failed\b|\bGH013:\s*Repository rule violations found\b/i.test(String(error.message)))
+          throw Object.assign(publicationError('authority','materialize: protected_namespace: GitHub refused the branch update; no retry was attempted',error),{local_code:'protected_namespace'});
+        throw error;
+      }
       branchState = 'push_succeeded';
       if(ledger) {
         await evidence('settle',{claim,outcome:'sent'});
@@ -1102,8 +1141,12 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       checkTarget('pr');
       requireCurrentScan();
       draftReadback = 'unconfirmed';
+      let draftNeverClaimed=false;
       if(ledger) {
-        const stored=(await evidence('peek',{}))?.op?.binding?.publisher?.principal;
+        const held=(await evidence('peek',{}))?.op, stored=held?.binding?.publisher?.principal;
+        // M-064 (v3:596, v3:610): a branch that exists from an earlier run, read back exactly, whose record shows no draft stage ever
+        // claimed or seen, still gets its one draft create. The ledger claim below guards against a second one.
+        draftNeverClaimed=held?.terminal===null&&held?.stage==='observed_branch'&&Array.isArray(held.observations)&&!held.observations.some(o=>o.stage==='draft');
         if(typeof stored==='string') {
           if(stored.toLowerCase()!==publisher.attestation.principal.toLowerCase()) {
             throw publicationError('attribution','the publisher principal is '+publisher.attestation.principal+', but this publication was reserved under '+stored+'; no pull request is adopted and no second one is opened');
@@ -1111,7 +1154,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
           adoptAs=stored;
         }
       }
-      if(tip) {
+      if(tip&&!draftNeverClaimed) {
         // Observation does not authorize a fresh effect. Only reconcile an already visible draft.
         pr_url=findDraft();
       } else {
@@ -1170,8 +1213,12 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       throw publicationError('identity','materialize published head changed; draft may exist, publication not verified');
     }
     budget.remaining();
-    if(ledger) await evidence('complete',{});
-    return {...(ledger?{operation}:{}),...(ownerNarrowing?{owner_narrowing:ownerNarrowing}:{}),branch,pr_url,verified_head_sha:head,visibility:target.visibility,target_base:targetBase,generation:refFields[9],...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(draftRefused?{draft_refused:draftRefused}:{}),...(warnings.length?{warnings}:{})};
+    // M-024: a record that refuses to end the publication is not silence: the result says so, and the bridge sweep ends it at its bound.
+    if(ledger) {
+      const completed=await evidence('complete',{});
+      if(completed&&completed.ok!==true) warnings.push('the publication record did not record this publication as published ('+String(completed.code??'no reply').slice(0,60)+'); it ends by its reconciliation bound');
+    }
+    return {...(ledger?{operation}:{}),...(ownerNarrowing?{owner_narrowing:ownerNarrowing}:{}),branch,pr_url,verified_head_sha:head,visibility:target.visibility,protection_sources:target.protection_sources,target_base:targetBase,generation:refFields[9],...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(draftRefused?{draft_refused:draftRefused}:{}),...(warnings.length?{warnings}:{})};
   } catch (error) {
     // These are local observations, not authorship, approval or a durable action receipt.
     if (branchState) error.remote_effect = Object.freeze({

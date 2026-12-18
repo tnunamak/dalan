@@ -1,5 +1,6 @@
 // Worker guidance and advisory evidence only; neither changes scope or admission.
 import {RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
+import {validPrBase} from './publication-binding.mjs';
 const IMPLEMENTATION_SEALED_PATCH_GUIDANCE="For implementation assignments, a sealed patch is required. Make the safe, authorized scoped change you can verify in the bridge workspace. The bridge seals the patch itself: when you finish, it saves the exact workspace diff. Do not copy, upload, export or hash the patch; a masked or shortened preview does not change the saved bytes. If only part applies, seal that patch and list each unapplied result ID and reason in the report; dispositions never replace the patch. A sealed patch is a completed result: finish completed even when a check could not run or a choice remains, and list each check that did not run and each open choice in the report. Finish blocked only when you return no usable patch, with a reason code and detail that says what the requester must change, or state the reason in the detail if a code is unavailable. Do not fabricate changes or test evidence.";
 // Every job that is not given push guidance (v3 Amendment 12): the sealed patch is the whole return and the owner publishes it.
 export const IMPLEMENTATION_NO_PUSH_GUIDANCE="Return the sealed patch and do not push a branch or open a pull request: the owner publishes it.";
@@ -18,15 +19,24 @@ export function repositoryReadJob(assignment) {
 // Only for a job the bridge found eligible (src/worker-self-push.mjs): the worker setting is on, the job asked, the repository
 // is on the worker's allowlist and the owner's grant covers it. The branch lies outside refs/heads/dalan/v1/, which W3 publication
 // owns. The worker still returns the sealed patch, and a returned patch is published only through the owner's materialize.
-export function workerPushGuidance(branch) {
-  return IMPLEMENTATION_SEALED_PATCH_GUIDANCE+` The owner allows this worker to push for this job. Once the patch is sealed, you may use your own existing GitHub access to push a new branch named ${branch} from this job's pinned base commit and open a draft pull request against the base branch the brief names, or the repository's default branch if it names none. Put each branch or pull request you create at the very top of the report, one per line, as Branch: <name> or PR: <url>. You still return the sealed patch. Never push to the base or any existing branch, never use a branch under dalan/v1/, never force-push, and never merge. Do not publish private inputs. Dalan labels what you report as worker published, outside its publication checks. If GitHub access cannot be verified, return the sealed patch and the specific blocker instead. This preference grants no permission.`;
+// The pull request must carry only the worker's patch, so its base is the branch the job's own base commit came from: the one its input
+// names (never the brief's prose). A job that names none opens it against the default branch only when the pinned base commit is on it.
+const pullRequestTarget=baseRef=>typeof baseRef==='string'&&validPrBase(baseRef)
+  ?`and open a draft pull request against the branch ${baseRef}, the branch this job's base commit was taken from, even if the brief names a different base branch.`
+  :"and, only if that base commit is on the repository's default branch (check with git merge-base --is-ancestor), open a draft pull request against the default branch. If it is not, open no pull request, push the branch alone and say so in the report: a pull request against a branch that lacks the base commit would carry every commit the default branch does not have.";
+const inputBaseRef=assignment=>{
+  const pinned=(assignment?.inputs??[]).filter(input=>typeof input?.github_repo==='string');
+  return pinned.length===1&&typeof pinned[0].base_ref==='string'?pinned[0].base_ref:null;
+};
+export function workerPushGuidance(branch,baseRef=null) {
+  return IMPLEMENTATION_SEALED_PATCH_GUIDANCE+` The owner allows this worker to push for this job. Once the patch is sealed, you may use your own existing GitHub access to push a new branch named ${branch} from this job's pinned base commit ${pullRequestTarget(baseRef)} Put each branch or pull request you create at the very top of the report, one per line, as Branch: <name> or PR: <url>. You still return the sealed patch. Never push to the base or any existing branch, never use a branch under dalan/v1/, never force-push, and never merge. Do not publish private inputs. Dalan labels what you report as worker published, outside its publication checks. If GitHub access cannot be verified, return the sealed patch and the specific blocker instead. This preference grants no permission.`;
 }
 
 export function implementationGuidance(base,assignment,{workspaceReads=false,workerPush}={}) {
   if(assignment?.execution_scope==='implementation') {
     const branch=workerPush?.branch;
     const push=typeof branch==='string'&&branch&&!(`refs/heads/${branch}/`).startsWith(RESERVED_PUBLISHER_NAMESPACE);
-    return base+' '+(push?workerPushGuidance(branch):IMPLEMENTATION_PATCH_GUIDANCE);
+    return base+' '+(push?workerPushGuidance(branch,inputBaseRef(assignment)):IMPLEMENTATION_PATCH_GUIDANCE);
   }
   return workspaceReads&&repositoryReadJob(assignment)?base+' '+REPOSITORY_READ_GUIDANCE:base;
 }

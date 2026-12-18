@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
-import { ORDINARY_RETENTION_DAYS, ordinaryRetentionBinding, ordinaryRetentionComponent, readOrdinaryRetention } from '../src/ordinary-retention.mjs';
+import { ORDINARY_RETENTION_DAYS, backfillOrdinaryRetention, ordinaryRetentionBinding, ordinaryRetentionComponent, readOrdinaryRetention } from '../src/ordinary-retention.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
 
 const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? path.join(os.homedir(), '.tmp'), 'ordinary-retention-'));
@@ -40,5 +40,30 @@ try {
   // A second finish (replay) keeps the one declaration.
   store.finish(id, claim.claim_id, 'completed', 'A finished answer.', 'The result text.', 'retention-subject', null, 'dot');
   assert.equal(store.db.prepare('SELECT count(*) n FROM job_retention_policy WHERE job=?').get(id).n, 1);
+  // M-197: a finished ordinary job with a NULL owner_hash (legacy row) still gets the floor,
+  // both when the result is stored and via the start-up backfill.
+  now = finishedAt;
+  const legacyId = 'req_ordinary_retention_legacy';
+  store.submit(assignment(legacyId), { mode: 'none' }, null, 'legacy-owner', false, null, 'normal', null, assignment(legacyId), null, 'dot', 'worker');
+  const legacyClaim = store.claim(legacyId, 'legacy-claimant', 'legacy-subject', 20, null, 'dot', 'acq-' + legacyId, 10_000);
+  store.db.prepare('UPDATE assignments SET owner_hash=NULL WHERE request_id=?').run(legacyId);
+  store.finish(legacyId, legacyClaim.claim_id, 'completed', 'A legacy answer.', 'Legacy result text.', 'legacy-subject', null, 'dot');
+  const legacyPolicy = store.db.prepare('SELECT * FROM job_retention_policy WHERE job=?').get(legacyId);
+  assert.ok(legacyPolicy, 'NULL owner_hash result declares a floor');
+  assert.equal(legacyPolicy.retain_until, finishedAt + ORDINARY_RETENTION_DAYS * DAY);
+  assert.ok(legacyPolicy.owner, 'floor is bound to a non-empty legacy owner placeholder');
+  assert.deepEqual(readOrdinaryRetention(store, legacyId), { kind: 'floor', days: 30, retain_until: new Date(finishedAt + 30 * DAY).toISOString() });
+  assert.deepEqual(store.get(legacyId).report.retention, readOrdinaryRetention(store, legacyId));
+
+  const backfillId = 'req_ordinary_retention_legacy_backfill';
+  store.submit(assignment(backfillId), { mode: 'none' }, null, 'legacy-owner', false, null, 'normal', null, assignment(backfillId), null, 'dot', 'worker');
+  const backfillClaim = store.claim(backfillId, 'legacy-claimant', 'legacy-subject', 20, null, 'dot', 'acq-' + backfillId, 10_000);
+  store.finish(backfillId, backfillClaim.claim_id, 'completed', 'An old answer.', 'Old result text.', 'legacy-subject', null, 'dot');
+  store.db.prepare('UPDATE assignments SET owner_hash=NULL WHERE request_id=?').run(backfillId);
+  store.db.prepare('DELETE FROM job_retention_policy WHERE job=?').run(backfillId);
+  assert.equal(backfillOrdinaryRetention(store), 1, 'backfill declares the floor for a NULL owner_hash result');
+  assert.ok(store.db.prepare('SELECT owner FROM job_retention_policy WHERE job=?').get(backfillId).owner);
+  assert.equal(backfillOrdinaryRetention(store), 0, 'backfill stays idempotent');
+
   console.log('ordinary retention: ok');
 } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }

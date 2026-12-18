@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {admitImplementation, observeHostChecks} from '../src/check-readiness.mjs';
+import {assignmentNamedCheck, normalizeOwnerCheck} from '../src/projects.mjs';
 
 const scratch=path.join(os.homedir(),'.tmp');
 fs.mkdirSync(scratch,{recursive:true});
@@ -51,8 +52,10 @@ syncBuiltinESMExports();\n`);
   assert.deepEqual(a,{repository:'fixture/readiness',base_sha:'a'.repeat(40),scope:'repository_wide',
     execution:'host',test_result:'not_run',checks:[{check_id:'default',status:'prerequisites_observed'}],omitted_checks:0});
   assert.equal(observe(registered(['fixture-absent-binary'])).checks[0].status,'prerequisite_absent');
-  assert.equal(observe(registered(['fixture-readiness-symlink'])).checks[0].status,'not_observed');
-  console.log('PASS exact static host prerequisites distinguish a regular executable, absence and a symlink');
+  assert.equal(observe(registered(['fixture-readiness-symlink'])).checks[0].status,'prerequisites_observed','a symlink to an executable (merged /usr) is present');
+  fs.symlinkSync('fixture-missing-target',path.join(root,'fixture-broken-symlink'));
+  assert.equal(observe(registered(['fixture-broken-symlink'])).checks[0].status,'prerequisite_absent','a broken symlink is absent');
+  console.log('PASS exact static host prerequisites distinguish a regular executable, absence and resolved symlinks');
 
   for (const execution of ['worker','none']) {
     const seen=observe(registered([executable]),{execution,refuse:noInspection,readPinned:noInspection});
@@ -69,8 +72,9 @@ syncBuiltinESMExports();\n`);
     [{check_id:'default',status:'not_observed',reason:'host_policy_not_observed'}]);
   console.log('PASS host mode, scope, policy and prepared metadata never imply a check result');
 
-  for (const command of ['readiness_argv','install_argv']) {
-    const spec={...registered([executable]).default,[command]:['fixture-command-not-to-run']};
+  for (const [command,value] of [['readiness_argv',['fixture-command-not-to-run']],['install_argv',['fixture-command-not-to-run']],
+    ['setup',{argv:['fixture-command-not-to-run']}],['companion',{argv:['fixture-command-not-to-run']}]]) {
+    const spec={...registered([executable]).default,[command]:value};
     assert.deepEqual(observe({default:spec},{readPinned:noInspection}).checks,
       [{check_id:'default',status:'not_observed',reason:'setup_not_observed'}]);
   }
@@ -88,4 +92,34 @@ syncBuiltinESMExports();\n`);
   assert.equal(withNamedPath('unknown').checks[0].status,'not_observed');
   assert.equal(withNamedPath('regular').checks[1].status,'not_observed');
   console.log('PASS named checks require the exact pinned regular path and never run readiness or setup commands');
+
+  // M-161: a named check inherits the owner default's setup, prepared dependencies and first-party build,
+  // so it runs in the same prepared environment instead of failing as a plain test failure.
+  const ownerDefault=normalizeOwnerCheck({argv:['npm','test'],dependencies:'prepared-npm',
+    setup:{argv:['node','scripts/owner-setup.mjs'],inputs:['package-lock.json']},
+    first_party_build:{argv:['node','scripts/build.mjs'],output_paths:['dist/bundle.js']}},'default');
+  const inherited=assignmentNamedCheck(withNamed,'named/1',ownerDefault);
+  assert.equal(inherited.dependencies,'prepared-npm');
+  assert.deepEqual(inherited.setup,ownerDefault.setup);
+  assert.deepEqual(inherited.first_party_build,ownerDefault.first_party_build);
+  const plain=assignmentNamedCheck(withNamed,'named/1',normalizeOwnerCheck({argv:['npm','test']},'default'));
+  assert.equal(plain.dependencies,null);
+  assert.equal('setup' in plain,false);
+  assert.equal('first_party_build' in plain,false);
+  // R-025: the inherited setup passes the owner-check rule; a setup beside install_argv, or an invalid one, makes no named check.
+  assert.equal(assignmentNamedCheck(withNamed,'named/1',{...ownerDefault,install_argv:['npm','ci']}),null,'setup and install_argv together');
+  assert.equal(assignmentNamedCheck(withNamed,'named/1',{...ownerDefault,setup:{argv:['node','s.mjs'],inputs:['../escape']}}),null,'an invalid setup input');
+    // R-024: M-250 keeps one strict rule for setup inputs ('./x' and 'a//b' are refused by the loader and the runtime alike); '.' names no file and is
+  // refused too, and the refusal says the form an input takes.
+  const withInputs=inputs=>normalizeOwnerCheck({argv:['npm','test'],setup:{argv:['node','s.mjs'],inputs}},'default');
+  assert.deepEqual(withInputs(['package.json','a/b']).setup.inputs,['package.json','a/b']);
+  // lb91-077: the refusal names setup.inputs and every input rejection (leading -, backslash, trailing /, absolute path too).
+  for(const bad of [['.'],['./package.json'],['a//b'],['-x'],['a\\b'],['dir/'],['/etc/passwd']])
+    assert.throws(()=>withInputs(bad),error=>error.code==='owner_check_invalid'&&/review setup\.inputs \(inputs must be .*written plainly, such as package-lock\.json: no leading -, no backslash, no trailing \/, no absolute path, no \.\/ prefix, no \/\/, no \. or \.\. segment\)/.test(error.message),JSON.stringify(bad));
+  // lb91-077: a bad argv or an unknown setup key with valid inputs is not sent to fix the inputs.
+  assert.throws(()=>normalizeOwnerCheck({argv:['npm','test'],setup:{argv:[],inputs:['package.json']}},'default'),
+    error=>error.code==='owner_check_invalid'&&/review setup\.argv /.test(error.message)&&!/inputs must be/.test(error.message),'a bad setup argv');
+  assert.throws(()=>normalizeOwnerCheck({argv:['npm','test'],setup:{argv:['node','s.mjs'],inputs:['package.json'],extra:1}},'default'),
+    error=>error.code==='owner_check_invalid'&&/only the argv and inputs keys/.test(error.message)&&!/inputs must be/.test(error.message),'an unknown setup key');
+  console.log('PASS named checks inherit owner default setup, dependencies and first_party_build');
 } finally {fs.rmSync(root,{recursive:true,force:true});}

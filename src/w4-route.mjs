@@ -15,14 +15,15 @@
 // is not a repository pin) or mutable_ref (a pin with no commit, or whose commit is a branch, tag or short name).
 
 import { hasSecretContent, redactOutput } from './redaction.mjs';
-import { isCommitSha } from './assignment-input.mjs';
+import { isCommitSha, validRepo } from './assignment-input.mjs';
 
 export const SUPPORTED_SCOPES = Object.freeze(['read-only', 'implementation']);
 
 const refuse = (reason, message) =>
   Object.assign(new Error(`route_unsupported: ${reason}: ${message}`), { code: 'route_unsupported', reason });
 
-// execution: the job's execution after defaults, or undefined when a later admission step will set it.
+// execution: the job's execution after defaults. An undefined or otherwise unknown execution is not
+// assumed to become host later: with named acceptance checks it is refused like any non-host route.
 // requirements: the frozen owner requirements this admission records (null when none).
 export function admitWholeRoute(payload, { execution, requirements = null } = {}) {
   const scope = payload?.execution_scope;
@@ -30,8 +31,9 @@ export function admitWholeRoute(payload, { execution, requirements = null } = {}
     `execution_scope ${JSON.stringify(scope ?? null)} is not supported. Use read-only or implementation.`);
   // Owner acceptance checks run only on the bridge host. A job on another route could report a patch,
   // but never these checks: ask for the checks in their own job with execution host.
-  if (requirements?.acceptance?.length && typeof execution === 'string' && execution !== 'host') throw refuse('checks_need_host',
-    `this job names acceptance checks (${requirements.acceptance.join(', ')}) but has execution ${execution}; ` +
+  if (requirements?.acceptance?.length && execution !== 'host') throw refuse('checks_need_host',
+    `this job names acceptance checks (${requirements.acceptance.join(', ')}) but ` +
+    `${typeof execution === 'string' ? `has execution ${execution}` : 'has no known execution'}; ` +
     'only execution host runs owner checks. Send the patch without acceptance checks, or ask for the checks in a job with execution host.');
 }
 
@@ -64,6 +66,11 @@ export function admitInputKinds(payload) {
       throw inputRefusal('input_untyped', `inputs[${i}]`, 'is not a typed input: it has no github_repo.',
         `send a repository as ${PIN_SHAPE}; put text in the brief, and bind files or artifacts in input_files; send "inputs": [] when the brief alone is the context.`);
     }
+    // The repository name itself must be owner/name: an empty or malformed github_repo names no
+    // repository a worker could read, so the pin is not a typed input however good its commit is.
+    if (!validRepo(entry.github_repo)) throw inputRefusal('input_untyped', `inputs[${i}]`,
+      `github_repo${named(entry.github_repo) ? ` ${named(entry.github_repo)}` : ''} is not an owner/name repository.`,
+      `send github_repo as "owner/name": ${PIN_SHAPE}.`);
     // A pin with no commit names whatever the default branch is when the worker reads it, so it is not immutable.
     if (entry.base_sha === undefined) throw inputRefusal('mutable_ref', `inputs[${i}]`,
       'has no base_sha, so it names whatever the default branch holds when the worker reads it.',

@@ -158,7 +158,7 @@ test('pages replay one job in its own event order, apart from another job, and a
   f.h.beginPassedTeardown();
 });
 
-test('every parked row stays listed at page size 1, and the owner counts each parked event once',async t=>{
+test('every parked row stays listed at page size 1, and a job-scoped parked event is not an owner count',async t=>{
   const f=await fixture(t);
   const later=f.insert(f.id,'unknown-detached-v1');
   f.insert(f.id,'accepted');
@@ -171,7 +171,9 @@ test('every parked row stays listed at page size 1, and the owner counts each pa
   await walk(f,'install-2');
   await walk(f,'install-2',{kind:'result_accepted'});
   assert.equal(f.h.inspect(s=>s.db.prepare("SELECT count(*) n FROM w2_inbox_dispositions WHERE disposition='parked'").get().n),6,'three readers each parked both rows');
-  assert.equal(f.h.inspect(s=>unseenAlerts(s.db).counts.held),2,'one count per parked event');
+  // M-356: the owner's held count covers the active owner-inbox scope only; these rows are in a job's own scope (scope_request set),
+  // so they stay listed here but are not counted for the owner (once-per-event counting is in owner-unseen-alerts-test).
+  assert.equal(f.h.inspect(s=>unseenAlerts(s.db).counts.held),0,'a job-scoped parked event is not an owner-inbox count');
   f.h.beginPassedTeardown();
 });
 
@@ -185,6 +187,6 @@ test('past the parked bound a page lists the oldest parked rows in order and say
   assert.deepEqual(listed,[f.poison,...extra].slice(0,PARKED_LIST_LIMIT),'oldest first, in sequence order');
   assert.equal(p.parked_truncated,true);
   assert.equal(f.rows('w2_inbox_dispositions')>PARKED_LIST_LIMIT,true,'every parked row is kept in the ledger');
-  assert.equal(f.h.inspect(s=>unseenAlerts(s.db).counts.held),PARKED_LIST_LIMIT+1,'and counted for the owner');
+  assert.equal(f.h.inspect(s=>unseenAlerts(s.db).counts.held),0,'job-scoped parked rows are not counted for the owner (M-356)');
   f.h.beginPassedTeardown();
 });

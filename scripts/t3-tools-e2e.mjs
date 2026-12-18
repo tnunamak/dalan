@@ -92,7 +92,7 @@ try {
   assert((await rpc(secret,'t3_thread_create',{prompt:'no unscoped creation'})).result.isError,'worker cannot create arbitrary threads');
   const send=toolResult(await rpc(secret,'t3_thread_send',{threadId:'thread_fake',mode:'queue',wakeSettled:true,provider:'claudeAgent',model:'claude-haiku-4-5',permission:'full-access',message:'hello send'}));
   assert(send.command==='send'&&send.stdin==='hello send'&&send.args.includes('--wake-settled'),'send stdin wake');
-  const partial=toolResult(await rpc(secret,'t3_thread_wait',{threadId:'thread_fake',timeoutMs:1}));
+  const partial=toolResult(await rpc(secret,'t3_thread_wait',{threadId:'thread_fake',timeoutMs:2500}));
   assert(partial.still_running===true&&partial.partial.thread.id==='thread_fake','wait partial');
   assert(toolResult(await rpc(secret,'t3_thread_set',{threadId:'thread_fake',provider:'claudeAgent',model:'claude-haiku-4-5'})).command==='set','set command');
   const ownerNotices=async()=>(await readFile(join(home,'owner-notices'),'utf8')).trim().split('\n').map(JSON.parse);

@@ -11,7 +11,7 @@ const lockfileNames = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'uv.l
 const testDir = /(?:^|\/)(?:test|tests|__tests__|spec)(?:\/|$)/;
 const testFile = /\.(?:test|spec)\.[^/]+$|_test\.[^/]+$|(?:^|\/)test_[^/]+\.py$|^scripts\/[^/]*-(?:test|e2e)\.mjs$/;
 const regressionAsk = /\bregression[- ]tests?\b/i;
-const regressionNegated = /\b(?:no|not|without|never|don't|do not|skip)\b[^.\n]{0,40}\bregression[- ]tests?\b/i;
+const regressionNegated = /\b(?:no|not|without|never|don't|do not|skip)\b[^.\n;]{0,40}\bregression[- ]tests?\b/i;
 
 const clean = p => p === './...' ? p : p.replace(/^\.\//, '').replace(/\/$/, '');
 
@@ -99,8 +99,9 @@ function observedBinary(name, dirs) {
   for (const dir of dirs) {
     const file = `${dir}/${name}`;
     try {
-      const found = fs.lstatSync(file);
-      if (found.isSymbolicLink()) { unknown = true; continue; }
+      // Resolve symlinks (merged /usr links /usr/bin into ../bin): stat follows the link,
+      // so a linked executable is present and a broken link is absent (ENOENT below).
+      const found = fs.statSync(file);
       if (!found.isFile()) continue;
       try { fs.accessSync(file, fs.constants.X_OK); return 'present'; }
       catch (error) { if (error.code !== 'EACCES') unknown = true; }
@@ -146,7 +147,7 @@ export function observeHostChecks(assignment, {
       }
       if (!spec) return unknown('check_not_registered');
       if (refuse(assignment, repo, id, spec)) return unknown('host_policy_not_observed');
-      if (spec.readiness_argv || spec.install_argv || spec.first_party_build) return unknown('setup_not_observed');
+      if (spec.readiness_argv || spec.install_argv || spec.first_party_build || spec.setup || spec.companion) return unknown('setup_not_observed');
       const p = spec.prerequisites;
       if (!p) return unknown('prerequisites_not_declared');
       if (named) {

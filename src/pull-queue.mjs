@@ -5,6 +5,12 @@ const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('h
 const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
 export const PULL_PAGE_PREFIX='pullpage_';
 const MAX_PAGE_ITEMS=50, MAX_PAGE_SCAN=200;
+// A W1 page cursor pins the sequences of the page-one heads (one per pull domain, one domain per execution kind), so
+// every head must fit: the cap is a loud failure bound, not a truncation point (w1List throws past it rather than
+// listing a head on page one and again on a later page). W1_CURSOR_MAX_CHARS covers the worst case it admits:
+// 3+64 safe integers (16 digits each) encode to at most 1140 JSON bytes, plus the 28-byte nonce and tag, which is
+// at most 1560 base64url characters; 2048 bounds the cursor a reader will decrypt with margin to spare.
+const W1_CURSOR_HEADS=64, W1_CURSOR_MAX_CHARS=2048;
 const priorityRank="CASE priority WHEN 'normal' THEN 0 ELSE 1 END";
 const absoluteTime=/^(\d{4}-\d\d-\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 function parseDeadline(value) {
@@ -80,16 +86,17 @@ export class PullQueue {
   }
   readCursor(worker,cursor) {
     try {
-      // The nonce, tag and three safe integers encode to 47–87 base64url characters.
-      if(typeof cursor!=='string'||!cursor.startsWith(PULL_PAGE_PREFIX)||cursor.length>PULL_PAGE_PREFIX.length+87) throw new Error();
+      // The nonce, tag and three safe integers encode to 47–87 base64url characters; a W1 page cursor also carries the page-one
+      // heads' sequences (at most W1_CURSOR_HEADS), which is what the longer bound allows.
+      if(typeof cursor!=='string'||!cursor.startsWith(PULL_PAGE_PREFIX)||cursor.length>PULL_PAGE_PREFIX.length+W1_CURSOR_MAX_CHARS) throw new Error();
       const encoded=cursor.slice(PULL_PAGE_PREFIX.length);
-      if(!/^[A-Za-z0-9_-]{47,87}$/.test(encoded)) throw new Error();
+      if(!new RegExp(`^[A-Za-z0-9_-]{47,${W1_CURSOR_MAX_CHARS}}$`).test(encoded)) throw new Error();
       const bytes=Buffer.from(encoded,'base64url');
       if(bytes.toString('base64url')!==encoded) throw new Error();
       const decipher=createDecipheriv('aes-256-gcm',this.cursorKey,bytes.subarray(0,12));
       decipher.setAAD(Buffer.from(worker));decipher.setAuthTag(bytes.subarray(12,28));
       const value=JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)),decipher.final()]).toString());
-      if(!Array.isArray(value)||value.length!==3||value.some(n=>!Number.isSafeInteger(n)||n<0)||value[1]>1||value[2]>value[0])throw new Error();
+      if(!Array.isArray(value)||value.length<3||value.length>3+W1_CURSOR_HEADS||value.some(n=>!Number.isSafeInteger(n)||n<0)||value[1]>1||value[2]>value[0])throw new Error();
       return value;
     }catch{throw new Error('assignment not found');}
   }
@@ -217,21 +224,40 @@ export class PullQueue {
   // W1 ruling (2b): with W1 on, orders are listed in the order the chooser serves them: pages follow the reserved service
   // sequence (both priorities together), and within a page each pull domain's orders follow its H,H,H,L pointer, so the
   // first listed order of a domain is that domain's head. The cursor keeps its format: [high-water, 0, last sequence].
+  // M-496 (v3 line 210, Amendment 6 item 2): a page lists only the orders acquire() grants when they are acquired in listing
+  // order (w1OfferRefused). M-279: every page is judged from the queue as it is now, not after the earlier pages' grants, so a
+  // later page leaves out the orders of a pull domain whose head is on an earlier page (they wait behind it). A page lists a
+  // domain's orders only when none on an earlier page come before them, so the stored pointer is their true start. What is
+  // left out is listed, in chooser order, once the orders before it are acquired. M-501: page one leads with each pull domain's
+  // next grant even when it lies beyond the orders one page scans, so a worker that never pages still finds it.
   w1List(worker,admit,cursor=null) {
-    let after=0,snapshot;
-    if(cursor!==null) [snapshot,,after]=this.readCursor(worker,cursor);
+    let after=0,snapshot,pinned=[];
+    if(cursor!==null) { const value=this.readCursor(worker,cursor); [snapshot,,after]=value; pinned=value.slice(3); }
     else snapshot=this.db.prepare("SELECT COALESCE(max(service_sequence),0) n FROM policy_work_orders WHERE state='queued'").get().n;
     const rows=this.db.prepare(`SELECT rowid AS sequence,* FROM policy_work_orders WHERE state='queued' AND service_sequence>? AND service_sequence<=?
       ORDER BY service_sequence,request_id LIMIT ?`).all(after,snapshot,MAX_PAGE_SCAN+1);
     const more=rows.length>MAX_PAGE_SCAN;
-    const offered=[];let last=null,next=null;
+    // M-501: page one starts with each pull domain's next grant (Store.w1PullHeads), wherever it lies in the queue, so a worker
+    // that reads only page one always finds it. A later page leaves it out: it is listed on page one.
+    // R-120: the heads are read once, on page one, and their sequences ride in the cursor, so a later page skips exactly the orders
+    // page one listed even when a head was claimed between the two reads (the order that became head then is listed on this page).
+    const heads=cursor===null?this.store.w1PullHeads(worker,admit):[];
+    if(cursor===null) {
+      // Pin every distinct head: a head left out of the cursor is listed again when its row falls in a later page's
+      // scan. Duplicates share one slot. Past the cursor's capacity, fail loudly instead of truncating silently.
+      pinned=[...new Set(heads.map(c=>c.service_sequence).filter(n=>Number.isSafeInteger(n)&&n>=0))];
+      if(pinned.length>W1_CURSOR_HEADS)throw new Error(`w1 pull heads exceed cursor capacity: ${pinned.length} distinct heads, cursor pins at most ${W1_CURSOR_HEADS}`);
+    }
+    const headSequences=new Set(pinned);
+    const offered=[...heads];let last=null,next=null;
     for(const row of rows.slice(0,MAX_PAGE_SCAN)) {
-      if(offered.length===MAX_PAGE_ITEMS){next=this.cursor(worker,[snapshot,0,last]);break;}
+      if(offered.length===MAX_PAGE_ITEMS){next=this.cursor(worker,[snapshot,0,last,...pinned]);break;}
       last=row.service_sequence;
+      if(headSequences.has(row.service_sequence))continue;
       const candidate=this.w1OrderRow(row,worker);
       if(this.w1OrderSelectable(candidate,worker,admit))offered.push(candidate);
     }
-    if(next===null&&more)next=this.cursor(worker,[snapshot,0,last]);
+    if(next===null&&more)next=this.cursor(worker,[snapshot,0,last,...pinned]);
     const domains=new Map();
     const slots=offered.map(candidate=>{
       const key=this.store.w1PullDomain(worker,candidate.execution);
@@ -240,11 +266,26 @@ export class PullQueue {
       return key;
     });
     const ordered=new Map([...domains].map(([key,list])=>[key,w1ServiceOrder(list,this.store.w1Pointer(key)).map(x=>x.row)]));
-    const items=slots.map(key=>ordered.get(key).shift()).map(({order:row})=>{
+    const listing=slots.map(key=>ordered.get(key).shift()), refused=this.w1OfferRefused(listing,worker,admit);
+    const items=listing.filter(candidate=>!refused.has(candidate.request_id)).map(({order:row})=>{
       const {deadline_at}=JSON.parse(row.routing);
       return {request_id:row.request_id,work_order_id:row.work_order_id,title:JSON.parse(row.payload).brief.slice(0,160),created_at:row.created_at,priority:row.priority,deadline_at,remaining_result_slots:1};
     });
-    return {items,next_page_request_id:next,guidance:'Use get with next_page_request_id to read the next page. Use claim with an offered request_id and fresh acquisition_id to acquire its single result slot; within one kind of work, claim the first listed order first. Capacity limits claims, not this backlog.'};
+    return {items,next_page_request_id:next,guidance:'Use get with next_page_request_id to read the next page. Use claim with an offered request_id and fresh acquisition_id to acquire its single result slot; within one kind of work, claim the first listed order first. A later page leaves out orders that wait behind an earlier page\'s orders; they are listed once those are claimed. Capacity limits claims, not this backlog.'};
+  }
+  // M-496: the request_ids of listed orders that acquire() would refuse with a W1 chooser refusal when acquired in listing order.
+  // An order's acquisition decides in Store.w1GateInTransaction, which hands a work order to w1PullGateInTransaction with the
+  // admission check in hand (w1WithOrderAdmit); each order is judged after the grants of the orders listed before it, and a grant
+  // takes its order out of the queue, all rolled back (Store.w1SimulatedRefusals). acquire() hands the gate the child it has just
+  // inserted at the order's reserved sequence; the gate reads only these fields of it. (A consumer-less order after the legacy
+  // cutover never reaches here: w1OrderSelectable leaves it out.)
+  w1OfferRefused(candidates,worker,admit) {
+    const grant=this.db.prepare("UPDATE policy_work_orders SET state='acquired' WHERE request_id=?");
+    return this.store.w1WithOrderAdmit(admit,()=>this.store.w1SimulatedRefusals(candidates,{
+      domainOf:c=>this.store.w1PullDomain(worker,c.execution),
+      gate:c=>this.store.w1GateInTransaction({request_id:c.request_id,status:'queued',priority:c.priority,service_sequence:c.service_sequence,
+        execution:c.execution,consumer:JSON.parse(c.order.options).consumer??null},worker),
+      grant:c=>grant.run(c.request_id)}));
   }
   contended(id,run) { return w1Live()?this.store.w1Contended(id,run):run(); }
   acquire(id,{worker,subject,connectionId,claimant,acquisitionId,leaseMs,capacity,preflight,admit}) {

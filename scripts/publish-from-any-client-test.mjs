@@ -72,7 +72,7 @@ try {
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const row = id => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: repoName, base_sha: base }] },
-    report: { delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt_fixture', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
+    report: { delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt_fixture', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const publish = (id, dir = work) => { const got = row(id); return materialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got, ledger: testLedger() }); };
 
   // gh is not installed, then not signed in.
@@ -146,12 +146,12 @@ try {
   // MCP: dalan_publish previews by default and never sends --approve.
   assert.ok(TOOLS.some(tool => tool.name === 'dalan_publish'));
   const original = childProcess.spawn, seen = [];
-  let decision;
+  let decision, branchOnly = false;
   childProcess.spawn = (_file, argv) => {
     const child = new EventEmitter();
     child.stdin = Object.assign(new EventEmitter(), { end() { queueMicrotask(() => {
       const [, command, id, ...flags] = argv; seen.push([command, id, ...flags]);
-      const body = { request_id: id, repo: repoName, base_sha: base, files: ['a.txt'], decision, ...(decision.push && !flags.includes('--dry-run') ? { pr_url: 'https://github.com/' + repoName + '/pull/7', branch: decision.branch } : {}) };
+      const body = { request_id: id, repo: repoName, base_sha: base, files: ['a.txt'], decision, ...(branchOnly ? { publication: 'branch' } : {}), ...(decision.push && !flags.includes('--dry-run') ? (branchOnly ? { branch: decision.branch, verified_head_sha: 'a'.repeat(40), draft_refused: true, stale: false, owner_narrowing: 'fixture-narrowing' } : { pr_url: 'https://github.com/' + repoName + '/pull/7', branch: decision.branch }) : {}) };
       child.stdout.emit('data', JSON.stringify(body) + '\n'); child.emit('close', 0, null);
     }); } });
     child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
@@ -165,8 +165,25 @@ try {
     assert.deepEqual(seen.at(-1).slice(0, 4), ['materialize', id, '--dir', dir]);
     assert.ok(seen.at(-1).includes('--dry-run'), 'omitting dry_run previews');
     assert.equal(reply.isError, undefined); assert.equal(reply.structuredContent.dry_run, true); assert.equal(reply.structuredContent.pr_url, undefined);
+    assert.match(reply.structuredContent.next, /open the draft pull request/);
     reply = await callTool('dalan_publish', { request_id: id, dir, dry_run: false });
     assert.ok(!seen.at(-1).includes('--dry-run')); assert.equal(reply.structuredContent.pr_url, 'https://github.com/' + repoName + '/pull/7');
+    // Branch-only publication: no PR, but the verified head is success (M-034), and the
+    // dry run must not promise a draft for a branch job (M-301).
+    branchOnly = true;
+    decision = { push: true, draft_pr: false, needs_approval: false, branch: 'dalan/' + id, reason: 'standing_grant' };
+    reply = await callTool('dalan_publish', { request_id: id, dir });
+    assert.equal(reply.isError, undefined); assert.match(reply.structuredContent.next, /publish the branch/);
+    assert.doesNotMatch(reply.structuredContent.next, /draft pull request/);
+    reply = await callTool('dalan_publish', { request_id: id, dir, dry_run: false });
+    assert.equal(reply.isError, undefined, 'branch-only publication is not reported as Not published');
+    assert.equal(reply.structuredContent.pr_url, undefined);
+    assert.equal(reply.structuredContent.branch, 'dalan/' + id);
+    assert.equal(reply.structuredContent.verified_head_sha, 'a'.repeat(40));
+    assert.equal(reply.structuredContent.draft_refused, true);
+    assert.equal(reply.structuredContent.stale, false);
+    assert.equal(reply.structuredContent.owner_narrowing, 'fixture-narrowing');
+    branchOnly = false;
     decision = { push: false, draft_pr: false, needs_approval: true, branch: 'dalan/' + id, reason: 'per_pr_approval_required' };
     reply = await callTool('dalan_publish', { request_id: id, dir, dry_run: false });
     assert.equal(reply.isError, true); assert.equal(reply.structuredContent.code, 'owner_approval_required');
@@ -176,7 +193,7 @@ try {
     assert.equal(reply.structuredContent.code, 'not_published'); assert.match(reply.structuredContent.error, /owner policy is absent/);
     assert.equal(seen.some(call => call.includes('--approve')), false, 'dalan_publish never passes --approve');
     await assert.rejects(async () => { const bad = await callTool('dalan_publish', { request_id: id, dir: 'relative/dir' }); assert.equal(bad.isError, true); throw new Error('refused'); }, /refused/);
-    assert.equal(seen.length, 4, 'a relative dir never reaches the CLI');
+    assert.equal(seen.length, 6, 'a relative dir never reaches the CLI');
   } finally {
     childProcess.spawn = original; syncBuiltinESMExports();
   }

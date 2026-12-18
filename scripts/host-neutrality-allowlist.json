@@ -503,7 +503,7 @@
   },
   "src/service-migrate-workers.mjs": {
     "imports": [],
-    "tokens": 0
+    "tokens": 1
   },
   "src/service-update-gate.mjs": {
     "imports": [],
@@ -616,5 +616,21 @@
   "src/workspace.mjs": {
     "imports": [],
     "tokens": 0
+  },
+  "src/w2-auto-continuation.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
+  "src/w2-effects.mjs": {
+    "imports": [],
+    "tokens": 2
+  },
+  "src/w2-host-receipt.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
+  "src/w2-wake-service.mjs": {
+    "imports": [],
+    "tokens": 5
   }
 }

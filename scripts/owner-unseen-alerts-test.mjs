@@ -1,6 +1,7 @@
 // With no owner alert channel, nothing is sent, but everything the owner would be alerted about is counted and shown.
 // Real Store; the status document is what /status serves (attentionStatus) and the line is what `dalan status` prints.
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -107,4 +108,27 @@ test('a count the bridge could not read is unknown, never zero',()=>{
   const missing={prepare:sql=>{ if(sql===UNSEEN_SQL.held) throw new Error('no such table: held_followups'); return store.db.prepare(sql); }};
   assert.equal(unseenCounts(missing,now).counts.held,0,'a missing table (a minimal database) counts as none');
   assert.equal(unseenCounts(missing,now).unknown,undefined);
+});
+
+test('held counts parked effects and only the active owner-inbox scope',()=>{
+  const streamRef=g=>createHash('sha256').update(`w2-owner-inbox-v1:g${g}`).digest('hex').slice(0,40);
+  const before=unseenCounts(store.db,now).counts.held;
+  assert.equal(before,0);
+  store.db.prepare("INSERT INTO w2_bindings(binding_id,owner_ref,kind,route,generation,enabled,max_unit_cost,created_ms,updated_ms) VALUES('fx-binding','owner','attention','fx-route',1,1,0,?,?)").run(now,now);
+  const effect=store.db.prepare("INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,body_digest,root_ref,caller,cost,state,ready_ms,expires_ms,reserved_ms,updated_ms) VALUES(?,'owner',?,1,?,'attention','fx-binding',1,'d','r','native',0,?,?,?,?,?)");
+  for(const [i,state] of ['held','rejected_before_accept','uncertain','used'].entries())
+    effect.run(`fx-${state}`,`fx-req-${state}`,`fx-ev-${state}`,state,now,now+100000,now-9000+i*1000,now);
+  const disp=store.db.prepare("INSERT INTO w2_inbox_dispositions(owner_ref,installation_ref,stream_ref,filter,scope_request,event_id,seq,request_id,disposition,first_at,updated_at) VALUES('bridge-local-admin',?,?,?, ?,?,?,NULL,?,?,?)");
+  disp.run('bridge-local',streamRef(1),'*','','ev-active',1,'held',now-1000,now);
+  disp.run('bridge-local',streamRef(0),'*','','ev-old-gen',2,'held',now-2000,now);
+  disp.run('other-install',streamRef(1),'*','','ev-other',3,'parked',now-2000,now);
+  disp.run('bridge-local',streamRef(1),'*','some-request','ev-recovery',4,'held',now-2000,now);
+  let read=unseenCounts(store.db,now);
+  assert.equal(read.counts.held,before+4,'3 parked effects + 1 active-scope disposition; used/old-generation/other/recovery scopes excluded');
+  assert.equal(read.oldest_ms.held,now-9000,'oldest parked effect reserved_ms');
+  // Re-pair: an active installation at incarnation 2 supersedes the bridge-local generation-1 scope.
+  store.db.prepare("INSERT INTO w2_installations(installation_id,owner_ref,harness,incarnation,state,isolation,paired_at_ms) VALUES('fx-install','owner','fx-harness',2,'active','same-uid',?)").run(now);
+  assert.equal(unseenCounts(store.db,now).counts.held,before+3,'old scope no longer counted after re-pair');
+  disp.run('fx-install',streamRef(2),'*','','ev-gen2',5,'parked',now-500,now);
+  assert.equal(unseenCounts(store.db,now).counts.held,before+4,'active generation-2 scope counted');
 });

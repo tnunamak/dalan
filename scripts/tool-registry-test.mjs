@@ -718,8 +718,9 @@ test('idempotency: the outcome is stored before the handler runs and a repeat re
   assert.deepEqual(repeat.result, first.result);
   assert.equal(repeat.replayed, true);
   assert.equal(calls.length, 1, 'the handler did not run again');
-  // the stored outcome wins even when the repeat carries different, or invalid, arguments
-  assert.equal((await send('key-a', { text: 5 })).replayed, true);
+  // M-041: the same key with different (even invalid) arguments is a conflict, never a replay
+  assert.equal(await code(send('key-a', { text: 'y' })), 'idempotency_conflict');
+  assert.equal(await code(send('key-a', { text: 5 })), 'idempotency_conflict');
   assert.equal(calls.length, 1);
   // a new key runs
   assert.equal((await send('key-b')).result.n, 2);
@@ -1032,7 +1033,10 @@ test('lease: a late success from the abandoned first attempt cannot overwrite th
   const taker = sendWith(registry, 'late');
   assert.equal(attempts.length, 2);
   attempts[0].succeed(); await first; await tick();
-  assert.deepEqual({ ...rowState(store, 'late') }, { state: 'pending', outcome: null }, 'the late success did not settle the taker row');
+  const takerRow = rowState(store, 'late');
+  assert.equal(takerRow.state, 'pending', 'the late success did not settle the taker row');
+  assert.match(JSON.parse(takerRow.outcome).args_digest, /^[0-9a-f]{64}$/, 'pending reservation records the argument digest');
+  assert.match(JSON.parse(takerRow.outcome).schema_hash, /^[0-9a-f]{64}$/, 'pending reservation records the schema hash');
   attempts[1].succeed();
   assert.deepEqual((await taker).result, { attempt: 2 });
   assert.deepEqual((await sendWith(registry, 'late')).result, { attempt: 2 });
@@ -1127,7 +1131,7 @@ test('lease: a database with the old table shape gains the column and an old pen
   first.db.close();
   const store = new Store(dbPath);
   assert(store.db.prepare("SELECT 1 FROM pragma_table_info('tool_idempotency') WHERE name='lease_expires_at'").get());
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,88);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,89);
   let runs = 0;
   const registry = createToolRegistry({ store, now: () => Date.parse('2026-11-05T00:00:01Z'), handlers: { echo: { run: async () => { runs++; return {}; } } } });
   registry.register(spec()); registry.grant('echo_tool', 'dot');

@@ -6,7 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readW5Admission, w5AdmissionContribution } from '../src/w5-admission-contribution.mjs';
+import { readW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribution } from '../src/w5-admission-contribution.mjs';
 import { Store } from '../src/store.mjs';
 import { freezeRequirements } from '../src/delegated-frozen-requirements.mjs';
 import { stopChild } from '../src/test-support/process.mjs';
@@ -107,4 +107,17 @@ test('SubmitReplyCarriesW5', async () => {
     assert.equal(reply.body.admission.w5.verification, 'not_promised');
     assert.equal(reply.body.admission.w5.readiness, 'known');
   } finally { await stopChild(service, { signal: 'SIGTERM' }); fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('ReusedRequestIdAfterPurgeOverwritesStaleW5Admission', t => {
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), 'dalan-w5-reuse-'));
+  const store = new Store(path.join(dir, 'isolated.sqlite'));
+  t.after(() => { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const stale = { ...w5AdmissionContribution(null), readiness: 'known' };
+  const fresh = { ...w5AdmissionContribution(null), readiness: 'unknown' };
+  // First admission leaves a row; purging the job does not delete it, so re-admitting
+  // the same request_id must overwrite the stale contribution, not fail on UNIQUE.
+  store.transaction(() => recordW5AdmissionInTransaction(store.db, 'reused-id', stale));
+  store.transaction(() => recordW5AdmissionInTransaction(store.db, 'reused-id', fresh));
+  assert.deepEqual(readW5Admission(store.db, 'reused-id'), fresh);
 });

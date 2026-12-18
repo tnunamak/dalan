@@ -20,6 +20,7 @@ import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
 import { readRouteSetting } from './route-setting.mjs';
 import { childRegistry, registerChild, sweepChildren } from './child-registry.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
+import { runWithHumanHandoff } from './human-confirmation.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const HOSTED_WORKER = 'hosted';
@@ -194,9 +195,17 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   };
   let bindPort = null;
   // `abortable: false` is for cleanup: Ctrl-C must not cancel the revocation.
-  const dalan = (args, { abortable = true } = {}) => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
-    { env: { ...baseEnv, DALAN_PORT: String(bindPort ?? 8799), ...(args[0] === 'connect' && args[1] === 'approve' ? { DALAN_HUMAN_SEAM: 'parent' } : {}) }, cwd: repo, timeout: 30_000, ...(abortable ? { signal } : {}) }, (error, stdout, stderr) =>
-      error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic((stderr || stdout || error.message).trim(), 4000)}`)) : resolve(stdout)));
+  // Approving is the one command a person must confirm; they answered on this terminal, so the child gets a one-use
+  // nonce handoff, never an environment switch.
+  const dalan = (args, { abortable = true } = {}) => {
+    const env = { ...baseEnv, DALAN_PORT: String(bindPort ?? 8799) };
+    const fail = error => new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic(String(error.message ?? error).trim(), 4000)}`);
+    if (args[0] === 'connect' && args[1] === 'approve')
+      return runWithHumanHandoff({ home, command: process.execPath, args: [path.join(repo, 'bin/dalan.mjs'), ...args], env, cwd: repo, timeout: 30_000, ...(abortable ? { signal } : {}) }).catch(error => { throw fail(error); });
+    return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
+      { env, cwd: repo, timeout: 30_000, ...(abortable ? { signal } : {}) }, (error, stdout, stderr) =>
+        error ? reject(fail(new Error((stderr || stdout || error.message).trim()))) : resolve(stdout)));
+  };
 
   const startServer = () => {
     const log = fs.openSync(logFile, 'w', 0o600); fs.fchmodSync(log, 0o600); fs.closeSync(log);

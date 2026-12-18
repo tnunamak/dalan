@@ -9,6 +9,7 @@
 // input_unverified (declared fields or bytes do not match, or the object is not a confined regular file),
 // immutable_input_unsupported (no immutable commit, unknown producer, projection or media type).
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '../packages/job-core/protocol/canonical.mjs';
@@ -105,6 +106,28 @@ export function referencedAliases(payload) {
   return [...new Set([...text.matchAll(INPUT_ALIAS_PATTERN)].map(m => m[1]))].sort();
 }
 
+// The one beforeCommit-queue check both W4 input modules use: a queued callback only runs when the Store both
+// exposes beforeCommit and has an open queue for it.
+export const hasBeforeCommitQueue = store => typeof store?.beforeCommit === 'function' && Array.isArray(store.beforeCommitQueue);
+
+// Regular-blob lookup in the bridge's own mirror(s): mirrorsFor(repo, worker) -> candidate mirror paths.
+// Returns {mode,type} for the object at commit:path, null when no mirror holds it (unverifiable here), and
+// never follows a symlink or gitlink: ls-tree reports their mode/type as-is.
+export function mirrorRepoObject(mirrorsFor) {
+  return ({ repo, commit, path: name, worker }) => {
+    for (const mirror of [].concat(mirrorsFor(repo, worker) ?? [])) {
+      if (!mirror || !fs.existsSync(mirror)) continue;
+      const r = spawnSync('git', ['-C', mirror, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', commit, '--', name],
+        { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' } });
+      if (r.error || r.status !== 0) continue;
+      const m = /^(\d{6}) (blob|tree|commit) ([a-f0-9]{40}|[a-f0-9]{64})\t([^\0]+)\0$/.exec(r.stdout ?? '');
+      if (m && m[4] === name) return { mode: m[1], type: m[2] };
+      return { mode: '000000', type: 'missing' }; // ls-tree resolved the commit: this path is absent or not one object
+    }
+    return null;
+  };
+}
+
 // Read an artifact file with explicit confinement: an absolute path with no symlink anywhere on it, a regular file
 // with one link (no hardlink, device, FIFO or socket), opened without following links, unchanged while read.
 export function readConfinedFile(file, maxBytes = INPUT_LIMITS.maxFileBytes) {
@@ -128,7 +151,7 @@ export function readConfinedFile(file, maxBytes = INPUT_LIMITS.maxFileBytes) {
   } catch { return { refused: 'unreadable' }; } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-export function createInputs(store, { limits = INPUT_LIMITS } = {}) {
+export function createInputs(store, { limits = INPUT_LIMITS, repoObject = null } = {}) {
   const db = store.db;
   const stamp = () => new Date(store.nowMs()).toISOString();
   const generationOf = artifactId => db.prepare('SELECT generation FROM input_artifact_generations WHERE artifact_id=?').get(artifactId)?.generation ?? 1;
@@ -176,9 +199,15 @@ export function createInputs(store, { limits = INPUT_LIMITS } = {}) {
     const name = normalizedEntryName(entry.path, limits.maxPathBytes);
     if (!name) fail('input_unverified', `Input "${entry.alias}" path is not a normalized repository path.`);
     const scope = Array.isArray(payload.scope_paths) && payload.scope_paths.length ? payload.scope_paths : ['.'];
-    if (!scope.some(s => s === '.' || name === s || name.startsWith(`${s}/`))) fail('input_unverified', `Input "${entry.alias}" is outside the job's scope.`);
-    // The bytes are the blob at an immutable commit; the workspace rechecks the object type when it stages them.
-    return { kind: 'repo_file', repo, commit_sha: entry.commit, path: name, confinement: { object: 'git_path', commit_pinned: true, normalized: true } };
+    if (!scope.some(raw => { const s = typeof raw === 'string' ? raw.replace(/\/+$/, '') : raw; return s === '.' || name === s || name.startsWith(`${s}/`); })) fail('input_unverified', `Input "${entry.alias}" is outside the job's scope.`);
+    // Admit only a regular blob (v3:347): a symlink (120000), gitlink (160000), tree or missing object is refused
+    // whenever the object can be looked up. repoObject is the mirror lookup the Store wires in; without a mirror
+    // holding the commit the object is unverifiable at admission and the workspace staging recheck still applies.
+    const object = typeof repoObject === 'function' ? repoObject({ repo, commit: entry.commit, path: name, worker: payload.target_worker }) : null;
+    if (object && (object.type !== 'blob' || !['100644', '100755'].includes(object.mode)))
+      fail('input_unverified', `Input "${entry.alias}" is not a regular file object at the pinned commit.`);
+    return { kind: 'repo_file', repo, commit_sha: entry.commit, path: name,
+      confinement: { object: object ? 'regular_blob' : 'git_path', ...(object ? { mode: object.mode } : {}), commit_pinned: true, normalized: true } };
   }
 
   const insert = (id, ownerHash, alias, r, at) => db.prepare(`INSERT INTO job_inputs(request_id,alias,kind,owner_hash,repo,commit_sha,path,
@@ -196,10 +225,10 @@ export function createInputs(store, { limits = INPUT_LIMITS } = {}) {
   }
 
   // Bind the local attachment this send sealed (same transaction) to its declared alias, or refuse the whole send.
-  function bindLocalAttachment(id, ownerHash, entry, at) {
+  function bindLocalAttachment(id, ownerHash, entry, at, budget) {
     const rows = db.prepare("SELECT id FROM artifacts WHERE request_id=? AND kind='local_attachment' AND sealed=1").all(id);
     if (rows.length !== 1) fail('input_ref_required', `Input "${entry.alias}" names this send's local attachment, but none was sealed.`);
-    const r = verifyArtifact({ ...entry, artifact_id: rows[0].id }, ownedArtifact(rows[0].id, store.settlement.tenantOf(id)), { bytes: 0 });
+    const r = verifyArtifact({ ...entry, artifact_id: rows[0].id }, ownedArtifact(rows[0].id, store.settlement.tenantOf(id)), budget);
     insert(id, ownerHash, entry.alias, r, at);
     writeManifest(id, ownerHash, at);
   }
@@ -228,8 +257,9 @@ export function createInputs(store, { limits = INPUT_LIMITS } = {}) {
     if (deferred.length > 1) fail('input_unverified', 'A send has one local attachment; bind it to one alias.');
     writeManifest(id, ownerHash, at);
     if (deferred.length) {
-      if (typeof store.beforeCommit !== 'function') fail('input_ref_required', `Input "${deferred[0].alias}" cannot be bound outside a send.`);
-      store.beforeCommit(() => bindLocalAttachment(id, ownerHash, deferred[0], at));
+      if (!hasBeforeCommitQueue(store)) fail('input_ref_required', `Input "${deferred[0].alias}" cannot be bound outside a send.`);
+      // The deferred attachment shares the job's running byte budget, so maxTotalBytes covers every entry.
+      store.beforeCommit(() => bindLocalAttachment(id, ownerHash, deferred[0], at, budget));
     }
     return { entries: declared.length };
   }

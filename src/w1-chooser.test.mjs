@@ -10,10 +10,20 @@ import { Store } from './store.mjs';
 import { admissionConsumer, UNNAMED_LEGACY } from './consumer.mjs';
 import { withConsumer } from './test-support/fixture-consumer.mjs';
 import { pollGeneration } from './w4-returning-poll.mjs';
-import { W1_SERVICE_RING, W1_PRIORITY_CLASS, W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1Domain, w1LegacyAdmissionClosed } from './w1-chooser.mjs';
+import * as chooser from './w1-chooser.mjs';
+import { W1_SERVICE_RING, W1_PRIORITY_CLASS, W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1ClassCompare, w1Domain, w1LegacyAdmissionClosed, w1Status } from './w1-chooser.mjs';
+import { W1_LEGACY_CLAIMS_COUNT_AGAINST_K } from './w1-pool.mjs';
 process.env.DALAN_W1_LIVE = '1'; // asserts W1 order or caps (the W1 go-live switch, src/w1-chooser.mjs w1Live)
 
 process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';
+test('M-006: status reports W1 order and caps not enforced while the switch is off', t => {
+  const before = process.env.DALAN_W1_LIVE;
+  t.after(() => { if (before === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = before; });
+  delete process.env.DALAN_W1_LIVE;
+  assert.deepEqual(w1Status(), { live: false, enforced: false, notice: 'W1 order and caps are not enforced (DALAN_W1_LIVE is not 1)' });
+  process.env.DALAN_W1_LIVE = '1';
+  assert.deepEqual(w1Status(), { live: true, enforced: true, notice: null });
+});
 const subject = 'local-principal', worker = 'dot', claimant = 'w1-fixture';
 const start = Date.parse('2026-12-14T00:00:00Z');
 const limits = { intervalMs: 600000, maxCount: 3, silenceMs: 1200000, leaseMs: 3600000, laneCapacity: 10 };
@@ -56,6 +66,19 @@ const classOf = id => id.startsWith('L') ? 'L' : 'H';
 test('constants are the amendment names', () => {
   assert.deepEqual(W1_SERVICE_RING, ['H', 'H', 'H', 'L']);
   assert.deepEqual(W1_PRIORITY_CLASS, { normal: 'H', background: 'L' });
+  // M-403: one definition of the legacy-claims rule, in the pool module that counts against K.
+  assert.equal(W1_LEGACY_CLAIMS_COUNT_AGAINST_K, true);
+  assert.equal('W1_LEGACY_CLAIMS_COUNT_AGAINST_K' in chooser, false, 'the chooser does not redefine the pool constant');
+});
+
+test('a row with no service sequence lists after numbered rows, never first (M-403)', () => {
+  const rows = [
+    { request_id: 'A-null', service_sequence: null },
+    { request_id: 'B-two', service_sequence: 2 },
+    { request_id: 'C-one', service_sequence: 1 },
+    { request_id: 'D-null', service_sequence: null },
+  ];
+  assert.deepEqual(rows.sort(w1ClassCompare()).map(row => row.request_id), ['C-one', 'B-two', 'A-null', 'D-null']);
 });
 
 test('with both classes queued, grants follow H,H,H,L then H,H; listing and batch agree', t => {
@@ -167,6 +190,10 @@ test('legacy admission ends at the contract-v1 cutover; a held legacy claim keep
   assert.equal(w1LegacyAdmissionClosed('0.9.83'), false);
   assert.equal(w1LegacyAdmissionClosed('0.9.84'), true);
   assert.equal(w1LegacyAdmissionClosed('0.10.0'), true);
+  // M-403: a prerelease of the cutover is before it; a prerelease past it, and build metadata, are not.
+  assert.equal(w1LegacyAdmissionClosed('0.9.84-rc1'), false);
+  assert.equal(w1LegacyAdmissionClosed('0.9.85-rc1'), true);
+  assert.equal(w1LegacyAdmissionClosed('0.9.84+build.1'), true);
   const { open, tick } = fixture(t);
   const before = open({ release: BEFORE_CUTOVER });
   // submit names no consumer, so these rows are legacy (consumer unnamed-legacy).
@@ -245,6 +272,24 @@ for (const on of [false, true]) {
     assert.throws(() => admissionConsumer(undefined, 1, !w1LegacyAdmissionClosed(after.w1Release)), error => error.code === 'consumer_required');
   });
 }
+
+// M-399 (v3 Amendment 6 item 2 and falsifier, unconditional): even on a pre-cutover release a held legacy claim is
+// never freed by the epoch_fenced_no_outside_effect basis; it leaves only by stop proof or retirement.
+test('a held legacy claim is not freed by fencing on a pre-cutover release', t => {
+  const { open, tick } = fixture(t, { resumeIdleMs: 1 });
+  const store = open({ release: BEFORE_CUTOVER });
+  assert.equal(w1LegacyAdmissionClosed(store.w1Release), false, 'pre-cutover release');
+  submitLegacy(store, 'H1'); tick();
+  const held = claim(store, 'H1', 'acq-legacy-pre-cutover');
+  assert.ok(held.claim_id, 'before the cutover a legacy job is still granted');
+  tick(limits.leaseMs + 60000);
+  const swept = store.sweepStaleLeases();
+  assert.deepEqual(swept, [], 'the fencing basis does not free a held legacy claim pre-cutover');
+  assert.deepEqual([...swept.held], ['H1']);
+  assert.equal(row(store, 'H1').status, 'claimed');
+  assert.equal(store.stopUnprovedHold('H1', held.claim_id).fence_refused, 'legacy_held_claim');
+  assert.deepEqual(store.sweepStaleLeases(), [], 'a later sweep does not free it either');
+});
 
 // v3 W1.1 with the switch off there is no chooser: the returning poll (list_pending and the wake check) only reads.
 test('with the W1 switch off, the returning poll writes nothing for an idle claim', t => {
@@ -386,3 +431,64 @@ for (const targetClass of ['H', 'L']) for (const b of [0, 1, 2, 3]) {
     assert.ok(grants <= 4 * (b + 1), `selected after ${grants} grants, bound ${4 * (b + 1)}`);
   });
 }
+
+// M-492 (v3 line 210, Amendment 6 item 2): the offer is the claim's own chooser decision. On 12-17 a worker was offered
+// orders the chooser then refused with allocation_order, and claimed nothing for 20 minutes with W1 live.
+const offered = store => store.listPending(worker).filter(item => item.kind === 'assignment' && !item.blocked).map(item => item.request_id);
+const scanning = error => JSON.parse(error.message).error === 'scan_in_progress';
+const grant = (store, id) => { for (;;) { try { return claim(store, id); } catch (error) { if (!scanning(error)) throw error; } } };
+const scans = store => store.db.prepare('SELECT domain,high_water,cursor,best_h,best_l FROM w1_scan ORDER BY domain').all().map(row => ({ ...row }));
+test('M-492: with W1 live every listed order is granted when claimed in listing order; one the chooser would refuse is not listed', t => {
+  const { open, tick } = fixture(t, { w1Discovery: { window: 2, slicesPerCall: 1 } });
+  const store = open();
+  store.destinationBlockRecheck = () => id => id === 'B1' || id === 'B2';
+  for (const id of ['H1', 'H2', 'H3']) { submit(store, id); tick(); }
+  for (const id of offered(store)) assert.equal(claim(store, id).request_id, id);
+  // The pointer is at the L position. Two blocked rows make the L-first pass persist with X as its high-water.
+  for (const id of ['B1', 'B2', 'X']) { submit(store, id); tick(); }
+  assert.throws(() => claim(store, 'X'), scanning);
+  submit(store, 'L1', 'background'); tick(); // queues beyond the pass's high-water, so this pass cannot choose it
+  const before = { pointers: pointers(store), scans: scans(store) };
+  assert.deepEqual(offered(store), ['X'], 'L1 would be refused with allocation_order, so it is not offered');
+  assert.deepEqual({ pointers: pointers(store), scans: scans(store) }, before, 'the offer writes no pointer and no discovery slice');
+  const served = [];
+  for (let ids = offered(store); ids.length; ids = offered(store)) for (const id of ids) {
+    assert.equal(grant(store, id).request_id, id, `listed ${id} is granted`);
+    served.push(id);
+  }
+  assert.deepEqual(served, ['X', 'L1'], 'every order is still served, in the chooser order');
+});
+
+test('M-492: during a discovery pass the offer lists the row whose claim continues it, not the rows it would then refuse', t => {
+  const { open, tick } = fixture(t, { w1Discovery: { window: 2, slicesPerCall: 1 } });
+  const store = open();
+  store.destinationBlockRecheck = () => id => id === 'B1' || id === 'B2';
+  for (const id of ['B1', 'B2', 'T', 'U']) { submit(store, id); tick(); }
+  assert.deepEqual(offered(store), ['T'], 'a claim of U would be refused with allocation_order once the pass ends');
+  assert.deepEqual(scans(store), [], 'listing persists no discovery slice');
+  assert.throws(() => claim(store, 'T'), scanning);
+  assert.throws(() => claim(store, 'U'), error => error.code === 'allocation_order');
+  assert.equal(claim(store, 'T').request_id, 'T');
+  assert.deepEqual(offered(store), ['U']);
+});
+
+// M-237: protocol jobs have their own profile, FIFO and ring (Amendment 6 item 2), so allocation
+// status must count them in the protocol domain, not the ordinary one.
+test('allocation status counts protocol jobs in their own domain', t => {
+  const { open, tick } = fixture(t);
+  const store = open();
+  submit(store, 'H1'); tick();
+  for (const id of ['P1', 'P2']) {
+    store.submit({ schema_version: 1, request_id: id, brief: `Protocol ${id}`, inputs: [], expected_output: 'Result', execution_scope: 'read-only',
+      protocol: { profile: 'job-v0', source: 'test', scope: 'test', policy: 'test', destination: 'test', retain_until_ms: start + 86400000 } },
+      { mode: 'none' }, null, 'owner', false, null, 'normal');
+    tick();
+  }
+  const base = store.db.prepare("SELECT target_worker,execution,required_capabilities FROM assignments WHERE request_id='H1'").get();
+  const domains = store.w1AllocationStatus().domains;
+  const ordinary = domains.find(d => d.profile === w1Domain({ ...base, protocol_job: 0 }).profile);
+  const protocol = domains.find(d => d.profile === w1Domain({ ...base, protocol_job: 1 }).profile);
+  assert.equal(ordinary?.queued, 1, 'the ordinary domain counts only the ordinary job');
+  assert.equal(protocol?.queued, 2, 'the protocol domain counts both protocol jobs');
+  assert.equal(protocol?.discovery.queued ?? protocol?.queued, 2);
+});

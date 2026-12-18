@@ -147,6 +147,108 @@ test('the same idempotency key replays; a worker cannot see or cancel another wo
   } finally { f.cleanup(); }
 });
 
+test('a command that swaps out.log or out/ for a symlink cannot make run_follow or run_files read a bridge file (M-001, M-002)', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec());
+    const { run_id } = await f.call('dot', 'show_args', { text: 'x' }, 'write');
+    await finished(f, 'dot', run_id);
+    const dir = f.lent.row(run_id).dir;
+    // A bridge-user file the command must never reach: a publisher credential.
+    const cred = path.join(f.root, 'publisher-gh');
+    fs.mkdirSync(cred); fs.writeFileSync(path.join(cred, 'hosts.yml'), 'oauth_token: PUBLISHER-SECRET\n');
+    fs.rmSync(path.join(dir, 'out.log')); fs.symlinkSync(path.join(cred, 'hosts.yml'), path.join(dir, 'out.log'));
+    await assert.rejects(f.call('dot', 'run_follow', { run_id, tail_lines: 200 }), error => error.code === 'invalid_path');
+    fs.rmSync(path.join(dir, 'out'), { recursive: true }); fs.symlinkSync(f.root, path.join(dir, 'out'));
+    await assert.rejects(f.call('dot', 'run_files', { run_id, path: 'publisher-gh/hosts.yml' }), error => error.code === 'invalid_path');
+  } finally { f.cleanup(); }
+});
+
+test('M-493: a folder inside out/ swapped for a link between the path check and the read cannot reach a bridge file', { skip }, async () => {
+  const f = fixture();
+  const saved = { realpathSync: fs.realpathSync, openSync: fs.openSync };
+  try {
+    await f.attach(spec());
+    const { run_id } = await f.call('dot', 'show_args', { text: 'x' }, 'write');
+    await finished(f, 'dot', run_id);
+    const out = path.join(f.lent.row(run_id).dir, 'out'), bridge = path.join(f.root, 'bridge');
+    fs.mkdirSync(bridge); fs.writeFileSync(path.join(bridge, 'secret.txt'), 'PUBLISHER-SECRET\n');
+    fs.mkdirSync(path.join(out, 'sub')); fs.writeFileSync(path.join(out, 'sub', 'secret.txt'), 'inside\n');
+    // The still-running command's move, made the moment the bridge has looked the folder up: sub/ becomes a link to a bridge folder.
+    let swaps = 0;
+    const swapAfter = original => function (...args) {
+      const result = original.apply(this, args);
+      const p = String(args[0]);
+      if (!swaps && (p.includes(`${path.sep}sub${path.sep}`) || p.endsWith(`${path.sep}sub`))) {
+        swaps++; fs.renameSync(path.join(out, 'sub'), path.join(out, `sub-${swaps}`)); fs.symlinkSync(bridge, path.join(out, 'sub'));
+      }
+      return result;
+    };
+    fs.realpathSync = swapAfter(saved.realpathSync); fs.openSync = swapAfter(saved.openSync);
+    const read = async args => { try { return JSON.stringify(await f.call('dot', 'run_files', { run_id, path: 'sub/secret.txt', ...args })); } catch (error) { return `refused ${error.code}`; } };
+    const chunk = await read({});
+    assert.equal(swaps, 1, 'the swap happened during the call');
+    assert.ok(!chunk.includes('PUBLISHER-SECRET'), `run_files returned the bridge file: ${chunk}`);
+    fs.rmSync(path.join(out, 'sub')); fs.renameSync(path.join(out, 'sub-1'), path.join(out, 'sub')); swaps = 0;
+    const grep = await read({ grep: 'SECRET|inside' });
+    assert.equal(swaps, 1);
+    assert.ok(!grep.includes('PUBLISHER-SECRET'), `grep searched the bridge file: ${grep}`);
+    fs.realpathSync = saved.realpathSync; fs.openSync = saved.openSync;
+    // A folder already linked before the call is refused outright.
+    fs.symlinkSync(bridge, path.join(out, 'linked'));
+    await assert.rejects(f.call('dot', 'run_files', { run_id, path: 'linked/secret.txt' }), error => error.code === 'invalid_path');
+    await assert.rejects(f.call('dot', 'run_files', { run_id, path: 'result.json/x' }), error => error.code === 'file_not_found', 'a file used as a folder is not there');
+  } finally { Object.assign(fs, saved); f.cleanup(); }
+});
+
+const linkedRun = async () => {
+  const f = fixture();
+  await f.attach(spec());
+  const { run_id } = await f.call('dot', 'show_args', { text: 'x' }, 'write');
+  await finished(f, 'dot', run_id);
+  const dir = f.lent.row(run_id).dir, bridge = path.join(f.root, 'bridge');
+  fs.mkdirSync(bridge); fs.writeFileSync(path.join(bridge, 'hosts.yml'), 'oauth_token: PUBLISHER-SECRET\n'.repeat(500));
+  return { f, run_id, dir, bridge };
+};
+test('M-494: run_files lists nothing from a bridge folder that out/ was swapped to link to', { skip }, async () => {
+  const { f, run_id, dir, bridge } = await linkedRun();
+  try {
+    fs.rmSync(path.join(dir, 'out'), { recursive: true }); fs.symlinkSync(bridge, path.join(dir, 'out'));
+    const listed = await f.call('dot', 'run_files', { run_id });
+    assert.deepEqual(listed.files, [], 'no name or digest from the linked folder');
+  } finally { f.cleanup(); }
+});
+
+test('M-495: a linked out.log reports none of its target\'s size or time, and is not followed', { skip }, async () => {
+  const { f, run_id, dir, bridge } = await linkedRun();
+  try {
+    fs.rmSync(path.join(dir, 'out.log')); fs.symlinkSync(path.join(bridge, 'hosts.yml'), path.join(dir, 'out.log'));
+    const old = new Date('2001-01-01T00:00:00Z'); fs.utimesSync(path.join(bridge, 'hosts.yml'), old, old);
+    const mine = (await f.call('dot', 'run_follow', {})).runs.find(r => r.run_id === run_id);
+    assert.equal(mine.output_bytes, 0); assert.equal(mine.last_output_age_ms, null);
+    assert.equal((await f.call('dot', 'run_files', { run_id })).output_bytes, 0, 'the run_files reply carries the same view');
+    assert.equal(f.tools.owner.get(run_id).output_bytes, 0);
+    await assert.rejects(f.call('dot', 'run_follow', { run_id, offset: 0 }), error => error.code === 'invalid_path', 'a linked out.log is refused, not followed');
+  } finally { f.cleanup(); }
+});
+
+test('M-028: a manifest.json changed after the run ended is not served as its record', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec());
+    const { run_id } = await f.call('dot', 'show_args', { text: 'x' }, 'write');
+    await finished(f, 'dot', run_id);
+    const file = path.join(f.lent.row(run_id).dir, 'manifest.json');
+    assert.equal(f.tools.owner.get(run_id).manifest.run_id, run_id, 'the bridge\'s own manifest is served');
+    assert.deepEqual(f.tools.runsFor('req_00000001').find(r => r.run_id === run_id).files.map(x => x.path), ['result.json']);
+    const forged = { ...JSON.parse(fs.readFileSync(file, 'utf8')), files: [{ path: 'forged.bin', bytes: 1, sha256: '0'.repeat(64) }], out_log_sha256: '0'.repeat(64) };
+    fs.chmodSync(file, 0o600); fs.writeFileSync(file, JSON.stringify(forged, null, 1));
+    assert.equal(f.tools.owner.get(run_id).manifest, null);
+    const projected = f.tools.runsFor('req_00000001').find(r => r.run_id === run_id);
+    assert.deepEqual(projected.files, []); assert.equal(projected.out_log_sha256, null);
+  } finally { f.cleanup(); }
+});
+
 test('a secret from the environment file never reaches the worker, even split across chunks', { skip }, async () => {
   const f = fixture();
   try {
@@ -315,6 +417,45 @@ test('grep on a live run masks the whole snapshot before cutting the live tail',
   const content = Buffer.from('ok SECRETVALUE');
   const masked = maskBuffer(content, [secret.toString()]);
   assert.equal(masked.subarray(0, content.length - (secret.length - 1)).toString(), 'ok *');
+});
+
+test('a catastrophic grep pattern is cut off at the grep budget instead of stalling the bridge (M-029)', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec({ name: 'long_line', handler: { kind: 'command', environment: 'live', wall_ms: 60000,
+      argv: [node, '-e', 'require("fs").writeFileSync(process.env.DALAN_RUN_OUT+"/big.txt", "a".repeat(60000)+"!\\nneedle here\\n")'] } }));
+    const started = await f.call('dot', 'long_line', { text: 'x' }, 'write');
+    await finished(f, 'dot', started.run_id);
+    const before = Date.now();
+    const stuck = await f.call('dot', 'run_files', { run_id: started.run_id, path: 'big.txt', grep: '(a+)+$' });
+    assert.ok(Date.now() - before < 15000, 'the catastrophic pattern returned instead of hanging');
+    assert.deepEqual(stuck.matches, []);
+    assert.equal(stuck.next_cursor, 1, 'the line that used the whole budget is skipped, not offered again (R-174)');
+    assert.deepEqual(stuck.skipped_lines, [1]); assert.match(stuck.note, /not scanned/);
+    const next = await f.call('dot', 'run_files', { run_id: started.run_id, path: 'big.txt', grep: '(a+)+$|needle', cursor: stuck.next_cursor });
+    assert.equal(next.matches.length, 1, 'following next_cursor makes progress past the pathological line'); assert.equal(next.matches[0].line, 2);
+    const found = await f.call('dot', 'run_files', { run_id: started.run_id, path: 'big.txt', grep: 'needle' });
+    assert.equal(found.matches.length, 1); assert.equal(found.matches[0].line, 2); assert.equal(found.next_cursor, null);
+  } finally { f.cleanup(); }
+});
+
+test('an optional-repeat grep pattern runs under the kill budget, not on the bridge event loop (R-169)', { skip }, async () => {
+  const f = fixture();
+  try {
+    await f.attach(spec({ name: 'ab_line', handler: { kind: 'command', environment: 'live', wall_ms: 60000,
+      argv: [node, '-e', 'require("fs").writeFileSync(process.env.DALAN_RUN_OUT+"/ab.txt", "ab".repeat(30)+"!\\nneedle\\n")'] } }));
+    const started = await f.call('dot', 'ab_line', { text: 'x' }, 'write');
+    await finished(f, 'dot', started.run_id);
+    // 26 optional classes then c$ over "abab...!" backtracks exponentially (23 s measured when run synchronously).
+    const pattern = `${'[ab]?'.repeat(26)}c$`;
+    const before = Date.now();
+    let ticks = 0; const timer = setInterval(() => { ticks++; }, 50);
+    const reply = await f.call('dot', 'run_files', { run_id: started.run_id, path: 'ab.txt', grep: pattern });
+    clearInterval(timer);
+    assert.ok(Date.now() - before < 10000, 'the pattern returned at the grep budget');
+    assert.deepEqual(reply.skipped_lines, [1]);
+    assert.equal(reply.next_cursor, 1);
+  } finally { f.cleanup(); }
 });
 
 test('a claim whose lease has run out cannot start a run, even while the job row still shows it', { skip }, async () => {

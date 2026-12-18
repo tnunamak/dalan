@@ -73,11 +73,20 @@ try {
   assert.deepEqual(finish(id,c,ctx),receipt);assert.equal(snapshot(id),after);
   store.db.close();store=open();
   assert.deepEqual(finish(id,c,ctx),receipt);assert.equal(snapshot(id),after);
-  unchanged(id,()=>finish(id,c,ctx,body+' '),/command_conflict/);
-  unchanged(id,()=>finish(id,c,ctx,body,'blocked'),/command_conflict/);
+  const alreadyAccepted=fn=>unchanged(id,fn,error=>{
+    const reply=JSON.parse(error.message);
+    return reply.error==='already_accepted'&&reply.request_id===id&&reply.receipt_id===receipt.receipt_id&&/^[a-f0-9]{64}$/.test(reply.receipt_hash);
+  });
+  alreadyAccepted(()=>finish(id,c,ctx,body+' '));
+  alreadyAccepted(()=>finish(id,c,ctx,body,'blocked'));
   assert.deepEqual(store.get(id).report.delegated_result,delegation);
-  unchanged(id,()=>finish(id,c,{...ctx,args:{artifact_ids:['art_changed123']}}),/command_conflict/);
-  unchanged(id,()=>finish(id,c,{...ctx,key:'new-finish'}),/original_finish_key_required/);
+  alreadyAccepted(()=>finish(id,c,{...ctx,args:{artifact_ids:['art_changed123']}}));
+  // The client key is advisory: a fresh key, a regenerated display summary, or
+  // both replay the stored receipt for the same finish payload.
+  assert.deepEqual(finish(id,c,{...ctx,key:'new-finish'}),receipt);
+  assert.deepEqual(finishProtocol(store,id,c.claim_id,'completed','Regenerated summary',body,subject,null,'dot',ctx),receipt);
+  assert.deepEqual(finishProtocol(store,id,c.claim_id,'completed','Regenerated summary',body,subject,null,'dot',{...ctx,key:'another-finish'}),receipt);
+  assert.equal(snapshot(id),after);
   unchanged(id,()=>finish(id,c,{...ctx,epoch:c.epoch+1}),/stale_authority/);
   unchanged(id,()=>finish(id,c,ctx,body,'completed',subject,'foreign-worker'),/claim|authority|assignment/i);
   const openId='publication-failure',oc=submit(openId);
@@ -118,9 +127,10 @@ try {
   fresh('art_unsealed003',false);
   unchanged(artifactJob,()=>finish(artifactJob,successor,context(artifactJob,'unsealed',successor.epoch,['art_unsealed003'])),/invalid_sealed_artifact/);
   fresh('art_finish_new03');
+  protocolArtifactChunk(store,nextWorkspace,{requestId:artifactJob,claimId:successor.claim_id,subject,worker:'dot',artifactId:'art_finish_new04',offset:0,base64:Buffer.from('def').toString('base64'),final:true,expected:sha('def'),expectedSize:3},context(artifactJob,'new-art_finish_new04',successor.epoch));
   assert.equal(store.protocolState(artifactJob),'result_staged');
   const current=store.db.prepare('SELECT * FROM artifacts WHERE request_id=? AND client_artifact_id=?').get(artifactJob,'art_finish_new03');
-  const artifactCtx=context(artifactJob,'finish',successor.epoch,['art_finish_new03']);
+  const artifactCtx=context(artifactJob,'finish',successor.epoch,['art_finish_new03','art_finish_new04']);
   writeFileSync(current.path,'bad');
   unchanged(artifactJob,()=>finish(artifactJob,successor,artifactCtx),/artifact_integrity_failure/);
   writeFileSync(current.path,originalBytes);
@@ -131,7 +141,7 @@ try {
   const evidence={snapshot:'server-derived'};
   const artifactReceipt=finishProtocol(store,artifactJob,successor.claim_id,'completed','Summary',body,subject,evidence,'dot',artifactCtx);
   const binding=JSON.parse(store.db.prepare('SELECT identity FROM immutable_result_bindings WHERE job=?').get(artifactJob).identity);
-  assert.deepEqual(binding.artifacts.map(ref=>ref.id),[current.id]);
+  assert.equal(binding.artifacts.length,2);assert.equal(binding.artifacts[0].id,current.id);
   assert.equal(binding.artifacts[0].origin_epoch,successor.epoch);
   const old=store.db.prepare('SELECT * FROM artifacts WHERE id=?').get(selected.id);
   assert.equal(old.origin_claim_id,first.claim_id);assert.equal(old.origin_epoch,first.epoch);
@@ -139,8 +149,47 @@ try {
   const committed=snapshot(artifactJob);
   now+=1001;store.db.close();store=open();
   assert.deepEqual(finish(artifactJob,successor,artifactCtx),artifactReceipt);
+  // Reordered artifact_ids under a fresh key replay the same receipt.
+  assert.deepEqual(finish(artifactJob,successor,{...artifactCtx,key:'reordered-finish',args:{artifact_ids:['art_finish_new04','art_finish_new03']}}),artifactReceipt);
   assert.equal(snapshot(artifactJob),committed);
   assert.deepEqual(JSON.parse(store.db.prepare('SELECT workspace_evidence FROM reports WHERE request_id=?').get(artifactJob).workspace_evidence),evidence);
+  {
+    const accepted=reply=>{
+      let body;try{body=JSON.parse(reply.message);}catch{return false;}
+      return body.error==='already_accepted'&&body.receipt_id===artifactReceipt.receipt_id;
+    };
+    const fields=store.db.prepare('SELECT fields FROM delegated_results WHERE request_id=?').get(artifactJob).fields;
+    const restore=()=>store.db.prepare('UPDATE delegated_results SET fields=? WHERE request_id=?').run(fields,artifactJob);
+    const record=store.db.prepare("SELECT json_extract(fields,'$._busy_finish_replay') r FROM delegated_results WHERE request_id=?").get(artifactJob).r;
+    const setRecord=value=>value===null
+      ? store.db.prepare("UPDATE delegated_results SET fields=json_remove(fields,'$._busy_finish_replay') WHERE request_id=?").run(artifactJob)
+      : store.db.prepare("UPDATE delegated_results SET fields=json_set(fields,'$._busy_finish_replay',json(?)) WHERE request_id=?").run(value,artifactJob);
+    // R-021: an unreadable replay record answers retained_receipt_required, not already_accepted, for a byte-exact replay.
+    setRecord(JSON.stringify({...JSON.parse(record),version:2}));
+    unchanged(artifactJob,()=>finish(artifactJob,successor,artifactCtx),/retained_receipt_required/);
+    const {attachment_set:_,...noSet}=JSON.parse(record);
+    setRecord(JSON.stringify(noSet));
+    unchanged(artifactJob,()=>finish(artifactJob,successor,artifactCtx),/retained_receipt_required/);
+    restore();
+    assert.deepEqual(finish(artifactJob,successor,artifactCtx),artifactReceipt);
+    // R-020: receipt recovery reads only the finish command receipt; another operation's row or a row that is not JSON
+    // is never parsed or matched.
+    const insert=store.db.prepare('INSERT INTO claim_command_receipts VALUES(?,?,?,?)');
+    insert.run(artifactJob,'0-foreign-ask',JSON.stringify({operation:'ask'}),
+      JSON.stringify({value:{receipt_id:artifactReceipt.receipt_id,forged:true},revision:999}));
+    insert.run(artifactJob,'zz-unreadable',JSON.stringify({operation:'ask'}),'not json');
+    assert.deepEqual(finish(artifactJob,successor,artifactCtx),artifactReceipt);
+    store.db.prepare("DELETE FROM claim_command_receipts WHERE job=? AND command_key IN ('0-foreign-ask','zz-unreadable')").run(artifactJob);
+    // R-019: a legacy report (no replay record) takes its attachment set from the bound artifacts, never from the
+    // replayed artifact_ids, so a different set is already_accepted and the original set still replays the receipt.
+    setRecord(null);
+    assert.deepEqual(finish(artifactJob,successor,artifactCtx),artifactReceipt);
+    assert.deepEqual(finish(artifactJob,successor,{...artifactCtx,key:'legacy-reordered',args:{artifact_ids:['art_finish_new04','art_finish_new03']}}),artifactReceipt);
+    unchanged(artifactJob,()=>finish(artifactJob,successor,{...artifactCtx,key:'legacy-fewer',args:{artifact_ids:['art_finish_new03']}}),accepted);
+    unchanged(artifactJob,()=>finish(artifactJob,successor,{...artifactCtx,key:'legacy-none',args:{artifact_ids:[]}}),accepted);
+    restore();
+    assert.equal(snapshot(artifactJob),committed);
+  }
   console.log('PASS native result binding, verified artifact bytes/provenance, retained receipts, rollback and cancelled audit');
 } finally {
   store?.db.close();rmSync(dir,{recursive:true,force:true});

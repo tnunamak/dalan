@@ -8,7 +8,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { runHostBudget } from '../src/host-budget.mjs';
-import { normalizeSetup, resolveToolchain, resolvePreparedEnv, preparePreparedEnv, setupNetworkMissing } from '../src/prepared-env.mjs';
+import { fileIdentity, normalizeSetup, resolveToolchain, resolvePreparedEnv, preparePreparedEnv, setupNetworkMissing } from '../src/prepared-env.mjs';
 
 // The prepared store refuses group- or world-writable parents, so the fixture lives in a private directory under the home directory.
 const home = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'prepared-env-test-'));
@@ -41,6 +41,33 @@ test('the key reads setup inputs through the caller, so the working files of a j
   assert.deepEqual(reads, ['deps.lock']);
 });
 
+test('a failed setup-input read is unverified, never the absent key', () => {
+  const project = path.join(home, 'unverifiedproject'); fs.mkdirSync(project);
+  const setup = normalizeSetup({ argv: ['/usr/bin/true'], inputs: ['deps.lock'] });
+  assert.throws(() => resolvePreparedEnv(project, setup, resolveToolchain(setup.argv), { cacheDir: path.join(home, 'unverifiedstore'),
+    read: () => { throw Object.assign(new Error('base_blob_unavailable: timed out'), { code: 'base_blob_unavailable' }); } }),
+    error => error.code === 'setup_input_unverified');
+});
+
+test('the mask set is part of the prepared-environment key', { skip: setupSandbox }, async () => {
+  const project = path.join(home, 'maskproject'); fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, 'deps.lock'), 'a==1\n');
+  const cacheDir = path.join(home, 'maskstore'); fs.mkdirSync(cacheDir, { mode: 0o700 });
+  const setup = normalizeSetup({ argv: ['/usr/bin/sh', '-c', 'mkdir -p /cache/venv && cp /workspace/deps.lock /cache/venv/installed'], inputs: ['deps.lock'] });
+  const toolchain = resolveToolchain(setup.argv);
+  const exportBase = dest => fs.copyFileSync(path.join(project, 'deps.lock'), path.join(dest, 'deps.lock'));
+  let runs = 0;
+  const run = options => { runs++; return runHostBudget({ ...options, enabled: true }); };
+  const unmasked = await preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run, cacheDir, masks: [] });
+  assert.equal(unmasked.state, 'prepared');
+  // A later job masking a path must not reuse the unmasked environment, in either order of the mask list.
+  assert.equal(resolvePreparedEnv(project, setup, toolchain, { cacheDir, masks: ['secret.txt'] }), null);
+  const masked = await preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run, cacheDir, masks: ['secret.txt', 'a.txt'] });
+  assert.equal(masked.state, 'prepared'); assert.notEqual(masked.treePath, unmasked.treePath); assert.equal(runs, 2);
+  assert.equal(resolvePreparedEnv(project, setup, toolchain, { cacheDir, masks: ['a.txt', 'secret.txt'] }).treePath, masked.treePath);
+  assert.equal(resolvePreparedEnv(project, setup, toolchain, { cacheDir, masks: [] }).treePath, unmasked.treePath);
+});
+
 test('setup names a missing network tool', () => {
   assert.deepEqual(setupNetworkMissing(() => false), ['pasta', 'ip']);
   assert.deepEqual(setupNetworkMissing(file => file === '/usr/bin/pasta' || file === '/sbin/ip'), []);
@@ -61,6 +88,23 @@ test('toolchain: system commands need nothing, others are bound, unknown are nam
   assert.deepEqual(result.pathDirs, [fs.realpathSync(sdk)]);
   // Every tool the environment depends on is in its key, including system tools and the guest runtime.
   assert.deepEqual(result.identity.map(entry => entry.name), ['sh', 'mytool', 'sdktool-xyz', 'npm']);
+});
+
+test('toolchain identity changes when executable bytes change at the same size and mtime', () => {
+  const bin = path.join(home, 'same-size-tool'); fs.mkdirSync(bin);
+  const name = 'prepared-env-identity-test';
+  const file = path.join(bin, name);
+  const fixedTime = new Date('2024-01-01T00:00:00Z');
+  const options = { env: { PATH: bin } };
+  fs.writeFileSync(file, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.utimesSync(file, fixedTime, fixedTime);
+  const first = resolveToolchain([name], options);
+  fs.writeFileSync(file, '#!/bin/sh\nexit 1\n');
+  fs.utimesSync(file, fixedTime, fixedTime);
+  const second = resolveToolchain([name], options);
+  assert.deepEqual(second.binds, first.binds);
+  assert.equal(first.identity[0].size, second.identity[0].size);
+  assert.notDeepEqual(second.identity, first.identity);
 });
 
 test('a setup run has the network and writes /cache; a check gets that /cache read-mostly and offline', { skip: setupSandbox }, async () => {
@@ -193,4 +237,92 @@ test('tool versions come from the base commit, not from files the job edited', a
   const [versions, trusted] = fs.readFileSync(seen, 'utf8').trim().split('\n');
   assert.equal(versions, 'python 3.12.1');
   assert.ok(trusted && !trusted.startsWith(repo), trusted);
+});
+
+test('a live waiter retries a shared setup cancelled for the first job; cancelled and busy are typed', { skip: setupSandbox }, async () => {
+  const project = path.join(home, 'project-shared'); fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, 'deps.lock'), 'a==1\n');
+  const setup = normalizeSetup({ argv: ['/usr/bin/true'], inputs: ['deps.lock'] });
+  const toolchain = resolveToolchain(setup.argv);
+  const exportBase = dest => fs.copyFileSync(path.join(project, 'deps.lock'), path.join(dest, 'deps.lock'));
+  const succeed = options => { fs.writeFileSync(path.join(options.setupCache, 'marker'), 'ok\n');
+    return { error: null, phases: [{ name: 'setup', exit: { code: 0 } }], bytes: Buffer.alloc(0) }; };
+  const cacheDir = path.join(home, 'store-shared'); fs.mkdirSync(cacheDir, { mode: 0o700 });
+  let runs = 0;
+  const run = async options => { runs++;
+    if (runs === 1) { await new Promise(resolve => setTimeout(resolve, 20));
+      return { cancelled: true, error: 'cancelled', phases: [], bytes: Buffer.alloc(0) }; }
+    return succeed(options); };
+  const first = preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run, cacheDir, cancelled: () => true });
+  const second = preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run, cacheDir, cancelled: () => false });
+  await assert.rejects(first, error => error.code === 'setup_cancelled');
+  assert.equal((await second).state, 'prepared');
+  assert.equal(runs, 2);
+  const busyCache = path.join(home, 'store-busy'); fs.mkdirSync(busyCache, { mode: 0o700 });
+  await assert.rejects(preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, cacheDir: busyCache,
+    run: async () => ({ error: 'check_busy', phases: [], bytes: Buffer.alloc(0) }) }),
+    error => error.code === 'host_busy');
+  const cacheA = path.join(home, 'store-a'); fs.mkdirSync(cacheA, { mode: 0o700 });
+  const cacheB = path.join(home, 'store-b'); fs.mkdirSync(cacheB, { mode: 0o700 });
+  let separate = 0;
+  const slowRun = async options => { separate++; await new Promise(resolve => setTimeout(resolve, 20)); return succeed(options); };
+  const [a, b] = await Promise.all([
+    preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run: slowRun, cacheDir: cacheA }),
+    preparePreparedEnv({ dir: project, setup, toolchain, budgets, exportBase, run: slowRun, cacheDir: cacheB })]);
+  assert.equal(a.state, 'prepared'); assert.equal(b.state, 'prepared'); assert.equal(separate, 2);
+});
+
+// R-167: '.' and 'dir/' normalize to themselves but are directories: an entry that loads must also run.
+test('R-167: setup inputs that name a directory do not load', () => {
+  for (const bad of ['.', 'dir/', 'a/b/']) assert.throws(() => normalizeSetup({ argv: ['x'], inputs: [bad] }), /setup.inputs/, bad);
+  assert.deepEqual(normalizeSetup({ argv: ['x'], inputs: ['dir/file'] }).inputs, ['dir/file']);
+});
+
+// R-168: a quiet binary is hashed once and the identity reused; one the bridge cannot read is identified by its stat fields.
+test('R-168: a quiet toolchain binary is hashed once, and an unreadable one is still identified', () => {
+  const bin = path.join(home, 'identity-cache-tool'); fs.mkdirSync(bin);
+  const file = path.join(bin, 'cache-tool'), later = Date.now() + 3600_000; // an hour on: the file is long quiet
+  fs.writeFileSync(file, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const reads = [], realRead = fs.readFileSync;
+  fs.readFileSync = (target, ...rest) => { if (typeof target === 'number' && fs.fstatSync(target).ino === fs.statSync(file).ino) reads.push(file); return realRead(target, ...rest); };
+  try {
+    const first = fileIdentity('cache-tool', file, later);
+    assert.deepEqual(fileIdentity('cache-tool', file, later), first);
+    assert.equal(reads.length, 1, 'the second look read no bytes');
+    // Same size, same mtime, different bytes: ctime moved, so the cached hash is not served.
+    const { mtime } = fs.statSync(file);
+    fs.writeFileSync(file, '#!/bin/sh\nexit 1\n'); fs.utimesSync(file, mtime, mtime);
+    assert.notEqual(fileIdentity('cache-tool', file, later).sha256, first.sha256);
+    assert.equal(reads.length, 2);
+    // A file changed in the last moments is never cached: a second write in the same clock tick could share its ctime.
+    const fresh = path.join(bin, 'fresh-tool'); fs.writeFileSync(fresh, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.readFileSync = (target, ...rest) => { if (typeof target === 'number' && fs.fstatSync(target).ino === fs.statSync(fresh).ino) reads.push(fresh); return realRead(target, ...rest); };
+    const before = reads.length;
+    fileIdentity('fresh-tool', fresh, Date.now()); fileIdentity('fresh-tool', fresh, Date.now());
+    assert.equal(reads.length - before, 2, 'a file changed in the last moments is read each time');
+  } finally { fs.readFileSync = realRead; }
+  // Unreadable by the bridge (mode 0111): identified by stat, not an EACCES out of resolveToolchain.
+  const hidden = path.join(bin, 'prepared-env-hidden-test');
+  fs.writeFileSync(hidden, '#!/bin/sh\nexit 0\n', { mode: 0o111 });
+  if (process.getuid() !== 0) {
+    const identity = resolveToolchain(['prepared-env-hidden-test'], { env: { PATH: bin } }).identity[0];
+    assert.equal(identity.sha256, null);
+    assert.ok(Number.isFinite(identity.ctime_ms) && identity.ino > 0);
+  }
+});
+
+test('a replaced tool path never caches old metadata with new bytes', () => {
+  const dir = fs.mkdtempSync(path.join(home, 'identity-replace-'));
+  const tool = path.join(dir, 'tool'), replacement = path.join(dir, 'replacement');
+  fs.writeFileSync(tool, 'original');
+  fs.writeFileSync(replacement, 'replacement bytes');
+  const realRead = fs.readFileSync;
+  try {
+    fs.readFileSync = (input, ...rest) => {
+      if (typeof input === 'number' || input === tool) fs.renameSync(replacement, tool);
+      return realRead(input, ...rest);
+    };
+    assert.throws(() => fileIdentity('tool', tool, Date.now()+3_600_000), { code: 'TOOL_IDENTITY_CHANGED' });
+  } finally { fs.readFileSync = realRead; }
+  assert.equal(fileIdentity('tool', tool).size, Buffer.byteLength('replacement bytes'));
 });

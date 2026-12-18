@@ -8,15 +8,19 @@
 //   artifact  artifacts, kind 'patch', sealed=1 (workspace.mjs seals it at finish).
 //   selector  assignments.target_worker (immutable) with required_capabilities; no host run is owed when execution='none'.
 //   run       claims (one row per job, claimed_at, worker).
-//   verified  reports -> delegated_results.fields.verification.state='passed' (check_runs has no request_id index, so the
-//             check run ids come from that field), or integration_verifications status 'verified' through
-//             integration_candidates.
+//   verified  integration_verifications status 'verified' through integration_candidates (receipt-backed).
+//             A report's delegated_results.fields.verification.state='passed' alone is weaker proof than the
+//             per-check receipts publication requires (patch-apply checkReceiptProblem), so it is labelled
+//             verification_state_passed, never verified (M-270, v3 T11).
 //   push      publication_operations observed branch or draft, else a delegated landing obligation that is done.
 //   use       owner_use_receipts, else the first lifecycle 'integrated' event, else a requester_use_receipts row whose use
 //             is accepted or applied. consumption_receipts is a read, not a use, and is reported apart.
 // A job whose payload is not an implementation has no patch: artifact, verified and push are not_applicable for it.
 
 export const LINKS = Object.freeze(['request', 'artifact', 'selector', 'run', 'verified', 'push', 'use']);
+// Not a step of the chain: the weaker proof beside `verified` (a report's own passed state, without a host receipt). It never changes
+// first_missing or complete; a consumer that prints the chain prints these after it so the weaker proof is never mistaken for `verified`.
+export const AUXILIARY_LINKS = Object.freeze(['verification_state_passed']);
 export const DEFAULT_LIMIT = 500;
 export const MAX_LIMIT = 5000;
 
@@ -29,7 +33,7 @@ export const QUERIES = Object.freeze({
   run: 'SELECT claim_id,claimed_at,worker FROM claims WHERE request_id=?',
   report: 'SELECT r.receipt_id,r.created_at,dr.fields FROM reports r LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id WHERE r.request_id=?',
   hostVerified: "SELECT v.verification_id,v.recorded_at FROM integration_candidates c JOIN integration_verifications v ON v.candidate_id=c.candidate_id WHERE c.request_id=? AND v.status='verified' ORDER BY v.recorded_at LIMIT 1",
-  publication: "SELECT op_id,pr_url,created_ms,terminal_ms FROM publication_operations WHERE request_id=? AND tombstone=0 AND (terminal='published' OR stage IN ('observed_branch','observed_draft')) ORDER BY generation DESC LIMIT 1",
+  publication: "SELECT op_id,pr_url,created_ms,terminal_ms,terminal_detail FROM publication_operations WHERE request_id=? AND tombstone=0 AND (terminal='published' OR stage IN ('observed_branch','observed_draft')) ORDER BY generation DESC LIMIT 1",
   landing: "SELECT o.operation_id,o.updated_at,json_extract(dr.fields,'$.landing.state') landing_state FROM reports r JOIN delegated_results dr ON dr.report_id=r.receipt_id JOIN delegated_result_obligations o ON o.report_id=r.receipt_id AND o.kind='landing' AND o.state='done' WHERE r.request_id=?",
   ownerUse: 'SELECT revision,at FROM owner_use_receipts WHERE request_id=?',
   integrated: "SELECT id,at FROM lifecycle_events WHERE request_id=? AND type='integrated' ORDER BY id LIMIT 1",
@@ -92,14 +96,17 @@ function joinJob(run, id) {
   const checks = fields?.verification?.state === 'passed' ? fields.verification : null;
   const host = patchJob ? run.hostVerified.get(id) : null;
   if (!patchJob) links.verified = none('no patch expected');
-  else if (checks) links.verified = { ...present('report_verification', report.receipt_id, report.created_at), check_run_ids: [...new Set((checks.checks ?? []).map(c => c.check_run_id).filter(Boolean))] };
   else if (host) links.verified = present('host_verification', host.verification_id, host.recorded_at);
   else links.verified = missing();
+  links.verification_state_passed = !patchJob ? none('no patch expected')
+    : checks ? { ...present('report_verification', report.receipt_id, report.created_at), check_run_ids: [...new Set((checks.checks ?? []).map(c => c.check_run_id).filter(Boolean))] }
+      : missing();
 
   const pub = patchJob ? run.publication.get(id) : null;
   const landing = patchJob && !pub ? run.landing.get(id) : null;
   if (!patchJob) links.push = none('no patch expected');
-  else if (pub) links.push = present('publication', pub.op_id, iso(pub.terminal_ms ?? pub.created_ms));
+  // The branch exists but the draft the job asked for was never opened (v3:575, v3:600): the leg ends published, and the readback says what is unmet.
+  else if (pub) links.push = { ...present('publication', pub.op_id, iso(pub.terminal_ms ?? pub.created_ms)), ...(['not_created', 'proved_nonapplication'].includes(parseFields(pub.terminal_detail)?.draft) ? { draft: 'unmet' } : {}) };
   else if (landing && landing.landing_state !== 'not_requested') links.push = present('landing', landing.operation_id, landing.updated_at);
   else links.push = missing();
 
@@ -113,7 +120,11 @@ function joinJob(run, id) {
 
   const read = run.read.get(id);
   const decision = run.decision.get(id);
-  const firstMissing = LINKS.find(l => links[l].state === 'missing') ?? null;
+  // An unmet draft is a missing step of the push leg, in chain order: the branch is
+  // present, but the draft the job asked for never opened, so the chain is not
+  // complete and 'draft' is its first missing step unless an earlier link is missing.
+  const firstMissingLink = LINKS.find(l => links[l].state === 'missing' || (l === 'push' && links.push.draft === 'unmet'));
+  const firstMissing = firstMissingLink === 'push' && links.push.draft === 'unmet' ? 'draft' : firstMissingLink ?? null;
   return {
     request_id: id, links, first_missing: firstMissing, complete: firstMissing === null,
     decision: decision ? { decision: decision.decision, at: decision.at } : null,
@@ -133,9 +144,11 @@ export function summarize(jobs) {
   for (const j of jobs) if (j.first_missing) first_missing[j.first_missing] = (first_missing[j.first_missing] ?? 0) + 1;
   return {
     jobs: jobs.length,
-    complete_chains: jobs.filter(j => j.complete).length,
+    complete_chains: jobs.filter(j => j.complete && j.links.push?.draft !== 'unmet').length,
+    draft_unmet: jobs.filter(j => j.links.push?.draft === 'unmet').length,
     verified: jobs.filter(j => j.links.verified?.state === 'present').length,
     verified_then_used: jobs.filter(verifiedThenUsed).length,
+    verification_state_passed: jobs.filter(j => j.links.verification_state_passed?.state === 'present').length,
     first_missing
   };
 }

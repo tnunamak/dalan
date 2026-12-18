@@ -139,7 +139,7 @@ try {
       assert.throws(()=>s.db.exec("UPDATE w1_pools SET generation=generation-1"),/generation must advance/,'generation cannot go back');
       assert.throws(()=>s.db.exec("UPDATE w1_pools SET generation=generation+1,updated_at='2000-01-01T00:00:00.000Z'"),/without backdating/,'updated_at cannot go back');
       assert.throws(()=>s.db.exec("UPDATE w1_pools SET cap_k=64"),/generation must advance/,'a write must take the next generation');
-      assert.throws(()=>s.db.exec("UPDATE w1_pools SET enrolled_tenants=2,generation=generation+1"),/CHECK constraint/,'the recorded tenant count stays 1');
+      assert.throws(()=>s.db.exec("UPDATE w1_pools SET enrolled_tenants=0,generation=generation+1"),/CHECK constraint/,'the recorded tenant count stays at least 1 (M-410: it is a recorded count, not the constant 1)');
     });
     s.db.close();
     // A second connection (for example the sqlite3 shell) has no witness at all.
@@ -175,6 +175,19 @@ try {
     s.db.close();
   }
   pass('with one tenant K is the only cap; a second tenant is refused as tenant_enrollment_refused with its reasons named');
+
+  {
+    // R-139: a recorded count that disagrees with the rows is a typed refusal, not a plain Error.
+    const s=open('tenant-count');
+    s.setPoolCap('dot',3,pool(s).generation,'operator');
+    s.withPoolWitness(()=>s.db.exec("UPDATE w1_pools SET enrolled_tenants=2,generation=generation+1 WHERE pool='dot'"));
+    const generation=pool(s).generation;
+    assert.throws(()=>s.enrollTenant('dot','second',1,generation,'operator'),error=>error?.code==='tenant_enrollment_refused'&&JSON.parse(error.message).reasons.includes('tenant_count_record_mismatch'));
+    submit(s,'c1');
+    assert.throws(()=>s.claim('c1','dot','subject_a',CAP),error=>error?.code==='tenant_partitions_unbuilt'&&/no Dalan command removes an enrolled tenant/.test(JSON.parse(error.message).fix));
+    s.db.close();
+  }
+  pass('a recorded tenant count that disagrees with the rows is a typed refusal, and the grant refusal names a fix that exists');
 
   {
     const s=open('conjunctive');
@@ -261,6 +274,36 @@ try {
   }
   pass('a migrated claim with no recorded worker counts against the pool its job targets');
 
+  // M-400: a legacy claim whose job has no recorded target (the empty migration default; the column is NOT NULL, so a
+  // NULL target cannot be stored) still holds a seat: it counts against the default (first configured) pool, once.
+  {
+    const s=open('migration-no-target');
+    submit(s,'n1','n2');
+    s.setPoolCap('dot',1,pool(s).generation,'operator');
+    s.claim('n1','dot-run-1','subject_a',CAP,null,'dot','run-1');
+    for(const [table,column] of [['claims','worker'],['assignments','target_worker']]) {
+      const guard=s.db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").get(`${table}_${column}_immutable`).sql;
+      s.db.exec(`DROP TRIGGER ${table}_${column}_immutable`);
+      fixtureEdit(s.db,()=>s.db.prepare(`UPDATE ${table} SET ${column}=? WHERE request_id='n1'`).run(column==='worker'?'unknown':''));
+      s.db.exec(guard);
+    }
+    assert.equal(pool(s).charges,1,'a legacy claim with no recorded target counts once against the default pool');
+    assert.throws(()=>s.claim('n2','dot-run-2','subject_b',CAP,null,'dot','run-2'),refused('capacity_unavailable'),'the untargeted legacy seat still counts toward K');
+    s.db.close();
+  }
+  pass('a legacy claim with no recorded target counts against the default pool');
+
+  // M-401: with no finite live limit, K falls back to W1_DEFAULT_POOL_CAP_K instead of becoming Infinity or NaN.
+  {
+    const s=open('no-live-limit');
+    for(const limit of [Infinity,NaN]) {
+      s.workerClaimLimit=()=>limit;
+      assert.equal(pool(s).cap_k,W1_DEFAULT_POOL_CAP_K,`a ${limit} live limit gives K = ${W1_DEFAULT_POOL_CAP_K}`);
+    }
+    s.db.close();
+  }
+  pass('K falls back to the default pool cap when the live limit is not finite');
+
   // W1 off: the pool cap K is not enforced, so claims keep today's worker limits (the gate is behind w1Live: assertPoolCapacity, poolRoom).
   setW1(false);
   {
@@ -273,4 +316,27 @@ try {
     s.db.close();
   }
   pass('with W1 off the pool cap does not refuse a claim');
+
+  // R-054: a bridge upgraded from a release whose w1_pools pinned enrolled_tenants=1, with recorded pools and tenants
+  // (every live bridge), must still open: the rebuild must not trip the w1_tenants foreign key.
+  {
+    const file=join(dir,'pre-m410.db');
+    const raw=new DatabaseSync(file);
+    raw.exec(`PRAGMA foreign_keys=ON;
+      CREATE TABLE w1_pools(pool TEXT PRIMARY KEY, cap_k INTEGER CHECK(cap_k IS NULL OR cap_k BETWEEN 0 AND 64),
+        enrolled_tenants INTEGER NOT NULL CHECK(enrolled_tenants=1), generation INTEGER NOT NULL CHECK(generation>=1),
+        profile TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE w1_tenants(pool TEXT NOT NULL REFERENCES w1_pools(pool), tenant TEXT NOT NULL,
+        cap_c INTEGER CHECK(cap_c IS NULL OR cap_c BETWEEN 0 AND 64), generation INTEGER NOT NULL, PRIMARY KEY(pool,tenant));
+      INSERT INTO w1_pools VALUES('dot',4,1,2,'worker:dot','operator','2026-12-17T00:00:00.000Z');
+      INSERT INTO w1_tenants VALUES('dot','owner',NULL,1);`);
+    raw.close();
+    const s=new Store(file,{now:()=>now,random:()=>0.5,capacity:CAP,limits});
+    assert.equal(pool(s).cap_k,4,'the recorded cap survives the rebuild');
+    assert.equal(s.db.prepare("SELECT count(*) n FROM w1_tenants WHERE pool='dot'").get().n,1,'tenant rows survive');
+    assert.deepEqual(s.db.prepare('PRAGMA foreign_key_check').all(),[],'no broken foreign keys');
+    assert.equal(s.db.prepare('PRAGMA foreign_keys').get().foreign_keys,1,'foreign keys are back on');
+    s.db.close();
+  }
+  pass('R-054 a pre-M-410 pool table with tenants is rebuilt on open');
 } finally { if(w1Before===undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE=w1Before; rmSync(dir,{recursive:true,force:true}); }

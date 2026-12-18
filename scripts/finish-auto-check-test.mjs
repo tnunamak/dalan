@@ -403,6 +403,24 @@ try {
   assert(rows("SELECT 1 FROM progress WHERE request_id=? AND note LIKE '[bridge] applied the uploaded patch%'",up).length===1);
   console.log('PASS an uploaded patch is applied before the automatic check and kept as the stored patch');
 
+  // 14a. An uploaded patch that does not apply refuses a completed finish, so no report claims a change no check saw;
+  // the reason is a progress note, and the worker can still finish blocked.
+  const callRaw=async(name,args)=>{
+    const response=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${auth}`},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
+    return (await response.json()).result;
+  };
+  const bad=submit('host'),badClaim=await claimJob(bad);
+  await upload(bad,badClaim,'art_uploaded_change_02','diff --git a/missing.txt b/missing.txt\n--- a/missing.txt\n+++ b/missing.txt\n@@ -1 +1 @@\n-before\n+after\n');
+  const notAdopted=await callRaw('finish',{request_id:bad,claim_id:badClaim,outcome:'completed',summary:'done',result:'Complete unified patch attached as art_uploaded_change_02.',artifact_ids:['art_uploaded_change_02']});
+  assert.equal(notAdopted.isError,true,'a completed finish whose uploaded patch does not apply is refused: '+JSON.stringify(notAdopted).slice(0,400));
+  assert.match(notAdopted.content[0].text,/uploaded_patch_not_adopted/);
+  assert.equal(rows('SELECT 1 FROM reports WHERE request_id=?',bad).length,0,'no report is stored for the refused finish');
+  assert.equal(rows('SELECT COUNT(*) n FROM check_jobs WHERE request_id=?',bad)[0].n,0,'no check runs on the untouched base');
+  assert.equal(rows("SELECT 1 FROM progress WHERE request_id=? AND note LIKE '[bridge] did not apply the uploaded patch art_uploaded_change_02%'",bad).length,1);
+  await call('finish',{request_id:bad,claim_id:badClaim,outcome:'blocked',summary:'reason: patch_does_not_apply, the uploaded patch does not apply to the base',result:'The uploaded patch does not apply.',artifact_ids:['art_uploaded_change_02']});
+  assert.equal(rows('SELECT outcome FROM reports WHERE request_id=?',bad)[0]?.outcome,'blocked');
+  console.log('PASS an uploaded patch that does not apply refuses a completed finish with a progress note; blocked still stores');
+
   // 14b. A sealed patch finished blocked for a caveat is turned back once; the completed finish then stores the patch.
   const sp=submit('host'),spClaim=await claimJob(sp);
   await call('apply_patch',{request_id:sp,claim_id:spClaim,patch:patch('caveat.txt')});

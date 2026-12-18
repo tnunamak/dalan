@@ -53,6 +53,14 @@ test('labels never mix: forge text stays forge_ci, worker exits never count as c
   assert.equal(both.state, 'passed');
   assert.deepEqual(both.evidence.map(e => [e.label, e.state]), [['bridge_verified', 'passed'], ['forge_ci', 'failed'], ['worker_attested', 'reported']]);
 
+  const bridgePending = job({ report: { ...job().report, delegated_result: {
+    verification: { state: 'not_run', reason: 'verification_pending', checks: [] }
+  } } });
+  assert.equal(verificationEvidence(bridgePending).label, 'bridge_pending');
+  const pendingWithFailure = verificationEvidence(bridgePending, { forge: failedForge });
+  assert.equal(pendingWithFailure.label, 'forge_ci');
+  assert.equal(pendingWithFailure.state, 'failed');
+  assert.equal(pendingWithFailure.evidence[0].label, 'bridge_pending');
   // A forge reply can never produce bridge_verified, whatever it contains.
   for (const conclusion of ['success', 'failure', 'neutral', null]) {
     const seen = verificationEvidence(job(), { forge: forgeVerdict(forgeReply(NEW, [run(NEW, 'x', conclusion, conclusion ? 'completed' : 'queued')]), { publication: publication(), now: NOW }) });
@@ -78,6 +86,12 @@ test('the forge state follows only the checks on the bound head SHA', () => {
   // A page Dalan did not read can hide a failure: no pass.
   const partial = forgeVerdict({ checkRuns: { total_count: 101, check_runs: [run(NEW, 'a', 'success')] }, status: { sha: NEW, statuses: [] } }, { publication: pub, now: NOW });
   assert.equal(partial.reason, 'forge_ci_unreadable');
+  // A stale (superseded) run is skipped, not a failure; alone it is not a pass.
+  assert.equal(forgeVerdict(forgeReply(NEW, [run(NEW, 'a', 'stale'), run(NEW, 'b', 'success')]), { publication: pub, now: NOW }).entry.state, 'passed');
+  assert.equal(forgeVerdict(forgeReply(NEW, [run(NEW, 'a', 'stale')]), { publication: pub, now: NOW }).reason, 'forge_ci_none');
+  // An unread page of statuses can also hide a failure: no pass.
+  const partialStatuses = forgeVerdict({ checkRuns: { total_count: 0, check_runs: [] }, status: { sha: NEW, total_count: 101, statuses: [{ context: 'ci/legacy', state: 'success' }] } }, { publication: pub, now: NOW });
+  assert.equal(partialStatuses.reason, 'forge_ci_unreadable');
 });
 
 test('the head-SHA binding holds: a new push reads only the new SHA, and another patch is not this result', () => {
@@ -194,4 +208,47 @@ test('dalan get --json and the terminal view show the forge result for the publi
       `  failed: test https://github.com/${REPO}/runs/2`,
       `Published head: still ${NEW.slice(0, 12)} (a draft link, not a merge check)`]);
   } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+// Each settled reason says what happened and what to do; none says "Dalan did not check it" (v3 Amendment 3 items 2 and 5, W5.4).
+test('settled owner-leg reasons have their own fix, and none promises a later result', () => {
+  const fix = reason => notRunFix(reason, { id: 'job_9', repo: 'o/r' }).join('\n');
+  for (const reason of ['verification_permission_changed', 'verification_permission_unavailable', 'companion_declaration_missing', 'companion_digest_mismatch',
+    'owner_requirements_invalid', 'verifier_unavailable', 'candidate_digest_unavailable', 'no_tests_ran', 'evidence_below_minimum',
+    'owner_plan_invalid', 'owner_verification_config_unavailable', 'setup_cancelled', 'host_busy', 'sensitive_policy_unavailable']) {
+    assert.ok(NOT_RUN_REASONS_WITH_FIXES.includes(reason), reason + ' has no specific fix');
+    assert.doesNotMatch(fix(reason), /Dalan did not check it/, reason);
+  }
+  for (const reason of ['companion_declaration_missing', 'companion_digest_mismatch', 'owner_plan_invalid', 'owner_verification_config_unavailable', 'setup_cancelled', 'no_tests_ran', 'sensitive_policy_unavailable'])
+    assert.ok(typedReasons.has(reason), reason + ' is not a typed owner-leg reason');
+  // R-137: one key, one text that is accurate at submit and at run time. R-138: every unbuilt-candidate reason has its own fix.
+  assert.match(fix('owner_verification_config_unavailable'), /when this job was submitted.*by the owner host/);
+  assert.equal((fs.readFileSync(new URL('../src/forge-verification.mjs', import.meta.url), 'utf8').match(/^\s*owner_verification_config_unavailable:/gm) ?? []).length, 1, 'a duplicate key silently overrides the first');
+  for (const reason of ['candidate_materialization_failed', 'sealed_patch_unavailable', 'patch_does_not_apply', 'candidate_checkout_unavailable']) {
+    assert.ok(NOT_RUN_REASONS_WITH_FIXES.includes(reason), reason + ' has no specific fix');
+    assert.doesNotMatch(fix(reason), /Dalan did not check it/, reason);
+    assert.match(fix(reason), /not a test failure/, reason);
+  }
+  assert.match(fix('evidence_below_minimum'), /check ran/);
+  assert.match(fix('evidence_below_minimum'), /lower the minimum to attested exit/);
+  assert.match(fix('companion_declaration_missing'), /not in the job's base commit/);
+  assert.match(fix('companion_digest_mismatch'), /approve the new digest/);
+  // The owner leg is settled; nothing runs it again (v3 Amendment 3 item 5).
+  assert.doesNotMatch(fix('host_busy'), /later/);
+  assert.match(fix('host_busy'), /did not run for this result/);
+  assert.match(fix('host_busy'), /Resubmit/);
+});
+
+// R-094: a duplicated FIXES key lets the later one win silently; each reason has exactly one entry, and the one for an unreadable
+// checks.json fits both the submit-time and the host-time case.
+test('every not-run fix key is defined once; the checks.json one covers submit time and host time', () => {
+  const source = fs.readFileSync(new URL('../src/forge-verification.mjs', import.meta.url), 'utf8');
+  const block = source.slice(source.indexOf('const FIXES = {'), source.indexOf('\n};', source.indexOf('const FIXES = {')));
+  const keys = [...block.matchAll(/^  ([a-z_0-9]+): \[/gm)].map(match => match[1]);
+  assert.ok(keys.length > 20);
+  assert.deepEqual(keys.filter((key, index) => keys.indexOf(key) !== index), [], 'a reason has two FIXES entries');
+  const text = notRunFix('owner_verification_config_unavailable', { repo: REPO, id: ID }).join('\n');
+  assert.match(text, /when this job was submitted/);
+  assert.match(text, /no check plan was frozen/);
+  assert.match(text, /owner host/);
 });

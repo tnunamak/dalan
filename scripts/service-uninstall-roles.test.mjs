@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { defaultPath } from '../src/paths.mjs';
 import { installService, uninstallService, serviceMain } from '../src/service.mjs';
+import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { AsStore } from '../src/as-store.mjs';
 import { LOST_KEYS_SENTENCE, findLostKeys } from '../src/lost-keys.mjs';
 
@@ -73,6 +74,18 @@ test('uninstall lists the roles left active and revokes nothing by default', asy
   assert.deepEqual(result.roles_left_active, { workers: ['dot'], requesters: ['Laptop requester'], configured_workers: ['muse'] });
   assert.equal(result.revoked, undefined);
   assert.deepEqual(state(moved(result)), { active: ['dot'], statics: ['requester_client_1'] });
+});
+
+test('uninstall accepts a receipt whose home is named through a symlink', async () => {
+  const home = await installedHome('symlink-receipt');
+  const link = path.join(root, 'symlink-receipt-link');
+  fs.symlinkSync(home, link, 'dir');
+  const receiptFile = path.join(configOf(home), 'service-install.json');
+  const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  fs.writeFileSync(receiptFile, `${JSON.stringify({ ...receipt, home: link }, null, 2)}\n`, { mode: 0o600 });
+  const result = await uninstallService({ home }, { env, platform: 'linux', spawn });
+  assert.equal(result.home, home);
+  assert.ok(result.moved_to);
 });
 
 test('--revoke workers revokes worker connections only', async () => {
@@ -165,4 +178,22 @@ test('a missing key with an unreadable database refuses instead of passing', () 
   const found = findLostKeys({ dataRoot: data, configRoot: config });
   assert.equal(found.lost, false);
   assert.match(found.detail, /^cannot verify the authorization storage key: the database is unreadable/);
+});
+
+test('uninstall refuses while an update runs or a journal is pending, stopping nothing', async () => {
+  const calls = [];
+  const recordingSpawn = (command, args) => { calls.push([command, ...args]); return spawn(command, args); };
+  const journalHome = await installedHome('journal');
+  fs.writeFileSync(path.join(journalHome, 'update-transaction.json'), JSON.stringify({ phase: 'switched' }), { mode: 0o600 });
+  await assert.rejects(uninstallService({ home: journalHome }, { env, platform: 'linux', spawn: recordingSpawn }), /update is pending recovery/);
+  assert.ok(fs.existsSync(journalHome), 'home with a pending journal is not moved aside');
+  const lockedHome = await installedHome('updating');
+  const release = acquireUpdateLock(lockedHome);
+  try {
+    await assert.rejects(uninstallService({ home: lockedHome }, { env, platform: 'linux', spawn: recordingSpawn }), /another service update is already running/);
+  } finally { release(); }
+  assert.ok(fs.existsSync(lockedHome), 'home is not moved aside while an update runs');
+  assert.ok(!calls.some(call => call.includes('disable')), 'no units are stopped on refusal');
+  const result = await uninstallService({ home: lockedHome }, { env, platform: 'linux', spawn });
+  assert.ok(result.moved_to, 'uninstall proceeds once the update lock is free');
 });

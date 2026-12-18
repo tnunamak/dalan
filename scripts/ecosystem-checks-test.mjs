@@ -37,6 +37,26 @@ try {
   assert.deepEqual([c.argv, c.setup.argv, c.inputs], [['cargo', 'test', '--offline'], ['cargo', 'fetch', '--locked'], ['Cargo.toml', 'Cargo.lock']]);
   assert.deepEqual(detect({ 'Cargo.toml': '' }).setup.argv, ['cargo', 'fetch']);
 
+  c = detect({ 'Cargo.toml': '[workspace]\nmembers = ["crates/*", "tools/cli"]\n', 'crates/a/Cargo.toml': '', 'crates/b/Cargo.toml': '', 'tools/cli/Cargo.toml': '' });
+  assert.deepEqual(c.inputs, ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/b/Cargo.toml', 'tools/cli/Cargo.toml'], 'cargo workspace member manifests are inputs');
+  // R-151: more than 16 setup inputs refuse the detection; no lock file or member manifest is dropped silently.
+  const members = Array.from({ length: 30 }, (_, i) => `crates/m${String(i).padStart(2, '0')}`);
+  c = detect({ 'Cargo.toml': `[workspace]\nmembers = ["crates/*"]\n`, 'Cargo.lock': '', ...Object.fromEntries(members.map(m => [`${m}/Cargo.toml`, ''])) });
+  assert.equal(c.refused.reason, 'too_many_setup_inputs');
+  assert.equal(c.setup, null);
+  assert.deepEqual(c.inputs, []);
+  c = detect({ 'Cargo.toml': `[workspace]\nmembers = ["crates/*"]\n`, 'Cargo.lock': '', ...Object.fromEntries(members.slice(0, 14).map(m => [`${m}/Cargo.toml`, ''])) });
+  assert.equal(c.refused, undefined, '16 inputs still fit');
+  assert.equal(c.inputs.length, 16);
+  assert.ok(c.inputs.includes('Cargo.lock'));
+  const poms = Array.from({ length: 20 }, (_, i) => `m${i}`);
+  c = detect({ 'pom.xml': `<project><modules>${poms.map(m => `<module>${m}</module>`).join('')}</modules></project>`, ...Object.fromEntries(poms.map(m => [`${m}/pom.xml`, '<project/>'])) });
+  assert.equal(c.refused.reason, 'too_many_setup_inputs', 'a maven tree with more than 16 poms is refused, not cut');
+  c = detect({ 'pom.xml': '<project><modules><module>api</module><module>web</module></modules></project>', 'api/pom.xml': '<project><modules><module>inner</module></modules></project>', 'api/inner/pom.xml': '', 'web/pom.xml': '' });
+  assert.deepEqual(c.inputs, ['pom.xml', 'api/pom.xml', 'api/inner/pom.xml', 'web/pom.xml'], 'maven module poms are inputs');
+  c = detect({ 'build.gradle': '', gradlew: '' });
+  assert.ok(c.setup.inputs.includes('gradlew'), 'relative setup argv[0] is an input');
+
   c = detect({ 'go.mod': '', 'go.sum': '' });
   assert.deepEqual([c.argv, c.setup, c.inputs], [['go', 'test', './...'], null, ['go.mod', 'go.sum']]);
 
@@ -74,5 +94,18 @@ try {
     const spec = normalizeOwnerCheck({ argv: found.argv, setup: found.setup }, 'default');
     assert.deepEqual(spec.setup, found.setup);
   }
+
+  // M-481: non-standard requirements names are still valid setup inputs, and unpinned setups say so.
+  c = detect({ 'requirements-prod.txt': 'pytest\n' });
+  assert.deepEqual(c.setup.inputs, ['requirements-prod.txt'], 'requirements-only repo proposes valid setup inputs');
+  assert.match(c.setup.argv[2], /pip install -r requirements-prod\.txt/);
+  assert.doesNotThrow(() => normalizeOwnerCheck({ argv: c.argv, setup: c.setup }, 'default'));
+  c = detect({ 'package.json': JSON.stringify({ scripts: { test: 'node --test' } }), 'yarn.lock': '' });
+  assert.match(c.note, /yarn.*not prepared/i, 'yarn note does not claim an npm/pnpm preparer');
+  assert.match(detect({ 'Cargo.toml': '' }).note, /Cargo\.lock/, 'cargo without a lockfile notes it is unpinned');
+  assert.match(detect({ 'pom.xml': '' }).note, /not pinned|may change/i, 'maven setup notes unpinned resolution');
+  assert.match(detect({ 'Gemfile.lock': '', Gemfile: '', 'spec/a_spec.rb': '' }).note, /Gemfile\.lock|network/i, 'bundler setup has a note');
+  assert.match(detect({ 'App.csproj': '' }).note, /packages\.lock\.json/, 'dotnet without a lockfile notes it is unpinned');
+  assert.match(detect({ 'build.gradle': '', gradlew: '' }).note, /gradle\.lockfile/, 'gradle without a lockfile notes it is unpinned');
   console.log('ecosystem-checks: ok');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

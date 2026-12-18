@@ -231,11 +231,11 @@ try {
     const start = source.indexOf('  .onRequest(acp.methods.agent.session.load,');
     const end = source.indexOf('  // ACP cancel is a local interruption', start);
     assert.ok(start >= 0 && end > start);
-    const finished = { work_id: 'fixture-completed', terminal: { text: 'saved answer' },
+    const finished = { rid: 'fixture-completed', work_id: 'fixture-completed', terminal: { text: 'saved answer' },
       later_host_task_ids: [], later_prompt_request_ids: [] };
     const state = { id: 'resident', cwd: work, model: 'fixture', ctl: null, loaded: false, completed: [finished] };
     const handlers = new Map(), messages = [];
-    let newTurns = 0, saves = 0;
+    let newTurns = 0, saves = 0, taken = 0;
     const agent = { onRequest(name, fn) { handlers.set(name, fn); return this; } };
     const acp = { methods: { agent: { session: {load:'load',setConfigOption:'config',prompt:'prompt'} },
       client: {session:{update:'update'}} } };
@@ -250,7 +250,7 @@ try {
       currentTurn:(s,ctl)=>s.ctl===ctl, readSession:()=>({completed:[finished]}),
       promptText:value=>value, saveSession:()=>{saves++;},
       reportPresentPatches:async()=>{}, runTurn:async(s,ctl)=>{newTurns++;ctl.pending={notes:[], terminal:{text:'new'}};return {text:'new'};},
-      publishPending:()=>{},
+      publishPending:()=>{}, takeIn:async()=>{ taken++; }, log(){},
     });
     handlers.get('load')({params:{sessionId:state.id,cwd:join(work,'new-location')}});
     const reply = await handlers.get('prompt')({params:{sessionId:state.id,prompt:continuation},requestId:'second',
@@ -260,6 +260,14 @@ try {
     assert.deepEqual(messages,['saved answer']);
     assert.equal(saves,1);
     assert.equal(state.cwd,join(work,'new-location'));
+    assert.equal(taken,1);
+    // A Continue replays only after a session/load (or by exact work id), as a relaunched host sends it.
+    handlers.get('load')({params:{sessionId:state.id,cwd:join(work,'new-location')}});
+    const lost = await handlers.get('prompt')({params:{sessionId:state.id,prompt:continuation},requestId:'third',
+      client:{notify:async()=>{ throw new Error('fixture notification failure'); }}});
+    assert.equal(lost._meta?.dalan?.result_delivery_confirmed,false);
+    assert.equal(lost._meta?.dalan?.work_id,finished.rid);
+    assert.equal(taken,1,'a failed notification does not consume the saved result');
   });
 
   // ---- F4: submit deadline

@@ -106,3 +106,25 @@ test('reconcile reads and confirms saved state using injected io', async t => {
   assert.equal(calls.filter(c => c.op === 'renameSync').length, 1);
   assert.equal(calls.filter(c => c.op === 'fsyncSync').length, 2);
 });
+
+test('reconcile reports an expired question as stale, not pending (M-210)', async t => {
+  const { receiptsDir, file } = fixture(t);
+  await prepare(job, questionId, text, { receiptsDir, readRevision: async () => 7 });
+  assert.deepEqual(await reconcile(job, questionId, {
+    receiptsDir, readQuestion: async () => ({ answer: null, park: { state: 'expired' } }),
+  }), { state: 'stale' });
+  assert.equal(readJournal(file, job, questionId).state, 'stale');
+});
+
+test('send settles a server answer_conflict by reading back instead of resending (M-419)', async t => {
+  const { receiptsDir, file } = fixture(t);
+  const prepared = await prepare(job, questionId, text, { receiptsDir, readRevision: async () => 7 });
+  let posts = 0;
+  const conflict = Object.assign(new Error('answer_conflict: a different answer is recorded'), { kind: 'http', http_status: 409 });
+  await assert.rejects(send(prepared, {
+    post: async () => { posts++; throw conflict; },
+    readQuestion: async () => ({ answer: 'A different synthetic answer' }),
+  }), error => error.code === 'answer_conflict' && /different answer is already recorded/.test(error.message));
+  assert.equal(posts, 1);
+  assert.equal(readJournal(file, job, questionId).state, 'prepared');
+});

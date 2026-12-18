@@ -19,7 +19,7 @@ const sh = (dir, ...args) => { const r = spawnSync('git', ['-C', dir, '-c', 'use
 const executable = (file, body) => fs.writeFileSync(file, '#!' + process.execPath + '\n' + body, {mode: 0o700});
 const bare = path.join(root, 'remote.git'), work = path.join(root, 'work'), trace = path.join(root, 'trace.log');
 const grantFile = path.join(root, 'materialize.json');
-const amendment = {receipt_id: 'a1', kind: 'amendment', issuer: 'Lead (via the Dalan audit thread)', date: '2026-12-14', evidence_ref: 'v3:476 amendment: one owner service, one gh login'};
+const amendment = {receipt_id: 'a1', kind: 'amendment', issuer: 'Lead (via the Dalan audit thread)', date: '2026-12-14', evidence_ref: 'v3:476 amendment: takeover disabled: one owner service, one gh login'};
 const live = {receipt_id: 'l1', kind: 'live', issuer: 'owner', date: '2026-12-14', evidence_ref: 'materialize-audit.jsonl line 1', work_id: 'bridge_request_1',
   publication: {branch_ref: 'refs/heads/dalan/v1/bridge_request_1', head_sha: 'a'.repeat(40)}};
 const route = (receipts, state) => ({route_id: 'github-create-once', forge: 'github.com', object_format: 'sha1', effects: ['branch_create_once', 'draft_pr'], namespace: 'refs/heads/dalan/v1/', state, receipts});
@@ -62,9 +62,9 @@ const publish = (file, { publication = 'draft', ...extra } = {}) => {
   const id = 'route_gate_' + (++n);
   const row = bindCheckReceipts({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
-    report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
+    report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication, pr_base: 'main'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});
-  return materialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, fetchBase: true, routeRecordFile: file, ledger: testLedger(), ...extra});
+  return materialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, routeRecordFile: file, ledger: testLedger(), ...extra});
 };
 
 test('a record with no receipts refuses publication with route_unqualified and makes no git push or gh call', async () => {
@@ -107,6 +107,15 @@ test('a live receipt alone qualifies the branch route but not drafts', async () 
   assert.equal(drafts(), before, 'no draft');
 });
 
+test('M-246 an amendment receipt fences drafts only with the takeover-disabled statement', () => {
+  const bare = { ...amendment, evidence_ref: 'v3:476' };
+  assert.deepEqual(publicationRouteDecision(route([bare], 'qualified')), { qualified: true, fenced: false, reasons: [] }, 'v3:476 alone does not fence');
+  const structured = { ...amendment, evidence_ref: 'v3:476', takeover: 'disabled', services: 1, logins: 1 };
+  assert.deepEqual(publicationRouteDecision(route([structured], 'qualified_fenced')), { qualified: true, fenced: true, reasons: [] }, 'structured takeover fields fence');
+  const twoLogins = { ...structured, logins: 2 };
+  assert.equal(publicationRouteDecision(route([twoLogins], 'qualified')).fenced, false, 'two logins do not fence');
+});
+
 test('stateProblems flags a state that disagrees with the receipts', () => {
   assert.equal(stateProblems(route([], 'qualified_fenced')).length, 1, 'no receipts, claims fenced');
   assert.equal(stateProblems(route([live], 'qualified_fenced')).length, 1, 'a live receipt does not fence');
@@ -134,10 +143,10 @@ const flipDuring = async (name, flipOnCall, change) => {
   const id = 'route_flip_' + (++n);
   const row = bindCheckReceipts({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
-    report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication: 'draft'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
+    report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication: 'draft', pr_base: 'main'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});
   const p0 = pushes(), d0 = drafts();
-  const error = await materialize({id, got: row, dir: work, grantFile, download: async () => patch, fetchBase: true, routeRecordFile: file, ledger: testLedger(),
+  const error = await materialize({id, got: row, dir: work, grantFile, download: async () => patch, routeRecordFile: file, ledger: testLedger(),
     recheck: async () => { calls++; if (calls === flipOnCall) flip(); return row; }}).then(() => null, e => e);
   return {error, pushes: pushes() - p0, drafts: drafts() - d0};
 };

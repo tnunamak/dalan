@@ -23,16 +23,12 @@ export function writeOwnerCloudEventsPage({store,res,requestId,owner,options}) {
     return;
   }
   const kind=options.kind;
-  const page=store.continuingEvents(requestId,owner,{...options,kind:kind==='result_accepted'?'accepted':kind});
-  const getKind=store.db.prepare('SELECT kind FROM continuing_events WHERE request_id=? AND seq=?');
+  // continuingPage filters on the projected kind (raw accepted -> result_accepted), so pass kind through unchanged.
+  const page=store.continuingEvents(requestId,owner,options);
+  // continuingPage already projects the kind (raw claimed -> accepted, raw accepted -> result_accepted), so the event's kind is the one to send.
   const envelopes=page.events.flatMap(event=>{
-    // E's compatibility projection maps both claimed and accepted to accepted.
-    // Read only the source kind of an already-authorized event on this page.
-    const rawKind=event.kind==='accepted'?getKind.get(requestId,event.seq)?.kind:null;
-    if(event.kind==='accepted'&&rawKind!=='accepted'&&rawKind!=='claimed')throw Error('owner_feed_source_kind_unavailable');
-    const projected=rawKind==='accepted'?'result_accepted':event.kind;
-    if(kind&&kind!==projected)return [];
-    return [ownerWakeEnvelope({bridge_scope:source(store.db),event:{...event,kind:projected}})];
+    if(kind&&kind!==event.kind)return [];
+    return [ownerWakeEnvelope({bridge_scope:source(store.db),event})];
   });
   const body=JSON.stringify(envelopes);
   res.writeHead(200,{'content-type':ownerCloudEventsMediaType,'content-length':Buffer.byteLength(body),

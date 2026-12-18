@@ -24,7 +24,12 @@ test('ExposureMarkerPrecedesEveryEffectCapableEdge', () => {
   expect(ctl.mark(exact(a),1,{beforeCommit:true}),'fixture-crash');
   ctl=store.open();
   expect(ctl.view(exact(a),2),'withheld');
-  expect(ctl.release(exact(a),{kind:'unpublished'}),'released');
+  // Amendment 1: no marker means no release, even on an 'unpublished' claim
+  // or an otherwise qualified proof; freeing requires marker + proof.
+  expect(ctl.release(exact(a),{kind:'unpublished'}),'retained');
+  expect(ctl.release(exact(a),proof(a,2)),'retained');
+  expect(ctl.mark(exact(a),2),'exposure-committed');
+  expect(ctl.release(exact(a),proof(a,3)),'released');
   expect(ctl.register(b,0),'held');
   expect(ctl.register(c,0),'held');
   expect(ctl.mark(exact(b),1),'exposure-committed');
@@ -90,4 +95,24 @@ test('W1ExposedEarlierEpochNeverReissuesEffect', async t => {
       assert.deepEqual(current.charges[0].terminal,held.charges[0].terminal,'settled terminal effect stays unknown');
     });
   }
+});
+
+test('UnmarkedChargeLeavesOnlyBySealedUnexposedProof', () => {
+  // R-049 (v3:222): a registration whose start window closed unmarked must not hold capacity forever.
+  const store=createW1DisclosureFixture({enabled:true,capacity:1}), ctl=store.open();
+  const a=identity(1), b=identity(2); // fixture-fast: startBy = 30_000
+  expect(ctl.register(a,0),'held');
+  expect(ctl.register(b,0),'capacity');
+  // Before the window closes the charge may still be marked, so no proof releases it.
+  expect(ctl.release(exact(a),proof(a,29_999)),'retained');
+  // A stop proof, a weaker kind or unknown effects never stand in for qualified no-start.
+  expect(ctl.release(exact(a),proof(a,30_000,{kind:'qualified-stopped',effects:'reconciled'})),'retained');
+  expect(ctl.release(exact(a),proof(a,30_000,{effects:'unknown'})),'retained');
+  expect(ctl.release(exact(a),{kind:'unpublished'}),'retained');
+  expect(ctl.mark(exact(a),30_000),'withheld');
+  expect(ctl.release(exact(a),proof(a,30_000)),'released');
+  assert.equal(ctl.observe().charges[0].stopEvidence,'qualified-no-start');
+  expect(ctl.register(b,30_001),'held');
+  expect(ctl.mark(exact(a),30_001),'stale');
+  store.open();
 });

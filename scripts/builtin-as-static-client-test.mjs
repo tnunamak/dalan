@@ -10,6 +10,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash, createHmac, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fetchFresh as fetch } from '../src/test-support/fetch.mjs';
+import { markTestHuman } from '../src/human-confirmation.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
@@ -117,7 +118,8 @@ class Bridge {
     await new Promise(resolve => { child.once('exit', resolve); child.kill('SIGTERM'); });
   }
   cli(args, input) {
-    const result = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: this.codeRoot, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' }, encoding: 'utf8', input });
+    markTestHuman(this.home);
+    const result = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: this.codeRoot, env: this.env, encoding: 'utf8', input });
     return { code: result.status, stdout: result.stdout, stderr: result.stderr, json: () => JSON.parse(result.stdout) };
   }
   sql(query, ...args) {
@@ -447,7 +449,7 @@ try {
     const sendEvent = async () => {
       const id = `event_${randomUUID().replaceAll('-', '')}`;
       const body = { schema_version: 1, request_id: id, brief: 'subscription event', inputs: [], expected_output: 'result', execution_scope: 'read-only', scope_paths: [] };
-      assert.equal(bridge.cli(['submit', '--worker', 'lark', '--execution', 'none', '--deliver', 'none', '--stdin', '--json'], JSON.stringify(body)).code, 0);
+      assert.equal(bridge.cli(['submit', '--worker', 'lark', '--execution', 'none', '--deliver', 'none', '--consumer', 'owner-digest', '--stdin', '--json'], JSON.stringify(body)).code, 0);
       queuedIds.push(id);
       const before = receiver.events.length;
       for (let n=0; n<100 && receiver.events.length === before; n++) await sleep(100);

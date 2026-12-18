@@ -20,7 +20,8 @@ async function check(name,fn) {
   catch(error) { failures.push(name); console.error(`FAIL ${name}: ${error.stack}`); }
 }
 try {
-  await h.start();
+  // One T3 result send per bridge here: the v3:476 default caps (no cap in the policy) fit it.
+  await h.start(); await h.wakeOn();
   const f=h.fixture();await h.submit(f);
   const claim=await h.tool('claim',{request_id:f.id,claimant:'order-test',acquisition_id:'order-test-run'});
   await h.tool('finish',{request_id:f.id,claim_id:claim.claim_id,outcome:'completed',summary:'positive evidence',result:'done'});
@@ -132,7 +133,7 @@ try {
   await check('periodic local ACK batches fairly reach valid overdue rows behind 100 invalid age timestamps',async()=>{
     const h3=await harness('recovery-fairness');
     try {
-      await h3.start();const f=h3.fixture();await h3.submit(f);
+      await h3.start();await h3.wakeOn();const f=h3.fixture();await h3.submit(f);
       const claim=await h3.tool('claim',{request_id:f.id,claimant:'fairness-test',acquisition_id:'fairness-test-run'});
       await h3.tool('finish',{request_id:f.id,claim_id:claim.claim_id,outcome:'completed',summary:'fairness',result:'done'});
       await h3.waitFor(async()=> (await h3.ownerGet(f)).delivery.some(n=>n.kind==='t3'&&n.state==='delivered'),'initial fairness owner notice');
@@ -216,7 +217,7 @@ try {
   await check('late accepted owner notice after terminal release is harmless and full report remains owner-readable',async()=>{
     const h4=await harness('late-owner-notice');
     try {
-      await h4.start();const f=h4.fixture();await h4.submit(f);
+      await h4.start();await h4.wakeOn();const f=h4.fixture();await h4.submit(f);
       const fake=join(h4.home,'bin/t3code'),source=await readFile(fake,'utf8');
       const acceptedButReplyLost=source.replace("console.log(JSON.stringify({ok:true,data:{sent:true}}));","console.error('synthetic accepted notice reply lost');process.exitCode=1;");
       assert.notEqual(acceptedButReplyLost,source,'synthetic delayed receiver failure installed');await writeFile(fake,acceptedButReplyLost,{mode:0o755});

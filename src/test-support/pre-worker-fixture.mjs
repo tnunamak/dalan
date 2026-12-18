@@ -54,6 +54,9 @@ export function dropEmptyPost54FixtureState(db,{requireEmptyLeaseDeadlines=false
     // Validate the complete downgrade before the first DROP or ALTER.
     const {existing, hasLeaseDeadline, hasDestinationRevision, hasRelationship} = validateEmptyPost54State(db);
     if (hasRelationship) db.exec('ALTER TABLE assignments DROP COLUMN relationship_id');
+    // The W1 forward-only trigger names policy_work_orders when that table exists; a later ALTER re-checks every trigger, so drop it
+    // with the table (the Store recreates it, without the work-order clause, when it reopens this fixture).
+    if (existing.includes('policy_work_orders')) db.exec('DROP TRIGGER IF EXISTS w1_assignments_service_sequence_forward');
     for (const table of existing) db.exec(`DROP TABLE "${table}"`);
     if (existing.includes('policy_work_orders') && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='bridge_state'").get())
       db.prepare("DELETE FROM bridge_state WHERE key='pull_cursor_key'").run();

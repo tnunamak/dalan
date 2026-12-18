@@ -82,3 +82,15 @@ test('dalan_work_offer carries overlap and reports the typed refusal',async t=>{
   assert.equal(ok.isError,undefined);
   assert.equal(store.hasAssignment('overlap-second-1'),true);
 });
+test('a follow-up of a finished job still needs a choice when a sibling is open',t=>{
+  const store=fresh(t); submit(store,'overlap-first-01');
+  const held=store.claim('overlap-first-01','fixture-worker');
+  store.finish('overlap-first-01',held.claim_id,'completed','Done','Done.');
+  submit(store,'overlap-sibling1');
+  const follows={prior_id:'overlap-first-01',prior_token:owner};
+  assert.throws(()=>submit(store,'overlap-follow-1',{follows}),
+    e=>e.code==='subagent_offer_unresolved'&&e.unresolved_request_id==='overlap-sibling1');
+  assert.equal(store.hasAssignment('overlap-follow-1'),false);
+  submit(store,'overlap-follow-1',{follows,overlap:true});
+  assert.equal(store.hasAssignment('overlap-follow-1'),true);
+});

@@ -12,6 +12,9 @@ export class LentError extends Error {
 export const ENV_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 export const RESOURCE_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
 const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+// systemd-run takes each value for the unit from its own environment (src/lent-run.mjs systemdRunInvocation), so a lent
+// variable with one of these names would also change where systemd-run itself connects or how it starts. Refused up front.
+export const reservedEnvName = name => /^(XDG_RUNTIME_DIR|DBUS_[A-Z0-9_]*|SYSTEMD_[A-Z0-9_]*|NOTIFY_SOCKET|LISTEN_(FDS|PID|FDNAMES))$/.test(name);
 export const SECRET_MIN_BYTES = 8;
 const GIB = 1024 ** 3;
 // Generous values for a lent run; nice 10 keeps the owner's machine usable.
@@ -50,6 +53,7 @@ function checkEnvironment(name, spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) bad('must be an object');
   for (const key of Object.keys(spec)) if (!['variables', 'env_files', 'path', 'limits', 'isolation'].includes(key)) bad(`unknown key "${key.slice(0, 40)}"`);
   for (const [key, value] of Object.entries(spec.variables ?? {})) if (!VAR_NAME.test(key) || typeof value !== 'string') bad('variables must map names to strings');
+  for (const key of Object.keys(spec.variables ?? {})) if (reservedEnvName(key)) bad(`variable ${key} is reserved for the service manager and cannot be lent`);
   if (spec.env_files !== undefined && (!Array.isArray(spec.env_files) || spec.env_files.some(f => typeof f !== 'string' || !f.startsWith('/')))) bad('env_files must be absolute paths');
   if (spec.path !== undefined && typeof spec.path !== 'string') bad('path must be a string');
   if (spec.isolation !== undefined) {
@@ -108,6 +112,7 @@ export function createLentEnvironments({ file, home = accountHome() } = {}) {
       LANG: 'C.UTF-8',
       ...(spec.variables ?? {}), ...secrets,
     };
+    for (const key of Object.keys(env)) if (reservedEnvName(key)) throw new LentError('lent_exec_invalid', `environment "${String(name).slice(0, 40)}": variable ${key.slice(0, 40)} is reserved for the service manager and cannot be lent`);
     const limits = { ...DEFAULT_LIMITS, ...(spec.limits ?? {}) };
     const isolation = { ...DEFAULT_ISOLATION, ...(spec.isolation ?? {}) };
     const secretValues = Object.values(secrets).filter(v => Buffer.byteLength(v) >= SECRET_MIN_BYTES);

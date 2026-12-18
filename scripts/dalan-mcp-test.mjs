@@ -24,6 +24,7 @@ import { completeRequest } from '../src/requester-defaults.mjs';
 import { createRequesterWorkRoute, handleFrame, main, projectAdmission, TOOLS } from '../src/mcp-stdio.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { updateWorkerRepoPolicy } from '../src/workers.mjs';
+import { markTestHuman } from '../src/human-confirmation.mjs';
 process.env.DALAN_TEST_NO_GITHUB = '1';
 
 
@@ -351,7 +352,8 @@ for (const method of ['tasks/get', 'tasks/update', 'tasks/cancel', 'tasks/result
     assert.equal(reply.error?.code, -32602, method + ' malformed params: ' + JSON.stringify(variant.params));
     assert.equal(reply.result, undefined);
   }
-  assert.equal((await handleFrame({ ...frame, params: { taskId: 'fixture-task' } })).error?.code, -32601);
+  // M-293 (v3:295): a task method in a session that negotiated no Tasks gets the typed -32021 refusal in every era, not -32601.
+  assert.equal((await handleFrame({ ...frame, params: { taskId: 'fixture-task' } })).error?.code, method === 'tasks/result' ? -32601 : -32021);
   const modern = await handleFrame({ ...frame, params: { taskId: 'fixture-task', _meta: taskMeta } });
   assert.equal(modern.error?.code, method === 'tasks/result' ? -32601 : -32602);
 }
@@ -410,8 +412,8 @@ let port = null;
 const env = { PATH: process.env.PATH, DALAN_CONSUMER: 'owner-digest', HOME: home, DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0', DALAN_GITHUB_URL_EXAMPLE_FIXTURE: fixtureRepo,
   // The scrubbed bridge env carries the W1 go-live switch (src/w1-chooser.mjs w1Live) from this run, so a W1-on suite run tests W1 here too.
   ...(process.env.DALAN_W1_LIVE === undefined ? {} : { DALAN_W1_LIVE: process.env.DALAN_W1_LIVE }) };
-const dalan = args => new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo, timeout: 30_000 },
-  (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout)));
+const dalan = args => { markTestHuman(home); return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo, timeout: 30_000 },
+  (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout))); };
 const log = path.join(home, 'server.log');
 let server, mcp;
 const stdoutLines = [];
@@ -488,7 +490,7 @@ try {
   const unknown = (await rpc('initialize', { protocolVersion: '1999-01-01', capabilities: {}, clientInfo: { name: 'test', version: '0' } })).result;
   assert.equal(unknown.protocolVersion, '2025-11-25');
   const unsupportedTasks = await rpc('tasks/get', { taskId: 'fixture-task' });
-  assert.equal(unsupportedTasks.error?.code, -32601, 'Tasks methods require the modern MCP wire format');
+  assert.equal(unsupportedTasks.error?.code, -32021, 'a legacy session gets the typed Tasks refusal (M-293, v3:295)');
   send({ jsonrpc: '2.0', method: 'notifications/initialized' });
 
   const TASKS = 'io.modelcontextprotocol/tasks';
@@ -640,7 +642,7 @@ try {
   ]);
   assert.ok(listed[0].created_at > listed[1].created_at, 'newest submission first');
   for (const row of listed) {
-    assert.deepEqual(Object.keys(row).sort(), ['created_at', 'request_id', 'status', 'summary', 'worker']);
+    assert.deepEqual(Object.keys(row).sort(), ['created_at', 'request_id', 'status', 'summary', 'target_branch', 'worker']);
     assert.equal(row.status, 'queued');
   }
   const other = await adminRequest(recentSocket, '/owner-recent-jobs', { method: 'POST',
@@ -685,7 +687,7 @@ try {
   assert.deepEqual(textOf(badForecast).reasons, textOf(dryRun).reasons);
 
   // The CLI verbs: `dalan forecast` is a dry-run submit and queues nothing; `dalan correct` refuses a flag in the request id slot.
-  const cli = (args, input) => new Promise(resolve => { const child = execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: { ...env, DALAN_HUMAN_SEAM: 'parent' }, cwd: repo }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })); if (input !== undefined) child.stdin.end(input); });
+  const cli = (args, input) => { markTestHuman(home); return new Promise(resolve => { const child = execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env, cwd: repo }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })); if (input !== undefined) child.stdin.end(input); }); };
   const cliId = `req_${randomUUID()}`;
   const cliForecast = await cli(['forecast', '--stdin', '--execution', 'none', '--json'], JSON.stringify({ ...assignment, request_id: cliId }));
   assert.equal(cliForecast.code, 0, cliForecast.stderr);
@@ -931,12 +933,18 @@ try {
     const { _meta, ...ack } = result;
     assert.deepEqual(ack, { resultType: 'complete' });
   };
-  const answer = { taskId: handle, inputResponses: {
+  // An ID that is not a question of this job is refused before anything is written.
+  const unknownQuestion = await modernRpc('tasks/update', { taskId: handle, inputResponses: {
     'not-outstanding': { action: 'accept', content: { answer: 'ignore this' } },
     'task.question': { action: 'accept', content: { answer: 'native task report' } },
-  } };
+  } });
+  assert.equal(unknownQuestion.error?.code, -32602);
+  assert.equal(textOf(await call('dalan_questions', { id: delegatedId })).questions[0].answer, null);
+  const answer = { taskId: handle, inputResponses: { 'task.question': { action: 'accept', content: { answer: 'native task report' } } } };
   assertAck(await modernRpc('tasks/update', answer));
+  // A resend after a lost reply is acknowledged; a different answer is not.
   assertAck(await modernRpc('tasks/update', answer));
+  assert.equal((await modernRpc('tasks/update', { taskId: handle, inputResponses: { 'task.question': { action: 'accept', content: { answer: 'other' } } } })).error?.code, -32602);
   assert.equal((await modernRpc('tasks/get', { taskId: handle })).result.status, 'working');
   const { claim_id: delegatedNext } = await claimAsNext(delegatedId);
   await workerCall('consume_answer', { request_id: delegatedId, claim_id: delegatedNext, question_id: 'task.question' });
@@ -963,9 +971,54 @@ try {
   assert.equal((await modernRpc('tasks/get', stoppingHandle)).result.inputRequests, undefined);
   assertAck(await modernRpc('tasks/update', { ...stoppingHandle, inputResponses: { 'human.question': { action: 'accept', content: { answer: 'yes' } } } }));
   assert.equal(textOf(await call('dalan_questions', { id: stoppingId })).questions[0].answer, null);
-  assertAck(await modernRpc('tasks/cancel', stoppingHandle));
+  // Accepted work is not cancelled by tasks/cancel: the reply names wait and stop, and the job keeps running.
+  const acceptedCancel = (await modernRpc('tasks/cancel', stoppingHandle)).result;
+  assert.equal(acceptedCancel.status, 'working');
+  assert.match(acceptedCancel.statusMessage, /wait/);
+  assert.match(acceptedCancel.statusMessage, new RegExp(`dalan_cancel request_id ${stoppingId}`));
+  // The question parked the run, so the job reads queued, but it was accepted once and is not withdrawn.
+  assert.notEqual(textOf(await call('dalan_result', { request_id: stoppingId })).status, 'cancelled');
+  assert.notEqual((await call('dalan_cancel', { request_id: stoppingId })).isError, true);
   assert.equal((await modernRpc('tasks/get', stoppingHandle)).result.status, 'cancelled');
   assert.equal(textOf(await call('dalan_result', { request_id: stoppingId })).status, 'cancelled');
+
+  // Queued work is withdrawn atomically.
+  const queuedId = `req_${randomUUID()}`;
+  const queuedHandle = { taskId: (await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, assignment: { ...assignment, request_id: queuedId } } })).result.taskId };
+  assertAck(await modernRpc('tasks/cancel', queuedHandle));
+  assert.equal((await modernRpc('tasks/get', queuedHandle)).result.status, 'cancelled');
+
+  // A declined form ends the question, so the host is not asked again; a dismissed one stays open.
+  const declineId = `req_${randomUUID()}`;
+  const declineHandle = { taskId: (await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, assignment: { ...assignment, request_id: declineId } } })).result.taskId };
+  const { claim_id: declineClaim } = await claimAsNext(declineId);
+  await workerCall('ask_question', { request_id: declineId, claim_id: declineClaim, question_id: 'decline.question', text: 'Which file?' });
+  const dismissed = (await modernRpc('tasks/update', { ...declineHandle, inputResponses: { 'decline.question': { action: 'cancel' } } })).result;
+  assert.match(dismissed.statusMessage, /stays open/);
+  assert.equal((await modernRpc('tasks/get', declineHandle)).result.status, 'input_required');
+  assertAck(await modernRpc('tasks/update', { ...declineHandle, inputResponses: { 'decline.question': { action: 'decline' } } }));
+  assertAck(await modernRpc('tasks/update', { ...declineHandle, inputResponses: { 'decline.question': { action: 'decline' } } }));
+  const afterDecline = (await modernRpc('tasks/get', declineHandle)).result;
+  // The question parked the run, so the decline ends the job blocked as question_declined (v3 W2.3).
+  assert.notEqual(afterDecline.status, 'input_required');
+  assert.equal(textOf(await call('dalan_result', { request_id: declineId })).status, 'finished');
+  assert.equal(afterDecline.inputRequests, undefined);
+  assert.equal(textOf(await call('dalan_questions', { id: declineId })).questions[0].disposition, 'declined');
+
+  // A large report with token-shaped text reads back through tasks/get exactly as dalan_result returns it (v3:405, v3:407).
+  const taskExactId = `req_${randomUUID()}`;
+  const taskExactHandle = { taskId: (await modernRpc('tools/call', { ...delegated, arguments: { ...delegated.arguments, assignment: { ...assignment, request_id: taskExactId } } })).result.taskId };
+  const { claim_id: taskExactClaim } = await claimAsNext(taskExactId);
+  const taskExactReport = `owner key sk-live-TaskExactToken0123456789abcdef\n${'exact report line\n'.repeat(2400)}`;
+  await workerCall('finish', { request_id: taskExactId, claim_id: taskExactClaim, outcome: 'completed', summary: 'exact', result: taskExactReport });
+  const taskExactTask = (await modernRpc('tasks/get', taskExactHandle)).result;
+  assert.equal(taskExactTask.status, 'completed');
+  assert.equal(taskExactTask.result.structuredContent.report.result, taskExactReport);
+  // The first read marks the result consumed, so delivery bookkeeping differs between two reads; the report text does not.
+  const ownerRead = (await call('dalan_result', { request_id: taskExactId })).structuredContent;
+  const reportText = ({ summary, result }) => ({ summary, result });
+  assert.deepEqual(reportText(taskExactTask.result.structuredContent.report), reportText(ownerRead.report));
+  assert.equal(ownerRead.report.result, taskExactReport);
 
   // Correction records lineage but does not cancel the predecessor; cancellation is separate.
   const cancelId = `req_${randomUUID()}`;

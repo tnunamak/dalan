@@ -52,12 +52,12 @@ const ruleName=rule=>rule.replace(/\(.*\)$/,'');
 // An allow rule with a (specifier) is not a plain MCP tool rule, so it is not counted (fail closed).
 function allows(rule,server,tool) {
   if(/\(.*\)$/.test(rule)) return false;
-  const r=rule;
-  if(r===`mcp__${server}`) return true;
-  const prefix=`mcp__${server}__`;
+  const r=rule, name=toolServerName(server); // rules name the normalized server part of the tool name
+  if(r===`mcp__${name}`) return true;
+  const prefix=`mcp__${name}__`;
   return r.startsWith(prefix)&&glob(r.slice(prefix.length)).test(tool);
 }
-const blocks=(rule,server,tool)=>{ const r=ruleName(rule); return r===`mcp__${server}`||glob(r).test(`mcp__${server}__${tool}`); };
+const blocks=(rule,server,tool)=>{ const r=ruleName(rule), name=toolServerName(server); return r===`mcp__${name}`||glob(r).test(`mcp__${name}__${tool}`); };
 
 /** Read every settings source Claude Code would use for a session in `cwd` (null: the user and managed scope only).
  *  configDir/home/configExplicit come from the session record (src/wake.mjs). */
@@ -172,7 +172,7 @@ export function checkResumeTools({configDir,home,configExplicit=false,cwd=null,p
     const denied=stop.find(r=>blocks(r.rule,server,RESUME_TOOL));
     if(denied) return {ok:false,reason:NOT_PERMITTED,detail:`${denied.file} denies or asks for ${denied.rule}`,
       fix:`Remove ${denied.rule} from ${denied.file}`};
-    if(!bypass&&!allow.some(r=>allows(r.rule,server,RESUME_TOOL))) missing.push(`mcp__${server}__${RESUME_TOOL}`);
+    if(!bypass&&!allow.some(r=>allows(r.rule,server,RESUME_TOOL))) missing.push(`mcp__${toolServerName(server)}__${RESUME_TOOL}`);
   }
   if(missing.length) {
     const where=managedOnly?'the managed settings':src.userFile;

@@ -21,6 +21,8 @@ export function serviceInstallPlanDigest(receipt) {
   if (Object.hasOwn(receipt, 'isolation')) {
     if (!trustFields.every(key => typeof receipt[key] === 'string' && receipt[key].length > 0)) return null;
     scope.push(trustFields.map(key => receipt[key]));
+    // How the owner accepted it (flag or prompt) is part of the plan; an install recorded before the explicit opt-in keeps its digest.
+    if (Object.hasOwn(receipt, 'opt_in')) { if (!['flag', 'prompt'].includes(receipt.opt_in)) return null; scope.push(receipt.opt_in); }
   }
   return createHash('sha256').update(JSON.stringify(scope)).digest('hex');
 }

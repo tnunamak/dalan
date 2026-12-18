@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { COMPANION_DIGEST_ALGORITHM, COMPANION_ISSUER, companionDigest, normalizeCompanion, planDigest, prepareCompanionFile } from '../src/check-companions.mjs';
+import { COMPANION_DIGEST_ALGORITHM, COMPANION_ISSUER, companionDigest, normalizeCompanion, planDigest, prepareCompanionFile, verifyCompanionBinding } from '../src/check-companions.mjs';
 import { runHostBudget } from '../src/host-budget.mjs';
 import { normalizeOwnerCheck, assignmentNamedCheck } from '../src/projects.mjs';
 
@@ -26,9 +26,9 @@ const makeRepo = (name, text) => {
   return { repo, base: git(repo, 'rev-parse', 'HEAD') };
 };
 const store = path.join(home, 'companion-store');
-const prepare = async (repo, base, ownerSpec) => {
+const prepare = async (repo, base, ownerSpec, options = {}) => {
   const { Workspace } = await import('../src/workspace.mjs');
-  return Workspace.prototype.prepareEnvironment.call({}, repo, base, ownerSpec, { argv: ['/usr/bin/true'] }, { budgets, companionCacheDir: store });
+  return Workspace.prototype.prepareEnvironment.call({}, repo, base, ownerSpec, { argv: ['/usr/bin/true'] }, { budgets, companionCacheDir: store, ...options });
 };
 const approved = bytes => ({ repo: 'tnunamak/pdpp', path: DECL, digest: companionDigest(Buffer.from(bytes)) });
 
@@ -83,6 +83,16 @@ test('a base whose declaration differs from the approved digest is refused befor
 test('a declaration missing at the base is refused', async () => {
   const { repo, base } = makeRepo('missing', 'x\n');
   await assert.rejects(prepare(repo, base, { companion: { ...approved('x\n'), path: 'conformance/other.env' } }), error => error.code === 'companion_declaration_missing');
+});
+
+test('a failed declaration read is unavailable, not missing; an empty blob is a digest mismatch', () => {
+  const entry = approved('x\n');
+  assert.throws(() => verifyCompanionBinding({ approved: entry, baseSha: 'a'.repeat(40), readBlob: () => { throw new Error('timed out'); } }),
+    error => error.code === 'companion_read_unavailable');
+  assert.throws(() => verifyCompanionBinding({ approved: entry, baseSha: 'a'.repeat(40), readBlob: () => null }),
+    error => error.code === 'companion_declaration_missing');
+  assert.throws(() => verifyCompanionBinding({ approved: entry, baseSha: 'a'.repeat(40), readBlob: () => Buffer.alloc(0) }),
+    error => error.code === 'companion_digest_mismatch');
 });
 
 test('line-ending changes and the git object digest do not satisfy the approval', async () => {
@@ -162,6 +172,13 @@ test('prepare-deps --companion freezes the same verified bytes, and refuses a ch
     assert.equal(done.companion.base_sha, base);
     assert.throws(() => prepareCompanionForCheck({ repo: 'owner/repo', baseSha: changed, dir: repo, cacheDir }), /companion_digest_mismatch/);
     assert.throws(() => prepareCompanionForCheck({ repo: 'owner/repo', checkId: 'plain', baseSha: base, dir: repo, cacheDir }), /companion_not_approved/);
+    // M-486: only a full 40-hex pinned base is read; a short sha, a ref name, or uppercase hex is refused before git runs.
+    for (const bad of [base.slice(0, 7), 'HEAD', base.toUpperCase(), `${base}:x`, '', undefined])
+      assert.throws(() => prepareCompanionForCheck({ repo: 'owner/repo', baseSha: bad, dir: repo, cacheDir }), error => error.code === 'companion_base_sha_invalid', String(bad));
+    // M-486: inherited GIT_* variables must not redirect the bridge's git read (gitEnv()).
+    process.env.GIT_DIR = path.join(home, 'no-such-git-dir');
+    try { assert.deepEqual(fs.readFileSync(prepareCompanionForCheck({ repo: 'owner/repo', baseSha: base, dir: repo, cacheDir }).stored), Buffer.from(text)); }
+    finally { delete process.env.GIT_DIR; }
   } finally { if (saved === undefined) delete process.env.DALAN_CHECKS_FILE; else process.env.DALAN_CHECKS_FILE = saved; }
 });
 
@@ -176,4 +193,41 @@ test('a test file the requester names runs under the owner-approved companion of
   await assert.rejects(prepare(repo, base, named), error => error.code === 'companion_digest_mismatch');
   // A default entry without a companion yields a named check without one.
   assert.equal('companion' in assignmentNamedCheck(assignment, 'named/1', normalizeOwnerCheck({ argv: ['npm', 'test'] }, 'default')), false);
+});
+
+test('prepareCompanionFile keeps an intact directory a concurrent freeze installed while it staged (M-188)', () => {
+  const bytes = Buffer.from('concurrent\n'), digest = companionDigest(bytes), cacheDir = path.join(home, 'concurrent-freeze');
+  const dir = path.join(cacheDir, `${digest}.suite.env`), file = path.join(dir, 'suite.env');
+  const originalMkdtemp = fs.mkdtempSync;
+  let concurrentIno;
+  fs.mkdtempSync = (...args) => {
+    const stage = originalMkdtemp(...args);
+    // A concurrent freeze wins the race after our first intact() check: it installs a valid directory.
+    fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file, bytes, { mode: 0o400 }); fs.chmodSync(dir, 0o500);
+    concurrentIno = fs.statSync(file).ino;
+    fs.mkdtempSync = originalMkdtemp;
+    return stage;
+  };
+  try {
+    const mount = prepareCompanionFile({ bytes, digest, name: DECL, cacheDir });
+    assert.equal(mount.hostPath, file);
+    assert.equal(fs.statSync(file).ino, concurrentIno, 'the intact concurrent directory must not be removed or replaced');
+    assert.deepEqual(fs.readFileSync(file), bytes);
+  } finally { fs.mkdtempSync = originalMkdtemp; }
+});
+
+test('the receipt plan_digest is the frozen normalized-definition digest (M-226)', async () => {
+  const text = 'PDPP_SUITE_COMMIT=3fe23437\n';
+  const { repo, base } = makeRepo('plan-digest', text);
+  // The frozen checkDigests fingerprint normalizeOwnerCheck minus first_party_build
+  // (delegated-frozen-requirements normalizedDefinition); the receipt must name that digest.
+  const owner = normalizeOwnerCheck({ argv: ['/usr/bin/true'], companion: approved(text) }, 'default');
+  const withBuild = { ...owner, first_party_build: { argv: ['make'] } };
+  assert.equal(planDigest(withBuild), planDigest(owner), 'first_party_build must not change the plan digest');
+  assert.equal((await prepare(repo, base, withBuild)).companion.plan_digest, planDigest(owner));
+  // On the owner-verification leg the frozen digest itself is put in the receipt verbatim.
+  const frozen = 'f'.repeat(64);
+  assert.equal((await prepare(repo, base, withBuild, { planDigest: frozen })).companion.plan_digest, frozen);
+  // A malformed override never reaches a receipt; the normalized digest is used instead.
+  assert.equal((await prepare(repo, base, withBuild, { planDigest: 'nope' })).companion.plan_digest, planDigest(owner));
 });

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from './store.mjs';
+import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 import { W1_PROTECTED_WRITES } from './w1-store-witness.mjs';
 
 import { scratchDir } from './test-support/scratch.mjs';
@@ -19,7 +20,7 @@ let n=0;
 function fixture({opaque=true}={}) {
   const clock={now:Date.parse('2026-12-14T00:00:00.000Z')};
   const file=join(home,`s${n++}.db`);
-  const s=new Store(file,{now:()=>clock.now,capacity:3,limits:base});
+  const s=new Store(file,{now:()=>clock.now,capacity:3,limits:base,ownerIssuer:ownerIssuerFingerprint('fixture-operator-key')});
   if(opaque) s.fenceRefusal=()=>'native_protocol_job';
   s.startedMs=clock.now-HOUR;
   return {s,clock,file};
@@ -70,11 +71,11 @@ test('the Store still runs claim, finish, lease expiry hold, cancel and retireme
   s.setRetirementPolicy('dot',{generation:0,actor:'operator',enabled:true});
   const review=s.db.prepare("SELECT * FROM w1_debt_reviews WHERE request_id='held'").get();
   clock.now=Date.parse(review.cooling_until)+MIN;
-  const out=s.retire(review.review_id,{actor:'operator',generation:1});
+  const out=s.retire(review.review_id,{actor:'operator',generation:1,issuer:s.ownerIssuer});
   assert.equal(out.review.state,'retired_risk_accepted');
-  assert.equal(s.db.prepare("SELECT status FROM assignments WHERE request_id='held'").get().status,'queued');
-  const next=claim(s,'held','acq-held-2');
-  assert.equal(next.epoch,held.epoch+1,'a takeover moves one epoch');
+  // M-087: retirement settles the job terminal; its held epoch stays on the record and no takeover follows.
+  assert.equal(s.db.prepare("SELECT status FROM assignments WHERE request_id='held'").get().status,'cancelled');
+  assert.equal(s.db.prepare("SELECT epoch FROM claims WHERE request_id='held'").get().epoch,held.epoch);
 });
 
 test('every charge transition leaves an append-only log row with its previous state', ()=>{
@@ -174,4 +175,108 @@ test('every W1 table is in the inventory with a guard, and route widths are witn
   try {
     refused(other,"UPDATE w1_route_widths SET width=8");
   } finally { other.close(); }
+});
+
+// M-133: the inventory names the real allocator-hold writer, and assignments.service_sequence cannot be backdated.
+test('service_sequence only moves to a new tail or the order admission sequence', ()=>{
+  const {s,file}=fixture();
+  const writers=W1_PROTECTED_WRITES.flatMap(e=>e.writers);
+  assert.ok(writers.includes('recordAllocatorHold'),'inventory names recordAllocatorHold');
+  assert.ok(!writers.includes('openAllocatorHold'),'inventory does not name a missing writer');
+  submit(s,'first'); submit(s,'second');
+  const seq=id=>s.db.prepare('SELECT service_sequence FROM assignments WHERE request_id=?').get(id).service_sequence;
+  const first=seq('first'),second=seq('second');
+  assert.ok(second>first);
+  const other=raw(file);
+  try {
+    // A second connection cannot backdate, clear, or invent a sequence; the value is unchanged.
+    refused(other,'UPDATE assignments SET service_sequence=? WHERE request_id=?',first,'second');
+    refused(other,'UPDATE assignments SET service_sequence=NULL WHERE request_id=?','second');
+    refused(other,'UPDATE assignments SET service_sequence=? WHERE request_id=?',second+100,'second');
+    assert.equal(seq('second'),second);
+    // Even the Store connection cannot backdate outside the tail/admission moves.
+    refused(s.db,'UPDATE assignments SET service_sequence=? WHERE request_id=?',first,'second');
+    assert.equal(seq('second'),second);
+    // A return to queued by any writer still takes a new tail sequence (the enqueue/requeue triggers).
+    const c=claim(s,'first','acq-first');
+    assert.ok(c.claim_id);
+    other.prepare("UPDATE assignments SET status='queued' WHERE request_id='first'").run();
+    assert.ok(seq('first')>second,'requeue takes the tail');
+  } finally { other.close(); }
+  // The pull-order child keeps its admission sequence: order queued and unlinked, child just took the tail.
+  s.db.prepare(`INSERT INTO policy_work_orders(work_order_id,request_id,intent_digest,owner_hash,payload,options,routing,approvals,created_at,priority,state)
+    VALUES('wo-1','child','d','h','{}','{}','{}','{}','2026-12-14T00:00:00.000Z','normal','queued')`).run();
+  const admission=s.db.prepare("SELECT service_sequence FROM policy_work_orders WHERE request_id='child'").get().service_sequence;
+  submit(s,'later');
+  // Acquisition inserts the child with the order's owner hash, then moves it to the admission sequence.
+  const childArgs=[payload('child'),{mode:'none'},'','owner',false,null,'normal',null,payload('child'),null,undefined,null,'host',null,null,null,null,null,'h'];
+  childArgs[28]='owner-digest'; childArgs[29]='Read the fixture result.';
+  s.transaction(()=>s.submitInTransaction(...childArgs));
+  const tail=seq('child');
+  assert.ok(tail>admission);
+  s.db.prepare('UPDATE assignments SET service_sequence=? WHERE request_id=?').run(admission,'child');
+  assert.equal(seq('child'),admission,'admission sequence allowed inside acquisition');
+  // Once acquired (order linked), backdating to the admission sequence after a requeue is refused.
+  s.db.prepare("UPDATE policy_work_orders SET state='acquired',child_request_id='child' WHERE request_id='child'").run();
+  s.db.prepare("UPDATE assignments SET status='claimed' WHERE request_id='child'").run();
+  s.db.prepare("UPDATE assignments SET status='queued' WHERE request_id='child'").run();
+  assert.ok(seq('child')>tail,'requeue takes a new tail');
+  refused(s.db,'UPDATE assignments SET service_sequence=? WHERE request_id=?',admission,'child');
+});
+
+// R-060 (v3:210, 240): a raw move of an old row onto the current tail would duplicate the tail sequence and reorder the queue.
+test('service_sequence: an old row cannot be moved onto the sequence the tail row already holds', ()=>{
+  const {s}=fixture();
+  submit(s,'first'); submit(s,'second'); submit(s,'third');
+  const seq=id=>s.db.prepare('SELECT service_sequence FROM assignments WHERE request_id=?').get(id).service_sequence;
+  const first=seq('first'),tail=seq('third');
+  refused(s.db,'UPDATE assignments SET service_sequence=? WHERE request_id=?',tail,'first');
+  assert.equal(seq('first'),first,'nothing moved');
+  assert.equal(new Set(['first','second','third'].map(seq)).size,3,'sequences stay unique');
+  // The writers still take a fresh tail: a claim and return to queued works as before.
+  claim(s,'first','acq-first');
+  s.db.prepare("UPDATE assignments SET status='queued' WHERE request_id='first'").run();
+  assert.ok(seq('first')>tail,'requeue takes a new tail');
+});
+
+// R-060 (v3:210, 240): a raw move of a job to a free spot at the back of the queue, a value past the counter that nobody holds, is tied to the counter too.
+test('service_sequence: an old row cannot be moved to a free value beyond the queue counter', ()=>{
+  const {s}=fixture();
+  submit(s,'first'); submit(s,'second');
+  const seq=id=>s.db.prepare('SELECT service_sequence FROM assignments WHERE request_id=?').get(id).service_sequence;
+  const first=seq('first'),last=s.db.prepare('SELECT last FROM w1_service_counter WHERE singleton=1').get().last;
+  for(const free of [last+1,last+1000]) {
+    refused(s.db,'UPDATE assignments SET service_sequence=? WHERE request_id=?',free,'first');
+    assert.equal(seq('first'),first,'nothing moved');
+  }
+  assert.equal(s.db.prepare('SELECT last FROM w1_service_counter WHERE singleton=1').get().last,last,'the counter did not move');
+  // The same move inside the transaction that bumps the counter to that value is a legitimate new tail.
+  s.db.exec('BEGIN IMMEDIATE');
+  s.db.prepare('UPDATE w1_service_counter SET last=last+1 WHERE singleton=1').run();
+  s.db.prepare('UPDATE assignments SET service_sequence=(SELECT last FROM w1_service_counter WHERE singleton=1) WHERE request_id=?').run('first');
+  s.db.exec('COMMIT');
+  assert.equal(seq('first'),last+1);
+});
+
+// R-061: an older database that holds the admission-less trigger gets the current one when the Store opens, once.
+test('the service_sequence trigger is replaced when its stored definition differs, and left alone otherwise', ()=>{
+  const {s,file}=fixture();
+  s.db.close();
+  const old=raw(file);
+  const name='w1_assignments_service_sequence_forward';
+  const sqlOf=db=>db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").get(name)?.sql;
+  const current=sqlOf(old);
+  assert.match(current,/policy_work_orders/,'the current trigger knows the order admission sequence');
+  old.exec(`DROP TRIGGER ${name}; CREATE TRIGGER ${name} BEFORE UPDATE OF service_sequence ON assignments
+    WHEN NOT (NEW.service_sequence IS OLD.service_sequence OR NEW.service_sequence IS (SELECT last FROM w1_service_counter WHERE singleton=1))
+    BEGIN SELECT RAISE(ABORT,'old trigger'); END;`);
+  assert.doesNotMatch(sqlOf(old),/policy_work_orders/);
+  old.close();
+  const reopened=new Store(file,{now:()=>Date.parse('2026-12-14T00:00:00.000Z'),capacity:3,limits:base,ownerIssuer:ownerIssuerFingerprint('fixture-operator-key')});
+  assert.equal(sqlOf(reopened.db),current,'the stale trigger was replaced by the current definition');
+  reopened.db.close();
+  const again=raw(file); const before=sqlOf(again); again.close();
+  const third=new Store(file,{now:()=>Date.parse('2026-12-14T00:00:00.000Z'),capacity:3,limits:base,ownerIssuer:ownerIssuerFingerprint('fixture-operator-key')});
+  assert.equal(sqlOf(third.db),before,'an up-to-date trigger is not touched');
+  third.db.close();
 });

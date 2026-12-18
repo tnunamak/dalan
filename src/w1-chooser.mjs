@@ -8,6 +8,9 @@ import { UNNAMED_LEGACY } from './consumer.mjs';
 // W1 go-live switch (docs/w1-go-live.md). Off unless DALAN_W1_LIVE=1: claims keep the previous order and the existing
 // worker limits apply. On: the W1 chooser, the pool cap and the route-width cap all apply.
 export const w1Live = () => process.env.DALAN_W1_LIVE === '1';
+// M-006: until the DALAN_W1_LIVE=1 release suite is green and W1 is the default, status must say
+// plainly that the fair order, pool cap K and route width are not enforced.
+export const w1Status = () => { const live = w1Live(); return { live, enforced: live, notice: live ? null : 'W1 order and caps are not enforced (DALAN_W1_LIVE is not 1)' }; };
 
 // Amendment 6 W1-10: H is ordinary work (priority 'normal'), L is 'background'.
 export const W1_PRIORITY_CLASS = Object.freeze({ normal: 'H', background: 'L' });
@@ -42,8 +45,8 @@ export function w1DiscoveryQualification({ capacity, queued = 0, pull = false, l
   return { qualified: true, state: 'discovery_qualified', ...base, n, n_source: W1_DISCOVERY_N_SOURCE, capacity, max_slices_per_pass: perPass, max_slices_to_target: 2 * perPass };
 }
 // v3 W1.1 legacy sunset: rows queued before the chooser existed get sequences in their old order
-// and count like any other grant; there is no separate pointer or priority jump.
-export const W1_LEGACY_CLAIMS_COUNT_AGAINST_K = true;
+// and count like any other grant; there is no separate pointer or priority jump. The one
+// W1_LEGACY_CLAIMS_COUNT_AGAINST_K definition lives in w1-pool.mjs, which counts against K.
 // Amendment 6 W1-19: legacy admission ends at the contract-v1 submit cutover (W2a-11; Amendment 5:
 // "a contract-v1 submit with no named consumer is refused"). That flip is not in 0.9.81 or the 0.9.82
 // hotfix, and moving it with 0.9.83 broke every test fixture that names no consumer, so the cutover is 0.9.84
@@ -52,11 +55,12 @@ export const W1_LEGACY_CLAIMS_COUNT_AGAINST_K = true;
 // rights: held work never passes the chooser, and it leaves only by stop proof or retirement.
 // The signal is the running release (contract-versions.mjs DALAN_VERSION), not a clock.
 export const W1_LEGACY_ADMISSION_CUTOVER_RELEASE = '0.9.84';
-const releaseParts = v => String(v).split(/[.+-]/).slice(0, 3).map(n => Number.parseInt(n, 10) || 0);
+const releaseParts = v => String(v).split('+')[0].split('-')[0].split('.').slice(0, 3).map(n => Number.parseInt(n, 10) || 0);
 export function w1LegacyAdmissionClosed(release = DALAN_VERSION) {
   const have = releaseParts(release), cut = releaseParts(W1_LEGACY_ADMISSION_CUTOVER_RELEASE);
   for (let i = 0; i < 3; i++) if (have[i] !== cut[i]) return have[i] > cut[i];
-  return true;
+  // A prerelease of the cutover (0.9.84-rc1) precedes it; build metadata (0.9.84+build) does not.
+  return !String(release).split('+')[0].includes('-');
 }
 export const w1IsLegacyRow = row => row.consumer === UNNAMED_LEGACY;
 // v3 W1.1: each discovery window has at most M positions; each progressing slice covers at least S.
@@ -71,8 +75,10 @@ export const W1_DISCOVERY_SLICES_PER_CALL = 16;
 // poll (a batch claim, or the claim advice of list_pending) grants at most this many fresh seats. An exact-ID claim is
 // one seat by construction.
 export const W1_UNQUALIFIED_RESERVATION_WIDTH = 1;
-// A qualified route's width (an integer of at least 1), or the unqualified width. `qualified` comes only from code
-// (the Store option w1QualifiedReservationWidth, used by fixtures that model a qualified route); no config sets it.
+// A qualified route's width (an integer of at least 1), or the unqualified width. This helper only validates a
+// width it is handed; it is not a second width source. Store.reservationWidth owns the choice: a fixture's
+// w1QualifiedReservationWidth option wins when set, otherwise the owner's recorded route width
+// (w1-route-width.mjs routeWidth, set through the owner configuration) decides, otherwise width 1.
 export function w1ReservationWidth(worker, qualified = null) {
   const width = typeof qualified === 'number' ? qualified : qualified?.[worker];
   return Number.isSafeInteger(width) && width >= 1 ? width : W1_UNQUALIFIED_RESERVATION_WIDTH;
@@ -102,7 +108,10 @@ export function w1Domain(row) {
 
 // v3 W1.1: FIFO by outstanding service sequence, then stable ID, within each class.
 // Amendment 6 W1-10: caller_waiting or any other requester-set label orders no job.
-const bySequence = (a, b) => (a.service_sequence ?? 0) - (b.service_sequence ?? 0) || (a.request_id < b.request_id ? -1 : a.request_id > b.request_id ? 1 : 0);
+// A NULL sequence was never granted a place by the SQL range, so it lists after every numbered row, not first.
+const bySequence = (a, b) => (a.service_sequence == null) - (b.service_sequence == null)
+  || (a.service_sequence ?? 0) - (b.service_sequence ?? 0)
+  || (a.request_id < b.request_id ? -1 : a.request_id > b.request_id ? 1 : 0);
 export function w1ClassCompare() {
   return bySequence;
 }

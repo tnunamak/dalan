@@ -65,14 +65,15 @@ try {
   const unknown = await cancel('cancel_own_nope', sessionBToken('cancel_own_nope'));
   assert.equal(unknown.body.code, 'unknown_request', JSON.stringify(unknown));
 
-  // A lost submit reply: reading a never-stored ID with this owner's derivation
-  // (default handle, or the explicit handle passed along) says it does not exist;
-  // a foreign token still gets the generic denial.
+  // A lost submit reply: reading a never-stored ID with this owner's id-bound derivation
+  // (the default handle) says it does not exist; an explicit-handle or foreign token gets the generic denial.
   const absent = await get('cancel_own_never', defaultHandleToken('cancel_own_never'));
   assert.equal(absent.status, 404, JSON.stringify(absent));
   assert.equal(absent.body.code, 'unknown_request');
   const absentHandle = await h.admin('/get?id=cancel_own_never&peek=1&subagent_id=' + handleA, null, { 'x-owner-capability': sessionAToken });
-  assert.equal(absentHandle.body.code, 'unknown_request', JSON.stringify(absentHandle));
+  // M-244: an explicit handle's derivation is the same for every id, so it no longer proves an absent id (that would let any
+  // handle holder probe which ids exist); only the id-bound derivations above do. The handle token gets the generic denial.
+  assert.equal(absentHandle.body.code, 'owner_access_unavailable', JSON.stringify(absentHandle));
   const absentForeign = await get('cancel_own_never', createHmac('sha256', randomBytes(32).toString('hex')).update('cancel_own_never').digest('hex'));
   assert.notEqual(absentForeign.body.code, 'unknown_request', JSON.stringify(absentForeign));
 

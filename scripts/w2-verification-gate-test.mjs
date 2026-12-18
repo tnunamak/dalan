@@ -29,7 +29,12 @@ function finishChecked(store,id) {
   const claim=start(store,id);
   store.transaction(()=>recordFrozenRequirements(store.db,id,
     freezeRequirements({execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]},owner)));
-  const call=()=>store.finish(id,claim.claim_id,'blocked','reason: tests_not_runnable, diagnostic fixture','exact result',subject,null,worker);
+  // The owner check needs a sealed candidate; a finish with no change settles at intake (M-342).
+  const patch={artifact_id:'art_'+id,kind:'patch',size:17,sha256:'d'.repeat(64)};
+  store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,origin_claim_id,origin_epoch)
+    VALUES(?,?,?,'patch','fixture-only',17,?,1,?,?,?)`).run(patch.artifact_id,id,claim.claim_id,patch.sha256,store.stamp(),claim.claim_id,claim.epoch);
+  const evidence={patch_artifact:patch,diff_bytes:17,diff_sha256:patch.sha256,diff_omissions_total:0};
+  const call=()=>store.finish(id,claim.claim_id,'blocked','reason: tests_not_runnable, diagnostic fixture','exact result',subject,evidence,worker);
   const first=call();
   return (first?.reason==='sealed_patch_is_completed'?call():first);
 }

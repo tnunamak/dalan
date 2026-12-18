@@ -6,9 +6,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { LentError, DEFAULT_ISOLATION } from './lent-env.mjs';
+import { LentError, DEFAULT_ISOLATION, reservedEnvName } from './lent-env.mjs';
 import { publisherCredentialDirs } from './publisher-credential.mjs';
 
 export const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'lost']);
@@ -24,14 +24,17 @@ const canonical = value => {
 };
 // Maps an environment's isolation choice to systemd-run properties. The defaults add nothing, so existing setups launch
 // exactly as before. ProtectHome=tmpfs hides the owner's home directories behind an empty tmpfs; the run's own directory
-// (which usually lives under that home) is bound back in so its sources, log and out/ stay reachable and writable.
+// (which usually lives under that home) is bound back in read-only, and only what the run writes is bound writable: out/ (its
+// files), src/ (its checkouts), and the two files the wrapper writes (out.log, exit.json). So the command cannot plant a
+// manifest.json or edit launch.json, and each writable path is its own mount, which cannot be renamed, removed or swapped for a link.
 // Programs the run needs (the node that starts the wrapper, Dalan's own code, and the environment's PATH entries) often
 // live under the home too (nvm, mise, a user npm prefix), so they are bound back read-only; "-" skips a missing path.
+export const RUN_WRITABLE = Object.freeze(['out', 'src', 'out.log', 'exit.json']);
 export function isolationProperties(isolation, runDir, readOnly = []) {
   const { home, network } = { ...DEFAULT_ISOLATION, ...(isolation ?? {}) };
   const properties = [];
   if (home === 'hidden') {
-    properties.push('ProtectHome=tmpfs', `BindPaths=${runDir}`);
+    properties.push('ProtectHome=tmpfs', `BindReadOnlyPaths=${runDir}`, ...RUN_WRITABLE.map(name => `BindPaths=${path.join(runDir, name)}`));
     for (const dir of [...new Set(readOnly.filter(d => typeof d === 'string' && path.isAbsolute(d) && !/\s/.test(d)))]) properties.push(`BindReadOnlyPaths=-${dir}`);
   }
   if (network === 'off') properties.push('PrivateNetwork=yes');
@@ -42,8 +45,22 @@ export function isolationProperties(isolation, runDir, readOnly = []) {
 // isolation. An owner who names one in the environment's own variables or env files chose to lend it, and keeps it.
 export const PUBLISHER_CREDENTIAL_ENV = Object.freeze(['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_CONFIG_DIR',
   'SSH_AUTH_SOCK', 'SSH_ASKPASS', 'GIT_ASKPASS']);
-export const maskedCredentials = (env = {}) => PUBLISHER_CREDENTIAL_ENV.filter(key => !Object.hasOwn(env ?? {}, key));
-export const credentialMaskProperties = (env = {}) => { const keys = maskedCredentials(env); return keys.length ? [`UnsetEnvironment=${keys.join(' ')}`] : []; };
+// The rest of the manager's environment is unset too (anything imported with `systemctl --user import-environment`: a desktop
+// session's bus and display, agent sockets, cloud or npm tokens), except these names, which locate programs, the user and the locale.
+export const INHERITED_ENV = Object.freeze(['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TZ', 'TERM', 'TMPDIR', 'XDG_DATA_DIRS', 'XDG_CONFIG_DIRS']);
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const inherited = name => INHERITED_ENV.includes(name) || name.startsWith('LC_');
+// `managerNames` are the names in the user service manager's environment; the bridge sets DALAN_RUN_OUT and DALAN_RUN_ID itself.
+export const maskedCredentials = (env = {}, managerNames = []) => [...new Set([...PUBLISHER_CREDENTIAL_ENV,
+  ...managerNames.filter(name => typeof name === 'string' && ENV_NAME_RE.test(name) && !inherited(name))])]
+  .filter(key => !Object.hasOwn(env ?? {}, key) && key !== 'DALAN_RUN_OUT' && key !== 'DALAN_RUN_ID');
+export const credentialMaskProperties = (env = {}, managerNames = []) => { const keys = maskedCredentials(env, managerNames); return keys.length ? [`UnsetEnvironment=${keys.join(' ')}`] : []; };
+// The wrapper's own argv. The manager is asked to drop the masked names (UnsetEnvironment=), and the wrapper refuses to start the
+// command if one is still set, but a manager that keeps one anyway (a hosted CI image keeps JAVA_HOME_11_X64) would then refuse every
+// run. So `env -u` drops each name before the wrapper starts: the wrapper's process never holds it, not even in /proc/<pid>/environ,
+// which the command could read. The refusal stays as the proof that nothing got through.
+export const wrapperArgv = (unset, nodePath, wrapper, launchFile) => unset?.length
+  ? ['/usr/bin/env', ...unset.flatMap(name => ['-u', name]), nodePath, wrapper, launchFile] : [nodePath, wrapper, launchFile];
 // The directories a hidden-home run must still read: the node install (bin's parent), Dalan's package root and each PATH entry.
 export function programDirs(nodePath, wrapper, pathValue = '') {
   const real = file => { try { return fs.realpathSync(file); } catch { return file; } };
@@ -53,9 +70,96 @@ export function programDirs(nodePath, wrapper, pathValue = '') {
 }
 export const runId = ({ requestId, tool, schemaHash, key }) => sha256(canonical([requestId, tool, schemaHash, key])).slice(0, 16);
 const iso = ms => new Date(ms).toISOString();
-const run = (file, args, { timeoutMs = 15_000 } = {}) => new Promise(resolve => {
-  execFile(file, args, { timeout: timeoutMs, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => resolve({ ok: !error, stdout, stderr: String(stderr ?? '').slice(0, 400), code: error?.code }));
+const run = (file, args, { timeoutMs = 15_000, env } = {}) => new Promise(resolve => {
+  execFile(file, args, { timeout: timeoutMs, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, ...(env ? { env } : {}) }, (error, stdout, stderr) => resolve({ ok: !error, stdout, stderr: String(stderr ?? '').slice(0, 400), code: error?.code }));
 });
+// The launch helper (systemd-run/systemctl) and the unit get separate environments. The helper runs on the host, outside
+// every unit property (UnsetEnvironment= and friends bind the service, not the helper), so a job-provided value must never
+// reach it: a lent LD_PRELOAD, PATH or HOME merged into the helper's environment would run or redirect host code before
+// isolation applies, with the bridge's own environment beside it. The helper therefore gets only the host names it needs
+// to locate programs and reach the user manager, taken from the bridge environment alone; the unit's variables travel in
+// an owner-only EnvironmentFile the manager reads, so no value (env_files secrets included) rides in argv either, where
+// other local users can read /proc/<pid>/cmdline under the default hidepid.
+export const LAUNCHER_ENV = Object.freeze(['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LANGUAGE', 'TZ', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']);
+export const launcherEnv = (baseEnv = process.env) => Object.fromEntries(
+  Object.entries(baseEnv ?? {}).filter(([k, v]) => v !== undefined && (LAUNCHER_ENV.includes(k) || k.startsWith('LC_'))));
+// One EnvironmentFile assignment per variable (systemd.exec): a single-quoted value is verbatim, newlines included, and
+// cannot contain a single quote; a value with one is double-quoted, where backslash preserves only " \ ` $ and every
+// other character (a newline included) is literal. No expansion happens in either form.
+const environmentFileValue = value => value.includes("'")
+  ? `"${value.replace(/[\\"$`]/g, '\\$&')}"` : `'${value}'`;
+export function systemdRunInvocation({ unit, properties, env, envFile, cwd, argv }, baseEnv = process.env) {
+  const entries = Object.entries(env ?? {}).map(([k, v]) => [k, String(v)]);
+  const reserved = entries.find(([k]) => reservedEnvName(k));
+  if (reserved) throw new LentError('launch_failed', `variable ${reserved[0].slice(0, 40)} is reserved for the service manager and cannot be lent`);
+  const invalid = entries.find(([k, v]) => !ENV_NAME_RE.test(k) || v.includes('\0'));
+  if (invalid) throw new LentError('launch_failed', `variable ${invalid[0].slice(0, 40)} cannot be lent`);
+  if (entries.length && !(typeof envFile === 'string' && path.isAbsolute(envFile) && !/[\r\n]/.test(envFile)))
+    throw new LentError('launch_failed', 'a lent run needs an absolute environment file for its variables');
+  return {
+    args: ['--user', '--quiet', `--unit=${unit.replace(/\.service$/, '')}`, `--working-directory=${cwd}`,
+      ...properties.map(p => `--property=${p}`), ...(entries.length ? [`--property=EnvironmentFile=${envFile}`] : []), '--', ...argv],
+    env: launcherEnv(baseEnv),
+    environmentFile: entries.map(([k, v]) => `${k}=${environmentFileValue(v)}\n`).join(''),
+  };
+}
+
+// ---- reading what a command wrote ----------------------------------------------------------------------------------------
+// A lent command can write its run directory while the bridge reads it, so the bridge never follows a link there and never looks
+// a path up twice. O_NOFOLLOW refuses a link as the last part; O_NONBLOCK keeps a planted FIFO from blocking the event loop. A path
+// below out/ is opened one part at a time from a held directory descriptor: Linux resolves /proc/self/fd/N as that directory itself
+// (openat), so swapping a folder for a link between two steps cannot move the read outside out/.
+const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK, O_DIRECTORY } = fs.constants;
+export const openNoFollow = (file, { directory = false } = {}) => fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | (directory ? O_DIRECTORY : 0));
+// `name` is one path part (no "/", never "." or ".."), as readdir returns it or as the caller checked.
+export const openAt = (dirFd, name, options) => openNoFollow(`/proc/self/fd/${dirFd}/${name}`, options);
+// The run's own out/, never where a link named out/ points.
+export const openOutDir = runDir => openNoFollow(path.join(fs.realpathSync(runDir), 'out'), { directory: true });
+// SHA-256 of the first `size` bytes of an open file.
+const hashFd = (fd, size) => {
+  const hash = createHash('sha256'), buffer = Buffer.alloc(Math.max(1, Math.min(1 << 20, size)));
+  for (let at = 0, n; at < size && (n = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - at), at)) > 0; at += n) hash.update(buffer.subarray(0, n));
+  return hash.digest('hex');
+};
+// Size and SHA-256 (up to `cap` bytes) of the regular file at `file`: undefined when it does not exist, null when it is a link or
+// anything else. One descriptor serves the check and the read.
+export function regularDigest(file, cap = RETENTION.perRunBytes) {
+  let fd;
+  try { fd = openNoFollow(file); } catch (error) { return error.code === 'ENOENT' ? undefined : null; }
+  try {
+    const stat = fs.fstatSync(fd);
+    return stat.isFile() ? { bytes: stat.size, sha256: stat.size <= cap ? hashFd(fd, stat.size) : null } : null;
+  } finally { fs.closeSync(fd); }
+}
+// The regular files under a run's out/, sorted, at most `max`, each with its size and SHA-256 up to `hashCap` bytes. A linked out/
+// lists nothing; a link, FIFO or device inside it is left out.
+export function listOutFiles(runDir, { max, hashCap }) {
+  const files = [];
+  let root;
+  try { root = openOutDir(runDir); } catch { return files; }
+  const walk = (dirFd, rel) => {
+    let entries;
+    try { entries = fs.readdirSync(`/proc/self/fd/${dirFd}`, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (files.length >= max) return;
+      if (!entry.isDirectory() && !entry.isFile()) continue;
+      let fd;
+      try { fd = openAt(dirFd, entry.name, { directory: entry.isDirectory() }); } catch { continue; }
+      try {
+        const stat = fs.fstatSync(fd), p = rel ? path.join(rel, entry.name) : entry.name;
+        if (stat.isDirectory()) walk(fd, p);
+        else if (stat.isFile()) files.push({ path: p, bytes: stat.size, sha256: stat.size <= hashCap ? hashFd(fd, stat.size) : null });
+      } finally { fs.closeSync(fd); }
+    }
+  };
+  try { walk(root, ''); } finally { fs.closeSync(root); }
+  return files;
+}
+// exit.json is written inside the unit, where the command can write too. The wrapper exits with the command's own status (128 plus
+// the signal number for a signal), and the manager is the issuer of that status: when it reports a failed unit, exit.json counts
+// only if it names the same status.
+export const exitMatchesManager = (exit, shown) => Number(shown?.ExecMainCode) === 1
+  && Number(shown?.ExecMainStatus) === (exit.signal ? 128 + (os.constants.signals[exit.signal] ?? 0) : exit.code);
 
 // The only code that talks to systemd. Tests substitute a fake for the pure-logic cases and use this one for the real ones.
 export function createSystemd({ unitSuffix = process.env.DALAN_HOST_CHECK_UNIT_SUFFIX } = {}) {
@@ -64,22 +168,33 @@ export function createSystemd({ unitSuffix = process.env.DALAN_HOST_CHECK_UNIT_S
   return {
     unitName: id => `dalan-run-${unitSuffix ? `${unitSuffix}-` : ''}${id}.service`,
     async available() {
-      if (available === undefined) available = (await run('systemctl', ['--user', 'show-environment'], { timeoutMs: 5000 })).ok && fs.existsSync('/usr/bin/systemd-run');
+      if (available === undefined) available = (await run('systemctl', ['--user', 'show-environment'], { timeoutMs: 5000, env: launcherEnv() })).ok && fs.existsSync('/usr/bin/systemd-run');
       return available;
     },
-    async launch({ unit, properties, env, cwd, argv }) {
-      const args = ['--user', '--quiet', `--unit=${unit.replace(/\.service$/, '')}`, `--working-directory=${cwd}`,
-        ...properties.map(p => `--property=${p}`), ...Object.entries(env).map(([k, v]) => `--setenv=${k}=${v}`), '--', ...argv];
-      const result = await run('/usr/bin/systemd-run', args, { timeoutMs: 20_000 });
+    // The names in the manager's environment, which every unit would inherit. Fails closed: a launch that cannot read them does not run.
+    async environmentNames() {
+      const result = await run('systemctl', ['--user', 'show-environment'], { timeoutMs: 5000, env: launcherEnv() });
+      if (!result.ok) throw new LentError('launch_failed', 'cannot read the user service manager environment');
+      return result.stdout.split('\n').map(line => /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(line)?.[1]).filter(Boolean);
+    },
+    async launch(spec) {
+      const { args, env, environmentFile } = systemdRunInvocation(spec);
+      // The manager reads the unit's variables from this file; the helper never sees a value. Written owner-only and
+      // never over an existing file, and removed once systemd-run reports the unit started (Type=exec: the manager
+      // has read it by then), so lent secrets do not sit in the retained run directory. A failed or uncertain launch
+      // keeps it: the unit may still be starting and about to read it.
+      if (environmentFile) fs.writeFileSync(spec.envFile, environmentFile, { mode: 0o600, flag: 'wx' });
+      const result = await run('/usr/bin/systemd-run', args, { timeoutMs: 20_000, env });
       if (!result.ok) throw new LentError('launch_failed', `systemd-run failed: ${result.stderr.trim().slice(0, 200)}`);
+      if (environmentFile) fs.rmSync(spec.envFile, { force: true });
     },
     async show(unit) {
-      const result = await run('systemctl', ['--user', 'show', unit, '-p', 'LoadState', '-p', 'ActiveState', '-p', 'Result', '-p', 'ExecMainStatus']);
+      const result = await run('systemctl', ['--user', 'show', unit, '-p', 'LoadState', '-p', 'ActiveState', '-p', 'Result', '-p', 'ExecMainCode', '-p', 'ExecMainStatus'], { env: launcherEnv() });
       if (!result.ok) return null;
       return Object.fromEntries(result.stdout.split('\n').filter(Boolean).map(line => { const at = line.indexOf('='); return [line.slice(0, at), line.slice(at + 1)]; }));
     },
-    async stop(unit) { return (await run('systemctl', ['--user', 'stop', '--no-block', unit])).ok; },
-    async resetFailed(unit) { await run('systemctl', ['--user', 'reset-failed', unit]); },
+    async stop(unit) { return (await run('systemctl', ['--user', 'stop', '--no-block', unit], { env: launcherEnv() })).ok; },
+    async resetFailed(unit) { await run('systemctl', ['--user', 'reset-failed', unit], { env: launcherEnv() }); },
   };
 }
 
@@ -208,6 +323,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true, mode: 0o700 });
     } catch (error) { pending.delete(id); return row(id).cancel_requested_at ? cancelled() : fail(['source_changed', 'source_unreachable', 'environment_changed'].includes(error.code) ? error.code : 'prepare_failed', error); }
     pending.delete(id);
+    let managerEnv;
+    try { managerEnv = await systemd.environmentNames?.() ?? []; } catch (error) { return row(id).cancel_requested_at ? cancelled() : fail('launch_failed', error); }
     // A cancel that arrived while the sources were being prepared wins: nothing is launched.
     if (row(id).cancel_requested_at) return cancelled();
     // The claim is judged again at the launch boundary, after every await that prepared the checkouts.
@@ -221,9 +338,10 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     // The publisher credential folders that exist here are covered whatever the isolation (v3:571): the command never reads them.
     const hide = publisherCredentialDirs().filter(dir => { try { return fs.statSync(dir).isDirectory(); } catch { return false; } });
     const expect = { ...(isolation.home === 'hidden' || isolation.network === 'off'
-      ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev } : {}), unset: maskedCredentials(env.env), ...(hide.length ? { hide } : {}) };
+      ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev } : {}), unset: maskedCredentials(env.env, managerEnv), ...(hide.length ? { hide } : {}) };
     fs.writeFileSync(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: path.join(dir, 'src'), ...(expect ? { expect } : {}) }), { mode: 0o600 });
-    fs.closeSync(fs.openSync(path.join(dir, 'out.log'), 'a', 0o600));
+    // Both exist before the unit starts, so a hidden-home run can bind each as its own writable mount (isolationProperties).
+    for (const name of ['out.log', 'exit.json']) fs.closeSync(fs.openSync(path.join(dir, name), 'a', 0o600));
     const unit = systemd.unitName(id);
     // Intent first, guarded: only a run that is still preparing and not cancelled may take the launch.
     // Persist a conservative bound at launch intent, not at restart/reconciliation.
@@ -231,9 +349,9 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     const limits = env.limits;
     const properties = ['Type=exec', `RuntimeMaxSec=${Math.ceil(r.wall_ms / 1000)}`, `MemoryMax=${limits.memory_bytes}`, `TasksMax=${limits.tasks}`, `CPUWeight=${limits.cpu_weight}`,
       `Nice=${limits.nice}`, 'KillMode=control-group', 'TimeoutStopSec=10s', 'UMask=0077', 'OOMPolicy=continue',
-      ...isolationProperties(env.isolation, dir, programDirs(nodePath, wrapper, env.env?.PATH)), ...credentialMaskProperties(env.env)];
+      ...isolationProperties(env.isolation, dir, programDirs(nodePath, wrapper, env.env?.PATH)), ...credentialMaskProperties(env.env, managerEnv)];
     try {
-      await systemd.launch({ unit, properties, env: { ...env.env, DALAN_RUN_OUT: path.join(dir, 'out'), DALAN_RUN_ID: id }, cwd: path.join(dir, 'src'), argv: [nodePath, wrapper, path.join(dir, 'launch.json')] });
+      await systemd.launch({ unit, properties, env: { ...env.env, DALAN_RUN_OUT: path.join(dir, 'out'), DALAN_RUN_ID: id }, envFile: path.join(dir, 'unit.env'), cwd: path.join(dir, 'src'), argv: wrapperArgv(expect.unset, nodePath, wrapper, path.join(dir, 'launch.json')) });
     } catch (error) {
       // A failed systemd-run proves nothing started only when the manager says the unit does not exist. Otherwise leave the row at
       // `starting`: reconcile decides from evidence, and the resource stays held.
@@ -250,27 +368,6 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   }
 
   // ---- terminal: manifest, cleanup ---------------------------------------------------------------------------------------
-  function listOut(dir) {
-    const out = [], base = path.join(dir, 'out');
-    const walk = rel => {
-      for (const entry of fs.readdirSync(path.join(base, rel), { withFileTypes: true })) {
-        const p = path.join(rel, entry.name);
-        if (entry.isDirectory()) walk(p);
-        else if (entry.isFile()) {
-          const full = path.join(base, p), stat = fs.statSync(full);
-          out.push({ path: p, bytes: stat.size, sha256: stat.size <= 256 * 1024 ** 2 ? hashFile(full) : null });
-        }
-        if (out.length >= 500) return;
-      }
-    };
-    try { walk(''); } catch { /* an empty or unreadable out/ lists nothing */ }
-    return out;
-  }
-  const hashFile = file => {
-    const hash = createHash('sha256'), fd = fs.openSync(file, 'r'), buffer = Buffer.alloc(1 << 20);
-    try { for (let n; (n = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0;) hash.update(buffer.subarray(0, n)); } finally { fs.closeSync(fd); }
-    return hash.digest('hex');
-  };
   function finish(id, state, fields) {
     const current = row(id);
     if (!current || TERMINAL.has(current.state)) return;
@@ -279,31 +376,62 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     setState(id, state, fields);
     const done = row(id);
     try {
-      const log = path.join(done.dir, 'out.log');
+      // A missing out.log (the run never launched) digests as empty; a link or FIFO the command left there is recorded as unreadable.
+      const log = regularDigest(path.join(done.dir, 'out.log'));
       const manifest = { run_id: id, worker: done.worker, request_id: done.request_id, tool: done.tool, args_digest: done.args_digest, argv_digest: sha256(done.argv),
         environment: done.env_name, environment_version: done.env_version, isolation: done.isolation ? JSON.parse(done.isolation) : { ...DEFAULT_ISOLATION }, sources: JSON.parse(done.sources), state, cause: done.cause, exit_code: done.exit_code, signal: done.signal,
         started_at: done.started_at, ended_at: done.ended_at, captured_at: iso(now()),
-        out_log_bytes: fs.existsSync(log) ? fs.statSync(log).size : 0, out_log_sha256: fs.existsSync(log) ? hashFile(log) : sha256(''), files: listOut(done.dir) };
+        out_log_bytes: log?.bytes ?? 0, out_log_sha256: log === undefined ? sha256('') : log?.sha256 ?? null, files: listOutFiles(done.dir, { max: 500, hashCap: RETENTION.perRunBytes }) };
       const text = JSON.stringify(manifest, null, 1);
-      fs.writeFileSync(path.join(done.dir, 'manifest.json'), text, { mode: 0o400, flag: 'wx' });
+      // Written beside and renamed into place: whatever the command left at manifest.json (a file, a link) is replaced, never kept.
+      // Readers check the file against manifest_sha256, so a manifest the bridge did not write is never served.
+      const file = path.join(done.dir, 'manifest.json'), tmp = `${file}.${randomBytes(8).toString('hex')}.tmp`;
+      fs.writeFileSync(tmp, text, { mode: 0o400, flag: 'wx' });
+      try { fs.renameSync(tmp, file); } catch (error) {
+        // A rename cannot replace a non-empty directory the command planted at manifest.json: remove the planted entry (rm -rf
+        // never follows a link) and place the manifest once more.
+        try { fs.rmSync(file, { recursive: true, force: true }); fs.renameSync(tmp, file); } catch { fs.rmSync(tmp, { force: true }); throw error; }
+      }
       db.prepare('UPDATE lent_runs SET manifest_sha256=? WHERE id=?').run(sha256(text), id);
-    } catch (error) { if (error.code !== 'EEXIST') log({ kind: 'lent_manifest_failed', run_id: id, error: String(error.message).slice(0, 200) }); }
+    } catch (error) { log({ kind: 'lent_manifest_failed', run_id: id, error: String(error.message).slice(0, 200) }); }
     // The checkout is not evidence; the manifest records what it measured.
     try { fs.rmSync(path.join(done.dir, 'src'), { recursive: true, force: true }); } catch { /* best effort */ }
     advance().catch(() => {});
   }
 
   // ---- reconcile ---------------------------------------------------------------------------------------------------------
-  const readExit = dir => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'exit.json'), 'utf8')); } catch { return null; } };
+  // exit.json as a regular file (never through a link the command left there) holding only an exit record's fields.
+  const readExit = dir => {
+    let fd;
+    try { fd = openNoFollow(path.join(dir, 'exit.json')); } catch { return null; }
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 4096) return null;
+      const bytes = Buffer.alloc(stat.size);
+      const exit = JSON.parse(bytes.subarray(0, fs.readSync(fd, bytes, 0, stat.size, 0)).toString('utf8'));
+      const valid = exit && typeof exit === 'object' && (exit.code === null || Number.isInteger(exit.code))
+        && (exit.signal === null || exit.signal === undefined || (typeof exit.signal === 'string' && /^SIG[A-Z0-9]{1,12}$/.test(exit.signal)));
+      if (!valid) return null;
+      // Only these fields are taken from a file the command can also write. ended_at must be a real ISO time that is not in the
+      // future, else the bridge's own time is used where the record is stored.
+      const at = typeof exit.ended_at === 'string' && exit.ended_at.length <= 40 && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(exit.ended_at) ? Date.parse(exit.ended_at) : NaN;
+      return { code: exit.code, signal: exit.signal ?? null, ...(Number.isFinite(at) && at <= now() + 60_000 ? { ended_at: exit.ended_at } : {}), ...(exit.wrapper_terminated === true ? { wrapper_terminated: true } : {}) };
+    } catch { return null; } finally { fs.closeSync(fd); }
+  };
+  // An exit.json that is a link, a directory or holds something other than a record: the command touched it (the bridge
+  // pre-creates it empty, and only the wrapper writes it). Success is then unprovable, which is said, not guessed.
+  const exitRecordTampered = dir => {
+    try { const stat = fs.lstatSync(path.join(dir, 'exit.json')); return !stat.isFile() || stat.size > 0; } catch { return false; }
+  };
   async function reconcile(id) {
     const r = row(id);
     if (!r || TERMINAL.has(r.state) || r.state === 'queued') return r;
     if (r.state === 'preparing' || launching.has(id)) return r; // owned by this process's launch(); recover() requeues it after a restart
     const shown = r.unit ? await systemd.show(r.unit) : null;
-    const exit = readExit(r.dir);
+    const recordedRaw = readExit(r.dir);
     // Unknown is not absent: keep the unit/resource reserved. A wrapper exit, however, ends claim keepalive.
     if (r.unit && shown === null) {
-      if (exit) db.prepare('UPDATE lent_runs SET claim_live_seen_ms=NULL WHERE id=?').run(id);
+      if (recordedRaw) db.prepare('UPDATE lent_runs SET claim_live_seen_ms=NULL WHERE id=?').run(id);
       else recordClaimWork(row(id));
       return row(id);
     }
@@ -311,6 +439,14 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     const activeNow = loaded && ['active', 'activating', 'deactivating', 'reloading'].includes(shown.ActiveState);
     const managerResult = loaded && shown.Result && shown.Result !== 'success' ? shown.Result : r.manager_result;
     if (managerResult && managerResult !== r.manager_result) db.prepare('UPDATE lent_runs SET manager_result=? WHERE id=?').run(managerResult, id);
+    // wrapper_terminated says the manager stopped the unit; the command can write that field too, so it counts only where the bridge
+    // knows of a stop: its own recorded cancel, or the manager's timeout.
+    const recorded = recordedRaw?.wrapper_terminated && !(r.cancel_requested_at || managerResult === 'timeout')
+      ? (({ wrapper_terminated, ...rest }) => rest)(recordedRaw) : recordedRaw;
+    // A failed unit whose exit.json names another status than the manager saw: the record is not the wrapper's, so it is set aside.
+    const refused = recorded && loaded && !activeNow && shown.Result && shown.Result !== 'success' && !recorded.wrapper_terminated && !exitMatchesManager(recorded, shown);
+    if (refused) log({ kind: 'lent_exit_record_refused', run_id: id, manager_result: shown.Result, manager_status: shown.ExecMainStatus ?? null });
+    const exit = refused ? null : recorded;
     const ended = iso(now());
     // The wrapper's exit record is not the end of the unit: wait until the manager says it is inactive before the resource is freed.
     if (activeNow && exit && !exit.wrapper_terminated) return row(id);
@@ -332,9 +468,10 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     else if (managerResult === 'oom-kill') finish(id, 'failed', { cause: 'oom', signal: 'SIGKILL', ended_at: ended });
     else if (exit) finish(id, 'failed', { exit_code: exit.code, signal: exit.signal, cause: 'signal', ended_at: ended });
     // The manager saw the unit die by a signal or a non-zero exit with no exit.json (the wrapper was killed with the command).
-    else if (['signal', 'exit-code', 'core-dump'].includes(managerResult)) finish(id, 'failed', { cause: managerResult === 'exit-code' ? 'exit_code' : 'signal', signal: Number(shown?.ExecMainStatus) === 9 ? 'SIGKILL' : null, ended_at: ended });
+    else if (['signal', 'exit-code', 'core-dump'].includes(managerResult)) finish(id, 'failed', { cause: managerResult === 'exit-code' ? 'exit_code' : 'signal', signal: Number(shown?.ExecMainStatus) === 9 ? 'SIGKILL' : null, ended_at: ended,
+      ...(loaded && managerResult === 'exit-code' && Number(shown.ExecMainCode) === 1 ? { exit_code: Number(shown.ExecMainStatus) } : {}) });
     else if (r.state === 'starting' && !loaded) finish(id, 'lost', { cause: 'launch_unconfirmed', ended_at: ended });
-    else finish(id, 'lost', { cause: 'no_evidence', ended_at: ended });
+    else finish(id, 'lost', { cause: exitRecordTampered(r.dir) ? 'exit_record_unusable' : 'no_evidence', ended_at: ended });
     if (loaded && !activeNow && r.unit) await systemd.resetFailed(r.unit);
     return row(id);
   }

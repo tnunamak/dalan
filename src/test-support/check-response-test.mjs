@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { checkResponse, CHECK_RESPONSE_MS } from '../check-response.mjs';
+import { checkResponse, CHECK_RESPONSE_MS, skippedCheckActivity } from '../check-response.mjs';
 function clock() {
   let now=0, next=0;
   const jobs=new Map(), scheduled=[], cancelled=[];
@@ -125,4 +125,14 @@ for(const responseMs of [-1,NaN,Infinity]) {
   assert.equal(await response,running);
   assert.equal(c.pending,0);
 }
+// Only an executed check counts as work: busy and not-run results are diagnostic.
+assert.equal(skippedCheckActivity('run_check',{status:'busy',reason:'check_busy',retryable:true}),'check_busy');
+assert.equal(skippedCheckActivity('run_check',{status:'failed',error:'boom',outcome:'not_run'}),'check_not_run');
+assert.equal(skippedCheckActivity('run_check',{status:'failed',phase:'not_started'}),'check_not_run');
+assert.equal(skippedCheckActivity('run_check',{status:'capability_not_available'}),'capability_not_available');
+assert.equal(skippedCheckActivity('run_check',{skipped:true,reason:'no_check_configured'}),'check_skipped');
+assert.equal(skippedCheckActivity('run_check',{status:'completed',phase:'check',exit_code:0}),null);
+assert.equal(skippedCheckActivity('run_check',{status:'failed',phase:'check',exit_code:1}),null);
+assert.equal(skippedCheckActivity('run_check',{status:'running'}),null);
+assert.equal(skippedCheckActivity('read_file',{status:'busy'}),null);
 console.log('PASS check response virtual deadline, completion, failure and timer disposal');

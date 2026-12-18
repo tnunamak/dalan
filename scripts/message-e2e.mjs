@@ -12,6 +12,7 @@ import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs'
 
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
+import { turnWakeOn } from './lib/wake-on-fixture.mjs';
 const repo = resolve(new URL('..', import.meta.url).pathname);
 const home = mkdtempSync(join(os.homedir(), '.tmp/dalan-bridge-message-'));
 process.once('exit', () => rmSync(home, {recursive: true, force: true}));
@@ -106,6 +107,9 @@ async function main() {
   t3Fixture = await startT3ResultFixture({home,threadId,fakeCommand:join(home,'bin','t3code'),messageFile:'sent.jsonl'});
   Object.assign(env,t3Fixture.env);
   let service = await startService();
+  // A worker question or result sent to a T3 thread starts a turn there, so it is a wake: the owner turns wake on, with --clarify
+  // for questions. The busiest job sends three questions and its result (a chain of 4) to thread_active.
+  await turnWakeOn({ home, clarify: true, caps: { chain: 4, binding24h: 8, owner24h: 8 } });
   const secret = (await readFile(join(home, '.config', 'dot-bridge', 'env'), 'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const events=[];
   const webhook=http.createServer(async(req,res)=>{let body='';for await(const chunk of req)body+=chunk;const value=JSON.parse(body);if(value.type==='verification')res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({challenge:value.challenge}));else{events.push(value);res.writeHead(204).end();}});

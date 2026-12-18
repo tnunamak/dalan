@@ -20,7 +20,7 @@ async function fixture(run,options={}) {
   const dir=mkdtempSync(join(tmpdir(),'dalan-narrow-supersede-'));
   let now=Date.parse('2026-11-02T09:00:00Z');
   const db=join(dir,'bridge.db');
-  const c={db,s:new Store(db,{...options,now:()=>now}),advance:()=>{now+=1000;},
+  const c={db,now:()=>now,s:new Store(db,{...options,now:()=>now}),advance:()=>{now+=1000;},
     reopen(){this.s.db.close();this.s=new Store(db,{...options,now:()=>now});},
     native:()=>({profile:'job-v0',source:'test-source',scope:'test-scope',policy:'test-policy',destination:'test-destination',retain_until_ms:now+86400000}),
     subscribe(){this.s.subscribe('synthetic-sub','http://127.0.0.1:9/never-delivered','synthetic-signing-key',new Date(now+86400000).toISOString());}};
@@ -148,7 +148,7 @@ async function group4() {
     const replacement={method:'submit',args:args(R,ownerR,{target_id:T,target_token:ownerT})};
     const operations=claimFirst?[claim,replacement]:[replacement,claim];
     operations[0].holdMs=250;
-    const results=await competingWrites(c.db,operations,{firstHoldsLock:true});
+    const results=await competingWrites(c.db,operations,{firstHoldsLock:true,nowMs:c.now()});
     if(claimFirst){
       assert.ok(results[0].result?.claim_id);assert.match(results[1].error,/supersede_target_not_queued/);
       absent(s,R);assert.equal(s.get(T).status,'claimed');assert.equal(s.get(T).cancelled_at,null);

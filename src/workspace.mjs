@@ -6,7 +6,6 @@ import { CREDENTIAL_ISOLATION_UNAVAILABLE } from './host-credential-isolation.mj
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import zlib from 'node:zlib';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome, withCheckBusy, withCheckOutcome, checkRunOutcome } from './lifecycle.mjs';
@@ -27,14 +26,14 @@ import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFile
 import { verifyCompanionBinding, prepareCompanionFile, companionReceipt } from './check-companions.mjs';
 import { normalizeSetup, resolveToolchain, toolchainMissingError, preparePreparedEnv, preparedEnvStore } from './prepared-env.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
-import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
+import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, SEALED_PATCH_MAX_BYTES, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
 import { readFrozenRequirements, isCheckStillPermitted, matchesFrozenDefinition, verificationLaunchRefusal } from './delegated-frozen-requirements.mjs';
 import { scheduleCommittedVerification } from './delegated-verification-followup.mjs';
 import { canAcceptBusyFinish, readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
-import { uploadedArtifactId } from './uploaded-apply-patch.mjs';
+import { uploadedArtifactId, decodeUploadedPatch, UPLOADED_PATCH_MAX_BYTES } from './uploaded-apply-patch.mjs';
 import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
 import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
@@ -233,10 +232,15 @@ function dependencyAttributes(dir,file,baseSha) {
   }
   return values;
 }
-// The bytes of a file at the base commit, or null. cat-file blob runs no filter drivers.
+// The bytes of a file at the base commit, or null only when the path is absent there. Any other failure (timeout, oversize
+// blob, missing base object, a directory) throws base_blob_unavailable so callers never record it as absent. cat-file blob
+// runs no filter drivers.
 function baseBlob(dir,baseSha,name) {
   const run=spawnSync('git',['-C',dir,'cat-file','blob',`${baseSha}:${relative(name)}`],{env:gitEnv(),maxBuffer:64*1024*1024,timeout:10000});
-  return run.status===0?run.stdout:null;
+  if(run.status===0)return run.stdout;
+  const detail=String(run.stderr??'');
+  if(!run.error&&/does not exist|path .* not in|exists on disk, but not in/.test(detail))return null;
+  throw Object.assign(new Error(`base_blob_unavailable: could not read ${name} at ${baseSha} (${run.error?.message??detail.trim().slice(0,300)??'exit '+run.status})`),{code:'base_blob_unavailable'});
 }
 // Version managers (mise, rustup) read tool config from the directory they run in, and mise can run code from a trusted config.
 // Resolve in a private directory that holds only the base commit's tool config files, so a job's edits cannot pick or run the tool.
@@ -358,17 +362,27 @@ function requireScope(p,scope) { if(!inScope(p,scope)) throw new Error(`path out
 // so the worker could not list anything; now it gets the first `max` files and truncated:true.
 export function guardedFiles(dir,start='',max=2000,scope=null,after='') { const out=[];let truncated=false,passed=!after; function walk(base,depth) { if(out.length>=max) { truncated=true; return; } if(depth>16) { truncated=true; return; } const entries=fs.readdirSync(path.join(dir,base),{withFileTypes:true}).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0); for(const ent of entries) { if(out.length>=max) { truncated=true; return; } if(ent.name.toLowerCase()==='.git') continue; const rel=base?`${base}/${ent.name}`:ent.name; if(ent.isSymbolicLink()) continue; if(ent.isDirectory()) { if(leadsToScope(rel,scope)) walk(rel,depth+1); } else if(ent.isFile()&&inScope(rel,scope)) { if(!passed) { if(rel===after) passed=true; } else out.push(rel); } } } if(start&&!fs.lstatSync(path.join(dir,start)).isDirectory()) return {files:inScope(start,scope)?[start]:[],truncated:false}; walk(start,0); if(!passed) throw new Error('cursor not found: list again from the start'); return {files:out,truncated}; }
 function patchPaths(patch) {
-  const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false;
+  const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false,hunkOld=0,hunkNew=0;
   for(const line of patch.split('\n')) {
+    // Inside a hunk, ---/+++ are body lines (a removed '-- comment', an added '++ x'), not headers:
+    // count body lines from the @@ header and treat them as headers only once the hunk is exhausted.
+    if(hunkOld>0||hunkNew>0) {
+      if(line.startsWith('-')) {hunkOld--;continue;}
+      if(line.startsWith('+')) {hunkNew--;continue;}
+      if(line.startsWith(' ')||line==='') {hunkOld--;hunkNew--;continue;}
+      if(line.startsWith('\\')) continue;
+    }
     if(line.startsWith('diff --git ')) {
       if(current&&oldHeader!==newHeader) throw new Error('incomplete patch headers');
       const match=/^diff --git a\/(.+) b\/(.+)$/.exec(line);
       if(!match||match[1]!==match[2]||match[1].includes('"')||/[\x00-\x1f]/.test(match[1])) throw new Error('renames or quoted paths unsupported');
-      current=relative(match[1]);found.push(current);inHeader=true;oldHeader=false;newHeader=false;
+      current=relative(match[1]);found.push(current);inHeader=true;oldHeader=false;newHeader=false;hunkOld=0;hunkNew=0;
       continue;
     }
     if(!current) {if(line.trim()) throw new Error('patch must start with diff --git');continue;}
-    if(line.startsWith('@@')||line==='GIT binary patch') inHeader=false;
+    const hunk=/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if(hunk) {inHeader=false;hunkOld=hunk[1]===undefined?1:Number(hunk[1]);hunkNew=hunk[2]===undefined?1:Number(hunk[2]);}
+    else if(line.startsWith('@@')||line==='GIT binary patch') inHeader=false;
     if(!inHeader&&(line.startsWith('--- ')||line.startsWith('+++ '))) throw new Error('unexpected patch header');
     if(inHeader&&line.startsWith('--- ')) {if(line!=='--- /dev/null'&&line!==`--- a/${current}`)throw new Error('patch header path mismatch');oldHeader=true;}
     if(inHeader&&line.startsWith('+++ ')) {if(line!=='+++ /dev/null'&&line!==`+++ b/${current}`)throw new Error('patch header path mismatch');newHeader=true;}
@@ -495,7 +509,7 @@ const splitNames=buf=>splitRaw(buf).map(decodeName);
 const absBytes=(dir,name)=>Buffer.concat([Buffer.from(dir+path.sep),nameBytes(name)]);
 // An untracked file above the cap, or one that cannot be read, is left out of the diff and named in `omissions` ({path,size,reason}).
 // The diff stays bounded: the cap keeps `git diff --binary` output (base85, about 1.25x) well under its 12 MiB buffer.
-const UNTRACKED_FILE_CAP=8*2**20, UNTRACKED_FILE_COUNT=200, DIFF_TOTAL_CAP=24*2**20;
+const UNTRACKED_FILE_CAP=8*2**20, UNTRACKED_FILE_COUNT=200, DIFF_TOTAL_CAP=SEALED_PATCH_MAX_BYTES;
 // The check the bridge runs for a patch the worker did not check, and how long finish waits for it (the host wall budget is 180 s).
 class FinishCheckPending extends Error { constructor() { super('the default check is still running; call finish again when it ends'); } }
 const CHECK_BEFORE_FINISH='default', CHECK_BEFORE_FINISH_WAIT_MS=Number(process.env.DALAN_FINISH_CHECK_WAIT_MS)||330000;
@@ -513,7 +527,8 @@ const GENERATED_EXCLUDES=[...GENERATED_DIRS].map(name=>`:(exclude,glob)**/${name
 // `scratch`, a throw-away directory, never into the mirror. Returns the tree id, or null with a reason when git could not read everything
 // (an unreadable tracked file, an unreadable untracked directory, a timeout, a skip-worktree or assume-unchanged index entry, a missing
 // index): then the receipt says the observation is unavailable instead of hashing a placeholder. Explicitly withheld, absent
-// skip-worktree entries are omitted from the private digest index. The whole call has a 120 s deadline.
+// skip-worktree entries are omitted from the private digest index and returned as `omitted`, so a caller compares the digest with a
+// base tree that lacks the same paths. The whole call has a 120 s deadline.
 export async function treeDigest(dir,scratch,withheldPaths=[]) {
   const deadline=performance.now()+DIGEST_DEADLINE_MS;
   const deadlineExceeded=new Error('git_timeout_or_error');
@@ -573,7 +588,7 @@ export async function treeDigest(dir,scratch,withheldPaths=[]) {
       if(r.status!==0) return {sha256:null,reason:r.status===null?`git_timeout_or_error: ${r.stderr.split('\n')[0].slice(0,160)}`:`git_could_not_read_a_file: ${r.stderr.split('\n')[0].slice(0,160)}`};
     }
     const tree=await run(['write-tree'],env);
-    return tree.status===0?{sha256:tree.stdout.trim(),reason:null,scratch}:{sha256:null,reason:'git_write_tree_failed'};
+    return tree.status===0?{sha256:tree.stdout.trim(),reason:null,scratch,omitted}:{sha256:null,reason:'git_write_tree_failed'};
   } catch(error) {
     if(error===deadlineExceeded) return {sha256:null,reason:deadlineExceeded.message};
     throw error;
@@ -681,8 +696,13 @@ export async function restoreOutsideWritable({dir,scratch,preTree,writable}) {
 // v1 owner verification runs with no masks, so a checkout that tracks sensitive paths (hard-sensitive files, or paths in the
 // owner's sensitive-paths policy) cannot be verified, and no read grant changes that. Such a refusal has its own reason (v3 Amendment 3 item 4).
 // Masked owner verification is an open row after v1.
+// A refusal that already names what the owner must fix keeps a typed reason; only an unnamed host limit is
+// host_execution_unavailable (v3 W5.4: a typed refusal or not run naming the missing prerequisite).
+const OWNER_REFUSAL_REASONS=new Map([['host_check_not_allowlisted','check_not_allowlisted'],['host_check_definition_changed','verification_definition_changed'],
+  ['first_party_build_authority_changed','verification_definition_changed'],['sensitive_policy_unavailable','sensitive_policy_unavailable'],
+  ['credential_isolation_unavailable','credential_isolation_unavailable']]);
 export function ownerVerificationScopeReason(refusal,assignment) {
-  if(!refusal.startsWith('scope_paths')) return 'host_execution_unavailable';
+  if(!refusal.startsWith('scope_paths')) return OWNER_REFUSAL_REASONS.get(refusal.split(':')[0])??'host_execution_unavailable';
   // A scope that is not narrowed was refused for its scope_excluded entries, which the bridge adds only for sensitive paths.
   return readScopeNarrowed(assignment)?'scope_paths_read_isolation_unavailable':OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT;
 }
@@ -976,6 +996,15 @@ export function hostCheckBlocker(hosted,check,spec,withheld=0) {
   if(check&&withheld>0&&!check.timedOut&&!check.cancelled&&!hosted.timedOut&&!hosted.cancelled) return 'inputs_withheld';
   return null;
 }
+// R-098 (v3:163 P7): a completed report must not name an uploaded diff the bridge could not apply. Returns the refusal text for a finish
+// whose adoption of the uploaded patch failed (adopted false for a reason other than 'no upload is a diff', or the adoption itself threw),
+// else null. A blocked report is always stored. No report is stored for a refused finish; a progress note may already say why.
+export function uploadedPatchRefusal(outcome,adoption,adoptionError=null) {
+  if(outcome!=='completed') return null;
+  const detail=adoptionError?`the uploaded change (${String(adoptionError?.message??adoptionError).slice(0,200)})`:adoption?.adopted===false&&adoption.reason!=='no_unified_diff'?adoption.detail:null;
+  if(detail===null) return null;
+  return `uploaded_patch_not_adopted: the bridge did not apply ${detail}. No report was stored. Apply the change with apply_patch (each call up to 256 KiB) or upload one patch made against the job's base commit, then finish again; or finish blocked with reason patch_does_not_apply.`;
+}
 export class Workspace {
   constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
@@ -1013,6 +1042,12 @@ export class Workspace {
     let removed=0;
     for(const name of names) { if(!name.startsWith('digest-')) continue;const full=path.join(dir,name);try{if(Date.now()-fs.statSync(full).mtimeMs>=maxAgeMs){fs.rmSync(full,{recursive:true,force:true});removed++;}}catch{} }
     return removed;
+  }
+  // The owner deleted the job: its materialized candidate, a copy of the job's source tree, goes with the other bytes. A candidate whose
+  // check or build is still running is left for the orphan sweep, which no longer protects it once the result is gone.
+  removeDeletedCandidate(requestId,candidate,candidatesRoot=materializedCandidates) {
+    if(this.materializationInFlight?.has(requestId)||this.verificationInFlight?.has(requestId)) return false;
+    try { return removeDelegatedCandidate(candidatesRoot,candidate); } catch { return false; }
   }
   sweepMaterializedOrphans() {
     const building=this.materializingCandidateNames??=new Set();
@@ -1164,7 +1199,7 @@ export class Workspace {
   diff(dir,base='HEAD',only=null,scope=null) {
     if(only) {
       base='HEAD';
-      const tracked=splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base],{encoding:'buffer'}));
+      const tracked=splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base,'--'],{encoding:'buffer'}));
       const untracked=spawnSync('git',['-C',dir,'ls-files','--others','--exclude-standard','-z'],{timeout:10000,maxBuffer:64*1024*1024,env:gitEnv()});
       if(untracked.status!==0) throw new Error('cannot enumerate untracked files');
       const outside=[...new Set([...tracked,...splitNames(untracked.stdout)])].filter(file=>!only.has(file));
@@ -1172,8 +1207,9 @@ export class Workspace {
       if(outside.length) throw Object.assign(new Error(`output_paths_violation: the workspace changed files outside output_paths (${[...only].join(', ')}): ${[...new Set(outside)].sort().slice(0,10).join(', ')}. A read-only job may change only its declared output files, as regular files; remove the others.`),{outputViolation:true});
     }
     base=this.deltaBase(dir,base);
-    let patch=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--binary',base]);
-    const changed=new Set(splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base],{encoding:'buffer'})));
+    // `--` ends the revisions: a worktree file named like the base SHA (or HEAD) must not make git read the revision as a path.
+    let patch=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--binary',base,'--']);
+    const changed=new Set(splitNames(git(['-C',dir,'diff','--name-only','-z','--no-renames',base,'--'],{encoding:'buffer'})));
     const others=spawnSync('git',['-C',dir,'ls-files','--others','--exclude-standard','-z'],{timeout:10000,maxBuffer:64*1024*1024,env:gitEnv()});
     if(others.status!==0) throw new Error('cannot enumerate untracked files');
     const files=splitNames(others.stdout).filter(file=>!isGenerated(file));
@@ -1653,7 +1689,8 @@ export class Workspace {
       return {available_checks:[],available_check_runnable:{},available_checks_error:'invalid check metadata',...(execution==='host'?{host_execution_available:false,host_execution_unavailable_reason:'invalid check metadata'}:{})};
     }
   }
-  // The reason this repository's manifest and lockfile cannot be prepared on the host, or null. Best effort: unreadable input is not a reason.
+  // The reason this repository's manifest and lockfile cannot be prepared on the host, or null. A missing or unreadable file is not a reason, but
+  // bytes that are not valid JSON are: preparation refuses them with the same code (dependencies_unsupported).
   // claim and get pass no checkout, so this reads the pinned base: a worker's later edit of the lockfile is not seen here, and run_check
   // (which prepares only a lockfile identical to the base) still refuses it with its own error.
   dependenciesUnsupported(assignment,dir,worker='dot') {
@@ -1692,14 +1729,17 @@ export class Workspace {
   // What the bridge itself observed about one host check, and nothing more. The receipt identifies the candidate source: git's view of
   // the workspace (tracked files plus untracked files that are not ignored) for the install input, the check input and the tree after
   // the run, the diff against base, the changed paths and the definition source. `not_identified` states what it does not identify.
-  buildEvidence({input,spec,origin,baseSpec,backend,baseTree,installInput,checkInput,candidateInput,inputDiff,inputDiffError,changed,installChanged,mutatedPaths,post,rawPost,postDiff,postDiffError,receipt,phase,output,outputTruncated,stops,detailArtifact,workerIgnored,evidenceMs,detailTruncated,blocker,restoredPaths=[],restoreError=null,writeScope='unrestricted',masked={paths:[],policyError:null}}) {
+  buildEvidence({input,spec,origin,baseSpec,backend,baseTree,installInput,checkInput,candidateInput,inputDiff,inputDiffError,changed,installChanged,mutatedPaths,post,rawPost,postDiff,postDiffError,receipt,phase,output,outputTruncated,stops,detailArtifact,workerIgnored,evidenceMs,detailTruncated,blocker,restoredPaths=[],restoreError=null,writeScope='unrestricted',masked={paths:[],policyError:null},comparedBaseTree=baseTree,trust=TRUST.bridge}) {
     const inputSnap=checkInput||installInput||candidateInput,diffPaths=changed??inputDiff?.paths??[];
-    const differs=inputSnap.sha256&&baseTree?inputSnap.sha256!==baseTree:diffPaths.length>0?true:'unknown';
+    // A withheld file the checkout lacks is not a change: the candidate is compared with the base tree minus those paths.
+    const withheldLeftOut=comparedBaseTree!==baseTree?candidateInput?.omitted?.length??0:0;
+    const differs=inputSnap.sha256&&comparedBaseTree?inputSnap.sha256!==comparedBaseTree:diffPaths.length>0?true:'unknown';
     const mutated=inputSnap.sha256&&(rawPost??post).sha256?inputSnap.sha256!==(rawPost??post).sha256:null;
     const source=origin.from==='owner_config'?'owner_config':origin.from==='requester_declared'?'requester_declared':baseSpec&&JSON.stringify(baseSpec)===JSON.stringify(spec)?'base':'modified';
     const omissionsIn=inputDiff?.omissions??[],omissionsPost=postDiff?.omissions??[];
     const unverified=Object.entries(stops||{}).filter(([,x])=>!x?.verified).map(([phaseName,x])=>`${phaseName} (${x?.reason??'no stop record'})`);
-    const evidence={schema:3,output_redaction_version:1,execution:'host',trust:TRUST.bridge,repo:input.github_repo,base_sha:input.base_sha,base_tree_sha256:baseTree,
+    const evidence={schema:3,output_redaction_version:1,execution:'host',trust,repo:input.github_repo,base_sha:input.base_sha,base_tree_sha256:baseTree,
+      ...(comparedBaseTree!==baseTree?{compared_base_tree_sha256:comparedBaseTree,withheld_paths_left_out:withheldLeftOut}:{}),
       input_patch_sha256:input.input_patch?sha(input.input_patch):null,
       phase,input_phase:checkInput?'check':installInput?'install':'not_started',...(blocker?{blocker}:{}),
       input_tree_sha256:inputSnap.sha256,...(inputSnap.reason?{input_tree_unavailable:inputSnap.reason}:{}),
@@ -1718,18 +1758,20 @@ export class Workspace {
       source_observation:inputSnap.sha256&&post.sha256&&(!installInput||checkInput)?'observed':'unavailable',
       evidence_ms:evidenceMs,detail_artifact_id:detailArtifact?.artifact_id??null,...(detailTruncated?{detail_artifact_truncated:detailTruncated}:{}),worker_written_ignored_paths:preview(workerIgnored?.paths??[],PREVIEW_SHOWN),...(workerIgnored?.unavailable?{worker_written_ignored_paths_unavailable:workerIgnored.unavailable}:{}),runtime:runtimeVersions(),not_identified:NOT_IDENTIFIED};
     const short=h=>h?h.slice(0,12):'unavailable';
+    // Path names are worker-chosen data: quoted and cut, so a name never reads as part of the bridge's own sentence.
+    const names=list=>list.slice(0,10).map(name=>JSON.stringify(String(name).length>120?`${String(name).slice(0,120)}...`:String(name))).join(', ');
     evidence.observed=[
       phase==='not_started'?'No phase was observed to start; the phase was not started or its launch receipt was lost.':`The bridge ran ${JSON.stringify(phase==='build'?spec.first_party_build?.argv:phase==='install'?spec.install_argv:spec.argv)} (phase ${phase}) confined by ${backend.name} v${backend.version}. The candidate source at the start of that phase had git tree ${short(inputSnap.sha256)}${inputSnap.reason?` (unavailable: ${inputSnap.reason})`:''} and a diff against base ${short(input.base_sha)} with digest ${short(inputDiff?.sha256)}.`,
-      installInput&&checkInput?(evidence.check_input_differs_from_install_input===true?`The install phase changed the candidate source before the check ran: ${installChanged?.slice(0,10).join(', ')}.`:evidence.check_input_differs_from_install_input===false?'The install phase left the candidate source unchanged.':''):'',
+      installInput&&checkInput?(evidence.check_input_differs_from_install_input===true?`The install phase changed the candidate source before the check ran: ${names(installChanged??[])}.`:evidence.check_input_differs_from_install_input===false?'The install phase left the candidate source unchanged.':''):'',
       `The envelope ended with exit code ${receipt.exit.code}${receipt.timedOut?' after the time limit':''}${receipt.cancelled?' after a cancel':''}. The output has sha256 ${short(evidence.output_sha256)}${outputTruncated?' and was cut at the output cap':''}.`,
       `The check definition (sha256 ${short(evidence.definition.sha256)}) came from ${source==='base'?'the base commit and is unchanged':source==='modified'?'the candidate source and differs from the base commit':'the owner configuration'}.`,
       masked.outputNote||'',
-      differs===true?`The candidate source differs from base${diffPaths.length?` in ${diffPaths.length} path(s): ${diffPaths.slice(0,10).join(', ')}`:''}.`:differs===false?'The candidate source has the same git tree as base.':'Whether the candidate source differs from base is unknown.',
+      differs===true?`The candidate source differs from base${diffPaths.length?` in ${diffPaths.length} path(s): ${names(diffPaths)}`:''}.`:differs===false?`The candidate source has the same git tree as base${withheldLeftOut?` without its ${withheldLeftOut} withheld file(s)`:''}.`:'Whether the candidate source differs from base is unknown.',
       omissionsIn.length||omissionsPost.length?`${omissionsIn.length+omissionsPost.length} untracked file(s) were left out of the diff${detailArtifact?(detailTruncated?`; artifact ${detailArtifact.artifact_id} holds a partial list`:`; the complete list is in artifact ${detailArtifact.artifact_id}`):''}.`:'',
       mutated?`The command changed the candidate source (git tree after the run ${short((rawPost??post).sha256)}).`:'',
-      restoredPaths.length?`The bridge restored ${restoredPaths.length} path(s) outside the job's writable scope (${writeScope==='output_paths'?'output_paths':'scope_paths and output_paths'}) to their pre-run state: ${restoredPaths.slice(0,10).join(', ')}.`:'',
+      restoredPaths.length?`The bridge restored ${restoredPaths.length} path(s) outside the job's writable scope (${writeScope==='output_paths'?'output_paths':'scope_paths and output_paths'}) to their pre-run state: ${names(restoredPaths)}.`:'',
       restoreError?`Restoring paths outside the writable scope reported: ${restoreError}. workspace_result and finish refuse (scope_violation) while such paths remain changed; the job is then stuck and the owner must cancel and resubmit it.`:'',
-      masked.paths.length?`${masked.paths.length} sensitive path(s) were masked (read as empty, not writable) inside the sandbox: ${masked.paths.slice(0,10).join(', ')}. A check that needs one of them fails.`:'',
+      masked.paths.length?`${masked.paths.length} sensitive path(s) were masked (read as empty, not writable) inside the sandbox: ${names(masked.paths)}. A check that needs one of them fails.`:'',
       `Not identified: ${NOT_IDENTIFIED}`,
       'This record states only what the bridge observed. A command or definition label does not show which program the command ran; owner review of the diff stays necessary.'].filter(Boolean).join(' ');
     return evidence;
@@ -1910,6 +1952,9 @@ export class Workspace {
       const preparationStarted=Date.now();
       let environment={state:'none',toolchain:null,preparedEnv:null};
       try {
+        // The companion refusal comes before any setup (v3 Amendment 3 item 2), and host dependency preparation is setup too.
+        // prepareEnvironment verifies it again and builds the receipt.
+        verifyCompanionBinding({approved:ownerAuthorization.spec?.companion??null,baseSha:input.base_sha,readBlob:name=>baseBlob(dir,input.base_sha,name)});
         const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId});
         // The owner's setup command (Design 1 of docs/design/any-client-any-repo.md) and the toolchains outside /usr.
         environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
@@ -1965,18 +2010,29 @@ export class Workspace {
       // The host worktree did not receive the execution copy's writes. Do not
       // label host hashes as observations of that copy's phase/post-run tree.
       const post={sha256:null,reason:'private_execution_copy_not_exported'},rawPost=null;
-      const postDiff=preDiff,postDiffError=preDiffError;
-      const checkedDiff=postDiff?.sha256??null,phase=check?'check':build?'build':install?'install':'not_started',inputSnap=checkInput||installInput||firstSnap;
-      let changed=null,installChanged=null,mutatedPaths=null;
+      // No post-run diff either: the post_run_* fields stay empty instead of repeating pre-run data. The check covers the pre-run diff.
+      const postDiff=null,postDiffError='private_execution_copy_not_exported';
+      const checkedDiff=preDiff?.sha256??null,phase=check?'check':build?'build':install?'install':'not_started',inputSnap=checkInput||installInput||firstSnap;
+      let changed=null,installChanged=null,mutatedPaths=null,comparedBaseTree=baseTree;
       await timed(async()=>{
-        changed=await treePathsChanged(dir,scratch,commonDir,baseTree,inputSnap.sha256);
+        // The digest left out withheld files the checkout lacks: compare it with the base tree minus the same paths, so they are
+        // neither a change nor named in evidence the worker reads. Unknown (null) when git cannot build that tree.
+        if(baseTree&&firstSnap.omitted?.length) {
+          const env={...gitEnv(),GIT_INDEX_FILE:path.join(scratch,`base-index-${randomUUID()}`),GIT_OBJECT_DIRECTORY:path.join(scratch,'objects'),GIT_ALTERNATE_OBJECT_DIRECTORIES:path.join(commonDir,'objects')};
+          const read=await gitAsync2(dir,['read-tree',baseTree],env,60000);
+          const removed=read.status===0?await gitAsyncInput(dir,['update-index','--force-remove','-z','--stdin'],env,Buffer.from(firstSnap.omitted.join('\0')+'\0')):read;
+          const written=removed.status===0?await gitAsync2(dir,['write-tree'],env,60000):removed;
+          comparedBaseTree=written.status===0?written.stdout.trim():null;
+        }
+        changed=await treePathsChanged(dir,scratch,commonDir,comparedBaseTree,inputSnap.sha256);
         installChanged=installInput&&checkInput?await treePathsChanged(dir,scratch,commonDir,installInput.sha256,checkInput.sha256):null;
         mutatedPaths=await treePathsChanged(dir,scratch,commonDir,inputSnap.sha256,(rawPost??post).sha256);
       });
       assertCurrentAuthority();
       const artifact=this.saveArtifact(requestId,claimId,'check-output',output);
       const workerIgnored=this.readIgnoredWritten(requestId);
-      const restoredPaths=[],evidenceArgs={rawPost,restoredPaths,restoreError:null,writeScope:'private_execution_copy',masked:{...masked,outputNote:maskedNote},input,spec,workerIgnored,origin,baseSpec,backend,baseTree,installInput,checkInput,candidateInput:firstSnap,inputDiff,inputDiffError,changed,installChanged,mutatedPaths,post,postDiff,postDiffError,receipt,phase,output,stops:{...(install?{install:install.stop}:{}),...(check?{check:check.stop}:{})},outputTruncated:rawCombined.length+diagnostic.length>outputCap||hosted.truncated,evidenceMs,blocker};
+      // A worker's own run_check is observed by the bridge on the worker's tree; bridge_verified stays the token of the bridge's finish check.
+      const restoredPaths=[],evidenceArgs={comparedBaseTree,trust:initiatedByFinish?TRUST.bridge:'bridge_observed',rawPost,restoredPaths,restoreError:null,writeScope:'private_execution_copy',masked:{...masked,outputNote:maskedNote},input,spec,workerIgnored,origin,baseSpec,backend,baseTree,installInput,checkInput,candidateInput:firstSnap,inputDiff,inputDiffError,changed,installChanged,mutatedPaths,post,postDiff,postDiffError,receipt,phase,output,stops:{...(install?{install:install.stop}:{}),...(check?{check:check.stop}:{})},outputTruncated:rawCombined.length+diagnostic.length>outputCap||hosted.truncated,evidenceMs,blocker};
       const detail=boundedDetail({changed_paths:changed??inputDiff?.paths??[],input_diff_omissions:inputDiff?.omissions??[],post_run_diff_omissions:postDiff?.omissions??[],install_changed_paths:installChanged??[],tree_mutated_paths:mutatedPaths??[],restored_out_of_scope_paths:restoredPaths,masked_sensitive_paths:masked.paths});
       const detailArtifact=detail?this.saveArtifact(requestId,claimId,'check-evidence-detail',detail):null;
       const detailParsed=detail?JSON.parse(detail.toString('utf8')):null,detailTruncated=detailParsed&&!detailParsed.complete?detailParsed.truncated:null;
@@ -2020,32 +2076,39 @@ export class Workspace {
   // applying it here. When the workspace has no change and the finish names
   // exactly one uploaded unified diff from this claim, apply it through the
   // same scope-checked path as apply_patch, so the bridge's checks and the
-  // stored patch see the worker's change. Returns the adopted artifact id.
+  // stored patch see the worker's change. Returns null when adoption does not
+  // apply (no uploads, not an implementation claim, or the workspace already
+  // has a change), {adopted:true,artifact_id} when applied, else
+  // {adopted:false,reason,detail}; every attempt leaves a progress note.
   adoptUploadedPatch(requestId,claimId,subject,worker='dot',artifactIds=[]) {
     if(!artifactIds?.length) return null;
     const a=this.store.get(requestId);
     if(a.status!=='claimed'||a.review||a.assignment.execution_scope!=='implementation'||a.assignment.paged_read_scope===true) return null;
     const {dir,input}=this.ensure(requestId,claimId,subject,false,worker);
     if(this.diff(dir,input.base_sha).paths.length) return null;
-    const candidates=[];
-    for(const id of new Set(artifactIds)) {
+    const named=[...new Set(artifactIds)],candidates=[];
+    for(const id of named) {
       const row=this.store.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND claim_id=? AND kind='upload' AND sealed=1").get(id,requestId,claimId);
-      if(!row||row.size<=0||row.size>8*1024*1024) continue;
+      if(!row||row.size<=0||row.size>UPLOADED_PATCH_MAX_BYTES) continue;
       let bytes;
       try { bytes=fs.readFileSync(row.path); } catch { continue; }
       if(bytes.length!==row.size||sha(bytes)!==row.sha256) continue;
-      if(bytes[0]===0x1f&&bytes[1]===0x8b) { try { bytes=zlib.gunzipSync(bytes,{maxOutputLength:8*1024*1024}); } catch { continue; } }
-      let text;
-      try { text=new TextDecoder('utf-8',{fatal:true}).decode(bytes); } catch { continue; }
-      if(text.includes('\0')||!/^(?:diff --git |--- )/.test(text)||!/^@@ [-+]/m.test(text)) continue;
-      candidates.push({id,text});
+      const decoded=decodeUploadedPatch(bytes);
+      if(decoded.patch) candidates.push({id,text:decoded.text});
     }
-    if(candidates.length!==1) return null;
+    const note=text=>this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
+      .run(requestId,text,this.store.stamp(),worker);
+    const notAdopted=(reason,detail)=>{
+      note(`[bridge] did not apply ${detail}; checks see no uploaded change`);
+      return {adopted:false,reason,detail};
+    };
+    if(!candidates.length) return notAdopted('no_unified_diff',`an uploaded patch: no sealed upload named at finish (${named.join(', ')}) is a usable unified diff`);
+    if(candidates.length>1) return notAdopted('more_than_one_patch',`an uploaded patch: more than one upload named at finish is a unified diff (${candidates.map(c=>c.id).join(', ')})`);
     const [{id,text}]=candidates;
-    this.apply(requestId,claimId,subject,text,worker);
-    this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
-      .run(requestId,`[bridge] applied the uploaded patch ${id} to the workspace before checks`,new Date().toISOString(),worker);
-    return id;
+    try { this.apply(requestId,claimId,subject,text,worker); }
+    catch(error) { return notAdopted('apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`); }
+    note(`[bridge] applied the uploaded patch ${id} to the workspace before checks`);
+    return {adopted:true,artifact_id:id};
   }
   // The automatic check runs the job's own tests: an owner-configured test-file
   // check whose globs match a test file the change adds or edits, else 'default'.
@@ -2264,7 +2327,7 @@ export class Workspace {
     // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
     const pnpmInputs=()=>{try{return pnpmInputFiles(fs.readFileSync(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
     const pnpmFiles=pnpmInputs();
-    if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(pnpmFiles)&&unchangedFromBase(['pnpm-workspace.yaml'],{optional:true})) await prepare(preparePnpmInChild);
+    if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(pnpmFiles.filter(name=>name!=='pnpm-workspace.yaml'))&&unchangedFromBase(['pnpm-workspace.yaml'],{optional:true})) await prepare(preparePnpmInChild);
     // go.sum is optional, but absence must agree in the base tree, index, and worktree.
     if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(goInputs)&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
     return prepared?'prepared':reused?'reused':'none';
@@ -2276,7 +2339,7 @@ export class Workspace {
     const {repo=null,budgets,maskPaths=[],cancelled}=options;
     // The owner-approved companion is verified against the pinned base commit's bytes before any setup or toolchain lookup runs.
     const verified=verifyCompanionBinding({approved:ownerSpec?.companion??null,baseSha,readBlob:name=>baseBlob(dir,baseSha,name)});
-    const companion=verified?companionReceipt(verified.receipt,ownerSpec):null;
+    const companion=verified?companionReceipt(verified.receipt,ownerSpec,options.planDigest):null;
     const companionMount=verified?prepareCompanionFile({bytes:verified.bytes,digest:verified.receipt.digest,name:verified.receipt.path,cacheDir:options.companionCacheDir}):null;
     const setup=normalizeSetup(ownerSpec?.setup);
     const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]]);
@@ -2295,7 +2358,7 @@ export class Workspace {
       const run=spawnSync('/bin/sh',['-c','git -C "$1" archive --format=tar "$2" | tar -x -C "$3"','sh',dir,baseSha,destination],{env:gitEnv(),stdio:['ignore','ignore','pipe'],timeout:300000});
       if(run.status!==0) throw Object.assign(new Error(`dependencies_install_failed: could not copy the base commit for setup (${String(run.stderr??'').trim().slice(0,300)||run.error?.message||'exit '+run.status})`),{code:'dependencies_install_failed'});
     };
-    const prepared=await preparePreparedEnv({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,
+    const prepared=await preparePreparedEnv({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,masks:maskPaths,
       maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
     return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...(companion?{companion,companionMount}:{})};
   }
@@ -2345,7 +2408,9 @@ export class Workspace {
     // A diff git cannot produce (an unreadable path) is reported as unavailable instead of failing the whole result.
     let diff,diffError=null;try{diff=this.diff(dir,input.base_sha,this.diffFilter(a.assignment),this.diffScope(a,dir));}catch(error){if(error.outputViolation||error.scopeViolation) throw error;diffError=error.message;diff={patch:'',sha256:null,bytes:0,omissions:[],paths:[]};}
     const checks=this.store.db.prepare('SELECT j.id check_run_id,j.status,j.check_id,CASE WHEN j.status=\'completed\' THEN COALESCE(r.diff_sha256,j.diff_sha256) ELSE j.diff_sha256 END diff_sha256,j.error,j.output_preview,j.stop_verified,j.stop_evidence,r.phase,r.exit_code,r.timed_out,r.output_artifact_id,r.output_sha256,r.duration_ms,r.evidence FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id WHERE j.request_id=? ORDER BY j.started_at').all(requestId).map(withEvidence).map(withCheckBusy).map(withCheckOutcome).map(check=>{
-      const matches=check.status!=='busy'&&diff.sha256!==null&&(check.evidence?check.evidence.input_diff_sha256:check.diff_sha256)===diff.sha256;
+      // The diff the check started from is the diff_sha256 column, the one finish's covered() reads. A check with an install or build
+      // phase has no input_diff_sha256 in its evidence (its check phase began on the private copy), so the evidence only vetoes a match.
+      const matches=check.status!=='busy'&&diff.sha256!==null&&check.diff_sha256===diff.sha256&&(check.evidence?.input_diff_sha256??diff.sha256)===diff.sha256;
       return {...check,id:check.check_run_id,applies_to_current_diff:matches,matches_current_diff:matches};
     });
     const checks_skipped=this.store.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_skipped' ORDER BY id").all(requestId,claimId).map(({reason,at})=>({reason:redactOutput(String(reason).replace(/^(?:diff_sha256=[a-f0-9]{64};)?(?:check_id=[^;]*;)?/,'')).slice(0,200),at}));
@@ -2358,7 +2423,7 @@ export class Workspace {
       // Ordinary hunks may start inside a PEM body. Inspect complete tracked context
       // before displaying any hunk; the owner-only patch and its digest stay intact.
       try {
-        const full=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--unified=2147483647',this.diffFilter(a.assignment)?'HEAD':this.deltaBase(dir,input.base_sha)]);
+        const full=git(['-C',dir,'diff','--no-ext-diff','--no-textconv','--unified=2147483647',this.diffFilter(a.assignment)?'HEAD':this.deltaBase(dir,input.base_sha),'--']);
         // A read-only job's excluded files are never shown, so only the sections it may see are scanned.
         const scanned=a.assignment.execution_scope==='implementation'?{text:full,withheld:false}:withoutExcludedSections(full,a.assignment.scope_excluded,[],diff.paths);
         if(scanned.withheld) display='[diff withheld: an excluded file could not be separated from it; owner patch required]';
@@ -2373,6 +2438,9 @@ export class Workspace {
     catch(error) {for(const cleanup of rollback)cleanup();throw error;}
   }
   verifyCommittedMaterialization(requestId,reportId,candidate) {
+    // Typed failures thrown while the environment is prepared; each has its own fix in src/forge-verification.mjs.
+    const OWNER_PREPARATION_REFUSALS=new Set(['companion_declaration_missing','companion_digest_mismatch','owner_plan_invalid',
+      'owner_verification_config_unavailable','setup_cancelled','host_busy']);
     const frozen=readFrozenRequirements(this.store.db,requestId);
     if(!frozen) return null;
     const canConsumeReceipts=checkIds=>{
@@ -2419,8 +2487,15 @@ export class Workspace {
           } catch { Object.assign(facts,{phase}); } // Losing the output must not change what the check showed.
         };
         const scratch=fs.mkdtempSync(path.join(root,'candidate-check-'));
+        // A refusal thrown at a launch step keeps its typed reason; any other error stays bridge_check_not_run.
+        const typedRefusal=error=>{
+          const reason=ownerVerificationScopeReason(String(error?.message),assignment);
+          if(reason==='host_execution_unavailable') throw error;
+          return notRun(reason);
+        };
         try {
-          const mask=sensitiveMasks(materialized_path,frozen.repo,scratch);
+          let mask;
+          try {mask=sensitiveMasks(materialized_path,frozen.repo,scratch);} catch(error) {return typedRefusal(error);}
           const maskReason=ownerVerificationMaskReason(mask);
           if(maskReason) return notRun(maskReason);
           const cancelled=()=>!stillPermitted(check_id)||
@@ -2430,10 +2505,12 @@ export class Workspace {
           // files (never the candidate's), and toolchains outside /usr are bound. Nothing from the candidate runs before this.
           let environment;
           try {
-            environment=await this.prepareEnvironment(materialized_path,candidate.base_sha,spec,spec,{repo:frozen.repo,budgets,cancelled});
+            environment=await this.prepareEnvironment(materialized_path,candidate.base_sha,spec,spec,{repo:frozen.repo,budgets,cancelled,planDigest:frozen.checkDigests[check_id]});
           } catch(error) {
             // Nothing launched: the sandbox could not be shown to hide the publisher credential and the owner home.
             if(String(error?.message).startsWith(CREDENTIAL_ISOLATION_UNAVAILABLE+':')) return notRun(CREDENTIAL_ISOLATION_UNAVAILABLE);
+            // A typed refusal names its own cause and fix, so it is not called a setup failure (v3 Amendment 3 items 2 and 5).
+            if(OWNER_PREPARATION_REFUSALS.has(error?.code)) return notRun(error.code);
             keepOutput('setup',Buffer.from(String(error?.message??error)),Math.min(spec.output_bytes??budgets.output_bytes,budgets.output_bytes));
             return notRun(/\(budget exceeded: wall\)/.test(String(error?.message))?'dependency_preparation_timed_out':'dependency_preparation_failed');
           }
@@ -2443,10 +2520,7 @@ export class Workspace {
             hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[],
               toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{
               repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled});
-          } catch(error) {
-            if(String(error?.message).startsWith(CREDENTIAL_ISOLATION_UNAVAILABLE+':')) return notRun(CREDENTIAL_ISOLATION_UNAVAILABLE);
-            throw error;
-          }
+          } catch(error) {return typedRefusal(error);}
           const checkPhase=hosted.phases?.find(item=>item.name==='check');
           if(!hosted.notStarted&&hosted.check_busy!==true) keepOutput(checkPhase?'check':'not_started',checkPhase?.bytes??hosted.bytes,Math.min(spec.output_bytes??budgets.output_bytes,hosted.budgets?.output_bytes??budgets.output_bytes));
           if(!spec.setup&&(hosted.dependencies||hosted.go_modules)) facts.dependencies=VERIFICATION_DEPENDENCIES.base_lockfile;
@@ -2512,7 +2586,9 @@ export class Workspace {
       // the owner plan to check, which is not a materialization failure.
       if(!sealedPatch||sealedPatch==='none') return NO_CHANGE_TO_CHECK;
       const baseSha=JSON.parse(row.workspace_evidence??'null')?.base_sha;
-      if(!sealedPatch?.artifact_id||!baseSha||sealedPatch.size>16*1024*1024) return null;
+      // One cap: materialization accepts every patch diff() can seal (DIFF_TOTAL_CAP), so no sealed
+      // patch is silently left unverified solely because it falls between two different size caps.
+      if(!sealedPatch?.artifact_id||!baseSha||sealedPatch.size>DIFF_TOTAL_CAP) return null;
       const mirror=savedWorkspaceMirror(row.path,requestId);
       if(!mirror) return null;
       const stored=this.artifact(sealedPatch.artifact_id,requestId);

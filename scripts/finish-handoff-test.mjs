@@ -84,7 +84,9 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
       assert.fail(`claim ${claim_id} for ${request_id} did not requeue after lease expiry`);
     } finally { db.close(); }
   };
-  return { rpc, ok, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue };
+  // A raw JSON-RPC POST, for frames the helpers above do not build (an explicit notifications/cancelled, a chosen request id).
+  const post = (body, signal) => fetch(`http://127.0.0.1:${port}/${secret}/mcp`, { method: 'POST', signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  return { rpc, ok, post, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue };
 }
 const pass = message => console.log(`PASS ${message}`);
 
@@ -142,6 +144,20 @@ const pass = message => console.log(`PASS ${message}`);
   }
   pass('an opted-in batch worker receives eight compact working-lease grants and exact replay');
 }
+
+// M-086: with W1 live and no route-width record, one finish grants one seat even when max_jobs is 8.
+{
+  const b = await startBridge('w1-width-cap', {finish_handoff: {wait_ms: 0, max_jobs: 8, lease: 'working'}},
+    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}, worker_run_cap_ms: {dot: 120000}},
+    {DALAN_W1_LIVE: '1'});
+  try {
+    const held = await b.claimNew('req_w1_width_initial');
+    for (let i=0;i<4;i++) await b.submit(`req_w1_width_queue_${i}`);
+    const result = await b.finish(held);
+    assert.equal(result.handoff_claims?.length ?? (result.next_job?1:0), 1, JSON.stringify(result).slice(0,500));
+  } finally { await b.stop(); }
+  pass('M-086 unqualified route: max_jobs 8 finish grants one seat');
+}
 if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
 
 {
@@ -196,6 +212,28 @@ if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
   pass('an opted-in poll returns one existing grant until work starts, then refills another lane');
 }
 if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
+
+// R-095 (M-168): the poll handoff takes the finish exchange like a finish does, so it offers only the released seat's domain.
+// A failed finish in the none-execution domain opens an exchange that may grant after 30 s; a queued worker-execution job is
+// another domain and is left to the ordinary pull, and the exchange is not disposed as granted by it.
+{
+  const b = await startBridge('poll-exchange-domain', {finish_handoff: {wait_ms: 0, max_jobs: 8, lease: 'working', on_poll: true}},
+    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}, worker_run_cap_ms: {dot: 120000}},
+    {DALAN_CATALOG_PROFILE: 'batch-claim-v1', DALAN_W1_LIVE: '1'});
+  try {
+    const held = await b.claimNew('req_exchange_domain_failed');
+    const failed = await b.finish(held, { outcome: 'failed', summary: 'could not do it', result: 'blocked: could not do it' });
+    assert.equal(failed.finish_exchange?.disposition, 'open', 'the failed finish leaves its exchange open until ready_at');
+    
+    const other = await b.admin('/submit', { delivery: 'none', owner_token: 'synthetic-owner-capability', execution: 'worker', assignment: assignment('req_exchange_domain_other') });
+    assert.equal(other.status, 200, JSON.stringify(other));
+    await sleep(31000);
+    const poll = await b.ok('list_pending', { free_slots: 1 });
+    assert.equal(poll.handoff_claims, undefined, 'another domain is not granted under the released seat\'s exchange: ' + JSON.stringify(poll).slice(0, 400));
+    assert.equal((await b.ok('get', { request_id: 'req_exchange_domain_other' })).status, 'queued');
+  } finally { await b.stop(); }
+  pass('a poll handoff under a finish exchange offers only the released seat\'s domain');
+}
 
 // Real Store, synthetic jobs and a fake clock: only a recorded start promotes the lease.
 for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,1200000,600000],[1200000,750000,750000]]) {
@@ -470,8 +508,8 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   assert.deepEqual(parse({}), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000 });
   assert.deepEqual(parse({ wait_ms: 0 }), { waitMs: 0, maxJobs: 1, idleLeaseMs: 120000 });
   assert.deepEqual(parse({ wait_ms: 45000 }), { waitMs: 45000, maxJobs: 1, idleLeaseMs: 120000 });
-  assert.deepEqual(parse({ max_jobs: 1 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000 });
-  assert.deepEqual(parse({ wait_ms: 0, max_jobs: 8 }), { waitMs: 0, maxJobs: 8, idleLeaseMs: 120000 });
+  assert.deepEqual(parse({ max_jobs: 1 }), { waitMs: 20000, maxJobs: 1, declaredMaxJobs: 1, idleLeaseMs: 120000 });
+  assert.deepEqual(parse({ wait_ms: 0, max_jobs: 8 }), { waitMs: 0, maxJobs: 8, declaredMaxJobs: 8, idleLeaseMs: 120000 });
   assert.deepEqual(parse({ idle_lease_ms: 60000 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 60000 });
   assert.deepEqual(parse({ only_when_empty: true }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000, onlyWhenEmpty: true });
   assert.deepEqual(parse({ only_when_empty: false }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000 });
@@ -694,6 +732,23 @@ try {
     pass('an aborted wait claims nothing');
   }
 
+  // 7b. An explicit notifications/cancelled for the waiting finish (the client stays connected) ends the wait too (R-170).
+  {
+    const b = await start('cancel', { finish_handoff: { wait_ms: WAIT_MS } });
+    const job = await b.claimNew('req_handoff_cancel');
+    const started = Date.now();
+    const pending = b.post({ jsonrpc: '2.0', id: 9001, method: 'tools/call', params: { name: 'finish', arguments: { request_id: job.request_id, claim_id: job.claim_id, outcome: 'completed', summary: 'done', result: 'done' } } });
+    await sleep(300);
+    assert.equal((await b.post({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9001 } })).status, 202);
+    const reply = await pending;
+    assert.equal(reply.status, 202, 'the cancelled call ends without a result frame');
+    assert.ok(Date.now() - started < WAIT_MS - 300, 'the cancel ended the wait instead of letting it run out');
+    await b.submit('req_handoff_after_cancel');
+    await sleep(WAIT_MS + 500);
+    assert.ok((await b.queuedIds()).includes('req_handoff_after_cancel'), 'the job that arrived after the cancel is still queued');
+    pass('an explicit cancel ends the wait and claims nothing');
+  }
+
   // 8. Opt-in: a worker without the flag gets today's hint and no claim.
   {
     const off = await start('off', {});
@@ -861,8 +916,11 @@ try {
       await b.submit('req_pause_ready2');
       const paused = await b.finish(second);
       assert.equal(paused.next_job,undefined,'the automatic handoff is paused');
-      // W1-03: this route is recorded as starting three jobs from one poll (an unrecorded route starts one).
-      assert.equal((await b.admin('/pool',{op:'set_width',pool:'dot',width:3,evidence:'fixture: three jobs start from one poll',generation:0},b.operator)).status,200);
+      // M-084 (a6c59139a): a route width can never exceed the declared max_jobs. This worker declares 1, so recording a width of 3
+      // is refused. This fixture does not run the W1 chooser, so the poll below is not width-limited and still offers all three.
+      const wide = await b.admin('/pool',{op:'set_width',pool:'dot',width:3,evidence:'fixture: three jobs start from one poll',generation:0},b.operator);
+      assert.equal(wide.status,400);
+      assert.equal(JSON.parse(wide.body.error).error,'route_width_above_limit');
       const offer = await b.ok('list_pending',{free_slots:3});
       assert.equal(offer.claim_command.arguments.next,3);
       assert.equal(offer.claim_command.arguments.request_id,undefined);

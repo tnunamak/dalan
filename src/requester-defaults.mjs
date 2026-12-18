@@ -130,7 +130,8 @@ export async function completeRequest(args, { resolve = resolveGithubCommit } = 
   if (out.repo !== undefined && !fullShaAnyCase(out.base)) {
     const ref = out.base;
     out.base = await resolve(out.repo, ref);
-    Object.assign(out, namedBranch(ref));
+    // An explicit target branch (base_ref) is the requester's selection and wins over the branch the work starts from.
+    if (out.base_ref === undefined) Object.assign(out, namedBranch(ref));
     filled.push(`base: ${ref === undefined ? 'default branch' : ref} -> ${out.base}`);
   } else if (out.repo !== undefined) out.base = out.base.toLowerCase();
   const a = out.assignment;

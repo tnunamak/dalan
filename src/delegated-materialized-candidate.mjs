@@ -7,6 +7,9 @@ import { gitEnv } from './git-env.mjs';
 
 const sha1 = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+// The one size cap on a sealed patch: the workspace seals no patch above it and the materializer
+// accepts every patch up to it, so no sealed patch falls between two caps.
+export const SEALED_PATCH_MAX_BYTES = 24*2**20;
 const label = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(value);
 const candidateName = value => typeof value === 'string' && /^candidate-[a-zA-Z0-9]+$/.test(value);
 const contains = (root, other) => {
@@ -146,7 +149,7 @@ function remove(root,dir) {
 export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, request_id,
   report_id, base_sha, patch_sha256, patch, directory_name, created_at=new Date().toISOString() }) {
   if(!label(request_id)||!label(report_id)||!sha1(base_sha)||!sha256(patch_sha256)||
-    !Buffer.isBuffer(patch)||patch.length===0||patch.length>16*1024*1024||
+    !Buffer.isBuffer(patch)||patch.length===0||patch.length>SEALED_PATCH_MAX_BYTES||
     createHash('sha256').update(patch).digest('hex')!==patch_sha256)
     return {candidate:null,reason:'sealed_patch_invalid'};
   let realRoot, directory;
@@ -224,8 +227,14 @@ export async function sweepDelegatedCandidateOrphans(root, db, building=new Set(
   if(!entries.length) return 0;
   const protectedNames=new Set(building);
   const names=new Set(entries.map(entry=>entry.name));
-  for(const {materialized_path} of db.prepare(`SELECT json_extract(fields,'$.candidate.materialized_path') AS materialized_path
-    FROM delegated_results WHERE json_type(fields,'$.candidate.materialized_path')='text'`).iterate()) {
+  // M-478: protect only live candidates -- those whose verification
+  // obligation is still unsettled. A settled (or never-checkable) result's
+  // materialized_path is history, not a reason to keep the directory.
+  for(const {materialized_path} of db.prepare(`SELECT json_extract(d.fields,'$.candidate.materialized_path') AS materialized_path
+    FROM delegated_results d JOIN delegated_result_obligations o USING(report_id)
+    WHERE o.kind='verification' AND o.state IN ('open','unresolved','indeterminate')
+      AND json_extract(d.fields,'$.candidate.state')='materialized'
+      AND json_type(d.fields,'$.candidate.materialized_path')='text'`).iterate()) {
     if(path.dirname(materialized_path)===canonical&&names.has(path.basename(materialized_path)))
       protectedNames.add(path.basename(materialized_path));
   }

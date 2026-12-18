@@ -48,7 +48,7 @@ Put it at `~/.config/dot-bridge/steward.json` (next to `materialize.json`). It f
 | `clone` | Absolute path of your clone. It needs a GitHub push remote for this repository. |
 | `publish` | Publish finished patches for this repository. |
 | `decide_merged` | Record `applied` after a merge. Default `true`. |
-| `pr_base` | Optional. Open pull requests against this branch instead of the repository's default branch, and compare checks against it. Publication refuses a job whose base commit is not on that branch. |
+| `pr_base` | Optional. For a job that names no target branch at submit, open its pull request against this branch and compare its checks against it. A job that names a target uses that target for both, whatever `pr_base` says. Without it, such a job is not published (`publication_binding_unavailable`): Dalan never uses the repository's default branch on its own. Publication refuses a job whose base commit is not on that branch. |
 | `exclude` | Optional. Request-ID patterns the publish duty skips. Only `*` is a wildcard. A skipped job shows as `excluded` in the pass output and is not marked finished, so removing the pattern later publishes it. |
 | `repair` | Optional. `worker` and `execution` (`host`, `worker` or `none`) for fix jobs, and `max_fix_attempts` from 1 to 10. Without it, the steward does not repair that repository. |
 

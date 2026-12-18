@@ -17,6 +17,7 @@ import { buildExecution, buildIneligible, buildResultText, runBuildProseCheck, i
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 import { Store } from '../src/store.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
+import { assertConsumerReachable } from '../src/consumer.mjs';
 const adminRequest = (socket, route, options) => bridgeAdminRequest(socket, route, options?.payload ? { ...options, payload: withConsumer(route, options.payload) } : options);
 
 const repo = resolve(new URL('..', import.meta.url).pathname), home = await mkdtemp(join(tmpdir(), 'dalan-acp-e2e-'));
@@ -214,6 +215,11 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const rows = like => { const d = db(); try { return d.prepare('SELECT request_id,status,payload FROM assignments WHERE request_id LIKE ? ORDER BY request_id').all(like); } finally { d.close(); } };
   const lifecycle = rid => { const d = db(); try { return d.prepare("SELECT type FROM lifecycle_events WHERE request_id=? AND type='consumed'").all(rid); } finally { d.close(); } };
   const status = rid => rows(rid)[0]?.status;
+  const stored = rid => { const d = db(); try { return d.prepare('SELECT a.consumer,j.subagent_id FROM assignments a LEFT JOIN continuing_subagent_jobs j USING(request_id) WHERE a.request_id=?').get(rid); } finally { d.close(); } };
+  const receipts = rid => { const d = db(); try { return d.prepare('SELECT consumer,path FROM consumption_receipts WHERE request_id=?').all(rid).map(r => ({ ...r })); } finally { d.close(); } };
+  // The consumer an ACP job names is one this waiting caller satisfies once reachability is enforced (v3 Amendment 5).
+  const assertWaitingReachable = rid => { const { consumer, subagent_id } = stored(rid);
+    assert.equal(assertConsumerReachable(consumer, { callerWaiting: true, subagentId: subagent_id ?? undefined, enforced: true }), consumer); return consumer; };
   const claim = async rid => (await rpc('claim', { request_id: rid, claimant: 'fake-worker' })).claim_id;
   const finish = async (rid, claim_id, result) => rpc('finish', { request_id: rid, claim_id, outcome: 'completed', summary: 'done', result });
   const operator = (...a) => spawnSync(process.execPath, ['bin/dot-worker.mjs', ...a], { cwd: repo, env, encoding: 'utf8' });
@@ -309,6 +315,9 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.match(a.rawText('agent_message_chunk'), /\n\ndecide: dalan decide dec_roundtrip_1 accepted\|applied\|useful_no_change\|useful_negative\|not_useful$/, 'a plain result ends with the decide line');
   assert.equal(JSON.parse(readFileSync(stateFile,'utf8')).completed[0].work_id,root1,'terminal identity is retained');
   assert.deepEqual(lifecycle(root1), [], 'the adapter did not consume its delivered assignment');
+  const consumer1 = assertWaitingReachable(root1);
+  assert.equal(consumer1, `subagent:${stored(root1).subagent_id}`, 'continuing work is taken in under its continuing handle');
+  assert.deepEqual(receipts(root1), [{ consumer: consumer1, path: 'recover' }], 'the read that produced the turn text took the result in once');
   const acpOwner = ownerToken(readOrCreateSecret(secretFile), root1);
   const peek = await adminRequest(socket, `/get?id=${encodeURIComponent(root1)}&peek=1`, { token: acpOwner });
   assert.deepEqual(peek.worker_runs.map(({command,exit_code,output_tail})=>({command,exit_code,output_tail})),runEvidence.runs);
@@ -316,6 +325,9 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.equal(peek.report.receipt_id,firstReceipt.receipt_id);
   assert.deepEqual(lifecycle(root1), [], 'peek reads do not record consumption');
   const normal = await adminRequest(socket, `/get?id=${encodeURIComponent(root1)}`, { token: acpOwner });
+  // The adapter's receipt accepted this read-only result by policy. Peek and normal reads both show that decision as accepted_by_policy.
+  assert.equal(peek.decision.decision, 'accepted_by_policy');
+  assert.equal(normal.decision.decision, 'accepted_by_policy');
   assert.deepEqual(normal, peek, 'normal and peek reads return the same assignment data');
   assert.equal(lifecycle(root1).length, 1, 'a normal owner read still records consumption');
   assert.deepEqual(a.errors, []);
@@ -670,7 +682,9 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await Promise.race([waitFor(() => status('dec_build_1') === 'queued', 'build submit'), bt.then(r => { if (r.error) throw new Error(JSON.stringify(r.error)); })]);
   const buildRow = JSON.parse(rows('dec_build_1')[0].payload);
   assert.equal(buildRow.execution_scope, 'implementation'); assert.ok(buildRow.brief.startsWith(buildBrief)); assert.deepEqual(buildRow.scope_paths, ['.']); assert.equal(buildRow.output_paths, undefined);
-  assert.deepEqual(buildRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase }]);
+  // M-509: the build carries the branch its editor session is on as its explicit target, frozen by the bridge at admission.
+  assert.deepEqual(buildRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase, base_ref: 'main' }]);
+  { const d = db(); try { assert.equal(JSON.parse(d.prepare("SELECT fields FROM frozen_publication WHERE request_id='dec_build_1'").get().fields).base_ref, 'main'); } finally { d.close(); } }
   { const d = db(); try { assert.deepEqual({ ...d.prepare("SELECT task_kind,source FROM assignments WHERE request_id='dec_build_1'").get() }, { task_kind: 'build', source: 'agent' }); } finally { d.close(); } }
   await finish('dec_build_1', await claim('dec_build_1'), 'BUILD RESULT');
   assert.equal((await bt).result.stopReason, 'end_turn');
@@ -692,11 +706,20 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const roleRow = JSON.parse(rows('dec_build_role')[0].payload);
   assert.equal(roleRow.execution_scope, 'implementation');
   assert.ok(roleRow.brief.startsWith(`[dot-build]\n${roleBrief}`), roleRow.brief);
-  assert.deepEqual(roleRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase }]);
+  assert.deepEqual(roleRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase, base_ref: 'main' }]);
   await finish('dec_build_role', await claim('dec_build_role'), 'ROLE BUILD RESULT');
   assert.equal((await rt).result.stopReason, 'end_turn');
   assert.match(ig.rawText('agent_message_chunk'), /ROLE BUILD RESULT\n\n--- worker build evidence \(request dec_build_role\) ---/);
   console.log('PASS T3 role implementation submits a repository-backed build and returns build evidence');
+
+  // M-509: from a detached HEAD the session is on no branch, so the build names no target: the bridge refuses it at submit with the
+  // one-line fix, and no job is created. Nothing falls back to the repository's default branch.
+  git(work, 'checkout', '-q', '--detach');
+  const detachedBuild = await ig.prompt(bs, '[dot-decision:dec_build_detached]\n[dot-build] a.txt\nIn a.txt, change one to un.');
+  git(work, 'checkout', '-q', 'main');
+  assert.match(detachedBuild.error?.message ?? '', /ACP: use a named checkout branch or ask the owner for pr_base/, JSON.stringify(detachedBuild));
+  assert.equal(rows('dec_build_detached%').length, 0, 'a build with no target submits nothing');
+  console.log('PASS a build from a detached HEAD names no target and is refused at submit with the one-line fix');
 
   // ---- 8b. cancellation during repository preparation completes before the fallback and submits no job
   const shim = join(workDirs, 'slowgit'); await mkdir(shim, { recursive: true });
@@ -1015,6 +1038,10 @@ exec "$FIXTURE_REAL_GIT" "$@"
     assert.equal(continuation.result?.stopReason,'cancelled');
     assert.doesNotMatch(child.rawText('agent_message_chunk'),/FINISHED AFTER CANCEL/);
     assert.equal(status(workId),'finished','worker finished without the adapter returning a result');
+    const recovered=await child.prompt(session,`Recover ${workId}`);
+    assert.equal(recovered.result?.stopReason,'end_turn',recovered.error?.message);
+    assert.match(child.rawText('agent_message_chunk'),/FINISHED AFTER CANCEL/,'Recover returns the preserved result');
+    console.log('PASS a job that finishes after cancellation stays cancelled for Continue and Recover returns its result');
   }
   {
     const workId='dec_keep_reply_lost';
@@ -1055,6 +1082,84 @@ exec "$FIXTURE_REAL_GIT" "$@"
     await finish(workId,holder,'ORIGINAL JOB COMPLETED');
     assert.equal((await resumed).result?.stopReason,'end_turn');
     assert.match(child.rawText('agent_message_chunk'), /ORIGINAL JOB COMPLETED/);
+  }
+
+  // An ACP session without native continuation names a consumer a waiting caller satisfies and takes its result in once;
+  // an unconfirmed submit keeps the bridge's admission deadline; an expiry that ends a turn releases the session.
+  {
+    let mode='plain';
+    const submits=[];
+    const proxy=createServer(async(req,res)=>{
+      const chunks=[];
+      for await(const chunk of req) chunks.push(chunk);
+      const payload=chunks.length?JSON.parse(Buffer.concat(chunks)):undefined;
+      if(req.url==='/submit') submits.push(payload);
+      if(mode==='drop-submit'&&req.url==='/submit') { res.destroy(); return; }
+      try {
+        const reply=await adminRequest(socket,req.url,{method:req.method,payload,token:req.headers['x-owner-capability'],subagentOwner:req.headers['x-subagent-owner-capability']});
+        if(req.url==='/status'&&reply.owner_features) delete reply.owner_features.continuing_subagents;
+        res.end(JSON.stringify(reply));
+      } catch(error) {
+        res.statusCode=error.http_status??500;
+        res.end(JSON.stringify({error:error.message,...(error.code?{code:error.code}:{})}));
+      }
+    });
+    const proxySocket=join(workDirs,'plain-consumer.sock');
+    await new Promise(resolve=>proxy.listen(proxySocket,resolve));
+    try {
+      const plain=adapter({DOT_ACP_SOCKET:proxySocket}); await plain.init();
+      const plainSession=(await plain.newSession(noGit)).sessionId;
+      const plainId='dec_plain_consumer';
+      const plainTurn=plain.prompt(plainSession,`[dot-decision:${plainId}]\nResearch without continuation.`);
+      await waitFor(()=>status(plainId)==='queued','non-continuing work queued');
+      assert.equal(stored(plainId).subagent_id,null);
+      assert.equal(assertWaitingReachable(plainId),'owner-digest');
+      await finish(plainId,await claim(plainId),'PLAIN RESULT');
+      assert.equal((await plainTurn).result?.stopReason,'end_turn');
+      assert.match(plain.rawText('agent_message_chunk'),/PLAIN RESULT/);
+      assert.deepEqual(receipts(plainId),[{consumer:'owner-digest',path:'recover'}]);
+      assert.deepEqual(lifecycle(plainId),[],'taking the result in is not an owner get');
+      console.log('PASS an ACP job without continuation names owner-digest, reachable for a waiting caller, and takes its result in once');
+
+      mode='drop-submit'; submits.length=0;
+      const unconfirmedId='dec_unconfirmed_deadline';
+      const lost=await plain.prompt(plainSession,`[dot-decision:${unconfirmedId}]\nThe submit reply is lost.`);
+      assert.ok(lost.error,'an unconfirmed submit ends the turn with an error');
+      assert.ok(submits.length>0);
+      const deadline=submits[0].facade_submit_until;
+      assert.ok(submits.every(body=>body.facade_submit_until===deadline),'every retry uses one deadline');
+      const held=JSON.parse(readFileSync(join(home,'.local/state/dot-bridge/acp',`${plainSession}.json`),'utf8')).pending;
+      assert.equal(held.rid,unconfirmedId);
+      assert.equal(held.admitUntil,deadline,'the unconfirmed submit is settled at the bridge deadline');
+      assert.ok(held.admitUntil<Date.parse(held.validUntil),'the bridge deadline is before the job validity');
+      console.log('PASS an unconfirmed ordinary submit keeps the bridge submit deadline, not the job validity');
+    } finally {
+      proxy.closeAllConnections(); await new Promise(resolve=>proxy.close(resolve));
+    }
+
+    const id='dec_correction_expires';
+    let child=adapter(); await child.init();
+    const session=(await child.newSession(noGit)).sessionId;
+    const active=child.prompt(session,`[dot-decision:${id}]\nSummarize ORIGINAL-GREEN.`);
+    await waitFor(()=>status(id)==='queued','correction target queued');
+    assert.ok(await claim(id));
+    child.cancel(session);
+    assert.equal((await active).result?.stopReason,'cancelled');
+    child.kill('SIGKILL'); await child.exited;
+    child=adapter({DOT_ACP_VALID_MINUTES:'0.02'}); await child.init();
+    assert.ok(!(await child.loadSession(session,noGit)).error);
+    const expired=await child.prompt(session,`Correct ${id}\nUse CORRECTED-RED.`);
+    assert.match(expired.error?.message??'',/correction .* expired before it was claimed/);
+    const stateFile=join(home,'.local/state/dot-bridge/acp',`${session}.json`);
+    assert.equal(JSON.parse(readFileSync(stateFile,'utf8')).pending,null,'the expired correction no longer holds the session');
+    const freshId='dec_after_expired_correction';
+    const fresh=child.prompt(session,`[dot-decision:${freshId}]\nNew work after the expired correction.`);
+    await Promise.race([
+      waitFor(()=>status(freshId)==='queued','new work after the expired correction',15000),
+      fresh.then(reply=>{ throw new Error(reply.error?.message??'the session refused new work'); }),
+    ]);
+    child.kill('SIGKILL'); await child.exited;
+    console.log('PASS an expired correction ends its turn and releases the session for new work');
   }
 
   // The facade's owner capability may live outside this CLI home. The installed

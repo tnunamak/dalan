@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from '../src/store.mjs';
 import {defineProtocolRetentionInTransaction as define,assertProtocolAvailable as guard,
-  expireProtocolRetentionInTransaction as expire} from '../src/protocol-retention.mjs';
+  expireProtocolRetentionInTransaction as expire,expireDueProtocolRetention as sweep} from '../src/protocol-retention.mjs';
 import {createJobRetention} from '../src/job-retention.mjs';
 const dir=mkdtempSync(join(tmpdir(),'protocol-retention-')),file=join(dir,'isolated.sqlite');
 let now=1800000000000,store;
@@ -91,5 +91,58 @@ try {
   assert.equal(store.transaction(()=>define(store,'legacy')),null);
   assert.deepEqual(store.transaction(()=>expire(store,'legacy')),{deleted:false});
   assert.equal(tomb('legacy'),undefined);
+  // M-170 (v3:495): maintenance tombstones an expired protocol job that nothing reads again, through the same transition
+  // as a lazy read; a job inside its retention and a job whose policy conflicts are left as they are.
+  const idle='idle-expired',young='idle-young';submit(payload(idle,now+100));submit(payload(young,now+100000));
+  const idleAudit=audit(idle);now+=2000;
+  assert.equal(tomb(idle),undefined,'nothing read the job');
+  const swept=sweep(store);
+  assert.deepEqual(swept.expired,[idle]);
+  assert.deepEqual(swept.failed,[{job:wrong,reason:'retention_conflict'}],'a conflicting policy is reported, not tombstoned');
+  assert.equal(tomb(idle).native_status,'queued');assert.equal(tomb(idle).purge_pending,1);
+  assert.equal(tomb(young),undefined);
+  assert.equal(audit(idle),idleAudit,'the sweep invents no lifecycle fact');
+  assert.throws(()=>guard(store,idle),/TOMBSTONE/);
+  // R-023: the conflicting job is reported once, not on every pass, and is not selected again.
+  assert.deepEqual(sweep(store),{expired:[],failed:[],skipped:[]});
+  // A due job the sweep cannot expire (no protocol binding) is recorded once as skipped and then left alone, and one
+  // pass handles at most `limit` due jobs.
+  const unbound='idle-unbound',first='idle-first',second='idle-second';
+  submit(payload(unbound,now+100));submit(payload(first,now+200));submit(payload(second,now+300));now+=1000;
+  const real=store.isProtocolJob;
+  store.isProtocolJob=function(job){return job===unbound?false:real.apply(this,arguments);};
+  try {
+    assert.deepEqual(sweep(store,{limit:1}),{expired:[],failed:[],skipped:[unbound]});
+    assert.equal(tomb(unbound),undefined);
+    assert.deepEqual(sweep(store,{limit:1}),{expired:[first],failed:[],skipped:[]});
+    assert.deepEqual(sweep(store),{expired:[second],failed:[],skipped:[]});
+    assert.deepEqual(sweep(store),{expired:[],failed:[],skipped:[]});
+  } finally {store.isProtocolJob=real;}
+  assert.equal(tomb(unbound),undefined,'the skipped job is not tombstoned by the sweep');
+  assert.deepEqual(sweep(store),{expired:[],failed:[],skipped:[]},'and is not selected again');
+  // A failure whose skip record cannot be written is surfaced, not swallowed, and does not
+  // starve later due jobs: with limit:1 the pass steps over the unrecordable head job.
+  const head='skip-head',later='skip-later';
+  submit(payload(head,now+100));submit(payload(later,now+200));now+=1000;
+  store.db.prepare('UPDATE job_retention_policy SET worker=? WHERE job=?').run('other-worker',head);
+  store.db.exec(`CREATE TRIGGER fail_skip_insert BEFORE INSERT ON protocol_retention_sweep_skips
+    WHEN NEW.job='${head}' BEGIN SELECT RAISE(ABORT,'skip_insert_failed'); END`);
+  try {
+    const stepped=sweep(store,{limit:1});
+    assert.deepEqual(stepped.expired,[later],'later due job expires despite the unrecordable head');
+    assert.equal(stepped.failed.length,1);
+    assert.equal(stepped.failed[0].job,head);
+    assert.equal(stepped.failed[0].reason,'retention_conflict');
+    assert.match(stepped.failed[0].skip_record_failed,/skip_insert_failed/,
+      'the failed skip insert is surfaced on the failed entry');
+    assert.equal(tomb(later).purge_pending,1);
+  } finally {store.db.exec('DROP TRIGGER fail_skip_insert');}
+  // Once the insert works again the head failure is recorded and reported once, as before.
+  assert.deepEqual(sweep(store),{expired:[],failed:[{job:head,reason:'retention_conflict'}],skipped:[]});
+  assert.deepEqual(sweep(store),{expired:[],failed:[],skipped:[]});
+  assert.throws(()=>sweep(store,{limit:0}),/invalid_limit/);
+  store.db.close();store=open();
+  assert.deepEqual(sweep(store),{expired:[],failed:[],skipped:[]},'the disposition survives a restart');
+  assert.deepEqual(sweep(store).expired,[]);
   console.log('PASS: native logical retention; native lookup/claim/submit guards and persistent policy');
 } finally {store?.db.close();rmSync(dir,{recursive:true,force:true});}

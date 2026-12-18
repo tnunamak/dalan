@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { CALLBACK, Vendor } from './live-trial/fake-vendor.mjs';
 import { portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
 import { fetchForPublicHost } from '../src/test-support/public-host-fetch.mjs';
+import { markTestHuman } from '../src/human-confirmation.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
@@ -56,7 +57,7 @@ class Bridge {
     fs.writeFileSync(this.clockFile + '.next', String(this.clockNow), { mode: 0o600 });
     fs.renameSync(this.clockFile + '.next', this.clockFile);
   }
-  cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env, DALAN_HUMAN_SEAM: 'parent' }, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; }
+  cli(args, input) { markTestHuman(this.home); const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env }, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; }
   async init() {
     this.port = await freePort(); this.pub = `http://127.0.0.1:${this.port}`;
     fs.mkdirSync(this.config, { recursive: true });
