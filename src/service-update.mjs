@@ -8,7 +8,7 @@ import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
 import { autoUpdateUnits, UPDATE_TIMEOUT_MINUTES } from './service-auto-update.mjs';
-import { pendingUpdate, keptUpdates, updaterRunning } from './service-update-gate.mjs';
+import { pendingUpdate, keptUpdates, updaterRunning, beginAutomaticRecovery } from './service-update-gate.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
@@ -358,6 +358,23 @@ const validMigrationEffect = m => !!m && typeof m === 'object' && typeof m.histo
 // Reading the saved copy must leave the sealed snapshot as it was. SQLite opens a WAL-mode file, even read-only, by creating its -shm and -wal
 // files beside it or rewriting the ones already there, and the snapshot's integrity check hashes every file. So the database and its sidecars
 // are read from a throwaway copy beside the snapshot; the snapshot itself is never opened.
+// Only a savedHistoryState scratch directory holds these disposable copies.
+function removeStaleSavedReads(home) {
+  const root = path.join(home, 'update-backup');
+  const owner = process.getuid?.();
+  const privateDirectory = stat => stat?.isDirectory() && (stat.mode & 0o077) === 0 && (owner === undefined || stat.uid === owner);
+  if (!privateDirectory(fs.lstatSync(root, { throwIfNoEntry: false }))) return;
+  const scratchNames = new Set(['bridge.db', 'bridge.db-wal', 'bridge.db-shm']);
+  for (const name of fs.readdirSync(root)) {
+    if (!/^saved-read-[A-Za-z0-9]{6}$/.test(name)) continue;
+    const dir = path.join(root, name);
+    if (!privateDirectory(fs.lstatSync(dir, { throwIfNoEntry: false }))) continue;
+    const files = fs.readdirSync(dir);
+    if (files.some(file => !scratchNames.has(file) || !fs.lstatSync(path.join(dir, file), { throwIfNoEntry: false })?.isFile())) continue;
+    for (const file of files) fs.unlinkSync(path.join(dir, file));
+    fs.rmdirSync(dir);
+  }
+}
 function savedHistoryState(saved, scratchRoot) {
   fs.mkdirSync(scratchRoot, { recursive: true, mode: 0o700 });
   const scratch = fs.mkdtempSync(path.join(scratchRoot, 'saved-read-'));
@@ -500,20 +517,31 @@ function restoreFromJournal(home, tx) {
   discardJournal(home, tx);
 }
 // Run at service start (ExecStartPre): finish filesystem recovery without touching systemd.
-export function recoverService({ home }) {
+export function recoverService({ home, automatic = false }) {
   home = resolveHome(home);
-  if (!fs.existsSync(path.join(home, 'update-transaction.json'))) return { outcome: 'nothing_pending' };
+  const journalFile = path.join(home, 'update-transaction.json');
+  if (!fs.existsSync(journalFile) && !fs.existsSync(path.join(home, 'update-backup'))) return { outcome: 'nothing_pending' };
   let release;
   try { release = acquireUpdateLock(home); }
   catch (error) { if (/already running/.test(error.message)) return { outcome: 'update_running' }; throw error; }
+  const held = { outcome: 'held', message: 'Automatic update recovery is held; the journal was kept. Inspect service status, then run dalan service recover explicitly once the cause is corrected.' };
   try {
+    const hasJournal = fs.existsSync(journalFile);
+    if (automatic && hasJournal && !beginAutomaticRecovery(home)) return held;
+    removeStaleSavedReads(home);
+    if (!hasJournal) return { outcome: 'nothing_pending' };
     const journal = readJournal(home);
     if (!journal) return { outcome: 'nothing_pending' };
     const warning = restoreFromJournal(home, journal.tx);
     if (warning?.forward) return { outcome: 'rolled_forward', code: warning.forward.code, message: warning.forward.message, kept: warning.forward.kept };
     return { outcome: 'recovered', ...(warning ? { cleanup_warning: warning } : {}) };
+  } catch (error) {
+    if (automatic && fs.existsSync(journalFile)) return held;
+    if (automatic && !fs.existsSync(journalFile)) return { outcome: 'nothing_pending', cleanup_warning: 'saved-read cleanup did not finish' };
+    throw error;
   } finally { release(); }
 }
+
 // What the owner can rely on after a rollback, read back from the running old service and the disk rather than assumed.
 // databaseRestored is true (restored and observed), false (nothing was restored) or null (a restore began and its end was not observed).
 function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain, restoreNote }) {
@@ -703,6 +731,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
   const crashRecovery = {};
   try {
     removeStaleRehearsals(home);
+    removeStaleSavedReads(home);
     recoveryWarning = await recover(home, control, probe, healthTimeoutMs, crashRecovery);
     phase = 'read_install';
     const { value: storedReceipt, file: receiptFile } = readReceipt(home);
