@@ -273,3 +273,17 @@ fs.writeFileSync(target, 'package');
     assert.equal(readFileSync(path.join(archives, 'strace_1%3a2_amd64.deb'), 'utf8'), 'package');
   });
 }
+
+test('each main push tip has its own test slot without changing PR cancellation or the exact-SHA publish gate',()=>{
+  const workflow=readFileSync(new URL('../.github/workflows/test.yml',import.meta.url),'utf8');
+  const group=workflow.match(/^  group: (tests-.*)$/m)?.[1];
+  assert.ok(group,'the concurrency group is missing');
+  assert.match(group,/github\.event\.pull_request\.number \|\| \(github\.ref == 'refs\/heads\/main' && github\.event_name == 'push' && format\('main-\{0\}', github\.sha\)\) \|\| github\.ref/,
+    'a newer main push must not replace an older pending main tip, but PRs and other refs keep their existing keys');
+  assert.match(workflow,/^  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
+  const publish=readFileSync(new URL('../.github/workflows/publish.yml',import.meta.url),'utf8');
+  assert.match(publish,/git merge-base --is-ancestor "\$GITHUB_SHA" origin\/main/);
+  assert.match(publish,/--workflow test\.yml --commit "\$GITHUB_SHA" --event push/);
+  assert.match(publish,/select\(\.conclusion=="success"\)/);
+  assert.match(publish,/No completed Tests run on \$GITHUB_SHA after 45 minutes; no release/);
+});
