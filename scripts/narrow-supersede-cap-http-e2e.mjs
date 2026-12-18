@@ -2,7 +2,6 @@
 // H2: the HTTP admission check must agree with Store.submit on supersede cap room.
 import assert from 'node:assert/strict';
 import { harness } from './fault-cancel-finish-e2e.mjs';
-import { w1Live } from '../src/w1-chooser.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -47,9 +46,7 @@ try {
   const waitingBody={delivery:'none',owner_token:waiting.owner,assignment:waiting.assignment,max_queued:1,caller_waiting:true};
   const waitingPreview=await h.admin('/submit-preview',waitingBody);
   assert.equal(waitingPreview.body.verdict,'admissible',JSON.stringify(waitingPreview.body));
-  // The bridge inherits this process's W1 go-live switch (src/w1-chooser.mjs w1Live). Off (main 1078975b): the waiting
-  // caller goes first, so nothing is ahead. On, v3 W1-10 (Amendment 1): caller_waiting orders no job, so the one queued job is ahead (5b49394b).
-  assert.equal(waitingPreview.body.admission.ahead.count,w1Live()?1:0);
+  assert.equal(waitingPreview.body.admission.ahead.count,1,'the waiting marker does not skip the queued job');
   assert.equal((await submit(waiting,{caller_waiting:true,refuse_defer:true})).status,200);
   h.inspect(s=>assert.equal(s.db.prepare('SELECT caller_waiting FROM assignments WHERE request_id=?').get(waiting.id).caller_waiting,1));
   const waitingFull=await submit(over,{caller_waiting:true,refuse_defer:true});

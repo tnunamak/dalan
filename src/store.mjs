@@ -338,7 +338,7 @@ const queueStampSql=table=>queuedAtFor(table," AND l.reason IS NOT 'expired_requ
 const PENDING_COLUMNS="request_id,consumer,payload,target_worker,execution,required_capabilities,delivery,created_at,priority,caller_waiting,review,reserve_hold,skipped_at,service_sequence,EXISTS(SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) stale_pr,EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=assignments.request_id) attachment_unqualified,EXISTS(SELECT 1 FROM protocol_jobs pj WHERE pj.request_id=assignments.request_id) protocol_job";
 // The chooser refusals that mean "not now" for a resume offer (w1MayRotate).
 const W1_ROTATION_REFUSALS=new Set(['allocation_order','allocation_contended','legacy_admission_closed']);
-const listOrder=(legacy,stamp)=>`CASE WHEN priority='background' THEN 2 WHEN caller_waiting=1 THEN 0 ELSE 1 END,CASE WHEN ${legacy?1:0} THEN skipped_at IS NOT NULL ELSE 0 END,${stamp??'created_at'},rowid`;
+const listOrder=(legacy,stamp)=>`CASE WHEN priority='background' THEN 1 ELSE 0 END,CASE WHEN ${legacy?1:0} THEN skipped_at IS NOT NULL ELSE 0 END,${stamp??'created_at'},rowid`;
 // An item is marked skipped_by_worker when the worker passes it over, by either of two signals:
 //  - passed over: the worker claimed an assignment listed after it, SKIP_AFTER_PASSED times, while it had listed this one within
 //    PASSED_SEEN_MS. This detects items repeatedly pushed behind newer work before they enter the claimable window.
@@ -2052,12 +2052,12 @@ export class Store {
     return {...admission,start:this.workers.legacy?'now':'queued',ahead:{count:0,oldest_age_ms:null},reserved_until:reservation.expires_at};
   }
   // Reuse the worker's list tuple. A prospective row is unskipped and comes last among rows at its timestamp.
-  admissionAnswer(worker,kind,priority,{excludeIds=[],createdBefore=null,callerWaiting=false,execution=null,requiredCapabilities=null,protocol=false}={}) {
+  admissionAnswer(worker,kind,priority,{excludeIds=[],createdBefore=null,execution=null,requiredCapabilities=null,protocol=false}={}) {
     const now=this.nowMs(), at=iso(now), [first=null,second=null]=excludeIds;
     const anchor=first===null?null:this.db.prepare(
-      `SELECT request_id,priority,caller_waiting,skipped_at,created_at,execution,required_capabilities,service_sequence,${this.orderStamp('assignments')??'created_at'} queue_stamp,CAST(rowid AS TEXT) queue_rowid FROM assignments WHERE request_id=? AND target_worker=?`
+      `SELECT request_id,priority,skipped_at,created_at,execution,required_capabilities,service_sequence,${this.orderStamp('assignments')??'created_at'} queue_stamp,CAST(rowid AS TEXT) queue_rowid FROM assignments WHERE request_id=? AND target_worker=?`
     ).get(first,worker);
-    const rankPriority=(anchor?.priority??priority)==='background'?2:(anchor?anchor.caller_waiting===1:callerWaiting)?0:1;
+    const rankPriority=(anchor?.priority??priority)==='background'?1:0;
     const rankSkipped=this.workers.legacy&&anchor?.skipped_at!=null?1:0;
     const rankCreated=anchor?.queue_stamp??createdBefore??at;
     const rankRow=anchor?.queue_rowid??'9223372036854775807';
@@ -2974,7 +2974,7 @@ export class Store {
     // decision in this transaction, never the current forecast calculated for a replay.
     if(captureAdmission) {
       const admission=this.admissionForQueuedRequest(id)??this.admissionAnswer(targetWorker??'dot',
-        m.task_kind??(review?'review':payload.execution_scope??'unknown'),priority,{excludeIds:[id],callerWaiting});
+        m.task_kind??(review?'review':payload.execution_scope??'unknown'),priority,{excludeIds:[id]});
       recordSubmitAdmission(this.db,id,admission);
       return {...receipt,admission};
     }
@@ -3333,7 +3333,7 @@ export class Store {
     }
     return {queued,queued_same_priority};
   }
-  // Queued assignments in list_pending order (waiting normal before other normal, then background and oldest) with queued_at (see queuedAt).
+  // Queued assignments in list_pending order (normal before background, oldest first within each priority) with queued_at (see queuedAt).
   queuedRows(blocked=this.destinationBlockRecheck()) {
     // W1.1: re-wakes name work in the chooser's service order, the order claim() grants.
     return this.w1Arrange(this.db.prepare(`SELECT a.request_id,a.payload,a.priority,a.caller_waiting,a.target_worker,a.execution,a.required_capabilities,a.service_sequence,a.reserve_hold,a.delivery,${queuedAt} queued_at FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('a')}${this.legacyClosedSql('a')} ORDER BY ${listOrder(this.workers.legacy,this.orderStamp('a'))}`).all()
