@@ -120,6 +120,13 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const unseenLine=ownerUnseenLine(status?.owner_attention?.unseen,{cli});
   if(unseenLine) lines.push(unseenLine+countedAt(status?.owner_attention?.unseen?.computed_at));
   if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
+  for(const [key,label] of [['claude_code','Claude Code'],['codex','Codex']]) {
+    const plugin=status?.requester_plugins?.[key];
+    if(!plugin) continue;
+    const version=value=>typeof value==='string'&&/^\d+\.\d+\.\d+$/.test(value)?value:'unknown';
+    const match=plugin.matches_bridge===true?'matches bridge':plugin.matches_bridge===false?'does not match bridge':'match unverified';
+    lines.push(`Requester plugin ${label}: installed ${version(plugin.installed_version)} (${match}); marketplace ${version(plugin.marketplace_version)}`);
+  }
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;
     lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);

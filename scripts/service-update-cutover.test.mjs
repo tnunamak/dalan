@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { checkUpdateFence } from '../src/update-fence.mjs';
 import { updateService } from '../src/service-update.mjs';
+import './requester-plugin-refresh-test.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const scratch = () => fs.realpathSync(fs.mkdtempSync(path.join(process.env.HOME, '.tmp', 'dalan-cutover-')));
@@ -98,6 +99,36 @@ test('the journal names the release allowed to serve at each phase', async t => 
   const stop = seen.find(x => x[1] === 'stop'), restart = seen.find(x => x[1] === 'restart');
   assert.deepEqual([stop[2], stop[3]], ['prepared', '1.0.0']);
   assert.deepEqual([restart[2], restart[3]], ['switched', '1.0.1']);
+});
+
+test('G4 service switch repoints requester bundles before its existing restart and restores them on rollback', async t => {
+  const f = fixture(t);
+  const market=path.join(f.home,'requester-integrations-1.0.0','codex');
+  const files={
+    '.agents/plugins/marketplace.json':{name:'dalan',plugins:[{name:'dalan',source:{source:'local',path:'./dalan'}}]},
+    'dalan/.codex-plugin/plugin.json':{name:'dalan',version:'1.0.0'},
+  };
+  for(const [relative,value] of Object.entries(files)) {
+    const file=path.join(market,relative);fs.mkdirSync(path.dirname(file),{recursive:true});f.writeJson(file,value);
+  }
+  const local=path.join(f.home,'.codex','config.toml');
+  fs.mkdirSync(path.dirname(local),{recursive:true});
+  fs.writeFileSync(local,`[marketplaces.dalan]\nsource_type = "local"\nsource = ${JSON.stringify(market)}\n`,{mode:0o600});
+  fs.cpSync(path.join(root,'integrations','harnesses'),path.join(f.candidate,'integrations','harnesses'),{recursive:true});
+  fs.mkdirSync(path.join(f.candidate,'src'));
+  fs.copyFileSync(path.join(root,'src','requester-wait-budget.mjs'),path.join(f.candidate,'src','requester-wait-budget.mjs'));
+  const seen=[];
+  f.seams.controlService=async(_r,action)=>{
+    f.calls.push(action);
+    if(action!=='restart') return;
+    seen.push(fs.readFileSync(local,'utf8'));
+    if(seen.length===1) throw Error('injected requester cutover failure');
+  };
+  await assert.rejects(updateService({home:f.home},f.seams),/injected requester cutover failure/);
+  assert.equal(seen.length,2,'one candidate restart, one existing rollback restart');
+  assert.match(seen[0],/requester-integrations\/1\.0\.1\/codex/);
+  assert.ok(seen[1].includes(market));
+  assert.ok(fs.existsSync(market),'the previous marketplace was not removed');
 });
 
 test('a rollback moves the fence back to the old release before the old release restarts', async t => {
