@@ -726,7 +726,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
   const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label,undefined,publisherGhEnv(publisher));
   // The target as Dalan first read it, and each later read of it (v3:445, v3:471, v3:574). Before the push a bad read refuses with nothing
   // written; after it, the branch exists and only the draft is withheld.
-  let target=null;
+  let target=null, latestTarget=null;
   const checkTarget=phase=>{
     let read;
     try { read=readPublicationTarget(ghCmd,{repo,branch}); }
@@ -740,6 +740,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       throw grantError(problem.code,problem.detail+'; nothing pushed');
     }
     target??=read;
+    latestTarget=read;
   };
   // Require a real checkout, including when it is a linked worktree.
   gitCmd(dir,['rev-parse','--show-toplevel'],'verify checkout');
@@ -1158,6 +1159,11 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         // Observation does not authorize a fresh effect. Only reconcile an already visible draft.
         pr_url=findDraft();
       } else {
+        // Before reserving a new draft, the latest target read must show a readable existing
+        // non-protected branch; a branch recorded absent (create-once certification) is refused.
+        const draftProblem=latestTarget?judgeTarget(latestTarget,{baseline:target,principal:publisher.attestation.principal,requireExistingBranch:true})
+          :{code:'namespace_unavailable',detail:'the dalan/ branch was not read before reserving a draft'};
+        if(draftProblem) throw Object.assign(publicationError('authority','materialize: '+draftProblem.code+': '+draftProblem.detail+'; no draft pull request was reserved/opened'),{local_code:draftProblem.code});
         const claim=ledger?await reserveWrite('draft'):null;
         if(ledger) await recheckClaim('draft',claim);
         draftAttempted = true;

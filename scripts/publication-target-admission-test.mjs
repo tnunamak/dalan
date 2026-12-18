@@ -185,6 +185,9 @@ try {
   }
   assert.equal(judgeTarget(read(),{principal}),null,'classic admin endpoint unavailable with readable unprotected ref');
   assert.equal(judgeTarget(read({branch:'absent'}),{principal}),null,'create-once ref need not exist');
+  assert.equal(judgeTarget(read({branch:'absent'}),{principal,requireExistingBranch:true}).code,'namespace_unavailable','a draft reserve against a branch recorded absent is refused');
+  assert.equal(judgeTarget(read(),{principal,requireExistingBranch:true}),null,'a draft reserve against a readable existing non-protected branch passes');
+  assert.equal(judgeTarget(read({branch:'true'}),{principal,requireExistingBranch:true}).code,'protected_namespace','a draft reserve against a protected branch is refused');
   const absent=read({branch:'absent'});
   assert.equal(absent.classic_protection,null,'absent branch must not attest classic protection as unprotected');
   assert.equal(absent.protection_sources.classic,'unavailable','absent branch records classic protection as unavailable');
