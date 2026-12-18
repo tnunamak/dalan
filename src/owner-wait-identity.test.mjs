@@ -7,6 +7,7 @@ import {syncBuiltinESMExports} from 'node:module';
 import {handleFrame} from './mcp-stdio.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {runInNewContext} from 'node:vm';
+import {buildTestSummary} from './build-test-summary.mjs';
 import {describeHostCheckObservations} from './delegated-result-fields.mjs';
 
 test('the authenticated wait serializer joins original request and sealed receipt without inferred usage',()=>{
@@ -16,10 +17,17 @@ test('the authenticated wait serializer joins original request and sealed receip
   const request='req_owner_fixture',receipt='report_owner_fixture',exact='owner report ☕\r\n';
   const delegated_result={verification:{state:'not_run'},landing:{state:'not_requested'},obligations:[]};
   let row={status:'finished',report:{summary:'fixture',result:exact,receipt_id:receipt,outcome:'completed',delegated_result}};
-  const context={store:{get:id=>{assert.equal(id,request);return row;},failureFields:()=>({}),continuingAttribution:()=>({selected_worker:'dot'})},
-    PROVIDER_REFUSAL:'refused_by_provider',lifecycleAdvice:()=>[],artifactIdsFor:()=>[],request,
+  let checking=false;
+  const context={store:{get:id=>{assert.equal(id,request);return row;},verificationSettling:()=>checking,failureFields:()=>({}),continuingAttribution:()=>({selected_worker:'dot'})},
+    buildTestSummary,PROVIDER_REFUSAL:'refused_by_provider',lifecycleAdvice:()=>[],artifactIdsFor:()=>[],request,
     hostCheckSummary:(id,report)=>{assert.equal(id,request);assert.equal(report,row.report);return {checks:[],checks_summary:'fixture checks'};}};
   const project=()=>runInNewContext(source.slice(i,j)+'\nwaitSummary(request)',context);
+  checking=true;
+  const pending=project();
+  assert.equal(pending.status,'checking');
+  assert.equal(Object.hasOwn(pending,'report_result'),false);
+  assert.equal(Object.hasOwn(pending,'test_summary'),false);
+  checking=false;
   const finished=project();
   assert.equal(finished.status,'finished');
   assert.equal(finished.request_id,request);

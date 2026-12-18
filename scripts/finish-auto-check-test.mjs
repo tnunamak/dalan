@@ -247,7 +247,7 @@ try {
     const report=reportStore.get(refused).report;
     assert.equal(report.workspace_evidence.checks_skipped.length,1);
     const { buildResultText } = await import('../src/acp-bridge.mjs');
-    assert.match(buildResultText(reportStore.get(refused),'DONE',null),/check not run/i);
+    assert.match(buildResultText(reportStore.get(refused),'DONE',null),/^Tests: not run \(host_execution_not_used\)\.$/m);
   } finally { reportStore.db.close(); }
   console.log('PASS a refused check is counted once and remains in the build result');
 
@@ -434,6 +434,38 @@ try {
   assert.equal(spReport.outcome,'completed');
   assert(JSON.parse(spReport.workspace_evidence).patch_artifact?.size>0,'the completed report keeps the sealed patch');
   console.log('PASS a sealed patch finished blocked for a caveat is turned back once and then stored as completed');
+
+  // Owner selection and the real check receipt, not a worker's narrative, are
+  // what the requester gets for passing and failing changed-test fixtures.
+  fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{
+    default:{argv:['/runtime/node','-e','throw Error("unexpected default check")'],host_budget:budget,timeout_ms:15000,output_bytes:8192},
+    tests:{argv:['/runtime/node','--test','{test_files}'],test_path_globs:['test/*.test.mjs'],host_budget:budget,timeout_ms:15000,output_bytes:8192}
+  }}}),{mode:0o600});
+  allow(['default','tests']);
+  for(const pass of [true,false]) {
+    const changed=submit('host'), claim_id=await claimJob(changed), filename='test/changed.test.mjs';
+    const testPatch=`diff --git a/${filename} b/${filename}\nnew file mode 100644\n--- /dev/null\n+++ b/${filename}\n@@ -0,0 +1,2 @@\n+import test from 'node:test';\n+test('selected changed test',()=>{${pass?'':'throw Error("intentionally red fixture")'}});\n`;
+    await call('apply_patch',{request_id:changed,claim_id,patch:testPatch});
+    const report='The usable implementation is returned unchanged.';
+    await call('finish',{request_id:changed,claim_id,outcome:'completed',summary:'Implementation ready',result:report});
+    const waited=await waitForResult(changed);
+    assert.equal(waited.report_result,report);
+    assert.deepEqual(events(changed).map(e=>e.type),['check_started',pass?'check_passed':'check_failed'],JSON.stringify(events(changed)));
+    assert.match(events(changed).at(-1).reason,/check_id=tests/);
+    const check=ownerReport(changed).workspace_evidence.checks.at(-1);
+    assert.deepEqual(check.evidence.test_paths,[filename]);
+    assert.equal(check.evidence.input_phase,'check');
+    assert.match(check.evidence.host_budget.dependencies.lock_sha256,/^[a-f0-9]{64}$/);
+    assert.match(waited.test_summary,pass?/^Tests: .*1 passed, 0 failed/:/^Tests: .*0 passed, 1 failed/);
+    assert.match(waited.test_summary,/prepared from the base lockfile/);
+    assert.ok(waited.test_summary.includes(check.output_artifact_id));
+    assert.equal(waited.test_summary.includes('\n'),false);
+  }
+  // No allowed test request is not a blocked outcome and still returns the implementation.
+  const unrun=await waitForResult(f);
+  assert.equal(unrun.report_result,'done');
+  assert.equal(ownerReport(f).outcome,'completed');
+  assert.equal(unrun.test_summary,'Tests: not run (host_execution_not_used).');
 
   // 15. A blocked report with a change also gets its tests run, and the check chosen is the test-file check that matches the change.
   fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{

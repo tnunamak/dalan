@@ -68,7 +68,7 @@ import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
 import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES, uploadedPatchRefusal } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
-import { ownerReportProjection, isExactOwnerArtifact } from './owner-report-return.mjs';
+import { ownerBuildRead, isExactOwnerArtifact } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
@@ -94,6 +94,7 @@ import { preflightPR } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead } from './host-execution-policy.mjs';
+import { buildTestSummary } from './build-test-summary.mjs';
 import { describeHostCheckObservations } from './delegated-result-fields.mjs';
 import { settleVerificationWithoutRun, readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 import { readW5Admission } from './w5-admission-contribution.mjs';
@@ -772,7 +773,7 @@ function repositoryReadScope(assignment) {
   return {repository_scope:{github_repo,base_sha,...(head_sha?{head_sha}:{}),...scope,...(input_patch?{includes_local_patch:true}:{})}};
 }
 function projectedOwnerRead(response,exactOwner=false) {
-  const out=ownerReportProjection(response,exactOwner);
+  const out=ownerBuildRead(response,{exactOwner});
   if(out.late_evidence) out.late_evidence={...out.late_evidence,summary:maskText(out.late_evidence.summary)};
   if(out.claim?.activity) out.claim={...out.claim,activity:{...out.claim.activity,last_tool_error:maskText(out.claim.activity.last_tool_error)}};
   const advice=lifecycleAdvice(out);
@@ -1235,6 +1236,7 @@ function hostCheckSummary(requestId,report) {
   return describeHostCheckObservations(checks,report?.delegated_result);
 }
 function waitSummary(requestId, attention=null) {
+  if(store.verificationSettling(requestId)) return {status:'checking',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[]};
   const row=store.get(requestId);
   const body=attention?.body?JSON.parse(attention.body):null, note=body?.note??null;
   // A usage-break notice: the request stays queued; the owner may do it elsewhere or wait again.
@@ -1245,7 +1247,8 @@ function waitSummary(requestId, attention=null) {
   const report = status==='finished' ? row.report : null;
   const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL,refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,...failure,status});
-  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId,report):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  const testSummary=report?buildTestSummary(row):null;
+  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId,report):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -1401,8 +1404,10 @@ function deliverSettledResult(requestId) {
 }
 function terminalWaitReply(res,requestId,consume) {
   const summary=waitSummary(requestId);
-  store.recordFetched(requestId);
-  if(consume)store.recordConsumed(requestId,'wait',res.dalanReaders??[]);
+  if(summary.status!=='checking') {
+    store.recordFetched(requestId);
+    if(consume)store.recordConsumed(requestId,'wait',res.dalanReaders??[]);
+  }
   return json(res,200,summary);
 }
 function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
@@ -3469,6 +3474,8 @@ const adminServer=http.createServer(async(req,res)=>{
         if(!saved?.fingerprint) return json(res,409,{code:'work_offer_unverified',error:'The bridge cannot verify this offer.'});
         if(saved.fingerprint!==offerFingerprint) return json(res,409,{code:'work_offer_conflict',error:'A different job holds this ID.'});
       }
+      if(store.verificationSettling(requestId))
+        return json(res,200,{...ownerBuildRead({request_id:requestId},{checking:true}),...(offerFingerprint!==null?{offer_identity_verified:true}:{})});
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorPeek);

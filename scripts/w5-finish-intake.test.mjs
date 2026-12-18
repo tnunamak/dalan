@@ -15,6 +15,10 @@ const { Workspace }=await import('../src/workspace.mjs');
 const { Store }=await import('../src/store.mjs');
 const { freezeRequirements, isCheckStillPermitted, recordFrozenRequirements }=await import('../src/delegated-frozen-requirements.mjs');
 const { scheduleCommittedVerification }=await import('../src/delegated-verification-followup.mjs');
+const { buildResultText }=await import('../src/acp-bridge.mjs');
+const { ownerBuildRead }=await import('../src/owner-report-return.mjs');
+const { buildTestSummary }=await import('../src/build-test-summary.mjs');
+const { formatGetSummary }=await import('../src/get-summary.mjs');
 const folder=join(root,'artifacts'), id='art_00000000';
 const file=join(folder,id), bytes=Buffer.from('a sealed candidate\n');
 
@@ -207,6 +211,59 @@ function fixture(t) {
   };
   return {store,a,b,add,finish,attempt,workspace,captured,upload,reopen,strict,strictFinish};
 }
+
+test('finish preserves a usable build and reads one typed line when the host did not run tests', t=>{
+  const f=fixture(t), id='fixture-finisher-b';
+  const receipt=f.finish();
+  const row=f.store.get(id), report=row.report;
+  assert.equal(report.receipt_id,receipt.receipt_id);
+  assert.equal(report.result,'Exact fictional result');
+  assert.equal(report.outcome,'completed');
+  assert.ok(report.workspace_evidence.patch_artifact);
+  const text=buildResultText(row,report.result,Buffer.from('a sealed candidate'));
+  assert.equal(text.split('\n').filter(line=>line.startsWith('Tests:')).join('\n'),'Tests: not run (host_busy).');
+  assert.doesNotMatch(text,/\bblocked\b/i);
+});
+
+test('one exact owner-plan test receipt says ran and retains the completed report, whether red or green',async t=>{
+  for(const pass of [true,false]) await t.test(pass?'green':'red',async sub=>{
+    const f=fixture(sub), requestId='fixture-finisher-b', repo='fixture/patches', tree='4'.repeat(64), input='5'.repeat(64);
+    const frozen=freezeRequirements(f.store.get(requestId).assignment,{[repo]:{
+      verification_plan:{id:'fixture-plan',version:1,checks:['changed-test']},
+      checks:{'changed-test':{argv:['node','--test','fixture-changed.test.mjs']}}}});
+    f.store.transaction(()=>recordFrozenRequirements(f.store.db,requestId,frozen));
+    const reportId=f.finish().receipt_id;
+    const candidate={state:'materialized',request_id:requestId,report_id:reportId,
+      base_sha:BASE,patch_sha256:DIFF,tree_digest:tree,execution_input_sha256:input,materialized_path:'/fictional-w5/candidate'};
+    f.store.db.prepare(`UPDATE delegated_results SET fields=json_set(fields,'$.candidate',json(?))
+      WHERE request_id=? AND report_id=?`).run(JSON.stringify(candidate),requestId,reportId);
+    const get=()=>ownerBuildRead(f.store.get(requestId),{checking:f.store.verificationSettling(requestId),exactOwner:true});
+    const pending=get();
+    assert.deepEqual(pending,{request_id:requestId,status:'checking',report:null});
+    assert.deepEqual(f.store.consumptionFor(requestId),[]);
+    assert.equal(f.store.claimWaiterDelivery(requestId,0),null,'the exact completion cannot be fetched from the waiter');
+    const calls=[];
+    await scheduleCommittedVerification(f.store,{requestId,reportId,readRequirements:()=>frozen,
+      stillPermitted:id=>id==='changed-test',readTreeDigest:()=>tree,
+      runCheck:async chosen=>{
+        calls.push(chosen.check_id);
+        assert.deepEqual(get(),pending,'host output is not readable until the exact leg settles');
+        const output=`# tests 1\n# pass ${pass?1:0}\n# fail ${pass?0:1}\n# skipped 0\n`;
+        return {state:'exited',exit_code:pass?0:1,execution_input_sha256:input,output,phase:'check',
+          dependencies:'base_lockfile',output_artifact_id:'art_fixture_run_output',output_sha256:'6'.repeat(64)};
+      }
+    });
+    assert.deepEqual(calls,['changed-test']);
+    const row=get();
+    assert.equal(row.report.receipt_id,reportId);
+    assert.equal(row.report.result,'Exact fictional result');
+    assert.equal(row.report.outcome,'completed');
+    assert.match(row.test_summary,pass?/^Tests: owner verification passed; changed-test reported 1 passed, 0 failed/:/^Tests: owner verification failed; changed-test reported 0 passed, 1 failed/);
+    assert.match(row.test_summary,/art_fixture_run_output/);
+    const read=buildResultText(row,row.report.result,Buffer.from('a sealed candidate'));
+    assert.deepEqual(read.split('\n').filter(line=>line.startsWith('Tests: ')),[row.test_summary]);
+  });
+});
 
 test('RevocationAndTerminalCommitOrder: a copied candidate exit is usable only under commit-time owner authority',async t=>{
   for(const change of ['withdraw','definition','unavailable','after commit']) await t.test(change,async sub=>{
@@ -1150,3 +1207,38 @@ for(const [dimension,count,size] of [['count',64,0],['bytes',1,256*MiB]])
     assert.equal(s.item(),orphan);assert.equal(s.pending(),0);
     assert.equal(orphanRetirementCharge(s.f.store),undefined);assert.deepEqual(s.observed,[]);
   });
+
+const workspaceDigest='a'.repeat(64);
+function workspaceSummaryFixture({exit=0,phase='check',hash=workspaceDigest,stop=true,tests=1}={}) {
+  const check={check_id:'changed-test',status:'completed',phase,exit_code:exit,stop_verified:stop,
+    output_artifact_id:'art_fixture_output',diff_sha256:workspaceDigest,
+    evidence:{input_phase:phase,input_diff_sha256:hash,host_budget:{dependencies:{lock_sha256:'b'.repeat(64)}}},
+    output_preview:`# tests ${tests}\n# pass ${exit?0:tests}\n# fail ${exit?tests:0}\n# skipped 0\n`};
+  return {status:'finished',assignment:{execution_scope:'implementation'},report:{outcome:'completed',result:'Exact implementation text.',
+    workspace_evidence:{checks:[check],diff_sha256:workspaceDigest,patch_artifact:{kind:'patch',sha256:workspaceDigest}},
+    delegated_result:{verification:{state:'not_run',reason:'owner_plan_not_recorded'}}}};
+}
+test('exact stopped workspace observations distinguish a red and green test and name prepared inputs without claiming verification',()=>{
+  for(const exit of [0,1]) {
+    const job=workspaceSummaryFixture({exit}), line=buildTestSummary(job);
+    assert.match(line,exit?/0 passed, 1 failed, 0 skipped \(1 test; exit 1\)/:/1 passed, 0 failed, 0 skipped \(1 test; exit 0\)/);
+    assert.match(line,/not independent verification/);
+    assert.match(line,/dependencies prepared from the base lockfile; output: art_fixture_output/);
+    assert.doesNotMatch(line,/\n/);
+    const text=formatGetSummary({...job,test_summary:line},{id:'fixture',cli:'dalan'});
+    assert.ok(text.includes(job.report.result));
+    assert.deepEqual(text.split('\n').filter(line=>line.startsWith('Tests:')), [line]);
+  }
+});
+test('wrong diff, setup and unproved stop do not become test results; zero tests is not a pass',()=>{
+  for(const job of [workspaceSummaryFixture({phase:'install'}),workspaceSummaryFixture({hash:'c'.repeat(64)}),workspaceSummaryFixture({stop:null})])
+    assert.match(buildTestSummary(job),/^Tests: not run \([a-z_]+\)\.$/);
+  assert.equal(buildTestSummary(workspaceSummaryFixture({stop:false})), 'Tests: outcome unconfirmed (host_stop_unverified).');
+  assert.match(buildTestSummary(workspaceSummaryFixture({tests:0})),/selected no tests \(no_tests_ran\)/);
+});
+test('pending verification gives no new summary, even if the display has a usable workspace observation',()=>{
+  const job=workspaceSummaryFixture();
+  job.report.receipt_id='report_exact';
+  job.report.delegated_result.obligations=[{kind:'verification',operation_id:'report_exact:verification',state:'open'}];
+  assert.equal(buildTestSummary(job),null);
+});

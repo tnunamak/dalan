@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { redactOutput } from './redaction.mjs';
+import { buildTestSummary } from './build-test-summary.mjs';
 
 // Call only from operations that already proved exact owner authority. The
 // server-generated marker is about this response, not data inside a report.
@@ -10,6 +11,15 @@ export function ownerReportProjection(row, exactOwner = false) {
   if(Array.isArray(out.progress)&&!exactOwner)out.progress=out.progress.map(item=>({...item,note:redactOutput(item.note)}));
   if(exactOwner&&(out.report||out.progress?.length))out.owner_report_exact=true;
   return out;
+}
+
+// The caller has proved owner authority, but the exact result is not ready
+// until its own verification obligation settles. Checking is a status read.
+export function ownerBuildRead(row,{checking=false,exactOwner=false}={}) {
+  if(checking) return {request_id:row.request_id,status:'checking',report:null};
+  const out=ownerReportProjection(row,exactOwner);
+  const summary=buildTestSummary(out);
+  return summary?{...out,test_summary:summary}:out;
 }
 
 // Only the selected prose is exempted; all surrounding fields use the ordinary

@@ -1,3 +1,4 @@
+import { buildTestSummary } from './build-test-summary.mjs';
 import { workerRunEvidenceLines } from './worker-runs.mjs';
 import { adviceFromVerdict } from './requester-advice.mjs';
 export { workerRunEvidenceLines };
@@ -811,9 +812,11 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   const skippedReason=ev.checks_skipped?.at(-1)?.reason;
   // A check from an older diff does not cover this one: then the skip reason still explains the current diff.
   const currentChecked = (ev.checks ?? []).some(c => c.applies_to_current_diff === true);
-  lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
+  const testSummary=buildTestSummary(row);
+  if(testSummary) lines.push(testSummary);
+  else lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
   lines.push(...workerRunEvidenceLines(row));
-  if (row.host_check_availability?.cause === 'job_execution_mode')
+  if (!testSummary && row.host_check_availability?.cause === 'job_execution_mode')
     lines.push(`owner-host checks: not requested (execution=${row.host_check_availability.execution}). ${row.host_check_availability.owner_action}`);
   if (proseCheck) lines.push(proseCheckText(proseCheck));
   const remote = published ? null : publication?.remote_effect;

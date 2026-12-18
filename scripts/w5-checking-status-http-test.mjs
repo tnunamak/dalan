@@ -24,7 +24,7 @@ function finishedCheckedJob(store) {
   store.transaction(() => recordFrozenRequirements(store.db, id, freezeRequirements(payload, { [repoName]: {
     verification_plan: { id: 'plan', version: 1, checks: ['unit'] }, checks: { unit: { argv: ['node', '--test', 'x.mjs'] } } } })));
   const claim = store.claim(id, 'fixture', 'fixture-subject', 10, null, 'dot', 'first', 10000);
-  const call = () => store.finish(id, claim.claim_id, 'blocked', 'reason: tests_not_runnable, diagnostic fixture', 'exact result', 'fixture-subject', null, 'dot');
+  const call = () => store.finish(id, claim.claim_id, 'completed', 'Usable implementation', 'exact result', 'fixture-subject', null, 'dot');
   if (call()?.reason === 'sealed_patch_is_completed') call();
 }
 const setCheck = (file, state) => { const s = new Store(file); try {
@@ -60,11 +60,24 @@ test('a finished job reads as checking, and its completion is held, until its ow
     // Startup recovery settles a check it finds open; reopen it as a check still in flight.
     setCheck(file, 'open');
     assert.deepEqual(await statuses(), ['checking', 'checking']);
+    // Ordinary get (not peek) is still a status read here. The payload itself
+    // and the diagnostic line must not escape under the checking status.
+    const hidden=(await call(`/get?id=${id}`, 'GET', undefined, { 'x-owner-capability': owner })).body;
+    assert.equal(hidden.report,null);
+    assert.equal(Object.hasOwn(hidden,'test_summary'),false);
+    const db=new Store(file);
+    try { assert.deepEqual(db.consumptionFor(id),[]); } finally { db.db.close(); }
+
     const held = completion();
     assert.equal(held.events.some(e => e.kind === 'completed'), false, 'completion not readable while the check is open');
     assert.deepEqual(held.held, { reason: 'verification_pending' });
     setCheck(file, 'failed');
     assert.deepEqual(await statuses(), ['finished', 'finished']);
+    const returned=(await call(`/get?id=${id}&peek=1`, 'GET', undefined, { 'x-owner-capability': owner })).body;
+    assert.equal(returned.report.result,'exact result');
+    assert.equal(returned.report.outcome,'completed');
+    assert.match(returned.test_summary,/^Tests: not run \([a-z_]+\)\.$/);
+
     const settled = completion();
     assert.equal(settled.events.some(e => e.kind === 'completed'), true, 'the held completion is read once the check settles');
     assert.equal(settled.held, undefined);
