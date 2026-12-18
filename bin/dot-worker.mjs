@@ -392,7 +392,7 @@ function writeReceipt(id, token, body, delivery, review=false, background=false,
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   return receipt(id);
 }
-function operator() { const file=defaultPath(home,'.config/dot-bridge/operator.key'); const mode=fs.statSync(file).mode&0o777; if(mode!==0o600) throw new Error('operator key must be mode 0600'); return fs.readFileSync(file,'utf8').trim(); }
+function operator() { const file=defaultPath(home,'.config/dot-bridge/operator.key'); const mode=fs.statSync(file).mode&0o777; if(mode!==0o600) throw new Error('operator key must be mode 0600'); const value=fs.readFileSync(file,'utf8').trim(); if(!value) throw new Error(`operator key file is empty: ${file}`); return value; }
 // Only local operator reads can recover facade handles without copying its host's secret.
 // A saved receipt always keeps its own authority; this never applies to writes or waits.
 function getReadHeaders(id) {

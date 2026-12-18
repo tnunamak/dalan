@@ -27,6 +27,20 @@ const job = path.join(tmp, 'first-job.json');
 fs.writeFileSync(job, JSON.stringify({ schema_version: 1, request_id: 'req_errors_test_0001', brief: 'Report the exact phrase: hi.', inputs: [], expected_output: 'hi', execution_scope: 'read-only' }));
 const quote = value => `'${value}'`;
 
+test('a blank operator key is reported before trying the bridge',()=>{
+  const dir=path.join(realHome,'.config','dot-bridge');
+  fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  const file=path.join(dir,'operator.key');
+  fs.writeFileSync(file,' \n',{mode:0o600,flag:'wx'});
+  try {
+    const run=dalan(['grants']);
+    assert.equal(run.status,1,run.stderr);
+    assert.match(run.stderr,/operator key file is empty:/);
+    assert.ok(run.stderr.includes(file),run.stderr);
+    assert.doesNotMatch(run.stderr,/cannot reach the bridge/);
+  } finally { fs.rmSync(file,{force:true}); }
+});
+
 test('a stopped trial bridge is reported as not running, with the command that starts it', () => {
   for (const args of [['status'], ['submit', '--file', job, '--consumer', 'owner-digest']]) {
     const run = dalan(args);
