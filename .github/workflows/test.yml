@@ -41,6 +41,14 @@ jobs:
       - run: npm ci
       - run: node scripts/check-test-performance.mjs
       - run: node --test scripts/test-performance.test.mjs
+      - name: Short disposable requester acceptance
+        timeout-minutes: 3
+        env:
+          DALAN_CONSUMER: owner-digest
+          DALAN_HOST_CHECK_UNIT_SUFFIX: accept-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          node --import ./src/test-support/fixture-consumer-preload.mjs --test scripts/short-acceptance.test.mjs
+          node --import ./src/test-support/fixture-consumer-preload.mjs scripts/short-acceptance.mjs
 
   test-plan:
     name: Plan full test coverage

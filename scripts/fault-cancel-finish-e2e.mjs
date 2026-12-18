@@ -48,7 +48,9 @@ export async function harness(label,{legacyHome=false,isolatedServiceHome=false,
     "} else if(args.includes('send')) {let body='';process.stdin.on('data',b=>body+=b);process.stdin.on('end',()=>{fs.appendFileSync(file,JSON.stringify(body)+'\\n');console.log(JSON.stringify({ok:true,data:{sent:true}}));});}",
     "else {console.error('unexpected fake T3 call');process.exitCode=1;}"
   ].join('\n'),{mode:0o755});
-  const t3Fixture=await startT3ResultFixture({home,threadId:thread,fakeCommand:join(home,'bin/t3code')});
+  let t3Fixture;
+  try { t3Fixture=await startT3ResultFixture({home,threadId:thread,fakeCommand:join(home,'bin/t3code')}); }
+  catch(error) { await rm(home,{recursive:true,force:true}); throw error; }
   Object.assign(env,t3Fixture.env);
   let service,secret,port;
   const sockets=new Set();
