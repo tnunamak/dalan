@@ -16,6 +16,7 @@ import { HANDOFF_ACQUISITION_PREFIX, pausedClaimMessage, Store } from '../src/st
 import { pendingWaitGate } from '../src/pending-wait-gate.mjs';
 import { handoffSkipMarks } from '../src/handoff-skip.mjs';
 import { Workspace } from '../src/workspace.mjs';
+import { w1Live } from '../src/w1-chooser.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
@@ -527,7 +528,9 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
     for (let n = 0; n < 64; n++) {
       const id = `req_skip_${String(n).padStart(3, '0')}`;
       store.submit(assignment(id), { mode: 'none' }, null, 'owner');
-      (n % 2 ? excluded : lapsed).add(id);
+      // With W1 live a row this finish already tried stays an older queued head the chooser serves first, so a later row could
+      // not be claimed past it (allocation_order); only a lapsed row is outside the handoff's order. Every fixture row lapses.
+      (n % 2 && !w1Live() ? excluded : lapsed).add(id);
     }
     store.handoffLapsed = id => lapsed.has(id);
     const tail = 'req_tail_eligible';

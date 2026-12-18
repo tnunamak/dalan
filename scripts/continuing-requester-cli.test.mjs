@@ -20,6 +20,7 @@ import { harness } from './fault-cancel-finish-e2e.mjs';
 import { defaultPath, ownerReceiptFile } from '../src/paths.mjs';
 import { ownerToken } from '../src/owner-capability.mjs';
 import { decodeRequesterLocalContext } from '../src/requester-local-context.mjs';
+import { w1Live } from '../src/w1-chooser.mjs';
 
 test('selected local text through actual stdio and owner socket survives replay and follow-up', { timeout: 55_000 }, async()=>{
   const h=await harness('continuing-text',{legacyHome:true,isolatedServiceHome:true});
@@ -212,6 +213,9 @@ test('a linked follow-up carries its prior result on the bridge, before selected
     assert.equal(replay.structuredContent.duplicate,true,JSON.stringify(replay.structuredContent));
     assert.equal(replay.structuredContent.prior_result_carried,true);
     // A plain owner submit with follows (the CLI, ACP and A2A routes) is carried by the same admission step.
+    // With W1 live a claim by exact id waits behind older queued work of the same kind, and the follow-up above is still queued:
+    // finish it first so the plain job is the oldest (allocation_order otherwise).
+    if(w1Live()) await finish(follow,'Follow-up result.');
     const plain=h.fixture();
     plain.assignment.inputs=[];
     assert.equal((await h.admin('/submit',{owner_token:plain.owner,assignment:plain.assignment})).status,200);

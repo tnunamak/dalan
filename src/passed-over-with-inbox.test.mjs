@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
+import { w1Live } from './w1-chooser.mjs';
 import { parseWorkers } from './workers.mjs';
 
 // On a live bridge a requeued job sat first in the worker's list for 50 hours while the worker claimed newer jobs by
@@ -28,6 +29,9 @@ const poll=(store,ids)=>{
   store.recordListed(listed,store.laneState(subject,worker,8,8).free_lanes,worker,true);
   return listed;
 };
+// With W1 live a claim of later work by exact id is refused (allocation_order) while an older job of the same kind
+// waits, so it passes over nothing; the pass-over count below is the order-off behaviour it protects.
+const refusedOrder=(store,id)=>assert.throws(()=>store.claim(id,'dot',subject,8),e=>e.code==='allocation_order',`${id} waits for its turn`);
 const row=(store,id)=>store.db.prepare('SELECT status,passed_over,skipped_at FROM assignments WHERE request_id=?').get(id);
 
 test('exact-id claims of later work count against a requeued head even when the inbox fills the first page',t=>{
@@ -46,7 +50,12 @@ test('exact-id claims of later work count against a requeued head even when the 
     advance(MIN);
     const listed=poll(store,ready);
     assert.equal(listed[0].request_id,'xr-head','the poll shows the requeued head first');
-    store.claim(id,'dot',subject,8);
+    if(w1Live()) refusedOrder(store,id); else store.claim(id,'dot',subject,8);
+  }
+  if(w1Live()) {
+    assert.equal(row(store,'xr-head').passed_over,0,'W1 refuses the later claims, so nothing passes over the head');
+    assert.equal(row(store,'xr-head').skipped_at,null);
+    return;
   }
   const skipped=store.get('xr-head').skipped_by_worker;
   assert.equal(skipped?.passed_over,3,`three later claims pass over the head: ${JSON.stringify(row(store,'xr-head'))}`);
@@ -64,6 +73,11 @@ test('a claim far down a long queue still passes over everything ahead of it',t=
   for(const id of ids) { advance(MIN); submit(id); }
   const listed=poll(store,ids.slice(0,8));
   assert.equal(listed.length,50);
+  if(w1Live()) {
+    refusedOrder(store,ids[53]);
+    assert.equal(row(store,ids[0]).passed_over,0,'W1 refuses the claim, so the oldest queued job is not passed over');
+    return;
+  }
   store.claim(ids[53],'dot',subject,8);
   assert.equal(row(store,ids[0]).passed_over,1,'the oldest queued job was passed over');
   assert.equal(row(store,ids[52]).passed_over,0,'only jobs the worker had seen listed count');
