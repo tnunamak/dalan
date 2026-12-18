@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
+import { historyState } from './restore-witness.mjs';
 
 const TIMEOUT_MS = 120_000;
 
@@ -41,9 +42,25 @@ function runChild(node, args, timeout, dir) {
   });
 }
 
+// What the candidate's open of a database (its migrations and anything its Store writes when it opens) does to the rows the rollback guard
+// compares (M-506). `before` is historyState of the copy before the candidate opened it, `after` historyState of the same copy afterwards, taken
+// over before.fact_shape. rewritten_tables names every fact table whose rows the open changed, so a later rollback does not read those changes as
+// owner facts; history_changed says the version-1 history digest moved (a migration rewrote a value it covers), and counts_changed that the row
+// counts it keeps moved as well.
+export function migrationEffect(before, after) {
+  const rewritten_tables = Object.keys(before.fact_shape).filter(table => before.fact_tables[table] !== after.fact_tables[table]).sort();
+  const counts = state => Object.entries(state.high_water).filter(([, n]) => typeof n === 'number');
+  const counts_changed = counts(before).some(([table, n]) => after.high_water[table] !== n);
+  return { history_changed: before.history_digest !== after.history_digest, counts_changed, rewritten_tables };
+}
+
 // Offline migration rehearsal. Copies the live database with VACUUM INTO into a private folder under the home's update-backup/,
 // has the candidate package migrate and check that copy, then deletes it. The live database and its folder are only read.
-// Returns null when there is no database to rehearse on; otherwise { schema_from, schema_to, ok: true, migration_ms }, or throws.
+// Returns null when there is no database to rehearse on; otherwise { schema_from, schema_to, ok: true, migration_ms, migrated }, or throws.
+// `migrated` is the migrationEffect of the candidate's open on the copy, so a rollback can compare the live database with the saved copy taken
+// after the old service stopped without counting the migration's own rewrites as new owner facts (M-506). It is best effort: without it the
+// rollback keeps its version-1 decision. The copy itself is never the reference: it is taken before the drain and the stop, so the old service
+// may still commit rows after it.
 export async function rehearseMigration({ home, candidate, node = process.execPath, timeout = TIMEOUT_MS }) {
   const dataDir = defaultPath(home, '.local/share/dot-bridge');
   const live = path.join(dataDir, 'bridge.db');
@@ -67,13 +84,17 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
     }
     for (const sub of ['config', 'witness']) fs.mkdirSync(path.join(dir, sub), { mode: 0o700 });
     const schema_from = userVersion(copy);
+    let premigration;
+    try { premigration = historyState(copy); } catch { /* version-1 fallback */ }
     // The time the candidate took to open and migrate the copy: the switch gives the live start at least this long (MIGRATION_HEALTH_FACTOR).
     const started = performance.now();
     const out = JSON.parse(await runChild(node, [path.join(candidate, 'src/store.mjs'), copy, path.join(dir, 'config'), path.join(dir, 'witness')], timeout, dir));
     const migration_ms = Math.max(0, Math.round(performance.now() - started));
     if (out.integrity !== 'ok') throw new Error(`the migrated copy failed its integrity check (${String(out.integrity).slice(0, 200)})`);
     if (!Number.isInteger(out.schema_to)) throw new Error('the candidate did not report a schema version');
-    return { schema_from, schema_to: out.schema_to, ok: true, migration_ms };
+    let migrated;
+    try { if (premigration) migrated = migrationEffect(premigration, historyState(copy, { shape: premigration.fact_shape })); } catch { /* version-1 fallback */ }
+    return { schema_from, schema_to: out.schema_to, ok: true, migration_ms, ...(migrated ? { migrated } : {}) };
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 

@@ -7,6 +7,8 @@ import test, { after } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { updateService, recoverService, serviceStatus, snapshotMarker } from '../src/service-update.mjs';
 import { isServiceHomeEntry } from '../src/service.mjs';
+import { historyState } from '../src/restore-witness.mjs';
+import { migrationEffect } from '../src/service-update-rehearsal.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-rollback-rows-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -22,10 +24,12 @@ function seedDb(file) {
     CREATE TABLE reports(receipt_id TEXT PRIMARY KEY, request_id TEXT, outcome TEXT);
     INSERT INTO assignments VALUES('job-1','h1','2026-12-14T00:00:00Z',NULL);
     INSERT INTO claims VALUES('claim-1','job-1');
-    INSERT INTO reports VALUES('receipt-1','job-1','completed');`);
+    CREATE TABLE owner_decisions(decision_id TEXT PRIMARY KEY, subject TEXT, decision TEXT);
+    INSERT INTO reports VALUES('receipt-1','job-1','completed');
+    INSERT INTO owner_decisions VALUES('decision-1','relationship-1','granted');`);
   db.close();
 }
-function fixture(onCandidateRestart, { onRollbackStop, candidateDown = false } = {}) {
+function fixture(onCandidateRestart, { onRollbackStop, candidateDown = false, rehearseMigration } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(tmp, 'h-')));
   const config = path.join(home, '.config', 'dot-bridge'), unitDir = path.join(home, 'units');
   fs.mkdirSync(config, { recursive: true, mode: 0o700 }); fs.mkdirSync(unitDir, { recursive: true });
@@ -55,7 +59,7 @@ function fixture(onCandidateRestart, { onRollbackStop, candidateDown = false } =
     },
     probeCandidate: async (_h, _r, repo) => ({ version: JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version, catalogs }),
     // This fixture's candidate is a bare package with no Store; the rollback guard, not the migration rehearsal, is under test.
-    rehearseMigration: async () => null,
+    rehearseMigration: rehearseMigration ?? (async () => null),
     controlService: async (_r, action) => { actions.push(action); if (action === 'stop' && ++stops === 2) onRollbackStop?.(dbFile); if (action === 'restart' && ++restarts === 1) { onCandidateRestart?.(dbFile); throw new Error('candidate restart failed'); } },
     healthTimeoutMs: 200,
   };
@@ -293,4 +297,59 @@ test('a candidate that crashed before the check is started again, and a refusal 
   const base = h.seams.controlService;
   await assert.rejects(updateService({ home: h.home }, { ...h.seams, healthTimeoutMs: 100, controlService: async (r, action) => { if (h.actions.filter(a => a === 'stop').length >= 2 && action === 'restart') { h.actions.push('restart-failed'); throw new Error('cannot start'); } return base(r, action); }, probeService: async () => { if (h.actions.includes('restart-failed')) throw new Error('connection refused'); return h.seams.probeService(h.home, { repo: fs.realpathSync(path.join(h.home, 'current')) }); } }), /The service is not answering\. Start it again/);
   assert.equal(path.basename(path.dirname(path.dirname(path.dirname(fs.realpathSync(path.join(h.home, 'current')))))), '0.7.0');
+});
+
+// A rehearsal seam that reports the candidate's migration effect the way the real rehearsal does (M-506): historyState of a copy of the live
+// database before and after the candidate's migration (here, optionally rewriting an existing column value). `afterCopy` stands for the old
+// service committing a row after the rehearsal copy was taken and before it stopped: the saved copy, taken after the stop, holds that row.
+const rehearsalSeam = (rewrite, { afterCopy } = {}) => async ({ home }) => {
+  const live = path.join(home, '.local', 'share', 'dalan', 'bridge.db');
+  const copy = path.join(fs.mkdtempSync(path.join(tmp, 'rehearsal-')), 'bridge.db');
+  fs.copyFileSync(live, copy);
+  const before = historyState(copy);
+  if (rewrite) { const db = openDb(copy); try { rewrite(db); } finally { db.close(); } }
+  const migrated = migrationEffect(before, historyState(copy, { shape: before.fact_shape }));
+  afterCopy?.(live);
+  return { schema_from: 0, schema_to: 1, ok: true, migration_ms: 1, migrated };
+};
+const execOn = sql => file => { const db = openDb(file); try { db.exec(sql); } finally { db.close(); } };
+
+test('an owner decision committed after the snapshot refuses the rollback when the rehearsal reported its effect (M-506)', async () => {
+  const f = fixture(execOn("UPDATE owner_decisions SET decision='revoked' WHERE decision_id='decision-1'"), { rehearseMigration: rehearsalSeam() });
+  await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_past_new_commit: the update could not be undone/);
+  assert.equal(outcomeOf(f.home), 'rollback_past_new_commit');
+  const db = openDb(f.dbFile);
+  try { assert.equal(db.prepare("SELECT decision FROM owner_decisions WHERE decision_id='decision-1'").get().decision, 'revoked', 'the revocation is kept'); } finally { db.close(); }
+  assertForwardRepair(f);
+});
+
+test('a migration that rewrites an existing column value, with no new owner facts, still rolls back (M-506)', async () => {
+  const rewrite = execOn("UPDATE assignments SET payload_hash='h1-migrated' WHERE request_id='job-1'");
+  const f = fixture(rewrite, { rehearseMigration: rehearsalSeam(db => db.exec("UPDATE assignments SET payload_hash='h1-migrated' WHERE request_id='job-1'")) });
+  await assert.rejects(updateService({ home: f.home }, f.seams), /candidate restart failed/);
+  assert.equal(outcomeOf(f.home), 'rolled_back');
+  assert.deepEqual(rows(f.dbFile), ['job-1:h1'], 'the saved copy is restored');
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
+});
+
+test('a migration that rewrites one table still refuses a rollback over a new owner fact in another (M-506)', async () => {
+  const f = fixture(file => { execOn("UPDATE assignments SET payload_hash='h1-migrated' WHERE request_id='job-1'")(file); execOn("INSERT INTO owner_decisions VALUES('decision-2','relationship-2','granted')")(file); },
+    { rehearseMigration: rehearsalSeam(db => db.exec("UPDATE assignments SET payload_hash='h1-migrated' WHERE request_id='job-1'")) });
+  await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_past_new_commit/);
+  assert.equal(outcomeOf(f.home), 'rollback_past_new_commit');
+  assertForwardRepair(f);
+});
+
+test('a row the old service committed after the rehearsal copy and before it stopped does not refuse the rollback (M-506)', async () => {
+  const f = fixture(undefined, { rehearseMigration: rehearsalSeam(undefined, { afterCopy: execOn("INSERT INTO owner_decisions VALUES('decision-drain','relationship-3','granted')") }) });
+  await assert.rejects(updateService({ home: f.home }, f.seams), /candidate restart failed/);
+  assert.equal(outcomeOf(f.home), 'rolled_back', 'the saved copy, not the rehearsal copy, is the reference');
+  const db = openDb(f.dbFile);
+  try { assert.equal(db.prepare("SELECT COUNT(*) AS n FROM owner_decisions WHERE decision_id='decision-drain'").get().n, 1, 'the row the saved copy holds is back'); } finally { db.close(); }
+});
+
+test('with no rehearsal report the version-1 decision stands and never blocks a rollback (M-506)', async () => {
+  const f = fixture(execOn("INSERT INTO owner_decisions VALUES('decision-2','relationship-2','granted')"));
+  await assert.rejects(updateService({ home: f.home }, f.seams), /candidate restart failed/);
+  assert.equal(outcomeOf(f.home), 'rolled_back');
 });

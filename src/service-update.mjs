@@ -334,9 +334,16 @@ function readJournal(home) {
   if (path.resolve(realHome(path.dirname(tx.snapshot)), path.basename(tx.snapshot)) !== path.join(home, 'update-backup', 'snapshot')) fail('update transaction snapshot path is invalid');
   return { file, tx };
 }
-// Going back to the saved state must not drop jobs, claims or results the owner has committed since the snapshot (docs/design/target-architecture-v3.md,
-// `RollbackPastNewCommit`). The same history digest `dalan restore` uses decides it. When the live database cannot be
-// inspected, nothing proves what a rollback would discard.
+// Going back to the saved state must not drop jobs, claims, results or other owner facts committed since the snapshot (docs/design/target-architecture-v3.md,
+// `RollbackPastNewCommit`). The saved copy is taken after the old service stopped, so it is the reference. When the migration rehearsal reported what the
+// candidate's open does to a copy (M-506, rehearseMigration's `migrated`), the live database is compared with the saved copy over both digests `dalan restore`
+// uses: every table of the saved copy's fact_shape that the candidate's open did not rewrite must hold the same rows (fact_digest per table, over that
+// shape), and the version-1 history digest must match (or, when the migration rewrote a value it covers, the row counts it keeps). So an owner decision or a
+// revoked relationship committed during the health window refuses the rollback, while the migration's own rewrites do not. A table the open rewrites is
+// covered by the version-1 history only. With no such report (no rehearsal, or it could not be read) the version-1 history_digest decision stands, so a
+// missing rehearsal never blocks a rollback. When the live database cannot be inspected, nothing proves what a rollback would discard.
+const validMigrationEffect = m => !!m && typeof m === 'object' && typeof m.history_changed === 'boolean' && typeof m.counts_changed === 'boolean' &&
+  Array.isArray(m.rewritten_tables) && m.rewritten_tables.every(table => typeof table === 'string');
 // Reading the saved copy must leave the sealed snapshot as it was: SQLite opens a WAL-mode file, even read-only, by creating its -shm and
 // -wal files beside it, which the snapshot's integrity check then sees as changed contents. Remove only the sidecar files this read created.
 function savedHistoryState(saved) {
@@ -363,7 +370,19 @@ function refuseRollbackPastNewRows(home, tx) {
   let before = null;
   if (fs.existsSync(saved)) { try { before = savedHistoryState(saved); } catch { before = undefined; } }
   const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
-  if (before && before.history_digest === now.history_digest) return;
+  if (before) {
+    const effect = validMigrationEffect(tx.migration_effect) ? tx.migration_effect : null;
+    if (!effect) { if (before.history_digest === now.history_digest) return; } // no rehearsal report: the version-1 decision
+    else {
+      let shaped;
+      try { shaped = historyState(live, { shape: before.fact_shape }); } catch { throw cannotVerify(); }
+      const rewritten = new Set(effect.rewritten_tables);
+      const sameCounts = Object.entries(before.high_water).every(([table, n]) => typeof n !== 'number' || now.high_water[table] === n);
+      const sameHistory = effect.history_changed ? effect.counts_changed || sameCounts : before.history_digest === now.history_digest;
+      const sameFacts = Object.keys(before.fact_shape).every(table => rewritten.has(table) || shaped.fact_tables[table] === before.fact_tables[table]);
+      if (sameHistory && sameFacts) return;
+    }
+  }
   if (before === null && rows(now) === 0) return;
   throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}. The earlier release cannot take over newer data, so going on means fixing forward: run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\`, where OUT is a new file path outside the bridge data folder. Your current data is ${live}.`), { code: 'rollback_past_new_commit' });
 }
@@ -737,7 +756,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
     const txDir = path.join(home, 'update-backup'); privateDir(txDir);
-    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity };
+    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, ...(validMigrationEffect(rehearsal?.migrated) ? { migration_effect: rehearsal.migrated } : {}) };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
     let stopRequested=false, drain, carried;
@@ -792,7 +811,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
         throw error;
       }
       tx.phase = 'committed';
-      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: rehearsal } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
+      const { migrated: _migrated, ...publicRehearsal } = rehearsal ?? {};
+      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: publicRehearsal } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
       const cleanupWarnings = [];
       clearFailedReleaseMarker(home, cleanupWarnings);
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
