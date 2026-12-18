@@ -126,6 +126,13 @@ const tailText = (file, lines, secrets, lookahead = 0) => {
   } finally { fs.closeSync(fd); }
 };
 
+// Worker claim replies and worker Get can name attached tools before list_tools.
+export function noteAttachedClaimTools(store,response,{worker,subject,connectionId=null,names}) {
+  return store.markClaimToolExposure({requestId:response.request_id,claimId:response.claim_id??response.claim?.claim_id,
+    epoch:response.epoch??response.claim?.epoch,worker,subject,connectionId},
+    response.claim_id?'attached_tools_grant':'attached_tools_get',names);
+}
+
 export function createLentTools({ store, lent, environments, source, claimSource, now = () => Date.now(), log = () => {} }) {
   const db = store.db;
   // Fail closed: if the environment cannot be read, its secrets cannot be masked, so nothing is returned.
@@ -435,7 +442,10 @@ export function createLentTools({ store, lent, environments, source, claimSource
       }
       const argv = config.argv.map(item => typeof item === 'string' ? item : item.param !== undefined ? toArg(args[item.param] ?? '') : item);
       const row2 = db.prepare('SELECT schema_hash FROM registered_tools WHERE name=?').get(tool);
-      const started = lent.start({ worker, requestId, claim: holds, tool, schemaHash: row2.schema_hash, key: idempotencyKey, argsDigest: sha256(JSON.stringify(args)), argv, envName: config.environment ?? 'default',
+      const current = claimed();
+      store.markClaimToolExposure({requestId,claimId:current.claim_id,epoch:current.epoch,worker,
+        subject:context?.subject??current.subject,connectionId:context?.builtin?(context.connection_id??''):null},'lent_command_dispatch',[tool]);
+      const started = lent.start({ worker, requestId, claim: current, tool, schemaHash: row2.schema_hash, key: idempotencyKey, argsDigest: sha256(JSON.stringify(args)), argv, envName: config.environment ?? 'default',
         resources: config.resources ?? [], wallMs: config.wall_ms, sources, sourceFacts: facts,
         stillCurrent: () => { try { const now2 = store.get(requestId); return now2.status === 'claimed' && !now2.cancelled_at && now2.claim?.claim_id === holds?.claim_id && now2.claim?.epoch === holds?.epoch && leaseLive(holds.claim_id); } catch { return false; } } });
       return { run_id: started.run_id, state: started.state, follow_with: 'run_follow', ...(started.replayed ? { replayed: true } : {}) };

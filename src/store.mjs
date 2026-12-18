@@ -4153,32 +4153,51 @@ export class Store {
     let kind=null; try { kind=JSON.parse(row?.handler??'null')?.kind; } catch {}
     return typeof kind==='string'?kind:null;
   }
-  markWorkerExposure(worker,edge) {
-    // The mark keeps each tool's handler kind as it was when marked, in the same JSON as the tool names (no schema change), so a
-    // marked command tool the owner later removes can still be recognised as one by the host stop observer. A name seen with two
-    // different kinds is recorded as 'mixed', which no observer accepts. A tool whose kind cannot be read records none (unknown).
-    const merge=(had,tools)=>{
-      const kinds={...(had?.basis.kinds??{})}; let changed=false;
-      for(const name of tools) {
-        const live=this.registeredToolKind(name); if(live===null) continue;
-        if(kinds[name]===undefined) { kinds[name]=live; changed=true; }
-        else if(kinds[name]!==live&&kinds[name]!=='mixed') { kinds[name]='mixed'; changed=true; }
+  claimToolExposureUpdate(claim, tools) {
+    const had=this.exposureMark(claim),kinds={...(had?.basis.kinds??{})};
+    const union=[...new Set([...(had?.basis.tools??[]),...tools])].sort();
+    let changed=false;
+    for(const name of tools) {
+      const live=this.registeredToolKind(name); if(live===null) continue;
+      if(kinds[name]===undefined) { kinds[name]=live; changed=true; }
+      else if(kinds[name]!==live&&kinds[name]!=='mixed') { kinds[name]='mixed'; changed=true; }
+    }
+    return !tools.length||had&&union.length===had.basis.tools.length&&!changed?null:{claim,had,union,kinds};
+  }
+  writeClaimToolExposure({claim,had,union,kinds},edge) {
+    this.db.prepare(`UPDATE claims SET effect_exposed_at=?,effect_exposed_basis=?
+      WHERE request_id=? AND claim_id=? AND epoch=? AND state='active'`)
+      .run(had?.at??this.stamp(),JSON.stringify({edge:had?.basis.edge??edge,tools:union,kinds}),claim.request_id,claim.claim_id,claim.epoch);
+  }
+  // Only use this at an existing, authorized disclosure or dispatch. It
+  // records authority for one current epoch and cannot create or renew it.
+  markClaimToolExposure({requestId,claimId,epoch,worker,subject,connectionId=null},edge,names) {
+    if(!claimId||!Number.isSafeInteger(epoch)||!names.length) return false;
+    const pending=()=>{
+      const c=this.liveHeldClaim(requestId,claimId,subject,worker);
+      if(c?.epoch!==epoch||this.db.prepare("SELECT status FROM assignments WHERE request_id=?").get(requestId)?.status!=='claimed') return null;
+      if(c.connection_id!==null||connectionId!==null||typeof this.connectionIsLive==='function') {
+        if(!connectionId||c.connection_id!==connectionId||this.connectionIsLive?.(connectionId)!==true) return null;
       }
-      return {kinds,changed};
+      const tools=this.outsideEffectTools(c).filter(name=>names.includes(name));
+      return this.claimToolExposureUpdate(c,tools);
     };
-    // Read first, so a worker with nothing to mark (the usual case) never takes the write lock on a tool call.
-    const pending=()=>this.db.prepare("SELECT * FROM claims WHERE worker=? AND state='active'").all(worker).flatMap(claim=>{
-      const tools=this.outsideEffectTools(claim);
-      if(!tools.length) return [];
-      const had=this.exposureMark(claim),union=[...new Set([...(had?.basis.tools??[]),...tools])].sort(),{kinds,changed}=merge(had,tools);
-      return had&&union.length===had.basis.tools.length&&!changed?[]:[{claim,had,union,kinds}];
+    if(!pending()) return false;
+    return this.inTransaction(()=>{
+      const update=pending();
+      if(!update) return false;
+      this.writeClaimToolExposure(update,edge);
+      return true;
     });
+  }
+  markWorkerExposure(worker,edge) {
+    // Read first, so a worker with nothing to mark (the usual case) never takes the write lock on a tool call.
+    const pending=()=>this.db.prepare("SELECT * FROM claims WHERE worker=? AND state='active'").all(worker)
+      .map(claim=>this.claimToolExposureUpdate(claim,this.outsideEffectTools(claim))).filter(Boolean);
     if(!pending().length) return 0;
     return this.transaction(()=>{
-      const rows=pending(),at=this.stamp();
-      for(const {claim,had,union,kinds} of rows)
-        this.db.prepare('UPDATE claims SET effect_exposed_at=?,effect_exposed_basis=? WHERE request_id=? AND claim_id=?')
-          .run(had?.at??at,JSON.stringify({edge:had?.basis.edge??edge,tools:union,kinds}),claim.request_id,claim.claim_id);
+      const rows=pending();
+      for(const row of rows) this.writeClaimToolExposure(row,edge);
       return rows.length;
     });
   }

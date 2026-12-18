@@ -143,3 +143,21 @@ test('M-319: the hold remedy says revocation frees the lane only when the epoch 
   const remedy = s.get('remedy').claim.stop_unproved.remedy;
   assert.match(remedy, /only when the epoch was never exposed/);
 });
+
+test('a granted tool named in a claim reply is remembered on that epoch only', () => {
+  const { s, clock } = fixture();
+  submit(s, 'named-tool'); submit(s, 'ordinary');
+  const grant=claim(s, 'named-tool', 'acq-1');
+  claim(s, 'ordinary', 'acq-2');
+  grantTool(s, 'fixture_named_tool');
+  assert.equal(s.markClaimToolExposure({requestId:'named-tool',claimId:grant.claim_id,epoch:grant.epoch,
+    worker:'dot',subject:'local-principal'},'attached_tools_grant',['fixture_named_tool']),true);
+  assert.equal(row(s, 'ordinary').effect_exposed_at, null);
+  revoke(s, 'fixture_named_tool');
+  clock.now += HOUR + MIN;
+  const sweep=s.sweepStaleLeases();
+  assert.deepEqual([...sweep],['ordinary']);
+  assert.deepEqual(sweep.held,['named-tool']);
+  assert.match(hold(s,'named-tool').fence_refused,/^exposed_unproven: attached_tools_grant/);
+  s.db.close();
+});
