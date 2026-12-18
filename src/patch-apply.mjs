@@ -1003,7 +1003,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
           else {
             // R-001: a base change is only a base change when no earlier intent is on this base and commit: a link made after a base change
             // (gen 1 on A, gen 2 on B) must still meet a later different commit on B as a second branch on one base.
-            const first=earlier[0], from=newOperation?earlier.at(-1):first;
+            const from=earlier.at(-1);
             const sameBase=earlier.some(op=>op.intent_fields[6]==='refs/heads/'+targetBase&&op.intent_fields[7]===baseSha);
             const reason=newOperation?'owner_new_target':!sameBase?'owner_base':narrowing?'owner_narrowed':null;
             if(!reason) differs=earlier.findLast(op=>op.intent_fields[6]==='refs/heads/'+targetBase&&op.intent_fields[7]===baseSha).generation;
