@@ -42,6 +42,8 @@ export const W1_PROTECTED_WRITES=[
     writers:['w1_service_sequence_enqueue / w1_service_sequence_requeue triggers','w1TakeoverGateInTransaction (tail)','PullQueue acquire (admission sequence)','migrateW1Chooser legacy backfill']},
   {table:'w1_config_generations / w1_config_effect_edges',guard:'pool_config',rules:'exact trusted normalized snapshot and prior digest; append-only history; effects link to a witnessed generation',
     writers:['bindW1StartupConfig','publicationGuidanceOptions','stampExposureInTransaction','markWorkerExposure']},
+  {table:'w1_exchange_run_starts',guard:'not_guarded',rules:'one row per hosted acquisition key, written in the same transaction as its hosted_run_caps row and deleted with it (foreign key cascade). It only names the exchange a run cap was issued under, so a replay finds the same exchange; it grants no seat, and the seat is in w1_exchanges, which is witnessed. A forged or missing row can make a replay refuse, never admit work',
+    writers:['the hosted run cap write that stores run_cap_exchange (store.mjs)']},
   {table:'w1_store_witness_log',guard:'store_witness',rules:'append-only; written by the triggers above',writers:['the triggers above']},
 ];
 // Existing effective-file inputs; the running server records only the projections it actually uses.
