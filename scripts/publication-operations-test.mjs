@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {fixtureMaterialize,fixturePublicationLedger} from './lib/w4-publication-fixture.mjs';
 // The W3 publication ledger (v3 W3.3/W3.4): one durable record per publication, called from the one publication path.
 // Real bridge Store in a private TMPDIR, real local git with a bare remote standing in for GitHub, and a stub gh that records its calls.
 // One named test per row: W3-15, W3-31, W3-32, W3-36, W3-40, W3-43, W3-44, W3-45, W3-48.
@@ -70,7 +71,7 @@ function fixture(root) {
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
-  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, routeQualified: () => true, ...extra });
+  const publish = (row, extra = {}) => fixtureMaterialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, routeQualified: () => true, ...extra }, patch);
   return { root, bare, work, trace, base, patch, makeRow, calls, pushes, creates, publish, grantFile,
     remoteBranches: () => gitIn(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan').split('\n').filter(Boolean) };
 }
@@ -88,7 +89,7 @@ function ledgerOver(store, { trace, hooks = {}, before = {} } = {}) {
     observe: call('observe', p => store.publication.observe(p)), complete: call('complete', p => store.publication.complete(p)),
     check: call('check', p => store.publication.check(p)), peek: call('peek', p => store.publication.peek(p)) };
 }
-const openStore = (dir, clock) => new Store(path.join(dir, 'bridge.db'), { now: () => clock.t });
+const openStore = (dir, clock) => fixturePublicationLedger(new Store(path.join(dir, 'bridge.db'), { now: () => clock.t }),REPO);
 const tmp = name => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name)));
 const payload = id => ({ schema_version: 1, request_id: id, brief: 'Synthetic case', inputs: [], execution_scope: 'read-only', expected_output: 'text' });
 const sha = n => String(n).repeat(40).slice(0, 40);
@@ -99,10 +100,10 @@ const reserveBranch = (store, id, extra) => store.publication.reserve({ stage: '
 if (childRoot) {
   // Child: publish through the shared Store file and die between the push and its settle (the reply to the push is never recorded).
   const spec = JSON.parse(fs.readFileSync(path.join(childRoot, 'child.json'), 'utf8'));
-  const store = new Store(path.join(childRoot, 'bridge.db'));
+  const store = fixturePublicationLedger(new Store(path.join(childRoot, 'bridge.db')),REPO);
   const ledger = ledgerOver(store, { trace: spec.trace, before: { settle: () => process.kill(process.pid, 'SIGKILL') } });
-  await materialize({ id: spec.row.request_id, got: spec.row, dir: spec.work, grantFile: spec.grantFile, download: async () => Buffer.from(spec.patch, 'base64'),
-    recheck: async () => spec.row, routeQualified: () => true, ledger });
+  await fixtureMaterialize({ id: spec.row.request_id, got: spec.row, dir: spec.work, grantFile: spec.grantFile, download: async () => Buffer.from(spec.patch, 'base64'),
+    recheck: async () => spec.row, routeQualified: () => true, ledger }, Buffer.from(spec.patch,'base64'));
   process.exit(0);
 }
 
@@ -1322,5 +1323,5 @@ test('R-205 --new-operation is never silently ignored: any outcome that started 
 
 test('R-006 a removed base-fetch option is refused, never silently ignored', async () => {
   for (const option of [{ fetchBase: false }, { fetchBase: true }, { quietFetch: true }])
-    await assert.rejects(materialize({ id: 'job_1', got: { request_id: 'job_1' }, ...option }), /fetchBase and quietFetch are no longer options/, JSON.stringify(option));
+    await assert.rejects(fixtureMaterialize({ id: 'job_1', got: { request_id: 'job_1' }, ...option }), /fetchBase and quietFetch are no longer options/, JSON.stringify(option));
 });

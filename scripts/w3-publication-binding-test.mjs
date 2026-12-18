@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {fixtureMaterialize,fixturePublicationLedger} from './lib/w4-publication-fixture.mjs';
 // W3-06, W3-22, W3-10, W3-29, W3-38: the owner grant carries a policy revision that is recorded and held while Dalan publishes; every valid
 // grant is refused by the pre-0.9.83 reader; the ledger keeps one immutable binding record per publication; a pull request is adopted
 // only by the principal stored with it. Offline: a local bare repository stands in for GitHub, a fake gh records every call, and the
@@ -79,8 +80,8 @@ function fixture(root) {
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
   const remoteBranches = () => gitIn(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan');
-  const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
-    recheck: async () => { steps[n++]?.(); return row; }, routeQualified: () => true, ...extra }); };
+  const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return fixtureMaterialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
+    recheck: async () => { steps[n++]?.(); return row; }, routeQualified: () => true, ...extra }, patch); };
   const writes = async (label, fn) => {
     const pushed = pushes(), made = creates(), branches = remoteBranches();
     const error = await fn().then(() => assert.fail(label + ': should have been refused'), e => e);
@@ -93,7 +94,7 @@ function fixture(root) {
 const ledgerOver = store => { const call = fn => async payload => JSON.parse(JSON.stringify(fn(payload)));
   return Object.fromEntries(Object.entries(store.publication).filter(([, fn]) => typeof fn === 'function').map(([name, fn]) => [name, call(fn)])); };
 const withFixture = (name, fn) => test(name, async () => {
-  const root = tmp('w3-binding-'), store = new Store(path.join(root, 'bridge.db'));
+  const root = tmp('w3-binding-'), store = fixturePublicationLedger(new Store(path.join(root, 'bridge.db')),REPO);
   try { await fn({ ...fixture(root), store, ledger: ledgerOver(store), root }); }
   finally { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });

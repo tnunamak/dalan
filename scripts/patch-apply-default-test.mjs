@@ -88,9 +88,9 @@ test('materialize rejects invalid or oversized sealed lengths before fixture I/O
   const from = source.indexOf('export async function materialize('), end = source.indexOf('  const temp=fs.realpathSync', from);
   assert.ok(from >= 0 && end > from);
   const preflight = new Function('readMaterializeGrant', 'materializeDecision', 'publicationBudget',
-    'MAX_MATERIALIZE_PATCH_BYTES', 'draftRouteQualified', 'publicationRouteQualified',
+    'MAX_MATERIALIZE_PATCH_BYTES', 'draftRouteQualified', 'publicationRouteQualified','publicationBase',
     source.slice(from, end).replace('export ', '') + 'return budget; } return materialize;')(
-    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024, () => true, () => ({qualified: true, fenced: true}),
+    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024, () => true, () => ({qualified: true, fenced: true}),publicationBase,
   );
   const row = size => ({request_id: 'fixture', status: 'finished',
     report: {workspace_evidence: {patch_artifact: {artifact_id: 'fixture', size, sha256: 'a'.repeat(64)}}},
@@ -178,7 +178,8 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}), 'refused_before_write',
     () => ({ dir: '/fixture-publisher', covers: () => true }),
-    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, publicationBase, checkReceiptProblem, w4DisclosureGate,
+    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, publicationBase, checkReceiptProblem, (_got,{destinations})=>destinations.every(repo=>typeof repo==='string')?
+      {label:'exact inert fixture class'}:{refusal:'w4_class_missing'},
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({
@@ -551,7 +552,8 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     (error, refusal) => Object.assign(error, { outcome: 'refused_before_write', refusal, patch_available: true }),
     readPublicationTarget, judgeTarget,
     (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code, outcome: 'refused_before_write', refusal: code, patch_available: true }),
-    publisherCommitIdentity, w4DisclosureGate,
+    publisherCommitIdentity, (_got,{inputRepo,destinations})=>destinations.every(repo=>repo===inputRepo)?
+      {label:'exact inert fixture class'}:{refusal:'w4_class_missing'},
   );
   const run = () => producer({
     publisher: { dir: '/fixture-publisher', covers: () => true, attestation: { principal: 'fixture' } }, dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,

@@ -287,5 +287,5 @@ export function bindFinishMaterialization(prepared, {requestId, claimId, epoch, 
     (c.execution_input_sha256!=null&&!sha256(c.execution_input_sha256))||
     typeof c.materialized_path!=='string'||!path.isAbsolute(c.materialized_path))
     return {report_id:prepared.report_id,candidate:{state:'none',reason:'candidate_changed'}};
-  return {report_id:prepared.report_id,candidate:{state:'materialized',...c,artifact_id:sealedPatch.artifact_id}};
+  return {report_id:prepared.report_id,candidate:{state:'materialized',...c,epoch,artifact_id:sealedPatch.artifact_id}};
 }

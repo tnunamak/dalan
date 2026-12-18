@@ -1,8 +1,9 @@
 #!/usr/bin/env node
+import {fixtureMaterialize} from './lib/w4-publication-fixture.mjs';
 // D10: publication needs the work's own current grant, not only the owner's install file. Offline: a local bare remote
 // stands in for GitHub and a fake gh records every call, so "no effect" means zero push and zero PR calls.
 import assert from 'node:assert/strict';
-import { buildResultText, materializeBuildResult } from '../src/acp-bridge.mjs';
+import { buildResultText, materializeBuildResult as defaultMaterializeBuildResult } from '../src/acp-bridge.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,8 @@ import { materialize } from '../src/patch-apply.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { testLedger } from './lib/test-ledger.mjs';
 import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
+const materializeBuildResult=(row,text,patch,proseCheck,options)=>defaultMaterializeBuildResult(row,text,patch,proseCheck,options,
+  {materializeResult:args=>fixtureMaterialize(args,patch)});
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'publication-grant-')));
 const saved = { ...process.env };
 const remote = 'https://github.com/example-owner/example-repo.git';
@@ -77,7 +80,7 @@ try {
     report: { delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } }, ...over });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).length : 0;
   const pushes = () => calls(/^\["git".*"push"/), drafts = () => calls(/^\["gh","pr","create"/);
-  const publish = (row, recheck = async () => row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile: installFile, download: async () => patch, recheck, ledger: testLedger(), ...extra });
+  const publish = (row, recheck = async () => row, extra = {}) => fixtureMaterialize({ id: row.request_id, got: row, dir: work, grantFile: installFile, download: async () => patch, recheck, ledger: testLedger(), ...extra }, patch);
   const nothing = async (row, reason, label) => {
     const before = [pushes(), drafts()], result = await publish(row);
     assert.equal(result.published, false, label); assert.equal(result.reason, reason, label);

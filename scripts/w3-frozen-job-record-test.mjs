@@ -7,9 +7,12 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
-import { materialize } from '../src/patch-apply.mjs';
+import { checkReceiptProblem, materialize, w4DisclosureGate } from '../src/patch-apply.mjs';
 import { pinRepositoryInputs } from '../src/requester-defaults.mjs';
 import { reasonsFromError } from '../src/work-order.mjs';
+import { publicationBase } from '../src/publication-binding.mjs';
+import { encodePreparedCommit, verifiedPreparedObject } from '../src/publication-prepare.mjs';
+import { createPublicationOperations } from '../src/publication-operations.mjs';
 import { installFixturePublisher } from './lib/publisher-fixture.mjs';
 
 const REPO = 'example-owner/example-repo', BASE = 'a'.repeat(40), subject = 'fixture-subject', worker = 'dot';
@@ -140,4 +143,99 @@ test('W3-11 the requester tools keep the branch they resolved to a commit', asyn
   assert.deepEqual(await pinned([{ repo: REPO }]), [{ github_repo: REPO, base_sha: 'b'.repeat(40) }], 'the default branch is named by nobody');
   assert.deepEqual(await pinned([{ github_repo: REPO, base_sha: '#12' }]), [{ github_repo: REPO, base_sha: 'c'.repeat(40) }], 'a pull request is not a branch to publish to');
   assert.equal((await pinned([{ github_repo: REPO, base_sha: 'v3-all', base_ref: 'other' }]))[0].base_ref, 'other', 'an explicit base_ref is kept as sent');
+});
+
+test('missing W4 publication authority cannot mint a Store dispatch even for the original repository',t=>{
+  const {store}=fixture(t), id='source_guard_missing_w4';
+  finished(store,job(id,{publication:'branch'},{base_ref:'main'}));
+  const fields=['example-owner','github.com','example-owner','example-repo','example-owner','example-repo',
+    'refs/heads/main',BASE,id,1,'b'.repeat(40)];
+  const result=store.publication.reserve({request_id:id,stage:'branch',repo:REPO,fields});
+  assert.equal(result.code,'w4_class_missing');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM publication_operations WHERE request_id=?').get(id).n,0);
+  assert.equal(store.get(id).report.outcome,'completed','the original result remains recorded');
+});
+
+test('the source record is sealed inside Store admission, separate from publication authorization',t=>{
+  const {store}=fixture(t), id='source_guard_exact_admission';
+  submit(store,job(id,{publication:'branch'},{base_ref:'release'}));
+  const row=store.db.prepare('SELECT fields FROM frozen_publication WHERE request_id=?').get(id);
+  const source=JSON.parse(row.fields).source;
+  assert.equal(source.work_id,id);
+  assert.equal(source.owner_hash,createHash('sha256').update('fixture-owner').digest('hex'));
+  assert.deepEqual(source.repository,{name:REPO,oid:BASE});
+  assert.equal(source.execution,'host');
+  assert.equal(source.delivery_mode,'none');
+  assert.equal(source.disclosure,'not_qualified');
+  assert.throws(()=>store.db.prepare("UPDATE frozen_publication SET fields='{}' WHERE request_id=?").run(id),/frozen_publication_immutable/);
+});
+
+test('the guarded Store preserves an earlier inert reservation for reconciliation but cannot send it',t=>{
+  const {store}=fixture(t), id='source_guard_prior';
+  finished(store,job(id,{publication:'branch'},{base_ref:'main'}));
+  // Represents a row written by the old binary, without using any external operation.
+  const old=createPublicationOperations({db:store.db,clock:()=>store.nowMs(),transaction:fn=>store.inTransaction(fn)});
+  const fields=['example-owner','github.com','example-owner','example-repo','example-owner','example-repo',
+    'refs/heads/main',BASE,id,1,'b'.repeat(40)];
+  const before=old.reserve({request_id:id,stage:'branch',repo:REPO,fields});
+  assert.equal(before.ok,true);
+  const op_id=before.op.op_id;
+  assert.equal(store.publication.check({op_id,claim:before.claim,epoch:before.epoch}).code,'w4_class_missing');
+  assert.deepEqual(store.publication.peek({op_id}).op,before.op,'the old claim remains visible and is not rewritten');
+});
+
+test('candidate proof requires the exact artifact, immutable execution input, tree and owner check',()=>{
+  const id='fixture-exact-proof', artifact='artifact-fixture', sha256='b'.repeat(64), tree='c'.repeat(64), input='d'.repeat(64);
+  const plan={id:'fixture-plan',version:1,checks:['unit']};
+  const candidate={state:'materialized',epoch:1,request_id:id,report_id:'fixture-report',base_sha:BASE,patch_sha256:sha256,
+    artifact_id:artifact,git_tree:'1'.repeat(40),tree_digest:tree,execution_input_sha256:input};
+  const result={candidate,requirements:{plan,acceptance:[]},verification:{plan,checks:[{state:'passed',check_id:'unit',
+    check_run_id:'fixture-run',issuer:{kind:'owner_host_check'}}]},receipts:{e5_check_runs:[{request_id:id,report_id:candidate.report_id,
+    check_id:'unit',run_id:'fixture-run',plan_id:plan.id,plan_version:plan.version,candidate_tree_digest:tree,candidate_epoch:1,start_tree_digest:tree,end_tree_digest:tree,
+    execution_input_sha256:input,immutable_input_snapshot:'verified',state:'passed',exit_code:0}]}};
+  const got={report:{receipt_id:candidate.report_id,workspace_evidence:{patch_artifact:{artifact_id:artifact}},delegated_result:result}};
+  const ok=v=>checkReceiptProblem(v,{id,sha256,baseSha:BASE});
+  assert.equal(ok(got),null);
+  for(const changed of [
+    v=>v.candidate.artifact_id='different-artifact',
+    v=>v.candidate.epoch=2,
+    v=>v.verification.checks[0].issuer.kind='worker_reported',
+    v=>v.requirements.plan.min_evidence={unit:'observed_cases'},
+    v=>v.receipts.e5_check_runs[0].start_tree_digest='a'.repeat(64),
+    v=>v.receipts.e5_check_runs[0].execution_input_sha256='a'.repeat(64),
+    v=>v.receipts.e5_check_runs.push(v.receipts.e5_check_runs[0]),
+  ]){
+    const copy=structuredClone(got); changed(copy.report.delegated_result);
+    assert.equal(ok(copy),'check_receipt_absent');
+  }
+});
+
+test('explicit or frozen branches only; a current default, symbolic ref or worker disclosure cannot grant publication',()=>{
+  assert.equal(publicationBase({defaultPrBase:'release'}),null);
+  assert.equal(publicationBase({prBase:'HEAD',frozen:{owner_pr_base:'head'}}),null);
+  assert.equal(publicationBase({frozen:{owner_pr_base:'release'}}),'release');
+  assert.equal(publicationBase({prBase:'picked',frozen:{pr_base:'release'}}),'picked');
+  const got={request_id:'fixture-inert-class',assignment:{inputs:[{github_repo:REPO,base_sha:BASE}],execution_scope:'implementation'},
+    delivery_mode:'none',report:{receipt_id:'fixture-report',delegated_result:{disclosure:{approved:true},requirements:{publication:'branch'}}}};
+  const input={inputRepo:REPO,destinations:[REPO]};
+  assert.deepEqual(w4DisclosureGate(got,input),{refusal:'w4_class_missing'});
+  const proof=Object.freeze({work:'fixture-inert-class',repo:REPO,source:BASE,report:'fixture-report',execution:'implementation',
+    delivery:'none',relationship:null,scope_sha256:createHash('sha256').update(JSON.stringify([[],[],null])).digest('hex'),
+    operation:'branch',execution_qualified:true,delivery_qualified:true,publication_qualified:true});
+  assert.deepEqual(w4DisclosureGate(got,{...input,verify:()=>proof}),{label:'exact W4 class verified'});
+  for(const change of [{work:'other-work'},{delivery:'other-surface'},{operation:'draft'},{publication_qualified:false}])
+    assert.deepEqual(w4DisclosureGate(got,{...input,verify:()=>({...proof,...change})}),{refusal:'w4_class_missing'});
+  assert.deepEqual(w4DisclosureGate(got,{...input,destinations:[REPO,'fixture/foreign'],verify:()=>proof}),{refusal:'w4_class_missing'});
+});
+
+test('stored reconstruction witness must match the exact prepared unsigned Git bytes, tree and parent',()=>{
+  const tree='d'.repeat(40), actor={name:'Fixture author',email:'fixture@example.invalid'};
+  const object={parent_oid:BASE,tree_oid:tree,author:actor,committer:{name:'Fixture committer',email:'owner@example.invalid'},
+    unix_seconds:50,zone:'+0000',message:'An inert fixture\n',signature:null};
+  const commit=encodePreparedCommit(object);
+  const witness={oid:commit.oid,tree_oid:tree,parent_oid:BASE,bytes_base64:commit.bytes_base64,sha256:commit.content_sha256};
+  assert.equal(verifiedPreparedObject(witness,{head:commit.oid,parent:BASE,tree}),true);
+  assert.equal(verifiedPreparedObject(witness,{head:commit.oid,parent:'e'.repeat(40),tree}),false);
+  assert.equal(verifiedPreparedObject({...witness,tree_oid:'e'.repeat(40)},{head:commit.oid,parent:BASE}),false);
+  assert.equal(verifiedPreparedObject({...witness,bytes_base64:Buffer.from('different bytes').toString('base64')},{head:commit.oid,parent:BASE}),false);
 });

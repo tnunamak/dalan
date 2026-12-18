@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {fixtureMaterialize} from './lib/w4-publication-fixture.mjs';
 // Every refusal before a publication write names its cause, writes nothing, and keeps the patch (v3:469, v3:491).
 // Offline: a local bare repository stands in for GitHub (a git wrapper maps the GitHub push URL to it) and a fake gh records every call.
 import assert from 'node:assert/strict';
@@ -66,7 +67,7 @@ import { testLedger } from './lib/test-ledger.mjs';
   assert.equal(Object.hasOwn(freezePublication(job({ publication: 'patch_only' }), { ownerPrBase: 'release' }), 'owner_pr_base'), false);
   assert.equal(Object.hasOwn(freezePublication({ ...job({ publication: 'branch' }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }, { ownerPrBase: 'release' }), 'owner_pr_base'), false, 'a requester-named base needs no owner binding');
   assert.equal(publicationBase({ frozen: { pr_base: 'main', owner_pr_base: 'release' } }), 'main');
-  assert.equal(publicationBase({ frozen: null, defaultPrBase: 'main' }), 'main', 'a job admitted before the freeze keeps reading the steward');
+  assert.equal(publicationBase({ frozen: null, defaultPrBase: 'main' }), null, 'a job without an immutable binding cannot borrow the current steward branch');
   for (const extra of [{ publication: 'patch_only' }, {}]) assert.equal(requirePublicationTarget(job(extra)), undefined);
   // R-027: a plan_unavailable marker is shown with its reason, as a record or as the reader's separate reason; a plan is unchanged.
   assert.deepEqual(publicFrozenRequirements({ repo, plan_unavailable: 'owner_plan_invalid' }), { plan_unavailable: 'owner_plan_invalid' });
@@ -126,7 +127,7 @@ try {
     report: { outcome, summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { ...(publication === null ? {} : { requirements: { publication, pr_base: 'main' } }), verification },
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-' + id, size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const writes = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => /^\["git".*"push"|^\["gh","pr","create"/.test(l)).length : 0;
-  const publish = (row, patch, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ledger: testLedger(), timeoutMs: 120000, ...extra });
+  const publish = (row, patch, {current,...extra} = {}) => fixtureMaterialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ledger: testLedger(), timeoutMs: 120000, ...extra }, patch,{current});
   const refusedShape = (value, refusal, label) => {
     assert.equal(value.outcome, REFUSED_BEFORE_WRITE, label + ': outcome'); assert.equal(value.refusal, refusal, label + ': cause');
     assert.equal(value.patch_available, true, label + ': the patch is kept');
@@ -184,11 +185,11 @@ try {
       ['check_missing', r => { r.requirements.plan.checks = ['unit', 'lint']; }],
     ]) await returned(broken(label, change), regular, 'check_receipt_absent');
   }
-  // W3-19 / R-05: with no W4 disclosure record, publish only to the pinned repository the job's input came from, and say so. The
-  // gate reads the real destinations (the publisher push URL, the PR base/head repository, the binding/intent repositories),
+  // W3-19 / R-05: a missing W4 class never authorizes a write even to the input repository. The fixture verifier
+  // reads the real destinations (the publisher push URL, the PR base/head repository, the binding/intent repositories),
   // computed inside materialize; any other one is w4_class_missing, zero writes. A checkout remote is not a destination:
   // an extra remote naming another repository does not refuse a publish whose one matching push URL is this repository.
-  assert.deepEqual(w4DisclosureGate({}, { inputRepo: 'example-owner/example-repo', destinations: ['EXAMPLE-owner/example-repo'] }), { label: 'no W4 record' });
+  assert.deepEqual(w4DisclosureGate({}, { inputRepo: 'example-owner/example-repo', destinations: ['EXAMPLE-owner/example-repo'] }), { refusal: 'w4_class_missing' });
   for (const destinations of [[], ['someone-else/example-repo'], ['example-owner/example-repo', 'example-owner/other-repo'], [undefined]]) {
     assert.deepEqual(w4DisclosureGate({}, { inputRepo: 'example-owner/example-repo', destinations }), { refusal: 'w4_class_missing' }, JSON.stringify(destinations));
   }
@@ -197,11 +198,11 @@ try {
     const row = makeRow('refuse_w4_' + label, regular), before = structuredClone(row);
     const published = await publish(row, regular);
     assert.equal(published.published, true, label + ': an extra checkout remote is not a destination');
-    assert.equal(published.disclosure, 'no W4 record');
+    assert.equal(published.disclosure, 'exact W4 class verified');
     assert.deepEqual(row, before, 'a publication leaves the finished result as it was');
     git(work, 'remote', 'remove', 'elsewhere');
   }
-  assert.match(publicationReasonHelp('w4_class_missing', 'refuse_w4_x1x1'), /no W4 disclosure record/);
+  assert.match(publicationReasonHelp('w4_class_missing', 'refuse_w4_x1x1'), /no qualified W4 publication class/);
   // R-05 integration: a real publish (through materialize/materializePatch) into a w4_class_missing refusal writes
   // nothing and leaves the result row unchanged. Seed the ledger by publishing once, then have peek report that same
   // adopted operation with a binding/intent naming another repository; the republication must refuse before any write.
@@ -212,7 +213,7 @@ try {
       assert.equal((await publish(row, regular, { ledger, timeoutMs: 120000 })).published, true, label + ': seed publish');
       const before = writes();
       await assert.rejects(publish(row, regular, { ledger: mutatePeek(ledger, mutate), timeoutMs: 120000 }),
-        error => { refusedShape(error, 'w4_class_missing', id); assert.match(error.message, /no W4 disclosure record/); return true; }, label);
+        error => { refusedShape(error, 'w4_class_missing', id); assert.match(error.message, /no qualified W4 publication class/); return true; }, label);
       assert.equal(writes(), before, label + ': zero writes on the refused republication');
       assert.deepEqual(row, kept, label + ': result row unchanged');
     };
@@ -229,7 +230,7 @@ try {
       assert.equal((await publish(row, regular, { ledger, timeoutMs: 120000 })).published, true, 'legacy: seed publish');
       const republished = await publish(row, regular, { ledger: mutatePeek(ledger, op => { op.binding = null; }), timeoutMs: 120000 });
       assert.equal(republished.published, true, 'a same-repository republish that adopts its own legacy op is not refused');
-      assert.equal(republished.disclosure, 'no W4 record');
+      assert.equal(republished.disclosure, 'exact W4 class verified');
     }
     // A stale resolved earlier op naming another repository is not adopted, and (M-140) no second, unlinked branch of the same job is
     // started beside it either: refused before any write, with --new-operation as the fix. That explicit link is gated like any other.
@@ -252,7 +253,7 @@ try {
     {
       const row = makeRow('refuse_w4_push_phase_1', regular), kept = structuredClone(row), before = writes();
       let calls = 0;
-      await assert.rejects(publish(row, regular, { timeoutMs: 120000, recheck: async () => { if (++calls === 1) row.report.delegated_result.disclosure = 'appeared'; return row; } }),
+      await assert.rejects(publish(row, regular, { timeoutMs: 120000, current:()=>calls<1,recheck:async()=>{calls++;return row;} }),
         error => { refusedShape(error, 'w4_class_missing', row.request_id); assert.match(error.message, /nothing pushed/); return true; });
       assert.equal(writes(), before, 'push-phase gate: zero writes');
       delete row.report.delegated_result.disclosure; assert.deepEqual(row, kept, 'push-phase gate: result row unchanged');
@@ -263,7 +264,7 @@ try {
       const draftsBefore = fs.readFileSync(trace, 'utf8').split('\n').filter(l => l.startsWith('["gh","pr","create"')).length;
       let calls = 0;
       await assert.rejects(publish(row, regular, { timeoutMs: 120000, routeQualified: () => true,
-        recheck: async () => { if (++calls === 2) row.report.delegated_result.disclosure = 'appeared'; return row; } }),
+        current:()=>calls<2,recheck:async()=>{calls++;return row;} }),
         error => { assert.equal(error.local_code, 'w4_class_missing'); assert.match(error.message, /the branch was pushed, so it exists, but no draft pull request was opened/); return true; });
       assert.equal(writes(), before + 1, 'pr-phase gate: only the branch push was written');
       assert.equal(fs.readFileSync(trace, 'utf8').split('\n').filter(l => l.startsWith('["gh","pr","create"')).length, draftsBefore, 'pr-phase gate: no draft opened');
@@ -379,11 +380,11 @@ try {
   const ok = await publish(makeRow('refuse_none_1', regular, { publication: 'branch' }), regular);
   delete process.env.GH_TOKEN; delete process.env.SSH_AUTH_SOCK;
   assert.equal(ok.published, true); assert.equal(ok.outcome, undefined);
-  assert.equal(ok.disclosure, 'no W4 record', 'a same-repository publication with no W4 record says so');
+  assert.equal(ok.disclosure, 'exact W4 class verified', 'a same-repository publication with no W4 record says so');
   {
     const same = makeRow('refuse_w4_same', regular), kept = structuredClone(same);
     const sameResult = await publish(same, regular);
-    assert.equal(sameResult.disclosure, 'no W4 record', 'a same-repository publication is labelled');
+    assert.equal(sameResult.disclosure, 'exact W4 class verified', 'a same-repository publication is labelled');
     assert.deepEqual(same, kept, 'a publication never changes the finished result or its checks');
   }
   {

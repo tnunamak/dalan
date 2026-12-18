@@ -49,6 +49,19 @@ export function encodePreparedCommit(object){
   return Object.freeze({oid:id,bytes_base64:bytes.toString('base64'),content_sha256:sha('sha256',bytes)});
 }
 
+// Reconcile against exactly the locally scanned unsigned object, never an equivalent tree or a rebuilt default author.
+export function verifiedPreparedObject(record,{head,parent,tree=null}={}) {
+  if(!record||!oid(head)||!oid(parent)||record.oid!==head||record.parent_oid!==parent||!oid(record.tree_oid)||
+     (tree!==null&&tree!==record.tree_oid)||!digest(record.sha256)||typeof record.bytes_base64!=='string'||
+     record.bytes_base64.length>32768)return false;
+  const bytes=Buffer.from(record.bytes_base64,'base64');
+  if(bytes.toString('base64')!==record.bytes_base64||sha('sha256',bytes)!==record.sha256||
+    sha('sha1',Buffer.concat([Buffer.from('commit '+bytes.length+'\0','ascii'),bytes]))!==head)return false;
+  const [treeLine,parentLine,author,committer,blank]=bytes.toString('utf8').split('\n',5);
+  return treeLine==='tree '+record.tree_oid&&parentLine==='parent '+parent&&
+    typeof author==='string'&&author.startsWith('author ')&&typeof committer==='string'&&committer.startsWith('committer ')&&blank==='';
+}
+
 // This seam accepts immutable observations from independent validation and scanning. It cannot
 // authenticate those input assertions or send anything. Live W4/W5 and content closure evidence
 // require upstream qualifications before any writer could consume this data.

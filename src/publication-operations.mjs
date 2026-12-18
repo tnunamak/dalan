@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { continuingEvent } from './continuing-events.mjs';
+import { verifiedPreparedObject } from './publication-prepare.mjs';
 import { bindingMismatch } from './publication-binding.mjs';
 
 // v3 W3.3/W3.4: one durable row per publication. The row holds the immutable intent, the branch and optional draft stages, one dispatch
@@ -69,7 +70,7 @@ export function migratePublicationBinding(db) {
 
 const isOid = value => typeof value === 'string' && sha40.test(value);
 
-export function createPublicationOperations({ db, clock, transaction }) {
+export function createPublicationOperations({ db, clock, transaction, writeRefusal = null }) {
   const get = opId => db.prepare('SELECT * FROM publication_operations WHERE op_id=?').get(opId);
   const byRef = ref => db.prepare('SELECT * FROM publication_operations WHERE branch_ref=?').get(ref);
   const revisionOf = opId => db.prepare('SELECT COALESCE(MAX(revision),0) AS n FROM publication_observations WHERE op_id=?').get(opId).n;
@@ -168,6 +169,8 @@ export function createPublicationOperations({ db, clock, transaction }) {
     // The binding is optional for a caller that predates it; a caller that sends one sends a bounded record.
     const binding = input.binding ?? null;
     if (binding !== null && (typeof binding !== 'object' || Array.isArray(binding) || JSON.stringify(binding).length > 4096)) return refuse('intent_invalid', { message: 'the publication binding must be one small record' });
+    if(binding?.prepared_object!==undefined&&(!verifiedPreparedObject(binding.prepared_object,{head:fields[10],parent:fields[7]})||
+      binding.outgoing?.head_digest!==binding.prepared_object.sha256))return refuse('prepared_object_mismatch');
     // W3-18: the link to the intent an owner's later selection follows: {from, reason, declared, selected}, one small record.
     const link = input.link ?? null;
     const effects = ['branch', 'draft'];
@@ -183,6 +186,10 @@ export function createPublicationOperations({ db, clock, transaction }) {
     const from = get(link.from);
     if (!from || from.request_id !== input.request_id || from.repo.toLowerCase() !== input.repo.toLowerCase() || from.generation >= fields[9]) return refuse('link_invalid', { message: 'the earlier publication is not one of this job and repository, or is not older' });
     const before = JSON.parse(from.intent_fields);
+    const frozenEffect=from.binding?JSON.parse(from.binding).effect?.declared:null;
+    if(frozenEffect&&frozenEffect!==link.declared)return refuse('broadens_declared_effect',{message:'the linked selection cannot change the original declared effect'});
+    if(input.binding?.effect&&(input.binding.effect.declared!==link.declared||input.binding.effect.selected!==link.selected))
+      return refuse('link_invalid',{message:'the linked selection must match the proposed binding'});
     if (link.reason === 'owner_new_target') {
       // A separate publication follows only settled ones of this job and repository: nothing in flight and no indeterminate send the owner has not
       // resolved. A conflict ends its lineage for good (v3:608), so it is settled: the new intent names another ref and sends nothing to the old one.
@@ -224,6 +231,8 @@ export function createPublicationOperations({ db, clock, transaction }) {
     // Insert the intent (first call) and claim the next stage. Granted only when nothing else can be in flight, nothing ended the
     // operation and the deadline allows a fresh dispatch. Every refusal leaves zero writes to the forge to be made by the caller.
     reserve: input => transaction(() => {
+      const denied=writeRefusal?.(input);
+      if(denied)return refuse(denied);
       const stage = input?.stage;
       if (stage !== 'branch' && stage !== 'draft') return refuse('stage_invalid');
       const checked = checkIntent(input);
@@ -288,6 +297,8 @@ export function createPublicationOperations({ db, clock, transaction }) {
       op = sweep(op);
       if (op.terminal) return refuse('terminal', { terminal: op.terminal, op: view(op) });
       if (!op.claim_id || op.claim_id !== input.claim || !Number.isSafeInteger(input.epoch) || op.epoch !== input.epoch) return refuse('claim_stale', { op: view(op) });
+      const denied=writeRefusal?.(view(op));
+      if(denied)return refuse(denied,{op:view(op)});
       if (clockBehind(op)) return refuse('clock_discontinuity', { op: view(op) });
       // v3:600: the issue deadline bounds the send itself, not only the claim. A claim granted just before it sends nothing after it.
       if (clock() >= op.issue_deadline_ms) return refuse('issue_deadline_passed', { op: view(op) });
