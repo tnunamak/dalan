@@ -237,6 +237,42 @@ test("a stale Claude sessions file (procStart) on a reused pid of a plain proces
   assert.equal(r.out.session,parentSessionId,'the real Claude ancestor is the session');
   assert.deepEqual(wake.readRecords(r.data).map(x=>x.pid),[r.pid],'the record is written for the real Claude process, not the shell with the stale file');
 });
+// R-32-P2: where the process start cannot be read (no /proc and no ps), a record left on a reused pid looks the same as one
+// written for this process. Simulated on Linux by blanking the start-time field of the parent's /proc stat for these calls.
+test('with no readable process start, a record on the Claude pid names a session only when CLAUDE_CODE_SESSION_ID agrees',t=>{
+  const host=process.ppid, statFile=`/proc/${host}/stat`;
+  if(!fs.existsSync(statFile)) return t.skip('needs /proc to simulate an unreadable start');
+  const data=path.join(root,'r32p2-unverified'), records=path.join(data,'wake','sessions'), own=path.join(process.env.CLAUDE_CONFIG_DIR,'sessions');
+  const ownFile=path.join(own,`${host}.json`), recordFile=path.join(records,`${host}.json`);
+  const sid='00000000-0000-4000-8000-000000032002', other='00000000-0000-4000-8000-000000032003';
+  fs.mkdirSync(own,{recursive:true}); fs.mkdirSync(records,{recursive:true});
+  // Claude Code's own file for the parent pid carries no start either, so it marks the parent as the Claude host.
+  fs.writeFileSync(ownFile,JSON.stringify({pid:host,sessionId:sid}));
+  const record=start=>fs.writeFileSync(recordFile,JSON.stringify({harness:'claude',session_id:sid,pid:host,proc_start:start}));
+  const envWith=id=>{ const env={...process.env}; delete env.CLAUDE_CODE_SESSION_ID; if(id) env.CLAUDE_CODE_SESSION_ID=id; return env; };
+  const realRead=fs.readFileSync;
+  const noStart=(file,...rest)=>{
+    if(file!==statFile) return realRead.call(fs,file,...rest);
+    const text=realRead.call(fs,file,'utf8'), cut=text.lastIndexOf(')')+2, fields=text.slice(cut).split(' ');
+    fields[19]=''; return text.slice(0,cut)+fields.join(' ');
+  };
+  const session=id=>wake.currentSession({dataDir:data,env:envWith(id),start:process.pid})?.session_id??null;
+  try {
+    try {
+      fs.readFileSync=noStart;
+      assert.equal(wake.processStart(host),'','the simulated host has no readable process start');
+      record(null);
+      assert.equal(session(null),null,'with no session id in the environment, an unverifiable record names no session');
+      record(null);
+      assert.equal(session(other),other,'an unverifiable record does not override the session the environment names');
+      record(null);
+      assert.equal(session(sid),sid,'the environment naming the same session still resolves it');
+    } finally { fs.readFileSync=realRead; }
+    // With the start readable and matching, the record still names its session without the environment.
+    record(wake.processStart(host));
+    assert.equal(session(null),sid,'a verified record still names its session');
+  } finally { fs.rmSync(ownFile,{force:true}); }
+});
 test('a node-wrapped Codex entry between the caller and a Claude ancestor gets no session',async()=>{
   const wrapped=await nestedFix('nearest-node-codex','node-codex',parentSessionId);
   assert.equal(wrapped.out.decision.route,'none','node .../codex.js is the nearest host, so no claude route');

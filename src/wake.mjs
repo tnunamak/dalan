@@ -162,9 +162,14 @@ export function recordSession(dataDir,{pid,sessionId,transcriptPath=null,cwd=nul
 export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Date.now(),start=process.pid}) {
   const pid=claudeAncestor(dataDir,start,env);
   if(!pid) return null;
-  const saved=readJson(recordFile(dataDir,pid));
-  const hook=saved&&saved.pid===pid&&claudeSession(saved.session_id)&&String(saved.proc_start??'')===String(processStart(pid)??'')?saved:null;
+  const saved=readJson(recordFile(dataDir,pid)), procStart=processStart(pid);
   const fromEnv=claudeSession(env.CLAUDE_CODE_SESSION_ID);
+  // R-32-P2: a record is tied to this incarnation of the pid only when the process start can be read and matches. With no
+  // process table to read it from (no /proc, no ps), a record left by an exited Claude Code process on a reused pid looks
+  // the same, so it may name a session only when CLAUDE_CODE_SESSION_ID names that same session; otherwise the env decides.
+  const startKnown=procStart!==null&&procStart!==undefined&&String(procStart)!=='';
+  const hook=saved&&saved.pid===pid&&claudeSession(saved.session_id)&&String(saved.proc_start??'')===String(procStart??'')
+    &&(startKnown||(fromEnv&&saved.session_id===env.CLAUDE_CODE_SESSION_ID))?saved:null;
   const sessionId=hook&&fromEnv&&hook.session_id!==env.CLAUDE_CODE_SESSION_ID?hook.session_id
     :fromEnv?env.CLAUDE_CODE_SESSION_ID:hook?.session_id;
   if(!sessionId) return null;
@@ -174,7 +179,7 @@ export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Da
   const explicit=!!env.CLAUDE_CONFIG_DIR||same?.config_explicit===true;
   const config=env.CLAUDE_CONFIG_DIR||(same?.config_explicit===true?same.config_dir:claudeHome(env));
   const found=locateTranscript(config,sessionId);
-  return saveRecord(dataDir,{harness:'claude',session_id:sessionId,pid,proc_start:processStart(pid),cwd:same?.cwd||cwd,
+  return saveRecord(dataDir,{harness:'claude',session_id:sessionId,pid,proc_start:procStart,cwd:same?.cwd||cwd,
     config_dir:config,config_explicit:explicit,home:callerHome(env),
     transcript_path:found?.file??same?.transcript_path??null,transcript_seen:!!(found||same?.transcript_seen),
     source:same?same.source:fromEnv?'env':'hook',written_at:now});
