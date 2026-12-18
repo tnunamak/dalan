@@ -6238,7 +6238,10 @@ export class Store {
     return {ring:[...W1_SERVICE_RING],domains:[...domains.values()]};
   }
   // generation: the credential generation of the poll this listing answers (W4 returning poll); undefined for internal callers.
-  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null,generation=undefined}={}) {
+  // assignmentsOnly: every queued assignment in listing order, with no resume offers or inbox messages and no 50-entry cap. The
+  // plain listing puts pending messages ahead of the queue and cuts at 50, so with 50 messages waiting it holds no assignment;
+  // a reader that needs the queue's order (the pass-over count) must not read that page.
+  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null,generation=undefined,assignmentsOnly=false}={}) {
     const blocked=this.destinationBlockRecheck();
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
@@ -6277,8 +6280,11 @@ export class Store {
       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
       .filter(a=>a.reserve_hold===1||filler-- > 0);
     if(signalCount)return assignments.reduce((n,item)=>n+Number(!item.blocked),0);
-    const displayed=assignments.slice(0,50).map(display);
+    const displayed=(assignmentsOnly?assignments:assignments.slice(0,50)).map(display);
     if(batch) return displayed;
+    // M-492: with W1 live, offer only what the chooser grants when claimed in listing order (w1OfferRefused).
+    const offer=handoff=>{ const refused=this.w1OfferRefused(displayed,worker,{handoff},blocked); return displayed.filter(item=>!refused.has(item.request_id)); };
+    if(assignmentsOnly) return offer(false);
     const messages=this.listMessages(worker).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
     const resumes=this.returningPoll.scan(this.idleClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
@@ -6286,8 +6292,6 @@ export class Store {
       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
         blocked(c.request_id)?{blocked:true}:{}),
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
-    // M-492: with W1 live, offer only what the chooser grants when claimed in listing order (w1OfferRefused).
-    const offer=handoff=>{ const refused=this.w1OfferRefused(displayed,worker,{handoff},blocked); return displayed.filter(item=>!refused.has(item.request_id)); };
     if(handoffExclusions!==null) {
       const eligible=resumes.filter(row=>!row.blocked&&row.request_id!==reservedId&&
         !handoffExclusions.has(row.request_id)&&!this.handoffLapsed(row.request_id,worker));
@@ -6366,7 +6370,7 @@ export class Store {
   // A claim passes over recently seen queued peers ahead of it only in the same execution class.
   recordPassedOver(claimedId,worker='dot') {
     const now=this.nowMs(), at=iso(now), seenAfter=iso(now-PASSED_SEEN_MS);
-    const order=this.listPending(worker).filter(x=>x.kind==='assignment'&&!x.blocked).map(x=>x.request_id);
+    const order=this.listPending(worker,{assignmentsOnly:true}).filter(x=>!x.blocked).map(x=>x.request_id);
     const ahead=order.slice(0,Math.max(0,order.indexOf(claimedId)));
     const pass=this.db.prepare("UPDATE assignments SET passed_over=passed_over+1,skipped_at=CASE WHEN skipped_at IS NULL AND passed_over+1>=?3 THEN ?1 ELSE skipped_at END WHERE request_id=?2 AND status='queued' AND last_seen_listed_at>=?4 AND execution=(SELECT execution FROM assignments WHERE request_id=?5)");
     for(const id of ahead) pass.run(at,id,SKIP_AFTER_PASSED,seenAfter,claimedId);
