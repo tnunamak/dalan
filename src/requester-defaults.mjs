@@ -1,6 +1,6 @@
 // Fill in what a plain request leaves out, on the requester side, before any
 // bridge check runs: the full commit for a named repository, the whole
-// repository as scope, and host execution so a build's own tests run. Every
+// repository as scope. Execution belongs to bridge admission. Every
 // filled field is reported back to the caller; nothing here grants authority,
 // and the bridge still applies its own repository, scope and worker checks.
 import { execFile } from 'node:child_process';
@@ -152,10 +152,6 @@ export async function completeRequest(args, { resolve = resolveGithubCommit } = 
     if (bridgeWidensReadOnly(a)) delete a.scope_paths;
     else a.scope_paths = ['.'];
     filled.push('scope_paths: whole repository (secret files stay withheld)');
-  }
-  if (a && pinned && a.execution_scope === 'implementation' && out.execution === undefined) {
-    out.execution = 'host';
-    filled.push('execution: host (the bridge runs the change\'s tests before the result returns)');
   }
   return { args: out, filled };
 }

@@ -121,3 +121,38 @@ test('ReusedRequestIdAfterPurgeOverwritesStaleW5Admission', t => {
   store.transaction(() => recordW5AdmissionInTransaction(store.db, 'reused-id', fresh));
   assert.deepEqual(readW5Admission(store.db, 'reused-id'), fresh);
 });
+
+test('preparation uses only exact pinned observations for the frozen plan and never implies a pass', async () => {
+  const { admittedW5 } = await import('../src/w5-admission-contribution.mjs');
+  const { normalizeOwnerCheck } = await import('../src/projects.mjs');
+  const owner = config({unit:{argv:['node','unit.mjs'],prerequisites:{binaries:['node']}}});
+  const payload=job({scope_paths:['.']});
+  const requirements=freezeRequirements(payload,owner);
+  const definitions=new Map([['unit',normalizeOwnerCheck(owner[repo].checks.unit,'unit')]]);
+  const observation={repository:repo,base_sha,execution:'host',test_result:'not_run',omitted_checks:0,
+    checks:[{check_id:'unit',status:'prerequisites_observed'}]};
+  const receipt=(execution,proof=observation,defs=definitions,frozen=requirements)=>admittedW5(frozen,payload,execution,proof,defs);
+  const ready=receipt('host');
+  assert.equal(ready.verification,'planned');
+  assert.deepEqual(ready.preparation,{state:'ready',reason:'pinned_prerequisites_observed',test_result:'not_run',verification:'unverified'});
+  assert.equal(receipt('worker').preparation.reason,'host_execution_not_selected');
+  assert.equal(receipt('none').preparation.reason,'host_execution_not_selected');
+  assert.equal(receipt('host',{...observation,base_sha:'b'.repeat(40)}).preparation.state,'not_preparable');
+  assert.equal(receipt('host',observation,new Map()).preparation.state,'not_preparable');
+  assert.equal(receipt('host',observation,new Map()).readiness,'unknown');
+  const newer=config({unit:{argv:['node','replacement.mjs'],prerequisites:{binaries:['node']}}});
+  assert.equal(receipt('host',observation,definitions,freezeRequirements(payload,newer)).preparation.state,'not_preparable');
+  owner[repo].verification_plan.min_evidence={unit:'observed_cases'};
+  assert.equal(receipt('host',observation,definitions,freezeRequirements(payload,owner)).preparation.reason,'required_evidence_unavailable');
+  assert.equal(receipt('host',observation,definitions,null).verification,'not_promised');
+  assert(!JSON.stringify(ready).includes('eta'));
+});
+
+test('execution omission is the profile decision once; explicit selections retain their meaning', async () => {
+  const {admissionExecution}=await import('../src/execution.mjs');
+  assert.deepEqual(admissionExecution({profileDefault:'worker'}),{explicit:null,effective:'worker'});
+  assert.deepEqual(admissionExecution({profileDefault:'host',admitted:'none'}),{explicit:null,effective:'none'});
+  assert.deepEqual(admissionExecution({profileDefault:'host',requested:'none'}),{explicit:'none',effective:'none'});
+  assert.deepEqual(admissionExecution({profileDefault:'host',requested:'worker'}),{explicit:'worker',effective:'worker'});
+  assert.throws(()=>admissionExecution({requested:'prefer-host',profileDefault:'worker'}),/invalid execution/);
+});

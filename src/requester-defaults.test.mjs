@@ -120,12 +120,12 @@ test('GitHub full-SHA response remains authoritative and invalid input starts ne
 
 
 
-test('a plain repository request gets a full commit, the whole repository and host tests', async () => {
+test('a plain repository request gets a full commit, the whole repository without choosing host execution', async () => {
   const { args, filled } = await completeRequest({ repo: 'o/r', assignment: { request_id: 'plain_request_01', inputs: [], execution_scope: 'implementation' } }, { resolve });
   assert.equal(args.base, SHA);
   assert.deepEqual(args.assignment.scope_paths, ['.']);
-  assert.equal(args.execution, 'host');
-  assert.equal(filled.length, 3);
+  assert.equal(args.execution, undefined);
+  assert.equal(filled.length, 2);
 });
 
 test('explicit choices are kept, and a read-only job is not given host execution', async () => {
