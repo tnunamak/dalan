@@ -677,6 +677,7 @@ if(signal)store.signalPollSubject=worker=>{
 store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
 store.capacity=claimCapacity; store.limits=redeliveryLimits;
+store.workerEnrollmentLive=worker=>repoPolicyFor(null).workers.has(worker);
 store.afterCommitFailed=error=>{ try { log({kind:'after_commit_failed',reason:String(error?.message??error).slice(0,200)}); } catch { /* the log itself failed; nothing else to do */ } };
 const a2aRouteFile=readEnv('DALAN_A2A_WORKER_CONFIG');
 let a2aOwnerWorker=null;
@@ -1235,6 +1236,7 @@ function hostCheckSummary(requestId,report) {
   return describeHostCheckObservations(checks,report?.delegated_result);
 }
 function waitSummary(requestId, attention=null) {
+  if(store.requesterRelationshipEnded?.(requestId))return publicOwnerDenial();
   const row=store.get(requestId);
   const body=attention?.body?JSON.parse(attention.body):null, note=body?.note??null;
   // A usage-break notice: the request stays queued; the owner may do it elsewhere or wait again.
@@ -1275,6 +1277,7 @@ function notifyAttachedWaiter(requestId) {
   // Build the reply before anything is marked fetched: a summary that cannot be read releases the delivery for the next wait (#416).
   const respond=()=>{
     if(settled)return;
+    if(store.requesterRelationshipEnded(requestId)) {release();return json(waiter.res,400,publicOwnerDenial());}
     let summary;
     try { summary=waitSummary(requestId,attention); } catch {
       release();
@@ -1400,6 +1403,7 @@ function deliverSettledResult(requestId) {
   catch { json(waiter.res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId,...store.continuingAttribution(requestId)}); }
 }
 function terminalWaitReply(res,requestId,consume) {
+  if(store.requesterRelationshipEnded(requestId))return json(res,400,publicOwnerDenial());
   const summary=waitSummary(requestId);
   store.recordFetched(requestId);
   if(consume)store.recordConsumed(requestId,'wait',res.dalanReaders??[]);
@@ -1420,6 +1424,7 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
   };
   const poll=()=>{
     if(closed)return;
+    if(store.requesterRelationshipEnded(requestId)){detach();return json(res,400,publicOwnerDenial());}
     if(sealing()){detach();return json(res,503,quiesceProblem());}
     let row=null;
     try { row=store.get(requestId); } catch { /* retry until our own deadline */ }
@@ -1465,6 +1470,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   // also observe attention recorded before it attached.
   const destination=await destinations.for(immediate.delivery_mode);
   if(req.aborted||res.destroyed)return;
+  if(store.requesterRelationshipEnded(requestId))return json(res,400,publicOwnerDenial());
   const current=store.get(requestId);
   if(resultReady(current,requestId)) {
     return terminalWaitReply(res,requestId,consume);
@@ -1482,6 +1488,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
     if(waiters.get(requestId)!==waiter) return;
     waiters.delete(requestId);
     if(sealing())return json(res,503,quiesceProblem());
+    if(store.requesterRelationshipEnded(requestId))return json(res,400,publicOwnerDenial());
     let blocker=null;
     try {
       const row=store.get(requestId);
@@ -2204,6 +2211,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     const {free_lanes,queued}=store.laneState(principal.subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
     return withAvailableChecks(nonterminalOutcome(claimed.request_id,{...claimed,...(claimed.guidance?{guidance:claimed.guidance+checkpointHint(store.isProtocolJob(claimed.request_id))}:{}),free_lanes,queued_after_claim:queued}),true,worker,principal.subject,workspaceAllowed);
   }
+  if(name==='finish'&&typeof a?.request_id==='string'&&typeof a?.claim_id==='string') {
+    if(oauth)needScope(principal,scopeFor(name));
+    store.assertWorkerFinishNotRevoked(a.request_id,a.claim_id,principal.subject,worker,principal.builtin?(principal.connection_id??''):null);
+  }
   if(a&&typeof a==='object') {
     if(typeof a.request_id==='string'&&!store.mayAct(worker,a.request_id)) a={...a,request_id:absentId};
     if(typeof a.message_id==='string'&&!store.mayAct(worker,a.message_id)) a={...a,message_id:absentId};
@@ -2228,7 +2239,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   // Workspace tools (every one, reads included) refuse any caller but the live holding connection. Native jobs skip the implicit
   // touch above, so this is their only check; legacy jobs get a second, post-await check. It runs synchronously right before
   // the tool body, after the tool's last await, so no revoke can land between the check and the write.
-  const workspaceFence=()=>{ if(typeof a.claim_id==='string'&&typeof a.request_id==='string')store.assertWorkerConnection(a.request_id,a.claim_id,subject,worker,connectionId); };
+  const workspaceFence=()=>{
+    if(typeof a.claim_id!=='string'||typeof a.request_id!=='string')return;
+    if(name==='finish')store.assertWorkerFinishNotRevoked(a.request_id,a.claim_id,subject,worker,connectionId);
+    store.assertWorkerConnection(a.request_id,a.claim_id,subject,worker,connectionId);
+  };
   const commandContext=(operation,args)=>{
     if(!strictJob) return undefined;
     if(typeof a.command_key!=='string'||!a.command_key.length||a.command_key.length>512) throw new Error('command_key required for protocol job');
@@ -2679,6 +2694,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         }
         const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
         if(e.code==='bridge_quiescing') return quiesceRpcRefusal();
+        if(e.code==='worker_authority_revoked')error.structuredContent={code:e.code};
         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
         if(e.code==='settlement_capacity_full')error.structuredContent={code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})};
         if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
@@ -3455,8 +3471,10 @@ const adminServer=http.createServer(async(req,res)=>{
         throw ownerAccessError('assignment not found');
       }
       const operatorPeek=!operation&&req.headers['x-operator-key']!==undefined && /^acp-[a-f0-9]{24}(?:_r[2-6])?$/.test(requestId);
-      if(operatorPeek) adminOperator(req);
-      else { adminOwner(req,requestId); noteFetch(); }
+      if(operatorPeek) {
+        adminOperator(req);
+        if(store.requesterRelationshipEnded(requestId))throw ownerAccessError('assignment not found');
+      } else { adminOwner(req,requestId); noteFetch(); }
       store.assertProtocolAvailable(requestId);
       // W4 lazy settle: this authorized read closes the exact due original through the normal or fault transition, granting nothing.
       const lazySettle=store.settlement.settleDueOriginal(requestId);

@@ -1599,6 +1599,12 @@ export class Store {
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
+      this.db.exec(`CREATE TABLE IF NOT EXISTS worker_authority_fences(
+        request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+        worker TEXT NOT NULL, revoked_at TEXT NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS worker_authority_fence_immutable BEFORE UPDATE ON worker_authority_fences
+      BEGIN SELECT RAISE(ABORT,'worker authority fence is immutable'); END;`);
       migrateFrozenPublication(this.db);
       migratePublicationBinding(this.db);
       migrateLentSnapshotRetention(this.db);
@@ -2326,11 +2332,24 @@ export class Store {
     return homeOwnerTokens(secret, id, handle).some(candidate => candidate.length === token.length &&
       timingSafeEqual(Buffer.from(candidate), Buffer.from(token)));
   }
-  owner(id, token, {deleted=false}={}) {
+  requesterRelationshipEnded(id) {
+    return !!this.db.prepare(`SELECT 1 FROM assignments a JOIN relationships r USING(relationship_id)
+      WHERE a.request_id=? AND r.ended_at IS NOT NULL`).get(id);
+  }
+  owner(id, token, {deleted=false,w2Readback=false}={}) {
     const row = this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id)??this.pullQueue.ownerRow(id)??heldOwnerRow(this.db,id);
     if (!row) throw ownerAccessError('assignment not found');
     if (!row.owner_hash) throw ownerAccessError('legacy request requires operator adoption');
     const got = Buffer.from(hash(token || ''), 'hex'), expected = Buffer.from(row.owner_hash, 'hex');
+    if(this.requesterRelationshipEnded(id)) {
+      // This is the existing exact W2 readback only, not recovery via an operator role or the old bearer.
+      // Even a home-derived token used as the revoked request's own credential is not independent proof.
+      if(!w2Readback||got.equals(expected)||!this.homeOwnerPresented(id,token)||
+        this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='finished')
+        throw ownerAccessError('assignment not found');
+      if(!deleted)this.assertProtocolAvailable(id);
+      return;
+    }
     if (got.length !== expected.length || !timingSafeEqual(got, expected)) {
       const proof = this.homeOwnerProof(id, token, row.owner_hash);
       if (!(proof.presented && proof.stored)) {
@@ -2490,6 +2509,7 @@ export class Store {
     const {deliveryValue}=deliveryColumns(deliveryOrThreadId);
     if(!['normal','background'].includes(priority)) throw new Error('invalid priority');
     const old=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(payload.request_id);
+    if(old&&this.requesterRelationshipEnded(payload.request_id))this.owner(payload.request_id,ownerToken);
     if(supersedes!==null&&(!supersedes||typeof supersedes!=='object'||Array.isArray(supersedes)||
       Object.keys(supersedes).some(k=>!['target_id','target_token'].includes(k))||
       typeof supersedes.target_id!=='string'||!/^[-\w]{8,128}$/.test(supersedes.target_id))) throw new Error('invalid supersedes');
@@ -2610,6 +2630,8 @@ export class Store {
 
   // identity: the assignment as the submitter sent it, when the stored payload differs (scope narrowing); a retry then still matches.
   relationshipForSubmission(worker,relationshipId=null) {
+    if(this.workerEnrollmentLive?.(worker??'dot')===false)
+      throw Object.assign(new Error(refusalText('worker_authority_revoked')),{code:'worker_authority_revoked'});
     // The latest relationship is the last one inserted (rowid), never the newest wall-clock stamp: a clock that stepped back must not
     // make a re-paired worker's new relationship sort older than the ended one.
     const relationship=this.db.prepare('SELECT * FROM relationships WHERE counterpart_ref=? ORDER BY rowid DESC LIMIT 1').get(worker??'dot');
@@ -2674,14 +2696,14 @@ export class Store {
     return projected?{...projected,mode:w2ReturnRecord(this.db,id)?.mode??W2_DEFAULT_RETURN_MODE}:null;
   }
   readW2Inbox(id,ownerToken) {
-    this.owner(id,ownerToken,{deleted:true});
+    this.owner(id,ownerToken,{deleted:true,w2Readback:true});
     const gone=jobDeletion(this.db,id);
     if(gone)return {state:'deleted',deleted_at:gone.deleted_at};
     return this.w2Projection(id);
   }
   readW2Report(id,ownerToken,reference) {
     return this.inTransaction(()=>{
-      this.owner(id,ownerToken);
+      this.owner(id,ownerToken,{w2Readback:true});
       return readW2Archive(this.db,id,reference,{at:this.nowMs(),now:()=>this.nowMs()});
     });
   }
@@ -2750,7 +2772,9 @@ export class Store {
     this.subagentOwner(subagentId,credential);
     if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>30)
       throw new Error('invalid_subagent_page');
-    const rows=this.db.prepare('SELECT seq,request_id FROM continuing_subagent_jobs WHERE subagent_id=? AND seq>? ORDER BY seq LIMIT ?')
+    const rows=this.db.prepare(`SELECT j.seq,j.request_id FROM continuing_subagent_jobs j JOIN assignments a USING(request_id)
+      LEFT JOIN relationships r USING(relationship_id)
+      WHERE j.subagent_id=? AND j.seq>? AND r.ended_at IS NULL ORDER BY j.seq LIMIT ?`)
       .all(subagentId,after,limit+1);
     const work=rows.slice(0,limit).map(({request_id})=>{
       const item=this.get(request_id), report=item.report;
@@ -2827,6 +2851,8 @@ export class Store {
       const relationships=JSON.parse(order.options).relationships;
       if(relationships&&!Object.hasOwn(relationships,targetWorker)) throw new Error('invalid policy relationship binding');
       const bound=relationships?.[targetWorker]??null;
+      if(bound&&!this.db.prepare('SELECT 1 FROM relationships WHERE relationship_id=? AND counterpart_ref=? AND ended_at IS NULL').get(bound,targetWorker))
+        throw new Error('assignment not found');
       relationship=bound?{relationship_id:bound}:null;
     } else relationship=this.relationshipForSubmission(targetWorker,relationshipId);
     const id=payload.request_id, body=JSON.stringify(payload),payloadHash=hash(JSON.stringify(canonical(identity))),ownerHash=inheritedOwnerHash??hash(ownerToken);
@@ -3209,7 +3235,10 @@ export class Store {
     return receipt;
   }
   mayAct(worker,id) {
-    const row=this.db.prepare('SELECT target_worker FROM assignments WHERE request_id=? UNION ALL SELECT target_worker FROM messages WHERE message_id=?').get(id,id);
+    const row=this.db.prepare(`SELECT a.target_worker FROM assignments a LEFT JOIN relationships r USING(relationship_id)
+      LEFT JOIN worker_authority_fences f USING(request_id) WHERE a.request_id=? AND f.request_id IS NULL
+        AND (r.ended_at IS NULL OR a.status IN ('finished','cancelled'))
+      UNION ALL SELECT target_worker FROM messages WHERE message_id=?`).get(id,id);
     return !!row&&canSee(this.workers,worker,row.target_worker);
   }
   subscriptionVisible(sub) {
@@ -3816,6 +3845,7 @@ export class Store {
   // Read-only connection check for a workspace tool, run synchronously right before the tool body (after its last await).
   // It writes nothing, so a refusal leaves the worktree, the workspace rows and the activity counters as they were.
   assertWorkerConnection(id,claimId,subject,worker='dot',connectionId=null) {
+    if(!this.mayAct(worker,id))throw new Error('invalid claim');
     const c=this.liveHeldClaim(id,claimId,subject,worker);
     if(c)this.assertMutationConnection(id,c,connectionId);
   }
@@ -3840,6 +3870,7 @@ export class Store {
   recordNoteDeliveries(id,claimId,epoch) { this.db.prepare('INSERT OR IGNORE INTO note_deliveries(note_id,request_id,delivered_at,claim_id,epoch) SELECT id,request_id,?,?,? FROM owner_notes WHERE request_id=?').run(this.stamp(),claimId,epoch,id); }
   // One UPDATE per tool call that names an assignment; it matches only that worker's active claim, so a denied or foreign call counts nowhere.
   recordToolActivity(id,subject,worker,tool,{workspace=false,startedWork=false,error=null,connectionId=null,claimId=null}={}) { return this.inTransaction(()=>{
+    if(!this.mayAct(worker,id))return;
     const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND subject=? AND worker=? AND state='active'").get(id,subject,worker);
     if(!claim)return;
     this.assertMutationConnection(id,claim,connectionId);
@@ -4835,6 +4866,9 @@ export class Store {
       const row=this.db.prepare('SELECT ended_at FROM relationships WHERE relationship_id=?').get(relationshipId);
       if(!row) throw new Error(refusalText('relationship_not_found'));
       if(row.ended_at===null) this.db.prepare('UPDATE relationships SET ended_at=? WHERE relationship_id=?').run(new Date(this.nowMs()).toISOString(),relationshipId);
+      this.db.prepare(`UPDATE notifications SET state='suppressed',last_error='requester_authority_revoked'
+        WHERE request_id IN (SELECT request_id FROM assignments WHERE relationship_id=?)
+          AND kind IN ('t3','blocker','wait','watch','break') AND state IN ('pending','failed','waiting','quiet')`).run(relationshipId);
       return this.db.prepare('SELECT * FROM relationships WHERE relationship_id=?').get(relationshipId);
     });
     const reason='requester_authority_revoked';
@@ -6481,7 +6515,7 @@ export class Store {
     leaseMs=this.cappedClaimLeaseMs(leaseMs,worker);
     if(runTimeoutMs!==null&&(!Number.isSafeInteger(runTimeoutMs)||runTimeoutMs<1||runTimeoutMs>this.limits.leaseMs)) throw new Error('invalid run_timeout_ms');
     if(acquisitionId!==null&&(typeof acquisitionId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(acquisitionId))) throw new Error('invalid acquisition_id: use 1-128 letters, digits, underscores or hyphens');
-    if(!this.mayAct(worker,id)) throw new Error('assignment not found');
+    if(!this.mayAct(worker,id)||this.workerEnrollmentLive?.(worker)===false) throw new Error('assignment not found');
     if(this.db.prepare("SELECT 1 FROM facade_withdrawals WHERE request_id=? AND EXISTS (SELECT 1 FROM assignments WHERE request_id=? AND status='queued')").get(id,id))
       throw new Error('assignment withdrawal pending');
     if (this.paused()&&batchMode!=='retry') throw new Error(pausedClaimMessage);
@@ -7314,6 +7348,8 @@ export class Store {
   static clipBytes(text,max) { const buf=Buffer.from(text); if(buf.length<=max) return text; let end=max; while(end>0&&(buf[end]&0xC0)===0x80) end--; return buf.subarray(0,end).toString(); }
   static lateEvidenceLimits={summary:4096,result:64*1024};
   finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
+    // Never let a finish under a revoked worker enter withdrawal, check, or late-output handling.
+    this.assertWorkerFinishNotRevoked(id,claimId,subject,worker,connectionId);
     // The same deadline that closes keep also closes result authority, even before the sweep runs.
     this.applyFacadeWithdrawal(id);
     const protocol=this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled';
@@ -7417,7 +7453,18 @@ export class Store {
     // Preserve submitted text as an exact replay binding; the stored result remains untouched.
     return {outcome:'failed',summary:`every apply_patch was rejected; last: ${attempts.last_rejection||'patch refused'}\n${summary}`};
   }
+  assertWorkerFinishNotRevoked(id,claimId,subject,worker,connectionId=null) {
+    if(!this.db.prepare('SELECT 1 FROM worker_authority_fences WHERE request_id=?').get(id))return;
+    const c=this.db.prepare('SELECT subject,worker,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
+    if(c?.subject===subject&&c.worker===worker&&(c.connection_id??null)===connectionId) {
+      let live=false;
+      try {live=connectionId===null?typeof this.connectionIsLive!=='function':this.connectionIsLive?.(connectionId)===true;} catch {}
+      if(live)throw Object.assign(new Error('worker_authority_revoked: this worker no longer has authority to finish this claim.'),{code:'worker_authority_revoked'});
+    }
+    throw new Error('invalid claim');
+  }
   finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
+    this.assertWorkerFinishNotRevoked(id,claimId,subject,worker,connectionId);
     const claim=this.assertFinishClaim(id,claimId,subject,worker);
     this.assertMutationConnection(id,claim,connectionId);
     // A bound job finishes only through the bridge-built envelope below. Nothing wires
@@ -7447,7 +7494,7 @@ export class Store {
       ?parseWorkerPublished(result,{branch:this.workerPushAsk(id)?.guided_branch??null,
         repo:JSON.parse(a.payload).inputs?.find?.(input=>typeof input?.github_repo==='string')?.github_repo??null}):[];
     if(a.status==='cancelled') {
-      this.recordClaimDenials(id,`${summary}\n${result}`,worker);
+      if(a.cancelled_reason!=='requester_authority_revoked')this.recordClaimDenials(id,`${summary}\n${result}`,worker);
       const limits=Store.lateEvidenceLimits, full=createHash('sha256').update(summary+result).digest('hex');
       const kept=this.db.prepare('SELECT outcome,full_sha256 FROM late_evidence WHERE request_id=? AND claim_id=?').get(id,claimId);
       if(!kept&&!jobDeletion(this.db,id)) {
@@ -7734,6 +7781,13 @@ export class Store {
   // bad row can neither undo the others nor stop a boot. Ending again, or the next boot, retries a held job.
   settleRevokedWorkerJobsReport({worker,keep}) {
     const gone=name=>worker!==undefined?name===worker:!keep.includes(name);
+    this.transaction(()=>{
+      const selected=worker!==undefined?'target_worker=?':
+        keep.length?`target_worker NOT IN (${keep.map(()=>'?').join(',')})`:'1';
+      this.db.prepare(`INSERT OR IGNORE INTO worker_authority_fences(request_id,worker,revoked_at)
+        SELECT request_id,target_worker,? FROM assignments WHERE target_worker IS NOT NULL AND ${selected}`)
+        .run(this.stamp(),...(worker!==undefined?[worker]:keep));
+    });
     const queued=this.db.prepare("SELECT request_id,target_worker AS worker FROM assignments WHERE status='queued' AND target_worker IS NOT NULL").all()
       .filter(row=>gone(row.worker));
     const claimed=this.db.prepare("SELECT a.request_id,c.worker FROM assignments a JOIN claims c USING(request_id) WHERE a.status='claimed' AND c.worker IS NOT NULL").all()
@@ -7959,6 +8013,10 @@ export class Store {
   startAttempt(id,argv) { return this.transaction(() => {
     const row=this.db.prepare('SELECT * FROM notifications WHERE id=?').get(id);
     if (!row || !['pending','failed'].includes(row.state) || this.paused()) return null;
+    if(row.request_id&&row.kind!=='event'&&this.requesterRelationshipEnded(row.request_id)) {
+      this.db.prepare("UPDATE notifications SET state='suppressed',last_error='requester_authority_revoked' WHERE id=?").run(id);
+      return null;
+    }
     if(this.suppressStaleQuestion(row)) return null;
     if(!this.questionWakeCurrent(row)) { this.db.prepare("UPDATE notifications SET state='suppressed',last_error='question answer wake no longer current' WHERE id=?").run(id);return null; }
     const a=row.request_id?this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(row.request_id):null;
