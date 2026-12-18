@@ -82,20 +82,25 @@ test('a held scope confirmation for a job not yet admitted is refused while inta
   } finally { store.db.close(); }
 });
 
-// M-092 (v3 W4.1 lines 327-328): a blocked transition of an effect already admitted (here an uncertain-effect reconcile) is recorded without a
-// capacity refusal, because refusing it cannot undo the effect. When that puts occupancy above the capacity, status says so.
-test('status shows occupancy above capacity when a blocked transition opens on a full bridge', () => {
-  const store = new Store(':memory:', { elapsedNow: () => 0, limits: { ...loadRedeliveryLimits(null), settlementCapacity: 2 } });
+// M-514 (v3:327): admission reserves room for an admitted job's later blocked transitions (clarification and
+// uncertain-effect reconcile) against the same bound. Filling the bound therefore refuses a new admission, while
+// the admitted job's later transitions still succeed and do not push occupancy over capacity.
+test('admission reserves blocked-transition room so a full bound refuses new jobs, not later transitions', () => {
+  const store = new Store(':memory:', { elapsedNow: () => 0, limits: { ...loadRedeliveryLimits(null), settlementCapacity: 6 } });
   try {
     admitJob(store, 'full-1'); admitJob(store, 'full-2');
-    assert.equal(refusal(() => admitJob(store, 'full-3'))?.code, 'settlement_capacity_full');
+    assert.equal(refusal(() => admitJob(store, 'full-3'))?.code, 'settlement_capacity_full', 'no room for a third job plus its reserved transitions');
+    assert.equal(store.settlement.status().intake, 'closed_until_capacity');
     assert.equal(Object.hasOwn(store.settlement.status(), 'over_capacity'), false);
-    store.transaction(() => store.settlement.reserveObligationInTransaction({ kind: 'effect_reconcile', obligationId: 'notice:1:1', requestId: 'full-1', dueMs: store.nowMs() + 30 * MIN, transition: true }));
+    const reconcile = store.transaction(() => store.settlement.reserveObligationInTransaction({ kind: 'effect_reconcile', obligationId: 'notice:1:1', requestId: 'full-1', dueMs: store.nowMs() + 30 * MIN, transition: true }));
+    assert.equal(reconcile.state, 'open');
+    const clarification = store.transaction(() => store.settlement.reserveObligationInTransaction({ kind: 'clarification', obligationId: 'full-1:q1', requestId: 'full-1', dueMs: store.nowMs() + 30 * MIN }));
+    assert.equal(clarification.state, 'open', 'clarification uses the second reserved slot instead of being refused at capacity');
     const status = store.settlement.status();
-    assert.equal(status.open, 3);
-    assert.equal(status.capacity, 2);
+    assert.equal(status.open, 4);
+    assert.equal(status.capacity, 6);
     assert.equal(status.intake, 'closed_until_capacity');
-    assert.equal(status.over_capacity, 1);
+    assert.equal(Object.hasOwn(status, 'over_capacity'), false);
   } finally { store.db.close(); }
 });
 

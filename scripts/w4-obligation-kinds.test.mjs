@@ -35,7 +35,7 @@ const hold = (s, id) => s.transaction(() => requireConfirmation(s.db, {
 const scopeRow = (s, id) => s.db.prepare('SELECT * FROM scope_confirmations WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id);
 
 test('ProposalIsReservedWithItsHeldPreviewAndRefusedWhenFull', () => {
-  const { store } = open({ capacity: 2 });
+  const { store } = open({ capacity: 4 });
   const held = hold(store, 'p-1');
   assert.equal(held.admitted, false);
   const row = scopeRow(store, 'p-1');
@@ -166,10 +166,10 @@ test('AgedUnknownReleaseSettlesTheSameRow', () => {
 });
 
 test('InterruptedSendIsReservedAndANeverRefusedTransition', () => {
-  const { store } = open({ capacity: 1 });
+  const { store } = open({ capacity: 3 });
   submit(store, 'd-4');
   const { id } = notice(store, 'd-4', store.nowMs());
-  // The bridge is full, yet the unknown outcome of a send already made is recorded, not refused.
+  // The bridge is full including reserved transition room (M-514), yet the unknown outcome of a send already made is recorded, not refused.
   store.recoverSends();
   assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(id).state, 'uncertain');
   assert.equal(envelope(store, 'effect_reconcile', `notice:${id}:1`).state, 'open');
