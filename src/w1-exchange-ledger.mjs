@@ -39,6 +39,8 @@ export function migrateW1Exchanges(db) {
     disposed_at TEXT);
     CREATE INDEX IF NOT EXISTS w1_exchanges_request ON w1_exchanges(request_id);
     CREATE INDEX IF NOT EXISTS w1_exchanges_open ON w1_exchanges(worker,subject) WHERE disposition IS NULL;`);
+  if(!db.prepare("SELECT 1 FROM pragma_table_info('w1_exchanges') WHERE name='transport_session_id'").get())
+    db.exec('ALTER TABLE w1_exchanges ADD COLUMN transport_session_id TEXT');
   // M-497: a 'held' disposition records why the allocator refused the exchange.
   if(!db.prepare("SELECT 1 FROM pragma_table_info('w1_exchanges') WHERE name='hold_reason'").get())
     db.exec('ALTER TABLE w1_exchanges ADD COLUMN hold_reason TEXT');
@@ -53,10 +55,10 @@ const iso=ms=>new Date(ms).toISOString();
 export class W1Exchanges {
   constructor(db,nowMs) { this.db=db; this.nowMs=nowMs; }
   // One row per finish: a replayed finish reads the original and never opens or grants again.
-  open({requestId,claimId,epoch,worker,subject,connectionId=null,profile='',jobLocalFailure=false}) {
+  open({requestId,claimId,epoch,worker,subject,connectionId=null,sessionId=null,profile='',jobLocalFailure=false}) {
     const key=finishKey(requestId,claimId,epoch),at=this.nowMs();
-    this.db.prepare(`INSERT OR IGNORE INTO w1_exchanges(finish_key,request_id,worker,subject,connection_id,profile,opened_at,ready_at,ends_at)
-      VALUES(?,?,?,?,?,?,?,?,?)`).run(key,requestId,worker,subject,connectionId,profile,iso(at),
+    this.db.prepare(`INSERT OR IGNORE INTO w1_exchanges(finish_key,request_id,worker,subject,connection_id,transport_session_id,profile,opened_at,ready_at,ends_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?)`).run(key,requestId,worker,subject,connectionId,sessionId,profile,iso(at),
       iso(at+(jobLocalFailure?W1_RETRY_DELAY_MIN_MS:0)),iso(at+W1_EXCHANGE_MS));
     return this.get(key);
   }
@@ -92,16 +94,17 @@ export class W1Exchanges {
     return a?w1Domain(a).key:null;
   }
   // The undisposed exchange of this exact worker/subject/connection (a same-run pull).
-  openFor(worker,subject,connectionId=null) {
-    return this.db.prepare(`SELECT * FROM w1_exchanges WHERE worker=? AND subject=? AND connection_id IS ? AND disposition IS NULL
-      ORDER BY opened_at,rowid LIMIT 1`).get(worker,subject,connectionId);
+  openFor(worker,subject,connectionId=null,sessionId=null) {
+    return this.db.prepare(`SELECT * FROM w1_exchanges WHERE worker=? AND subject=? AND connection_id IS ? AND transport_session_id IS ? AND disposition IS NULL
+      ORDER BY opened_at,rowid LIMIT 1`).get(worker,subject,connectionId,sessionId);
   }
   // No timer acquires for a departed worker: a sweep only writes typed zeros.
   sweep(connectionLive=()=>true) {
     const at=this.nowMs();
     for(const row of this.db.prepare('SELECT * FROM w1_exchanges WHERE disposition IS NULL').all()) {
       if(at>=Date.parse(row.ends_at)) this.dispose(row.finish_key,'expired');
-      else if(row.connection_id&&!connectionLive(row.connection_id)) this.dispose(row.finish_key,'departed');
+      else if((row.transport_session_id&&this.db.prepare('SELECT ended_at FROM transport_sessions WHERE session_id=?').get(row.transport_session_id)?.ended_at)||
+        (row.connection_id&&!connectionLive(row.connection_id))) this.dispose(row.finish_key,'departed');
     }
   }
   view(row) {

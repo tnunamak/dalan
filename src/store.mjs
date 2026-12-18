@@ -1,5 +1,5 @@
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
-import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
+import { W1Exchanges, W1_EXCHANGE_MS, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
 import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
@@ -648,6 +648,7 @@ export class Store {
     this.ownerIssuer=options.ownerIssuer??null;
     const wallNow=options.now??Date.now;
     this.monotonicNow=options.elapsedNow??monotonicMs;
+    this.exchangeIncarnation=randomUUID();
     this.leaseBootId=options.bootId??(options.now?null:systemBootId());
     // M-500: the suspend-inclusive elapsed clock (Linux CLOCK_BOOTTIME) that tells a suspend from a forward wall step.
     // A test that injects any clock has no real one unless it passes suspendNow; null means the platform falls back.
@@ -1707,12 +1708,16 @@ export class Store {
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='run_timeout_ms'").get())
         this.db.exec('ALTER TABLE claims ADD COLUMN run_timeout_ms INTEGER');
       // Optional hosted-worker limits. Additive, so an older bridge can still open the database.
-      for(const [column,type] of [['run_cap_deadline_at','TEXT'],['run_cap_boot_id','TEXT'],['run_cap_monotonic_ms','INTEGER']])
+      for(const [column,type] of [['run_cap_deadline_at','TEXT'],['run_cap_boot_id','TEXT'],['run_cap_monotonic_ms','INTEGER'],['run_cap_exchange','TEXT']])
         if(!this.db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name=?").get(column))
           this.db.exec('ALTER TABLE claims ADD COLUMN '+column+' '+type);
       this.db.exec(`CREATE TABLE IF NOT EXISTS hosted_run_caps(
         acquisition_key TEXT PRIMARY KEY, run_cap_deadline_at TEXT NOT NULL,
         run_cap_boot_id TEXT, run_cap_monotonic_ms INTEGER
+      )`);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS w1_exchange_run_starts(
+        acquisition_key TEXT PRIMARY KEY REFERENCES hosted_run_caps(acquisition_key) ON DELETE CASCADE,
+        run_cap_exchange TEXT NOT NULL
       )`);
       // Older bridges read every open row of worker_breaks as a primary-worker hold.
       // Keep secondary-worker holds out of that table so a rollback can still read current data.
@@ -3091,17 +3096,24 @@ export class Store {
     const caps=this.limits.workerRunCapMs;
     if(!caps||!Object.hasOwn(caps,worker))return null;
     const key=acquisitionId===null?null:createHash('sha256').update(JSON.stringify([worker,subject,acquisitionId])).digest('hex');
-    const prior=key===null?null:this.db.prepare('SELECT * FROM hosted_run_caps WHERE acquisition_key=?').get(key);
+    const prior=key===null?null:this.db.prepare('SELECT h.*,s.run_cap_exchange FROM hosted_run_caps h LEFT JOIN w1_exchange_run_starts s USING(acquisition_key) WHERE h.acquisition_key=?').get(key);
     if(prior)return this.workerRunCap(prior);
     const deadline=this.nowMs()+caps[worker];
     const row={run_cap_deadline_at:iso(deadline),run_cap_boot_id:this.leaseBootId,run_cap_monotonic_ms:this.monotonicDeadlineFor(deadline)};
+    const session=currentTransportSession(),elapsed=this.suspendNow?.();
+    // Bound the bridge's configured acquisition run, not the model or the age of a persistent MCP session.
+    const transport=session?this.db.prepare('SELECT connection_id FROM transport_sessions WHERE session_id=? AND worker=? AND subject=? AND ended_at IS NULL')
+      .get(session,worker,subject):null;
+    if(key!==null&&transport?.connection_id&&this.leaseBootId&&Number.isFinite(elapsed)&&elapsed>=0)
+      row.run_cap_exchange=JSON.stringify({key,worker,subject,session,connection:transport.connection_id,elapsed,incarnation:this.exchangeIncarnation});
     if(key!==null)this.db.prepare('INSERT INTO hosted_run_caps VALUES(?,?,?,?)').run(key,row.run_cap_deadline_at,row.run_cap_boot_id,row.run_cap_monotonic_ms);
+    if(row.run_cap_exchange)this.db.prepare('INSERT INTO w1_exchange_run_starts VALUES(?,?)').run(key,row.run_cap_exchange);
     return row;
   }
   workerRunCap(row) {
     if(!row?.run_cap_deadline_at)return null;
-    const {run_cap_deadline_at,run_cap_boot_id,run_cap_monotonic_ms}=row;
-    return {run_cap_deadline_at,run_cap_boot_id,run_cap_monotonic_ms};
+    const {run_cap_deadline_at,run_cap_boot_id,run_cap_monotonic_ms,run_cap_exchange}=row;
+    return {run_cap_deadline_at,run_cap_boot_id,run_cap_monotonic_ms,run_cap_exchange};
   }
   workerRunCapClockMs(row) {
     if(!row?.run_cap_deadline_at)return Infinity;
@@ -3141,9 +3153,9 @@ export class Store {
     if(handoffStartMs!==null)this.db.prepare('INSERT INTO pending_handoff_starts VALUES(?,?,?)').run(id,claim.claim_id,claim.epoch);
     if(!protocolNat(deadline))protocolError('invalid_lease');
     this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?,run_timeout_ms=?,
-      run_cap_deadline_at=?,run_cap_boot_id=?,run_cap_monotonic_ms=? WHERE request_id=?`)
+      run_cap_deadline_at=?,run_cap_boot_id=?,run_cap_monotonic_ms=?,run_cap_exchange=? WHERE request_id=?`)
       .run(iso(deadline),this.leaseBootId,this.monotonicDeadlineFor(deadline),runTimeoutMs,
-        runCap?.run_cap_deadline_at??null,runCap?.run_cap_boot_id??null,runCap?.run_cap_monotonic_ms??null,id);
+        runCap?.run_cap_deadline_at??null,runCap?.run_cap_boot_id??null,runCap?.run_cap_monotonic_ms??null,runCap?.run_cap_exchange??null,id);
   }
   workerClaimLeaseCap(worker) {
     const caps=this.limits.workerClaimLeaseMs;
@@ -4722,7 +4734,7 @@ export class Store {
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) { const work=this.pullQueue.row(id);if(work)return this.pullQueue.project(work);throw new Error('assignment not found'); }
     this.assertProtocolAvailable(id);
     const claimRow=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
-    const claim=claimRow&&(({acquisition_id,tool_calls,last_tool,last_tool_at,last_tool_error,first_workspace_tool_at,destination_revision,run_timeout_ms,run_cap_monotonic_ms,run_cap_boot_id,run_cap_deadline_at,...rest})=>({...rest,...(run_timeout_ms==null?{}:{
+    const claim=claimRow&&(({acquisition_id,tool_calls,last_tool,last_tool_at,last_tool_error,first_workspace_tool_at,destination_revision,run_timeout_ms,run_cap_monotonic_ms,run_cap_boot_id,run_cap_deadline_at,run_cap_exchange,...rest})=>({...rest,...(run_timeout_ms==null?{}:{
       run_deadline_at:iso(Date.parse(rest.claimed_at)+run_timeout_ms),heartbeat_interval_ms:Math.max(1,Math.floor(this.claimLeaseMs(rest)/3))
     }),...(run_cap_deadline_at?{run_cap_deadline_at}:{}),...(destination_revision?{destination_revision}:{}),lease_expires_at:this.leaseExpiresAt(claimRow),activity:Store.toolActivity(claimRow),...this.transportSessionEnd(rest.transport_session_id),...this.stopUnprovedView(claimRow)}))(claimRow);
     const report=this.db.prepare('SELECT * FROM reports WHERE request_id=?').get(id);
@@ -6447,7 +6459,7 @@ export class Store {
     } catch(error) { throw this.destinationConfigurationError(id,error); }
     if(digest!==approval.snapshot.connections_digest)throw refuse('Claim retry refused: the approved connection set changed.');
   }
-  claim(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,ctx=null,connectionId=null,batchMode=null,runTimeoutMs=null,handoffStartMs=null,runCap=null) {
+  claim(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,ctx=null,connectionId=null,batchMode=null,runTimeoutMs=null,handoffStartMs=null,runCap=null,exchange=null) {
     const requestedLeaseMs=arguments[7]??null;
     const claim=this.destinationOutcome(this.w1Contended(id,()=>this.transaction(()=>{
       if(batchMode==='queued') {
@@ -6455,17 +6467,86 @@ export class Store {
         if(selected?.status!=='queued'||(this.workers.legacy&&selected.skipped_at!==null)) throw new Error('batch assignment no longer eligible');
         this.assertBatchQueueEntry(id,acquisitionId);
       }
+      let currentExchange;
+      if(exchange) {
+        const gate=this.checkFinishExchange(exchange,{id,worker,subject,connectionId});
+        if(!gate.ok) {
+          if(gate.disposition)this.afterRollback(()=>this.inTransaction(()=>this.w1Exchanges.dispose(exchange.key,gate.disposition,null,gate.reason)));
+          throw Object.assign(new Error('finish_exchange_unavailable: '+gate.reason),{code:'finish_exchange_unavailable'});
+        }
+        currentExchange=gate.row;
+        runCap=gate.runCap;
+      }
       this.assertPoolCapacity(id,worker,subject,capacity);
       if(batchMode==='retry'&&!this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id),claimant,subject,acquisitionId)) throw new Error('batch grant no longer live');
-      return this.isProtocolJob(id)
+      const granted=this.isProtocolJob(id)
         ?this.protocolClaimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,ctx?{...ctx,requestedLeaseMs}:ctx,connectionId,runCap)
         :this.claimInTransaction(id,claimant,subject,capacity,preflight,worker,acquisitionId,leaseMs,connectionId,runTimeoutMs,batchMode,handoffStartMs,runCap);
+      if(currentExchange&&granted?.claim_id) {
+        if(granted.duplicate)throw new Error('finish_exchange_unavailable: not_a_fresh_grant');
+        // Revalidate after all grant gates, in the same transaction as the new charge and chooser pointer.
+        const final=this.checkFinishExchange(exchange,{id,worker,subject,connectionId});
+        if(!final.ok) {
+          if(final.disposition)this.afterRollback(()=>this.inTransaction(()=>this.w1Exchanges.dispose(exchange.key,final.disposition,null,final.reason)));
+          throw Object.assign(new Error('finish_exchange_unavailable: '+final.reason),{code:'finish_exchange_unavailable'});
+        }
+        if(!this.w1Exchanges.dispose(currentExchange.finish_key,'granted',id))
+          throw new Error('finish_exchange_unavailable: already_disposed');
+      }
+      return granted;
     })));
     // The scan cursor committed above; the caller sees scan-in-progress, not "no work".
     if(claim?.w1_scan_in_progress) throw scanInProgressError(id,claim.w1_scan_in_progress);
     if(claim?.lease_expired_repeatedly) throw new Error(JSON.stringify({error:'lease_expired_repeatedly',message:`Assignment ${id} ended: its claim lease expired ${claim.lease_expired_repeatedly.count} times without a finish, so the bridge closed it as failed and kept what the worker left behind. Nothing more is needed for ${id}; your other assignments are unaffected.`,request_id:id}));
     const parkedAnswer=claim?.claim_id&&Number.isSafeInteger(claim.epoch)?parkedAnswerForClaim(this.db,id,claim.epoch):null;
     return nonterminalOutcome(id,{...claim,...(parkedAnswer?{parked_answer:parkedAnswer}:{}),...this.heartbeatForHeldClaim(id,claim.claim_id,worker)});
+  }
+  // v3 W1.1 and W1.4 (214, 256). Exact process, run cap, transport and installation;
+  // fail closed for pre-upgrade, unobserved or restarted runs. This is not a provider-run clock.
+  exactExchangeRun(held,session,connectionId) {
+    const no=(reason,disposition='held')=>({ok:false,reason,disposition});
+    if(!held||!session||!connectionId||held.transport_session_id!==session||held.connection_id!==connectionId)
+      return no('run_binding_unverified');
+    const transport=this.db.prepare('SELECT * FROM transport_sessions WHERE session_id=?').get(session);
+    if(!transport||transport.connection_id!==connectionId||transport.worker!==held.worker||transport.subject!==held.subject)
+      return no('transport_unverified');
+    if(transport.ended_at||this.connectionIsLive?.(connectionId)!==true)return no('worker_departed','departed');
+    let witness;
+    try { witness=JSON.parse(held.run_cap_exchange); } catch {}
+    const elapsed=this.suspendNow?.();
+    if(typeof witness?.key!=='string'||witness.incarnation!==this.exchangeIncarnation||witness.worker!==held.worker||witness.subject!==held.subject||
+      witness.session!==session||witness.connection!==connectionId||!this.leaseBootId||held.run_cap_boot_id!==this.leaseBootId||
+      !Number.isFinite(held.run_cap_monotonic_ms)||!Number.isFinite(witness.elapsed)||!Number.isFinite(elapsed)||elapsed<witness.elapsed)
+      return no('run_age_unverified');
+    const origin=this.db.prepare(`SELECT 1 FROM hosted_run_caps h JOIN w1_exchange_run_starts s USING(acquisition_key)
+      WHERE h.acquisition_key=? AND s.run_cap_exchange=? AND h.run_cap_boot_id=? AND h.run_cap_monotonic_ms=?`)
+      .get(witness.key,held.run_cap_exchange,held.run_cap_boot_id,held.run_cap_monotonic_ms);
+    if(!origin)return no('run_age_unverified');
+    if(elapsed-witness.elapsed>=W1_EXCHANGE_MS||this.workerRunCapEnded(held))return no('run_window_ended','expired');
+    return {ok:true,runCap:this.workerRunCap(held)};
+  }
+  checkFinishExchange(exchange,{id,worker,subject,connectionId}) {
+    const row=this.w1Exchanges.get(exchange.key),session=currentTransportSession();
+    const no=(reason,disposition=null)=>({ok:false,reason,disposition});
+    if(!row||row.disposition!==null)return no('exchange_closed');
+    if(row.worker!==worker||row.subject!==subject||row.connection_id!==connectionId||row.transport_session_id!==session||
+      !connectionId||!session)return no('exchange_scope_mismatch');
+    if(exchange.signal?.aborted)return no('worker_departed','departed');
+    if(this.w1Exchanges.beforeReady(row))return no('retry_window_not_open');
+    if(!this.w1Exchanges.mayGrant(row))return no('exchange_window_ended','expired');
+    const held=this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
+      JOIN reports r ON r.request_id=c.request_id AND r.claim_id=c.claim_id
+      WHERE c.request_id=? AND a.status='finished' AND a.cancelled_at IS NULL AND r.late=0`).get(row.request_id);
+    if(!held||row.finish_key!==`${held.request_id}\0${held.claim_id}\0${held.epoch}`)return no('released_seat_unverified','held');
+    const exact=this.exactExchangeRun(held,session,connectionId);
+    if(!exact.ok)return exact;
+    if(this.w1Exchanges.domainOf(row.request_id)!==row.profile||!row.profile||this.w1Exchanges.domainOf(id)!==row.profile)
+      return no('exchange_domain_mismatch');
+    if(this.stopUnprovedHold(held.request_id,held.claim_id)||!this.expiredEpochReleasable(held)||
+      this.db.prepare("SELECT 1 FROM check_jobs WHERE request_id=? AND claim_id=? AND (status='running' OR stop_verified IS NOT 1) LIMIT 1").get(held.request_id,held.claim_id))
+      return no('released_seat_unverified','held');
+    try { this.assertTrustedClock(); } catch { return no('clock_unverified','held'); }
+    return {...exact,row};
   }
   // A racing loser that cannot take the write lock gets allocation_contended: nothing was
   // granted, charged or aged out, and its queue position is unchanged (v3 W1.1).
