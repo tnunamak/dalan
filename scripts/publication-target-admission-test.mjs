@@ -185,6 +185,11 @@ try {
   }
   assert.equal(judgeTarget(read(),{principal}),null,'classic admin endpoint unavailable with readable unprotected ref');
   assert.equal(judgeTarget(read({branch:'absent'}),{principal}),null,'create-once ref need not exist');
+  const absent=read({branch:'absent'});
+  assert.equal(absent.classic_protection,null,'absent branch must not attest classic protection as unprotected');
+  assert.equal(absent.protection_sources.classic,'unavailable','absent branch records classic protection as unavailable');
+  assert.equal(judgeTarget({...absent,protection_sources:{rulesets:'read',branch:'unavailable',classic:'unavailable'}},{principal}).code,'namespace_unavailable','unreadable classic protection is not attested unprotected');
+  assert.equal(read().classic_protection,false,'readable unprotected branch still attests false');
   assert.equal(judgeTarget(read({rules:1}),{principal}).code,'protected_namespace');
   assert.equal(judgeTarget(read({branch:'true'}),{principal}).code,'protected_namespace');
   assert.equal(judgeTarget(read({rulesDenied:true}),{principal}).code,'namespace_unavailable');
