@@ -573,6 +573,24 @@ test('the default witness folder is beside the bridge home, never inside it, and
   assert.equal(done.status, 0, done.stderr + done.stdout);
 });
 
+test('M-507: a backup warns when DALAN_WITNESS_DIR points inside the bridge home, and says nothing when it points outside', async () => {
+  const { home, db } = makeHome();
+  addJobs(db, ['warn-1']);
+  const run = (witness, ...args) => new Promise(resolve => execFile(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(repo, 'bin/dot-worker.mjs'), 'backup', ...args],
+    { env: { ...process.env, HOME: home, DALAN_HOME: home, DALAN_WITNESS_DIR: witness }, encoding: 'utf8' }, (error, stdout, stderr) => resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr })));
+  const inside = path.join(home, '.local/share/dalan-witness');
+  const plain = await run(inside);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /^Warning: the witness folder .* is inside the bridge home .*DALAN_WITNESS_DIR/m);
+  assert.equal(plain.stdout.match(/^Warning:/gm).length, 1, 'one warning line');
+  assert.match(plain.stdout, new RegExp(`recorded in ${inside.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} `), 'the note names the real witness folder');
+  const json = await run(inside, '--json');
+  assert.equal(JSON.parse(json.stdout).warnings.length, 1);
+  const outside = await run(witnessDir(home), '--json');
+  assert.equal(outside.status, 0, outside.stderr);
+  assert.equal(JSON.parse(outside.stdout).warnings, undefined);
+});
+
 test('deleting or hiding the newest checkpoint refuses the older copy; deleting the head alone is refused too', () => {
   const { home, data, db } = makeHome();
   const witnessRoot = witnessDir(home);
