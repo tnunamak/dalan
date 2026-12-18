@@ -40,13 +40,15 @@ function fixture(root) {
   gitIn(work, 'remote', 'add', 'origin', bare); gitIn(work, 'push', 'origin', 'main');
   const base = gitIn(work, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(work, 'a.txt'), lines(10).replace('line 5\n', 'line five\n'));
-  const patch = Buffer.from(gitIn(work, 'diff') + '\n'); gitIn(work, 'checkout', '--', 'a.txt');
+  const patch = Buffer.from(gitIn(work, 'diff') + '\n');
+  gitIn(work,'add','a.txt');const candidateTree=gitIn(work,'write-tree');
+  gitIn(work,'reset','HEAD','--','a.txt');gitIn(work,'checkout','--','a.txt');
   gitIn(work, 'remote', 'set-url', 'origin', REMOTE);
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
-    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
-  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);
+    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(REMOTE)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
+  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);process.env.DALAN_FIXTURE_TARGET=${JSON.stringify(targetFile)};
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     const prs=()=>{try{return JSON.parse(fs.readFileSync(${JSON.stringify(prsFile)},'utf8'))}catch{return[]}};
     const jq=a.includes('--jq')?a[a.indexOf('--jq')+1]:'';
@@ -75,7 +77,7 @@ function fixture(root) {
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
     report: { outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id,
       delegated_result: { requirements: { publication: 'draft', base_advance: 'allow_same_ref', pr_base: 'main', ...over }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
-      workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
+      workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } },{tree:candidateTree});
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
   const remoteBranches = () => gitIn(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan');

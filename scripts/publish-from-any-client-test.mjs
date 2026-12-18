@@ -40,7 +40,9 @@ try {
   git(work, 'remote', 'add', 'origin', bare); git(work, 'push', 'origin', 'main');
   const base = git(work, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(work, 'a.txt'), 'after\n');
-  const patch = Buffer.from(git(work, 'diff') + '\n'); git(work, 'checkout', '--', 'a.txt');
+  const patch = Buffer.from(git(work, 'diff') + '\n');
+  git(work,'add','a.txt');const candidateTree=git(work,'write-tree');
+  git(work,'reset','HEAD','--','a.txt');git(work,'checkout','--','a.txt');
   git(work, 'remote', 'set-url', 'origin', remote);
 
   // git rewrites the GitHub URL to the bare remote; a marker file makes the push fail with git's own words.
@@ -51,7 +53,7 @@ try {
     if(args.includes('push')&&fs.existsSync(${JSON.stringify(path.join(root, 'push-denied'))})) {
       console.error('remote: Permission to example-owner/example-repo.git denied to bot.\\nfatal: unable to access with token '+${JSON.stringify('ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8')});process.exit(1);
     }
-    const r=spawnSync('git',args.map(a=>urls.includes(a)?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
+    const r=spawnSync('git',args.map(a=>urls.includes(a)?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.some(a=>urls.includes(a))?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
   executable(process.env.DALAN_SSH, `const fs=require('node:fs');
     const alias=process.argv.at(-1);
     console.log('hostname '+(alias!=='work-gh'?alias:fs.existsSync(${JSON.stringify(aliasHost)})?fs.readFileSync(${JSON.stringify(aliasHost)},'utf8'):'github.com'));`);
@@ -70,7 +72,8 @@ try {
   installFixturePublisher(grantFile, [repoName]);
   fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
-  const row = id => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
+  const exactChecks=value=>bindCheckReceipts(value,{tree:candidateTree});
+  const row = id => exactChecks({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: repoName, base_sha: base }] },
     report: { delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt_fixture', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
   const publish = (id, dir = work) => { const got = row(id); return materialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got, ledger: testLedger() }); };
@@ -87,20 +90,22 @@ try {
   // No matching push URL: name the repo and the remotes, and give the exact command.
   git(work, 'remote', 'set-url', 'origin', 'https://github.com/someone-else/other.git');
   await reject(publish('anyclient_mismatch'), 'no_push_remote', 'materialize requires one matching GitHub push URL', repoName,
-    'origin https://github.com/someone-else/other.git', 'git -C ' + work + ' remote set-url --push origin git@github.com:' + repoName + '.git');
+    'origin (1 literal URL)', 'git -C ' + work + ' remote set-url --push origin git@github.com:' + repoName + '.git');
   git(work, 'remote', 'remove', 'origin');
   await reject(publish('anyclient_noremote'), 'no_push_remote', 'remotes found: none', 'git -C ' + work + ' remote add origin git@github.com:' + repoName + '.git');
   // Another forge is refused for what it is.
   git(work, 'remote', 'add', 'origin', 'git@gitlab.example.org:example-owner/example-repo.git');
   await reject(publish('anyclient_gitlab'), 'forge_unsupported', 'Dalan publishes to GitHub only', 'dalan apply anyclient_gitlab --dir ' + work, 'push it yourself');
-  // An ssh alias for GitHub is accepted when ssh resolves it; one that resolves elsewhere is refused with the fix.
+  // Checkout aliases are not publication identity, even when local SSH would resolve them.
   git(work, 'remote', 'set-url', 'origin', 'git@work-gh:example-owner/example-repo.git');
   fs.writeFileSync(aliasHost, 'example.org');
-  await reject(publish('anyclient_alias_other'), 'no_push_remote', 'git@work-gh:example-owner/example-repo.git', 'remote set-url --push origin');
+  await reject(publish('anyclient_alias_other'), 'no_push_remote', 'remote set-url --push origin');
   process.env.DALAN_SSH = path.join(root, 'no-such-ssh');
   await reject(publish('anyclient_alias_nossh'), 'no_push_remote', 'remote set-url --push origin');
   process.env.DALAN_SSH = path.join(root, 'ssh-stub');
   fs.unlinkSync(aliasHost);
+  await reject(publish('anyclient_alias_unproven'), 'no_push_remote', 'remote set-url --push origin');
+  git(work,'remote','set-url','origin',remote);
 
   // The checkout's own git identity is never used (W3 F2); the refusal for an unusable publisher identity is tested in apply-test.mjs.
   assert.equal(git(root, '--git-dir=' + bare, 'for-each-ref', 'refs/heads/dalan'), '', 'no refusal pushed a branch');
@@ -113,7 +118,7 @@ try {
   assert.ok(denied.message.length < 900);
   fs.unlinkSync(path.join(root, 'push-denied'));
 
-  // The aliased remote publishes, and the draft comes back with its URL.
+  // The literal repository hint allows the exact fake publication path.
   const done = await publish('anyclient_alias_ok');
   assert.equal(done.published, true); assert.match(done.pr_url, /\/pull\/1$/);
   // One audit line with the sealed patch digest and the draft; a second call returns the same draft and adds no line.

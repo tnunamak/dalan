@@ -23,7 +23,7 @@ const sha = b => createHash('sha256').update(b).digest('hex');
 // A checkout at BASE, and the patch the worker would build there (a.txt one -> uno, plus a new file).
 const main = repo('main'); write(main, 'a.txt', 'one\ntwo\n'); const BASE = commit(main, 'base');
 write(main, 'a.txt', 'uno\ntwo\n'); write(main, 'new.txt', 'hello\n'); git(main, 'add', '-A');
-const PATCH = Buffer.from(git(main, 'diff', '--cached', '--binary') + '\n'); git(main, 'reset', '-q', '--hard');
+const PATCH = Buffer.from(git(main, 'diff', '--cached', '--binary') + '\n'); const candidateTree=git(main,'write-tree'); git(main, 'reset', '-q', '--hard');
 assert.match(PATCH.toString(), /diff --git a\/a.txt b\/a.txt/);
 
 // Decode the inspection frame in isolation; no malformed input is applied to a repository.
@@ -226,7 +226,7 @@ let reservation = null, dropConfirm = false, correctionAfterReserve = false, rel
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/status') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({default_worker:'dot'})); }
-  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && (reservation !== 'applying' || url.searchParams.get('peek') === '1') ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } }))); }
+  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && (reservation !== 'applying' || url.searchParams.get('peek') === '1') ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } },{tree:candidateTree}))); }
   if (url.pathname === '/artifact') { if (artifactSeen) artifactSeen(); if (artifactGate) return artifactGate.then(() => { if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); res.end(served); }); if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); return res.end(served); }
   if (url.pathname === '/decide') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
     const body = JSON.parse(b), json = (code, value) => { res.statusCode = code; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
@@ -323,7 +323,7 @@ try {
     const fs=require('node:fs'), {spawnSync}=require('node:child_process');
     const args=process.argv.slice(2);
     if(args.includes('push') && fs.existsSync(${JSON.stringify(fail)})) process.exit(17);
-    const child=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});
+    const child=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(remote)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});
     process.exit(child.status ?? 1);
   `);
   executable(ghBin,`

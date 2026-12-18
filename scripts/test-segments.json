@@ -840,6 +840,7 @@
   "node --test scripts/w3-frozen-job-record-test.mjs",
   "node scripts/publication-target-admission-test.mjs",
   "node --test scripts/w3-publication-binding-test.mjs",
+  "node --test src/publication-isolation.test.mjs",
   "node --test src/decision-question-turn-back.test.mjs",
   "node --test src/w1-held-notice.test.mjs",
   "node --test src/w1-legacy-stranded.test.mjs",

@@ -1607,9 +1607,13 @@ function materializeFixture({ mainHasShip = false } = {}) {
   git(clone, 'checkout', '-q', 'main');
   const url = `https://github.com/${REPO}.git`;
   git(clone, 'remote', 'set-url', 'origin', url);
+  let candidateTree;
   const patchAtShip = (() => {
     git(clone, 'checkout', '-q', '--detach', shipBase);
     const patch = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'new.txt'), 'hello\n'));
+    fs.writeFileSync(path.join(clone,'new.txt'),'hello\n');
+    git(clone,'add','new.txt');candidateTree=git(clone,'write-tree');
+    git(clone,'reset','-q','--hard',shipBase);
     git(clone, 'checkout', '-q', 'main');
     return patch;
   })();
@@ -1622,7 +1626,7 @@ function materializeFixture({ mainHasShip = false } = {}) {
     const flag=name=>require('node:fs').existsSync(__dirname+'/'+name);
     if(flag('fail-update-ref')&&args.includes('update-ref')) process.exit(1);
     if(flag('fail-base-fetch')&&args.some(a=>a.startsWith('+refs/heads/'))) process.exit(1);
-    process.exit(spawnSync('git',mapped,{stdio:'inherit'}).status??1);`);
+    process.exit(spawnSync('git',mapped,{stdio:'inherit',env:{...process.env,...(network&&mapped.includes(${JSON.stringify(bare)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}}).status??1);`);
   executable(path.join(dir, 'gh'), `
     const fs=require('node:fs'),{execFileSync}=require('node:child_process'); const args=process.argv.slice(2);${ghTargetStub('args')}
     if(args[0]==='auth') process.exit(0);
@@ -1640,7 +1644,7 @@ function materializeFixture({ mainHasShip = false } = {}) {
   const job = (id, base, patch) => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: { relationship_id: 'rel_1', ended: false, publish_grant: [`repo:${REPO}`] },
     assignment: { title: 'Add new file', inputs: [{ github_repo: REPO, base_sha: base }], execution_scope: 'implementation', scope_paths: ['.'] },
     report: { outcome: 'completed', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt-1', delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, summary: 'Added a file.',
-      workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: 'art_fixture1', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
+      workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: 'art_fixture1', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } },{tree:candidateTree});
   const publish = async (id, base, prBase, extra = {}) => {
     const previous = { git: process.env.DALAN_GIT, gh: process.env.DALAN_GH };
     process.env.DALAN_GIT = path.join(dir, 'git'); process.env.DALAN_GH = path.join(dir, 'gh');

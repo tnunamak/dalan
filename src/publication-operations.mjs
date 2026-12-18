@@ -168,6 +168,12 @@ export function createPublicationOperations({ db, clock, transaction }) {
     // The binding is optional for a caller that predates it; a caller that sends one sends a bounded record.
     const binding = input.binding ?? null;
     if (binding !== null && (typeof binding !== 'object' || Array.isArray(binding) || JSON.stringify(binding).length > 4096)) return refuse('intent_invalid', { message: 'the publication binding must be one small record' });
+    if(binding?.outgoing?.closure_sha256!==undefined) {
+      const out=binding.outgoing, digest=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
+      if(out.commit!==fields[10]||out.parent!==fields[7]||out.ref!==encoded.ref||!isOid(out.tree)||
+         ![out.head_digest,out.closure_sha256,out.scope_sha256,out.draft_sha256].every(digest))
+        return refuse('intent_invalid',{message:'outgoing evidence must name the exact ref, commit, parent, tree and digests'});
+    }
     // W3-18: the link to the intent an owner's later selection follows: {from, reason, declared, selected}, one small record.
     const link = input.link ?? null;
     const effects = ['branch', 'draft'];
@@ -256,8 +262,10 @@ export function createPublicationOperations({ db, clock, transaction }) {
       if (op.terminal) return refuse('terminal', { terminal: op.terminal, op: view(op) });
       // The same publication is reserved again (the draft after the branch, or a run after a crash): what it was read against must
       // still be true. A different repository or owner ID, base, policy revision, base_advance or publisher principal refuses, with nothing sent.
-      if (op.binding && binding) {
-        const changed = bindingMismatch(JSON.parse(op.binding), binding);
+      const storedBinding=op.binding?JSON.parse(op.binding):null;
+      if(storedBinding?.outgoing?.closure_sha256&&!binding)return refuse('binding_changed',{changed:['outgoing'],op:view(op)});
+      if (storedBinding && binding) {
+        const changed = bindingMismatch(storedBinding, binding);
         if (changed.length) return refuse('binding_changed', { changed, op: view(op) });
       }
       if (clockBehind(op)) return refuse('clock_discontinuity', { op: view(op) });

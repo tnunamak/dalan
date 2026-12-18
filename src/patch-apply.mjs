@@ -1,7 +1,7 @@
 // Apply a worker build patch to a checkout, or observe a matching tree. Used by `dalan apply` and by the ACP
 // adapter's read-only check. Nothing here talks to the bridge.
 import { spawnSync } from 'node:child_process';
-import { publisherAttestationProblem, publisherGhEnv, publisherCommitIdentity, publisherGitEnv, publisherRemote, readPublisherCredential } from './publisher-credential.mjs';
+import { publisherAttestationProblem, publisherGhEnv, publisherCommitIdentity, publisherGitEnv, publisherRemote, publisherExecutable, publisherProcessEnv, readPublisherCredential } from './publisher-credential.mjs';
 import { gitEnv } from './git-env.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, redactSinkText } from './redaction.mjs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -128,6 +128,9 @@ const reasonHelp = {
   check_receipt_absent: ['no passed owner host check is recorded for this result, so nothing was pushed', id => 'turn on owner checks for the repository with dalan checks enable OWNER/REPO, then submit the work again; or apply it yourself with dalan apply ' + id + ' --dir DIR'],
   check_failed: ['the owner host checks of this result failed, so nothing was pushed', id => 'read the failure with dalan get ' + id + ', then apply and fix it yourself with dalan apply ' + id + ' --dir DIR'],
   draft_route_unfenced: ['no publication route is qualified for draft pull requests yet, so a request that needs a draft is refused before any write', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
+  publication_audience_unenforced: ['the provider cannot enforce this repository’s audience at dispatch; nothing was pushed', id => 'keep the patch and review it in an authorized checkout with dalan apply '+id],
+  verified_candidate_tree_mismatch: ['the isolated tree does not match what the owner checked', id => 'get the exact candidate checked again before publishing '+id],
+  verified_candidate_parent_mismatch: ['the isolated commit parent does not match what the owner checked', id => 'get the exact candidate checked again before publishing '+id],
   w4_class_missing: ['this job has no W4 disclosure record, so it may be published only to the repository its input came from; this destination is another repository, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR, or publish it to the repository the work was for'],
   publication_intent_not_declared: ['the requester did not say at submit what to do with this patch, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR, or submit the work again with dalan submit --publication branch (or draft), or with "publication": "branch" (or "draft") in the assignment or the dalan_submit tool'],
   publication_not_requested: ['the requester asked for the patch only, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
@@ -333,9 +336,10 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       source[0].github_repo.toLowerCase(),source[0].base_sha??null,evidence?.base_sha??null,
       patch?.artifact_id,patch?.size,patch?.sha256,evidence?.diff_sha256??null,
       report?.receipt_id??null,report?.outcome??null,report?.late===true,report?.result_authority===false,
-      row.assignment.execution_scope??null,report?.created_at??null,
+      row.assignment.execution_scope??null,JSON.stringify(row.assignment.scope_paths??null),report?.created_at??null,
       row.assignment.title??null,report?.summary??null,reportedExits(row).join(','),
       report?.delegated_result?.verification?.state??null,
+      report?.delegated_result?.candidate?.git_tree??null, report?.delegated_result?.candidate?.tree_digest??null,
     ];
   };
   const originalPin=pinResult(got);
@@ -396,7 +400,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     const downloaded=await budget.read(signal=>download(art,{signal}));
     const body=Buffer.isBuffer(downloaded)?downloaded:Buffer.from(downloaded);
     if(body.length!==art.size||createHash('sha256').update(body).digest('hex')!==art.sha256) throw new Error('materialize patch does not match the report');
-    result.files=listPatchFiles(temp,body,undefined,budget.git);
+    result.files=listPatchFiles(temp,body,gitEnv(publisherProcessEnv(temp)),budget.git);
     // The patch may touch only what the work was allowed to change. Anything else is kept as a patch and never pushed.
     const inScope=got.assignment?.execution_scope?writableScope(got.assignment):null;
     const edited=inScope?patchEditedFiles(body.toString('utf8')):null,outside=inScope?result.files.filter(file=>!inScope(file,edited)):[];
@@ -507,11 +511,6 @@ function githubPushRepo(url, resolvesToGithub = () => false) {
 const remoteHost = url => (/^[a-z][a-z0-9+.-]*:\/\/(?:[^@/]*@)?([^/:]+)/i.exec(url) ?? /^(?:[^@/\s]+@)?([^:/\s]+):/.exec(url))?.[1].toLowerCase() ?? null;
 
 // Does `ssh -G ALIAS` resolve to github.com? A missing ssh or a timeout means no.
-function sshAliasIsGithub(alias) {
-  const r = spawnSync(process.env.DALAN_SSH || 'ssh', ['-G', '--', alias], { encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'] });
-  return !r.error && r.status === 0 && /^hostname\s+github\.com\s*$/im.test(r.stdout);
-}
-
 // Paths alone do not qualify how the outgoing tree represents them. Require
 // exact raw entry evidence; this is a mode boundary, not a content/history scan.
 function verifyPreparedEntries(changed, files) {
@@ -647,7 +646,7 @@ export function verifyDisclosedObjects(worktree,{head,parent,expectedBlobs,budge
     } else if(match[2]==='tree') {
       const names=budget.git(worktree,['ls-tree','-z','--name-only',ids[i]],undefined,local,'buffer');
       if(names.error || names.status!==0 || !Buffer.isBuffer(names.stdout)) throw refuse();
-      const entries=names.stdout.toString('latin1')===''?[]:names.stdout.toString('latin1').split('\0');
+      const entries=names.stdout.toString('latin1').split('\0');
       if(entries.pop()!=='') throw refuse();
       for(let at=0,n=0;n<entries.length;n++) {
         const length=Buffer.byteLength(entries[n],'latin1');
@@ -658,7 +657,17 @@ export function verifyDisclosedObjects(worktree,{head,parent,expectedBlobs,budge
   });
   if(!ids.includes(head)) throw refuse();
   verifyPreparedBlobs(worktree,extraBlobs,budget,env);
-  return {objects:ids.length,extra_blobs:extraBlobs.length};
+  const closure_sha256=createHash('sha256').update(JSON.stringify([...rows].sort())).digest('hex');
+  return {objects:ids.length,extra_blobs:extraBlobs.length,closure_sha256};
+}
+
+// The owner check names the complete Git tree and parent, not just a patch digest.
+export function preparedCandidateProblem(expected,{tree,parent}) {
+  if(!expected||!/^[a-f0-9]{40}$/.test(expected.base_sha??'')||expected.base_sha!==parent)
+    return 'verified_candidate_parent_mismatch';
+  if(!/^[a-f0-9]{40}$/.test(expected.git_tree??'')||expected.git_tree!==tree)
+    return 'verified_candidate_tree_mismatch';
+  return null;
 }
 
 // Validate the exact object the private index produced. The reported tree and
@@ -708,12 +717,13 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     }
     return r.stdout.trim();
   };
-  const gitCmd = (cwd, args, label, cleanup, githubAuth=false) => run(process.env.DALAN_GIT || 'git',cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup,githubAuth?publisherGitEnv(publisher):undefined);
-  const privateEnv=gitEnv();
+  const gitBinary=publisherExecutable(process.env.DALAN_GIT,'git'), ghBinary=publisherExecutable(process.env.DALAN_GH,'gh');
+  const privateEnv={...gitEnv(publisherProcessEnv(temp)),DALAN_GIT:gitBinary};
+  const gitCmd = (cwd, args, label, cleanup, githubAuth=false) => run(gitBinary,cwd,['-c','core.hooksPath=/dev/null', ...args],label,cleanup,githubAuth?publisherGitEnv(publisher,{},ghBinary):privateEnv);
   delete privateEnv.GIT_ASKPASS;
   privateEnv.GIT_TERMINAL_PROMPT='0';
   privateEnv.GIT_NO_REPLACE_OBJECTS='1';
-  const prepGit=(cwd,args,label,cleanup,env=privateEnv)=>run(process.env.DALAN_GIT||'git',cwd,
+  const prepGit=(cwd,args,label,cleanup,env=privateEnv)=>run(gitBinary,cwd,
     ['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',...args],label,cleanup,env);
   // Author and committer are the publisher login's (publisher.json principal); the checkout's own identity is never read.
   const publisherIdentity=()=>{
@@ -723,7 +733,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     return {...privateEnv,...env};
   };
   const ghRepo = 'github.com/' + repo;
-  const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label,undefined,publisherGhEnv(publisher));
+  const ghCmd = (args, label) => run(ghBinary,temp,args,label,undefined,publisherGhEnv(publisher));
   // The target as Dalan first read it, and each later read of it (v3:445, v3:471, v3:574). Before the push a bad read refuses with nothing
   // written; after it, the branch exists and only the draft is withheld.
   let target=null;
@@ -734,7 +744,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       if(error.publicationCode) throw error;
       read={problem:{code:'namespace_unavailable',detail:String(error.message).slice(0,240)}};
     }
-    const problem=judgeTarget(read,{baseline:target,principal:publisher.attestation.principal});
+    const problem=judgeTarget(read,{baseline:target,principal:publisher.attestation.principal,requireEnforceableAudience:true});
     if(problem) {
       if(phase==='pr') throw Object.assign(publicationError('authority','materialize: '+problem.code+': '+problem.detail+'; the branch was pushed, so it exists, but no draft pull request was opened'),{local_code:problem.code});
       throw grantError(problem.code,problem.detail+'; nothing pushed');
@@ -744,19 +754,30 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
   // Require a real checkout, including when it is a linked worktree.
   gitCmd(dir,['rev-parse','--show-toplevel'],'verify checkout');
   {
-    const format=spawnSync(process.env.DALAN_GIT||'git',['rev-parse','--show-object-format'],{cwd:dir,encoding:'utf8',timeout:Math.min(10000,budget.remaining())});
+    const format=spawnSync(gitBinary,['rev-parse','--show-object-format'],{cwd:dir,env:privateEnv,encoding:'utf8',timeout:Math.min(10000,budget.remaining())});
     if(format.status===0 && format.stdout.trim() && format.stdout.trim()!=='sha1') {
       throw prerequisiteError('unsupported_object_format','this checkout uses '+format.stdout.trim()+' object names, and Dalan publishes SHA-1 repositories only; nothing pushed',
         'apply the patch with dalan apply '+branch.slice('dalan/'.length)+' --dir '+shellWord(dir)+' and push it yourself');
     }
   }
   const id = branch.slice('dalan/'.length), urls = new Map(), found = [];
-  const aliasCache = new Map();
-  const resolvesToGithub = alias => aliasCache.get(alias) ?? (aliasCache.set(alias, sshAliasIsGithub(alias)), aliasCache.get(alias));
-  for(const remote of gitCmd(dir,['remote'],'list remotes').split(/\r?\n/).filter(Boolean)) {
-    const values = gitCmd(dir,['remote','get-url','--push','--all','--',remote],'read push URL').split(/\r?\n/);
+  // Only literal local URLs are hints. Includes, rewrites and SSH alias
+  // expansion cannot make another repository look like the enrolled one.
+  const remotes=budget.git(dir,['config','--local','--no-includes','--null','--get-regexp','^remote\\..*\\.(url|pushurl)$'],
+    undefined,privateEnv);
+  if(remotes.error||![0,1].includes(remotes.status))throw grantError('push_remote_unavailable','literal checkout remote metadata could not be read');
+  const literal=new Map();
+  for(const record of (remotes.stdout??'').split('\0').filter(Boolean)) {
+    const entry=/^remote\.([A-Za-z0-9_.-]{1,128})\.(url|pushurl)\n([^\u0000-\u001f\u007f]{1,2048})$/u.exec(record);
+    if(!entry)throw grantError('push_remote_unavailable','literal checkout remote metadata was not understood');
+    const [,remote,type,value]=entry;
+    if(!literal.has(remote))literal.set(remote,{url:[],pushurl:[]});
+    literal.get(remote)[type].push(value);
+  }
+  for(const [remote,parts] of literal) {
+    const values=parts.pushurl.length?parts.pushurl:parts.url;
     found.push({remote,values});
-    if (values.length === 1 && githubPushRepo(values[0],resolvesToGithub) === repo.toLowerCase()) urls.set(remote,values[0]);
+    if(values.length===1&&githubPushRepo(values[0])===repo.toLowerCase())urls.set(remote,values[0]);
   }
   // R-05: gate every real destination before any write: the publisher push URL the branch actually goes to and
   // the repository `gh pr create --repo` opens the draft against (ghRepo is both its base and head repo); binding
@@ -771,7 +792,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
   };
   assertW4();
   if (urls.size !== 1) {
-    const seen = found.length ? found.map(({remote,values})=>remote+' '+values.join(' ')).join(', ') : 'none';
+    const seen = found.length ? found.map(({remote,values})=>remote+' ('+values.length+' literal URL'+(values.length===1?'':'s')+')').join(', ') : 'none';
     const hosts = found.flatMap(({values})=>values.map(remoteHost)).filter(Boolean);
     const target = shellWord(dir), github = 'git@github.com:'+repo+'.git';
     if (urls.size > 1) {
@@ -779,13 +800,13 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         'remove or repoint all but one: git -C '+target+' remote remove NAME');
     }
     const name_ = repo.toLowerCase().split('/')[1];
-    const forks = found.flatMap(({values})=>values.map(url=>githubPushRepo(url,resolvesToGithub))).filter(other=>other && other!==repo.toLowerCase() && other.split('/')[1]===name_);
+    const forks = found.flatMap(({values})=>values.map(url=>githubPushRepo(url))).filter(other=>other && other!==repo.toLowerCase() && other.split('/')[1]===name_);
     if (forks.length) {
       throw prerequisiteError('unsupported_fork','this checkout pushes to '+[...new Set(forks)].join(', ')+', a fork of '+repo+', and Dalan publishes only to the repository the work was for; nothing pushed',
         'apply the patch with dalan apply '+id+' --dir '+target+' and push it to your fork yourself');
     }
     // A dotted host that is not GitHub is another forge. A bare name is an ssh alias, which only needs its URL fixed.
-    if (hosts.some(host=>host.includes('.')) && !hosts.includes('github.com') && !hosts.some(resolvesToGithub)) {
+    if (hosts.some(host=>host.includes('.')) && !hosts.includes('github.com')) {
       throw prerequisiteError('forge_unsupported','Dalan publishes to GitHub only; the remotes found are '+redactSinkText(seen),
         'apply the patch with dalan apply '+id+' --dir '+target+' and push it yourself','unsupported_host');
     }
@@ -795,7 +816,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
   }
   // Check what the publish needs before anything is pushed: a GitHub CLI that is signed in, and a commit identity.
   {
-    const gh = spawnSync(process.env.DALAN_GH || 'gh',['auth','status','--hostname','github.com'],{cwd:dir,env:publisherGhEnv(publisher),encoding:'utf8',
+    const gh = spawnSync(ghBinary,['auth','status','--hostname','github.com'],{cwd:temp,env:publisherGhEnv(publisher),encoding:'utf8',
       timeout:Math.min(10000,budget.remaining()),killSignal:'SIGKILL'});
     if(gh.error?.code==='ENOENT') throw prerequisiteError('gh_missing','the GitHub CLI (gh) was not found','install the GitHub CLI (https://cli.github.com) and run gh auth login');
     if(gh.error?.code==='ETIMEDOUT') throw publicationError('deadline','materialize: gh auth status could not run (timed out)',gh.error);
@@ -892,7 +913,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
   // checkout's .git/config, info/attributes and hooks are never read and its refs are never written.
   const prepRepo = path.join(temp,'prep.git');
   {
-    prepGit(temp,['init','--quiet','--bare',prepRepo],'create private preparation repository');
+    prepGit(temp,['init','--quiet','--bare','--template=','--object-format=sha1',prepRepo],'create private preparation repository');
     const place=name=>prepGit(dir,['rev-parse','--path-format=absolute','--git-path',name],'locate checkout '+name);
     fs.mkdirSync(path.join(prepRepo,'objects','info'),{recursive:true});
     fs.writeFileSync(path.join(prepRepo,'objects','info','alternates'),place('objects')+'\n');
@@ -949,6 +970,8 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     }
     for(const name of prepared.paths) scanPublicationText(Buffer.from(name),budget);
     verifyPreparedBlobs(worktree,prepared.objects,budget,privateEnv);
+    const candidateProblem=preparedCandidateProblem(got?.report?.delegated_result?.candidate,{tree:preparedTree,parent:parentSha});
+    if(candidateProblem)throw grantError(candidateProblem,'the isolated preparation is not the candidate the owner verified');
     prepGit(worktree,['-c','i18n.commitEncoding=UTF-8','commit','--no-gpg-sign','--cleanup=verbatim','-m',title,'-m',introduction],
       'commit private index with the publisher identity',
       undefined,commitEnv);
@@ -958,10 +981,17 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       throw publicationError('selection','materialize commit no longer matches the prepared parent and tree');
     }
     const outgoingDigest=verifyPreparedCommit(worktree,{head:preparedHead,tree:preparedTree,parent:parentSha,title,introduction,env:commitEnv,budget});
-    verifyDisclosedObjects(worktree,{head:preparedHead,parent:parentSha,expectedBlobs:prepared.objects,budget,env:privateEnv});
-    return {preparedHead,preparedTree,outgoingDigest};
+    const closure=()=>verifyDisclosedObjects(worktree,{head:preparedHead,parent:parentSha,expectedBlobs:[],budget,env:privateEnv});
+    const {closure_sha256}=closure();
+    const recheckOutgoing=()=>{
+      requireCurrentScan();
+      if(verifyPreparedCommit(worktree,{head:preparedHead,tree:preparedTree,parent:parentSha,title,introduction,env:commitEnv,budget})!==outgoingDigest||
+         closure().closure_sha256!==closure_sha256)
+        throw publicationError('content_unqualified','materialize outgoing content changed before publication');
     };
-    const {preparedHead,outgoingDigest}=prepare(baseSha);
+    return {preparedHead,preparedTree,outgoingDigest,closure_sha256,recheckOutgoing};
+    };
+    const {preparedHead,preparedTree,outgoingDigest,closure_sha256,recheckOutgoing}=prepare(baseSha);
     // A moved base keeps the original verified commit (v3:479 allow_same_ref: "It is not a rebase"). archive_only keeps it too, as a
     // branch only, recorded stale; a request that needs a draft is refused before any write rather than turned into that archive.
     let stale=false;
@@ -1073,7 +1103,10 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     checkTarget('push');
     // The binding of this publication (W3-10, W3-29, W3-38): what the intent was read against, once, under the publisher login. The ledger
     // keeps it with the intent, and a later reserve of the same publication (the draft, or a run after a crash) must still match it.
-    if(ledger) intent.binding={...buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch}),effect:{declared:declaredEffect,selected:selectedEffect}};
+    if(ledger) intent.binding={...buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch,
+      outgoing:{commit:preparedHead,tree:preparedTree,parent:baseSha,ref,closure_sha256,
+        scope_sha256:createHash('sha256').update(JSON.stringify([got?.assignment?.execution_scope??null,got?.assignment?.scope_paths??null,[...files].sort()])).digest('hex'),
+        draft_sha256:createHash('sha256').update(JSON.stringify([title,description])).digest('hex')}}),effect:{declared:declaredEffect,selected:selectedEffect}};
     await recheck('push');
     assertW4([...(intent?[intent.binding?.repo_name_at_reserve]:[]),refFields[2]+'/'+refFields[3],refFields[4]+'/'+refFields[5]]);
     checkTarget('push');
@@ -1083,8 +1116,9 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     if (!tip) {
       // The record is reserved, and answered positively, before the first byte leaves. A lost or refused reply sends nothing.
       const claim=ledger?await reserveWrite('branch'):null;
-      if(ledger) await recheckClaim('branch',claim);
       if(ledger&&ownerNarrowing) await evidence('observe',{kind:'owner_consent',consent:'branch_only',declared:'draft',published:'branch',note:ownerNarrowing});
+      recheckOutgoing();
+      if(ledger) await recheckClaim('branch',claim);
       branchState = 'push_unconfirmed';
       try { gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,preparedHead+':'+ref],'create scoped remote branch',undefined,true); }
       catch(error) {
@@ -1159,6 +1193,8 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         pr_url=findDraft();
       } else {
         const claim=ledger?await reserveWrite('draft'):null;
+        recheckOutgoing();
+        scanPublicationText(Buffer.from(description),budget);
         if(ledger) await recheckClaim('draft',claim);
         draftAttempted = true;
         try {
