@@ -234,3 +234,51 @@ test('ExternalCredentialFindsItsOwnHeldClaimOnReturn', t => {
   assert.notEqual(taken.resumed, true, 'another credential is not a resume');
   assert.equal(f.lastClaimReason('other'), 'takeover');
 });
+
+test('a generic poll lists only ready work while the owner retains the held row', t => {
+  const f = fixture(t, {builtin: false});
+  const held = 'held-fixture-item', ready = 'ready-fixture-item';
+  const poll = () => f.poll(null);
+  f.submit(held);
+  // A stand-in for an existing repository or destination hold. No repository,
+  // credential change or external action is involved.
+  f.store.destinationBlockRecheck = () => id => id === held;
+  assert.deepEqual(poll(), [], 'no ready rows');
+  assert.equal(f.store.batchClaimRoom(SUBJECT, 'dot', 6, 100).ready_queued, 0);
+  assert.deepEqual(f.store.nextQueued(5, null, 'dot', {generation: 'subject:account'}), {});
+  f.submit(ready);
+  assert.deepEqual(poll().map(row => row.request_id), [ready]);
+  assert.match(poll()[0].title, /ready-fixture-item/);
+  const pickup = f.store.batchClaimRoom(SUBJECT, 'dot', 6, 100);
+  assert.equal(pickup.ready_queued, 1);
+  const offered = f.store.listPending('dot', {
+    generation: 'subject:account', pickupIds: new Set(pickup.ready.map(row => row.request_id)),
+  });
+  assert.deepEqual(offered.map(row => row.request_id), [ready]);
+  f.store.recordListed(offered, pickup.available, 'dot');
+  const seen = id => f.store.db.prepare('SELECT last_seen_listed_at FROM assignments WHERE request_id=?').get(id).last_seen_listed_at;
+  assert.equal(seen(held), null);
+  assert.equal(seen(ready), new Date(f.now()).toISOString());
+  assert.deepEqual(f.store.nextQueued(5, null, 'dot', {generation: 'subject:account'}).next_queued.map(row => row.request_id), [ready]);
+  assert.equal(f.store.get(held).assignment.brief, 'returning poll held-fixture-item');
+  assert.ok(f.store.listPending('dot').some(row => row.request_id === held && row.blocked));
+});
+
+test('a known note remains visible for the worker’s live claim and an offered continuation', t => {
+  const f = fixture(t, {builtin: false});
+  const id = 'fixture-note-item', generation = 'subject:account';
+  f.submit(id);
+  const first = f.claim(id, null);
+  f.store.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)')
+    .run('fixture-note', id, new Date(f.now()).toISOString(), 'Please include the summary.');
+  const expected = [{request_id: id, note_count: 1}];
+  assert.deepEqual(f.store.attention(SUBJECT, 'dot', generation), expected);
+  f.clock(MIN);
+  const makeResumeIds = () => new Set(f.poll(null).filter(item => item.resume).map(item => item.request_id));
+  assert.deepEqual([...makeResumeIds()], [id]);
+  assert.deepEqual(f.store.attention(SUBJECT, 'dot', generation, makeResumeIds()), expected);
+  f.store.destinationBlockRecheck = () => () => true;
+  assert.deepEqual([...makeResumeIds()], []);
+  assert.deepEqual(f.store.attention(SUBJECT, 'dot', generation, makeResumeIds()), []);
+  assert.equal(f.store.get(id).claim.claim_id, first.claim_id);
+});
