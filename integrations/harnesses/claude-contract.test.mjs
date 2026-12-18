@@ -37,7 +37,7 @@ test('installed descriptions invite proactive repository handoff without moving 
   }
   assert.match(skill,/even when the user does not name Dalan or ask for delegation/);
   assert.match(skill,/parent handles the authorized pull request/);
-  assert.match(agent,/parent handles the authorized pull request/);
+  assert.match(agent,/parent alone handles an authorized pull request/);
 });
 
 test('session start announces unread results through the shipped hook script',()=>{
@@ -79,30 +79,28 @@ test('a tool wait does not count as a Claude model turn; an unobservable counter
   assert.throws(()=>observeClaudeHold(rows.map(r=>r.event==='mcp_wait_started'?{...r,request_id:'replacement'}:r)),/original job/);
 });
 
-// ACC-04: a finished change comes back to the parent with what it needs to
-// publish, the parent opens the draft pull request itself, and nobody is
-// named as the person who merges.
-test('a finished change returns its request_id and checks, and the parent publishes it with dalan_publish',()=>{
-  const files=claudeFiles();
-  const agent=files['agents/dalan.md'];
-  const skill=files['skills/dalan/SKILL.md'];
-  const tools=agent.match(/^tools: (.*)$/m)[1].split(', ');
-  assert.ok(!tools.some(tool=>/publish/.test(tool)),'the subagent must not gain dalan_publish');
-  // Subagent: hands the parent request_id, checks_summary and the exact result; never publishes itself.
+// Check the actual generated packages, not merely their shared source.
+test('finished changes have the same requester handoff in Claude and Codex packages',()=>{
+  const claude=claudeFiles();
+  const codex=codexFiles();
+  for(const [name,text] of Object.entries({
+    'Claude skill':claude['skills/dalan/SKILL.md'],
+    'Claude agent':claude['agents/dalan.md'],
+    'Codex skill':codex['skills/dalan/SKILL.md'],
+    'Codex agent':codex['.codex/agents/dalan.toml'],
+  })){
+    assert.match(text,/report the result briefly/i,name);
+    assert.match(text,/owner's landing process takes over only when verified enabled/,name);
+    assert.match(text,/Do not ask the user to publish/,name);
+    assert.match(text,/Offer .*dalan_publish.* only if the user explicitly asked for a pull request in their own words or the result says automatic landing is unavailable/,name);
+    assert.doesNotMatch(text,/When a change finishes, the parent publishes it|The parent opens a draft pull request with dalan_publish/,name);
+  }
+  const agent=claude['agents/dalan.md'];
+  assert.ok(!agent.match(/^tools: (.*)$/m)[1].split(', ').some(tool=>/publish/.test(tool)));
+  assert.ok(!JSON.parse(codex['.mcp.json']).mcpServers.dalan.enabled_tools.includes('dalan_publish'));
   assert.match(agent,/return the request_id, the checks_summary[^.]*and the exact report\.result/);
-  assert.match(agent,/parent[^.]*dalan_publish/);
-  assert.match(agent,/This agent does not have dalan_publish/);
   assert.match(agent,/Send action \(one line on what the consumer will do with the result\) at the top level, beside assignment, never inside it/);
-  assert.match(agent,/The parent opens a draft pull request with dalan_publish; it merges after review and green checks\./);
-  // Parent: preview first, then publish; read a typed refusal rather than look up the worker's policy.
-  assert.match(skill,/Call `dalan_publish` with that request_id and `dir`/);
-  assert.match(skill,/previews first[^.]*again with `dry_run` false/);
-  assert.match(skill,/draft pull request/);
-  assert.match(skill,/owner_approval_required/);
-  assert.match(skill,/not_published/);
-  assert.match(skill,/Do not look up the worker's publish setting/);
-  assert.match(skill,/merges after review and green checks/);
-  assert.match(skill,/parent handles the authorized pull request/);
+  assert.match(claude['skills/dalan/SKILL.md'],/dry_run/);
 });
 
 test('no generated text names a person as the one who merges or lands the change',()=>{
