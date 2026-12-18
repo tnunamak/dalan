@@ -147,8 +147,16 @@ test('selected local text through actual stdio and owner socket survives replay 
     assert.equal((await rpc('dalan_work_follow',nextOptions)).structuredContent.duplicate,true);
     await writeFile(join(root,choice),'changed before replay');
     assert.equal((await rpc('dalan_work_follow',nextOptions)).isError,true);
+    // M-216 (merge a920121eb): only the linked prior is exempt, and `follow` is still open on this handle, so a new follow-up needs the choice.
+    const refused=await rpc('dalan_work_follow',noNewAttachment);
+    assert.equal(refused.isError,true);
+    assert.match(JSON.stringify(refused),/subagent_offer_unresolved/);
+    // The refusal's other way out: stop the open sibling (still queued, so withdrawing it works), then the follow-up is accepted.
+    const withdrawn=await rpc('dalan_work_withdraw',{subagent_id:handle,request_id:follow,command_key:'fixture_withdraw_follow'});
+    assert.equal(withdrawn.isError,undefined,JSON.stringify(withdrawn).slice(0,600));
+    assert.equal(withdrawn.structuredContent.disposition,'withdrawn_while_queued');
     const inherited=await rpc('dalan_work_follow',noNewAttachment);
-    assert.equal(inherited.isError,undefined);
+    assert.equal(inherited.isError,undefined,JSON.stringify(inherited).slice(0,600));
     const inheritedAuthority=h.inspect(s=>s.publicationAuthority(noNewAttachment.assignment.request_id));
     assert.equal(inheritedAuthority.publish_restriction,'attachment_standing_publication_forbidden');
     assert.deepEqual(h.inspect(s=>s.subagentHistory(handle,localCredential).work.map(row=>row.request_id)),[first,follow,noNewAttachment.assignment.request_id]);
