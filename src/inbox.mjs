@@ -3,6 +3,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { verificationSummary } from './forge-verification.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 // How many unrecognised receipt IDs the plain-text inbox names; the JSON form lists all of them.
 export const UNKNOWN_IDS_SHOWN=5;
@@ -22,6 +23,7 @@ export function inboxItem(state) {
     // A notice that could not be confirmed is unknown, not false: it keeps its reason and the way to recover it.
     notice_delivered:v.delivered_t3!==true&&v.delivery_unknown?null:typeof v.delivered_t3==='boolean'?v.delivered_t3:null,
     ...(v.delivered_t3!==true&&v.delivery_unknown?{notice_delivery:v.delivery_unknown}:{}),
+    ...(state.verification_evidence?{verification_evidence:state.verification_evidence}:{}),
     result_consumed:typeof v.consumed==='boolean'?v.consumed:null,
     ...(typeof v.superseded_by==='string'?{superseded_by:v.superseded_by}:{}),
   }:{};
@@ -70,7 +72,9 @@ export function buildInbox(states,scope,{cutoff=null,streamIds=new Set()}={}) {
   const delivered_t3=states.filter(s=>!s.error&&s.status==='finished'&&s.inbox&&!s.inbox.consumed&&s.inbox.delivered_t3).length;
   const unknown=states.filter(s=>s.error).map(s=>s.request_id);
   const counts=Object.fromEntries(inboxGroups.map(g=>[g,items.filter(i=>i.group===g).length]));
-  return {scope,total:items.length,counts,hidden_older,delivered_t3,items,...(unknown.length?{unknown}:{})};
+  const verification_pending=states.filter(s=>!s.error&&s.status==='checking'&&s.verification_evidence)
+    .map(s=>({request_id:s.request_id,verification_evidence:s.verification_evidence}));
+  return {scope,total:items.length,counts,hidden_older,delivered_t3,items,...(verification_pending.length?{verification_pending}:{}),...(unknown.length?{unknown}:{})};
 }
 
 
@@ -147,8 +151,10 @@ export function formatInbox(inbox) {
   const partial=inbox.partial_read?`Inbox partially read: could not check ${inbox.partial_read.unresolved_receipts} receipt(s) on ${inbox.partial_read.failed_pages.length} page(s). Try again for the full inbox.`:'';
   const gaps=(inbox.inbox_gaps??[]).map(g=>terminalSafeLine(`gap  ${g.requestId??'-'}  ${g.reason}  (an item the bridge could not show; it is not lost)`));
   // A finished job whose owner check is still open is waiting, not lost: the result shows here when the check settles.
-  const waiting=(inbox.inbox_held??[]).map(h=>terminalSafeLine(`held  ${h.request_id??'-'}  ${h.reason}  (finished; waiting for its owner check to settle, then it shows here)`));
-  gaps.push(...waiting);
+  const byPending=new Map((inbox.verification_pending??[]).map(h=>[h.request_id,h.verification_evidence]));
+  const waiting=(inbox.inbox_held??[]).map(h=>terminalSafeLine(`held  ${h.request_id??'-'}  ${byPending.has(h.request_id)?verificationSummary(byPending.get(h.request_id)):h.reason}  (result unavailable until verification settles)`));
+  const heldIds=new Set((inbox.inbox_held??[]).map(h=>h.request_id));
+  gaps.push(...waiting,...(inbox.verification_pending??[]).filter(h=>!heldIds.has(h.request_id)).map(h=>terminalSafeLine(`checking  ${h.request_id}  ${verificationSummary(h.verification_evidence)}`)));
   // A wake or alert the bridge could not send stays parked with the reason it recorded; the result itself is still listed.
   gaps.push(...(inbox.inbox_parked_effects??[]).map(p=>terminalSafeLine(`parked  ${p.requestId??'-'}  ${p.state}  ${p.reason}  (a ${p.kind} the bridge did not send; the result is not lost)`)));
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
@@ -162,7 +168,8 @@ export function formatInbox(inbox) {
     const superseded=i.superseded_by?` [superseded by ${i.superseded_by}; kept as evidence, not sent to the parent]`:'';
     const delivered=i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':
       i.group==='finished_unread'&&i.notice_delivery?` [notice delivery unknown: ${i.notice_delivery.uncertain_reason??'no reason recorded'}; the result is recoverable here]`:'';
-    const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+delivered+superseded+held;
+    const verification=i.verification_evidence?` [${verificationSummary(i.verification_evidence)}]`:'';
+    const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+delivered+superseded+held+verification;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${i.status}  ${i.updated_at??''}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }
   lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${unrecognised?`; ${unrecognised}`:''}`);

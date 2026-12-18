@@ -112,10 +112,10 @@ try {
   const patch = 'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-old\n+new\n+more\n';
   const evRow = { request_id: 'dec_b1234567', assignment: { inputs }, report: { workspace_evidence: { base_sha: 'a'.repeat(40), checks: [{ check_id: 'default', status: 'completed', exit_code: 0, diff_sha256: 'f'.repeat(64) }], patch_artifact: { artifact_id: 'art_x1234567', size: Buffer.byteLength(patch), sha256: sha256(patch) } } } };
   const skippedRow={...evRow,report:{workspace_evidence:{checks:[],checks_skipped:[{reason:'no_changes',at:'earlier'},{reason:'execution_not_host',at:'later'}]}}};
-  assert.match(buildResultText(skippedRow,'DONE',null),/worker checks: none run \(check not run: execution_not_host\)/);
-  assert.match(buildResultText({...evRow,report:{workspace_evidence:{...evRow.report.workspace_evidence,checks_skipped:[{reason:'no_changes'}]}}},'DONE',null),/worker checks: default completed exit 0/);
+  assert.match(buildResultText(skippedRow,'DONE',null),/Workspace checks \(observations, not candidate verification\): none run \(check not run: execution_not_host\)/);
+  assert.match(buildResultText({...evRow,report:{workspace_evidence:{...evRow.report.workspace_evidence,checks_skipped:[{reason:'no_changes'}]}}},'DONE',null),/Workspace checks \(observations, not candidate verification\): default completed exit 0/);
   const ev = buildResultText(evRow, 'DONE', Buffer.from(patch));
-  assert.match(ev, /worker checks: default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/);
+  assert.match(ev, /Workspace checks \(observations, not candidate verification\): default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/);
   assert.ok(!ev.includes('```diff') && !ev.includes('+more'), 'sealed patch contents must not enter the transcript');
   assert.match(ev, /dalan artifact art_x1234567 --output/);
   assert.match(buildResultText(evRow, 'DONE', null), /patch: \d+ bytes, sha256 [a-f0-9]{64}, artifact art_x1234567\nFetch:/, 'an unreadable artifact still gives the fetch command');
@@ -158,7 +158,7 @@ try {
     assert.deepEqual(await runBuildProseCheck('example-connectors/example-repo', fixturePatch, { DALAN_ACP_PROSE_CHECK_OWNERS: 'example-connectors' }), { status: 'ERROR', detail: 'prose check command not configured' });
     const proseCheckEnv = { ...process.env, DALAN_ACP_PROSE_CHECK_OWNERS: 'example-connectors', DALAN_ACP_PROSE_CHECK: stub, CAPTURE: capture };
     const pass = await runBuildProseCheck('example-connectors/example-repo', fixturePatch, proseCheckEnv, { refusal: () => null });
-    assert.match(buildResultText(connectorRow, 'DONE', Buffer.from(fixturePatch), pass), /worker checks: default completed exit 0[\s\S]*prose check: PASS; no findings/);
+    assert.match(buildResultText(connectorRow, 'DONE', Buffer.from(fixturePatch), pass), /Workspace checks \(observations, not candidate verification\): default completed exit 0[\s\S]*prose check: PASS; no findings/);
     const checked = await readFile(capture, 'utf8');
     assert.match(checked, /README\.md: new prose[\s\S]*src\/client\.py: # explain the result/);
     assert.doesNotMatch(checked, /old prose|result = 3/);

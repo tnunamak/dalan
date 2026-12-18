@@ -213,7 +213,7 @@ test('N2: a real segment runner skip reaches the stored default summary',()=>{
 test('N2: requester build summary names the skipped default segment',()=>{
   const check={check_id:'default',status:'skipped',exit_code:77,skipped_segments:1,check_summary:'default: 1 skipped segment: scripts/npm-question-test.mjs'};
   const text=buildResultText({request_id:'synthetic',report:{workspace_evidence:{checks:[check]}}},'done',null);
-  assert.match(text,/worker checks: default skipped.*scripts\/npm-question-test\.mjs/);
+  assert.match(text,/Workspace checks \(observations, not candidate verification\): default skipped.*scripts\/npm-question-test\.mjs/);
 });
 
 test('P11: nested-only skips stay incomplete across stored and truncated-preview readback',()=>{
@@ -240,7 +240,7 @@ test('P11: nested-only skips stay incomplete across stored and truncated-preview
     assert.match(shown.check_summary,/3 skipped checks/);
   }
   assert.match(buildResultText({request_id:'synthetic',report:{workspace_evidence:{checks:[worker]}}},'done',null),
-    /worker checks: default skipped.*3 skipped checks/);
+    /Workspace checks \(observations, not candidate verification\): default skipped.*3 skipped checks/);
   assert.equal(store.db.prepare("SELECT type FROM lifecycle_events WHERE request_id=? AND type LIKE 'check_%'").get(row.request_id).type,'check_skipped');
 });
 

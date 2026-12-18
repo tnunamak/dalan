@@ -89,7 +89,7 @@ export function headObservation(publication, readHead, now = Date.now()) {
   catch (error) {
     // A branch the forge says is gone has moved on from the published head; any other failure only means Dalan could not look.
     return /HTTP 404|Not Found/i.test(String(error?.message)) ? { state: 'stale', ...base, current: null, detail: 'the branch is gone' }
-      : { state: 'unknown', ...base, detail: String(error?.message ?? error).slice(0, 200) };
+      : { state: 'unknown', ...base, detail: redactSinkText(String(error?.message ?? error)).slice(0, 200) };
   }
   return current === publication.head_sha ? { state: 'current', ...base, current } : { state: 'stale', ...base, current };
 }
@@ -123,7 +123,8 @@ export function forgeVerdict({ checkRuns, status }, { publication, now = Date.no
 
 // Every reason a change can stay unchecked, with what to do about it. Placeholders: {id}, {repo}.
 const publish = 'Have the repository\'s CI check it: dalan materialize {id} --dir CHECKOUT (or dalan_publish), then dalan get {id}.';
-const hostPlan = 'Or check it on your computer: dalan checks enable {repo}, add a verification_plan for {repo} in checks.json, and submit with --execution host.';
+const hostPlan = 'Or set up an owner-host check: dalan checks enable {repo}, then resubmit with --execution host.';
+const managedPlanId = 'dalan-checks-enable'; // The stable plan ID written by checks-enable.mjs.
 const hostCouldNotRun = reason => ['The owner host could not run the verification plan (' + reason + '); see dalan get {id} --json.', publish];
 const FIXES = {
   owner_plan_not_recorded: [publish, hostPlan],
@@ -136,7 +137,7 @@ const FIXES = {
   dependency_preparation_timed_out: ['The owner host ran out of time preparing dependencies; run dalan prepare-deps on a checkout of {repo}, then resubmit.', publish],
   dependency_preparation_failed: ['The owner host could not prepare the check\'s dependencies (its setup command or a tool failed); this is not a test failure. Read the setup output with dalan get {id}, fix the setup entry for {repo} in checks.json, then resubmit.', publish],
   scope_paths_read_isolation_unavailable: ['A check needs to read the whole checkout; grant a repository-wide read for {repo} if you mean to.', publish],
-  // {worker_check} names the worker's check only when one ran on the delivered change (v3 Amendment 3 item 4).
+  // {worker_check} names a nondecisive workspace observation only if it matches the delivered change.
   owner_verification_sensitive_paths_present: ['Owner verification can\'t run while the repository tracks files marked sensitive; remove them from the tree{worker_check_or}remove them from your sensitive-paths policy if they aren\'t secret{worker_check}.', publish],
   credential_isolation_unavailable: ['The owner host did not run the check: a directory the check would see holds your GitHub login or your home directory (for example a toolchain on DALAN_TOOL_PATH). Move it out, then resubmit.', publish],
   no_check_for_changed_paths: ['No owner check covers the changed files; add one for {repo} (dalan checks enable {repo} --check CHECK --argv JSON).', publish],
@@ -165,19 +166,27 @@ const FIXES = {
     'candidate_base_unavailable', 'candidate_tree_unavailable'].map(reason => [reason, ['Dalan could not build the changed tree from the sealed patch (' + reason + '), so the owner check did not run for this result; this is not a test failure. Read the report with dalan get {id}.', publish]])),
   not_published: [publish],
   forge_ci_none: ['The repository\'s CI ran no check on the published commit; add a workflow that runs on pull_request, or use owner host checks.', hostPlan],
+  forge_ci_not_observed: ['This view did not query forge CI. Run dalan get {id} from the home with the publication receipt to check the exact head.'],
   forge_ci_unreadable: ['Dalan could not read the forge\'s checks; check gh auth status --hostname github.com, then dalan get {id}.'],
   no_change_to_check: ['Nothing to check: the job made no change. If you expected one, read the report with dalan get {id}.'],
 };
 export const NOT_RUN_REASONS_WITH_FIXES = Object.freeze(Object.keys(FIXES));
-export function notRunFix(reason, { id = 'ID', repo = 'OWNER/REPO', workerChecked = false } = {}) {
+export function notRunFix(reason, { id = 'ID', repo = 'OWNER/REPO', workerChecked = false, planState = null } = {}) {
   const fix = Object.hasOwn(FIXES, reason) ? FIXES[reason] : null;
-  const lines = fix ?? ['Dalan did not check it (' + reason + ').', publish];
+  const ownerPlanFix=reason==='owner_plan_empty'
+    ? planState==='managed'?['Add a check to the managed plan: dalan checks enable {repo}, then resubmit with --execution host.',publish]
+      :['Edit the hand-authored verification_plan for {repo} in checks.json and resubmit with --execution host.',publish]
+    :null;
+  const lines = ownerPlanFix ?? fix ?? ['Dalan did not check it (' + reason + ').', publish];
   return lines.map(line => {
     const filled = fix && reason === 'owner_verification_sensitive_paths_present'
       ? line.replaceAll('{worker_check_or}', workerChecked ? ', ' : ', or ')
-        .replaceAll('{worker_check}', workerChecked ? ', or rely on the worker\'s verified check' : '')
+        .replaceAll('{worker_check}', workerChecked ? ', or review the recorded workspace check (not independent verification)' : '')
       : line;
-    return filled.replaceAll('{repo}', repo || 'OWNER/REPO').replaceAll('{id}', id || 'ID');
+    const actionable=planState==='owner_defined'&&filled===hostPlan
+      ? 'Or update the hand-authored verification_plan for {repo} in checks.json (dalan checks enable does not rewrite it), then resubmit with --execution host.'
+      :filled;
+    return actionable.replaceAll('{repo}', repo || 'OWNER/REPO').replaceAll('{id}', id || 'ID');
   });
 }
 
@@ -211,13 +220,13 @@ function bridgeEntry(verification) {
   if (!['passed', 'failed'].includes(verification.state) && !pending) return null;
   const plan = verification.plan?.id ? ` (plan ${verification.plan.id} v${verification.plan.version})` : '';
   return { label: pending ? 'bridge_pending' : 'bridge_verified', state: pending ? 'pending' : verification.state, by: 'owner host checks' + plan,
-    checks: (verification.checks ?? []).map(check => ({ name: check.check_id, state: check.state, ...(check.reason ? { reason: check.reason } : {}) })) };
+    checks: (Array.isArray(verification.checks)?verification.checks:[]).map(check => ({ name: check.check_id, state: check.state, ...(check.reason ? { reason: check.reason } : {}) })) };
 }
 // What the worker said it ran. Data from the worker, labelled so, never the answer to "was it checked".
 function workerEntry(job) {
   const runs = (Array.isArray(job?.worker_runs) ? job.worker_runs : []).filter(run => Number.isInteger(run?.exit_code));
   return runs.length ? { label: 'worker_attested', state: 'reported', by: 'the worker (not checked by Dalan)',
-    runs: runs.map(run => ({ command: text(run.command, 300), exit_code: run.exit_code })) } : null;
+    runs: runs.map(run => ({ command: text(redactSinkText(run.command??''), 300), exit_code: run.exit_code })) } : null;
 }
 
 export const jobRepo = job => { const repo = job?.assignment?.inputs?.[0]?.github_repo; return typeof repo === 'string' && repoPattern.test(repo) ? repo : null; };
@@ -227,22 +236,52 @@ const pickForge = forge => Object.fromEntries(['detail', 'head_sha', 'pr_url'].f
 /** The answer for one finished job. forge is the result of forgeVerdict, or {reason} when no forge read applies. */
 export function verificationEvidence(job, { forge = null, repo = jobRepo(job), publication = null } = {}) {
   const id = job?.request_id ?? 'ID';
-  const verification = job?.report?.delegated_result?.verification ?? null;
-  // The published head is always the verified candidate (a moved base is never rebased), so the bridge's verdict is this head's.
+  const delegated=job?.report?.delegated_result;
+  const verification=delegated?.verification??null;
+  const plan=verification?.plan??delegated?.requirements?.plan;
+  const unavailable=delegated?.requirements?.plan_unavailable??
+    (['owner_verification_config_unavailable','owner_plan_invalid'].includes(verification?.reason)?verification.reason:null);
+  const owner_plan=plan&&typeof plan.id==='string'&&plan.version!=null
+    ? {state:plan.id===managedPlanId?'managed':'owner_defined',id:plan.id,version:plan.version}
+    : unavailable?{state:'unavailable',reason:unavailable}:{state:'not_recorded'};
+  const checking=job?.status==='checking'||verification?.reason==='verification_pending';
+  // A pending bridge disposition does not grant a local or remote result read.
+  if(checking) {
+    const bridge=owner_plan.state==='managed'||owner_plan.state==='owner_defined'?
+      bridgeEntry({...verification,plan,state:'not_run',reason:'verification_pending'}):null;
+    return {label:bridge?'bridge_pending':'verification_pending',state:'pending',by:bridge?.by??null,owner_plan,
+      reasons:[{reason:'verification_pending',fix:[`Owner verification has not settled. Check the job later with dalan get ${id}.`]}],
+      evidence:bridge?[bridge]:[]};
+  }
   const evidence = [bridgeEntry(verification), forge?.entry ?? null, workerEntry(job)].filter(Boolean);
   const decisive = evidence.find(entry => entry.label === 'bridge_verified')
-    ?? evidence.find(entry => entry.label === 'forge_ci')
-    ?? evidence.find(entry => entry.label === 'bridge_pending');
-  if (decisive) return { label: decisive.label, state: decisive.state, by: decisive.by, evidence };
-  const reasons = [];
-  if (!jobPatchSha256(job)) reasons.push('no_change_to_check');
+    ?? evidence.find(entry => entry.label === 'forge_ci');
+  const reasons=[];
+  if(!jobPatchSha256(job)&&!decisive) reasons.push('no_change_to_check');
   else {
-    reasons.push(verification ? verification.reason : 'bridge_verification_not_recorded');
-    if (forge?.reason) reasons.push(forge.reason);
+    if(verification?.state==='not_run') reasons.push(unavailable??verification.reason??'bridge_verification_not_recorded');
+    else if(!verification) reasons.push(unavailable??'bridge_verification_not_recorded');
+    if(forge?.reason) reasons.push(forge.reason);
   }
-  return { label: 'not_run', state: 'not_run', by: null,
-    reasons: [...new Set(reasons.filter(Boolean))].map(reason => ({ reason, ...(forge?.reason === reason ? pickForge(forge) : {}), fix: notRunFix(reason, { id, repo, workerChecked: workerCheckedDelivered(job) }) })),
-    evidence };
+  return { label:decisive?.label??'not_run',state:decisive?.state??'not_run',by:decisive?.by??null,owner_plan,
+    reasons:[...new Set(reasons)].map(reason=>({reason,...(forge?.reason===reason?pickForge(forge):{}),
+      fix:notRunFix(reason,{id,repo,workerChecked:workerCheckedDelivered(job),planState:owner_plan.state})})),evidence };
+}
+
+/** Non-network owner views (bridge wait/get/inbox and ACP). Publication alone is not forge evidence. */
+export function requesterVerification(job) {
+  if(!['finished','checking'].includes(job?.status)) return null;
+  return verificationEvidence(job,{forge:jobPatchSha256(job)?{reason:'forge_ci_not_observed'}:null});
+}
+
+export function verificationSummary(view) {
+  if(!view) return '';
+  if(view.state==='pending'&&view.label!=='forge_ci')
+    return view.label==='bridge_pending'?'owner check pending (bridge_pending)':'verification pending; exact owner plan not established';
+  const sources=(view.evidence??[]).map(e=>e.label==='worker_attested'?'worker_attested (nondecisive)':`${e.label} ${e.state}`);
+  const reasons=(view.reasons??[]).map(r=>r.reason);
+  if(!sources.length&&reasons.length===1&&reasons[0]==='no_change_to_check')return 'no change to check';
+  return [...(sources.length?sources:[view.label]),...(reasons.length?[`(${reasons.join(', ')})`]:[])].join('; ');
 }
 
 /** CLI entry: bind to the local publication record, read the forge for that SHA, and answer. Never throws. */
@@ -251,6 +290,7 @@ export function readJobVerification(job, options = {}) {
   catch { return null; } // A malformed record must not cost the requester the result it is reading.
 }
 function answerJob(job, { grantFile, read = readForgeChecks, readHead = readPublishedHead, now = Date.now() }) {
+  if (job?.status==='checking'||job?.report?.delegated_result?.verification?.reason==='verification_pending') return requesterVerification(job);
   if (job?.status !== 'finished') return null;
   const patch = jobPatchSha256(job), repo = jobRepo(job);
   if (!patch) return verificationEvidence(job, { repo });
@@ -258,15 +298,16 @@ function answerJob(job, { grantFile, read = readForgeChecks, readHead = readPubl
   if (!publication) return verificationEvidence(job, { forge: { reason: 'not_published' }, repo });
   let forge;
   try { forge = forgeVerdict(read({ repo: publication.repo, headSha: publication.head_sha }), { publication, now }); }
-  catch (error) { forge = { reason: 'forge_ci_unreadable', detail: String(error?.message ?? error).slice(0, 400), head_sha: publication.head_sha, pr_url: publication.pr_url }; }
+  catch (error) { forge = { reason: 'forge_ci_unreadable', detail: redactSinkText(String(error?.message ?? error)).slice(0, 400), head_sha: publication.head_sha, pr_url: publication.pr_url }; }
   return { ...verificationEvidence(job, { forge, repo, publication }), published_head: headObservation(publication, readHead, now) };
 }
 
 // The terminal lines of `dalan get`: who checked it, or why nobody did and what to do.
 export function verificationLines(view) {
   // A job with no change (a question, a review) has nothing to check; the JSON still says so.
-  if (!view || view.label === 'not_run' && view.reasons.every(r => r.reason === 'no_change_to_check')) return [];
+  if (!view || view.label === 'not_run' && view.reasons.every(r => r.reason === 'no_change_to_check') && !view.evidence?.some(e=>e.label==='worker_attested')) return [];
   const lines = [];
+  if (view.state==='pending'&&view.label!=='forge_ci') return ['Checked: '+verificationSummary(view)];
   if (view.label === 'not_run') {
     lines.push('Checked: not_run (' + view.reasons.map(r => r.reason).join(', ') + ')');
     for (const fix of [...new Set(view.reasons.flatMap(r => r.fix))]) lines.push('  Fix: ' + fix);
@@ -275,12 +316,15 @@ export function verificationLines(view) {
     const counts = ['passed', 'failed', 'pending', 'skipped'].map(state => [state, decisive.checks.filter(c => c.state === state).length]).filter(([, n]) => n);
     lines.push(`Checked: ${view.label} ${view.state} by ${view.by}${counts.length ? ': ' + counts.map(([s, n]) => n + ' ' + s).join(', ') : ''}`);
     for (const check of decisive.checks.filter(c => c.state === 'failed').slice(0, 5)) lines.push(`  failed: ${check.name}${check.url ? ' ' + check.url : ''}`);
+    for(const independent of view.evidence.filter(e=>e!==decisive&&e.label!=='worker_attested'))
+      lines.push(`  Also: ${independent.label} ${independent.state} by ${independent.by}`);
+    for(const reason of view.reasons??[]) lines.push(`  ${reason.reason}: ${reason.fix[0]??''}`);
   }
   // The published link is today's observation of a branch, not the candidate Dalan verified, and never a merge check.
   const head = view.published_head;
   if (head?.state === 'current') lines.push('Published head: still ' + head.published.slice(0, 12) + ' (a draft link, not a merge check)');
   else if (head?.state === 'stale') lines.push('Published head: stale; ' + (head.current ? 'the branch is now at ' + head.current.slice(0, 12) + ', not the published ' + head.published.slice(0, 12) : 'the branch is gone') + '; the checks above describe the published head only');
   else if (head) lines.push('Published head: unknown (' + head.detail + '); the checks above describe the published head only');
-  // Worker runs already print above with their own worker_reported label (src/worker-runs.mjs).
+  if(view.evidence?.some(entry=>entry.label==='worker_attested')) lines.push('  Worker evidence: worker_attested (not a verification verdict).');
   return lines;
 }
