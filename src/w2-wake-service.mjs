@@ -353,6 +353,14 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       if(!l.ok) return {state:'refused',reason:typed(l.reason)};
       const hold=installationHold(db,inst.installationId);
       if(hold) return {state:'refused',reason:typed(hold.reason)};
+      // Same gate as deliver's claim, read in this transaction and before any binding or reservation: the owner's switch route, the
+      // clarification route for a blocker, and a route record for the job's target worker. (The t3 route itself qualifies later.)
+      for(const checked of new Set([MASTER_ROUTE,kind==='blocker'?CLARIFY_ROUTE:MASTER_ROUTE])) {
+        const qualified=qualification(checked,inst,false,null);
+        if(!qualified.ok) return {state:'refused',reason:'inbox_only:route_unqualified',detail:qualified.detail};
+      }
+      const jobWorker=targetWorkerOf(requestId)??'';
+      if(!Object.hasOwn(WAKE_ROUTE_RECORDS,jobWorker)) return {state:'refused',reason:'inbox_only:route_unqualified',detail:'no_route_record'};
       if(binding(route)?.enabled!==1) {
         const submitted=Date.parse(submittedAt??'');
         if(!(Number.isFinite(submitted)&&submitted>binding(MASTER_ROUTE).updated_ms)) return {state:'refused',reason:'inbox_only:binding_disabled'};

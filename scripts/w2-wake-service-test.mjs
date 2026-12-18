@@ -951,6 +951,35 @@ test('R-156 a T3 start is refused after depair, with a held installation, and wi
   assert.deepEqual([gone.state,gone.reason],['refused','inbox_only:wake_off']);
 });
 
+// lb91-142: claimThread reads the same gate as deliver's claim: a blocker needs a qualified clarification route, and the job's
+// target worker needs a route record. Both refuse before the thread route is bound or reserved.
+test('lb91-142 a T3 start is refused for a blocker with an unqualified clarify route and for a worker with no route record', async t => {
+  const {wake,db,w,finished}=bridge(t);
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on({clarify:true}).ok,true);
+  w.clock.now+=1000;
+  const claim=(n,kind,worker)=>{ finished(`req-q-${n}`,`n-q-${n}`);
+    if(worker) db.prepare('UPDATE assignments SET target_worker=? WHERE request_id=?').run(worker,`req-q-${n}`);
+    return wake.claimThread({requestId:`req-q-${n}`,eventId:`n-q-${n}`,threadId:'thread-0001',kind,bodyDigest:createHash('sha256').update(`q${n}`).digest('hex'),submittedAt:new Date(w.clock.now).toISOString()}); };
+  const boundRows=()=>db.prepare("SELECT count(*) n FROM w2_bindings WHERE route LIKE 't3:%'").get().n;
+  // A job whose target worker has no route record.
+  const stranger=claim(1,'t3','stranger');
+  assert.deepEqual([stranger.state,stranger.reason,stranger.detail],['refused','inbox_only:route_unqualified','no_route_record']);
+  assert.equal(boundRows(),0,'refused before binding the thread route');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0,'and before reserving');
+  // A blocker whose clarify certificate drifted from the host values it was issued under (an expired one with no drift renews).
+  const cert=db.prepare('SELECT fingerprint_json FROM w2_route_certificates WHERE route=? AND superseded_by IS NULL').get(CLARIFY_ROUTE);
+  assert.ok(cert,'the clarify switch holds a certificate');
+  db.prepare('UPDATE w2_route_certificates SET fingerprint_json=? WHERE route=?').run(JSON.stringify({...JSON.parse(cert.fingerprint_json),permission:'older-mode'}),CLARIFY_ROUTE);
+  const blocked=claim(2,'blocker');
+  assert.deepEqual([blocked.state,blocked.reason],['refused','inbox_only:route_unqualified']);
+  assert.equal(boundRows(),0,'a blocker refused at the clarify route binds nothing');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0);
+  // The same expired certificate does not touch a plain result, which needs only the master route.
+  assert.equal(claim(3,'t3').state,'sending');
+});
+
 // R-160: markSending's refusal carries its own cause, so a retired window reads window_expired and not not_reserved.
 test('R-160 startSending names why a start was refused: window_expired is not reported as not_reserved', async t => {
   const {wake,w,finished,store}=bridge(t);
