@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {isSessionNoticeConsumer} from './consumer.mjs';
 import {ownerAccessError} from './requester-advice.mjs';
 import {expectedW2ReadbackHorizon} from './w2-submit-consent.mjs';
 import {W2_RETURN_MODES,ARTIFACT_BROKEN_RECOVERY} from './w2-return-journal.mjs';
@@ -213,7 +214,8 @@ const BLOCKER_LIKE=['%BLOCKED:%','%QUESTION:%'];
  * they are bounded too: at most RECENT_INBOX_ID_LIMIT of them, oldest first, and `more_questions` (also folded into `more`)
  * says newer ones were cut; they surface as the older ones are answered, so no question starves behind newer arrivals.
  */
-export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT}) {
+export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT,consumer}) {
+  if(consumer!==undefined) return recentSessionNoticeIds(db,{sinceMs,limit,consumer});
   if(!Number.isFinite(sinceMs))throw new Error('since must be a time in milliseconds');
   const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),RECENT_INBOX_ID_LIMIT);
   const hasPolicy=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get();
@@ -240,4 +242,26 @@ export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT}) 
   const moreQuestions=rows.some(r=>r.open_q&&r.rn>RECENT_INBOX_ID_LIMIT);
   return {ids:rows.filter(r=>r.open_q?r.rn<=RECENT_INBOX_ID_LIMIT:r.rn<=cap).map(r=>r.request_id),
     more:moreQuestions||rows.some(r=>!r.open_q&&r.rn>cap),more_questions:moreQuestions};
+}
+
+
+// Startup needs terminal notices only, not the owner's global recent history.
+// Apply the exact consumer before ordering/limiting so no global identifiers
+// are sent to the hook and another stream cannot crowd its rows out.
+export function recentSessionNoticeIds(db,{sinceMs,consumer,limit=RECENT_INBOX_ID_LIMIT}) {
+  if(!isSessionNoticeConsumer(consumer)) return {ids:[],more:false};
+  if(!Number.isFinite(sinceMs)) throw new Error('since must be a time in milliseconds');
+  const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),RECENT_INBOX_ID_LIMIT);
+  const rows=db.prepare(`SELECT request_id,max(at) AS at FROM (
+    SELECT a.request_id,r.created_at AS at FROM reports r JOIN assignments a ON a.request_id=r.request_id
+      WHERE r.created_at>=?1 AND a.status='finished' AND a.consumer=?2
+    UNION ALL SELECT request_id,cancelled_at AS at FROM assignments
+      WHERE cancelled_at>=?1 AND status='cancelled' AND consumer=?2
+    ) GROUP BY request_id ORDER BY at DESC,request_id LIMIT ?3`).all(since,consumer,cap+1);
+  return {consumer,ids:rows.slice(0,cap).map(row=>row.request_id),more:rows.length>cap};
+}
+
+export function sessionNoticeOwnsRequest(db,requestId,consumer) {
+  return isSessionNoticeConsumer(consumer)
+    && db.prepare('SELECT consumer FROM assignments WHERE request_id=?').get(requestId)?.consumer===consumer;
 }

@@ -16,6 +16,7 @@ const OLD_RECEIPTS=5000, TIME_BUDGET_MS=5000, MAX_OWNER_STATE_READS=3;
 // for process start and printing. A regression to about 9 s fails this.
 const SILENT_RECENT_BUDGET_MS=INBOX_READ_HARD_CAP_MS+1500;
 const DAY=86400000, now=Date.now();
+const session='595cb45e-a67f-4ec0-8c62-727ae9870028',consumer='session:claude:'+session;
 const recentId='req_recent_unread_job', staleId='req_older_than_window_job', badPageId='req_recent_on_failing_page';
 const jobs=new Map([[recentId,now-3600000],[staleId,now-10*DAY]]);
 const parent=await mkdtemp(join(process.env.TMPDIR??tmpdir(),'wi-'));
@@ -36,22 +37,26 @@ const faux=http.createServer((req,res)=>{
       recentCalls++; if(hangRecent) return; if(recentStatus!==200) return send(recentStatus,{error:'fixture'});
       if(req.headers['x-operator-key']!=='fixture-operator-key') return send(401,{error:'operator key'});
       const since=Number(url.searchParams.get('since'));
-      return send(200,{ids:[...jobs].filter(([,at])=>at>=since).map(([id])=>id),more:false});
+      const scope=url.searchParams.get('consumer');
+      if(scope!==null&&scope!==consumer) return send(200,{ids:[],more:false});
+      return send(200,{...(scope?{consumer:scope}:{}),ids:[...jobs].filter(([,at])=>at>=since).map(([id])=>id),more:false});
     }
     if(url.pathname==='/owner-states') {
       reads++;
       if(hangPages) return;
       if(legacyPages) return send(404,{error:'no such route'});
-      const {items}=JSON.parse(data);
+      const {items,notice_consumer}=JSON.parse(data);
+      if(notice_consumer!==undefined&&notice_consumer!==consumer) return send(200,{states:[],refill:{}});
       if(failPagesWithout&&!items.some(i=>i.id===failPagesWithout)) return send(503,{error:'fixture page failed'});
-      return send(200,{states:items.map(i=>jobs.has(i.id)?state(i.id,jobs.get(i.id)):{request_id:i.id,status:'finished',inbox:{target_worker:'dot',brief:'old',finished_at:new Date(now-90*DAY).toISOString(),consumed:true,decision:'accepted'}}),refill:{}});
+      return send(200,{states:items.map(i=>jobs.has(i.id)?{...state(i.id,jobs.get(i.id)),...(notice_consumer===consumer?{notice_consumer}:{})}:{request_id:i.id,status:'finished',inbox:{target_worker:'dot',brief:'old',finished_at:new Date(now-90*DAY).toISOString(),consumed:true,decision:'accepted'}}),refill:{}});
     }
     send(404,{error:'not found'});
   });
 });
 await new Promise((ok,bad)=>{faux.once('error',bad);faux.listen(join(dir,'admin.sock'),ok);});
 const env={...process.env,HOME:home,DALAN_HOME:home,NODE_ENV:'test'};
-for(const k of ['CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','DALAN_CONSUMER']) delete env[k];
+for(const k of ['CODEX_THREAD_ID','DALAN_CONSUMER']) delete env[k];
+env.CLAUDE_CODE_SESSION_ID=session;
 const cli=(...argv)=>new Promise(r=>{const t=performance.now(),c=spawn(process.execPath,['bin/dalan.mjs',...argv],{cwd:repo,env,stdio:['ignore','pipe','pipe']});const deadline=setTimeout(()=>c.kill(),10000);deadline.unref();let stdout='',stderr='';c.stdout.on('data',b=>stdout+=b);c.stderr.on('data',b=>stderr+=b);c.on('close',code=>{clearTimeout(deadline);r({code,stdout,stderr,ms:performance.now()-t});});});
 const reset=()=>{reads=0;recentCalls=0;recentStatus=200;failPagesWithout=null;hangPages=false;hangRecent=false;legacyPages=false;};
 // The notice deadline decisions, deterministically on an injected clock: a synchronous receipt walk that

@@ -28,6 +28,20 @@ export const shownDecision = row => !row ? null : row.decision === 'accepted' &&
 
 export const isConsumerName = value => typeof value === 'string' && namePattern.test(value);
 
+// A session-start notice must never speak as a generic owner, a lane or an
+// explicit consumer override. The harness identity is necessary even on a shared home.
+const claudeNoticeSession=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function isSessionNoticeConsumer(name) {
+  if (!isConsumerName(name) || consumerPlaceholder(name)) return false;
+  if (name.startsWith('session:claude:')) return claudeNoticeSession.test(name.slice('session:claude:'.length));
+  return name.startsWith('session:codex:');
+}
+export function sessionNoticeConsumer(env=process.env) {
+  const name=env.CLAUDE_CODE_SESSION_ID!==undefined? 'session:claude:'+env.CLAUDE_CODE_SESSION_ID
+    : env.CODEX_THREAD_ID!==undefined? 'session:codex:'+env.CODEX_THREAD_ID : null;
+  return isSessionNoticeConsumer(name)?name:null;
+}
+
 // The names this process can speak as, strongest first: the explicit choice, a T3 thread, DALAN_CONSUMER, the agent session. Never invents one.
 export function consumerCandidates({ explicit = null, thread = null, env = process.env } = {}) {
   const found = [];

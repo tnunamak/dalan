@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { terminalSafeLine } from './terminal-safe.mjs';
+import { isSessionNoticeConsumer } from './consumer.mjs';
 // How many unrecognised receipt IDs the plain-text inbox names; the JSON form lists all of them.
 export const UNKNOWN_IDS_SHOWN=5;
 export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake'];
@@ -167,6 +168,11 @@ export function formatInbox(inbox) {
   }
   lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${unrecognised?`; ${unrecognised}`:''}`);
   return lines.join('\n');
+}
+
+// A scoped server read names its exact consumer on every returned row.
+export function sessionNoticeStates(states,consumer) {
+  return isSessionNoticeConsumer(consumer)?states.filter(state=>state?.notice_consumer===consumer&&!state.error):[];
 }
 
 // Session-start notices. A notice is local attention, not an owner read: an empty marker file per finished job, made with an
