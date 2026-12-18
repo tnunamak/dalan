@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { threadSendArgs } from './t3.mjs';
@@ -217,9 +217,12 @@ test('R-077: the same key with another message or model selection is refused; th
     assert.equal(exact.code, 0); assert.equal(exact.body.data.message.messageId, first.messageId);
     assert.equal(commands.length, before);
   } finally { view.exposeMessages = false; }
-  // The parameters are part of the ids, so another body under the same key never borrows the old command id.
-  const other = await send(idle, 'different body, key seen only by T3', ['--idempotency-key', 'bind-key-1', '--provider', 'codex', '--model', 'm1']);
-  assert.notEqual(other.commandId, first.commandId);
+  // The accepting CLI process has exited; the bounded view is no longer carrying the message.
+  // Check the stable digest without submitting new content under the same key.
+  const [, keyDigest, paramsPrefix] = first.messageId.split(':');
+  const record = JSON.parse(readFileSync(join(t3Home, '.dalan-keyed-sends', `${keyDigest}.json`), 'utf8'));
+  assert.match(record.params, /^[0-9a-f]{64}$/);
+  assert.equal(record.params.slice(0, 32), paramsPrefix);
 });
 
 test('R-078: a --timeout beyond the documented bound, or too long to be a safe integer, is refused', async () => {

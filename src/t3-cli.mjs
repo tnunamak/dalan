@@ -8,7 +8,7 @@
 // session from the matching `t3 auth session issue`, and the `t3 thread start` command. It never runs `t3code`, which on a
 // desktop install is the T3 app itself, and it never opens T3's databases.
 import { execFile } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
@@ -193,18 +193,17 @@ function sendIds(threadId, text, key, selection) {
 // both dispatch, even with conflicting payloads. So before dispatching a keyed send, atomically compare-and-record the key
 // (thread+key, via keyRecord) against the canonical payload digest (params) in a file under the T3 home: creating the file
 // with 'wx' is the atomic step, and it is durable across the separate CLI processes. A racing send with the same digest is
-// an exact retry and may dispatch (T3 replays its command id); a different digest is refused. The owner removes the record
-// only after a successful dispatch (the projection then carries the key), and re-reads the projection after recording, so a
-// send that records just after a racer finished still sees that racer's message. A record left by a failed or crashed send
-// stays: exact retries still pass, conflicting reuse stays refused.
+// an exact retry and may dispatch (T3 replays its command id); a different digest is refused. Keep the binding after acceptance:
+// the bounded projection is not a permanent history. Only discard a provisional record if the fresh read has already bound
+// this key to different parameters. A failed or interrupted send also keeps its binding.
 function recordKeyedSend(s, keyRecord, params) {
   const dir = join(s.baseDir, '.dalan-keyed-sends');
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = join(dir, `${keyRecord}.json`);
   for (let attempt = 0; ; attempt++) {
     try {
-      const fd = openSync(file, 'wx');
-      try { writeSync(fd, JSON.stringify({ params })); } finally { closeSync(fd); }
+      const fd = openSync(file, 'wx', 0o600);
+      try { writeSync(fd, JSON.stringify({ params })); fsyncSync(fd); } finally { closeSync(fd); }
       return () => { try { unlinkSync(file); } catch {} };
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
@@ -262,14 +261,13 @@ export async function run(argv, stdin = readStdin) {
       if (releaseRecord) {
         const fresh = await bounded(s, flags.thread);
         const freshEarlier = (fresh?.messages ?? []).map(message => message?.id).filter(id => typeof id === 'string');
-        if (freshEarlier.includes(messageId)) { releaseRecord(); return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } }; }
+        if (freshEarlier.includes(messageId)) { return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } }; }
         if (keyPrefix && freshEarlier.some(id => id.startsWith(keyPrefix))) { releaseRecord(); throw new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content'); }
       }
       const receipt = await dispatch(s, {
         type: 'message.dispatch', commandId, threadId: flags.thread, messageId, text, attachments: [], createdBy: 'user', creationSource: 'web',
         dispatchMode: dispatchModeFor(projection, flags['if-busy']), ...(selection ? { modelSelection: selection } : {}),
       });
-      releaseRecord?.();
       return { thread: { id: flags.thread }, message: { messageId }, receipt, runtime: { environmentId: s.environmentId } };
     });
   }
