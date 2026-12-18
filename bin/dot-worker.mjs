@@ -1758,18 +1758,30 @@ async function main() {
           // and not for a job already known to be revised, which gets the bridge's stale_revision refusal and its undo steps below; every
           // other open apply still reaches applyPatch's own checks and the partly-changed recovery steps (R-202). With no recorded digest
           // there is nothing to compare.
+          let recheckedCorrection;
           if(!got.revised_by) {
             const stuck=`The reservation is still open; to give up without applying run: dalan apply ${id} --release (it changes no file).`;
             if(art.sha256&&createHash('sha256').update(patch).digest('hex')!==art.sha256) throw new Error(`not applied: patch sha256 does not match the recorded digest\n${stuck}`);
             const {baseProblem}=await import('../src/patch-apply.mjs');
             const problem=patchArgs.baseSha?baseProblem(dir,patchArgs.baseSha):'no base commit is recorded for this result';
-            if(problem) throw new Error(`not applied: ${problem}\n${stuck}`);
+            if(problem) {
+              // The download may have raced a correction. The tree already holds the patch, so ask the bridge read-only (peek, no reservation)
+              // whether the job is now revised, and only then choose the message. A failed read keeps the base refusal and writes nothing.
+              try {
+                const current=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers);
+                recheckedCorrection=current?.revised_by?.request_id;
+              } catch { /* keep the proven local refusal */ }
+              if(!recheckedCorrection) throw new Error(`not applied: ${problem}\n${stuck}`);
+            }
           }
           let reserved;
-          try { reserved=await reserve(); }
+          try {
+            if(recheckedCorrection) throw new Error(`stale_revision: ${id} was revised by ${recheckedCorrection}; no apply was reserved`);
+            reserved=await reserve();
+          }
           catch(e) {
             if(!/^stale_revision/.test(e.message)) throw e;
-            const correction=got.revised_by?.request_id??/revised by (\S+?);/.exec(e.message)?.[1]??'(see dalan get '+id+')';
+            const correction=recheckedCorrection??got.revised_by?.request_id??/revised by (\S+?);/.exec(e.message)?.[1]??'(see dalan get '+id+')';
             const keepDir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-revised-')), keep=path.join(keepDir,`${id}.diff`); fs.writeFileSync(keep,patch,{mode:0o600,flag:'wx'});
             throw Object.assign(new Error(`${e.message}\nThe working tree contains the superseded patch from request ${id}; the correction is ${correction}. Nothing was recorded and the reservation is still open.\n`
               +`To undo it: git -C ${worktreeRoot(dir)??dir} apply -R ${keep}\n`
