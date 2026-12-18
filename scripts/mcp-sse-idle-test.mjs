@@ -295,7 +295,7 @@ globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${
   const toolReply = JSON.parse(reply.result.content[0].text);
   assert.equal(toolReply.thread.id, 'thread_delayed');
   const waitAt = toolReply.args.indexOf('--timeout');
-  assert.ok(waitAt >= 0 && toolReply.args[waitAt + 1] === '90', 'omitted t3_thread_wait timeout defaults to 90 seconds');
+  assert.ok(waitAt >= 0 && toolReply.args[waitAt + 1] === '65', 'omitted t3_thread_wait timeout defaults to a 90-second budget with a 65-second inner wait (25 s reserved for setup and the partial read, M-264)');
   assert.ok(delayed.text.includes(': keepalive'), 'the response has no heartbeat comments');
   const gaps = delayed.arrivals.slice(1).map((at, i) => at - delayed.arrivals[i]);
   assert.ok(gaps.length >= 4, `expected heartbeats during the delayed read, saw ${gaps.length} byte chunks`);
