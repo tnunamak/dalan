@@ -910,8 +910,7 @@ test('a fix job that ends without a patch hands the pull request to the owner an
 });
 
 test('an apply error is final when it cannot change, capped when it might, and never hides another pull request', async () => {
-  // R-079: an owner's publisher setting is a refusal that cannot change by trying again, whichever of the three it is.
-  for (const code of ['patch_does_not_apply', 'patch_empty', 'publisher_credential_missing', 'publisher_credential_scope', 'publisher_identity_unusable']) {
+  for (const code of ['patch_does_not_apply', 'patch_empty']) {
     const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
     const head = await publishAndWatch(w, `job-apply-${code.length}`, { checks: [check('unit')] });
     await w.pass();
@@ -927,6 +926,29 @@ test('an apply error is final when it cannot change, capped when it might, and n
     await w.pass();
     assert.equal(w.calls.applyFix.length, 1, code);
     assert.equal(w.calls.submit.length, 1, code);
+  }
+  // R-079 / review-2: an owner's publisher setting is handed to the owner once, then tried again when the retry is due, so the fix
+  // is applied after the owner repairs the login. It never spends the automatic retry budget.
+  for (const code of ['publisher_credential_missing', 'publisher_credential_scope', 'publisher_identity_unusable', 'publisher_attestation_invalid']) {
+    const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+    const head = await publishAndWatch(w, `job-pub-${code.length}`, { checks: [check('unit')] });
+    await w.pass();
+    const id = jobId('fix', head);
+    w.finishFix(id, head);
+    w.applyImpl = async () => { throw Object.assign(new Error(`steward: ${code}`), { local_code: code }); };
+    const first = await w.pass();
+    assert.deepEqual(first.errors, [], code);
+    assert.equal(first.counts.needs_owner, 1, code);
+    assert.equal(w.record.get(`apply:${id}`).state, 'retry', code);
+    for (let round = 0; round < 8; round++) { w.advance(61 * 60 * 1000); await w.pass(); }
+    assert.equal(w.record.get(`apply:${id}`).state, 'retry', `${code}: still waiting for the owner, never gave up`);
+    assert.equal(w.calls.submit.length, 1, code);
+    const before = w.calls.applyFix.length;
+    w.applyImpl = async () => ({ sha: 'c'.repeat(40) });
+    w.advance(61 * 60 * 1000);
+    await w.pass();
+    assert.equal(w.calls.applyFix.length, before + 1, `${code}: applied after the owner repaired it`);
+    assert.equal(JSON.parse(w.record.get(`apply:${id}`).detail).reason, 'fix_ready', code);
   }
   // Any other error is tried again, five times at most, then the owner is told.
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });

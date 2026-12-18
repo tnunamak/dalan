@@ -19,9 +19,11 @@ const SUBMIT_LEAD_MS = 48 * HOUR_MS;
 const MAX_APPLY_ERROR_ATTEMPTS = 5;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
 const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
-// An apply that cannot work however often it is tried: the patch itself, or a publisher setting only the owner can change (it is
-// handed to the owner with the repair, and spends no part of the automatic retry budget).
-const APPLY_REFUSALS = new Set(['patch_does_not_apply', 'patch_empty', 'publisher_credential_missing', 'publisher_credential_scope', 'publisher_identity_unusable', 'publisher_attestation_invalid']);
+// An apply that cannot work however often it is tried: the patch itself.
+const APPLY_REFUSALS = new Set(['patch_does_not_apply', 'patch_empty']);
+// A publisher setting only the owner can change. The owner is told with the repair; the apply is tried again when the retry is due
+// (an hour, or a changed policy), and spends no part of the automatic retry budget.
+const OWNER_SETTING_REFUSALS = new Set(['publisher_credential_missing', 'publisher_credential_scope', 'publisher_identity_unusable', 'publisher_attestation_invalid']);
 // Request IDs stay within the bridge's limit (`/^[-\w]{8,128}$/`).
 const MAX_REQUEST_ID = 128;
 
@@ -273,7 +275,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         // again, up to a cap.
         const message = first(error?.message ?? error);
         if (APPLY_REFUSALS.has(error?.local_code)) stop(applyKey, fixId, 'apply_refused', error.local_code === 'merge_drops_changes' ? message : `fix job ${fixId} cannot be applied: ${message}`);
-        else if (intent.attempts >= MAX_APPLY_ERROR_ATTEMPTS) {
+        else if (OWNER_SETTING_REFUSALS.has(error?.local_code)) {
+          const note = `fix job ${fixId} cannot be applied: ${message}`;
+          write(() => waitRetry(applyKey, error.local_code, { message }));
+          act(obj, 'needs_owner', applyKey, note, 'needs_owner');
+          stopped = stopped ?? note;
+        } else if (intent.attempts >= MAX_APPLY_ERROR_ATTEMPTS) {
           stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied after ${intent.attempts} attempts: ${message}`);
           errors.push({ object: obj, message: `applying ${fixId} gave up after ${intent.attempts} attempts: ${message}` });
         } else {
