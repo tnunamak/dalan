@@ -68,6 +68,27 @@ assert.match(isolationFailure(expect, { env: { PATH: '/usr/bin', SSH_AUTH_SOCK: 
     rejects('empty permissions is refused', v => { v.permissions = []; });
     fs.writeFileSync(file, JSON.stringify({ ...good, commit_email: 'fixture@example.invalid' }), { mode: 0o600 });
     assert.ok(readPublisherCredential(grantFile), 'the documented optional commit_email stays accepted');
+    // lb91-094: a key that does not read as a short field name (a token pasted as a key) is never echoed.
+    const tokenKey = 'ghp_' + 'Ab1Cd2Ef3Gh4'.repeat(3);
+    assert.equal(rejects('a token used as a key is refused', v => { v[tokenKey] = 1; }), 'unknown field');
+    assert.equal(rejects('a long key is refused', v => { v['x'.repeat(33)] = 1; }), 'unknown field');
+    // lb91-093: a publisher.json that is there but unusable is named as such, never reported as missing.
+    fs.writeFileSync(file, '{not json', { mode: 0o600 });
+    assert.equal(publisherAttestationProblem(grantFile), 'publisher.json (not valid JSON)');
+    fs.writeFileSync(file, ' '.repeat(16 * 1024 + 1), { mode: 0o600 });
+    assert.equal(publisherAttestationProblem(grantFile), 'publisher.json (larger than 16 KiB)');
+    fs.writeFileSync(file, JSON.stringify(good), { mode: 0o600 });
+    assert.equal(publisherAttestationProblem(grantFile), null, 'the valid file is accepted again');
+    if (typeof process.getuid === 'function') {
+      fs.chmodSync(file, 0o644);
+      assert.equal(readPublisherCredential(grantFile), null, 'a group-readable attestation is refused');
+      assert.equal(publisherAttestationProblem(grantFile), 'publisher.json (not owner-only, mode 0600)');
+      fs.chmodSync(file, 0o600);
+    }
+    fs.rmSync(file); fs.mkdirSync(file);
+    assert.equal(publisherAttestationProblem(grantFile), 'publisher.json (not a regular file)');
+    fs.rmSync(file, { recursive: true });
+    assert.equal(publisherAttestationProblem(grantFile), null, 'an absent publisher.json is not installed, not a problem');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 console.log('publisher custody: ok');

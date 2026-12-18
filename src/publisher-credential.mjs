@@ -30,7 +30,8 @@ export function attestationProblem(attestation) {
   if (!attestation || typeof attestation !== 'object' || Array.isArray(attestation)) return 'publisher.json (not an object)';
   const word = value => typeof value === 'string' && value.trim() !== '';
   const unknown = Object.keys(attestation).find(key => !PUBLISHER_ATTESTATION_FIELDS.includes(key));
-  if (unknown !== undefined) return 'unknown field ' + JSON.stringify(unknown.slice(0, 40));
+  // A key is named only when it reads as a short field name; anything else (a token pasted as a key) is never echoed.
+  if (unknown !== undefined) return /^[a-z][a-z0-9_]{0,31}$/.test(unknown) ? 'unknown field ' + JSON.stringify(unknown) : 'unknown field';
   const permissions = attestation.permissions;
   const permissionsOk = (Array.isArray(permissions) && permissions.length > 0 && permissions.every(word)) ||
     (permissions !== null && typeof permissions === 'object' && !Array.isArray(permissions) && Object.keys(permissions).length > 0 && Object.values(permissions).every(word));
@@ -44,15 +45,26 @@ export function attestationProblem(attestation) {
   return checks.find(([, ok]) => !ok)?.[0] ?? null;
 }
 
-// For a refusal that says what is wrong: the failing field when publisher.json is there and parses but is not valid, else null (the
-// folder or file is simply not installed, which is a different refusal).
+// For a refusal that says what is wrong with a publisher.json that is there: the failing field, or what is wrong with the file itself
+// (not a regular file, too large, not JSON, unreadable, not owner-only 0600). Null only when the file is absent (the credential is
+// simply not installed, which is a different refusal) or it is valid.
 export function publisherAttestationProblem(grantFile) {
-  try {
-    if (typeof grantFile !== 'string' || !path.isAbsolute(grantFile)) return null;
-    const file = publisherAttestationFile(grantFile), stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.size > 16 * 1024) return null;
-    return attestationProblem(JSON.parse(fs.readFileSync(file, 'utf8')));
-  } catch { return null; }
+  if (typeof grantFile !== 'string' || !path.isAbsolute(grantFile)) return null;
+  const file = publisherAttestationFile(grantFile);
+  let stat, attestation;
+  try { stat = fs.lstatSync(file); }
+  catch (error) { return error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? null : 'publisher.json (unreadable)'; }
+  if (!stat.isFile()) return 'publisher.json (not a regular file)';
+  if (stat.size > 16 * 1024) return 'publisher.json (larger than 16 KiB)';
+  try { attestation = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    return error instanceof SyntaxError ? 'publisher.json (not valid JSON)' : 'publisher.json (unreadable)';
+  }
+  const problem = attestationProblem(attestation);
+  if (problem) return problem;
+  if (!ownerOnly(stat, 0o600)) return 'publisher.json (not owner-only, mode 0600)';
+  return null;
 }
 
 // Returns {dir, attestation, covers(repo)}, or null when the credential is not installed in single custody: the folder must be a
