@@ -41,6 +41,25 @@ test('SDK worker lifecycle preserves authorization, original task identity and s
     await assert.rejects(adapter.inspect(ctx),{code:'a2a_claim_or_destination_unavailable'});
   }finally{db.close();}
 });
+test('retry reads acknowledged nonterminal cancellation before a second cancel',async()=>{
+  const W=TaskState.TASK_STATE_WORKING;
+  for(const next of [W,C]){
+    const db=new DatabaseSync(':memory:');
+    let reads=0,writes=0;
+    const c={...ctx,request_id:next===W?'still-working':'now-canceled'};
+    const flow=createA2aWorkerAdapter({db,route:{id:'approved',qualified:true},now:()=>1000,authorize:()=>true,
+      client:{async sendMessage(){return {task:task(Q)};},async getTask(){reads++;return task(next);},
+        async cancelTask(){return task(++writes===1?W:C);}},question(){},finish(){}});
+    try{
+      await flow.offer(c,'offer','fixture work');
+      assert.equal((await flow.cancel(c)).state,'working');
+      assert.deepEqual(await flow.cancel(c),{state:'canceled',cancel_request_acknowledged:true,compute_stopped:null});
+      assert.equal((await flow.cancel(c)).state,'canceled');
+      assert.equal(reads,1);
+      assert.equal(writes,next===W?2:1);
+    }finally{db.close();}
+  }
+});
 test('lost remote reply across restart reconciles only exact operation without another remote send',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'outbound-a2a-fixture-')),file=join(dir,'state.db');
   let db=new DatabaseSync(file),sends=0;

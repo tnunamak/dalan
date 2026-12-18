@@ -165,7 +165,29 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
       const start=db.prepare("INSERT OR IGNORE INTO outbound_a2a_cancellations VALUES(?,'cancel_unresolved')").run(b);
       if(!start.changes){
         const old=db.prepare('SELECT state FROM outbound_a2a_cancellations WHERE binding=?').get(b).state;
-        return {state:old,...(old==='cancel_unresolved'?{}:{cancel_request_acknowledged:true}),compute_stopped:null};
+        const terminal=new Set(['completed','failed','rejected','canceled']);
+        const memoized=()=>({state:old,...(old==='cancel_unresolved'?{}:{cancel_request_acknowledged:true}),compute_stopped:null});
+        // Never replay a dispatch whose response is unknown. Acknowledged but
+        // nonterminal cancellation can be checked again under this exact claim.
+        if(old==='cancel_unresolved'||terminal.has(old))return memoized();
+        const retry=db.prepare("UPDATE outbound_a2a_cancellations SET state='cancel_unresolved' WHERE binding=? AND state=?")
+          .run(b,old);
+        if(!retry.changes)return {state:'cancel_unresolved',compute_stopped:null};
+        let observed;
+        try {
+          const task=await client.getTask({tenant:'',id:bound.task_id,historyLength:0},{signal:signalFor(ctx)});
+          check(ctx);taskBinding(b,task);
+          observed=state[task.status.state];
+        } catch(error) {
+          // This attempt only read provider state; there was no cancel to reconcile.
+          db.prepare('UPDATE outbound_a2a_cancellations SET state=? WHERE binding=?').run(old,b);
+          if(error?.code?.startsWith('a2a_'))throw error;
+          return memoized();
+        }
+        if(terminal.has(observed)){
+          db.prepare('UPDATE outbound_a2a_cancellations SET state=? WHERE binding=?').run(observed,b);
+          return {state:observed,cancel_request_acknowledged:true,compute_stopped:null};
+        }
       }
       try{const task=await client.cancelTask({tenant:'',id:bound.task_id},{signal:signalFor(ctx)});
         check(ctx);taskBinding(b,task);
