@@ -7,7 +7,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isIP } from 'node:net';
 import { defaultPath } from './paths.mjs';
-import { matchesStoredServiceHome, serviceHomeDirectoryDigest } from './service-home-binding.mjs';
+import { matchesStoredServiceHome, serviceHomeDirectoryDigest, readServiceOperatorKey, readStoredServiceOwner, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { installPlanBindingMatches, installPlanFields, serviceInstallPlanDigest } from './service-plan-binding.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { redactSinkText } from './redaction.mjs';
@@ -261,7 +261,7 @@ function profileFor(home, workers, workspace = false) {
 
 const POLICY_HOME_FILES = new Set([
   'service-migration.json', 'workers.json', 'workers.json.bak', 'workers-audit.jsonl', 'workers-audit-checkpoint.sqlite',
-  'workers-audit-checkpoint.sqlite-wal', 'workers-audit-checkpoint.sqlite-shm', 'workers-repos.json', 'limits.json',
+  'workers-audit-checkpoint.sqlite-wal', 'workers-audit-checkpoint.sqlite-shm', 'workers-repos.json', 'limits.json', 'operator.key',
 ]);
 const WORKSPACE_RUNTIME_DIRS = new Set(['artifacts', 'caches', 'host-receipts', 'mirrors', 'run', 'worktrees']);
 const WORKSPACE_RUNTIME_FILES = new Map([['github-askpass', 0o700]]);
@@ -334,6 +334,9 @@ function checkHomeScope(home, configDir, o, workers) {
     if (!homeBinding || !matchesStoredServiceHome(existing, homeBinding)) {
       fail('this is no longer the inspected service home; refusing to change its install record');
     }
+    const data=defaultPath(home,'.local/share/dot-bridge');
+    if (Object.hasOwn(existing,'install_owner_sha256')||readStoredServiceOwner(data)!==null)
+      verifyManagedServiceOwner(home,configDir,readServiceOperatorKey(configDir),existing,data);
     if (!installPlanBindingMatches(existing)) fail('the service receipt no longer matches the inspected install plan; refusing to change it');
     const wanted = installReceipt(home, configDir, o, workers);
     for (const field of installPlanFields) {
@@ -721,13 +724,18 @@ async function installServiceLocked(o, seams) {
   const homeBinding = serviceHomeDirectoryDigest(o.home, configDir);
   const changedHome = () => fail('this is no longer the inspected service home; refusing to confirm setup');
   if (!homeBinding || (homeScope.homeBinding !== undefined && homeScope.homeBinding !== homeBinding)) changedHome();
+  const bindingData=defaultPath(o.home,'.local/share/dot-bridge');
+  const ownerBinding=verifyManagedServiceOwner(o.home,configDir,readServiceOperatorKey(configDir,{create:previous?.install_owner_sha256===undefined&&readStoredServiceOwner(bindingData)===null}),previous??prepared,bindingData);
   let requireRecordedHome = previous?.install_home_sha256 !== undefined;
+  let requireRecordedOwner = previous?.install_owner_sha256 !== undefined;
   let requireRecordedPlan = previous?.install_plan_sha256 !== undefined;
   const checkedReceipt = () => {
     if (serviceHomeDirectoryDigest(o.home, configDir) !== homeBinding) changedHome();
     const row = readReceipt(o.home, receiptFile);
     if (row && (!matchesStoredServiceHome(row, homeBinding) ||
         (requireRecordedHome && row.install_home_sha256 !== homeBinding))) changedHome();
+    if(row&&(verifyManagedServiceOwner(o.home,configDir,readServiceOperatorKey(configDir),row,bindingData)!==ownerBinding
+        || (requireRecordedOwner&&row.install_owner_sha256!==ownerBinding))) changedHome();
     if (!row || !installPlanBindingMatches(row) || serviceInstallPlanDigest(row) !== planDigest ||
       (requireRecordedPlan && row.install_plan_sha256 !== planDigest)) {
       fail('the service receipt no longer matches the inspected install plan; refusing to confirm setup');
@@ -737,22 +745,22 @@ async function installServiceLocked(o, seams) {
     return row;
   };
   if (!homeScope.hasReceipt) {
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, ...storageFields, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
-    requireRecordedPlan = requireRecordedHome = true;
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_owner_sha256: ownerBinding, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, ...storageFields, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
+    requireRecordedPlan = requireRecordedHome = requireRecordedOwner = true;
   }
   if (homeScope.hasReceipt && JSON.stringify(previous.workers) !== JSON.stringify(prepared.workers)) {
     // Added workers: record the new set and its plan digest, so the checks below match the inspected plan.
     if (serviceHomeDirectoryDigest(o.home, configDir) !== homeBinding) changedHome();
     const row = readReceipt(o.home, receiptFile);
-    if (!row || !matchesStoredServiceHome(row, homeBinding)) changedHome();
+    if (!row || !matchesStoredServiceHome(row, homeBinding)||verifyManagedServiceOwner(o.home,configDir,readServiceOperatorKey(configDir),row,bindingData)!==ownerBinding) changedHome();
     writeServiceReceipt(receiptFile, `${JSON.stringify({ ...row, workers: prepared.workers, ...(row.install_plan_sha256 !== undefined ? { install_plan_sha256: planDigest } : {}) }, null, 2)}\n`);
   }
   if (!hasCurrent) fs.symlinkSync(repo, current);
   const homeFiles = prepareHome(o, profile);
   if (needsEnrollmentRestart) {
     const prior = checkedReceipt();
-    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prior, repo: prior.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, install_home_sha256: homeBinding, install_plan_sha256: planDigest, install_phase: 'prepared', enrollment_pending: true }, null, 2)}\n`);
-    requireRecordedPlan = requireRecordedHome = true;
+    writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prior, repo: prior.repo ?? repo, node, unit_dir: unitDir, auto_update: autoUpdate, install_home_sha256: homeBinding, install_owner_sha256: ownerBinding, install_plan_sha256: planDigest, install_phase: 'prepared', enrollment_pending: true }, null, 2)}\n`);
+    requireRecordedPlan = requireRecordedHome = requireRecordedOwner = true;
   }
   if (replaceLegacyUnit) {
     const file = path.join(unitDir, `${name}.service`), mode = fs.statSync(file).mode & 0o777;
@@ -812,6 +820,7 @@ async function installServiceLocked(o, seams) {
     managed_entries: managedEntries(unitDir, [...Object.keys(files), ...(mac ? [`${labels.update}.plist`] : [])]),
   });
   installed.install_home_sha256 = homeBinding;
+  installed.install_owner_sha256 = ownerBinding;
   installed.install_plan_sha256 = planDigest;
   installed.install_phase = 'completed';
   delete installed.enrollment_pending;

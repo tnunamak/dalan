@@ -46,7 +46,7 @@ export function createAs(options) {
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }) }, owner) {
+function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }) }, owner) {
   // clockState is a read-only view of the bridge's one W4 authority clock (settlement.readClock). The AS keeps no clock of its own:
   // while it is not 'verified' no fresh authority is issued (no window, approval, code exchange or refresh). Tokens already issued
   // keep working until their recorded expiry; they are neither extended nor refreshed.
@@ -58,7 +58,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
   owner.pruneKeys(now());
   const keys = loadKeys(dir); // missing, damaged or non-working keys stop the start
   const files = asFiles(dir);
-  const store = new AsStore(files.db, { now, limits: config.limits });
+  const store = new AsStore(files.db, { now, limits: config.limits, managedOwner });
   const publicUrl = new URL(config.public_url);
   const resourceUrl = new URL(resource);
   if (!/^\/[^/]+\/mcp$/.test(resourceUrl.pathname) || resourceUrl.search || resourceUrl.hash) throw new Error('as: resource needs a secret path prefix and /mcp');
@@ -506,6 +506,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       return receipt;
     },
     start({ worker, minutes = 10 }) {
+      if(managedOwner!==null)throw Object.assign(new Error('Private invitation delivery is not verified on this managed service. Existing connections are unchanged.'),{code:'private_invitation_unverified'});
       if (!known(worker)) throw new Error(`unknown worker ${JSON.stringify(untrusted(worker, 64))}; configured workers: ${workerNames().join(', ')}`);
       if (!Number.isInteger(minutes) || minutes < 1) throw new Error(`minutes must be an integer from 1 to ${PAIRING_WINDOW_MAX_MINUTES}`);
       if (minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(refusalText('pairing_window_too_long'));
