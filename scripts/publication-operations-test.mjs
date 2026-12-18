@@ -656,6 +656,43 @@ test('W3-18 a later owner selection that changes the base or narrows the effect 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+const b2Effect = selected => ({ effect: { declared: 'draft', selected } });
+const b2Reserve = (store, id, binding, options = {}) => store.publication.reserve({
+  stage: 'branch', ...intent(id, options), binding, ...(options.link ? { link: options.link } : {}),
+});
+function b2Fixture(fn) {
+  const root = tmp('w3-b2-'), store = openStore(root, { t: Date.parse('2026-12-14T10:00:00Z') });
+  try { fn((...args) => b2Reserve(store, ...args), store); }
+  finally { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); }
+}
+test('B2 old bindings cannot be reused by a modern publisher', () => b2Fixture((reserve, store) => {
+  const legacy = reserve('b2_legacy_job', null);
+  assert.equal(legacy.ok, true);
+  const unbound = reserve('b2_legacy_job', b2Effect('draft'));
+  assert.equal(unbound.code, 'publication_effect_unbound');
+  assert.match(unbound.message, /--new-operation/);
+  assert.equal(store.publication.show(legacy.op.op_id).binding, null);
+}));
+test('B2 a branch cannot be widened to a draft in place or by changing base', () => b2Fixture(reserve => {
+  const branch = reserve('b2_branch_job', b2Effect('branch'));
+  assert.equal(branch.ok, true);
+  assert.equal(reserve('b2_branch_job', b2Effect('draft')).code, 'publication_effect_widening');
+  assert.equal(reserve('b2_branch_job', b2Effect('draft'), {generation:2,base:sha(3),
+    link:{from:branch.op.op_id,reason:'owner_base',declared:'draft',selected:'draft'}}).code, 'publication_effect_widening');
+}));
+test('B2 narrowing needs an owner link, and can coincide with changing base', () => b2Fixture(reserve => {
+  const draft = reserve('b2_draft_job', b2Effect('draft'));
+  assert.equal(draft.ok, true);
+  assert.equal(reserve('b2_draft_job', b2Effect('branch')).code, 'publication_effect_requires_owner_link');
+  assert.equal(reserve('b2_draft_job', b2Effect('branch'), {generation:2}).code, 'publication_effect_requires_owner_link');
+  for (const [generation,base,reason] of [[2,sha(1),'owner_narrowed'],[3,sha(3),'owner_base']]) {
+    const narrow = reserve('b2_draft_job', b2Effect('branch'), {generation,base,
+      link:{from:draft.op.op_id,reason,declared:'draft',selected:'branch'}});
+    assert.equal(narrow.ok, true, JSON.stringify(narrow));
+    assert.equal(narrow.op.binding.effect.selected, 'branch');
+  }
+}));
+
 test('W3-18 materialize: --base chosen later after a first publication creates a linked intent under a new number, and a draft for a branch job writes nothing', async () => {
   const root = tmp('w3-18b-'), clock = { t: Date.now() };
   try {

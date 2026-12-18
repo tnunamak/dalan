@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { continuingEvent } from './continuing-events.mjs';
-import { bindingMismatch } from './publication-binding.mjs';
+import { bindingMismatch, publicationEffectChange, publicationEffectRefusals } from './publication-binding.mjs';
 
 // v3 W3.3/W3.4: one durable row per publication. The row holds the immutable intent, the branch and optional draft stages, one dispatch
 // claim at a time, two never-reset deadlines and an append-only list of observations. The Store is the only clock and the only writer;
@@ -21,6 +21,18 @@ const RANK = Object.freeze({ reserved_branch: 1, dispatched_branch: 2, observed_
 const sha40 = /^[a-f0-9]{40}$/, requestPattern = /^[-\w]{8,128}$/, repoPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const text = (value, max) => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max) : '';
 const refuse = (code, extra = {}) => ({ ok: false, code, ...extra });
+
+const storedEffect = op => op.binding ? JSON.parse(op.binding).effect : null;
+const effectRefusal = code => refuse(code, { message: publicationEffectRefusals[code] });
+const compareEffects = (before, after, linked) => {
+  // A pair of old-style Store callers keeps its existing behavior. A modern selection cannot adopt an unbound row.
+  if (before == null && after == null) return null;
+  const transition = publicationEffectChange(before?.selected, after?.selected);
+  if (transition === 'unbound') return effectRefusal('publication_effect_unbound');
+  if (transition === 'widening') return effectRefusal('publication_effect_widening');
+  if (transition === 'narrowing' && !linked) return effectRefusal('publication_effect_requires_owner_link');
+  return null;
+};
 
 export const publicationOperationId = (requestId, generation) => requestId + '~' + generation;
 export const publicationRequestOf = opId => { const match = /^([-\w]{8,128})~[1-9]\d{0,8}$/.exec(opId ?? ''); return match ? match[1] : null; };
@@ -194,11 +206,19 @@ export function createPublicationOperations({ db, clock, transaction }) {
       if (open) return refuse('earlier_publication_unresolved', { message: 'generation ' + open.generation + ' of this job ' + (open.terminal
         ? 'ended publication_indeterminate and has not been resolved (dalan publication resolve ' + publicationOperationId(input.request_id, open.generation) + ' ...)'
         : 'is still in flight (' + open.stage + ')') });
-    } else if (link.reason === 'owner_base') {
-      if (before[6] === fields[6] && before[7] === fields[7]) return refuse('link_not_a_selection', { message: 'the base is the same' });
     } else {
-      const was = from.binding ? JSON.parse(from.binding).effect?.selected : null;
-      if (was !== 'draft' || link.selected !== 'branch') return refuse('link_not_a_selection', { message: 'the effect is not narrower than the earlier intent' });
+      if (link.reason === 'owner_base' && before[6] === fields[6] && before[7] === fields[7])
+        return refuse('link_not_a_selection', { message: 'the base is the same' });
+      if (link.reason === 'owner_narrowed' && link.selected !== 'branch')
+        return refuse('link_not_a_selection', { message: 'the effect is not narrower than the earlier intent' });
+      const old = storedEffect(from), next = input.binding?.effect;
+      const blocked = compareEffects(old, next, true);
+      if (blocked) return blocked;
+      if (!old || !next) return effectRefusal('publication_effect_unbound');
+      if (next.declared !== link.declared || next.selected !== link.selected)
+        return refuse('link_invalid', { message: 'the linked effect must agree with the new binding' });
+      if (link.reason === 'owner_narrowed' && old.selected !== 'draft')
+        return refuse('link_not_a_selection', { message: 'the effect is not narrower than the earlier intent' });
     }
     return null;
   };
@@ -229,6 +249,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
       const checked = checkIntent(input);
       if (checked.ok === false) return checked;
       const { encoded, fields, binding, link } = checked;
+      if (stage === 'draft' && binding?.effect?.selected === 'branch') return effectRefusal('publication_effect_widening');
       const generation = fields[9], opId = publicationOperationId(input.request_id, generation), now = clock();
       const held = byRef(encoded.ref);
       let op = held ?? get(opId);
@@ -236,6 +257,14 @@ export function createPublicationOperations({ db, clock, transaction }) {
         if (stage !== 'branch') return refuse('stage_order', { message: 'a draft needs its branch first' });
         const linkRefusal = link && checkLink(link, input, fields);
         if (linkRefusal) return linkRefusal;
+        if (!link) {
+          const previous = db.prepare('SELECT binding FROM publication_operations WHERE request_id=? AND lower(repo)=? AND generation<? ORDER BY generation DESC LIMIT 1')
+            .get(input.request_id, input.repo.toLowerCase(), generation);
+          if (previous) {
+            const blocked = compareEffects(storedEffect(previous), binding?.effect, false);
+            if (blocked) return blocked;
+          }
+        }
         db.prepare(`INSERT INTO publication_operations(op_id,request_id,generation,repo,intent_sha256,intent_fields,branch_ref,commit_oid,epoch,stage,
           claim_id,claim_stage,claim_expires_ms,issue_deadline_ms,reconcile_deadline_ms,created_ms,binding,linked_from) VALUES(?,?,?,?,?,?,?,?,1,'reserved_branch',?,'branch',?,?,?,?,?,?)`)
           .run(opId, input.request_id, generation, input.repo, encoded.sha256, JSON.stringify(fields), encoded.ref, fields[10], randomUUID(), now + PUBLICATION_CLAIM_MS,
@@ -246,6 +275,8 @@ export function createPublicationOperations({ db, clock, transaction }) {
       // The same ref, or the same (job, generation), is held by a different immutable intent: refuse, never overwrite or suffix.
       if (held && held.intent_sha256 !== encoded.sha256) return refuse('ref_held_by_other_intent', { op: view(op) });
       if (!held) return refuse('generation_conflict', { op: view(op) });
+      const blocked = compareEffects(storedEffect(op), binding?.effect, false);
+      if (blocked) return { ...blocked, op: view(op) };
       op = sweep(op);
       if (op.tombstone === 1) return refuse('tombstoned', { op: view(op) });
       if (op.terminal === 'published' && stage === 'branch') {

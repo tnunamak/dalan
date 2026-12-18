@@ -17,7 +17,7 @@ import { publicationOperationId } from './publication-operations.mjs';
 import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
-import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, buildPublicationBinding, grantRevision, publicationBase, sameRevision, validPrBase } from './publication-binding.mjs';
+import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, buildPublicationBinding, grantRevision, publicationBase, publicationEffectChange, publicationEffectRefusals, sameRevision, validPrBase } from './publication-binding.mjs';
 export { BASE_ADVANCE, validPrBase };
 
 // What Dalan itself established at publication, by its closed reason codes only. The forge's CI on this draft is a separate check.
@@ -172,6 +172,7 @@ function publicationError(publicationCode, message, cause) {
 function ledgerRefusal(reply,stage) {
   const code=reply?.code??'ledger_refused', op=reply?.op?.op_id;
   const words={
+    ...publicationEffectRefusals,
     branch_drifted:'the branch Dalan published for this job is no longer on GitHub (deleted outside Dalan?); it is not pushed again and no pull request is opened',
     dispatch_uncertain:'an earlier attempt may have reached GitHub and is being checked read-only; nothing is sent again',
     claim_active:'another publication of this job is in flight or was cut off; nothing is sent until it settles or is read back',
@@ -1003,29 +1004,28 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
           earlier.push(reply.op);
         }
         if(earlier.length) {
-          let adopted=null, narrowing=false, adoptedOp=null;
-          if(!newOperation) for(const op of earlier) {
-            if(op.intent_sha256!==encodePublicationRef(fieldsFor(op.generation)).sha256) continue;
-            if(op.binding?.effect?.selected==='draft'&&selectedEffect==='branch') narrowing=true;
-            else { adopted=op.generation; adoptedOp=op; break; }
-          }
-          // R-05: gate only an earlier operation this publish adopts or links to, never every historical one: a stale
-          // resolved intent naming another repository (say, before a rename) is not a destination of this publish and
-          // must not wedge it. An adopted/linked op whose binding or intent repository cannot be read refuses: the
-          // unreadable value is passed through, never dropped, so the gate sees a destination it cannot qualify.
-          // A legacy op from before the binding migration has binding null by design (publication-operations.mjs view):
-          // it has no binding destination, so its own repository is gated instead.
+          // The newest selection on this base governs it; an older draft must not be revived after a branch-only selection.
+          const sameBase=earlier.findLast(op=>op.intent_fields?.[6]==='refs/heads/'+targetBase&&op.intent_fields?.[7]===baseSha);
+          const from=(!newOperation&&sameBase)||earlier.at(-1);
           const gateEarlier=op=>assertW4([op.binding==null?op.repo:op.binding.repo_name_at_reserve,
             ...(Array.isArray(op.intent_fields)?[op.intent_fields[2]+'/'+op.intent_fields[3],op.intent_fields[4]+'/'+op.intent_fields[5]]:[undefined,undefined])]);
-          if(adoptedOp) gateEarlier(adoptedOp);
-          if(adopted!==null) { refFields=fieldsFor(adopted); named=encodePublicationRef(refFields); }
-          else {
-            // R-001: a base change is only a base change when no earlier intent is on this base and commit: a link made after a base change
-            // (gen 1 on A, gen 2 on B) must still meet a later different commit on B as a second branch on one base.
-            const from=earlier.at(-1);
-            const sameBase=earlier.some(op=>op.intent_fields[6]==='refs/heads/'+targetBase&&op.intent_fields[7]===baseSha);
-            const reason=newOperation?'owner_new_target':!sameBase?'owner_base':narrowing?'owner_narrowed':null;
-            if(!reason) differs=earlier.findLast(op=>op.intent_fields[6]==='refs/heads/'+targetBase&&op.intent_fields[7]===baseSha).generation;
+          const exact=sameBase&&sameBase.intent_sha256===encodePublicationRef(fieldsFor(sameBase.generation)).sha256;
+          let narrowing=false;
+          // A different commit on this base is neither adopted nor linked. Preserve the immutable-intent refusal first.
+          if(!newOperation&&(!sameBase||exact)) {
+            const change=publicationEffectChange(from.binding?.effect?.selected,selectedEffect);
+            const code=change==='unbound'?'publication_effect_unbound':change==='widening'?'publication_effect_widening':
+              change==='narrowing'&&!ownerNarrowing?'publication_effect_requires_owner_link':null;
+            if(code) throw refusedBeforeWrite(Object.assign(publicationError('ledger_refused',
+              'materialize: generation '+from.generation+': '+publicationEffectRefusals[code]+'; nothing was sent'),{local_code:code}),code);
+            narrowing=change==='narrowing';
+          }
+          if(!newOperation&&exact&&!narrowing) {
+            gateEarlier(sameBase);
+            refFields=fieldsFor(sameBase.generation); named=encodePublicationRef(refFields);
+          } else {
+            const reason=newOperation?'owner_new_target':!sameBase?'owner_base':exact&&narrowing?'owner_narrowed':null;
+            if(!reason) differs=sameBase.generation;
             else {
               gateEarlier(from);
               // An unresolved indeterminate send may still land late, so it may not be followed by a new link. A conflict ends its lineage for
