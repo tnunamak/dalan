@@ -347,6 +347,23 @@ export function witnessedBackupCopies(witnessRoot,homeId) {
   return copies;
 }
 
+// The freshness monitor measures the last witnessed backup, not the last
+// pre-upgrade copy. Start at the existing verified head and follow only
+// exact signed links in the retained window; a missing link proves nothing.
+export function latestBackupWitness(witnessRoot, homeId) {
+  let record = latestWitness(witnessRoot, homeId);
+  if (record.kind === 'backup') return record;
+  const dir = path.join(witnessRoot, homeId), key = witnessKey(dir, false);
+  if (!key) return null;
+  for (let depth = 1; depth < KEEP && record.prev !== null && record.witness_generation > 1; depth++) {
+    const prior = readRecord(dir, nameOf(record.witness_generation - 1), key);
+    if (!prior || prior.record.home_id !== homeId || sha(prior.text) !== record.prev) return null;
+    record = prior.record;
+    if (record.kind === 'backup') return record;
+  }
+  return null;
+}
+
 // Decide whether `candidate` (a `historyState`) may replace the live database. `live` is the live database's state taken over the candidate's
 // `fact_shape` (historyState(file, { shape })), or null when it is gone or unreadable. Returns the checkpoint used, or throws `restore_unverified`;
 // the files are never touched here.
