@@ -15,7 +15,10 @@ with W1 off and no route-width record is written until this runbook runs on 0.9.
 
 ## Steps, in one deploy step
 
-Precondition: the landing owner's run of the release suite with `DALAN_W1_LIVE=1` is green.
+Precondition: the landing owner has a passing full W1-on run for the exact release candidate. From a clean checkout
+of that commit, run `DALAN_W1_LIVE=1 npm test -- --full` in the release-test environment. Record the commit SHA, the command
+with `DALAN_W1_LIVE=1`, and the full-suite outcome in the release evidence. A green default Tests run or a passing
+subset does not satisfy this precondition: the default run does not turn on the W1-only fixture branches.
 
 Precondition: check the live `limits.json` (under `/home/tnunamak/.local/share/dalan-one/.config/dalan/`) for
 `worker_max_claims`. W1's pool cap K for each worker is its `worker_max_claims` entry. Without one, K is

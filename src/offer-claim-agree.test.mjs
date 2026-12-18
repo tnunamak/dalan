@@ -66,10 +66,11 @@ function heldScenario(t, on) {
   return f;
 }
 
+const expectedSuccessors = ['next-1', 'next-2'];
 const listedIds = items => items.filter(item => item.kind === 'assignment' && !item.blocked).map(item => item.request_id);
 // Offered means claimable: each offered job, claimed in the order offered, is granted.
 function assertClaimableInOrder(f, ids, surface) {
-  assert.ok(!ids.includes('held'), `${surface} offers the held job, which a claim refuses`);
+  assert.deepEqual(ids, expectedSuccessors, surface + ' must expose both eligible successors behind the hold');
   for (const id of ids) assert.equal(f.code(() => f.claim(id)), 'granted', `${surface} offered ${id}, but its claim was refused`);
 }
 // How many queued jobs a worker that claims in listing order would actually get now.
@@ -94,7 +95,6 @@ for (const on of [false, true]) {
       assert.match(f.code(() => f.claim('held')), /uncertain_delivery/, 'the held job is refused by the claim');
       const ids = offered(f);
       assertClaimableInOrder(f, ids, surface);
-      assert.ok(ids.length >= 1 || on, 'with W1 off the later jobs are still offered');
     });
   }
 
@@ -105,6 +105,7 @@ for (const on of [false, true]) {
     const room = f.store.batchClaimRoom(subject, 'dot', 10, 10).ready_queued;
     const listed = listedIds(f.store.listPending('dot')).length;
     const real = grantable(f);
+    assert.equal(real, expectedSuccessors.length, 'a blocked head cannot pin eligible successors');
     assert.equal(signal, real, 'signal count');
     assert.equal(batchSignal, real, 'batch signal count');
     assert.equal(room, real, 'ready_queued');
@@ -119,8 +120,9 @@ for (const on of [false, true]) {
     assert.doesNotMatch(facts.slot_note, /Claim it to work on it/, 'get does not tell the worker to claim a job the claim refuses');
     const open = f.store.workerSlotFacts({ request_id: 'next-1', status: 'queued' }, 'dot', subject);
     const offered = listedIds(f.store.listPending('dot')).includes('next-1');
-    assert.equal(!open.claim_refusal, offered, 'get and list_pending agree on the next job');
-    if (offered) assert.match(open.slot_note, /Claim it to work on it/);
+    assert.equal(offered, true, 'list_pending offers an eligible successor behind the hold');
+    assert.equal(open.claim_refusal, undefined, 'get agrees the successor can be claimed');
+    assert.match(open.slot_note, /Claim it to work on it/);
   });
 }
 
