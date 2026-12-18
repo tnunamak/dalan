@@ -102,15 +102,18 @@ export function createReturningPoll(store, options = {}) {
   // A tuple is (relationship, class); its place is the deadline order of its earliest member. At most K*R rows.
   // One row per request_id before windowing: duplicate own entries are deduped and only the lowest-seq open
   // 'job' envelope per job joins, so neither can consume member/tuple slots or inflate the excess count.
+  // LEFT JOIN assignments: a held claim whose assignment row is missing still gets a row (execution and, since
+  // the envelope joins via the assignment, envelope both NULL), so scan() evaluates it as deadline_unknown
+  // instead of the inner JOIN dropping it into excess with no finding.
   const boundedRows = own => db.prepare(`WITH ids AS (SELECT DISTINCT value AS request_id FROM json_each(?)),
     envelopes AS (
       SELECT e.request_id, e.seq, e.relationship, e.due_ms,
         ROW_NUMBER() OVER (PARTITION BY e.request_id ORDER BY e.seq, e.relationship, e.due_ms) AS pick
       FROM ids JOIN settlement_envelopes e ON e.kind='job' AND e.request_id=ids.request_id AND e.state='open'),
     own AS (
-      SELECT a.request_id, a.execution, e.seq, e.relationship, e.due_ms,
+      SELECT j.request_id, a.execution, e.seq, e.relationship, e.due_ms,
         ROW_NUMBER() OVER (PARTITION BY e.relationship, a.execution ORDER BY e.due_ms IS NOT NULL, e.due_ms, e.seq) AS member
-      FROM ids j JOIN assignments a ON a.request_id=j.request_id
+      FROM ids j LEFT JOIN assignments a ON a.request_id=j.request_id
       LEFT JOIN envelopes e ON e.request_id=a.request_id AND e.pick=1),
     tuples AS (SELECT relationship, execution, ROW_NUMBER() OVER (ORDER BY due_ms IS NOT NULL, due_ms, seq) AS place FROM own WHERE member=1)
     SELECT o.request_id, o.execution, o.seq, o.relationship, o.due_ms FROM own o
