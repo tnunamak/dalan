@@ -280,3 +280,79 @@ test('the service_sequence trigger is replaced when its stored definition differ
   assert.equal(sqlOf(third.db),before,'an up-to-date trigger is not touched');
   third.db.close();
 });
+
+test('ConfigWritesRequireScopedWitness: startup K follows the consumed snapshot across reopen',()=>{
+  const {s,file,clock}=fixture();
+  const effective=(max)=>({...base,workerMaxClaims:{dot:max},ignored:'do-not-record-fixture-secret'});
+  s.limits=effective(2);
+  assert.equal(s.pools().pools.find(p=>p.pool==='dot').cap_k,2,'the accounting change must not change K');
+  assert.deepEqual(s.bindW1StartupConfig(),{source:'startup',scope:'bridge',generation:1});
+  assert.equal(s.bindW1StartupConfig().generation,1,'same effective snapshot is idempotent');
+  const view=()=>s.pools().pools.find(p=>p.pool==='dot');
+  assert.equal(view().cap_k_config_generation,1);
+  const generations=db=>db.prepare('SELECT * FROM w1_config_generations ORDER BY generation').all();
+  assert.equal(generations(s.db).length,1);
+  assert.doesNotMatch(JSON.stringify(generations(s.db)),/do-not-record-fixture-secret/);
+  const other=raw(file);
+  try { refused(other,"INSERT INTO w1_config_generations VALUES('startup','bridge',2,'fake','fake','now')"); } finally {other.close();}
+  s.withPoolWitness(()=>refused(s.db,"INSERT INTO w1_config_generations VALUES('startup','bridge',2,'fake','fake','now')"));
+  refused(s.db,"UPDATE w1_config_generations SET recorded_at='old'");
+  refused(s.db,"DELETE FROM w1_config_generations");
+  s.db.close();
+
+  clock.now-=1000;
+  const next=new Store(file,{now:()=>clock.now,capacity:3,limits:effective(5),ownerIssuer:ownerIssuerFingerprint('fixture-operator-key')});
+  try {
+    assert.equal(next.pools().pools.find(p=>p.pool==='dot').cap_k_config_generation,undefined,'disk history alone is not current authority');
+    assert.equal(next.bindW1StartupConfig().generation,2);
+    const pool=next.pools().pools.find(p=>p.pool==='dot');
+    assert.deepEqual([pool.cap_k,pool.cap_k_config_generation],[5,2]);
+    const [first,second]=generations(next.db);
+    assert.equal(second.previous_digest,first.digest);
+    assert.notEqual(second.digest,first.digest);
+    assert.ok(second.recorded_at>=first.recorded_at);
+    clock.now+=2000;
+    const configured=next.setPoolCap('dot',4,pool.generation,'operator');
+    assert.equal(configured.cap_k,4);
+    assert.equal(configured.cap_k_config_generation,undefined,'a separately witnessed K has its own generation');
+  } finally {next.db.close();}
+});
+
+test('ConfigWritesRequireScopedWitness: worker push links the consumed live generation to the exact epoch',()=>{
+  const {s}=fixture();
+  s.bindW1StartupConfig();
+  const c=(()=>{submit(s,'fixture-effect');return claim(s,'fixture-effect','fixture-acquisition');})();
+  const edge=s.db.prepare("SELECT generation,kind FROM w1_config_effect_edges WHERE request_id=? AND claim_id=? AND source='startup'").get('fixture-effect',c.claim_id);
+  assert.deepEqual({...edge},{generation:1,kind:'grant_exposure'});
+  const assignment={...payload('fixture-effect'),execution_scope:'implementation',
+    inputs:[{github_repo:'private-fixture/repo',base_sha:'a'.repeat(40)}]};
+  s.recordWorkerPushAsk(assignment.request_id,'owner');
+  let setting=true,fail=false,reads=0;
+  s.destinationProfile=()=>{
+    reads++;
+    if(fail)throw new Error('fixture reload error');
+    return {workers:new Map([['dot',{workerSelfPush:setting}]]),allowsRepo:()=>true,
+      repoPolicy:()=>({mode:'exact',repos:['private-fixture/repo']})};
+  };
+  const guidance=()=>s.publicationGuidanceOptions('dot',assignment);
+  try {
+    assert.ok(guidance().workerPush);
+    assert.equal(reads,1,'decision and receipt use the identical loaded projection');
+    const receipts=()=>s.db.prepare("SELECT generation,request_id,claim_id,kind FROM w1_config_effect_edges WHERE source='worker_push' ORDER BY generation").all().map(r=>({...r}));
+    assert.deepEqual(receipts(),[{generation:1,request_id:assignment.request_id,claim_id:c.claim_id,kind:'worker_push_guidance'}]);
+    assert.ok(guidance().workerPush);
+    assert.equal(receipts().length,1);
+    fail=true;
+    assert.deepEqual(guidance(),{});
+    assert.equal(s.db.prepare("SELECT count(*) n FROM w1_config_generations WHERE source='worker_push'").get().n,1);
+    fail=false;setting=false;
+    assert.deepEqual(guidance(),{});
+    assert.equal(receipts().length,1,'off did not disclose a new edge');
+    setting=true;
+    assert.ok(guidance().workerPush);
+    assert.deepEqual(receipts().map(r=>r.generation),[1,3],'the old digest can recur, but the generation cannot');
+    assert.doesNotMatch(JSON.stringify(s.db.prepare("SELECT * FROM w1_config_generations").all()),/private-fixture/);
+    refused(s.db,"INSERT INTO w1_config_effect_edges VALUES('startup','bridge',1,'q','c','fake','now')");
+    refused(s.db,"DELETE FROM w1_config_effect_edges");
+  } finally {s.db.close();}
+});
