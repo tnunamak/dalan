@@ -1606,8 +1606,10 @@ async function main() {
         if(!publicationOpShape(reply.op)) throw new Error(`the evidence was recorded, but the bridge returned no operation to show; do not record it again, run: ${cli} publication show ${opId}`);
         result=reply.op;
       } else {
-        if(!PUBLICATION_RESOLUTIONS.includes(action)||!option('--reason')||option('--reason').startsWith('--')) throw new Error(usage);
-        const reply=await request('/publication/resolve','POST',{op_id:opId,action,reason:option('--reason')},headers);
+        const rest=args.slice(3), reasonAt=rest.indexOf('--reason'), reason=rest[reasonAt+1];
+        if(!PUBLICATION_RESOLUTIONS.includes(action)||reasonAt<0||!reason||reason.startsWith('--')||
+           rest.some((a,i)=>i!==reasonAt&&i!==reasonAt+1&&a!=='--json')||rest.filter(a=>a==='--json').length>1) throw new Error(usage);
+        const reply=await request('/publication/resolve','POST',{op_id:opId,action,reason},headers);
         if(reply.ok!==true) throw Object.assign(new Error('publication not resolved: '+reply.code),{local_code:reply.code});
         if(!publicationOpShape(reply.op)) throw new Error(`the resolution was recorded, but the bridge returned no operation to show; do not resolve it again, run: ${cli} publication show ${opId}`);
         result=reply.op;
