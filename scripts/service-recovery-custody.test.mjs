@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { Store, SUPPORTED_SCHEMA_VERSION as schema } from '../src/store.mjs';
+import { backupDatabase, restoreDatabase } from '../src/db-backup.mjs';
+import { revokeRoles } from '../src/service-roles.mjs';
+import { uninstallService } from '../src/service.mjs';
+import { requireRecoveryReadback, requireUpgradeCustody } from '../src/service-recovery-custody.mjs';
+
+function make(t) {
+  const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-restore-custody-')));
+  const data=path.join(home,'.local/share/dalan'),config=path.join(home,'.config/dalan'),artifacts=path.join(home,'.tmp/dalan/artifacts');
+  const db=path.join(data,'bridge.db'),witnessRoot=path.join(home,'witness'),copy=path.join(home,'copy.bak');
+  for(const dir of [data,config,artifacts])fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  return {home,data,config,artifacts,db,witnessRoot,copy};
+}
+const privateFile=(file,data)=>fs.writeFileSync(file,data,{mode:0o600});
+const plan=(h)=>restoreDatabase(h.db,h.copy,{supported:schema,configRoot:h.config,witnessRoot:h.witnessRoot});
+
+test('a sealed database backup cannot borrow a different configuration or changed retained body',t=>{
+  const h=make(t),s=new Store(h.db), bytes=Buffer.from('private inert fixture');
+  const policy=path.join(h.config,'limits.json'),artifact=path.join(h.artifacts,'art_fixture_body');
+  privateFile(policy,'{"worker_lane_capacity":2}');
+  s.submit({schema_version:1,request_id:'fixture-body',brief:'inert fixture',inputs:[],expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'owner');
+  privateFile(artifact,bytes);
+  s.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at) VALUES('art_fixture_body','fixture-body','fixture-claim','text',?,?,?,1,?)")
+    .run(artifact,bytes.length,createHash('sha256').update(bytes).digest('hex'),s.stamp());
+  s.db.close();
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(plan(h).witness.ok,true);
+  privateFile(policy,'{"worker_lane_capacity":3}');
+  assert.equal(plan(h).witness.code,'restore_config_unverified');
+  privateFile(policy,'{"worker_lane_capacity":2}');
+  privateFile(artifact,Buffer.alloc(bytes.length,42));
+  assert.equal(plan(h).witness.code,'restore_artifact_unverified');
+  privateFile(artifact,bytes);
+  assert.equal(plan(h).witness.ok,true,'exact retained bytes and configuration satisfy these checks');
+});
+
+test('requested revocation cannot create a missing authorization store',t=>{
+  const h=make(t), file=path.join(h.config,'as.sqlite');
+  assert.throws(()=>revokeRoles(h.config,['workers']),{code:'role_store_unverified'});
+  assert.equal(fs.existsSync(file),false);
+});
+
+test('managed update does not treat a successful dry migration as full encrypted custody',t=>{
+  const h=make(t);
+  assert.equal(requireUpgradeCustody(h.db,undefined),null,'no Store is not proof of an installed home');
+  const s=new Store(h.db);s.db.close();
+  assert.equal(requireUpgradeCustody(h.db,{ok:true,schema_from:schema,schema_to:schema}),schema);
+  assert.throws(()=>requireUpgradeCustody(h.db,{ok:true,schema_from:schema,schema_to:schema+1}),{code:'upgrade_custody_unverified'});
+  for(const args of [null,{ok:true,schema_from:schema-1,schema_to:schema}])
+    assert.throws(()=>requireUpgradeCustody(h.db,args),{code:'upgrade_inputs_unverified'});
+});
+
+test('deprovision preflight cannot discard a home without its verified owner-local readback material',t=>{
+  const h=make(t);const s=new Store(h.db);s.db.close();
+  assert.throws(()=>requireRecoveryReadback(h.data,h.config),{code:'owner_recovery_unverified'});
+  privateFile(path.join(h.config,'operator.key'),'a'.repeat(64));
+  assert.deepEqual(requireRecoveryReadback(h.data,h.config),{status:'owner_local_material_retained',continuity:'not_verified'});
+  privateFile(h.db+'.secrets/storage.key',Buffer.alloc(32));
+  assert.throws(()=>requireRecoveryReadback(h.data,h.config),{code:'owner_recovery_unverified'});
+});
+
+
+test('managed uninstall checks recovery before contacting the manager or a route', async t=>{
+  const h=make(t),s=new Store(h.db);s.db.close();
+  const receipt=path.join(h.config,'service-install.json');
+  privateFile(receipt,JSON.stringify({schema_version:1,home:h.home,unit:'fixture',origin:'https://owner.invalid',
+    unit_dir:path.join(h.home,'fixture-units'),origin_assurance:'owner_asserted'}));
+  const actions=[];
+  await assert.rejects(uninstallService({home:h.home,confirmRouteStop:()=>{actions.push('route');return false;}},
+    {env:{...process.env,HOME:h.home,XDG_CONFIG_HOME:path.join(h.home,'xdg')},platform:'linux',
+      spawn:()=>{actions.push('manager');throw new Error('fixture must never contact service manager');}}),
+    {code:'owner_recovery_unverified'});
+  assert.deepEqual(actions,[]);
+  assert.equal(fs.existsSync(receipt),true);
+  assert.equal(fs.existsSync(h.db),true);
+});

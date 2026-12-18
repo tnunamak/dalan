@@ -13,6 +13,7 @@ import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGenerat
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
 import { carryLiveHighWater } from './w4-restore.mjs';
+import { recoveryConfigGeneration, verifyRecoveryArtifacts } from './service-recovery-custody.mjs';
 
 const MANUAL_SUFFIX = /\.backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 const SIDECARS = ['-wal', '-shm', '-journal'];
@@ -62,9 +63,10 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     throw fail('owner_key_required', `owner_key_required: ${detail} A backup is encrypted to the owner's storage key, so Dalan will not make one without it, and will not fall back to a plain copy. Restore bridge.db.secrets/storage.key from your key backup (see docs/operations.md#backups), then try again. Nothing was written.`);
   }
   const scratch = path.join(dir, `.${base}.backup-sealing-${process.pid}-${now}`);
-  let info, state, issuer, scratchMade = false;
+  let info, state, issuer, config_generation, scratchMade = false;
   try {
     try {
+      config_generation=recoveryConfigGeneration(configRoot,key);
       // SQLite accepts an empty target file, so the scratch copy never exists with wider permissions than 0600.
       fs.closeSync(fs.openSync(scratch, 'wx', 0o600));
       scratchMade = true;
@@ -76,7 +78,8 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     if (info.error || info.integrity !== 'ok') throw fail('backup_failed', `the copy for ${dest} did not pass its own check (${info.error ?? info.integrity}); nothing was kept. Try again.`);
     state = historyState(scratch);
     issuer = issuerGeneration(configRoot);
-    try { sealFile(scratch, dest, key, { kind: 'backup', schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
+    if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw fail('restore_config_unverified','Owner configuration changed during backup; no backup was published.');
+    try { sealFile(scratch, dest, key, { kind: 'backup', backup_scope:'database_only', config_generation, schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
     catch (error) {
       // sealFile creates `dest` exclusively: EEXIST means another file (another backup made at the same moment) took the name, and it is not ours to remove.
       if (error.code !== 'EEXIST') { try { fs.unlinkSync(dest); } catch { /* nothing was created */ } }
@@ -135,7 +138,7 @@ export function schemaRefusalFix(dbFile, supported) {
       try {
         const file = isSealed(copy.path) ? (stage = stageCopy(copy.path, dbFile)).staged : copy.path;
         const candidate = historyState(file), header = readSealedHeader(copy.path)?.header;
-        if (header && header.history_digest !== candidate.history_digest) continue;
+        if (header && (header.schema!==found.schema||header.history_digest !== candidate.history_digest)) continue;
         let live = null;
         try { live = historyState(dbFile, { shape: candidate.fact_shape }); } catch { /* checkRestore refuses an unreadable live database */ }
         checkRestore({ witnessRoot: defaultWitnessRoot(dbFile), homeId: homeIdOf(dbFile), candidate, issuer, live });
@@ -218,7 +221,14 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
     const issuer = issuerGeneration(configRoot), homeId = homeIdOf(dbFile);
     // The live database's covered tables are read over the copy's shape, so an upgrade's new tables and columns are not a difference (restore-witness.mjs).
     const overCopy = live => { if (!live) return null; try { const facts = historyState(dbFile, { shape: candidate.fact_shape }); return { ...live, fact_digest: facts.fact_digest, fact_tables: facts.fact_tables }; } catch { return null; } };
-    const verdict = live => { try { const witness = checkRestore({ witnessRoot: root, homeId, candidate, issuer, live: overCopy(live) }); return { ok: true, generation: witness.witness_generation, at: witness.at }; } catch (error) { if (!error.code) throw error; return { ok: false, code: error.code, message: error.message, error }; } };
+    const assertConfig=()=>{
+      if(!configRoot)return;
+      if(!header?.config_generation||header.issuer_generation!==issuerGeneration(configRoot)
+        ||recoveryConfigGeneration(configRoot,snapshotKey(readOwnerKey(dbFile)))!==header.config_generation)
+        throw fail('restore_config_unverified','The exact saved owner configuration cannot be proved. The current Store was not changed. This copy is archive-only.');
+      verifyRecoveryArtifacts(stage.staged,dbFile);
+    };
+    const verdict = live => { try { assertConfig(); const witness = checkRestore({ witnessRoot: root, homeId, candidate, issuer, live: overCopy(live) }); return { ok: true, generation: witness.witness_generation, at: witness.at }; } catch (error) { if (!error.code) throw error; return { ok: false, code: error.code, message: error.message, error }; } };
     if (!apply) {
       const seen = verdict(fs.existsSync(dbFile) ? liveState(dbFile) : null);
       plan.witness = { ok: seen.ok, ...(seen.ok ? { generation: seen.generation, at: seen.at } : { code: seen.code, message: seen.message }) };
@@ -254,6 +264,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
         plan.restore_check = { ok: true, output: reportOutput };
         fs.rmSync(`${stage.staged}.secrets`, { recursive: true, force: true });
       }
+      assertConfig();
       let aside = path.join(dir, `${base}.replaced-${stamp}`);
       for (let n = 1; fs.existsSync(aside); n++) aside = path.join(dir, `${base}.replaced-${stamp}-${n}`);
       const moved = [];

@@ -11,6 +11,7 @@ import { autoUpdateUnits, UPDATE_TIMEOUT_MINUTES } from './service-auto-update.m
 import { pendingUpdate, keptUpdates, updaterRunning } from './service-update-gate.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
+import { requireUpgradeCustody } from './service-recovery-custody.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { historyState, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
@@ -627,7 +628,7 @@ function outOfTime(leftMs, neededMs, after) {
   return Object.assign(new Error(detail), { updateOutcome: 'update_deadline_reached', cutoverOutcome: 'update_deadline_reached', detail });
 }
 // Typed outcomes of an update that stopped before switching. They do not mark the release as failed.
-const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached']);
+const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached', 'upgrade_custody_unverified', 'upgrade_inputs_unverified']);
 async function probeLive(probe, home, receipt) {
   try { return await probe(home, receipt, { timeout: LIVE_PROBE_TIMEOUT_MS }); }
   catch (error) {
@@ -761,6 +762,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
     let rehearsal;
     try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node }) ?? undefined; }
     catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
+    const recoveryDb=defaultPath(home,'.local/share/dot-bridge/bridge.db');
+    const verifyUpgradeCustody=()=>{
+      try { return requireUpgradeCustody(recoveryDb,rehearsal); }
+      catch(error) { throw Object.assign(error,{updateOutcome:error.code,detail:error.message}); }
+    };
+    const recoverySchema=verifyUpgradeCustody();
     phase = 'switch';
     // Refuse to begin the switch, with nothing changed, unless the time left covers the drain, the stop and the switch's own reserve.
     const healthWindow = switchHealthWindow(healthTimeoutMs, rehearsal);
@@ -786,6 +793,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       // Counted after the old service stopped: nothing can turn a delivery uncertain any more, so the count is final.
       try { carried = readCarried(home) ?? undefined; } catch { /* the count is advisory */ }
       const snapshotStarted = now();
+      if(verifyUpgradeCustody()!==recoverySchema)fail('Store schema changed during update; nothing was switched');
       snapshot(home, txDir);
       if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed while preparing switch; update cancelled');
       // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.
@@ -919,7 +927,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
-  'live_service_unresponsive', 'update_deadline_reached', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
+  'live_service_unresponsive', 'update_deadline_reached', 'upgrade_custody_unverified', 'upgrade_inputs_unverified', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.

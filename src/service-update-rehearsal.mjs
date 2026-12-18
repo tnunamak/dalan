@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { historyState } from './restore-witness.mjs';
+import { readOwnerKey } from './upgrade-snapshot.mjs';
 
 const TIMEOUT_MS = 120_000;
 
@@ -66,6 +67,8 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
   const live = path.join(dataDir, 'bridge.db');
   if (!fs.existsSync(live)) return null;
   if (!fs.existsSync(path.join(candidate, 'src/store.mjs'))) throw new Error('the candidate package has no database migration entry (src/store.mjs), so its migration cannot be rehearsed');
+  const sourceVersion=userVersion(live);
+  const liveKey=sourceVersion>=52||fs.existsSync(`${live}.secrets/storage.key`)?readOwnerKey(live):null;
   const backup = path.join(home, 'update-backup');
   fs.mkdirSync(backup, { recursive: true, mode: 0o700 });
   const dir = path.join(backup, `rehearsal-${randomBytes(6).toString('hex')}`);
@@ -76,14 +79,14 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
     try { source.exec('PRAGMA busy_timeout=30000'); source.prepare('VACUUM INTO ?').run(copy); } finally { source.close(); }
     fs.chmodSync(copy, 0o600);
     // The Store reads the storage key from <db>.secrets; the copy gets its own private copy of that key.
-    const liveSecrets = `${live}.secrets`, copySecrets = `${copy}.secrets`;
-    if (fs.existsSync(path.join(liveSecrets, 'storage.key'))) {
-      fs.mkdirSync(copySecrets, { mode: 0o700 });
-      fs.copyFileSync(path.join(liveSecrets, 'storage.key'), path.join(copySecrets, 'storage.key'));
-      fs.chmodSync(path.join(copySecrets, 'storage.key'), 0o600);
+    const copySecrets=`${copy}.secrets`;
+    if(liveKey){
+      fs.mkdirSync(copySecrets,{mode:0o700});
+      fs.writeFileSync(path.join(copySecrets,'storage.key'),liveKey,{mode:0o600,flag:'wx'});
     }
     for (const sub of ['config', 'witness']) fs.mkdirSync(path.join(dir, sub), { mode: 0o700 });
     const schema_from = userVersion(copy);
+    if(schema_from!==sourceVersion)throw new Error('the Store schema changed during rehearsal; no update was selected');
     let premigration;
     try { premigration = historyState(copy); } catch { /* version-1 fallback */ }
     // The time the candidate took to open and migrate the copy: the switch gives the live start at least this long (MIGRATION_HEALTH_FACTOR).
@@ -95,7 +98,7 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
     let migrated;
     try { if (premigration) migrated = migrationEffect(premigration, historyState(copy, { shape: premigration.fact_shape })); } catch { /* version-1 fallback */ }
     return { schema_from, schema_to: out.schema_to, ok: true, migration_ms, ...(migrated ? { migrated } : {}) };
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { liveKey?.fill(0);fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
 // A crash during a rehearsal leaves its copy of the database and storage key behind. The caller holds the update lock,
