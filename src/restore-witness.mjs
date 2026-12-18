@@ -31,7 +31,7 @@ const IN_HOME = '.local/share/dalan-witness';
 const passwdHome = () => { try { return path.resolve(os.userInfo().homedir); } catch { return null; } };
 // Only a writer asks for `adopt`: reading a witness (a refusal message, a restore plan) never moves, copies or renames checkpoint folders, so a
 // dry run changes nothing and two processes never race on the move. A reader finds checkpoints that are not adopted yet where they still are.
-export function witnessRootFor(home, { adopt = false } = {}) {
+export function witnessRootFor(home, { adopt = false, dbFile = null } = {}) {
   const chosen = readEnv('DALAN_WITNESS_DIR');
   if (chosen) return chosen;
   const resolved = path.resolve(home), inHome = path.join(resolved, IN_HOME);
@@ -41,6 +41,21 @@ export function witnessRootFor(home, { adopt = false } = {}) {
   // is no custody: such a home keeps the in-home folder, which `witnessInsideHome` reports.
   if (!usableWitnessParent(parent, root)) return inHome;
   if (adopt) { adoptInHomeCheckpoints(resolved, root); return root; }
+  if (dbFile !== null) {
+    let id;
+    try { id = homeIdOf(dbFile); }
+    catch (error) {
+      if (error.code === 'ENOENT') return root;
+      throw error;
+    }
+    // Prefer the canonical entry whenever it exists, even if it later fails
+    // witness validation. Only an absent entry can fall back to its legacy path.
+    try { fs.lstatSync(path.join(root, id)); return root; }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    return fs.existsSync(path.join(inHome, id)) ? inHome : root;
+  }
   return hasUnadoptedCheckpoints(inHome, root) ? inHome : root;
 }
 function usableWitnessParent(parent, root) {
@@ -183,7 +198,7 @@ export function issuerGeneration(configRoot) {
 export function defaultWitnessRoot(dbFile, options) {
   const dir = path.dirname(path.resolve(dbFile)), share = path.dirname(dir);
   const inHome = ['dalan', 'dot-bridge'].includes(path.basename(dir)) && path.basename(share) === 'share' && path.basename(path.dirname(share)) === '.local';
-  return witnessRootFor(inHome ? path.dirname(path.dirname(share)) : dir, options);
+  return witnessRootFor(inHome ? path.dirname(path.dirname(share)) : dir, { ...options, dbFile });
 }
 export const homeIdOf = dbFile => createHash('sha256').update(path.join(fs.realpathSync(path.dirname(path.resolve(dbFile))), path.basename(dbFile))).digest('hex').slice(0, 16);
 
