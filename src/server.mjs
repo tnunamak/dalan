@@ -1,3 +1,4 @@
+import { publicOwnerCheckReceipt } from './check-companions.mjs';
 import {checkFinishResult,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
@@ -1221,17 +1222,23 @@ function hostCheckSummary(requestId,report) {
   const digest=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
   const delivered=snapshot?.patch_artifact?.kind==='patch'&&snapshot.patch_artifact.sha256===snapshot.diff_sha256
     ? snapshot.diff_sha256 : null;
-  const rows=store.db.prepare(`SELECT j.check_id,j.claim_id,j.status,r.phase,r.exit_code,r.timed_out,r.duration_ms,
+  const rows=store.db.prepare(`SELECT j.check_id,j.claim_id,j.status,r.phase,r.exit_code,r.timed_out,r.duration_ms,r.diff_sha256,
+    CASE WHEN r.phase='check' AND json_valid(r.evidence) THEN CASE WHEN json_type(r.evidence,'$.owner_check')='object' THEN json_extract(r.evidence,'$.owner_check') END END AS owner_check,
     CASE WHEN json_valid(r.evidence) THEN json_extract(r.evidence,'$.blocker') END AS blocker,
     CASE WHEN r.phase='check' AND json_valid(r.evidence) THEN
       CASE WHEN json_extract(r.evidence,'$.input_phase')='check' THEN json_extract(r.evidence,'$.input_diff_sha256') END
     END AS checked_diff
     FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id
     WHERE j.request_id=? ORDER BY j.started_at,j.id`).all(requestId);
-  const checks=rows.map(c=>({check_id:c.check_id,status:c.status,phase:c.phase??null,exit_code:c.exit_code??null,
+  const checks=rows.map(c=>{
+    const ownerCheck=c.owner_check&&digest(delivered)&&c.diff_sha256===delivered&&report?.claim_id===c.claim_id?
+      publicOwnerCheckReceipt(JSON.parse(c.owner_check),{base:snapshot?.base_sha}):null;
+    return {check_id:c.check_id,status:c.status,phase:c.phase??null,exit_code:c.exit_code??null,
+    ...(ownerCheck?{owner_check:ownerCheck}:{}),
     timed_out:c.timed_out==null?null:!!c.timed_out,...(c.blocker?{blocker:c.blocker}:{}),duration_ms:c.duration_ms??null,
     claim_relation:report?.claim_id&&c.claim_id?(report.claim_id===c.claim_id?'report_claim':'prior_claim'):'unavailable',
-    diff_relation:digest(delivered)&&digest(c.checked_diff)?(delivered===c.checked_diff?'delivered':'earlier'):'unavailable'}));
+    diff_relation:digest(delivered)&&digest(c.checked_diff)?(delivered===c.checked_diff?'delivered':'earlier'):'unavailable'};
+  });
   return describeHostCheckObservations(checks,report?.delegated_result);
 }
 function waitSummary(requestId, attention=null) {
