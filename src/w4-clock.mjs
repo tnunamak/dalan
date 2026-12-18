@@ -351,8 +351,8 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
           // reading. An anchor written before the column, or without a reading, steps down to the fallback; an
           // unreadable sample fails closed (suspend_clock_unreadable).
           step_witness_platform: suspendNow ? 'supported' : 'unavailable',
-          step_witness: !suspendNow || (row && !Number.isFinite(row.anchor_susp_ms)) ? 'unavailable_fallback'
-            : row && !Number.isFinite(s.susp) ? 'suspend_clock_unreadable' : 'suspend_inclusive',
+          step_witness: !suspendNow || !row || !Number.isFinite(row.anchor_susp_ms) ? 'unavailable_fallback'
+            : !Number.isFinite(s.susp) ? 'suspend_clock_unreadable' : 'suspend_inclusive',
           early_refusals: early.count, ...(early.last ? { last_early_refusal: early.last } : {}) },
         version: p.version_state, incidents,
       };
