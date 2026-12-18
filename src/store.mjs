@@ -5663,8 +5663,17 @@ export class Store {
       // costly repository check runs once per row for the whole batch, not again at each grant.
       // W1-03 (Amendment 6): this poll's reservation is at most the route's width; an unqualified route gets one seat.
       const width=this.reservationWidth(worker);
-      const eligible=available>0?this.w1WithPlanMemo(planMemo,()=>this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available),width))).map(item=>item.request_id)
+      const free=this.freeLanes(subject,worker);
+      const reserved=this.admissionReservation(worker)?.request_id;
+      const reservedCredit=reserved&&this.freeLanes(subject,worker,this.limits.laneCapacity??6,this.capacity,reserved)>free?1:0;
+      const offered=Math.floor(available);
+      const candidates=offered>0?this.w1WithPlanMemo(planMemo,()=>this.ordinaryBatchReady(worker,Math.min(next,offered,width))).map(item=>item.request_id)
         .filter(rid=>!this.allocatorHoldFor(worker,worker,this.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(rid)?.execution??'none','batch')):[];
+      // Reserved credit belongs only to its request, never to a spare batch slot.
+      const capacityRoom=Math.min(offered,free+(candidates.includes(reserved)?reservedCredit:0));
+      const eligible=candidates.slice(0,capacityRoom);
+      // Do not let a later reserved candidate lend its credit to an unrelated earlier one.
+      if(eligible.length>free&&!eligible.includes(reserved)) eligible.pop();
       // Advice may predate a competing claim. Do not prepare work for a slot
       // the current allowance already rules out; the grant guard still rechecks after preflight.
       const unstarted=this.ordinaryUnstartedClaimRoom(subject,worker);
@@ -5672,10 +5681,12 @@ export class Store {
       const slots=Array.from({length:next},(_,slot)=>{
         if(slot<ids.length)return {slot,request_id:ids[slot],status:'pending'};
         if(slot>=width)return {slot,status:'not_granted',reason:'reservation_width'};
-        if(unstarted!==null&&slot>=unstarted&&(slot<eligible.length||slot>=available&&unstarted<=available)) {
+        if(unstarted!==null&&slot>=unstarted&&(slot<eligible.length||slot>=offered&&unstarted<=offered)) {
           return {slot,...(eligible[slot]?{request_id:eligible[slot]}:{}),status:'not_granted',reason:'unstarted_claim_limit'};
         }
-        return {slot,status:'not_granted',reason:slot>=available?'capacity_unavailable':'no_eligible_work'};
+        // Retain evidence of a concrete queued candidate refused by the refreshed lane cap.
+        if(candidates[slot]&&slot>=eligible.length) return {slot,request_id:candidates[slot],status:'not_granted',reason:'capacity_unavailable'};
+        return {slot,status:'not_granted',reason:slot>=offered?'capacity_unavailable':'no_eligible_work'};
       });
       // Keep format 2 slot keys on rollback. Older readers see replay-only
       // even if the new plan sealed zero grants.
@@ -5707,7 +5718,8 @@ export class Store {
               this.workerRunCapEnded(runCap)?'run_cap_ended':
               !this.matchesBatchQueueEntry(livePlan,slot,id)?'queue_entry_changed':
               this.ordinaryUnstartedClaimRoom(subject,worker,id)===0?'unstarted_claim_limit':
-              this.workerClaimSlotRefusal(worker,id)?'capacity_unavailable':
+              (this.freeLanes(subject,worker,this.limits.laneCapacity??6,this.capacity,id)<=0||
+                this.workerClaimSlotRefusal(worker,id))?'capacity_unavailable':
               !this.ordinaryBatchOriginalReady(id)?'claim_refused':null;
             if(preparationRefusal) {
               refused.set(slot,preparationRefusal);
@@ -5835,6 +5847,7 @@ export class Store {
       throw new Error('batch slot is no longer open');
     if(!this.matchesBatchQueueEntry(plan,slot,id))
       throw Object.assign(new Error('queue_entry_changed: a fresh batch is required for this queue entry'),{code:'queue_entry_changed'});
+    return true;
   }
 
   // Part of the claim transaction. A late grant rolls back completely if
@@ -6563,7 +6576,10 @@ export class Store {
       if(batchMode==='queued') {
         const selected=this.db.prepare('SELECT status,skipped_at FROM assignments WHERE request_id=?').get(id);
         if(selected?.status!=='queued'||(this.workers.legacy&&selected.skipped_at!==null)) throw new Error('batch assignment no longer eligible');
-        this.assertBatchQueueEntry(id,acquisitionId);
+        // The plan and each preflight are separated by asynchronous work. Enforce the lane
+        // bound again in the grant transaction; standalone claims retain their existing policy.
+        if(this.assertBatchQueueEntry(id,acquisitionId)&&this.freeLanes(subject,worker,this.limits.laneCapacity??6,capacity,id)<=0)
+          throw capacityFull(worker,`Worker ${worker} has no free batch lanes.`,'wait for a running job to finish');
       }
       this.assertPoolCapacity(id,worker,subject,capacity);
       if(batchMode==='retry'&&!this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id),claimant,subject,acquisitionId)) throw new Error('batch grant no longer live');
@@ -8824,9 +8840,17 @@ export class Store {
       oldest_unclaimed_request_id:first?.request_id??null
     });
     const dispatch={scope:legacyScope,...dispatchState(freeLanes,queuedByWorker.get('dot'))};
-    const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.claimHistoryWorkers()]);
+    // Use the canonical abandonment only, not its companion detach or requeue events.
+    // One index range for the whole status projection; include workers known only through a hand-back.
+    const statusNow=this.nowMs();
+    const handbacks=new Map(this.db.prepare(`SELECT worker,sum(at>=?) last_hour,count(*) last_24h
+      FROM lifecycle_events WHERE type='abandoned' AND at>=? AND at<=?
+        AND source='live' AND actor='system' AND reason GLOB 'unworked:*' GROUP BY worker`)
+      .all(iso(statusNow-HOUR),iso(statusNow-24*HOUR),iso(statusNow))
+      .map(({worker,...counts})=>[worker,counts]));
+    const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.claimHistoryWorkers(),...handbacks.keys()]);
     // Work remains eligible while waiting for a lane. Use the same snapshot for worker queue and push status.
-    const statusNow=this.nowMs(), blocked=this.destinationBlockRecheck(), eligibleByWorker=new Map();
+    const blocked=this.destinationBlockRecheck(), eligibleByWorker=new Map();
     const liveQueuedRows=this.queuedRows(blocked);
     for(const row of this.db.prepare(`SELECT a.request_id,a.target_worker,a.execution,a.payload,a.created_at
         FROM assignments a WHERE a.status='queued' AND a.cancelled_at IS NULL
@@ -8874,7 +8898,7 @@ export class Store {
         last:history.get(worker),lastExpiry:expiry.get(worker,iso(statusNow)).at,
         lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker),
         signalPoll:!!this.signalPollSubject?.(worker)});
-      return [worker,{scope:'worker',...deadlines,wake_mode:refreshWorkerMode(this.db,worker,statusNow),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
+      return [worker,{scope:'worker',...deadlines,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},wake_mode:refreshWorkerMode(this.db,worker,statusNow),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
     }));
     // rel91: name a worker that leaves claimable work unclaimed past the threshold with lanes free.
     const stallMs=this.workerStallMs(limits);
