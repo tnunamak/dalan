@@ -36,7 +36,7 @@ try {
   const create=()=>createDurableWaiters({db:store.db,clock:()=>now,
     authorize:c=>c.owner===owner&&store.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(c.job)?.owner_hash===owner,
     readEvents:q=>{requested.push(q.afterSeq);const rows=native(q);return invalid?[...rows,{id:'invalid-fixture',job,seq:(rows.at(-1)?.seq??q.afterSeq)+1,bad:undefined}]:rows;},
-    predicates:{terminal:e=>['completed','cancelled'].includes(e.native?.type),all:()=>true}});
+    predicates:{any:()=>true,terminal:e=>['completed','cancelled'].includes(e.native?.type),all:()=>true}});
   let waiters=create();
   const a={job,owner,waiter:'A',key:'A',predicate:'terminal',afterSeq:0,expiresAt:now+1000},b={...a,waiter:'B',key:'B'};
   for(const w of [a,b])store.transaction(()=>waiters.register(w));
@@ -46,16 +46,22 @@ try {
   const before=cursor('A');assert.ok(before>0);
   assert.deepEqual(store.transaction(()=>waiters.register(a)),a,'scan does not change registration identity');
   store.transaction(()=>waiters.materialize(a));assert.equal(requested.at(-1),before);
-  assert.throws(()=>store.transaction(()=>{
-    store.finishOnce(job,claim.claim_id,'completed','done','native result','subject',null,'dot');
-    invalid=true;
-    try{waiters.materialize(a);}finally{invalid=false;}
-  }),/invalid_native_event/);
-  assert.equal(cursor('A'),before);assert.deepEqual(waiters.inbox(a),[]);assert.equal(store.get(job).report,null);
+  // M-135: a malformed native event no longer aborts the scan, so the finish in the same transaction commits. A waiter for
+  // terminal events could never match it: it is skipped and counted, and the cursor moves on. A waiter for every event ('any')
+  // gets a visible parked delivery with a typed reason.
+  const c={...a,waiter:'C',key:'C',predicate:'any'};
+  store.transaction(()=>waiters.register(c));
+  let scan;
   const receipt=store.transaction(()=>{
     const result=store.finishOnce(job,claim.claim_id,'completed','done','native result','subject',null,'dot');
-    waiters.materialize(a);waiters.materialize(b);return result;
+    invalid=true;
+    try{scan=waiters.materialize(a);waiters.materialize(b);waiters.materialize(c);}finally{invalid=false;}
+    return result;
   });
+  assert.equal(scan.skipped,1);assert.ok(cursor('A')>before);
+  const parked=waiters.inbox(c).find(d=>d.fact.parked);
+  assert.equal(parked.fact.reason,'invalid_native_event');
+  assert.equal(store.get(job).report.receipt_id,receipt.receipt_id);
   const [da]=waiters.inbox(a),[db]=waiters.inbox(b);
   assert.equal(da.eventId,db.eventId);assert.notEqual(da.delivery,db.delivery);
   assert.equal(da.fact.native.type,'completed');assert.equal(store.get(job).report.receipt_id,receipt.receipt_id);
