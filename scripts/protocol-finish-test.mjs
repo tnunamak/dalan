@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,readFileSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,rmSync,readFileSync,writeFileSync,renameSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from '../src/store.mjs';
@@ -116,28 +116,40 @@ try {
   const originalRows=JSON.stringify(store.db.prepare('SELECT id,origin_claim_id,origin_epoch,path,size,sha256 FROM artifacts WHERE request_id=? ORDER BY id').all(artifactJob));
   const originalBytes=readFileSync(selected.path);
   const oldCtx=context(artifactJob,'old-finish',successor.epoch,['art_finish_one01']);
-  unchanged(artifactJob,()=>finish(artifactJob,successor,oldCtx),/invalid_sealed_artifact/);
+  unchanged(artifactJob,()=>finish(artifactJob,successor,oldCtx),/finish_attachment_unavailable/);
   assert.deepEqual(readFileSync(selected.path),originalBytes);
   assert.equal(JSON.stringify(store.db.prepare('SELECT id,origin_claim_id,origin_epoch,path,size,sha256 FROM artifacts WHERE request_id=? ORDER BY id').all(artifactJob)),originalRows);
   unchanged(artifactJob,()=>finish(artifactJob,first,context(artifactJob,'stale',first.epoch)),/claim|authority|epoch/i);
   store.db.close();store=open();
-  unchanged(artifactJob,()=>finish(artifactJob,successor,oldCtx),/invalid_sealed_artifact/);
+  unchanged(artifactJob,()=>finish(artifactJob,successor,oldCtx),/finish_attachment_unavailable/);
   const nextWorkspace=new Workspace(store,false);
   const fresh=(id,final=true)=>protocolArtifactChunk(store,nextWorkspace,{requestId:artifactJob,claimId:successor.claim_id,subject,worker:'dot',artifactId:id,offset:0,base64:Buffer.from('abc').toString('base64'),final,expected:sha('abc'),expectedSize:3},context(artifactJob,'new-'+id,successor.epoch));
   fresh('art_unsealed003',false);
-  unchanged(artifactJob,()=>finish(artifactJob,successor,context(artifactJob,'unsealed',successor.epoch,['art_unsealed003'])),/invalid_sealed_artifact/);
+  unchanged(artifactJob,()=>finish(artifactJob,successor,context(artifactJob,'unsealed',successor.epoch,['art_unsealed003'])),/finish_attachment_unavailable/);
   fresh('art_finish_new03');
   protocolArtifactChunk(store,nextWorkspace,{requestId:artifactJob,claimId:successor.claim_id,subject,worker:'dot',artifactId:'art_finish_new04',offset:0,base64:Buffer.from('def').toString('base64'),final:true,expected:sha('def'),expectedSize:3},context(artifactJob,'new-art_finish_new04',successor.epoch));
   assert.equal(store.protocolState(artifactJob),'result_staged');
   const current=store.db.prepare('SELECT * FROM artifacts WHERE request_id=? AND client_artifact_id=?').get(artifactJob,'art_finish_new03');
   const artifactCtx=context(artifactJob,'finish',successor.epoch,['art_finish_new03','art_finish_new04']);
   writeFileSync(current.path,'bad');
-  unchanged(artifactJob,()=>finish(artifactJob,successor,artifactCtx),/artifact_integrity_failure/);
+  unchanged(artifactJob,()=>finish(artifactJob,successor,artifactCtx),/finish_attachment_unavailable/);
   writeFileSync(current.path,originalBytes);
   unchanged(artifactJob,()=>finish(artifactJob,successor,artifactCtx,JSON.stringify({source:'wrong',policy:'policy'})),/binding_mismatch/);
   unchanged(artifactJob,()=>finish(artifactJob,successor,artifactCtx,JSON.stringify({source:'source',policy:'wrong'})),/binding_mismatch/);
   const other='other-artifact-job',otherClaim=submit(other);
-  unchanged(other,()=>finish(other,otherClaim,context(other,'foreign',otherClaim.epoch,['art_finish_new03'])),/invalid_sealed_artifact/);
+  unchanged(other,()=>finish(other,otherClaim,context(other,'foreign',otherClaim.epoch,['art_finish_new03'])),/finish_attachment_unavailable/);
+  // The first digest can be right and still name the wrong file generation
+  // by the time capture returns. An exact retry after restoring the fixture
+  // bytes is the only one that can commit.
+  const savedGeneration=current.path+'.fixture-original', replacement=current.path+'.fixture-replacement';
+  writeFileSync(replacement,originalBytes);
+  unchanged(artifactJob,()=>finishProtocol(store,artifactJob,successor.claim_id,'completed','Summary',body,
+    subject,null,'dot',artifactCtx,()=>{
+      renameSync(current.path,savedGeneration);
+      renameSync(replacement,current.path);
+      return {snapshot:'replacement during native capture'};
+    }),/finish_attachment_unavailable/);
+  renameSync(savedGeneration,current.path);
   const evidence={snapshot:'server-derived'};
   const artifactReceipt=finishProtocol(store,artifactJob,successor.claim_id,'completed','Summary',body,subject,evidence,'dot',artifactCtx);
   const binding=JSON.parse(store.db.prepare('SELECT identity FROM immutable_result_bindings WHERE job=?').get(artifactJob).identity);

@@ -1,6 +1,6 @@
-import {openSync,closeSync,fstatSync,readSync,constants} from 'node:fs';
+import {openSync,closeSync,fstatSync,lstatSync,readSync,constants} from 'node:fs';
 import {createHash} from 'node:crypto';
-import {checkBlockedReportReason} from './finish-result.mjs';
+import {checkBlockedReportReason,FINISH_ATTACHMENT_LIMITS,finishAttachmentUnavailable} from './finish-result.mjs';
 import {createResultBindings} from './result-binding.mjs';
 import {canonicalFinishAttachments,finishReplayIdentity,readPrivateFinishReplay} from './delegated-results-store.mjs';
 const fail=code=>{throw Object.assign(new Error(code),{code});};
@@ -30,21 +30,42 @@ function boundAttachmentSet(db,job,identity) {
   }
   return canonicalFinishAttachments(selected);
 }
-function nativeArtifact(store,job,claimId,epoch,selectedId) {
+function nativeArtifactRow(store,job,claimId,epoch,selectedId) {
   const row=store.db.prepare("SELECT * FROM artifacts WHERE request_id=? AND COALESCE(client_artifact_id,id)=? AND kind='upload' AND claim_id=? AND sealed=1").get(job,selectedId,claimId);
-  if(!row||row.origin_claim_id!==claimId||row.origin_epoch!==epoch||!nat(row.size)||row.size>8*1024*1024||!row.origin_claim_id||
-    !nat(row.origin_epoch)||row.origin_epoch<1||!/^[a-f0-9]{64}$/.test(row.sha256??''))fail('invalid_sealed_artifact');
-  const fd=openSync(row.path,constants.O_RDONLY|constants.O_NOFOLLOW);
+  if(!row||row.origin_claim_id!==claimId||row.origin_epoch!==epoch||!nat(row.size)||row.size>FINISH_ATTACHMENT_LIMITS.perFileBytes||!row.origin_claim_id||
+    !nat(row.origin_epoch)||row.origin_epoch<1||!/^[a-f0-9]{64}$/.test(row.sha256??''))throw finishAttachmentUnavailable();
+  return row;
+}
+function nativeArtifactIdentity(stat,row) {
+  const identity=[stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs];
+  if(!stat.isFile()||stat.size!==BigInt(row.size)||identity.some(x=>typeof x!=='bigint'))throw finishAttachmentUnavailable();
+  return identity.join(':');
+}
+const nativeArtifactBinding=row=>JSON.stringify([row.id,row.request_id,row.claim_id,row.client_artifact_id,
+  row.path,row.sha256,row.size,row.retention_until,row.origin_claim_id,row.origin_epoch]);
+function pinNativeArtifact(row) {
+  let fd;
   try {
-    const stat=fstatSync(fd);
-    if(!stat.isFile()||stat.size!==row.size)fail('artifact_integrity_failure');
+    const identity=nativeArtifactIdentity(lstatSync(row.path,{bigint:true}),row);
+    fd=openSync(row.path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    if(nativeArtifactIdentity(fstatSync(fd,{bigint:true}),row)!==identity)throw finishAttachmentUnavailable();
     const bytes=Buffer.alloc(row.size);
     let offset=0;
-    while(offset<bytes.length){const count=readSync(fd,bytes,offset,bytes.length-offset,offset);if(!count)fail('artifact_integrity_failure');offset+=count;}
-    if(fstatSync(fd).size!==row.size||createHash('sha256').update(bytes).digest('hex')!==row.sha256)
-      fail('artifact_integrity_failure');
-  } finally {closeSync(fd);}
-  return {id:row.id,origin_claim:row.origin_claim_id,origin_epoch:row.origin_epoch,sha256:row.sha256,size:row.size};
+    while(offset<bytes.length){const count=readSync(fd,bytes,offset,bytes.length-offset,offset);if(!count)throw finishAttachmentUnavailable();offset+=count;}
+    if(createHash('sha256').update(bytes).digest('hex')!==row.sha256||
+      nativeArtifactIdentity(fstatSync(fd,{bigint:true}),row)!==identity||
+      nativeArtifactIdentity(lstatSync(row.path,{bigint:true}),row)!==identity)throw finishAttachmentUnavailable();
+    return {identity,binding:nativeArtifactBinding(row),
+      ref:{id:row.id,origin_claim:row.origin_claim_id,origin_epoch:row.origin_epoch,sha256:row.sha256,size:row.size}};
+  } catch {throw finishAttachmentUnavailable();}
+  finally {if(fd!==undefined)try {closeSync(fd);} catch {throw finishAttachmentUnavailable();}}
+}
+function recheckNativeArtifact(store,id,claimId,epoch,selected,pinned) {
+  try {
+    const row=nativeArtifactRow(store,id,claimId,epoch,selected);
+    if(nativeArtifactBinding(row)!==pinned.binding||
+      nativeArtifactIdentity(lstatSync(row.path,{bigint:true}),row)!==pinned.identity)throw finishAttachmentUnavailable();
+  } catch {throw finishAttachmentUnavailable();}
 }
 export class ProtocolFinishTurnBack extends Error {
   constructor(reply){super('protocol_finish_deferred');this.reply=reply;}
@@ -119,7 +140,11 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
       typeof parsed.source!=='string'||typeof parsed.policy!=='string')fail('binding_mismatch');
     const receipt=store.protocolMutationInTransaction(id,claimId,subject,worker,
       {...ctx,operation:'finish',args},()=>{
-        const refs=ids.map(selected=>nativeArtifact(store,id,claimId,claim.epoch,selected));
+        if(ids.length>FINISH_ATTACHMENT_LIMITS.count)throw finishAttachmentUnavailable();
+        const authority=ids.length?JSON.stringify(store.finishAttachmentAuthority(id,claimId)):null;
+        const rows=ids.map(selected=>nativeArtifactRow(store,id,claimId,claim.epoch,selected));
+        if(rows.reduce((sum,row)=>sum+row.size,0)>FINISH_ATTACHMENT_LIMITS.totalBytes)throw finishAttachmentUnavailable();
+        const pinned=rows.map(pinNativeArtifact),refs=pinned.map(entry=>entry.ref);
         const byId=new Map(refs.map(ref=>[ref.id,ref]));
         if(byId.size!==refs.length)fail('duplicate_artifact_reference');
         const bindings=createResultBindings({db:store.db,
@@ -143,6 +168,10 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
             store.assertQuestionsResolved(id,claimId,outcome);
             checkBlockedReportReason(effective.outcome,effective.summary);
             const captured=captureEvidence?captureEvidence(cleanup=>rollback.push(cleanup)):evidence;
+            if(ids.length) {
+              if(JSON.stringify(store.finishAttachmentAuthority(id,claimId))!==authority)throw finishAttachmentUnavailable();
+              for(let i=0;i<ids.length;i++)recheckNativeArtifact(store,id,claimId,claim.epoch,ids[i],pinned[i]);
+            }
             const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId,ids),acceptance:'unreviewed'};
             // A turn-back cannot commit any part of the transactional late revive.
             if(native.deferred&&native.terminal===false)throw new ProtocolFinishTurnBack(native);

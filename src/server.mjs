@@ -2,6 +2,7 @@ import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
 import {checkFinishResult,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
+import {checkFinishResult,finishAttachmentUnavailable,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
 import {deletedArtifactJob,deletedError} from './job-delete.mjs';
@@ -2552,7 +2553,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'consume_answer': return store.consumeAnswer(id(a.request_id),id(a.claim_id,'claim_id'),str(a.question_id,'question_id',128),subject,worker,commandContext('consume',{question_id:a.question_id}),connectionId);
     case 'finish':
       { const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
-        store.assertFinishClaim(requestId,claimId,subject,worker,{finishing:true});
+        const finishClaim=store.assertFinishClaim(requestId,claimId,subject,worker,{finishing:true});
         // A replaced or revoked connection learns connection_not_live before any question or artifact error. Read-only; expired and foreign claims return early.
         workspaceFence();
         const findExisting=()=>store.db.prepare("SELECT json_extract(workspace_evidence,'$.worker_pin_checks') pins FROM reports WHERE request_id=?").get(requestId);
@@ -2562,7 +2563,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(!existing) checkFinishResult(a.result,a.summary,{allowExplicitEmpty:finishAllowsEmpty(a.outcome)});
         store.applyFacadeWithdrawal(requestId);
         const request=existing?null:store.get(requestId);
-        let captureEvidence=null,workerWorkspaceEnabled=false,pendingIntake=null;
+        const ctx=commandContext('finish',{artifact_ids:a.artifact_ids??[]});
+        let captureEvidence=null,workerWorkspaceEnabled=false,pendingIntake=null,attachments=null;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
         const hasWorkerPin=workerRuns.runs.some(run=>run.source_pin);
         const pinsOf=report=>report?JSON.parse(report.pins??'[]'):undefined;
@@ -2586,7 +2588,17 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
               // artifacts, output paths, or explicitly requested artifacts. Store.finish still enforces the claim.
             }
           }
-          if(a.artifact_ids?.length) { if(!workerWorkspaceEnabled) throw new Error(refusalText('capability_not_enabled','Artifacts (workspace tools) are not enabled for this worker.')); store.assertSealedArtifacts(requestId,claimId,a.artifact_ids); }
+          if(a.artifact_ids?.length) {
+            if(!workerWorkspaceEnabled) throw new Error(refusalText('capability_not_enabled','Artifacts (workspace tools) are not enabled for this worker.'));
+            if(request.status==='claimed') {
+              if(ctx?.epoch!==undefined&&ctx.epoch!==finishClaim.epoch) throw new Error('stale_authority');
+              if(ctx&&ctx.revision!==store.protocolRevision(requestId)) throw new Error('revision_conflict');
+              attachments=workspace.pinFinishAttachments(requestId,claimId,a.artifact_ids,{strict:strictJob});
+            } else {
+              try { store.assertSealedArtifacts(requestId,claimId,a.artifact_ids); }
+              catch { throw finishAttachmentUnavailable(); }
+            }
+          }
           if(workerWorkspaceEnabled) await workspace.makeRoom(requestId);
           // Recheck after the last await. The evidence capture below runs inside the finish transaction, after finishOnce's own
           // connection check, so a patch artifact is never committed for a holder that lost the connection.
@@ -2596,8 +2608,12 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(a.outcome==='completed'||a.outcome==='blocked')&&!store.heldNativeEpoch(requestId,claimId)) {
             // A worker that sent its change as an uploaded file gets it applied here, so checks and the stored patch see it.
             let adoption=null,adoptionError=null;
-            try { adoption=workspace.adoptUploadedPatch(requestId,claimId,subject,worker,a.artifact_ids??[]); }
-            catch(error) { adoptionError=error; log({kind:'upload_adopt_failed',request_id:requestId,reason:safeDiagnostic(error?.message,200)}); }
+            if(attachments) workspace.verifyFinishAttachments(attachments,{bytes:false});
+            try { adoption=workspace.adoptUploadedPatch(requestId,claimId,subject,worker,a.artifact_ids??[],attachments); }
+            catch(error) {
+              if(error.code==='finish_attachment_unavailable') throw error;
+              adoptionError=error; log({kind:'upload_adopt_failed',request_id:requestId,reason:safeDiagnostic(error?.message,200)});
+            }
             // A completed report must not name an uploaded diff the bridge could not apply: checks would run on the base, and owner
             // apply would later write that upload unchecked (v3:163 P7). A blocked report is stored; the progress note says why.
             const notAdopted=uploadedPatchRefusal(a.outcome,adoption,adoptionError);
@@ -2617,7 +2633,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           // A job bound to a local attachment always snapshots: the bridge builds its result envelope from the workspace.
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length||hasLocalAttachment(store.db,requestId))) {
             captureEvidence=onRollback=>pendingIntake?.busy
-              ?workspace.snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,a.artifact_ids??[],pendingIntake.busy,onRollback)
+              ?workspace.snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,a.artifact_ids??[],pendingIntake.busy,onRollback,attachments)
               :pendingIntake?workspace.snapshotPendingFinishInTransaction(requestId,claimId,subject,worker,onRollback)
                 :workspace.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
           }
@@ -2634,7 +2650,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           const capture=captureEvidence;
           captureEvidence=onRollback=>{
             store.recordWorkerRuns(requestId,claimId,workerRuns);store.recordWorkerSession(worker,subject,workerSession);
-            const evidence=capture?.(onRollback)??null;
+            const snapshot=()=>capture?.(onRollback)??null;
+            const evidence=attachments&&!pendingIntake?.busy?workspace.captureFinishAttachments(attachments,snapshot):snapshot();
             return pinChecks.length?{...evidence,worker_pin_checks:pinChecks}:evidence;
           };
         }
@@ -2645,7 +2662,6 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           if(committed&&(committed.length||hasWorkerPin))
             boundWorkerPinChecks(workerRuns.runs,{requestId,claimId,worker,previous:committed});
         }
-        const ctx=commandContext('finish',{artifact_ids:a.artifact_ids??[]});
         const storeFinish=()=>{
           const result=a.result===''&&finishAllowsEmpty(a.outcome)?'':str(a.result,'result',256*1024);
           return store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),result,subject,null,worker,ctx,captureEvidence,connectionId,a.artifact_ids??[]);

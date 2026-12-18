@@ -6,7 +6,7 @@ import { W1Exchanges, W1_EXCHANGE_MS, migrateW1Exchanges, pendingStartBound } fr
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
 import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
-import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
+import {blockedReportReason,checkBlockedReportReason,checkFinishResult,finishAttachmentUnavailable} from './finish-result.mjs';
 import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema,starvationSampleMs} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
@@ -7489,6 +7489,15 @@ export class Store {
       request_id:c.request_id,claimant:c.claimant,subject:c.subject,claim_id:c.claim_id,epoch:c.epoch,claimed_at:c.claimed_at,last_activity_at:c.last_claim_activity_at??c.claimed_at,
       lease_expires_at:this.leaseExpiresAt(c),expired:this.leaseExpired(c),priority:c.priority,uncertain_deliveries:this.uncertainDeliveries(c.request_id),...this.stopUnprovedView(c)}));
   }
+  // The same work, owner and admitted generation must still be current at
+  // the capture boundary. No owner token or private payload leaves the Store.
+  finishAttachmentAuthority(id,claimId) {
+    return this.db.prepare(`SELECT a.owner_hash,a.payload_hash,c.subject,c.worker,c.epoch,
+      (SELECT revision FROM claim_command_revisions WHERE job=a.request_id) revision,
+      (SELECT input_revision FROM job_revisions WHERE request_id=a.request_id) input_revision
+      FROM assignments a JOIN claims c USING(request_id)
+      WHERE a.request_id=? AND c.claim_id=? AND a.status='claimed' AND c.state='active'`).get(id,claimId)??null;
+  }
   // Uploads are rebound to each new claim_id. Bridge-written check output and patches keep the claim_id they ran under and stay citable.
   assertSealedArtifacts(id,claimId,artifactIds) {
     const ids=[...new Set(artifactIds)];
@@ -7906,7 +7915,15 @@ export class Store {
     const unread=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
     if(unread) return unread;
     checkBlockedReportReason(outcome,summary);
-    if(captureEvidence) evidence=captureEvidence();
+    if(captureEvidence) {
+      const original=replayArtifactIds.length?JSON.stringify(this.finishAttachmentAuthority(id,claimId)):null;
+      evidence=captureEvidence();
+      if(original!==null) {
+        const current=this.assertFinishClaim(id,claimId,subject,worker);
+        this.assertMutationConnection(id,current,connectionId);
+        if(JSON.stringify(this.finishAttachmentAuthority(id,claimId))!==original) throw finishAttachmentUnavailable();
+      }
+    }
     const preparedMaterialization=evidence?.[FINISH_MATERIALIZATION];
     if(preparedMaterialization) {
       evidence={...evidence};
