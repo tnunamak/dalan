@@ -207,11 +207,11 @@ test('a policy that names no cap uses the v3:476 defaults: 2 per chain, 4 per th
   assert.equal((await f.send({id:`n2_${question.request_id}`,request_id:question.request_id,kind:'t3'})).state,'delivered');
   const third=await f.send({id:`n3_${question.request_id}`,request_id:question.request_id,kind:'t3'});
   assert.deepEqual([third.state,third.reason],['suppressed','inbox_only:budget_exhausted:chain']);
-  // A later seal that names no cap goes back to the defaults: each seal states the whole policy.
+  // R-166: a later seal that omits a cap keeps the existing owner choice.
   f.wake.policy({timeZone:'UTC',caps:{binding24h:9}});
   assert.equal(continuationCaps(f.db,'owner').binding24h,9);
   f.wake.policy({timeZone:'UTC'});
-  assert.equal(continuationCaps(f.db,'owner').binding24h,4);
+  assert.equal(continuationCaps(f.db,'owner').binding24h,9);
 });
 
 test('a cap that is not a positive whole number is refused, by the bridge and by dalan wake policy', async t => {
@@ -222,9 +222,9 @@ test('a cap that is not a positive whole number is refused, by the bridge and by
   const asked=[];
   const request=async(route,method,body)=>{ asked.push([route,method,body]); return {ok:true,generation:2}; };
   await wakeCommand(['policy','--zone','UTC','--max-per-chain','3','--max-per-binding-24h','5','--max-per-owner-24h','12'],{dataDir:'/unused',request});
-  assert.deepEqual(asked,[['/w2/wake/policy','POST',{time_zone:'UTC',quiet:[],presence_required:false,caps:{chain:3,binding24h:5,owner24h:12}}]]);
+  assert.deepEqual(asked,[['/w2/wake/policy','POST',{time_zone:'UTC',caps:{chain:3,binding24h:5,owner24h:12}}]]);
   await wakeCommand(['policy','--zone','UTC'],{dataDir:'/unused',request});
-  assert.equal(Object.hasOwn(asked[1][2],'caps'),false,'no flag sends no cap: the bridge applies the defaults');
+  assert.equal(Object.hasOwn(asked[1][2],'caps'),false,'no flag sends no cap: the bridge preserves the prior value');
   for(const bad of ['0','-2','1.5','x','01']) await assert.rejects(wakeCommand(['policy','--zone','UTC','--max-per-binding-24h',bad],{dataDir:'/unused',request}),
     e=>e.code==='invalid_cap',bad);
   await assert.rejects(wakeCommand(['policy','--zone','UTC','--max-per-chain'],{dataDir:'/unused',request}),e=>e.code==='invalid_cap');
