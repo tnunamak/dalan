@@ -89,7 +89,7 @@ import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
-import { parseWorkerPushAsk, checkWorkerPushAsk, workerPushAsker } from './worker-self-push.mjs';
+import { parseWorkerPushAsk, checkWorkerPushAsk, previewWorkerPushAsk, workerPushAsker } from './worker-self-push.mjs';
 import { requesterLocalContextMaxBytes } from './requester-local-context.mjs';
 import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
@@ -3225,8 +3225,10 @@ const adminServer=http.createServer(async(req,res)=>{
       // header, or an owner token derived from the home secret. Anyone else asks as the requester of its own job.
       const workerPushWanted=parseWorkerPushAsk(body.worker_push);
       const homeOwnerPresented=resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)})!==ROUTE_UNLABELLED||store.homeOwnerSubmitting(body.assignment.request_id,owner,body.subagent_id);
-      const workerPushAsk=checkWorkerPushAsk({wanted:workerPushWanted,asker:workerPushAsker(operatorPresented,homeOwnerPresented),
-        stored:retry?store.workerPushAsk(body.assignment.request_id):null,assignment:body.assignment,existing:retry});
+      const pushOptions={wanted:workerPushWanted,asker:workerPushAsker(operatorPresented,homeOwnerPresented),
+        stored:retry?store.workerPushAsk(body.assignment.request_id):null,assignment:body.assignment,existing:retry};
+      const workerPushPreview=dryRequested?previewWorkerPushAsk(pushOptions):null;
+      const workerPushAsk=dryRequested?null:checkWorkerPushAsk(pushOptions);
       const requesterScope=url.pathname==='/submit'&&!retry&&!operatorPresented&&!Object.hasOwn(payload,'protocol')&&supersedes===null&&revises===null&&follows===null;
       if(requesterScope) {
         const scopeWorker=body.worker??(workers.workers.size===1?[...workers.workers.keys()][0]:null);
@@ -3394,6 +3396,17 @@ const adminServer=http.createServer(async(req,res)=>{
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
       const submissionWarnings=[...(order?.warnings??[]),...implementationSubmissionWarnings(payload)];
       if(dryRun) {
+        // This request is still identified and authorized as an exact retry by
+        // checkRetry above. A hypothetical preference is never stored or usable
+        // on the original ID, and a fresh job is subject to normal admission.
+        if(workerPushPreview) {
+          const reasons=[{code:'worker_push_changed',field:'worker_push',
+            message:'This is a preview only; the saved worker-push preference did not change.',
+            fix:'Use a new request ID to submit with the requested preference. It does not grant permission to push.'}];
+          log({kind:'submit_dry_run',request_id:submitted.request_id,verdict:'clarify',reason_codes:['worker_push_changed'],attempt_latency_ms:Date.now()-requestStartedAt});
+          return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,
+            verdict:'clarify',reasons,worker_push_preview:workerPushPreview});
+        }
         log({kind:'submit_dry_run',request_id:submitted.request_id,task_kind:meta.task_kind??null,source:meta.source??null,verdict:order?.verdict??'admissible',reason_codes:(order?.reasons??[]).map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
         const scope=!order||order.verdict==='admissible'?repositoryReadScope(existingRequest?.assignment??payload):{};
         return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{admission:admission()}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...scope,...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});

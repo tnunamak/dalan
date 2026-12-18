@@ -168,7 +168,7 @@ test('multi-result re-cut needs a patch even when dispositions come first',()=>{
 
 // v3 Amendment 12 (worker self-publication). A job gets push guidance only when the worker setting is on, the job asked, its
 // repository is on that worker's allowlist and, for a requester who is not the owner, the owner's grant covers it.
-import {parseWorkerPushAsk,checkWorkerPushAsk,workerPushAsker,workerPushBranch,parseWorkerPublished,RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
+import {parseWorkerPushAsk,checkWorkerPushAsk, previewWorkerPushAsk,workerPushAsker,workerPushBranch,parseWorkerPublished,RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
 import {IMPLEMENTATION_NO_PUSH_GUIDANCE} from './implementation-patch-guidance.mjs';
 import {formatGetSummary} from './get-summary.mjs';
 import {setWorkerSelfPush,loadWorkers} from './workers.mjs';
@@ -240,6 +240,16 @@ function pushFixture(t,{setting=true,ask='requester',grant=['repo:owner/example'
   return {store,id,guidance:()=>store.guidanceFor('helper',stored),mark:()=>store.workerPushAsk(id)};
 }
 const pushes=text=>/push a new branch named/.test(text);
+
+test('a stored job previews a different push preference without changing its retry contract',t=>{
+  const {store,id,mark}=pushFixture(t,{ask:null});
+  const options={wanted:true,asker:'requester',stored:mark(),assignment:{},existing:store.hasAssignment(id)};
+  assert.equal(options.existing,true);
+  assert.deepEqual(previewWorkerPushAsk(options),{requested:true,saved:false,new_request_required:true});
+  assert.equal(mark(),null,'the stored job still carries no push request');
+  assert.throws(()=>checkWorkerPushAsk(options),{code:'worker_push_changed'});
+  assert.equal(previewWorkerPushAsk({...options,wanted:false}),null);
+});
 
 test('A12-2 push guidance names a branch outside the publisher namespace and still asks for the sealed patch',t=>{
   const {guidance,id,mark}=pushFixture(t,{ask:'owner',grant:null});

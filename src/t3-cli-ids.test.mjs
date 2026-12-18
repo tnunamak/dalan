@@ -225,6 +225,31 @@ test('R-077: the same key with another message or model selection is refused; th
   assert.equal(record.params.slice(0, 32), paramsPrefix);
 });
 
+test('an exact readback restores a missing historical key binding without another dispatch',async()=>{
+  const args=['--idempotency-key','legacy-binding-fixture'];
+  const first=await send(idle,'historical fixture message',args);
+  const [,keyDigest,paramsPrefix]=first.messageId.split(':');
+  const file=join(t3Home,'.dalan-keyed-sends',`${keyDigest}.json`);
+  rmSync(file); // Historical accepted sends had no saved binding.
+  view.exposeMessages=true;
+  try{
+    const before=commands.length;
+    const retry=await t3cli(['threads','send','--thread',idle,'--stdin',...args],'historical fixture message');
+    assert.equal(retry.code,0,JSON.stringify(retry.body));
+    assert.equal(retry.body.data.receipt.replayed,true);
+    assert.equal(commands.length,before);
+    assert.equal(JSON.parse(readFileSync(file,'utf8')).params.slice(0,32),paramsPrefix);
+    writeFileSync(file,''); // A legacy interrupted write is not proof of a different message.
+    const acceptedButUnreadable=await t3cli(['threads','send','--thread',idle,'--stdin',...args],'historical fixture message');
+    assert.equal(acceptedButUnreadable.body.data.receipt.replayed,true);
+    assert.equal(acceptedButUnreadable.body.data.receipt.binding_warning,'T3_IDEMPOTENCY_BINDING_UNREADABLE');
+    view.exposeMessages=false;
+    const unreadable=await t3cli(['threads','send','--thread',idle,'--stdin',...args],'historical fixture message');
+    assert.equal(unreadable.body.error.code,'T3_IDEMPOTENCY_BINDING_UNREADABLE');
+    assert.equal(commands.length,before);
+  }finally{view.exposeMessages=false;}
+});
+
 test('R-078: a --timeout beyond the documented bound, or too long to be a safe integer, is refused', async () => {
   for (const value of ['9'.repeat(400), '99999999999999999999', String(24 * 60 * 60 + 1)]) {
     const reads = httpReads;

@@ -8,12 +8,13 @@
 // session from the matching `t3 auth session issue`, and the `t3 thread start` command. It never runs `t3code`, which on a
 // desktop install is the T3 app itself, and it never opens T3's databases.
 import { execFile } from 'node:child_process';
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { t3Home, runtime, cliCommand, issueSession, revokeSession, authenticatedRequest, rpcRequest } from './t3-transport.mjs';
+import { writeAtomic } from './as-files.mjs';
 
 const execFileAsync = promisify(execFile);
 const activeStatuses = new Set(['preparing', 'starting', 'running', 'waiting']);
@@ -191,30 +192,28 @@ function sendIds(threadId, text, key, selection) {
 
 // A projection snapshot is not a transaction: two racing keyed sends can both read a thread with no message for the key and
 // both dispatch, even with conflicting payloads. So before dispatching a keyed send, atomically compare-and-record the key
-// (thread+key, via keyRecord) against the canonical payload digest (params) in a file under the T3 home: creating the file
-// with 'wx' is the atomic step, and it is durable across the separate CLI processes. A racing send with the same digest is
-// an exact retry and may dispatch (T3 replays its command id); a different digest is refused. Keep the binding after acceptance:
-// the bounded projection is not a permanent history. Only discard a provisional record if the fresh read has already bound
-// this key to different parameters. A failed or interrupted send also keeps its binding.
+// (thread+key, via keyRecord) against the canonical payload digest (params) in a file under the T3 home. A create-only
+// atomic write publishes a complete record before dispatch. Keep the binding after acceptance: bounded readback is not
+// permanent history. Pre-upgrade sends can be backfilled only while their exact accepted message is still visible.
 function recordKeyedSend(s, keyRecord, params) {
   const dir = join(s.baseDir, '.dalan-keyed-sends');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = join(dir, `${keyRecord}.json`);
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const fd = openSync(file, 'wx', 0o600);
-      try { writeSync(fd, JSON.stringify({ params })); fsyncSync(fd); } finally { closeSync(fd); }
-      return () => { try { unlinkSync(file); } catch {} };
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    }
-    let recorded = null;
-    try { recorded = JSON.parse(readFileSync(file, 'utf8'))?.params; } catch {}
-    if (recorded === params) return null;
-    // The owner may be between creating the file and writing the digest; wait briefly, then fail closed.
-    if (typeof recorded !== 'string' && attempt < 50) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); continue; }
-    throw new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content');
+  try {
+    writeAtomic(file, JSON.stringify({ params }), { createOnly: true });
+    return () => { try { unlinkSync(file); } catch {} };
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
   }
+  let recorded;
+  try {
+    const stat=lstatSync(file);
+    if(stat.isFile()&&stat.size<=256)recorded=JSON.parse(readFileSync(file,'utf8'))?.params;
+  } catch { /* An unreadable record cannot authorize a send or prove a conflict. */ }
+  if(typeof recorded!=='string'||!(/^[a-f0-9]{64}$/.test(recorded)))
+    throw new T3CliError('T3_IDEMPOTENCY_BINDING_UNREADABLE','threads send: the saved key binding is unreadable; no message was dispatched');
+  if(recorded===params)return null;
+  throw new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content');
 }
 
 // A positive whole number of seconds within the documented bound, or null. A longer digit string would convert to Infinity or lose
@@ -252,7 +251,18 @@ export async function run(argv, stdin = readStdin) {
       // has become since (settled, archived), and wake authorization applies only to work that is about to be dispatched. The same
       // key on other parameters is refused, never answered with the old message's receipt (R-077).
       const earlier = (projection.messages ?? []).map(message => message?.id).filter(id => typeof id === 'string');
-      if (earlier.includes(messageId)) return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } };
+      if (earlier.includes(messageId)) {
+        const receipt={replayed:true,commandId};
+        if(keyRecord) {
+          try { recordKeyedSend(s,keyRecord,params); }
+          catch(error) {
+            // A local write failure cannot erase exact positive readback. Name
+            // the missing persistence without echoing path or filesystem data.
+            receipt.binding_warning=error instanceof T3CliError?error.code:'T3_IDEMPOTENCY_BINDING_UNAVAILABLE';
+          }
+        }
+        return { thread: { id: flags.thread }, message: { messageId }, receipt, runtime: { environmentId: s.environmentId } };
+      }
       if (keyPrefix && earlier.some(id => id.startsWith(keyPrefix))) throw new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content');
       const state = lifecycle(projection.thread);
       if (state === 'deleted' || state === 'archived') throw new T3CliError(state === 'deleted' ? 'THREAD_DELETED' : 'THREAD_ARCHIVED', `thread is ${state}`);
