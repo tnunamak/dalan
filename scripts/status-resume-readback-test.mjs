@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { qualifyResumeReadbackFixture, recordedResumeFixture } from '../src/test-support/resume-readback-fixture.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const root = process.env.DOT_BRIDGE_TEST_TMP || path.join(os.homedir(), '.tmp');
@@ -33,11 +34,14 @@ try {
   assert.equal(await readback(), 'transport', 'no verified turn_started receipt: notification only');
   const db = new DatabaseSync(defaultPath(home, '.local/share/dot-bridge', 'bridge.db'));
   try {
-    // The receipt counts only for the current paired installation (active, same incarnation).
-    db.prepare("INSERT INTO w2_installations(installation_id,owner_ref,harness,incarnation,state,isolation,paired_at_ms) VALUES('i1','owner','claude-code',1,'active','same-uid',1)").run();
-    db.prepare("INSERT INTO w2_host_receipts(receipt_id,effect_key,installation_id,incarnation,kid,stage,source,payload_b64,signature,verified_ms) VALUES('r1','e1','i1',1,'k','turn_started','receipt','','',1)").run();
+    // The fixture's certificate starts well before the server clock's uncertainty interval.
+    const now = Date.now() - 600_000;
+    recordedResumeFixture(db,{now,qualified:false});
+    assert.equal(await readback(),'transport','a stored receipt without current qualification remains notification only');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM w2_route_certificates').get().n,0);
+    qualifyResumeReadbackFixture(db,now);
   } finally { db.close(); }
-  assert.equal(await readback(), 'turn', 'a verified turn_started receipt makes /status show turn readback');
+  assert.equal(await readback(),'turn','the current qualified, scoped turn receipt makes /status show turn readback');
   console.log('PASS /status shows resume as turn readback once a turn_started receipt exists');
 } finally {
   if (!exited) { try { process.kill(-server.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; } await stopped; }

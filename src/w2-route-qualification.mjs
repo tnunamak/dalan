@@ -57,9 +57,9 @@ const addW24Versions=db=>{
       db.exec(`ALTER TABLE w2_w24_receipts ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`);
 };
 /** Each part's recorded pass and whether it counts under `current`. Never throws. */
-export function w24Parts(db,current=W24_CURRENT) {
+export function w24Parts(db,current=W24_CURRENT,{readOnly=false}={}) {
   let rows=[];
-  try { migrateW2RouteQualification(db); rows=db.prepare('SELECT part,evidence_ref,recorded_at_ms,release_version,protocol_version FROM w2_w24_receipts').all(); } catch { rows=[]; }
+  try { if(!readOnly) migrateW2RouteQualification(db); rows=db.prepare('SELECT part,evidence_ref,recorded_at_ms,release_version,protocol_version FROM w2_w24_receipts').all(); } catch { rows=[]; }
   return W24_PARTS.map(part=>{
     const row=rows.find(r=>r.part===part&&text(r.evidence_ref));
     if(!row) return {part,counts:false,reason:W24_RECEIPT_MISSING};
@@ -69,16 +69,16 @@ export function w24Parts(db,current=W24_CURRENT) {
 }
 /** The recorded W2.4 passes. `ok` only when every part has a row made under the current release and protocol; otherwise the
  *  first reason (missing before stale release before stale protocol) and the parts it names, in order. Never throws. */
-export function w24Receipt(db,current=W24_CURRENT) {
-  const parts=w24Parts(db,current);
+export function w24Receipt(db,current=W24_CURRENT,options) {
+  const parts=w24Parts(db,current,options);
   const reason=[W24_RECEIPT_MISSING,W24_RECEIPT_STALE_RELEASE,W24_RECEIPT_STALE_PROTOCOL].find(r=>parts.some(p=>p.reason===r));
   if(reason) return {ok:false,reason,...(reason===W24_RECEIPT_MISSING?{missing:parts.filter(p=>p.reason===reason).map(p=>p.part)}:{stale:parts.filter(p=>p.reason===reason).map(p=>p.part)})};
   return {ok:true,receipts:parts.map(({part,evidence_ref,recorded_at_ms})=>({part,evidence_ref,recorded_at_ms}))};
 }
 /** What `dalan wake status` shows: the versions a pass must match, and each part's record and whether it counts. */
-export function describeW24Receipts(db,current=W24_CURRENT) {
-  const passed=w24Receipt(db,current);
-  return {ok:passed.ok,...(passed.ok?{}:{reason:passed.reason}),release_version:current.release,protocol_version:current.protocol,parts:w24Parts(db,current)};
+export function describeW24Receipts(db,current=W24_CURRENT,options) {
+  const passed=w24Receipt(db,current,options);
+  return {ok:passed.ok,...(passed.ok?{}:{reason:passed.reason}),release_version:current.release,protocol_version:current.protocol,parts:w24Parts(db,current,options)};
 }
 // The W2.4 passes a session certificate rests on, as one digest of the recorded evidence.
 const w24Digest=receipts=>createHash('sha256').update(JSON.stringify(receipts.map(r=>[r.part,r.evidence_ref]))).digest('hex').slice(0,32);
@@ -216,13 +216,13 @@ export function qualifySessionRoute(db,{route,installation,fingerprint,now,timeS
   });
 }
 
-export function routeQualification(db,{route,installation,paired_route,fingerprint,now}={}) {
+export function routeQualification(db,{route,installation,paired_route,fingerprint,now}={},{readOnly=false}={}) {
   if(!verifiedTime(now)) return refuse('time_unknown');
   if(!pairing(installation)) return refuse('other_pairing');
   if(!text(route)) return refuse('no_certificate');
-  migrateW2RouteQualification(db);
+  if(!readOnly) migrateW2RouteQualification(db);
   // A session certificate counts only while the W2.4 passes are recorded, so one issued before that rule is not honoured (v3:63).
-  if(paired_route===SESSION_PAIRED_ROUTE) { const passed=w24Receipt(db); if(!passed.ok) return refuse(passed.reason); }
+  if(paired_route===SESSION_PAIRED_ROUTE) { const passed=w24Receipt(db,W24_CURRENT,{readOnly}); if(!passed.ok) return refuse(passed.reason); }
   const row=current(db,route,installation);
   if(!row) {
     const other=db.prepare('SELECT 1 FROM w2_route_certificates WHERE route=? LIMIT 1').get(route);
@@ -236,10 +236,10 @@ export function routeQualification(db,{route,installation,paired_route,fingerpri
   return {ok:true,certificate:view(row)};
 }
 
-export function describeRouteQualification(db,input={}) {
-  const status=routeQualification(db,input);
+export function describeRouteQualification(db,input={},options={}) {
+  const status=routeQualification(db,input,options);
   if(!text(input.route)||!pairing(input.installation)) return status;
-  migrateW2RouteQualification(db);
+  if(!options.readOnly) migrateW2RouteQualification(db);
   const row=current(db,input.route,input.installation);
   if(!row) return status;
   const candidate=normalize(input.fingerprint), prior=readJson(row.fingerprint_json);
