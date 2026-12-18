@@ -67,7 +67,7 @@ import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
 import {backfillAttentionReceipts} from './owner-attention.mjs';
 import {migrateQuestionParks,registerParkSettlement,openPark,parkFor,PARK_HOLD_REASON,PARKED_SQL,OPEN_PARK_SQL,jobParkedRefusal,runFencedRefusal,parkedHolderRefusal,answerNotConsumedRefusal,parkQuestionInTransaction,answerParkedInTransaction,consumeParkedInTransaction,parkedAnswerForClaim,endParkedJobInTransaction,retireParksInTransaction} from './w2-question-park.mjs';
-import {createSettlement,limitsSettlement,migrateSettlement} from './w4-settlement.mjs';
+import {createSettlement,limitsSettlement,migrateSettlement,RESERVED_TRANSITIONS_PER_JOB} from './w4-settlement.mjs';
 import {registerBatchSlots,reserveBatchSlotsInTransaction,settleBatchSlotsInTransaction} from './w4-batch-slot.mjs';
 import { migrateW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribution } from './w5-admission-contribution.mjs';
 import {createInputs,migrateInputs} from './w4-inputs.mjs';
@@ -507,7 +507,11 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
     throw new Error('invalid owner_thread_id');
   // W4 settlement: how many jobs may be open at once, and how long after submit a job is ended if nothing else ended it.
   const settlementCapacity=value.settlement_capacity;
+  // Each submit charges the job and its reserved transitions at once, so a smaller capacity could not admit any job.
+  const minSettlementCapacity=1+RESERVED_TRANSITIONS_PER_JOB;
   if(settlementCapacity!==undefined&&(!Number.isSafeInteger(settlementCapacity)||settlementCapacity<1||settlementCapacity>100000)) throw new Error('invalid settlement_capacity');
+  if(settlementCapacity!==undefined&&settlementCapacity<minSettlementCapacity)
+    throw new Error(`invalid settlement_capacity: ${settlementCapacity} is below the minimum of ${minSettlementCapacity}. Each job holds 1 slot for itself and ${RESERVED_TRANSITIONS_PER_JOB} reserved for its blocked transitions, so a smaller capacity would refuse every submit as settlement_capacity_full.`);
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
   return {...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};

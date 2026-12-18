@@ -3,10 +3,11 @@
 // records disagree (W4-39).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { Store } from '../src/store.mjs';
+import { Store, loadRedeliveryLimits } from '../src/store.mjs';
+import { RESERVED_TRANSITIONS_PER_JOB } from '../src/w4-settlement.mjs';
 import { BATCH_SLOT_DECISION_MS, decideDueBatchSlot } from '../src/w4-batch-slot.mjs';
 
 const subject = 'local-principal', worker = 'dot', claimant = 'batch-fixture';
@@ -144,4 +145,18 @@ test('M-381a: batch slot due uses the authority wall sample, not the elapsed rec
   });
   assert.equal(due, start + 123_456 + BATCH_SLOT_DECISION_MS);
   store.db.close();
+});
+
+test('limits.json refuses a settlement_capacity too small to admit one job, naming the minimum', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'dalan-limits-'));
+  try {
+    const file = path.join(dir, 'limits.json'), minimum = 1 + RESERVED_TRANSITIONS_PER_JOB;
+    const load = value => { writeFileSync(file, JSON.stringify({ settlement_capacity: value }), { mode: 0o600 }); return loadRedeliveryLimits(file); };
+    for (const small of [1, minimum - 1]) assert.throws(() => load(small), new RegExp(`invalid settlement_capacity: ${small} is below the minimum of ${minimum}.*reserved`));
+    assert.equal(load(minimum).settlementCapacity, minimum, 'the smallest capacity that admits a job loads');
+    // That capacity admits exactly one job on an empty bridge.
+    const { store } = fixture(['only'], { capacity: minimum });
+    assert.ok(store.get('only'));
+    store.db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
