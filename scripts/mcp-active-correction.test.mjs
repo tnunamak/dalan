@@ -3,11 +3,12 @@ import {test} from 'node:test';
 import {requesterEvidenceOffer} from '../src/requester-evidence-offer.mjs';
 import {Store} from '../src/store.mjs';
 import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
+import {heldView,submitAfter} from '../src/held-followups.mjs';
 
 const handle='sg_'+ 'a'.repeat(43), old='fixture-active-prior', next='fixture-active-next';
 const owner='fixture-owner-token', worker='dot', delivery={mode:'none'};
 const assignment=(request_id,brief)=>({request_id,schema_version:1,brief,inputs:[],expected_output:'One label',execution_scope:'read-only'});
-const fixture=(t,{authorized=true,supported=true}={})=>{
+const fixture=(t,{authorized=true,supported=true,dropReply=false,decline=false}={})=>{
   const store=new Store(':memory:');
   t.after(()=>store.db.close());
   const initial=assignment(old,'Choose Cedar.');
@@ -24,15 +25,18 @@ const fixture=(t,{authorized=true,supported=true}={})=>{
     assert.equal(p.continuing_worker_selection,true);
     assert.equal(p.subagent_id,handle);
     assert.equal(p.follows,undefined);
+    if(decline) throw {kind:'http',http_status:400,request_certainty:'declined',code:'invalid_action',
+      error:'invalid_action: fixture refusal before the Store write'};
     const scope={id:p.subagent_id};
     const grant=store.checkSubagentSubmission(p.assignment.request_id,p.owner_token,scope,[p.revises?.prior_id]);
     assert.equal(grant.binding.target_worker,worker);
     const r=store.submit(p.assignment,delivery,null,p.owner_token,false,null,'normal',null,p.assignment,null,
       grant.binding.target_worker,null,'none',null,null,p.command_key,null,null,null,null,null,p.revises,null,undefined,scope);
+    if(dropReply&&writes===1) throw Object.assign(new Error('fixture: reply dropped after Store commit'),{kind:'transport'});
     return {...r,...store.continuingAttribution(p.assignment.request_id)};
   }});
-  const dispatch=(brief,id=next)=>handleFrame({jsonrpc:'2.0',id:5,method:'tools/call',params:{name:'dalan_work_correct',
-    arguments:{subagent_id:handle,prior_request_id:old,assignment:assignment(id,brief)}}},{requesterWork:route});
+  const dispatch=(brief,id=next,parent=old)=>handleFrame({jsonrpc:'2.0',id:5,method:'tools/call',params:{name:'dalan_work_correct',
+    arguments:{subagent_id:handle,prior_request_id:parent,assignment:assignment(id,brief)}}},{requesterWork:route});
   return {store,held,dispatch,route,writes:()=>writes};
 };
 test('active MCP correction fences stale finish, retains handle and worker, and is idempotent',async t=>{
@@ -156,4 +160,82 @@ test('an inner action is still sent on format 1, and beside a top-level action o
   assert.equal(v2only.structuredContent.code,'action_required');
   assert.equal(v2only.structuredContent.request_certainty,'not_sent');
   assert.equal(sent.length,2);
+});
+
+
+test('a lost correction reply is unconfirmed, but retries the same linked replacement without orphaning the prior',async t=>{
+  const f=fixture(t,{dropReply:true});
+  const lost=(await f.dispatch('Choose Birch.')).result;
+  assert.equal(lost.isError,true);
+  assert.equal(lost.structuredContent.request_certainty,'unconfirmed');
+  assert.equal(lost.structuredContent.code,'owner_result_unconfirmed');
+  assert.equal(lost.structuredContent.recovery.tool,'dalan_work_recover');
+  const recovery=lost.structuredContent.recovery.arguments;
+  assert.equal(recovery.request_id,next);
+  assert.equal(recovery.subagent_id,handle);
+  assert.match(recovery.offer_fingerprint,/^[a-f0-9]{64}$/);
+  const linked=()=>{
+    const a=f.store.get(old), b=f.store.get(next);
+    assert.equal(a.status,'cancelled');
+    assert.equal(a.cancelled_reason,'revised');
+    assert.equal(a.revised_by.request_id,next);
+    assert.equal(b.revises.request_id,old);
+    assert.equal(a.lifecycle_events.filter(event=>event.type==='withdraw_work').length,1);
+    assert.deepEqual(f.store.db.prepare('SELECT request_id FROM job_revisions WHERE prior_id=?').all(old)
+      .map(row=>row.request_id),[next]);
+  };
+  linked();
+  const replay=(await f.dispatch('Choose Birch.',recovery.request_id)).result;
+  assert.equal(replay.isError,undefined);
+  assert.equal(replay.structuredContent.request_id,next);
+  assert.equal(replay.structuredContent.prior_request_id,old);
+  assert.equal(replay.structuredContent.duplicate,true);
+  linked();
+  assert.equal(f.writes(),2,'two sends, one committed successor');
+});
+
+test('a definite refusal is not a lost reply, and does not change the original',async t=>{
+  const f=fixture(t,{decline:true});
+  const refused=(await f.dispatch('Choose Birch.')).result;
+  assert.equal(refused.isError,true);
+  assert.equal(refused.structuredContent.request_certainty,'declined');
+  assert.equal(refused.structuredContent.cause_code,'invalid_action');
+  assert.equal(refused.structuredContent.recovery,undefined);
+  assert.equal(f.writes(),1);
+  assert.equal(f.store.get(old).status,'claimed');
+  assert.equal(f.store.get(old).authority_revoked,false);
+  assert.equal(f.store.get(old).revised_by,null);
+  assert.equal(f.store.hasAssignment(next),false);
+});
+
+test('if the successor link cannot commit, the original keeps its active grant',async t=>{
+  const f=fixture(t);
+  f.store.db.exec(`CREATE TEMP TRIGGER fixture_link_write_fails BEFORE INSERT ON job_revisions
+    BEGIN SELECT RAISE(ABORT,'fixture could not record correction link'); END;`);
+  const failed=(await f.dispatch('Choose Birch.')).result;
+  assert.equal(failed.isError,true);
+  assert.equal(f.store.get(old).status,'claimed');
+  assert.equal(f.store.get(old).authority_revoked,false);
+  assert.equal(f.store.get(old).revised_by,null);
+  assert.equal(f.store.hasAssignment(next),false);
+  f.store.db.exec('DROP TRIGGER fixture_link_write_fails');
+  assert.equal((await f.dispatch('Choose Birch.')).result.isError,undefined);
+  assert.equal(f.store.get(old).status,'cancelled');
+  assert.equal(f.store.get(old).revised_by.request_id,next);
+});
+
+test('a waiting --after row does not gain an implicit continuing-correction route',async t=>{
+  const f=fixture(t);
+  const waiting='fixture-after-waiting', candidate='fixture-after-candidate';
+  const after={prior_id:old,prior_token:owner};
+  const request={assignment:assignment(waiting,'Choose Violet.'),owner_token:owner,after,consumer:'owner-digest'};
+  assert.equal(submitAfter(f.store,request).status,'held');
+  const before=heldView(f.store.db,waiting);
+  assert.throws(()=>submitAfter(f.store,{...request,assignment:assignment(candidate,'Choose Plum.'),
+    revises:{prior_id:waiting,prior_token:owner}}),/after cannot be combined with revises/);
+  assert.equal((await f.dispatch("Choose Plum.",candidate,waiting)).result.isError,true);
+  assert.equal(f.store.hasAssignment(waiting),false);
+  assert.equal(f.store.hasAssignment(candidate),false);
+  assert.equal(heldView(f.store.db,candidate),null);
+  assert.deepEqual(heldView(f.store.db,waiting),before);
 });
