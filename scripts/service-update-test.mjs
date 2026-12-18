@@ -293,8 +293,8 @@ try {
   {
     const f = fixture(); await updateService({ home: f.home }, f.seams);
     const unit = fs.readFileSync(path.join(f.home, 'units', 'dalan-unit.service'), 'utf8');
-    const pre = unit.split('\n').filter(l => l.startsWith('ExecStartPre='));
-    assert.deepEqual(pre, [`ExecStartPre=${process.execPath} ${path.join(f.home, 'current')}/bin/dalan.mjs service recover --home ${f.home} --quiet`]);
+    const pre = unit.split('\n').filter(l => l.startsWith('ExecCondition='));
+    assert.deepEqual(pre, [`ExecCondition=${process.execPath} ${path.join(f.home, 'current')}/bin/dalan.mjs service recover --home ${f.home} --quiet`]);
   }
   for (const configState of ['missing', 'partial']) {
     const f = fixture();

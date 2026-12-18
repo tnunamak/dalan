@@ -23,8 +23,8 @@ const real = dir => { try { return fs.realpathSync(dir); } catch { return path.r
 // would reconcile it before the next daily run: a candidate refuses every call, or an old bridge stays sealed after its drain.
 // v3 (docs/design/target-architecture-v3.md:790): a crash at any point restarts held and reconciles that exact transaction. So the
 // server hands itself to recovery: by default it exits with an error, its service manager (systemd Restart=on-failure, launchd
-// KeepAlive) starts it again, and the start runs `dalan service recover` first, under the lock. Only a journal recovery can act on
-// is handed on; any other journal stays held as before, so a damaged journal never turns into a restart loop.
+// KeepAlive) starts it again, and the start runs `dalan service recover` first, under the lock. Only journals eligible for
+// recovery trigger this handoff; the managed pre-start stops without retry if recovery cannot reconcile a journal.
 export function updateWindowOpen(home = os.homedir(), { onAbandoned = exitForRecovery, now = Date.now } = {}) {
   let text;
   try { text = fs.readFileSync(path.join(home, JOURNAL), 'utf8'); }
@@ -89,10 +89,10 @@ function readAttempt(home) {
   if (!fileStat.isFile() || (fileStat.mode & 0o777) !== 0o600 || fileStat.size > 80) throw new Error('invalid recovery attempt marker');
   return fs.readFileSync(file, 'utf8').trim();
 }
-function automaticRecoveryHeld(home, text) {
+export function automaticRecoveryHeld(home, text) {
   try {
-    const mtime = fs.statSync(path.join(home, JOURNAL)).mtimeMs;
-    return readAttempt(home) === `started:${attemptIdentity(text, mtime)}`;
+    const file = path.join(home, JOURNAL), mtime = fs.statSync(file).mtimeMs;
+    return readAttempt(home) === `started:${attemptIdentity(text ?? fs.readFileSync(file, 'utf8'), mtime)}`;
   } catch { return true; }
 }
 // Called only while holding the update lock. An older gate mark is a handoff, not the pre-start attempt itself.

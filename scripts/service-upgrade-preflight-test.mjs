@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { updateService, recoverService } from '../src/service-update.mjs';
+import { updateService, recoverService, serviceStatus } from '../src/service-update.mjs';
 
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-preflight-'));
@@ -32,6 +32,10 @@ test('an incompatible managed capacity fails before install, drain or service co
       installRelease: effect('install'), controlService: effect('control'), sealServiceRestart: effect('drain'),
     }), /settlement_capacity.*(?:raise|remove)/i);
   }
+  const status = serviceStatus({ home: f.home });
+  assert.equal(status.last_result.outcome, 'invalid_settlement_capacity');
+  assert.match(status.last_result.message, /Raise or remove settlement_capacity.*running service was not stopped/i);
+  assert.equal(status.failed_release, null);
   assert.deepEqual(events, []);
   assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo));
 });
@@ -48,8 +52,12 @@ test('an unsealed legacy snapshot leaves current selection, settings and journal
     home: f.home, phase: 'switched', oldReceipt: f.receipt, oldVersion: '0.9.89',
     oldRepo: f.repo, oldCatalogs: {}, unitFile: path.join(f.units, 'dalan-unit.service'), snapshot,
   }), { mode: 0o600 });
-  assert.throws(() => recoverService({ home: f.home }), /integrity.*(?:refusing|unverified)/i);
+  assert.throws(() => recoverService({ home: f.home }), /integrity.*--archive OUT.*not restore this snapshot/i);
   assert.equal(fs.readFileSync(settings, 'utf8'), 'current fixture');
   assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo));
   assert.equal(fs.existsSync(journal), true);
+  assert.equal(recoverService({ home: f.home, automatic: true }).outcome, 'held');
+  const pending = serviceStatus({ home: f.home }).pending_update;
+  assert.equal(pending.recovery_held, true);
+  assert.match(pending.remedy, /retrying the service will not fix it/);
 });

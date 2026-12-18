@@ -28,6 +28,7 @@ import { setSteward } from './service-steward.mjs';
 import { serviceHomeFor, readDefaultHome, recordDefaultHome, forgetDefaultHome, DEFAULT_SERVICE_HOME } from './default-home.mjs';
 import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME, findLostKeys } from './lost-keys.mjs';
 import { REVOKE_KINDS, readRolesLeftActive, revokeRoles } from './service-roles.mjs';
+import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
 
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -199,7 +200,8 @@ function unitFiles(o, { home, repo = REPO, node = nodePath(process.execPath), pr
     [`${name}.service`]: [
       '[Unit]', 'Description=Dalan worker bridge', 'After=network-online.target', '', '[Service]',
       `WorkingDirectory=${repo}`, `ExecStart=${node} ${path.join(repo, 'src/server.mjs')}`,
-      ...(recover ? [`ExecStartPre=${node} ${path.join(repo, 'bin/dalan.mjs')} service recover --home ${home} --quiet`] : []),
+      ...(recover === 'legacy-pre' ? [systemdRecoveryCondition(node, repo, home).replace('ExecCondition=', 'ExecStartPre=')]
+        : recover ? [systemdRecoveryCondition(node, repo, home)] : []),
       `Environment=HOME=${home}`, 'Environment=NODE_ENV=production', 'Environment=DALAN_AUTH_MODE=builtin',
       'Environment=DALAN_BIND_HOST=127.0.0.1', `Environment=DALAN_GOZAR_SERVICE=${o.useGozar === false ? '0' : '1'}`, 'Environment=DALAN_CATALOG_PROFILE=stable',
       `Environment=DALAN_ENABLE_WORKSPACE=${o.enableWorkspace ? '1' : '0'}`, `Environment=DALAN_ENABLE_T3_TOOLS=${o.enableT3 ? '1' : '0'}`,
@@ -644,10 +646,11 @@ async function installServiceLocked(o, seams) {
       const actual = fs.lstatSync(file).isFile() ? fs.readFileSync(file, 'utf8') : '';
       const oldRepo = actual.match(/^WorkingDirectory=(.+)$/m)?.[1];
       const oldNode = actual.match(/^ExecStart=(\S+) /m)?.[1];
-      const expected = filename === `${name}.service` && previous && oldRepo && oldNode && SAFE_PATH.test(oldRepo) && SAFE_PATH.test(oldNode)
-        ? unitFiles(o, { home: o.home, repo: oldRepo, node: oldNode, proxy, recover: false }).files[filename] : null;
+      const generated = filename === `${name}.service` && previous && oldRepo && oldNode && SAFE_PATH.test(oldRepo) && SAFE_PATH.test(oldNode);
+      const expected = generated && [false, 'legacy-pre'].some(recover =>
+        actual === unitFiles(o, { home: o.home, repo: oldRepo, node: oldNode, proxy, recover }).files[filename]);
       // Only the exact former generated unit can be enrolled or retried after interruption.
-      if (expected && actual === expected) replaceLegacyUnit = true;
+      if (expected) replaceLegacyUnit = true;
       // M-503: the exact update unit the previous release generated (old TimeoutStartSec) upgrades in place; any
       // other differing text, including a hand edit of that older unit, is still refused.
       else if (actual === previousAutoUpdateFiles({ home: o.home, unit: name, node })[filename]) replaceableUnits[filename] = actual;
@@ -977,7 +980,7 @@ export async function serviceMain(argv, seams = {}) {
     if (parsed._.length) fail(`unexpected argument ${parsed._[0]}`);
     const home = path.resolve(parsed['--home'] ?? serviceHomeFor(seams.env ?? process.env));
     const { recoverService } = await import('./service-update.mjs');
-    // The managed ExecStartPre uses --quiet; the interactive recovery command remains explicit.
+    // The managed pre-start uses --quiet; the interactive recovery command remains explicit.
     const result = recoverService({ home, automatic: !!parsed['--quiet'] });
     if (result.outcome === 'rolled_forward' || result.outcome === 'held') (seams.err ?? console.error)(result.message);
     if (result.cleanup_warning && parsed['--quiet']) (seams.err ?? console.error)(result.cleanup_warning);

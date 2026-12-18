@@ -81,12 +81,17 @@ if (help) {
 } else if (process.argv[2] === 'setup') {
   await (await import('../src/setup.mjs')).main(process.argv.slice(3));
 } else if (process.argv[2] === 'service') {
-  try { await (await import('../src/service.mjs')).serviceMain(process.argv.slice(3)); }
+  const automaticRecovery = process.argv[3] === 'recover' && process.argv.slice(4).includes('--quiet');
+  const { RECOVERY_HELD_EXIT, RECOVERY_FAILED_EXIT } = await import('../src/service-recovery-exit.mjs');
+  try {
+    const result = await (await import('../src/service.mjs')).serviceMain(process.argv.slice(3));
+    if (automaticRecovery && result?.outcome === 'held') process.exitCode = RECOVERY_HELD_EXIT;
+  }
   catch (error) {
     const { explainRouteError } = await import('../src/gozar-routes.mjs');
     const { fix } = explainRouteError(error);
     process.stderr.write(`dalan: service: ${error.message}\n${fix ? `Next: ${fix}\n` : ''}`);
-    process.exitCode = 1;
+    process.exitCode = automaticRecovery ? RECOVERY_FAILED_EXIT : 1;
   }
 } else if (process.argv[2] === 'try') {
   await (await import('../src/try.mjs')).main();

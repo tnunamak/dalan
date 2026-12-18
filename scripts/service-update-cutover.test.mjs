@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { servicePlist } from '../src/service-launchd.mjs';
 import { checkUpdateFence } from '../src/update-fence.mjs';
 import { updateService } from '../src/service-update.mjs';
 import './requester-plugin-refresh-test.mjs';
@@ -17,8 +18,9 @@ test('an invalid update journal makes `service recover` exit nonzero, so the uni
   const home = mk(t);
   fs.writeFileSync(path.join(home, 'update-transaction.json'), '{not json', { mode: 0o600 });
   const run = spawnSync(process.execPath, [path.join(root, 'bin/dalan.mjs'), 'service', 'recover', '--home', home, '--quiet'], { encoding: 'utf8' });
-  assert.notEqual(run.status, 0, run.stdout + run.stderr);
-  assert.match(run.stderr, /invalid JSON/);
+  assert.equal(run.status, 78, run.stdout + run.stderr);
+  assert.match(run.stderr, /recovery is held/);
+  assert.equal(fs.readFileSync(path.join(home, 'update-transaction.json'), 'utf8'), '{not json');
 });
 
 test('a journal that fails validation makes `service recover` exit nonzero', t => {
@@ -26,6 +28,28 @@ test('a journal that fails validation makes `service recover` exit nonzero', t =
   fs.writeFileSync(path.join(home, 'update-transaction.json'), JSON.stringify({ home, phase: 'switched' }), { mode: 0o600 });
   const run = spawnSync(process.execPath, [path.join(root, 'bin/dalan.mjs'), 'service', 'recover', '--home', home, '--quiet'], { encoding: 'utf8' });
   assert.notEqual(run.status, 0);
+});
+
+test('launchd handoff skips the server and exits cleanly on a held journal, but starts it when safe', t => {
+  const home = mk(t), journal = path.join(home, 'update-transaction.json');
+  fs.mkdirSync(path.join(home, 'current', 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(home, 'current', 'src'));
+  fs.symlinkSync(path.join(root, 'bin/dalan.mjs'), path.join(home, 'current/bin/dalan.mjs'));
+  fs.writeFileSync(path.join(home, 'current/src/server.mjs'), 'console.log("fixture server reached")');
+  const plist = servicePlist({ unit: 'dalan-fixture', node: process.execPath, home, port: 8911 });
+  assert.match(plist, /<key>SuccessfulExit<\/key>\s*<false\/>/);
+  const shell = plist.match(/<string>-c<\/string>\s*<string>([^<]*)<\/string>/)[1]
+    .replaceAll('&amp;', '&').replaceAll('&quot;', '"').replaceAll('&gt;', '>').replaceAll('&lt;', '<');
+  const run = () => spawnSync('/bin/sh', ['-c', shell], { encoding: 'utf8' });
+  fs.writeFileSync(journal, '{not json', { mode: 0o600 });
+  for (let i = 0; i < 2; i++) {
+    const result = run();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /recovery is held/);
+  }
+  fs.rmSync(journal);
+  assert.match(run().stdout, /fixture server reached/);
 });
 
 test('update fence: only the release the journal names may start', t => {

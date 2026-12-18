@@ -10,7 +10,8 @@ import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
 import { autoUpdateUnits, UPDATE_TIMEOUT_MINUTES } from './service-auto-update.mjs';
-import { pendingUpdate, keptUpdates, updaterRunning, beginAutomaticRecovery } from './service-update-gate.mjs';
+import { pendingUpdate, keptUpdates, updaterRunning, beginAutomaticRecovery, automaticRecoveryHeld } from './service-update-gate.mjs';
+import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
@@ -64,8 +65,9 @@ function canonicalCatalogs(catalogs) {
 function checkManagedLimitsBeforeSwitch(home) {
   try { loadRedeliveryLimits(defaultPath(home, '.config/dot-bridge/limits.json')); }
   catch (error) {
-    if (/^invalid settlement_capacity: .* is below the minimum/.test(error.message)) {
-      fail(`${error.message} Raise or remove settlement_capacity in limits.json before updating. The running service was not stopped.`);
+    if (error.code === 'invalid_settlement_capacity') {
+      const detail = `${error.message} Raise or remove settlement_capacity in limits.json before updating. The running service was not stopped.`;
+      throw Object.assign(new Error(detail), { updateOutcome: error.code, detail });
     }
     throw error;
   }
@@ -223,7 +225,7 @@ function validateSnapshot(tx) {
   } catch { fail('transaction snapshot is missing or incomplete; refusing to restore service state'); }
   // Legacy inventories did not seal entry contents. Preserve the journal and current state for manual recovery.
   if (marker?.complete === true && marker.version === undefined && marker.entries === undefined) {
-    fail('transaction snapshot integrity is unverified: the legacy inventory did not seal its contents; refusing to restore service state. Preserve the backup and have the owner verify a complete backup before explicit recovery.');
+    fail('transaction snapshot integrity is unverified: the legacy inventory did not seal its contents; refusing to restore service state. Keep the journal and both copies. To inspect the saved database without replacing live data, use `dalan restore SAVED_DB --archive OUT` (OUT must be a new path outside the bridge data folder). Explicit recovery will not restore this snapshot; use a reviewed complete verified backup or repair forward with the live data preserved.');
   }
   if (marker?.complete !== true || marker.version !== 1 || !marker.roots || !Array.isArray(marker.entries) ||
       SNAPSHOT_ROOTS.some(item => typeof marker.roots[item] !== 'boolean')) fail('transaction snapshot integrity manifest is missing or invalid; refusing to restore service state');
@@ -263,10 +265,10 @@ function rewriteUnit(file, current, home) {
   const after = before.split('\n').map(line => /^WorkingDirectory=/.test(line) ? `WorkingDirectory=${current}` : /^ExecStart=/.test(line) ? line.replace(/\/src\/server\.mjs(\s.*)?$/, (m, tail) => `${path.sep}src${path.sep}server.mjs${tail ?? ''}`) : line).join('\n');
   // Preserve the selected package in ExecStart, including its node executable prefix.
   const fixed = after.replaceAll(`${oldRepo}/src/server.mjs`, `${current}/src/server.mjs`);
-  const lines = fixed.split('\n').filter(l => !/^ExecStartPre=.*\sservice recover\s/.test(l));
+  const lines = fixed.split('\n').filter(l => !/^Exec(?:StartPre|Condition)=.*\sservice recover\s/.test(l));
   const i = lines.findIndex(l => /^ExecStart=/.test(l));
   const execLine = lines[i].slice('ExecStart='.length), nodeBin = execLine.slice(0, execLine.indexOf(' '));
-  lines.splice(i + 1, 0, `ExecStartPre=${nodeBin} ${current}/bin/dalan.mjs service recover --home ${home} --quiet`);
+  lines.splice(i + 1, 0, systemdRecoveryCondition(nodeBin, current, home));
   atomic(file, lines.join('\n')); fs.chmodSync(file, st.mode & 0o777); return before;
 }
 // At commit the unit was just rewritten: refresh its fingerprint and start a new operation. A legacy receipt gets its manifest now,
@@ -523,7 +525,7 @@ function restoreFromJournal(home, tx) {
   }
   discardJournal(home, tx);
 }
-// Run at service start (ExecStartPre): finish filesystem recovery without touching systemd.
+// Run at service start (managed pre-start): finish filesystem recovery without touching systemd.
 export function recoverService({ home, automatic = false }) {
   home = resolveHome(home);
   const journalFile = path.join(home, 'update-transaction.json');
@@ -662,7 +664,7 @@ function outOfTime(leftMs, neededMs, after) {
   return Object.assign(new Error(detail), { updateOutcome: 'update_deadline_reached', cutoverOutcome: 'update_deadline_reached', detail });
 }
 // Typed outcomes of an update that stopped before switching. They do not mark the release as failed.
-const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached']);
+const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached', 'invalid_settlement_capacity']);
 async function probeLive(probe, home, receipt) {
   try { return await probe(home, receipt, { timeout: LIVE_PROBE_TIMEOUT_MS }); }
   catch (error) {
@@ -992,7 +994,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
-  'live_service_unresponsive', 'update_deadline_reached', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
+  'live_service_unresponsive', 'update_deadline_reached', 'invalid_settlement_capacity', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
@@ -1034,11 +1036,13 @@ function pendingUpdateStatus(home, receipt) {
   const running = updaterRunning(home);
   const restart = receipt.platform === 'darwin' && typeof process.getuid === 'function'
     ? `launchctl kickstart -k user/${process.getuid()}/${launchdLabels(receipt.unit).service}` : `systemctl --user restart ${receipt.unit}.service`;
+  const held = running === false && automaticRecoveryHeld(home);
   const remedy = running === true ? 'An update is running now; wait for it to finish.'
+    : held ? `Automatic recovery is held and retrying the service will not fix it. Keep the journal and backup. With the service stopped, run \`dalan service recover --home ${home}\` to inspect the refusal or complete recovery after correcting the cause.`
     : pending.phase === 'committed' ? 'The update committed; only its cleanup is left. The next update run or service start removes this record.'
     : pending.phase === 'unreadable' ? `The update record cannot be read, so the bridge holds every call. Stop the service, run \`dalan service recover --home ${home}\` and read the error it prints.`
     : `An update stopped part way and no updater is running${pending.phase === 'switched' ? ', so the bridge refuses every call' : '; after its drain the bridge may refuse new work'}. Restart the service (${restart}); its start runs \`dalan service recover\` first, which finishes or undoes the update.`;
-  return { ...pending, updater_running: running, remedy };
+  return { ...pending, updater_running: running, ...(held ? { recovery_held: true } : {}), remedy };
 }
 function keptRemedy(home, kept) {
   const saved = path.join(kept, 'update-backup', 'snapshot', path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db')));

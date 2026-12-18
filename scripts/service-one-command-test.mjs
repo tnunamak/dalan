@@ -156,7 +156,7 @@ try {
   // ---- plists are well formed and keep the rules of the launchd design ---------------------------------------------------------------
   const plist = servicePlist({ unit: 'dalan-abc', node: '/opt/homebrew/bin/node', home: '/Users/t/svc', port: 8789 });
   assert.match(plist, /<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>/, 'restart after a crash, not after a clean exit');
-  assert.match(plist, /service recover --home \/Users\/t\/svc --quiet &amp;&amp; exec \/opt\/homebrew\/bin\/node \/Users\/t\/svc\/current\/src\/server\.mjs/, 'recovery runs before the server');
+  assert.match(plist, /service recover --home \/Users\/t\/svc --quiet; case \$\? in 0\) exec \/opt\/homebrew\/bin\/node \/Users\/t\/svc\/current\/src\/server\.mjs/, 'recovery runs before the server');
   assert.ok(plist.includes(MARKER) && plist.includes('/Users/t/svc/logs/bridge.err.log'));
   assert.throws(() => servicePlist({ unit: 'x', node: '/opt/h omebrew/node', home: '/Users/t/svc', port: 1 }), /safe absolute path/);
   const update = updatePlist({ unit: 'dalan-abc', node: '/opt/homebrew/bin/node', home: '/Users/t/svc' });
