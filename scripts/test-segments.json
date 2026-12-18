@@ -777,6 +777,7 @@
   "node scripts/publish-refusals-test.mjs",
   "node scripts/publisher-custody-test.mjs",
   "node --test src/w1-exchange-intake.test.mjs",
+  "node --test src/w1-exchange-scope.test.mjs",
   "node --test src/w1-single-job-order.test.mjs",
   "timeout --kill-after=5s 90s nice -n 10 node --test --test-timeout=60000 src/w1-legacy-closed-status.test.mjs",
   "node --test scripts/w2-inbox-dispositions-test.mjs",
