@@ -204,7 +204,7 @@ test('R-135: a database already at schema 88 is copied before this wave rebuilds
   db.exec('PRAGMA user_version=88');
   db.close();
   const upgraded = new Store(file, { allowDefaultHomeMigration: true });
-  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 89);
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 90);
   upgraded.db.close();
   const copies = fs.readdirSync(dir).filter(name => name.endsWith('.bak'));
   assert.equal(copies.length, 1);

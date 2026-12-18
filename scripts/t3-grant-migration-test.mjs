@@ -28,7 +28,7 @@ try {
   store.db.close();
   store=new Store(file);
   const after=snapshot(store.db);
-  assert.equal(after.version,89,'schema 68 must advance through the current migrations to 89');
+  assert.equal(after.version,90,'schema 68 must advance through the current migrations to 90');
   const grant=after.tables.tool_grants[0];
   assert.equal(grant.scope,null);
   assert.deepEqual(after.tables.tool_grants.map(({scope,...row})=>row),before.tables.tool_grants);
