@@ -1,8 +1,24 @@
 // Test-only preload (node --import), set by scripts/test-runner-env.mjs (the shared test environment) for every test process: when src/store.mjs loads,
-// name the consumer of fixture submits (see fixture-consumer.mjs). Nothing else is loaded or changed.
-import { readFileSync } from 'node:fs';
+// name the consumer of fixture submits and isolate Git commands from the invoking worktree.
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
+
+// Tests commonly spawn Git in disposable repositories. An inherited repository
+// override beats their working directory, and a global write must stay disposable.
+for (const key of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_COMMON_DIR','GIT_PREFIX'])
+  delete process.env[key];
+const gitRoot = mkdtempSync(join(tmpdir(), 'dalan-fixture-git-'));
+const gitConfig = join(gitRoot, 'config');
+writeFileSync(gitConfig, '', {mode:0o600});
+Object.assign(process.env, {
+  GIT_CONFIG_GLOBAL:gitConfig, GIT_CONFIG_NOSYSTEM:'1',
+  GIT_AUTHOR_NAME:'Dalan Fixture', GIT_AUTHOR_EMAIL:'dalan-fixture@example.invalid',
+  GIT_COMMITTER_NAME:'Dalan Fixture', GIT_COMMITTER_EMAIL:'dalan-fixture@example.invalid',
+});
+process.once('exit', () => { try { rmSync(gitRoot, {recursive:true,force:true}); } catch {} });
 
 // Any checkout's src/store.mjs: a test may run a copy of the repository (for example one with no git).
 const isStore = url => url.startsWith('file:') && url.endsWith('/src/store.mjs');

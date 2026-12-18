@@ -12,7 +12,9 @@ import { fileURLToPath } from 'node:url';
 import { createLentRuns, createSystemd, runId, TERMINAL, isolationProperties, programDirs, credentialMaskProperties, maskedCredentials, PUBLISHER_CREDENTIAL_ENV, systemdRunInvocation, wrapperArgv } from './lent-run.mjs';
 import { createLentEnvironments } from './lent-env.mjs';
 
-const suffix = `t${process.pid}-${randomUUID().slice(0, 8)}`;
+import { ensureFixtureHostUnitSuffix } from './test-support/fixture-host-unit.mjs';
+
+const suffix = ensureFixtureHostUnitSuffix();
 const systemd = createSystemd({ unitSuffix: suffix });
 const hasSystemd = await systemd.available();
 const skip = hasSystemd ? false : 'no user systemd manager (systemctl --user and /usr/bin/systemd-run are needed)';

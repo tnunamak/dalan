@@ -6,6 +6,10 @@ import { runHostBudget } from '../src/host-budget.mjs';
 import { INTEGRATOR_HOST_BUDGET } from '../src/integrator.mjs';
 import { hostReadiness } from '../src/execution.mjs';
 
+import { ensureFixtureHostUnitSuffix } from '../src/test-support/fixture-host-unit.mjs';
+
+// Before any real check or confined child, put this test run's unit name in the environment.
+ensureFixtureHostUnitSuffix();
 process.env.DALAN_HOST_CHECKS='1';
 const readiness=hostReadiness();
 if(!readiness.ready) {
