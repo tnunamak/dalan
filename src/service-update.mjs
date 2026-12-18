@@ -12,7 +12,7 @@ import { pendingUpdate, keptUpdates, updaterRunning } from './service-update-gat
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
-import { historyState, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
+import { historyState, issuerGeneration, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
 
 // The package this install came from. A fork or renamed package updates itself from its own name.
@@ -627,7 +627,7 @@ function outOfTime(leftMs, neededMs, after) {
   return Object.assign(new Error(detail), { updateOutcome: 'update_deadline_reached', cutoverOutcome: 'update_deadline_reached', detail });
 }
 // Typed outcomes of an update that stopped before switching. They do not mark the release as failed.
-const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached']);
+const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached', 'update_incompatible']);
 async function probeLive(probe, home, receipt) {
   try { return await probe(home, receipt, { timeout: LIVE_PROBE_TIMEOUT_MS }); }
   catch (error) {
@@ -648,9 +648,39 @@ export function cutoverMismatch(live, { schemaTo, issuer, workspace }) {
   if (live.enable_workspace !== !!workspace) return ['candidate_workspace_mismatch', typeof live.enable_workspace === 'boolean' ? `workspace gate ${live.enable_workspace}, expected ${!!workspace}` : `did not report its workspace gate, expected ${!!workspace}`];
   return null;
 }
+function incompatible(reason,detail) {
+  return Object.assign(new Error(`update_incompatible: ${detail} No service cutover was started.`),
+    {code:'update_incompatible',updateOutcome:'update_incompatible',reason,detail});
+}
+
+function requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal,storedIssuer}) {
+  const workspace=!!receipt.enable_workspace,t3=!!receipt.enable_t3;
+  for(const proof of [base,liveAgain,tested]) {
+    if((proof.update_protocol===1||proof.enable_workspace!==undefined)&&proof.enable_workspace!==workspace)
+      throw incompatible('config','A release did not report the configured workspace setting.');
+    if((proof.enable_t3!==undefined||proof===tested&&proof.update_protocol===1)&&proof.enable_t3!==t3)
+      throw incompatible('config','A release did not report the configured T3 setting.');
+  }
+  // The candidate self-check is deliberately in a scratch home with a synthetic issuer.
+  // Only the two old-service readings and its configured signing generation are comparable.
+  const oldIssuer=base.issuer_generation,newReading=liveAgain.issuer_generation;
+  const validIssuer=value=>value===null||typeof value==='string'&&value.length>0;
+  if((base.update_protocol===1&&(!validIssuer(oldIssuer)||!validIssuer(newReading)))||
+    (tested.update_protocol===1&&(typeof tested.issuer_generation!=='string'||!tested.issuer_generation))||
+    oldIssuer!==newReading||(storedIssuer!==null&&storedIssuer!==oldIssuer))
+    throw incompatible('issuer','The running authorization issuer does not match its earlier or configured identity.');
+  const validSchema=value=>Number.isSafeInteger(value)&&value>0;
+  const from=base.schema_version,again=liveAgain.schema_version,to=tested.schema_version;
+  if((base.update_protocol===1&&!validSchema(from))||(tested.update_protocol===1&&!validSchema(to))||from!==again||
+    (rehearsal&&(rehearsal.ok!==true||!validSchema(rehearsal.schema_to)||!Number.isSafeInteger(rehearsal.schema_from)||
+      rehearsal.schema_from<0||rehearsal.schema_from>rehearsal.schema_to||
+      (from!==undefined&&rehearsal.schema_from!==from)||(to!==undefined&&rehearsal.schema_to!==to)))||
+    (!rehearsal&&validSchema(from)&&validSchema(to)&&from!==to))
+    throw incompatible('store','The running, candidate or migrated Store format does not agree with the migration rehearsal.');
+}
 function failedUpdate(error, phase) {
   const outcome = UPDATE_FAILURES.has(error.updateOutcome) || NOT_STARTED.has(error.updateOutcome) ? error.updateOutcome : 'failed';
-  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...((outcome === 'candidate_migration_failed' || KEPT_FORWARD.has(outcome) || NOT_STARTED.has(outcome)) && error.detail ? { message: error.detail } : {}), ...(KEPT_FORWARD.has(outcome) && error.kept ? { kept: error.kept } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
+  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...((outcome === 'candidate_migration_failed' || KEPT_FORWARD.has(outcome) || NOT_STARTED.has(outcome)) && error.detail ? { message: error.detail } : {}), ...(KEPT_FORWARD.has(outcome) && error.kept ? { kept: error.kept } : {}), ...(outcome==='update_incompatible'?{compatibility_reason:error.reason}:{}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
@@ -742,7 +772,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const base = await probeLive(probe, home, receipt), legacy = base.legacy === true;
     const configBeforeCandidate = configurationDigest(home, receipt);
     const tested = await candidateProbe(home, receipt, candidate);
-    if (configurationDigest(home, receipt) !== configBeforeCandidate) fail('service configuration changed during candidate self-check; retry update');
+    if (configurationDigest(home, receipt) !== configBeforeCandidate) throw incompatible('config','Service configuration changed during candidate self-check.');
     if (base.version !== oldVersion || tested.version !== r.version) fail('service probe returned an unexpected package version');
     if (!completeCatalogs(legacy ? tested : base, tested, workers)) fail('candidate self-check failed or worker catalogs are incomplete');
     const changedCatalog = !legacy && !catalogsEqual(base, tested, workers);
@@ -755,12 +785,16 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const digestBeforeRecheck = configurationDigest(home, receipt);
     const liveAgain = await probeLive(probe, home, receipt);
     if (liveAgain.version !== oldVersion || !legacy && !catalogsEqual(base, liveAgain, workers)) fail('live worker catalog changed during update; retry after connector refresh');
-    if (configurationDigest(home, receipt) !== digestBeforeRecheck || digestBeforeRecheck !== configBeforeCandidate) fail('service configuration changed during update; retry after connector refresh');
+    if (configurationDigest(home, receipt) !== digestBeforeRecheck || digestBeforeRecheck !== configBeforeCandidate) throw incompatible('config','Service configuration changed during update.');
     // The candidate migrates a private copy of the live database before anything is switched.
     phase = 'rehearse_migration';
     let rehearsal;
     try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node }) ?? undefined; }
     catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
+    phase = 'verify_compatibility';
+    if(configurationDigest(home,receipt)!==configBeforeCandidate) throw incompatible('config','Service configuration changed during the migration rehearsal.');
+    requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal,
+      storedIssuer:issuerGeneration(defaultPath(home,'.config/dot-bridge'))});
     phase = 'switch';
     // Refuse to begin the switch, with nothing changed, unless the time left covers the drain, the stop and the switch's own reserve.
     const healthWindow = switchHealthWindow(healthTimeoutMs, rehearsal);
@@ -919,14 +953,14 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
-  'live_service_unresponsive', 'update_deadline_reached', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
+  'live_service_unresponsive', 'update_deadline_reached', 'update_incompatible', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
-  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'drain', 'carried_uncertain', 'rollback_receipt', 'kept', 'timestamp',
+  'cleanup_warning', 'error', 'phase', 'message', 'compatibility_reason', 'migration_rehearsal', 'drain', 'carried_uncertain', 'rollback_receipt', 'kept', 'timestamp',
 ];
 
 export function serviceStatus({ home }) {
