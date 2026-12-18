@@ -4,6 +4,10 @@ import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import { Store } from './store.mjs';
 import { grantCredential } from './w4-returning-poll.mjs';
+import { w1Live } from './w1-chooser.mjs';
+
+// The short handback hold is a legacy-order rule: live W1 does not add a credential-specific reservation (see the test below).
+const legacyOrder = { skip: w1Live() && 'the handback hold does not apply under live W1' };
 
 const t0 = Date.parse('2026-12-12T22:00:00Z');
 const done = 'Implemented the parser; its fixtures are still pending.';
@@ -43,7 +47,7 @@ test('a release records only its own substantive progress; empty and worker tele
   assert.equal(f.release(next).handback, 'handback_without_progress');
 });
 
-test('short handback priority is scoped to the preceding subject and credential generation', t => {
+test('short handback priority is scoped to the preceding subject and credential generation', legacyOrder, t => {
   const f = fixture(t);
   f.submit('priority'); f.submit('isolated');
   grantCredential.run('fixture-generation-1', () => {
@@ -62,7 +66,7 @@ test('short handback priority is scoped to the preceding subject and credential 
   grantCredential.run('fixture-generation-2', () => assert.equal(f.recovery(f.claim('isolated', 'subject-1', 'run-2')).handback_note, undefined));
 });
 
-test('a declared short cadence bounds the handback window without reserving an execution lane', t => {
+test('a declared short cadence bounds the handback window without reserving an execution lane', legacyOrder, t => {
   const f = fixture(t);
   f.store.limits.workerHandbackHoldMs = { dot: 120_000 };
   f.submit('declared');
@@ -106,7 +110,7 @@ test('a public blocker cannot replace the last useful note or start a new hold b
   assert.equal(f.recovery(f.claim('body', 'subject-1', 'run-2')).handback_note.summary, done);
 });
 
-test('a held queue candidate does not take the next unrelated subject batch slot', async t => {
+test('a held queue candidate does not take the next unrelated subject batch slot', legacyOrder, async t => {
   const f = fixture(t);
   f.submit('held');
   const first = f.claim('held');

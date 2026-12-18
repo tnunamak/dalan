@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
+import { w1Live } from './w1-chooser.mjs';
 import { LEGACY_PROFILE } from './workers.mjs';
 import { formatStatusSummary } from './status-summary.mjs';
 
@@ -96,7 +97,9 @@ test('an eight-job batch cannot exceed its two open lanes, even with stale advic
   ]);
 });
 
-test('a batch rechecks lane capacity after an asynchronous preparation',async t=>{
+// Live W1 refuses a claim that skips the head of the queue, so a later job cannot be staged to take the lane while the head
+// is prepared; the clamp itself is covered under W1 by the eight-job test above.
+test('a batch rechecks lane capacity after an asynchronous preparation',{skip:w1Live()&&'live W1 refuses a claim ahead of the head'},async t=>{
   const ids=['prepared_lane_fixture','competing_lane_fixture'];
   const {store}=fixture(t,ids,{capacity:8,limits:{leaseMs:3600000,laneCapacity:1}});
   const claim=take(store);
