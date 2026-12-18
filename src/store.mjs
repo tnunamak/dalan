@@ -2575,11 +2575,11 @@ export class Store {
       const receipt=JSON.parse(command.receipt);
       delete receipt.offer_fingerprint; // Private recovery evidence, not part of the submit reply.
       if((previous?.target_id??null)!==targetId||(previousRevision?.prior_id??null)!==priorId||(previousFollow?.prior_id??null)!==followsId||!!receipt.withdraw_prior!==!!revises?.withdraw_prior||!!receipt.require_active_prior!==!!revises?.require_active_prior||command.owner_hash!==ownerHash||!sameIntent(command.intent_digest)) throw new Error('KEY_CONFLICT: command intent changed');
-      return {...receipt,duplicate:true,...this.replayReturnRecord(payload.request_id,wantMode),...(approval?{destination_approval:approval}:{})};
+      return {...receipt,duplicate:true,...this.replayReturnRecord(payload.request_id,wantMode,returnRequest?.route),...(approval?{destination_approval:approval}:{})};
     }
     if(command) throw new Error('EXISTS: command_key required to retry this assignment');
     if ((previous?.target_id??null)!==targetId || (previousRevision?.prior_id??null)!==priorId || (previousFollow?.prior_id??null)!==followsId || (targetWorker!==undefined&&old.target_worker!==targetWorker) || (execution!==null&&old.execution!==execution) || (requiredCapabilities!==null&&old.required_capabilities!==JSON.stringify(requiredCapabilities)) || !sameHash(old.payload_hash) || old.delivery!==deliveryValue || old.environment_id!==(environmentId??'') || old.owner_hash!==ownerHash || !!old.review!==!!review || old.priority!==priority || metaFields.some(k=>old[k]!=null&&m[k]!=null&&canonicalMetaValue(k,old[k])!==canonicalMetaValue(k,m[k]))) throw new Error('request_id conflict');
-    return {request_id:payload.request_id,status:old.status,duplicate:true,...this.replayReturnRecord(payload.request_id,wantMode),...(approval?{destination_approval:approval}:{})};
+    return {request_id:payload.request_id,status:old.status,duplicate:true,...this.replayReturnRecord(payload.request_id,wantMode,returnRequest?.route),...(approval?{destination_approval:approval}:{})};
   }
   // v3 W2.1: the return record is sealed in the admission transaction. A request names a mode only to refuse a different one:
   // a script that names nothing gets the safe default (or, on a replay, the one already sealed). v1 has no receiver_actuated
@@ -2601,8 +2601,12 @@ export class Store {
     return record?{return_record:record}:{};
   }
   // A replay returns the same job and mode and never downgrades it (or upgrades a job that never had one).
-  replayReturnRecord(id,wantMode) {
+  replayReturnRecord(id,wantMode,wantRoute=null) {
     const record=w2ReturnRecord(this.db,id);
+    const sealedRoute=record?.mode==='native_followed'&&wantMode==='native_followed'?this.db.prepare(
+      "SELECT json_extract(admission_seal,'$.delivery.native_route') AS route FROM w2_return_binding WHERE request_id=?").get(id)?.route:null;
+    if(sealedRoute&&sealedRoute!==wantRoute)
+      throw Object.assign(new Error('return_mode_conflict: a replay cannot change the original native following route'),{code:'return_mode_conflict'});
     if(wantMode!==null&&record?.mode!==wantMode)
       throw Object.assign(new Error(`return_mode_conflict: this job's return record is ${record?.mode??'absent'}; a replay cannot change it`),{code:'return_mode_conflict'});
     return record?{return_record:record}:{};
@@ -2888,8 +2892,14 @@ export class Store {
     // The opt-in W2 submit keeps its own declared horizon. protocol-v0 jobs declare their own retention and terminal events.
     // The request relationship validated above is sealed into the record in this same transaction (R-072).
     const returnRelationship=relationship?.relationship_id??null;
-    if(w2Horizon)bindW2Return(this.db,id,w2Horizon,{relationship:returnRelationship});
-    else if(!protocol)bindW2Return(this.db,id,defaultW2Horizon(),{mode:this.returnModeOf(returnRequest)??W2_DEFAULT_RETURN_MODE,explicit:false,relationship:returnRelationship});
+    const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',
+      execution??defaultExecution,requiredCapabilities,destinationRevision,this.legacyFixNames);
+    if(!protocol) {
+      const mode=this.returnModeOf(returnRequest,w2Horizon)??W2_DEFAULT_RETURN_MODE;
+      bindW2Return(this.db,id,w2Horizon??defaultW2Horizon(),{mode,explicit:!!w2Horizon,relationship:returnRelationship,
+        admission:{revision:m.revision,ownerHash,consumer:consumer??UNNAMED_LEGACY,intent,
+          commandKeyDigest:commandKey===null?null:hash(commandKey),nativeRoute:returnRequest?.route??null}});
+    }
     if(action) this.db.prepare('UPDATE assignments SET action=? WHERE request_id=?').run(action,id);
     if(requesterRoute)this.db.prepare('UPDATE assignments SET requester_route=? WHERE request_id=?').run(requesterRoute,id);
     if(typeof parentGeneration==='string')this.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(parentGeneration,id);
@@ -2965,7 +2975,6 @@ export class Store {
     }
     const receipt={request_id:id,status,duplicate:false,...(subagent?{subagent_id:subagent.id}:{}),...(revises?.withdraw_prior?{withdraw_prior:true}:{}),...(revises?.require_active_prior?{require_active_prior:true}:{}),...(protocol?{revision:this.protocolRevision(id)}:{}),...(w2Horizon?{w2_return:{state:'pending',horizon:w2Horizon}}:{}),...this.returnRecordFields(id),...this.destinationFields(id)};
     if(commandKey!==null) {
-      const intent=submitIntentDigest(identity,deliveryValue,environmentId,review,priority,m,targetWorker??'dot',execution??defaultExecution,requiredCapabilities,destinationRevision,this.legacyFixNames);
       const storedReceipt=subagent&&subagentOptions.offerFingerprint?
         {...receipt,offer_fingerprint:subagentOptions.offerFingerprint}:receipt;
       this.db.prepare('INSERT INTO owner_submit_commands(request_id,key_digest,intent_digest,receipt,owner_hash) VALUES(?,?,?,?,?)').run(id,hash(commandKey),intent,JSON.stringify(storedReceipt),ownerHash);
