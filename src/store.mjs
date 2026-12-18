@@ -3281,9 +3281,11 @@ export class Store {
   activeSubscriptions() { return this.db.prepare("SELECT * FROM subscriptions WHERE state='active' AND expires_at>?").all(this.stamp()).filter(sub=>this.subscriptionActive(sub)); }
   // Text of a wake that names the queue head when several items wait: the worker claims oldest first via list_pending.
   queueHeadTitle(eligible,free) { return eligible.length>1?`${eligible.length} assignments queued (${free} free ${free===1?'lane':'lanes'}); claim oldest first via list_pending: ${JSON.parse(eligible[0].payload).brief}`:null; }
-  // Wake for a new submission. When older items that this subscription may act on are queued, the wake names the queue head, not the
-  // new item, so a worker that follows wakes does not take newer work ahead of older work. Who may claim what is unchanged.
+  // An ordinary named route can start one run for the exact assignment named.
+  // New submissions on that route each get their own wake; list_pending still
+  // supplies the worker's claim order. Other routes still name the queue head.
   submitWake(id,sub) {
+    if(this.namedWakeSubscription(sub)&&this.ordinaryRewake(sub,id))return this.queueEvent(id,sub);
     const eligible=this.rewakeCandidates(sub.id);
     if(eligible.length>1&&eligible[0].request_id!==id&&eligible.some(x=>x.request_id===id))
       return this.queueEvent(id,sub,false,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,this.limits.laneCapacity??6)),'submit',eligible[0].request_id);
