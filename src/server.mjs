@@ -108,7 +108,7 @@ import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
 import { createLentRuns } from './lent-run.mjs';
 import { createHostLentStopObserver } from './host-lent-stop-observer.mjs';
-import { attachedReferenceNames, createLentTools } from './lent-tools.mjs';
+import { attachedReferenceNames, createLentTools, noteAttachedClaimTools } from './lent-tools.mjs';
 import { createSavedTools } from './saved-tools.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
@@ -731,7 +731,7 @@ function hasWorkspaceFinishEvidence(requestId) {
     EXISTS(SELECT 1 FROM check_runs WHERE request_id=?) OR
     EXISTS(SELECT 1 FROM artifacts WHERE request_id=?) AS present`).get(requestId,requestId,requestId,requestId).present;
 }
-function withAvailableChecks(response,workerSurface=false,worker='dot',subject=null,workspaceAllowed=null) {
+function withAvailableChecks(response,workerSurface=false,worker='dot',subject=null,workspaceAllowed=null,connectionId=null) {
   response=withoutT3(response);
   const artifacts=store.sealedUploads(response.request_id,{clientIds:workerSurface});
   // origin_claim_id is a claim capability: worker replies never carry it, and the owner surface keeps it.
@@ -746,6 +746,7 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   const execution=response.execution??(hasRepo?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(response.request_id)?.execution:undefined);
   const pinReadiness=response.report?{}:workerCheckReadiness(response.assignment,execution);
   const attached=workerSurface?lentTools.attachedNames(response.request_id):[];
+  if(attached.length) noteAttachedClaimTools(store,response,{worker,subject,connectionId,names:attached});
   const lentRunList=lentTools.runsFor(response.request_id,{masked:workerSurface});
   const lentFields={...(attached.length?{available_tools:attached,tool_guidance:'Discover the attached tools and their classes with list_tools. Use call_tool_read with the current claim_id for snapshots (no idempotency_key). Use call_tool_write for commands; then use run_follow and run_files. A started command keeps going if your turn ends.'}:{}),...(lentRunList.length?{runs:lentRunList}:{})};
   const enriched={...response,...questionGuidance,...pinReadiness,...lentFields,artifacts,checks,...(blocker?{queue_blocker:blocker}:{}),...(checks.some(c=>c.evidence)?{not_identified:NOT_IDENTIFIED}:{})};
@@ -2269,7 +2270,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     const claimed=store.pullQueue.acquire(a.request_id,{worker,subject:principal.subject,connectionId:principal.builtin?(principal.connection_id??''):null,
       claimant:str(a.claimant,'claimant',128),acquisitionId:a.acquisition_id,leaseMs:a.lease_ms,capacity:claimCapacity,preflight,admit:admitPolicyWorker});
     const {free_lanes,queued}=store.laneState(principal.subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
-    return withAvailableChecks(nonterminalOutcome(claimed.request_id,{...claimed,...(claimed.guidance?{guidance:claimed.guidance+checkpointHint(store.isProtocolJob(claimed.request_id))}:{}),free_lanes,queued_after_claim:queued}),true,worker,principal.subject,workspaceAllowed);
+    return withAvailableChecks(nonterminalOutcome(claimed.request_id,{...claimed,...(claimed.guidance?{guidance:claimed.guidance+checkpointHint(store.isProtocolJob(claimed.request_id))}:{}),free_lanes,queued_after_claim:queued}),true,worker,principal.subject,workspaceAllowed,principal.builtin?(principal.connection_id??''):null);
   }
   if(a&&typeof a==='object') {
     if(typeof a.request_id==='string'&&!store.mayAct(worker,a.request_id)) a={...a,request_id:absentId};
@@ -2412,7 +2413,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         return withAvailableChecks({...claimed,...(recovery?.checkpoint||recovery?.predecessor||recovery?.handback_note?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
           heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
           run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
-        }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null,generation:hintGeneration(principal)}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}${checkpointHint(strictJob)}`},true,worker,subject,workspaceAllowed);
+        }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null,generation:hintGeneration(principal)}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}${checkpointHint(strictJob)}`},true,worker,subject,workspaceAllowed,connectionId);
       },{acquisitionId:!batchMode&&!strictJob?a.acquisition_id:null,inspect:()=>claimObservation(a,principal)});
     }
     case 'renew_claim': {
@@ -2440,7 +2441,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const otherConnection=!!row.report&&connectionId!==null&&!store.db.prepare('SELECT 1 FROM claims WHERE request_id=? AND connection_id=?').get(requestId,connectionId);
       const visible=row.report&&!activeGrant?withoutOwnerEvidence(row):row;
       const slot=store.workerSlotFacts(row,worker,subject);
-      return {...withheldFromOtherConnection(publicWorkerGet(withAvailableChecks(visible,true,worker,subject)),otherConnection),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...(activeGrant&&!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+      return {...withheldFromOtherConnection(publicWorkerGet(withAvailableChecks(visible,true,worker,subject,null,connectionId)),otherConnection),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...(activeGrant&&!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
         ...pinnedSourceReply(row,principal,connectionId,a),guidance:(slot.slot_note?`${slot.slot_note} `:'')+store.guidanceFor(worker,row.assignment)+checkpointHint(strictJob||!activeGrant)+questionHint(strictJob||!activeGrant)+(pendingCheck?

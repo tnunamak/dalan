@@ -11,12 +11,17 @@ import { TERMINAL } from './lent-run.mjs';
 export const HOST_LENT_STOP_OBSERVER = 'host-lent-runs';
 // The only handler kind whose effects this observer can see. Any other outside-effect tool keeps the hold.
 export const HOST_STOP_TOOL_KIND = 'command';
-const UNIT_ACTIVE = new Set(['active', 'activating', 'deactivating', 'reloading']);
+const UNIT_STOPPED = new Set(['inactive', 'failed']);
+// These bridge-authored dispositions occur only before a unit was assigned.
+const NEVER_LAUNCHED = new Set(['cancelled_while_queued','cancelled_before_launch','restarted_before_launch',
+  'source_changed','source_unreachable','environment_changed','prepare_failed','launch_failed']);
 
 // A lent run has ended when the run record says so (the existing terminal check of lent-run.mjs) and carries its end time.
 export const runEnded = run => TERMINAL.has(run.state) && !!run.ended_at;
-// The manager's answer for one unit: stopped means a read that succeeded and shows the unit not active (or gone).
-export const unitStopped = shown => !!shown && !(shown.LoadState !== 'not-found' && UNIT_ACTIVE.has(shown.ActiveState));
+// Missing or unknown fields never prove stop. A gone unit also needs the
+// manager's explicit inactive state.
+export const unitStopped = shown => shown?.LoadState === 'loaded' ? UNIT_STOPPED.has(shown.ActiveState)
+  : shown?.LoadState === 'not-found' && shown.ActiveState === 'inactive';
 
 export function createHostLentStopObserver({ store, systemd, log = () => {}, runEnded: ended = runEnded }) {
   const db = store.db;
@@ -30,8 +35,8 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
     WHERE c.request_id=? AND c.claim_id=? AND c.epoch=? AND c.state='active' AND ${heldJob}`).get(hold.request_id, hold.claim_id, hold.epoch);
   // Every host-run record of this epoch. A row with no claim recorded (made before the columns existed) cannot be placed in an
   // epoch, so it counts for every epoch of its job.
-  const epochRuns = claim => hasRuns() ? db.prepare('SELECT * FROM lent_runs WHERE request_id=? AND ((claim_id=? AND claim_epoch=?) OR claim_id IS NULL) ORDER BY created_at, id')
-    .all(claim.request_id, claim.claim_id, claim.epoch) : [];
+  const epochRuns = claim => hasRuns() ? db.prepare('SELECT * FROM lent_runs WHERE request_id=? AND (claim_id=? OR claim_id IS NULL OR claim_epoch IS NULL) ORDER BY created_at, id')
+    .all(claim.request_id, claim.claim_id) : [];
   // W1-22: the tools the epoch was exposed to are the live ones plus the ones the Store marked when it disclosed them (a grant
   // revoked or expired since is still an authority the epoch used). A tool counts as a host command only on evidence: the kind the
   // mark recorded when it marked the tool and the kind it has in the registry now must both be 'command' for every one that exists.
@@ -59,7 +64,12 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
   const provable = (claim, hold, runs, readings) => {
     if (hold.fence_refused?.startsWith('native_protocol_job') || store.isProtocolJob(claim.request_id)) return false;
     if (!onlyHostCommands(claim) || unseenEffects(claim) || hostChecksOpen(claim.request_id)) return false;
-    return runs.every(run => ended(run) && (!run.unit || (readings.has(run.unit) && unitStopped(readings.get(run.unit)))));
+    // The absence of a record (including a restored or aged journal) is
+    // not a nonstart witness. Unattributed legacy rows may be this epoch's
+    // work, but cannot supply affirmative epoch-specific evidence.
+    return runs.length>0 && runs.every(run=>run.worker===claim.worker&&run.claim_id===claim.claim_id&&run.claim_epoch===claim.epoch&&
+      run.state!=='lost' && ended(run) && (run.unit ? readings.has(run.unit)&&unitStopped(readings.get(run.unit))
+        : !run.started_at&&NEVER_LAUNCHED.has(run.cause)));
   };
 
   // One pass over the open holds. The CROSS JOIN fixes the order: the open holds come first (a partial index), then each one's job by key.
@@ -81,14 +91,16 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
         if (!claim || !onlyHostCommands(claim) || unseenEffects(claim)) continue;
         // Read the manager now, after the hold began; the decision below uses only these readings.
         const readings = new Map();
-        for (const run of epochRuns(claim)) if (run.unit && !readings.has(run.unit)) readings.set(run.unit, await systemd.show(run.unit));
+        const observedRuns = epochRuns(claim);
+        for (const run of observedRuns) if (run.unit && !readings.has(run.unit)) readings.set(run.unit, await systemd.show(run.unit));
         const observedAt = store.stamp();
         if (store.transaction(() => {
           const hold = store.stopUnprovedHold(first.request_id, first.claim_id);
           const live = hold && hold.epoch === first.epoch ? currentClaim(hold) : null;
-          if (!live || !(Date.parse(observedAt) > Date.parse(hold.held_at))) return false;
+          if (!live || hold.held_at!==first.held_at || !(Date.parse(observedAt) > Date.parse(hold.held_at))) return false;
           const runs = epochRuns(live);
-          // A run started since the readings were taken has no reading, so it blocks until the next pass.
+          // A changing journal is not proof about the same run set.
+          if (runs.length!==observedRuns.length || runs.some((run,i)=>run.id!==observedRuns[i].id)) return false;
           if (!provable(live, hold, runs, readings)) return false;
           const by = `observer:${HOST_LENT_STOP_OBSERVER}: at ${observedAt}: ${runs.map(run => run.id).join(',') || 'none'}`;
           // Set while the hold is open: a resolved hold is immutable (w1_holds_transition).
