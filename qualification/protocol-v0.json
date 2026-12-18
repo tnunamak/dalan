@@ -2,11 +2,11 @@
   "schema_version": 1,
   "record_kind": "draft_internal_qualification_record_not_wire_protocol",
   "adapter_id": "protocol-v0",
-  "observed_on": "2026-11-15",
+  "observed_on": "2026-12-18",
   "pins": {
-    "dalan_commit": "cf23cceed3ada4ffda321966f616a55b1696e447",
+    "dalan_commit": "efd04f4f1d30ccf077a5799a17e702a2aba2857b",
     "requester_ref": "private admin HTTP",
-    "worker_host_ref": "local OAuth protocol fixture; not a live hosted worker",
+    "worker_host_ref": "bridge-hosted isolated OAuth protocol fixture; not a live hosted worker",
     "protocol": "protocol-v0",
     "sdk": null,
     "catalog_fingerprint": "b6c1b395208ea5bcd789758f4e0ddc848083ac94ed992470689b2054d595fc7c"
@@ -107,7 +107,8 @@
       "observed": "passed",
       "required": false,
       "evidence_refs": [
-        "scripts/question-lifecycle-http-e2e.mjs"
+        "scripts/question-lifecycle-http-e2e.mjs",
+        "Dalan check check_3d21e89c-f37e-4ef1-a6d0-2206d4fc8797 (output SHA-256 feebfa168d6714219cc8c9958ead50d0b1c856445b15300b2502dc66a845a554)"
       ]
     }
   ],
@@ -116,12 +117,15 @@
     "evidence_level": "actual_store_integration",
     "run_refs": [
       "scripts/question-lifecycle-http-e2e.mjs",
-      "scripts/pull-catalog-hash-test.mjs"
+      "scripts/pull-catalog-hash-test.mjs",
+      "Dalan check check_3d21e89c-f37e-4ef1-a6d0-2206d4fc8797 (output SHA-256 feebfa168d6714219cc8c9958ead50d0b1c856445b15300b2502dc66a845a554)"
     ]
   },
   "limits": [
     "No live hosted-worker qualification.",
     "No native session continuity or activation guarantee.",
-    "Sandbox capabilities remain unknown; host execution keeps its separate backend admission."
+    "Sandbox capabilities remain unknown; host execution keeps its separate backend admission.",
+    "The 2026-11-15 observation at cf23cceed3ada4ffda321966f616a55b1696e447 cited the question lifecycle and catalog fixtures but did not bind a run receipt to this fingerprint. It belongs to that earlier pin, not to the current fingerprint. The older 7aa779de reference was cited in review; it is not an observation of this fingerprint.",
+    "Commit bede62298c0fe1e1040857be5bf7cdb97e32e117 introduced the recorded b6c1b395 fingerprint, replacing f9a6456fb0e7ec80bed28b985cab1b4585b645f1ed0111f5338e8cd5737486b5. This source change was not a run observation. The new pinned fixture receipt is the first observation recorded here for b6c1b395."
   ]
 }
