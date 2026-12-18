@@ -245,7 +245,8 @@ test('real gates: policy, installation and incarnation refuse continuation with 
   assert.equal(cont(good).reason,'inbox_only:quiet_hours');
   assert.equal(attn().reason,'inbox_only:quiet_hours','attention honours quiet hours');
   // re-pair fences the unaccepted reservation and keeps a sending one counted as uncertain
-  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',now:WALL}));
+  // a reseal changes only the fields it names (R-166), so clearing quiet hours must say so
+  tx(()=>sealOwnerPolicy(db,{owner:'o',timeZone:'UTC',quiet:[],now:WALL}));
   const sending=cont(good); effects.markSending(sending.effectKey);
   const second=cont(good); assert.equal(second.state,'reserved');
   db.prepare('UPDATE w2_effects SET installation_id=?,incarnation=1 WHERE effect_key IN (?,?,?)').run(pair.installationId,ok.effectKey,sending.effectKey,second.effectKey);
