@@ -325,7 +325,7 @@ function normalizePrerequisites(p, id) {
   if (binaries !== null && (!Array.isArray(binaries) || binaries.some(b => typeof b !== 'string' || !/^[A-Za-z0-9._+-]+$/.test(b)))) throw new Error(`invalid prerequisite binaries ${id}`);
   if (lockfile !== null && lockfile !== true && !(relPath(lockfile))) throw new Error(`invalid prerequisite lockfile ${id}`);
   if (runtime !== null && !(typeof runtime === 'string' && runtimeSpec.test(runtime))) throw new Error(`invalid prerequisite runtime ${id}`);
-  return binaries === null && lockfile === null && runtime === null ? null : { binaries, lockfile, runtime };
+  return binaries === null && lockfile === null && runtime === null ? null : { binaries: binaries === null ? null : [...binaries], lockfile, runtime };
 }
 
 // A declared test path counts as named when argv holds it as a whole element or as a whole word inside one (a `bash -c` script).
@@ -363,11 +363,12 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
   const { install_argv, timeout_ms, output_bytes, prerequisites, host_budget, companion, setup, dependencies, first_party_build } = defaultSpec;
   // The inherited setup and first-party build pass the rule owner checks do (normalizeOwnerCheck): a setup beside the obsolete install command, or
   // one that is not valid, would give a named spec the owner-verification path refuses or one that runs both commands, so there is no named check.
-  let checkedSetup = null, checkedBuild = null;
+  let checkedSetup = null, checkedBuild = null, checkedCompanion = null;
   try {
     if (setup !== undefined && install_argv != null) return null;
     if (setup !== undefined) checkedSetup = normalizeSetup(setup, id);
     if (first_party_build !== undefined) checkedBuild = normalizeFirstPartyBuild(first_party_build);
+    if (companion !== undefined) checkedCompanion = normalizeCompanion(companion);
   } catch { return null; }
   const named = normalizeCheck({
     argv: ['node', target], timeout_ms, output_bytes,
@@ -379,7 +380,7 @@ export function assignmentNamedCheck(assignment, id, defaultSpec) {
   }, id);
   // The owner approved the companion, setup and first-party build for this repository's check; a test the
   // requester names runs under the same approval and in the same prepared environment, verified the same way.
-  return { ...named, ...(companion ? { companion } : {}), ...(checkedSetup ? { setup: checkedSetup } : {}),
+  return { ...named, ...(checkedCompanion ? { companion: checkedCompanion } : {}), ...(checkedSetup ? { setup: checkedSetup } : {}),
     ...(checkedBuild ? { first_party_build: checkedBuild } : {}) };
 }
 
@@ -441,11 +442,11 @@ export function normalizeCheck(check, id = 'default', derived = {}) {
   const prerequisites = normalizePrerequisites(check.prerequisites ?? derived.prerequisites, id);
   const test_paths = (check.test_paths ?? derived.test_paths)?.map(p => p === './...' ? p : p.replace(/^\.\//, '').replace(/\/$/, '')) ?? null;
   return {
-    id, argv: check.argv, install_argv: check.install_argv ?? null, timeout_ms, output_bytes,
+    id, argv: [...check.argv], install_argv: check.install_argv ? [...check.install_argv] : null, timeout_ms, output_bytes,
     dependencies: check.dependencies ?? null,
     ...(check.host_budget === undefined ? {} : { host_budget: parseHostBudget(check.host_budget) }),
     prerequisites, prerequisites_reason: prerequisites ? null : derived.prerequisites_reason || 'not declared',
-    readiness_argv: check.readiness_argv || null,
+    readiness_argv: check.readiness_argv ? [...check.readiness_argv] : null,
     ...(check.no_tests_exit_code === undefined ? {} : { no_tests_exit_code: check.no_tests_exit_code }),
     ...normalizeTestTemplate(check,id),
     test_paths, test_paths_reason: test_paths ? null : derived.test_paths_reason || 'not declared',
