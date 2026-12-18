@@ -6118,7 +6118,10 @@ export class Store {
         let stale=false;
         for(const [cls,id] of [['H',scan.best_h],['L',scan.best_l]]) if(id!==null) {
           const row=one(id);
-          if(row&&selectable(row))best[cls]=row; else stale=true;
+          // An ID can safely requeue at a new tail sequence. It no longer represents a
+          // position in this cohort even when the same worker can still select it.
+          if(row&&row.service_sequence!=null&&row.service_sequence<=scan.high_water&&selectable(row))best[cls]=row;
+          else stale=true;
         }
         if(stale&&!best[first])scan={...scan,cursor:0};
       }
