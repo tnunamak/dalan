@@ -157,22 +157,32 @@ test('restore --yes makes no grants: grant tables equal the copy and the authori
   const copyRows = rows(opened);
   assert.equal(copyRows.tool_grants.length, 1);
   assert.equal(copyRows.relationships.length, 1);
-  // The live database gains a tool and a grant after the copy; going back must not carry it, and must not invent anything.
-  const store = openStore(db);
-  const registry = createToolRegistry({ store, handlers: { echo: { run: async () => null } } });
-  registry.register({ name: 'live_only_tool', description: 'added after the copy', class: 'read', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, handler: { kind: 'echo' } });
-  registry.grant('live_only_tool', 'dot');
-  store.db.close();
-  assert.equal(rows(db).tool_grants.length, 2);
+  // Going back to a copy must not invent a grant: with no record added since the copy, the restore leaves the grant tables equal to it.
   const as = writeAsStore(config), asBefore = sha(as);
   const done = await cli(home, 'restore', copy, '--yes');
   assert.equal(done.status, 0, done.stderr + done.stdout);
   assert.deepEqual(rows(db), copyRows, 'tool_grants, relationships and tool tables are row-identical to the copy');
   assert.equal(sha(as), asBefore, 'as.sqlite is byte-identical');
   assert.deepEqual(sidecars(as), []);
+  // A tool and a grant added after the copy are facts the copy lacks (M-003): going back would discard them, so the restore is
+  // refused as archive-only and changes nothing.
+  const store = openStore(db);
+  const registry = createToolRegistry({ store, handlers: { echo: { run: async () => null } } });
+  registry.register({ name: 'live_only_tool', description: 'added after the copy', class: 'read', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, handler: { kind: 'echo' } });
+  registry.grant('live_only_tool', 'dot');
+  store.db.close();
+  assert.equal(rows(db).tool_grants.length, 2);
+  const liveBefore = sha(db);
+  const refused = await cli(home, 'restore', copy, '--yes');
+  assert.notEqual(refused.status, 0, refused.stdout);
+  assert.match(refused.stderr, /rollback_past_new_commit/);
+  assert.equal(sha(db), liveBefore, 'the live database is untouched');
+  assert.equal(rows(db).tool_grants.length, 2);
+  assert.equal(sha(as), asBefore, 'as.sqlite is byte-identical');
   // Opening the restored database as a bridge adds nothing either.
+  const grantsBefore = rows(db, ['tool_grants', 'relationships']);
   openStore(db).db.close();
-  assert.deepEqual(rows(db, ['tool_grants', 'relationships']), { tool_grants: copyRows.tool_grants, relationships: copyRows.relationships });
+  assert.deepEqual(rows(db, ['tool_grants', 'relationships']), grantsBefore);
 });
 
 test('migrating an old-schema database adds no row to tool_grants or relationships', () => {
