@@ -70,7 +70,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   // The production observer for worker routes: the serving worker release id, the host receipt protocol, and the paired
   // installation's id, incarnation, state and isolation. No paired installation reads 'unknown' (fails closed).
   observeRouteFingerprint=(inst,route)=>productionRouteFingerprint(releaseId())(inst,route),
-  protectedWake=requestId=>jobGrantCarriesOutsideEffect(store,requestId)}) {
+  protectedWake=requestId=>jobGrantCarriesOutsideEffect(store,requestId),checkHarnessAccount=()=>{}}) {
   // `servingReleaseId` is a string or a function returning it, read at each check: the server builds the worker release after this.
   function releaseId() {
     try { const value=typeof servingReleaseId==='function'?servingReleaseId():servingReleaseId; return typeof value==='string'&&value?value:'unknown'; }
@@ -289,6 +289,13 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     let requestId, eventId;
     try { [requestId,eventId]=JSON.parse(effectId); } catch { return {state:'held',reason:'inbox_only:effect_invalid'}; }
     if(typeof claim!=='function'||typeof route!=='string') return {state:'held',reason:'inbox_only:claim_unavailable'};
+    const accountRefusal=()=>{
+      try { checkHarnessAccount({harness,effectId}); return null; }
+      catch(error) { return typed(error.code??'harness_account_unqualified'); }
+    };
+    const accountHeld=accountRefusal();
+    if(accountHeld)return {state:'held',reason:accountHeld};
+
     const target=await inspectSession(sessionId);
     const transcript=target?.state==='active'?target.record?.transcript_path:null;
     const stopGeneration=transcript?readStopGeneration(sessionId,transcript):null;
@@ -320,6 +327,8 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
         if(!switchOn) return {state:'refused',reason:`inbox_only:${AUTO_CONTINUATION_REFUSAL}`};
         if(!enabled(MASTER_ROUTE)) return {state:'refused',reason:'inbox_only:wake_off'};
         if(kind==='blocker'&&!enabled(CLARIFY_ROUTE)) return {state:'refused',reason:'inbox_only:clarify_off'};
+        const accountHeld=accountRefusal();
+        if(accountHeld)return {state:'refused',reason:accountHeld};
         const fresh=installation();
         if(!fresh||fresh.installationId!==l.installation.installationId||fresh.incarnation!==l.installation.incarnation)
           return {state:'refused',reason:'inbox_only:route_unqualified',detail:'other_pairing'};

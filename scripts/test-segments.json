@@ -673,6 +673,7 @@
   "node --test scripts/w2b-question-park-test.mjs",
   "node --test scripts/w2-auto-continuation-test.mjs",
   "node --test scripts/wake-on-result-test.mjs",
+  "node --test scripts/harness-account-exclusions.test.mjs",
   "node --test scripts/wake-on-result-route-test.mjs",
   "node --test scripts/w2-owner-policy-test.mjs",
   "node --test scripts/w2-installation-test.mjs",
