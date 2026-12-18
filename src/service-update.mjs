@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { defaultPath } from './paths.mjs';
-import { rehearseMigration as defaultRehearse, carriedUncertain as defaultCarried, removeStaleRehearsals } from './service-update-rehearsal.mjs';
+import { rehearseMigration as defaultRehearse, rehearsalTimeoutMs, carriedUncertain as defaultCarried, removeStaleRehearsals } from './service-update-rehearsal.mjs';
 import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
@@ -22,8 +22,7 @@ const HEALTH_TIMEOUT_MS = 30_000;
 // migration time the rehearsal measured on a copy: the live disk and a loaded host can be slower than the copy. v3 names no
 // figure; 2 is the smallest margin that covers a live start twice as slow as the rehearsal.
 export const MIGRATION_HEALTH_FACTOR = 2;
-// Amendment 4: the rehearsal's 120 s limit bounds the whole window at 270 s, even if a measured
-// migration reads slightly over 120 s or a seam raises the base window.
+// Amendment 4: the live switch's health window remains capped at 270 s. The offline rehearsal's separate limit can scale with size.
 export const MAX_SWITCH_HEALTH_WINDOW_MS = 270_000;
 export const MAX_REHEARSAL_MIGRATION_MS = 120_000;
 // One post-switch probe attempt may use the remaining window up to this bound: a slow candidate
@@ -606,7 +605,7 @@ function recordResult(file, result, startedAtMs) {
 // while every /status call ran full-history counts; the old 30 s refused the update meant to fix it. v3 names no figure.
 export const LIVE_PROBE_TIMEOUT_MS = 180_000;
 // The daily timer's unit stops the updater at UPDATE_TIMEOUT_MINUTES. Every step at its cap adds up to more than that (release and
-// install 180 s, these two probes 360 s, candidate 30 s, rehearsal 150 s, drain 320 s, stop, reload and restart 90 s, a health window
+// install 180 s, these two probes 360 s, candidate 30 s, a size-scaled rehearsal, drain 320 s, stop, reload and restart 90 s, a health window
 // of up to 270 s, then a rollback) plus two copies of the state with no bound. So the updater keeps its own deadline below the limit
 // and switches only while the time left covers the switch, its health window and a rollback (updateService, phase 'switch').
 // Each systemctl call waits up to 30 s (src/service-update-runtime.mjs controlService).
@@ -653,10 +652,12 @@ function failedUpdate(error, phase) {
   return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...((outcome === 'candidate_migration_failed' || KEPT_FORWARD.has(outcome) || NOT_STARTED.has(outcome)) && error.detail ? { message: error.detail } : {}), ...(KEPT_FORWARD.has(outcome) && error.kept ? { kept: error.kept } : {}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
 }
 
-export async function updateService({ home, check = false, yes = false, retry = false }, seams = {}) {
+export async function updateService({ home, check = false, yes = false, retry = false, rehearsalTimeoutSeconds }, seams = {}) {
   // The stamp this operation started at orders its status write against a newer operation's.
   const now = seams.now ?? Date.now, startedAtMs = now();
   const deadline = startedAtMs + UPDATE_DEADLINE_MS;
+  rehearsalTimeoutMs(0, rehearsalTimeoutSeconds);
+  if (check && rehearsalTimeoutSeconds !== undefined) fail('--check cannot be used with --rehearsal-timeout-seconds');
   if (check && retry) fail('--retry cannot be used with --check');
   home = resolveHome(home);
   const latest = seams.latestRelease ?? defaultLatest, install = seams.installRelease ?? defaultInstall;
@@ -759,7 +760,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     // The candidate migrates a private copy of the live database before anything is switched.
     phase = 'rehearse_migration';
     let rehearsal;
-    try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node }) ?? undefined; }
+    try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node, minimumSeconds: rehearsalTimeoutSeconds, remainingMs: () => deadline - now() }) ?? undefined; }
     catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
     phase = 'switch';
     // Refuse to begin the switch, with nothing changed, unless the time left covers the drain, the stop and the switch's own reserve.
