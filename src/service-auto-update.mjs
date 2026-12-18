@@ -47,7 +47,8 @@ export async function setAutoUpdate({ home, enabled }, seams = {}) {
   if (typeof enabled !== 'boolean') throw new Error('auto-update requires on or off');
   home = path.resolve(home);
   if (fs.realpathSync(home) !== home) throw new Error('service home must not use a symlink');
-  const releaseLock = acquireUpdateLock(home);
+  // `updateLockHeld`: the caller (uninstall) already holds this home's update lock for its whole run; taking it again would find it busy.
+  const releaseLock = seams.updateLockHeld ? () => {} : acquireUpdateLock(home);
   try {
     const config = defaultPath(home, '.config/dot-bridge');
     const receiptFile = path.join(config, 'service-install.json');

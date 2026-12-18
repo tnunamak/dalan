@@ -922,7 +922,7 @@ async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams)
   }
   if (mac) {
     if (receipt.auto_update) {
-      await setAutoUpdate({ home, enabled: false }, { ...seams, env, platform });
+      await setAutoUpdate({ home, enabled: false }, { ...seams, env, platform, updateLockHeld: true });
       removed.push('automatic updates off');
     }
     removed.push(...removeAgents({ unit: receipt.unit, unit_dir: unitDir }, seams.launchd));
