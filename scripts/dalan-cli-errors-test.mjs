@@ -9,6 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
+import { defaultPath } from '../src/paths.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-err-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -28,9 +29,9 @@ fs.writeFileSync(job, JSON.stringify({ schema_version: 1, request_id: 'req_error
 const quote = value => `'${value}'`;
 
 test('a blank operator key is reported before trying the bridge',()=>{
-  const dir=path.join(realHome,'.config','dot-bridge');
+  // The CLI resolves the key through defaultPath, so the test writes where it reads, and removes the folder it made.
+  const file=defaultPath(trial,'.config/dot-bridge/operator.key'), dir=path.dirname(file);
   fs.mkdirSync(dir,{recursive:true,mode:0o700});
-  const file=path.join(dir,'operator.key');
   fs.writeFileSync(file,' \n',{mode:0o600,flag:'wx'});
   try {
     const run=dalan(['grants']);
@@ -38,7 +39,7 @@ test('a blank operator key is reported before trying the bridge',()=>{
     assert.match(run.stderr,/operator key file is empty:/);
     assert.ok(run.stderr.includes(file),run.stderr);
     assert.doesNotMatch(run.stderr,/cannot reach the bridge/);
-  } finally { fs.rmSync(file,{force:true}); }
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
 
 test('a stopped trial bridge is reported as not running, with the command that starts it', () => {

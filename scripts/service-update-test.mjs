@@ -68,7 +68,8 @@ function interruptedSwitch(f, { config = 'present', receiptCommitted = false } =
   const receiptFile = path.join(f.home, '.config', 'dot-bridge', 'service-install.json');
   const oldReceipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   const txDir = path.join(f.home, 'update-backup'), snapshot = path.join(txDir, 'snapshot');
-  fs.mkdirSync(snapshot, { recursive: true }); fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
+  // The updater makes this folder private, and automatic recovery refuses a backup folder that is not.
+  fs.mkdirSync(snapshot, { recursive: true, mode: 0o700 }); fs.chmodSync(txDir, 0o700); fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
   fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': false })));
   if (receiptCommitted) fs.writeFileSync(receiptFile, JSON.stringify({ ...oldReceipt, repo: candidate, version: '0.7.0' }), { mode: 0o600 });
   if (config === 'missing') fs.rmSync(path.join(f.home, '.config'), { recursive: true, force: true });
