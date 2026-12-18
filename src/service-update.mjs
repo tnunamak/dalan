@@ -832,7 +832,18 @@ export async function updateService({ home, check = false, yes = false, retry = 
         if (tx.phase === 'switched') {
           databaseRestored = null; // a restore that throws part way leaves the database in an unknown state, never "not restored"
           try { restoreFiles(home, tx); }
-          catch (restoreError) { restoreNote = `restoring the saved copy failed part way (${String(restoreError.message).slice(0, 200)}); the state of the database is unknown`; throw restoreError; }
+          catch (restoreError) {
+            // The live database became unreadable or newer after the refusal checks above: restoreFiles refuses before
+            // touching anything, so this is the same forward repair as a refusal there, not a failed rollback. The fence
+            // journal was already rewritten to name the old release; name the candidate again before it is kept.
+            if (KEPT_FORWARD.has(restoreError.code)) {
+              databaseRestored = false;
+              try { tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); } catch { /* the kept journal still closes the update */ }
+              try { await control(receipt, 'restart'); } catch { /* the state sentence says whether it runs */ }
+              throw keepForward(home, tx, restoreError, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }));
+            }
+            restoreNote = `restoring the saved copy failed part way (${String(restoreError.message).slice(0, 200)}); the state of the database is unknown`; throw restoreError;
+          }
           databaseRestored = true;
         }
         await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
