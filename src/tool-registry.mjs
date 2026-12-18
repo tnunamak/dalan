@@ -420,6 +420,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
         return { outcome: 'authorization_failed', error: new RegistryError('authorization_failed', 'the claim changed during the read') };
       return { outcome: 'idempotency_conflict', error: new RegistryError('idempotency_conflict', 'the call no longer belongs to the same claim authority') };
     };
+    // A pending row written before M-041 holds only {binding}; the taker may still adopt it when the binding matches (SQL below).
     const mayRetakePending = callClass === 'read' || (impl?.recoverPendingWrite === true && binding !== undefined);
     // Every reservation records the argument digest and schema hash, with or without authorizeReplay,
     // so reusing a key for a different call is a conflict instead of a replay of the first result.
@@ -480,8 +481,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
       const reservation = atomically(() => {
         const authority = latestAuthority();
         if (authority.error) return authority;
-        const taken = mayRetakePending && db.prepare("UPDATE tool_idempotency SET lease_expires_at=?, created_at=?, outcome=? WHERE worker=? AND tool=? AND key=? AND state='pending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?) AND (outcome IS NULL OR outcome=?)")
-          .run(lease, stamp, pending, name, row.name, key, stamp, pending).changes === 1;
+        const taken = mayRetakePending && db.prepare("UPDATE tool_idempotency SET lease_expires_at=?, created_at=?, outcome=? WHERE worker=? AND tool=? AND key=? AND state='pending' AND (lease_expires_at IS NULL OR lease_expires_at <= ?) AND (outcome IS NULL OR outcome=? OR (json_extract(outcome,'$.args_digest') IS NULL AND json_extract(outcome,'$.binding') IS ?))")
+          .run(lease, stamp, pending, name, row.name, key, stamp, pending, binding ?? null).changes === 1;
         if (taken) return {};
         const inserted = db.prepare("INSERT INTO tool_idempotency(worker,tool,key,state,outcome,created_at,lease_expires_at) VALUES(?,?,?,'pending',?,?,?) ON CONFLICT DO NOTHING")
           .run(name, row.name, key, pending, stamp, lease).changes === 1;
