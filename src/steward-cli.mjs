@@ -55,7 +55,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
       const publisher = readPublisherCredential(grantFile);
       if (!publisher) {
         const field = publisherAttestationProblem(grantFile);
-        if (field) throw new Error(`steward: publisher_attestation_invalid: publisher.json fails on ${field}, so no fix commit was built. Fix: correct that field in publisher.json (required: ${PUBLISHER_ATTESTATION_FIELDS.filter(name => name !== 'commit_email').join(', ')})`);
+        if (field) throw Object.assign(new Error(`steward: publisher_attestation_invalid: publisher.json fails on ${field}, so no fix commit was built. Fix: correct that field in publisher.json (required: ${PUBLISHER_ATTESTATION_FIELDS.filter(name => name !== 'commit_email').join(', ')})`), { local_code: 'publisher_attestation_invalid' });
       }
       if (!publisher || !publisher.covers(repo)) throw publisherRefusal(publisher ? 'publisher_credential_scope' : 'publisher_credential_missing', repo);
       const bytes = await deps.downloadBytes(art.artifact_id, headers(got.request_id));
