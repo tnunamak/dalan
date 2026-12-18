@@ -10,6 +10,7 @@ import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {authMessage,authenticateInstallation,generateReceiptKeyPair,ISOLATION,migrateW2Installation,pairInstallation} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
+import {createResumeDestination,promptFor,resultDigest} from '../src/destinations/resume.mjs';
 import {fakeRunner,signed} from './w2-fake-runner.mjs';
 import {DELIVERY_ATTEMPTS,deliverContinuation,hostAccept,markContinuationUsed,migrateW2HostReceipt,noteResumeFetch,readBack,readStopGeneration,
   reconcileAfterRestart,recordReceipt,runnerCommand,talkToRunner} from '../src/w2-host-receipt.mjs';
@@ -315,6 +316,41 @@ test('after a bridge restart, sending is released as not accepted; host_accepted
   assert.equal(w.row(b.effectKey).state,'host_accepted');
   const pending=w.tx(()=>reconcileAfterRestart(w.db,w.effects));
   assert.equal(w.row(a.effectKey).state,'rejected_before_accept'); assert.deepEqual(pending,[b.effectKey]);
+});
+
+test('restart queries an accepted resume whose reply and first readback were lost, never a second turn',async t=>{
+  const w=world(t), runner=fakeRunner(w,{queryStage:'turn_started'});
+  const key=w.keyFor('req1'), home='/fixture/readback-home', item={request_id:'req1',id:'evt1',kind:'t3'};
+  const report={outcome:'completed',summary:'Original fixture',result:'Original inbox result'};
+  const row={request_id:item.request_id,delivery_mode:ROUTE,revision:0,status:'finished',report,environment_id:'fixture-env',target_worker:'dot',
+    parent_generation:JSON.stringify({harness:'claude',session_id:SESSION,bridge_home:home,offered_at:T0})};
+  const original=JSON.stringify(report);
+  const plain=promptFor(item,row), last=plain.lastIndexOf('\n');
+  const prompt=`${plain.slice(0,last)}\nResult digest: sha256:${resultDigest(row)}${plain.slice(last)}`;
+  const restarted=createResumeDestination({store:{db:w.db,get:()=>row},resumeBridgeHome:home,
+    runResume:()=>assert.fail('receipt readback cannot start a session')});
+  const loseResponses={...runner,talk:async(command,args,handle)=>{
+    if(args[0]==='query') return {final:null};
+    await runner.talk(command,args,msg=>msg.op==='receipt'?null:handle(msg));
+    return {final:null};
+  }};
+  assert.equal((await deliver(w,loseResponses,{prompt})).state,'uncertain');
+  assert.equal(runner.calls.ownerTurns,1);
+  assert.deepEqual(w.tx(()=>reconcileAfterRestart(w.db,w.effects)),[key]);
+  assert.equal((await restarted.reconcilePositiveAck(item,row)).state,'ambiguous');
+  const read=await readBack({store:w.store,effects:w.effects,command:{},row:w.row(key),queryId:'restart-fixture-query',
+    talk:runner.talk,now:()=>w.clock.now,wallNow:w.wall});
+  assert.equal(read.ok,true);
+  assert.equal(w.row(key).state,'turn_started');
+  assert.equal((await restarted.reconcilePositiveAck(item,row)).state,'confirmed');
+  report.result='Different result bytes';
+  assert.equal((await restarted.reconcilePositiveAck(item,row)).state,'ambiguous');
+  report.result='Original inbox result';
+  assert.equal(JSON.stringify(report),original);
+  w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:ROUTE,enabled:false,maxUnitCost:1}));
+  assert.equal((await restarted.reconcilePositiveAck(item,row)).state,'ambiguous');
+  assert.equal(runner.calls.ownerTurns,1);
+  assert.deepEqual(w.tx(()=>reconcileAfterRestart(w.db,w.effects)),[]);
 });
 
 test('a same-UID installation continues ordinary work but not protected work', async t => {

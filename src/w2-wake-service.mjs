@@ -397,16 +397,15 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     });
   }
 
-  /** R-070: T3 accepted a start, but the W2 write that records it failed (settleThread returned not ok). The destination keeps its
-   *  durable acceptance acknowledgment and, on its exact replay, calls this to repair only that occurrence: the newest continue
-   *  effect of (request, event) whose body digest is this message's and that is still `sending` becomes `host_accepted`. It sends
-   *  nothing. Any other state (already settled, a different digest, no effect row) changes nothing and is ok. */
-  function settleAcknowledgedThread({requestId,eventId,bodyDigest}) {
+  /** An exact durable T3 ACK repairs transport acceptance, never turn start. No retry or new authority. */
+  function settleAcknowledgedThread({effectKey,requestId,eventId,threadId,revision,bodyDigest}) {
     return tx(()=>{
-      const last=db.prepare("SELECT effect_key,state,body_digest FROM w2_effects WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind='continue' ORDER BY revision DESC LIMIT 1")
-        .get(W2_OWNER,requestId,eventId);
-      if(!last||last.state!=='sending'||last.body_digest!==bodyDigest) return {ok:true,repaired:false};
-      const repaired=effects.transition(last.effect_key,'sending','host_accepted','host_accepted:t3_ack_replay');
+      const route=t3RouteOf(threadId), current=binding(route), row=effects.get(effectKey);
+      if(!row||!current||current.enabled!==1||row.owner_ref!==W2_OWNER||row.action_kind!=='continue'||
+        row.binding_id!==current.binding_id||row.generation!==current.generation||row.request_id!==requestId||
+        row.event_id!==eventId||row.revision!==revision||row.body_digest!==bodyDigest||
+        !['sending','uncertain'].includes(row.state)) return {ok:true,repaired:false};
+      const repaired=effects.transition(effectKey,row.state,'host_accepted','host_accepted:t3_ack_replay');
       return {ok:repaired,repaired};
     });
   }
@@ -417,7 +416,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     const inst=installation();
     for(const key of pending) {
       const row=effects.get(key);
-      if(inst&&row) await readBack({store:{db,transaction:tx},effects,command:command(inst.isolation),row,
+      if(inst&&row&&row.installation_id===inst.installationId&&row.incarnation===inst.incarnation) await readBack({store:{db,transaction:tx},effects,command:command(inst.isolation),row,
         queryId:sha(`${key}:${clock()}`).slice(0,32),talk,now:()=>store.nowMs(),wallNow:clock});
     }
     return pending.length;

@@ -93,6 +93,13 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
   };
   // A usage-break notice is moot once the break ended or none of its requests is still queued.
   const moot=item=>item.kind==='break'&&store.breakNoticeMoot(item);
+  function repairAcceptance(item,row,message,key) {
+    const effectKey=ackLedger?.exactEffect?.(key);
+    if(!effectKey||!STARTS_TURN.includes(item.kind)||!w2Wake?.settleAcknowledgedThread) return {ok:true};
+    try { return w2Wake.settleAcknowledgedThread({effectKey,requestId:row.request_id,eventId:item.id,threadId:row.thread_id,
+      revision:Number.isSafeInteger(row.revision)&&row.revision>=0?row.revision:0,bodyDigest:createHash('sha256').update(message).digest('hex')}); }
+    catch { return {ok:false}; }
+  }
   return {
     name:'t3',
     quietReason:quiet,
@@ -153,12 +160,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                 // durable before T3 is called. A refusal ends this delivery with its typed reason; the result stays in the inbox.
                 let claimed=null;
                 if(ack&&ackLedger.has(ack)) {
-                  // R-070: T3 took this exact message earlier. Repair only that occurrence's W2 receipt if it was left `sending`; send nothing.
-                  let repaired={ok:true};
-                  if(STARTS_TURN.includes(item.kind)&&w2Wake?.settleAcknowledgedThread) {
-                    try { repaired=w2Wake.settleAcknowledgedThread({requestId:final.request_id,eventId:item.id,bodyDigest:createHash('sha256').update(finalMessage).digest('hex')}); }
-                    catch { repaired={ok:false}; }
-                  }
+                  const repaired=repairAcceptance(item,final,finalMessage,ack);
                   if(repaired.ok) { state='delivered'; reason='recovered from durable T3 acceptance acknowledgment'; }
                   else { state='pending'; reason='T3 accepted; W2 receipt repair pending'; }
                 }
@@ -178,7 +180,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                     const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id}:undefined;
                     await callT3(t3.sendArgs(final.thread_id),finalMessage,resultDelivery?{resultDelivery}:undefined);
                     // The acknowledgment is durable first: T3 has the turn, so a W2 write that fails now is repaired on replay, never resent.
-                    if(ack) ackLedger.record(ack);
+                    if(ack) ackLedger.record(ack,undefined,claimed?.effectKey??null);
                     const settled=settle('accepted');
                     if(settled.ok) state='delivered';
                     else if(ack) { state='pending'; reason='T3 accepted; W2 receipt repair pending'; }
@@ -259,13 +261,15 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
       return released;
     },
     async reconcile(item,row) {
+      const local=await this.reconcilePositiveAck(item,row);
+      if(local.state==='confirmed'||local.reason==='T3 accepted; W2 receipt repair pending') return local;
       try { return await reconcileMarker(row.thread_id,row.environment_id,item.id); }
       catch { return {state:'ambiguous',reason:'T3 reconciliation unavailable'}; }
     },
     async reconcilePositiveAck(item,row) {
       const current=store.get(item.request_id);
       // Local proof lookup has no outbound effect, even while sending is paused or muted.
-      if(current.thread_id!==row.thread_id||current.environment_id!==row.environment_id||current.target_worker!==row.target_worker) return {state:'ambiguous',reason:'delivery binding changed'};
+      if(current.thread_id!==row.thread_id||current.environment_id!==row.environment_id||current.target_worker!==row.target_worker||current.revision!==row.revision||current.delivery_mode!==row.delivery_mode||resolved(current,item)) return {state:'ambiguous',reason:'delivery binding changed'};
       if(!row.thread_id||!row.environment_id) return {state:'ambiguous',reason:'stored thread/environment binding unavailable'};
       if(!ackLedger) return {state:'ambiguous',reason:'durable acceptance ledger unavailable'};
       let message;
@@ -275,7 +279,9 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
         throw error;
       }
       const key=ackLedger.key(item.id,message,`t3\0${row.target_worker}\0${row.thread_id}\0${row.environment_id}`);
-      return ackLedger.has(key)?{state:'confirmed'}:{state:'ambiguous',reason:'no durable acceptance acknowledgment; bounded transcript lookup unsupported'};
+      if(!ackLedger.has(key)) return {state:'ambiguous',reason:'no durable acceptance acknowledgment; bounded transcript lookup unsupported'};
+      return repairAcceptance(item,current,message,key).ok?{state:'confirmed'}:
+        {state:'ambiguous',reason:'T3 accepted; W2 receipt repair pending'};
     },
   };
 }

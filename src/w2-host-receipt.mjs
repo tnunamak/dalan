@@ -184,6 +184,8 @@ export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',qu
   if(!row) return {ok:false,reason:'effect_unknown'};
   if(row.installation_id!==payload.installation_id||row.incarnation!==payload.incarnation||row.generation!==payload.generation||
     row.body_digest!==payload.body_digest) return {ok:false,reason:'receipt_effect_mismatch'};
+  const binding=bindingRow(db,row.binding_id);
+  if(!binding||binding.enabled!==1||binding.generation!==row.generation) return {ok:false,reason:'receipt_binding_changed'};
   const receiptId=source==='query'?`q_${queryId}`:payload.receipt_id;
   if(typeof receiptId!=='string'||!/^[A-Za-z0-9_-]{8,64}$/.test(receiptId)) return {ok:false,reason:'receipt_malformed'};
   const inserted=db.prepare(`INSERT OR IGNORE INTO w2_host_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(receiptId,row.effect_key,
@@ -200,7 +202,8 @@ export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',qu
 }
 
 /** v3:358 "a pending reservation whose start never reached the host is released". Run at bridge start: no runner survives the
- *  bridge's stdio, so a `sending` row can no longer be accepted. Returns the host_accepted rows that need a readback. */
+ *  bridge's stdio, so a `sending` row can no longer be accepted. Also return current host-accepted rows whose exact
+ *  observer reply was lost, including an unexpired uncertain row with its acceptance still recorded. */
 export function reconcileAfterRestart(db,effects) { // no time parameter: the transitions stamp from the effects clock
   requireTransaction(db);
   // A T3 thread start (route t3:<thread>) never goes through the runner. Its `sending` call may have reached T3 before the
@@ -210,7 +213,10 @@ export function reconcileAfterRestart(db,effects) { // no time parameter: the tr
     effects.transition(key,'sending','uncertain','uncertain:bridge_restarted');
   const sending=db.prepare(`SELECT effect_key FROM w2_effects WHERE state='sending' AND action_kind='continue' AND ${runnerRoute}`).all();
   for(const {effect_key:key} of sending) effects.transition(key,'sending','rejected_before_accept','rejected_before_accept:bridge_restarted');
-  return db.prepare(`SELECT effect_key FROM w2_effects WHERE state='host_accepted' AND action_kind='continue' AND ${runnerRoute}`).all().map(r=>r.effect_key);
+  return db.prepare(`SELECT effect_key FROM w2_effects WHERE action_kind='continue' AND ${runnerRoute}
+    AND EXISTS(SELECT 1 FROM w2_bindings b WHERE b.binding_id=w2_effects.binding_id AND b.enabled=1 AND b.generation=w2_effects.generation)
+    AND (state='host_accepted' OR (state='uncertain' AND expiry_noted_ms IS NULL AND EXISTS(SELECT 1 FROM w2_host_acceptances a
+      WHERE a.effect_key=w2_effects.effect_key AND a.installation_id=w2_effects.installation_id AND a.incarnation=w2_effects.incarnation)))`).all().map(r=>r.effect_key);
 }
 
 /** The reason a turn becomes used: the owner use receipt (Store.integrated). A read is not use (v3:476). */
@@ -442,10 +448,16 @@ export async function deliverContinuation({store,effects,command,installation,ex
  *  receipt from its signed answer. No answer, or not_observed after an acceptance, leaves the effect uncertain: never resent. */
 export async function readBack({store,effects,command,row,queryId,talk=talkToRunner,now,wallNow}) {
   if(typeof now!=='function'||typeof wallNow!=='function')throw new TypeError('w2_clocks_required');
+  const binding=bindingRow(store.db,row.binding_id);
+  if(!binding||binding.enabled!==1||binding.generation!==row.generation) return {ok:false,reason:'receipt_binding_changed'};
   const {final}=await talk(command,['query','--effect-key',row.effect_key,'--generation',String(row.generation),
     '--body-digest',row.body_digest,'--query-id',queryId],()=>null,{timeoutMs:30000});
   return store.transaction(()=>{
-    const answer=final&&final.payload_b64?recordReceipt(store.db,effects,final,{now:now(),wallNow:wallNow(),source:'query',queryId}):{ok:false,reason:'no_answer'};
+    const payload=decodeSigned(final??{})?.payload;
+    const exact=payload&&payload.effect_key===row.effect_key&&payload.generation===row.generation&&payload.body_digest===row.body_digest&&
+      payload.installation_id===row.installation_id&&payload.incarnation===row.incarnation;
+    const answer=exact?recordReceipt(store.db,effects,final,{now:now(),wallNow:wallNow(),source:'query',queryId}):
+      {ok:false,reason:payload?'receipt_effect_mismatch':'no_answer'};
     if(!answer.ok&&effectRow(store.db,row.effect_key)?.state==='host_accepted')
       effects.transition(row.effect_key,'host_accepted','uncertain',`uncertain:readback_${answer.reason}`);
     return answer;
