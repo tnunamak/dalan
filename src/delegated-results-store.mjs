@@ -220,6 +220,25 @@ export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,dis
   return true;
 }
 
+// W5-47 P2: an owner check that never reports (a host run that hangs, a promise that never settles) would keep a finished
+// job reading as checking, with its result held from every reader, until the next restart. No check of an owner plan runs
+// this long: each check has its own host limit (1200 s by default), so a leg still open after this limit is settled as not
+// run, 'unresolved' and never failed (the worker did nothing wrong), and the result is readable again (build-plan-w5.md:64,
+// TerminalAndDeliveryAreNotBarriers). A late answer from that check finds no open row and changes nothing.
+export const VERIFICATION_OPEN_MAX_MS=3*60*60*1000;
+export function settleOverdueVerifications(db,{nowMs,maxOpenMs=VERIFICATION_OPEN_MAX_MS,at=new Date(nowMs).toISOString()}) {
+  if(!db.isTransaction||!Number.isFinite(nowMs)||!(maxOpenMs>0)) throw new Error('invalid overdue verification settlement');
+  const cutoff=nowMs-maxOpenMs,settled=[];
+  const open=db.prepare(`SELECT request_id,report_id,created_at FROM delegated_result_obligations
+    WHERE kind='verification' AND state='open' ORDER BY created_at`).all();
+  for(const row of open) {
+    const opened=Date.parse(row.created_at);
+    if(!Number.isFinite(opened)||opened>cutoff) continue;
+    if(settleVerificationWithoutRun(db,row.request_id,row.report_id,'verification_timed_out',at,'unresolved')) settled.push(row.request_id);
+  }
+  return settled;
+}
+
 export function readDelegatedResult(db,receipt) {
   const row=db.prepare('SELECT fields FROM delegated_results WHERE report_id=?').get(receipt);
   if(!row) return null;

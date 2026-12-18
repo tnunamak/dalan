@@ -98,7 +98,7 @@ import { admitImplementation } from './check-readiness.mjs';
 import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead } from './host-execution-policy.mjs';
 import { describeHostCheckObservations } from './delegated-result-fields.mjs';
-import { settleVerificationWithoutRun, readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
+import { settleVerificationWithoutRun, settleOverdueVerifications, readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
 import { readW5Admission } from './w5-admission-contribution.mjs';
 import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv } from './projects.mjs';
 import { createLentEnvironments, LentError } from './lent-env.mjs';
@@ -1363,6 +1363,14 @@ store.onSystemTerminal=(requestId,receiptId,reason='lease_expired_repeatedly')=>
     deliverSettledResult(requestId);
   } catch(error) { log({kind:'lease_expired_repeatedly_followup_failed',request_id:requestId,reason:error.message}); }
 };
+// W5-47 P2: an owner check that never reports would hold a finished job's result for good. Settle a check open past the
+// limit as not run and send the result on, as above. The checkout is left to the check's own follow-up, which may still hold it.
+setInterval(()=>{
+  try {
+    const overdue=store.transaction(()=>settleOverdueVerifications(store.db,{nowMs:store.nowMs(),at:store.stamp()}));
+    for(const requestId of overdue) { log({kind:'verification_timed_out',request_id:requestId}); deliverSettledResult(requestId); }
+  } catch(error) { log({kind:'verification_timeout_sweep_failed',reason:error.message}); }
+},5000).unref();
 // Wake on result: a finished job resumes the Claude Code session that asked for it, once its process has exited. The start goes
 // through the paired installation (src/w2-wake-service.mjs), which runs `dalan resume-run` after the Store accepts it; the
 // owner's switch, policy and installation are read from the Store on every check, and caps and permits are the W2 ledger's.
