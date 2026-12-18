@@ -8,6 +8,7 @@ const facts = new Map(Object.entries({
   missing_scope:['admission','The job needs an explicit repository scope.','Add the permitted repository-relative files or directories to scope_paths.'],
   missing_inputs:['admission','Repository scope has no pinned input.','Add the permitted repository and exact base revision, or remove the repository scope.'],
   pinned_source_unavailable:['admission','The exact pinned revision is unavailable to this worker.','No job was created. Pin a base_sha that exists in the repository and is available to the approved worker. Do not substitute another revision.'],
+  invalid_acceptance_checks:['admission','required_acceptance_checks must be a list of named owner check IDs.','Remove required_acceptance_checks or use only check IDs listed in the repository owner\'s verification_plan.acceptance_checks. Put free-text acceptance wishes in the brief.'],
   invalid_field:['admission','An assignment field has the wrong type.','Use the documented field type and revalidate the assignment.'],
   invalid_schema:['admission','The submission has invalid fields.','Correct the assignment fields and validate the same intended work before offering it again.'],
   invalid_path:['admission','A scope path is not repository-relative.','Use explicit repository-relative file or directory paths.'],
@@ -219,6 +220,14 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     return {code:'owner_request_refused',cause_code:item.code,verdict:'clarify',field:'inputs',
       request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }
+  // The bridge has one fixed public reason for malformed check IDs. Keep its
+  // code and exact wording without echoing arbitrary text from a backend.
+  if(action==='submit'&&error?.kind==='http'&&[400,422].includes(error.http_status)&&
+      error.request_certainty==='declined'&&advice.some(item=>item.code==='invalid_acceptance_checks')) {
+    const item=adviceFor('invalid_acceptance_checks');
+    return {code:item.code,cause_code:item.code,verdict:error.verdict,field:'required_acceptance_checks',
+      request_certainty:'declined',error:item.cause,requester_advice:[item]};
+  }
   if(advice.length) {
     const definite=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty!=='unconfirmed';
     const uncertain=mutationSent&&!definite;
@@ -240,7 +249,9 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
       return {code:'owner_request_refused',cause_code:item.code,request_certainty:'declined',
         error:item.cause,requester_advice:[item]};
     }
-    const item=adviceFor('owner_request_refused');
+    const generic=adviceFor('owner_request_refused');
+    const item=action==='submit'?{...generic,cause:'The bridge declined this offer without a supported reason.',
+      fix:'No job was created. Check the offer against the tool schema or ask the bridge operator for the refusal detail.'}:generic;
     return {code:item.code,cause_code:item.code,request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }
   const code=mutationSent||error?.kind!=='http'?'owner_result_unconfirmed':'owner_request_refused';
