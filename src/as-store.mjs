@@ -37,10 +37,13 @@ export function openAsValue(key, value, context) {
   } catch { throw new Error('as: encrypted storage is damaged or its key is invalid'); }
 }
 export class AsStore {
-  constructor(file, { now = Date.now, limits = { registrations: 5, interactions: 5 } } = {}) {
+  constructor(file, { now = Date.now, limits = { registrations: 5, interactions: 5 }, managedOwner = null, privateInviteRecipient = null, verifyPrivateDelivery = null } = {}) {
     this.now = now;
     this.file = file;
     this.limits = limits;
+    this.managedOwner=managedOwner;
+    this.privateInviteRecipient=privateInviteRecipient;
+    this.verifyPrivateDelivery=verifyPrivateDelivery;
     this.admission = new AsyncLocalStorage();
     this.refreshExchange = new AsyncLocalStorage();
     // Create the file with mode 0600 before SQLite sees it; WAL and shared-memory files copy the mode of the main file.
@@ -72,6 +75,7 @@ export class AsStore {
         expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','approving','approved','done','failed')),
         grant_id TEXT, connection_id TEXT);
       CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY CHECK(id=1), worker TEXT NOT NULL, opened_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS w6_private_invite_uses(invite TEXT PRIMARY KEY, receipt TEXT NOT NULL UNIQUE, used_at INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS worker_generations(worker TEXT PRIMARY KEY, generation INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS attempt_log(kind TEXT NOT NULL, worker TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS attempt_log_at ON attempt_log(kind,at);
@@ -82,6 +86,7 @@ export class AsStore {
     const pairingColumns = this.db.prepare('PRAGMA table_info(pairings)').all().map(c => c.name);
     if (!pairingColumns.includes('worker_generation')) this.db.exec('ALTER TABLE pairings ADD COLUMN worker_generation INTEGER');
     if (!pairingColumns.includes('plan_digest')) this.db.exec('ALTER TABLE pairings ADD COLUMN plan_digest TEXT');
+    if (!pairingColumns.includes('private_invite_receipt')) this.db.exec('ALTER TABLE pairings ADD COLUMN private_invite_receipt TEXT');
     const headColumns = this.db.prepare('PRAGMA table_info(refresh_heads)').all().map(c => c.name);
     if (!headColumns.includes('prev_id')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN prev_id TEXT');
     if (!headColumns.includes('rotated_at')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN rotated_at INTEGER');
@@ -502,6 +507,7 @@ export class AsStore {
       const row = this.db.prepare("SELECT rowid AS rid, * FROM pairings WHERE code=? AND state='pending' AND expires_at>?").get(code, now);
       if (!row) return false;
       this.#assertPlan(row, plan);
+      const privateUse=this.#privateInvite(row);
       if (!isLoopbackCallback(new URL(row.redirect_uri))) {
         // Only a newer web pairing at the SAME redirect origin displaces this one. A client at another origin cannot starve it.
         const origin = new URL(row.redirect_uri).origin;
@@ -509,7 +515,7 @@ export class AsStore {
           .all(now, row.worker, row.rid, row.created_at, row.created_at, row.rid);
         if (newer.some(p => !isLoopbackCallback(new URL(p.redirect_uri)) && new URL(p.redirect_uri).origin === origin)) return false;
       }
-      return this.db.prepare("UPDATE pairings SET state='approving' WHERE code=? AND state='pending'").run(code).changes === 1;
+      return this.db.prepare("UPDATE pairings SET state='approving',private_invite_receipt=? WHERE code=? AND state='pending'").run(privateUse?.receipt??null,code).changes === 1;
     });
   }
   // The approval is consumed only against the facts it was shown. A pairing from an older generation of its worker, or a
@@ -521,8 +527,27 @@ export class AsStore {
     const digest = plan.digestOf(this.#resource(row), window); // the digest binds the opened resource the owner was shown
     if (digest === null || digest !== plan.expected) throw changed();
   }
+  // This verifier is an installed local authority adapter, not browser data. The managed route has
+  // no private delivery adapter yet and therefore never treats a callback URL or a code as proof.
+  #privateInvite(row) {
+    if(this.managedOwner===null)return null;
+    const refused=()=>Object.assign(new Error('New managed pairing requires verified private invitation delivery to the exact worker operator.'),{code:'private_invitation_unverified'});
+    const window=this.window(), now=this.now();
+    if(!window||window.worker!==row.worker||!window.generation||!(now>=window.opened_at&&now<row.expires_at)
+        ||typeof this.privateInviteRecipient!=='function'||typeof this.verifyPrivateDelivery!=='function')throw refused();
+    const recipient=this.privateInviteRecipient(row.worker);
+    if(typeof recipient!=='string'||!recipient)throw refused();
+    const expected=Object.freeze({invite:window.generation,issuer:this.managedOwner,role:'worker_operator',recipient,
+      worker:row.worker,workerGeneration:row.worker_generation,pairing:row.uid,client:row.client_id,expiresAt:row.expires_at});
+    const receipt=this.verifyPrivateDelivery(expected);
+    if(!receipt||!Object.entries(expected).every(([k,v])=>receipt[k]===v)||!Number.isSafeInteger(receipt.deliveredAt)
+        ||receipt.deliveredAt<window.opened_at||receipt.deliveredAt>now
+        ||typeof receipt.id!=='string'||!/^[a-zA-Z0-9_-]{16,128}$/.test(receipt.id)
+        ||this.db.prepare('SELECT 1 FROM w6_private_invite_uses WHERE invite=? OR receipt=?').get(expected.invite,receipt.id))throw refused();
+    return { invite:expected.invite, receipt:receipt.id };
+  }
   failPairing(code) { this.db.prepare("UPDATE pairings SET state='failed' WHERE code=? AND state='approving'").run(code); }
-  releasePairing(code) { this.db.prepare("UPDATE pairings SET state='pending' WHERE code=? AND state='approving'").run(code); }
+  releasePairing(code) { this.db.prepare("UPDATE pairings SET state='pending',private_invite_receipt=NULL WHERE code=? AND state='approving'").run(code); }
   // One transaction: the pairing becomes approved, the connection row appears, and (with replace) the old connection ends.
   commitApproval({ code, worker, grantId, snapshot, replace, plan }) {
     return this.tx(() => {
@@ -531,6 +556,10 @@ export class AsStore {
       if (!reserved) throw new Error('pairing is no longer being approved');
       if (!Number.isFinite(reserved.expires_at) || reserved.expires_at <= now) throw new Error('pairing approval expired');
       this.#assertPlan(reserved, plan);
+      const privateUse=this.#privateInvite(reserved);
+      if(privateUse&&(privateUse.receipt!==reserved.private_invite_receipt||worker!==reserved.worker||snapshot.uid!==reserved.uid||snapshot.client_id!==reserved.client_id
+        ||snapshot.redirect_uri!==reserved.redirect_uri||snapshot.scopes!==reserved.scopes||snapshot.resource!==this.#resource(reserved).resource))
+        throw Object.assign(new Error('The private invitation pairing changed.'),{code:'private_invitation_unverified'});
       // Removal and approval serialize here, so a delayed approval cannot recreate a connection after client removal.
       if (!this.db.prepare("SELECT 1 FROM oidc WHERE model='Client' AND id=?").get(snapshot.client_id)) throw new Error('client was removed');
       let replaced = null;
@@ -546,6 +575,7 @@ export class AsStore {
         .run(connectionId, worker, grantId, snapshot.client_id, snapshot.redirect_uri, this.#seal(snapshot.resource, `connections:${connectionId}`), snapshot.scopes, now);
       const done = this.db.prepare("UPDATE pairings SET state='approved',grant_id=?,connection_id=?,plan_digest=? WHERE code=? AND state='approving'").run(grantId, connectionId, plan.expected, code);
       if (done.changes !== 1) throw new Error('pairing is no longer being approved');
+      if(privateUse)this.db.prepare('INSERT INTO w6_private_invite_uses VALUES(?,?,?)').run(privateUse.invite,privateUse.receipt,now);
       return { connection_id: connectionId, replaced };
     });
   }

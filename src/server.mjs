@@ -119,6 +119,7 @@ import { createLoopbackProbe } from './loopback-probe.mjs';
 import { logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
+import { bindManagedServiceOwner, readManagedInstallReceipt, readServiceOperatorKey } from './service-home-binding.mjs';
 import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
@@ -211,9 +212,16 @@ fs.chmodSync(envPath, 0o600);
 const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(envPath, 'utf8'))?.[1];
 if (!secret || !/^[a-f0-9]{64}$/.test(secret)) throw new Error('invalid BRIDGE_PATH_SECRET');
 const operatorFile=path.join(configDir,'operator.key');
-if (!fs.existsSync(operatorFile)) fs.writeFileSync(operatorFile,randomBytes(32).toString('hex')+'\n',{mode:0o600,flag:'wx'});
-fs.chmodSync(operatorFile,0o600);
-const operatorKey=fs.readFileSync(operatorFile,'utf8').trim();
+const managedInstall=readManagedInstallReceipt(configDir,dataDir);
+let operatorKey,managedOwner=null;
+if(managedInstall) {
+  operatorKey=readServiceOperatorKey(configDir,{create:managedInstall.install_owner_sha256===undefined});
+  managedOwner=bindManagedServiceOwner(home,configDir,dataDir,operatorKey,managedInstall);
+} else {
+  if (!fs.existsSync(operatorFile)) fs.writeFileSync(operatorFile,randomBytes(32).toString('hex')+'\n',{mode:0o600,flag:'wx'});
+  fs.chmodSync(operatorFile,0o600);
+  operatorKey=fs.readFileSync(operatorFile,'utf8').trim();
+}
 // The path secret and operator key are credentials this process holds: every sink masks them by value.
 registerSecret(secret);registerSecret(operatorKey);
 const externalOauth=builtinMode?null:authConfig();
@@ -657,7 +665,7 @@ if(builtinMode) {
   const { createAs } = await import('./as.mjs');
   const testHttp=process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1';
   const mcpUrl=oauth.OAUTH_AUDIENCE;
-  as=createAs({owner:asOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],
+  as=createAs({owner:asOwner,managedOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],
     workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,log,t3Tools:t3ToolsEnabled,
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`),
     clockState:()=>store.settlement.readClock()});
