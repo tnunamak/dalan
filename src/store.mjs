@@ -6242,7 +6242,9 @@ export class Store {
   // assignmentsOnly: every queued assignment in listing order, with no resume offers or inbox messages and no 50-entry cap. The
   // plain listing puts pending messages ahead of the queue and cuts at 50, so with 50 messages waiting it holds no assignment;
   // a reader that needs the queue's order (the pass-over count) must not read that page.
-  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null,generation=undefined,assignmentsOnly=false}={}) {
+  // withMessages:false: the plain page as it is with an empty inbox (resume offers and the 50-entry cut kept, no messages), for a reader
+  // that counts or suggests jobs and must not have its answer changed by how many messages are waiting. list_pending keeps the default.
+  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null,generation=undefined,assignmentsOnly=false,withMessages=true}={}) {
     const blocked=this.destinationBlockRecheck();
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
@@ -6286,7 +6288,7 @@ export class Store {
     // M-492: with W1 live, offer only what the chooser grants when claimed in listing order (w1OfferRefused).
     const offer=handoff=>{ const refused=this.w1OfferRefused(displayed,worker,{handoff},blocked); return displayed.filter(item=>!refused.has(item.request_id)); };
     if(assignmentsOnly) return offer(false);
-    const messages=this.listMessages(worker).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
+    const messages=(withMessages?this.listMessages(worker):[]).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
     const resumes=this.returningPoll.scan(this.idleClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
       !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
@@ -6843,7 +6845,7 @@ export class Store {
   // count never invites a claim that capacity_full would refuse.
   laneState(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity) {
     const max=this.workerMaxClaims(worker);
-    const ready=this.listPending(worker).filter(x=>x.kind==='assignment'&&!x.resume&&!x.blocked);
+    const ready=this.listPending(worker,{withMessages:false}).filter(x=>x.kind==='assignment'&&!x.resume&&!x.blocked);
     const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
     const reserved_request_id=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
     return {...(max===null?{}:{worker_max_claims:max}),free_lanes,queued:ready.length,...(reserved_request_id?{reserved_request_id}:{})};

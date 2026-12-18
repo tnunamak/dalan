@@ -95,3 +95,15 @@ test('a worker with a full inbox still gets an admission reservation for a waiti
   assert.deepEqual(reservations(),['waiting-caller'],'the lane is held for the job, as it is with an empty inbox');
 });
 
+test('lane hints count the queue and name the reserved job when the inbox fills the first page',t=>{
+  const {store,submit,fill,subject}=laneFixture(t);
+  submit('held',true);
+  submit('next-1');
+  submit('next-2');
+  const empty=store.laneState(subject,worker,8,1);
+  assert.equal(empty.queued,3);
+  assert.equal(empty.reserved_request_id,'held');
+  fill();
+  assert.deepEqual(store.laneState(subject,worker,8,1),empty,'sixty inbox messages change nothing the lane hints say');
+});
+
