@@ -156,3 +156,21 @@ test('an owner result notice keeps the reconciliation text', () => {
   assert.match(noticeTerminalReason('blocker'), /positive reconciliation/);
   assert.doesNotMatch(noticeTerminalReason('event'), /reconcil/i);
 });
+
+test('a page of earlier held requeues cannot hide a later eligible assignment',t=>{
+  w1(t,false);
+  const f=fixture(t);
+  for(let i=0;i<51;i++) {
+    const id='held-'+i;
+    f.submit(id);
+    f.claim(id);
+    f.store.db.prepare("UPDATE claims SET state='abandoned',abandoned_at=?,abandon_reason='fixture run ended' WHERE request_id=?").run(f.store.stamp(),id);
+    f.store.db.prepare("UPDATE assignments SET status='queued' WHERE request_id=?").run(id);
+    f.unknownNotice('result-held-'+i,id,'t3');
+  }
+  f.submit('behind-all-holds');
+  for(const mode of [{},{batch:true},{batchReadyLimit:1}]) {
+     assert.equal(f.store.listPending('dot',mode).find(item=>item.kind==='assignment'&&!item.blocked)?.request_id,'behind-all-holds');
+  }
+  assert.equal(f.code(()=>f.claim('behind-all-holds')),'granted');
+});

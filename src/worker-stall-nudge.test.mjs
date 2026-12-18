@@ -66,48 +66,42 @@ test('list_pending shows claimable jobs ahead of a crowded inbox',t=>{
   assert.equal(page.slice(3).every(x=>x.kind==='message'),true,'the inbox follows the jobs');
 });
 
-test('status names a worker stalled after 30 minutes without a claim, with the reason and since-when',t=>{
+test('old claimable work is not a confirmed stall without continuous evidence',t=>{
   const {store,submit,stall,advance}=fixture(t);
   submit('waiting-job');
-  assert.equal(stall().state,'ok','fixture: a fresh job is not a stall');
-  advance(29*MIN);
-  assert.equal(stall().state,'ok','under the 30-minute default');
-  advance(2*MIN);
-  const s=stall();
-  assert.equal(s.state,'stalled');
-  assert.equal(s.reason,'no_claims');
-  assert.equal(s.since,new Date(T0).toISOString(),'since the job became claimable');
-  assert.equal(s.stalled_for_ms,31*MIN);
-  assert.equal(s.threshold_ms,30*MIN);
-  assert.equal(s.claimable_queued,1);
+  assert.equal(stall().state,'ok');
+  advance(31*MIN);
+  assert.equal(stall().state,'unknown');
+  assert.equal(stall().reason,'insufficient_continuous_observation');
+  assert.equal(stall().claimable_queued,1);
   const text=formatStatusSummary(store.status(),{home:'/fixture',now:T0+31*MIN});
-  assert.match(text,new RegExp(`Worker ${worker}: .*stalled 31 min, no claims, since 2026-12-15T15:00:00\\.000Z`),'the plain status line says it');
+  assert.match(text,/stall evidence unknown/);
 });
 
-test('a worker that polls with free lanes and passes over claimable jobs is stalled for that reason',t=>{
-  const {store,submit,stall,advance}=fixture(t);
-  submit('passed-over');
-  advance(20*MIN);
-  const listed=store.listPending(worker);
-  store.recordListed(listed,store.laneState(subject,worker,8,8).free_lanes,worker,true);
-  store.recordWorkerCall(subject,'list_pending',worker);
-  advance(15*MIN);
-  const s=stall();
+const facts={eligible:{count:1,oldest:new Date(T0).toISOString()},freeLanes:5,now:T0+40*MIN,thresholdMs:30*MIN};
+test('a stall starts no earlier than the continuous evidence and stops at the last observed sample',()=>{
+  const coverage={state:'starved',start_ms:T0+5*MIN,end_ms:facts.now-2_000};
+  const s=Store.workerStall({...facts,coverage,lastPollAt:new Date(T0+15*MIN).toISOString()});
   assert.equal(s.state,'stalled');
   assert.equal(s.reason,'polls_with_free_lanes_without_claiming');
-  assert.ok(s.last_list_pending_at,'the poll it made is shown');
+  assert.equal(s.since,new Date(T0+5*MIN).toISOString());
+  assert.equal(s.stalled_for_ms,35*MIN-2_000);
+  assert.equal(Store.workerStall({...facts,coverage,lastClaimAt:new Date(T0+20*MIN).toISOString()}).state,'ok');
+  for(const outdated of [{...coverage,end_ms:facts.now-11_000},{...coverage,state:'not_starved'},
+      {...coverage,start_ms:facts.now-2_000},{...coverage,end_ms:facts.now+1}])
+    assert.equal(Store.workerStall({...facts,coverage:outdated}).state,'unknown');
+  assert.equal(Store.workerStall({...facts,coverage,freeLanes:null}).state,'unknown');
 });
 
-test('a recent claim clears the stall even with more work queued',t=>{
-  const {store,submit,stall,advance}=fixture(t);
-  submit('first');
-  submit('second');
-  advance(40*MIN);
-  assert.equal(stall().state,'stalled');
-  store.claim('first','dot',subject,8);
-  assert.equal(stall().state,'ok','since moves to the latest claim');
-  advance(31*MIN);
-  assert.equal(stall().state,'stalled','until that claim is older than the threshold too');
+test('a dropped authenticated poll counts as a call but not a completed poll',t=>{
+  const {store,advance}=fixture(t);
+  store.recordWorkerCall(subject,'list_pending',worker,{completedPoll:false});
+  const get=()=>store.db.prepare('SELECT last_call_at,last_list_pending_at FROM worker_activity WHERE worker=? AND subject=?').get(worker,subject);
+  assert.equal(get().last_call_at,new Date(T0).toISOString());
+  assert.equal(get().last_list_pending_at,null);
+  advance(MIN);
+  store.recordCompletedPoll(subject,worker);
+  assert.equal(get().last_list_pending_at,new Date(T0+MIN).toISOString());
 });
 
 test('the stall threshold is configurable',t=>{
@@ -117,10 +111,10 @@ test('the stall threshold is configurable',t=>{
   const {submit,stall,advance}=fixture(t);
   submit('soon');
   advance(6*MIN);
-  assert.equal(stall().state,'stalled','DALAN_WORKER_STALL_MINUTES=5');
+  assert.equal(stall().state,'unknown');
   assert.equal(stall().threshold_ms,5*MIN);
   const limited=fixture(t,{workerStallMs:HOUR});
   limited.submit('later');
   limited.advance(40*MIN);
-  assert.equal(limited.stall().state,'ok','limits.workerStallMs takes precedence');
+  assert.equal(limited.stall().state,'ok');
 });

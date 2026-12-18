@@ -1663,7 +1663,7 @@ const nap=(ms,signal)=>new Promise(resolve=>{
 const handoffsInFlight=new Map();
 // R-33: when a finish's handoff waited for work and found none, the worker's next list_pending on that connection does not
 // wait again. R-33c: only for a worker with pending_wait, and the mark lapses after HANDOFF_SKIP_WINDOW_MS.
-const HANDOFF_SKIP_WINDOW_MS=60000, handoffSkips=handoffSkipMarks({windowMs:HANDOFF_SKIP_WINDOW_MS});
+const HANDOFF_SKIP_WINDOW_MS=60000, handoffSkips=handoffSkipMarks({windowMs:HANDOFF_SKIP_WINDOW_MS,now:()=>performance.now()});
 const pendingWaitKey=principal=>JSON.stringify([principal.worker,principal.subject,principal.builtin?(principal.connection_id??''):null]);
 async function handOffNextJob(args) {
   const key=`${args.principal.worker}\0${args.principal.subject}\0${args.claimId}`;
@@ -1685,8 +1685,8 @@ async function handOffNextJob(args) {
 // store change or PENDING_WAIT_RESCAN_MS. A worker holds at most PENDING_WAITERS_PER_WORKER waits; more answer waited_ms 0.
 const pendingWaitsInFlight=new Map();
 const PENDING_WAIT_RESCAN_MS=5000, PENDING_WAITERS_PER_WORKER=4;
-const pendingGate=pendingWaitGate({scan:worker=>store.signalPendingCount(worker)>0||store.hasWakeFor(worker),stamp:()=>store.changeStamp(),
-  rescanMs:PENDING_WAIT_RESCAN_MS,maxWaiters:PENDING_WAITERS_PER_WORKER});
+const pendingGate=pendingWaitGate({scan:worker=>store.signalPendingCount(worker)>0,stamp:()=>store.changeStamp(),
+  rescanMs:PENDING_WAIT_RESCAN_MS,maxWaiters:PENDING_WAITERS_PER_WORKER,now:()=>performance.now()});
 const emptyWaitGuidance='Nothing arrived during the wait: end your turn now. On a later turn, poll again after a short random pause, and keep the waiting in one turn within a small budget, such as two waits.';
 async function waitForPending(principal,a,signal) {
   if(!Number.isInteger(a.wait_ms)||a.wait_ms<=0) return null;
@@ -1694,21 +1694,21 @@ async function waitForPending(principal,a,signal) {
   if(!batchClaimProfile||!setting||!principal.scopes.has('dalan.work')||!(Number.isInteger(a.free_slots)&&a.free_slots>0)||
       pendingWaitsInFlight.has(key)) return 0;
   const stop=()=>signal?.aborted||quiescing()||store.paused();
-  const ready=()=>pendingGate.ready(worker);
+  const ready=(fresh=false)=>pendingGate.ready(worker,fresh)||store.pendingResumeOffers(worker,pollGeneration(principal)).some(row=>!row.blocked);
   if(stop()||!pendingGate.enter(worker)) return 0;
   // The first check is a fresh scan: work queued before the call is answered at once, as before.
   let queued;
-  try { queued=pendingGate.ready(worker,true); } catch(error) { pendingGate.leave(worker); throw error; }
+  try { queued=ready(true); } catch(error) { pendingGate.leave(worker); throw error; }
   if(queued) { pendingGate.leave(worker); return 0; }
   // The call would wait now: right after a finish that already waited, it answers at once and uses up the mark.
   if(handoffSkips.take(key)) { pendingGate.leave(worker); return 0; }
-  const cap=Math.min(a.wait_ms,setting.maxWaitMs), started=Date.now();
+  const cap=Math.min(a.wait_ms,setting.maxWaitMs), started=performance.now();
   const run=(async()=>{
-    for(let left=cap;left>0;left=started+cap-Date.now()) {
+    for(let left=cap;left>0;left=started+cap-performance.now()) {
       await nap(Math.min(HANDOFF_POLL_MS,left),signal);
       if(stop()||ready()) break;
     }
-    return Date.now()-started;
+    return Math.ceil(performance.now()-started);
   })().finally(()=>{ pendingWaitsInFlight.delete(key); pendingGate.leave(worker); });
   pendingWaitsInFlight.set(key,run);
   return run;
@@ -2181,7 +2181,7 @@ function withClaimErrorAdvice(result,args,principal,recovery) {
 async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null) {
   const t3Audit=(t3Tools.has(name)||notifyTools.has(name))?await loadT3Audit():null;
   if(t3Audit) t3Audit.admitT3Audit(store.db,principal.worker,principal.subject);
-  if(!registryDefinition) store.recordWorkerCall(principal.subject,toolNames.has(name)?name:'unknown',principal.worker);
+  if(!registryDefinition) store.recordWorkerCall(principal.subject,toolNames.has(name)?name:'unknown',principal.worker,{completedPoll:name!=='list_pending'});
   if(t3Tools.has(name)||notifyTools.has(name)) {
     // Denials carry only verified identity, tool and a fixed reason. Never prepare
     // an argument-bearing audit until capability, scope and schema all pass.
@@ -2307,14 +2307,15 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'list_pending': {
       const waited_ms=await waitForPending(principal,a,signal);
       // R-33d: a caller whose connection dropped during the wait is gone; it is not credited with a poll.
-      const departed=waited_ms!==null&&!!signal?.aborted;
       const handoff=await handOffOnPoll(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
+      const departed=!!signal?.aborted;
       const replayed=handoff?.replay?{handoff_replays:[handoff.replay]}:{};
       const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
       const pickup=batchClaimProfile?batchRoom(principal,a.free_slots,handed||handoff?.replay?1:0):null;
       const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
       const assignments=store.listPending(worker,{pickupIds,generation:pollGeneration(principal)});
       if(!departed) {
+        store.recordCompletedPoll(subject,worker);
         store.recordListed(assignments,pickup?.next??free_lanes+Number(!!reserved_request_id),worker,!quiescing());
         phaseTrace.listed(assignments.map(x=>x.request_id));
       }
@@ -2715,7 +2716,9 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
           const result={content:[{type:'text',text:JSON.stringify(incompatible)}],structuredContent:incompatible,isError:true};
           return p.name==='claim'?withClaimErrorAdvice(result,p.arguments??{},principal):result;
         }
-        const result=batchCapacityReply(p.name,await tool(p.name,args,principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots);
+        const response=await tool(p.name,args,principal,notifyTools.has(p.name)?p._meta:undefined,signal);
+        const pollDeparted=p.name==='list_pending'&&signal?.aborted;
+        const result=batchCapacityReply(p.name,response,principal,pollDeparted?null:callId,pollDeparted?undefined:onOffer,p.arguments?.free_slots);
         if(p.name==='claim') claimsReturned=Array.isArray(result?.claims)?result.claims.length:typeof result?.claim_id==='string'?1:0;
         if(!sealing()&&compatibleReleaseReply(result,signal?.aborted)&&!incompatible){
           const work=['read_file','apply_patch','run_check'].includes(p.name)&&typeof p.arguments?.claim_id==='string'&&

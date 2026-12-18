@@ -5,7 +5,7 @@ import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult} from './finish-result.mjs';
 import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
-import {starvationSchema} from './worker-starvation.mjs';
+import {starvationSchema,starvationSampleMs} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
@@ -3416,15 +3416,21 @@ export class Store {
       worker_silence_ms:Number.isFinite(silence)?silence:null,unclaimed_after_reannounce:this.unclaimedAfterReannounce(limits,worker),items
     };
   }
-  recordWorkerCall(subject,tool,worker='dot') { return this.transaction(() => {
+  recordWorkerCall(subject,tool,worker='dot',{completedPoll=true}={}) { return this.transaction(() => {
     const at=this.stamp();
     this.db.prepare(`INSERT INTO worker_activity(worker,subject,last_call_at,last_list_pending_at) VALUES(?,?,?,?)
-      ON CONFLICT(worker,subject) DO UPDATE SET last_call_at=excluded.last_call_at,last_list_pending_at=COALESCE(excluded.last_list_pending_at,last_list_pending_at)`).run(worker,subject,at,tool==='list_pending'?at:null);
+      ON CONFLICT(worker,subject) DO UPDATE SET last_call_at=excluded.last_call_at,last_list_pending_at=COALESCE(excluded.last_list_pending_at,last_list_pending_at)`).run(worker,subject,at,tool==='list_pending'&&completedPoll?at:null);
     this.db.prepare('INSERT INTO worker_calls(worker,subject,minute,tool,count,bytes) VALUES(?,?,?,?,1,0) ON CONFLICT(worker,subject,minute,tool) DO UPDATE SET count=count+1').run(worker,subject,Math.floor(this.nowMs()/60000),tool);
-    if(tool==='list_pending'&&!['push','manual'].includes(this.db.prepare('SELECT evidenced_mode m FROM worker_modes WHERE worker=?').get(worker)?.m)) refreshWorkerMode(this.db,worker,this.nowMs());
+    if(tool==='list_pending'&&completedPoll&&!['push','manual'].includes(this.db.prepare('SELECT evidenced_mode m FROM worker_modes WHERE worker=?').get(worker)?.m)) refreshWorkerMode(this.db,worker,this.nowMs());
     // The worker's next authenticated tool call ends an active usage break.
     const active=this.activeBreak(worker); if(active) this.endBreak(active,'tool_call');
   }); }
+  recordCompletedPoll(subject,worker='dot') {
+    this.db.prepare('UPDATE worker_activity SET last_list_pending_at=? WHERE worker=? AND subject=?')
+      .run(this.stamp(),worker,subject);
+    if(!['push','manual'].includes(this.db.prepare('SELECT evidenced_mode m FROM worker_modes WHERE worker=?').get(worker)?.m))
+      refreshWorkerMode(this.db,worker,this.nowMs());
+  }
   // Bytes of the serialized MCP response to one tool call, added once the response is written (the minute it was written).
   recordResponseBytes(subject,tool,bytes,worker='dot') {
     if(!Number.isInteger(bytes)||bytes<0) throw new Error('invalid response bytes');
@@ -6034,13 +6040,19 @@ export class Store {
       if(next)yield next;
     }
   }
+  // A previously granted job with an unreconciled owner delivery cannot take a new epoch.
+  // Keep the exact claim fence; exclude it here so it cannot spend a chooser turn on other work.
+  queuedOfferUncertain(id,hasClaim=this.db.prepare('SELECT 1 FROM claims WHERE request_id=?')) {
+    return !!hasClaim.get(id)&&this.uncertainDeliveries(id);
+  }
   // The selectable predicate for one claim route; the same rules the listing applies for it.
   w1Selection(worker,{batch=false,handoff=false,memo=null,requeuedId=null}={}) {
     const blocked=this.destinationBlockRecheck();
     const reservedId=this.admissionReservation(worker)?.request_id??null;
     const fillerOpen=!(this.activeCallerReserve(worker)>0)||this.fillerRoom(worker)>0;
     const legacy=this.workers.legacy, legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
-    return {reservedId:handoff?null:reservedId,blocked,selectable:row=>this.w1Visible(row,worker,batch,memo)&&!this.pendingBlocked(row,blocked)&&
+    const hasClaim=this.db.prepare('SELECT 1 FROM claims WHERE request_id=?');
+    return {reservedId:handoff?null:reservedId,blocked,selectable:row=>this.w1Visible(row,worker,batch,memo)&&!this.pendingBlocked(row,blocked)&&!this.queuedOfferUncertain(row.request_id,hasClaim)&&
       !(legacyClosed&&w1IsLegacyRow(row)&&row.request_id!==requeuedId)&&
       (row.reserve_hold===1||fillerOpen)&&this.w1Chooses(row)&&(!batch||!legacy||row.skipped_at===null)&&
       (!handoff||row.request_id!==reservedId&&!this.handoffLapsed(row.request_id,worker))};
@@ -6328,7 +6340,8 @@ export class Store {
     // W1-19: after the legacy cutover a queued legacy job gets no fresh grant in either W1 mode, so it is not offered either
     // (with the switch off nothing else filtered it: it was listed, then refused with legacy_admission_closed on every poll).
     const legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
-    const visible=a=>!(legacyClosed&&w1IsLegacyRow(a))&&this.w1Visible(a,worker,batch);
+    const hasPriorClaim=this.db.prepare('SELECT 1 FROM claims WHERE request_id=?');
+    const visible=a=>!(legacyClosed&&w1IsLegacyRow(a))&&this.w1Visible(a,worker,batch)&&!this.queuedOfferUncertain(a.request_id,hasPriorClaim);
     const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked)});
     const display=a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
     // W1.1: within each fairness domain the listing follows the chooser's service order, so the
@@ -6339,7 +6352,7 @@ export class Store {
     const arrange=rows=>signalCount&&!w1Live()?rows:this.w1Arrange(rows,{fillerOpen:filler>0,reservedId:handoffExcluded?null:reservedId??null,excluded:handoffExcluded});
     if(stream) {
       const taken=[];
-      let refused=new Map();
+      let refused=new Map(), checkedCount=0, recheckAt=Math.max(1,batchReadyLimit);
       // Rows have reservation and chooser order. Continue through
       // filtered or blocked rows, retaining at most the requested ready prefix. The chooser order is
       // produced lazily, so the visibility check (which can read a repository) runs only on the rows
@@ -6349,14 +6362,19 @@ export class Store {
       // rel91: the ready prefix (status ready_queued, batch claims) holds only rows a batch claim in this order grants
       // (offerRefusals). A row's refusal depends only on the rows before it, so when one is refused the scan reads on and
       // judges the longer prefix again.
-      const short=()=>taken.length-refused.size<batchReadyLimit;
       for(const candidate of this.w1ArrangeLazily(query.all(...bindings),check,{fillerOpen:filler>0,reservedId:handoffExcluded?null:reservedId??null,excluded:handoffExcluded})) {
         if(candidate.blocked||candidate.reserve_hold!==1&&!(filler-- > 0))continue;
         taken.push(display(candidate));
-        if(!short()) { refused=this.offerRefusals(taken,worker,{batch:true},blocked); if(!short())break; }
+        if(taken.length>=recheckAt) {
+          refused=this.offerRefusals(taken,worker,{batch:true},blocked); checkedCount=taken.length;
+          if(taken.length-refused.size>=batchReadyLimit) break;
+          // Decisions on a prefix do not depend on later simulated claims. Grow geometrically
+          // so repeated refusal runs do not repeatedly classify each one-row extension.
+          recheckAt=Math.max(taken.length+1,taken.length*2);
+        }
       }
-      if(short())refused=this.offerRefusals(taken,worker,{batch:true},blocked);
-      return taken.filter(item=>!refused.has(item.request_id));
+      if(checkedCount!==taken.length)refused=this.offerRefusals(taken,worker,{batch:true},blocked);
+      return taken.filter(item=>!refused.has(item.request_id)).slice(0,batchReadyLimit);
     }
     const assignments=arrange(query.all(...bindings).filter(visible).map(classify))
       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
@@ -6367,19 +6385,18 @@ export class Store {
       const ready=assignments.filter(item=>!item.blocked).map(item=>({kind:'assignment',request_id:item.request_id}));
       return ready.length-this.offerRefusals(ready,worker,batch?{batch:true}:{},blocked).size;
     }
-    const displayed=(assignmentsOnly?assignments:assignments.slice(0,50)).map(display);
+    const offerItems=assignments.map(row=>({kind:'assignment',request_id:row.request_id,blocked:row.blocked}));
     // M-492, rel91: offer only what a claim on this route grants when claimed in listing order (offerRefusals: an unknown
     // owner delivery on a requeued job, then the W1 chooser). The batch listing is judged on the batch route.
-    const offer=(handoff,route={})=>{ const refused=this.offerRefusals(displayed,worker,{...route,handoff},blocked); return displayed.filter(item=>!refused.has(item.request_id)); };
+    const offer=(handoff,route={})=>{
+      const refused=this.offerRefusals(offerItems,worker,{...route,handoff},blocked);
+      const kept=assignments.filter(row=>!refused.has(row.request_id));
+      return (assignmentsOnly?kept:kept.slice(0,50)).map(display);
+    };
     if(batch) return offer(false,{batch:true});
     if(assignmentsOnly) return offer(false);
     const messages=(withMessages?this.listMessages(worker):[]).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
-    const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
-    const resumes=this.returningPoll.scan(this.idleClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
-      !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
-      ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
-        blocked(c.request_id)?{blocked:true}:{}),
-      note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
+    const resumes=this.pendingResumeOffers(worker,generation,blocked);
     if(handoffExclusions!==null) {
       const eligible=resumes.filter(row=>!row.blocked&&row.request_id!==reservedId&&
         !handoffExclusions.has(row.request_id)&&!this.handoffLapsed(row.request_id,worker));
@@ -6389,6 +6406,14 @@ export class Store {
     const pageRank=row=>row.blocked?2:row.kind==='message'?1:0;
     return [...resumes,...messages,...offer(false)].sort((a,b)=>pageRank(a)-pageRank(b)||reserveOrder(a,b)||
       (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0)).slice(0,50);
+  }
+  pendingResumeOffers(worker,generation,blocked=this.destinationBlockRecheck()) {
+    const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
+    return this.returningPoll.scan(this.idleClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
+      !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
+      ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
+        blocked(c.request_id)?{blocked:true}:{}),
+      note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
   }
   // rel91 (0.9.91 row 1): the one offer check. A queued job is offered (list_pending in every form, the batch ready prefix
   // that status and progress report as ready_queued, the wake signal count, pickup obligations and re-wakes) only when this
@@ -6405,7 +6430,7 @@ export class Store {
     const hasClaim=this.db.prepare('SELECT 1 FROM claims WHERE request_id=?');
     for(const item of items) {
       if(item.kind!=='assignment'||item.blocked||item.resume)continue;
-      if(hasClaim.get(item.request_id)&&this.uncertainDeliveries(item.request_id))refused.set(item.request_id,'uncertain_delivery');
+      if(this.queuedOfferUncertain(item.request_id,hasClaim))refused.set(item.request_id,'uncertain_delivery');
     }
     for(const id of this.w1OfferRefused(items.filter(item=>!refused.has(item.request_id)),worker,route,blocked))refused.set(id,'allocation_order');
     return refused;
@@ -8552,7 +8577,7 @@ export class Store {
   deliveryAlertPublished(id) { this.db.prepare('UPDATE uncertain_delivery_alerts SET published_at=? WHERE notification_id=? AND published_at IS NULL').run(this.stamp(),id); }
   // Use the live queue and delivery eligibility, not the IDs mentioned in a grouped wake.
   deadlineEligibleJobs(worker,blocked=this.destinationBlockRecheck()) {
-    const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.target_worker,a.execution,a.delivery FROM assignments a
+    const rows=this.db.prepare(`SELECT a.request_id,a.payload,a.target_worker,a.execution,a.delivery,a.created_at FROM assignments a
       WHERE a.target_worker=? AND a.status='queued' AND a.cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('a')}${this.legacyClosedSql('a')}
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)
       AND NOT EXISTS(SELECT 1 FROM local_attachment_bindings b WHERE b.work=a.request_id)`).all(worker)
@@ -8776,17 +8801,19 @@ export class Store {
     const minutes=Number(readEnv('DALAN_WORKER_STALL_MINUTES'));
     return Number.isFinite(minutes)&&minutes>0?minutes*60_000:30*60_000;
   }
-  // rel91: the per-worker stall verdict in status(), read-only from the eligible queue, the latest claim and the last poll. since
-  // is the later of the oldest claimable job's submit time and the worker's latest claim. A worker that polled after since
-  // passes over the jobs it was shown; one that did not poll has simply made no claim.
-  static workerStall({eligible,lastClaimAt,lastPollAt,freeLanes,paused,onBreak,now,thresholdMs}) {
+  // A current free-lane snapshot cannot tell how long a worker had ready work and room together.
+  static workerStall({eligible,lastClaimAt,lastPollAt,freeLanes,paused,onBreak,now,thresholdMs,coverage}) {
     const facts={threshold_ms:thresholdMs,claimable_queued:eligible?.count??0,last_claim_at:lastClaimAt??null,last_list_pending_at:lastPollAt??null};
     if(!eligible?.count||paused||onBreak||freeLanes===0) return {state:'ok',...facts};
-    const sinceMs=Math.max(Date.parse(eligible.oldest),lastClaimAt?Date.parse(lastClaimAt):-Infinity);
-    if(!Number.isFinite(sinceMs)||now-sinceMs<thresholdMs) return {state:'ok',...facts};
-    const polled=!!lastPollAt&&Date.parse(lastPollAt)>sinceMs;
-    return {state:'stalled',reason:polled?'polls_with_free_lanes_without_claiming':'no_claims',since:new Date(sinceMs).toISOString(),
-      stalled_for_ms:now-sinceMs,...facts};
+    const eligibleSince=Math.max(Date.parse(eligible.oldest),lastClaimAt?Date.parse(lastClaimAt):-Infinity);
+    if(!Number.isFinite(eligibleSince)||now-eligibleSince<thresholdMs) return {state:'ok',...facts};
+    const observedSince=Math.max(eligibleSince,coverage?.start_ms??Infinity);
+    const observedFor=(coverage?.end_ms??0)-observedSince;
+    if(!(freeLanes>0)||coverage?.state!=='starved'||coverage.end_ms>now||now-coverage.end_ms>2*starvationSampleMs||observedFor<thresholdMs)
+      return {state:'unknown',reason:'insufficient_continuous_observation',...facts};
+    const polled=!!lastPollAt&&Date.parse(lastPollAt)>=observedSince;
+    return {state:'stalled',reason:polled?'polls_with_free_lanes_without_claiming':'no_claims',since:new Date(observedSince).toISOString(),
+      stalled_for_ms:observedFor,...facts};
   }
   claimHistoryWorkers() {
     // Seek past the previous binary-sorted worker rather than scan its claim rows.
@@ -8866,6 +8893,7 @@ export class Store {
     }
     const history=this.db.prepare('SELECT verified_at,expires_at,state,rotation_blocked,auth_failures,last_event_2xx_at FROM subscriptions WHERE worker=? ORDER BY verified_at DESC,id DESC LIMIT 1');
     const expiry=this.db.prepare("SELECT max(expires_at) at FROM subscriptions WHERE worker=? AND state='active' AND expires_at<=?");
+    const stallEligibleByWorker=new Map();
     const by_worker=Object.fromEntries([...workerNames].sort().map(worker=>{
       const workerSubscriptions=allActive.filter(row=>row.worker===worker);
       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
@@ -8877,6 +8905,8 @@ export class Store {
       const workerCapacity=this.workerCapacityEvidence(worker,workerSubscriptions,limits,capacity,
         workerSubscriptions.length||this.signalPollSubject?.(worker)?stopsFor(worker):null);
       const eligibleJobs=this.deadlineEligibleJobs(worker,blocked),eligibleIds=new Set(eligibleJobs.map(row=>row.request_id));
+      const oldestEligible=eligibleJobs.reduce((oldest,row)=>!oldest||row.created_at<oldest?row.created_at:oldest,null);
+      stallEligibleByWorker.set(worker,{count:eligibleJobs.length,oldest:oldestEligible});
       const deadlines=this.deadlines.view(worker,eligibleJobs,workerCapacity,statusNow,
         row=>this.pickupDeadlineClosure(row,()=>eligibleIds),row=>this.deadlineClaimActive(row));
       if(deadlines.pickup.eligible_not_woken>0){
@@ -8902,7 +8932,8 @@ export class Store {
     }));
     // rel91: name a worker that leaves claimable work unclaimed past the threshold with lanes free.
     const stallMs=this.workerStallMs(limits);
-    for(const [worker,view] of Object.entries(by_worker)) view.stall=Store.workerStall({eligible:eligibleByWorker.get(worker),
+    const stallCoverage=this.db.prepare('SELECT state,start_ms,end_ms FROM worker_starvation_intervals WHERE worker=? ORDER BY start_ms DESC LIMIT 1');
+    for(const [worker,view] of Object.entries(by_worker)) view.stall=Store.workerStall({eligible:stallEligibleByWorker.get(worker),coverage:stallCoverage.get(worker),
       lastClaimAt:this.claimHistoryTime(worker,true),lastPollAt:view.last_list_pending_at,freeLanes:view.capacity?.free_lanes,
       paused:!!pause.paused_at,onBreak:!!view.worker_break,now:statusNow,thresholdMs:stallMs});
     dispatch.by_worker=Object.fromEntries([...this.workers.workers.keys()].sort().map(worker=>{
