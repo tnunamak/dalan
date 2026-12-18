@@ -282,3 +282,58 @@ test('a known note remains visible for the worker’s live claim and an offered 
   assert.deepEqual(f.store.attention(SUBJECT, 'dot', generation, makeResumeIds()), []);
   assert.equal(f.store.get(id).claim.claim_id, first.claim_id);
 });
+
+test('ReturningPollScanBoundedOnLargeHeldPopulation', t => {
+  // The scan is bounded by an indexed query on the held population before it builds or window-binds IDs:
+  // with 3,000 held claims in 6 tuples, one poll materializes only the K tuple rows and K*R member rows
+  // (plus per-evaluated-row fence reads), offers the earliest K tuples' R members, and counts the rest.
+  const f = fixture(t);
+  const a = f.pair('A');
+  const db = f.store.db;
+  assert.match(db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='returning_poll_claims'").get()?.sql ?? '',
+    /claims\(worker,state,connection_id,subject,credential_generation,request_id\)/, 'the scan seeks by worker, state and generation');
+  f.submit('seed'); f.claim('seed', a);
+  const base = f.envelope('seed').due_ms;
+  db.prepare("UPDATE assignments SET execution='class0' WHERE request_id='seed'").run();
+  const seedRows = Object.fromEntries(['assignments', 'claims', 'settlement_envelopes'].map(table =>
+    [table, { ...db.prepare(`SELECT * FROM ${table} WHERE request_id='seed'`).get() }]));
+  delete seedRows.settlement_envelopes.seq;
+  const inserters = Object.fromEntries(Object.entries(seedRows).map(([table, row]) => {
+    const cols = Object.keys(row);
+    return [table, [db.prepare(`INSERT INTO ${table}(${cols}) VALUES(${cols.map(() => '?')})`), cols]];
+  }));
+  const insert = (table, row) => { const [stmt, cols] = inserters[table]; stmt.run(...cols.map(c => row[c])); };
+  const TUPLES = 6, PER_TUPLE = 500;
+  f.store.transaction(() => {
+    for (let tuple = 0; tuple < TUPLES; tuple++) for (let i = tuple === 0 ? 1 : 0; i < PER_TUPLE; i++) {
+      const id = `bulk-${tuple}-${i}`;
+      insert('assignments', { ...seedRows.assignments, request_id: id, execution: `class${tuple}` });
+      insert('claims', { ...seedRows.claims, request_id: id, claim_id: `claim-${id}` });
+      insert('settlement_envelopes', { ...seedRows.settlement_envelopes, request_id: id, obligation_id: id, due_ms: base + tuple * 1_000_000 + i * 1000 });
+    }
+  });
+  f.clock(MIN);
+  let materialized = 0;
+  const prepare = db.prepare.bind(db);
+  db.prepare = (...args) => {
+    const stmt = prepare(...args);
+    return new Proxy(stmt, { get: (target, key) => {
+      const value = target[key];
+      if (key === 'all') return (...a) => { const rows = value.apply(target, a); materialized += rows.length; return rows; };
+      if (key === 'get') return (...a) => { const row = value.apply(target, a); if (row !== undefined) materialized++; return row; };
+      return typeof value === 'function' ? value.bind(target) : value;
+    } });
+  };
+  let result;
+  try {
+    result = f.store.returningPoll.scan(null, { worker: 'dot', generation: pollGeneration({ builtin: true, connection_id: a, subject: SUBJECT }) });
+  } finally { db.prepare = prepare; }
+  const offered = result.offered.map(c => c.request_id).sort();
+  const expected = ['seed', ...Array.from({ length: 15 }, (_, i) => `bulk-0-${i + 1}`),
+    ...[1, 2, 3].flatMap(tuple => Array.from({ length: 16 }, (_, i) => `bulk-${tuple}-${i}`))].sort();
+  assert.deepEqual(offered, expected, 'the earliest K=4 tuples, R=16 members each, in deadline order');
+  assert.equal(result.excess, TUPLES * PER_TUPLE - expected.length, 'the rest is one indexed count, not loaded IDs');
+  assert.ok(materialized < 1000, `one poll materialized ${materialized} rows for a ${TUPLES * PER_TUPLE}-claim held population`);
+  assert.deepEqual(f.findings('bulk-5-0'), [], 'a claim past the bound is not read or written by the poll');
+  assert.equal(f.store.returningPoll.requesterView('bulk-5-0').returning_worker.reason, 'scan_bound');
+});

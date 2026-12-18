@@ -6490,8 +6490,10 @@ export class Store {
       (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0)).slice(0,50);
   }
   pendingResumeOffers(worker,generation,blocked=this.destinationBlockRecheck()) {
+    // A poll's scan is bounded by its indexed query, so the held population is loaded only for an
+    // internal (generation undefined) listing, never to answer a returning worker's poll.
     const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
-    return this.returningPoll.scan(this.idleClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
+    return this.returningPoll.scan(generation===undefined?this.idleClaims(worker):null,{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
       !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
         blocked(c.request_id)?{blocked:true}:{}),
