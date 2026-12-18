@@ -55,7 +55,7 @@ function parseFinishHandoff(value,name) {
   if(value.only_when_empty!==undefined&&typeof value.only_when_empty!=='boolean') fail(`${name}.finish_handoff.only_when_empty must be true or false`);
   if(value.on_poll!==undefined&&typeof value.on_poll!=='boolean') fail(`${name}.finish_handoff.on_poll must be true or false`);
   if(value.on_poll&&lease!=='working') fail(`${name}.finish_handoff.on_poll requires lease 'working'`);
-  return {waitMs,maxJobs,...(value.max_jobs!==undefined?{declaredMaxJobs:maxJobs}:{}),...(lease==='working'?{lease}:{idleLeaseMs}),...(value.only_when_empty?{onlyWhenEmpty:true}:{}),...(value.on_poll?{onPoll:true}:{})};
+  return {waitMs,maxJobs,...(value.max_jobs!==undefined?{declaredMaxJobs:maxJobs}:{}),...(lease==='working'?{lease}:{idleLeaseMs,...(value.idle_lease_ms!==undefined?{declaredIdleLeaseMs:idleLeaseMs}:{})}),...(value.only_when_empty?{onlyWhenEmpty:true}:{}),...(value.on_poll?{onPoll:true}:{})};
 }
 // pending_wait: true or {max_wait_ms}. Lets list_pending wait up to its wait_ms argument (capped here) for work when nothing is listed,
 // so a chat worker is not ended by its first empty listing. Chat clients end a held tool call after about 60 s to 240 s, so the cap is 45 s.
