@@ -8,9 +8,24 @@ import os from 'node:os';
 import path from 'node:path';
 import { marked } from 'marked';
 
+// npm's launcher may also resolve `node` via PATH. Prefer both tools from
+// the running Node installation, while retaining PATH as npm's fallback.
+function nodeFirstNpmEnv(env, execPath = process.execPath) {
+  const nodeDir = path.dirname(execPath);
+  return { ...env, PATH: env.PATH ? nodeDir + path.delimiter + env.PATH : nodeDir };
+}
+
+test('package checks prefer npm alongside the running Node and keep the existing fallback', () => {
+  const node = path.resolve('current-node', 'bin', 'node');
+  const fallback = path.resolve('other-node', 'bin');
+  const env = { PATH: fallback, npm_config_offline: 'true' };
+  assert.deepEqual(nodeFirstNpmEnv(env, node), { ...env, PATH: [path.dirname(node), fallback].join(path.delimiter) });
+  assert.deepEqual(nodeFirstNpmEnv({}, node), { PATH: path.dirname(node) });
+});
+
 const repo = path.resolve(import.meta.dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
-const packed = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+const packed = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: repo, env: nodeFirstNpmEnv(process.env), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
 const entry = Array.isArray(packed) ? packed[0] : Object.values(packed)[0];
 const dependencies = entry.files.filter(file => file.path.startsWith('node_modules/')).map(file => file.path);
 const candidate = pkg.dependencies['@tnunamak/gozar'].startsWith('file:vendor/');
@@ -199,7 +214,7 @@ test('an offline packed install returns a first job with the built-in worker and
       npm_config_registry: 'http://127.0.0.1:9/',
     };
     const npm = args => execFileSync('npm', [...args, '--offline', '--ignore-scripts', '--no-audit', '--no-fund'], {
-      cwd: prefix, env: npmEnv, encoding: 'utf8', timeout: 75_000, maxBuffer: 24 * 1024 * 1024,
+      cwd: prefix, env: nodeFirstNpmEnv(npmEnv), encoding: 'utf8', timeout: 75_000, maxBuffer: 24 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
