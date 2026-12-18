@@ -200,9 +200,19 @@ try {
     assert.deepEqual(f.events, []);
   }
   {
-    const f = fixture({ latestRelease: async () => ({ ...release, version: '0.6.0' }) });
+    const f = fixture({ latestRelease: async () => ({ ...release, version: '0.6.0' }),
+      probeService: async () => assert.fail('an up-to-date check need not contact the service'),
+      probeCandidate: async () => assert.fail('an up-to-date check has no candidate'),
+      sealServiceRestart: async () => assert.fail('an up-to-date check must not request a drain'),
+    });
+    const receipt = path.join(f.home, '.config', 'dot-bridge', 'service-install.json');
+    const before = fs.readFileSync(receipt,'utf8');
     const r = await updateService({ home: f.home }, f.seams);
     assert.equal(r.outcome, 'up_to_date'); assert.deepEqual(f.events, []);
+    assert.equal(serviceStatus({home:f.home}).auto_update,true);
+    assert.equal(fs.readFileSync(receipt,'utf8'),before,'a scheduled no-op does not change enrollment');
+    assert.equal(fs.realpathSync(path.join(f.home,'current')),f.repo);
+    assert.equal(fs.existsSync(path.join(f.home,'update-transaction.json')),false);
   }
   {
     let guardAtRestart = false;
