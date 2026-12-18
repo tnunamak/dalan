@@ -59,7 +59,7 @@ export function createLentSnapshotHandler({ store }) {
   return {
     effectClass: 'read',
     requireCurrentRead: true,
-    configKeys: ['archive', 'files', 'attached_request'],
+    configKeys: ['archive', 'files', 'attached_request', 'saved_generation'],
     validateConfig({ archive, files, attached_request }) {
       const bad = () => { throw new RegistryError('invalid_tool', 'snapshot needs only an archive label and up to 24 redacted UTF-8 files with matching SHA-256, at most 128 KiB total'); };
       if (typeof attached_request !== 'string' || !attached_request ||

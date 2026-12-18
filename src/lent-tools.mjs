@@ -395,7 +395,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
   }
 
   const toArg = value => typeof value === 'string' ? value : String(value);
-  async function runCommand({ tool, worker, args, config, idempotencyKey, grantScope, context }) {
+  async function runCommand({ tool, worker, args, config, idempotencyKey, grantScope, context, stillAuthorized }) {
     const requestId = grantScope?.request_id;
     let row;
     try { row = store.get(requestId); } catch { throw new RegistryError('tool_unavailable', 'tool unavailable'); }
@@ -434,10 +434,11 @@ export function createLentTools({ store, lent, environments, source, claimSource
         sources[name] = frozen; facts[name] = source.digestOf(frozen);
       }
       const argv = config.argv.map(item => typeof item === 'string' ? item : item.param !== undefined ? toArg(args[item.param] ?? '') : item);
+      if(stillAuthorized&&!stillAuthorized()) throw new RegistryError('tool_unavailable','tool unavailable');
       const row2 = db.prepare('SELECT schema_hash FROM registered_tools WHERE name=?').get(tool);
       const started = lent.start({ worker, requestId, claim: holds, tool, schemaHash: row2.schema_hash, key: idempotencyKey, argsDigest: sha256(JSON.stringify(args)), argv, envName: config.environment ?? 'default',
         resources: config.resources ?? [], wallMs: config.wall_ms, sources, sourceFacts: facts,
-        stillCurrent: () => { try { const now2 = store.get(requestId); return now2.status === 'claimed' && !now2.cancelled_at && now2.claim?.claim_id === holds?.claim_id && now2.claim?.epoch === holds?.epoch && leaseLive(holds.claim_id); } catch { return false; } } });
+        stillCurrent: () => { try { const now2 = store.get(requestId); return (!stillAuthorized || stillAuthorized()) && now2.status === 'claimed' && !now2.cancelled_at && now2.claim?.claim_id === holds?.claim_id && now2.claim?.epoch === holds?.epoch && leaseLive(holds.claim_id); } catch { return false; } } });
       return { run_id: started.run_id, state: started.state, follow_with: 'run_follow', ...(started.replayed ? { replayed: true } : {}) };
     } catch (error) { throw asRegistryError(error); }
   }
@@ -446,7 +447,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
     snapshot_read: createLentSnapshotHandler({ store }),
     command: {
       effectClass: 'write', scopedWrite: true, commandHandler: true,
-      configKeys: ['environment', 'checkouts', 'argv', 'resources', 'wall_ms', 'requireIdempotencyKey', 'attached_request'],
+      configKeys: ['environment', 'checkouts', 'argv', 'resources', 'wall_ms', 'requireIdempotencyKey', 'attached_request', 'saved_generation'],
       validateConfig,
       validateReadOnlyDeclaration,
       prepareGrant({ scope }) {
@@ -488,18 +489,20 @@ export function createLentTools({ store, lent, environments, source, claimSource
       throw new LentError('attach_after_submit', `tool "${String(spec.name).slice(0, 40)}" cannot be attached to a job that already exists; submit a new job`);
   }
   // Everything that can be refused is refused here, before the job is stored. Returns the specs to register once it is.
-  async function prepareAttach(registry, tools, { requestId, worker, exists = false }) {
+  async function prepareAttach(registry, tools, { requestId, worker, exists = false, validateOnly = false, savedGenerations = new Map() }) {
     if (!Array.isArray(tools) || !tools.length || tools.length > 4) throw new LentError('invalid_tool', 'tools must be a list of 1 to 4 tool definitions');
     if (typeof worker !== 'string') throw new LentError('invalid_tool', 'a job with attached tools must name its worker (--worker NAME)');
     const seen = new Set(), prepared = [];
     for (const raw of tools) {
       if (!raw || typeof raw !== 'object' || !attachedKind(raw.handler?.kind))
         throw new LentError('invalid_tool', 'an attached tool must have handler.kind "command" or "snapshot_read"');
+      if(Object.hasOwn(raw.handler,'saved_generation')) throw new LentError('invalid_tool','saved_generation is recorded only by the bridge');
+      const generation=savedGenerations.get(raw.name);
       const command = raw.handler.kind === 'command';
       if (command && !await lent.systemd.available()) throw new LentError('systemd_unavailable', process.platform === 'linux' ? 'this computer has no user systemd manager, so it cannot run lent commands; host tools need Linux with a systemd user manager (check `systemctl --user status`)' : `not supported on this platform (${process.platform}): host tools need Linux with a systemd user manager`);
       if (!command && raw.inputSchema !== undefined) throw new LentError('invalid_tool', 'omit inputSchema for snapshots; the bridge supplies it');
       const spec = { ...raw, ...(!command ? { inputSchema: snapshotSchema } : {}),
-        handler: { ...raw.handler, attached_request: requestId } };
+        handler: { ...raw.handler, attached_request: requestId, ...(generation?{saved_generation:generation}:{}) } };
       if (seen.has(spec.name)) throw new LentError('invalid_tool', `tool "${String(spec.name).slice(0, 40)}" is attached twice`);
       seen.add(spec.name);
       if (command) {
@@ -514,7 +517,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
         continue;
       }
       const existing = registry.getTool(spec.name);
-      if (existing && !(attachedKind(existing.handler.kind) && existing.handler.attached_request === requestId)) {
+      if (!validateOnly && existing && !(attachedKind(existing.handler.kind) && existing.handler.attached_request === requestId)) {
         const other = attachedKind(existing.handler.kind) ? existing.handler.attached_request : null;
         let live = false;
         try { const row = other ? store.get(other) : null; live = !!row && ['queued', 'claimed', 'running', 'pending'].includes(row.status) && !row.cancelled_at; } catch { live = false; }
@@ -526,12 +529,17 @@ export function createLentTools({ store, lent, environments, source, claimSource
     return prepared;
   }
   // A name held by an earlier job's attached tool is released when that job is over (or gone); a live one refuses.
-  function commitAttach(registry, prepared, { requestId, worker, exists = false, expiries = {} }) {
+  function commitAttach(registry, prepared, { requestId, worker, exists = false, expiries = {}, savedCurrent }) {
     // `exists` is read at the committing boundary, with no await before the job is stored. A job that is already stored is only ever
     // given the identical tools it already has; nothing is written otherwise.
     if (exists) {
       for (const spec of prepared) assertSameAttachment(registry, spec, requestId);
       return prepared.map(s => s.name);
+    }
+    for(const spec of prepared) {
+      const generation=spec.handler.saved_generation;
+      if(generation!==undefined&&!savedCurrent?.(spec.name,generation))
+        throw new LentError('saved_tool_unavailable','a saved tool changed during submission; submit again with its new definition');
     }
     const registeredNow = [];
     try {
@@ -577,7 +585,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
     }
   }
   // The names a worker should see on its claim: the job's attached tools and the verbs that follow them.
-  function attachedNames(requestId) {
+  function attachedNames(requestId,savedCurrent) {
     // Read as text and parse in JavaScript: one damaged registry row must never break a claim.
     const names = [];
     let command = false;
@@ -585,6 +593,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
       try {
         const handler = JSON.parse(row.handler);
         if (!attachedKind(handler.kind) || handler.attached_request !== requestId) continue;
+        if(handler.saved_generation!==undefined&&!savedCurrent?.(row.name,handler.saved_generation,now())) continue;
         names.push(row.name);
         command ||= handler.kind === 'command';
       } catch { /* not ours */ }

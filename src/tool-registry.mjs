@@ -59,7 +59,7 @@ const configStrings = (value, out = []) => {
 
 // Reuse the Store's monotonic clock so a wall-clock step cannot shorten or stretch a lease in a running bridge.
 // `hooks.afterIdempotencyLookup` is a test seam that pauses a call between its lookup and its reservation.
-export function createToolRegistry({ store, now = store.nowMs, handlers = {}, audit = null, callsPerMinute = LIMITS.callsPerMinute, admissionPerMinute = LIMITS.admissionPerMinute, hooks = {} }) {
+export function createToolRegistry({ store, now = store.nowMs, handlers = {}, savedCurrent = null, audit = null, callsPerMinute = LIMITS.callsPerMinute, admissionPerMinute = LIMITS.admissionPerMinute, hooks = {} }) {
   const db = store.db;
   const windows = new Map();
   const record = entry => {
@@ -84,6 +84,9 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   const grantExpired = grant => grant?.expires_at != null && !(Date.parse(grant.expires_at) > now());
   const currentGrant = (row, worker) => {
     if (typeof worker !== 'string' || !WORKER.test(worker)) return null;
+    const {saved_generation:generation,attached_request:request}=JSON.parse(row.handler);
+    if(generation!==undefined&&(!savedCurrent?.(row.name,generation,now())||
+      !db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status IN ('queued','claimed') AND cancelled_at IS NULL").get(request??null))) return null;
     const grant = db.prepare('SELECT worker,scope,expires_at FROM tool_grants WHERE tool=? AND worker IN (?,?) ORDER BY worker LIMIT 1')
       .get(row.name, worker, scopedGrantWorker(worker));
     // An expired owner grant counts exactly like an absent grant everywhere a grant is checked.
@@ -501,7 +504,10 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     }
     let result, recordRead;
     try {
-      result = await impl.run({ ...call, recordOnRead: fn => { recordRead = fn; } });
+      result = await impl.run({ ...call, ...(config.saved_generation!==undefined?{stillAuthorized:()=>{
+        const current=getTool(row.name);
+        return !!current&&current.enabled===1&&current.schema_hash===row.schema_hash&&!!authorizedGrant(current,name,args);
+      }}:{}), recordOnRead: fn => { recordRead = fn; } });
     } catch (error) {
       if (error instanceof RegistryError) {
         // The handler refused before doing anything, so the key is free to use again.
