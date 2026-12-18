@@ -95,8 +95,9 @@ const retiredStillPossiblyRunning=(store,pool)=>store.db.prepare("SELECT count(*
 // unrelated grant churn cannot push the cooling floor past the cutoff. A revoke is logged under the public worker name for both
 // the worker-wide and the '@worker' grant, so one match covers both forms; the log has no job or grant identity, so a revoke
 // cannot be told apart from a revoke of a pre-hold grant for the same tool and worker: it counts whenever any such pre-hold
-// grant was logged before it (a later post-hold grant must not mask it), and is excluded only when every grant logged before
-// it came after the hold. Ambiguity therefore extends cooling rather than letting retirement proceed without it.
+// grant was logged before it (a later post-hold grant must not mask it), and is excluded when every grant logged before
+// it came after the hold or no grant was logged before it at all: a revoke with no preceding grant record (a legacy or
+// unlogged grant) is not bound to the held run, so revoking an unrelated legacy grant cannot extend cooling.
 function lastObservation(store,review) {
   const now=new Date(store.nowMs()).toISOString();
   const grantExpiry="COALESCE(g.expires_at,CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.expires_at') END)";
@@ -105,7 +106,7 @@ function lastObservation(store,review) {
     UNION ALL SELECT 'late_report',max(created_at) FROM reports WHERE request_id=? AND claim_id=? AND late=1
     UNION ALL SELECT 'grant_revoked',max(r.at) FROM tool_registry_log r WHERE r.kind='revoke' AND r.worker=?
       AND COALESCE((SELECT max(julianday(g.at)<=julianday(?)) FROM tool_registry_log g WHERE g.kind='grant' AND g.tool IS r.tool
-        AND g.worker=r.worker AND g.id<r.id),1)
+        AND g.worker=r.worker AND g.id<r.id),0)
     UNION ALL SELECT 'grant_expired',max(${grantExpiry}) FROM tool_grants g
       WHERE (g.worker=? OR (g.worker=? AND CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.request_id')=? END))
         AND (CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.request_id') END IS NULL
