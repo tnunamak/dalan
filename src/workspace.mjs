@@ -1245,12 +1245,68 @@ export class Workspace {
     }
     return {patch,sha256:sha(patch),bytes:Buffer.byteLength(patch),omissions,paths:[...changed].sort()};
   }
+  observedPatchCheck(requestId,claimId,base,digest) {
+    const rows=this.store.db.prepare(`SELECT r.id,r.check_id,r.diff_sha256,r.phase,r.exit_code,r.timed_out,r.evidence,
+        j.status,j.error,j.stop_verified FROM check_jobs j JOIN check_runs r ON r.id=j.id AND
+        r.request_id=j.request_id AND r.claim_id=j.claim_id WHERE j.request_id=? AND j.claim_id=? AND j.diff_sha256=?
+        ORDER BY j.started_at DESC,r.rowid DESC`).all(requestId,claimId,digest);
+    // A real failed test on these bytes is not overwritten by this recovery.
+    if(rows.some(row=>row.phase==='check'&&row.exit_code!==0&&row.exit_code!=null)) return null;
+    return rows.find(row=>{
+      let e;try{e=JSON.parse(row.evidence);}catch{return false;}
+      return row.status==='completed'&&row.stop_verified===1&&row.phase==='check'&&row.exit_code===0&&row.timed_out===0&&
+        !row.error&&['bridge_observed',TRUST.bridge].includes(e?.trust)&&e.execution==='host'&&e.base_sha===base&&
+        this.store.db.prepare(`SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_passed'
+          AND actor='system' AND source='live' AND reason=?`).get(requestId,claimId,`check_id=${row.check_id};check_run_id=${row.id}`)&&
+        row.diff_sha256===digest&&e.input_phase==='check'&&e.input_diff_sha256===digest&&
+        !e.blocker&&e.cancelled===false&&!e.input_diff_error&&!e.diff_omissions?.length;
+    })??null;
+  }
+
+  retainedCheckedPatch(requestId,claimId,digest,artifactId=null) {
+    const rows=this.store.db.prepare(`SELECT a.* FROM artifacts a WHERE a.request_id=? AND a.claim_id=? AND
+      a.origin_claim_id=? AND a.kind='patch' AND a.sealed=1 AND a.size>0 AND a.sha256=? AND a.retention_until>?
+      AND (? IS NULL OR a.id=?) AND NOT EXISTS(SELECT 1 FROM workspace_artifact_retirements w WHERE w.artifact_id=a.id)
+      ORDER BY a.created_at DESC,a.id DESC`).all(requestId,claimId,claimId,digest,this.store.stamp(),artifactId,artifactId);
+    for(const row of rows) {
+      try {
+        inspectWorkspaceUpload(row);
+        return {artifact_id:row.id,size:row.size,sha256:row.sha256,kind:row.kind};
+      } catch { /* An unreadable or changed artifact proves nothing. */ }
+    }
+    return null;
+  }
+
+  checkedPatchReapplication(requestId,claimId,base,patch,dir,assignment) {
+    if(assignment.execution_scope!=='implementation'||Buffer.byteLength(patch)>262144) return null;
+    const digest=sha(patch);
+    const prior=this.store.db.prepare(`SELECT 1 FROM check_jobs WHERE request_id=? AND claim_id=? AND diff_sha256=?
+      AND status IN ('completed','failed','interrupted') LIMIT 1`).get(requestId,claimId,digest);
+    if(!prior) return null;
+    const current=this.diff(dir,base,null,scopeOf(assignment,trackedAtHead(dir)));
+    if(current.sha256!==digest||current.omissions.length)
+      return {ok:false,error:'checked_patch_input_changed',diff_sha256:current.sha256};
+    const check=this.observedPatchCheck(requestId,claimId,base,digest);
+    const artifact=check&&this.retainedCheckedPatch(requestId,claimId,digest);
+    if(!artifact) return {ok:false,error:'checked_patch_evidence_unavailable',diff_sha256:current.sha256};
+    this.store.db.prepare(`INSERT INTO checked_patch_reapplications VALUES(?,?,?,?,?,?)
+      ON CONFLICT(request_id,claim_id) DO UPDATE SET base_sha=excluded.base_sha,diff_sha256=excluded.diff_sha256,
+      check_run_id=excluded.check_run_id,artifact_id=excluded.artifact_id`)
+      .run(requestId,claimId,base,digest,check.id,artifact.artifact_id);
+    return {ok:false,error:'verified_patch_reapplication_rejected',diff_sha256:digest,
+      checked_patch_reapplication:{state:'verified_patch_reapplication_rejected',base_sha:base,diff_sha256:digest,
+        check_run_id:check.id,artifact_id:artifact.artifact_id}};
+  }
+
   apply(requestId,claimId,subject,patch,worker='dot',connectionId=undefined) { this.context(requestId,claimId,subject,true,worker,true);if(this.store.get(requestId).review) throw new Error(JSON.stringify({error:'review_mode_read_only',message:'apply_patch is disabled for review submissions; read files, run_check, and report findings with finish.'}));const {dir,input,a}=this.ensure(requestId,claimId,subject,false,worker);
     assertAssignedPatchPaths(requestId,dir,a.assignment,patch);
-    const files=this.store.transaction(()=>{
+    const applied=this.store.transaction(()=>{
       const current=this.store.get(requestId);
-      this.store.assertClaim(requestId,claimId,subject,worker);
+      const claim=this.store.assertClaim(requestId,claimId,subject,worker);
+      if(connectionId!==undefined)this.store.assertMutationConnection(requestId,claim,connectionId);
       if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
+      const replay=this.checkedPatchReapplication(requestId,claimId,input.base_sha,patch,dir,a.assignment);
+      if(replay) return replay;
       const changed=applyPatchToTree(dir,patch,scopeOf(a.assignment,trackedAtHead(dir)),a.assignment.execution_scope==='implementation',()=>{
         // The validation above may have taken time. Check the lease again before writing.
         this.store.assertClaim(requestId,claimId,subject,worker);
@@ -1259,7 +1315,7 @@ export class Workspace {
       this.noteIgnoredWritten(requestId,dir,changed);
       return changed;
     });
-    return {files,diff_sha256:this.diff(dir,input.base_sha).sha256};
+    return Array.isArray(applied)?{files:applied,diff_sha256:this.diff(dir,input.base_sha).sha256}:applied;
   }
   // Paths a patch wrote that git ignores are outside the candidate source (a check can still run them). They are listed, not refused,
   // and kept beside the workspace (never inside it) until the next receipt carries them.
@@ -2048,6 +2104,16 @@ export class Workspace {
         output_sha256:artifact.sha256,diff_sha256:checkedDiff??diffSha,output_preview:previewHeadTail(redactSecrets(output.toString('utf8')).text),duration_ms:hosted.duration_ms,evidence_ms:evidenceMs,trust:evidence.trust,evidence};
       const saved=this.recordCheckResult(result,rawCombined,checkedDiff,connectionId,finishFacts);
       this.reconcileHostStops(requestId);
+      // Keep one byte-exact, owner-only patch for this observed check. A
+      // copy/seal failure must not change what the test actually reported.
+      if(!a.review&&a.assignment.execution_scope==='implementation'&&inputDiff?.patch&&inputDiff.bytes<=262144&&
+        !inputDiff.omissions.length) {
+        try {
+          if(this.observedPatchCheck(requestId,claimId,input.base_sha,inputDiff.sha256)?.id===checkRunId&&
+            !this.retainedCheckedPatch(requestId,claimId,inputDiff.sha256))
+            this.saveArtifact(requestId,claimId,'patch',Buffer.from(inputDiff.patch));
+        } catch { /* Without the retained exact bytes, recovery is unavailable. */ }
+      }
       return saved;
     } catch(error) {
       if(error.hostInvoked) hostInvoked=true;
@@ -2105,7 +2171,10 @@ export class Workspace {
     if(!candidates.length) return notAdopted('no_unified_diff',`an uploaded patch: no sealed upload named at finish (${named.join(', ')}) is a usable unified diff`);
     if(candidates.length>1) return notAdopted('more_than_one_patch',`an uploaded patch: more than one upload named at finish is a unified diff (${candidates.map(c=>c.id).join(', ')})`);
     const [{id,text}]=candidates;
-    try { this.apply(requestId,claimId,subject,text,worker); }
+    try {
+      const applied=this.apply(requestId,claimId,subject,text,worker);
+      if(applied?.ok===false) throw new Error(applied.error);
+    }
     catch(error) { return notAdopted('apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`); }
     note(`[bridge] applied the uploaded patch ${id} to the workspace before checks`);
     return {adopted:true,artifact_id:id};
@@ -2697,11 +2766,18 @@ export class Workspace {
     if(!row)return null;
     const result=this.result(requestId,claimId,subject,worker),request=this.store.get(requestId);
     const diff=this.diff(row.path,result.base_sha,this.diffFilter(request.assignment),this.diffScope(request,row.path));
-    const patch=this.saveArtifactInTransaction(requestId,claimId,'patch',Buffer.from(diff.patch),`art_${randomUUID()}`,onRollback);
+    const replay=this.store.db.prepare('SELECT * FROM checked_patch_reapplications WHERE request_id=? AND claim_id=?').get(requestId,claimId);
+    const match=replay&&replay.base_sha===result.base_sha&&replay.base_sha===row.base_sha&&
+      replay.diff_sha256===diff.sha256&&!diff.omissions.length&&
+      this.observedPatchCheck(requestId,claimId,replay.base_sha,replay.diff_sha256)?.id===replay.check_run_id;
+    const retained=match?this.retainedCheckedPatch(requestId,claimId,diff.sha256,replay.artifact_id):null;
+    const patch=retained??this.saveArtifactInTransaction(requestId,claimId,'patch',Buffer.from(diff.patch),`art_${randomUUID()}`,onRollback);
+    const checked=retained?{checked_patch_reapplication:{state:'verified_patch_reapplication_rejected',base_sha:replay.base_sha,
+      diff_sha256:replay.diff_sha256,check_run_id:replay.check_run_id,artifact_id:retained.artifact_id}}:{};
     // For a bound job the bridge, not the worker, builds the result envelope from this sealed delta.
     const envelope=row.input_commit&&this.store.localAttachmentResults
       ?{[LOCAL_ATTACHMENT_ENVELOPE]:this.store.localAttachmentResults.envelope({work:requestId,repoDir:row.path,delta:patch})}:{};
-    return {...result,artifacts:this.store.sealedUploads(requestId),patch_artifact:patch,...envelope};
+    return {...result,artifacts:this.store.sealedUploads(requestId),patch_artifact:patch,...checked,...envelope};
   }
   chunk(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null,connectionId=undefined) {
     return this.store.transaction(()=>this.chunkInTransaction(requestId,claimId,subject,id,offset,base64,final,expected,worker,onMutation,connectionId));
