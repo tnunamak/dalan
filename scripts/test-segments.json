@@ -686,6 +686,7 @@
   "node scripts/artifact-ready-event-test.mjs",
   "node scripts/adaptive-lanes-retired-test.mjs",
   "node --test scripts/doctor-snapshot-test.mjs",
+  "node --test scripts/w6-live-home-guards.test.mjs",
   "node --test scripts/partial-coverage-test.mjs",
   "node --test scripts/w2-p2-receipts-test.mjs",
   "node scripts/release-capacity-claims-test.mjs",

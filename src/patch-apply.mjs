@@ -17,7 +17,7 @@ import { publicationOperationId } from './publication-operations.mjs';
 import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
-import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, buildPublicationBinding, grantRevision, publicationBase, sameRevision, validPrBase } from './publication-binding.mjs';
+import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, bindingMismatch, buildPublicationBinding, grantRevision, publicationBase, sameRevision, validPrBase } from './publication-binding.mjs';
 export { BASE_ADVANCE, validPrBase };
 
 // What Dalan itself established at publication, by its closed reason codes only. The forge's CI on this draft is a separate check.
@@ -794,7 +794,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       found.length ? 'git -C '+target+' remote set-url --push '+name+' '+github : 'git -C '+target+' remote add origin '+github);
   }
   // Check what the publish needs before anything is pushed: a GitHub CLI that is signed in, and a commit identity.
-  {
+  const readLoginCount=()=>{
     const gh = spawnSync(process.env.DALAN_GH || 'gh',['auth','status','--hostname','github.com'],{cwd:dir,env:publisherGhEnv(publisher),encoding:'utf8',
       timeout:Math.min(10000,budget.remaining()),killSignal:'SIGKILL'});
     if(gh.error?.code==='ENOENT') throw prerequisiteError('gh_missing','the GitHub CLI (gh) was not found','install the GitHub CLI (https://cli.github.com) and run gh auth login');
@@ -803,8 +803,12 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       const said=redactSinkText(String(gh.stderr??'').trim()).replace(/\s+/g,' ').slice(-600);
       throw prerequisiteError('gh_not_signed_in','the dedicated publisher login is not signed in to github.com'+(said?' ('+said+')':''),'sign the publisher login in again: GH_CONFIG_DIR='+shellWord(publisher.dir)+' gh auth login --insecure-storage --with-token < TOKEN_FILE');
     }
+    return ghLoginCount([gh.stdout??'',gh.stderr??''].join('\n'));
+  };
+  {
+    const loginCount=readLoginCount();
     // v3:476 amendment: a draft needs one owner service and ONE gh login. With several, publish the branch only (or refuse a required draft).
-    if(draft && ghLoginCount(String(gh.stdout??'')+String(gh.stderr??''))>1) {
+    if(draft && loginCount>1) {
       if(requireDraft) throw prerequisiteError('draft_route_unfenced','gh holds more than one github.com login, so the draft route is not fenced (v3:476); nothing pushed',
         'sign gh out of every github.com account but the owner\'s (gh auth logout --hostname github.com --user <other>), or publish the branch only');
       draft=false; draftRefused='draft_route_unfenced';
@@ -1058,9 +1062,25 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       throw publicationError('identity','materialize found '+legacyBranch+' from an earlier publication of this job; it is not replaced and no second pull request is opened');
     }
     const tip = seen.find(cols=>cols[1]===ref)?.[0];
+    checkTarget('push');
+    // The binding of this publication (W3-10, W3-29, W3-38): what the intent was read against, once, under the publisher login. The ledger
+    // keeps it with the intent, and a later reserve of the same publication (the draft, or a run after a crash) must still match it.
+    if(ledger) intent.binding={...buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch}),effect:{declared:declaredEffect,selected:selectedEffect}};
+    const draftFenceError=detail=>Object.assign(publicationError('authority','materialize: '+detail),
+      {local_code:'draft_route_unfenced'});
+    const checkDraftIntent=async()=>{
+      const held=(await evidence('peek',{}))?.op;
+      if(!held?.binding || held.op_id!==operation || held.request_id!==id || held.branch_ref!==ref ||
+         held.intent_sha256!==named.sha256 || held.commit_oid!==preparedHead ||
+         held.binding.effect?.selected!=='draft' || bindingMismatch(held.binding,intent.binding).length) {
+        throw draftFenceError('reserved branch has no matching Store draft intent; no draft is adopted or opened');
+      }
+      return held;
+    };
     if(tip) {
       branchState = 'observed';
       initialBranchReadback = tip===preparedHead ? 'exact_prepared_head' : 'different_head';
+      if(draft) await checkDraftIntent();
       if(ledger) await evidence('observe',{kind:'branch_head',head:tip});
       // An equivalent tree is not proof of the prepared commit or a prior dispatch receipt.
       if(tip!==preparedHead) {
@@ -1070,10 +1090,6 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     // The head is known now: the body names it.
     description=buildDescription(moved?[movedBaseLine(moved)]:null,preparedHead);
     scanPublicationText(Buffer.from(description),budget);
-    checkTarget('push');
-    // The binding of this publication (W3-10, W3-29, W3-38): what the intent was read against, once, under the publisher login. The ledger
-    // keeps it with the intent, and a later reserve of the same publication (the draft, or a run after a crash) must still match it.
-    if(ledger) intent.binding={...buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch}),effect:{declared:declaredEffect,selected:selectedEffect}};
     await recheck('push');
     assertW4([...(intent?[intent.binding?.repo_name_at_reserve]:[]),refFields[2]+'/'+refFields[3],refFields[4]+'/'+refFields[5]]);
     checkTarget('push');
@@ -1109,14 +1125,17 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     // W3-38: a pull request is adopted only if the publisher principal stored in the intent at reserve opened it. A credential rotated to
     // another principal since then adopts nothing from the old one, and opens nothing either.
     let adoptAs=publisher.attestation.principal;
-    const findDraft=cause=>{
+    const listDrafts=(cause,allBases=false)=>{
       let found;
       try {
-        found=ghCmd(['pr','list','--repo',ghRepo,'--state','all','--base',targetBase,'--head',branch,'--json','url','--jq','.[].url'],'find existing pull request');
+        found=ghCmd(['pr','list','--repo',ghRepo,'--state','all',...(allBases?[]:['--base',targetBase]),'--head',branch,'--json','url','--jq','.[].url'],'find existing pull request');
       } catch(error) {
         throw publicationError('draft_unconfirmed','draft lookup did not confirm an existing pull request',cause??error);
       }
-      const urls=found.split(/\s+/).filter(Boolean);
+      return found.split(/\s+/).filter(Boolean);
+    };
+    const findDraft=cause=>{
+      const urls=listDrafts(cause);
       if(!urls.length) throw publicationError('draft_unconfirmed','no prior draft pull request was confirmed',cause);
       const prefix='https://github.com/'+repo.toLowerCase()+'/pull/';
       const mine=urls.filter(url=>{
@@ -1141,25 +1160,22 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       checkTarget('pr');
       requireCurrentScan();
       draftReadback = 'unconfirmed';
-      let draftNeverClaimed=false;
-      if(ledger) {
-        const held=(await evidence('peek',{}))?.op, stored=held?.binding?.publisher?.principal;
-        // M-064 (v3:596, v3:610): a branch that exists from an earlier run, read back exactly, whose record shows no draft stage ever
-        // claimed or seen, still gets its one draft create. The ledger claim below guards against a second one.
-        draftNeverClaimed=held?.terminal===null&&held?.stage==='observed_branch'&&Array.isArray(held.observations)&&!held.observations.some(o=>o.stage==='draft');
-        if(typeof stored==='string') {
-          if(stored.toLowerCase()!==publisher.attestation.principal.toLowerCase()) {
-            throw publicationError('attribution','the publisher principal is '+publisher.attestation.principal+', but this publication was reserved under '+stored+'; no pull request is adopted and no second one is opened');
-          }
-          adoptAs=stored;
-        }
-      }
+      if(readLoginCount()>1) throw draftFenceError('more than one github.com publisher login is visible; no draft is adopted or opened');
+      const held=await checkDraftIntent();
+      adoptAs=held.binding.publisher.principal;
+      const draftNeverClaimed=held.terminal===null && held.stage==='observed_branch' &&
+        Array.isArray(held.observations) && !held.observations.some(o=>o.stage==='draft');
       if(tip&&!draftNeverClaimed) {
+        // A branch-only proof cannot attribute a draft, even after the operation reaches a terminal.
+        const draftDispatchRecorded=['reserved_draft','dispatched_draft','observed_draft'].includes(held.stage) ||
+          (held.stage==='dispatch_uncertain' && held.uncertain_stage==='draft');
+        if(!draftDispatchRecorded) throw draftFenceError('no matching Store draft dispatch; no draft is adopted or opened');
         // Observation does not authorize a fresh effect. Only reconcile an already visible draft.
         pr_url=findDraft();
       } else {
-        const claim=ledger?await reserveWrite('draft'):null;
-        if(ledger) await recheckClaim('draft',claim);
+        if(listDrafts(undefined,true).length) throw draftFenceError('a pull request already exists without a matching Store draft dispatch; no draft is adopted or opened');
+        const claim=await reserveWrite('draft');
+        await recheckClaim('draft',claim);
         draftAttempted = true;
         try {
           pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
