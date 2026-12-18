@@ -77,6 +77,38 @@ const NAME=/^[A-Za-z0-9_.:@%-]{1,256}$/;
 const COUNTING_SQL=COUNTING_STATES.map(s=>`'${s}'`).join(',');
 const requireTransaction=db=>{ if(!db.isTransaction) throw new Error('w2_transaction_required'); };
 
+// Old T3 rows do not inherit a fresh dispatch grant on upgrade. Freeze their
+// original event and opaque route identity once; unknowns can only be read back.
+const legacyT3Binding=({receipt_id,thread_id,environment_id,target_worker,parent_generation})=>
+  sha(JSON.stringify([receipt_id??null,thread_id??null,environment_id??null,target_worker??null,parent_generation??null]));
+export function migrateLegacyT3Readback(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS w2_legacy_t3_readback(
+    event_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, binding_sha256 TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('accepted','unknown')))`);
+  // Called in the Store migration transaction; marker and evidence commit together.
+  const marker='w2:legacy-t3-readback-v1';
+  if(db.prepare('SELECT 1 FROM bridge_state WHERE key=?').get(marker))return;
+  const rows=db.prepare(`SELECT n.id,n.request_id,r.receipt_id,a.thread_id,a.environment_id,a.target_worker,a.parent_generation,
+    EXISTS(SELECT 1 FROM legacy_result_acks l
+      WHERE l.request_id=n.request_id AND l.event_id=n.id AND l.report_receipt_id=r.receipt_id
+        AND l.thread_id=a.thread_id AND l.environment_id=a.environment_id) AS accepted
+    FROM notifications n JOIN assignments a USING(request_id) LEFT JOIN reports r USING(request_id)
+    WHERE a.delivery_adapter='t3' AND n.kind IN ('t3','blocker','watch','break')
+      AND (n.attempts>0 OR n.state IN ('sending','delivered','uncertain','uncertain_terminal'))
+      AND NOT EXISTS(SELECT 1 FROM w2_effects e WHERE e.request_id=n.request_id AND e.event_id=n.id AND e.action_kind='continue')`);
+  const insert=db.prepare('INSERT OR IGNORE INTO w2_legacy_t3_readback VALUES(?,?,?,?)');
+  for(const row of rows.iterate())insert.run(row.id,row.request_id,legacyT3Binding(row),row.accepted?'accepted':'unknown');
+  db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(marker,'1');
+}
+
+export function legacyT3Readback(db,eventId,row) {
+  const bound=db.prepare('SELECT * FROM w2_legacy_t3_readback WHERE event_id=?').get(eventId);
+  if(!bound)return null;
+  return bound.state==='accepted'&&bound.request_id===row.request_id&&
+    bound.binding_sha256===legacyT3Binding({...row,receipt_id:row.report?.receipt_id})
+    ?'accepted':'unknown';
+}
+
 export function migrateW2Effects(db) {
   upgradeEffectsTable(db);
 

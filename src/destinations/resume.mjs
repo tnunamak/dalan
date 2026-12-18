@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { assignmentDeliveryMuted, parseResumeAddress, resumeRouteOf } from './index.mjs';
 import { W2_OWNER } from '../w2-effects.mjs';
+import {proveW2WakeArchive} from '../w2-artifact-retention.mjs';
 import { MASTER_ROUTE } from '../w2-wake-service.mjs';
 import { isConsumerName, UNNAMED_LEGACY } from '../consumer.mjs';
 
@@ -278,6 +279,8 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         if(ledger.has(ack)) return answer('delivered','recovered from durable resume acknowledgment');
         if(ledger.has(attempt)) return uncertain(false);
         const initial=await inspect(row); if(!initial.ok) return hold(item,initial.reason);
+        const archive=proveW2WakeArchive(store,row,item,started);
+        if(!archive.ok)return answer('suppressed',archive.reason);
         const latest=await inspect(row);
         const current=store.get(item.request_id);
         if(!sameRow(row,current)) return hold(item,'resume binding changed before send');
@@ -300,6 +303,8 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           const now=store.get(item.request_id);
           if(now?.status==='cancelled') return {qualified:false,reason:'withdrawn'};
           if(muted(now)||store.paused()) return {qualified:false,reason:'muted'};
+          const proof=proveW2WakeArchive(store,now,item,started,archive.reference);
+          if(!proof.ok)return {qualified:false,reason:proof.reason.slice('inbox_only:'.length)};
           return {qualified:true};
         };
         const loadBytes=reference=>{

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import {createHash} from 'node:crypto';
+import {prepareOwnerReportArtifact} from './owner-report-artifact.mjs';
 
 export const DAY_MS=86400000;
 const MAX_SECONDS=30*DAY_MS/1000;
@@ -52,4 +53,32 @@ export function exactOwnerArtifact(db,requestId,ref) {
   const row=db.prepare("SELECT * FROM artifacts WHERE id=? AND request_id=? AND kind='owner-report' AND sealed=1")
     .get(ref.artifact_id,requestId);
   return row&&row.size===ref.size&&row.sha256===ref.sha256?row:null;
+}
+
+
+// The adapter gets a proof/pointer, not content or a private path. A result with
+// no promised archive keeps its existing metadata-only return behavior.
+export function proveW2WakeArchive(store,row,item,started,expected=null){
+  const omit=reason=>({ok:false,reason:'inbox_only:'+reason});
+  if(row?.request_id!==item?.request_id||row?.authority_revoked||row?.cancellation_requested||row?.status==='cancelled')
+    return omit('authority_changed');
+  if(row.revised_by)return omit('superseded');
+  if(item.kind!=='t3')return {ok:true,reference:null};
+  const source=row.report?.workspace_evidence?.owner_report_artifact;
+  if(source==null&&!expected)return {ok:true,reference:null};
+  const reference={receiptId:row.report?.receipt_id,artifactId:source?.artifact_id,size:source?.size,sha256:source?.sha256};
+  if(source?.kind!=='owner-report'||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(reference.artifactId??'')||
+    !positive(reference.size)||!/^[0-9a-f]{64}$/.test(reference.sha256??'')||typeof reference.receiptId!=='string')
+    return omit('reference_invalid');
+  // Only the small bounded document is admissible for an automatic turn.
+  if(reference.size>64*1024)return omit('report_too_large');
+  if(expected&&JSON.stringify(reference)!==JSON.stringify(expected))return omit('reference_changed');
+  let bytes; try { bytes=store.w2WakeArtifactRead?.(item,started,row,reference); } catch { return omit('reference_unavailable'); }
+  if(!Buffer.isBuffer(bytes))return omit('reference_unavailable');
+  if(bytes.length!==reference.size||createHash('sha256').update(bytes).digest('hex')!==reference.sha256)return omit('reference_changed');
+  try {
+    const exact=prepareOwnerReportArtifact(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
+    if(exact.size!==reference.size||exact.sha256!==reference.sha256)return omit('reference_invalid');
+  } catch { return omit('reference_invalid'); }
+  return {ok:true,reference};
 }
