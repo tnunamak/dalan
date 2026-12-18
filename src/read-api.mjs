@@ -116,6 +116,7 @@ export function readPage(file, command, options) {
       a.cancelled_at,a.valid_until,a.skipped_at,c.worker AS claim_worker,c.state AS claim_state,
       c.abandoned_at,c.last_claim_activity_at,c.acquisition_id,r.worker AS report_worker,
       __TARGET_BRANCH__ AS target_branch,
+      __CHECK_PENDING__ AS check_pending,
       (SELECT n.state FROM notifications n WHERE n.request_id=a.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL ORDER BY n.rowid LIMIT 1) AS notice_state,
       (SELECT n.uncertain_reason FROM notifications n WHERE n.request_id=a.request_id AND n.kind IN ('t3','wait') AND n.body IS NULL ORDER BY n.rowid LIMIT 1) AS notice_uncertain_reason,
       (SELECT e.at FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='work_started' AND e.source='live' ORDER BY e.id LIMIT 1) AS work_started_at,
@@ -139,6 +140,10 @@ export function readPage(file, command, options) {
     // before frozen_publication existed.
     if (command === 'jobs') select = select.replace('__TARGET_BRANCH__', db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='frozen_publication'").get()
       ? "(SELECT json_extract(f.fields,'$.base_ref') FROM frozen_publication f WHERE f.request_id=a.request_id)" : 'NULL');
+    // A result stays private while its owner check runs, as `dalan get` keeps it: status 'checking' and no result (W5-47-P2b).
+    // A store from before owner checks has no obligation table, so nothing there is pending.
+    if (command === 'jobs') select = select.replace('__CHECK_PENDING__', db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_result_obligations'").get()
+      ? "EXISTS(SELECT 1 FROM delegated_result_obligations o WHERE o.request_id=a.request_id AND o.report_id=r.receipt_id AND o.kind='verification' AND o.state='open')" : '0');
     if (command === 'jobs' && options.kind !== undefined) {
       // Unlike the other vocabularies, task_kind is open submission metadata.
       const present = db.prepare('SELECT DISTINCT task_kind FROM assignments WHERE task_kind IS NOT NULL').all();
@@ -157,13 +162,14 @@ export function readPage(file, command, options) {
       ...(command === 'jobs' ? { at: last.created_at, id: last.request_id } : { id: last.id }) })).toString('base64url') : null;
     const compute = command === 'jobs' && page.some(row => row.status === 'cancelled') ? cancelledComputeEvidence(db) : null;
     // A result notice that could not be confirmed is listed as an unknown with its reason, never left out or read as "not delivered".
-    const items = command === 'jobs' ? page.map(({ legacy_decision, notice_state, notice_uncertain_reason, work_started_at, ...row }) => ({ ...row,
+    const items = command === 'jobs' ? page.map(({ legacy_decision, notice_state, notice_uncertain_reason, work_started_at, check_pending, ...row }) => ({ ...row,
       start_receipt: startReceipt(work_started_at),
       ...(deliveryUnknown(notice_state, notice_uncertain_reason) ? { result_delivery: deliveryUnknown(notice_state, notice_uncertain_reason) } : {}),
       ...(row.status === 'cancelled' ? { compute_stop_evidence: compute(row) } : {}),
       task_kind: canonicalMetaValue('task_kind', row.task_kind), source: canonicalMetaValue('source', row.source),
       objective_key: canonicalMetaValue('objective_key', row.objective_key), payload: JSON.parse(row.payload),
       decision: row.decision ?? (legacy_decision === 'accepted' ? 'accepted' : legacy_decision === 'consumed' ? 'not_useful' : null),
+      ...(check_pending ? { status: 'checking', outcome: null, summary: null, result: null } : {}),
     })) : page;
     return { schema_version: READ_API_SCHEMA_VERSION, [command]: items, next_cursor: next };
   } finally { db.close(); }
