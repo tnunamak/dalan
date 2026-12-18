@@ -193,6 +193,10 @@ In `last_result`, `outcome` is `connector_refresh_required` for a staged release
 
 **Approve and refresh.** Run `dalan service update --yes`, then refresh the connector in each hosted client before you send new jobs. Until you do, the client may still offer the old tool list.
 
+The updated service updater also refreshes existing local Dalan-only Claude Code and Codex marketplaces in the selected home. It recognizes registered local sources under a versioned `requester-integrations` directory, rebuilds them from the checked release before switching, and keeps the previous bundle through the next update. It does not register new marketplaces, enable a plugin, overwrite unrelated settings, or approve hooks. A service updating using an older command that does not include this step cannot refresh these assets on that run.
+
+`dalan status` shows the marketplace and installed plugin versions separately. If a marketplace is current but the installed version is older or unknown, use the harness's normal plugin update and approval flow before opening a new session. An installed version reports what is on disk, not what an already-running session loaded.
+
 - ChatGPT: open the Dalan connector and select **Refresh**, then test in a new conversation.
 - Claude Code, Codex CLI and other clients: restart the client session so that it lists the tools again. If the new tools still do not appear, remove and re-add the connector as in [worker clients](worker-clients.md).
 

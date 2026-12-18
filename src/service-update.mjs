@@ -11,6 +11,7 @@ import { autoUpdateUnits, UPDATE_TIMEOUT_MINUTES } from './service-auto-update.m
 import { pendingUpdate, keptUpdates, updaterRunning } from './service-update-gate.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
+import { prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { historyState, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
@@ -468,6 +469,8 @@ function restoreFiles(home, tx) {
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
   select(home, tx.oldRepo);
+  try { switchRequesterPlugins(home, tx.requester_plugins, { rollback: true }); }
+  catch { console.error('dalan: could not restore requester marketplace pointers; check dalan status'); }
   if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
   // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
   // own home, puts them inside `.local` or `.config`, putting back the saved `.config` or `.local` would delete every checkpoint written since the snapshot: the tail deletion the
@@ -761,6 +764,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
     let rehearsal;
     try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node }) ?? undefined; }
     catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
+    // Generate from the authenticated candidate before the service stops; enrollment pointers still have not moved.
+    phase = 'requester_plugins';
+    const requesterPlugins = await prepareRequesterPlugins({ home, candidate, version: r.version });
     phase = 'switch';
     // Refuse to begin the switch, with nothing changed, unless the time left covers the drain, the stop and the switch's own reserve.
     const healthWindow = switchHealthWindow(healthTimeoutMs, rehearsal);
@@ -769,7 +775,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
     const txDir = path.join(home, 'update-backup'); privateDir(txDir);
-    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, ...(validMigrationEffect(rehearsal?.migrated) ? { migration_effect: rehearsal.migrated } : {}) };
+    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, ...(requesterPlugins.length ? { requester_plugins: requesterPlugins } : {}), ...(validMigrationEffect(rehearsal?.migrated) ? { migration_effect: rehearsal.migrated } : {}) };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
     let stopRequested=false, drain, carried;
@@ -794,6 +800,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
       tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
       atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), JSON.stringify({ version: r.version, catalogs: tested.catalogs }));
       select(home, candidate);
+      // The selection and rollback plan are durable. Repoint before the one candidate restart; a rollback restores them
+      // without touching unrelated harness settings. Do not move the final update commit before health verification.
+      switchRequesterPlugins(home, tx.requester_plugins);
       if (unitFile) rewriteUnit(unitFile, current, home);
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       phase = 'health_check';
@@ -831,6 +840,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
       try { fs.rmSync(txDir, { recursive: true, force: true }); } catch { cleanupWarnings.push('backup cleanup failed'); }
       try { pruneVersions(home, r.version, oldVersion, receipt.repo); } catch { cleanupWarnings.push('version pruning failed'); }
+      try { pruneRequesterPlugins(home, r.version, oldVersion, tx.requester_plugins); } catch { cleanupWarnings.push('requester integrations pruning failed'); }
       if (cleanupWarnings.length) result.cleanup_warning = cleanupWarnings.join('; ');
     } catch (error) {
       if (drain) error.drain = drain;
