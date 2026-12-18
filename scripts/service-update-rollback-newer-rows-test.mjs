@@ -116,6 +116,34 @@ for (const root of ['.local', '.config']) {
   });
 }
 
+// A witness that is the replaced root itself cannot be parked: parking it, restoring the snapshot root and then putting the
+// parked root back would report a rollback that changed nothing. It is refused typed, as a forward repair, instead.
+for (const root of ['.local', '.config']) {
+  test(`a rollback is refused when the witness folder is the ${root} root itself`, async () => {
+    const saved = process.env.DALAN_WITNESS_DIR;
+    const f = fixture();
+    process.env.DALAN_WITNESS_DIR = path.join(f.home, root);
+    try {
+      await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_witness_is_replaced_root/);
+      assert.equal(outcomeOf(f.home), 'rollback_witness_is_replaced_root');
+      assert.deepEqual(rows(f.dbFile), ['job-1:h1'], 'the current database is untouched');
+      assertForwardRepair(f);
+    } finally { if (saved === undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR = saved; }
+  });
+}
+test('a rollback is refused when the witness folder is a link to the .local root', async () => {
+  const saved = process.env.DALAN_WITNESS_DIR;
+  const f = fixture();
+  const link = path.join(path.dirname(f.home), `${path.basename(f.home)}-witness-link`);
+  fs.symlinkSync(path.join(f.home, '.local'), link);
+  process.env.DALAN_WITNESS_DIR = link;
+  try {
+    await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_witness_is_replaced_root/);
+    assert.equal(outcomeOf(f.home), 'rollback_witness_is_replaced_root');
+    assertForwardRepair(f);
+  } finally { if (saved === undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR = saved; }
+});
+
 for (const [name, change, expectRows] of [
   ['a new job', db => db.exec("INSERT INTO assignments VALUES('job-2','h2','2026-12-14T01:00:00Z',NULL)"), ['job-1:h1', 'job-2:h2']],
   ['an edit to an existing job in place', db => db.exec("UPDATE assignments SET payload_hash='forged' WHERE request_id='job-1'"), ['job-1:forged']],
