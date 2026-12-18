@@ -360,3 +360,36 @@ test('an owner plan admission could not read or validate is named in the result,
   }
   assert.equal(deriveResultFields({ ...input, plan: null, bridgeChecks: [] }).verification.reason, 'owner_plan_not_recorded');
 });
+
+// r091 W5: a check whose stop is not verified fences every later check: no next effect is launched on an
+// assumed stop, and the uncertainty is the reason each unlaunched check carries.
+test('an unverified stop fences later checks; a verified timeout does not', async () => {
+  const stopped = await verifyFixture({ exits: { unit: { state: 'not_run', reason: 'host_stop_unverified' } } });
+  assert.deepEqual(stopped.started.map(args => args.check_id), ['unit'], 'no later check launches');
+  assert.equal(stopped.verification.state, 'not_run');
+  assert.equal(stopped.receipts[0].reason, 'host_stop_unverified');
+  assert.deepEqual(stopped.verification.checks.map(check => [check.check_id, check.state, check.reason]),
+    [['unit', 'not_run', 'host_stop_unverified'], ['integration', 'not_run', 'host_stop_unverified']]);
+  assert.equal(stopped.verification.acceptance[0].reason, 'host_stop_unverified');
+  // A timeout whose stop was verified is one safe typed reason, and later checks may still run.
+  const timedOut = await verifyFixture({ exits: { unit: { state: 'not_run', reason: 'verification_timed_out' } } });
+  assert.deepEqual(timedOut.started.map(args => args.check_id), ['unit', 'integration', 'acceptance']);
+  assert.equal(timedOut.verification.checks[0].reason, 'verification_timed_out');
+  assert.equal(timedOut.receipts[0].reason, 'verification_timed_out');
+  assert.equal(timedOut.verification.checks[1].state, 'passed');
+});
+
+// r091 W5: red then green on the same candidate is two distinct attempts, labelled flaky; the witnessed
+// failure still decides the leg (v3 is stricter than a latest-wins display).
+test('red then green keeps both attempts and the flaky label', () => {
+  const { verification } = derive([
+    final('unit', 'failed'), final('unit', 'passed', { runId: 'another-unit-attempt' }), final('integration')
+  ]);
+  assert.equal(verification.state, 'failed');
+  assert.equal(verification.checks[0].flaky, true);
+  assert.deepEqual(verification.checks[0].attempts, [
+    { run_id: 'run-unit', state: 'failed', reason: 'bridge_check_failed' },
+    { run_id: 'another-unit-attempt', state: 'passed', reason: null }
+  ]);
+  assert.equal(verification.checks[1].attempts, undefined, 'a single attempt stays a single row');
+});

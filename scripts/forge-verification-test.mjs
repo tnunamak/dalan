@@ -252,3 +252,31 @@ test('every not-run fix key is defined once; the checks.json one covers submit t
   assert.match(text, /no check plan was frozen/);
   assert.match(text, /owner host/);
 });
+
+// r091 W5: a verification timeout or cancel is its own safe reason with a fix, not host unavailability.
+test('verification timeout and cancel are typed reasons with fixes', () => {
+  for (const reason of ['verification_timed_out', 'verification_cancelled']) {
+    assert.ok(typedReasons.has(reason), reason + ' is not a typed owner-leg reason');
+    assert.ok(NOT_RUN_REASONS_WITH_FIXES.includes(reason), reason + ' has no specific fix');
+    assert.match(notRunFix(reason, { id: ID, repo: REPO }).join('\n'), /not a test failure/);
+  }
+  assert.match(notRunFix('verification_timed_out', { id: ID, repo: REPO }).join('\n'), /timed out/);
+});
+
+// r091 W5: red then green on the exact published head is one flaky check with both attempts; a green run
+// on another head never rebinds it.
+test('forge red then green on the exact head is flaky with both attempts', () => {
+  const forge = forgeVerdict(forgeReply(NEW, [run(NEW, 'ci', 'failure'), run(NEW, 'ci', 'success'), run(OLD, 'ci', 'success')]),
+    { publication: publication(), now: NOW });
+  assert.equal(forge.entry.state, 'failed');
+  assert.equal(forge.entry.checks.length, 1);
+  assert.equal(forge.entry.checks[0].flaky, true);
+  assert.deepEqual(forge.entry.checks[0].attempts.map(attempt => attempt.state), ['failed', 'passed']);
+  const bridgeFlaky = job({ report: { ...job().report, delegated_result: { verification: { state: 'failed', reason: 'required_check_failed',
+    plan: { id: 'p', version: 1 }, checks: [{ check_id: 'unit', state: 'failed', reason: 'bridge_check_failed', flaky: true,
+      attempts: [{ run_id: 'r1', state: 'failed', reason: 'bridge_check_failed' }, { run_id: 'r2', state: 'passed', reason: null }] }] } } } });
+  const view = verificationEvidence(bridgeFlaky, { forge: { reason: 'not_published' } });
+  assert.equal(view.evidence[0].checks[0].flaky, true);
+  assert.deepEqual(view.evidence[0].checks[0].attempts.map(attempt => attempt.state), ['failed', 'passed']);
+  assert.match(verificationLines(view).join('\n'), /flaky/);
+});

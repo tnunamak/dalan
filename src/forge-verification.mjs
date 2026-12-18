@@ -106,6 +106,20 @@ export function forgeVerdict({ checkRuns, status }, { publication, now = Date.no
     ...statuses.map(row => ({ name: text(row?.context), kind: 'status', conclusion: text(row?.state, 40), url: githubUrl(row?.target_url),
       state: row?.state === 'success' ? 'passed' : row?.state === 'pending' ? 'pending' : 'failed' })),
   ];
+  // Red then green for one check on this exact head is one flaky check with both attempts (r091 W5);
+  // the witnessed failure still decides its state. Runs on other heads were filtered out above.
+  const grouped = [];
+  for (const check of checks) {
+    const prior = grouped.find(entry => entry.name === check.name && entry.kind === check.kind);
+    if (!prior) { grouped.push(check); continue; }
+    prior.attempts ??= [{ state: prior.state, conclusion: prior.conclusion, url: prior.url }];
+    prior.attempts.push({ state: check.state, conclusion: check.conclusion, url: check.url });
+    if (prior.attempts.some(attempt => attempt.state === 'failed') &&
+        prior.attempts.some(attempt => attempt.state === 'passed')) prior.flaky = true;
+    const rank = { failed: 0, pending: 1, passed: 2, skipped: 3 };
+    if (rank[check.state] < rank[prior.state]) { prior.state = check.state; prior.conclusion = check.conclusion; prior.url = check.url; }
+  }
+  checks.length = 0; checks.push(...grouped);
   const incompleteRuns = Number.isSafeInteger(checkRuns?.total_count) && checkRuns.total_count > (checkRuns.check_runs?.length ?? 0);
   const incompleteStatuses = status?.sha === headSha && Number.isSafeInteger(status?.total_count) && status.total_count > statuses.length;
   const incomplete = incompleteRuns || incompleteStatuses;
@@ -134,6 +148,8 @@ const FIXES = {
   host_execution_not_used: ['The job ran without owner host execution; resubmit with --execution host to use owner checks.', publish],
   worker_started_check_only: ['Only the worker ran checks, which Dalan does not count as verification.', publish, hostPlan],
   dependency_preparation_timed_out: ['The owner host ran out of time preparing dependencies; run dalan prepare-deps on a checkout of {repo}, then resubmit.', publish],
+  verification_timed_out: ['The owner check timed out and was stopped, so it did not check the change; this is not a test failure. Raise the check timeout for {repo} in checks.json or make the check faster, then resubmit.', publish],
+  verification_cancelled: ['The owner check was cancelled before it finished, so it did not check the change; this is not a test failure. Resubmit, or publish for forge CI.', publish],
   dependency_preparation_failed: ['The owner host could not prepare the check\'s dependencies (its setup command or a tool failed); this is not a test failure. Read the setup output with dalan get {id}, fix the setup entry for {repo} in checks.json, then resubmit.', publish],
   scope_paths_read_isolation_unavailable: ['A check needs to read the whole checkout; grant a repository-wide read for {repo} if you mean to.', publish],
   // {worker_check} names the worker's check only when one ran on the delivered change (v3 Amendment 3 item 4).
@@ -211,7 +227,8 @@ function bridgeEntry(verification) {
   if (!['passed', 'failed'].includes(verification.state) && !pending) return null;
   const plan = verification.plan?.id ? ` (plan ${verification.plan.id} v${verification.plan.version})` : '';
   return { label: pending ? 'bridge_pending' : 'bridge_verified', state: pending ? 'pending' : verification.state, by: 'owner host checks' + plan,
-    checks: (verification.checks ?? []).map(check => ({ name: check.check_id, state: check.state, ...(check.reason ? { reason: check.reason } : {}) })) };
+    checks: (verification.checks ?? []).map(check => ({ name: check.check_id, state: check.state, ...(check.reason ? { reason: check.reason } : {}),
+      ...(Array.isArray(check.attempts) ? { attempts: check.attempts } : {}), ...(check.flaky === true ? { flaky: true } : {}) })) };
 }
 // What the worker said it ran. Data from the worker, labelled so, never the answer to "was it checked".
 function workerEntry(job) {
@@ -275,6 +292,8 @@ export function verificationLines(view) {
     const counts = ['passed', 'failed', 'pending', 'skipped'].map(state => [state, decisive.checks.filter(c => c.state === state).length]).filter(([, n]) => n);
     lines.push(`Checked: ${view.label} ${view.state} by ${view.by}${counts.length ? ': ' + counts.map(([s, n]) => n + ' ' + s).join(', ') : ''}`);
     for (const check of decisive.checks.filter(c => c.state === 'failed').slice(0, 5)) lines.push(`  failed: ${check.name}${check.url ? ' ' + check.url : ''}`);
+    for (const check of decisive.checks.filter(c => c.flaky === true).slice(0, 5))
+      lines.push(`  flaky: ${check.name} (${(check.attempts ?? []).map(attempt => attempt.state).join(' then ')})`);
   }
   // The published link is today's observation of a branch, not the candidate Dalan verified, and never a merge check.
   const head = view.published_head;

@@ -8,7 +8,7 @@ export const readCommittedVerificationRequirements=()=>null;
 // Exported for the per-reason fixes in src/forge-verification.mjs.
 export const typedReasons=new Set(['host_busy','host_execution_not_admitted','verification_install_unsupported','verification_definition_changed','host_execution_input_mismatch','check_not_allowlisted','host_immutable_snapshot_unavailable','scope_paths_read_isolation_unavailable','owner_verification_sensitive_paths_present','credential_isolation_unavailable','host_stop_unverified','host_execution_unavailable','candidate_changed','dependency_preparation_failed','dependency_preparation_timed_out',
   'companion_declaration_missing','companion_digest_mismatch','owner_plan_invalid','owner_verification_config_unavailable','setup_cancelled',
-  'sensitive_policy_unavailable','no_tests_ran']);
+  'sensitive_policy_unavailable','no_tests_ran','verification_timed_out','verification_cancelled']);
 const inFlightByStore=new WeakMap();
 export function scheduleCommittedVerification(store,{requestId,reportId,readRequirements=readCommittedVerificationRequirements,
   stillPermitted,canConsumeReceipts=checkIds=>checkIds.every(checkId=>stillPermitted(checkId)===true),

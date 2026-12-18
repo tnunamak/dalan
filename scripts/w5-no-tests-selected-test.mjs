@@ -12,7 +12,7 @@ const home=fs.mkdtempSync(path.join(os.tmpdir(),'no-tests-'));
 process.env.HOME=home;
 process.env.DOT_BRIDGE_WORKSPACE_ROOT=path.join(home,'work');
 const {normalizeCheck,normalizeOwnerCheck}=await import('../src/projects.mjs');
-const {hostCheckBlocker}=await import('../src/workspace.mjs');
+const {hostCheckBlocker,verificationHostedReason}=await import('../src/workspace.mjs');
 const {checkRunOutcome}=await import('../src/delegated-result-fields.mjs');
 const {isTestFailureReason}=await import('../src/lifecycle.mjs');
 
@@ -48,3 +48,14 @@ test('readers report no_tests_selected as not run, never as a failed or passed t
 });
 
 process.on('exit',()=>fs.rmSync(home,{recursive:true,force:true}));
+
+// r091 W5: after a verified stop, a timeout or cancel of the owner check is its own typed not-run reason,
+// never host unavailability and never a test failure.
+test('a hosted verification timeout or cancel names its own reason', () => {
+  const phase={name:'check',exit:{code:null}};
+  assert.equal(verificationHostedReason({timedOut:true,cancelled:false,error:null},phase),'verification_timed_out');
+  assert.equal(verificationHostedReason({timedOut:false,cancelled:true,error:null},phase),'verification_cancelled');
+  assert.equal(verificationHostedReason({timedOut:false,cancelled:false,error:'boom'},phase),'host_execution_unavailable');
+  assert.equal(verificationHostedReason({timedOut:false,cancelled:false,error:null},null),'host_execution_unavailable');
+  assert.equal(verificationHostedReason({timedOut:false,cancelled:false,error:null},{name:'check',exit:{code:1}}),null,'an observed exit is the result');
+});
