@@ -14,6 +14,7 @@ import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { historyState, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
+import { wakeShimPreflight } from './w2-wake-shim-preflight.mjs';
 import { latestRelease as defaultLatest, installRelease as defaultInstall, probeService as defaultProbe, probeCandidate as defaultCandidate, controlService as defaultControl, sealServiceRestart } from './service-update-runtime.mjs';
 
 // The package this install came from. A fork or renamed package updates itself from its own name.
@@ -772,6 +773,16 @@ export async function updateService({ home, check = false, yes = false, retry = 
     if (candidate !== path.join(versions, r.version, 'node_modules', ...PACKAGE.split('/')) || !candidate.startsWith(`${versions}${path.sep}`) || fs.realpathSync(candidate) !== candidate) fail('candidate repository does not match exact package version path');
     const packageInfo = JSON.parse(fs.readFileSync(path.join(candidate, 'package.json'), 'utf8'));
     if (packageInfo.name !== PACKAGE || packageInfo.version !== r.version) fail('installed candidate package identity does not match registry release');
+    // Wake runner shim preflight: if this release changed the root-owned shim, the update
+    // cannot install it; print the exact one-line sudo step and page the owner once.
+    // Best effort: a preflight failure never blocks the service update itself.
+    let wakeShim = null;
+    try {
+      wakeShim = (seams.wakeShimPreflight ?? wakeShimPreflight)({ home,
+        releaseShim: path.join(candidate, 'src/w2-wake-runner-shim.mjs'),
+        releaseLogic: path.join(candidate, 'src/w2-wake-runner.mjs'),
+        page: seams.pageOwner ?? null });
+    } catch { wakeShim = null; }
     phase = 'verify_candidate';
     const base = await probeLive(probe, home, receipt), legacy = base.legacy === true;
     const configBeforeCandidate = configurationDigest(home, receipt);
@@ -860,7 +871,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       }
       tx.phase = 'committed';
       const { migrated: _migrated, ...publicRehearsal } = rehearsal ?? {};
-      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: publicRehearsal } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
+      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: publicRehearsal } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}), ...(wakeShim && !['match','not_installed','no_release_shim'].includes(wakeShim.status) ? { wake_shim_preflight: wakeShim } : {}) };
       const cleanupWarnings = [];
       clearFailedReleaseMarker(home, cleanupWarnings);
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
