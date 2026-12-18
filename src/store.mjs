@@ -4541,7 +4541,7 @@ export class Store {
       WHERE n.wake_kind='rewake' AND n.created_at>=? AND n.state='delivered') WHERE claim_at IS NOT NULL`).all(recent);
     const delays=hops.map(r=>Date.parse(r.claim_at)-Date.parse(r.created_at)).sort((a,b)=>a-b);
     return {...summary,wake_states_24h:Object.fromEntries(rows.map(r=>[r.state,r.n])),
-      claim_delay_24h:{observed:delays.length,p50_ms:delays.length?delays[Math.ceil(delays.length/2)-1]:null}};
+      claim_delay_24h:{basis:'same_request_after_callback_intent',causal:false,observed:delays.length,p50_ms:delays.length?delays[Math.ceil(delays.length/2)-1]:null}};
   }
   // A wake for a job that left the queue (claimed, finished, cancelled) before it
   // was ever sent offers nothing, and due() may skip it forever. Left pending, it

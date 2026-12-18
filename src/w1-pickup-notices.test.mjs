@@ -9,6 +9,8 @@ import { PICKUP_NOTICE_THRESHOLDS_MS, FRESH_CAPACITY_MS, eligibleWaitMs } from '
 import { checkAlerts } from './alerts.mjs';
 import { openUnsentEpisodes } from './pickup-digest.mjs';
 import { Store } from './store.mjs';
+import { AckLedger } from './ack-ledger.mjs';
+import { createWorkerCallbackEvidence, webhookAckBinding } from './worker-callback-evidence.mjs';
 
 const origin=Date.parse('2026-12-14T08:00:00Z'), S=1000, BOUND=3_600_000;
 function fixture(t) {
@@ -297,4 +299,85 @@ test('Store: a poll-only worker (no subscription, no wake) gets pickup rows and 
   for(let i=0;i<3;i++){idle.advance(60*S);idle.poll();}
   assert.equal(idle.rows(),0);
   assert.equal(writes,0,'an idle poll stays read-only');
+});
+
+const callbackSub={id:'fixture-sub',url:'https://fixture.invalid/callback',worker:'dot',principal:'fixture-principal'};
+function callbackFixture(t) {
+  const dir=mkdtempSync(join(tmpdir(),'dalan-callback-evidence-'));
+  const db=new DatabaseSync(':memory:'),ledger=new AckLedger(join(dir,'acks.db'));
+  t.after(()=>{db.close();ledger.close();rmSync(dir,{recursive:true,force:true});});
+  db.exec(`CREATE TABLE subscriptions(id, url, worker, principal, connection, state, expires_at);
+    CREATE TABLE notifications(id, body, subscription_id, kind, wake_kind, state, attempt_started_at, created_at);
+    CREATE INDEX notifications_wake_time ON notifications(subscription_id,state,COALESCE(attempt_started_at,created_at))
+      WHERE wake_kind IN ('submit','rewake','owner_note');`);
+  let now=origin;
+  const stamp=()=>new Date(now).toISOString(), env=()=>'fixture-environment';
+  const add=(id,body='fixture note',kind='submit',state='delivered')=>{
+    db.prepare("INSERT INTO notifications VALUES(?,?,?,'event',?,?,NULL,?)").run(id,body,callbackSub.id,kind,state,stamp());
+    return {id,body};
+  };
+  const ack=(item,binding=webhookAckBinding(callbackSub,env()))=>{
+    ledger.record(ledger.key(item.id,item.body,binding),stamp());
+  };
+  db.prepare(`INSERT INTO subscriptions VALUES(?,?,?,?,'bound','active',?)`)
+    .run(callbackSub.id,callbackSub.url,callbackSub.worker,callbackSub.principal,new Date(now+BOUND).toISOString());
+  const store={db,nowMs:()=>now,stamp,subscriptionActive:()=>true,namedWakeSubscription:()=>true};
+  return {add,ack,store,advance:ms=>now+=ms,at:stamp,env,ledger};
+}
+
+test('callback evidence reports exact transport acknowledgments, never an executor start', t=>{
+  const f=callbackFixture(t);
+  const accepted=f.add('ordinary-ack');
+  f.ack(accepted);
+  const deliveredAt=f.at();
+  f.advance(S);
+  f.add('ordinary-no-receipt');
+  // Delivery deduplication can remember the event even after rewording; the
+  // stricter evidence read cannot say that the new bytes were acknowledged.
+  const reworded=f.add('ordinary-reworded','later fixture note');
+  f.ack({...reworded,body:'earlier fixture note'});
+  f.ack(f.add('non-pickup','other fixture note','owner_note'));
+  const read=createWorkerCallbackEvidence({store:f.store,ackLedger:f.ledger,environment:f.env});
+  const result=read();
+  assert.equal(result.accepted_not_observed,1);
+  assert.equal(result.acceptance_unverified,2);
+  assert.equal(result.latest_accepted_at,deliveredAt);
+  assert.equal(result.admitted_and_started,null);
+  assert.deepEqual(result.runner_monitor,{state:'not_instrumented',observed_at:f.at(),covered_since:null,
+    covered_through:null,outage_since:null,reason:'callback_run_identity_unavailable'});
+  assert.equal(result.callback_monitor.inspected,3);
+  assert.equal(result.callback_monitor.truncated,false);
+});
+
+test('callback evidence separates an observed monitor read gap from unobserved runner activity',t=>{
+  const f=callbackFixture(t);
+  let unavailable=false;
+  const read=createWorkerCallbackEvidence({store:f.store,environment:f.env,ackLedger:f.ledger,
+    read:()=>{if(unavailable)throw Error('fixture monitor stopped');return {candidates:[],truncated:false};}});
+  const good=f.at();
+  assert.equal(read().callback_monitor.last_success_at,good);
+  f.advance(S);unavailable=true;const firstGap=f.at();
+  assert.equal(read().accepted_not_observed,null);
+  f.advance(S);
+  const gap=read();
+  assert.equal(gap.callback_monitor.observed_at,f.at());
+  assert.equal(gap.callback_monitor.last_success_at,good);
+  assert.equal(gap.callback_monitor.unavailable_observed_since,firstGap);
+  assert.equal(gap.runner_monitor.outage_since,null);
+  assert.equal(gap.admitted_and_started,null);
+  f.advance(S);unavailable=false;
+  const after=read();
+  assert.equal(after.callback_monitor.unavailable_observed_since,null);
+  assert.deepEqual(after.callback_monitor.last_observed_gap,{first_observed_unavailable_at:firstGap,observed_available_again_at:f.at()});
+});
+
+test('callback evidence bounds its retained callback sample and labels truncation', t=>{
+  const f=callbackFixture(t);
+  for(let i=0;i<18;i++) { f.advance(S);f.ack(f.add(`fixture-bounded-${i}`)); }
+  const read=createWorkerCallbackEvidence({store:f.store,ackLedger:f.ledger,environment:f.env});
+  const result=read();
+  assert.equal(result.callback_monitor.truncated,true);
+  assert.equal(result.callback_monitor.inspected,12);
+  assert.equal(result.accepted_not_observed,12);
+  assert.equal(result.admitted_and_started,null);
 });

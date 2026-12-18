@@ -57,6 +57,13 @@ export class AckLedger {
   has(key) {
     return !!this.db.prepare('SELECT 1 FROM acknowledgments WHERE event_id=? AND binding_sha256=?').get(key.eventId,key.bindingSha256);
   }
+  // Evidence for the bytes actually acknowledged, stricter than delivery
+  // deduplication (which intentionally keys on event and binding alone).
+  acknowledgedAt(key) {
+    return this.db.prepare(`SELECT acknowledged_at FROM acknowledgments
+      WHERE event_id=? AND binding_sha256=? AND body_sha256=?`)
+      .get(key.eventId,key.bindingSha256,key.bodySha256)?.acknowledged_at??null;
+  }
   record(key,at=new Date().toISOString()) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
