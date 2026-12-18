@@ -7,6 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
 import { LEGACY_PROFILE } from './workers.mjs';
+import { formatStatusSummary } from './status-summary.mjs';
 
 const subject='local-principal',worker='dot',claimant='batch-fixture';
 const start=Date.parse('2026-11-27T00:00:00Z');
@@ -77,6 +78,55 @@ test('ordinary fresh claims fill available slots before any lane reports work',a
   const reply=await store.claimBatch({...options,next:3,available:3,acquisitionId:'uncapped-fixture'},take(store));
   assert.deepEqual(reply.claims.map(x=>x.request_id),ids);
   assert.ok(reply.acquisition_receipt.slots.every(x=>x.status==='granted'));
+});
+
+test('an eight-job batch cannot exceed its two open lanes, even with stale advice',async t=>{
+  const ids=Array.from({length:8},(_,i)=>'batch_lane_'+i);
+  const {store}=fixture(t,ids,{capacity:8,limits:{leaseMs:3600000,laneCapacity:4}});
+  const claim=take(store);
+  assert.ok(claim(ids[0],'already-running-0','queued').claim_id);
+  assert.ok(claim(ids[1],'already-running-1','queued').claim_id);
+  const {available}=store.batchClaimRoom(subject,worker,4,8);
+  assert.equal(available,2);
+  const batch=await store.claimBatch({...options,next:8,available:8,acquisitionId:'lane-cap'},claim);
+  assert.deepEqual(batch.claims.map(row=>row.request_id),ids.slice(2,4));
+  assert.deepEqual(batch.acquisition_receipt.slots.slice(2),[
+    ...ids.slice(4).map((id,i)=>noGrant(i+2,'capacity_unavailable',id)),
+    noGrant(6,'no_eligible_work'),noGrant(7,'no_eligible_work'),
+  ]);
+});
+
+test('a batch rechecks lane capacity after an asynchronous preparation',async t=>{
+  const ids=['prepared_lane_fixture','competing_lane_fixture'];
+  const {store}=fixture(t,ids,{capacity:8,limits:{leaseMs:3600000,laneCapacity:1}});
+  const claim=take(store);
+  const batch=await store.claimBatch({...options,next:1,available:1,acquisitionId:'lane-race'},async(...args)=>{
+    await Promise.resolve();
+    assert.ok(claim(ids[1],'competing-lane','queued').claim_id);
+    return claim(...args);
+  });
+  assert.deepEqual(batch.claims,[]);
+  assert.equal(batch.acquisition_receipt.slots[0].reason,'capacity_unavailable');
+  assert.equal(store.get(ids[0]).status,'queued');
+});
+
+test('status counts each system hand-back once by worker and reporting window',t=>{
+  const {store,advance}=fixture(t,['returned_count_fixture']);
+  advance(26*3_600_000);
+  const now=store.nowMs(), id='returned_count_fixture';
+  const record=store.db.prepare(`INSERT INTO lifecycle_events(request_id,type,at,actor,source,reason,worker)
+    VALUES(?,?,?,?,?,?,?)`);
+  const mark=(ago,name=worker,type='abandoned',reason='unworked: no evidence',actor='system',source='live')=>
+    record.run(id,type,new Date(now-ago).toISOString(),actor,source,reason,name);
+  mark(0); mark(3_600_000); mark(23*3_600_000); mark(24*3_600_000+1);
+  mark(0,worker,'detach'); mark(0,worker,'abandoned','silent: no progress');
+  mark(0,worker,'abandoned','worker_released'); mark(0,worker,'abandoned','unworked: owner note','owner');
+  mark(0,worker,'abandoned','unworked: backfilled','system','backfill'); mark(-1);
+  mark(0,'other-worker');
+  const status=store.status();
+  assert.deepEqual(status.by_worker[worker].unworked_handbacks,{last_hour:2,last_24h:3});
+  assert.deepEqual(status.by_worker['other-worker'].unworked_handbacks,{last_hour:1,last_24h:1});
+  assert.match(formatStatusSummary(status,{home:'/fixture',now}),/Worker dot: .*hand-backs without work: 2 in 1 h, 3 in 24 h/);
 });
 
 test('batch unstarted cap is transactional and a duplicate cannot consume another slot',async t=>{
@@ -250,6 +300,7 @@ test('claims opened with one read and then left go back to the queue, and the ne
     assert.equal(store.claimExpiries(id),0,'a hand-back is not a lease or silence expiry');
     assert.equal(store.recordSuccessfulClaimWork(id,held[id].claim_id,subject,worker),false,'the old grant is fenced');
   }
+  assert.deepEqual(store.status().by_worker[worker].unworked_handbacks,{last_hour:3,last_24h:3});
   // With only the working claim held, the worker may take the next job.
   assert.ok(claim(next,'next-after','queued').claim_id);
 });
