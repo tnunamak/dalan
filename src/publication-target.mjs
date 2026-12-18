@@ -42,9 +42,41 @@ export function readPublicationTarget(gh, { repo, branch }) {
     protection_sources: { rulesets: 'read', branch: branchState }, login, repo_id: Number(repoId), owner_id: Number(ownerId) };
 }
 
-// GitHub's branch name pattern: `*` stops at a slash, `**` does not, `?` is one character that is not a slash.
+// GitHub's branch name pattern: `*` stops at a slash, `**` does not, `?` is one character that is not a slash, and
+// `[...]` is one character from a set or range (`[a-z]`, `[abc]`), negated with a leading `!` (`[!x]`). A negated
+// class does not match a slash either, like `?`; a slash listed in a positive class still matches itself. A `[`
+// with no closing `]` is a literal, and a reversed range reads as its literal characters, so no pattern throws.
 export function patternMatches(pattern, branch) {
-  const source = String(pattern).split(/(\*\*|\*|\?)/).map(part => part === '**' ? '.*' : part === '*' ? '[^/]*' : part === '?' ? '[^/]' : part.replace(/[.+^${}()|[\]\\]/g, '\\$&')).join('');
+  const text = String(pattern);
+  const literal = ch => ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  const member = ch => ch.replace(/[\\\]^[-]/g, '\\$&');
+  let source = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '*') { source += text[i + 1] === '*' ? (i++, '.*') : '[^/]*'; continue; }
+    if (ch === '?') { source += '[^/]'; continue; }
+    if (ch === '[') {
+      let end = i + 1;
+      const negated = text[end] === '!';
+      if (negated) end++;
+      if (text[end] === ']') end++;
+      while (end < text.length && text[end] !== ']') end++;
+      if (end < text.length) {
+        const body = text.slice(i + (negated ? 2 : 1), end);
+        let cls = '';
+        for (let k = 0; k < body.length; k++) {
+          if (body[k + 1] === '-' && k + 2 < body.length) {
+            cls += body[k] <= body[k + 2] ? member(body[k]) + '-' + member(body[k + 2]) : member(body[k]) + '\\-' + member(body[k + 2]);
+            k += 2;
+          } else cls += member(body[k]);
+        }
+        source += '[' + (negated ? '^' : '') + cls + (negated ? '/' : '') + ']';
+        i = end;
+        continue;
+      }
+    }
+    source += literal(ch);
+  }
   return new RegExp('^' + source + '$').test(branch);
 }
 
