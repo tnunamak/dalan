@@ -43,7 +43,37 @@ function diverged(id) {
     semanticDivergences: [index], firstDivergingStep: index, failedSteps: 2, totalSteps: steps.length, steps };
 }
 const withResult = r => ({ ...good, results: good.results.map(x => x.id === r.id ? r : x) });
-for (const id of Object.keys(KNOWN_V3_DIVERGENCES)) assert.deepEqual(evaluateGate(withResult(diverged(id))), { exitStatus: 0, errors: [] }, id);
+const EXPIRE_DIVERGENCES = Object.keys(KNOWN_V3_DIVERGENCES).filter(id => !KNOWN_V3_DIVERGENCES[id].kind);
+for (const id of EXPIRE_DIVERGENCES) assert.deepEqual(evaluateGate(withResult(diverged(id))), { exitStatus: 0, errors: [] }, id);
+// T29 (M-068): the finish replay with only the display summary changed returns the first finish's reply and no event.
+function summaryReplay() {
+  const trace = JSON.parse(readFileSync(new URL('./fixtures/traces/T29.json', import.meta.url), 'utf8'));
+  const steps = trace.steps.map((s, i) => ({ index: i, kind: 'command', input: s.input, expected: s.expect, actual: structuredClone(s.expect), invariants: [], status: 'PASS', semanticMatch: true }));
+  Object.assign(steps[3], { status: 'FAIL', semanticMatch: false, actual: { reply: structuredClone(steps[2].actual.reply), events: [] } });
+  return { id: 'T29', status: 'FAIL', invariantViolations: 0, unsupportedSteps: 0, semanticDivergences: [3], firstDivergingStep: 3, failedSteps: 1, totalSteps: steps.length, steps };
+}
+assert.deepEqual(evaluateGate(withResult(summaryReplay())), { exitStatus: 0, errors: [] }, 'T29 summary-only replay');
+const replayMutations = {
+  'replay answers with a conflict-free error': (r, s) => { s.actual.reply = { ok: false, code: 'TERMINAL' }; },
+  'replay returns another receipt': (r, s) => { s.actual.reply.value.receipt = 'R:J:2'; },
+  'replay appends an event': (r, s) => { s.actual.events = [{ id: 'J:4' }]; },
+  'replay changes the outcome': (r, s) => { s.input.command.body.outcome = 'blocked'; },
+  'replay changes the result': (r, s) => { s.input.command.body.policy = 'P1'; },
+  'replay uses a new key': (r, s) => { s.input.command.key = 'k4'; },
+  'replay at another revision': (r, s) => { s.input.command.revision = 3; },
+  'replay with the same summary': (r, s) => { s.input.command.body.summary = r.steps[2].input.command.body.summary; },
+  'replay expected something else': (r, s) => { s.expected.reply = { ok: true, value: {} }; },
+  'another step failed': (r) => { r.steps[2].status = 'FAIL'; },
+  'second divergence': (r) => { r.semanticDivergences.push(2); },
+};
+const replayMissed = [];
+for (const [name, mutate] of Object.entries(replayMutations)) {
+  const run = summaryReplay();
+  mutate(run, run.steps[3]);
+  const result = evaluateGate(withResult(run));
+  if (result.exitStatus !== 1 || !result.errors.includes('trace or storage invariant failure')) replayMissed.push(name);
+}
+assert.deepEqual(replayMissed, [], 'unexpected outcomes from T29 replay negatives');
 const mutations = {
   'missing stop': (_, s) => s.actual.events.shift(),
   'extra expiry': (_, s) => s.actual.events.push(s.actual.events[1]),
