@@ -1563,6 +1563,7 @@ function compactClaimGrant(grant) {
     'queued_after_claim','free_lanes','duplicate','resumed','previous_epoch','idle_seconds','status','terminal','parked_answer'];
   return {...Object.fromEntries(fields.filter(field=>Object.hasOwn(grant,field)).map(field=>[field,grant[field]])),
     ...(grant.assignment?{assignment:{request_id:grant.request_id}}:{}),
+    ...(grant.recovery?.handback_note?{recovery:{handback_note:grant.recovery.handback_note}}:{}),
     guidance:'Read the assignment, its scope and notes with get using the request ID and claim ID.'};
 }
 function batchCapacityReply(name,reply,principal,callId,onOffer,freeSlots) {
@@ -2397,7 +2398,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
         const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
         const recovery=store.workerRecovery(requestId,claimed.claim_id,subject,worker,principal.builtin?(principal.connection_id??''):null);
-        return withAvailableChecks({...claimed,...(recovery?.checkpoint||recovery?.predecessor?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
+        return withAvailableChecks({...claimed,...(recovery?.checkpoint||recovery?.predecessor||recovery?.handback_note?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
           heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
           run_deadline_at:new Date(Date.parse(grant.claimed_at)+grant.run_timeout_ms).toISOString()
         }),lease_expires_at:claimed.lease_expires_at??store.leaseExpiresAt(grant),queued_after_claim:queued,free_lanes,...store.nextQueued(free_lanes,requestId,worker,{reservedId:reserved_request_id??null,generation:hintGeneration(principal)}),guidance:`${claimed.guidance} ${store.claimHint(worker)===null?(batchClaimProfile?claimMoreGuidance:plainClaimGuidance(free_lanes,queued)):hintMoreGuidance(store.claimHint(worker))}${checkpointHint(strictJob)}`},true,worker,subject,workspaceAllowed);
