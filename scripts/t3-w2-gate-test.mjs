@@ -9,7 +9,8 @@ import {createT3Destination} from '../src/destinations/t3.mjs';
 import {T3PreDispatchError} from '../src/t3-transport.mjs';
 import {W2_LIMITS,continuationCaps,createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {migrateW2HostReceipt,reconcileAfterRestart} from '../src/w2-host-receipt.mjs';
-import {migrateW2Installation} from '../src/w2-installation.mjs';
+import {generateReceiptKeyPair,migrateW2Installation,repairInstallation} from '../src/w2-installation.mjs';
+import {W24_PARTS,recordW24Receipt} from '../src/w2-route-qualification.mjs';
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {CLARIFY_ROUTE,MASTER_ROUTE,createW2Wake} from '../src/w2-wake-service.mjs';
 import {wakeCommand,wakeStatus} from '../src/wake-cli.mjs';
@@ -18,7 +19,7 @@ const T0=Date.UTC(2026,11,15,3,0,0); // 21:00 in Chicago
 const THREAD='thread-0001', ENV='env-1';
 const generation={threadId:THREAD,environmentId:ENV,runId:'r1',ordinal:1};
 
-function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,policy={timeZone:'UTC'},withWake=true}={}) {
+function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,policy={timeZone:'UTC'},withWake=true,paired=true}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
   db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, target_worker TEXT NOT NULL)');
@@ -27,8 +28,17 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   const rows=new Map();
   const effects=createW2Effects({db,clock:()=>w.now,wallClock:()=>w.now,rootOf:id=>id,readyOf:id=>rows.get(id)?.ready});
   const store={db,nowMs:()=>w.now,inTransaction:tx,settlement:{readClock:()=>({status:'verified',L:w.now,U:w.now})},w2Effects:effects};
+  // R-156 (v3:64): a T3 start needs the paired installation and the master route's qualification, as a resume wake does. This
+  // fixture pairs an installation with a public key (the runner is never asked to start anything), records the W2.4 passes,
+  // and lets the route-record decision pass, so these tests reach the gates they name.
   const wake=createW2Wake({store,clock:()=>w.now,talk:async()=>assert.fail('a T3 start never talks to the wake runner'),
-    runnerFile:'/x',resumeCli:'/y',stateDir:'/z',autoContinuationEnabled});
+    runnerFile:'/x',resumeCli:'/y',stateDir:'/z',autoContinuationEnabled,servingReleaseId:'fixture-release',bridgeUid:1000,
+    observeRouteFingerprint:inst=>({release:'fixture-release',protocol:'fixture-v1',permission:`installation:${inst.installationId}`}),
+    routeDecide:()=>({qualified:true,reasons:[],receipt_refs:[{receipt_id:'fixture-r1',scenario:'submit',work_id:'req_fixture_1',attempt_id:'run_fixture_1',evidence_ref:'fixture-ref-1'}]})});
+  if(paired) {
+    for(const part of W24_PARTS) recordW24Receipt(db,{part,evidenceRef:`fixture-w24-${part}`,now:T0});
+    tx(()=>repairInstallation(db,{owner:'owner',harness:'claude',receiptPublicKeyPem:generateReceiptKeyPair().publicKeyPem,isolation:'isolated-account',osUid:996,now:T0}));
+  }
   if(policy) wake.policy(policy);
   if(wakeOn) tx(()=>{
     effects.bind({owner:'owner',kind:'continue',route:MASTER_ROUTE,enabled:true,maxUnitCost:1});
@@ -277,4 +287,12 @@ test('R-163 a human-only question reaches the thread with wake on and no clarifi
   assert.deepEqual([out.state,f.sends.length],['delivered',1],JSON.stringify(out));
   const ordinary=await f.send(f.job('blocker'));
   assert.deepEqual([ordinary.state,ordinary.reason,f.sends.length],['suppressed','inbox_only:clarify_off',1]);
+});
+
+// R-156 (v3:64): no paired installation refuses a T3 start even with the owner's switch on: fail closed, nothing is sent.
+test('R-156 a T3 start with no paired installation is refused with installation_missing and nothing is sent', async t => {
+  const f=fixture(t,{paired:false});
+  const out=await f.send(f.job());
+  assert.deepEqual([out.state,out.reason,out.sendStarted],['suppressed','inbox_only:installation_missing',false],JSON.stringify(out));
+  assert.equal(f.sends.length,0); assert.equal(f.db.prepare('SELECT count(*) n FROM w2_effects').get().n,0);
 });
