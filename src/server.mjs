@@ -2272,7 +2272,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       }
       const next=claims_accepted&&!batchClaimProfile?store.nextQueued(free_lanes,null,worker,{reservedId:reserved_request_id??null,generation:pollGeneration(principal)}):{};
       const claimsNote=claims_accepted?'':quiescing()?restartQuiesceText:'Claims are paused (temporary): do not claim now; call list_pending again later and claim once claims_accepted is true.';
-      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),free_lanes,...(handed?{handoff_claims:[handed]}:{}),...replayed,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
+      return {assignments,policy_work:policyPage(worker),attention:store.attention(subject,worker),unread_by_kind:store.unreadByKind(worker),free_lanes,...(handed?{handoff_claims:[handed]}:{}),...replayed,...(worker_max_claims===undefined?{}:{worker_max_claims}),claims_accepted,...(claims_accepted&&reserved_request_id?{reserved_request_id}:{}),...(claims_accepted?next:{next_action:claimsNote}),guidance};
     }
     case 'claim': {
       if(Object.hasOwn(a,'next')) {

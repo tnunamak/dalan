@@ -5333,9 +5333,22 @@ export class Store {
     if(!binding||!this.mayAct(worker,binding.request_id)) return {};
     return {bound_request_id:binding.request_id,stale:!['queued','claimed'].includes(binding.status)};
   }
-  listMessages(worker='dot') {
+  // A message that concerns one job closes when that job ends: once the bound assignment is no longer
+  // queued or claimed (finished or cancelled), the message stops counting as unread and leaves the
+  // inbox list, including messages sent before this rule existed. It stays readable by id (getMessage).
+  messageClosed(id) {
+    return !!this.db.prepare(`SELECT 1 FROM work_messages m JOIN assignments a ON a.request_id=m.request_id
+      WHERE m.message_id=? AND a.status NOT IN ('queued','claimed')`).get(id);
+  }
+  unreadMessages(worker='dot') {
     return this.db.prepare("SELECT message_id,preview,created_at FROM messages WHERE status='pending' ORDER BY created_at").all()
-      .filter(r=>this.mayAct(worker,r.message_id)).slice(0,50)
+      .filter(r=>this.mayAct(worker,r.message_id)&&!this.messageClosed(r.message_id));
+  }
+  // Unread counts by message kind for the inbox (list_pending) reply: every unread message, not just
+  // the first page the list shows. Inbox messages are the one kind today.
+  unreadByKind(worker='dot') { return {message:this.unreadMessages(worker).length}; }
+  listMessages(worker='dot') {
+    return this.unreadMessages(worker).slice(0,50)
       .map(r=>({...r,...this.messageBindingForWorker(r.message_id,worker)}));
   }
   getMessage(id,worker=null) {
