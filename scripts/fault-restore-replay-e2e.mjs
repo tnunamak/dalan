@@ -14,6 +14,8 @@ async function main() {
   let releaseFirst;
   try {
     await h.start();
+    // The restored report goes to a T3 thread, which is a wake: the owner turns wake on first (scripts/lib/wake-on-fixture.mjs).
+    await h.wakeOn({caps:{chain:4,binding24h:16,owner24h:16}});
     const deliveries=[],logicalWakes=new Set(),key='whsec_'+randomBytes(32).toString('base64');
     let held=true,callbackError;
     const webhook=http.createServer(async(req,res)=>{
