@@ -5966,7 +5966,7 @@ export class Store {
     const reservedId=this.admissionReservation(worker)?.request_id??null;
     const fillerOpen=!(this.activeCallerReserve(worker)>0)||this.fillerRoom(worker)>0;
     const legacy=this.workers.legacy, legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
-    return {reservedId:handoff?null:reservedId,selectable:row=>this.w1Visible(row,worker,batch,memo)&&!this.pendingBlocked(row,blocked)&&
+    return {reservedId:handoff?null:reservedId,blocked,selectable:row=>this.w1Visible(row,worker,batch,memo)&&!this.pendingBlocked(row,blocked)&&
       !(legacyClosed&&w1IsLegacyRow(row)&&row.request_id!==requeuedId)&&
       (row.reserve_hold===1||fillerOpen)&&this.w1Chooses(row)&&(!batch||!legacy||row.skipped_at===null)&&
       (!handoff||row.request_id!==reservedId&&!this.handoffLapsed(row.request_id,worker))};
@@ -5990,14 +5990,20 @@ export class Store {
     if(a.status==='queued'&&w1Live()&&this.pullQueue.row(a.request_id))return this.w1PullGateInTransaction(a,worker,route);
     if(a.status!=='queued'||!this.w1Chooses(a))return null;
     const domain=this.w1DomainOf(a);
-    const {selectable,reservedId}=this.w1Selection(worker,route);
+    const {selectable,reservedId,blocked}=this.w1Selection(worker,route);
     const inDomain=`status='queued' AND target_worker=? AND execution=? AND required_capabilities IS ?
       AND EXISTS(SELECT 1 FROM protocol_jobs pj WHERE pj.request_id=assignments.request_id)=?
       AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=assignments.request_id) AND NOT ${PARKED_SQL('assignments')} AND ${live(this.nowMs())}`;
     const keys=[domain.pool,domain.execution,domain.required_capabilities,domain.protocol?1:0];
     const one=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE request_id=? AND ${inDomain}`);
     const requested=one.get(a.request_id,...keys);
-    if(!requested||!selectable(requested))return null;
+    // M-343 (v3:104): an in-domain row the chooser cannot select is refused, not granted by
+    // falling through as if there were no chooser. Only rows outside the chooser's domain return
+    // null for their own rules to decide: no requested row (parked, withdrawn, expired, another
+    // profile); a release probe, never listed yet claimable by exact ID; and a row held by a
+    // destination block, whose own refusal (destination_changed, destination_approval_required) must not be masked.
+    if(!requested||isReleaseProbeRow(requested)||blocked(requested.request_id,requested))return null;
+    if(!selectable(requested))throw allocationOrderError(a.request_id);
     const page=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE ${inDomain}
       AND service_sequence>? AND service_sequence<=? ORDER BY service_sequence,request_id LIMIT ?`);
     const pointer=this.w1Pointer(domain.key);
