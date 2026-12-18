@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
+import { parseWorkers } from './workers.mjs';
 
 // On a live bridge a requeued job sat first in the worker's list for 50 hours while the worker claimed newer jobs by
 // exact id. The worker held more than 50 pending inbox messages, which list_pending puts ahead of the queue in its first
@@ -68,3 +69,29 @@ test('a claim far down a long queue still passes over everything ahead of it',t=
   assert.equal(row(store,ids[52]).passed_over,0,'only jobs the worker had seen listed count');
   assert.equal(row(store,ids[8]).passed_over,0,'a job never shown to the worker is not counted');
 });
+
+// The same crowding hid the queue from three more readers of the plain list: the admission reservation, the lane hints on
+// list_pending and claim, and the suggested next jobs. Each is checked against the same queue with an empty inbox.
+function laneFixture(t) {
+  const root=mkdtempSync(path.join(os.tmpdir(),'dalan-lane-inbox-'));
+  let now=Date.parse('2026-12-15T15:00:00Z');
+  const identity={issuer:'https://fixture.invalid',subject:'fixture-worker',client_id:'client-worker'};
+  const workers=parseWorkers({workers:{[worker]:{connections:[identity]}}});
+  const store=new Store(path.join(root,'store.db'),{now:()=>now,workers,capacity:1});
+  t.after(()=>{ store.db.close(); rmSync(root,{recursive:true,force:true}); });
+  store.subscribe('fixture-sub','http://127.0.0.1:1/hook','fixture-signing-value',new Date(now+3600_000).toISOString(),identity.subject,worker,identity);
+  const submit=(id,callerWaiting=false)=>store.submit(payload(id),{mode:'none'},'','owner',false,null,'normal',null,payload(id),null,worker,null,'none',
+    ...Array(10).fill(null),callerWaiting);
+  const fill=(n=60)=>{ for(let i=0;i<n;i++) store.tell(`inbox note ${i}`,worker); };
+  const reservations=()=>store.db.prepare('SELECT request_id FROM admission_reservations').all().map(r=>r.request_id);
+  return {store,submit,fill,reservations,subject:identity.subject,advance:ms=>{now+=ms;}};
+}
+
+test('a worker with a full inbox still gets an admission reservation for a waiting caller',t=>{
+  const {store,submit,fill,reservations}=laneFixture(t);
+  fill();
+  assert.equal(store.listPending(worker).filter(x=>x.kind==='assignment').length,0,'fixture: the plain first page is all inbox messages');
+  submit('waiting-caller',true);
+  assert.deepEqual(reservations(),['waiting-caller'],'the lane is held for the job, as it is with an empty inbox');
+});
+

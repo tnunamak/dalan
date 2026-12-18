@@ -2124,7 +2124,8 @@ export class Store {
     const sub=this.activeSubscriptions().find(candidate=>candidate.worker===worker&&this.admissionSubscriptionReady(candidate)&&
       this.subscriptionFreeLanes(candidate)>0);
     if(!sub) return;
-    const first=this.listPending(worker).find(item=>item.kind==='assignment'&&!item.blocked&&!item.resume);
+    // assignmentsOnly: pending inbox messages must not hide the queue from the reservation (a full inbox filled the plain page).
+    const first=this.listPending(worker,{assignmentsOnly:true}).find(item=>!item.blocked);
     if(first?.request_id!==id||this.destinationAdmissionInTransaction(id)) return;
     try { this.assertClaimGap(id,sub.principal,worker); }
     catch(error) { if(error.message.startsWith('claim_throttled:')) return; throw error; }
