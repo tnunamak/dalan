@@ -714,7 +714,6 @@ export function ownerVerificationMaskReason(mask) {
 // Tracked (and untracked, not ignored) sensitive files in the checkout, including files under a directory named like a key
 // (withheldRepoPath, the rule admission withholds by). The check sandbox lays an empty read-only file over each one,
 // including symlinks, so a check cannot read their target or print their contents.
-const MASK_LIMIT=1000;
 export function sensitiveMasks(dir,repo,copyDir) {
   const policy=sensitivePolicyPaths();
   if(policy.error) throw new Error('sensitive_policy_unavailable: restore a valid mode-0600 submission policy');
@@ -741,7 +740,6 @@ export function sensitiveMasks(dir,repo,copyDir) {
   }
   const exempt=new Set(sourceExemptions.map(entry=>entry.path));
   const maskedPaths=paths.filter(file=>!exempt.has(file));
-  if(maskedPaths.length>MASK_LIMIT) throw new Error(`sensitive_mask_limit: ${maskedPaths.length} sensitive files in the checkout (limit ${MASK_LIMIT}); a check cannot be confined around that many`);
   return {paths:maskedPaths,sourceExemptions,policyError:policy.error};
 }
 // A path as git writes it in a diff header, read back: C-quoted names are decoded.

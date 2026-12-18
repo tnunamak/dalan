@@ -105,11 +105,23 @@ if sys.argv[1] != '--inside':
     if sys.version_info < (3, 12):
         raise RuntimeError('Python 3.12+ with safe tar extraction required')
     config = json.loads(sys.argv[1])
+    manifest = config.get('maskManifest')
+    if manifest is not None:
+        with os.fdopen(3, 'rb') as stream:
+            mask_paths = json.loads(stream.read())
+        if (not isinstance(mask_paths, list) or not all(isinstance(name, str) for name in mask_paths)
+                or len(mask_paths) != manifest['count']
+                or hashlib.sha256('\n'.join(mask_paths).encode()).hexdigest() != manifest['sha256']):
+            raise RuntimeError('mask manifest digest mismatch')
+        config['maskPaths'] = mask_paths
     node = config['node']
     npm = os.path.abspath(os.path.join(os.path.dirname(node), '../lib/node_modules/npm'))
     read_fd, write_fd = os.pipe()
     config_fd=os.memfd_create('dot-host-config')
     guest_config = dict(config)
+    # The guest never needs the withheld names; keep them out of /config.json.
+    guest_config['maskPaths'] = []
+    guest_config.pop('maskManifest', None)
     if config['dependencies']:
         guest_config['dependencies'] = {key: value for key, value in config['dependencies'].items() if key not in ('treePath', 'workspaceTrees')}
     if config.get('goModules'):
@@ -176,10 +188,13 @@ if sys.argv[1] != '--inside':
     if config.get('goModules'):
         command += ['--ro-bind', config['goModules']['treePath'], '/budget/cache/go/pkg/mod']
     # Empty sensitive files and host-approved source overlays stay read-only.
-    for name in config['maskPaths']:
+    # One shared empty memfd backs every mask bind: no per-file descriptor,
+    # so the manifest size is bounded by neither fds nor the config argv.
+    if config['maskPaths']:
         empty=os.memfd_create('dot-host-mask')
         extra_fds.append(empty)
-        command += ['--ro-bind-data', str(empty), '/budget/workspace/' + name]
+        for name in config['maskPaths']:
+            command += ['--ro-bind-data', str(empty), '/budget/workspace/' + name]
     # The namespace has only `lo`, but the NAME localhost needs files too. Bridge-generated, host-data-free and read-only:
     # public names still fail at once because there is no resolver and no route.
     # Setup also needs DNS and the system CA certificates; nothing else of /etc.

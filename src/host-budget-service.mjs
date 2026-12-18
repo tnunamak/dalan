@@ -5,12 +5,35 @@ import {writeHostStart,validateReceiptIdentity} from './host-budget-receipts.mjs
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import readline from 'node:readline';
+import {createHash} from 'node:crypto';
 const lines=readline.createInterface({input:process.stdin});
 let child=null;
 let monitor=null;
+let pending=null;
 lines.on('line',line=>{
   if(child){child.stdin.write(line+'\n');return;}
+  if(pending){
+    if(line==='cancel')process.exit(125);
+    const page=JSON.parse(line)?.maskPage;
+    if(!Array.isArray(page)||!page.every(name=>typeof name==='string'))throw new Error('invalid mask manifest page');
+    pending.paths.push(...page); pending.received++;
+    if(pending.received<pending.config.maskManifest.pages)return;
+    const {config,line:configLine,paths}=pending; pending=null;
+    const manifest=config.maskManifest;
+    if(paths.length!==manifest.count||createHash('sha256').update(paths.join('\n')).digest('hex')!==manifest.sha256)
+      throw new Error('mask manifest digest mismatch');
+    start(config,configLine,paths); return;
+  }
   const config=JSON.parse(line);
+  const manifest=config.maskManifest;
+  if(!manifest||!Number.isSafeInteger(manifest.count)||manifest.count<0||
+     !Number.isSafeInteger(manifest.pages)||manifest.pages<0||typeof manifest.sha256!=='string')
+    throw new Error('invalid mask manifest');
+  if(manifest.pages>0){pending={config,line,paths:[],received:0};return;}
+  if(manifest.count!==0)throw new Error('invalid mask manifest');
+  start(config,line,[]);
+});
+function start(config,line,maskPaths){
   const relative=fs.readFileSync('/proc/self/cgroup','utf8').split('\n').find(l=>l.startsWith('0::'))?.slice(3);
   if(!relative||relative.includes('..')) throw new Error('unified cgroup required');
   const cgroup='/sys/fs/cgroup'+relative;
@@ -37,7 +60,9 @@ lines.on('line',line=>{
     childEnv=environment;
   }
   process.stdout.write(JSON.stringify({event:'pid',pid:process.pid})+'\n');
-  child=spawn('/usr/bin/python3',[fileURLToPath(new URL('./host-budget-storage.py',import.meta.url)),guestLine,cgroup],{stdio:['pipe','inherit','inherit'],env:childEnv});
+  child=spawn('/usr/bin/python3',[fileURLToPath(new URL('./host-budget-storage.py',import.meta.url)),guestLine,cgroup],{stdio:['pipe','inherit','inherit','pipe'],env:childEnv});
+  child.stdio[3].on('error',()=>{});
+  child.stdio[3].end(JSON.stringify(maskPaths));
   // This observer stays outside the guest and also covers archive preparation,
   // when the namespace supervisor may be blocked reading/extracting input.
   monitor=setInterval(()=>{
@@ -50,5 +75,5 @@ lines.on('line',line=>{
   child.stdin.on('error',()=>{});
   child.once('error',()=>process.exit(125));
   child.once('exit',code=>{clearInterval(monitor);process.exit(code??125);});
-});
+}
 lines.on('close',()=>{if(child)child.kill('SIGKILL');else process.exit(125);});

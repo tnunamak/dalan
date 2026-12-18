@@ -53,6 +53,22 @@ export function parseHostBudget(value) {
 
 const propertyArg = value => '"' + value.replaceAll('%', '%%').replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"';
 
+// The withheld-file manifest has no fixed size cap: it travels as bounded
+// pages after the config line, never inside the 64 KiB serialized config.
+// The service reassembles it and proves count + digest before any launch,
+// so a truncated or altered manifest fails closed instead of unmasking.
+export function maskManifestPages(maskPaths) {
+  const pages=[]; let page=[], bytes=16;
+  for(const name of maskPaths) {
+    const size=Buffer.byteLength(JSON.stringify(name))+1;
+    if(page.length&&bytes+size>16384){pages.push(JSON.stringify({maskPage:page}));page=[];bytes=16;}
+    page.push(name); bytes+=size;
+  }
+  if(page.length) pages.push(JSON.stringify({maskPage:page}));
+  return {manifest:{count:maskPaths.length,pages:pages.length,
+    sha256:createHash('sha256').update(maskPaths.join('\n')).digest('hex')},pages};
+}
+
 export const provesHostNotStarted = ({ spawnError, pid, stopped }) => !!(spawnError && !pid && !stopped);
 
 function markOomKilledReservation(key, at) {
@@ -198,7 +214,8 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
       ...sourceExemptions.map(entry=>entry.hostPath),...(dependencies?[dependencies.treePath,...dependencies.workspaceTrees.map(tree=>tree.treePath)]:[]),...(goModules?[goModules.treePath]:[]),
       ...tools.binds.map(bind=>bind.host),...(preparedEnv?[preparedEnv.treePath]:[]),...(companionMount?[companionMount.hostPath]:[])]);
   }
-  const config = { dir: workingDir, budgets, phases, maskPaths, sourceExemptions, dependencies, goModules, toolchain: tools,
+  const maskManifest = maskManifestPages(maskPaths);
+  const config = { dir: workingDir, budgets, phases, maskPaths: [], maskManifest: maskManifest.manifest, sourceExemptions, dependencies, goModules, toolchain: tools,
     ...(setupCache!==null?{setupCache:fs.realpathSync(setupCache),setupMaxBytes}:{}),...(preparedEnv?{preparedEnv:{treePath:fs.realpathSync(preparedEnv.treePath)}}:{}),...(companionMount?{companion:{hostPath:fs.realpathSync(companionMount.hostPath),sandboxPath:companionMount.sandboxPath}}:{}), ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, ...(receipts?{receipts}:{}),
     ...(executionInputSha256?{executionInputSha256}:{}) };
   const serialized = JSON.stringify(config);
@@ -222,7 +239,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   const started=performance.now();
   const child = spawn('/usr/bin/systemd-run', args, { stdio: ['pipe', 'pipe', 'pipe'] });
   onSpawned();
-  child.stdin.write(serialized+'\n');
+  child.stdin.write(serialized+'\n'+(maskManifest.pages.length?maskManifest.pages.join('\n')+'\n':''));
   let buffer = '', message = null, stopped = null, pid = null, stderr = '', invalidResponse = false;
   let callbackError = null, cancellationSent = false, cpuExceeded = false, setupDiskExceeded = false, childClosed = false;
   const pendingNotifications = new Set();
