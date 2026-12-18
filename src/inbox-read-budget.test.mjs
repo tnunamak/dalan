@@ -123,11 +123,11 @@ test('an old open question is not cut by newer recent ids filling the bound', ()
   const db=new DatabaseSync(':memory:');
   try {
     db.exec(`
-      CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,created_at TEXT,cancelled_at TEXT);
+      CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,created_at TEXT,cancelled_at TEXT,target_worker TEXT);
       CREATE TABLE reports(request_id TEXT PRIMARY KEY,created_at TEXT);
       CREATE TABLE progress(id INTEGER PRIMARY KEY,request_id TEXT,note TEXT,created_at TEXT);
       CREATE TABLE notifications(request_id TEXT,created_at TEXT,held_kind TEXT,state TEXT);
-      INSERT INTO assignments VALUES('old-question','queued','2025-01-01T00:00:00.000Z',NULL);
+      INSERT INTO assignments(request_id,status,created_at,cancelled_at,target_worker) VALUES('old-question','queued','2025-01-01T00:00:00.000Z',NULL,'dot');
       INSERT INTO progress(request_id,note,created_at) VALUES('old-question','QUESTION: still waiting','2025-01-01T00:00:00.000Z');
       INSERT INTO reports VALUES
         ('new-1','2026-01-03T00:00:00.000Z'),('new-2','2026-01-02T00:00:00.000Z'),('new-3','2026-01-01T00:00:00.000Z');
@@ -144,12 +144,12 @@ test('open questions are bounded too, and a cut says so (R-038)', () => {
   const db=new DatabaseSync(':memory:');
   try {
     db.exec(`
-      CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,created_at TEXT,cancelled_at TEXT);
+      CREATE TABLE assignments(request_id TEXT PRIMARY KEY,status TEXT,created_at TEXT,cancelled_at TEXT,target_worker TEXT);
       CREATE TABLE reports(request_id TEXT PRIMARY KEY,created_at TEXT);
       CREATE TABLE progress(id INTEGER PRIMARY KEY,request_id TEXT,note TEXT,created_at TEXT);
       CREATE TABLE notifications(request_id TEXT,created_at TEXT,held_kind TEXT,state TEXT);
       WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<${RECENT_INBOX_ID_LIMIT+5})
-        INSERT INTO assignments SELECT 'q-'||i,'queued',printf('2025-01-01T00:%02d:%02d.000Z',i/60%60,i%60),NULL FROM n;
+        INSERT INTO assignments(request_id,status,created_at,cancelled_at,target_worker) SELECT 'q-'||i,'queued',printf('2025-01-01T00:%02d:%02d.000Z',i/60%60,i%60),NULL,'dot' FROM n;
       INSERT INTO progress(request_id,note,created_at) SELECT request_id,'BLOCKED: need an answer',created_at FROM assignments;
     `);
     const page=recentOwnerRequestIds(db,{sinceMs:Date.parse('2026-01-01T00:00:00.000Z'),limit:2});

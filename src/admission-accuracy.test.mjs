@@ -116,7 +116,7 @@ test('forecast evidence survives an assignments rebuild, unknown start values ca
       at TEXT NOT NULL, start TEXT NOT NULL CHECK(start IN ('now','queued')),
       queued_start_p50_ms INTEGER CHECK(queued_start_p50_ms >= 0));`);
   const job=(id,startedMs)=>{
-    db.prepare('INSERT INTO assignments VALUES(?,?,?,?,?)').run(id,iso(0),'claimed',null,'dot');
+    db.prepare('INSERT INTO assignments(request_id,created_at,status,cancelled_at,target_worker) VALUES(?,?,?,?,?)').run(id,iso(0),'claimed',null,'dot');
     db.prepare('INSERT INTO lifecycle_events VALUES(?,?,?,?,?,?,?,?)').run(id,'c-'+id,1,'dot','claimed',iso(0),null,'live');
     if(startedMs!==null) db.prepare('INSERT INTO lifecycle_events VALUES(?,?,?,?,?,?,?,?)').run(id,'c-'+id,1,'dot','work_started',iso(startedMs),null,'live');
   };

@@ -7,9 +7,9 @@ import { instructionBytes, submissionLimits } from './submission-policy.mjs';
 // R-108: a follow-up is marked as carrying its predecessor's result only when some of that result reached the brief.
 function fixture(result) {
   const db = new DatabaseSync(':memory:');
-  db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY, status TEXT);
+  db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY, status TEXT, target_worker TEXT);
     CREATE TABLE reports(request_id TEXT PRIMARY KEY, summary TEXT, result TEXT, outcome TEXT)`);
-  db.prepare('INSERT INTO assignments VALUES(?,?)').run('prior_job_1', 'finished');
+  db.prepare('INSERT INTO assignments(request_id,status,target_worker) VALUES(?,?,?)').run('prior_job_1', 'finished', 'dot');
   db.prepare('INSERT INTO reports VALUES(?,?,?,?)').run('prior_job_1', 'a summary', result, 'completed');
   return { db, owner: () => ({}) };
 }
