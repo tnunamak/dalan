@@ -350,6 +350,13 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       const inst=installation();
       if(!inst) return {state:'refused',reason:typed('installation_missing')};
       const l=live();
+      // Same qualification as deliver's claim: MASTER, CLARIFY for a blocker, and this t3 route for the job's target
+      // worker (not any mapped worker), read in this transaction; any failure refuses before binding or reserving.
+      const jobWorker=targetWorkerOf(requestId)??'';
+      for(const checked of new Set([MASTER_ROUTE,kind==='blocker'?CLARIFY_ROUTE:MASTER_ROUTE,route])) {
+        const qualified=qualification(checked,inst,false,jobWorker);
+        if(!qualified.ok) return {state:'refused',reason:'inbox_only:route_unqualified',detail:qualified.detail};
+      }
       if(!l.ok) return {state:'refused',reason:typed(l.reason)};
       const hold=installationHold(db,inst.installationId);
       if(hold) return {state:'refused',reason:typed(hold.reason)};
