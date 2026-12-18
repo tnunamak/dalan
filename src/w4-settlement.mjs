@@ -161,9 +161,12 @@ export function createSettlement(store, options = {}) {
   // The recovery gate arms at construction (M-465), so intake is held from open until the overdue backlog drains.
   let armed = false, lastAttemptTick = null, lastError = null, lastDrainTick = null;
   const meter = createDrainMeter(() => store.nowMs());
-  const recovery = createRecoveryCatchup({ db, tenant: LOCAL_TENANT, openedMs: store.nowMs(), budget: cfg.budget, intervalMs: cfg.intervalMs, uncertaintyMs: cfg.clockUncertaintyMs });
-  // The authority clock, incident service and version-skew pause (src/w4-clock.mjs).
   const clock = createSettlementClock(store, { uncertaintyMs: cfg.clockUncertaintyMs, elapsedWitness: cfg.elapsedWitness !== false });
+  // A reopened Store must honor its prior authority even before the first scheduled drain.
+  const reopenedAuthority = clock.hasAnchor();
+  const clockRequired = () => armed || reopenedAuthority;
+  const opening = reopenedAuthority ? clock.read().L : store.nowMs();
+  const recovery = createRecoveryCatchup({ db, tenant: LOCAL_TENANT, openedMs: Math.floor(opening), budget: cfg.budget, intervalMs: cfg.intervalMs, uncertaintyMs: cfg.clockUncertaintyMs });
   const row = id => db.prepare("SELECT * FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id);
   const kindHandlers = new Map(), jobDeadlineHooks = [];
   const meta = () => db.prepare('SELECT * FROM settlement_service WHERE id=1').get();
@@ -225,19 +228,19 @@ export function createSettlement(store, options = {}) {
       throw typed('settlement_service_unverified', `The bridge cannot show that it is settling job deadlines (${verdict.reason}${lastError ? `; last drain error: ${lastError}` : ''}), so it ${action}.`,
         { reason: verdict.reason });
     }
-    if (armed) clock.assertGrant(null, action);
+    if (clockRequired()) clock.assertGrant(null, action);
   }
   // A new right against deadline d: U < d is required. L >= d means d is reached; L < d <= U is an early gate refusal.
   // A Store used as a library (no drain) keeps the plain wall-time check.
   function deadlineGate(d, what) {
-    if (armed) return clock.assertGrant(d, what);
+    if (clockRequired()) return clock.assertGrant(d, what);
     const now = store.nowMs();
     return now + cfg.clockUncertaintyMs < d ? null : { reached: now - cfg.clockUncertaintyMs >= d };
   }
 
   // Whether deadline d is proved reached now, by the same clock the drain uses (L >= d). An unverified clock proves nothing.
   function provedReached(d) {
-    if (!armed) return store.nowMs() - cfg.clockUncertaintyMs >= d;
+    if (!clockRequired()) return store.nowMs() - cfg.clockUncertaintyMs >= d;
     const v = clock.read();
     return v.status === 'verified' && v.L >= d;
   }
@@ -389,20 +392,16 @@ export function createSettlement(store, options = {}) {
   return {
     config: cfg,
     gate,
-    // The authority wall sample for a new deadline (reserveInTransaction's clock), for other obligation
-    // kinds; unarmed (library use, no drain yet) falls back to the record clock.
-    admissionWall: what => armed ? clock.admissionWall(what) : store.nowMs(),
+    // The same authority used by the drain; legacy library use before a first anchor keeps the record clock.
+    admissionWall: what => clockRequired() ? clock.admissionTime(what) : store.nowMs(),
     // Called inside the admitting transaction, after the assignment row exists and before any receipt.
     reserveInTransaction(requestId) {
       if (!db.isTransaction) throw new Error('transaction_required');
       assertServiceOpen('admits no new job until it is');
       assertIntakeOpen('job');
       const a = db.prepare('SELECT request_id,owner_hash,relationship_id,created_at,payload FROM assignments WHERE request_id=?').get(requestId);
-      // A new deadline is stamped on the clock that ends it. The job's record time follows the process's elapsed clock,
-      // which falls behind wall time across a host suspend; a deadline from it would shorten the job by that gap. The
-      // wall sample is used only when the authority clock verifies it (step/drift envelope, high-water); a sample outside
-      // the envelope refuses the admission as clock_unverified, so a forward wall step never lengthens a deadline.
-      const due = (armed ? clock.admissionWall('admits no new job until it is') : Date.parse(a.created_at)) + cfg.horizonMs;
+      // Record timestamps may use wall; authority deadlines follow the elapsed reference.
+      const due = (clockRequired() ? clock.admissionTime('admits no new job until it is') : Date.parse(a.created_at)) + cfg.horizonMs;
       if (deadlineGate(due, 'admits no new job until it is')) throw typed('deadline_unverified', `Job ${requestId} would be due before the bridge can record it.`);
       charge(a.relationship_id ?? 'direct', 1 + RESERVED_TRANSITIONS_PER_JOB);
       return insertEnvelope(a, 'admission', due);
@@ -510,7 +509,7 @@ export function createSettlement(store, options = {}) {
       if (e.state === 'settled') return;
       // The early refusal keeps a start from racing the drain that will end the job. With no drain running (a Store
       // used as a library) nothing would end it, so refusing would only strand the job.
-      const near = armed ? clock.assertGrant(e.due_ms, 'grants no new claim until it is') : null;
+      const near = clockRequired() ? clock.assertGrant(e.due_ms, 'grants no new claim until it is') : null;
       if (near) {
         throw typed('deadline_unverified', near.reached
           ? `Job ${requestId} reached its settlement deadline ${new Date(e.due_ms).toISOString()}; the bridge ends it and grants no new start.`
