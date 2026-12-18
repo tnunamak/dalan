@@ -329,6 +329,10 @@
     "imports": [],
     "tokens": 0
   },
+  "src/offer-claim-agree.test.mjs": {
+    "imports": [],
+    "tokens": 5
+  },
   "src/owner-attention.mjs": {
     "imports": [],
     "tokens": 6

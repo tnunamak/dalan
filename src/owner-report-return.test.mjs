@@ -248,11 +248,11 @@ test('A12-2 push guidance names a branch outside the publisher namespace and sti
   assert.ok(text.includes(`named worker/helper/${id} `));
   assert.match(text,/You still return the sealed patch/);
   // R-154: a job that names no base branch opens the pull request against the default branch only when its pinned base commit is on it.
-  assert.match(text,/only if that base commit is on the repository's default branch/,'the PR base is pinned, not chosen by the brief');
+  assert.match(text,/only if the pinned base commit is an ancestor of the current tip of the repository's default branch/,'the PR base is pinned, not chosen by the brief');
   assert.match(text,/open no pull request, push the branch alone/);
   // A job whose input names the branch it was made on opens the pull request against that branch, whatever the brief says.
   const onRelease=implementationGuidance('x',{execution_scope:'implementation',inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40),base_ref:'release/1.2'}]},{workerPush:{branch:'worker/helper/z'}});
-  assert.match(onRelease,/open a draft pull request against the branch release\/1\.2, the branch this job's base commit was taken from/);
+  assert.match(onRelease,/only if the pinned base commit is an ancestor of the current tip of the branch release\/1\.2 .*open a draft pull request against that branch/);
   assert.doesNotMatch(onRelease,/default branch/);
   assert.doesNotMatch(text,/base branch the brief names/);
   assert.match(text,/sealed patch is required/);
@@ -289,15 +289,17 @@ test('R-25 worker push turned on through the CLI takes effect on the running bri
   assert.equal(pushes(store.guidanceFor('helper',first)),false,'push is off at bridge start');
   let run=dalan('worker','push','helper','on','--json');
   assert.equal(run.status,0,run.stderr);
-  assert.deepEqual(JSON.parse(run.stdout),
-    {worker:'helper',worker_push:true,changed:true,restart_required:false},
-    'the CLI reply says no restart is needed');
+  // No bridge answers this CLI call, so the reply does not claim "no restart needed"; it says the bridge did not confirm.
+  const reply=JSON.parse(run.stdout);
+  assert.deepEqual({worker:reply.worker,worker_push:reply.worker_push,changed:reply.changed,restart_required:reply.restart_required,bridge_confirmed:reply.bridge_confirmed},
+    {worker:'helper',worker_push:true,changed:true,restart_required:null,bridge_confirmed:false},
+    'the CLI reply does not say no restart is needed when no bridge confirmed the setting');
   const text=store.guidanceFor('helper',first);
   assert.equal(pushes(text),true,'the running bridge gives push guidance after the CLI change, with no restart');
   assert.ok(text.includes('named worker/helper/r25_push_job_0001 '));
   run=dalan('worker','push','helper','off');
   assert.equal(run.status,0,run.stderr);
-  assert.match(run.stdout,/no restart/i,'the plain reply also says no restart is needed');
+  assert.match(run.stdout,/has not confirmed it/i,'the plain reply also says the bridge did not confirm, instead of claiming no restart is needed');
   const second=job('r25_push_job_0002');
   assert.equal(pushes(store.guidanceFor('helper',second)),false,'turning push off also takes effect without a restart');
   run=dalan('help','worker');

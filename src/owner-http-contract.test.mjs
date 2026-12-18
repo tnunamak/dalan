@@ -13,7 +13,7 @@ test('owner recent jobs project an open verification as checking before filterin
       CREATE TABLE policy_work_orders(request_id,state,routing,worker,created_at,child_request_id,payload);
       CREATE TABLE frozen_publication(request_id,fields);
       CREATE TABLE delegated_result_obligations(request_id,kind,state);
-      INSERT INTO assignments VALUES('fixture-job','finished','dot','2026-01-01','{}');
+      INSERT INTO assignments(request_id,status,target_worker,created_at,payload) VALUES('fixture-job','finished','dot','2026-01-01','{}');
       INSERT INTO frozen_publication VALUES('fixture-job','{"base_ref":"dev"}');
       INSERT INTO delegated_result_obligations VALUES('fixture-job','verification','open');`);
     const item={id:'fixture-job',capability:'a'.repeat(64)};

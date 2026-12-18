@@ -285,7 +285,10 @@ test('R-140: a home whose parent folder cannot hold a private witness keeps the 
 test('R-141: reading the witness folder never moves checkpoints; only a writer adopts them', () => {
   const saved = { dalan: process.env.DALAN_WITNESS_DIR, legacy: process.env.DOT_BRIDGE_WITNESS_DIR };
   delete process.env.DALAN_WITNESS_DIR; delete process.env.DOT_BRIDGE_WITNESS_DIR;
-  const dir = tmp(), home = path.join(dir, 'bridge-home'), id = 'ab'.repeat(8);
+  const dir = tmp(), home = path.join(dir, 'bridge-home'), database = path.join(home, '.local/share/dalan/bridge.db');
+  // A reader now follows the database's own ID, so the database folder must exist for its checkpoints to be found.
+  fs.mkdirSync(path.dirname(database), { recursive: true });
+  const id = homeIdOf(database);
   try {
     const old = path.join(home, '.local/share/dalan-witness', id);
     fs.mkdirSync(old, { recursive: true }); fs.writeFileSync(path.join(old, 'checkpoint-0000000001.json'), '{}');
