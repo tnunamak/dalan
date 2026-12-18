@@ -66,7 +66,7 @@ fixtureExec[promisify.custom]=async(file,args,options)=>{
   if(file!=='gh')return run(file,args,options);
   if(args.join(' ')!=='api --hostname github.com repos/acme/project/pulls/7')throw new Error('unexpected fixture command');
   if(armed){process.send({preflight:true});await new Promise(resolve=>process.once('message',resolve));}
-  return {stdout:JSON.stringify({state:'open',draft:false,merged:false,head:{sha:process.env.TEST_CLAIM_SHA}}),stderr:''};
+  return {stdout:JSON.stringify({state:'open',draft:false,merged:false,head:{sha:process.env.TEST_CLAIM_SHA,repo:{full_name:'acme/project'}},base:{sha:process.env.TEST_CLAIM_SHA,repo:{full_name:'acme/project'}}}),stderr:''};
 };
 childProcess.execFile=fixtureExec;syncBuiltinESMExports();
 const {Workspace}=await import(pathToFileURL(path.join(process.cwd(),'src/workspace.mjs')).href);
