@@ -46,9 +46,10 @@ import { testLedger } from './lib/test-ledger.mjs';
       error.fix === 'name a target branch with --base <branch>' && /never targets the repository's default branch/.test(error.message), publication);
     assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: '../x' }), error => error.code === 'publication_binding_unavailable', 'an invalid owner value binds nothing');
     // R-029: an owner binding that exists but is invalid is named as the owner's to fix, not reported as "this job names none".
-    assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: 'not a branch' }), error => error.code === 'publication_binding_unavailable' &&
-      /pr_base in steward\.json/.test(error.message) && !/names none/.test(error.message) && /owner: set pr_base in steward\.json/.test(error.fix) && /--base <branch>/.test(error.fix), 'an invalid owner binding names the owner config');
-    for (const absent of [undefined, null, '']) assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: absent }), error => error.fix === 'name a target branch with --base <branch>', 'an absent binding keeps the requester fix');
+    // lb91-043: an empty pr_base ('') is a binding the owner wrote, so it is invalid like any other present value, not absent.
+    for (const invalid of ['not a branch', '']) assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: invalid }), error => error.code === 'publication_binding_unavailable' &&
+      /pr_base in steward\.json/.test(error.message) && !/names none/.test(error.message) && /owner: set pr_base in steward\.json/.test(error.fix) && /--base <branch>/.test(error.fix), 'an invalid owner binding names the owner config: ' + JSON.stringify(invalid));
+    for (const absent of [undefined, null]) assert.throws(() => requirePublicationTarget(job({ publication }), { ownerPrBase: absent }), error => error.fix === 'name a target branch with --base <branch>', 'an absent binding keeps the requester fix');
     assert.equal(requirePublicationTarget({ ...job({ publication }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }, { ownerPrBase: 'not a branch' }), undefined, 'the requester base still wins');
     assert.equal(requirePublicationTarget({ ...job({ publication }), inputs: [{ github_repo: repo, base_sha: 'a'.repeat(40), base_ref: 'main' }] }), undefined);
     assert.equal(requirePublicationTarget(job({ publication }), { ownerPrBase: 'main' }), undefined);

@@ -113,7 +113,13 @@ syncBuiltinESMExports();\n`);
   // refused too, and the refusal says the form an input takes.
   const withInputs=inputs=>normalizeOwnerCheck({argv:['npm','test'],setup:{argv:['node','s.mjs'],inputs}},'default');
   assert.deepEqual(withInputs(['package.json','a/b']).setup.inputs,['package.json','a/b']);
-  for(const bad of [['.'],['./package.json'],['a//b']])
-    assert.throws(()=>withInputs(bad),error=>error.code==='owner_check_invalid'&&/review setup \(inputs must be .*written plainly, such as package-lock\.json: no \.\/ prefix, no \/\/, no \. or \.\. segment\)/.test(error.message),JSON.stringify(bad));
+  // lb91-077: the refusal names setup.inputs and every input rejection (leading -, backslash, trailing /, absolute path too).
+  for(const bad of [['.'],['./package.json'],['a//b'],['-x'],['a\\b'],['dir/'],['/etc/passwd']])
+    assert.throws(()=>withInputs(bad),error=>error.code==='owner_check_invalid'&&/review setup\.inputs \(inputs must be .*written plainly, such as package-lock\.json: no leading -, no backslash, no trailing \/, no absolute path, no \.\/ prefix, no \/\/, no \. or \.\. segment\)/.test(error.message),JSON.stringify(bad));
+  // lb91-077: a bad argv or an unknown setup key with valid inputs is not sent to fix the inputs.
+  assert.throws(()=>normalizeOwnerCheck({argv:['npm','test'],setup:{argv:[],inputs:['package.json']}},'default'),
+    error=>error.code==='owner_check_invalid'&&/review setup\.argv /.test(error.message)&&!/inputs must be/.test(error.message),'a bad setup argv');
+  assert.throws(()=>normalizeOwnerCheck({argv:['npm','test'],setup:{argv:['node','s.mjs'],inputs:['package.json'],extra:1}},'default'),
+    error=>error.code==='owner_check_invalid'&&/only the argv and inputs keys/.test(error.message)&&!/inputs must be/.test(error.message),'an unknown setup key');
   console.log('PASS named checks inherit owner default setup, dependencies and first_party_build');
 } finally {fs.rmSync(root,{recursive:true,force:true});}
