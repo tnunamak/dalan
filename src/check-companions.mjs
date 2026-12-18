@@ -29,11 +29,16 @@ export function normalizeCompanion(value) {
   return { repo, path: file, digest };
 }
 
-// approved: the owner's companion entry (or null). A repository file's own `companion` is only a proposal: it never reaches a launch, because a check without an owner definition is refused before this point. readBlob(path) returns the bytes at the base commit, or null.
+// approved: the owner's companion entry (or null). A repository file's own `companion` is only a proposal: it never reaches a launch, because a check without an owner definition is refused before this point. readBlob(path) returns the bytes at the base commit, or null only when the path is absent; any other read failure is companion_read_unavailable, never missing.
 export function verifyCompanionBinding({ approved, baseSha, readBlob }) {
   if (!approved) return null;
-  const bytes = readBlob(approved.path);
-  if (!bytes) throw failure('companion_declaration_missing', `the approved companion declaration ${approved.path} is not in the base commit; no setup or command ran`);
+  let bytes;
+  try { bytes = readBlob(approved.path); }
+  catch (error) {
+    if (error?.code === 'companion_read_unavailable') throw error;
+    throw failure('companion_read_unavailable', `could not read the approved companion declaration ${approved.path} at the base commit (${error?.message ?? error}); no setup or command ran`);
+  }
+  if (bytes === null || bytes === undefined) throw failure('companion_declaration_missing', `the approved companion declaration ${approved.path} is not in the base commit; no setup or command ran`);
   const actual = companionDigest(bytes);
   if (actual !== approved.digest)
     throw failure('companion_digest_mismatch', `${approved.path} at the base commit does not match the owner-approved digest; approve the new digest before this check can run; no setup or command ran`);
