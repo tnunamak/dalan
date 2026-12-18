@@ -977,10 +977,8 @@ export async function serviceMain(argv, seams = {}) {
     if (parsed._.length) fail(`unexpected argument ${parsed._[0]}`);
     const home = path.resolve(parsed['--home'] ?? serviceHomeFor(seams.env ?? process.env));
     const { recoverService } = await import('./service-update.mjs');
-    // The managed ExecStartPre uses --quiet; the interactive recovery command remains explicit.
-    const result = recoverService({ home, automatic: !!parsed['--quiet'] });
-    if (result.outcome === 'rolled_forward' || result.outcome === 'held') (seams.err ?? console.error)(result.message);
-    if (result.cleanup_warning && parsed['--quiet']) (seams.err ?? console.error)(result.cleanup_warning);
+    const result = recoverService({ home });
+    if (result.outcome === 'rolled_forward') (seams.err ?? console.error)(result.message);
     if (!parsed['--quiet']) (seams.out ?? console.log)(JSON.stringify(result));
     return result;
   }

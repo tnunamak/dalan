@@ -32,9 +32,8 @@ export function updateWindowOpen(home = os.homedir(), { onAbandoned = exitForRec
   let journal;
   try { journal = JSON.parse(text); } catch { return true; }
   if (journal === null || typeof journal !== 'object' || Array.isArray(journal) || !Object.hasOwn(journal, 'phase')) return true;
-  const held = automaticRecoveryHeld(home, text);
-  const open = held || journal.phase !== 'prepared' && journal.phase !== 'committed';
-  if (!held && (journal.phase === 'prepared' || journal.phase === 'switched') && recoverable(home, journal)) handOnIfAbandoned(home, onAbandoned, now);
+  const open = journal.phase !== 'prepared' && journal.phase !== 'committed';
+  if ((journal.phase === 'prepared' || journal.phase === 'switched') && recoverable(home, journal)) handOnIfAbandoned(home, onAbandoned, now);
   return open;
 }
 
@@ -75,48 +74,14 @@ function handOnIfAbandoned(home, onAbandoned, now) {
 // and refuses calls with the recovery error, as before; `dalan service recover` still runs by hand. The record lives in the update
 // backup folder, so a recovery that finishes or is closed (the folder is removed or kept aside) leaves nothing behind, and a journal
 // the updater writes again has a new identity. Returns false when this journal was already handed over or the record cannot be made.
-function attemptIdentity(text, mtime) {
-  return crypto.createHash('sha256').update(`${mtime}\n${text}`).digest('hex');
-}
-function attemptFile(home) { return path.join(home, 'update-backup', ATTEMPT); }
-function readAttempt(home) {
-  const file = attemptFile(home), root = path.dirname(file);
-  const rootStat = fs.lstatSync(root, { throwIfNoEntry: false });
-  if (!rootStat) return '';
-  if (!rootStat.isDirectory() || (rootStat.mode & 0o077) !== 0) throw new Error('update backup must be private');
-  const fileStat = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!fileStat) return '';
-  if (!fileStat.isFile() || (fileStat.mode & 0o777) !== 0o600 || fileStat.size > 80) throw new Error('invalid recovery attempt marker');
-  return fs.readFileSync(file, 'utf8').trim();
-}
-function automaticRecoveryHeld(home, text) {
-  try {
-    const mtime = fs.statSync(path.join(home, JOURNAL)).mtimeMs;
-    return readAttempt(home) === `started:${attemptIdentity(text, mtime)}`;
-  } catch { return true; }
-}
-// Called only while holding the update lock. An older gate mark is a handoff, not the pre-start attempt itself.
-export function beginAutomaticRecovery(home) {
-  try {
-    const journal = path.join(home, JOURNAL);
-    const info = fs.lstatSync(journal);
-    if (!info.isFile() || (info.mode & 0o777) !== 0o600) return false;
-    const identity = attemptIdentity(fs.readFileSync(journal, 'utf8'), info.mtimeMs);
-    const started = `started:${identity}`;
-    if (readAttempt(home) === started) return false;
-    const file = attemptFile(home);
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, `${started}\n`, { mode: 0o600 });
-    return true;
-  } catch { return false; }
-}
 function markRecoveryAttempt(home, journalText, mtime) {
-  const identity = attemptIdentity(journalText, mtime);
+  const identity = crypto.createHash('sha256').update(`${mtime}\n${journalText}`).digest('hex');
+  const dir = path.join(home, 'update-backup'), file = path.join(dir, ATTEMPT);
   try {
-    const existing = readAttempt(home);
-    if (existing === identity || existing === `started:${identity}`) return false;
-    const file = attemptFile(home);
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    if (fs.readFileSync(file, 'utf8').trim() === identity) return false;
+  } catch (error) { if (error.code !== 'ENOENT') return false; }
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, `${identity}\n`, { mode: 0o600 });
     return true;
   } catch { return false; }
