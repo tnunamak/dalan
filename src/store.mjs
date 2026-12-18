@@ -4429,9 +4429,14 @@ export class Store {
       .map(r=>({...r,inherited:r.origin_epoch!==null&&epoch!==null&&r.origin_epoch<epoch}));
   }
   // Claimed assignments of this subject with owner notes the claimant has not yet read through get or claim.
-  attention(subject,worker='dot') {
-    return this.db.prepare(`SELECT c.request_id,count(n.sequence) note_count FROM claims c JOIN assignments a USING(request_id) JOIN owner_notes n ON n.request_id=c.request_id AND n.sequence>c.last_seen_note_seq
-      WHERE c.subject=? AND c.worker=? AND a.status='claimed' AND c.state='active' GROUP BY c.request_id ORDER BY min(n.sequence)`).all(subject,worker).filter(x=>this.mayAct(worker,x.request_id)).map(x=>({request_id:x.request_id,note_count:Number(x.note_count)}));
+  attention(subject,worker,generation,resumable=new Set()) {
+    return this.db.prepare(`SELECT c.*,count(n.sequence) note_count FROM claims c JOIN assignments a USING(request_id) JOIN owner_notes n ON n.request_id=c.request_id AND n.sequence>c.last_seen_note_seq
+      WHERE c.subject=? AND c.worker=? AND a.status='claimed' AND c.state='active' GROUP BY c.request_id ORDER BY min(n.sequence)`).all(subject,worker)
+      // Poll hints cannot name a claim from another credential or an expired
+      // claim that this very poll cannot offer for continuation.
+      .filter(claim=>generation&&claimGeneration(claim)===generation&&
+        (!this.leaseExpired(claim)||resumable.has(claim.request_id))&&this.mayAct(worker,claim.request_id))
+      .map(({request_id,note_count})=>({request_id,note_count:Number(note_count)}));
   }
   denialNotes() {
     const cursor=name=>this.db.prepare('SELECT value FROM alert_cursors WHERE name=?').get(name).value;
@@ -6281,8 +6286,12 @@ export class Store {
       }
       return ready;
     }
+    const scoped=generation!==undefined;
+    // Worker-facing polls and hints never disclose blocked metadata. The
+    // internal listing keeps its detailed rows for diagnosis and owner views.
     const assignments=arrange(query.all(...bindings).filter(visible).map(classify))
       .sort((a,b)=>Number(a.blocked)-Number(b.blocked)||reserveOrder(a,b))
+      .filter(a=>!scoped||!a.blocked)
       .filter(a=>handoffExclusions===null||!a.blocked&&a.request_id!==reservedId&&!handoffExclusions.has(a.request_id)&&!this.handoffLapsed(a.request_id,worker))
       .filter(a=>a.reserve_hold===1||filler-- > 0);
     if(signalCount)return assignments.reduce((n,item)=>n+Number(!item.blocked),0);
@@ -6303,7 +6312,7 @@ export class Store {
         !handoffExclusions.has(row.request_id)&&!this.handoffLapsed(row.request_id,worker));
       return [...eligible,...offer(true)].slice(0,50);
     }
-    return [...resumes,...messages,...offer(false)].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)||
+    return [...(scoped?resumes.filter(row=>!row.blocked):resumes),...messages,...offer(false)].sort((a,b)=>Number(!!a.blocked)-Number(!!b.blocked)||reserveOrder(a,b)||
       (pickupIds?Number(pickupIds.has(b.request_id))-Number(pickupIds.has(a.request_id)):0)).slice(0,50);
   }
   // M-492 (v3 line 210, Amendment 6 item 2): the request_ids of listed queued assignments that a claim on this route, made in
