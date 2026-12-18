@@ -220,7 +220,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     if(!parseQuietIntervals(p.quiet)) return {ok:false,reason:'policy_invalid',fix:'Seal the policy again: dalan wake policy --zone America/Chicago [--quiet 22:00-07:00]'};
     // Amendment 5 item 2: the session hook is session presence, not human presence, and no qualified source exists yet.
     if(!presenceSourceQualified(p)) return {ok:false,reason:'presence_source_unqualified',
-      fix:'Only the session hook reports presence, and it does not prove a human is there. Seal the policy without --presence-required to use wake.'};
+      fix:'Only the session hook reports presence, and it does not prove a human is there. Seal the policy again with dalan wake policy --no-presence-required to use wake.'};
     const inst=installation();
     if(!inst) return {ok:false,reason:'installation_missing',fix:'dalan wake pair --isolation isolated-account'};
     // A woken turn has no terminal, so its settings must already allow the read the wake prompt names. Each recorded Claude

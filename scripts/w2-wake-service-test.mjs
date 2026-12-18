@@ -305,6 +305,10 @@ test('presence_required with only the session hook refuses wake on and live; not
   assert.equal(wake.present().ok,true,'the hook row is recorded as session presence');
   const refused=wake.on();
   assert.equal(refused.ok,false); assert.equal(refused.reason,'presence_source_unqualified');
+  assert.match(refused.fix,/dalan wake policy --no-presence-required/);
+  assert.doesNotMatch(refused.fix,/without --presence-required/);
+  assert.equal(wake.policy({presenceRequired:false}).ok,true,'the named flag exists and a sparse reseal accepts it');
+  wake.policy({presenceRequired:true});
   assert.equal(db.prepare("SELECT count(*) n FROM w2_bindings WHERE kind='continue' AND enabled=1").get().n,0);
   assert.equal(wake.live().reason,'presence_source_unqualified');
 });
