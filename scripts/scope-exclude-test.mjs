@@ -542,6 +542,43 @@ assert.throws(() => validateSubmission(task(['codex-rs'], { brief: 'Read the cod
   assert.equal(withoutBridgeSuffix(longAllow), longAllow, 'over-long allow-list is not stripped');
   assert.throws(() => validateSubmission(task(['docs'], { brief: longAllow }), { scanInput: scan, excludeSensitive: true }), /brief: \d+ UTF-8 bytes exceeds 16384/, 'over-long allow-list still hits the brief cap');
 }
+// R-14g/R-14h: a resubmit strips the bridge's own suffix exactly, also when a listed path holds a space,
+// colon or comma, or scope_paths lists a path twice. Requester lines under a heading are still kept.
+{
+  const allowHeading = 'Read allow-list (scope_paths; every path below, and everything under a listed directory, may be read):';
+  const outputHeading = 'Output paths (output_paths; may create):';
+  const treeScan = files => () => ({ files, diffFiles: [], diff: '', symlinks: [] });
+  const roundTrip = (payload, scanInput, label) => {
+    const stored = validateSubmission(payload, { scanInput });
+    const { scope_excluded: _excluded, ...again } = stored;
+    assert.equal(validateSubmission(again, { scanInput }).brief, stored.brief, label);
+    return stored;
+  };
+  // scope ['docs/a:b.md']: the allow-list names a path with a colon.
+  const colon = roundTrip(task(['docs/a:b.md'], { brief: 'Read the colon file.' }), treeScan(['docs/a:b.md', 'docs/c.md']), "scope ['docs/a:b.md'] resubmits unchanged");
+  assert.ok(colon.brief.endsWith(`\n\n${allowHeading}\ndocs/a:b.md`), colon.brief);
+  assert.equal(withoutBridgeSuffix(colon.brief, { scope: ['docs/a:b.md'] }), 'Read the colon file.', 'colon allow-list strips against its scope_paths');
+  // output_paths ['notes/my file.md']: the output block names a path with a space.
+  const spaced = roundTrip(task(['codex-rs'], { execution_scope: 'implementation', brief: 'Update codex-rs.', output_paths: ['notes/my file.md'] }), scan, "output ['notes/my file.md'] resubmits unchanged");
+  assert.ok(spaced.brief.endsWith(`\n\n${outputHeading}\nnotes/my file.md`), spaced.brief);
+  assert.equal(withoutBridgeSuffix(spaced.brief, { scope: ['codex-rs'], outputs: ['notes/my file.md'] }), 'Update codex-rs.', 'spaced output block strips against its output_paths');
+  // Dropped sensitive files under 'big/my dir/', 'big/a, b/' and 'big/c:d/': the note names all three.
+  const dropped = roundTrip(task(['big'], { execution_scope: 'implementation', brief: 'Update big.' }), treeScan(['big/my dir/.env', 'big/a, b/.env', 'big/c:d/.env', 'big/ok.js']), "a dropped file under 'big/my dir/' resubmits unchanged");
+  assert.match(dropped.brief, /Bridge scope note: 3 sensitive file\(s\) are withheld from the workspace; do not read them: .*big\/my dir\/\.env/);
+  assert.equal(withoutBridgeSuffix(dropped.brief, { scope: ['big'] }), 'Update big.', 'note naming spaced, comma and colon paths strips');
+  // R-14h: scope_paths listing a path twice, with a dropped file, resubmits unchanged and lists once.
+  const twice = roundTrip(task(['codex-rs', 'codex-rs'], { execution_scope: 'implementation', brief: 'Update codex-rs.' }), scan, 'scope_paths listing a path twice resubmits unchanged');
+  assert.equal(twice.brief.split(allowHeading).length, 2, 'allow-list appended once');
+  assert.equal(withoutBridgeSuffix(twice.brief, { scope: ['codex-rs', 'codex-rs'] }), 'Update codex-rs.', 'duplicate allow-list strips against its scope_paths');
+  // Lines that are not exactly the resubmitted lists stay, and with no lists to match nothing strips.
+  const loneColon = `Do docs.\n\n${allowHeading}\ndocs/a:b.md`;
+  assert.equal(withoutBridgeSuffix(loneColon), loneColon, 'no scope_paths to match: kept');
+  assert.equal(withoutBridgeSuffix(loneColon, { scope: ['docs/c.md'] }), loneColon, 'another scope_paths: kept');
+  const prose = validateSubmission(task(['docs/a:b.md'], { brief: `Read it.\n\n${allowHeading}\ncheck the thing first` }), { scanInput: treeScan(['docs/a:b.md']) });
+  assert.ok(prose.brief.includes('check the thing first'), 'requester prose under the heading is kept');
+  const fakeNote = 'Do big.\n\nBridge scope note: 2 sensitive file(s) are outside scope_paths; do not read them: my notes.';
+  assert.equal(withoutBridgeSuffix(fakeNote, { scope: ['big'] }), fakeNote, 'a note whose names do not add up to its count is kept');
+}
 // the narrowed scope obeys the instruction size limit like a hand-written one
 {
   const dirs = Array.from({ length: 190 }, (_, i) => `big/${'d'.repeat(90)}${String(i).padStart(3, '0')}/x.js`), bigFiles = [...dirs, 'big/.env'];
