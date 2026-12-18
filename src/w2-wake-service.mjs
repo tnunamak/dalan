@@ -10,7 +10,7 @@ import {AUTO_CONTINUATION_ENABLED,AUTO_CONTINUATION_REFUSAL,assertAutoContinuati
 import {ISOLATION,clearInstallationHold,depairInstallation,describeInstallation,installationHold,repairInstallation} from './w2-installation.mjs';
 import {SERVER_UNKNOWN,checkResumeTools as checkResumeToolsInSettings} from './w2-resume-permissions.mjs';
 import {canonicalTimeZone,currentOwnerPolicy,parseQuietIntervals,presenceSourceQualified,recordPresence,sealOwnerPolicy} from './w2-owner-policy.mjs';
-import {SESSION_CERT_MEANING,SESSION_PAIRED_ROUTE,W24_RECEIPT_MISSING,decideRoute,describeRouteQualification,describeW24Receipts,isW24Refusal,migrateW2RouteQualification,qualifyRoute,qualifySessionRoute,recordW24Receipt,w24Receipt} from './w2-route-qualification.mjs';
+import {SESSION_CERT_MEANING,SESSION_PAIRED_ROUTE,W24_RECEIPT_MISSING,decideRoute,describeRouteQualification,describeW24Receipts,isW24Refusal,migrateW2RouteQualification,qualifyRoute,qualifySessionRoute,recordW24Receipt,routeQualification,w24Receipt} from './w2-route-qualification.mjs';
 
 export const WAKE_HARNESS='claude';
 /** The owner's switches are bindings too, so turning one off bumps its generation and fences every start not yet accepted. */
@@ -81,7 +81,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   migrateW2RouteQualification(db);
   /** One wake route for one target worker: the route-record decision (cached as a certificate) must pass for that worker's record.
    *  Without a worker (the owner's switch, status) a route is qualified when any mapped worker is; deliver and the claim name the job's worker. */
-  const qualification=(route,inst,describe=false,worker=null)=>{
+  const qualification=(route,inst,describe=false,worker=null,readOnly=false)=>{
     // The current runner attests its pairing and turn, not its harness version or permission mode.
     // Do not manufacture a fingerprint or substitute wall time for the Store's one authority clock.
     let now, fingerprint;
@@ -92,9 +92,10 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       clock_state:now?.status??'unavailable',...(now?.reason?{clock_reason:now.reason}:{})});
     if(session) {
       const input={route,installation:inst,fingerprint,now};
-      if(!describe) return qualifySessionRoute(db,input);
-      qualifySessionRoute(db,input);
-      const status=describeRouteQualification(db,{...input,paired_route:SESSION_PAIRED_ROUTE});
+      if(!describe&&!readOnly) return qualifySessionRoute(db,input);
+      const scoped={...input,paired_route:SESSION_PAIRED_ROUTE};
+      if(!describe) return routeQualification(db,scoped,{readOnly:true});
+      const status=describeRouteQualification(db,scoped,{readOnly:true});
       return {...status,...(status.meaning?{meaning:SESSION_CERT_MEANING}:{}),...clockFields()};
     }
     const one=name=>{
@@ -121,6 +122,24 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       ORDER BY valid_from_ms DESC LIMIT 1`).get(row.installation_id,row.incarnation);
     return key?{installationId:row.installation_id,incarnation:row.incarnation,kid:key.kid,isolation:row.isolation}:null;
   };
+  // A historical start counts only with current, already-issued qualification
+  // for its exact session, against this owner's active, usable Claude installation.
+  // Neither an owner status read nor a missing certificate can issue a certificate.
+  function currentResumeTurnReadback() {
+    try {
+      const inst=installation();
+      if(!inst||installationHold(db,inst.installationId)||!qualification(MASTER_ROUTE,inst,false,null,true).ok) return false;
+      const receipts=db.prepare("SELECT DISTINCT b.route,e.session_id FROM w2_host_receipts r "
+        +"JOIN w2_effects e ON e.effect_key=r.effect_key AND e.installation_id=r.installation_id AND e.incarnation=r.incarnation "
+        +"JOIN w2_bindings b ON b.binding_id=e.binding_id AND b.owner_ref=e.owner_ref AND b.kind=e.action_kind "
+        +"WHERE r.installation_id=? AND r.incarnation=? AND r.stage='turn_started' "
+        +"AND e.owner_ref=? AND e.action_kind='continue' AND e.state IN ('turn_started','used') "
+        +"AND b.route='resume:'||?||':'||e.session_id");
+      for(const row of receipts.iterate(inst.installationId,inst.incarnation,W2_OWNER,WAKE_HARNESS))
+        if(qualification(row.route,inst,false,null,true).ok) return true;
+    } catch { /* Missing or unreadable evidence is notification only. */ }
+    return false;
+  }
   const command=isolation=>runnerCommand({isolation,runnerFile,stateDir,resumeCli});
   /** The owner's switch for a harness, read from the Store binding: the one copy admission, the wake gate and status read (v3:463). */
   const isOn=harness=>harness===WAKE_HARNESS&&enabled(MASTER_ROUTE);
@@ -146,7 +165,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   });
 
   /** Every part this needs, read without writing. `ok` is the single answer to "is automatic continuation live here". */
-  function live({qualificationRequired=true}={}) {
+  function live({qualificationRequired=true,readOnly=false}={}) {
     if(!switchOn) return {ok:false,reason:AUTO_CONTINUATION_REFUSAL};
     const policy=currentOwnerPolicy(db,W2_OWNER);
     if(!policy||!canonicalTimeZone(policy.timeZone)) return {ok:false,reason:'policy_missing'};
@@ -156,7 +175,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     if(!inst) return {ok:false,reason:'installation_missing'};
     if(!enabled(MASTER_ROUTE)) return {ok:false,reason:'wake_off'};
     if(qualificationRequired) {
-      const qualified=qualification(MASTER_ROUTE,inst);
+      const qualified=qualification(MASTER_ROUTE,inst,false,null,readOnly);
       if(!qualified.ok) return qualified;
     }
     return {ok:true,installation:inst,policy};
@@ -261,14 +280,14 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     try { const w24=tx(()=>recordW24Receipt(db,{part,evidenceRef,now:clock()})); return {ok:true,recorded:w24.parts.find(p=>p.part===part),w24}; }
     catch(error) { return {ok:false,reason:'w24_record_invalid',detail:error.message}; }
   }
-  const w24Status=()=>describeW24Receipts(db);
+  const w24Status=()=>describeW24Receipts(db,undefined,{readOnly:true});
 
   /** The continuation caps in force: the sealed policy's, else the v3:476 defaults; `source` names which, per cap. */
   const capsView=()=>{ const c=continuationCaps(db,W2_OWNER); return {per_chain:c.chain,per_binding_24h:c.binding24h,per_owner_24h:c.owner24h,source:c.source}; };
 
   function status() {
     const inst=describeInstallation(db,{owner:W2_OWNER,harness:WAKE_HARNESS});
-    const p=currentOwnerPolicy(db,W2_OWNER), l=live();
+    const p=currentOwnerPolicy(db,W2_OWNER), l=live({readOnly:true});
     return {live:l.ok,...(l.ok?{}:{reason:l.reason,...(l.detail?{detail:l.detail}:{})}),on:enabled(MASTER_ROUTE),clarify:enabled(CLARIFY_ROUTE),installation:inst,
       ...(switchOn?{qualification:{master:qualification(MASTER_ROUTE,installation(),true),clarify:qualification(CLARIFY_ROUTE,installation(),true)}}:{}),
       policy:p?{generation:p.generation,time_zone:p.timeZone,quiet:p.quiet,presence_required:p.presenceRequired,caps:capsView()}:null,
@@ -424,5 +443,5 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   }
 
   const used=requestId=>tx(()=>markContinuationUsed(db,effects,{requestId}));
-  return {live,isOn,parts,pair,depair,policy,present,on,off,status,w24Record,w24Status,deliver,claimThread,settleThread,settleAcknowledgedThread,reconcile,used,effects};
+  return {live,currentResumeTurnReadback,isOn,parts,pair,depair,policy,present,on,off,status,w24Record,w24Status,deliver,claimThread,settleThread,settleAcknowledgedThread,reconcile,used,effects};
 }

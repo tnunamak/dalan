@@ -9,6 +9,8 @@ import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
 import {parseDelivery,routeQualification} from '../src/destinations/index.mjs';
 import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
+import {createW2Wake} from '../src/w2-wake-service.mjs';
+import {qualifyResumeReadbackFixture,recordedResumeFixture,resumeReadbackInstallation} from '../src/test-support/resume-readback-fixture.mjs';
 
 const handle='sg_'+'b'.repeat(43), owner='fixture-owner-token', worker='dot', route='resume:claude:595cb45e-a67f-4ec0-8c62-727ae9870028';
 const assignment=(request_id,brief)=>({request_id,schema_version:1,brief,inputs:[],expected_output:'One label',execution_scope:'read-only'});
@@ -93,31 +95,53 @@ test('(P1-3) return_to refuses a session id that starts with a dash',async()=>{
   assert.ok(bad.result?.isError||bad.error,JSON.stringify(bad).slice(0,300));
   assert.match(JSON.stringify(bad),/return_to/);
 });
-test('M-241 resume reads back a turn only when the W2 host receipt is live',()=>{
+test('R-158 an old receipt stand-in without current qualification is notification only',()=>{
+  const view=routeQualification('resume',{db:{prepare:()=>({get:()=>({one:1})})}});
+  assert.deepEqual([view.readback,view.notification_only],['transport',true]);
+});
+
+test('M-241 current exact wake qualification and a scoped receipt read as a turn without writing',t=>{
+  const store=new Store(':memory:'); t.after(()=>store.db.close());
+  const now=Date.now()-600_000;
+  store.settlement.readClock=()=>({status:'verified',L:now,U:now});
+  const wake=createW2Wake({store}), evidence={w2Wake:wake};
   const legacy=routeQualification('resume');
   assert.deepEqual([legacy.readback,legacy.notification_only],['transport',true]);
   assert.match(legacy.summary,/notification only/);
-  // A caller's own flag is not evidence.
-  assert.deepEqual([routeQualification('resume',{host_receipt_live:true}).readback,routeQualification('resume',{hostReceiptLive:true}).readback],['transport','transport']);
-  {
-    const live=routeQualification('resume',{db:{prepare:sql=>{ assert.match(sql,/w2_host_receipts/); assert.match(sql,/state='active'/); return {get:()=>({one:1})}; }}});
-    assert.deepEqual([live.readback,live.notification_only],['turn',false]);
-    assert.match(live.summary,/turn readback/);
-  }
-  const noReceipt=routeQualification('resume',{db:{prepare:()=>({get:()=>undefined})}});
-  assert.deepEqual([noReceipt.readback,noReceipt.notification_only],['transport',true]);
+  assert.equal(routeQualification('resume',{host_receipt_live:true}).readback,'transport');
+  recordedResumeFixture(store.db,{now,qualified:false});
+  const certificates=()=>store.db.prepare('SELECT count(*) AS n FROM w2_route_certificates').get().n;
+  store.db.exec('PRAGMA query_only=ON');
+  assert.equal(routeQualification('resume',evidence).readback,'transport');
+  assert.equal(certificates(),0,'readback does not issue the missing certificate');
+  store.db.exec('PRAGMA query_only=OFF');
+  qualifyResumeReadbackFixture(store.db,now);
+  store.db.exec('PRAGMA query_only=ON');
+  const live=routeQualification('resume',evidence);
+  assert.deepEqual([live.readback,live.notification_only],['turn',false]);
+  assert.match(live.summary,/turn readback/);
+  assert.equal(certificates(),2);
 });
-test('R-158 a turn_started receipt of a depaired installation does not make resume read back a turn',async()=>{
-  const {DatabaseSync}=await import('node:sqlite');
-  const db=new DatabaseSync(':memory:');
-  db.exec(`CREATE TABLE w2_host_receipts(receipt_id TEXT, effect_key TEXT, installation_id TEXT, incarnation INTEGER, stage TEXT);
-    CREATE TABLE w2_installations(installation_id TEXT, incarnation INTEGER, state TEXT);
-    INSERT INTO w2_host_receipts VALUES('r1','e1','inst-1',1,'turn_started');
-    INSERT INTO w2_installations VALUES('inst-1',1,'revoked');`);
-  assert.equal(routeQualification('resume',{db}).readback,'transport','a revoked installation\'s receipt is not live evidence');
-  db.exec("UPDATE w2_installations SET state='active', incarnation=2");
-  assert.equal(routeQualification('resume',{db}).readback,'transport','a receipt of an older incarnation is not live evidence');
-  db.exec("UPDATE w2_installations SET incarnation=1");
-  assert.equal(routeQualification('resume',{db}).readback,'turn','the current installation\'s receipt is');
-  db.close();
+
+test('R-158 held, out-of-date and differently scoped evidence does not classify a turn',t=>{
+  const store=new Store(':memory:'); t.after(()=>store.db.close());
+  const now=Date.now()-600_000;
+  let clock=now;
+  store.settlement.readClock=()=>({status:'verified',L:clock,U:clock});
+  const evidence={w2Wake:createW2Wake({store})};
+  recordedResumeFixture(store.db,{now});
+  const read=()=>routeQualification('resume',evidence).readback;
+  const db=store.db,id=resumeReadbackInstallation.installationId;
+  assert.equal(read(),'turn');
+  db.prepare("INSERT INTO w2_installation_holds(installation_id,reason,held_ms) VALUES(?,'fixture hold',?)").run(id,now);
+  assert.equal(read(),'transport');
+  db.prepare('DELETE FROM w2_installation_holds WHERE installation_id=?').run(id);
+  db.prepare("UPDATE w2_installations SET state='revoked' WHERE installation_id=?").run(id);
+  assert.equal(read(),'transport');
+  db.prepare("UPDATE w2_installations SET state='active' WHERE installation_id=?").run(id);
+  clock=now+31*24*60*60*1000;
+  assert.equal(read(),'transport');
+  clock=now;
+  db.prepare("UPDATE w2_w24_receipts SET release_version='old-fixture-release' WHERE part='installation'").run();
+  assert.equal(read(),'transport');
 });
