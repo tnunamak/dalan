@@ -48,6 +48,7 @@ try {
   const {id,c,b}=job('stop-observation');
   assert.equal(observer.getObservation(id),null);
   store.cancel(id,'cancel',{key:'cancel',revision:store.protocolRevision(id)},'owner');
+  assert.ok(store.chargesWithoutStopProof('dot').some(row=>row.request_id===id));
   const terminal=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
   const originalClaim=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
   store.db.close();store=open();observer=create();
@@ -55,6 +56,11 @@ try {
   await refused(id,()=>observer.observeStop(id,'W1',input(id,'forged')),/unauthorized/);
   await refused(id,()=>observer.observeStop(id,authority,{...input(id,'extra'),principal:'service'}),/invalid_input/);
   await refused(id,()=>observer.observeStop(id,authority,input(id,'bare')),/stop_evidence_invalid/);
+  // A denied/unobservable physical stop is an observation, never a new slot.
+  evidence.set('not-stopped',{binding:b,verified:true,stopped:false,remaining_pids:[]});
+  await observer.observeStop(id,authority,input(id,'denied-stop','unverified','not-stopped'));
+  assert.ok(store.chargesWithoutStopProof('dot').some(row=>row.request_id===id));
+  assert.equal(store.stopUnprovedHold(id,c.claim_id).resolved_at,null);
   evidence.set('E1',valid(b));
   for(const [key,value] of [['job','wrong'],['claim','wrong'],['epoch',c.epoch+1],
       ['invocation','wrong'],['scope','wrong'],['observer','wrong']]) {
@@ -74,6 +80,7 @@ try {
   const cmd=input(id,'confirmed'),beforeRevision=store.protocolRevision(id),beforeEvents=store.protocolFacts(id).length;
   const reply=await observer.observeStop(id,authority,cmd);
   assert.equal(reply.revision,beforeRevision+1);assert.equal(reply.stop,'confirmed');
+  assert.ok(!store.chargesWithoutStopProof('dot').some(row=>row.request_id===id));
   assert.equal(store.protocolFacts(id).length,beforeEvents+1);
   assert.equal(store.protocolFacts(id).at(-1).type,'stop_observed');
   assert.equal(store.protocolFacts(id).at(-1).state,'cancelled');
