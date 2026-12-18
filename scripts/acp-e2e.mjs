@@ -6,7 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { gitEnv } from '../src/git-env.mjs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { statSync, readFileSync, existsSync } from 'node:fs';
+import { statSync, readFileSync, existsSync, realpathSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -61,7 +61,8 @@ function assertFixtureGitIsolation() {
   const local = runFixtureGit(['-C', protectedCheckout, 'rev-parse', '--absolute-git-dir'],
     { encoding: 'utf8' }, injected);
   assert.equal(local.status, 0, local.stderr);
-  assert.equal(local.stdout.trim(), join(protectedCheckout, '.git'));
+  // git reports the real path; tmpdir() may reach it through a bind mount or symlink (e.g. /tmp -> /budget/tmp).
+  assert.equal(realpathSync(local.stdout.trim()), realpathSync(join(protectedCheckout, '.git')));
 }
 
 env.DOT_BRIDGE_GITHUB_URL_ACME_PACKER = join(workDirs, 'origin.git');
