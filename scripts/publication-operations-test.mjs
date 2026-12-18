@@ -10,7 +10,7 @@ import test from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
-import { materialize, publicationFailureText as publicationFailure, publicationReasonHelp } from '../src/patch-apply.mjs';
+import { materialize, newOperationNote, publicationFailureText as publicationFailure, publicationReasonHelp } from '../src/patch-apply.mjs';
 import { bindingMismatch } from '../src/publication-binding.mjs';
 import { Store } from '../src/store.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
@@ -1307,4 +1307,11 @@ test('R-018 the sweep takes the oldest bound first and is not starved by rows it
 test('R-007 the two earlier-publication refusals each name a fix', () => {
   assert.match(publicationReasonHelp('earlier_publication_differs', 'job_1'), /--new-operation/);
   assert.match(publicationReasonHelp('earlier_publication_unresolved', 'job_1'), /dalan publication resolve job_1~N.*--new-operation/);
+});
+
+test('R-205 --new-operation is never silently ignored: any outcome that started no separate publication says so', () => {
+  assert.equal(newOperationNote(false, { reason: 'per_pr_approval_required' }), null);
+  for (const result of [{ reason: 'per_pr_approval_required' }, { reason: 'standing_only_not_covered' }, { published: true, generation: 1, branch: 'b' }, { pr_url: 'u', generation: 1 }, {}])
+    assert.match(newOperationNote(true, result), /--new-operation had no effect/, JSON.stringify(result));
+  assert.equal(newOperationNote(true, { published: true, generation: 2, branch: 'b' }), null, 'a separate publication took effect');
 });

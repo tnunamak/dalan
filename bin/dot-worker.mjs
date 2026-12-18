@@ -59,7 +59,7 @@ import { parseDelivery, routeQualification } from '../src/destinations/index.mjs
 import { cliCommand } from '../src/cli-name.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
-import { applyPatch, listPatchFiles, materialize, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
+import { applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
@@ -1644,16 +1644,18 @@ async function main() {
           finally { fs.rmSync(temp,{recursive:true,force:true}); }
         }});
       // A refusal names its own reason (for example check_failed); a publication without a draft still names its branch.
+      const newOperationNoEffect=newOperationNote(parsed.has('--new-operation'),result);
       const published=result.published, refused=!published&&result.reason&&result.reason!==result.decision.reason?result.reason:null;
       delete result.published; if(!result.pr_url&&!published) delete result.branch; if(!refused) delete result.reason;
+      if(newOperationNoEffect) result.new_operation=newOperationNoEffect;
       if(!json) {
         const reason=refused??result.decision.reason;
         const help=publicationReasonHelp(reason,id,parsed.get('--dir')||'DIR');
         const message=result.pr_url ? 'Draft pull request: '+result.pr_url
           : published ? 'Branch published, no pull request: '+result.branch+(result.draft_refused||result.decision.draft_refused?' ('+(result.draft_refused??result.decision.draft_refused)+')':'')+(result.stale?' (stale: base advanced, archive only)':'')+(result.owner_narrowing?' ('+result.owner_narrowing+')':'')
           : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+reason+(result.decision.branch ? '; branch '+result.decision.branch : '')+(help?' ('+help+')':'')+
-            (parsed.has('--new-operation')&&reason==='per_pr_approval_required'?' (--new-operation had no effect: nothing was published; add --approve to publish)':'');
-        result=[result.repo+' at '+result.base_sha, message, ...result.files.map(file=>'  '+file)].join('\n');
+            '';
+        result=[result.repo+' at '+result.base_sha, message+(newOperationNoEffect?' ('+newOperationNoEffect+')':''), ...result.files.map(file=>'  '+file)].join('\n');
         plainOutput=true;
       }
       break;

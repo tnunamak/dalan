@@ -153,6 +153,13 @@ export function publicationReasonHelp(reason, requestId, dir = 'DIR') {
   return row ? row[0] + '. Fix: ' + row[1](requestId).replace(/\bDIR\b/g, () => dir) : '';
 }
 
+// R-205: --new-operation only does something when it starts a separate publication (generation 2 or later). Every other outcome, a refusal,
+// a preview or a first publication, says so instead of silently ignoring the flag. Returns null when the flag was not asked for or took effect.
+export function newOperationNote(requested, result) {
+  if (!requested) return null;
+  const started = Boolean(result?.published || result?.pr_url) && Number(result?.generation) > 1;
+  return started ? null : '--new-operation had no effect: no separate publication was started (nothing earlier to publish beside, or nothing was published)';
+}
 
 export const shellWord = text => /^[\w@%+=:,./-]+$/.test(text) ? text : "'" + text.replaceAll("'", "'\\''") + "'";
 const prerequisiteError = (code, message, fix, refusal = code) => refusedBeforeWrite(Object.assign(new Error(code + ': ' + message), { local_code: code, fix: [fix] }), refusal);
