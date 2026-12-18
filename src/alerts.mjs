@@ -1,3 +1,4 @@
+import { settleDotLiveness } from './dot-liveness.mjs';
 import { defaultPath } from './paths.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { readEnv } from './env.mjs';
@@ -232,12 +233,26 @@ async function checkAlertsNow(store,log,ownerAttention) {
   // Optional ntfy page settings cannot block recording deadlines or using the approved T3 route.
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
   const send=ownerAttention?.alert??((title,message,key,{logged=false}={})=>{if(!logged)logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
-  store.sweepDispatchDeadlines();
+  const liveness=store.sweepDispatchDeadlines(limits.dotLivenessLadder??null);
   // Pickup digests run first and isolate their own errors, so an earlier throwing alert cannot starve them.
   const sendResult=ownerAttention?.alertResult??(ownerAttention?.alert
     ?async(...args)=>{const ok=await ownerAttention.alert(...args);return {ok,disposition:ok?'host_accepted':'unconfirmed'};}
     :async(title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return {ok:false,disposition:'no_channel'};});
   try { await pickupNoticeAlerts(store,sendResult,log); } catch(error) { log({kind:'pickup_digest_error',reason:String(error?.message??error)}); }
+  if(liveness) {
+    let accepted=false;
+    try {
+      // Recheck immediately before calling the already owner-configured attention sink.
+      const current=store.inTransaction(()=>{
+        const {ready,capacity}=store.dotLivenessSnapshot(store.deadlineEligibility(),limits.dotLivenessLadder);
+        return capacity.free_lanes>0&&ready.has(liveness.request_id);
+      });
+      if(current)accepted=(await sendResult('Dalan attention',
+        `dot_pickup_stall: job ${liveness.request_id} remained ready with a free Dot lane in successive samples over ${minutes(liveness.observed_ms)} min. Continuity between samples is unknown. See the requester inbox or dalan status --json.`,
+        `alert:dot_liveness:${liveness.id}`)).ok;
+    } catch { log({kind:'dot_liveness_alert_unconfirmed'}); }
+    finally { settleDotLiveness(store.db,liveness.id,accepted); }
+  }
   // W4: a settlement fault holds one job for repair; tell the operator once per fault (incident id, repair class, no job content).
   const faults=store.settlement.unalertedFaults();
   if(faults.length) {
