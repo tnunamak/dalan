@@ -18,6 +18,12 @@ export function formatGetSummary(job, { id, cli }) {
     lines.push(`Owner-host checks: not requested (execution=${job.host_check_availability.execution}). ${job.host_check_availability.owner_action}`);
   if (job.result_delivery?.delivery === 'unknown')
     lines.push(`Result delivery: unknown (${job.result_delivery.uncertain_reason ?? 'no reason recorded'}). The result is recoverable: ${cli} inbox`);
+  const wake = job.wake_accounting;
+  if (wake?.last_held) lines.push(`Last wake hold: ${wake.last_held.reason}`);
+  if (wake?.charged_cap) {
+    const {continue: turns, attention: notices} = wake.charged_cap;
+    lines.push(`Wake cap charges for this job: ${turns.effects} continuation(s), ${turns.reserved_cost_units} reserved cost unit(s), ${notices.effects} notice(s). This is not a provider bill.`);
+  }
   if (report?.outcome && report.outcome !== 'done') lines.push(`Outcome: ${report.outcome}`);
   if (report?.refusal_notice) lines.push(report.refusal_notice);
   if (report?.summary) lines.push(`Summary: ${report.summary}`);

@@ -559,5 +559,20 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     return out;
   }
 
-  return {bind,reserve,markSending,startSending,sendRefusal,retry,transition,startRead,status,retireExpired,get:row};
+  // Owner job readback only. This is this job's retained ledger debit, not a provider bill or a rolling pool balance.
+  function jobAccounting(owner,requestId) {
+    const charged=db.prepare(`SELECT count(*) AS records,
+      count(CASE WHEN action_kind='continue' AND state IN (${COUNTING_SQL}) THEN 1 END) AS turns,
+      coalesce(sum(CASE WHEN action_kind='continue' AND state IN (${COUNTING_SQL}) THEN cost END),0) AS cost,
+      count(CASE WHEN action_kind='attention' AND state IN (${COUNTING_SQL}) THEN 1 END) AS notices
+      FROM w2_effects WHERE owner_ref=? AND request_id=?`).get(owner,requestId);
+    if(!charged.records) return null;
+    const last=db.prepare(`SELECT action_kind AS kind,state,reason,updated_ms AS recorded_at_ms FROM w2_effects
+      WHERE owner_ref=? AND request_id=? AND state IN ('held','suppressed','retired','expired') AND reason IS NOT NULL
+      ORDER BY updated_ms DESC,rowid DESC LIMIT 1`).get(owner,requestId);
+    return {last_held:last?{...last}:null,charged_cap:{continue:{effects:charged.turns,reserved_cost_units:charged.cost},
+      attention:{effects:charged.notices}}};
+  }
+
+  return {bind,reserve,markSending,startSending,sendRefusal,retry,transition,startRead,status,jobAccounting,retireExpired,get:row};
 }

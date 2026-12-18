@@ -24,6 +24,10 @@ function rotateRunnerKey({store,db,w}) {
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {CLARIFY_ROUTE,MASTER_ROUTE,WAKE_ROUTE_RECORDS,createW2Wake,isSessionBinding,productionRouteFingerprint,sessionFingerprint} from '../src/w2-wake-service.mjs';
 import {fakeRunner} from './w2-fake-runner.mjs';
+import {routeDecision} from '../qualification/route-decision.mjs';
+import {loadRouteRecords} from '../qualification/route-records.mjs';
+import {writeRouteRecords} from '../src/test-support/route-records-fixture.mjs';
+import {pathToFileURL} from 'node:url';
 import {W24_CURRENT,W24_PARTS,migrateW2RouteQualification,recordW24Receipt,w24Receipt} from '../src/w2-route-qualification.mjs';
 import {continuationPartsLive,createWakeGate} from '../src/wake.mjs';
 
@@ -35,7 +39,7 @@ const OTHER_SESSION='66666666-7777-4888-9999-000000000000';
 // The settings-file check is stubbed to pass here (src/w2-resume-permissions.mjs has its own tests); `resume` overrides it.
 // `w24` records a W2.4 pass for every part (v3:60), as the operator does once a W2.4 run passes; false leaves none recorded.
 const recordW24=(db,parts=W24_PARTS)=>{ for(const part of parts) recordW24Receipt(db,{part,evidenceRef:`fixture-w24-${part}`,now:T0}); };
-function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQualification=autoContinuationEnabled===true,w24=true}={}) {
+function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQualification=autoContinuationEnabled===true,w24=true,fixtureRouteDecision}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
   db.exec('CREATE TABLE continuing_subagent_jobs(subagent_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE)');
@@ -68,8 +72,8 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
   const wake=createW2Wake({store,clock:wallClock,talk,bridgeUid:1000,runnerFile:'/x',resumeCli:'/y',stateDir:dir,
     observeRouteFingerprint:()=>w.fingerprint,servingReleaseId:()=>w.releaseId,
     observeSessionFingerprint:inst=>({...sessionFingerprint(inst),...w.hostOverride}),
-    routeDecide:({serving_release_id,paired_route})=>w.decision&&serving_release_id===w.decisionRelease&&paired_route==='chatgpt-dots'
-      ?{qualified:true,reasons:[],receipt_refs:w.decision}:{qualified:false,reasons:['fixture: no passing receipts'],receipt_refs:[]},
+    routeDecide:fixtureRouteDecision??(({serving_release_id,paired_route})=>w.decision&&serving_release_id===w.decisionRelease&&paired_route==='chatgpt-dots'
+      ?{qualified:true,reasons:[],receipt_refs:w.decision}:{qualified:false,reasons:['fixture: no passing receipts'],receipt_refs:[]}),
     ...(autoContinuationEnabled===null?{}:{autoContinuationEnabled}),
     resumeConfigs:()=>[{configDir:'/owner/.claude',home:'/owner',configExplicit:false}],checkResumeTools:()=>({ok:true,servers:['dalan']}),...resume,
     inspectSession:async id=>id===SESSION||id===OTHER_SESSION?{state:'active',record:{transcript_path:transcript,cwd:'/owner/proj',config_dir:'/owner/.claude',home:'/owner',config_explicit:false}}:{state:'unknown'}});
@@ -86,9 +90,9 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
   const finished=(requestId,eventId)=>{ db.prepare("INSERT OR IGNORE INTO assignments VALUES(?, 'dot')").run(requestId); return db.prepare('INSERT INTO notifications VALUES(?,?,?)').run(eventId,requestId,new Date(w.clock.now-1000).toISOString()); };
   const route=`resume:claude:${SESSION}`;
   // What the resume destination's claim does (src/destinations/resume.mjs): bind this session's route, reserve, then `sending`.
-  const claimFor=(requestId,eventId,prompt)=>ctx=>{
-    store.w2Effects.bind({owner:'owner',kind:'continue',route,enabled:true,maxUnitCost:1});
-    const r=store.w2Effects.reserve({owner:'owner',requestId,eventId,kind:'continue',route,caller:'receiver',
+  const claimFor=(requestId,eventId,prompt,bindingRoute=route)=>ctx=>{
+    store.w2Effects.bind({owner:'owner',kind:'continue',route:bindingRoute,enabled:true,maxUnitCost:1});
+    const r=store.w2Effects.reserve({owner:'owner',requestId,eventId,kind:'continue',route:bindingRoute,caller:'receiver',
       bodyDigest:createHash('sha256').update(prompt).digest('hex'),cost:1,...ctx});
     if(r.state!=='reserved'||r.replayed) return {state:r.state,reason:r.reason};
     return store.w2Effects.markSending(r.effectKey)?{state:'sending',effectKey:r.effectKey}:{state:'refused',reason:'inbox_only:window_expired'};
@@ -97,7 +101,7 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
     const prompt=`Dalan result for request ${requestId}.`;
     return wake.deliver({harness:'claude',sessionId:SESSION,prompt,effectId:JSON.stringify([requestId,eventId]),kind,route,revision:0,
       claim:claimFor(requestId,eventId,prompt)}); };
-  return {db,wake,runner,w,deliver,transcript,store,dir,finished,qualify};
+  return {db,wake,runner,w,deliver,transcript,store,dir,finished,qualify,claimFor};
 }
 
 test('with no switch argument (the shipped default), wake on works once policy, installation and a qualified route are in place', async t => {
@@ -767,6 +771,42 @@ test('W2b-48: a worker route is qualified per target worker, from the pinned rou
   }
   assert.equal((await send('dot','dot')).reason,'inbox_only:test_stop','a qualified worker route reaches the claim');
   assert.equal(runner.calls.ownerTurns,0);
+});
+
+test('two different exact fixture route pairings reach their own signed wake receipt; one cannot borrow the other', async t => {
+  const recordsDir=fs.mkdtempSync(path.join(os.tmpdir(),'fixture-route-records-'));
+  t.after(()=>fs.rmSync(recordsDir,{recursive:true,force:true}));
+  const recordsFor=partners=>loadRouteRecords(pathToFileURL(writeRouteRecords(path.join(recordsDir,partners.join('-')),
+    {callers:partners,requesters:partners})+'/'));
+  const dot='t3-child-worker-a', muse='t3-child-worker-b';
+  let records=recordsFor([dot]);
+  const decision=input=>routeDecision({...input,records});
+  const {wake,db,runner,w,store,claimFor}=bridge(t,{},{fixtureRouteDecision:decision,primeQualification:false});
+  w.releaseId='a'.repeat(64); w.fingerprint={...w.fingerprint,release:w.releaseId};
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on().ok,true);
+  const send=(worker,requestId,session,route)=>{
+    const eventId='event-'+requestId, prompt='fixture '+requestId;
+    db.prepare('INSERT OR IGNORE INTO assignments VALUES(?,?)').run(requestId,worker);
+    db.prepare('INSERT OR IGNORE INTO notifications VALUES(?,?,?)').run(eventId,requestId,new Date(w.clock.now-1000).toISOString());
+    return wake.deliver({harness:'claude',sessionId:session,prompt,effectId:JSON.stringify([requestId,eventId]),route,
+      claim:claimFor(requestId,eventId,prompt,route)});
+  };
+  const a='t3:fixture-thread-a', b='t3:fixture-thread-b';
+  { const out=await send('dot','req-host-a',SESSION,a); assert.equal(out.state,'delivered',JSON.stringify(out)); }
+  assert.equal((await send('muse','req-host-b',OTHER_SESSION,b)).reason,'inbox_only:route_unqualified');
+  assert.equal(store.w2Effects.jobAccounting('owner','req-host-b'),null,'no fictional debit without a reservation');
+  records=recordsFor([dot,muse]);
+  { const out=await send('muse','req-host-b',OTHER_SESSION,b); assert.equal(out.state,'delivered',JSON.stringify(out)); }
+  assert.equal(runner.calls.ownerTurns,2,'exactly two in-process fixture turns');
+  const rows=db.prepare(`SELECT e.request_id,b.route,e.session_id,e.state FROM w2_effects e
+    JOIN w2_bindings b USING(binding_id) ORDER BY e.request_id`).all().map(x=>({...x}));
+  assert.deepEqual(rows,[
+    {request_id:'req-host-a',route:a,session_id:SESSION,state:'turn_started'},
+    {request_id:'req-host-b',route:b,session_id:OTHER_SESSION,state:'turn_started'},
+  ]);
+  assert.equal(store.w2Effects.jobAccounting('owner','req-host-b').charged_cap.continue.reserved_cost_units,1);
 });
 
 test('W2b-48: the worker release id is the server\'s worker_release.release_id, passed as is; a changed id is release_drift', async t => {
