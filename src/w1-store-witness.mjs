@@ -40,12 +40,11 @@ export const W1_PROTECTED_WRITES=[
   {table:'w1_service_counter',guard:'not_guarded',rules:'assignment and work-order admission triggers advance it for every writer by design (an enqueue or an admitted pull order by any writer gets a sequence), so a witness here would reject legitimate queue inserts',writers:['w1_service_sequence_* triggers']},
   {table:'assignments',guard:'store_witness',rules:'service_sequence is forward-only: unchanged, a new tail value (the counter last after a bump, from NULL or above the old value), or the pull order admission sequence inside acquisition; no backdating, clearing or invented sequence',
     writers:['w1_service_sequence_enqueue / w1_service_sequence_requeue triggers','w1TakeoverGateInTransaction (tail)','PullQueue acquire (admission sequence)','migrateW1Chooser legacy backfill']},
+  {table:'w1_config_generations / w1_config_effect_edges',guard:'pool_config',rules:'exact trusted normalized snapshot and prior digest; append-only history; effects link to a witnessed generation',
+    writers:['bindW1StartupConfig','publicationGuidanceOptions','stampExposureInTransaction','markWorkerExposure']},
   {table:'w1_store_witness_log',guard:'store_witness',rules:'append-only; written by the triggers above',writers:['the triggers above']},
 ];
-// Configuration that is read from the owner's own limits.json at startup (worker_max_claims, worker_lane_capacity,
-// held_run_retirement, provider_physical_ceiling, requester_allowance) has no runtime writer: it is a file the owner edits and the bridge loads
-// once, so there is no Store transition to witness. W1 v3-silent: a restart with a larger worker_max_claims raises the
-// default K without a generation row; K itself (w1_pools) is witnessed.
+// Existing effective-file inputs; the running server records only the projections it actually uses.
 export const W1_FILE_CONFIGURATION=['worker_max_claims','worker_lane_capacity','held_run_retirement','provider_physical_ceiling','requester_allowance'];
 
 // Registered by the Store on its own connection before any migration or write.
@@ -218,4 +217,54 @@ export function installClockWitness(db) {
     CREATE TRIGGER IF NOT EXISTS w1_clock_high_water_forward BEFORE UPDATE ON settlement_clock
       WHEN NEW.high_water_ms<OLD.high_water_ms
       BEGIN ${refuse('the trusted-time high-water cannot move back')}; END;`);
+}
+
+// The process that already validated and loaded the effective settings supplies an exact projection.
+// A keyed digest keeps even small/guessable policy values out of durable evidence. Timestamps are
+// diagnostics only: current authority is the caller's verified owner and the consumed snapshot.
+export function openConfigWitness(db,{stamp,digest}) {
+  let pending=null;
+  const same=(...actual)=>pending!==null&&actual.length===pending.length&&actual.every((value,i)=>value===pending[i]);
+  db.function('w1_config_witness',{varargs:true},(...args)=>same(...args)?1:0);
+  db.exec(`CREATE TABLE IF NOT EXISTS w1_config_generations(
+    source TEXT NOT NULL, scope TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>0),
+    digest TEXT NOT NULL, previous_digest TEXT, recorded_at TEXT NOT NULL,
+    PRIMARY KEY(source,scope,generation)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS w1_config_effect_edges(
+      source TEXT NOT NULL, scope TEXT NOT NULL, generation INTEGER NOT NULL, request_id TEXT NOT NULL,
+      claim_id TEXT NOT NULL, kind TEXT NOT NULL, recorded_at TEXT NOT NULL,
+      PRIMARY KEY(source,scope,generation,request_id,claim_id,kind),
+      FOREIGN KEY(source,scope,generation) REFERENCES w1_config_generations(source,scope,generation)) WITHOUT ROWID;
+    CREATE TRIGGER IF NOT EXISTS w1_config_generation_exact BEFORE INSERT ON w1_config_generations
+      WHEN w1_config_witness('generation',NEW.source,NEW.scope,NEW.generation,NEW.digest,NEW.previous_digest,NEW.recorded_at)=0
+        OR NEW.generation<>COALESCE((SELECT max(generation) FROM w1_config_generations WHERE source=NEW.source AND scope=NEW.scope),0)+1
+        OR NEW.previous_digest IS NOT (SELECT digest FROM w1_config_generations WHERE source=NEW.source AND scope=NEW.scope ORDER BY generation DESC LIMIT 1)
+        OR NEW.recorded_at<COALESCE((SELECT recorded_at FROM w1_config_generations WHERE source=NEW.source AND scope=NEW.scope ORDER BY generation DESC LIMIT 1),'')
+      BEGIN ${refuse('W1 configuration requires the current exact snapshot witness')}; END;
+    CREATE TRIGGER IF NOT EXISTS w1_config_effect_exact BEFORE INSERT ON w1_config_effect_edges
+      WHEN w1_config_witness('edge',NEW.source,NEW.scope,NEW.generation,NEW.request_id,NEW.claim_id,NEW.kind,NEW.recorded_at)=0
+      BEGIN ${refuse('W1 effect edge requires the current exact configuration witness')}; END;
+    ${['w1_config_generations','w1_config_effect_edges'].map(table=>['UPDATE','DELETE'].map(op=>
+      `CREATE TRIGGER IF NOT EXISTS ${table}_no_${op.toLowerCase()} BEFORE ${op} ON ${table}
+       BEGIN ${refuse('W1 configuration evidence is append-only')}; END;`).join('')).join('')}`);
+  const write=(kind,values,sql)=>{
+    if(!db.isTransaction||pending!==null)throw new Error('W1 configuration witness requires one Store transaction');
+    pending=[kind,...values];
+    try { db.prepare(sql).run(...values); } finally { pending=null; }
+  };
+  return {
+    observe(source,scope,issuer,snapshot) {
+      const hash=digest([source,scope,issuer,snapshot]);
+      const prior=db.prepare('SELECT generation,digest,recorded_at FROM w1_config_generations WHERE source=? AND scope=? ORDER BY generation DESC LIMIT 1').get(source,scope);
+      const generation=(prior?.generation??0)+(prior?.digest===hash?0:1);
+      const now=stamp(), at=prior?.recorded_at>now?prior.recorded_at:now;
+      if(prior?.digest!==hash)write('generation',[source,scope,generation,hash,prior?.digest??null,at],
+        'INSERT INTO w1_config_generations VALUES(?,?,?,?,?,?)');
+      return {source,scope,generation};
+    },
+    bind({source,scope,generation},requestId,claimId,kind) {
+      write('edge',[source,scope,generation,requestId,claimId,kind,stamp()],
+        'INSERT OR IGNORE INTO w1_config_effect_edges VALUES(?,?,?,?,?,?,?)');
+    },
+  };
 }

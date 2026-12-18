@@ -36,7 +36,7 @@ import { ownerAccessError, refusalText } from './requester-advice.mjs';
 import { homeOwnerTokens, readOwnerSecret } from './owner-capability.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { acquireSubscriptionStorage, SubscriptionCodec } from './subscription-storage.mjs';
-import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
+import { randomUUID, randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import {migrateClaimCommands,createClaimCommands} from './claim-command-ledger.mjs';
 import {isReleaseProbeRow} from './release-probe.mjs';
@@ -218,7 +218,7 @@ export function deriveActorKind({actor='owner',via='cli',actorKind=null,actor_ki
 export const MAX_INTEGRATION_PATCH_BYTES=262144;
 import { cancelHeld, heldOwnerRow, migrateHeldFollowups } from './held-followups.mjs';
 import { OWNER_ABANDON_HOLD, ownerAbandonRoute, w1RetirementSchema, migrateW1Retirement, journalTerminalSettlementInTransaction, openDebtReviewInTransaction, retirementDecisionInTransaction, journalRetirementRefusal, retirementPolicy, setRetirementPolicy, retire, openLinkedReview, sweepDebtReviews, listDebtReviews } from './w1-retirement.mjs';
-import { installClockWitness, installStoreWitness, registerStoreWitness } from './w1-store-witness.mjs';
+import { installClockWitness, installStoreWitness, registerStoreWitness, openConfigWitness } from './w1-store-witness.mjs';
 import { assertPoolCapacity, assertTenantGate, enrollTenant, migrateW1Pools, poolRoom, poolsView, recordDefaultPools, setPoolCap, tenantGateRoom, W1_DEFAULT_POOL_CAP_K } from './w1-pool.mjs';
 import { patchJoin } from './patch-join.mjs';
 import { migrateOwnerUseReceipts, checkOwnerUse, priorUse, writeOwnerUse, useStates, useStateCounts } from './owner-use.mjs';
@@ -751,6 +751,8 @@ export class Store {
         CREATE TABLE IF NOT EXISTS note_deliveries (note_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, delivered_at TEXT NOT NULL, claim_id TEXT, epoch INTEGER) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS notifications_due ON notifications(state,next_at);`);
       this.migrate();
+      this.w1ConfigWitness=openConfigWitness(this.db,{stamp:this.stamp,digest:value=>
+        createHmac('sha256',storageKey).update('dalan-w1-config-v1\0').update(JSON.stringify(value)).digest('hex')});
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS workspace_upload_stage_owners (
           artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,
@@ -4144,6 +4146,7 @@ export class Store {
     if(!this.db.isTransaction) throw new Error('exposure stamp requires a transaction');
     this.db.prepare('UPDATE claims SET exposed_at=?,exposed_edge=?,effect_exposed_at=NULL,effect_exposed_basis=NULL WHERE request_id=? AND claim_id=?')
       .run(this.stamp(),edge,id,claimId);
+    if(this.w1StartupConfig)this.w1ConfigWitness.bind(this.w1StartupConfig,id,claimId,'grant_exposure');
   }
   // Tool edges (list_tools, call_tool_*) disclose or use effect-capable authority with no claim write of their own. Before the reply or
   // the dispatch, every active claim of the worker takes the mark, with the tools in force at that moment (a later tool joins the set).
@@ -4176,9 +4179,11 @@ export class Store {
     if(!pending().length) return 0;
     return this.transaction(()=>{
       const rows=pending(),at=this.stamp();
-      for(const {claim,had,union,kinds} of rows)
+      for(const {claim,had,union,kinds} of rows) {
         this.db.prepare('UPDATE claims SET effect_exposed_at=?,effect_exposed_basis=? WHERE request_id=? AND claim_id=?')
           .run(had?.at??at,JSON.stringify({edge:had?.basis.edge??edge,tools:union,kinds}),claim.request_id,claim.claim_id);
+        if(this.w1StartupConfig)this.w1ConfigWitness.bind(this.w1StartupConfig,claim.request_id,claim.claim_id,'tool_exposure');
+      }
       return rows.length;
     });
   }
@@ -5504,11 +5509,22 @@ export class Store {
       // startup profile is the only profile there is. A reload that fails is caught
       // below and means patch only, never push guidance on a stale setting.
       const profile=typeof this.destinationProfile==='function'?this.destinationProfile():this.workers;
-      const decision=workerPushDecision({worker,assignment,setting:profile?.workers?.get(worker)?.workerSelfPush,ask,
-        allowed:typeof repo==='string'&&profile?.allowsRepo?.(worker,repo)===true,authority:this.workerPushAuthority(id)});
-      if(!decision) return {};
-      this.db.prepare('UPDATE worker_push_jobs SET guided_at=COALESCE(guided_at,?),guided_worker=?,guided_branch=? WHERE request_id=?').run(this.stamp(),worker,decision.branch,id);
-      return {workerPush:{branch:decision.branch}};
+      const setting=profile?.workers?.get(worker)?.workerSelfPush;
+      const allowed=typeof repo==='string'&&profile?.allowsRepo?.(worker,repo)===true;
+      const decision=workerPushDecision({worker,assignment,setting,ask,allowed,authority:this.workerPushAuthority(id)});
+      if(!decision&&(!this.w1StartupConfig||!ask))return {};
+      return this.inTransaction(()=>{
+        // Record effective, successfully loaded configuration even when a live toggle turns push off.
+        // Repository lists stay behind the keyed digest, and a failed reload never gets a generation.
+        const policy=profile?.repoPolicy?.(worker);
+        const config=this.w1StartupConfig&&ask?this.w1ConfigWitness.observe('worker_push',worker,this.ownerIssuer,
+          [setting??null,policy?.mode??null,[...(policy?.repos??[])].sort()]):null;
+        if(!decision)return {};
+        this.db.prepare('UPDATE worker_push_jobs SET guided_at=COALESCE(guided_at,?),guided_worker=?,guided_branch=? WHERE request_id=?').run(this.stamp(),worker,decision.branch,id);
+        const claim=config&&this.db.prepare("SELECT claim_id FROM claims WHERE request_id=? AND worker=? AND state='active'").get(id,worker);
+        if(claim)this.w1ConfigWitness.bind(config,id,claim.claim_id,'worker_push_guidance');
+        return {workerPush:{branch:decision.branch}};
+      });
     } catch { return {}; } // An unreadable fact means patch only.
   }
   // Set by the server, which alone knows whether workspace tools are enabled for a worker. Without it, no guidance
@@ -6992,6 +7008,20 @@ export class Store {
   liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
   // W1 pool cap (src/w1-pool.mjs). Every grant of a new charge calls assertPoolCapacity in its admission transaction.
   assertPoolCapacity(id,worker,subject,capacity) { if(!w1Live()){ assertTenantGate(this,id,worker); return; } assertPoolCapacity(this,id,worker,subject,capacity); } // M-410: tenant gate regardless of switch; K stays switch-gated
+  // Called when the server has finished loading its actual capacity, limits and worker profile.
+  bindW1StartupConfig({requesterAllowance}={}) {
+    if(!this.ownerIssuer)throw new Error('W1 configuration needs the current owner issuer');
+    const sorted=object=>Object.entries(object??{}).sort(([a],[b])=>a.localeCompare(b));
+    const config={
+      capacity:this.capacity,laneScope:this.workers.laneScope,
+      laneCapacity:this.limits.laneCapacity??null,workerMaxClaims:sorted(this.limits.workerMaxClaims),
+      retirement:sorted(this.limits.heldRunRetirement),providerCeiling:sorted(this.limits.providerPhysicalCeiling),
+      requesterAllowance, // startup read only; the admission path still loads its current policy independently
+      workers:[...this.workers.workers].sort(([a],[b])=>a.localeCompare(b)).map(([worker,item])=>
+        [worker,this.workerClaimLimit(worker),item.unmediatedEffects??null,[...(item.capabilities??[])].sort()]),
+    };
+    return this.w1StartupConfig=this.inTransaction(()=>this.w1ConfigWitness.observe('startup','bridge',this.ownerIssuer,config));
+  }
   withPoolWitness(write) { this.poolWitnessDepth=(this.poolWitnessDepth??0)+1; try { return write(); } finally { this.poolWitnessDepth--; } }
   pools() { return poolsView(this); }
   setPoolCap(pool,capK,expectedGeneration,actor) { return setPoolCap(this,pool,capK,expectedGeneration,actor); }
