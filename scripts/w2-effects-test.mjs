@@ -212,6 +212,11 @@ test('the default gates require an explicit wall clock; custom gates may omit it
   assert.throws(()=>createW2Effects({db,clock:()=>T0,rootOf:id=>id,readyOf:()=>T0}),/w2_clocks_required/);
   assert.throws(()=>createW2Effects({db,clock:()=>T0,rootOf:id=>id,readyOf:()=>T0,gates:w2Gates}),/w2_clocks_required/);
   assert.ok(createW2Effects({db,clock:()=>T0,rootOf:id=>id,readyOf:()=>T0,gates:{check:()=>null}}));
+  // R-34: wrapping the default gates must not dodge the refusal (spread, prototype, or reusing its check).
+  for(const gates of [{...w2Gates},Object.assign({},w2Gates),Object.create(w2Gates),{check:w2Gates.check}]) {
+    assert.throws(()=>createW2Effects({db,clock:()=>T0,rootOf:id=>id,readyOf:()=>T0,gates}),/w2_clocks_required/);
+    assert.ok(createW2Effects({db,clock:()=>T0,wallClock:()=>T0,rootOf:id=>id,readyOf:()=>T0,gates}));
+  }
 });
 
 test('real gates: policy, installation and incarnation refuse continuation with typed reasons; attention only honours quiet hours', t => {

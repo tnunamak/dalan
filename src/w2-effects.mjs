@@ -220,7 +220,13 @@ export const t3RouteOf=threadId=>{
 /** The reservation gates, wired to the owner policy and the paired installation (both transaction-only, both return {ok}|{ok:false,reason}).
  *  Continuation needs quiet hours/presence and a verified installation (a T3 thread route needs no installation: see isT3Route).
  *  Attention is an alert, not a start: only the quiet-hours part of the policy applies and no installation is needed. */
+// Brand carried by the default gates and their check function (R-34): wrapping the gates object (spread,
+// Object.assign, Object.create, or reusing its check) carries the brand/identity forward, so the wall-clock
+// refusal in createW2Effects cannot be dodged by wrapping. A hand-written check that merely delegates to
+// w2Gates.check is a custom gate: its author owns whether it needs wall time, as with any custom gates.
+const W2_GATES_REQUIRE_WALL_CLOCK=Symbol('w2GatesRequireWallClock');
 export const w2Gates=Object.freeze({
+  [W2_GATES_REQUIRE_WALL_CLOCK]:true,
   check(db,{binding,installationId=null,incarnation=null,credential=null,wallNow,needCredential=true}) {
     if(binding.kind==='attention') {
       const policy=continuationPolicyGate(db,{owner:binding.owner_ref,now:wallNow});
@@ -237,6 +243,7 @@ export const w2Gates=Object.freeze({
     return null;
   },
 });
+Object.defineProperty(w2Gates.check,W2_GATES_REQUIRE_WALL_CLOCK,{value:true});
 
 /** Called by pairInstallation/depairInstallation inside their transaction. Live callers must wrap it and override `now`
  *  with the ledger clock (`fence:(db,args)=>w2EffectFence(db,{...args,now:store.nowMs()})`, as src/w2-wake-service.mjs
@@ -260,8 +267,10 @@ export function w2EffectFence(db,{installationId,incarnation,reason='installatio
 
 export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates,costCeilings=W2_COST_CEILINGS}) {
   // The default gates judge quiet hours and credentials on wall time; silently reusing the ledger clock for them
-  // would judge both on ledger time after a host sleep, so the caller must name its wall clock (R-30a).
-  if(gates===w2Gates&&typeof wallClock!=='function') throw new TypeError('w2_clocks_required');
+  // would judge both on ledger time after a host sleep, so the caller must name its wall clock (R-30a). The brand/check identity above makes this hold for a wrapped default gates object too (R-34).
+  const usesDefaultGates=gates===w2Gates||gates?.[W2_GATES_REQUIRE_WALL_CLOCK]===true
+    ||gates?.check===w2Gates.check||gates?.check?.[W2_GATES_REQUIRE_WALL_CLOCK]===true;
+  if(usesDefaultGates&&typeof wallClock!=='function') throw new TypeError('w2_clocks_required');
   wallClock??=clock;
   const row=effectKey=>db.prepare('SELECT * FROM w2_effects WHERE effect_key=?').get(effectKey);
   const view=(r,replayed)=>({state:r.state,reason:r.reason??null,effectKey:r.effect_key,replayed,expiresMs:r.expires_ms,
