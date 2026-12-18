@@ -911,9 +911,19 @@ async function main() {
         // v3 Amendment 12: the owner's per-worker setting, next to the repository allowlist. Off by default.
         if(!name||!['on','off'].includes(repo)||extra.length) throw new Error('usage: dalan worker push NAME on|off [--json]');
         const set=setWorkerSelfPush(file,name,repo==='on');
-        // R-25: the running bridge re-reads workers.json for the push decision (the same
-        // reload repository allow/deny use), so this takes effect without a restart.
-        result=json?{...set,restart_required:false}:`${name}: worker push ${repo==='on'?'on (a job gets push guidance only when it asks, for an allowed repository)':'off'}${set.changed?'; takes effect on the running bridge, no restart needed':' (already so)'}`;
+        // R-25c: a current bridge re-reads workers.json for the push decision, but that reload
+        // fails closed and an older bridge never does it. Say "no restart needed" only when the
+        // running bridge reports, from that same reload, the setting just written.
+        let confirmed=false,unconfirmed=null;
+        try {
+          const live=await request(`/workers/push?worker=${encodeURIComponent(name)}`,'GET',null,{'x-operator-key':operator()});
+          confirmed=live?.loaded===true&&live.known===true&&live.worker_push===(repo==='on');
+          if(!confirmed) unconfirmed=live?.loaded===false?`it could not reload workers.json${live.error?`: ${String(live.error).slice(0,120)}`:''}`:'it does not yet read the new setting';
+        } catch(error) {
+          unconfirmed=error?.http_status===404?'it is older and does not reload this setting':`bridge not reachable: ${String(error?.message??error).slice(0,120)}`;
+        }
+        if(json) result={...set,restart_required:confirmed?false:null,bridge_confirmed:confirmed,...(unconfirmed?{bridge_unconfirmed:unconfirmed}:{})};
+        else { result=`${name}: worker push ${repo==='on'?'on (a job gets push guidance only when it asks, for an allowed repository)':'off'}${set.changed?'':' (already so)'}; ${confirmed?'the running bridge has loaded it, no restart needed':`the running bridge has not confirmed it (${unconfirmed}); restart the Dalan service if it does not take effect`}`; plainOutput=true; }
         break;
       }
       if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json]');

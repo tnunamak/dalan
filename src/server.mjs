@@ -3837,6 +3837,14 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/untell'&&req.method==='POST') return json(res,200,store.untell(id(body.message_id,'message_id'),body.worker===undefined?null:assertTarget(workers,body.worker)));
     if(url.pathname==='/workers/modes'&&req.method==='GET') { adminOperator(req); return json(res,200,{modes:Object.fromEntries([...workers.workers.keys()].sort().map(name=>[name,refreshWorkerMode(store.db,name,store.nowMs())]))}); }
+    // R-25c: the worker push setting as the push decision reads it now (the same currentRepoPolicy reload
+    // the store's publication guidance uses), so `dalan worker push` can confirm a change took effect.
+    if(url.pathname==='/workers/push'&&req.method==='GET') {
+      adminOperator(req);
+      const name=str(url.searchParams.get('worker')??undefined,'worker',128);
+      try { const profile=currentRepoPolicy(); return json(res,200,{worker:name,loaded:true,known:profile.workers.has(name),worker_push:profile.workers.get(name)?.workerSelfPush===true}); }
+      catch(error) { return json(res,200,{worker:name,loaded:false,error:String(error?.message??error).slice(0,200)}); }
+    }
     if(url.pathname==='/relationships'&&req.method==='GET') { adminOperator(req); return json(res,200,{relationships:store.db.prepare('SELECT * FROM relationships ORDER BY created_at, rowid').all()}); }
     if(url.pathname==='/relationships/publish'&&req.method==='POST') {
       adminOperator(req);
