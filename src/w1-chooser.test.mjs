@@ -323,7 +323,12 @@ test('the discovery cursor persists across reopen and reaches a target beyond th
   const scan = store.db.prepare('SELECT high_water,cursor FROM w1_scan').get();
   assert.deepEqual({ ...scan }, { high_water: row(store, 'T').service_sequence, cursor: row(store, 'B2').service_sequence });
   assert.equal(charges(store), 0);
-  assert.equal(store.w1AllocationStatus().domains[0].scan.state, 'scan_in_progress');
+  const partial = store.w1AllocationStatus().domains[0].scan;
+  assert.equal(partial.state, 'scan_in_progress');
+  tick(60_000); // Elapsed time and status reads are not durable scan or grant opportunities.
+  assert.deepEqual(store.w1AllocationStatus().domains[0].scan, partial);
+  assert.deepEqual(pointers(store), []);
+  assert.equal(charges(store), 0);
   submit(store, 'N1'); // a new arrival queues beyond the high-water and does not restart the pass
   store.db.close();
   store = block(open());

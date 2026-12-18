@@ -175,3 +175,44 @@ test('M-167: a pass persisted under one route is rescanned, not trusted, under a
   });
   assert.equal(found.best.H.request_id, 'older-x', 'the ordinary route rescans the prefix instead of granting the handoff route head');
 });
+
+// A cached result is a service position, not a durable right attached to a request ID.
+// If that ID reenters at the tail after restart, it cannot escape the successor scan.
+test('P2-4: reopening does not let a cached request migrate beyond its pass high-water', t => {
+  const f = fixture(t);
+  const key = JSON.stringify(['dot', 'fixture-tail-reentry']);
+  let store = f.store;
+  let rows = [row('retry', 1, 'background'), row('blocked-2', 2), row('blocked-3', 3)];
+  const pages = [];
+  const discover = () => store.transaction(() => store.w1DiscoverInTransaction(key, 0, {
+    one: id => rows.find(r => r.request_id === id) ?? null,
+    page: (after, high, limit) => {
+      pages.push([after, high]);
+      return rows.filter(r => r.service_sequence > after && r.service_sequence <= high).slice(0, limit);
+    },
+    highWater: () => rows.at(-1).service_sequence,
+    selectable: r => !r.request_id.startsWith('blocked-'),
+    routeKey: 'single',
+  }));
+  const snapshot = () => ({ ...store.db.prepare('SELECT high_water,cursor,best_l,slices FROM w1_scan WHERE domain=?').get(key) });
+  store.w1Discovery = { window: 1, slicesPerCall: 1 };
+  assert.deepEqual(discover(), { w1_scan: { high_water: 3, cursor: 1 } });
+  const before = { high_water: 3, cursor: 1, best_l: 'retry', slices: 1 };
+  assert.deepEqual(snapshot(), before);
+  store.db.close();
+  store = f.open(3);
+  store.w1Discovery = { window: 1, slicesPerCall: 1 };
+  assert.deepEqual(snapshot(), before);
+  // The other old positions disappeared; their empty page still covers the old boundary.
+  rows = [row('new-H', 4), row('retry', 5, 'background')];
+  let result;
+  do {
+    result = discover();
+    assert.ok(pages.length < 10, 'discovery must not keep rescanning the first cohort');
+    if (result.w1_scan) assert.ok(result.w1_scan.cursor <= result.w1_scan.high_water);
+  } while (result.w1_scan);
+  assert.deepEqual(pages.map(([, high]) => high), [3, 3, 5],
+    'an empty page exhausts the old cohort exactly once before reading the successor');
+  assert.equal(result.best.H?.request_id, 'new-H');
+  assert.equal(result.best.L, null, 'the retry was not selected from its obsolete position');
+});
