@@ -82,7 +82,8 @@ import {migrateJobDeletion,jobDeletion,deletedError,removeJobBytesInTransaction,
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
-import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult, readPrivateFinishReplay } from './delegated-results-store.mjs';
+import { workGrantProblem } from './publication-authority.mjs';
+import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult, readPrivateFinishReplay, settleDelegatedLanding } from './delegated-results-store.mjs';
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
@@ -233,7 +234,7 @@ import { currentTransportSession, migrateTransportSessions } from './transport-s
 import { createPublicationOperations, migratePublicationBinding, migratePublicationOperations } from './publication-operations.mjs';
 // v3 Amendment 3 item 4: every route receives a terminal result with its verification leg settled or
 // typed not run. A result's delivery waits while its same-leg verification obligation is still open.
-const RESULT_SETTLED="NOT EXISTS(SELECT 1 FROM delegated_result_obligations d JOIN delegated_result_obligations v ON v.report_id=d.report_id AND v.kind='verification' AND v.state='open' WHERE d.kind='delivery' AND d.operation_id=notifications.id)";
+const RESULT_SETTLED="NOT EXISTS(SELECT 1 FROM delegated_result_obligations d JOIN delegated_result_obligations v ON v.report_id=d.report_id AND (v.kind='verification' AND v.state='open' OR v.kind='landing' AND v.state='unresolved') WHERE d.kind='delivery' AND d.operation_id=notifications.id)";
 
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
@@ -630,6 +631,7 @@ export class Store {
     // W1-08: the policy work admission check list and get use (server admitPolicyWorker); a takeover of a pull child needs it to read the queued orders it must wait behind.
     this.policyAdmit=options.admitPolicyWorker??null;
     this.destinationProfile=options.destinationProfile??null;
+    this.readDelegatedLandingProof=options.readDelegatedLandingProof??null;
     this.readOwnerVerificationConfig=options.readOwnerVerificationConfig??(()=>({}));
     // The owner's base_advance choice for one repository, read once at admission and frozen with the job (W3-37). undefined: no choice.
     this.readBaseAdvance=options.readBaseAdvance??(()=>undefined);
@@ -4734,6 +4736,7 @@ export class Store {
     // Existing report prose is the worker's statement; delegated facts below are generated separately by the bridge.
     if(report) { report.trust=TRUST.worker; Object.assign(report,Store.resultAuthority(!!report.late)); }
     if(report) {
+      this.settleDelegatedLanding(id);
       const delegated = readDelegatedResult(this.db,report.receipt_id);
       if(delegated) {
         const requirements=publicFrozenRequirements(readFrozenRequirements(this.db,id),readFrozenPublication(this.db,id),readFrozenPlanUnavailable(this.db,id));
@@ -7526,7 +7529,8 @@ export class Store {
     this.db.prepare('INSERT INTO notifications(id,kind,request_id,created_at) VALUES(?,?,?,?)').run(notificationId,this.deliveryKind(id,'t3'),id,this.stamp());
     recordDelegatedResult(this.db,{requestId:id,receipt,notificationId,at:iso(recordedAt),outcome,
       reason:blockedReportReason(summary),implementation:a.execution_scope==='implementation',evidence,sealedCandidate,
-      materializedCandidate:materialization?.candidate,replay:{outcome:submittedOutcome,attachmentSet:canonicalFinishAttachments(replayArtifactIds)}});
+      materializedCandidate:materialization?.candidate,authority:sealedCandidate?this.delegatedLandingAuthority(id):null,
+      readLandingProof:this.readDelegatedLandingProof,replay:{outcome:submittedOutcome,attachmentSet:canonicalFinishAttachments(replayArtifactIds)}});
     recordDelegatedReceipts(this.db,{reportId:receipt,requestId:id,claimId,epoch:claim.epoch,
       notificationId,at:iso(recordedAt),candidate:sealedCandidate});
     this.updatePickupClock(claim.worker);
@@ -7959,6 +7963,7 @@ export class Store {
   startAttempt(id,argv) { return this.transaction(() => {
     const row=this.db.prepare('SELECT * FROM notifications WHERE id=?').get(id);
     if (!row || !['pending','failed'].includes(row.state) || this.paused()) return null;
+    if(!this.db.prepare(`SELECT 1 FROM notifications WHERE id=? AND ${RESULT_SETTLED}`).get(id))return null;
     if(this.suppressStaleQuestion(row)) return null;
     if(!this.questionWakeCurrent(row)) { this.db.prepare("UPDATE notifications SET state='suppressed',last_error='question answer wake no longer current' WHERE id=?").run(id);return null; }
     const a=row.request_id?this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(row.request_id):null;
@@ -8002,15 +8007,30 @@ export class Store {
     return {...row,attempt_id:attemptId};
   }); }
   deliveryAttemptIsCurrent(id,attemptId) { return !!this.db.prepare("SELECT 1 FROM notifications WHERE id=? AND state='sending' AND attempt_id=?").get(id,attemptId); }
-  // Reserve a durable owner-attention delivery for a currently attached long-poll.
-  // The caller must release it on socket close; only a completed response settles it.
-  // A finished job whose same-leg owner check is still running has no terminal result yet (v3 Amendment 3 item 4).
+  // Read only owner-side standing policy. Evidence, candidate and approval
+  // still have to match on the protected landing path.
+  delegatedLandingAuthority(requestId) {
+    try {return this.publicationAuthority(requestId);}
+    catch {return null;} // malformed standing policy can refuse landing, never the report
+  }
+  settleDelegatedLanding(requestId=null) {
+    const pending=requestId===null?this.db.prepare("SELECT 1 FROM delegated_result_obligations WHERE kind='landing' AND state='unresolved' LIMIT 1").get()
+      :this.db.prepare("SELECT 1 FROM delegated_result_obligations WHERE request_id=? AND kind='landing' AND state='unresolved' LIMIT 1").get(requestId);
+    if(pending)this.inTransaction(()=>settleDelegatedLanding(this.db,{requestId,at:this.stamp(),
+      readProof:this.readDelegatedLandingProof?(exact=>{
+        if(workGrantProblem(this.delegatedLandingAuthority(exact.request_id),exact.repo))return null;
+        return this.readDelegatedLandingProof(exact);
+      }):null}));
+  }
   verificationSettling(requestId) {
+    this.settleDelegatedLanding(requestId);
     return verificationOpen(this.db,requestId);
   }
   deliveryKind(requestId, t3Kind) { return this.db.prepare('SELECT delivery FROM assignments WHERE request_id=?').get(requestId).delivery==='none'?'wait':t3Kind; }
   deliveryCursor(requestId) { return this.db.prepare('SELECT COALESCE(max(rowid),0) cursor FROM notifications WHERE request_id=?').get(requestId).cursor; }
+  // Only a completed response settles the attached waiter's delivery.
   claimWaiterDelivery(requestId, cursor) { return this.transaction(() => {
+    this.settleDelegatedLanding(requestId);
     const row=this.db.prepare(`SELECT * FROM notifications WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending' AND (rowid>? OR kind='wait') AND ${RESULT_SETTLED} ORDER BY rowid LIMIT 1`).get(requestId,cursor);
     if(!row||this.suppressStaleQuestion(row)) return null;
     const attemptId='wait:'+JSON.stringify({...waiterProcessIdentity(),nonce:randomUUID()});
@@ -8376,6 +8396,7 @@ export class Store {
     return !blocked(offered.request_id,offered)&&this.repositoryOfferReady(JSON.parse(offered.payload),offered.target_worker);
   }
   due() {
+    this.settleDelegatedLanding();
     const blocked=this.destinationBlockRecheck();
     return this.db.prepare(`SELECT * FROM notifications WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=? AND ${RESULT_SETTLED} ORDER BY next_at,created_at,id`)
       .iterate(Date.now()).filter(row=>this.workerWakeSourceReady(row,blocked)).take(10).toArray();

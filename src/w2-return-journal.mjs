@@ -257,7 +257,7 @@ function matchesOriginalTerminal(row) {
  */
 export function verificationOpen(db,id) {
   try {
-    return !!db.prepare("SELECT 1 FROM delegated_result_obligations WHERE request_id=? AND kind='verification' AND state='open' LIMIT 1").get(id);
+    return !!db.prepare("SELECT 1 FROM delegated_result_obligations WHERE request_id=? AND (kind='verification' AND state='open' OR kind='landing' AND state='unresolved') LIMIT 1").get(id);
   } catch(error) {
     if(/no such table/.test(String(error?.message)))return false;
     throw error;
