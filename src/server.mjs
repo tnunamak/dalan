@@ -3724,6 +3724,10 @@ const adminServer=http.createServer(async(req,res)=>{
     // The publication ledger (v3 W3): the owner's own capability, one short Store transaction per call. A caller sends to the forge only
     // after a positive reply from /publication/reserve.
     if(url.pathname==='/publication/show'&&req.method==='GET') {
+      if(url.searchParams.has('job')&&!url.searchParams.has('op')) {
+        const requestId=id(url.searchParams.get('job')); adminOwner(req,requestId);
+        return json(res,200,{ok:true,op:store.publication.latestForRequest(requestId)});
+      }
       const opId=str(url.searchParams.get('op'),'op',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op');
       adminOwner(req,requestId); const op=store.publication.show(opId);
       if(!op) throw new Error('publication operation not found');
@@ -3731,6 +3735,11 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/publication/reserve'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
+      if(body.binding?.sealed_patch_sha256!==undefined) {
+        const patch=store.get(requestId)?.report?.workspace_evidence?.patch_artifact?.sha256;
+        if(!/^[a-f0-9]{64}$/.test(patch??'')||body.binding.sealed_patch_sha256!==patch)
+          return json(res,200,{ok:false,code:'sealed_patch_mismatch'});
+      }
       return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields,binding:body.binding,link:body.link}));
     }
     if(['/publication/check','/publication/settle','/publication/observe','/publication/complete','/publication/resolve','/publication/peek'].includes(url.pathname)&&req.method==='POST') {

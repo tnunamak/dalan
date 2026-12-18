@@ -1073,7 +1073,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     checkTarget('push');
     // The binding of this publication (W3-10, W3-29, W3-38): what the intent was read against, once, under the publisher login. The ledger
     // keeps it with the intent, and a later reserve of the same publication (the draft, or a run after a crash) must still match it.
-    if(ledger) intent.binding={...buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch}),effect:{declared:declaredEffect,selected:selectedEffect}};
+    if(ledger) intent.binding={...buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch}),effect:{declared:declaredEffect,selected:selectedEffect},sealed_patch_sha256:sha256};
     await recheck('push');
     assertW4([...(intent?[intent.binding?.repo_name_at_reserve]:[]),refFields[2]+'/'+refFields[3],refFields[4]+'/'+refFields[5]]);
     checkTarget('push');
