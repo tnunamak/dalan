@@ -13,6 +13,9 @@ import { PassThrough } from 'node:stream';
 import http from 'node:http';
 import { HOST_BUDGET_CEILINGS, parseHostBudget, runHostBudget } from '../src/host-budget.mjs';
 
+import { ensureFixtureHostUnitSuffix } from '../src/test-support/fixture-host-unit.mjs';
+
+ensureFixtureHostUnitSuffix();
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'host-budget-'));
 process.on('exit',()=>fs.rmSync(home,{recursive:true,force:true}));
 const budgets = { cpu_ms: 3000, wall_ms: 8000, memory_bytes: 192 * 1024 * 1024, processes: 32, disk_write_bytes: 8 * 1024 * 1024, output_bytes: 16384 };
