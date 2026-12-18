@@ -1263,7 +1263,7 @@ test('R-015 a changed qualification state is a changed binding even when its rec
   assert.deepEqual(bindingMismatch(stored, structuredClone(stored)), []);
 });
 
-test('R-016 a draft read-back recorded before attributable and epoch existed can still be accepted by the owner', async () => {
+test('R-016 a draft read-back recorded before attributable and epoch existed is refused; a fresh exact read-back under the claim settles it', async () => {
   const root = tmp('r016-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
   try {
     const store = openStore(root, clock);
@@ -1274,9 +1274,14 @@ test('R-016 a draft read-back recorded before attributable and epoch existed can
     // A read-back as the earlier version wrote it: no attributable, no epoch.
     store.db.prepare('INSERT INTO publication_observations(op_id,revision,at_ms,kind,stage,data) VALUES(?,?,?,?,?,?)')
       .run(one.op.op_id, 99, clock.t, 'draft', 'draft', JSON.stringify({ pr_url: 'https://github.com/example-owner/example-repo/pull/7', exact: true, state: 'open' }));
-    const resolved = store.publication.resolve({ op_id: one.op.op_id, action: 'accept_observed', reason: 'the draft is the one we sent' });
-    assert.equal(resolved.ok, true, JSON.stringify(resolved)); assert.equal(resolved.op.stage, 'observed_draft'); assert.equal(resolved.op.pr_url, 'https://github.com/example-owner/example-repo/pull/7');
-    // A current read-back that was not made under the claim is still refused: only the legacy shape is taken on trust.
+    // lb91-088: nothing in such a row shows it was recorded under the draft claim rather than before one was granted, so it is not
+    // taken on trust. The owner refreshes it with an exact read-back, which records attributable and the epoch.
+    assert.equal(store.publication.resolve({ op_id: one.op.op_id, action: 'accept_observed', reason: 'the draft is the one we sent' }).code, 'observation_does_not_match');
+    store.publication.observe({ op_id: one.op.op_id, kind: 'draft', exact: true, pr_url: 'https://github.com/example-owner/example-repo/pull/7', state: 'open' });
+    // The fresh exact read-back under the claim settles the operation as an observed draft by itself.
+    const current = store.db.prepare('SELECT stage,pr_url FROM publication_operations WHERE op_id=?').get(one.op.op_id);
+    assert.equal(current.stage, 'observed_draft'); assert.equal(current.pr_url, 'https://github.com/example-owner/example-repo/pull/7');
+    // A current read-back that was not made under the claim is still refused: a legacy row is no more trusted.
     const two = reserveBranch(store, 'r016_new_1'); store.publication.settle({ op_id: two.op.op_id, claim: two.claim, outcome: 'sent' });
     store.publication.observe({ op_id: two.op.op_id, kind: 'branch_head', head: two.op.commit_oid });
     store.publication.observe({ op_id: two.op.op_id, kind: 'draft', exact: true, pr_url: 'https://github.com/example-owner/example-repo/pull/8', state: 'open' });   // before any draft claim
