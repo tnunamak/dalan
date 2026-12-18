@@ -7,16 +7,21 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
-import { backupDatabase, restoreDatabase } from '../src/db-backup.mjs';
+import { backupDatabase, inspectDatabase, restoreDatabase } from '../src/db-backup.mjs';
 import { createRecoveryCatchup } from '../src/w4-restore.mjs';
+import { homeIdOf, latestWitness } from '../src/restore-witness.mjs';
 
 const MIN = 60_000;
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'w4-restore-'));
-test.after(() => fs.rmSync(root, { recursive: true, force: true }));
+// Keep the CLI fixture's Unix socket path short even when CI gives a long TMPDIR.
+const cliRoot = fs.mkdtempSync('/tmp/w4-cli-');
+test.after(() => { for (const dir of [root, cliRoot]) fs.rmSync(dir, { recursive: true, force: true }); });
 let n = 0;
 function home() {
   const dir = path.join(root, `h${++n}`), data = path.join(dir, 'data');
@@ -185,4 +190,150 @@ test('M-465: bound includes clock uncertainty S and requalify time; no missed_by
   assert.equal(r.status(61_000).missed_by_ms, undefined);
   assert.equal(r.status(78_001).missed_by_ms, 1);
   db.close();
+});
+
+// The schedule is an inert sequence of fixture times, not an installed timer.
+// Run the distributed entrypoint with only synthetic data/config/witness paths;
+// no server listens on this home's private administrative socket.
+function scheduledHome() {
+  const outer = path.join(cliRoot, `scheduled-${++n}`), bridge = path.join(outer, 'bridge');
+  const data = path.join(bridge, '.local/share/dalan'), configRoot = path.join(bridge, '.config/dalan');
+  const witnessRoot = path.join(outer, 'witness'), file = path.join(data, 'bridge.db');
+  for (const dir of [data, configRoot]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const userProbeHome = path.join(outer, 'operator');
+  fs.mkdirSync(userProbeHome, { mode: 0o700 });
+  // Redirect the optional systemd hint to the empty operator home. Allow
+  // only the real stopped-service check at this fixture's absent Unix socket.
+  const socket = path.join(data, 'admin.sock'), guard = path.join(outer, 'fixture-user.mjs');
+  assert.equal(fs.existsSync(socket), false);
+  fs.writeFileSync(guard, `import os from 'node:os'; import net from 'node:net'; import { syncBuiltinESMExports } from 'node:module';
+os.userInfo = () => Object.freeze({ homedir: ${JSON.stringify(userProbeHome)} });
+const connect = net.connect;
+net.connect = net.createConnection = (target, ...args) => {
+  if (target !== ${JSON.stringify(socket)}) throw new Error('unexpected connection outside the restore fixture');
+  return connect(target, ...args);
+};
+syncBuiltinESMExports();\n`, { mode: 0o600 });
+  const env = {
+    HOME: userProbeHome, TMPDIR: outer, PATH: path.dirname(process.execPath),
+    DALAN_HOME: bridge, DALAN_NO_FOLLOW: '1', DALAN_CONSUMER: 'owner-digest', DALAN_WITNESS_DIR: witnessRoot,
+    XDG_CONFIG_HOME: path.join(outer, 'xdg-config'), XDG_DATA_HOME: path.join(outer, 'xdg-data'),
+    XDG_STATE_HOME: path.join(outer, 'xdg-state'), XDG_RUNTIME_DIR: outer,
+  };
+  const cli = (...args) => {
+    const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', guard,
+      fileURLToPath(new URL('../bin/dalan.mjs', import.meta.url)), ...args, '--json'],
+    { env, cwd: outer, encoding: 'utf8', timeout: 10_000 });
+    assert.ifError(r.error);
+    assert.equal(r.signal, null, r.stderr);
+    return r;
+  };
+  const json = (...args) => {
+    const r = cli(...args);
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    return JSON.parse(r.stdout);
+  };
+  return { outer, data, file, cli, json, witnessRoot,
+    checkpoint: now => backupDatabase(file, { now, witnessRoot, configRoot }),
+    latest: () => latestWitness(witnessRoot, homeIdOf(file)),
+  };
+}
+
+test('the installed restore verifies the oldest matching scheduled copy before draining original deadlines in order', () => {
+  const h = scheduledHome(), t = Date.UTC(2026, 0, 15, 12);
+  const ids = Object.fromEntries(['next', 'middle', 'old-a', 'old-b', 'future'].map(key => [key, `scheduled-${n}-${key}`]));
+  // Deadline order intentionally differs from sequence order; two deadlines tie.
+  const first = open(h.file, { now: () => t, settlement: { horizonMs: 20 * MIN } });
+  try { submit(first, ids.middle); } finally { first.db.close(); }
+  const earlier = open(h.file, { now: () => t + MIN, settlement: { horizonMs: 10 * MIN } });
+  try { submit(earlier, ids['old-a']); submit(earlier, ids['old-b']); } finally { earlier.db.close(); }
+  const future = open(h.file, { now: () => t + 2 * MIN, settlement: { horizonMs: 90 * MIN } });
+  try { submit(future, ids.future); } finally { future.db.close(); }
+
+  // Neither scheduled snapshot creates accepted work. The newer signature
+  // attests the same contents as the oldest copy (which still has due originals).
+  const oldest = h.checkpoint(t + 12 * MIN), newest = h.checkpoint(t + 13 * MIN);
+  assert.ok(newest.witness_generation > oldest.witness_generation);
+  assert.deepEqual(h.json('restore', '--list').copies.map(c => c.path), [newest.path, oldest.path]);
+  const prior = sha(h.file), oldIncarnation = read(h.file, 'SELECT incarnation FROM settlement_service WHERE id=1').incarnation;
+  const lastSeq = read(h.file, 'SELECT max(seq) AS n FROM settlement_envelopes').n;
+  const plan = h.json('restore', oldest.path);
+  assert.equal(plan.applied, false);
+  assert.equal(plan.witness.ok, true);
+  assert.equal(plan.witness.generation, newest.witness_generation, 'the older file needs the newest witness, not its old signature');
+  assert.equal(sha(h.file), prior, 'the plan was read-only');
+
+  const restored = h.json('restore', oldest.path, '--yes');
+  assert.equal(restored.applied, true);
+  assert.equal(restored.backup.path, oldest.path);
+  assert.equal(restored.restore_qualification.status, 'verified_in_place');
+  assert.equal(restored.restore_qualification.witness_generation, newest.witness_generation);
+  assert.equal(restored.restore_check.ok, true, 'real staged restore-check ran on the synthetic install');
+  assert.equal(JSON.parse(restored.restore_check.output).assignments, 4);
+  assert.equal(sha(restored.moved_aside), prior, 'the source database stays at the kept path');
+  const incarnation = read(h.file, 'SELECT incarnation FROM settlement_service WHERE id=1').incarnation;
+  assert.equal(incarnation, restored.carried.incarnation);
+  assert.notEqual(incarnation, oldIncarnation);
+
+  const store = open(h.file, { now: () => t + 25 * MIN, settlement: { budget: 1, horizonMs: 90 * MIN } });
+  try {
+    const state = id => store.db.prepare('SELECT state, outcome FROM settlement_envelopes WHERE request_id=?').get(id);
+    assert.equal(store.settlement.status().recovery.backlog_at_open, 3, 'the original three overdue envelopes count, not the future fourth');
+    const ordered = [ids['old-a'], ids['old-b'], ids.middle];
+    for (let i = 0; i < ordered.length; i++) {
+      assert.equal(refusal(() => submit(store, ids.next))?.reason, 'recovery-backlog');
+      assert.equal(store.db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(ids.next), undefined);
+      assert.equal(store.settlement.drain().removed, 1);
+      assert.deepEqual(ordered.map(id => state(id).state), ordered.map((_, j) => j <= i ? 'settled' : 'open'));
+      assert.equal(state(ordered[i]).outcome, 'capacity_timeout');
+      assert.equal(state(ids.future).state, 'open');
+    }
+    submit(store, ids.next);
+    const after = store.db.prepare('SELECT seq, incarnation FROM settlement_envelopes WHERE request_id=?').get(ids.next);
+    assert.ok(after.seq > lastSeq);
+    assert.equal(after.incarnation, incarnation);
+  } finally { store.db.close(); }
+});
+
+test('the installed restore refuses the oldest scheduled copy after accepted history advances, but permits a marked read-only archive', () => {
+  const h = scheduledHome(), t = Date.UTC(2026, 0, 16, 12);
+  const firstId = `stale-fixture-${n}-first`, retainedId = `stale-fixture-${n}-retained`;
+  const before = open(h.file, { now: () => t, settlement: { horizonMs: 10 * MIN } });
+  try { submit(before, firstId); } finally { before.db.close(); }
+  const oldest = h.checkpoint(t + MIN);
+  const next = open(h.file, { now: () => t + 2 * MIN, settlement: { horizonMs: 10 * MIN } });
+  try { submit(next, retainedId); } finally { next.db.close(); }
+  const prior = sha(h.file);
+  function assertRefused(reason) {
+    const plan = h.json('restore', oldest.path);
+    assert.equal(plan.applied, false);
+    assert.equal(plan.witness.code, 'restore_unverified');
+    assert.match(plan.witness.message, new RegExp(reason));
+    const rejected = h.cli('restore', oldest.path, '--yes');
+    assert.notEqual(rejected.status, 0);
+    assert.match(rejected.stderr || rejected.stdout, new RegExp(`restore_unverified: ${reason}`));
+    assert.equal(sha(h.file), prior);
+    assert.ok(read(h.file, 'SELECT 1 AS kept FROM assignments WHERE request_id=?', retainedId));
+    assert.ok(!fs.readdirSync(h.data).some(entry => entry.startsWith('bridge.db.replaced-')));
+  }
+  // First the copy still matches the latest signature, but not the retained
+  // Store. Taking a new checkpoint then makes the signature disagree too.
+  assert.equal(h.latest().witness_generation, oldest.witness_generation);
+  assertRefused('rollback_past_new_commit');
+  const later = h.checkpoint(t + 3 * MIN);
+  assert.deepEqual(h.json('restore', '--list').copies.map(c => c.path), [later.path, oldest.path]);
+  const witnessed = h.latest();
+  assert.equal(witnessed.witness_generation, later.witness_generation);
+  assertRefused('restore_witness_mismatch');
+
+  const archive = path.join(h.outer, 'oldest-archive.db');
+  const archived = h.json('restore', oldest.path, '--archive', archive);
+  assert.equal(archived.archived, archive);
+  assert.equal(archived.applied, false);
+  assert.equal(fs.statSync(archive).mode & 0o777, 0o400);
+  assert.equal(inspectDatabase(archive).archive, true);
+  assert.ok(read(archive, 'SELECT 1 AS kept FROM assignments WHERE request_id=?', firstId));
+  assert.equal(read(archive, 'SELECT 1 AS kept FROM assignments WHERE request_id=?', retainedId), undefined);
+  assert.equal(sha(h.file), prior);
+  assert.deepEqual(h.latest(), witnessed, 'archive does not move or rewrite the current witness');
 });
