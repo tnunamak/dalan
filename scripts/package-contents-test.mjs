@@ -10,7 +10,23 @@ import { marked } from 'marked';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
-const packed = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+// Hermetic: the pack list must not depend on the caller's npm configuration or reach the network. Run npm with an
+// explicit minimal environment (empty user/global config, scratch cache and HOME), a dead registry and --offline, so a
+// release cut on an offline machine or inside an agent session sees the same list as CI.
+const packRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-pack-'));
+process.on('exit', () => fs.rmSync(packRoot, { recursive: true, force: true }));
+for (const name of ['user.npmrc', 'global.npmrc']) fs.writeFileSync(path.join(packRoot, name), '');
+const packEnv = {
+  PATH: process.env.PATH, HOME: packRoot, TMPDIR: packRoot,
+  npm_config_cache: path.join(packRoot, 'cache'),
+  npm_config_userconfig: path.join(packRoot, 'user.npmrc'),
+  npm_config_globalconfig: path.join(packRoot, 'global.npmrc'),
+  npm_config_registry: 'http://127.0.0.1:9/',
+  npm_config_update_notifier: 'false',
+};
+const packArgs = ['pack', '--dry-run', '--json', '--ignore-scripts', '--offline', '--no-audit', '--no-fund'];
+const packList = () => JSON.parse(execFileSync('npm', packArgs, { cwd: repo, env: packEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+const packed = packList();
 const entry = Array.isArray(packed) ? packed[0] : Object.values(packed)[0];
 const dependencies = entry.files.filter(file => file.path.startsWith('node_modules/')).map(file => file.path);
 const candidate = pkg.dependencies['@tnunamak/gozar'].startsWith('file:vendor/');
@@ -20,6 +36,23 @@ test('the temporary candidate is the only bundled dependency', () => {
     assert.ok(dependencies.includes('node_modules/@tnunamak/gozar/packages/gozar-core/generated/gozar_core_bg.wasm'));
     assert.ok(dependencies.every(file => file.startsWith('node_modules/@tnunamak/gozar/')));
   } else assert.deepEqual(dependencies, []);
+});
+test('hermetic: the npm pack list needs no network and ignores the caller npm environment', () => {
+  assert.ok(packArgs.includes('--offline'), 'npm pack runs offline');
+  assert.equal(packEnv.npm_config_registry, 'http://127.0.0.1:9/', 'the registry is unreachable, so any fetch would fail');
+  assert.deepEqual(Object.keys(packEnv).filter(k => k.startsWith('npm_')).sort(),
+    ['npm_config_cache', 'npm_config_globalconfig', 'npm_config_registry', 'npm_config_update_notifier', 'npm_config_userconfig'],
+    'no inherited npm_* setting (registry, proxy, token) reaches npm pack');
+  const saved = process.env.npm_config_registry;
+  try {
+    process.env.npm_config_registry = 'http://127.0.0.1:9/poisoned-by-caller/';
+    const again = packList();
+    const againEntry = Array.isArray(again) ? again[0] : Object.values(again)[0];
+    assert.deepEqual(againEntry.files.map(f => f.path).sort(), entry.files.map(f => f.path).sort(),
+      'the same pack list with the network unreachable and a poisoned caller registry');
+  } finally {
+    if (saved === undefined) delete process.env.npm_config_registry; else process.env.npm_config_registry = saved;
+  }
 });
 const files = new Set(entry.files.map(file => file.path).filter(file => !dependencies.includes(file)));
 
@@ -228,7 +261,29 @@ test('an offline packed install returns a first job with the built-in worker and
     }
     const inputs = new Map([[pkg.name + '@' + pkg.version, repo]]);
     for (const item of locations.values()) if (item && !inputs.has(item.id)) inputs.set(item.id, item.directory);
-    const artifacts = new Map(JSON.parse(npm(['pack', '--json', '--pack-destination', archives, ...inputs.values()]))
+    // Hermetic local tarballs: `npm pack <dir>` always runs the package's prepare/prepack lifecycle (even with
+    // --ignore-scripts), and a prepared dependency's prepare needs its own dev tools (koa's gen-esm-wrapper), which
+    // are not installed and would need the network. The prepared node_modules copy is already the published content,
+    // so pack a staged copy of each dependency with those lifecycle scripts removed; nested node_modules are separate
+    // lock entries and are not copied. This package itself has no pack lifecycle and packs from the checkout as-is.
+    const staging = path.join(root, 'staging');
+    fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
+    const staged = [...inputs.entries()].map(([id, directory], index) => {
+      if (directory === repo) return directory;
+      const copy = path.join(staging, String(index));
+      fs.cpSync(directory, copy, { recursive: true, dereference: true,
+        filter: source => path.basename(source) !== 'node_modules' || source === directory });
+      const manifestFile = path.join(copy, 'package.json');
+      const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+      for (const hook of ['prepare', 'prepack', 'prepublish', 'prepublishOnly']) delete manifest.scripts?.[hook];
+      fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + '\n');
+      // Prepared dependencies may be read-only; the staged copy must stay removable in a sandbox.
+      const makeWritable = dir => { fs.chmodSync(dir, 0o700); for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const child = path.join(dir, e.name); if (e.isDirectory()) makeWritable(child); else if (!e.isSymbolicLink()) fs.chmodSync(child, fs.statSync(child).mode | 0o200); } };
+      makeWritable(copy);
+      return copy;
+    });
+    const artifacts = new Map(JSON.parse(npm(['pack', '--json', '--pack-destination', archives, ...staged]))
       .map(item => [item.name + '@' + item.version, item]));
     const packedLock = id => {
       const item = artifacts.get(id);
@@ -272,6 +327,6 @@ test('an offline packed install returns a first job with the built-in worker and
     assert.match(stdout, /Self-check passed in [\d.]+ s: a demo worker, approved by this command, finished a job\./);
     assert.match(stdout, /^Stopped\. Trial home kept /m);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
 });
