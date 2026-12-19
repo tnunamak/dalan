@@ -246,7 +246,7 @@ export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,dis
   if(!db.isTransaction||!['failed','unresolved'].includes(disposition))
     throw new Error('invalid verification settlement');
   const details={state:'not_run',reason};
-  if(reason==='verification_timed_out') {
+  if(reason==='verification_timed_out'||reason==='verification_interrupted_unconfirmed') {
     const hasFence=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_verification_attempt_runs'").get();
     const attempt=hasFence?db.prepare(`SELECT a.attempt_id FROM delegated_verification_attempts a
       JOIN delegated_result_obligations o ON o.operation_id=a.operation_id

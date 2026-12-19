@@ -246,6 +246,59 @@ test('timeout does not claim stop or non-start for an untracked legacy obligatio
   });
 });
 
+test('startup recovery after dispatch retains only exact run IDs through a Store reopen, never relaunches', async t => {
+  const f=verificationFixture(t,'startup-after-dispatch');
+  let runs=0, stamps=0, runId;
+  await assert.rejects(scheduleCommittedVerification(f.store,{...f.options,now:()=>{
+    if(++stamps===3) throw new Error('fixture receipt settlement failed');
+    return STAMP;
+  },runCheck:async spec=>{runs++;runId=spec.run_id;return f.exited;}}), /fixture receipt settlement failed/);
+  assert.equal(runs,1);
+  assert.equal(f.attemptRuns(),1);
+  // A malformed historical ID must not bring arbitrary bytes into owner evidence.
+  const {attempt_id}=f.store.db.prepare('SELECT attempt_id FROM delegated_verification_attempts').get();
+  f.store.db.prepare('INSERT INTO delegated_verification_attempt_runs VALUES(?,?,?,?)')
+    .run(attempt_id,'fixture-corrupt','/fixture/private/path',STAMP);
+  f.close();
+  const reopened=new Store(f.file,{now:()=>Date.parse(STAMP)+1});
+  try {
+    const workspace=Object.assign(Object.create(Workspace.prototype),{store:reopened});
+    workspace.recoverUnmaterializedVerification();
+    const obligation=reopened.db.prepare("SELECT state,receipt FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(f.reportId);
+    assert.equal(obligation.state,'unresolved');
+    assert.deepEqual(JSON.parse(obligation.receipt),{
+      state:'not_run',reason:'verification_interrupted_unconfirmed',dispatch_state:'dispatch_unconfirmed',run_ids:[runId],
+    });
+    assert.equal(reopened.db.prepare('SELECT count(*) n FROM delegated_verification_attempts').get().n,0,'frozen binding was pruned');
+    assert.equal(reopened.db.prepare('SELECT count(*) n FROM delegated_verification_attempt_runs').get().n,0,'private reservation rows were pruned');
+    assert.equal(await scheduleCommittedVerification(reopened,{...f.options,runCheck:async()=>{runs++;return f.exited;}}),null);
+    assert.equal(runs,1);
+  } finally { reopened.db.close(); }
+});
+
+test('startup recovery without a reservation is reported separately from unconfirmed dispatch', async t => {
+  const f=verificationFixture(t,'startup-before-dispatch');
+  // Model the process dying after seizure but before any check reservation.
+  f.store.db.prepare(`INSERT INTO delegated_verification_attempts
+    (report_id,request_id,operation_id,attempt_id,binding,reserved_at) VALUES(?,?,?,?,?,?)`)
+    .run(f.reportId,f.requestId,f.reportId+':verification','fixture-attempt','{}',STAMP);
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store:f.store});
+  workspace.recoverUnmaterializedVerification();
+  assert.equal(f.obligation().state,'unresolved');
+  assert.deepEqual(JSON.parse(f.obligation().receipt),{
+    state:'not_run',reason:'verification_interrupted_unconfirmed',dispatch_state:'not_dispatched',
+  });
+});
+
+test('startup recovery does not claim stop or non-start for an untracked legacy obligation', async t => {
+  const f=verificationFixture(t,'startup-untracked');
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store:f.store});
+  workspace.recoverUnmaterializedVerification();
+  assert.deepEqual(JSON.parse(f.obligation().receipt),{
+    state:'not_run',reason:'verification_interrupted_unconfirmed',dispatch_state:'dispatch_not_recorded',
+  });
+});
+
 test('the attempt fence installs on a pre-existing schema-89 database', async t => {
   const tmp=fs.mkdtempSync(join(os.tmpdir(),'w5-attempt-migration-'));
   t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
