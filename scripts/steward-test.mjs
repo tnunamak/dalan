@@ -1374,6 +1374,25 @@ test('a branch published without a pull request is decided by the branch: applie
   assert.deepEqual(dry.calls.decide, []);
 });
 
+// Only this disposable adapter translates the already validated fixture HTTPS URL.
+// No connection to GitHub, host credentials or installed helper leaves these tests.
+function localPreview(bare,clone) {
+  const repo='example/fixture',url='https://github.com/example/fixture.git';
+  const deps={run:(cwd,args,{env,input,encoding='utf8'})=>{
+    if(args[0]==='config'&&args.includes('--get-all'))return {status:0,stdout:url+'\0'};
+    if(args.includes('ls-remote')||args.includes('fetch')){
+      assert.notEqual(cwd,clone,'transport never enters the owner clone');
+      assert.ok(args.includes(url));
+      args=['-c','protocol.file.allow=always',...args.map(arg=>arg===url?bare:arg)];
+    }
+    return spawnSync('git',['-C',cwd,...args],{env,input,encoding});
+  }};
+  return {
+    tip:base=>baseTipOrNull({clone,repo,remote:'origin',base},deps),
+    changes:(baseTip,selector)=>changesOnBase({clone,repo,remote:'origin',base:'main',baseTip,...selector},deps),
+  };
+}
+
 test('deciding a branch with no pull request only reads the remote', () => {
   const { bare, clone } = repoFixture('branchdecide');
   const other = scratch('branchdecide-other');
@@ -1387,14 +1406,14 @@ test('deciding a branch with no pull request only reads the remote', () => {
   const pushes = path.join(scratch('watch2'), 'pushes.log');
   watchedRemote(bare, pushes);
   const refsBefore = git(bare, 'for-each-ref');
-  const baseTip = () => baseTipOrNull({ clone, remote: 'origin', base: 'main' });
-  const ask = () => changesOnBase({ clone, remote: 'origin', baseTip: baseTip(), branch, headSha: head });
+  const preview=localPreview(bare,clone),baseTip=()=>preview.tip('main');
+  const ask = () => preview.changes(baseTip(),{branch,headSha:head});
   assert.equal(ask(), false, 'the base does not hold the branch yet');
   fs.writeFileSync(path.join(clone, 'b.txt'), 'new file\n');
   git(clone, 'add', '-A'); git(clone, 'commit', '-qm', 'squashed'); git(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
   const afterPush = git(bare, 'for-each-ref'); fs.rmSync(pushes, { force: true });
   assert.equal(ask(), true, 'a squash of the same changes counts');
-  assert.equal(changesOnBase({ clone, remote: 'origin', baseTip: baseTip(), branch: 'main', headSha: head }), null, 'a name that is not a dalan branch is not read');
+  assert.equal(preview.changes(baseTip(),{branch:'main',headSha:head}), null, 'a name that is not a dalan branch is not read');
   assert.equal(fs.existsSync(pushes), false, 'the remote received no push');
   assert.equal(git(bare, 'for-each-ref'), afterPush);
   assert.notEqual(refsBefore, afterPush);
@@ -1570,7 +1589,8 @@ test('a closed pull request counts as landed only when merging it into the base 
   git(other, 'commit', '-qam', 'more work');
   const head = git(other, 'rev-parse', 'HEAD');
   git(other, 'push', '-q', 'origin', 'HEAD:refs/pull/7/head');
-  const ask = () => changesOnBase({ clone, remote: 'origin', baseTip: baseTipOrNull({ clone, remote: 'origin', base: 'main' }), number: 7, headSha: head });
+  const preview=localPreview(bare,clone);
+  const ask=()=>preview.changes(preview.tip('main'),{number:7,headSha:head});
   assert.equal(ask(), false, 'the base does not hold the work yet');
   // The same changes land on main as one squashed commit made elsewhere, after other work.
   fs.writeFileSync(path.join(clone, 'c.txt'), 'unrelated\n');
@@ -1586,18 +1606,18 @@ test('a closed pull request counts as landed only when merging it into the base 
   git(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
   assert.equal(ask(), false);
   // A head that cannot be fetched, or a bad input: git cannot tell.
-  const tip = baseTipOrNull({ clone, remote: 'origin', base: 'main' });
-  assert.equal(changesOnBase({ clone, remote: 'origin', baseTip: tip, number: 8, headSha: 'f'.repeat(40) }), null);
-  assert.equal(changesOnBase({ clone, remote: 'origin', baseTip: tip, number: 7, headSha: 'nope' }), null);
-  assert.equal(baseTipOrNull({ clone, remote: 'origin', base: 'gone' }), null);
+  const tip=preview.tip('main');
+  assert.equal(preview.changes(tip,{number:8,headSha:'f'.repeat(40)}), null);
+  assert.equal(preview.changes(tip,{number:7,headSha:'nope'}), null);
+  assert.equal(preview.tip('gone'), null);
 });
 
 test('Steward preview leaves the owner Git database byte-for-byte unchanged', async t => {
   const snapshot = dir => {
-    const root = path.join(dir, '.git'), files = fs.readdirSync(root, {recursive:true}).sort();
-    return files.map(name => {
-      const file = path.join(root,name);
-      return [name, fs.statSync(file).isDirectory() ? 'directory' : createHash('sha256').update(fs.readFileSync(file)).digest('hex')];
+    return fs.readdirSync(dir,{recursive:true}).sort().map(name=>{
+      const file=path.join(dir,name),st=fs.lstatSync(file);
+      return [name,st.mode,st.mtimeMs,st.isDirectory()?'directory':st.isSymbolicLink()?fs.readlinkSync(file):
+        createHash('sha256').update(fs.readFileSync(file)).digest('hex')];
     });
   };
   function prepared() {
@@ -1617,29 +1637,39 @@ test('Steward preview leaves the owner Git database byte-for-byte unchanged', as
     git(other,'add','-A');git(other,'commit','-qm','reviewed');
     const head=git(other,'rev-parse','HEAD');
     git(other,'push','-q','origin','HEAD:refs/pull/17/head');
-    return {clone,base,head};
+    fs.symlinkSync('a.txt',path.join(clone,'owner-link'));
+    return {clone,bare,base,head,preview:localPreview(bare,clone)};
   }
   await t.test('lookup of a base not in the owner repo does not import objects',()=>{
-    const {clone,base}=prepared(), before=snapshot(clone);
-    assert.equal(baseTipOrNull({clone,remote:'origin',base:'main'}),base);
+    const {clone,base,preview}=prepared(), before=snapshot(clone);
+    assert.equal(preview.tip('main'),base);
     assert.deepEqual(snapshot(clone),before);
   });
   const oldTmp=process.env.TMPDIR, cache=scratch('readonly-preview-temp');
   process.env.TMPDIR=cache;
   t.after(()=>{if(oldTmp===undefined)delete process.env.TMPDIR;else process.env.TMPDIR=oldTmp;});
   await t.test('both exact commits can be fetched privately when absent from the owner repo',()=>{
-    const {clone,base,head}=prepared(), before=snapshot(clone);
-    assert.equal(changesOnBase({clone,remote:'origin',baseTip:base,number:17,headSha:head}),false);
+    const {clone,base,head,preview}=prepared(), before=snapshot(clone);
+    assert.equal(preview.changes(base,{number:17,headSha:head}),false);
     assert.deepEqual(snapshot(clone),before);
     assert.deepEqual(fs.readdirSync(cache),[],'the combined fetch leaves no temporary evidence store');
   });
+  await t.test('linked owner worktree and common Git database are read-only',()=>{
+    const {clone,bare,base,head}=prepared();
+    const linked=path.join(scratch('readonly-preview-linked'),'work');
+    git(clone,'worktree','add','-q','--detach',linked);
+    const before=[snapshot(clone),snapshot(linked)];
+    assert.equal(localPreview(bare,linked).changes(base,{number:17,headSha:head}),false);
+    assert.deepEqual([snapshot(clone),snapshot(linked)],before);
+    assert.deepEqual(fs.readdirSync(cache),[]);
+  });
   for(const hasHead of [false,true]) await t.test(hasHead?'merge computation leaves no new owner tree':'fetching missing head stays private',()=>{
-    const {clone,base,head}=prepared();
+    const {clone,base,head,preview}=prepared();
     git(clone,'fetch','-q','--no-write-fetch-head','origin','main');
     if(hasHead)git(clone,'fetch','-q','--no-write-fetch-head','origin','refs/pull/17/head');
     const before=snapshot(clone);
-    assert.equal(changesOnBase({clone,remote:'origin',baseTip:base,number:17,headSha:head}),false);
-    assert.equal(changesOnBase({clone,remote:'origin',baseTip:base,number:18,headSha:'f'.repeat(40)}),null);
+    assert.equal(preview.changes(base,{number:17,headSha:head}),false);
+    assert.equal(preview.changes(base,{number:18,headSha:'f'.repeat(40)}),null);
     assert.deepEqual(snapshot(clone),before);
     assert.deepEqual(fs.readdirSync(cache),[],'every temporary evidence store is removed');
   });

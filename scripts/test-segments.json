@@ -744,6 +744,7 @@
   "node --test src/w1-exposure.test.mjs",
   "node scripts/w2-inbox-default-test.mjs",
   "node scripts/steward-test.mjs",
+  "node --test src/steward-preview.test.mjs",
   "node scripts/service-steward-test.mjs",
   "node scripts/publish-moved-base-test.mjs",
   "node scripts/publish-draft-policy-test.mjs",

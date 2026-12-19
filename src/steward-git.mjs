@@ -9,6 +9,7 @@ import { gitEnv } from './git-env.mjs';
 import { ghEnv } from './gh-env.mjs';
 import { githubPushRepo, listPatchFiles, publicationBudget, scanPublicationText, verifyPreparedBlobs, verifyPreparedEntries } from './patch-apply.mjs';
 import { publisherCommitIdentity } from './publisher-credential.mjs';
+import { plainBranchName } from './publication-binding.mjs';
 
 const sha40 = /^[a-f0-9]{40}$/;
 const branchName = /^dalan\/(?:[-\w]{8,128}|v1\/[a-f0-9]{40})$/;
@@ -121,63 +122,118 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 }
 
-// The commit a branch points at now. Looking up a tip never imports it into the owner's clone.
-export function fetchBranchTip({ clone, remote, branch }) {
-  const env = { ...gitEnv(ghEnv()), GIT_TERMINAL_PROMPT: '0' };
-  const tip = remoteTip(clone, remote, `refs/heads/${branch}`, env);
-  if (!tip) throw new Error(`steward: the branch ${branch} is not on the remote`);
-  return tip;
-}
+// Steward preview never borrows a clone's Git transport or owner credentials. Git may
+// read literal local metadata and objects, but all remote negotiation runs in private scratch.
+const routeCode='steward_preview_route_unqualified', credentialCode='steward_preview_credentials_unavailable';
+const remoteCode='steward_preview_remote_unavailable';
+const routeError=(code,detail)=>Object.assign(new Error('steward: '+code+': '+detail),{local_code:code});
+const unusableRoute=()=>routeError(routeCode,'preview requires exactly one literal HTTPS fetch URL for the enrolled GitHub repository');
+const unavailableCredentials=()=>routeError(credentialCode,'preview has no separately approved GitHub fetch credential; it will not use clone, SSH or host credential helpers');
+const httpsOnly=['-c','protocol.allow=never','-c','protocol.https.allow=always','-c','http.followRedirects=false','-c','credential.helper='];
+const previewEnv = root => ({...gitEnv({PATH:process.env.PATH??'/usr/bin:/bin',HOME:root,XDG_CONFIG_HOME:root}),
+  GIT_NO_REPLACE_OBJECTS:'1',GIT_TERMINAL_PROMPT:'0'});
 
-export function baseTipOrNull({ clone, remote, base }) {
-  try { return fetchBranchTip({ clone, remote, branch: base }); } catch { return null; }
-}
-
-function evidenceFetchUrl(clone, remote, env) {
-  const url = must(clone, ['remote', 'get-url', '--', remote], { env, label: 'read the fetch URL' });
-  if (!url || /[\r\n\0]/.test(url)) throw new Error('steward: invalid fetch URL');
-  if (/^\w+:\/\//.test(url)) {
-    const parsed = new URL(url);
-    // Do not put a configured password/token in the subprocess arguments.
-    if (parsed.password || (['http:', 'https:'].includes(parsed.protocol) && parsed.username))
-      throw new Error('steward: embedded fetch credentials are unsupported in preview');
-    return url;
+function configuredPreviewUrl({clone,repo,remote},read,env) {
+  const repoName=/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+  if(typeof clone!=='string'||!path.isAbsolute(clone)||typeof repo!=='string'||!repoName.test(repo)||
+    repo.split('/').some(part=>part==='.'||part==='..'))throw unusableRoute();
+  const local=(args)=>read(clone,['config','--local','--no-includes',...args],{env,label:'read literal Git configuration'});
+  const keys=remote==null ? local(['--name-only','--get-regexp','^remote[.].*[.]url$']).stdout?.trim().split(/\r?\n/)??[]
+    : ['remote.'+remote+'.url'];
+  const matches=[];
+  let needsCredential=false;
+  for(const key of new Set(keys)) {
+    if(!/^remote[.][A-Za-z0-9_.-]+[.]url$/.test(key))continue;
+    const result=local(['--null','--get-all',key]);
+    if(result.status!==0||typeof result.stdout!=='string'||!result.stdout.endsWith('\0'))continue;
+    const urls=result.stdout.slice(0,-1).split('\0');
+    if(urls.length!==1)continue;
+    const url=urls[0];
+    if(githubPushRepo(url)===repo.toLowerCase()&&/^https:\/\/github[.]com\//.test(url))matches.push(url);
+    else if(githubPushRepo(url)===repo.toLowerCase())needsCredential=true;
+    else if(/^https:\/\//.test(url)) {
+      try {
+        const parsed=new URL(url);
+        if(parsed.hostname==='github.com'&&(parsed.username||parsed.password)&&
+          githubPushRepo('https://github.com'+parsed.pathname)===repo.toLowerCase())needsCredential=true;
+      } catch { /* malformed URL */ }
+    }
   }
-  // A local path is relative to the owner's clone, not the temporary repo.
-  return url.includes(':') ? url : path.resolve(clone, url);
+  if(!matches.length&&needsCredential)throw unavailableCredentials();
+  if(matches.length!==1)throw unusableRoute();
+  return matches[0];
+}
+
+function readPreviewRemote(read,temp,args,env) {
+  const result=read(temp,['--git-dir='+temp,...httpsOnly,...args],{env,label:'read enrolled GitHub repository'});
+  if(!result.error&&result.status===0)return String(result.stdout??'');
+  const stderr=String(result.stderr??'');
+  if(args[0]==='fetch'&&/could(?:n't| not) find remote ref/i.test(stderr))return null;
+  if(/could not read (?:Username|Password)|authentication failed|terminal prompts disabled|HTTP.{0,24}40[13]/i.test(stderr))
+    throw unavailableCredentials();
+  throw routeError(remoteCode,'the enrolled repository could not be read using isolated HTTPS; no credentials were borrowed');
+}
+
+// The commit a branch points at now. Looking up a tip never opens the clone's
+// remote, writes Git state there, or assumes a missing route means a missing branch.
+export function fetchBranchTip({clone,repo,remote,branch}, {run:read=run}={}) {
+  if(!plainBranchName(branch))return null;
+  const temp=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'dalan-steward-tip-'));
+  try {
+    const env=previewEnv(temp), url=configuredPreviewUrl({clone,repo,remote},read,env);
+    if(read(temp,['init','--bare','--quiet','--template=','--object-format=sha1'],
+      {env:{...env,GIT_CEILING_DIRECTORIES:path.dirname(temp)},label:'prepare private Git evidence'}).status!==0)
+      throw routeError(remoteCode,'the private preview workspace could not be prepared');
+    const ref='refs/heads/'+branch;
+    const output=readPreviewRemote(read,temp,['ls-remote','--heads','--',url,ref],env).trim();
+    if(!output)return null;
+    const [tip,seen,...extra]=output.split(/\s+/);
+    if(!sha40.test(tip)||seen!==ref||extra.length)throw routeError(remoteCode,'the enrolled repository did not return the exact base ref');
+    return tip;
+  } finally {fs.rmSync(temp,{recursive:true,force:true});}
+}
+
+export function baseTipOrNull({clone,repo,remote,base},deps) {
+  return fetchBranchTip({clone,repo,remote,branch:base},deps);
 }
 
 // Whether merging this exact head into the base would leave its tree unchanged (including squashed changes).
 // Git's fetch and merge-tree write objects even when they don't move a ref; the proof uses private scratch.
-export function changesOnBase({ clone, remote, baseTip, number = null, branch = null, headSha }) {
-  if (!sha40.test(String(headSha)) || !sha40.test(String(baseTip)) || (branch ? !branchName.test(branch) : !Number.isInteger(number) || number < 1)) return null;
+export function changesOnBase({clone,repo,remote,base,baseTip,number=null,branch=null,headSha}, {run:read=run}={}) {
+  if(!plainBranchName(base)||!sha40.test(String(headSha))||!sha40.test(String(baseTip))||
+    (branch?!branchName.test(branch):!Number.isSafeInteger(number)||number<1))return null;
   let temp;
   try {
-    const local = { ...gitEnv(), GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0' };
-    const network = { ...gitEnv(ghEnv()), GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0' };
-    const common = must(clone, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { env: local, label: 'locate existing Git objects' });
-    if (!path.isAbsolute(common) || /[\r\n\0]/.test(common)) return null;
-    temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'dalan-steward-preview-'));
-    must(temp, ['init', '--bare', '--quiet', '--template=', '--object-format=sha1'], { env: local, label: 'prepare private Git evidence' });
-    // Git reads existing objects through the alternate; the new repository's
-    // primary object store, including any trial merge, is private and disposable.
-    fs.writeFileSync(path.join(temp, 'objects/info/alternates'), path.join(common, 'objects') + '\n', { mode: 0o600, flag: 'wx' });
-    const has = sha => run(temp, ['cat-file', '-e', `${sha}^{commit}`], { env: local, label: 'look for a pinned commit' }).status === 0;
-    let fetchUrl;
-    const ensure = (sha, ref) => {
-      if (has(sha)) return true;
-      fetchUrl ??= evidenceFetchUrl(clone, remote, local);
-      must(temp, ['-c', 'protocol.ext.allow=never', 'fetch', '--no-tags', '--no-write-fetch-head',
-        '--no-recurse-submodules', '--', fetchUrl, ref], { env: network, label: 'fetch into private Git evidence' });
-      return has(sha);
+    temp=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'dalan-steward-preview-'));
+    const env=previewEnv(temp), url=configuredPreviewUrl({clone,repo,remote},read,env);
+    const local=(cwd,args,label)=>read(cwd,args,{env,label});
+    const absolute=local(clone,['rev-parse','--path-format=absolute','--git-common-dir'],'locate existing Git objects');
+    const common=String(absolute.stdout??'').trim();
+    if(absolute.status!==0||!path.isAbsolute(common)||/[\r\n\0]/.test(common))return null;
+    if(read(temp,['init','--bare','--quiet','--template=','--object-format=sha1'],
+      {env:{...env,GIT_CEILING_DIRECTORIES:path.dirname(temp)},label:'prepare private Git evidence'}).status!==0)return null;
+    fs.writeFileSync(path.join(temp,'objects/info/alternates'),path.join(common,'objects')+'\n',{mode:0o600,flag:'wx'});
+    const complete=sha=>{
+      if(local(temp,['cat-file','-e',sha+'^{commit}'],'look for the pinned commit').status!==0)return false;
+      const objects=local(temp,['rev-list','--objects','--no-object-names','--missing=print',sha,'--'],'verify the pinned object closure');
+      return !objects.error&&objects.status===0&&!/^\?/m.test(String(objects.stdout??''));
     };
-    if (!ensure(baseTip, baseTip) || !ensure(headSha, branch ? `refs/heads/${branch}` : `refs/pull/${number}/head`)) return null;
-    const merged = run(temp, ['merge-tree', '--write-tree', '--no-messages', baseTip, headSha], { env: local, label: 'try the merge' });
-    const tree = String(merged.stdout).split('\n')[0].trim();
-    if (merged.error || !sha40.test(tree)) return null;
-    if (merged.status === 1) return false;
-    if (merged.status !== 0) return null;
-    return tree === must(temp, ['rev-parse', `${baseTip}^{tree}`], { env: local, label: 'read the base tree' });
-  } catch { return null; }
-  finally { if (temp) fs.rmSync(temp, { recursive: true, force: true }); }
+    const ensure=(sha,ref)=>{
+      if(complete(sha))return true;
+      const fetched=readPreviewRemote(read,temp,['fetch','--no-tags','--no-write-fetch-head','--no-recurse-submodules','--',url,ref],env);
+      return fetched!==null&&complete(sha);
+    };
+    // Ref fetch yields ancestors where advertised, then the original SHA and its closure decide.
+    if(!ensure(baseTip,'refs/heads/'+base)||!ensure(headSha,branch?'refs/heads/'+branch:'refs/pull/'+number+'/head'))return null;
+    const merged=local(temp,['merge-tree','--write-tree','--no-messages',baseTip,headSha],'try the merge');
+    const tree=String(merged.stdout).split('\n')[0].trim();
+    if(merged.error||!sha40.test(tree))return null;
+    if(merged.status===1)return false;
+    if(merged.status!==0)return null;
+    const baseTree=local(temp,['rev-parse',baseTip+'^{tree}'],'read the base tree');
+    return baseTree.status===0?tree===String(baseTree.stdout??'').trim():null;
+  } catch(error) {
+    if([routeCode,credentialCode,remoteCode].includes(error.local_code))throw error;
+    return null;
+  } finally {if(temp)fs.rmSync(temp,{recursive:true,force:true});}
 }

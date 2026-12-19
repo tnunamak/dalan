@@ -59,7 +59,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   const actions = [], errors = [], refused = [];
   const counts = { published: 0, fix_submitted: 0, fix_applied: 0, decided: 0, needs_owner: 0, waiting: 0 };
   const act = (object, action, key, result, count) => { actions.push({ object, action, key, result }); if (count) counts[count]++; };
-  const guard = async (object, work) => { try { await work(); } catch (error) { errors.push({ object, message: first(error?.message ?? error) }); } };
+  const guard = async (object, work) => { try { await work(); } catch (error) { errors.push({object,message:first(error?.message??error),
+    ...(/^steward_preview_(?:route_unqualified|credentials_unavailable|remote_unavailable)$/.test(error?.local_code??'')?{code:error.local_code}:{})}); } };
   const write = fn => { if (!dryRun) fn(); };
   const fingerprint = sha256(policy.policy_sha256 + (ops.grantFingerprint?.() ?? ''));
   const retryDue = row => {
@@ -436,7 +437,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       if (!baseTips.has(tipKey)) baseTips.set(tipKey, await ops.baseTip(detail.repo, entry, detail.base));
       const baseTip = baseTips.get(tipKey), checkKey = `onbase:${obj}`, seen = `${baseTip} ${detail.head}`;
       const onBase = baseTip == null ? null
-        : record.get(checkKey)?.detail === seen ? false : await ops.changesOnBase(detail.repo, entry, { head: detail.branch, headSha: detail.head }, baseTip);
+        : record.get(checkKey)?.detail === seen ? false : await ops.changesOnBase(detail.repo, entry, { head: detail.branch, headSha: detail.head, base:detail.base }, baseTip);
       if (onBase !== true) {
         if (onBase === false && !dryRun && record.get(checkKey)?.detail !== seen) write(() => record.note(checkKey, obj, 'onbase_checked', seen));
         return;
