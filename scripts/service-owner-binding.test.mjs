@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fs from 'node:fs';
@@ -242,9 +243,15 @@ test('the explicit installer publishes a legacy owner pin before starting the se
   assert.match(generated,/^TimeoutStartSec=20min$/m);
   const legacy={...original};
   delete legacy.install_owner_sha256; delete legacy.install_data_path;
+  // A unit written by 0.9.91 or earlier has no start timeout; rerunning install upgrades it in place instead of refusing.
+  const unitFile=path.join(original.unit_dir,original.unit+'.service');
+  const older=generated.replace('TimeoutStartSec=20min\n','');
+  fs.writeFileSync(unitFile,older);
+  legacy.managed_entries=legacy.managed_entries.map(entry=>entry.path===unitFile?{...entry,sha256:createHash('sha256').update(older).digest('hex')}:entry);
   fs.writeFileSync(file,JSON.stringify(legacy));
   resuming=true;
   await installService(options,seams);
   assert.equal(restarted,true);
   assert.equal(binding.readManagedInstallReceipt(config).install_owner_sha256,original.install_owner_sha256);
+  assert.equal(fs.readFileSync(unitFile,'utf8'),generated);
 });
