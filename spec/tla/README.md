@@ -1,5 +1,15 @@
 # Job connection authority state paths
 
+## Executor readiness and workspace reclaim
+
+Run the Amendment 14 controls with Everystate 0.4.2 and an empty receipt directory:
+
+```sh
+python spec/tla/check-executor-readiness.py --checker /path/to/everystate --receipts NEW_DIR
+```
+
+The positive controls deliberately falsify named reachability predicates. The safety run must pass and each planted mutant must fail its own named invariant. The model covers two grant epochs and one old disposable workspace; its observations are not installed-host attestations.
+
 ## Current status
 
 This directory records which authority rules hold in the code and which are known limits. Run the Node suites and the TLC configs below to check it. Nothing here depends on an earlier baseline.
