@@ -653,3 +653,94 @@ test('size pressure ranks by bridge evidence, not wrapper time or a legacy clock
   assert.equal(f.lent.row(newer).purged_at, null);
   assert.equal(f.lent.row(legacy).purged_at, null);
 });
+
+test('uncertain aged cleanup retains an exact directory locator through EBUSY and reopen',async t=>{
+  const f=fixture(t),id=f.start('retry-child'),dir=f.lent.runDir(id);
+  await f.lent.cancel(id);
+  f.time(RETENTION.rowMs+1);
+  const rm=fs.rmSync;
+  let hit=0;
+  fs.rmSync=(file,opts)=>{
+    if(typeof file==='string'&&file.startsWith('/proc/self/fd/')&&file.endsWith('/out')){
+      hit++; throw Object.assign(Error('fixture child busy'),{code:'EBUSY'});
+    }
+    return rm(file,opts);
+  };
+  try { f.lent.purge(); } finally { fs.rmSync=rm; }
+  assert.ok(hit>0);
+  assert.equal(f.lent.row(id)?.dir,dir);
+  assert.ok(fs.existsSync(path.join(dir,'.run-generation')));
+  await f.reopen();
+  assert.equal(f.lent.row(id)?.dir,dir);
+  f.lent.purge();
+  assert.equal(f.lent.row(id),undefined);
+  assert.equal(fs.existsSync(dir),false);
+});
+
+test('a failed final rmdir retains the existing marker and row for exact retry',async t=>{
+  const f=fixture(t),id=f.start('retry-rmdir'),dir=f.lent.runDir(id),marker=path.join(dir,'.run-generation');
+  await f.lent.cancel(id);
+  const evidence=fs.statSync(marker,{bigint:true});
+  f.time(RETENTION.rowMs+1);
+  const rmdir=fs.rmdirSync;
+  let hit=0;
+  fs.rmdirSync=(file,opts)=>{
+    if(typeof file==='string'&&file.startsWith('/proc/self/fd/')&&file.endsWith('/'+id)){
+      hit++;throw Object.assign(Error('fixture final busy'),{code:'EBUSY'});
+    }
+    return rmdir(file,opts);
+  };
+  try { f.lent.purge(); } finally { fs.rmdirSync=rmdir; }
+  assert.equal(hit,1);
+  assert.equal(f.lent.row(id)?.dir,dir);
+  assert.equal(fs.statSync(marker,{bigint:true}).ino,evidence.ino,'the original generation evidence survives');
+  await f.reopen();
+  f.lent.purge();
+  assert.equal(f.lent.row(id),undefined);
+  assert.equal(fs.existsSync(dir),false);
+});
+
+test('proven absence and replacement are distinct from incomplete cleanup',async t=>{
+  const f=fixture(t),absent=f.start('expired-absent');
+  await f.lent.cancel(absent);
+  f.time(1);
+  const replaced=f.start('expired-replaced');
+  await f.lent.cancel(replaced);
+  const gone=f.lent.runDir(absent),other=f.lent.runDir(replaced);
+  fs.renameSync(gone,path.join(f.area,'absent-original'));
+  fs.renameSync(other,path.join(f.area,'replaced-original'));
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other,'untouched'),'disposable fixture');
+  f.time(RETENTION.rowMs+1);
+  f.lent.purge();
+  assert.equal(f.lent.row(absent),undefined);
+  assert.equal(f.lent.row(replaced),undefined);
+  assert.equal(fs.existsSync(gone),false);
+  assert.equal(fs.readFileSync(path.join(other,'untouched'),'utf8'),'disposable fixture');
+});
+
+test('an interrupted marker transition remains held across reopen without rebinding',async t=>{
+  const f=fixture(t),id=f.start('marker-cut'),dir=f.lent.runDir(id);
+  await f.lent.cancel(id);
+  const marker=path.join(dir,'.run-generation'), exact=fs.statSync(marker,{bigint:true});
+  f.time(RETENTION.rowMs+1);
+  const rename=fs.renameSync;
+  let hit=0;
+  fs.renameSync=(from,to)=>{
+    rename(from,to);
+    if(typeof from==='string'&&from.endsWith('/.run-generation')) {
+      hit++;throw Error('fixture cut after marker move');
+    }
+  };
+  try { f.lent.purge(); } finally { fs.renameSync=rename; }
+  assert.equal(hit,1);
+  assert.equal(fs.existsSync(marker),false);
+  const preserved=path.join(path.dirname(dir),'.lent-cleanup-'+id,'.run-generation');
+  assert.equal(fs.statSync(preserved,{bigint:true}).ino,exact.ino);
+  await f.reopen();
+  fs.writeFileSync(path.join(dir,'untouched'),'must remain held');
+  f.lent.purge();
+  assert.equal(f.lent.row(id)?.dir,dir);
+  assert.equal(fs.readFileSync(path.join(dir,'untouched'),'utf8'),'must remain held');
+  assert.equal(fs.statSync(preserved,{bigint:true}).ino,exact.ino);
+});

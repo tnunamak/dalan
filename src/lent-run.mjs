@@ -733,25 +733,92 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     }
     return r;
   }
-  function cleanRun(r, removeDirectory) {
-    return withBoundRunDirectory(r, (fd, identity, rootFd) => {
-      const dir = `/proc/self/fd/${fd}`;
-      for (const name of fs.readdirSync(dir)) {
-        if (name !== GENERATION_MARKER && (removeDirectory || r.manifest_sha256 === null || name !== 'manifest.json'))
-          fs.rmSync(heldPath(fd, name), { recursive: true, force: true });
+  function removeRunContents(fd, r, removeDirectory) {
+    for (const name of fs.readdirSync(`/proc/self/fd/${fd}`)) {
+      if (name !== GENERATION_MARKER && (removeDirectory || r.manifest_sha256 === null || name !== 'manifest.json'))
+        fs.rmSync(heldPath(fd, name), { recursive: true, force: true });
+    }
+  }
+  function cleanRun(r) {
+    return withBoundRunDirectory(r, fd => removeRunContents(fd, r, false));
+  }
+  function expiryEntry(rootFd, id) {
+    try { return { fd: openAt(rootFd, id, { directory: true }) }; }
+    catch (error) {
+      if (!['ENOENT','ENOTDIR','ELOOP'].includes(error?.code)) throw error;
+      const entry = fs.lstatSync(heldPath(rootFd, id), { throwIfNoEntry: false });
+      if (!entry) return { disposition: 'absent' };
+      if (!entry.isDirectory()) return { disposition: 'replaced' };
+      throw error;
+    }
+  }
+  function finalizeExpiry(rootFd, linked, r, hold, holdPath) {
+    // Keep the exact marker, not reconstructed bytes, until rmdir succeeds.
+    fs.mkdirSync(holdPath, { mode: 0o700 });
+    const holdFd = openAt(rootFd, hold, { directory: true });
+    let moved = false, removed = false;
+    try {
+      fs.fsyncSync(rootFd);
+      fs.renameSync(heldPath(linked, GENERATION_MARKER), heldPath(holdFd, GENERATION_MARKER));
+      moved = true;
+      fs.fsyncSync(holdFd);
+      fs.fsyncSync(linked);
+      const finalEntry = expiryEntry(rootFd, r.id);
+      if (finalEntry.disposition) throw new Error('run changed before final cleanup');
+      try {
+        if (directoryIdentity(finalEntry.fd) !== r.manifest_dir_identity) throw new Error('run changed before final cleanup');
+        fs.rmdirSync(heldPath(rootFd, r.id));
+        removed = true;
+      } finally { fs.closeSync(finalEntry.fd); }
+      fs.fsyncSync(rootFd);
+      fs.unlinkSync(heldPath(holdFd, GENERATION_MARKER));
+      moved = false;
+    } catch (error) {
+      if (moved && !removed) {
+        // Restore the same marker through the original, held descriptor.
+        // Linking refuses to overwrite any entry at its old name.
+        fs.linkSync(heldPath(holdFd, GENERATION_MARKER), heldPath(linked, GENERATION_MARKER));
+        fs.fsyncSync(linked);
+        fs.unlinkSync(heldPath(holdFd, GENERATION_MARKER));
+        fs.fsyncSync(holdFd);
+        moved = false;
       }
-      if (removeDirectory) {
-        const linked = openAt(rootFd, r.id, { directory: true });
+      throw error;
+    } finally {
+      fs.closeSync(holdFd);
+      if (!moved) {
+        // A post-rename cut can leave a non-empty holding directory. Never
+        // remove it recursively, and do not authorize cleanup from it.
+        try { fs.rmdirSync(holdPath); fs.fsyncSync(rootFd); } catch { /* retain holding evidence */ }
+      }
+    }
+  }
+  function removeExpiredRun(r) {
+    if (!hasDirectoryIdentity(r) || !/^[a-f0-9]{16}$/.test(r.id) || r.dir !== runDir(r.id))
+      throw new Error('run directory has no exact cleanup locator');
+    const rootFd = openNoFollow(root, { directory: true });
+    const hold = `.lent-cleanup-${r.id}`, holdPath = heldPath(rootFd, hold);
+    try {
+      // Interrupted marker movement must not rebind the original pathname.
+      if (fs.lstatSync(holdPath, { throwIfNoEntry: false })) throw new Error('run cleanup finalization held');
+      const entry = expiryEntry(rootFd, r.id);
+      if (entry.disposition) return entry.disposition;
+      const { fd } = entry;
+      try {
+        if (directoryIdentity(fd) !== r.manifest_dir_identity) return 'replaced';
+        requireGeneration(fd, r.manifest_dir_generation);
+        removeRunContents(fd, r, true);
+        const current = expiryEntry(rootFd, r.id);
+        if (current.disposition) return current.disposition;
+        const linked = current.fd;
         try {
-          // The run parent is bridge-owned; only remove this same, now-empty directory.
-          if (directoryIdentity(linked) === identity) {
-            requireGeneration(linked, r.manifest_dir_generation);
-            fs.unlinkSync(heldPath(linked, GENERATION_MARKER));
-            fs.rmdirSync(heldPath(rootFd, r.id));
-          }
+          if (directoryIdentity(linked) !== r.manifest_dir_identity) return 'replaced';
+          requireGeneration(linked, r.manifest_dir_generation);
+          finalizeExpiry(rootFd, linked, r, hold, holdPath);
+          return 'removed';
         } finally { fs.closeSync(linked); }
-      }
-    });
+      } finally { fs.closeSync(fd); }
+    } finally { fs.closeSync(rootFd); }
   }
   function purge({ force = false } = {}) {
     const t = now(), purged = [];
@@ -770,7 +837,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     for (const { r, size } of measured) {
       if (r.manifest_pending !== null) continue;
       if (force || (Number.isSafeInteger(r.manifest_evidence_ms) && t - r.manifest_evidence_ms > RETENTION.logMs) || size > RETENTION.perRunBytes || total > RETENTION.totalBytes) {
-        try { cleanRun(r, false); } catch { continue; }
+        try { cleanRun(r); } catch { continue; }
         // Physical cleanup succeeded even if its receipt cannot be recorded.
         total -= size;
         try {
@@ -779,11 +846,15 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
         } catch { log({ kind:'lent_purge_mark_failed', run_id:r.id }); }
       }
     }
-    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_dir_generation,manifest_sha256 FROM lent_runs WHERE manifest_pending IS NULL AND ended_at IS NOT NULL AND COALESCE(manifest_evidence_ms, unixepoch(ended_at)*1000) < ? ORDER BY rowid").all(t - RETENTION.rowMs)) {
+    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_dir_generation,manifest_sha256 FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND manifest_pending IS NULL AND ended_at IS NOT NULL AND COALESCE(manifest_evidence_ms, unixepoch(ended_at)*1000) < ? ORDER BY rowid").all(t - RETENTION.rowMs)) {
       try {
-        // A legacy row without bound directory identity cannot authorize deletion at today's path.
-        if (hasDirectoryIdentity(r)) cleanRun(r, true);
-      } catch { /* A missing or replaced directory is not ours to purge. */ }
+        // Legacy rows expire as metadata only. An exact bound row remains a
+        // retry locator unless removed or its entry is proved absent/replaced.
+        if (hasDirectoryIdentity(r)) removeExpiredRun(r);
+      } catch {
+        log({ kind:'lent_purge_cleanup_held', run_id:r.id });
+        continue;
+      }
       try { db.prepare('DELETE FROM lent_runs WHERE id=?').run(r.id); }
       catch { log({ kind:'lent_purge_delete_failed', run_id:r.id }); }
     }
