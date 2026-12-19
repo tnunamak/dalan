@@ -409,6 +409,29 @@ export function latestBackupWitness(witnessRoot, homeId) {
   return null;
 }
 
+// Admission certifies a retained recovery point, never permission to replace
+// the live Store. Its authenticated checkpoint records the newer-work boundary.
+export function checkAdmissionSnapshot({witnessRoot,homeId,candidate,issuer,live,now,createdAt}) {
+  const witness=latestBackupWitness(witnessRoot,homeId);
+  const maximumAge=24*60*60*1000, sealedAt=Date.parse(createdAt), witnessedAt=Date.parse(witness?.at);
+  const fresh=at=>Number.isFinite(at)&&Number.isFinite(now)&&at<=now&&now-at<=maximumAge;
+  const boundary=candidate.high_water, later=live?.high_water;
+  if(!witness||!fresh(sealedAt)||!fresh(witnessedAt)||witness.issuer_generation!==issuer||
+     candidate.schema!==live?.schema||candidate.schema!==witness.schema||
+     witness.digest_version!==candidate.digest_version||witness.history_digest!==candidate.history_digest||
+     witness.fact_digest!==candidate.fact_digest||!later)
+    throw unverifiedRestore('admission_snapshot_unverified','No current-schema, recent, exact recovery point matches its recorded checkpoint.');
+  for(const table of ['assignments','claims','reports']) {
+    if(!Number.isSafeInteger(boundary?.[table])||!Number.isSafeInteger(later[table])||
+       boundary[table]!==witness.high_water?.[table]||later[table]<boundary[table])
+      throw unverifiedRestore('admission_boundary_unverified','The saved Store boundary could not be matched to the serving Store.');
+  }
+  if(boundary.newest_created_at!==witness.high_water?.newest_created_at||
+     (boundary.newest_created_at!==null&&(!later.newest_created_at||later.newest_created_at<boundary.newest_created_at)))
+    throw unverifiedRestore('admission_boundary_unverified','The saved Store boundary could not be matched to the serving Store.');
+  return witness;
+}
+
 // Decide whether `candidate` (a `historyState`) may replace the live database. `live` is the live database's state taken over the candidate's
 // `fact_shape` (historyState(file, { shape })), or null when it is gone or unreadable. Returns the checkpoint used, or throws `restore_unverified`;
 // the files are never touched here.

@@ -168,7 +168,7 @@ export function requireRecoveryReadback(data,config) {
 // A database-only package cannot carry an artifact body. In-place use is possible only
 // when each indexed immutable body still exists with the exact recorded bytes at the
 // owner Store's local workspace; anything else remains a read-only archive.
-export function verifyRecoveryArtifacts(candidate,dbFile) {
+export function verifyRecoveryArtifacts(candidate,dbFile,{admissionAt=null}={}) {
   const unavailable=()=>refuse('restore_artifact_unverified','A retained artifact body cannot be verified against the saved Store. The current Store was not changed. This copy is archive-only.');
   const dir=path.dirname(dbFile), share=path.dirname(dir), local=path.dirname(share), home=path.dirname(local);
   const knownHome=['dalan','dot-bridge'].includes(path.basename(dir))&&path.basename(share)==='share'&&path.basename(local)==='.local';
@@ -176,7 +176,22 @@ export function verifyRecoveryArtifacts(candidate,dbFile) {
   const buffer=Buffer.alloc(65536);
   try {
     if(!db.prepare("SELECT 1 FROM sqlite_master WHERE name='artifacts' AND type='table'").get())return;
-    for(const row of db.prepare('SELECT path,size,sha256,sealed FROM artifacts').iterate()) {
+    const uploads={count:0,ids:[]};
+    if(admissionAt!==null) {
+      // Unsealed upload rows promise no body. Report the snapshot's
+      // unresumable rows, but do not drop them or any files.
+      for(const row of db.prepare(`SELECT a.id,j.status,c.state,c.lease_deadline_at FROM artifacts a
+        LEFT JOIN assignments j ON j.request_id=a.request_id
+        LEFT JOIN claims c ON c.request_id=a.request_id AND c.claim_id=a.claim_id
+        WHERE a.kind='upload' AND a.sealed IS NOT 1 ORDER BY a.id`).iterate()) {
+        if(row.state==='active'&&row.status==='claimed'&&Date.parse(row.lease_deadline_at)>admissionAt)continue;
+        uploads.count++;
+        if(uploads.ids.length<50)uploads.ids.push(row.id);
+      }
+    }
+    const bodySql="SELECT path,size,sha256,sealed FROM artifacts"+
+      (admissionAt===null?"":" WHERE NOT (kind='upload' AND sealed IS NOT 1)");
+    for(const row of db.prepare(bodySql).iterate()) {
       if(!knownHome||row.sealed!==1||!Number.isSafeInteger(row.size)||row.size<0||!/^[0-9a-f]{64}$/.test(row.sha256??'')||typeof row.path!=='string')throw unavailable();
       const root=path.dirname(row.path), roots=['dalan','dot-bridge'].map(name=>path.join(home,'.tmp',name,'artifacts'));
       if(!roots.includes(root)||fs.realpathSync(root)!==root)throw unavailable();
@@ -195,5 +210,6 @@ export function verifyRecoveryArtifacts(candidate,dbFile) {
         if(after.ctimeNs!==stat.ctimeNs||after.mtimeNs!==stat.mtimeNs||at.ino!==stat.ino||at.dev!==stat.dev||h.digest('hex')!==row.sha256)throw unavailable();
       } finally { fs.closeSync(fd); }
     }
+    return uploads;
   } catch { throw unavailable(); } finally { db.close(); }
 }

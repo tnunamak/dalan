@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { backupDatabase, listCopies, restoreDatabase } from './db-backup.mjs';
-import { historyState, homeIdOf, latestWitness } from './restore-witness.mjs';
+import { homeIdOf, latestBackupWitness } from './restore-witness.mjs';
 import { readOwnerKey, readSealedHeader, snapshotKey } from './upgrade-snapshot.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { stampOf } from './pre-migration-backup.mjs';
@@ -57,15 +57,16 @@ export function createAcceptedRecoveryReplay() {
 // current Store history and newest authenticated witness before admission opens.
 export function recoveryPointState({dbFile,configRoot,witnessRoot},file,version) {
   const file_id=fileIdentity(file);
-  const live=historyState(dbFile);
+  // Mutable live facts do not form the retained snapshot identity.
   const key=snapshotKey(readOwnerKey(dbFile));
   let config;
   try {
     config=(version===2?legacyRecoveryConfigGeneration:recoveryConfigGeneration)(configRoot,key);
   } finally { key.fill(0); }
   if(!config)throw new Error(RECOVERY_POINT_REQUIRED);
-  const witness=latestWitness(witnessRoot,homeIdOf(dbFile));
-  return {file_id,history:live.history_digest,facts:live.fact_digest,config,witness:witness.witness_generation};
+  const witness=latestBackupWitness(witnessRoot,homeIdOf(dbFile));
+  if(!witness)throw new Error(RECOVERY_POINT_REQUIRED);
+  return {file_id,config,witness:witness.witness_generation};
 }
 
 // A hold the operator can clear by hand must say which path to fix and how;
@@ -112,11 +113,11 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       const version=readSealedHeader(file)?.header.config_manifest_version;
       if(version!==2&&version!==3)return null;
       const before=recoveryPointState(options,file,version);
-      const plan=preview(dbFile,file,{configRoot,witnessRoot,supported,verifyStaged:true,scratchDirectory:scratch});
+      const plan=preview(dbFile,file,{configRoot,witnessRoot,supported,verifyAdmissionSnapshot:true,scratchDirectory:scratch});
       if(!plan.witness.ok||plan.witness.generation!==before.witness)return null;
       const after=recoveryPointState(options,file,version);
       if(!equal(before,after))throw new Error(RECOVERY_POINT_REQUIRED);
-      return {file,version,state:after};
+      return {file,version,state:after,abandoned_uploads:plan.witness.abandoned_uploads};
     };
     const contentHash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
     const publish=(candidate,proof)=>{
@@ -219,9 +220,20 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
   }
 }
 
-function isolatedCheck(options) {
-  return new Promise((resolve,reject)=>execFile(process.execPath,[fileURLToPath(import.meta.url),JSON.stringify(options)],
-    {timeout:120_000,killSignal:'SIGKILL',maxBuffer:16_384},(error,stdout,stderr)=>{
+// The child can inspect existing copies, build a new point, rehearse it and
+// recheck the published copy. Keep a floor for small Stores and a hard bound
+// for a wedged child; count WAL bytes in the input sizing.
+function recoveryCheckTimeout(dbFile) {
+  const bytes=recoveryDiskEstimate(dbFile);
+  if(bytes===null)return 120_000;
+  const gib=bytes/(2*1024**3);
+  return Math.min(1_800_000,120_000+Math.ceil(gib*180_000));
+}
+
+export function runIsolatedRecoveryCheck(options,launch=execFile) {
+  const timeout=recoveryCheckTimeout(options.dbFile);
+  return new Promise((resolve,reject)=>launch(process.execPath,[fileURLToPath(import.meta.url),JSON.stringify(options)],
+    {timeout,killSignal:'SIGKILL',maxBuffer:16_384},(error,stdout,stderr)=>{
       if(error){
         const detail=typeof stderr==='string'?stderr.trim().slice(0,1024):'';
         return reject(detail?operatorError(detail):new Error(RECOVERY_POINT_REQUIRED));
@@ -234,7 +246,7 @@ export function confirmServiceRecoveryPoint(options,proof) {
   return equal(proof.state,recoveryPointState(options,proof.file,proof.version));
 }
 
-export function createRecoveryPointGate(options,{required,canCheck,check=isolatedCheck,
+export function createRecoveryPointGate(options,{required,canCheck,check=runIsolatedRecoveryCheck,
   confirm=proof=>confirmServiceRecoveryPoint(options,proof),
   schedule=(fn,ms)=>setTimeout(fn,ms).unref(),onState=()=>{},
 }={}) {
@@ -258,7 +270,8 @@ export function createRecoveryPointGate(options,{required,canCheck,check=isolate
     if(!canCheck()){retry(250);return null;}
     flight=Promise.resolve().then(()=>check(options)).then(proof=>{
       if(!canCheck()||!confirm(proof))throw new Error(RECOVERY_POINT_REQUIRED);
-      set({state:'verified',witness_generation:proof.state.witness,backup:path.basename(proof.file)});
+      set({state:'verified',witness_generation:proof.state.witness,backup:path.basename(proof.file),
+        ...(proof.abandoned_uploads?{abandoned_uploads:proof.abandoned_uploads}:{})});
     }).catch(error=>{
       operatorDetail=typeof error?.operatorDetail==='string'?error.operatorDetail:null;
       const delay=Math.min(900_000,15_000*2**Math.min(failures++,6));
