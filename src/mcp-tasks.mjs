@@ -160,17 +160,20 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
       if (method === 'tasks/get') {
         // A native task response may be lost, even when a terminal report was ready.
         // Only an explicit owner result read records receipt or applies acceptance policy.
-        const row = matchedRead(await readJob(requestId,{peek:true}),requestId);
-        if(row.status==='checking'||row.w2_return?.state==='verification_pending')
-          return {...complete,...describeJob({...row,status:'checking',report:null},params.taskId),
-            statusMessage:`Work ${requestId}: result checks are still settling. No result was returned.`};
-        const questions = terminal(row) ? [] : await questionsFor(row);
-        if(row.claim&&!terminal(row)) {
-          // Asking for questions is a separate read. Do not serve its earlier
-          // snapshot when the owner capability or the exact claim has since changed.
+        // Asking for questions is a separate read. Do not serve its earlier snapshot when the exact claim has since
+        // changed: read the task again. A run that parks its own question ends its claim a moment later, so one
+        // re-read is expected; work that keeps changing across several reads is refused.
+        let row, questions;
+        for (let attempt = 0; ; attempt++) {
+          row = matchedRead(await readJob(requestId,{peek:true}),requestId);
+          if(row.status==='checking'||row.w2_return?.state==='verification_pending')
+            return {...complete,...describeJob({...row,status:'checking',report:null},params.taskId),
+              statusMessage:`Work ${requestId}: result checks are still settling. No result was returned.`};
+          questions = terminal(row) ? [] : await questionsFor(row);
+          if(!row.claim||terminal(row)) break;
           const current=checkRead(await readJob(requestId,{peek:true}));
-          if(current.status!==row.status||current.claim?.claim_id!==row.claim.claim_id||current.claim?.epoch!==row.claim.epoch)
-            throw new TaskError(-32000,'Work changed while checking questions. Read the task again.');
+          if(current.status===row.status&&current.claim?.claim_id===row.claim.claim_id&&current.claim?.epoch===row.claim.epoch) break;
+          if(attempt>=2) throw new TaskError(-32000,'Work changed while checking questions. Read the task again.');
         }
         const task = { ...complete, ...describeJob(row, params.taskId, questions.map(question => question.asked_at)) };
         if (task.status === 'completed') {
