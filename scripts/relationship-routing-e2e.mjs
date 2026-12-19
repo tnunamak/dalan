@@ -48,6 +48,12 @@ try {
   assert.equal(a.q('SELECT count(*) n FROM assignments WHERE request_id=?',initial.assignment.request_id)[0].n,0,'the ended requester\'s order is never granted');
   const legacyClaim=await a.mcp('W1','claim',{request_id:legacy.assignment.request_id,claimant:'W1',acquisition_id:'legacy-after-end'});assert(legacyClaim.value,JSON.stringify(legacyClaim));
   assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',legacy.assignment.request_id)[0].relationship_id,null);
+  // The ended relationship only closes the order to the worker it bound; the same order is still open to the other worker, and
+  // fair claim order serves it before the younger candidate. The worker with the live relationship takes it first.
+  const initialOptions=JSON.parse(a.q('SELECT options FROM policy_work_orders WHERE request_id=?',initial.assignment.request_id)[0].options);
+  const olderClaim=await a.mcp('W2','claim',{request_id:initial.assignment.request_id,claimant:'W2',acquisition_id:'older-live'});
+  assert(olderClaim.value,JSON.stringify(olderClaim));
+  assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',initial.assignment.request_id)[0].relationship_id,initialOptions.relationships.beta);
   const liveClaim=await a.mcp('W2','claim',{request_id:mixed.assignment.request_id,claimant:'W2',acquisition_id:'live-candidate'});
   assert(liveClaim.value,JSON.stringify(liveClaim));
   assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',mixed.assignment.request_id)[0].relationship_id,mixedOptions.relationships.beta);
