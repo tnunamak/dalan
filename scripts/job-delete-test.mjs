@@ -12,6 +12,28 @@ import { buildInbox } from '../src/inbox.mjs';
 import * as journal from '../src/w2-return-journal.mjs';
 import { harness } from './fault-cancel-finish-e2e.mjs';
 
+import { unlinkTombstonedFiles } from '../src/job-delete.mjs';
+
+// Inert namespace and database: prove retry bookkeeping without deleting a file.
+{
+  const fixtureFile='/fixture/artifacts/entry', artifactId='fixture_artifact';
+  for(const code of ['EIO','ENOENT']){
+    let pending=true,unlinked=false;
+    const db={prepare(sql){
+      if(sql.startsWith('SELECT'))return {all:()=>pending?[{artifact_id:artifactId,path:fixtureFile}]:[]};
+      return {run:(id,file)=>{assert.equal(id,artifactId);if(file!==undefined)assert.equal(file,fixtureFile);pending=false;return {changes:1};}};
+    }};
+    const rm=(file,options)=>{assert.equal(file,fixtureFile);assert.equal(options.force,true);unlinked=true;};
+    const failed=unlinkTombstonedFiles(db,{rm,sync:()=>{throw Object.assign(Error('fixture sync failure'),{code});}});
+    assert.equal(unlinked,true);
+    assert.equal(pending,true,'unconfirmed removal must keep its retry record');
+    assert.deepEqual(failed,{removed:0,failed:[{path:fixtureFile,code}],refused:[]});
+    const replay=unlinkTombstonedFiles(db,{rm,sync:dir=>assert.equal(dir,'/fixture/artifacts')});
+    assert.deepEqual(replay,{removed:1,failed:[],refused:[]});
+    assert.equal(pending,false);
+  }
+}
+
 const h = await harness('job-delete', {isolatedServiceHome:true,cleanEnvironment:true});
 let passed = false;
 try {
