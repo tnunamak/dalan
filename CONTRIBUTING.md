@@ -34,3 +34,21 @@ Add reviewed pull requests to the merge queue. GitHub runs the required checks o
 Do not include secrets or real hosts in fixtures, logs, issues, or pull requests. Use example.com and RFC 5737 documentation addresses such as 192.0.2.1, 198.51.100.1, and 203.0.113.1.
 
 Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md), not in a public issue.
+
+### Preparing a release in GitHub
+
+Run **Release** on `main` with a stable version (no `v`) and the full release
+candidate commit SHA. The workflow prepares one release branch and opens one PR.
+Review its changelog and complete the release crosswalk and evidence from real
+observations. Merge the PR yourself, then run **Release** again with the same
+inputs. That run checks the merged release and tags its exact merge commit.
+The existing **Publish** workflow tests and publishes the tag; a tag does not
+by itself mean npm publication succeeded. It is safe to resume after an
+interruption: check the workflow summary for the PR, merge commit, and tag.
+
+For one-time setup, install a dedicated GitHub App on this repository with
+Contents and Pull requests write permissions. Set `RELEASE_APP_ID` and
+`RELEASE_APP_PRIVATE_KEY` in the protected `release` Actions environment.
+Keep normal main-branch review protections and don't give the App a bypass.
+The App token is necessary because a tag pushed with `GITHUB_TOKEN` would not
+start the existing Publish workflow.
