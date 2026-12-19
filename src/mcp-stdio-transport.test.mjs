@@ -12,6 +12,24 @@ import {test} from 'node:test';
 import {TOOLS,cliError,handleFrame} from './mcp-stdio.mjs';
 import {adminRequestContext,requesterTransportFields} from './requester-advice.mjs';
 
+test('transport sessions distinguish verified issuer and available connection generation without guessing either',async()=>{
+  const {migrateTransportSessions,issueTransportSession,observeTransportSession}=await import('./transport-sessions.mjs');
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec('CREATE TABLE claims(request_id TEXT)');
+    migrateTransportSessions(db);
+    const scoped={worker:'fixture',subject:'subject',issuer:'fixture-provider',connection_id:'fixture-current'};
+    const id=issueTransportSession(db,scoped);
+    assert.equal(observeTransportSession(db,id,scoped)?.session_id,id);
+    assert.equal(observeTransportSession(db,id,{...scoped,connection_id:'fixture-replacement'}),null);
+    assert.equal(observeTransportSession(db,id,{...scoped,issuer:'fixture-other-provider'}),null);
+    const {connection_id,...unbound}=scoped;
+    assert.equal(observeTransportSession(db,id,unbound),null);
+    const legacy=issueTransportSession(db,unbound);
+    assert.equal(observeTransportSession(db,legacy,unbound)?.session_id,legacy);
+  } finally {db.close();}
+});
+
 function startWait(t,{seconds=1,signal}={}) {
   const child = new EventEmitter();
   child.stdin = new EventEmitter();

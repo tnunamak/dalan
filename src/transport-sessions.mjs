@@ -28,18 +28,22 @@ export function assertCurrentTransportSession(db) {
 export function migrateTransportSessions(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS transport_sessions(
     session_id TEXT PRIMARY KEY, worker TEXT NOT NULL, subject TEXT NOT NULL, connection_id TEXT,
-    issued_at TEXT NOT NULL, ended_at TEXT)`);
+    issued_at TEXT NOT NULL, ended_at TEXT, issuer TEXT)`);
+  if(!db.prepare("SELECT 1 FROM pragma_table_info('transport_sessions') WHERE name='issuer'").get())
+    db.exec('ALTER TABLE transport_sessions ADD COLUMN issuer TEXT');
   if(!db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='transport_session_id'").get())
     db.exec('ALTER TABLE claims ADD COLUMN transport_session_id TEXT');
 }
 
-const binding=principal=>[principal.worker??'dot',principal.subject??'local-principal',principal.builtin?(principal.connection_id??''):null];
+const nonblank=value=>typeof value==='string'&&value.length>0?value:null;
+const binding=principal=>[principal.worker??'dot',principal.subject??'local-principal',
+  nonblank(principal.connection_id)??(principal.builtin?'':null),nonblank(principal.issuer)];
 
 export function issueTransportSession(db,principal,now=new Date()) {
   const id=randomBytes(24).toString('base64url'),at=now.toISOString();
   const cutoff=new Date(now.getTime()-TRANSPORT_SESSION_RETENTION_MS).toISOString();
   db.prepare('DELETE FROM transport_sessions WHERE issued_at<? AND session_id NOT IN (SELECT transport_session_id FROM claims WHERE transport_session_id IS NOT NULL)').run(cutoff);
-  db.prepare('INSERT INTO transport_sessions(session_id,worker,subject,connection_id,issued_at) VALUES(?,?,?,?,?)').run(id,...binding(principal),at);
+  db.prepare('INSERT INTO transport_sessions(session_id,worker,subject,connection_id,issuer,issued_at) VALUES(?,?,?,?,?,?)').run(id,...binding(principal),at);
   return id;
 }
 
@@ -47,9 +51,9 @@ export function issueTransportSession(db,principal,now=new Date()) {
 // issued to someone else. Callers serve null exactly like a request without the header.
 export function observeTransportSession(db,header,principal) {
   if(typeof header!=='string'||!header) return null;
-  const [worker,subject,connectionId]=binding(principal);
-  return db.prepare('SELECT session_id,ended_at FROM transport_sessions WHERE session_id=? AND worker=? AND subject=? AND connection_id IS ?')
-    .get(header,worker,subject,connectionId)??null;
+  const [worker,subject,connectionId,issuer]=binding(principal);
+  return db.prepare('SELECT session_id,ended_at FROM transport_sessions WHERE session_id=? AND worker=? AND subject=? AND connection_id IS ? AND issuer IS ?')
+    .get(header,worker,subject,connectionId,issuer)??null;
 }
 
 // A client DELETE ends its session. Claims granted on it are not touched: their work stays as it is.
