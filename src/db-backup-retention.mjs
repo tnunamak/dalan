@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {backupDatabase} from './db-backup.mjs';
-import {readSealedHeader} from './upgrade-snapshot.mjs';
+import {verifySealedFile,readOwnerKey,snapshotKey} from './upgrade-snapshot.mjs';
 import {homeIdOf,witnessedBackupCopies} from './restore-witness.mjs';
 import {acquirePrivateLock} from './service-update-lock.mjs';
 import {validBackupMigration} from './service-update-gate.mjs';
@@ -17,12 +17,15 @@ const ownRegular=st=>st?.isFile()&&st.nlink===1&&(st.mode&0o777)===0o600&&
 const fileMatch=/^\.(backup|update-backup|update-pre-v([0-9]+))-(\d{8}T\d{6}Z)(?:-([1-9][0-9]*))?(?:-u([a-f0-9]{32}))?\.bak$/;
 const safeStamp=created=>typeof created==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(created)
   ?created.replace(/[-:]/g,'').replace(/\.\d+Z$/,'Z'):null;
-function ownCopy(file,match,proof) {
+function ownCopy(file,match,proof,key) {
   const stat=fs.lstatSync(file,{throwIfNoEntry:false});
   if(!ownRegular(stat)||!proof)return null;
-  const sealed=readSealedHeader(file,{noFollow:true});
-  if(!sealed||stat.size<=sealed.offset+20)return null;
-  const {header}=sealed,pre=match[1].startsWith('update-pre-');
+  let header;
+  try {header=verifySealedFile(file,key);} catch {return null;}
+  const after=fs.lstatSync(file,{throwIfNoEntry:false});
+  if(!ownRegular(after)||after.dev!==stat.dev||after.ino!==stat.ino||after.size!==stat.size||
+      after.ctimeMs!==stat.ctimeMs||after.mtimeMs!==stat.mtimeMs)return null;
+  const pre=match[1].startsWith('update-pre-');
   if(header?.v!==1||!Number.isSafeInteger(header.schema)||header.schema<1||
       header.schema!==proof.schema||header.history_digest!==proof.history_digest||
       !/^[a-f0-9]{64}$/.test(header.history_digest)||safeStamp(header.created_at)!==match[3]||
@@ -31,7 +34,7 @@ function ownCopy(file,match,proof) {
       (match[1]==='backup'?header.managed_manual!==true:header.managed_update!==true))return null;
   return stat;
 }
-function inventory(dbFile,witnessRoot,kinds) {
+function inventory(dbFile,witnessRoot,kinds,key) {
   const dir=path.dirname(dbFile),base=path.basename(dbFile), before=fs.lstatSync(dir);
   if(!before.isDirectory()||before.isSymbolicLink()||(before.mode&0o022)!==0||
     (typeof process.getuid==='function'&&before.uid!==process.getuid()))
@@ -43,7 +46,7 @@ function inventory(dbFile,witnessRoot,kinds) {
     if(!match)continue;
     const kind=match[1].startsWith('update-pre-')?'update-pre':match[1];
     if(!kinds.includes(kind))continue;
-    const file=path.join(dir,name),proof=witnesses.get(name),stat=ownCopy(file,match,proof);
+    const file=path.join(dir,name),proof=witnesses.get(name),stat=ownCopy(file,match,proof,key);
     if(stat)copies.push({file,match,stat,proof,kind});
     else if(ownRegular(fs.lstatSync(file,{throwIfNoEntry:false})))
       refusals.push({code:'managed_backup_provenance_unavailable',path:file});
@@ -54,10 +57,10 @@ function inventory(dbFile,witnessRoot,kinds) {
 const disclose=(result,refusals)=>refusals.length?{...result,refusals,warnings:[...(result.warnings??[]),
   'Some matching backup files were not rotated because their ownership and history could not be verified. They were kept.']}:result;
 const none=()=>({deleted:[],bytes_freed:0});
-function prune(copies) {
+function prune(copies,key) {
   const result=none(),warnings=[];
   for(const copy of copies)try{
-    const current=ownCopy(copy.file,copy.match,copy.proof);
+    const current=ownCopy(copy.file,copy.match,copy.proof,key);
     if(!current||current.dev!==copy.stat.dev||current.ino!==copy.stat.ino||current.size!==copy.stat.size||
       current.ctimeMs!==copy.stat.ctimeMs||current.mtimeMs!==copy.stat.mtimeMs)continue;
     fs.unlinkSync(copy.file);
@@ -75,13 +78,15 @@ export function makeManagedBackup(dbFile,{out,witnessRoot,configRoot,managedHome
   try{
     const copy=backupDatabase(dbFile,{out,witnessRoot,configRoot,managedHome});
     if(out)return {...copy,backup_retention:none()};
+    let key;
     try{
-      const {copies,refusals}=inventory(dbFile,witnessRoot,['backup']);
+      key=snapshotKey(readOwnerKey(dbFile));
+      const {copies,refusals}=inventory(dbFile,witnessRoot,['backup'],key);
       const fresh=copies.find(row=>row.file===copy.path&&row.proof.witness_generation===copy.witness_generation);
       if(!fresh)throw new Error('the new copy was not verified for retention');
       const others=copies.filter(row=>row!==fresh);
-      return {...copy,backup_retention:disclose(prune(others.slice(limit-1)),refusals)};
-    }catch(error){return {...copy,backup_retention:{...none(),warnings:['Retention skipped: '+error.message]}};}
+      return {...copy,backup_retention:disclose(prune(others.slice(limit-1),key),refusals)};
+    }catch(error){return {...copy,backup_retention:{...none(),warnings:['Retention skipped: '+error.message]}};}finally{key?.fill(0);}
   }finally{release();}
 }
 
@@ -96,19 +101,21 @@ export function retainVerifiedUpdateBackup(dbFile,{commit,migration,witnessRoot,
   if(!info)return null;
   if(!info.isFile()||info.isSymbolicLink())throw new Error('The live database path is not a regular file');
   const release=lock(dbFile);
+  let key;
   try{
+    key=snapshotKey(readOwnerKey(dbFile));
     const matchingPre=copies=>copies.filter(row=>row.kind==='update-pre'&&
       row.match[5]===migration.update_id&&Number(row.match[2])===migration.schema_from);
     const kinds=['update-backup','update-pre'];
     const migrated=migration.schema_to>migration.schema_from;
-    if(migrated&&matchingPre(inventory(dbFile,witnessRoot,kinds).copies).length!==1)throw missingPre();
+    if(migrated&&matchingPre(inventory(dbFile,witnessRoot,kinds,key).copies).length!==1)throw missingPre();
     const copy=backupDatabase(dbFile,{witnessRoot,configRoot,managedUpdate:true});
-    const {copies,refusals}=inventory(dbFile,witnessRoot,kinds);
+    const {copies,refusals}=inventory(dbFile,witnessRoot,kinds,key);
     const fresh=copies.find(row=>row.kind==='update-backup'&&row.file===copy.path&&row.proof.witness_generation===copy.witness_generation);
     if(!fresh||fresh.proof.schema!==migration.schema_to)throw new Error('The new post-update copy was not verified; older copies were left alone');
     const pre=migrated?matchingPre(copies):[];
     if(migrated&&pre.length!==1)throw missingPre();
     return {kept:[copy.path,...pre.map(row=>row.file)],
-      ...disclose(prune(copies.filter(row=>row!==fresh&&!pre.includes(row))),refusals)};
-  }finally{release();}
+      ...disclose(prune(copies.filter(row=>row!==fresh&&!pre.includes(row)),key),refusals)};
+  }finally{key?.fill(0);release();}
 }

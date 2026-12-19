@@ -83,17 +83,19 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw fail('restore_config_unverified','Owner configuration changed during backup; no backup was published.');
     try { sealFile(scratch, dest, key, { kind: 'backup', ...(managedUpdate?{managed_update:true}:!out?{managed_manual:true}:{}), backup_scope:'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
     catch (error) {
-      // sealFile creates `dest` exclusively: EEXIST means another file (another backup made at the same moment) took the name, and it is not ours to remove.
-      if (error.code !== 'EEXIST') { try { fs.unlinkSync(dest); } catch { /* nothing was created */ } }
-      throw fail('backup_failed', `could not write the encrypted copy to ${dest}: ${error.message}. Check that the folder is writable and has free space.`);
+      // The snapshot writer owns its temporary name; the destination could
+      // predate this attempt or have landed with unconfirmed publication.
+      throw fail(error.code==='snapshot_publication_unconfirmed'?error.code:'backup_failed',
+        `could not write the encrypted copy to ${dest}: ${error.message}. Check that the folder is writable and has free space.`);
     }
   } finally {
     if (scratchMade) discardScratch(scratch);
   }
-  // A copy with no checkpoint could never be restored, so a checkpoint that cannot be recorded removes the copy.
+  // Only a completely written, authenticated and namespace-synced copy
+  // reaches this step. A witness exception is not proof it never linked.
   let witness;
   try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile, { adopt: true }), homeIdOf(dbFile), { kind: 'backup', state, issuer, copy: path.basename(dest) }); }
-  catch (error) { try { fs.unlinkSync(dest); } catch { /* ignore */ } throw fail(error.code ?? 'backup_failed', `${error.message} The copy at ${dest} was removed.`); }
+  catch(error) {throw fail(error.code??'backup_failed',`${error.message} The copy at ${dest} was kept; verify its checkpoint before relying on it.`);}
   return { path: dest, size: fs.statSync(dest).size, schema: info.schema, encrypted: true, witness_generation: witness.witness_generation };
 }
 
