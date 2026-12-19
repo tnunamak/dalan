@@ -89,3 +89,41 @@ test('interrupted nonordinary rows leave the retry queue and remain exact-attemp
   assert.equal(store.reconciled(item.id,'delivered','exact acknowledgment',fence),true);
   assert.equal(db.prepare('SELECT state FROM notifications WHERE id=?').get(item.id).state,'delivered');
 });
+
+test('webhook HTTP response does not establish negative acceptance for nonordinary sends', async () => {
+  // Load only the drain function. All collaborators are closed fakes.
+  const source=fs.readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
+  const drainSource=source.slice(source.indexOf('async function drain() {'),source.indexOf('// W4: one deadline-drain round'));
+  for(const ordinary of [false,true]) for(const status of [204,401,410,413,429,503]) for(const traceFails of [false,true]) {
+    const item={id:'fixture-event',kind:'event',body:'fixture bytes'};
+    const row={id:'fixture-subscription'};
+    let attempts=0,posts=0,records=0,trace=null,state='pending';
+    const store={
+      paused:()=>false,reannounceQueued:()=>{}, due:()=>['pending','failed'].includes(state)?[item]:[],
+      startAttempt:()=>{attempts++;return {attempt_id:'fixture-attempt'};},
+      db:{prepare:()=>({get:()=>row})},subscriptionActive:()=>true,mayAct:()=>true,
+      subscriptionSecret:()=>null,eventResult:()=>{},
+      finishAttempt:(id,attempt,next)=>{assert.equal(id,item.id);assert.equal(attempt,'fixture-attempt');state=next;},
+    };
+    const dependencies={
+      delivering:false,quiescing:()=>false,store,redeliveryLimits:{},crashAt:()=>false,
+      httpsIpLiteral:()=>false,workerWakeBodyRefusal:()=>false,webhookAckBinding:()=>null,
+      callbackEnvironment:()=>null,ackLedger:{key:()=>null,record:()=>{records++;}},
+      observeWebhookAcceptance:()=>'send',ordinaryWebhookWake:()=>ordinary,
+      sendWebhook:async()=>{posts++;return {status};},phaseTrace:{wake:entry=>{
+        trace=entry.state;if(traceFails) throw Error('fixture trace unavailable');
+      }},
+      WEBHOOK_TRANSPORT_UNSUPPORTED:transport.WEBHOOK_TRANSPORT_UNSUPPORTED,
+      webhookFailureState:transport.webhookFailureState,log:()=>{},
+    };
+    const keys=Object.keys(dependencies);
+    const drain=new Function(...keys,`${drainSource}\nreturn drain;`)(...Object.values(dependencies));
+    await drain();
+    const expected=status===204?'delivered':!ordinary||traceFails&&ordinary?'uncertain'
+      :status===410||status===413?'suppressed':'failed';
+    assert.equal(state,expected,`HTTP ${status} ordinary=${ordinary} traceFails=${traceFails}`);
+    assert.equal(trace,status===204?'delivered':ordinary?'failed':'uncertain');
+    assert.equal(records,status===204?1:0);
+    if(state==='uncertain') {await drain();assert.equal(posts,1);assert.equal(attempts,1);}
+  }
+});

@@ -24,10 +24,8 @@ function recoveryDiskEstimate(dbFile) {
   } catch { return null; }
 }
 
-const fileIdentity = file => {
-  const {dev,ino,size,ctimeNs,mtimeNs} = fs.statSync(file,{bigint:true});
-  return [dev,ino,size,ctimeNs,mtimeNs].map(String).join(':');
-};
+const recoveryFileIdentity=({dev,ino,size,ctimeNs,mtimeNs})=>[dev,ino,size,ctimeNs,mtimeNs].map(String).join(':');
+const fileIdentity=file=>recoveryFileIdentity(fs.statSync(file,{bigint:true}));
 const equal = (a,b) => JSON.stringify(a)===JSON.stringify(b);
 
 // A recovery hold blocks new intent. These process-local permits only continue
@@ -95,6 +93,44 @@ const syncDirectory=directory=>{
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 };
 
+function certifyPublishedRecoveryCopy(file,parent,certify,expected=null,io=fs) {
+  const sameNode=(a,b)=>a.dev===b.dev&&a.ino===b.ino;
+  const held=()=>operatorError(`The retained backup ${file} was kept unchanged, but its exact published name could not be synced and verified. New work remains on hold until its custody or an independent recovery point is confirmed.`);
+  let directory,copy,readbackError;
+  try {
+    try {
+      if(path.dirname(file)!==parent)throw held();
+      directory=io.openSync(parent,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_DIRECTORY);
+      const namespace=io.fstatSync(directory,{bigint:true});
+      if(!namespace.isDirectory()||!sameNode(namespace,io.lstatSync(parent,{bigint:true})))throw held();
+      copy=io.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+      const version=io.fstatSync(copy,{bigint:true});
+      const fileId=recoveryFileIdentity(version);
+      const stillExact=()=> {
+        const named=io.lstatSync(file,{bigint:true}),pathParent=io.lstatSync(parent,{bigint:true});
+        return pathParent.isDirectory()&&sameNode(namespace,pathParent)&&named.isFile()&&
+          recoveryFileIdentity(named)===fileId&&recoveryFileIdentity(io.fstatSync(copy,{bigint:true}))===fileId;
+      };
+      if(!version.isFile()||expected&&!sameNode(version,expected)||!stillExact())throw held();
+      // File visibility, a valid header and a witness aren't a success receipt
+      // for this directory entry: a previous fsync after link may have failed.
+      io.fsyncSync(directory);
+      if(!stillExact())throw held();
+      let proof;
+      try {proof=certify(file);} catch(error) {readbackError=error;throw error;}
+      if(!proof)return null;
+      if(proof.state.file_id!==fileId||!stillExact())throw held();
+      return proof;
+    } finally {
+      try {if(copy!==undefined)io.closeSync(copy);}
+      finally {if(directory!==undefined)io.closeSync(directory);}
+    }
+  } catch(error) {
+    if(error===readbackError||error?.operatorDetail)throw error;
+    throw held();
+  }
+}
+
 export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,preview=restoreDatabase}={}) {
   const {dbFile,configRoot,witnessRoot,supported}=options;
   const parent=path.dirname(dbFile), root=path.join(parent,'.service-recovery-work');
@@ -125,6 +161,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       const file=path.join(parent,path.basename(candidate));
       const stagedBefore=fs.lstatSync(candidate,{bigint:true});
       const sameInode=(a,b)=>a.dev===b.dev&&a.ino===b.ino;
+      let linked=stagedBefore;
       try {fs.linkSync(candidate,file);}
       catch(error) {
         if(error.code!=='EEXIST')throw operatorError(`Publication of ${file} was not confirmed. The staged copy ${candidate} was kept unchanged; verify exact custody before retrying.`);
@@ -132,12 +169,12 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         if(!existing.isFile()||existing.isSymbolicLink()||existing.size!==stagedBefore.size||
             !sameInode(existing,stagedBefore)&&contentHash(file)!==contentHash(candidate))
           throw operatorError(`The staged copy ${candidate} was kept; its exact publication name is occupied by a different copy. New work stays on hold until an independently qualifying recovery point is available.`);
+        linked=existing;
       }
-      syncDirectory(parent);
-      const linked=fs.lstatSync(file,{bigint:true});
-      // Recheck the published name, rather than reusing proof for staging.
+      // Recheck the exact synced published name rather than using staging proof.
       let finalProof=null,recheckError=null;
-      try { finalProof=certify(file); } catch(error) { recheckError=error; }
+      try {finalProof=certifyPublishedRecoveryCopy(file,parent,certify,linked);}
+      catch(error) {if(error?.operatorDetail)throw error;recheckError=error;}
       if(!finalProof||finalProof.version!==proof.version){
         // Keep the published copy: it certified in staging and deleting a
         // sealed backup on a state-movement race could lose the only point.
@@ -158,7 +195,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         // Dropping the redundant link changes inode metadata; the prior
         // certificate cannot be the proof returned to the service gate.
         let settled;
-        try {settled=certify(file);} catch { /* keep the durable published name */ }
+        try {settled=certifyPublishedRecoveryCopy(file,parent,certify,linked);} catch { /* keep the durable published name */ }
         if(!settled||settled.version!==proof.version)
           throw operatorError(`The exact published copy ${file} was kept. Its post-cleanup readback is unconfirmed; new work remains on hold.`);
         return settled;
@@ -188,7 +225,8 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     }
     for(const copy of listCopies(dbFile,supported)) {
       if(!copy.openable||!copy.encrypted)continue;
-      try {const proof=certify(copy.path);if(proof)return proof;} catch { /* leave all retained copies untouched */ }
+      try {const proof=certifyPublishedRecoveryCopy(copy.path,parent,certify);if(proof)return proof;}
+      catch(error) {if(!stagedHold||(!stagedHold.operatorDetail&&error?.operatorDetail))stagedHold=error;}
     }
     if(stagedHold?.operatorDetail)throw stagedHold;
     if(names.length)throw operatorError(`The staged copy ${path.join(staged,names[0])} was kept unchanged. Provide an independently qualifying retained recovery point or confirm exact custody before retrying. New work remains on hold.`);

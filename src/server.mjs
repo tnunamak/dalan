@@ -4812,21 +4812,31 @@ async function drain() {
                   }
                 }catch {}
               }
+              // Nonordinary receivers supply no trusted negative acceptance proof on HTTP error.
+              // Keep that send out of the retry queue even if local accounting subsequently fails.
+              const positive=response.status>=200&&response.status<300;
+              if(!positive&&!ordinaryWebhookWake(item,sub)) {
+                state='uncertain'; reason=`webhook acceptance unconfirmed (HTTP ${response.status})`;
+              }
               phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs,status:response.status,pickup,
-                state:response.status>=200&&response.status<300?'delivered':'failed'});
+                state:positive?'delivered':state==='uncertain'?'uncertain':'failed'});
               store.eventResult(sub.id,response.status);
-              state=response.status>=200&&response.status<300?'delivered':response.status===410||response.status===413?'suppressed':'failed';
-              reason=state==='delivered'?'':`HTTP ${response.status}`;
+              if(state!=='uncertain') {
+                state=positive?'delivered':response.status===410||response.status===413?'suppressed':'failed';
+                reason=state==='delivered'?'':`HTTP ${response.status}`;
+              }
               if(item.message_id) log({kind:'message_event',message_id:item.message_id,event_id:item.id,state,http_status:response.status});
             }
           }
         }
       } catch(e) {
         const unsupported=e.code===WEBHOOK_TRANSPORT_UNSUPPORTED;
-        reason=unsupported?`unsupported: ${e.message}; inbox only`:e.message;
-        const subscription=store.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(item.subscription_id);
-        const ordinary=ordinaryWebhookWake(item,subscription);
-        state=webhookFailureState(e,{ordinary,positiveAckObserved,ackDurablyRecorded});
+        if(state!=='uncertain') {
+          reason=unsupported?`unsupported: ${e.message}; inbox only`:e.message;
+          const subscription=store.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(item.subscription_id);
+          const ordinary=ordinaryWebhookWake(item,subscription);
+          state=webhookFailureState(e,{ordinary,positiveAckObserved,ackDurablyRecorded});
+        }
         log({kind:'delivery_error',event_id:item.id,reason});
       }
       store.finishAttempt(item.id,started.attempt_id,state,reason,{retryInMs});

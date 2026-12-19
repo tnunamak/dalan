@@ -138,35 +138,90 @@ test('shutdown custody reports uncertain checkpoint after link even when temp cl
   assert.deepEqual(steps,['/witness/fixture/checkpoint-1.json']);
 });
 
-test('shutdown custody leaves unknown staging and unrelated siblings intact',()=>{
-  const make=positive=>{
-    const dbFile='/fixture/bridge.db',stage='/fixture/.service-recovery-work/candidate';
-    const unknown='bridge.db.backup-unknown.bak',good='bridge.db.backup-qualified.bak',steps=[];
-    const nodes=new Map([[stage+'/'+unknown,1],...(positive?[[stage+'/'+good,2]]:[])]);
-    const io={rmSync(){}, readdirSync(dir){return [...nodes.keys()].filter(file=>path.dirname(file)===dir).map(file=>path.basename(file));},
-      lstatSync(file){const id=nodes.get(file);return {dev:1n,ino:BigInt(id??0),size:1n,isFile:()=>!!id,isSymbolicLink:()=>false,isDirectory:()=>false};},
-      linkSync(from,to){steps.push('link:'+to);nodes.set(to,nodes.get(from));},
-      unlinkSync(file){steps.push('unlink:'+file);nodes.delete(file);},readFileSync(){return '';},writeFileSync(){}};
-    const check=custodySource('./service-recovery-point.mjs','export function verifyServiceRecoveryPoint','\nfunction isolatedCheck',{
-      path,fs:io,privateDirectory:()=>{},acquirePrivateLock:()=>()=>{},RECOVERY_POINT_REQUIRED:'recovery_point_unverified',
-      recoveryPointState:()=>({witness:1}),equal:()=>true,readSealedHeader:file=>file.endsWith(good)?{header:{config_manifest_version:2}}:null,
-      createHash:()=>({update(){return this;},digest(){return 'fixture';}}),
-      listCopies:()=>[],syncDirectory:dir=>steps.push('sync:'+dir),stampOf:()=> 'fixture',
-      operatorError:message=>Object.assign(new Error(message),{code:'recovery_point_unverified'}),
-    },'verifyServiceRecoveryPoint');
-    return {run:()=>check({dbFile},{backup(){steps.push('unneeded-backup');throw failedIo();},
-      preview(){steps.push('readback');return {witness:{ok:true,generation:1}};}}),stage,unknown,good,nodes,steps};
+function makeRecoveryCustodyFixture({positive=false,listPublished=false,syncFailures=0,changeNamespace=false}={}) {
+  const dbFile='/fixture/bridge.db',stage='/fixture/.service-recovery-work/candidate';
+  const unknown='bridge.db.backup-unknown.bak',good='bridge.db.backup-qualified.bak',steps=[];
+  const published='/fixture/'+good;
+  const nodes=new Map([[stage+'/'+unknown,1],...(positive?[[stage+'/'+good,2]]:[])]);
+  let parentInode=100n,syncCalls=0;
+  const stat=file=>{
+    const id=nodes.get(file);
+    return {dev:1n,ino:file==='/fixture'?parentInode:BigInt(id??0),size:1n,ctimeNs:1n,mtimeNs:1n,
+      isFile:()=>!!id,isSymbolicLink:()=>false,isDirectory:()=>file==='/fixture'};
   };
-  const held=make(false);
+  const sync=directory=>{
+    steps.push('sync:'+directory);
+    if(directory==='/fixture') {
+      if(++syncCalls<=syncFailures)throw failedIo();
+      if(changeNamespace)parentInode++;
+    }
+  };
+  const io={constants:fs.constants,rmSync(){},
+    readdirSync(dir){return [...nodes.keys()].filter(file=>path.dirname(file)===dir).map(file=>path.basename(file));},
+    lstatSync:stat,openSync:file=>({file,st:stat(file)}),fstatSync:fd=>fd.st,closeSync(){},
+    fsyncSync:fd=>sync(fd.file),
+    linkSync(from,to){
+      if(nodes.has(to))throw Object.assign(new Error('existing fixture link'),{code:'EEXIST'});
+      steps.push('link:'+to);nodes.set(to,nodes.get(from));
+    },
+    unlinkSync(file){steps.push('unlink:'+file);nodes.delete(file);},readFileSync(){return '';},writeFileSync(){}};
+  const recoveryFileIdentity=({dev,ino,size,ctimeNs,mtimeNs})=>[dev,ino,size,ctimeNs,mtimeNs].map(String).join(':');
+  const operatorError=message=>Object.assign(new Error(message),{code:'recovery_point_unverified',operatorDetail:message});
+  const source=fs.readFileSync(new URL('./service-recovery-point.mjs',import.meta.url),'utf8');
+  const certifyPublishedRecoveryCopy=source.includes('function certifyPublishedRecoveryCopy(')
+    ? custodySource('./service-recovery-point.mjs','function certifyPublishedRecoveryCopy','\nexport function verifyServiceRecoveryPoint',
+      {path,fs:io,operatorError,recoveryFileIdentity},'certifyPublishedRecoveryCopy') : undefined;
+  const check=custodySource('./service-recovery-point.mjs','export function verifyServiceRecoveryPoint','\nfunction isolatedCheck',{
+    path,fs:io,privateDirectory:()=>{},acquirePrivateLock:()=>()=>{},RECOVERY_POINT_REQUIRED:'recovery_point_unverified',
+    recoveryPointState:(_options,file)=>({witness:1,file_id:recoveryFileIdentity(stat(file))}),equal:(a,b)=>JSON.stringify(a)===JSON.stringify(b),
+    readSealedHeader:file=>file.endsWith(good)?{header:{config_manifest_version:2}}:null,
+    createHash:()=>({update(){return this;},digest(){return 'fixture';}}),
+    listCopies:()=>listPublished&&nodes.has(published)?[{path:published,openable:true,encrypted:true}]:[],
+    syncDirectory:sync,stampOf:()=> 'fixture',operatorError,certifyPublishedRecoveryCopy,
+  },'verifyServiceRecoveryPoint');
+  return {run:()=>check({dbFile},{backup(){steps.push('unneeded-backup');throw failedIo();},
+    preview(_db,file){steps.push('readback:'+file);return {witness:{ok:true,generation:1}};}}),
+  stage,unknown,good,published,nodes,steps};
+}
+
+test('shutdown custody leaves unknown staging and unrelated siblings intact',()=>{
+  const held=makeRecoveryCustodyFixture();
   assert.throws(held.run,error=>error.code==='recovery_point_unverified'&&/kept unchanged/.test(error.message));
   assert(held.nodes.has(held.stage+'/'+held.unknown));
   assert.deepEqual(held.steps,[]);
-  const qualified=make(true);
+  const qualified=makeRecoveryCustodyFixture({positive:true});
   const proof=qualified.run();
-  assert.equal(proof.file,'/fixture/'+qualified.good);
+  assert.equal(proof.file,qualified.published);
   assert(qualified.nodes.has(qualified.stage+'/'+qualified.unknown));
   assert(!qualified.nodes.has(qualified.stage+'/'+qualified.good));
   const consumed=qualified.steps.indexOf('unlink:'+qualified.stage+'/'+qualified.good);
   assert(qualified.steps.indexOf('sync:/fixture')<consumed);
-  assert(qualified.steps.slice(consumed+1).includes('readback'));
+  assert(qualified.steps.slice(consumed+1).includes('readback:'+qualified.published));
+});
+
+test('shutdown custody cannot qualify a visible retained name after parent sync fails',()=>{
+  const f=makeRecoveryCustodyFixture({positive:true,listPublished:true,syncFailures:Infinity});
+  assert.throws(f.run,error=>error.code==='recovery_point_unverified'&&/exact published name/.test(error.message));
+  assert(f.nodes.has(f.published));
+  assert(f.nodes.has(f.stage+'/'+f.good));
+  assert(f.nodes.has(f.stage+'/'+f.unknown));
+  assert(!f.steps.includes('readback:'+f.published));
+  assert(!f.steps.some(step=>step.startsWith('unlink:')));
+});
+
+test('shutdown custody fallback can qualify only after successful fresh sync of the exact directory',()=>{
+  const f=makeRecoveryCustodyFixture({positive:true,listPublished:true,syncFailures:1});
+  const proof=f.run();
+  assert.equal(proof.file,f.published);
+  const reads=f.steps.indexOf('readback:'+f.published);
+  assert.equal(f.steps.slice(0,reads).filter(step=>step==='sync:/fixture').length,2);
+  assert(f.nodes.has(f.stage+'/'+f.good),'fallback qualification must not prune staged custody');
+});
+
+test('shutdown custody refuses a namespace changed at sync even with valid checkpoint and file contents',()=>{
+  const f=makeRecoveryCustodyFixture({positive:true,listPublished:true,changeNamespace:true});
+  assert.throws(f.run,error=>error.code==='recovery_point_unverified'&&/exact published name/.test(error.message));
+  assert(f.nodes.has(f.published));
+  assert(f.nodes.has(f.stage+'/'+f.good));
+  assert(!f.steps.includes('readback:'+f.published));
 });
