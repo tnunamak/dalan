@@ -13,7 +13,7 @@ import { workGrantProblem } from './publication-authority.mjs';
 import { adviceFor } from './requester-advice.mjs';
 import { writableScope, patchEditedFiles } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
-import { PUBLICATION_LOG, recordPublication } from './forge-verification.mjs';
+import { recordPublication } from './forge-verification.mjs';
 import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { hasDraftDispatchEvidence, hasLegacyTerminalDraftHistory, publicationOperationId } from './publication-operations.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
@@ -486,7 +486,10 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       // A failed write is reported, never hidden, and never undoes the draft.
       try { recordPublication(grantFile,{request_id:id,repo,patch_sha256:art.sha256,branch:result.branch,pr_url:result.pr_url,head_sha:result.verified_head_sha,generation:result.generation,visibility:result.visibility,
         ...(result.base_moved?{base_moved:result.base_moved,...(result.stale?{stale:true}:{})}:{})}); }
-      catch(error) { result.audit_error='could not write '+PUBLICATION_LOG+': '+error.message; }
+      catch {
+        result.publication_audit_unconfirmed=true;
+        result.audit_error='The local publication audit could not be recorded.';
+      }
     }
     return result;
   } catch(error) {
@@ -875,10 +878,21 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     }
     if(reply?.ok!==true) throw ledgerRefusal(reply,stage);
   };
+  let publicationRecordUnconfirmed=false;
   const evidence=async(action,payload)=>{
-    if(!ledger||typeof ledger[action]!=='function') return null;
-    try { return await ledgerCall(action,payload); }
-    catch(error) { warnings.push('the publication record could not take '+action+' ('+String(error.message).slice(0,120)+'); it will be read back later'); return null; }
+    if(!ledger) return null;
+    const writes=action==='settle'||action==='observe'||action==='complete';
+    const unconfirmed=()=>{if(writes)publicationRecordUnconfirmed=true;};
+    if(typeof ledger[action]!=='function') {unconfirmed();return null;}
+    try {
+      const reply=await ledgerCall(action,payload);
+      if(reply?.ok!==true)unconfirmed();
+      return reply;
+    } catch(error) {
+      unconfirmed();
+      warnings.push('the publication record could not take '+action+' ('+String(error.message).slice(0,120)+'); it will be read back later');
+      return null;
+    }
   };
   // M-048 (v3:577): the pull request base is the branch the job, the owner or the steward named; the pinned base must already be part of
   // it. The repository's default branch is never read: it can change between two runs. No named base is no binding, and nothing is written.
@@ -1315,7 +1329,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       const completed=await evidence('complete',{});
       if(completed&&completed.ok!==true) warnings.push('the publication record did not record this publication as published ('+String(completed.code??'no reply').slice(0,60)+'); it ends by its reconciliation bound');
     }
-    return {...(ledger?{operation}:{}),...(ownerNarrowing?{owner_narrowing:ownerNarrowing}:{}),branch,pr_url,verified_head_sha:head,visibility:target.visibility,protection_sources:target.protection_sources,target_base:targetBase,generation:refFields[9],...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(draftRefused?{draft_refused:draftRefused}:{}),...(warnings.length?{warnings}:{})};
+    return {...(ledger?{operation}:{}),...(ownerNarrowing?{owner_narrowing:ownerNarrowing}:{}),branch,pr_url,verified_head_sha:head,...(publicationRecordUnconfirmed?{publication_record_unconfirmed:true}:{}),visibility:target.visibility,protection_sources:target.protection_sources,target_base:targetBase,generation:refFields[9],...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(draftRefused?{draft_refused:draftRefused}:{}),...(warnings.length?{warnings}:{})};
   } catch (error) {
     // These are local observations, not authorship, approval or a durable action receipt.
     if (branchState) error.remote_effect = Object.freeze({

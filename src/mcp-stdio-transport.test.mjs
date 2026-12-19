@@ -361,11 +361,45 @@ test('materialize fake child yields only exact own-request receipts and closed f
   assert.equal(exact.structuredContent.verified_head_sha,head.verified_head_sha);
   assert.equal(exact.structuredContent.branch,head.branch);
   assert(!JSON.stringify(exact).includes(marker));
+  const marked = {...head,publication_record_unconfirmed:true,publication_audit_unconfirmed:true,
+    audit_error:marker,warnings:[marker]};
+  const observed=await publish({code:0,stdout:marked});
+  assert.notEqual(observed.isError,true);
+  assert.equal(observed.structuredContent.verified_head_sha,head.verified_head_sha);
+  assert.deepEqual(observed.structuredContent.publication_evidence,{
+    status:'unconfirmed',bridge_record:'unconfirmed',local_audit:'unconfirmed',
+    guidance:'The remote result was verified. Read the original job and its publication evidence before trying again.',
+  });
+  assert(!JSON.stringify(observed).includes(marker));
+  for(const reply of [
+    await publish({code:0,stdout:{...marked,verified_head_sha:undefined}}),
+    await publish({code:0,stdout:{...marked,request_id:other}}),
+    await publish({code:1,stdout:marked}),
+    await publish({code:0,stdout:{...marked,publication_record_unconfirmed:marker,publication_audit_unconfirmed:1}}),
+    await publish({code:0,stdout:marked},true),
+    exact,
+  ]) assert.equal(reply.structuredContent.publication_evidence,undefined);
+  assert.deepEqual((await publish({code:0,stdout:{...head,publication_audit_unconfirmed:true}}))
+    .structuredContent.publication_evidence.local_audit,'unconfirmed');
   const draft=await publish({code:0,stdout:{request_id:id,pr_url:'https://github.com/fixture/repo/pull/7'}});
   assert.equal(draft.structuredContent.pr_url,'https://github.com/fixture/repo/pull/7');
   const preview=await publish({code:0,stdout:{...refusal,extra:marker}},true);
   assert.notEqual(preview.isError,true);
   assert.equal(preview.structuredContent.dry_run,true);
+  assert.equal(preview.structuredContent.outcome,'refused_before_write');
+  assert.equal(preview.structuredContent.refusal,'check_failed');
+  assert.equal(preview.structuredContent.patch_available,true);
+  for(const suspect of [
+    {...refusal,refusal:marker,decision:{...refusal.decision,reason:marker}},
+    {...refusal,verified_head_sha:head.verified_head_sha},
+    {...refusal,patch_available:false},
+    {...refusal,decision:{...refusal.decision,needs_approval:true}},
+  ]) {
+    const got=await publish({code:0,stdout:suspect},true);
+    assert.equal(got.structuredContent.outcome,undefined);
+    assert.equal(got.structuredContent.refusal,undefined);
+    assert.equal(got.structuredContent.patch_available,undefined);
+  }
   assert(!JSON.stringify(preview).includes(marker));
   const approval=await publish({code:0,stdout:{request_id:id,decision:{push:false,needs_approval:true,extra:marker}}});
   assert.equal(approval.structuredContent.code,'owner_approval_required');
@@ -374,4 +408,36 @@ test('materialize fake child yields only exact own-request receipts and closed f
   const safeFailure=await publish({code:1,stderr:{code:'fixture_error',error:marker,details:{unknown:marker}}});
   assert.equal(safeFailure.isError,true);
   assert(!JSON.stringify(safeFailure).includes(marker));
+});
+
+test('publication bookkeeping markers come from failed producer callbacks, not warning text',async()=>{
+  const source=fs.readFileSync(new URL('./patch-apply.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('  let publicationRecordUnconfirmed=false;');
+  const end=source.indexOf('\n  // M-048',start);
+  assert.ok(start>=0&&end>start);
+  const probe=new Function('ledger','ledgerCall','warnings',source.slice(start,end)+
+    '\nreturn {evidence,unconfirmed:()=>publicationRecordUnconfirmed};');
+  const perform=(reply,action)=>probe({[action]:()=>{}},async()=>reply,[]);
+  const done=perform({ok:true},'complete');
+  await done.evidence('complete',{});
+  assert.equal(done.unconfirmed(),false);
+  const refused=perform({ok:false,code:'synthetic_code'},'complete');
+  await refused.evidence('complete',{});
+  assert.equal(refused.unconfirmed(),true);
+  const uncertain=probe({observe:()=>{},peek:()=>{}},async()=>{throw Error('synthetic private reason');},[]);
+  await uncertain.evidence('peek',{});
+  assert.equal(uncertain.unconfirmed(),false);
+  await uncertain.evidence('observe',{});
+  assert.equal(uncertain.unconfirmed(),true);
+
+  const auditStart=source.indexOf('      try { recordPublication(grantFile');
+  const auditEnd=source.indexOf('\n    }\n    return result;',auditStart);
+  assert.ok(auditStart>=0&&auditEnd>auditStart);
+  const audit=new Function('recordPublication','result','grantFile','id','repo','art',source.slice(auditStart,auditEnd));
+  const remote={verified_head_sha:'a'.repeat(40)};
+  audit(()=>{},remote,'/fixture','fixture-request','fixture/repo',{sha256:'b'.repeat(64)});
+  assert.equal(remote.publication_audit_unconfirmed,undefined);
+  audit(()=>{throw Error('synthetic private audit reason');},remote,'/fixture','fixture-request','fixture/repo',{sha256:'b'.repeat(64)});
+  assert.equal(remote.publication_audit_unconfirmed,true);
+  assert.doesNotMatch(JSON.stringify(remote),/synthetic private audit reason/);
 });

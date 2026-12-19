@@ -716,12 +716,13 @@ const handlers = {
       } });
     };
 
-    if (!dryRun && run.code === 1 && !run.signal && !run.termination && !stderrBody && exact &&
-        value.outcome === REFUSED_BEFORE_WRITE && value.patch_available === true &&
+    const preWriteRefusal = exact && value.outcome === REFUSED_BEFORE_WRITE && value.patch_available === true &&
         (value.pr_url == null || value.pr_url === '') && value.verified_head_sha == null &&
         (value.published === undefined || value.published === false) &&
         decision.push === false && decision.draft_pr === false && decision.needs_approval === false &&
-        decision.reason === value.refusal && reasonCode(value.refusal)) return refusal(value.refusal,true);
+        decision.reason === value.refusal && reasonCode(value.refusal);
+    if (!dryRun && run.code === 1 && !run.signal && !run.termination && !stderrBody && preWriteRefusal)
+      return refusal(value.refusal,true);
 
     // Never forward arbitrary materialize child output as a requester receipt.
     if (run.code !== 0 || run.signal || run.termination) {
@@ -754,7 +755,9 @@ const handlers = {
       },
     };
     const command = 'dalan materialize ' + shellWord(id) + ' --dir ' + shellWord(args.dir) + ' --approve';
-    if (dryRun) return asResult({ value:{ ...common, dry_run:true, next:decision.push===true
+    if (dryRun) return asResult({ value:{ ...common, dry_run:true,
+      ...(preWriteRefusal&&knownReason?{outcome:REFUSED_BEFORE_WRITE,refusal:knownReason,patch_available:true}:{}),
+      next:decision.push===true
       ? (decision.draft_pr===true && value.publication !== 'branch'
         ? 'Call dalan_publish again with dry_run false to open the draft pull request.'
         : 'Call dalan_publish again with dry_run false to publish the branch.')
@@ -764,7 +767,16 @@ const handlers = {
     if (pr || sha(value.verified_head_sha)) {
       if(value.outcome===REFUSED_BEFORE_WRITE || decision.needs_approval===true) return unknown();
       const moved=value.base_moved;
-      return asResult({value:{...common, ...(pr?{pr_url:value.pr_url}:{}),
+      // This is about lost bookkeeping confirmation, not the observed remote
+      // effect. Only the exact verified result can carry it, never child prose.
+      const recordUnconfirmed=value.publication_record_unconfirmed===true;
+      const auditUnconfirmed=value.publication_audit_unconfirmed===true;
+      const publicationEvidence=recordUnconfirmed||auditUnconfirmed?{
+        status:'unconfirmed',...(recordUnconfirmed?{bridge_record:'unconfirmed'}:{}),
+        ...(auditUnconfirmed?{local_audit:'unconfirmed'}:{}),
+        guidance:'The remote result was verified. Read the original job and its publication evidence before trying again.',
+      }:null;
+      return asResult({value:{...common,...(publicationEvidence?{publication_evidence:publicationEvidence}:{}), ...(pr?{pr_url:value.pr_url}:{}),
         ...(sha(value.verified_head_sha)?{verified_head_sha:value.verified_head_sha}:{}),
         ...(positiveInt(value.generation)?{generation:value.generation}:{}),
         ...(typeof value.operation==='string' && value.operation.startsWith(id+'~') && /^[1-9][0-9]*$/.test(value.operation.slice(id.length+1))
