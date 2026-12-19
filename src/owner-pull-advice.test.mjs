@@ -98,10 +98,10 @@ test('new guidance changes the instruction digest, not the declared tool schema'
 });
 
 test('local status separates last hint, ready jobs and free lanes',()=>{
-  const status={worker_pull_offers:{primary:{free_lanes:8,ready_queued:3,last_observed_hint:null},alternate:{free_lanes:8,ready_queued:8,last_observed_hint:{recommended_claims:2}}}};
+  const status={worker_pull_offers:{primary:{free_lanes:8,ready_queued_gross:3,last_observed_hint:null},alternate:{free_lanes:8,ready_queued_gross:8,last_observed_hint:{recommended_claims:2}}}};
   const text=formatStatusSummary(status,{home:'/synthetic'});
-  assert.match(text,/primary pull: 8 free lanes, 3 ready, last hint unknown/);
-  assert.match(text,/alternate pull: 8 free lanes, 8 ready, last hint 2/);
+  assert.match(text,/primary pull: 8 free lanes, 3 ready \(gross, all generations\), last hint unknown/);
+  assert.match(text,/alternate pull: 8 free lanes, 8 ready \(gross, all generations\), last hint 2/);
 });
 
 test('a worker with any name gets the same owner-bound offer and probe treatment as the original names',()=>{

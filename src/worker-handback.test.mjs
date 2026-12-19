@@ -166,3 +166,25 @@ test('batch reply keeps the exact next epoch handback note but not other recover
   assert.equal(reply.recovery?.other_state,undefined);
   assert.equal(compact({...batch.claims[0],recovery:null}).recovery,undefined);
 });
+
+test('claimant readiness excludes another generation held job; unscoped counts stay gross', t => {
+  const f = fixture(t);
+  f.submit('held'); f.submit('open');
+  grantCredential.run('fixture-generation-1', () => {
+    const c = f.claim('held');
+    f.progress(c, done);
+    f.release(c);
+  });
+  // The other generation cannot claim 'held' (handback_held), so its views count only 'open'.
+  const room2 = f.store.batchClaimRoom('subject-1', 'dot', 6, 6, 'fixture-generation-2');
+  assert.deepEqual(room2.ready.map(r => r.request_id), ['open']);
+  assert.equal(room2.ready_queued, 1);
+  assert.equal(f.store.laneState('subject-1', 'dot', 6, 6, 'fixture-generation-2').queued, 1);
+  assert.equal(f.store.listPending('dot', { batch: true, signalCount: true, generation: 'fixture-generation-2' }), 1);
+  // An unattributed claimant (hintGeneration false) is offered no held job either, and must not throw.
+  assert.equal(f.store.laneState('subject-1', 'dot', 6, 6, false).queued, 1);
+  // The holding generation still sees both, and the unscoped (global) count is the gross total.
+  assert.equal(f.store.batchClaimRoom('subject-1', 'dot', 6, 6, 'fixture-generation-1').ready_queued, 2);
+  assert.equal(f.store.batchClaimRoom('subject-1', 'dot', 6, 6).ready_queued, 2);
+  assert.equal(f.store.laneState('subject-1', 'dot', 6, 6).queued, 2);
+});
