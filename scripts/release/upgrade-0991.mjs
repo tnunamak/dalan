@@ -33,12 +33,36 @@ function diskOK(row) {
   return row?.sameVolume === true && nat(row.dbBytes) && nat(row.walBytes) && nat(row.freeBytes) &&
     BigInt(row.freeBytes) >= 2n * (BigInt(row.dbBytes) + BigInt(row.walBytes));
 }
-function pluginsOK(observation) {
-  const { expected, receipts } = observation ?? {};
+function sameHomeAndDb(observed, update) {
+  return exact(observed?.homeIdentity, update?.homeIdentity) && exact(observed?.dbIdentity, update?.dbIdentity);
+}
+function backupOK(backup, update) {
+  return backup?.intact === true && backup?.readable === true && exact(backup.writtenId, backup.readbackId) &&
+    backup.fromVersion === sourceRelease && exact(backup.fromVersion, update?.fromVersion) && sameHomeAndDb(backup, update) &&
+    exact(backup.transactionId, update?.transactionId) && ordered(backup.writtenAt, backup.verifiedAt) &&
+    ordered(backup.verifiedAt, update?.switchAt);
+}
+function confirmedCandidateRestart(update) {
+  const restart = update?.restart;
+  return restart?.confirmed === true && string(restart.receiptId) &&
+    exact(restart.transactionId, update.transactionId) && sameHomeAndDb(restart, update) &&
+    exact(restart.candidateIdentity, update.candidateIdentity) && exact(restart.runningVersion, update.toVersion) &&
+    ordered(update.switchAt, restart.at);
+}
+function pluginsOK(observation, update) {
+  const { expected, receipts, transactionId } = observation ?? {};
+  if (!exact(transactionId, update?.transactionId) || !confirmedCandidateRestart(update)) return false;
   if (!Array.isArray(expected) || !Array.isArray(receipts) || expected.length !== receipts.length) return false;
   const outstanding = new Set(expected);
   if (outstanding.size !== expected.length || !expected.every(string)) return false;
-  return receipts.every(row => row?.outcome === 'refreshed' && outstanding.delete(row.id));
+  const receiptIds = new Set();
+  return receipts.every(row => {
+    if (row?.outcome !== 'refreshed' || !outstanding.delete(row.id) || !string(row.receiptId) ||
+        receiptIds.has(row.receiptId) || !exact(row.transactionId, transactionId) ||
+        !exact(row.restartReceiptId, update.restart.receiptId) || !ordered(update.restart.at, row.at)) return false;
+    receiptIds.add(row.receiptId);
+    return true;
+  });
 }
 function validDeadline(value) {
   if (!Number.isSafeInteger(value) || value < 1 || value > maximumDeadlineMs)
@@ -54,20 +78,20 @@ export function gradeUpgradeEvidence(evidence = {}, { deadlineMs = DEFAULT_RECOV
   const { disk, backup, ownerPin, update, recovery, plugins } = evidence ?? {};
   const gate = [
     [diskOK(disk), 'Need at least twice the database plus WAL bytes free on the actual database volume.'],
-    [backup?.intact === true && backup?.readable === true && exact(backup.writtenId, backup.readbackId) &&
-      ordered(backup.verifiedAt, update?.switchAt), 'Need a readable, intact readback of the same backup before the switch. An archive read is not a newer in-place restore proof.'],
+    [backupOK(backup, update), 'Need a readable, intact backup taken and verified in order on the old release, on this database and home, before this switch. An archive read is not a newer in-place restore proof.'],
     [ownerPin?.matches === true && exact(ownerPin.recordedPlanId, ownerPin.appliedPlanId) &&
       ordered(ownerPin.verifiedAt, update?.switchAt), 'Need the same recorded install plan and positively verified owner pin before the switch.'],
     [update?.fromVersion === sourceRelease && update?.toVersion === requestedRelease && update?.artifactExact === true &&
       update?.custodyBoundToRecovery === true && nat(update.switchAt), 'Need the exact versioned release and a rollback transaction that retains custody until recovery is verified.'],
     [recovery?.qualified === true && exact(recovery.verifiedId, recovery.previewId) && recovery.previewInPlace === true && recovery.outsideRollback === true &&
-      exact(update?.transactionId, recovery.transactionId) && nat(update?.switchAt) && nat(recovery.verifiedAt) &&
-      update.switchAt <= recovery.verifiedAt && recovery.verifiedAt - update.switchAt <= deadlineMs &&
+      recovery.holdCode === null && exact(update?.transactionId, recovery.transactionId) && sameHomeAndDb(recovery, update) &&
+      confirmedCandidateRestart(update) && exact(recovery.restartReceiptId, update.restart.receiptId) &&
+      ordered(update.restart.at, recovery.verifiedAt) && recovery.verifiedAt - update.switchAt <= deadlineMs &&
       ordered(recovery.verifiedAt, recovery.admittedAt) &&
       (update.rollbackRemovedAt === undefined || ordered(recovery.verifiedAt, update.rollbackRemovedAt)), recovery?.holdCode === 'recovery_point_unverified'
       ? 'Recovery point is unverified. Remedy: run the backup command only through the supported managed recovery procedure; do not treat health as proof.'
-      : 'Need a retained, restore-qualified recovery point for this transaction before admission and inside the deadline.'],
-    [pluginsOK(plugins), 'Need an exact refreshed receipt for every declared requester plugin; skipped or missing is not a refresh.'],
+      : 'Need an explicitly unheld, retained, restore-qualified recovery point after the confirmed candidate restart, before admission and inside the deadline.'],
+    [pluginsOK(plugins, update), 'Need a distinct terminal refresh receipt for every declared requester plugin after this candidate restart, bound to this transaction; skipped or missing is not a refresh.'],
   ];
   let stopped = false;
   return stages.map((stage, i) => {
