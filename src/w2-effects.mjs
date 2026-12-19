@@ -519,7 +519,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
    *  never under-counts). False when not reserved, past the window (then retired), out of attempts or before the next attempt time. */
   function markSending(effectKey,options) { return startSending(effectKey,options).ok; }
   /** markSending with its cause: {ok:true}, or {ok:false,reason} where reason is the typed refusal (window_expired, retry_route_limit, ...). */
-  function startSending(effectKey,{fence}={}) {
+  function startSending(effectKey,{fence,reportAttempt=false}={}) {
     const now=clock(), refusal=sendRefusal(effectKey,now,{fence});
     if(refusal==='window_expired') {
       db.prepare("UPDATE w2_effects SET state='retired',reason='inbox_only:window_expired',updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey);
@@ -541,7 +541,7 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     db.prepare('INSERT INTO w2_attempts(effect_key,n,binding_id,started_ms) VALUES(?,?,?,?)').run(effectKey,n,current.binding_id,now);
     const moved=db.prepare("UPDATE w2_effects SET state='sending',next_attempt_ms=NULL,updated_ms=? WHERE effect_key=? AND state='reserved'").run(now,effectKey).changes===1;
     if(!moved) db.prepare('DELETE FROM w2_attempts WHERE effect_key=? AND n=?').run(effectKey,n);
-    return moved?{ok:true}:{ok:false,reason:'not_reserved'};
+    return moved?{ok:true,...(reportAttempt?{attempt:n}:{})}:{ok:false,reason:'not_reserved'};
   }
 
   /** v3:468: try an effect again after a definite pre-accept refusal (rejected_before_accept), never after unknown acceptance. The
@@ -582,11 +582,13 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     return {retired,noted};
   }
 
-  /** Compare-and-set along an allowed edge. False when the row is not in `from`; throws on an edge that does not exist. */
-  function transition(effectKey,from,to,reason=null) {
+  /** Compare-and-set along an allowed edge, optionally bound to the exact started attempt. */
+  function transition(effectKey,from,to,reason=null,{attempt}={}) {
     if(!ALLOWED_TRANSITIONS[from]?.includes(to)) throw new Error('w2_effect_transition_refused');
-    const write=()=>db.prepare('UPDATE w2_effects SET state=?,reason=COALESCE(?,reason),updated_ms=? WHERE effect_key=? AND state=?')
-      .run(to,reason,clock(),effectKey,from).changes===1;
+    if(attempt!==undefined&&(!NAT(attempt)||attempt===0))throw new Error('w2_effect_attempt_invalid');
+    const write=()=>db.prepare(`UPDATE w2_effects SET state=?,reason=COALESCE(?,reason),updated_ms=? WHERE effect_key=? AND state=?`
+      +(attempt===undefined?'':' AND ?=(SELECT MAX(n) FROM w2_attempts WHERE effect_key=w2_effects.effect_key)'))
+      .run(to,reason,clock(),effectKey,from,...(attempt===undefined?[]:[attempt])).changes===1;
     if(to!=='uncertain') return write();
     // W4 effect_reconcile: an effect whose acceptance is unknown gets its deadline row in the same transaction.
     return inObligationTransaction(db,()=>{ const changed=write(); if(changed) openW2EffectReconcile(db,effectKey); return changed; });

@@ -183,19 +183,24 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
     if(reservation.replayed) return {ok:accepted.has(reservation.state),disposition:reservation.state};
     if(reservation.state!=='reserved') return {ok:false,disposition:`${reservation.state}:${reservation.reason??''}`};
     const key=reservation.effectKey;
-    if(!effects.markSending(key)) return {ok:false,disposition:'not_sending'};
+    const started=effects.startSending(key,{reportAttempt:true});
+    if(!started.ok||!Number.isSafeInteger(started.attempt)||started.attempt<1) return {ok:false,disposition:'not_sending'};
+    const commit=(state,reason)=>effects.transition(key,'sending',state,reason,{attempt:started.attempt});
+    // A missed CAS is not a receipt. In particular, late transport evidence
+    // is not the separate readback required to resolve an uncertain effect.
+    const lost=()=>({ok:false,disposition:effects.get(key)?.state==='uncertain'?'uncertain':'conflict'});
     let outcome;
     try {
       outcome=await sendToOwner(body);
     } catch(error) {
       if(error?.notifyOutcome==='not_accepted') {
-        effects.transition(key,'sending','rejected_before_accept',error.notifyReason??'not_accepted');
+        if(!commit('rejected_before_accept',error.notifyReason??'not_accepted')) return lost();
         return {ok:false,disposition:'rejected_before_accept',notAccepted:true};
       }
-      effects.transition(key,'sending','uncertain','send_unconfirmed');
+      if(!commit('uncertain','send_unconfirmed')) return lost();
       return {ok:false,disposition:'uncertain',error};
     }
-    effects.transition(key,'sending','host_accepted',outcome);
+    if(!commit('host_accepted',outcome)) return lost();
     return {ok:true,disposition:'host_accepted'};
   }
   // Same send as alert(), but reports the ledger's disposition so a caller can tell a definite non-send from an unconfirmed one.
@@ -217,7 +222,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
     return ledger.send(`owner-thread:${id}:${worker}`,fields.message,dedupe,async()=>{
       const result=await effect(`notify:${worker}:${digest(dedupe)}`,`${fields.title}\n${fields.message}`,workerNotesRoute(id));
       if(result.ok) return true;
-      if(result.disposition==='uncertain'||result.disposition==='sending'||result.disposition==='reserved') throw result.error??new Error('uncertain notification: owner thread did not confirm the send');
+      if(result.disposition==='uncertain'||result.disposition==='conflict'||result.disposition==='sending'||result.disposition==='reserved') throw result.error??new Error('uncertain notification: owner thread did not confirm the send');
       throw noReceipt(`owner notification not sent (${result.disposition})`);
     });
   }

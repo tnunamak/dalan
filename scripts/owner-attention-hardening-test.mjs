@@ -150,3 +150,61 @@ test('a pending receipt on the current route exposes only an already-visible loc
   await pending;
   assert.deepEqual(owner.status().recovery,{state:'reader_unverified',next_step:'read_queue'});
 });
+
+const pause=()=>{let resolve;const done=new Promise(r=>{resolve=r;});return {done,resolve};};
+
+test('owner attention returns uncertain when a late positive cannot change the durable effect',async t=>{
+  const fixture=notice(t), entered=pause(), release=pause();
+  let sends=0;
+  const attention=ownerAttention({...fixture,threadId:'fixture-approved',send:async()=>{
+    sends++; entered.resolve(); await release.done; return {state:'accepted'};
+  }});
+  const pending=attention.alertResult('Notice','synthetic body','late-attention');
+  await entered.done;
+  const {effect_key:key}=fixture.db.prepare("SELECT effect_key FROM w2_effects WHERE state='sending'").get();
+  assert.equal(fixture.effects.transition(key,'sending','uncertain','fixture-recovery'),true);
+  release.resolve();
+  assert.deepEqual(await pending,{ok:false,disposition:'uncertain'});
+  assert.equal(fixture.effects.get(key).state,'uncertain');
+  assert.equal(await attention.alert('Notice','synthetic body','late-attention'),false);
+  assert.equal(sends,1);
+});
+
+test('the original notify callback cannot settle a successor reservation with the same clock',async t=>{
+  const fs=await import('node:fs'), os=await import('node:os'), path=await import('node:path');
+  const {NotifyLedger}=await import('../src/notify-ledger.mjs');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'notify-attempt-fixture-'));
+  const file=path.join(dir,'notify.db');
+  fs.closeSync(fs.openSync(file,'wx',0o600));
+  const legacy=new DatabaseSync(file);
+  const legacyKey=createHash('sha256').update(JSON.stringify(['fixture-worker','caller','old-key'])).digest('hex');
+  legacy.exec("CREATE TABLE sent(key_sha256 TEXT PRIMARY KEY,result_json TEXT,state TEXT NOT NULL DEFAULT 'delivered',sent_at INTEGER NOT NULL,reconcile_evidence TEXT) WITHOUT ROWID");
+  legacy.prepare("INSERT INTO sent VALUES(?,'{}','pending',7,NULL)").run(legacyKey);
+  legacy.close();
+  const original=new NotifyLedger(file), other=new NotifyLedger(file);
+  t.after(()=>{original.close();other.close();fs.rmSync(dir,{recursive:true,force:true});});
+  t.mock.method(Date,'now',()=>12345);
+  assert.deepEqual(original.pending(),[{key_sha256:legacyKey,reserved_at:7}]);
+  other.reconcile({key_sha256:legacyKey,outcome:'sent',evidence:'synthetic legacy fixture observation'});
+  assert.deepEqual(await original.send('fixture-worker','synthetic','old-key',()=>assert.fail('must replay the migrated result')),{notified:true});
+  const entered=pause(), release=pause(), enteredNext=pause(), releaseNext=pause();
+  let hash;
+  const first=original.send('fixture-worker','synthetic','same-key',async key=>{
+    hash=key;entered.resolve();await release.done;return true;
+  });
+  await entered.done;
+  const durable=other.pending()[0];
+  assert.equal(durable.key_sha256,hash);
+  other.reconcile({key_sha256:hash,outcome:'unsent',evidence:'synthetic fixture observation'});
+  const successor=other.send('fixture-worker','synthetic','same-key',async key=>{
+    assert.equal(key,hash);enteredNext.resolve();await releaseNext.done;return true;
+  });
+  await enteredNext.done;
+  release.resolve();
+  try {
+    await assert.rejects(first,{code:'notification_attempt_conflict',notifyOutcome:'uncertain'});
+    assert.deepEqual(other.pending(),[durable],'the late result must not settle the successor');
+  } finally { releaseNext.resolve(); await successor.catch(()=>{}); }
+  assert.deepEqual(await successor,{notified:true});
+  assert.deepEqual(await original.send('fixture-worker','synthetic','same-key',()=>assert.fail('must replay durable result')),{notified:true});
+});
