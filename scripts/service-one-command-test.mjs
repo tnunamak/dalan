@@ -92,13 +92,35 @@ const seamsFor = (name, platform, extra = {}) => {
   const closeRoute = gozar.closeRoute; gozar.closeRoute = async request => { closed.push(request.handle); return closeRoute(request); };
   const ensure = gozar.ensureRoute; gozar.ensureRoute = async query => { const view = await ensure(query); return { ...view, verification: { ...(view.verification ?? {}), status: 'verified', method: 'challenge' } }; };
   const seams = { env: box.env, platform, gozar, node: '/usr/bin/node', repo: path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'), spawn: spawnSystemctl,
-    waitForSocket: async () => true, freePort: async () => 8789, launchd: { spawn: launchctl.spawn, plistSpawn: fakePlistLint, uid: 501, env: box.env }, consent: async () => true, ...extra };
+    waitForSocket: async () => true, freePort: async () => 8789, portAvailable: async () => true, launchd: { spawn: launchctl.spawn, plistSpawn: fakePlistLint, uid: 501, env: box.env }, consent: async () => true, ...extra };
   return { ...box, launchctl, gozar, closed, seams };
 };
 const options = (box, extra = {}) => ({ home: path.join(box.userHome, '.local/share/dalan-service'), auto: true, origin: null, port: null, target: null, lanPort: null,
   enableWorkspace: false, enableT3: false, workers: ['muse'], verifyCmd: null, route: 'work', autoUpdate: undefined, writeUnitsOnly: false, json: false, ...extra });
 
 try {
+  {
+    const box = seamsFor('retained-port','linux');
+    const o = options(box);
+    const pendingDir = path.join(box.env.XDG_CONFIG_HOME, 'dalan', 'route-installs');
+    fs.mkdirSync(pendingDir, { recursive: true, mode: 0o700 });
+    const pending = path.join(pendingDir, createHash('sha256').update(o.home).digest('hex')+'.json');
+    const saved = JSON.stringify({home: '/fixture', operationId: 'retained-operation', port: 8789});
+    fs.writeFileSync(pending, saved, {mode: 0o600});
+    let observed, selected = false, touchedRoute = false;
+    const callsBefore = systemctlCalls.length;
+    await assert.rejects(installService(o, {
+      ...box.seams, autoPortLockPath: path.join(root,'retained-port.sqlite'),
+      portAvailable: async port => { observed = port; return false; },
+      freePort: async () => { selected = true; throw new Error('must not choose another port'); },
+      gozar: new Proxy({}, {get() { touchedRoute = true; throw new Error('must stop before route work'); }}),
+    }), {code: 'remembered_listener_busy'});
+    assert.equal(observed,8789);
+    assert.equal(selected,false);
+    assert.equal(touchedRoute,false);
+    assert.equal(systemctlCalls.length,callsBefore);
+    assert.equal(fs.readFileSync(pending,'utf8'),saved);
+  }
   {
     const left=seamsFor('auto-port-left','linux'),right=seamsFor('auto-port-right','linux');
     const autoPortLockPath=path.join(root,'same-user-auto-port.sqlite');

@@ -180,6 +180,14 @@ function readReceipt(home, file = defaultPath(home, '.config/dot-bridge', 'servi
   } finally { fs.closeSync(fd); }
 }
 
+function loopbackPortAvailable(port) {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', error => error.code === 'EADDRINUSE' ? resolve(false) : reject(error));
+    probe.listen(port, '127.0.0.1', () => probe.close(error => error ? reject(error) : resolve(true)));
+  });
+}
+
 function firstFreePort(start) {
   return new Promise((resolve, reject) => {
     const attempt = port => {
@@ -597,6 +605,13 @@ async function installServiceLocked(o, seams) {
     // The one-command install: reuse the port and address a previous run recorded, or pick a free port now and ask Gozar for
     // the address once every check has passed.
     const prior = persisted;
+    // With only a pending route record there is no installed listener to
+    // reuse. Do not resume that route if another home took its old port.
+    if (!o.writeUnitsOnly && !prior && pending &&
+        !await (seams.portAvailable ?? loopbackPortAvailable)(pending.port)) {
+      throw Object.assign(new Error(`The retained install uses localhost port ${pending.port}, which is now busy. Resolve that listener before retrying; the pending route has not changed.`),
+        { code: 'remembered_listener_busy' });
+    }
     if (prior?.origin && prior.port) o = { ...o, origin: prior.origin, port: prior.port, target: parseTarget(prior.target) };
     else {
       // Offline preparation proposes the ordinary default without binding a
