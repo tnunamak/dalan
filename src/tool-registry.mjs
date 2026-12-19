@@ -723,14 +723,17 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
     if(!row||grantExpired(row)) refuse('tool_unavailable','tool unavailable');
     const scope=row.scope===null?null:JSON.parse(row.scope);
     if(scope!==null&&(!Array.isArray(scope.threads)||Object.keys(scope).join()!=='threads')) refuse('tool_unavailable','tool unavailable');
-    const threads=new Set();
-    for(const claim of db.prepare(`SELECT c.*,a.delivery FROM claims c JOIN assignments a USING(request_id)
+    const threads=new Map();
+    for(const claim of db.prepare(`SELECT c.*,a.delivery,a.environment_id FROM claims c JOIN assignments a USING(request_id)
       WHERE c.worker=? AND c.subject=? AND c.state='active' AND a.status='claimed'`).all(principal.worker,principal.subject)) {
-      if(store.leaseExpired(claim)||!claim.delivery?.startsWith('t3:')) continue;
+      if(store.leaseExpired(claim)||!claim.delivery?.startsWith('t3:')||!claim.environment_id) continue;
       try { store.assertWorkerConnection(claim.request_id,claim.claim_id,principal.subject,principal.worker,principal.builtin?(principal.connection_id??''):null); }
       catch { continue; }
       const thread=claim.delivery.slice(3);
-      if(scope===null||scope.threads.includes(thread)) threads.add(thread);
+      if(scope===null||scope.threads.includes(thread)) {
+        if(!threads.has(claim.environment_id)) threads.set(claim.environment_id,new Set());
+        threads.get(claim.environment_id).add(thread);
+      }
     }
     return threads;
   }

@@ -29,9 +29,13 @@ const sent={};
 async function rpc(secret,name,args={},meta){const body=JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args,...(meta===undefined?{}:{_meta:meta})}});const res=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},body});const text=await res.text();sent[name]=(sent[name]??0)+Buffer.byteLength(text);return JSON.parse(text);}
 function toolResult(response){assert(!response.result.isError,response.result.content[0].text);return JSON.parse(response.result.content[0].text);}
 
-const ntfy=http.createServer(async(req,res)=>{let body='';for await(const chunk of req)body+=chunk;calls.push({kind:'ntfy',title:req.headers.title,body});res.writeHead(200).end('ok');});
+const ntfy=http.createServer(async(req,res)=>{
+  if(req.url==='/.well-known/t3/environment') return res.end(JSON.stringify({orchestrationProtocolVersion:2,serverVersion:'fixture-server',environmentId:'fixture-environment'}));
+  let body='';for await(const chunk of req)body+=chunk;calls.push({kind:'ntfy',title:req.headers.title,body});res.writeHead(200).end('ok');});
 await new Promise(resolve=>ntfy.listen(0,'127.0.0.1',resolve));
 
+await mkdir(join(env.T3CODE_HOME,'userdata'),{recursive:true});
+await writeFile(join(env.T3CODE_HOME,'userdata','server-runtime.json'),JSON.stringify({version:1,origin:`http://127.0.0.1:${ntfy.address().port}`,serverVersion:'fixture-server'}));
 await mkdir(join(home,'bin'),{recursive:true});
 await mkdir(join(home,'.config','dot-bridge'),{recursive:true});
 await writeFile(join(home,'.config','dot-bridge','alerts.env'),`NTFY_URL=http://127.0.0.1:${ntfy.address().port}/alert\n`,{mode:0o600});
@@ -56,8 +60,8 @@ process.stdin.on('end',()=>{
     return console.log(JSON.stringify({ok:true,data:{written:true}}));
   }
   if(stdin.includes('force failure')) { console.error('forced failure'); process.exit(7); }
-  const data={command,args,stdin,thread:{id:'thread_fake',projectId:'project_fake',latestRun:{runId:'run_fake'}},message:{messageId:'message_fake'}};
-  if(command==='list' && args.includes('active')) return import(${JSON.stringify(join(repo,'scripts/fixtures/t3-threads.mjs'))}).then(m=>console.log(JSON.stringify({ok:true,data:{...m.syntheticThreadList(),args}})));
+  const data={command,args,stdin,runtime:{environmentId:'fixture-environment'},thread:{id:'thread_fake',projectId:'project_fake',latestRun:{runId:'run_fake'}},message:{messageId:'message_fake'}};
+  if(command==='list' && args.includes('active')) return import(${JSON.stringify(join(repo,'scripts/fixtures/t3-threads.mjs'))}).then(m=>console.log(JSON.stringify({ok:true,data:{...m.syntheticThreadList(),args,runtime:{environmentId:'fixture-environment'}}})));
   if(command==='list') data.threads=[{id:'thread_a',projectId:'project_fake',updatedAt:'2000-01-01T00:00:00.000Z',limitRecovery:{requestId:'x'}},{id:'thread_b',projectId:'project_fake',updatedAt:'2000-01-01T01:00:00.000Z'}];
   if(command==='wait' && args.includes('--timeout') && args[args.indexOf('--timeout')+1]==='1') { console.log(JSON.stringify({ok:false,error:{code:'THREAD_WAIT_TIMEOUT',message:'timed out'}})); process.exit(6); }
   if(command==='read') data.thread={id:args[args.indexOf('--thread')+1],status:'active',projectId:'project_fake',turns:[{finalMessageId:'final_msg'}]};

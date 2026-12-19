@@ -2409,16 +2409,6 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(t3Tools.has(name)) {
         const control=await import('./t3-control.mjs');
         const t3=await import('./t3.mjs');
-        const authorize=()=>{
-          store.assertWorkerEnrollment(principal.worker);
-          const threads=toolRegistry.t3Threads(name,principal);
-          if(name!=='t3_thread_list' && !threads.has(a.threadId)) {
-            blockedByThreadGrant=true;
-            log(control.destinationDeniedEvent(name,principal.worker,audit.call_id));
-            throw new RegistryError('tool_unavailable',"thread not in this worker's grant; use notify_owner to reach the owner when an owner alert channel is configured");
-          }
-          return threads;
-        };
         // Linearization point: this synchronous live-grant read follows the last await before
         // send/set invokes the CLI. A revoke committed before it refuses the effect. No claim
         // is made about revokes after CLI dispatch cancelling an external effect.
@@ -2426,18 +2416,22 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           result=await toolRegistry.dispatchT3Standing(name,principal,t3Arguments,audience=>
             control.runT3Tool(name,t3Arguments,{worker:principal.worker,subject:principal.subject,
               claimId:audience.requestId,expectedEnvironment:audience.environmentId}));
-        } else if(name==='t3_thread_list') {
-          authorize();
-          const data=await t3.callT3(t3.listArgs({cwd:a.cwd,project:a.projectId,status:a.status,workspace_mode:a.workspaceMode}));
-          const threads=authorize();
-          result=control.compactThreadList({...data,threads:(data.threads??[]).filter(t=>threads.has(t.id))});
-          result._audit_ids={threadIds:result.threads.map(t=>t.id),projectIds:result.projects.map(p=>p.id)};
         } else {
-          authorize();
-          result=await control.runT3Tool(name,t3Arguments,{worker:principal.worker,subject:principal.subject});
-          // Wait/read results require current authority. Writes linearize at dispatch:
-          // revocation afterward cannot turn a successful effect into a denied receipt.
-          if(t3ReadTools.has(name)) authorize();
+          const transport=await import('./t3-transport.mjs');
+          result=await control.runT3ReadGranted(name,t3Arguments,()=>{
+            store.assertWorkerEnrollment(principal.worker);
+            return toolRegistry.t3Threads(name,principal);
+          },{
+            environment:async()=> (await transport.runtime(transport.t3Home())).environmentId,
+            callT3:t3.callT3,
+            deny:()=>{
+              blockedByThreadGrant=true;
+              log(control.destinationDeniedEvent(name,principal.worker,audit.call_id));
+              throw new RegistryError('tool_unavailable','tool unavailable');
+            },
+          });
+          if(name==='t3_thread_list')
+            result._audit_ids={threadIds:result.threads.map(t=>t.id),projectIds:result.projects.map(p=>p.id)};
         }
       } else {
         store.assertWorkerEnrollment(principal.worker);
@@ -2506,6 +2500,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   const workspaceScopeFence=requestId=>{
     if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId))
       throw new Error(refusalText('capability_not_enabled','The current worker profile does not grant workspace access for this job.'));
+  };
+  const workspaceCleanupFence=(requestId,claimId)=>()=>{
+    workspaceScopeFence(requestId);
+    workspace.assertCleanupAuthority(requestId,claimId,subject,worker,connectionId,name);
   };
   const commandContext=(operation,args)=>{
     if(!strictJob) return undefined;
@@ -2871,12 +2869,20 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         return finishReply({...receipt,...repaired.marks,...(recorded?.state?{verification_state:recorded.state,
           ...(recorded.reason?{verification_reason:recorded.reason}:{})}:{})},{principal,requestId,claimId,outcome:a.outcome,signal});
       }
-    case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();workspaceScopeFence(a.request_id);return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
-    case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();workspaceScopeFence(a.request_id);return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
+    case 'list_files': case 'read_file': {
+      const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
+      const fence=workspaceCleanupFence(requestId,claimId);
+      await workspace.makeRoom(requestId,fence);
+      fence();
+      return name==='list_files'
+        ?workspace.list(requestId,claimId,subject,a.path,a.limit??200,worker,a.cursor)
+        :workspace.read(requestId,claimId,subject,a.path,a.start_line??1,a.max_lines??200,worker);
+    }
     case 'apply_patch': {
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
-      await workspace.prepareMutation(requestId,claimId,subject,worker,connectionId,{patch:a.patch});
-      workspaceFence();
+      const fence=workspaceCleanupFence(requestId,claimId);
+      await workspace.prepareMutation(requestId,claimId,subject,worker,connectionId,{patch:a.patch},fence);
+      fence();
       let patchResult;
       try {
         patchResult=await workspace.apply(requestId,claimId,subject,a.patch,worker,connectionId);
@@ -2896,8 +2902,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     }
     case 'run_check': {
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
-      await workspace.prepareMutation(requestId,claimId,subject,worker,connectionId,{checkId:a.check_id,testFiles:a.test_files});
-      workspaceFence();
+      const fence=workspaceCleanupFence(requestId,claimId);
+      await workspace.prepareMutation(requestId,claimId,subject,worker,connectionId,{checkId:a.check_id,testFiles:a.test_files},fence);
+      fence();
       return workspace.check(requestId,claimId,subject,a.check_id,worker,a.test_files,connectionId);
     }
     case 'artifact_chunk': workspaceFence();return strictJob?protocolArtifactChunk(store,workspace,{requestId:id(a.request_id),claimId:id(a.claim_id,'claim_id'),subject,worker,artifactId:a.artifact_id,offset:a.offset,base64:a.data_base64,final:a.final,expected:a.sha256,expectedSize:a.size,connectionId},commandContext(a.final?'seal':'upload',{})):workspace.chunk(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.artifact_id,a.offset,a.data_base64,a.final,a.sha256,worker,null,connectionId);

@@ -1090,7 +1090,18 @@ export class Workspace {
   // A warm, initialized checkout lets a valid operation start before housekeeping.
   // Without that state, let apply/check do their normal validation and start: a
   // timely arrival alone is not proof and never renews an expired claim.
-  async prepareMutation(requestId,claimId,subject,worker,connectionId,operation) {
+  assertCleanupAuthority(requestId,claimId,subject,worker,connectionId,operation) {
+    const grant=this.store.assertClaim(requestId,claimId,subject,worker,{revive:false});
+    this.store.assertMutationConnection(requestId,grant,connectionId);
+    const current=this.store.get(requestId);
+    if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
+    if(operation==='apply_patch'&&(current.review||current.assignment.execution_scope!=='implementation'&&!outputsOf(current.assignment).size))
+      throw coded('read_only_assignment','This assignment does not allow applying patches.');
+    if(operation==='run_check'&&current.assignment.execution_scope!=='implementation'&&!isFilteredHostRead(current.assignment))
+      throw coded('read_only_assignment','This assignment does not allow running host checks.');
+  }
+  async prepareMutation(requestId,claimId,subject,worker,connectionId,operation,fence) {
+    fence?.();
     const claim=this.store.liveHeldClaim(requestId,claimId,subject,worker);
     if(claim&&this.store.handoffAwaitingStart(claim)) {
       this.store.assertClaim(requestId,claimId,subject,worker);
@@ -1101,7 +1112,7 @@ export class Workspace {
         this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
       }
     }
-    await this.makeRoom(requestId);
+    await this.makeRoom(requestId,fence);
   }
   initializedHandoffWorkspace(requestId,claimId,a) {
     const row=this.store.db.prepare('SELECT claim_id,base_sha,path,initial_patch_applied FROM workspaces WHERE request_id=?').get(requestId);
@@ -1448,9 +1459,11 @@ export class Workspace {
     return removed;
   }
   // Called before a tool call that may create a workspace: if the disk is below the floor, free space first instead of waiting for the hourly sweep.
-  async makeRoom(requestId) {
+  async makeRoom(requestId,fence) {
+    fence?.();
     if(this.store.db.prepare('SELECT 1 FROM workspaces WHERE request_id=?').get(requestId)) return;
     if(await this.freeBytes()>=minFreeBytes()) return;
+    fence?.();
     await this.cleanupExpired();
   }
   // One terminal row's leftovers, removed the same way for the sweep and the finish path: the dependency cache,
