@@ -95,7 +95,10 @@ export function configureA2aRequester({db,settings,config,build}) {
   }catch{return disabled('a2a_requester_startup_unavailable');}
 }
 
-export function createA2aRequester({db,endpoint,worker,authorize,credential,existingCredential,contextCredential,admin,redact=x=>x,recoveryRefusal=()=>null}) {
+export function createA2aRequester({db,endpoint,worker,authorize,credential,existingCredential,contextCredential,admin,redact=x=>x,recoveryRefusal=()=>null,continueAccepted=(_payload,_stillPending,send)=>send()}) {
+  const recoveryError=refusal=>new A2AError({message:refusal.error,metadata:{
+    code:refusal.code,retry_after_seconds:String(refusal.retry_after_seconds??1),request_certainty:'declined',
+  }});
   const uri=new URL(endpoint);
   if(uri.protocol!=='https:'||uri.username||uri.password||uri.search||uri.hash)throw Error('A2A requester endpoint must be canonical HTTPS');
   const cardFields={name:'Dalan',description:'Offer scoped text work and retrieve its original durable result.',version:'1',
@@ -236,9 +239,7 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,exis
           if(!allowed(actor(ctx),'submit'))throw new TaskNotFoundError();
         }
         const refusal=recoveryRefusal();
-        if(refusal)throw new A2AError({message:refusal.error,metadata:{
-          code:refusal.code,retry_after_seconds:String(refusal.retry_after_seconds),request_certainty:'declined',
-        }});
+        if(refusal)throw recoveryError(refusal);
         if(!requested)db.prepare('INSERT OR IGNORE INTO inbound_a2a_contexts VALUES(?,?)').run(contextId,key);
         db.prepare('INSERT OR IGNORE INTO inbound_a2a_tasks(task_id,context_id,principal_key,op_key,intent_hash,prior_task) VALUES(?,?,?,?,?,?)')
           .run(taskId,contextId,key,op,digest,prior?.task_id??null);
@@ -256,12 +257,21 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,exis
         if(prior&&(!priorToken||!subagentOwner))throw new TaskNotFoundError();
         if(!allowed(actor(ctx),'submit'))throw new TaskNotFoundError();
         let admitted;
-        try { admitted=await admin('/submit',{method:'POST',token:owner,subagentOwner,payload:{owner_token:owner,subagent_id:existing.context_id,consumer:`subagent:${existing.context_id}`,action:'return the result to the A2A client that sent the task',
+        const payload={owner_token:owner,subagent_id:existing.context_id,consumer:`subagent:${existing.context_id}`,action:'return the result to the A2A client that sent the task',
           command_key:existing.task_id,worker,execution:'worker',delivery:'none',
           assignment:{schema_version:1,request_id:existing.task_id,brief:text,inputs:[],scope_paths:[],
             execution_scope:'read-only',expected_output:'A text result.'},
-          ...(existing.prior_task?{follows:{prior_id:existing.prior_task,prior_token:priorToken}}:{})}}); }
-        catch(e){
+          ...(existing.prior_task?{follows:{prior_id:existing.prior_task,prior_token:priorToken}}:{})};
+        const stillPending=()=>{
+          const row=task(key,taskId);
+          return !!row&&!row.submitted&&row.intent_hash===digest&&allowed(actor(ctx));
+        };
+        try {
+          admitted=await continueAccepted(payload,stillPending,acceptedRecoveryReplay=>
+            admin('/submit',{method:'POST',token:owner,subagentOwner,payload,acceptedRecoveryReplay}));
+        } catch(e){
+          if(e.kind==='http'&&e.code==='recovery_point_unverified')
+            throw recoveryError({error:e.message,code:e.code,retry_after_seconds:e.retry_after_seconds});
           if(e.kind==='http'&&e.request_certainty==='declined')throw invalid();
           // A lost reply may have been a commit. Verify the exact original
           // receipt/handle before selecting a state; never create another task.

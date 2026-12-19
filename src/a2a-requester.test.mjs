@@ -399,3 +399,45 @@ test('A2A holds before inserting a new task but existing task reads and retries 
     assert.equal((await held.dispatch(send('old-recovery-op','Existing inert work'),a)).result.id,admitted.id);
   } finally { f.db.close(); }
 });
+
+test('persisted task resumes across the recovery hold; a typed recovery response never becomes invalid',async()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    let hold=false, cuts=0, submitted;
+    const continueAccepted=(payload,stillPending,send)=>{
+      assert.equal(stillPending(),true);
+      return send(payload.assignment.request_id);
+    };
+    const make=()=>createA2aRequester({db,endpoint,worker:'fixture',credential:c=>'synthetic-'+c,authorize:p=>p===a,
+      continueAccepted,recoveryRefusal:()=>hold?{
+        code:'recovery_point_unverified',error:'Run dalan backup',retry_after_seconds:30,
+      }:null,admin:async(route,{payload,acceptedRecoveryReplay})=>{
+        if(route==='/submit'){
+          cuts++;
+          if(cuts===1)throw Object.assign(Error('fixture crash before assignment write'),{kind:'transport'});
+          if(cuts===2)throw Object.assign(Error('Run dalan backup'),{kind:'http',http_status:503,
+            request_certainty:'declined',code:'recovery_point_unverified',retry_after_seconds:30});
+          assert.equal(acceptedRecoveryReplay,payload.assignment.request_id);
+          return submitted={request_id:payload.assignment.request_id,subagent_id:payload.subagent_id,status:'queued'};
+        }
+        if(!submitted)throw Error('not assigned yet');
+        return submitted;
+      }});
+    const original=send('persisted-op','The same accepted intent');
+    const lost=await make().dispatch(original,a);
+    assert.equal(lost.result.metadata.acceptance,'unconfirmed');
+    assert.equal(db.prepare('SELECT submitted FROM inbound_a2a_tasks').get().submitted,0);
+    hold=true;
+    const entry=make();
+    const fresh=await entry.dispatch(send('fresh-op','Unaccepted intent'),a);
+    assert.ok(fresh.error,'new work stays on hold');
+    assert.equal(cuts,1);
+    const held=await entry.dispatch(original,a);
+    assert.match(JSON.stringify(held.error),/recovery_point_unverified|Run dalan backup/);
+    assert.doesNotMatch(JSON.stringify(held.error),/A single bounded text message/);
+    const retried=await entry.dispatch(original,a);
+    assert.equal(retried.error,undefined);
+    assert.equal(retried.result.id,lost.result.id);
+    assert.equal(db.prepare('SELECT submitted FROM inbound_a2a_tasks').get().submitted,1);
+  } finally { db.close(); }
+});

@@ -27,7 +27,7 @@ import { PENDING_WAIT_MAX_MS } from './workers.mjs';
 import { pendingWaitGate } from './pending-wait-gate.mjs';
 import { handoffSkipMarks } from './handoff-skip.mjs';
 import { updateWindowOpen, refuseDuringUpdate, pendingUpdate, pendingBackupMigration } from './service-update-gate.mjs';
-import { confirmServiceRecoveryPoint, createRecoveryPointGate, RECOVERY_POINT_REQUIRED } from './service-recovery-point.mjs';
+import { createAcceptedRecoveryReplay, confirmServiceRecoveryPoint, createRecoveryPointGate, RECOVERY_POINT_REQUIRED } from './service-recovery-point.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
 import {createSuccessorGate} from './successor-gate.mjs';
@@ -339,6 +339,7 @@ const managedRecoveryPoint=['service-install.json','service-catalog.json'].some(
   fs.existsSync(path.join(configDir,name)))||fs.existsSync(path.join(home,'update-transaction.json'));
 const recoveryPointHome={dbFile:bridgeDb,configRoot:configDir,
   witnessRoot:bridgeWitness,supported:SUPPORTED_SCHEMA_VERSION};
+const acceptedRecoveryReplay=createAcceptedRecoveryReplay();
 const recoveryPoint=createRecoveryPointGate(recoveryPointHome,{
   required:managedRecoveryPoint,
   canCheck:()=>!updateWindowOpen()&&!quiescing()&&!fs.existsSync(path.join(configDir,'service-catalog.json')),
@@ -3044,6 +3045,7 @@ const requesterRoute=configureA2aRequester({db:store.db,settings:requesterSettin
     return createA2aRequester({db:store.db,endpoint:new URL('/a2a',approval.origin).href,worker:approval.target,
       authorize:(p,operation)=>permitsA2aRequester(approval,p,{operation,now:store.nowMs(),connectionIsLive:id=>as.store.connectionIsLive(id)}),
       ...credentials,admin:(route,options)=>adminRequest(socket,route,options),redact:redactSinkText,
+      continueAccepted:(payload,stillPending,send)=>acceptedRecoveryReplay.send(payload,stillPending,send),
       recoveryRefusal:()=>recoveryPoint.blocked()?recoveryPoint.problem():null});
   },
 });
@@ -3214,6 +3216,9 @@ const adminServer=http.createServer(async(req,res)=>{
       url.pathname=operation.legacy;
     }
     const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{};
+    const continuesRecoveryIntent=!operation&&req.method==='POST'&&url.pathname==='/submit'
+      ? acceptedRecoveryReplay.accept(req.headers['x-dalan-accepted-recovery-replay'],raw) : ()=>false;
+
     // The authenticated read-only snapshot is exempt like /service-check: doctor must see an update or restart in progress.
     const doctorSnapshot=url.pathname==='/doctor/snapshot'&&req.method==='GET';
     if(updateWindowOpen()&&!(req.method==='GET'&&url.pathname==='/service-check')&&!doctorSnapshot) return refuseDuringUpdate(res);
@@ -3718,7 +3723,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const committedAtSubmit=store.hasAssignment(payload.request_id);
       if(sealing()||!committedAtSubmit)assertNewWorkOpen();
       if(!committedAtSubmit) {
-        recoveryPoint.assertOpen();
+        if(!continuesRecoveryIntent())recoveryPoint.assertOpen();
         if(body.facade_submit_until!==undefined) {
           const until=body.facade_submit_until;
           if(!Number.isSafeInteger(until)||until>requestStartedAt+600_000) throw new Error('invalid facade submission deadline');
@@ -3757,7 +3762,7 @@ const adminServer=http.createServer(async(req,res)=>{
       mutationMayHaveCommitted=true;
       let result;
       try {
-            if(!store.hasAssignment(payload.request_id))recoveryPoint.assertOpen();
+            if(!store.hasAssignment(payload.request_id)&&!continuesRecoveryIntent())recoveryPoint.assertOpen();
             result=submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions});
       } catch(error) {
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
@@ -4803,16 +4808,6 @@ function maintain() {
 }
 // Release held follow-ups whose predecessor ended: the stored submit goes back through the owner socket's /submit, so it meets the
 // same admission as any submit, under today's policy. A 503 or a socket error is not a verdict: the row stays held and is retried.
-function replaySubmit(body) {
-  return new Promise((resolve,reject)=>{
-    const payload=JSON.stringify(body);
-    const request=http.request({socketPath:socket,method:'POST',path:'/submit',headers:{'content-type':'application/json','content-length':Buffer.byteLength(payload)}},response=>{
-      const chunks=[];response.on('data',c=>chunks.push(c));
-      response.on('end',()=>{let parsed=null;try{parsed=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{}resolve({status:response.statusCode,body:parsed});});
-    });
-    request.on('error',reject);request.end(payload);
-  });
-}
 let releasingFollowups=false;
 async function releaseFollowups() {
   if(releasingFollowups||sealing()||updateWindowOpen()||!anyHeld(store.db)) return;
@@ -4827,7 +4822,10 @@ async function releaseFollowups() {
       try { replay=releaseBody(store,held,outcome); }
       catch(error) { settle(store,held.request_id,'cancelled',`release_refused: ${String(error?.message).slice(0,500)}`); continue; }
       let reply;
-      try { reply=await replaySubmit(replay); }
+      try { reply=await acceptedRecoveryReplay.send(replay,
+        ()=>heldView(store.db,held.request_id)?.status==='held'&&mayRun(held,priorOutcome(store.db,held.prior_id)),
+        permit=>adminRequest(socket,'/submit',{method:'POST',payload:replay,acceptedRecoveryReplay:permit}).then(
+          body=>({status:200,body}),error=>{if(error.kind==='http')return {status:error.http_status,body:{error:error.message}};throw error;})); }
       catch(error) { log({kind:'followup_release_deferred',request_id:held.request_id,reason:String(error?.message).slice(0,200)}); return; }
       if(reply.status===200) { settle(store,held.request_id,'released'); log({kind:'followup_released',request_id:held.request_id,prior_id:held.prior_id}); }
       else if(reply.status===503) return;

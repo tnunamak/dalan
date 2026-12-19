@@ -41,7 +41,7 @@ export function inspectDatabase(file, { integrity = false } = {}) {
 // (v3: an owner-encrypted snapshot, key custody with the owner). With no usable key it refuses with `owner_key_required` and writes nothing,
 // never a plain copy. The plain copy exists only as a scratch file beside the live database, which already holds the same bytes; it is
 // checked there, sealed to `out`, then overwritten and removed. `dalan restore` opens sealed copies with the same key.
-export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, configRoot = null, managedUpdate = false } = {}) {
+export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, configRoot = null, managedUpdate = false, scratchDirectory = null } = {}) {
   if (!fs.existsSync(dbFile)) throw fail('no_database', `there is no bridge database at ${dbFile}; check DALAN_HOME`);
   const dir = path.dirname(dbFile), base = path.basename(dbFile), stamp = stampOf(now);
   const prefix=managedUpdate?"update-backup":"backup";
@@ -63,7 +63,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     const detail = String(error.message).replace(/^owner_key_required: /, '').split(' The pre-upgrade copy')[0];
     throw fail('owner_key_required', `owner_key_required: ${detail} A backup is encrypted to the owner's storage key, so Dalan will not make one without it, and will not fall back to a plain copy. Restore bridge.db.secrets/storage.key from your key backup (see docs/operations.md#backups), then try again. Nothing was written.`);
   }
-  const scratch = path.join(dir, `.${base}.backup-sealing-${process.pid}-${now}`);
+  const scratch = path.join(scratchDirectory??dir, `.${base}.backup-sealing-${process.pid}-${now}`);
   let info, state, issuer, config_generation, scratchMade = false;
   try {
     try {
@@ -182,8 +182,8 @@ function takeFence(dbFile, waitMs) {
 }
 
 // The copy as a plain file in a private folder beside the database (so the final step is a rename), whether it was sealed or not.
-function stageCopy(file, dbFile) {
-  const dir = path.dirname(dbFile), stageDir = fs.mkdtempSync(path.join(dir, '.restore-stage-')), staged = path.join(stageDir, 'bridge.db');
+function stageCopy(file, dbFile, scratchDirectory = null) {
+  const dir = scratchDirectory??path.dirname(dbFile), stageDir = fs.mkdtempSync(path.join(dir, '.restore-stage-')), staged = path.join(stageDir, 'bridge.db');
   const discard = () => fs.rmSync(stageDir, { recursive: true, force: true });
   let header = null;
   try {
@@ -214,12 +214,12 @@ function checkStagedConfig(stage, dbFile, configRoot, timeout) {
 // A copy is restored only when it matches the newest witness checkpoint and the covered live history (see restore-witness.mjs);
 // otherwise it is `restore_unverified` and archive-only, and `archive` writes it read-only to a folder outside the home. Every check runs against a staged copy before
 // anything is moved. `isRunning`, `stopHelp` and `startHelp` come from the caller, which knows how this home is served.
-export function restoreDatabase(dbFile, source, { supported, apply = false, verifyStaged = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now() } = {}) {
+export function restoreDatabase(dbFile, source, { supported, apply = false, verifyStaged = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now(), scratchDirectory = null } = {}) {
   const file = path.resolve(source);
   if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw fail('restore_no_file', `${file} is not a file; run \`dalan restore --list\` to see the copies`);
   if (fs.existsSync(dbFile) && fs.realpathSync(file) === fs.realpathSync(dbFile)) throw fail('restore_is_live', 'that file is the live database; choose a backup copy');
   const dir = path.dirname(dbFile), base = path.basename(dbFile), stamp = stampOf(now), root = witnessRoot ?? defaultWitnessRoot(dbFile);
-  const stage = stageCopy(file, dbFile);
+  const stage = stageCopy(file, dbFile, scratchDirectory);
   try {
     const found = inspectDatabase(stage.staged, { integrity: true });
     if (found.error) throw fail('restore_unreadable', `${file} is not a readable SQLite database (${found.error}); nothing was changed`);
