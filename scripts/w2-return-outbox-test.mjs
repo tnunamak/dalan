@@ -6,42 +6,49 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
-import {fakeRunner} from './w2-fake-runner.mjs';
+import {fakeRunner,fakeSupervisorEdition,fakeSupervisorProof} from './w2-fake-runner.mjs';
 
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-w2-outbox-'));
 process.env.HOME=home; // src/workspace.mjs reads HOME at import
 process.env.DOT_BRIDGE_MIN_FREE_BYTES='0';
 process.on('exit',()=>fs.rmSync(home,{recursive:true,force:true}));
 const {Store}=await import('../src/store.mjs');
-const {createW2Wake}=await import('../src/w2-wake-service.mjs');
-const {W24_PARTS,recordW24Receipt}=await import('../src/w2-route-qualification.mjs');
+const {createW2Wake,sessionFingerprint}=await import('../src/w2-wake-service.mjs');
+const {W24_PARTS}=await import('../src/w2-route-qualification.mjs');
 
 const T0=Date.now()-60000, MIN=60000, SESSION='11111111-2222-4333-8444-555555555555';
 const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:60*MIN};
 let n=0;
-function harness(t) {
+function harness(t,capacity=10) {
   const w={clock:{now:T0}};
-  const store=new Store(path.join(home,`bridge-${++n}.db`),{now:()=>w.clock.now,capacity:10,limits});
+  const store=new Store(path.join(home,`bridge-${++n}.db`),{now:()=>w.clock.now,capacity,limits});
   t.after(()=>store.db.close());
   const dir=fs.mkdtempSync(path.join(home,'run-'));
   const transcript=path.join(dir,'s.jsonl');
-  fs.writeFileSync(transcript,JSON.stringify({type:'assistant',uuid:'last-1'})+'\n');
+  fs.writeFileSync(transcript,JSON.stringify({type:'assistant',sessionId:SESSION,uuid:'last-1'})+'\n');
   const runner=fakeRunner(w,{});
   const wake=createW2Wake({store,clock:()=>w.clock.now,talk:runner.talk,bridgeUid:1000,runnerFile:'/x',resumeCli:'/y',stateDir:dir,
     autoContinuationEnabled:true,resumeConfigs:()=>[{configDir:'/o/.claude',home:'/o',configExplicit:false}],checkResumeTools:()=>({ok:true,servers:['dalan']}),
+    observeSessionFingerprint:inst=>sessionFingerprint(inst,fakeSupervisorEdition),observeSupervisor:fakeSupervisorProof(sessionFingerprint),
     inspectSession:async id=>id===SESSION?{state:'active',record:{transcript_path:transcript,cwd:'/o/p',config_dir:'/o/.claude',home:'/o',config_explicit:false}}:{state:'unknown'}});
   // A W2.4 pass is recorded for every part (v3:60), or no session binding is qualified.
-  for(const part of W24_PARTS) recordW24Receipt(store.db,{part,evidenceRef:`fixture-w24-${part}`,now:T0});
+  const pair=wake.pair;
+  wake.pair=async options=>{const result=await pair(options);if(result.ok)for(const part of W24_PARTS)
+    assert.equal(wake.w24Record({part,evidenceRef:`fixture-w24-${part}`}).ok,true);return result;};
   const submit=id=>{
-    store.submit({schema_version:1,request_id:id,brief:'outbox',inputs:[],expected_output:'one',execution_scope:'read-only'},{mode:'resume',address:`claude:${SESSION}`},'','owner');
-    return store.claim(id,'worker-a','sub-a',10);
+    const submitArgs=[{schema_version:1,request_id:id,brief:'outbox',inputs:[],expected_output:'one',execution_scope:'read-only'},
+      {mode:'resume',address:`claude:${SESSION}`},'','owner'];
+    // Store.submit's named consumer mirrors the synthetic requesting session, not the worker.
+    submitArgs[28]=`session:claude:${SESSION}`;
+    store.submit(...submitArgs);
+    return store.claim(id,'worker-a','sub-a',capacity);
   };
   const finish=(id,claim)=>store.finish(id,claim.claim_id,'completed','done','ok','sub-a',{artifacts:[]},'dot');
   const route=`resume:claude:${SESSION}`;
   const send=async row=>{
     const prompt=`Dalan result for request ${row.requestId}.`;
     return wake.deliver({harness:'claude',sessionId:SESSION,prompt,effectId:JSON.stringify([row.requestId,row.eventId]),kind:'resume',route,revision:0,
-      claim:ctx=>{
+      authorizeStart:()=>true,claim:ctx=>{
         store.w2Effects.bind({owner:'owner',kind:'continue',route,enabled:true,maxUnitCost:1});
         const r=store.w2Effects.reserve({owner:'owner',requestId:row.requestId,eventId:row.eventId,kind:'continue',route,caller:'receiver',
           bodyDigest:createHash('sha256').update(prompt).digest('hex'),cost:1,...ctx});
@@ -95,4 +102,18 @@ test('W2a-18 (c): delivering the same notification twice sends once',async t=>{
   assert.equal(first.state,'delivered',JSON.stringify(first));
   assert.equal((await h.send(row)).state,'delivered','a replay is answered from the ledger');
   assert.equal(h.runner.calls.ownerTurns,1,'one notification, one send');
+});
+
+test('a committed terminal and intent release the worker without any owner delivery ACK',t=>{
+  const h=harness(t,1);
+  const id='req_ack_not_veto', grant=h.submit(id);
+  h.finish(id,grant);
+  const [notification]=notificationIds(h.store,id);
+  const original=h.store.readW2Inbox(id,'owner');
+  assert.equal(original.state,'terminal');
+  assert.equal(h.store.db.prepare('SELECT state FROM notifications WHERE id=?').get(notification).state,'pending');
+  assert.equal(h.store.db.prepare("SELECT count(*) n FROM claims c JOIN assignments a USING(request_id) WHERE c.request_id=? AND c.state='active' AND a.status='claimed'").get(id).n,0);
+  assert.ok(h.submit('req_ack_next_lane').claim_id,'a subsequent grant does not wait for the first result ACK');
+  assert.deepEqual(h.store.readW2Inbox(id,'owner'),original);
+  assert.equal(h.runner.calls.talks,0,'no receiver had to run');
 });

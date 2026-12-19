@@ -5,8 +5,10 @@ import path from 'node:path';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { servicePlist } from '../src/service-launchd.mjs';
 import { checkUpdateFence } from '../src/update-fence.mjs';
 import { updateService } from '../src/service-update.mjs';
+import './requester-plugin-refresh-test.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const scratch = () => fs.realpathSync(fs.mkdtempSync(path.join(process.env.HOME, '.tmp', 'dalan-cutover-')));
@@ -16,8 +18,9 @@ test('an invalid update journal makes `service recover` exit nonzero, so the uni
   const home = mk(t);
   fs.writeFileSync(path.join(home, 'update-transaction.json'), '{not json', { mode: 0o600 });
   const run = spawnSync(process.execPath, [path.join(root, 'bin/dalan.mjs'), 'service', 'recover', '--home', home, '--quiet'], { encoding: 'utf8' });
-  assert.notEqual(run.status, 0, run.stdout + run.stderr);
-  assert.match(run.stderr, /invalid JSON/);
+  assert.equal(run.status, 78, run.stdout + run.stderr);
+  assert.match(run.stderr, /recovery is held/);
+  assert.equal(fs.readFileSync(path.join(home, 'update-transaction.json'), 'utf8'), '{not json');
 });
 
 test('a journal that fails validation makes `service recover` exit nonzero', t => {
@@ -25,6 +28,28 @@ test('a journal that fails validation makes `service recover` exit nonzero', t =
   fs.writeFileSync(path.join(home, 'update-transaction.json'), JSON.stringify({ home, phase: 'switched' }), { mode: 0o600 });
   const run = spawnSync(process.execPath, [path.join(root, 'bin/dalan.mjs'), 'service', 'recover', '--home', home, '--quiet'], { encoding: 'utf8' });
   assert.notEqual(run.status, 0);
+});
+
+test('launchd handoff skips the server and exits cleanly on a held journal, but starts it when safe', t => {
+  const home = mk(t), journal = path.join(home, 'update-transaction.json');
+  fs.mkdirSync(path.join(home, 'current', 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(home, 'current', 'src'));
+  fs.symlinkSync(path.join(root, 'bin/dalan.mjs'), path.join(home, 'current/bin/dalan.mjs'));
+  fs.writeFileSync(path.join(home, 'current/src/server.mjs'), 'console.log("fixture server reached")');
+  const plist = servicePlist({ unit: 'dalan-fixture', node: process.execPath, home, port: 8911 });
+  assert.match(plist, /<key>SuccessfulExit<\/key>\s*<false\/>/);
+  const shell = plist.match(/<string>-c<\/string>\s*<string>([^<]*)<\/string>/)[1]
+    .replaceAll('&amp;', '&').replaceAll('&quot;', '"').replaceAll('&gt;', '>').replaceAll('&lt;', '<');
+  const run = () => spawnSync('/bin/sh', ['-c', shell], { encoding: 'utf8' });
+  fs.writeFileSync(journal, '{not json', { mode: 0o600 });
+  for (let i = 0; i < 2; i++) {
+    const result = run();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /recovery is held/);
+  }
+  fs.rmSync(journal);
+  assert.match(run().stdout, /fixture server reached/);
 });
 
 test('update fence: only the release the journal names may start', t => {
@@ -100,6 +125,36 @@ test('the journal names the release allowed to serve at each phase', async t => 
   assert.deepEqual([restart[2], restart[3]], ['switched', '1.0.1']);
 });
 
+test('G4 service switch repoints requester bundles before its existing restart and restores them on rollback', async t => {
+  const f = fixture(t);
+  const market=path.join(f.home,'requester-integrations-1.0.0','codex');
+  const files={
+    '.agents/plugins/marketplace.json':{name:'dalan',plugins:[{name:'dalan',source:{source:'local',path:'./dalan'}}]},
+    'dalan/.codex-plugin/plugin.json':{name:'dalan',version:'1.0.0'},
+  };
+  for(const [relative,value] of Object.entries(files)) {
+    const file=path.join(market,relative);fs.mkdirSync(path.dirname(file),{recursive:true});f.writeJson(file,value);
+  }
+  const local=path.join(f.home,'.codex','config.toml');
+  fs.mkdirSync(path.dirname(local),{recursive:true});
+  fs.writeFileSync(local,`[marketplaces.dalan]\nsource_type = "local"\nsource = ${JSON.stringify(market)}\n`,{mode:0o600});
+  fs.cpSync(path.join(root,'integrations','harnesses'),path.join(f.candidate,'integrations','harnesses'),{recursive:true});
+  fs.mkdirSync(path.join(f.candidate,'src'));
+  fs.copyFileSync(path.join(root,'src','requester-wait-budget.mjs'),path.join(f.candidate,'src','requester-wait-budget.mjs'));
+  const seen=[];
+  f.seams.controlService=async(_r,action)=>{
+    f.calls.push(action);
+    if(action!=='restart') return;
+    seen.push(fs.readFileSync(local,'utf8'));
+    if(seen.length===1) throw Error('injected requester cutover failure');
+  };
+  await assert.rejects(updateService({home:f.home},f.seams),/injected requester cutover failure/);
+  assert.equal(seen.length,2,'one candidate restart, one existing rollback restart');
+  assert.match(seen[0],/requester-integrations\/1\.0\.1\/codex/);
+  assert.ok(seen[1].includes(market));
+  assert.ok(fs.existsSync(market),'the previous marketplace was not removed');
+});
+
 test('a rollback moves the fence back to the old release before the old release restarts', async t => {
   const f = fixture(t), fences = [];
   let restarts = 0;
@@ -154,19 +209,22 @@ for (const [field, outcome, live] of [
 }
 
 // A candidate whose service-check omits or mis-types a promised field is not trusted: the update rolls back.
+// r091-v3-w6-restore-recovery: a managed update that would change the Store schema is refused before anything starts, so a rehearsed
+// update keeps the schema its live Store has (a real Store on disk) and the candidate must report exactly that schema.
 for (const [name, live] of [
-  ['the wrong schema', { schema_version: 82 }],
+  ['the wrong schema', { schema_version: SUPPORTED_SCHEMA_VERSION + 1 }],
   ['no schema version at all', { schema_version: undefined }],
-  ['a schema version of the wrong type', { schema_version: '83' }],
+  ['a schema version of the wrong type', { schema_version: String(SUPPORTED_SCHEMA_VERSION) }],
 ]) {
   test(`a candidate reporting ${name} after the switch rolls back with candidate_schema_mismatch`, async t => {
     const f = fixture(t);
-    f.seams.rehearseMigration = async () => ({ schema_from: 82, schema_to: 83, ok: true });
+    seedDatabase(f.home);
+    f.seams.rehearseMigration = async () => ({ schema_from: SUPPORTED_SCHEMA_VERSION, schema_to: SUPPORTED_SCHEMA_VERSION, ok: true });
     let restarts = 0;
     f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart') restarts++; };
     f.seams.probeService = async () => restarts === 1
-      ? { version: '1.0.1', catalogs: f.catalogs, schema_version: 83, enable_workspace: false, ...live }
-      : { version: '1.0.0', catalogs: f.catalogs, schema_version: 82, enable_workspace: false };
+      ? { version: '1.0.1', catalogs: f.catalogs, schema_version: SUPPORTED_SCHEMA_VERSION, enable_workspace: false, ...live }
+      : { version: '1.0.0', catalogs: f.catalogs, schema_version: SUPPORTED_SCHEMA_VERSION, enable_workspace: false };
     await assert.rejects(updateService({ home: f.home }, f.seams));
     assert.equal(f.result().outcome, 'candidate_schema_mismatch');
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo, 'old release selected again');
@@ -179,15 +237,16 @@ for (const [name, live] of [
 for (const [label, migrationMs, outcome] of [['covers the measured migration', 400, 'updated'], ['without a measured migration keeps the base window', undefined, 'rolled_back']]) {
   test(`the post-switch health window ${label}`, async t => {
     const f = fixture(t);
+    seedDatabase(f.home);
     f.seams.healthTimeoutMs = 150;
-    f.seams.rehearseMigration = async () => ({ schema_from: 82, schema_to: 83, ok: true, ...(migrationMs === undefined ? {} : { migration_ms: migrationMs }) });
+    f.seams.rehearseMigration = async () => ({ schema_from: SUPPORTED_SCHEMA_VERSION, schema_to: SUPPORTED_SCHEMA_VERSION, ok: true, ...(migrationMs === undefined ? {} : { migration_ms: migrationMs }) });
     let restarts = 0, switchedAt = 0;
     f.seams.controlService = async (_r, action) => { f.calls.push(action); if (action === 'restart' && ++restarts === 1) switchedAt = performance.now(); };
     // The candidate migrates for 500 ms after the switch, then answers; the old release answers at once.
     f.seams.probeService = async () => {
-      if (restarts !== 1) return { version: '1.0.0', catalogs: f.catalogs, schema_version: 82, enable_workspace: false };
+      if (restarts !== 1) return { version: '1.0.0', catalogs: f.catalogs, schema_version: SUPPORTED_SCHEMA_VERSION, enable_workspace: false };
       if (performance.now() - switchedAt < 500) throw new Error('candidate still migrating');
-      return { version: '1.0.1', catalogs: f.catalogs, schema_version: 83, enable_workspace: false };
+      return { version: '1.0.1', catalogs: f.catalogs, schema_version: SUPPORTED_SCHEMA_VERSION, enable_workspace: false };
     };
     if (outcome === 'updated') assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'updated');
     else await assert.rejects(updateService({ home: f.home }, f.seams), /service health check timed out after 150ms/);
@@ -347,23 +406,38 @@ test('a failed rehearsal refuses the update with candidate_migration_failed and 
 });
 
 test('a successful rehearsal is recorded, and a schema that differs from it rolls back', async t => {
+  const S = SUPPORTED_SCHEMA_VERSION, rehearsed = { schema_from: S, schema_to: S, ok: true };
   const ok = fixture(t);
-  ok.seams.rehearseMigration = async () => ({ schema_from: 82, schema_to: 83, ok: true });
+  seedDatabase(ok.home);
+  ok.seams.rehearseMigration = async () => rehearsed;
   let up = false;
   ok.seams.controlService = async (_r, action) => { ok.calls.push(action); if (action === 'restart') up = true; };
-  ok.seams.probeService = async () => up ? { version: '1.0.1', catalogs: ok.catalogs, schema_version: 83, enable_workspace: false } : { version: '1.0.0', catalogs: ok.catalogs, schema_version: 82, enable_workspace: false };
+  ok.seams.probeService = async () => ({ version: up ? '1.0.1' : '1.0.0', catalogs: ok.catalogs, schema_version: S, enable_workspace: false });
   const done = await updateService({ home: ok.home }, ok.seams);
-  assert.deepEqual(done.migration_rehearsal, { schema_from: 82, schema_to: 83, ok: true });
-  assert.deepEqual(ok.result().migration_rehearsal, { schema_from: 82, schema_to: 83, ok: true });
+  assert.deepEqual(done.migration_rehearsal, rehearsed);
+  assert.deepEqual(ok.result().migration_rehearsal, rehearsed);
 
   const bad = fixture(t);
-  bad.seams.rehearseMigration = async () => ({ schema_from: 82, schema_to: 83, ok: true });
+  seedDatabase(bad.home);
+  bad.seams.rehearseMigration = async () => rehearsed;
   let back = 0;
   bad.seams.controlService = async (_r, action) => { bad.calls.push(action); if (action === 'restart') back++; };
-  bad.seams.probeService = async () => back === 1 ? { version: '1.0.1', catalogs: bad.catalogs, schema_version: 82, enable_workspace: false } : { version: '1.0.0', catalogs: bad.catalogs, schema_version: 82, enable_workspace: false };
+  bad.seams.probeService = async () => back === 1 ? { version: '1.0.1', catalogs: bad.catalogs, schema_version: S + 1, enable_workspace: false } : { version: '1.0.0', catalogs: bad.catalogs, schema_version: S, enable_workspace: false };
   await assert.rejects(updateService({ home: bad.home }, bad.seams));
   assert.equal(bad.result().outcome, 'candidate_schema_mismatch');
   assert.equal(fs.realpathSync(path.join(bad.home, 'current')), bad.oldRepo);
+});
+
+// r091-v3-w6-restore-recovery: a managed update that would change the schema stops before anything is journaled, stopped or switched.
+test('a rehearsal that would change the Store schema refuses the update before anything starts', async t => {
+  const f = fixture(t);
+  seedDatabase(f.home);
+  f.seams.rehearseMigration = async () => ({ schema_from: SUPPORTED_SCHEMA_VERSION, schema_to: SUPPORTED_SCHEMA_VERSION + 1, ok: true });
+  await assert.rejects(updateService({ home: f.home }, f.seams), { code: 'upgrade_custody_unverified' });
+  assert.equal(f.result().outcome, 'upgrade_custody_unverified');
+  assert.deepEqual(f.calls, [], 'no service action was taken');
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.oldRepo);
+  assert.equal(f.journal(), null);
 });
 
 // --- drain counts and carried uncertainty ---

@@ -11,7 +11,8 @@ import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { workspaceRoot } from '../src/paths.mjs';
 import { boundWorkerPinChecks, workerCheckPin } from '../src/worker-check-pin.mjs';
 import { updateWorkerRepoPolicy } from '../src/workers.mjs';
-import { requesterErrorFields } from '../src/requester-advice.mjs';
+import { publicOwnerDenial, requesterErrorFields } from '../src/requester-advice.mjs';
+import { problemDocument } from '../src/http-problems.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 
 test('worker pin requires the tracked blobs in a clean checkout', t => {
@@ -381,7 +382,9 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.equal((await authority()).publish_grant,null,'withdrawn');
     assert.equal((await set(['org:example-owner'])).status,200);
     assert.equal((await admin('/relationships/end',{relationship_id:rel.relationship_id})).status,200);
-    assert.deepEqual(await authority(),{relationship_id:rel.relationship_id,ended:true,publish_grant:['org:example-owner']},'an ended relationship is shown as ended, so the owner side fails closed');
+    const revoked=await admin(`/get?id=${request_id}&peek=1`);
+    assert.equal(revoked.status,400);
+    assert.deepEqual(revoked.value,problemDocument(400,publicOwnerDenial()),'the ended requester cannot read its former publication grant');
   });
 
 });

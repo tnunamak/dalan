@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { constants as sqlite } from 'node:sqlite';
 import { fixtureEdit } from '../src/test-support/witnessed-db.mjs';
@@ -15,6 +16,10 @@ const { Workspace }=await import('../src/workspace.mjs');
 const { Store }=await import('../src/store.mjs');
 const { freezeRequirements, isCheckStillPermitted, recordFrozenRequirements }=await import('../src/delegated-frozen-requirements.mjs');
 const { scheduleCommittedVerification }=await import('../src/delegated-verification-followup.mjs');
+const { buildResultText }=await import('../src/acp-bridge.mjs');
+const { ownerBuildRead }=await import('../src/owner-report-return.mjs');
+const { buildTestSummary }=await import('../src/build-test-summary.mjs');
+const { formatGetSummary }=await import('../src/get-summary.mjs');
 const folder=join(root,'artifacts'), id='art_00000000';
 const file=join(folder,id), bytes=Buffer.from('a sealed candidate\n');
 
@@ -59,7 +64,8 @@ function storage(t,cut=null) {
       return {run:()=>{step('row commit');row=true;}};
     }},
     assertClaim(){},
-    get:()=>({status:'claimed'})
+    get:()=>({status:'claimed'}),
+    assignmentMetadata:()=>({status:'claimed'})
   };
   return {save:()=>{
     const rollbacks=[];
@@ -92,15 +98,24 @@ const SUBJECT='fixture-subject';
 const STAMP='2026-01-01T00:00:00.000Z';
 const NO_START=JSON.stringify({host:{verified:true,reason:'host_supervisor_not_started',receipt_protocol:1}});
 
-function fixture(t) {
+function fixture(t,{dbFile=':memory:',connected=false}={}) {
   const opts={now:()=>Date.parse(STAMP)};
-  const store=new Store(':memory:',opts),session=store.db.createSession();
+  const open=name=>{
+    const instance=new Store(name,opts);
+    if(connected){
+      instance.connectionIsLive=id=>['fixture-conn-a','fixture-conn-b'].includes(id);
+      instance.destinationProfile=()=>instance.workers;
+      instance.inClaimQuestionWorkers.add('dot');
+    }
+    return instance;
+  };
+  const store=open(dbFile),session=store.db.createSession();
   t.after(()=>{session.close();store.db.close();});
   const submit=id=>{
     const data={schema_version:1,request_id:id,brief:'Inert finish fixture',execution_scope:'implementation',
       expected_output:'fixture only',inputs:[{github_repo:'fixture/patches',base_sha:BASE}]};
     store.submit(data,{mode:'none'},null,SUBJECT,false,null,'normal',null,data,null,'dot','host');
-    return store.claim(id,'fixture',SUBJECT,10,null,'dot','fixture-'+id,60000);
+    return store.claim(id,'fixture',SUBJECT,10,null,'dot','fixture-'+id,60000,null,connected?'fixture-conn-a':null);
   };
   const a=submit('fixture-verifier-a'),b=submit('fixture-finisher-b');
   // A strict (protocol) job runs the same intake inside its own command receipt.
@@ -145,9 +160,11 @@ function fixture(t) {
   // is fenced or the check is still running; 'plain' is the ordinary finish snapshot.
   const capture=(requestId,claimId,options)=>rollback=>{
     const kind=options.capture??'busy',ids=options.artifactIds??[];
-    if(kind==='busy') return workspace.snapshotBusyFinishInTransaction(requestId,claimId,SUBJECT,'dot',ids,options.attempt??attempt,rollback);
-    if(kind==='pending') return workspace.snapshotPendingFinishInTransaction(requestId,claimId,SUBJECT,'dot',rollback);
-    return workspace.snapshotInTransaction(requestId,claimId,SUBJECT,'dot',rollback);
+    if(kind==='busy') return workspace.snapshotBusyFinishInTransaction(requestId,claimId,SUBJECT,'dot',ids,options.attempt??attempt,rollback,options.pinned);
+    const snapshot=()=>kind==='pending'?workspace.snapshotPendingFinishInTransaction(requestId,claimId,SUBJECT,'dot',rollback)
+      :workspace.snapshotInTransaction(requestId,claimId,SUBJECT,'dot',rollback);
+    const pin=options.pinned??(ids.length&&workspace.pinFinishAttachments?.(requestId,claimId,ids));
+    return pin?workspace.captureFinishAttachments(pin,snapshot):snapshot();
   };
   const finish=(options={})=>(options.target??store).finish('fixture-finisher-b',b.claim_id,options.outcome??'completed',
     options.summary??'An offline candidate',options.result??'Exact fictional result',options.subject??SUBJECT,null,'dot',null,
@@ -205,8 +222,67 @@ function fixture(t) {
     assert.equal(applied,true,'the committed rows must restore without a foreign key or data conflict');
     return fresh;
   };
-  return {store,a,b,add,finish,attempt,workspace,captured,upload,reopen,strict,strictFinish};
+  return {store,a,b,add,finish,attempt,workspace,captured,upload,reopen,strict,strictFinish,peer:()=>open(dbFile)};
 }
+
+test('finish preserves a usable build and reads one typed line when the host did not run tests', t=>{
+  const f=fixture(t), id='fixture-finisher-b';
+  const receipt=f.finish();
+  const row=f.store.get(id), report=row.report;
+  assert.equal(report.receipt_id,receipt.receipt_id);
+  assert.equal(report.result,'Exact fictional result');
+  assert.equal(report.outcome,'completed');
+  assert.ok(report.workspace_evidence.patch_artifact);
+  const text=buildResultText(row,report.result,Buffer.from('a sealed candidate'));
+  assert.equal(text.split('\n').filter(line=>line.startsWith('Tests:')).join('\n'),'Tests: not run (host_busy).');
+  assert.doesNotMatch(text,/\bblocked\b/i);
+});
+
+test('one exact owner-plan test receipt says ran and retains the completed report, whether red or green',async t=>{
+  for(const pass of [true,false]) await t.test(pass?'green':'red',async sub=>{
+    const f=fixture(sub), requestId='fixture-finisher-b', repo='fixture/patches', tree='4'.repeat(64), input='5'.repeat(64);
+    const frozen=freezeRequirements(f.store.get(requestId).assignment,{[repo]:{
+      verification_plan:{id:'fixture-plan',version:1,checks:['changed-test']},
+      checks:{'changed-test':{argv:['node','--test','fixture-changed.test.mjs']}}}});
+    f.store.transaction(()=>recordFrozenRequirements(f.store.db,requestId,frozen));
+    const reportId=f.finish().receipt_id;
+    const candidate={state:'materialized',request_id:requestId,report_id:reportId,
+      base_sha:BASE,patch_sha256:DIFF,tree_digest:tree,execution_input_sha256:input,materialized_path:'/fictional-w5/candidate'};
+    candidate.artifact_id='fixture-patch-artifact';
+    f.store.db.prepare(`UPDATE delegated_results SET fields=json_set(fields,'$.candidate',json(?))
+      WHERE request_id=? AND report_id=?`).run(JSON.stringify(candidate),requestId,reportId);
+    // A settled pass is read only against the exact plan and candidate the intake receipt bound.
+    const bodyRow=f.store.db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=? AND request_id=?').get(reportId,requestId);
+    f.store.db.prepare('UPDATE delegated_result_receipts SET body=? WHERE report_id=? AND request_id=?').run(JSON.stringify({
+      ...JSON.parse(bodyRow.body),plan:{id:'fixture-plan',version:1,checks:['changed-test'],acceptance:[]},
+      candidate:{artifact_id:candidate.artifact_id,sha256:DIFF}}),reportId,requestId);
+    const get=()=>ownerBuildRead(f.store.get(requestId),{checking:f.store.verificationSettling(requestId),exactOwner:true});
+    const pending=get();
+    assert.deepEqual(pending,{request_id:requestId,status:'checking',report:null});
+    assert.deepEqual(f.store.consumptionFor(requestId),[]);
+    assert.equal(f.store.claimWaiterDelivery(requestId,0),null,'the exact completion cannot be fetched from the waiter');
+    const calls=[];
+    await scheduleCommittedVerification(f.store,{requestId,reportId,readRequirements:()=>frozen,
+      stillPermitted:id=>id==='changed-test',readTreeDigest:()=>tree,
+      runCheck:async chosen=>{
+        calls.push(chosen.check_id);
+        assert.deepEqual(get(),pending,'host output is not readable until the exact leg settles');
+        const output=`# tests 1\n# pass ${pass?1:0}\n# fail ${pass?0:1}\n# skipped 0\n`;
+        return {state:'exited',exit_code:pass?0:1,execution_input_sha256:input,output,phase:'check',
+          dependencies:'base_lockfile',output_artifact_id:'art_fixture_run_output',output_sha256:'6'.repeat(64)};
+      }
+    });
+    assert.deepEqual(calls,['changed-test']);
+    const row=get();
+    assert.equal(row.report.receipt_id,reportId);
+    assert.equal(row.report.result,'Exact fictional result');
+    assert.equal(row.report.outcome,'completed');
+    assert.match(row.test_summary,pass?/^Tests: owner verification passed; changed-test reported 1 passed, 0 failed/:/^Tests: owner verification failed; changed-test reported 0 passed, 1 failed/);
+    assert.match(row.test_summary,/art_fixture_run_output/);
+    const read=buildResultText(row,row.report.result,Buffer.from('a sealed candidate'));
+    assert.deepEqual(read.split('\n').filter(line=>line.startsWith('Tests: ')),[row.test_summary]);
+  });
+});
 
 test('RevocationAndTerminalCommitOrder: a copied candidate exit is usable only under commit-time owner authority',async t=>{
   for(const change of ['withdraw','definition','unavailable','after commit']) await t.test(change,async sub=>{
@@ -419,7 +495,7 @@ test('IntakeGateOrder: stale or unknown receipts do not link a patch, and stale 
     assert.throws(()=>f.finish({attempt}),{code:'busy_finish_intake_fenced'});
     assert.equal(f.store.db.prepare('SELECT count(*) n FROM artifacts').get().n,0);
   }
-  assert.throws(()=>f.finish({artifactIds:['art_missing_input']}),/invalid sealed artifact/);
+  assert.throws(()=>f.finish({artifactIds:['art_missing_input']}),/finish_attachment_unavailable/);
   f.store.db.prepare("UPDATE check_jobs SET stop_evidence=NULL WHERE id='check-b'").run();
   assert.throws(()=>f.finish(),{code:'busy_finish_intake_fenced'});
   f.store.db.prepare("UPDATE check_jobs SET stop_evidence=? WHERE id='check-b'").run(NO_START);
@@ -480,6 +556,75 @@ test('IntakeGateOrder: same-byte replacement between attachment pin and snapshot
   assert.equal(attachment.opened(),0);
 });
 
+test('AttachmentCommitFence: a late synthetic storage loss rolls back the report and its snapshot',t=>{
+  const f=fixture(t),job='fixture-finisher-b',id='art_fixture_late_storage_loss';
+  const artifact=f.upload(id,'fictional bytes'), denials=f.store.recordClaimDenials.bind(f.store);
+  t.mock.method(f.store,'recordClaimDenials',(...args)=>{
+    denials(...args);
+    if(args[0]===job) artifact.disappear();
+  });
+  const current=()=>f.store.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(job);
+  const prior=current();
+  assert.throws(()=>f.finish({capture:'plain',artifactIds:[id]}),{code:'finish_attachment_unavailable'});
+  assert.deepEqual(current(),prior);
+  noReport(f);
+  assert.equal(artifact.opened(),0);
+});
+
+test('AttachmentIntakeCrashMatrix: no ordinary or pending receipt/effect survives a pruned or corrupt upload',async t=>{
+  for(const capture of ['plain','pending']) for(const change of ['corrupt','disappear','prune']) await t.test(`${capture}/${change}`,sub=>{
+    const f=fixture(sub),job='fixture-finisher-b',id='art_fixture_crash_upload',artifact=f.upload(id,'named bytes');
+    if(change==='prune') f.store.db.prepare('DELETE FROM artifacts WHERE request_id=? AND id=?').run(job,id);
+    else artifact[change]('BAD!! bytes');
+    const visibleState=()=>['assignments','claims','reports','check_jobs','check_runs','notifications','delegated_results','delegated_result_receipts']
+      .map(table=>f.store.db.prepare(`SELECT count(*) n FROM ${table}`).get().n);
+    const before=visibleState(),lanes=f.store.freeLanes(SUBJECT);
+    assert.throws(()=>f.finish({capture,artifactIds:[id]}),error=>{
+      assert.equal(error.code,'finish_attachment_unavailable');
+      assert.equal(JSON.parse(error.message).error,'finish_attachment_unavailable');
+      return true;
+    });
+    assert.deepEqual(visibleState(),before,'no result, successor grant, check launch or notice appears');
+    assert.equal(f.store.freeLanes(SUBJECT),lanes);
+    assert.equal(f.store.get(job).status,'claimed');
+    noReport(f);
+    assert.equal(artifact.opened(),0);
+  });
+});
+
+test('AttachmentIntakeCrashMatrix: a pending fallback cannot publish a same-byte replacement after capture',t=>{
+  const f=fixture(t),id='art_fixture_pending_replace',artifact=f.upload(id,'fixture bytes');
+  const snapshot=f.workspace.snapshotInTransaction;
+  f.workspace.snapshotInTransaction=(...args)=>{
+    const captured=snapshot(...args);
+    artifact.replace();
+    return captured;
+  };
+  assert.throws(()=>f.finish({capture:'pending',artifactIds:[id]}),{code:'finish_attachment_unavailable'});
+  noReport(f);
+  assert.equal(artifact.opened(),0);
+});
+
+test('AttachmentIntakeCrashMatrix: a changed owner or pinned input revision invalidates preflight before capture',async t=>{
+  for(const changed of ['owner','revision']) await t.test(changed,sub=>{
+    const f=fixture(sub),job='fixture-finisher-b',id='art_fixture_authority_pin';
+    f.upload(id,'fictional bytes');
+    const pinned=f.workspace.pinFinishAttachments(job,f.b.claim_id,[id]);
+    if(changed==='owner') f.store.db.prepare('UPDATE assignments SET owner_hash=? WHERE request_id=?').run('new-fixture-owner',job);
+    else f.store.db.prepare('INSERT INTO job_revisions(request_id,prior_id,input_revision,at) VALUES(?,?,?,?)')
+      .run(job,'fixture-verifier-a','new-fixture-revision',STAMP);
+    assert.throws(()=>f.finish({capture:'plain',artifactIds:[id],pinned}),{code:'finish_attachment_unavailable'});
+    noReport(f);
+  });
+});
+
+test('AttachmentIntakeCrashMatrix: an over-budget declared set is refused before any file is opened',t=>{
+  const f=fixture(t),ids=Array.from({length:65},(_,i)=>`art_bound_fixture_${i}`);
+  t.mock.method(fs,'openSync',()=>assert.fail('unexpected open before the aggregate bound'));
+  assert.throws(()=>f.finish({capture:'plain',artifactIds:ids}),{code:'finish_attachment_unavailable'});
+  noReport(f);
+});
+
 // IntakeLinearization: the winner is applied after the worker's advisory checks and before the finish transaction opens
 // (first Store.transaction of the finish), so the Store's own in-transaction gates are the only thing that can fence it.
 const interleave=(f,winner)=>{
@@ -529,6 +674,7 @@ test('IntakeLinearization: a withdrawal that falls due before the insert fences 
 
 test('IntakeLinearization: a finish that wins the order keeps its accepted result against a later cancel, note or claim change',t=>{
   const f=fixture(t),ids=['art_fixture_declared_a'];
+  for(const attachmentId of ids) f.upload(attachmentId,'fictional ordinary bytes');
   const accepted=ordinaryFinish(f,{artifactIds:ids});
   assert.equal(accepted.duplicate,false);
   assert.throws(()=>f.store.cancel('fixture-finisher-b','too late'),/already finished/);
@@ -584,7 +730,7 @@ test('FinishCanonicalReplayMatrix: changed outcome, result bytes or attachment s
 // The ordinary (not busy) intake path: the same replay identity as the busy path.
 const ordinaryFinish=(f,options={})=>(options.target??f.store).finish('fixture-finisher-b',f.b.claim_id,options.outcome??'completed',
   options.summary??'An offline candidate',options.result??'Exact fictional result',SUBJECT,null,'dot',null,
-  rollback=>f.workspace.snapshotInTransaction('fixture-finisher-b',f.b.claim_id,SUBJECT,'dot',rollback),null,options.artifactIds??[]);
+  rollback=>f.workspace.snapshotInTransaction('fixture-finisher-b',f.b.claim_id,SUBJECT,'dot',rollback),options.connectionId??null,options.artifactIds??[]);
 const alreadyAccepted=receipt=>error=>{
   const reply=JSON.parse(error.message);
   return reply.error==='already_accepted'&&reply.request_id==='fixture-finisher-b'&&reply.receipt_id===receipt&&
@@ -593,6 +739,7 @@ const alreadyAccepted=receipt=>error=>{
 
 test('FinishCanonicalReplayMatrix: SummaryOnlyChangeIsExactReplay on the ordinary path keeps the first summary',t=>{
   const f=fixture(t),ids=['art_fixture_declared_a','art_fixture_declared_b'];
+  for(const attachmentId of ids) f.upload(attachmentId,'fictional ordinary bytes');
   const accepted=ordinaryFinish(f,{artifactIds:ids});
   assert.equal(accepted.duplicate,false);
   const fresh=f.reopen();
@@ -606,6 +753,7 @@ test('FinishCanonicalReplayMatrix: SummaryOnlyChangeIsExactReplay on the ordinar
 
 test('FinishCanonicalReplayMatrix: AttachmentReorderIsReplay on the ordinary path',t=>{
   const f=fixture(t),a='art_fixture_declared_a',b='art_fixture_declared_b';
+  f.upload(a,'first fictional bytes'); f.upload(b,'second fictional bytes');
   const accepted=ordinaryFinish(f,{artifactIds:[a,b]});
   for(const artifactIds of [[b,a],[a,b,a]]) {
     const replay=ordinaryFinish(f,{artifactIds});
@@ -618,6 +766,7 @@ test('FinishCanonicalReplayMatrix: AttachmentReorderIsReplay on the ordinary pat
 
 test('FinishCanonicalReplayMatrix: ResultChangeIsTypedAlreadyAccepted on the ordinary path',t=>{
   const f=fixture(t),ids=['art_fixture_declared_a'];
+  for(const attachmentId of ids) f.upload(attachmentId,'fictional ordinary bytes');
   const accepted=ordinaryFinish(f,{artifactIds:ids});
   for(const result of ['Exact fictional result\n','Another fictional result'])
     assert.throws(()=>ordinaryFinish(f,{artifactIds:ids,result,summary:'Regenerated display wording'}),alreadyAccepted(accepted.receipt_id));
@@ -627,6 +776,7 @@ test('FinishCanonicalReplayMatrix: ResultChangeIsTypedAlreadyAccepted on the ord
 
 test('FinishCanonicalReplayMatrix: OutcomeChangeIsTypedAlreadyAccepted on the ordinary path',t=>{
   const f=fixture(t),ids=['art_fixture_declared_a'];
+  for(const attachmentId of ids) f.upload(attachmentId,'fictional ordinary bytes');
   const accepted=ordinaryFinish(f,{artifactIds:ids});
   for(const outcome of ['blocked','failed'])
     assert.throws(()=>ordinaryFinish(f,{artifactIds:ids,outcome}),alreadyAccepted(accepted.receipt_id));
@@ -635,6 +785,7 @@ test('FinishCanonicalReplayMatrix: OutcomeChangeIsTypedAlreadyAccepted on the or
 
 test('FinishCanonicalReplayMatrix: TypedReasonIsHashed on the ordinary path, display text is not',t=>{
   const f=fixture(t),ids=['art_fixture_declared_a'];
+  for(const attachmentId of ids) f.upload(attachmentId,'fictional ordinary bytes');
   const blocked=summary=>ordinaryFinish(f,{artifactIds:ids,outcome:'blocked',summary});
   // A sealed patch turns the first blocked finish back once per claim; the second is stored. (needs_decision is not used here:
   // while the worker can still ask, that ending is turned back into a question instead.)
@@ -649,6 +800,7 @@ test('FinishCanonicalReplayMatrix: TypedReasonIsHashed on the ordinary path, dis
 
 test('FinishCanonicalReplayMatrix: a report stored before its attachment set was kept replays on outcome and result',t=>{
   const f=fixture(t);
+  f.upload('art_fixture_declared_a','fictional ordinary bytes');
   const accepted=ordinaryFinish(f,{artifactIds:['art_fixture_declared_a']});
   f.store.db.prepare("UPDATE delegated_results SET fields=json_remove(fields,'$._busy_finish_replay')").run();
   const replay=ordinaryFinish(f,{summary:'Regenerated display wording'});
@@ -656,6 +808,42 @@ test('FinishCanonicalReplayMatrix: a report stored before its attachment set was
   assert.equal(replay.receipt_id,accepted.receipt_id);
   assert.throws(()=>ordinaryFinish(f,{result:'Another fictional result'}),alreadyAccepted(accepted.receipt_id));
   assert.throws(()=>ordinaryFinish(f,{outcome:'failed'}),alreadyAccepted(accepted.receipt_id));
+});
+
+test('IntakeGateOrder: connected question or note and finish on two connections preserve the original winner',async t=>{
+  const id='fixture-finisher-b',A='fixture-conn-a',B='fixture-conn-b';
+  for(const kind of ['note','question']) for(const gateFirst of [true,false]) await t.test(`${kind} ${gateFirst?'before':'after'}`,sub=>{
+    const dir=fs.mkdtempSync(join(tmpdir(),'dalan-w5-intake-writers-'));
+    const f=fixture(sub,{dbFile:join(dir,'intake.db'),connected:true}),peer=f.peer();
+    sub.after(()=>{peer.db.close();fs.rmSync(dir,{recursive:true,force:true});});
+    const win=()=>kind==='note'?peer.note(id,'Consider the fictional input'):
+      peer.askQuestion(id,f.b.claim_id,'question_fixture_intake','Which fictional option?',SUBJECT,'dot',null,A);
+    const finish=(connectionId=A)=>ordinaryFinish(f,{connectionId});
+    const measures=()=>[f.store.freeLanes(SUBJECT),...['reports','delegated_results','notifications','artifacts'].map(table=>
+      f.store.db.prepare('SELECT count(*) n FROM '+table+' WHERE request_id=?').get(id).n)];
+    if(gateFirst){
+      let afterGate;
+      const restore=interleave(f,()=>{win();afterGate=measures();});
+      try {
+        if(kind==='note') {
+          const reply=finish();assert.equal(reply.deferred,true); assert.equal(reply.owner_notes.length,1);
+          assert.equal(f.store.db.prepare('SELECT last_seen_note_seq FROM claims WHERE request_id=?').get(id).last_seen_note_seq,0);
+        } else {
+          assert.equal(f.store.db.prepare('SELECT count(*) n FROM question_parks').get().n,0);
+          assert.throws(()=>finish(),{code:'QUESTION_OPEN'});
+        }
+      } finally { restore(); }
+      noReport(f);
+      assert.deepEqual(measures(),afterGate);
+    } else {
+      const accepted=finish();
+      assert.throws(win,/terminal|finished|claim|job_ended/i);
+      assert.equal(peer.get(id).report.receipt_id,accepted.receipt_id);
+      assert.throws(()=>finish(B),e=>e.destination?.error==='connection_not_live'&&!e.message.includes(accepted.receipt_id));
+      assert.equal(finish().receipt_id,accepted.receipt_id);
+      assert.equal(f.captured.length,1);
+    }
+  });
 });
 
 function uploadStorage(t) {
@@ -1150,3 +1338,99 @@ for(const [dimension,count,size] of [['count',64,0],['bytes',1,256*MiB]])
     assert.equal(s.item(),orphan);assert.equal(s.pending(),0);
     assert.equal(orphanRetirementCharge(s.f.store),undefined);assert.deepEqual(s.observed,[]);
   });
+
+const workspaceDigest='a'.repeat(64);
+function workspaceSummaryFixture({exit=0,phase='check',hash=workspaceDigest,stop=true,tests=1}={}) {
+  const check={check_id:'changed-test',status:'completed',phase,exit_code:exit,stop_verified:stop,
+    output_artifact_id:'art_fixture_output',diff_sha256:workspaceDigest,
+    evidence:{input_phase:phase,input_diff_sha256:hash,host_budget:{dependencies:{lock_sha256:'b'.repeat(64)}}},
+    output_preview:`# tests ${tests}\n# pass ${exit?0:tests}\n# fail ${exit?tests:0}\n# skipped 0\n`};
+  return {status:'finished',assignment:{execution_scope:'implementation'},report:{outcome:'completed',result:'Exact implementation text.',
+    workspace_evidence:{checks:[check],diff_sha256:workspaceDigest,patch_artifact:{kind:'patch',sha256:workspaceDigest}},
+    delegated_result:{verification:{state:'not_run',reason:'owner_plan_not_recorded'}}}};
+}
+test('exact stopped workspace observations distinguish a red and green test and name prepared inputs without claiming verification',()=>{
+  for(const exit of [0,1]) {
+    const job=workspaceSummaryFixture({exit}), line=buildTestSummary(job);
+    assert.match(line,exit?/0 passed, 1 failed, 0 skipped \(1 test; exit 1\)/:/1 passed, 0 failed, 0 skipped \(1 test; exit 0\)/);
+    assert.match(line,/not independent verification/);
+    assert.match(line,/dependencies prepared from the base lockfile; output: art_fixture_output/);
+    assert.doesNotMatch(line,/\n/);
+    const text=formatGetSummary({...job,test_summary:line},{id:'fixture',cli:'dalan'});
+    assert.ok(text.includes(job.report.result));
+    assert.deepEqual(text.split('\n').filter(line=>line.startsWith('Tests:')), [line]);
+  }
+});
+test('wrong diff, setup and unproved stop do not become test results; zero tests is not a pass',()=>{
+  for(const job of [workspaceSummaryFixture({phase:'install'}),workspaceSummaryFixture({hash:'c'.repeat(64)}),workspaceSummaryFixture({stop:null})])
+    assert.match(buildTestSummary(job),/^Tests: not run \([a-z_]+\)\.$/);
+  assert.equal(buildTestSummary(workspaceSummaryFixture({stop:false})), 'Tests: outcome unconfirmed (host_stop_unverified).');
+  assert.match(buildTestSummary(workspaceSummaryFixture({tests:0})),/selected no tests \(no_tests_ran\)/);
+});
+test('pending verification gives no new summary, even if the display has a usable workspace observation',()=>{
+  const job=workspaceSummaryFixture();
+  job.report.receipt_id='report_exact';
+  job.report.delegated_result.obligations=[{kind:'verification',operation_id:'report_exact:verification',state:'open'}];
+  assert.equal(buildTestSummary(job),null);
+});
+
+test('FinishCanonicalReplayMatrix: two lost acknowledgments preserve one receipt and the exact first headings',t=>{
+  const f=fixture(t),id='fixture-finisher-b',a='art_fixture_heading_a',b='art_fixture_heading_b',other='art_fixture_heading_other';
+  f.upload(a,'same fictional bytes');f.upload(b,'other fictional bytes');f.upload(other,'same fictional bytes');
+  const result='# Observation\nA fictional result.',summary='# First display';
+  const lost=fn=>assert.throws(()=>{fn();throw new Error('fixture discarded reply');},/fixture discarded reply/);
+  lost(()=>f.finish({artifactIds:[a,b],result,summary}));
+  const original=f.store.get(id).report;
+  lost(()=>f.finish({artifactIds:[b,a],result,summary:'# Regenerated display'}));
+  const fresh=f.reopen(),replay=f.finish({target:fresh,artifactIds:[a,b,a],result,summary:'# Third display'});
+  assert.equal(replay.duplicate,true); assert.equal(replay.receipt_id,original.receipt_id);
+  for(const options of [{artifactIds:[b,a],result:'# Different heading\nA fictional result.'},{artifactIds:[other,b],result}])
+    assert.throws(()=>f.finish({target:fresh,...options}),alreadyAccepted(original.receipt_id));
+  assert.equal(fresh.get(id).report.summary,summary);
+  assert.equal(fresh.get(id).report.result,result);
+  assert.equal(fresh.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(id).n,1);
+  assert.equal(f.captured.length,1);
+});
+
+test('IntakeGateOrder: changed attachment seal, kind or scope CannotBeAccepted',async t=>{
+  for(const edit of ['seal before capture','kind during capture','scope during capture'])await t.test(edit,sub=>{
+    const f=fixture(sub),declared='art_fixture_kind_gate',which='fixture-finisher-b';
+    const bytes=f.upload(declared,'fictional attachment'),real=f.workspace.snapshotInTransaction;
+    f.store.assertSealedArtifacts(which,f.b.claim_id,[declared]); // requester worker's earlier advisory check
+    if(edit.startsWith('seal')) {
+      const restore=interleave(f,()=>f.store.db.prepare('UPDATE artifacts SET sealed=0 WHERE id=?').run(declared));
+      try {assert.throws(()=>ordinaryFinish(f,{artifactIds:[declared]}),/invalid sealed artifact/);}
+      finally {restore();}
+    }else{
+      f.workspace.snapshotInTransaction=(...args)=>{
+        const captured=real(...args);
+        if(edit.startsWith('kind'))f.store.db.prepare("UPDATE artifacts SET kind='patch' WHERE id=?").run(declared);
+        else f.store.db.prepare("UPDATE artifacts SET request_id='fixture-verifier-a' WHERE id=?").run(declared);
+        return captured;
+      };
+      assert.throws(()=>ordinaryFinish(f,{artifactIds:[declared]}),/finish_attachment_unavailable/);
+      const row=f.store.db.prepare('SELECT kind,request_id FROM artifacts WHERE id=?').get(declared);
+      assert.deepEqual({...row},{kind:'upload',request_id:which});
+    }
+    noReport(f);
+    assert.equal(bytes.opened(),0);
+  });
+});
+
+test('a nominal owner plan without its exact E5 receipt is not established, not verified',()=>{
+  const plan={id:'fixture-plan',version:1};
+  const receipt={request_id:'fixture-job',report_id:'report_exact',plan_id:plan.id,plan_version:plan.version,
+    candidate_tree_digest:'4'.repeat(64),check_id:'changed-test',run_id:'run-exact',exit_code:0,state:'passed',
+    output_artifact_id:'art_fixture_run_output'};
+  const jobWith=receipts=>({status:'finished',request_id:'fixture-job',assignment:{execution_scope:'implementation'},
+    report:{receipt_id:'report_exact',outcome:'completed',delegated_result:{
+      verification:{state:'passed',reason:null,plan,checks:[{check_id:'changed-test',state:'passed',check_run_id:'run-exact',
+        selector:{check_id:'changed-test',plan},result:{exit_code:0},candidate:{tree_digest:'4'.repeat(64)},
+        runner_reported_test_count:{tests:1,pass:1,fail:0,skipped:0}}]},
+      receipts:{e5_check_runs:receipts}}}});
+  assert.match(buildTestSummary(jobWith([receipt])),/^Tests: owner verification passed; changed-test reported 1 passed.*art_fixture_run_output/);
+  for(const receipts of [[],[{...receipt,run_id:'run-elsewhere'}],[{...receipt,plan_version:2}],
+      [{...receipt,report_id:'report_other'}],[{...receipt,candidate_tree_digest:'5'.repeat(64)}],
+      [{...receipt,state:'failed',exit_code:1}],[receipt,{...receipt,state:'failed',exit_code:1}]])
+    assert.equal(buildTestSummary(jobWith(receipts)),'Tests: owner verification not established (check_receipt_absent).');
+});

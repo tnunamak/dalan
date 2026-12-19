@@ -56,11 +56,11 @@ test('labels never mix: forge text stays forge_ci, worker exits never count as c
   const bridgePending = job({ report: { ...job().report, delegated_result: {
     verification: { state: 'not_run', reason: 'verification_pending', checks: [] }
   } } });
-  assert.equal(verificationEvidence(bridgePending).label, 'bridge_pending');
+  assert.equal(verificationEvidence(bridgePending).label, 'verification_pending', 'a pending state alone does not establish an exact owner plan');
   const pendingWithFailure = verificationEvidence(bridgePending, { forge: failedForge });
-  assert.equal(pendingWithFailure.label, 'forge_ci');
-  assert.equal(pendingWithFailure.state, 'failed');
-  assert.equal(pendingWithFailure.evidence[0].label, 'bridge_pending');
+  assert.equal(pendingWithFailure.label, 'verification_pending');
+  assert.equal(pendingWithFailure.state, 'pending');
+  assert.deepEqual(pendingWithFailure.evidence, [], 'the unsettled requester view exposes no terminal verification evidence');
   // A forge reply can never produce bridge_verified, whatever it contains.
   for (const conclusion of ['success', 'failure', 'neutral', null]) {
     const seen = verificationEvidence(job(), { forge: forgeVerdict(forgeReply(NEW, [run(NEW, 'x', conclusion, conclusion ? 'completed' : 'queued')]), { publication: publication(), now: NOW }) });
@@ -144,11 +144,12 @@ test('every not_run reason has a specific fix that names the job and repository'
     const fix = notRunFix(reason, { id: 'job_9', repo: 'o/r' });
     assert.ok(fix.length && fix.every(line => typeof line === 'string' && line.length > 20), reason);
     assert.ok(!fix.some(line => /\{id\}|\{repo\}/.test(line)), reason + ' left a placeholder');
-    if (!['no_change_to_check', 'forge_ci_unreadable'].includes(reason)) assert.ok(fix.some(line => line.includes('dalan materialize job_9') || line.includes('dalan checks enable o/r')), reason);
+    if (!['no_change_to_check', 'forge_ci_unreadable', 'host_stop_unverified'].includes(reason)) assert.ok(fix.some(line => line.includes('dalan materialize job_9') || line.includes('dalan checks enable o/r')), reason);
   }
   // owner_plan_not_recorded, the commonest reason, names both ways to get a check.
   assert.deepEqual(notRunFix('owner_plan_not_recorded', { id: 'job_9', repo: 'o/r' }).map(l => l.match(/dalan (materialize|checks enable) [^\s,]+/)[0]),
     ['dalan materialize job_9', 'dalan checks enable o/r']);
+  assert.match(notRunFix("host_stop_unverified", { id: "job_9", repo: "o/r" }).join(" "), /Do not retry.*dalan get job_9/);
   // An unknown future reason still gets a fix.
   assert.match(notRunFix('something_new', { id: 'job_9' }).join(' '), /dalan materialize job_9/);
   // A job with no change says so instead of asking for checks.
@@ -167,7 +168,7 @@ test('readForgeChecks asks gh for the exact SHA and turns a gh failure into forg
   const got = readForgeChecks({ repo: REPO, headSha: NEW, gh });
   assert.equal(got.checkRuns.check_runs[0].name, 'ci');
   const routes = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line).at(-1));
-  assert.deepEqual(routes, [`repos/${REPO}/commits/${NEW}/check-runs?filter=latest&per_page=100`, `repos/${REPO}/commits/${NEW}/status?per_page=100`]);
+  assert.deepEqual(routes, [`repos/${REPO}/commits/${NEW}/check-runs?filter=all&per_page=100`, `repos/${REPO}/commits/${NEW}/status?per_page=100`]);
   process.env.GH_FAIL = '1';
   try { assert.throws(() => readForgeChecks({ repo: REPO, headSha: NEW, gh }), error => error.code === 'forge_ci_unreadable' && /HTTP 404/.test(error.message)); }
   finally { delete process.env.GH_FAIL; }
@@ -206,7 +207,9 @@ test('dalan get --json and the terminal view show the forge result for the publi
     assert.equal(view.evidence[0].pr_url, `https://github.com/${REPO}/pull/7`);
     assert.deepEqual(verificationLines(view), [`Checked: forge_ci failed by ${REPO} CI on ${NEW.slice(0, 12)} (https://github.com/${REPO}/pull/7): 1 passed, 1 failed`,
       `  failed: test https://github.com/${REPO}/runs/2`,
-      `Published head: still ${NEW.slice(0, 12)} (a draft link, not a merge check)`]);
+      `  owner_plan_not_recorded: Have the repository's CI check it: dalan materialize ${ID} --dir CHECKOUT (or dalan_publish), then dalan get ${ID}.`,
+      `Published head: still ${NEW.slice(0, 12)} (branch observation, not a merge check)`,
+      '  Worker evidence: worker_attested (not a verification verdict).']);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
@@ -251,4 +254,52 @@ test('every not-run fix key is defined once; the checks.json one covers submit t
   assert.match(text, /when this job was submitted/);
   assert.match(text, /no check plan was frozen/);
   assert.match(text, /owner host/);
+});
+
+// r091 W5: a verification timeout or cancel is its own safe reason with a fix, not host unavailability.
+test('verification timeout and cancel are typed reasons with fixes', () => {
+  for (const reason of ['verification_timed_out', 'verification_cancelled']) {
+    assert.ok(typedReasons.has(reason), reason + ' is not a typed owner-leg reason');
+    assert.ok(NOT_RUN_REASONS_WITH_FIXES.includes(reason), reason + ' has no specific fix');
+    assert.match(notRunFix(reason, { id: ID, repo: REPO }).join('\n'), /not a test failure/);
+  }
+  assert.match(notRunFix('verification_timed_out', { id: ID, repo: REPO }).join('\n'), /timed out/);
+});
+
+// r091 W5: red then green on the exact published head is one flaky check with both attempts; a green run
+// on another head never rebinds it.
+test('forge red then green on the exact head is flaky with both attempts', () => {
+  const attempt = (head, conclusion, id) => ({...run(head, 'ci', conclusion), id,
+    app:{id:80}, check_suite:{id:90}, external_id:'job-ci'});
+  const forge = forgeVerdict(forgeReply(NEW, [attempt(NEW, 'failure', 1), attempt(NEW, 'success', 2), attempt(OLD, 'success', 3)]),
+    { publication: publication(), now: NOW });
+  assert.equal(forge.entry.state, 'failed');
+  assert.equal(forge.entry.checks.length, 1);
+  assert.equal(forge.entry.checks[0].flaky, true);
+  assert.deepEqual(forge.entry.checks[0].attempts.map(attempt => attempt.state), ['failed', 'passed']);
+  const bridgeFlaky = job({ report: { ...job().report, delegated_result: { verification: { state: 'failed', reason: 'required_check_failed',
+    plan: { id: 'p', version: 1 }, checks: [{ check_id: 'unit', state: 'failed', reason: 'bridge_check_failed', flaky: true,
+      attempts: [{ run_id: 'r1', state: 'failed', reason: 'bridge_check_failed' }, { run_id: 'r2', state: 'passed', reason: null }] }] } } } });
+  const view = verificationEvidence(bridgeFlaky, { forge: { reason: 'not_published' } });
+  assert.equal(view.evidence[0].checks[0].flaky, true);
+  assert.deepEqual(view.evidence[0].checks[0].attempts.map(attempt => attempt.state), ['failed', 'passed']);
+  assert.match(verificationLines(view).join('\n'), /flaky/);
+});
+
+test('same display name keeps distinct forge check identities apart', () => {
+  const make = (id, app, suite, external_id, conclusion) => ({
+    ...run(NEW, 'CI', conclusion), id, app: { id: app }, check_suite: { id: suite }, external_id
+  });
+  const reply = forgeReply(NEW, [
+    make(11, 1, 10, 'job-1', 'failure'), make(12, 2, 20, 'job-1', 'success'),
+    make(13, 1, 30, 'job-1', 'success'), make(14, 1, 10, 'job-2', 'success'),
+    make(15, 1, 10, 'job-1', 'success'),
+    make(16, 1, 10, null, 'failure'), make(17, 1, 10, null, 'success'),
+  ], [
+    {context:'deploy',state:'failure',creator:{id:7}}, {context:'deploy',state:'success',creator:{id:8}},
+  ]);
+  const result = forgeVerdict(reply, { publication: publication(), now: NOW });
+  assert.equal(result.entry.state, 'failed');
+  assert.equal(result.entry.checks.length, 8);
+  assert.deepEqual(result.entry.checks.filter(c => c.flaky).map(c => c.attempts.map(a => a.state)), [['failed', 'passed']]);
 });

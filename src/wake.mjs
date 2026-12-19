@@ -44,14 +44,21 @@ function commandArgs(pid) {
   catch { const comm=ps(pid,'comm'); return comm?[comm]:[]; }
 }
 function commandName(pid) { return path.basename(commandArgs(pid)[0]??''); }
-/** True while the process that was recorded is still the same process (a reused pid has a different start time). */
-export function processAlive(pid,start) {
-  if(!Number.isSafeInteger(pid)||pid<=0) return false;
-  try { process.kill(pid,0); } catch(error) { if(error.code!=='EPERM') return false; }
-  const now=processStart(pid);
-  if(statFields(pid)?.[0]==='Z') return false;
-  return !start||!now||String(now)===String(start);
+const knownStart=value=>value!==null&&value!==undefined&&String(value)!=='';
+/** A live PID is not proof that the recorded session owns it. */
+export function processRecordState(start,observed,{alive=true,zombie=false}={}) {
+  if(!alive||zombie) return 'stopped';
+  if(!knownStart(start)||!knownStart(observed)) return 'unknown';
+  return String(start)===String(observed)?'running':'stopped';
 }
+function recordedProcessState(pid,start) {
+  if(!Number.isSafeInteger(pid)||pid<=0) return 'stopped';
+  try { process.kill(pid,0); } catch(error) { if(error.code!=='EPERM') return 'stopped'; }
+  return processRecordState(start,processStart(pid),{zombie:statFields(pid)?.[0]==='Z'});
+}
+// Generic process cleanup may conservatively treat unknown liveness as live.
+// Session routing below requires positive proof of the recorded identity.
+export function processAlive(pid,start) { return recordedProcessState(pid,start)!=='stopped'; }
 
 // --- session records -------------------------------------------------------------------------------------------------
 // The HOME of the Claude Code process that called us. bin/dalan.mjs swaps HOME for the bridge home and keeps the caller's in
@@ -71,6 +78,21 @@ export function locateTranscript(configDir,sessionId) {
     }
   } catch {}
   return null;
+}
+// Absence is stronger than locateTranscript's null (which includes I/O failures).
+// Check only this exact name in each accessible project; an uncertain entry keeps the wake held.
+function transcriptAbsenceKnown(configDir,sessionId) {
+  if(!configDir)return false;
+  try {
+    const root=path.join(configDir,'projects');
+    for(const project of fs.readdirSync(root,{withFileTypes:true})) {
+      if(project.isSymbolicLink())return false;
+      if(!project.isDirectory())continue;
+      const names=fs.readdirSync(path.join(root,project.name));
+      if(names.includes(`${sessionId}.jsonl`)||names.includes(`${sessionId}.jsonl.zst`))return false;
+    }
+    return true;
+  } catch { return false; }
 }
 const recordFile=(dataDir,pid)=>path.join(sessionsDir(dataDir),`${pid}.json`);
 export function readRecords(dataDir) {
@@ -98,7 +120,7 @@ function hostName(pid) {
 function bridgeRecordMatches(dataDir,pid) {
   const record=readJson(recordFile(dataDir,pid));
   return !!record&&record.harness==='claude'&&record.pid===pid&&claudeSession(record.session_id)
-    &&String(record.proc_start??'')===String(processStart(pid)??'');
+    &&processRecordState(record.proc_start,processStart(pid))==='running';
 }
 /** Claude Code's own per-process session file, trusted only as far as it can be checked: a pid or process-start it
  *  carries must agree with this process. Callers check the command name first, so a file left on a reused pid never
@@ -107,12 +129,11 @@ function claudeSessionFileMatches(env,pid) {
   const file=path.join(claudeHome(env),'sessions',`${pid}.json`);
   if(!fs.existsSync(file)) return false;
   const record=readJson(file);
-  if(!record||typeof record!=='object') return true;
+  if(!record||typeof record!=='object') return false;
   if(record.pid!==undefined&&record.pid!==pid) return false;
   // Claude Code writes procStart (the /proc start time, the same value processStart reads); older names are accepted too.
   const start=record.procStart??record.proc_start??record.process_start;
-  if(start!==undefined&&start!==null&&String(start)!==String(processStart(pid)??'')) return false;
-  return true;
+  return processRecordState(start,processStart(pid))==='running';
 }
 
 /** The nearest ancestor that is a requester host, of any kind, or null. The walk stops there: a host started from
@@ -162,9 +183,13 @@ export function recordSession(dataDir,{pid,sessionId,transcriptPath=null,cwd=nul
 export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Date.now(),start=process.pid}) {
   const pid=claudeAncestor(dataDir,start,env);
   if(!pid) return null;
-  const saved=readJson(recordFile(dataDir,pid));
-  const hook=saved&&saved.pid===pid&&claudeSession(saved.session_id)&&String(saved.proc_start??'')===String(processStart(pid)??'')?saved:null;
+  const saved=readJson(recordFile(dataDir,pid)), procStart=processStart(pid);
   const fromEnv=claudeSession(env.CLAUDE_CODE_SESSION_ID);
+  // R-32-P2: a record is tied to this incarnation of the pid only when the process start can be read and matches. With no
+  // process table to read it from (no /proc, no ps), a record left by an exited Claude Code process on a reused pid looks
+  // the same. A recognized current host can still use the environment, but never inherit stale record metadata.
+  const hook=saved&&saved.harness==='claude'&&saved.pid===pid&&claudeSession(saved.session_id)
+    &&processRecordState(saved.proc_start,procStart)==='running'?saved:null;
   const sessionId=hook&&fromEnv&&hook.session_id!==env.CLAUDE_CODE_SESSION_ID?hook.session_id
     :fromEnv?env.CLAUDE_CODE_SESSION_ID:hook?.session_id;
   if(!sessionId) return null;
@@ -174,7 +199,7 @@ export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Da
   const explicit=!!env.CLAUDE_CONFIG_DIR||same?.config_explicit===true;
   const config=env.CLAUDE_CONFIG_DIR||(same?.config_explicit===true?same.config_dir:claudeHome(env));
   const found=locateTranscript(config,sessionId);
-  return saveRecord(dataDir,{harness:'claude',session_id:sessionId,pid,proc_start:processStart(pid),cwd:same?.cwd||cwd,
+  return saveRecord(dataDir,{harness:'claude',session_id:sessionId,pid,proc_start:procStart,cwd:same?.cwd||cwd,
     config_dir:config,config_explicit:explicit,home:callerHome(env),
     transcript_path:found?.file??same?.transcript_path??null,transcript_seen:!!(found||same?.transcript_seen),
     source:same?same.source:fromEnv?'env':'hook',written_at:now});
@@ -303,8 +328,8 @@ function firstRecordTime(file) {
 /** active: the process that held the session has exited and its transcript can be resumed.
  *  deleted: a record for exactly this session says its transcript existed, and it is gone from the whole config folder.
  *  running, unknown: keep the wake pending. Only a positive match of a deletion may end it. */
-export function inspectClaudeSession({dataDir,sessionId}) {
-  const records=readRecords(dataDir).filter(r=>r.session_id===sessionId), record=records.sort((a,b)=>b.written_at-a.written_at)[0];
+export function inspectClaudeSession({dataDir,sessionId,sessionRecords=readRecords,observe=recordedProcessState}) {
+  const records=sessionRecords(dataDir).filter(r=>r.session_id===sessionId), record=records.sort((a,b)=>b.written_at-a.written_at)[0];
   if(!record) return {state:'unknown',sessionClass:'unknown'};
   const found=record.transcript_path&&fs.existsSync(record.transcript_path)?{file:record.transcript_path}:
     record.config_dir?locateTranscript(record.config_dir,sessionId):null;
@@ -312,11 +337,11 @@ export function inspectClaudeSession({dataDir,sessionId}) {
   // nativeFollower is only the positive non-terminal proof; unknown leaves it undefined, never true.
   const nativeFollower=sessionClass==='non-terminal'?true:sessionClass==='terminal'?false:undefined;
   // One session can have a record per process: any live one means it is running, not only the newest.
-  if(records.some(r=>processAlive(r.pid,r.proc_start))) return {state:'running',sessionClass,nativeFollower};
-  if(!found) {
-    const readable=record.config_dir&&fs.existsSync(path.join(record.config_dir,'projects'));
-    return {state:record.transcript_seen&&readable?'deleted':'unknown',sessionClass,nativeFollower};
-  }
+  const processes=records.map(r=>observe(r.pid,r.proc_start));
+  if(processes.includes('running')) return {state:'running',sessionClass,nativeFollower};
+  // Missing proof is neither a running session nor permission to start one.
+  if(processes.includes('unknown')) return {state:'unknown',sessionClass,nativeFollower};
+  if(!found) return {state:record.transcript_seen&&transcriptAbsenceKnown(record.config_dir,sessionId)?'deleted':'unknown',sessionClass,nativeFollower};
   if(found.compressed) return {state:'unknown',sessionClass,nativeFollower};
   const createdAt=firstRecordTime(found.file);
   return createdAt===null?{state:'unknown',sessionClass,nativeFollower}:{state:'active',sessionClass,nativeFollower,createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,config_explicit:record.config_explicit,home:record.home,transcript_path:found.file}};

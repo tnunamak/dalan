@@ -3,7 +3,7 @@
 // step. Every external effect has a key and an intent row written first, so a repeat pass cannot repeat it.
 import { excludeMatcher, repoPolicy } from './steward-policy.mjs';
 import { sha256 } from './steward-record.mjs';
-import { legacyRequestId } from './publication-ref.mjs';
+import { encodePublicationRef, legacyRequestId } from './publication-ref.mjs';
 
 const HOUR_MS = 3600 * 1000;
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
@@ -13,6 +13,7 @@ const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', '
 // Final refusals only the owner can act on: the pass lists each job once, when it ends, and the bridge pages the owner with it.
 const OWNER_ALERT_REASONS = new Set(['check_receipt_absent', 'check_failed']);
 const MAX_PUBLISH_ERROR_ATTEMPTS = 5;
+const PREPARED_READBACK_GRACE_MS = 15 * 60_000; // Match the core reconciliation horizon; never retry from absence.
 const NO_EVIDENCE = 'no_failure_evidence';
 const MAX_NO_EVIDENCE_PASSES = 3;
 const SUBMIT_LEAD_MS = 48 * HOUR_MS;
@@ -30,6 +31,8 @@ const MAX_REQUEST_ID = 128;
 const parse = text => { try { return JSON.parse(text) ?? {}; } catch { return {}; } };
 const first = text => String(text ?? '').split('\n')[0].slice(0, 300);
 const pullNumber = url => Number(/\/pull\/(\d+)$/.exec(String(url))?.[1]) || null;
+const fullHead = value => typeof value==='string'&&/^[a-f0-9]{40}$/.test(value);
+const exactPr = (url,repo) => pullNumber(url)&&String(url).toLowerCase()===`https://github.com/${repo.toLowerCase()}/pull/${pullNumber(url)}`;
 const head7 = sha => String(sha).slice(0, 7);
 const head12 = sha => String(sha).slice(0, 12);
 
@@ -59,7 +62,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   const actions = [], errors = [], refused = [];
   const counts = { published: 0, fix_submitted: 0, fix_applied: 0, decided: 0, needs_owner: 0, waiting: 0 };
   const act = (object, action, key, result, count) => { actions.push({ object, action, key, result }); if (count) counts[count]++; };
-  const guard = async (object, work) => { try { await work(); } catch (error) { errors.push({ object, message: first(error?.message ?? error) }); } };
+  const guard = async (object, work) => { try { await work(); } catch (error) { errors.push({object,message:first(error?.message??error),
+    ...(/^steward_preview_(?:route_unqualified|credentials_unavailable|remote_unavailable)$/.test(error?.local_code??'')?{code:error.local_code}:{})}); } };
   const write = fn => { if (!dryRun) fn(); };
   const fingerprint = sha256(policy.policy_sha256 + (ops.grantFingerprint?.() ?? ''));
   const retryDue = row => {
@@ -85,6 +89,10 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   const owned = async id => (await ops.owns(id)) || record.get(`publish:${id}`)?.state === 'done';
 
   // ---- 1. Publish finished patches ----
+  // A frozen duty is independent of today's freshly eligible scan. Resolve
+  // it first, even if this repository, its cutoff or the owner grants changed.
+  const preparedIds = new Set(record.byAction('publication_prepared').map(row => row.object));
+  for (const id of preparedIds) await guard(id, () => recoverPrepared(id));
   const publishing = Object.values(policy.repos).some(entry => entry.publish);
   if (publishing) await guard('publish', async () => {
     // Every receipt submitted since a little before the cutover, minus what is already settled. The extra 48 hours let a job
@@ -92,6 +100,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const sinceMs = Date.parse(policy.publish_since) - SUBMIT_LEAD_MS;
     const candidates = [];
     for (const item of await ops.scanReceipts({ sinceMs, settled: record.settledPublishIds(policy.policy_sha256) })) {
+      if (preparedIds.has(item.id)) continue;
       if (STEWARD_JOB.test(item.id)) { ineligible(item.id, 'steward_job'); continue; }
       candidates.push(item);
     }
@@ -117,6 +126,84 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason, ...(policyBound ? { policy: policy.policy_sha256 } : {}) })));
   }
 
+  async function recoverPrepared(id) {
+    const key='publish:'+id,row=record.get(key);
+    if (row?.state==='done'||row?.state==='terminal') return;
+    const checkpoint=record.get('publication_prepared:'+id), prepared=parse(checkpoint?.detail);
+    const owner = (reason, permanent=false) => {
+      if (permanent) { if (!row) record.begin({key,object:id,action:'publish',input:prepared.authority?.patch??prepared.patch_sha256??prepared.operation});
+        record.settle(key,'terminal',JSON.stringify({reason,operation:prepared.operation})); }
+      act(id,'publish',key,reason+': review the original prepared publication','needs_owner');
+    };
+    if (!prepared.operation) return dryRun
+      ? act(id,'publish',key,'would_leave_prepared_publication_unverified') : owner('publication_checkpoint_unverified');
+    if (dryRun) { act(id,'publish',key,'would_recover_exact_prepared_receipt'); return; }
+    let receipt;
+    try { receipt=await ops.readPublicationReceipt?.(id,prepared.operation); }
+    catch { return owner('publication_readback_unavailable'); }
+    if (!receipt) {
+      const recorded=Date.parse(checkpoint?.created_at);
+      if (!Number.isFinite(recorded)||now().getTime()-recorded>=PREPARED_READBACK_GRACE_MS) return owner('publication_readback_unavailable');
+      act(id,'publish',key,'publication_readback_pending: no receipt yet; no new publication attempted','waiting');
+      return;
+    }
+    let got;
+    try { got=await ops.getJob(id); } catch { return owner('publication_patch_unverified'); }
+    const art=got?.report?.workspace_evidence?.patch_artifact, input=got?.assignment?.inputs?.[0];
+    const fields=receipt.intent_fields, binding=receipt.binding;
+    // A legacy receipt with no recorded selection is read from its stage alone, and only when the pull request
+    // URL agrees with that stage: an observed branch carrying a URL (or an observed draft without its exact
+    // URL) is inconsistent evidence, never a draft to terminal.
+    const inferred=(receipt.stage==='observed_draft'||receipt.stage==='reserved_draft')
+      ? (!receipt.pr_url||exactPr(receipt.pr_url,prepared.repo)?'draft':null)
+      : (receipt.stage==='observed_branch'||receipt.stage==='reserved_branch')
+        ? (!receipt.pr_url?'branch':null)
+        : (exactPr(receipt.pr_url,prepared.repo)?'draft':!receipt.pr_url?'branch':null);
+    const selected=binding?.effect?.selected??prepared.selected_effect??inferred;
+    let named;
+    try { named=encodePublicationRef(fields); } catch {}
+    const exact=got?.request_id===id && typeof art?.sha256==='string' && /^[a-f0-9]{64}$/.test(art.sha256) &&
+      prepared.authority?.patch===art.sha256 && (prepared.patch_sha256==null||prepared.patch_sha256===art.sha256) &&
+      typeof prepared.repo==='string' && typeof input?.github_repo==='string' &&
+      input.github_repo.toLowerCase()===prepared.repo.toLowerCase() &&
+      receipt.op_id===prepared.operation && receipt.op_id===id+'~'+receipt.generation && receipt.request_id===id &&
+      String(receipt.repo).toLowerCase()===prepared.repo.toLowerCase() &&
+      named?.ref===receipt.branch_ref && receipt.branch_ref==='refs/heads/'+prepared.branch &&
+      named?.sha256===receipt.intent_sha256 && receipt.commit_oid===prepared.head &&
+      fields?.[6]==='refs/heads/'+prepared.base && fields[7]===input.base_sha && fields[8]===id &&
+      fields[9]===receipt.generation && fields[10]===prepared.head &&
+      (prepared.generation==null||prepared.generation===receipt.generation) &&
+      (prepared.intent_sha256==null||prepared.intent_sha256===receipt.intent_sha256) &&
+      (prepared.base_oid==null||prepared.base_oid===input.base_sha) &&
+      (binding==null || (binding.base?.ref===fields[6] && binding.base?.oid===fields[7] &&
+      typeof binding.repo_name_at_reserve==='string' && binding.repo_name_at_reserve.toLowerCase()===prepared.repo.toLowerCase())) &&
+      ['branch','draft'].includes(selected) && (prepared.selected_effect==null||prepared.selected_effect===selected);
+    if (!exact) return owner('publication_receipt_mismatch');
+    const observedExact=!receipt.terminal&&((selected==='draft'&&receipt.stage==='observed_draft'&&exactPr(receipt.pr_url,prepared.repo))||
+      (selected==='branch'&&receipt.stage==='observed_branch'&&!receipt.pr_url));
+    if (receipt.terminal==='published'||observedExact) {
+      if (selected==='draft' && receipt.stage==='observed_draft' && exactPr(receipt.pr_url,prepared.repo)) {
+        const pr=pullNumber(receipt.pr_url);
+        record.addPushed(prepared.repo,pr,prepared.head);
+        // A prior indeterminate pass may have labelled this very head human
+        // owned. Clear only that exact false observation, never a different head.
+        const humanKey=`human_owned:${prepared.repo}#${pr}`;
+        if(record.get(humanKey)?.detail===prepared.head) record.forget(humanKey);
+        if (!row) record.begin({key,object:id,action:'publish',input:art.sha256});
+        record.settle(key,'done',JSON.stringify({url:receipt.pr_url,pr,repo:prepared.repo,branch:prepared.branch,head:prepared.head,base:prepared.base}));
+        act(id,'publish',key,'recovered exact published draft receipt','published');
+      } else if (selected==='branch' && receipt.stage==='observed_branch' && !receipt.pr_url) {
+        if (!row) record.begin({key,object:id,action:'publish',input:art.sha256});
+        record.settle(key,'done',JSON.stringify({url:null,pr:null,repo:prepared.repo,branch:prepared.branch,head:prepared.head,base:prepared.base}));
+        act(id,'publish',key,'recovered exact published branch receipt','published');
+      } else if (receipt.terminal==='published') return owner(selected==='draft'?'original_draft_not_confirmed':'publication_receipt_mismatch',true);
+      return;
+    }
+    if (receipt.terminal || receipt.stage==='dispatch_uncertain' && Number.isFinite(receipt.reconcile_deadline_ms) &&
+      now().getTime()>=receipt.reconcile_deadline_ms) return owner(receipt.terminal??'publication_indeterminate',true);
+    act(id,'publish',key,'publication_readback_pending: no new publication attempted','waiting');
+  }
+
   async function publishOne(id) {
     const key = `publish:${id}`, row = record.get(key);
     if (row && (row.state === 'done' || row.state === 'terminal')) return;
@@ -140,6 +227,14 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       return;
     }
     if (dryRun) { act(id, 'publish', key, 'would_publish'); return; }
+    const preparedKey=`publication_prepared:${id}`;
+    const authority={patch:art.sha256,policy:policy.policy_sha256,entry:entry.name,clone:entry.clone,prBase:entry.pr_base??null,grant:ops.grantFingerprint?.()??''};
+    const recordPrepared=next=>{
+      if(!next.operation||typeof next.repo!=='string'||next.repo.toLowerCase()!==entry.name.toLowerCase()||!fullHead(next.head))
+        throw new Error('steward could not record exact publication candidate');
+      if(record.get(preparedKey)) throw new Error('steward publication candidate already frozen; review the original prepared record');
+      record.note(preparedKey,id,'publication_prepared',JSON.stringify({...next,authority}));
+    };
     write(() => record.forget(`excluded:${id}`));
     const intent = record.begin({ key, object: id, action: 'publish', input: art.sha256 ?? art.artifact_id });
     // A row still in `intent` was begun by a pass that died. A loop of such deaths ends at the same cap as a loop of errors.
@@ -148,15 +243,36 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       throw new Error(`publish gave up after ${intent.attempts - 1} interrupted attempts`);
     }
     let result;
-    try { result = await ops.materialize({ id, clone: entry.clone, prBase: entry.pr_base ?? null }); }
+    try { result = await ops.materialize({ id, clone: entry.clone, prBase: entry.pr_base ?? null, recordPrepared }); }
     catch (error) {
       // The base commit is not on the pull request base yet, or could not be fetched: the branch or the network can change that.
       if (WAITING_CODES.has(error?.local_code)) { waitRetry(key, error.local_code, { message: first(error.message) }); act(id, 'publish', key, `waiting: ${first(error.message)}`, 'waiting'); return; }
-      if (branchExists(error)) { record.settle(key, 'terminal', JSON.stringify({ reason: 'branch_pushed_draft_unconfirmed', message: first(error.message) })); act(id, 'publish', key, 'branch_pushed_draft_unconfirmed', 'needs_owner'); return; }
+      if (branchExists(error) && !record.get(preparedKey)) { record.settle(key, 'terminal', JSON.stringify({ reason: 'branch_pushed_draft_unconfirmed', message: first(error.message) })); act(id, 'publish', key, 'branch_pushed_draft_unconfirmed', 'needs_owner'); return; }
       if (terminalError(error)) { record.settle(key, 'terminal', JSON.stringify({ reason: error.local_code ?? error.publicationCode ?? 'refused', message: first(error.message) })); act(id, 'publish', key, `refused: ${first(error.message)}`); return; }
-      if (intent.attempts >= MAX_PUBLISH_ERROR_ATTEMPTS) { record.settle(key, 'terminal', JSON.stringify({ reason: 'gave_up', message: first(error.message) })); throw new Error(`publish gave up after ${intent.attempts} attempts: ${first(error.message)}`); }
+      if (intent.attempts >= MAX_PUBLISH_ERROR_ATTEMPTS && !record.get(preparedKey)) { record.settle(key, 'terminal', JSON.stringify({ reason: 'gave_up', message: first(error.message) })); throw new Error(`publish gave up after ${intent.attempts} attempts: ${first(error.message)}`); }
       settleRetry(key, 'error', { message: first(error.message) });
       throw error;
+    }
+    const frozen=record.get(preparedKey);
+    if (frozen) {
+      const prepared=parse(frozen.detail);
+      // The result may settle this publication only when it is exactly the frozen one: same head, branch and
+      // repository, the frozen selected effect (a draft result carries its exact pull request URL, a branch
+      // result carries none), and the frozen base. Anything else is reconciled from the receipt, never done.
+      const verified=result?.verified_head_sha===prepared.head && result?.branch===prepared.branch &&
+        typeof prepared.repo==='string' && prepared.repo.toLowerCase()===entry.name.toLowerCase() &&
+        result?.target_base===prepared.base &&
+        (prepared.base_oid==null||prepared.base_oid===input.base_sha) &&
+        ((prepared.selected_effect==='draft'&&result.pr_url&&exactPr(result.pr_url,prepared.repo))||
+         (prepared.selected_effect==='branch'&&result.published&&!result.pr_url));
+      if (!verified) return recoverPrepared(id);
+      // Even an exact result does not bypass a ledger receipt: settle from the result only when the receipt
+      // readback is null (the pre-existing publication with no ledger operation, whose receipt will never be
+      // reserved). A present receipt, or a readback that cannot be read, goes through reconciliation.
+      let receipt;
+      try { receipt=await ops.readPublicationReceipt?.(id,prepared.operation); }
+      catch { return recoverPrepared(id); }
+      if (receipt!==null) return recoverPrepared(id);
     }
     if (result?.pr_url) {
       const pr = pullNumber(result.pr_url);
@@ -191,9 +307,45 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     return ops.requestIdForBranch?.(branch, repo) ?? null;
   }
 
+  // When autonomous discovery cannot prove publisher identity, reconcile
+  // only durable exact receipts through the ordinary number-scoped reader.
+  // Historical publication evidence does not authorize new repair, use or
+  // publish effects under this read path.
+  if (ops.getRecordedPull) {
+    const wanted = new Map();
+    for (const row of record.byAction('publish')) {
+      if (row.state !== 'done' || row.key !== 'publish:' + row.object) continue;
+      const {url,pr,head,branch} = parse(row.detail);
+      const match = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9]\d{0,8})$/.exec(url ?? '');
+      if (!match || pr !== Number(match[2]) || !/^[a-f0-9]{40}$/.test(head ?? '') ||
+          typeof branch !== 'string' || !branch) continue;
+      const entry = repoPolicy(policy, match[1]);
+      if (!entry || !(entry.repair || entry.publish && entry.decide_merged) ||
+          !record.isPushed(entry.name,pr,head)) continue;
+      const object = entry.name + '#' + pr, prior = wanted.get(object);
+      const receipt = {id:row.object,entry,url,pr,head,branch};
+      // Ambiguous original jobs or intent for the same number are not authority.
+      wanted.set(object,prior === undefined ? receipt : null);
+    }
+    for (const [object,receipt] of wanted) {
+      if (!receipt) continue;
+      await guard(object, async () => {
+        const {id,entry,url,pr,head,branch} = receipt;
+        if (!(await ops.owns(id))) return;
+        const pull = await ops.getRecordedPull(entry.name,pr);
+        if (pull?.number !== pr || pull.url?.toLowerCase() !== url.toLowerCase() ||
+            pull.headSha !== head || pull.head !== branch || pull.isCrossRepository !== false ||
+            pull.headRepositoryOwner?.toLowerCase() !== entry.name.split('/')[0].toLowerCase()) return;
+        const state = pull.state === 'merged' && pull.merged === true ? 'merged'
+          : pull.merged === false && ['open','closed'].includes(pull.state) ? pull.state : null;
+        if (state) act(object,'reconcile_pull','reconcile:'+object,'observed_'+state);
+      });
+    }
+  }
+
   // ---- 2. Repair failing pull requests ----
   for (const [name, entry] of Object.entries(policy.repos)) {
-    if (!entry.repair) continue;
+    if (ops.getRecordedPull || !entry.repair) continue;
     await guard(name, async () => {
       for (const pull of await pullsOf(name)) await guard(`${name}#${pull.number}`, () => repairOne(name, entry, pull));
     });
@@ -347,6 +499,53 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (row?.state === 'done') { state('fix_running'); return; }
     if (row?.state === 'terminal') { state(parse(row.detail).reason === NO_EVIDENCE ? 'needs_owner' : 'waiting'); return; }
     // Jobs that were never sent (no failure evidence yet) do not use up the budget.
+    const originalId=idForBranch(pull.head,repo);
+    const original=originalId&&await ops.getJob(originalId);
+    const assignment=original?.assignment, paths=assignment?.scope_paths;
+    const scopeSafe=Array.isArray(paths)&&paths.length>0&&!paths.includes('.')&&
+      !assignment.deny_path_terms?.length&&!assignment.output_paths?.length&&!assignment.scope_excluded?.length&&
+      !assignment.read_paths?.length&&assignment.paged_read_scope!==true;
+    const sameAuthority=original?.request_id===originalId&&original.status==='finished'&&original.report?.outcome==='completed'&&!original.revised_by&&
+      !original.cancellation_requested&&!original.authority_revoked&&original.publication_authority?.ended!==true&&
+      (original.required_capabilities==null||Array.isArray(original.required_capabilities)&&original.required_capabilities.length===0)&&
+      assignment?.execution_scope==='implementation'&&assignment.inputs?.length===1&&assignment.inputs[0].github_repo===repo&&
+      original.target_worker===entry.repair.worker&&original.execution===entry.repair.execution&&scopeSafe;
+    const projection = value => ({originalId:value.originalId,repo:value.repo,head:value.head,paths:value.paths,
+      worker:value.worker,execution:value.execution});
+    const snapshot=sameAuthority?JSON.stringify(projection({originalId,repo,head:pull.headSha,paths,worker:original.target_worker,
+      execution:original.execution})):null;
+    const scopeKey='repair_scope:'+key, priorScope=record.get(scopeKey)?.detail;
+    if(!snapshot||(priorScope&&JSON.stringify(projection(parse(priorScope)))!==snapshot)) {
+      state('needs_owner');
+      act(obj,'needs_owner',key,'repair_authority_changed: verify the original worker, execution and repository write scope','needs_owner');
+      return;
+    }
+    if(row?.payload&&!priorScope) {
+      // An earlier version may have died after sending. Only recover an
+      // already admitted, exact narrowly scoped job; don't re-send an old
+      // proposal lacking a frozen authority snapshot.
+      const old=parse(row.payload);
+      let existing;
+      try { existing=await ops.getJob(requestId); } catch {}
+      const known=existing?.assignment;
+      const admitted=existing?.request_id===requestId && ['queued','claimed','finished'].includes(existing.status) &&
+        !existing.authority_revoked && !existing.cancellation_requested && !existing.revised_by && existing.publication_authority?.ended!==true &&
+        existing.target_worker===original.target_worker && existing.execution===original.execution &&
+        (existing.required_capabilities==null||Array.isArray(existing.required_capabilities)&&existing.required_capabilities.length===0) &&
+        known?.request_id===requestId && old.request_id===requestId && old.execution_scope==='implementation' && known.execution_scope==='implementation' &&
+        old.brief===known.brief && old.expected_output===known.expected_output &&
+        JSON.stringify(old.scope_paths)===JSON.stringify(paths)&&JSON.stringify(known.scope_paths)===JSON.stringify(paths)&&
+        JSON.stringify(old.inputs)===JSON.stringify([{github_repo:repo,base_sha:pull.headSha}])&&JSON.stringify(known.inputs)===JSON.stringify(old.inputs);
+      if(admitted) {
+        write(() => { record.note(scopeKey,obj,'repair_scope',snapshot);record.settle(key,'done',JSON.stringify({request_id:requestId,expected_head:pull.headSha})); });
+        state('fix_running');
+        act(obj,'repair_readback',key,dryRun?'would_recover_exact_existing_repair':'recovered exact existing repair; nothing sent');
+      } else {
+        state('needs_owner');
+        act(obj,'needs_owner',key,'repair_scope_unverified: an older repair has no exact admission proof; review it before authorizing a new repair','needs_owner');
+      }
+      return;
+    }
     const used = record.byAction('fix_job', obj).filter(item => item.payload).length;
     if (!row?.payload && used >= entry.repair.max_fix_attempts) {
       const stopKey = `needs_owner:${obj}`;
@@ -363,11 +562,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       const brief = fixBrief({ repo, pull, failures: failures.text });
       const payload = JSON.stringify({ schema_version: 1, request_id: requestId, brief, inputs: [{ github_repo: repo, base_sha: pull.headSha }],
         expected_output: 'A patch against the pinned base commit that fixes the problem described in the brief.',
-        execution_scope: 'implementation', scope_paths: ['.'] });
+        execution_scope: 'implementation', scope_paths: paths });
+      if(!priorScope) record.note(scopeKey,obj,'repair_scope',snapshot);
       row = record.begin({ key, object: obj, action: 'fix_job', input: payload, payload });
     } else row = record.begin({ key, object: obj, action: 'fix_job', input: row.payload, payload: row.payload });
     // The stored bytes are the job: a retry never rebuilds a brief for an ID already used.
-    try { await ops.submit({ payload: row.payload, worker: entry.repair.worker, execution: entry.repair.execution }); }
+    try { await ops.submit({ payload: row.payload, worker: original.target_worker, execution: original.execution }); }
     catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
     record.settle(key, 'done', JSON.stringify({ request_id: requestId, expected_head: pull.headSha }));
     state('fix_running');
@@ -376,23 +576,33 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
 
   // ---- 3. Record decisions for merged work ----
   for (const [name, entry] of Object.entries(policy.repos)) {
-    if (!entry.decide_merged || !(entry.publish || entry.repair)) continue;
+    if (ops.getRecordedPull || !entry.decide_merged || !(entry.publish || entry.repair)) continue;
     await guard(name, async () => {
       for (const pull of await pullsOf(name)) {
         if (!pull.merged && pull.state !== 'closed') continue;
         await guard(`${name}#${pull.number}`, async () => {
           const id = idForBranch(pull.head, name), obj = `${name}#${pull.number}`;
           if (!id) return;
-          if (!(record.get(`publish:${id}`)?.state === 'done' || record.byAction('fix_job', obj).length)) return;
-          // The merged (or closed) head must be a head Dalan recorded: the published head, a head it pushed or the owner
-          // adopted, or a built fix. A pull request merged at some other head is manual/external work, not this job's
-          // result, so it records no integrated/applied decision for the job.
-          const recordedHeads = [parse(record.get(`publish:${id}`)?.detail).head,
-            ...record.byAction('apply_fix', obj).map(row => parse(row.detail).sha)];
-          if (!record.isPushed(name, pull.number, pull.headSha) && !recordedHeads.includes(pull.headSha)) return;
+          const publishedRow=record.get(`publish:${id}`), published=parse(publishedRow?.detail);
+          const priorAdoption=parse(record.get(`adopt:${obj}`)?.detail);
+          const samePull = item => item.head===pull.headSha && item.pr===pull.number && item.branch===pull.head &&
+            exactPr(item.url,name) && exactPr(pull.url,name) && pullNumber(item.url)===pull.number &&
+            pullNumber(pull.url)===pull.number && record.isPushed(name,pull.number,pull.headSha);
+          if(publishedRow?.state!=='done'||!samePull(published)) {
+            // An adoption authorizes watching/repair of this exact head. It
+            // does not assert that the original Dalan job was published or
+            // used; record the PR observation under that separate evidence.
+            if (priorAdoption.job===id && samePull(priorAdoption)) {
+              const disposition=pull.merged?'adopted_pr_merged':'adopted_pr_closed';
+              if(record.get(`pr:${obj}`)?.detail!==disposition) {
+                write(() => record.note(`pr:${obj}`,obj,'pr_state',disposition));
+                act(obj,'adoption_readback',`pr:${obj}`,dryRun?'would_record_'+disposition:disposition);
+              }
+            }
+            return;
+          }
           write(() => record.note(`pr:${obj}`, obj, 'pr_state', pull.merged ? 'merged' : 'closed'));
-          const jobs = [record.get(`publish:${id}`)?.state === 'done' ? id : null,
-            ...record.byAction('apply_fix', obj).filter(row => row.state === 'done').map(row => row.key.slice('apply:'.length))].filter(Boolean);
+          const jobs = [id];
           if (!jobs.length || jobs.every(jobId => record.get(`decide:${jobId}`)?.state === 'done')) return;
           let note = `merged in ${pull.url}`;
           if (!pull.merged) {
@@ -436,7 +646,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       if (!baseTips.has(tipKey)) baseTips.set(tipKey, await ops.baseTip(detail.repo, entry, detail.base));
       const baseTip = baseTips.get(tipKey), checkKey = `onbase:${obj}`, seen = `${baseTip} ${detail.head}`;
       const onBase = baseTip == null ? null
-        : record.get(checkKey)?.detail === seen ? false : await ops.changesOnBase(detail.repo, entry, { head: detail.branch, headSha: detail.head }, baseTip);
+        : record.get(checkKey)?.detail === seen ? false : await ops.changesOnBase(detail.repo, entry, { head: detail.branch, headSha: detail.head, base:detail.base }, baseTip);
       if (onBase !== true) {
         if (onBase === false && !dryRun && record.get(checkKey)?.detail !== seen) write(() => record.note(checkKey, obj, 'onbase_checked', seen));
         return;

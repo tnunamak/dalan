@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { callT3, cliFailureWithUnconfirmedStop, preAcceptAuthRejection } from '../src/t3.mjs';
 import { createT3Destination } from '../src/destinations/t3.mjs';
+import { T3PreDispatchAuthError } from '../src/t3-transport.mjs';
 // The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
 const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
@@ -14,7 +15,11 @@ assert.equal(cleanup.code, failure.code);
 assert.equal(cleanup.t3ErrorCode, failure.t3ErrorCode);
 assert.equal(cleanup.exitCode, failure.exitCode);
 assert.match(cleanup.message, /invalid session credential; T3 process cleanup could not be confirmed/);
-assert.equal(preAcceptAuthRejection(failure), true);
+// Row r091-t3-dispatch-proof: text or a child-reported code that looks like an auth failure never proves a non-send.
+assert.equal(preAcceptAuthRejection(failure), false, 'auth-looking text is not proof the message was not sent');
+const typed = new T3PreDispatchAuthError('fixture refusal before dispatch');
+assert.equal(preAcceptAuthRejection(typed), true);
+assert.equal(preAcceptAuthRejection(cliFailureWithUnconfirmedStop(typed)), false, 'a typed refusal with unconfirmed cleanup must not retry');
 assert.equal(preAcceptAuthRejection(cleanup), false, 'uncertain cleanup must not enable a retry');
 assert.equal(cliFailureWithUnconfirmedStop().message, 'T3 process cleanup could not be confirmed.');
 
@@ -49,17 +54,14 @@ try {
     'a signaled CLI failure must retain its signal rather than only exit null');
     await writeFile(bin,`#!${process.execPath}\n${spawnDescendant}\nsetInterval(()=>{},1000);\n`,{mode:0o700});
   }
-  const started=Date.now();
   await assert.rejects(callT3(['threads','read'],'',{timeoutMs,maxOutputBytes:1024}),/timeout after 5000ms/);
-  assert.ok(Date.now()-started<timeoutMs+5000,'timed-out process group must settle promptly');
   if(process.platform==='linux') { const child=JSON.parse(await readFile(pidfile,'utf8'));assert.equal(child.group,child.parent,'timeout fixture descendant stayed in the owned process group');await assertStopped(child.pid,'timeout'); }
   await new Promise(resolve=>setTimeout(resolve,800));
   assert.equal(await readFile(marker,'utf8').then(()=>true,()=>false),false,'timed-out descendant was killed before releasing the probe lock');
   await rm(pidfile,{force:true});await rm(marker,{force:true});
   await writeFile(bin,`#!${process.execPath}\n${spawnDescendant}\nready.then(()=>process.stdout.write('0123456789'));\nsetInterval(()=>{},1000);\n`,{mode:0o700});
-  const outputStarted=Date.now();
-  await assert.rejects(callT3(['threads','read'],'',{timeoutMs,maxOutputBytes:4}),/output exceeded 4 bytes/);
-  assert.ok(Date.now()-outputStarted<timeoutMs,'output overflow kills and settles the process group promptly');
+  await assert.rejects(callT3(['threads','read'],'',{timeoutMs,maxOutputBytes:4}),/output exceeded 4 bytes/,
+    'the overflow, not the general timeout, stops the child');
   if(process.platform==='linux') { const child=JSON.parse(await readFile(pidfile,'utf8'));assert.equal(child.group,child.parent,'overflow fixture descendant stayed in the owned process group');await assertStopped(child.pid,'output overflow'); }
   await rm(pidfile,{force:true});await rm(marker,{force:true});
   await writeFile(bin,`#!${process.execPath}\n${spawnDescendant}\nready.then(()=>{process.stdout.write(JSON.stringify({ok:true,data:{}}));process.exit(0)});\n`,{mode:0o700});

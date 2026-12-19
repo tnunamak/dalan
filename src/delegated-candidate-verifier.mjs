@@ -1,3 +1,4 @@
+import { publicCompanionReceipt, publicOwnerCheckReceipt } from './check-companions.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { deriveResultFields } from './delegated-result-fields.mjs';
@@ -15,12 +16,14 @@ function withRunFacts(check, receipt, seal) {
     ...check,
     issuer: { kind: 'owner_host_check', plan },
     selector: { check_id: receipt.check_id, plan },
+    ...(receipt.owner_check?{owner_check:receipt.owner_check}:{}),
     result: { state: check.state, reason: check.reason, exit_code: receipt.exit_code },
     // Parsed from candidate-produced runner output: a claim by the runner, not an observed count (v3:672).
     runner_reported_test_count: receipt.test_count, runner_reported_test_count_reason: receipt.test_count_reason,
     toolchain: receipt.toolchain,
     candidate: { tree_digest: seal.tree_digest, patch_sha256: seal.patch_sha256, base_sha: seal.base_sha },
     output_sha256: receipt.output_sha256,
+    ...(receipt.host_stop ? {host_stop:receipt.host_stop} : {}),
     started_at: receipt.started_at, finished_at: receipt.finished_at
   };
 }
@@ -31,10 +34,6 @@ const RECEIPT_FACTS = Object.freeze({
   dependencies: value => ['none', 'owner_setup', 'base_lockfile'].includes(value),
   output_artifact_id: value => typeof value === 'string' && /^art_[A-Za-z0-9_-]{8,128}$/.test(value),
   output_sha256: sha256,
-  // The owner-approved companion a check read (check-companions.mjs companionReceipt): exactly these seven text fields.
-  companion: value => value && typeof value === 'object' && !Array.isArray(value) &&
-    JSON.stringify(Object.keys(value).sort()) === JSON.stringify(['algorithm', 'base_sha', 'digest', 'issuer', 'path', 'plan_digest', 'repo']) &&
-    Object.values(value).every(item => typeof item === 'string' && item.length <= 512),
   output_tail: value => typeof value === 'string' && value.length <= 8192
 });
 const receiptFacts = output => Object.fromEntries(Object.entries(RECEIPT_FACTS)
@@ -123,6 +122,9 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
   const receipts = [];
   const comments = new Map();
   let treeProblem = null;
+  // Uncertainty fence (r091 W5): a check whose stop is not verified, or a runner lost mid-check, may
+  // still be running. No later check launches on an assumed stop; each carries the uncertainty reason.
+  let stopUncertainty = null;
   const readDigest = async () => {
     try {
       const observed = await readTreeDigest(seal);
@@ -135,6 +137,10 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     : observed !== seal.tree_digest ? 'candidate_changed' : null;
 
   for (const check_id of required) {
+    if (stopUncertainty) {
+      comments.set(check_id, stopUncertainty);
+      continue;
+    }
     if (treeProblem) {
       comments.set(check_id, treeProblem);
       continue;
@@ -157,14 +163,14 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
 
     const run_id = randomUUID();
     const started_at = new Date().toISOString();
-    let output;
+    let output, runnerLost = false;
     try {
       output = await runCheck({ check_id, run_id, materialized_path: seal.materialized_path });
-    } catch { /* infrastructure failure is not a product check failure */ }
+    } catch { runnerLost = true; /* infrastructure failure is not a product check failure */ }
     const finished_at = new Date().toISOString();
     const end = await readDigest();
     treeProblem = compare(end);
-    const observedExit = output?.state === 'exited' && Number.isSafeInteger(output.exit_code) &&
+    const observedExit = output?.host_stop !== 'unverified' && output?.state === 'exited' && Number.isSafeInteger(output.exit_code) &&
       output.exit_code >= 0 && output.exit_code <= 255 ? output.exit_code : null;
     const attest = output?.execution_input_sha256===candidate.execution_input_sha256;
     const exit=attest?observedExit:null;
@@ -172,15 +178,29 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       ? sha256(output?.execution_input_sha256)?'host_execution_input_mismatch':'host_immutable_snapshot_unavailable'
       : null;
     const summary = parseTestSummary(output?.output);
+    const definition=Object.hasOwn(frozen.checkDigests??{},check_id)?frozen.checkDigests[check_id]:undefined;
+    const ownerCheck=sha256(definition)?publicOwnerCheckReceipt(output?.owner_check,{plan:definition,base:seal.base_sha}):null;
+    // Legacy host output may carry only the companion receipt (no frozen digest
+    // entry, or no owner_check wrapper). Keep it when it validates against this
+    // base (and the frozen plan, when one is frozen) instead of dropping it.
+    const companion=ownerCheck?.companion??publicCompanionReceipt(output?.companion??output?.owner_check?.companion,
+      {plan:sha256(definition)?definition:ownerCheck?.plan_digest,base:seal.base_sha});
     // A zero exit that ran no tests is not a pass (only when the summary was read and says zero). It did not check the
     // change, and it is not a test failure either, so it is not run (v3 W5.4: separate test failures from other failures).
     const noTests = exit === 0 && !treeProblem && summary.test_count?.tests === 0;
-    const reason = treeProblem ?? attestationReason ?? (exit === null ? 'bridge_check_not_run' : noTests ? 'no_tests_ran' : exit === 0 ? null : 'bridge_check_failed');
+    // A typed not-run reason from the runner (timeout, cancel, unverified stop, changed definition,
+    // unavailable host) is the check's reason, not a generic bridge_check_not_run.
+    const runnerReason = exit === null && output?.state === 'not_run' &&
+      typeof output.reason === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(output.reason) ? output.reason : null;
+    const unverifiedStop = runnerLost || runnerReason === 'host_stop_unverified' || output?.host_stop === 'unverified';
+    if (unverifiedStop) stopUncertainty = 'host_stop_unverified';
+    const reason = treeProblem ?? attestationReason ?? (exit === null ? runnerReason ?? (runnerLost ? 'host_stop_unverified' : 'bridge_check_not_run') : noTests ? 'no_tests_ran' : exit === 0 ? null : 'bridge_check_failed');
     const state = treeProblem || exit === null || noTests ? 'not_run' : exit === 0 ? 'passed' : 'failed';
     receipts.push({
       request_id: seal.request_id, report_id: seal.report_id,
       plan_id: planInput.id, plan_version: planInput.version,
       candidate_tree_digest: seal.tree_digest,
+      ...(Number.isSafeInteger(candidate.epoch)&&candidate.epoch>0?{candidate_epoch:candidate.epoch}:{}),
       check_id, run_id, exit_code: exit, start_tree_digest: start, end_tree_digest: end,
       ...(exit!==null&&typeof candidate.execution_input_sha256==='string'&&
         output.execution_input_sha256===candidate.execution_input_sha256?
@@ -191,6 +211,8 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       started_at, finished_at,
       // A saved output artifact's digest replaces the raw one: it names bytes the owner can read.
       ...receiptFacts(output),
+      ...(ownerCheck?{owner_check:ownerCheck}:{}),...(companion?{companion}:{}),
+      ...(unverifiedStop ? {host_stop:'unverified'} : output?.host_stop==='verified' ? {host_stop:'verified'} : {}),
       state, reason
     });
   }
@@ -213,6 +235,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     verification: {
       ...verification,
       ...(treeProblem ? {state: 'not_run', reason: treeProblem} : {}),
+      ...(stopUncertainty ? {state:'not_run',reason:treeProblem??stopUncertainty,host_stop:'unverified'} : {}),
       checks: ownerChecks.map(row),
       acceptance: mandatory.map(row)
     },

@@ -10,8 +10,9 @@ import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createLentEnvironments } from '../src/lent-env.mjs';
 import { createLentRuns } from '../src/lent-run.mjs';
-import { createLentTools } from '../src/lent-tools.mjs';
+import { createLentTools, noteAttachedClaimTools } from '../src/lent-tools.mjs';
 import { Store } from '../src/store.mjs';
+import { ownerIssuerFingerprint } from '../src/w1-retirement.mjs';
 import { createToolRegistry } from '../src/tool-registry.mjs';
 import { createHostLentStopObserver, HOST_LENT_STOP_OBSERVER } from '../src/host-lent-stop-observer.mjs';
 import { fixtureEdit } from '../src/test-support/witnessed-db.mjs';
@@ -20,13 +21,18 @@ const requestId = 'host_lent_stop_fixture', worker = 'dot', subject = 'local-pri
 const command = { name: 'run_fixture', description: 'Run the fixture.', class: 'write',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   handler: { kind: 'command', argv: ['/bin/true'], wall_ms: 3_600_000 } };
+function submitFixture(store, payload) {
+  const tail = Array(25).fill(undefined);
+  tail[24] = 'owner-digest';
+  return store.submit(payload, { mode: 'none' }, null, 'owner', ...tail);
+}
 const ACTIVE = { LoadState: 'loaded', ActiveState: 'active', Result: 'success' };
 const GONE = { LoadState: 'not-found', ActiveState: 'inactive', Result: 'success' };
 
 async function fixture(t, { start = true, otherWrite = null, observerOptions = {} } = {}) {
   let now = Date.parse('2026-12-14T00:00:00Z'), shown = ACTIVE, acquisitions = 0;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'host-lent-stop-'));
-  const store = new Store(':memory:', { now: () => now, capacity: 2 });
+  const store = new Store(':memory:', { now: () => now, capacity: 2, ownerIssuer: ownerIssuerFingerprint('fixture-operator-key') });
   store.limits.workerClaimSilenceMs = { [worker]: 10_000 };
   t.after(() => { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const systemd = { available: async () => true, unitName: id => id + '.service', launch: async () => {}, show: async () => shown, stop: async () => true, resetFailed: async () => {} };
@@ -36,7 +42,7 @@ async function fixture(t, { start = true, otherWrite = null, observerOptions = {
   const tools = createLentTools({ store, lent, environments, source, now: () => now });
   const registry = createToolRegistry({ store, handlers: tools.handlers, now: () => now });
   const take = () => store.claim(requestId, 'fixture', subject, 8, null, worker, 'attempt-' + ++acquisitions, 20_000);
-  store.submit({ schema_version: 1, request_id: requestId, brief: 'Run and observe the fixture.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
+  submitFixture(store, { schema_version: 1, request_id: requestId, brief: 'Run and observe the fixture.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' });
   const claim = take();
   const prepared = await tools.prepareAttach(registry, [command], { requestId, worker });
   tools.commitAttach(registry, prepared, { requestId, worker });
@@ -45,17 +51,20 @@ async function fixture(t, { start = true, otherWrite = null, observerOptions = {
       .run(otherWrite, 'fixture tool', '{}', JSON.stringify({ kind: 'tool_post' }), '0'.repeat(64), store.stamp());
     store.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at,scope) VALUES(?,?,?,NULL,NULL)').run(otherWrite, worker, store.stamp());
   }
+  const startCommand = async () => {
+    const tool = registry.listTools(worker).tools.find(x => x.name === command.name);
+    return (await registry.callTool({ worker, tool: command.name, class: 'write', args: {}, schema_hash: tool.schema_hash,
+      idempotency_key: 'fixture-key', context: { subject } })).result.run_id;
+  };
   let run_id = null;
   if (start) {
-    // A direct call_tool_write: the only way a command tool runs.
-    const tool = registry.listTools(worker).tools.find(x => x.name === command.name);
-    ({ run_id } = (await registry.callTool({ worker, tool: command.name, class: 'write', args: {}, schema_hash: tool.schema_hash, idempotency_key: 'fixture-key' })).result);
+    run_id = await startCommand();
     for (let n = 0; lent.row(run_id).state !== 'working' && n < 20; n++) await setImmediate();
     assert.equal(lent.row(run_id).state, 'working');
   }
   const observer = createHostLentStopObserver({ store, systemd, ...observerOptions });
   const hold = () => store.db.prepare('SELECT * FROM stop_unproved_holds WHERE request_id=? ORDER BY epoch DESC LIMIT 1').get(requestId);
-  const f = { store, lent, run_id, claim, take, observer, hold, tick: ms => { now += ms; }, manager: state => { shown = state; },
+  const f = { store, lent, run_id, claim, take, observer, hold, startCommand, tools, tick: ms => { now += ms; }, manager: state => { shown = state; },
     lane: () => store.freeLanes(subject, worker, 2, 2), status: () => store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId).status,
     // The worker goes quiet and the lease runs out: the sweep holds the epoch (the fence cannot prove an outside effect stopped).
     expire() { f.tick(5 * 60_000); const swept = store.sweepStaleLeases(); assert.deepEqual([...swept], []); assert.deepEqual(swept.held, [requestId]); },
@@ -106,12 +115,25 @@ test('a run record that says ended is not enough while the manager still shows t
   assert.equal(f.hold().resolved_at, null);
 });
 
-test('an epoch that started no host run is proved by non-start and records none', async t => {
+test('missing run evidence is not a nonstart witness and keeps the seat charged', async t => {
   const f = await fixture(t, { start: false });
   f.expire();
   f.tick(1_000);
+  assert.deepEqual(await f.observer.sweep(), []);
+  assert.equal(f.hold().resolved_at, null);
+  assert.equal(f.lane(), 1);
+});
+
+test('a command cancelled durably while queued proves nonstart of that exact run', async t => {
+  const f = await fixture(t, { start: false });
+  const id = await f.startCommand();
+  const cancelled = await f.lent.cancel(id,{ worker });
+  assert.equal(cancelled.cause, 'cancelled_while_queued');
+  assert.equal(cancelled.unit, null);
+  f.expire();
+  f.tick(1_000);
   assert.deepEqual(await f.observer.sweep(), [requestId]);
-  assert.match(f.hold().resolved_by, /^observer:host-lent-runs: at \S+: none$/);
+  assert.match(f.hold().resolved_by,new RegExp(`: ${id}$`));
   assert.deepEqual([...f.store.sweepStaleLeases()], [requestId]);
   assert.equal(f.lane(), 2);
 });
@@ -127,8 +149,9 @@ test('a held job that also has a write tool the host cannot see stays held', asy
 });
 
 test('a host check of the job that is running or not verified stopped keeps the hold', async t => {
-  const f = await fixture(t, { start: false });
+  const f = await fixture(t);
   f.expire();
+  await f.endRun();
   const insert = f.store.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_verified) VALUES(?,?,?,?,?,?,?,?)");
   insert.run('chk-running', requestId, f.claim.claim_id, 'c', 'd', 'running', f.store.stamp(), null);
   f.tick(1_000);
@@ -179,13 +202,22 @@ test('red check: without the ended-run condition a run the records still show wo
 // W1-22 (v3 W1.2): after exposure an epoch is released only by qualified exact-continuity evidence. A grant revoked after the
 // run started does not take the exposure back: the Store's disclosure mark keeps the epoch held, and the observer reads the
 // marked tools, so the same observed stop that frees a live-granted epoch frees this one, and nothing else does.
+const assertExactDispatchMarked = f => {
+  const claim = f.store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
+  assert.equal(claim.claim_id, f.claim.claim_id);
+  const mark = f.store.exposureMark(claim).basis;
+  assert.equal(mark.edge, 'lent_command_dispatch');
+  assert.deepEqual(mark.tools, [command.name]);
+  assert.deepEqual(mark.kinds, { [command.name]: 'command' });
+};
+
 test('a grant revoked after the run started still holds the epoch, and only the observed stop frees it', async t => {
   const f = await fixture(t);
-  assert.equal(f.store.markWorkerExposure(worker, 'call_tool_write'), 1, 'the tool edge marked the epoch before the dispatch');
+  assertExactDispatchMarked(f);
   f.store.db.prepare('DELETE FROM tool_grants WHERE worker=?').run('@' + worker);
   assert.deepEqual(f.store.outsideEffectTools(f.store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId)), [], 'no live grant remains');
   f.expire();
-  assert.match(f.hold().fence_refused, /^exposed_unproven: call_tool_write at \S+ \(run_fixture\)$/);
+  assert.match(f.hold().fence_refused, /^exposed_unproven: lent_command_dispatch at \S+ \(run_fixture\)$/);
   f.tick(60_000);
   assert.deepEqual(await f.observer.sweep(), [], 'the run is still working: no evidence, the hold stays');
   assert.equal(f.hold().resolved_at, null);
@@ -207,11 +239,11 @@ const removeTool = (f, name) => {
 
 test('a marked command tool removed from the registry afterwards can still be proved stopped from the recorded kind', async t => {
   const f = await fixture(t);
-  assert.equal(f.store.markWorkerExposure(worker, 'call_tool_write'), 1);
+  assertExactDispatchMarked(f);
   removeTool(f, 'run_fixture');
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM registered_tools WHERE name='run_fixture'").get().n, 0, 'the tool is gone from the registry');
   f.expire();
-  assert.match(f.hold().fence_refused, /^exposed_unproven: call_tool_write at \S+ \(run_fixture\)$/);
+  assert.match(f.hold().fence_refused, /^exposed_unproven: lent_command_dispatch at \S+ \(run_fixture\)$/);
   f.tick(60_000);
   assert.deepEqual(await f.observer.sweep(), [], 'the run is still working: no evidence, the hold stays');
   await f.endRun();
@@ -242,6 +274,21 @@ test('fails closed: a marked tool whose kind was never recorded, or whose kind c
   swapped.expire(); await swapped.endRun(); swapped.tick(1_000);
   assert.deepEqual(await swapped.observer.sweep(), [], 'a name that was a command and is now another kind is not provable');
   assert.equal(swapped.hold().resolved_at, null);
+});
+
+test('an old mark with no recorded kind stays indeterminate: the current registry kind is not borrowed, and re-marking does not fill it', async t => {
+  const f = await fixture(t);
+  f.store.markWorkerExposure(worker, 'call_tool_write');
+  // An older mark names the tool but recorded no kind; the tool is still registered as a command now.
+  f.store.db.prepare('UPDATE claims SET effect_exposed_basis=? WHERE request_id=?').run(JSON.stringify({ edge: 'call_tool_write', tools: ['run_fixture'] }), requestId);
+  assert.equal(f.store.registeredToolKind('run_fixture'), 'command', 'the current classification is a command');
+  assert.equal(f.store.markWorkerExposure(worker, 'call_tool_write'), 1, 're-marking records the unknown explicitly');
+  const claimRow = f.store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
+  assert.deepEqual(f.store.exposureMark(claimRow).basis.kinds, { run_fixture: 'unknown' }, 'the later kind does not retroactively fill the prior unknown');
+  assert.equal(f.store.markWorkerExposure(worker, 'call_tool_write'), 0, 'the unknown is sticky, not filled on a later pass');
+  f.expire(); await f.endRun(); f.tick(1_000);
+  assert.deepEqual(await f.observer.sweep(), [], 'no original evidence it was a command: the hold stays');
+  assert.equal(f.hold().resolved_at, null);
 });
 
 // Review M-005 (v3 lines 69-70, 223; Amendment 12 item 3): host evidence covers only the host command runs. The observer refuses
@@ -306,7 +353,7 @@ test('more than 50 older unprovable holds do not starve a newer provable hold', 
   declare(f, false);
   const stuck = Array.from({ length: 60 }, (_, n) => `stuck_${String(n).padStart(2, '0')}`);
   for (const id of stuck) {
-    f.store.submit({ schema_version: 1, request_id: id, brief: 'Stay held.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
+    submitFixture(f.store, { schema_version: 1, request_id: id, brief: 'Stay held.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' });
     // An ended job whose hold names no claim of its own: the observer can never prove it.
     f.store.transaction(() => f.store.cancelInTransaction(id, 'execution_unknown', 'system'));
     fixtureEdit(f.store.db, () => f.store.db.prepare("INSERT INTO stop_unproved_holds(request_id,claim_id,epoch,worker,subject,reason,held_at) VALUES(?,?,1,?,?,'fixture: not provable',?)")
@@ -319,4 +366,38 @@ test('more than 50 older unprovable holds do not starve a newer provable hold', 
   const resolved = [...await f.observer.sweep(), ...await f.observer.sweep()];
   assert.deepEqual(resolved, [requestId], 'the newer hold is examined within two passes');
   assert.equal(f.hold().resolution, 'stop_proved');
+});
+
+
+test('an incomplete manager reply is not stop evidence for a recorded ended run', async t => {
+  const f = await fixture(t);
+  f.expire();
+  await f.endRun();
+  f.manager({ LoadState: 'loaded' });
+  f.tick(1_000);
+  assert.deepEqual(await f.observer.sweep(), []);
+  assert.equal(f.hold().resolved_at, null);
+  assert.equal(f.lane(), 1);
+  f.manager(GONE);
+  assert.deepEqual(await f.observer.sweep(), [requestId]);
+});
+
+test('the authorized command dispatch writes its epoch exposure before the positive run receipt', async t => {
+  const f = await fixture(t);
+  const mark=f.store.exposureMark({request_id:requestId,claim_id:f.claim.claim_id});
+  assert.equal(mark.basis.edge,'lent_command_dispatch');
+  assert.deepEqual(mark.basis.tools,[command.name]);
+  assert.equal(f.lent.row(f.run_id).claim_epoch,f.claim.epoch);
+});
+
+
+test('both claim and Get attach an exact epoch mark for the authorized tool names they show', async t => {
+  for(const get of [false,true]){
+    const f=await fixture(t,{start:false});
+    const response=get?f.store.get(requestId):f.claim;
+    assert.equal(noteAttachedClaimTools(f.store,response,{worker,subject,names:f.tools.attachedNames(requestId)}),true);
+    const mark=f.store.exposureMark({request_id:requestId,claim_id:f.claim.claim_id});
+    assert.equal(mark.basis.edge,get?'attached_tools_get':'attached_tools_grant');
+    assert.deepEqual(mark.basis.tools,[command.name],'read and fenced cancel verbs add no outside authority');
+  }
 });

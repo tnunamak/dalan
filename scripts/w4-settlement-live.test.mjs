@@ -9,6 +9,8 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
+import * as w4 from "../src/w4-settlement.mjs";
+const answerSettledDeadlineWaiters=w4.answerSettledDeadlineWaiters;
 import { cliError } from '../src/mcp-stdio.mjs';
 
 const MIN = 60_000;
@@ -21,19 +23,27 @@ function open(settlement = {}, file = join(home, `s${++n}.db`)) {
   const store = new Store(file, { elapsedNow: () => clock.t, capacity: 6, settlement: { intervalMs: 0, ...settlement } });
   return { store, clock, file };
 }
+// Reopen the same database as the same running host: the elapsed clock, the wall clock derived from it and the boot all
+// continue, as they do across a bridge restart. A fresh elapsed clock would be a rollback, which the bridge rightly refuses to trust.
+function reopen(prev, settlement = {}) {
+  const { store, clock, file } = prev, epoch = store.nowMs() - clock.t, bootId = store.leaseBootId;
+  const again = new Store(file, { elapsedNow: () => clock.t, now: () => epoch + clock.t, bootId, capacity: 6, settlement: { intervalMs: 0, ...settlement } });
+  return { store: again, clock, file };
+}
 const submit = (s, id) => s.submit(payload(id), { mode: 'none' }, '', 'owner');
 const claim = (s, id) => s.claim(id, 'dot', 'local-principal', 6);
 const envelope = (s, id) => s.db.prepare("SELECT * FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id);
 const refusal = fn => { try { fn(); } catch (error) { return error; } return null; };
 
 test('MigrationBackfillsOpenJobsOnly', () => {
-  const { store, file } = open();
+  const first = open(), { store } = first;
   submit(store, 'mig-done'); submit(store, 'mig-open');
   const c = claim(store, 'mig-done'); store.finish('mig-done', c.claim_id, 'completed', 'done', 'ok');
+  store.settlement.drain(); // the bridge that wrote this database kept its clock anchor, which the rewind below leaves in place
   // Rewind to a database from before W4: no settlement tables or triggers.
   store.db.exec('DROP TRIGGER settlement_terminal; DROP TRIGGER settlement_fence_insert; DROP TRIGGER settlement_fence_update; DROP TABLE settlement_envelopes; DROP TABLE settlement_faults; DROP TABLE settlement_service;');
   store.db.close();
-  const again = new Store(file, { capacity: 6 });
+  const { store: again } = reopen(first);
   assert.equal(envelope(again, 'mig-open').due_source, 'backfill');
   assert.equal(envelope(again, 'mig-open').state, 'open');
   assert.equal(envelope(again, 'mig-done'), undefined, 'a finished job is not an open obligation');
@@ -338,10 +348,10 @@ test('ReconcileClosesFaultIncidentAndAttestUnableOnlyAcknowledgesIt', () => {
 });
 
 test('IsolatedRowAndAttestationSurviveRestart', () => {
-  const { store, file } = repairHeldBridge();
+  const first = repairHeldBridge(), { store } = first;
   store.settlement.attestUnable('held', 'operator');
   store.db.close();
-  const { store: again } = open({ capacity: 9, horizonMs: 10 * MIN }, file);
+  const { store: again } = reopen(first, { capacity: 9, horizonMs: 10 * MIN });
   assert.deepEqual([envelope(again, 'held').state, envelope(again, 'held').outcome], ['isolated', 'settlement_fault'],
     'persistently unrecoverable cases stay visibly fault-isolated on restart');
   assert.equal(again.settlement.view('held').administrative_non_resolution, true, 'the attestation survives restart');
@@ -379,7 +389,7 @@ test('StorageFailureIsNotABadRow', () => {
   assert.equal(round.status, 'unverified');
   assert.match(round.reason, /integrity/);
   assert.equal(envelope(store, 'tamper').state, 'open', 'an unverified envelope is not reported as a fault or settled');
-  assert.equal(envelope(store, 'other').state, 'open', 'the whole round rolled back');
+  assert.equal(envelope(store, 'other').state, 'open', 'rows after the unverified one are not attempted');
   assert.equal(store.db.prepare('SELECT count(*) n FROM settlement_faults').get().n, 0);
   assert.equal(refusal(() => submit(store, 'blocked-new'))?.code, 'settlement_service_unverified');
   assert.equal(store.settlement.status().service, 'held:due-overdue');
@@ -585,4 +595,111 @@ test('BackfilledOverdueBacklogDoesNotHoldTheGate', () => {
   again.db.prepare("UPDATE settlement_envelopes SET due_source='admission'").run();
   assert.equal(again.settlement.gate().reason, 'due-overdue');
   again.db.close();
+});
+
+test('storage failure in a later row preserves only the durably settled prefix', () => {
+  const { store, clock, file } = open({ horizonMs: 10 * MIN, budget: 3 });
+  for (const id of ['prefix', 'writer-fault', 'unattempted']) submit(store, id);
+  assert.equal(store.settlement.drain().status, 'verified');
+  const before = store.db.prepare('SELECT * FROM settlement_service').get();
+  const cancelled = store.cancelInTransaction.bind(store);
+  const attempted = [];
+  store.cancelInTransaction = (id, ...args) => {
+    attempted.push(id);
+    const result = cancelled(id, ...args);
+    if (id === 'writer-fault') throw Object.assign(new Error('synthetic storage I/O failure'), {
+      code: 'ERR_SQLITE_ERROR', errcode: 10,
+    });
+    return result;
+  };
+  clock.t = 11 * MIN;
+  const round = store.settlement.drain();
+  assert.equal(round.status, 'unverified');
+  assert.equal(round.reason, 'synthetic storage I/O failure');
+  assert.deepEqual(round.ended, ['prefix']);
+  assert.deepEqual(attempted, ['prefix', 'writer-fault']);
+  assert.deepEqual(store.db.prepare('SELECT * FROM settlement_service').get(), before, 'partial work is not a verified opportunity');
+  const reopened = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.deepEqual(['prefix', 'writer-fault', 'unattempted'].map(id => {
+      const e = envelope({ db: reopened }, id);
+      const a = reopened.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
+      return [e.state, e.outcome, a.status];
+    }), [['settled', 'capacity_timeout', 'cancelled'], ['open', null, 'queued'], ['open', null, 'queued']]);
+    assert.equal(reopened.prepare('SELECT count(*) n FROM settlement_faults').get().n, 0, 'no invented disposition');
+  } finally { reopened.close(); }
+  assert.deepEqual(store.settlement.settleDueOriginal('writer-fault'), { settlement: 'unknown', reason: 'writer_unverified' });
+  store.cancelInTransaction = cancelled;
+  const retry = store.settlement.drain();
+  assert.equal(retry.status, 'verified');
+  assert.deepEqual(retry.ended, ['writer-fault', 'unattempted']);
+  store.db.close();
+});
+
+test('a concurrently ended captured row is not reported as another drain transition', () => {
+  const { store, clock } = open({ horizonMs: 10 * MIN, budget: 3 });
+  for (const id of ['first', 'owner-cancelled', 'last']) submit(store, id);
+  assert.equal(store.settlement.drain().status, 'verified');
+  clock.t = 11 * MIN;
+  const transaction = store.transaction.bind(store);
+  store.transaction = fn => {
+    const result = transaction(fn);
+    if (envelope(store, 'first').state === 'settled' && envelope(store, 'owner-cancelled').state === 'open') {
+      // A different terminal operation acquires the writer when the first
+      // row commits. The round must re-read rather than reuse stale state.
+      store.transaction = transaction;
+      store.cancel('owner-cancelled');
+    }
+    return result;
+  };
+  const round = store.settlement.drain();
+  assert.equal(round.status, 'verified');
+  assert.equal(round.removed, 2);
+  assert.deepEqual(round.ended, ['first', 'last']);
+  assert.equal(envelope(store, 'owner-cancelled').outcome, 'cancelled');
+  store.db.close();
+});
+
+test('a paused or unverified round still yields exact committed owner and waiter notices once', ()=>{
+  for(const kind of ['paused','unverified','verified']) {
+    const {store,clock,file}=open({horizonMs:10*MIN,budget:3});
+    try {
+      for(const id of ['notice-prefix','notice-next','notice-last'])submit(store,id);
+      assert.equal(store.settlement.drain().status,'verified');
+      const cancel=store.cancelInTransaction.bind(store);
+      store.cancelInTransaction=(id,...args)=>{
+        const result=cancel(id,...args);
+        if(kind==='paused'&&id==='notice-prefix')
+          store.db.exec("UPDATE settlement_profile SET version_state='version_unverified' WHERE id=1");
+        if(kind==='unverified'&&id==='notice-next')
+          throw Object.assign(new Error('synthetic storage I/O failure'),{code:'ERR_SQLITE_ERROR',errcode:10});
+        return result;
+      };
+      clock.t=11*MIN;
+      const round=store.settlement.drain();
+      assert.equal(round.status,kind);
+      const notices=()=>{
+        const table=store.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='settlement_terminal_notices'").get();
+        return table?store.db.prepare('SELECT request_id FROM settlement_terminal_notices ORDER BY seq').all().map(row=>row.request_id):[];
+      };
+      const expected=kind==='verified'?['notice-prefix','notice-next','notice-last']:['notice-prefix'];
+      assert.deepEqual(notices(),expected,kind+': each notice belongs to a committed row');
+      const reopened=new DatabaseSync(file,{readOnly:true});
+      try {assert.equal(reopened.prepare('SELECT count(*) n FROM settlement_terminal_notices').get().n,expected.length);}
+      finally {reopened.close();}
+      const waiters=new Map(['notice-prefix','notice-next','notice-last'].map(id=>[id,{timer:id}]));
+      const responses=[], fault=[];
+      let summaryFails=true;
+      const flush=()=>answerSettledDeadlineWaiters({waiters,lookup:store.settlement.terminalNotice,
+        summary:id=>{if(id==='notice-prefix'&&summaryFails)throw Error('synthetic summary failure');return {id};},
+        clear:()=>{},send:(waiter,body)=>responses.push(body.id),onError:id=>fault.push(id)});
+      flush();
+      summaryFails=false; flush(); flush();
+      assert.deepEqual(fault,['notice-prefix']);
+      assert.deepEqual(responses.slice().sort(),expected.slice().sort());
+      assert.deepEqual(responses.length,new Set(responses).size,'no duplicate waiter response');
+      for(const id of expected) assert.equal(store.db.prepare("SELECT count(*) n FROM continuing_events WHERE request_id=? AND kind='cancelled'").get(id).n,1,
+        'the existing durable owner inbox event survives and is not emitted twice');
+    } finally {store.db.close();}
+  }
 });

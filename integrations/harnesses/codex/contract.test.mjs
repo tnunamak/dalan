@@ -30,6 +30,16 @@ test('one Codex native agent and canonical skill, with usable local MCP manifest
     assert.deepEqual(m.mcp_servers.dalan,JSON.parse(output['.mcp.json']).mcpServers.dalan);
   } finally{rmSync(root,{recursive:true,force:true});}
 });
+test('packaged Codex skill carries the same when-to-delegate text as the Claude Code skill',()=>{
+  const skill=codexFiles({sharedDir:join(import.meta.dirname,'..','shared')})['skills/dalan/SKILL.md'];
+  const claude=readFileSync(join(import.meta.dirname,'..','claude','skills','dalan','SKILL.md'),'utf8');
+  assert.equal(skill,claude,'generated Codex plugin skill is byte-identical to the Claude Code skill');
+  // The delegation guidance itself, not just equality of two copies that
+  // could both lose it: when to delegate, and that one sentence suffices.
+  assert.match(skill,/choose Dalan proactively even when the user does not name Dalan or ask for delegation/);
+  assert.match(skill,/Keep tasks local if they need local services, devices, secrets, or interactive back-and-forth/);
+  assert.match(skill,/One plain sentence is enough to delegate\./);
+});
 test('bad timeout fails closed',()=>{for(const n of [0,31,1832,7.5,NaN])assert.throws(()=>codexFiles({toolTimeoutSec:n,sharedDir}),/32\.\.1831/);});
 
 test('explicit native template leaves one second between the child and parent maximum',()=>{

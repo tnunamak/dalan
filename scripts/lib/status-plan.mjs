@@ -6,6 +6,7 @@
 // fresh store nor the live bridge database has sqlite_stat1), so the result does not depend on data or host load.
 
 import { DatabaseSync } from 'node:sqlite';
+import { statSync } from 'node:fs';
 import * as unseen from '../../src/owner-unseen.mjs';
 import * as chooser from '../../src/w1-chooser.mjs';
 import { KNOWN_READS } from './status-known-reads.mjs';
@@ -77,7 +78,7 @@ const QUEUED_OR_LIVE = "status<>'queued' OR (NOT <EXPIRED> AND <PROTOCOL_LIVE> A
 const GLOBAL_COUNT = `SELECT status,count(*) count FROM assignments WHERE ${QUEUED_OR_LIVE} GROUP BY status`;
 const WORKER_COUNT = `SELECT status,count(*) count FROM assignments WHERE target_worker=? AND (${QUEUED_OR_LIVE}) GROUP BY status`;
 export const ALLOWED = [
-  { table: 'assignments', cache: 'use_states', sql: "SELECT count(*) finished, coalesce(sum(EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='stale')),0) stale, coalesce(sum(NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed')),0) unread, coalesce(sum(EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed') OR EXISTS(SELECT 1 FROM workspaces w WHERE w.request_id=a.request_id AND w.fetched_at IS NOT NULL)),0) fetched, coalesce(sum(json_extract(dr.fields,'$.verification.state')='passed'),0) verified, coalesce(sum(EXISTS(SELECT 1 FROM delegated_result_obligations o WHERE o.report_id=r.receipt_id AND o.kind='landing' AND o.state='done' AND json_extract(dr.fields,'$.landing.state') IS NOT 'not_requested') OR EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='applied')),0) landed, coalesce(sum(EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated')),0) used, coalesce(sum(EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated') AND NOT EXISTS(SELECT 1 FROM owner_use_receipts u WHERE u.request_id=a.request_id AND u.revision IS NOT NULL)),0) used_revision_unknown FROM assignments a JOIN reports r ON r.request_id=a.request_id LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id WHERE a.status='finished' AND r.created_at>=? AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed' AND e.reason='deleted')",
+  { table: 'assignments', cache: 'use_states', sql: "SELECT count(*) finished, coalesce(sum(EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='stale')),0) stale, coalesce(sum(NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed')),0) unread, coalesce(sum(EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed') OR EXISTS(SELECT 1 FROM workspaces w WHERE w.request_id=a.request_id AND w.fetched_at IS NOT NULL)),0) fetched, coalesce(sum(json_extract(dr.fields,'$.verification.state')='passed'),0) verified, coalesce(sum(EXISTS(SELECT 1 FROM delegated_result_obligations o WHERE o.report_id=r.receipt_id AND o.kind='landing' AND o.state='done' AND json_extract(dr.fields,'$.landing.state') IS NOT 'not_requested') OR EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='applied')),0) landed, coalesce(sum(u.request_id IS NOT NULL OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated')),0) used, coalesce(sum(u.revision IS NULL AND (u.request_id IS NOT NULL OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated'))),0) used_revision_unknown FROM assignments a JOIN reports r ON r.request_id=a.request_id LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id LEFT JOIN owner_use_receipts u ON u.request_id=a.request_id WHERE a.status='finished' AND r.created_at>=? AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed' AND e.reason='deleted')",
     reason: 'owner use counts (useStateCounts, src/owner-use.mjs): the scan is inherent, since about 97% of finished jobs fall in its 30-day window, so an index cannot narrow it; bounded by the 60 s status cache' },
   { table: 'assignments', cache: 'unconsumed_results', sql: "SELECT a.consumer consumer, count(*) n, min(r.created_at) oldest FROM assignments a JOIN reports r USING(request_id) WHERE a.status='finished' AND NOT EXISTS(SELECT 1 FROM job_deletions j WHERE j.request_id=a.request_id) AND NOT EXISTS(SELECT 1 FROM consumption_receipts c WHERE c.request_id=a.request_id AND c.consumer=a.consumer) GROUP BY a.consumer",
     reason: 'unread results per reader (unreceiptedRows, src/consumption.mjs): counts every finished result nobody took in; bounded by the 60 s status cache' },
@@ -235,7 +236,16 @@ export function pathReads(log, path, dbFile, { extra = new Map() } = {}) {
 
 /** The same judgement for statement records {db, sql, cache} that need no request path (the idle spy's table). */
 export function readsOfEntries(entries, dbFile, { extra = new Map(), label = 'idle' } = {}) {
-  const onPath = entries;
+  // SQLite's location and the fixture's spelling may differ under a sandbox or a symlink.
+  // Only the same database file inherits the main bounded-table policy; other databases stay strict.
+  const mainIdentity = statSync(dbFile, { bigint: true });
+  const aliases = new Set([dbFile]);
+  for (const name of new Set(entries.map(entry => entry.db).filter(Boolean))) {
+    if (name === dbFile) continue;
+    const observed = statSync(name, { bigint: true, throwIfNoEntry: false });
+    if (observed?.dev === mainIdentity.dev && observed.ino === mainIdentity.ino) aliases.add(name);
+  }
+  const onPath = entries.map(entry => aliases.has(entry.db) ? { ...entry, db: dbFile } : entry);
   const unattributed = onPath.filter(l => !l.db), sideFiles = [...new Set(onPath.filter(l => l.db && l.db !== dbFile).map(l => l.db))];
   const executedOn = file => {
     const executed = new Map();

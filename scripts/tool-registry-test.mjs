@@ -459,9 +459,7 @@ test('default delivery: spawn failure and timeout keep the message; sender name 
   await assert.rejects(() => t({ command: 'no-such-t3-post-cmd' }).run(callArgs()));
   const fake = fakeT3Post();
   fs.writeFileSync(path.join(fake.dir, 't3-post'), '#!/bin/sh\nsleep 5\n', { mode: 0o755 });
-  const started = Date.now();
-  await withPath(fake.dir, () => assert.rejects(() => t({ timeoutMs: 200 }).run(callArgs())));
-  assert(Date.now() - started < 3000, 'killed on timeout');
+  await withPath(fake.dir, () => assert.rejects(() => t({ timeoutMs: 200 }).run(callArgs()), error => error.message === 'delivery failed' && /timed out/.test(error.cause?.message), 'killed on timeout'));
   assert.equal(store.db.prepare('SELECT count(*) n FROM tool_outbox WHERE sent_at IS NULL').get().n, 2);
   const ok = fakeT3Post();
   await withPath(ok.dir, () => t({}).run(callArgs('Do.T Worker/é!')));
@@ -489,7 +487,7 @@ test('a lost send acknowledgement remains uncertain across an outbox restart', a
   await assert.rejects(handler().run(key));
   assert.equal(posts, 1);
   store.db.exec('DROP TRIGGER interrupted_ack');
-  store.db.close();
+  store.settlement.drain();store.db.close();
   store = new Store(dbPath);
   try {
     await handler().flushDue();
@@ -1131,7 +1129,7 @@ test('lease: a database with the old table shape gains the column and an old pen
   first.db.close();
   const store = new Store(dbPath);
   assert(store.db.prepare("SELECT 1 FROM pragma_table_info('tool_idempotency') WHERE name='lease_expires_at'").get());
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,89);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,90);
   let runs = 0;
   const registry = createToolRegistry({ store, now: () => Date.parse('2026-11-05T00:00:01Z'), handlers: { echo: { run: async () => { runs++; return {}; } } } });
   registry.register(spec()); registry.grant('echo_tool', 'dot');

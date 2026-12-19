@@ -145,7 +145,8 @@ try {
   assert.equal(dispatched[0].tag, 'orchestration.dispatchCommand');
   assert.equal(dispatched[0].command.type, 'message.dispatch');
   assert.equal(dispatched[0].command.threadId, thread);
-  assert.ok(dispatched[0].command.text.includes(resultText), 'dispatched text carries the result');
+  assert.ok(dispatched[0].command.text.includes('Result ready for request '+id+'.'), 'dispatched text names the finished request');
+  assert.ok(!dispatched[0].command.text.includes(resultText), 'dispatched text carries a reference to the result, not the result');
   assert.ok(dispatched[0].command.text.includes(`[dot-bridge event ${delivery.event_id}]`), 'dispatched text carries the event marker');
   assert.ok(log.tickets >= 1, 'the dispatch used a WebSocket ticket from the fake T3 server');
   assert.equal(delivery.attempt_state, 'attempt_observed');

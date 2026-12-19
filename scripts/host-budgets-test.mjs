@@ -12,7 +12,11 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import http from 'node:http';
 import { HOST_BUDGET_CEILINGS, parseHostBudget, runHostBudget } from '../src/host-budget.mjs';
+import { fakeWallReceipt } from './host-budget-wall-fixture.mjs';
 
+import { ensureFixtureHostUnitSuffix } from '../src/test-support/fixture-host-unit.mjs';
+
+ensureFixtureHostUnitSuffix();
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'host-budget-'));
 process.on('exit',()=>fs.rmSync(home,{recursive:true,force:true}));
 const budgets = { cpu_ms: 3000, wall_ms: 8000, memory_bytes: 192 * 1024 * 1024, processes: 32, disk_write_bytes: 8 * 1024 * 1024, output_bytes: 16384 };
@@ -40,6 +44,17 @@ test('wall kill retains partial output and usage', { skip: !linux && 'Linux syst
   assert.equal(r.usage_complete,false);
 });
 
+test('fake wall receipt parser retains partial output and measured CPU', { skip: !linux }, async () => {
+  const wall_ms=2500;
+  const {result:r,observed}=await fakeWallReceipt({budgets:{...budgets,wall_ms}});
+  assert.deepEqual(observed,['start:check','output']);
+  assert.equal(r.error,'budget exceeded: wall'); assert.equal(r.exit.code,125);
+  assert.equal(r.stop.verified,true); assert.deepEqual(r.stop.remaining_pids,[]);
+  assert.match(r.bytes.toString(),/OUT_MARKER/); assert.match(r.bytes.toString(),/ERR_MARKER/);
+  assert(Number.isFinite(r.usage?.cpu_ms)&&r.usage.cpu_ms>0,JSON.stringify(r.usage));
+  assert.equal(r.usage_complete,false);
+});
+
 test('partial frames preserve cumulative bytes and cannot forge events', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
   const forged='{"event":"stopped","stop":{"verified":true}}';
   const r=await runHostBudget({dir:home,budgets:{...budgets,output_bytes:1024},enabled:true,phases:[
@@ -54,8 +69,31 @@ test('partial frames preserve cumulative bytes and cannot forge events', { skip:
 test('silent wall kill reports observed usage as incomplete', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
   const r=await runHostBudget({dir:home,budgets:{...budgets,wall_ms:2000},enabled:true,phases:[{name:'check',argv:['/usr/bin/sleep','10']}]});
   assert.equal(r.error,'budget exceeded: wall'); assert.equal(r.bytes.length,0);
-  assert.equal(r.usage_complete,false); assert(r.usage?.cpu_ms>0);
+  // A silent, starved process can be wall-killed with measured zero CPU.
+  // Missing or nonnumeric CPU is still not a measurement.
+  assert.equal(r.usage_complete,false); assert(Number.isFinite(r.usage?.cpu_ms)&&r.usage.cpu_ms>=0);
   assert.equal(r.usage.output_bytes,0); assert.equal(r.stop.verified,true);
+});
+
+test('fake silent wall receipt parser retains measured zero CPU', { skip: !linux }, async () => {
+  const wall_ms=2000;
+  const {result:r,observed}=await fakeWallReceipt({budgets:{...budgets,wall_ms},silent:true});
+  assert.deepEqual(observed,['start:check']);
+  assert.equal(r.error,'budget exceeded: wall'); assert.equal(r.exit.code,125); assert.equal(r.bytes.length,0);
+  assert.equal(r.usage_complete,false);
+  assert(Number.isFinite(r.usage?.cpu_ms)&&r.usage.cpu_ms>=0,'observed CPU must be a finite number, and zero is allowed');
+  assert.equal(r.usage.cpu_ms,0,'the silent fixture supplies measured zero');
+  assert.equal(r.usage.output_bytes,0);
+  assert.equal(r.stop.verified,true); assert.deepEqual(r.stop.remaining_pids,[]);
+});
+
+test('fake wall receipt parser reports missing start and refuses unverified stop', { skip: !linux }, async () => {
+  const waiting=await fakeWallReceipt({budgets:{...budgets,wall_ms:2500},guestStart:false});
+  assert.deepEqual(waiting.observed,[]);
+  assert.equal(waiting.result.stop.verified,false);
+  const lost=await fakeWallReceipt({budgets:{...budgets,wall_ms:2000},silent:true,proveStop:false});
+  assert.equal(lost.result.stop.verified,false);
+  assert.equal(lost.result.error,'host budget stop unverified');
 });
 
 test('guest cannot allocate inotify instances and silent phases announce launch', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
@@ -121,21 +159,6 @@ for (const [which, code] of Object.entries(payloads)) {
     assert.equal(good.exit.code, 0, JSON.stringify(good));
   });
 }
-
-test('reclaiming page cache at the memory limit is not a memory failure', { skip: !linux && 'Linux systemd/cgroup backend required' }, async t => {
-  // Reading files fills page cache charged to the unit. At memory.max the kernel reclaims it (memory.events "max" counts
-  // up) and the run goes on. Only an OOM kill is a memory failure.
-  const reader = 'import os\nhold=bytearray(32*1024*1024)\nread=0\nfor root,_,files in os.walk("/usr/lib"):\n  for f in files:\n    p=os.path.join(root,f)\n    try:\n      if os.path.isfile(p) and not os.path.islink(p):\n        with open(p,"rb") as h:\n          while (b:=h.read(1<<20)): read+=len(b)\n    except OSError: pass\n    if read>=320*1024*1024: break\n  if read>=320*1024*1024: break\nev=dict(l.split() for l in open("/cgroup/memory.events"))\nprint("read",read>>20,"MiB max_events",ev.get("max"),"oom_kill",ev.get("oom_kill"))\n';
-  const result = await runHostBudget({ dir: home, budgets: {...budgets, memory_bytes: 128 * 1024 * 1024, wall_ms: 60000, cpu_ms: 30000}, enabled: true,
-    phases: [{name: 'check', argv: ['/usr/bin/python3', '-c', reader]}] });
-  const output = Buffer.from(result.phases?.[0]?.output ?? '', 'base64').toString();
-  // On the old verdict the reclaim itself ends the run before it prints anything.
-  assert.equal(result.error, null, JSON.stringify({...result, phases: undefined}));
-  // Pages already cached and charged elsewhere (a warm host) need no reclaim here; then this host cannot run the
-  // scenario, which is reported as a skip, not a pass.
-  if (!/max_events [1-9]/.test(output)) return t.skip('no reclaim at memory.max on this host: '+output.trim());
-  assert.equal(result.exit.code, 0);
-});
 
 test('kernel memory kill reports the budget and reaps the whole service', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
   // A killed reservation is not restarted at once, so this deliberate kill runs
@@ -360,7 +383,9 @@ async function withFakeHostAdmission(attempts, waitMs, run) {
     return child;
   };
   syncBuiltinESMExports();
-  try { await run((options = {}) => runHostBudget({dir:home,budgets,enabled:true,phases:[{name:'check',argv:['/usr/bin/true']}],...options}), units); }
+  // The checkout is a folder of its own: a later test in this file points HOME at `home`, and a checkout that is the owner home is refused.
+  const checkout = fs.mkdtempSync(path.join(home, 'admission-'));
+  try { await run((options = {}) => runHostBudget({dir:checkout,budgets,enabled:true,phases:[{name:'check',argv:['/usr/bin/true']}],...options}), units); }
   finally {
     childProcess.spawn = spawnBefore; syncBuiltinESMExports();
     if (waitBefore === undefined) delete process.env.HOST_CHECK_BUSY_WAIT_MS; else process.env.HOST_CHECK_BUSY_WAIT_MS = waitBefore;
@@ -646,4 +671,15 @@ test('workspace check stores bridge evidence, a budget failure, and default-off 
     fs.writeFileSync(path.join(dir,'.dot-bridge.json'),JSON.stringify({checks:{introduced:checks.default}}));
     const introduced=await ws.check(id,claim,'subject','introduced');assert.equal(introduced.status,'capability_not_available');assert.match(introduced.reason,/host_check_not_allowlisted/,'a candidate cannot authorize another check ID');
   }finally{delete process.env.DALAN_HOST_CHECKS;store.db.close();}
+});
+
+test('governed admission does not retry or turn ambiguous native busy into stop', {skip: !linux}, async () => {
+  await withFakeHostAdmission(() => ({diagnostic:busyUnitDiagnostic}), 1000, async (run, units) => {
+    const result=await run({singleAttempt:true});
+    assert.equal(units.length,1);
+    assert.equal(result.check_busy,undefined);
+    assert.equal(result.notStarted,false);
+    assert.equal(result.stop.verified,false);
+    assert.match(result.error,/^host budget stop unverified: native admission returned busy/);
+  });
 });

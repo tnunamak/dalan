@@ -168,10 +168,11 @@ test('multi-result re-cut needs a patch even when dispositions come first',()=>{
 
 // v3 Amendment 12 (worker self-publication). A job gets push guidance only when the worker setting is on, the job asked, its
 // repository is on that worker's allowlist and, for a requester who is not the owner, the owner's grant covers it.
-import {parseWorkerPushAsk,checkWorkerPushAsk,workerPushAsker,workerPushBranch,parseWorkerPublished,RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
+import {parseWorkerPushAsk,checkWorkerPushAsk, previewWorkerPushAsk,workerPushAsker,workerPushBranch,parseWorkerPublished,RESERVED_PUBLISHER_NAMESPACE} from './worker-self-push.mjs';
 import {IMPLEMENTATION_NO_PUSH_GUIDANCE} from './implementation-patch-guidance.mjs';
 import {formatGetSummary} from './get-summary.mjs';
 import {setWorkerSelfPush,loadWorkers} from './workers.mjs';
+import {ownerIssuerFingerprint} from './w1-retirement.mjs';
 import {spawnSync,execFile,spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {withConsumer} from './test-support/fixture-consumer.mjs';
@@ -227,7 +228,7 @@ test('A12-1 the ask for worker push is refused at submit unless the job\'s own a
 // grant: the relationship's worker-push grant; publishGrant: its separate W3 publication grant (M-144).
 function pushFixture(t,{setting=true,ask='requester',grant=['repo:owner/example'],publishGrant=null,repo='owner/example',allow=['owner/example'],id='a12_push_job_0001'}={}) {
   const workers=parseWorkers({workers:{helper:{repos:allow,...(setting===null?{}:{worker_push:setting})}}},{builtin:true});
-  const store=new Store(':memory:',{workers});
+  const store=new Store(':memory:',{workers,ownerIssuer:ownerIssuerFingerprint('a12-fixture-operator-key')});
   t.after(()=>store.db.close());
   store.db.prepare("INSERT OR IGNORE INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('rel_a12','[\"requester\"]','helper','outbound_only','unknown','none',?)").run(store.stamp());
   if(grant) store.setWorkerPushGrant('rel_a12',grant);
@@ -237,9 +238,22 @@ function pushFixture(t,{setting=true,ask='requester',grant=['repo:owner/example'
   store.submit(assignment,{mode:'none'},null,'owner',false,undefined,'normal',{},undefined,null,'helper');
   if(ask) store.recordWorkerPushAsk(id,ask);
   const stored=JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
-  return {store,id,guidance:()=>store.guidanceFor('helper',stored),mark:()=>store.workerPushAsk(id)};
+  // Push guidance goes only to the identified live claim, so the fixture holds one claim on the job and asks for the text with it.
+  let held=null;
+  const guidance=()=>store.guidanceFor('helper',stored,(held??=store.claim(id,'helper','local-principal',2,null,'helper','acq-'+id)).claim_id);
+  return {store,id,guidance,mark:()=>store.workerPushAsk(id)};
 }
 const pushes=text=>/push a new branch named/.test(text);
+
+test('a stored job previews a different push preference without changing its retry contract',t=>{
+  const {store,id,mark}=pushFixture(t,{ask:null});
+  const options={wanted:true,asker:'requester',stored:mark(),assignment:{},existing:store.hasAssignment(id)};
+  assert.equal(options.existing,true);
+  assert.deepEqual(previewWorkerPushAsk(options),{requested:true,saved:false,new_request_required:true});
+  assert.equal(mark(),null,'the stored job still carries no push request');
+  assert.throws(()=>checkWorkerPushAsk(options),{code:'worker_push_changed'});
+  assert.equal(previewWorkerPushAsk({...options,wanted:false}),null);
+});
 
 test('A12-2 push guidance names a branch outside the publisher namespace and still asks for the sealed patch',t=>{
   const {guidance,id,mark}=pushFixture(t,{ask:'owner',grant:null});
@@ -248,11 +262,11 @@ test('A12-2 push guidance names a branch outside the publisher namespace and sti
   assert.ok(text.includes(`named worker/helper/${id} `));
   assert.match(text,/You still return the sealed patch/);
   // R-154: a job that names no base branch opens the pull request against the default branch only when its pinned base commit is on it.
-  assert.match(text,/only if that base commit is on the repository's default branch/,'the PR base is pinned, not chosen by the brief');
+  assert.match(text,/only if the pinned base commit is an ancestor of the current tip of the repository's default branch/,'the PR base is pinned, not chosen by the brief');
   assert.match(text,/open no pull request, push the branch alone/);
   // A job whose input names the branch it was made on opens the pull request against that branch, whatever the brief says.
   const onRelease=implementationGuidance('x',{execution_scope:'implementation',inputs:[{github_repo:'o/r',base_sha:'a'.repeat(40),base_ref:'release/1.2'}]},{workerPush:{branch:'worker/helper/z'}});
-  assert.match(onRelease,/open a draft pull request against the branch release\/1\.2, the branch this job's base commit was taken from/);
+  assert.match(onRelease,/only if the pinned base commit is an ancestor of the current tip of the branch release\/1\.2 .*open a draft pull request against that branch/);
   assert.doesNotMatch(onRelease,/default branch/);
   assert.doesNotMatch(text,/base branch the brief names/);
   assert.match(text,/sealed patch is required/);
@@ -270,7 +284,7 @@ test('R-25 worker push turned on through the CLI takes effect on the running bri
   fs.writeFileSync(file,JSON.stringify({workers:{helper:{repos:['owner/example']}}})+'\n',{mode:0o600});
   // The running bridge as server.mjs wires it: the startup profile is read once, and the
   // destinationProfile resolver re-reads workers.json (the reload allow/deny already use).
-  const store=new Store(':memory:',{workers:loadWorkers(file,{builtin:true}),
+  const store=new Store(':memory:',{workers:loadWorkers(file,{builtin:true}),ownerIssuer:ownerIssuerFingerprint('r25-fixture-operator-key'),
     destinationProfile:()=>loadWorkers(file,{builtin:true})});
   t.after(()=>store.db.close());
   const dalan=(...args)=>spawnSync(process.execPath,
@@ -285,21 +299,25 @@ test('R-25 worker push turned on through the CLI takes effect on the running bri
     store.recordWorkerPushAsk(id,'owner');
     return JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(id).payload);
   };
-  const first=job('r25_push_job_0001');
-  assert.equal(pushes(store.guidanceFor('helper',first)),false,'push is off at bridge start');
+  // Push guidance goes only to the identified live claim, so each job is claimed and the guidance is read with that claim.
+  const claimOf=assignment=>store.claim(assignment.request_id,'helper','local-principal',2,null,'helper','acq-'+assignment.request_id).claim_id;
+  const first=job('r25_push_job_0001'),firstClaim=claimOf(first);
+  assert.equal(pushes(store.guidanceFor('helper',first,firstClaim)),false,'push is off at bridge start');
   let run=dalan('worker','push','helper','on','--json');
   assert.equal(run.status,0,run.stderr);
-  assert.deepEqual(JSON.parse(run.stdout),
-    {worker:'helper',worker_push:true,changed:true,restart_required:false},
-    'the CLI reply says no restart is needed');
-  const text=store.guidanceFor('helper',first);
+  // No bridge answers this CLI call, so the reply does not claim "no restart needed"; it says the bridge did not confirm.
+  const reply=JSON.parse(run.stdout);
+  assert.deepEqual({worker:reply.worker,worker_push:reply.worker_push,changed:reply.changed,restart_required:reply.restart_required,bridge_confirmed:reply.bridge_confirmed},
+    {worker:'helper',worker_push:true,changed:true,restart_required:null,bridge_confirmed:false},
+    'the CLI reply does not say no restart is needed when no bridge confirmed the setting');
+  const text=store.guidanceFor('helper',first,firstClaim);
   assert.equal(pushes(text),true,'the running bridge gives push guidance after the CLI change, with no restart');
   assert.ok(text.includes('named worker/helper/r25_push_job_0001 '));
   run=dalan('worker','push','helper','off');
   assert.equal(run.status,0,run.stderr);
-  assert.match(run.stdout,/no restart/i,'the plain reply also says no restart is needed');
-  const second=job('r25_push_job_0002');
-  assert.equal(pushes(store.guidanceFor('helper',second)),false,'turning push off also takes effect without a restart');
+  assert.match(run.stdout,/has not confirmed it/i,'the plain reply also says the bridge did not confirm, instead of claiming no restart is needed');
+  const second=job('r25_push_job_0002'),secondClaim=claimOf(second);
+  assert.equal(pushes(store.guidanceFor('helper',second,secondClaim)),false,'turning push off also takes effect without a restart');
   run=dalan('help','worker');
   assert.equal(run.status,0,run.stderr);
   assert.match(run.stdout,/push NAME on\|off[^\n]*no restart/i,'the help names that no restart is needed');

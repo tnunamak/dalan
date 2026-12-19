@@ -36,8 +36,13 @@ function workerLine(name, w, { now, oldestMs }) {
   const alert=push?.pickup_poll?.state==='stale'?`${push.eligible_queued} eligible, worker pickup poll overdue`:
     push?.queued_without_verified_subscription?
       `${push.eligible_queued} eligible with no verified push${reason?` (${reason})`:''}`:null;
+  // rel91: the store's stall verdict, with its reason and since-when.
+  const stallReason={no_claims:'no claims',polls_with_free_lanes_without_claiming:'polls with free lanes but claims nothing'};
+  const stall=w.stall?.state==='stalled'?`stalled ${age(w.stall.stalled_for_ms)}, ${stallReason[w.stall.reason]??w.stall.reason}, since ${w.stall.since}`:w.stall?.state==='unknown'?'stall evidence unknown':null;
+  const handbacks=w.unworked_handbacks;
   const parts = [connection, `${queued} queued${queued && oldestMs != null ? ` (oldest ${age(oldestMs)})` : ''}`,
-    ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[]),
+    ...(claimed ? [`${claimed} in progress`] : []), ...others, `${finished} finished`,...(alert?[alert]:[]),...(stall?[stall]:[]),
+    ...(handbacks?.last_24h>0?[`hand-backs without work: ${handbacks.last_hour} in 1 h, ${handbacks.last_24h} in 24 h`]:[]),
     ...(w.pickup&&w.start?[`pickup: ${w.pickup.open} open, ${w.pickup.lapsed} lapsed, ${w.pickup.eligible_not_woken} eligible not woken`,
       `start: ${w.start.open} open, ${w.start.lapsed} lapsed, ${w.start.not_observable} not observable`]:[])];
   return { text: `Worker ${name}: ${parts.join(' · ')}`, queued, total: (w.counts ?? []).reduce((n, c) => n + c.count, 0) };
@@ -95,6 +100,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const paused = status?.paused === true;
   const lines = [`Bridge: ${paused ? 'running, paused' : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
+  if(status?.recovery_point?.code==='recovery_point_unverified') lines.push(terminalSafeLine(status.recovery_point.message));
   if(status?.w1 && !status.w1.enforced) lines.push(terminalSafeLine(status.w1.notice ?? 'W1 order and caps are not enforced'));
   if(status?.worker_destinations_state==='unavailable') lines.push('Worker destination declarations: unavailable');
   for (const [name, fields] of Object.entries(status?.worker_destinations ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
@@ -115,9 +121,16 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const unseenLine=ownerUnseenLine(status?.owner_attention?.unseen,{cli});
   if(unseenLine) lines.push(unseenLine+countedAt(status?.owner_attention?.unseen?.computed_at));
   if(typeof status?.requester_allowance==='string') lines.push(`Requester allowance: ${terminalSafeLine(status.requester_allowance)}`);
+  for(const [key,label] of [['claude_code','Claude Code'],['codex','Codex']]) {
+    const plugin=status?.requester_plugins?.[key];
+    if(!plugin) continue;
+    const version=value=>typeof value==='string'&&/^\d+\.\d+\.\d+$/.test(value)?value:'unknown';
+    const match=plugin.matches_bridge===true?'matches bridge':plugin.matches_bridge===false?'does not match bridge':'match unverified';
+    lines.push(`Requester plugin ${label}: installed ${version(plugin.installed_version)} (${match}); marketplace ${version(plugin.marketplace_version)}`);
+  }
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;
-    lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);
+    lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued_gross ?? offer.ready_queued} ready (gross, all generations), last hint ${hint ?? 'unknown'}`);
   }
   const unreadLine=unreadByReaderLine(status?.unconsumed_by_reader);
   if(unreadLine) lines.push(unreadLine+countedAt(status?.unconsumed_results_computed_at));

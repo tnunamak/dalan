@@ -21,24 +21,24 @@ const ME = 'session:claude:s1';
 const job = id => ({ schema_version: 1, request_id: id, brief: 'dd5 fixture', inputs: [], expected_output: 'one result', execution_scope: 'read-only' });
 const NOW = '2026-12-14T00:00:00.000Z';
 
-function seed(store, id, { patch = false, outcome = 'completed', scope } = {}) {
-  store.submit({ ...job(id), ...(scope ? { execution_scope: scope } : {}) }, 'none', null, 'owner-x', false, null, 'normal', null, undefined, null, 'dot', null, 'none', null, null, null, null, null, null, null, null, null, null, undefined, undefined, false, undefined, null, ME);
+function seed(store, id, { patch = false, outcome = 'completed', scope, review=false, taskKind, payloadKind, result='r' } = {}) {
+  store.submit({ ...job(id), ...(scope ? { execution_scope: scope } : {}), ...(payloadKind ? {task_kind:payloadKind} : {}) }, 'none', null, 'owner-x', review, null, 'normal', taskKind ? {task_kind:taskKind} : null, undefined, null, 'dot', null, 'none', null, null, null, null, null, null, null, null, null, null, undefined, undefined, false, undefined, null, ME);
   store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(id);
   store.db.prepare('INSERT INTO claims(request_id,claimant,claim_id,claimed_at) VALUES(?,?,?,?)').run(id, 'dot', `claim_${id}`, NOW);
-  store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,?,'s','r',?,?)").run(id, `claim_${id}`, outcome, `report_${id}`, new Date().toISOString());
+  store.db.prepare("INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at) VALUES(?,?,?,'s',?,?,?)").run(id, `claim_${id}`, outcome, result, `report_${id}`, new Date().toISOString());
   if (patch) store.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,'patch','/x',1,?,1,?)").run(`art_${id}`, id, `claim_${id}`, sha('p' + id), NOW);
   return id;
 }
 const rowsOf = (store, id) => store.db.prepare('SELECT decision,actor,actor_kind FROM decisions WHERE request_id=? ORDER BY id').all(id).map(r => ({ ...r }));
-const card = store => store.trackRecord('dot', 'review');
+const card = (store, kind='review') => store.trackRecord('dot', kind);
 const shows = (store, id) => store.ownerInbox(id).decision;
 
 test('(a) a read-only answer read by its consumer is accepted by rule, counted as policy and never as a person or agent decision', () => {
   const store = new Store(path.join(fresh('a'), 'bridge.db'));
-  const id = seed(store, 'req_dd5_a_00000001'); store.db.prepare("UPDATE assignments SET task_kind='review' WHERE request_id=?").run(id);
+  const id = seed(store, 'req_dd5_a_00000001', {taskKind:'answer',result:'I reviewed the source. Here is the plain answer.'});
   store.receiveResult(id, [ME], 'get');
   assert.deepEqual(rowsOf(store, id), [{ decision: 'accepted', actor: 'system', actor_kind: 'policy' }]);
-  const record = card(store);
+  const record = card(store, 'answer');
   assert.equal(record.accepted, 0, 'the headline accepted count is person and agent decisions only');
   assert.deepEqual(record.accepted_by_actor_kind, { person: 0, agent: 0, policy: 0, unknown: 0 });
   assert.equal(record.decisions_by_actor_kind.policy.accepted, 1, 'policy stays visible as its own bucket');
@@ -49,10 +49,10 @@ test('(a) a read-only answer read by its consumer is accepted by rule, counted a
 
 test('(b) a later person decision replaces it: counted once as a person decision and shown as decided', () => {
   const store = new Store(path.join(fresh('b'), 'bridge.db'));
-  const id = seed(store, 'req_dd5_b_00000001'); store.db.prepare("UPDATE assignments SET task_kind='review' WHERE request_id=?").run(id);
+  const id = seed(store, 'req_dd5_b_00000001', {taskKind:'answer',result:'{\"verdict\":\"pass\",\"findings\":[]}' });
   store.receiveResult(id, [ME], 'get');
   store.decide(id, 'accepted', { actor_kind: 'person' });
-  const record = card(store);
+  const record = card(store, 'answer');
   assert.equal(record.accepted, 1);
   assert.deepEqual(record.accepted_by_actor_kind, { person: 1, agent: 0, policy: 0, unknown: 0 });
   assert.equal(record.decisions_by_actor_kind.person.accepted, 1);
@@ -95,6 +95,62 @@ test('(e) a blocked or failed read-only job read by its consumer: receipt, no de
     assert.equal(store.consumptionFor(id).length, 1, outcome);
     assert.deepEqual(rowsOf(store, id), [], outcome);
   }
+});
+
+test('review reads record a receipt without deciding the result', async t => {
+  const store = new Store(path.join(fresh('review-reads'), 'bridge.db'));
+  t.after(() => store.db.close());
+  const cases = {
+    flag: {review:true},
+    task: {taskKind:'review'},
+    payload: {payloadKind:'review'},
+    typed: {result:JSON.stringify({kind:'review',summary:'The change is ready.'})},
+    structured: {result:JSON.stringify({verdict:'request_changes',findings:[{severity:'P2',message:'Clarify this heading.'}]})},
+  };
+  for(const [name,opts] of Object.entries(cases)) await t.test(name,()=>{
+    const id = seed(store, `req_dd5_review_${name}`, opts);
+    store.recordConsumed(id, 'get', [ME]);
+    assert.equal(store.ownerInbox(id).consumed, true, name);
+    assert.equal(store.consumptionFor(id).length, 1, name);
+    assert.deepEqual(rowsOf(store,id), [], name);
+    assert.equal(shows(store,id), null, name);
+    store.receiveResult(id,[ME],'wait');
+    assert.equal(store.consumptionFor(id).length,1,name);
+    assert.equal(store.latestDecision(id), null, name);
+    store.decide(id,'accepted',{actor_kind:'person'});
+    assert.equal(store.latestDecision(id).actor_kind,'person',name);
+  });
+});
+
+test('non-answer reads keep their receipt without accepting the result by policy', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.db.close());
+  const cases = {
+    check_task: {taskKind:'check'},
+    check_payload: {payloadKind:'check'},
+    conflicting_kinds: {taskKind:'answer',payloadKind:'check'},
+    typed_check: {result:JSON.stringify({kind:'check',summary:'The check passed.'})},
+    audit_task: {taskKind:'audit-review'},
+  };
+  for (const [name, opts] of Object.entries(cases)) await t.test(name, () => {
+    const id = seed(store, `req_dd5_non_answer_${name}`, opts);
+    store.receiveResult(id,[ME],'get');
+    store.receiveResult(id,[ME],'recover');
+    assert.equal(store.consumptionFor(id).length,1);
+    assert.deepEqual(rowsOf(store,id),[]);
+    assert.equal(shows(store,id),null);
+    store.decide(id,'accepted',{actor_kind:'person'});
+    assert.equal(store.latestDecision(id).actor_kind,'person');
+  });
+});
+
+test('an implementation read still leaves acceptance to an explicit decision', t => {
+  const store = new Store(path.join(fresh('implementation'), 'bridge.db'));
+  t.after(() => store.db.close());
+  const id = seed(store, 'req_dd5_implementation_001', {scope:'implementation'});
+  store.receiveResult(id, [ME], 'get');
+  assert.equal(store.consumptionFor(id).length, 1);
+  assert.deepEqual(rowsOf(store,id), []);
 });
 
 test('the HTTP get, a non-consumer get and the jobs listing show accepted by rule, and a non-consumer read records nothing', async () => {

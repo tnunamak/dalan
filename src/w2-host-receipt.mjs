@@ -16,7 +16,7 @@ import {retryBackoffMs} from './w2-effects.mjs';
 export const DELIVERY_ATTEMPTS=3;
 export const DELIVERY_WINDOW_MS=15*60*1000;
 export const W2_HOST_RECEIPT_PROTOCOL_VERSION=1;
-export const RECEIPT_STAGES=Object.freeze(['turn_started','uncertain','preaccept_rejected']);
+export const RECEIPT_STAGES=Object.freeze(['turn_started','receiver_stored','uncertain','preaccept_rejected']);
 
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
 const DIGEST=/^[0-9a-f]{64}$/;
@@ -92,15 +92,25 @@ export function sweepResumeFetch(db,{now}) {
 /** The stop generation of a stopped session: its id and the uuid of its transcript's last record, as one digest. A session
  *  that someone resumed by hand after the wake was reserved has a different one, so the host accept refuses it. */
 export function readStopGeneration(sessionId,transcriptPath) {
-  let fd, uuid=null;
+  let fd;
   try {
     fd=fs.openSync(transcriptPath,'r');
     const size=fs.fstatSync(fd).size, length=Math.min(size,1<<20), buffer=Buffer.alloc(length);
-    fs.readSync(fd,buffer,0,length,size-length);
+    if(fs.readSync(fd,buffer,0,length,size-length)!==length||fs.fstatSync(fd).size!==size)return null;
     const lines=buffer.toString('utf8').split('\n');
-    for(let i=lines.length-1;i>=0&&!uuid;i--) { try { const v=JSON.parse(lines[i])?.uuid; if(typeof v==='string'&&v) uuid=v; } catch {} }
+    for(let i=lines.length-1;i>=0;i--) {
+      if(!lines[i].trim())continue;
+      const record=JSON.parse(lines[i]); // an incomplete latest record cannot attest a stop
+      if(!record||typeof record!=='object')return null;
+      if(record.sessionId!==undefined&&record.sessionId!==sessionId)return null;
+      if(record.type!=='user'&&record.type!=='assistant'&&record.uuid===undefined)continue;
+      // A path and a UUID from a different transcript are not evidence that
+      // the named conversation is the one the native host can continue.
+      if(record.sessionId!==sessionId||typeof record.uuid!=='string'||!record.uuid)return null;
+      return sha(`${sessionId}\n${record.uuid}`);
+    }
   } catch { return null; } finally { if(fd!==undefined) fs.closeSync(fd); }
-  return uuid?sha(`${sessionId}\n${uuid}`):null;
+  return null;
 }
 
 const effectRow=(db,key)=>db.prepare('SELECT * FROM w2_effects WHERE effect_key=?').get(key);
@@ -110,11 +120,13 @@ const bindingRow=(db,id)=>db.prepare('SELECT * FROM w2_bindings WHERE binding_id
  *  the effect is still `sending` for exactly this installation, generation, body, session and stop generation, that the binding
  *  is still enabled at the same generation (a revoke bumps it), the 15-minute window, and quiet hours and presence now.
  *  A refusal of a `sending` effect is final: it becomes rejected_before_accept and releases its credit.
- *  Route qualification is not re-checked here: the claim transaction in createW2Wake (src/w2-wake-service.mjs) is where it is decided,
- *  in the same transaction that moves the effect to `sending`. A drift after that claim (a certificate lost between the claim and this
- *  accept) is not re-fenced by this function (review P3-1; listed in the W2b-48 report). */
+ *  Only the exact authenticated attempt, or a durable fence on its original installation, can record a definitive
+ *  negative acceptance. Wrong callback material is not proof of a refund. Trusted local delivery may also recheck
+ *  the reservation's exact route and policy evidence synchronously in this transaction. The wake service also rechecks
+ *  the route here inside the acceptance transaction: reserving a start is not permission to accept it after a catalog,
+ *  qualification or owner-switch change. */
 export function hostAccept(db,effects,{installationId,incarnation,credential,effectKey,generation,bodyDigest,sessionId,stopGeneration,
-  currentStopGeneration,protectedWork=false,now,wallNow}) {
+  currentStopGeneration,protectedWork=false,authorizeStart=null,authorityAtAccept,now,wallNow,checkRoute}) {
   if(!Number.isSafeInteger(wallNow)) throw new TypeError('w2_wall_time_required');
   requireTransaction(db);
   const row=typeof effectKey==='string'?effectRow(db,effectKey):null;
@@ -124,22 +136,44 @@ export function hostAccept(db,effects,{installationId,incarnation,credential,eff
     effects.transition(effectKey,'sending','rejected_before_accept',`preaccept_rejected:${reason}`);
     return {ok:false,stage:'preaccept_rejected',reason};
   };
+  const unproved=reason=>({ok:false,stage:'acceptance_unverified',reason});
+  if(row.installation_id!==installationId||row.incarnation!==incarnation) return unproved('installation_mismatch');
+  if(generation!==row.generation||bodyDigest!==row.body_digest) return unproved('effect_mismatch');
+  if(sessionId!==row.session_id) return unproved('session_mismatch');
+  if(!DIGEST.test(String(row.stop_generation))||stopGeneration!==row.stop_generation) return unproved('stop_generation_mismatch');
   const installation=verifyInstallation(db,{installationId,incarnation,credential,now:wallNow});
-  if(!installation.ok) return refuse(installation.reason);
-  if(row.installation_id!==installationId||row.incarnation!==incarnation) return refuse('installation_mismatch');
-  if(installation.owner!==row.owner_ref) return refuse('installation_owner_mismatch');
-  // v3:374: a same-UID setup may continue ordinary work, visibly unqualified; protected work needs the isolated account.
+  if(!installation.ok) {
+    if(['installation_revoked','incarnation_superseded'].includes(installation.reason))return refuse(installation.reason);
+    return unproved(installation.reason);
+  }
+  if(installation.owner!==row.owner_ref) return unproved('installation_owner_mismatch');
+  // A same-UID setup may continue ordinary work; protected work needs the isolated account.
   if(protectedWork===true&&!installation.qualified) return refuse('installation_unqualified');
-  if(generation!==row.generation||bodyDigest!==row.body_digest) return refuse('effect_mismatch');
   const binding=bindingRow(db,row.binding_id);
   if(!binding||binding.enabled!==1) return refuse('binding_revoked');
   if(binding.generation!==row.generation) return refuse('binding_changed');
   if(!NAT(now)||now>=row.expires_ms) return refuse('window_expired');
-  if(sessionId!==row.session_id) return refuse('session_mismatch');
-  if(!DIGEST.test(String(row.stop_generation))||stopGeneration!==row.stop_generation) return refuse('stop_generation_mismatch');
   if(currentStopGeneration!==row.stop_generation) return refuse('session_moved_on');
+  if(authorizeStart) {
+    let current=false;
+    try { current=authorizeStart()===true; } catch { /* Authority could not be read. */ }
+    if(!current) return refuse('binding_changed');
+  }
   const policy=continuationPolicyGate(db,{owner:row.owner_ref,now:wallNow});
   if(!policy.ok) return refuse(policy.reason.replace(/^inbox_only:/,''));
+  if(checkRoute) {
+    let qualification;
+    try { qualification=checkRoute(); } catch { /* no verified current route */ }
+    if(qualification?.ok!==true) return refuse(qualification?.reason??'route_unqualified');
+  }
+  if(authorityAtAccept!==undefined) {
+    let proof;
+    try { proof=authorityAtAccept(); } catch { return unproved('route_unverified'); }
+    if(proof?.ok!==true) {
+      if(proof?.ok===false&&['route_unqualified','policy_changed'].includes(proof.reason))return refuse(proof.reason);
+      return unproved('route_unverified');
+    }
+  }
   if(!effects.transition(effectKey,'sending','host_accepted','host_accepted')) return {ok:false,stage:'preaccept_rejected',reason:'effect_changed'};
   const seq=db.prepare('INSERT INTO w2_host_acceptances(effect_key,installation_id,incarnation,accepted_ms) VALUES(?,?,?,?)')
     .run(effectKey,installationId,incarnation,now).lastInsertRowid;
@@ -160,14 +194,28 @@ function applyStage(effects,row,stage,reason) {
     if(row.state==='uncertain') return effects.transition(key,'uncertain','turn_started','turn_started:readback');
     return false;
   }
-  if(stage==='uncertain'||stage==='host_accepted'||stage==='not_observed')
+  if(stage==='uncertain'||stage==='not_observed')
     return row.state==='host_accepted'?effects.transition(key,'host_accepted','uncertain',`uncertain:${reason}`):false;
   return false;
 }
 
+// Current owner/installation/binding, not merely a signature that was once valid.
+function readbackAuthority(db,row,wallNow) {
+  if(!row)return 'effect_unknown';
+  const install=verifyInstallation(db,{installationId:row.installation_id,incarnation:row.incarnation,now:wallNow,needCredential:false});
+  if(!install.ok)return install.reason;
+  if(install.owner!==row.owner_ref)return 'installation_owner_mismatch';
+  const binding=bindingRow(db,row.binding_id);
+  if(!binding||binding.enabled!==1)return 'binding_revoked';
+  if(binding.generation!==row.generation||binding.owner_ref!==row.owner_ref||binding.kind!==row.action_kind)return 'binding_changed';
+  return null;
+}
+const sameReadback=(a,b)=>b&&['effect_key','generation','body_digest','installation_id','incarnation','binding_id','session_id']
+  .every(key=>a[key]===b[key]);
+
 /** Store a signed receipt from the installation and promote the effect. Verified against the current-incarnation key, and
  *  bound to the exact effect, generation and body: a receipt for anything else is refused and changes nothing. */
-export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',queryId=null}) {
+export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',queryId=null,expectedEffectKey=null}) {
   if(!Number.isSafeInteger(wallNow)) throw new TypeError('w2_wall_time_required');
   requireTransaction(db);
   const decoded=decodeSigned(signed??{});
@@ -175,6 +223,8 @@ export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',qu
   const {bytes,payload}=decoded;
   if(payload.v!==W2_HOST_RECEIPT_PROTOCOL_VERSION||payload.kid!==signed.kid) return {ok:false,reason:'receipt_malformed'};
   if(source==='query'&&(typeof queryId!=='string'||payload.query_id!==queryId)) return {ok:false,reason:'query_id_mismatch'};
+  if(source!=='query'&&Object.hasOwn(payload,'query_id')) return {ok:false,reason:'receipt_malformed'};
+  if(expectedEffectKey!==null&&payload.effect_key!==expectedEffectKey) return {ok:false,reason:'receipt_effect_mismatch'};
   const allowed=source==='query'?[...RECEIPT_STAGES,'host_accepted','not_observed']:RECEIPT_STAGES;
   if(!allowed.includes(payload.stage)) return {ok:false,reason:'receipt_stage_invalid'};
   const proof=verifyReceiptSignature(db,{installationId:payload.installation_id,incarnation:payload.incarnation,kid:payload.kid,
@@ -184,12 +234,33 @@ export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',qu
   if(!row) return {ok:false,reason:'effect_unknown'};
   if(row.installation_id!==payload.installation_id||row.incarnation!==payload.incarnation||row.generation!==payload.generation||
     row.body_digest!==payload.body_digest) return {ok:false,reason:'receipt_effect_mismatch'};
+  const refused=readbackAuthority(db,row,wallNow);
+  if(refused)return {ok:false,reason:refused};
+  if(payload.session_id!==row.session_id) return {ok:false,reason:'receipt_session_mismatch'};
+  if(['turn_started','receiver_stored','host_accepted'].includes(payload.stage)) {
+    const accepted=db.prepare('SELECT * FROM w2_host_acceptances WHERE effect_key=?').get(row.effect_key);
+    if(!accepted||accepted.installation_id!==row.installation_id||accepted.incarnation!==row.incarnation||
+      payload.acceptance_seq!==accepted.acceptance_seq) return {ok:false,reason:'receipt_acceptance_mismatch'};
+  }
+  // An input append, transport ACK or old installer receipt cannot attest execution of a matching run.
+  if(payload.stage==='turn_started'&&(payload.execution?.kind!=='host_run'||
+    typeof payload.execution.run_id!=='string'||!/^[-A-Za-z0-9_]{8,128}$/.test(payload.execution.run_id)))
+    return {ok:false,reason:'receipt_execution_unproven'};
   const receiptId=source==='query'?`q_${queryId}`:payload.receipt_id;
   if(typeof receiptId!=='string'||!/^[A-Za-z0-9_-]{8,64}$/.test(receiptId)) return {ok:false,reason:'receipt_malformed'};
+  if(source==='receipt'&&payload.session_id!==row.session_id)return {ok:false,reason:'receipt_session_mismatch'};
+  const prior=db.prepare('SELECT effect_key,source,payload_b64,signature FROM w2_host_receipts WHERE receipt_id=?').get(receiptId);
+  if(prior&&(prior.effect_key!==row.effect_key||prior.source!==source||prior.payload_b64!==signed.payload_b64||prior.signature!==signed.signature))
+    return {ok:false,reason:'receipt_replay_mismatch'};
   const inserted=db.prepare(`INSERT OR IGNORE INTO w2_host_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(receiptId,row.effect_key,
     payload.installation_id,payload.incarnation,payload.kid,payload.stage,source,signed.payload_b64,signed.signature,
     NAT(payload.observed_at_ms)?payload.observed_at_ms:null,now).changes===1;
-  if(!inserted) return {ok:true,replayed:true,state:effectRow(db,row.effect_key).state};
+  if(!inserted) {
+    const prior=db.prepare('SELECT effect_key,source,payload_b64,signature FROM w2_host_receipts WHERE receipt_id=?').get(receiptId);
+    if(prior?.effect_key!==row.effect_key||prior.source!==source||prior.payload_b64!==signed.payload_b64||prior.signature!==signed.signature)
+      return {ok:false,reason:'receipt_id_conflict'};
+    return {ok:true,replayed:true,state:effectRow(db,row.effect_key).state};
+  }
   const promoted=applyStage(effects,row,payload.stage,String(payload.reason??payload.stage).slice(0,120));
   // The owner may record its use (Store.integrated) before this receipt arrives, while the effect was host_accepted or
   // uncertain and markContinuationUsed had nothing to mark. Then the turn is used now, in this transaction, with no watch.
@@ -200,7 +271,8 @@ export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',qu
 }
 
 /** v3:358 "a pending reservation whose start never reached the host is released". Run at bridge start: no runner survives the
- *  bridge's stdio, so a `sending` row can no longer be accepted. Returns the host_accepted rows that need a readback. */
+ *  bridge's stdio, so a `sending` row can no longer be accepted. Also return current host-accepted rows whose exact
+ *  observer reply was lost, including an unexpired uncertain row with its acceptance still recorded. */
 export function reconcileAfterRestart(db,effects) { // no time parameter: the transitions stamp from the effects clock
   requireTransaction(db);
   // A T3 thread start (route t3:<thread>) never goes through the runner. Its `sending` call may have reached T3 before the
@@ -210,7 +282,14 @@ export function reconcileAfterRestart(db,effects) { // no time parameter: the tr
     effects.transition(key,'sending','uncertain','uncertain:bridge_restarted');
   const sending=db.prepare(`SELECT effect_key FROM w2_effects WHERE state='sending' AND action_kind='continue' AND ${runnerRoute}`).all();
   for(const {effect_key:key} of sending) effects.transition(key,'sending','rejected_before_accept','rejected_before_accept:bridge_restarted');
-  return db.prepare(`SELECT effect_key FROM w2_effects WHERE state='host_accepted' AND action_kind='continue' AND ${runnerRoute}`).all().map(r=>r.effect_key);
+  for(const {effect_key:key} of db.prepare(`SELECT effect_key FROM w2_effects WHERE action_kind='continue'
+    AND state='host_accepted' AND NOT EXISTS(SELECT 1 FROM w2_bindings b
+      WHERE b.binding_id=w2_effects.binding_id AND b.enabled=1 AND b.generation=w2_effects.generation)`).all())
+    holdReadback(effects,key,'receipt_binding_changed');
+  return db.prepare(`SELECT effect_key FROM w2_effects WHERE action_kind='continue' AND ${runnerRoute}
+    AND EXISTS(SELECT 1 FROM w2_bindings b WHERE b.binding_id=w2_effects.binding_id AND b.enabled=1 AND b.generation=w2_effects.generation)
+    AND (state='host_accepted' OR (state='uncertain' AND expiry_noted_ms IS NULL AND EXISTS(SELECT 1 FROM w2_host_acceptances a
+      WHERE a.effect_key=w2_effects.effect_key AND a.installation_id=w2_effects.installation_id AND a.incarnation=w2_effects.incarnation)))`).all().map(r=>r.effect_key);
 }
 
 /** The reason a turn becomes used: the owner use receipt (Store.integrated). A read is not use (v3:476). */
@@ -334,7 +413,7 @@ export function talkToRunner(command,args,handle,{spawnImpl=spawn,timeoutMs=1200
  *  `sending`, returning {state:'sending', effectKey} or a refusal {state, reason}.
  *  Returns {state:'delivered'} only when the Store shows turn_started; else {state:'held'|'uncertain', reason}. */
 export async function deliverContinuation({store,effects,command,installation,expectedKey,generation,bodyDigest,sessionId,
-  stopGeneration,prompt,claim,currentStopGeneration,protectedWork=false,now,wallNow,talk=talkToRunner,queryId=()=>randomBytes(16).toString('base64url')}) {
+  stopGeneration,prompt,claim,currentStopGeneration,protectedWork=false,authorizeStart=null,checkRoute,authorityAtAccept,now,wallNow,talk=talkToRunner,queryId=()=>randomBytes(16).toString('base64url')}) {
   if(typeof now!=='function'||typeof wallNow!=='function')throw new TypeError('w2_clocks_required');
   const tx=fn=>store.transaction(fn);
   const db=store.db;
@@ -361,7 +440,7 @@ export async function deliverContinuation({store,effects,command,installation,ex
       if(existing) tx(()=>effects.transition(expectedKey,'reserved','held','inbox_only:delivery_attempts_exhausted'));
       return {state:'held',reason:'inbox_only:delivery_attempts_exhausted'};
     }
-    let nonce=null, credential=null, reserved=false, accepted=false;
+    let nonce=null, credential=null, reserved=false, accepted=false, unprovedAccept=false;
     const {final}=await talk(command,['start','--effect-key',expectedKey,'--generation',String(generation),'--body-digest',bodyDigest,
       '--session',sessionId,'--stop-generation',stopGeneration,'--prompt',prompt,'--owner-exec',command.ownerExec],message=>{
       if(message.op==='hello') {
@@ -388,16 +467,22 @@ export async function deliverContinuation({store,effects,command,installation,ex
         } catch(error) { return {op:'refused',reason:error.refusal??'bridge_error'}; }
       }
       if(message.op==='accept'&&reserved&&!accepted) {
-        if(message.credential!==credential) return {op:'accept_result',ok:false,stage:'preaccept_rejected',reason:'credential_invalid'};
-        accepted=true;
+        // The authenticated pipe is scoped to the occurrence it reserved, not any key the peer returns.
+        if(message.credential!==credential||message.effect_key!==expectedKey) {
+          unprovedAccept=true;
+          return {op:'accept_result',ok:false,stage:'acceptance_unverified',reason:'attempt_binding_mismatch'};
+        }
         const current=currentStopGeneration();
-        return {op:'accept_result',...tx(()=>hostAccept(db,effects,{installationId:installation.installationId,
-          incarnation:installation.incarnation,credential:message.credential,effectKey:message.effect_key,generation:message.generation,
+        const result=tx(()=>hostAccept(db,effects,{installationId:installation.installationId,
+          incarnation:installation.incarnation,credential:message.credential,effectKey:expectedKey,generation:message.generation,
           bodyDigest:message.body_digest,sessionId:message.session_id,stopGeneration:message.stop_generation,currentStopGeneration:current,
-          protectedWork,now:now(),wallNow:wallNow()}))};
+          protectedWork,authorizeStart,authorityAtAccept,now:now(),wallNow:wallNow(),checkRoute}));
+        accepted=result.stage!=='acceptance_unverified';
+        if(!accepted)unprovedAccept=true;
+        return {op:'accept_result',...result};
       }
       if(message.op==='receipt') {
-        const r=tx(()=>recordReceipt(db,effects,message,{now:now(),wallNow:wallNow()}));
+        const r=tx(()=>recordReceipt(db,effects,message,{now:now(),wallNow:wallNow(),expectedEffectKey:expectedKey}));
         return {op:'receipt_result',ok:r.ok,...(r.ok?{}:{reason:r.reason})};
       }
       if(message.op==='bye') return null;
@@ -430,7 +515,9 @@ export async function deliverContinuation({store,effects,command,installation,ex
     }
     if(row.state==='sending') {
       // The runner left without an accept. The Store is the only place acceptance happens, so this is a pre-accept negative.
-      tx(()=>effects.transition(expectedKey,'sending','rejected_before_accept','rejected_before_accept:runner_left'));
+      tx(()=>unprovedAccept
+        ?effects.transition(expectedKey,'sending','uncertain','uncertain:acceptance_binding_unverified')
+        :effects.transition(expectedKey,'sending','rejected_before_accept','rejected_before_accept:runner_left'));
       return outcome(effectRow(db,expectedKey));
     }
     if(row.state==='host_accepted') await readBack({store,effects,command,row,queryId:queryId(),talk,now,wallNow});
@@ -440,14 +527,40 @@ export async function deliverContinuation({store,effects,command,installation,ex
 
 /** v3:373 query(effect_key, generation, body_digest): ask the installation, read-only, what it observed, and settle a missing
  *  receipt from its signed answer. No answer, or not_observed after an acceptance, leaves the effect uncertain: never resent. */
+function holdReadback(effects,key,reason) {
+  return effects.transition(key,'host_accepted','uncertain',`uncertain:readback_${reason}`);
+}
+
 export async function readBack({store,effects,command,row,queryId,talk=talkToRunner,now,wallNow}) {
   if(typeof now!=='function'||typeof wallNow!=='function')throw new TypeError('w2_clocks_required');
+  if(typeof queryId!=='string'||!/^[A-Za-z0-9_-]{8,62}$/.test(queryId))return {ok:false,reason:'query_id_invalid'};
+  const started=wallNow();
+  const gate=()=>{
+    const current=effectRow(store.db,row.effect_key);
+    return !sameReadback(row,current)?'receipt_effect_mismatch':readbackAuthority(store.db,current,wallNow());
+  };
+  const refused=store.transaction(()=>{
+    const reason=gate();
+    // A re-bound or disabled route no longer vouches for this accepted effect: it stays uncertain, never resent.
+    if(reason==='binding_changed'||reason==='binding_revoked') { holdReadback(effects,row.effect_key,'receipt_binding_changed'); return 'receipt_binding_changed'; }
+    return reason;
+  });
+  if(refused)return {ok:false,reason:refused};
   const {final}=await talk(command,['query','--effect-key',row.effect_key,'--generation',String(row.generation),
-    '--body-digest',row.body_digest,'--query-id',queryId],()=>null,{timeoutMs:30000});
+    '--body-digest',row.body_digest,'--query-id',queryId,'--session',row.session_id],()=>null,{timeoutMs:30000});
   return store.transaction(()=>{
-    const answer=final&&final.payload_b64?recordReceipt(store.db,effects,final,{now:now(),wallNow:wallNow(),source:'query',queryId}):{ok:false,reason:'no_answer'};
+    const refused=gate();
+    if(refused)return {ok:false,reason:refused};
+    const received=wallNow();
+    const payload=decodeSigned(final??{})?.payload;
+    const exact=payload&&payload.effect_key===row.effect_key&&payload.generation===row.generation&&payload.body_digest===row.body_digest&&
+      payload.installation_id===row.installation_id&&payload.incarnation===row.incarnation;
+    const fresh=NAT(started)&&NAT(received)&&received>=started&&received-started<60000;
+    const answer=!fresh?{ok:false,reason:'query_window_expired'}:exact?
+      recordReceipt(store.db,effects,final,{now:now(),wallNow:received,source:'query',queryId,expectedEffectKey:row.effect_key}):
+      {ok:false,reason:payload?'receipt_effect_mismatch':'no_answer'};
     if(!answer.ok&&effectRow(store.db,row.effect_key)?.state==='host_accepted')
-      effects.transition(row.effect_key,'host_accepted','uncertain',`uncertain:readback_${answer.reason}`);
+      holdReadback(effects,row.effect_key,answer.reason);
     return answer;
   });
 }

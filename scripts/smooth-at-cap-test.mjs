@@ -93,7 +93,7 @@ try {
     const file='silence-restart', limits={workerClaimSilenceMs:{[W]:SILENCE},workerPostStartHoldMs:{[W]:0}};
     let s=open(file,limits);
     at(0);submit(s,'across');claim(s,'across');
-    at(20);s.db.close();
+    at(20);s.settlement.drain();s.db.close();
     s=new Store(join(dir,`${file}.db`),{now:()=>now,capacity:4,resumeIdleMs:0,workers,limits:{...base,...limits}});stores.push(s);
     const held=()=>s.db.prepare("SELECT * FROM claims WHERE request_id='across'").get();
     assert.equal(s.leaseExpired(held()),false,'right after a start the claim keeps one silence period');

@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+import { scheduleCommittedVerification } from "../src/delegated-verification-followup.mjs";
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { CHECK_EVIDENCE_CLASSES, checkEvidenceClass, deriveResultFields, describeHostCheckObservations, HOST_CHECK_EVIDENCE_SCOPE, projectLegacyResult, withCheckEvidence } from '../src/delegated-result-fields.mjs';
@@ -359,4 +361,98 @@ test('an owner plan admission could not read or validate is named in the result,
     assert.deepEqual(verification, { state: 'not_run', reason: marker.plan_unavailable, plan: null, checks: [], acceptance: [] });
   }
   assert.equal(deriveResultFields({ ...input, plan: null, bridgeChecks: [] }).verification.reason, 'owner_plan_not_recorded');
+});
+
+// r091 W5: a check whose stop is not verified fences every later check: no next effect is launched on an
+// assumed stop, and the uncertainty is the reason each unlaunched check carries.
+test('an unverified stop fences later checks; a verified timeout does not', async () => {
+  const stopped = await verifyFixture({ exits: { unit: { state: 'not_run', reason: 'host_stop_unverified' } } });
+  assert.deepEqual(stopped.started.map(args => args.check_id), ['unit'], 'no later check launches');
+  assert.equal(stopped.verification.state, 'not_run');
+  assert.equal(stopped.receipts[0].reason, 'host_stop_unverified');
+  assert.deepEqual(stopped.verification.checks.map(check => [check.check_id, check.state, check.reason]),
+    [['unit', 'not_run', 'host_stop_unverified'], ['integration', 'not_run', 'host_stop_unverified']]);
+  assert.equal(stopped.verification.acceptance[0].reason, 'host_stop_unverified');
+  // A timeout whose stop was verified is one safe typed reason, and later checks may still run.
+  const timedOut = await verifyFixture({ exits: { unit: { state: 'not_run', reason: 'verification_timed_out' } } });
+  assert.deepEqual(timedOut.started.map(args => args.check_id), ['unit', 'integration', 'acceptance']);
+  assert.equal(timedOut.verification.checks[0].reason, 'verification_timed_out');
+  assert.equal(timedOut.receipts[0].reason, 'verification_timed_out');
+  assert.equal(timedOut.verification.checks[1].state, 'passed');
+});
+
+// r091 W5: red then green on the same candidate is two distinct attempts, labelled flaky; the witnessed
+// failure still decides the leg (v3 is stricter than a latest-wins display).
+test('red then green keeps both attempts and the flaky label', () => {
+  const { verification } = derive([
+    final('unit', 'failed'), final('unit', 'passed', { runId: 'another-unit-attempt' }), final('integration')
+  ]);
+  assert.equal(verification.state, 'failed');
+  assert.equal(verification.checks[0].flaky, true);
+  assert.deepEqual(verification.checks[0].attempts, [
+    { run_id: 'run-unit', state: 'failed', reason: 'bridge_check_failed' },
+    { run_id: 'another-unit-attempt', state: 'passed', reason: null }
+  ]);
+  assert.equal(verification.checks[1].attempts, undefined, 'a single attempt stays a single row');
+});
+
+test('drift cannot erase uncertain stop for the exact invoked check', async () => {
+  for (const [reason, digests, expected] of [
+    ['candidate_changed', [materialized.tree_digest, '2'.repeat(40)], 'candidate_changed'],
+    ['check_not_allowlisted', [], 'check_not_allowlisted'],
+    ['verification_definition_changed', [], 'verification_definition_changed'],
+  ]) {
+    const { verification, receipts, started } = await verifyFixture({
+      digests, exits: { unit: { state: 'not_run', reason, host_stop: 'unverified' } },
+    });
+    assert.equal(started.length, 1, reason);
+    assert.equal(receipts[0].reason, expected);
+    assert.equal(receipts[0].host_stop, 'unverified');
+    assert.equal(receipts[0].run_id, started[0].run_id);
+    assert.equal(verification.host_stop, 'unverified');
+    assert.equal(verification.checks[1].reason, 'host_stop_unverified');
+  }
+  const settled = await verifyFixture({
+    exits: { unit: { state: 'not_run', reason: 'verification_definition_changed', host_stop: 'verified' } },
+  });
+  assert.equal(settled.started.length, 3);
+  assert.equal(settled.verification.host_stop, undefined);
+});
+
+test('exact original obligation holds uncertain stop after stored candidate replacement', async () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE reports(receipt_id,request_id,late);
+      CREATE TABLE delegated_results(report_id,request_id,fields);
+      CREATE TABLE delegated_result_obligations(report_id,request_id,operation_id,kind,state,receipt,updated_at);`);
+    const candidate={...materialized,state:'materialized'};
+    const {request_id:requestId,report_id:reportId}=candidate;
+    db.prepare('INSERT INTO reports VALUES (?,?,0)').run(reportId,requestId);
+    const fields=tree_digest=>JSON.stringify({candidate:{...candidate,tree_digest}});
+    db.prepare('INSERT INTO delegated_results VALUES (?,?,?)').run(reportId,requestId,fields(candidate.tree_digest));
+    db.prepare("INSERT INTO delegated_result_obligations VALUES (?,?,?,'verification','open',NULL,NULL)")
+      .run(reportId,requestId,reportId+':verification');
+    const store={db,transaction:fn=>fn()};
+    const changed='f'.repeat(40);
+    const invokes=[];
+    const run=()=>scheduleCommittedVerification(store,{
+      requestId,reportId,readRequirements:()=>frozen,stillPermitted:()=>true,
+      readTreeDigest:()=>invokes.length?changed:candidate.tree_digest,
+      runCheck:async ({run_id})=>{
+        invokes.push(run_id);
+        db.prepare('UPDATE delegated_results SET fields=? WHERE report_id=?').run(fields(changed),reportId);
+        return {state:'not_run',reason:'candidate_changed',host_stop:'unverified',output_tail:'not returned'};
+      }
+    });
+    await run();
+    const row=db.prepare('SELECT state,receipt FROM delegated_result_obligations').get();
+    assert.equal(row.state,'indeterminate');
+    assert.deepEqual(JSON.parse(row.receipt).receipts,[{
+      request_id:requestId,report_id:reportId,check_id:'unit',run_id:invokes[0],
+      candidate_tree_digest:candidate.tree_digest,state:'not_run',reason:'candidate_changed',host_stop:'unverified'
+    }]);
+    assert.equal(await run(),null);
+    assert.equal(invokes.length,1);
+    assert.equal(db.prepare('SELECT fields FROM delegated_results').get().fields,fields(changed));
+  } finally { db.close(); }
 });

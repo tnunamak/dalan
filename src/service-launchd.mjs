@@ -8,6 +8,7 @@
 // - It runs the package through the home's `current` symlink, so the updater switches versions by repointing that link and restarting.
 // - launchd has no pre-start step, so the agent runs `dalan service recover` first in a shell, and starts the server only if that succeeds.
 // - KeepAlive restarts after a crash or an error exit, never after a clean exit. Logs live under the service home.
+import { RECOVERY_HELD_EXIT } from './service-recovery-exit.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,7 +46,7 @@ export function servicePlist({ unit, node, home, port, enableWorkspace = false, 
   const { service } = launchdLabels(unit);
   const env = { HOME: home, NODE_ENV: 'production', DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_GOZAR_SERVICE: gozarService ? '1' : '0', DALAN_CATALOG_PROFILE: 'stable',
     DALAN_ENABLE_WORKSPACE: enableWorkspace ? '1' : '0', DALAN_ENABLE_T3_TOOLS: enableT3 ? '1' : '0', DALAN_PORT: String(port), PATH: agentPath(node) };
-  const start = `${node} ${current}/bin/dalan.mjs service recover --home ${home} --quiet && exec ${node} ${current}/src/server.mjs`;
+  const start = `${node} ${current}/bin/dalan.mjs service recover --home ${home} --quiet; case $? in 0) exec ${node} ${current}/src/server.mjs;; ${RECOVERY_HELD_EXIT}) exit 0;; *) exit 1;; esac`;
   return plist(service, dict([
     ['Label', str(service)],
     ['ProgramArguments', arr(['/bin/sh', '-c', start])],

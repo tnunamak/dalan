@@ -27,7 +27,7 @@ function fixture(t) {
   t.after(()=>{store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
   return {get store(){return store;},get current(){return current;},get now(){return now;},
     set:p=>{current=p;},clock:ms=>{now+=ms;},
-    reopen(){store.db.close();store=new Store(file,options);}};
+    reopen(){store.settlement.drain();store.db.close();store=new Store(file,options);}};
 }
 function submit(f,id,{revision=disclose(f,id).revision,key=null,target=null,deadline=null,extra={}}={}) {
   const a={...assignment(id),...extra};

@@ -31,7 +31,7 @@ if(process.argv[2]==='reserve') {
   }
   const root=fs.mkdtempSync(path.join(os.homedir(),'.tmp','waiter-death-')),db=path.join(root,'db'),id='req_dead_waiter';let s,child;
   try {
-    s=new Store(db);s.submit(payload(id),{mode:'t3',threadId:'fixture-thread'},'env','owner');s.claim(id,'first','owner',6);s.db.close();s=null;
+    s=new Store(db);s.submit(payload(id),{mode:'t3',threadId:'fixture-thread'},'env','owner');s.claim(id,'first','owner',6);s.settlement.drain();s.db.close();s=null;
     child=fork(new URL(import.meta.url),['reserve',db,id],{stdio:['ignore','ignore','inherit','ipc']});
     const [held]=await once(child,'message',{signal:AbortSignal.timeout(10000)});
     s=new Store(db);s.recoverSends();assert.equal(s.db.prepare('SELECT state FROM notifications WHERE id=?').get(held.id).state,'waiting');

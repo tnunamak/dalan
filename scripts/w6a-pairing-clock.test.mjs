@@ -88,6 +88,29 @@ for (const [name, fault, reason] of [
   });
 }
 
+test('W6a-12: clock verification lost across the approval wait refuses at commit and consumes nothing', async t => {
+  const { as, store, c, pending, connections } = await rig(t);
+  assert.equal(store.settlement.drain().status, 'verified');
+  as.ops.start({ worker: 'lark', minutes: 5 });
+  const flow = await pending();
+  const goodWall = c.wall;
+  // The clock was verified when approve began; it is lost while approve awaits (client lookup / grant save), landing
+  // exactly at the commit. The commit must re-prove the clock instead of trusting raw time and the pairing expiry.
+  const original = as.store.commitApproval;
+  as.store.commitApproval = function (args) { c.wall -= 10 * MIN; return original.call(this, args); };
+  let approve;
+  try { approve = await refusal(() => as.ops.approve({ code: flow.code, worker: 'lark', plan_digest: flow.digest, replace: true })); }
+  finally { as.store.commitApproval = original; }
+  assert.equal(approve?.code, 'clock_unverified', approve?.message);
+  assert.equal(approve.reason, 'wall_below_high_water');
+  assert.equal(connections(), 0, 'a connection was committed on an unverified clock');
+  assert.equal(as.store.pairingByCode(flow.code).state, 'pending', 'the pairing was consumed by the refused commit');
+  // The clock is right again: the same approval succeeds.
+  c.wall = goodWall;
+  assert.equal((await as.ops.approve({ code: flow.code, worker: 'lark', plan_digest: flow.digest, replace: true })).approved, true);
+  assert.equal(connections(), 1);
+});
+
 test('W6a-12: a repeated approval that returns an existing connection gives no fresh authority and is still answered', async t => {
   const { as, store, c, pending } = await rig(t);
   store.settlement.drain();

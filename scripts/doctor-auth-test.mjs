@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { Vendor } from './live-trial/fake-vendor.mjs';
-import { portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
+import { fixtureListening, reservedPort } from '../src/test-support/port.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { markTestHuman } from '../src/human-confirmation.mjs';
 
@@ -27,7 +27,7 @@ class Bridge {
   get env() { return { ...process.env, HOME: this.home, DALAN_HOME: '', DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_AUTH_MODE: 'builtin', DOT_BRIDGE_TEST_OAUTH: '1', NODE_ENV: 'test' }; }
   cli(args) { markTestHuman(this.home); const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env }, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr, all: r.stdout + r.stderr, json() { return JSON.parse(r.stdout); } }; }
   async init() {
-    this.port = await reservedPort();
+    this.port = 1; // private setup placeholder; replaced before startup
     this.pub = `http://127.0.0.1:${this.port}`;
     fs.mkdirSync(this.config, { recursive: true });
     fs.writeFileSync(path.join(this.config, 'workers.json'), JSON.stringify({ workers: Object.fromEntries(this.workers.map(w => [w, {}])) }), { mode: 0o600 });
@@ -35,29 +35,14 @@ class Bridge {
     return this;
   }
   async start() {
-    const started = await reservedPort({ start: candidate => new Promise((resolve, reject) => {
-      this.port = candidate; this.pub = `http://127.0.0.1:${candidate}`;
-      const asFile = path.join(this.config, 'as.json');
-      const config = JSON.parse(fs.readFileSync(asFile, 'utf8'));
-      config.public_url = this.pub;
-      fs.writeFileSync(asFile, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
-      const child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env: this.env, stdio: ['ignore', 'pipe', 'pipe'] });
-      let output = '', stderr = '', settled = false;
-      const timer = setTimeout(() => finish(new Error('bridge startup timed out')), 15000);
-      const finish = error => {
-        if (settled) return;
-        settled = true; clearTimeout(timer);
-        if (error) {
-          if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-          if (/EADDRINUSE/.test(stderr)) error.code = 'EADDRINUSE';
-          reject(error);
-        } else resolve(child);
-      };
-      child.stdout.on('data', chunk => { output += String(chunk); if (portFromListeningBanner(output)) finish(); });
-      child.stderr.on('data', chunk => { stderr += String(chunk); });
-      child.once('error', finish);
-      child.once('exit', code => finish(new Error(`bridge exited ${code}: ${stderr}`)));
-    }) });
+    const started=await reservedPort({attempts:5,start:async port=>{
+      this.port=port; this.pub=`http://127.0.0.1:${port}`;
+      const asFile=path.join(this.config,'as.json'), config=JSON.parse(fs.readFileSync(asFile,'utf8'));
+      fs.writeFileSync(asFile,JSON.stringify({...config,public_url:this.pub})+'\n',{mode:0o600});
+      const child=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env:this.env,stdio:['ignore','pipe','pipe']});
+      await fixtureListening(child,{port,timeout:15_000});
+      return child;
+    }});
     this.port = started.port;
     this.child = started.value;
     this.secret = fs.readFileSync(path.join(this.config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
@@ -222,7 +207,7 @@ try {
 
   await check('A6', 'a bridge that is not running: FAIL with exit 1', async () => {
     const dead = await new Bridge('d', ['lark']).init();
-    dead.secret = 'x'.repeat(8); dead.resource = `${dead.pub}/${dead.secret}/mcp`; dead.publish();
+    dead.secret = 'x'.repeat(8); dead.resource = `http://127.0.0.1:0/${dead.secret}/mcp`; dead.publish();
     const r = dead.cli(['doctor', '--auth']);
     assert.equal(r.code, 1, r.all);
     assert.match(r.stdout, /FAIL/);

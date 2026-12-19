@@ -132,16 +132,20 @@ try {
     mode=invalidMode;
     await reject(freshVerifier(),token(),'jwks_unavailable','invalid_response');
   }
-  for(const stalledMode of ['hang','body-hang']) {
-    mode=stalledMode;
-    const start=performance.now();
-    await reject(freshVerifier({timeoutMs:100}),token(),'jwks_unavailable','timeout');
-    assert(performance.now()-start<1000,'fetch and response body deadlines are bounded');
-  }
-  mode='hang';
-  const productionStart=performance.now();
-  await reject(verifyBearer,token(),'jwks_unavailable','timeout');
-  assert(performance.now()-productionStart>=2800&&performance.now()-productionStart<4500,'production timeout stays at three seconds');
+  // Keep the real cancellation wiring; assert the selected deadlines rather than
+  // measuring how long the runner took to schedule the abort callback.
+  const deadlines=[];
+  const realTimeout=AbortSignal.timeout;
+  AbortSignal.timeout=ms=>{ deadlines.push(ms); return realTimeout.call(AbortSignal,ms); };
+  try {
+    for(const stalledMode of ['hang','body-hang']) {
+      mode=stalledMode;
+      await reject(freshVerifier({timeoutMs:100}),token(),'jwks_unavailable','timeout');
+    }
+    mode='hang';
+    await reject(verifyBearer,token(),'jwks_unavailable','timeout');
+    assert.deepEqual(deadlines,[100,100,3000],'fetch and body share one deadline; production stays at three seconds');
+  } finally { AbortSignal.timeout=realTimeout; }
   mode='ok';
   const separate=freshVerifier();
   const otherConfig={...config,OAUTH_JWKS_URI:config.OAUTH_JWKS_URI+'-other'};

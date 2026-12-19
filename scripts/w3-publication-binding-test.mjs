@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {fixtureMaterialize,fixturePublicationLedger} from './lib/w4-publication-fixture.mjs';
 // W3-06, W3-22, W3-10, W3-29, W3-38: the owner grant carries a policy revision that is recorded and held while Dalan publishes; every valid
 // grant is refused by the pre-0.9.83 reader; the ledger keeps one immutable binding record per publication; a pull request is adopted
 // only by the principal stored with it. Offline: a local bare repository stands in for GitHub, a fake gh records every call, and the
@@ -40,13 +41,15 @@ function fixture(root) {
   gitIn(work, 'remote', 'add', 'origin', bare); gitIn(work, 'push', 'origin', 'main');
   const base = gitIn(work, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(work, 'a.txt'), lines(10).replace('line 5\n', 'line five\n'));
-  const patch = Buffer.from(gitIn(work, 'diff') + '\n'); gitIn(work, 'checkout', '--', 'a.txt');
+  const patch = Buffer.from(gitIn(work, 'diff') + '\n');
+  gitIn(work,'add','a.txt');const candidateTree=gitIn(work,'write-tree');
+  gitIn(work,'reset','HEAD','--','a.txt');gitIn(work,'checkout','--','a.txt');
   gitIn(work, 'remote', 'set-url', 'origin', REMOTE);
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
-    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
-  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);
+    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(REMOTE)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
+  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);process.env.DALAN_FIXTURE_TARGET=${JSON.stringify(targetFile)};
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     const prs=()=>{try{return JSON.parse(fs.readFileSync(${JSON.stringify(prsFile)},'utf8'))}catch{return[]}};
     const jq=a.includes('--jq')?a[a.indexOf('--jq')+1]:'';
@@ -56,7 +59,13 @@ function fixture(root) {
       const sha=spawnSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+p.head],{encoding:'utf8'}).stdout.trim();
       console.log(['${REPO}',sha,p.head,'${REPO}',p.base??'main',p.state,'true'].join(' ')); process.exit(0); }
     ${ghTargetStub()}
-    if(a[0]==='auth') process.exit(0);
+    if(a[0]==='auth') {
+      const target=JSON.parse(fs.readFileSync(${JSON.stringify(targetFile)},'utf8'));
+      if(target.blankLogin) process.exit(0);
+      console.log('Logged in to github.com account '+target.user);
+      if(target.secondLogin) console.log('Logged in to github.com account fixture-secondary');
+      process.exit(0);
+    }
     if(a[0]==='repo') { console.log(fs.existsSync(${JSON.stringify(defaultFile)})?fs.readFileSync(${JSON.stringify(defaultFile)},'utf8').trim():'main'); process.exit(0); }
     if(a[0]==='pr'&&a[1]==='list'){ const head=a[a.indexOf('--head')+1];
       for(const p of prs()) if(p.head===head) console.log('https://github.com/${REPO}/pull/'+p.n); process.exit(0); }
@@ -75,12 +84,12 @@ function fixture(root) {
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
     report: { outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id,
       delegated_result: { requirements: { publication: 'draft', base_advance: 'allow_same_ref', pr_base: 'main', ...over }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
-      workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
+      workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } },{tree:candidateTree});
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
   const remoteBranches = () => gitIn(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan');
-  const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
-    recheck: async () => { steps[n++]?.(); return row; }, routeQualified: () => true, ...extra }); };
+  const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return fixtureMaterialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
+    recheck: async () => { steps[n++]?.(); return row; }, routeQualified: () => true, ...extra }, patch); };
   const writes = async (label, fn) => {
     const pushed = pushes(), made = creates(), branches = remoteBranches();
     const error = await fn().then(() => assert.fail(label + ': should have been refused'), e => e);
@@ -93,9 +102,18 @@ function fixture(root) {
 const ledgerOver = store => { const call = fn => async payload => JSON.parse(JSON.stringify(fn(payload)));
   return Object.fromEntries(Object.entries(store.publication).filter(([, fn]) => typeof fn === 'function').map(([name, fn]) => [name, call(fn)])); };
 const withFixture = (name, fn) => test(name, async () => {
-  const root = tmp('w3-binding-'), store = new Store(path.join(root, 'bridge.db'));
+  // The fake git and gh are Node executables launched from disposable worktrees.
+  const options = process.env.NODE_OPTIONS;
+  if (options?.includes('--import=./src/test-support/fixture-consumer-preload.mjs')) {
+    process.env.NODE_OPTIONS = options.replace('--import=./src/test-support/fixture-consumer-preload.mjs',
+      '--import=' + new URL('../src/test-support/fixture-consumer-preload.mjs', import.meta.url).href);
+  }
+  const root = tmp('w3-binding-'), store = fixturePublicationLedger(new Store(path.join(root, 'bridge.db')),REPO);
   try { await fn({ ...fixture(root), store, ledger: ledgerOver(store), root }); }
-  finally { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  finally {
+    if (options === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = options;
+    store.db.close(); fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // The shape check of the pre-0.9.83 reader, copied from src/patch-apply.mjs at c8fab580^ (readMaterializeGrant): exactly two keys.
@@ -285,6 +303,21 @@ test('publication show refuses an empty reply before the renderer can crash',asy
   }
 });
 
+test('publication JSON marks owner-supplied observations without changing provider observations',()=>{
+  const src=fs.readFileSync(new URL('../src/publication-operations.mjs',import.meta.url),'utf8');
+  const start=src.indexOf('observations: db.prepare(');
+  assert.ok(start>=0,'find the actual observation projection');
+  const map=src.slice(start).split('\n')[1].trim().replace(/,$/,'');
+  const project=Function('rows','return rows'+map);
+  const data={evidence:'owner fixture note'};
+  const [owner,provider]=project([
+    {revision:1,kind:'provider_nonapplication',data:JSON.stringify(data)},
+    {revision:2,kind:'branch_head',data:'{}'},
+  ]);
+  assert.deepEqual(owner,{revision:1,kind:'provider_nonapplication',owner_stated:true,data});
+  assert.deepEqual(provider,{revision:2,kind:'branch_head',data:{}});
+});
+
 test('R-204: a malformed observation or reference does not pass publication reply validation',()=>{
   const src=fs.readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
   const shape=src.match(/^const publicationOpShape=[\s\S]*?;$/m)?.[0];
@@ -296,4 +329,82 @@ test('R-204: a malformed observation or reference does not pass publication repl
   assert.equal(valid({...op,branch_ref:null}),false);
   assert.equal(valid({...op,commit_oid:0}),false);
   assert.equal(valid(op),true);
+});
+
+withFixture('draft stops when a second publisher login is observed after branch dispatch', async f => {
+  const row = f.makeRow('fixture_late_login_r091');
+  const error = await f.publish(row, { ledger:f.ledger, steps:[
+    () => {}, () => f.setTarget({ user:'fixture', secondLogin:true }),
+  ] }).then(() => assert.fail('second login should refuse the draft'), e => e);
+  assert.equal(error.local_code, 'draft_route_unfenced');
+  assert.equal(f.pushes(), 1);
+  assert.equal(f.creates(), 0);
+  const [op] = f.store.publication.forRequest(row.request_id);
+  assert.match(op.branch_ref, /^refs\/heads\/dalan\/v1\//);
+  assert.equal(op.stage, 'observed_branch');
+});
+
+withFixture('a reserved ref previously published by the fixture is not attributed by an unrelated empty Store', async f => {
+  const row = f.makeRow('fixture_missing_intent_r091');
+  const result = await f.publish(row, {ledger:f.ledger});
+  assert.ok(result.published);
+  const [published] = f.store.publication.forRequest(row.request_id);
+  assert.match(published.branch_ref, /^refs\/heads\/dalan\/v1\//);
+  assert.equal(published.stage, 'observed_draft');
+  const empty = new Store(path.join(f.root,'another-disposable-store.db'));
+  try {
+    const refus = await f.writes('ref without a matching intent', () => f.publish(row, {ledger:ledgerOver(empty)}));
+    assert.equal(refus.local_code, 'draft_route_unfenced');
+    assert.deepEqual(empty.publication.forRequest(row.request_id),[]);
+  } finally { empty.db.close(); }
+});
+
+withFixture('draft stops when successful auth status has no account after branch dispatch', async f => {
+  const row = f.makeRow('fixture_blank_login_r091');
+  await assert.rejects(f.publish(row, {ledger:f.ledger, steps:[
+    () => {}, () => f.setTarget({ user:'fixture', blankLogin:true }),
+  ]}), error => error.local_code === 'draft_route_unfenced');
+  assert.equal(f.pushes(), 1);
+  assert.equal(f.creates(), 0);
+  assert.equal(f.store.publication.forRequest(row.request_id)[0].stage, 'observed_branch');
+});
+
+// Emulate the old Store writer on the fixture database only: it recorded the
+// exact successful observation and terminal, but not a durable send receipt.
+function seedLegacyDraft(store, op, { reservationOnly = false } = {}) {
+  store.db.exec('DROP TRIGGER publication_observations_append_only_delete; DROP TRIGGER publication_observations_append_only_update');
+  store.db.prepare("DELETE FROM publication_observations WHERE op_id=? AND kind='draft_dispatch_sent'").run(op.op_id);
+  const row = op.observations.find(o => o.kind === 'draft' && o.data.exact);
+  assert.ok(row);
+  const data = { ...row.data };
+  delete data.dispatch_proved;
+  store.db.prepare('UPDATE publication_observations SET data=? WHERE op_id=? AND revision=?').run(JSON.stringify(data), op.op_id, row.revision);
+  if (reservationOnly) {
+    // The old writer could also attribute an expired, never-settled reservation.
+    store.db.prepare("INSERT INTO publication_observations(op_id,revision,at_ms,kind,stage,data) VALUES(?,?,0,'dispatch_uncertain','draft',?)")
+      .run(op.op_id, row.revision - 1, JSON.stringify({ reason: 'claim_not_settled' }));
+  }
+}
+
+withFixture('upgrade can read back an exact legacy terminal draft without spending a claim or changing history', async f => {
+  const row = f.makeRow('fixture_legacy_draft');
+  assert.ok((await f.publish(row, { ledger: f.ledger })).published);
+  const [op] = f.store.publication.forRequest(row.request_id);
+  seedLegacyDraft(f.store, op);
+  const [before] = f.store.publication.forRequest(row.request_id);
+  const effects = [f.pushes(), f.creates()];
+  const repeated = await f.publish(row, { ledger: f.ledger });
+  assert.equal(repeated.pr_url, op.pr_url);
+  assert.deepEqual([f.pushes(), f.creates()], effects);
+  assert.deepEqual(f.store.publication.forRequest(row.request_id), [before]);
+});
+
+withFixture('upgrade does not treat a legacy expired draft reservation as terminal proof', async f => {
+  const row = f.makeRow('fixture_expired_draft');
+  assert.ok((await f.publish(row, { ledger: f.ledger })).published);
+  const [op] = f.store.publication.forRequest(row.request_id);
+  seedLegacyDraft(f.store, op, { reservationOnly: true });
+  const error = await f.writes('expired reservation', () => f.publish(row, { ledger: f.ledger }));
+  assert.equal(error.local_code, 'draft_route_unfenced');
+  assert.match(error.message, /no matching Store draft dispatch/);
 });

@@ -2,13 +2,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { backupDatabase, listCopies, restoreDatabase } from './db-backup.mjs';
+import { listCopies, restoreDatabase } from './db-backup.mjs';
+import { backupKeep, makeManagedBackup } from './db-backup-retention.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 import { unitName } from './service.mjs';
 import { witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
 
 const usage = {
-  backup: 'usage: dalan backup [--out FILE] [--json]',
+  backup: 'usage: dalan backup [--out FILE] [--keep N] [--json]',
   restore: 'usage: dalan restore --list [--dir DIR] [--json] | dalan restore FILE [--yes] [--json] | dalan restore FILE --archive OUT [--json]',
 };
 function parse(command, args, { flags, values }) {
@@ -34,16 +35,20 @@ export function serviceCommands(bridgeHome, realHome = os.userInfo().homedir) {
 // Returns { result, plain }: plain text for people, an object for --json.
 export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome, json, isRunning, witnessRoot = null }) {
   if (command === 'backup') {
-    const opts = parse('backup', args, { flags: ['--json'], values: ['--out'] });
-    if (opts.positional.length) throw new Error(usage.backup);
+    const opts = parse('backup', args, { flags: ['--json'], values: ['--out','--keep'] });
+    if (opts.positional.length||opts.values['--keep']!==undefined&&opts.values['--out']!==undefined) throw new Error(usage.backup);
+    const keep=backupKeep(opts.values['--keep']);
     const chosenWitness = witnessRoot ?? witnessRootFor(bridgeHome, { adopt: true });
-    const copy = backupDatabase(dbFile, { out: opts.values['--out'], witnessRoot: chosenWitness, configRoot });
+    const copy = makeManagedBackup(dbFile, { out: opts.values['--out'], witnessRoot: chosenWitness, configRoot, keep, managedHome:bridgeHome });
     // A restore replaces the bridge home's data and config; a witness kept inside the home can be overwritten with them.
     const warnings = witnessInsideHome(chosenWitness, bridgeHome)
       ? [`Warning: the witness folder ${chosenWitness} is inside the bridge home ${bridgeHome}, where a restore can overwrite it. Point DALAN_WITNESS_DIR at a folder outside the home.`] : [];
+    warnings.push(...(copy.backup_retention.warnings??[]));
+    const retention = copy.backup_retention.deleted.map(item=>'deleted: '+item.path+' ('+item.bytes+' bytes)').join('\n');
     const note = `This is the bridge database only, encrypted to this bridge's storage key (bridge.db.secrets/storage.key). Keep that key backed up apart from the copy: the copy cannot be opened without it. Keys, receipts and artifacts are not in it; see docs/operations.md#backups for the full set. A witness checkpoint of this state was recorded in ${chosenWitness} (generation ${copy.witness_generation}); a restore needs it.`;
+    const retentionText = retention ? '\n'+retention+'\nbytes freed: '+copy.backup_retention.bytes_freed : '';
     return json ? { result: { ...copy, note, ...(warnings.length ? { warnings } : {}) }, plain: false }
-      : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}\n${note}${warnings.map(line => `\n${line}`).join('')}`, plain: true };
+      : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}\n${note}${retentionText}${warnings.map(line => `\n${line}`).join('')}`, plain: true };
   }
   const opts = parse('restore', args, { flags: ['--json', '--list', '--yes'], values: ['--dir', '--archive'] });
   if (opts.flags.has('--list')) {
@@ -57,7 +62,7 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
   if (opts.positional.length !== 1 || opts.values['--dir'] || (opts.values['--archive'] && opts.flags.has('--yes'))) throw new Error(usage.restore);
   const yes = opts.flags.has('--yes'), cmds = serviceCommands(bridgeHome);
   const target = fs.existsSync(opts.positional[0]) ? opts.positional[0] : path.join(path.dirname(dbFile), opts.positional[0]);
-  const plan = restoreDatabase(dbFile, target, { supported: SUPPORTED_SCHEMA_VERSION, apply: yes, archive: opts.values['--archive'] ?? null, isRunning, stopHelp: cmds.stop, startHelp: cmds.start, configRoot, witnessRoot: witnessRoot ?? witnessRootFor(bridgeHome) });
+  const plan = restoreDatabase(dbFile, target, { supported: SUPPORTED_SCHEMA_VERSION, apply: yes, managedHome:bridgeHome, archive: opts.values['--archive'] ?? null, isRunning, stopHelp: cmds.stop, startHelp: cmds.start, configRoot, witnessRoot: witnessRoot ?? witnessRootFor(bridgeHome, { dbFile }) });
   const witnessLimit = 'This single-location witness detects a missing newest checkpoint when its signed head remains, but cannot detect a rollback of the whole witness folder.';
   if (json) return { result: { ...plan, limits: [witnessLimit] }, plain: false };
   if (plan.archived) return { result: `archive written: ${plan.archived} (read-only)\nschema ${plan.backup.schema}, ${plan.backup.jobs} jobs${plan.backup.encrypted ? ', opened from an encrypted copy' : ''}. It is not the current database and carries no authority; nothing in the bridge home changed.`, plain: true };

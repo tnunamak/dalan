@@ -238,11 +238,17 @@ export async function sweepDelegatedCandidateOrphans(root, db, building=new Set(
     if(path.dirname(materialized_path)===canonical&&names.has(path.basename(materialized_path)))
       protectedNames.add(path.basename(materialized_path));
   }
+  // A delete record owns this exact name, even after a refusal or removal. An orphan scan must not
+  // override its verification or treat a newer directory at a previously removed name as the old one.
+  // Read before each removal, not just once: an earlier async removal can overlap a new delete.
+  const recordedDelete=db.prepare(`SELECT 1 FROM job_deleted_candidates
+    WHERE json_extract(candidate,'$.materialized_path')=? LIMIT 1`);
   let removed=0, firstError;
   for(const {name} of entries) {
-    if(protectedNames.has(name)||building.has(name)) continue;
+    const file=path.join(canonical,name);
+    if(protectedNames.has(name)||building.has(name)||recordedDelete.get(file)) continue;
     try {
-      const directory=candidateDir(canonical,path.join(canonical,name));
+      const directory=candidateDir(canonical,file);
       await fs.promises.rm(directory,{recursive:true,force:false});
       removed++;
     } catch(error) {
@@ -287,5 +293,5 @@ export function bindFinishMaterialization(prepared, {requestId, claimId, epoch, 
     (c.execution_input_sha256!=null&&!sha256(c.execution_input_sha256))||
     typeof c.materialized_path!=='string'||!path.isAbsolute(c.materialized_path))
     return {report_id:prepared.report_id,candidate:{state:'none',reason:'candidate_changed'}};
-  return {report_id:prepared.report_id,candidate:{state:'materialized',...c,artifact_id:sealedPatch.artifact_id}};
+  return {report_id:prepared.report_id,candidate:{state:'materialized',...c,epoch,artifact_id:sealedPatch.artifact_id}};
 }

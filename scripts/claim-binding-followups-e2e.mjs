@@ -243,10 +243,7 @@ test('scoped artifact requires the live granting connection even for the same su
 });
 
 const CANARY='PRIVATE_CONFIG_CANARY_7f3a';
-// Mirrors Store.destinationConfigurationError: the only text a caller may receive for any configuration failure.
-// A parse error gets 'invalid JSON configuration'; any other loader error gets 'configuration could not be loaded'.
-const fixedConfigError=(requestId,cause='configuration could not be loaded')=>JSON.stringify({error:'destination_configuration_invalid',request_id:requestId,
-  message:'Current destination configuration is unavailable or invalid; restore it before a new admission. Cause: '+cause});
+const ENROLLMENT_UNVERIFIED='Current worker enrollment could not be verified. No new work or effect was authorized.';
 for(const kind of ['invalid-json','invalid-shape','wrong-mode','deleted']) test('invalid workers.json blocks new claims and workspace access without leaking config: '+kind,{timeout:60000},async t=>{
   const f=await fixture(t,{workers:baseWorkers()});
   const a=f.connect('A');
@@ -263,27 +260,24 @@ for(const kind of ['invalid-json','invalid-shape','wrong-mode','deleted']) test(
     'deleted':()=>fs.rmSync(f.workersFile),
   }[kind];
   bad();
-  const configError=id=>fixedConfigError(id,kind==='invalid-json'?'invalid JSON configuration':undefined);
   const queuedBefore=f.state(queuedId);
   const freshClaim=await f.rpc(a,'claim',f.claimArgs(queuedId));
-  assert.equal(freshClaim.error,configError(queuedId),'new claim reports only the generic config error');
+  // With the worker profile unreadable the bridge cannot verify the worker's current enrollment, so a new claim stops there with one
+  // fixed sentence (row r091-v3-w6-revoked-worker) before any destination configuration is consulted; it reveals nothing either way.
+  assert.equal(freshClaim.error,ENROLLMENT_UNVERIFIED,'new claim reports only the generic enrollment refusal');
   const leak=new RegExp(CANARY+'|workers\\.json|'+f.home.replaceAll('.','\\.')+'|Unexpected token|not valid JSON|mode 0600|worker profile disappeared|EACCES|ENOENT');
   assert.doesNotMatch(freshClaim.error,leak,'fresh claim leaked configuration detail');
 
+  // The live holder's own calls stop at the same fixed sentence: with the roster unreadable no old claim keeps using the bridge,
+  // and the refusal changes neither the grant nor the assignment (row r091-v3-w6-revoked-worker).
   const liveGet=await f.rpc(a,'get',{request_id:liveId});
-  assert.equal(liveGet.error,undefined,JSON.stringify(liveGet));
-  assert.equal(liveGet.request_id,liveId);
-  assert.equal(liveGet.status,'claimed');
-  assert.equal(liveGet.assignment?.execution_scope,'implementation');
-  assert.equal(liveGet.claim?.state,'active');
-  assert.deepEqual(liveGet.available_checks,[]);
-  assert.equal(liveGet.available_checks_error,'destination_configuration_invalid');
+  assert.equal(liveGet.error,ENROLLMENT_UNVERIFIED,JSON.stringify(liveGet));
   const liveGetText=JSON.stringify(liveGet);
   assert.doesNotMatch(liveGetText,leak,'live get leaked configuration detail');
   assert.doesNotMatch(liveGetText,/\"(?:claim_id|acquisition_id)\"\s*:/,'live get exposed a grant capability field');
   assert.equal(liveGetText.includes(grant.claim_id),false,'live get exposed the claim ID');
-  assert.deepEqual(f.state(liveId).claims,liveBefore.claims,'metadata failure changed the existing grant');
-  assert.deepEqual(f.state(liveId).status,liveBefore.status,'metadata failure changed the live assignment');
+  assert.deepEqual(f.state(liveId).claims,liveBefore.claims,'the refusal changed the existing grant');
+  assert.deepEqual(f.state(liveId).status,liveBefore.status,'the refusal changed the live assignment');
 
   const workspaceEffects=()=>{
     const snapshot=f.snapshot(liveId);
@@ -295,7 +289,7 @@ for(const kind of ['invalid-json','invalid-shape','wrong-mode','deleted']) test(
     ['read_file',{request_id:liveId,claim_id:grant.claim_id,path:'README.md'}],
   ]) {
     const refused=await f.rpc(a,tool,args);
-    assert.equal(refused.error,configError(liveId),tool+' must fail closed with the generic config error');
+    assert.equal(refused.error,ENROLLMENT_UNVERIFIED,tool+' must fail closed with the generic enrollment refusal');
     assert.doesNotMatch(refused.error,leak,tool+' leaked configuration detail');
   }
   assert.deepEqual(workspaceEffects(),effectsBefore,'workspace denial created or changed a workspace/check effect');
@@ -308,7 +302,7 @@ test('server log keeps the real configuration error that the worker never sees',
   await f.submit('req_cfg_log',{repo:true});
   f.writeWorkers(`{"${CANARY}": not json`);
   const result=await f.rpc(a,'claim',f.claimArgs('req_cfg_log'));
-  assert.equal(result.error,fixedConfigError('req_cfg_log','invalid JSON configuration'));
+  assert.equal(result.error,ENROLLMENT_UNVERIFIED);
   const log=fs.readFileSync(f.logFile,'utf8');
   assert.match(log,/destination_configuration_error/);
   assert.match(log,/SyntaxError/);
@@ -321,7 +315,7 @@ test('server log retains nested configuration causes without exposing them to wo
   f.writeWorkers('{"NESTED_CONFIG_CAUSE_FIXTURE":true}');
   const result=await f.rpc(a,'claim',f.claimArgs('req_nested_log'));
   // The caller gets the complete fixed error, nothing more: not a prefix, and not the wrapper or its cause.
-  assert.equal(result.error,fixedConfigError('req_nested_log'));
+  assert.equal(result.error,ENROLLMENT_UNVERIFIED);
   const log=fs.readFileSync(f.logFile,'utf8');
   assert.match(log,/configuration wrapper/);
   assert.match(log,/NESTED_PRIVATE_CAUSE/);
@@ -333,7 +327,7 @@ test('server log bounds a cyclic configuration error with a huge attached string
   await f.submit('req_cyclic_log',{repo:true});
   f.writeWorkers('{"CYCLIC_CONFIG_FIXTURE":true}');
   const result=await f.rpc(a,'claim',f.claimArgs('req_cyclic_log'));
-  assert.equal(result.error,fixedConfigError('req_cyclic_log'));
+  assert.equal(result.error,ENROLLMENT_UNVERIFIED);
   const lines=fs.readFileSync(f.logFile,'utf8').split('\n').filter(l=>l.includes('destination_configuration_error'));
   assert.ok(lines.length>=1,'no configuration error was logged');
   for(const line of lines){
@@ -538,8 +532,8 @@ test('workspace normalizes additions only for absent granted output files',()=> 
     git('-c','user.email=fixture@example.invalid','-c','user.name=Fixture','commit','-qm','fixture');
     const assignment={execution_scope:'implementation',scope_paths:['.'],output_paths:['out.txt','canonical.txt']};
     const current={status:'claimed',assignment};
-    const workspace={context(){},ensure:()=>({dir,input:{},a:current}),
-      store:{get:()=>current,transaction:fn=>fn(),assertClaim(){}},noteIgnoredWritten(){},diff:()=>({sha256:'fixture'})};
+    const workspace={context(){},checkedPatchReapplication:()=>null,ensure:()=>({dir,input:{},a:current}),
+      store:{get:()=>current,assignmentMetadata:()=>current,transaction:fn=>fn(),assertClaim(){}},noteIgnoredWritten(){},diff:()=>({sha256:'fixture'})};
     const apply=patch=>Workspace.prototype.apply.call(workspace,'request','claim','subject',patch);
     const short=file=>`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -0,0 +1 @@\n+fixture line\n`;
     assert.deepEqual(apply(short('out.txt')).files,['out.txt']);

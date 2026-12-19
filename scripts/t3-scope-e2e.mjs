@@ -7,6 +7,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { generateKeyPairSync, sign, randomUUID, createHash } from 'node:crypto';
+import { createToolRegistry } from '../src/tool-registry.mjs';
 import { Store } from '../src/store.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
@@ -63,11 +64,17 @@ try {
   assert(ready, 'server did not start');
   const secret = fs.readFileSync(path.join(configDir, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const store=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));
+  // A T3 send needs the owner's exact standing approval (row r091-doc-lend-scope): this request, thread, environment and arguments.
+  const fixtureEnvironment='fixture-environment', registry=createToolRegistry({store});
+  const sendArgs={'thread-1':{threadId:'thread-1',message:'send message',mode:'queue',wakeSettled:true,idempotency_key:'scope-send-1'},
+    'fail-thread':{threadId:'fail-thread',message:'failed text',idempotency_key:'scope-send-fail'}};
   for(const [i,thread] of ['thread-1','fail-thread'].entries()) {
     const payload={schema_version:1,request_id:`req_scope_${i}`,brief:'fixture',inputs:[],expected_output:'result',execution_scope:'read-only'};
-    store.submit(payload,thread,null,'owner');store.claim(payload.request_id,'fixture','fixture-subject',6,null,'dot');
+    store.submit(payload,thread,fixtureEnvironment,'owner');store.claim(payload.request_id,'fixture','fixture-subject',6,null,'dot');
   }
-  store.db.close();
+  // One standing approval per worker and tool is live at a time, so each send is approved right before it is made.
+  const approve=(request_id,thread)=>registry.grant('t3_thread_send','dot',{version:1,request_id,thread_id:thread,
+    environment_id:fixtureEnvironment,arguments:sendArgs[thread]},{for:'10m'});
   const allowed = await call('dot-bridge.read', secret, 't3_thread_list', {});
   assert.equal(allowed.isError, false);
   assert.deepEqual(JSON.parse(allowed.content[0].text), {threads:[],total:0,shown:0,truncated:false,projects:[],hint:'narrow with projectId or cwd; full paging after a catalog update'}, 'compact empty list');
@@ -76,24 +83,28 @@ try {
   const wait = JSON.parse((await call('dot-bridge.read', secret, 't3_thread_wait', {threadId: 'thread-1', timeoutMs: 1000})).content[0].text);
   assert(wait.wait.outcome === 'completed');
   assert.equal((await call('dot-bridge.work',secret,'t3_thread_create',{prompt:'create prompt'})).isError,true);
-  const sent = JSON.parse((await call('dot-bridge.work', secret, 't3_thread_send', {threadId: 'thread-1', message: 'send message', mode: 'queue', wakeSettled: true})).content[0].text);
+  approve('req_scope_0','thread-1');
+  const sent = JSON.parse((await call('dot-bridge.work', secret, 't3_thread_send', sendArgs['thread-1'])).content[0].text);
   assert(sent.message.messageId === 'message-1' && sent.stdin === 'send message' && sent.argv.includes('--wake-settled'));
-  const set = JSON.parse((await call('dot-bridge.work', secret, 't3_thread_set', {threadId: 'thread-1', model: 'claude-haiku-4-5'})).content[0].text);
-  assert(set.changed === true);
+  // Setting a thread's model has no supported exact standing effect, so the work scope refuses it.
+  assert.equal((await call('dot-bridge.work', secret, 't3_thread_set', {threadId: 'thread-1', model: 'claude-haiku-4-5'})).isError, true);
   const denied = await call('dot-bridge.read', secret, 't3_thread_send', {threadId: 'thread-1', message: 'hello'});
   assert.equal(denied.content[0].text, 'insufficient_scope');
   assert(denied._meta['mcp/www_authenticate'][0].includes('scope="dot-bridge.work"'), 'external issuer: the insufficient_scope challenge keeps the legacy name');
-  const failure = await call('dot-bridge.work', secret, 't3_thread_send', {threadId: 'fail-thread', message: 'failed text'});
+  approve('req_scope_1','fail-thread');
+  const failure = await call('dot-bridge.work', secret, 't3_thread_send', sendArgs['fail-thread']);
   assert.equal(failure.isError, true);
+  store.db.close();
   const db = new DatabaseSync(path.join(home, '.local/share/dot-bridge/bridge.db'));
   const rows = db.prepare('SELECT tool,subject,result_status,text_preview,text_sha256 FROM t3_audit ORDER BY id').all();
-  assert.deepEqual(rows.slice(-5).map(row => row.result_status.slice(0, 6)), ['starte','succes','denied','starte','error:']);
+  assert.deepEqual(rows.slice(-5).map(row => row.result_status.slice(0, 6)), ['starte','error:','denied','starte','error:'] /* refused set, denied read-scope send, failed approved send */);
   const denial = db.prepare("SELECT * FROM t3_audit WHERE result_status LIKE 'denied:%'").get();
   assert.equal(denial.args_summary, '{}'); assert.equal(denial.text_preview, null);
   assert(rows.every(row => row.subject === 'fixture-subject'));
   assert.equal(rows.at(-1).text_preview, null);
   assert.equal(rows.at(-1).text_sha256, createHash('sha256').update('failed text').digest('hex'), 'failure row carries the digest of the exact text');
-  for (const tool of ['t3_thread_list','t3_thread_read','t3_thread_wait','t3_thread_send','t3_thread_set']) {
+  assert(!rows.some(row => row.tool === 't3_thread_set' && row.result_status === 'success'), 'an unapproved thread-set effect never succeeds');
+  for (const tool of ['t3_thread_list','t3_thread_read','t3_thread_wait','t3_thread_send']) {
     assert(rows.some(row => row.tool === tool && row.result_status === 'success'), `${tool} success not audited`);
   }
   db.close();

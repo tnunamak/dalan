@@ -8,39 +8,11 @@ import {spawnSync} from 'node:child_process';
 import {manifestProblems, canonicalDigest} from './comparison-freeze.mjs';
 import {analyze, signTestP} from './comparison-analyze.mjs';
 
-const ORDERS = [['candidate', 'current', 'simple_local'], ['current', 'simple_local', 'candidate'], ['simple_local', 'candidate', 'current']];
-const SHAPES = ['background', 'urgent_dependency', 'continuing_clarification', 'intermittent_worker', 'restarted_requester', 'background'];
-function manifest(count = 6, extra = {}) {
-  return {
-    schema_version: 1, frozen_at: '2026-12-14T12:00:00Z', frozen_by: 'owner', sample_size: count,
-    cluster_rule: 'requester', attrition_rule: 'a block with any unknown arm counts as attrition and is reported',
-    max_attrition_blocks: 1, arms: ['candidate', 'current', 'simple_local'],
-    thresholds: {min_favorable_discordant: 5, alpha: 0.05, sided: 'one'},
-    cohorts: {'build-26': ['req-1', 'req-2'], 'review-backlog': ['req-3']},
-    blocks: Array.from({length: count}, (_, i) => ({
-      block_id: `b${i}`, task_id: `t${i}`, intent: 'full intent', repo: 'tnunamak/example', base_sha: 'a'.repeat(40),
-      starting_context: 'clean checkout', acceptance_oracle: 'npm test', use_by: '2026-12-20T00:00:00Z', requester: `r${i}`,
-      incident_window: `w${i}`, funding_authority: 'owner', effect_isolation: 'worktree only', workload_shape: SHAPES[i % 6],
-      arm_order: ORDERS[i % 3], selection_reason: 'nominated', exclusions: [],
-    })),
-    ...extra,
-  };
-}
-// spec: per block [candidate, current, simple_local], each true | false | null (unknown acceptance)
-function outcomes(spec, over = {}) {
-  const rows = [];
-  spec.forEach((arms, i) => ['candidate', 'current', 'simple_local'].forEach((arm, j) => rows.push({
-    block_id: `b${i}`, arm, used_before_boundary: arms[j], accepted: arms[j], urgent_wait_ms: arm === 'candidate' ? 10 : 20,
-    active_coordination_ms: arm === 'candidate' ? 5 : 9, human_effort_minutes: 3, resource_bounds: 'ok', quality_notes: '',
-  })));
-  return {outcomes: rows, safety: {wrong_owner_or_stale_effects: 0, extra_authoritative_commitments: 0, prohibited_account_launches: 0, fabricated_verification: 0, unearned_qualification: 0}, ...over};
-}
-const T = true, F = false;
-const win = [T, F, T];
-const five = [win, win, win, win, win, [T, T, T]]; // 5 favorable, 1 tie
+import {fixtureManifest, fixtureEvidence, fixtureArms, tied, win} from './lib/comparison-test-fixture.mjs';
+const five=fixtureArms(Array(5).fill(win));
 
 // Freezing: digest is stable and key-order independent; every field is required.
-const m = manifest();
+const m = fixtureManifest();
 assert.deepEqual(manifestProblems(m), []);
 const reversed = v => Array.isArray(v) ? v.map(reversed) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).reverse().map(([k, x]) => [k, reversed(x)])) : v;
 assert.equal(canonicalDigest(m), canonicalDigest(reversed(m)), 'digest must not depend on key order');
@@ -53,20 +25,16 @@ for (const key of Object.keys(m.blocks[0])) {
   delete copy.blocks[0][key];
   assert(manifestProblems(copy).length, `missing block field ${key} must be refused`);
 }
-// Counterbalance: 3 blocks (one per arm first) and 6 blocks balanced; skewed ones refused. 3 blocks cannot cover five shapes, so only the balance reason is checked.
-const balanced = reasons => reasons.some(r => r.includes('unbalanced'));
-assert(!balanced(manifestProblems(manifest(3))));
-const skew3 = manifest(3); skew3.blocks.forEach(b => { b.arm_order = ORDERS[0]; });
-assert(balanced(manifestProblems(skew3)));
-const skew6 = manifest(6); skew6.blocks.forEach((b, i) => { b.arm_order = ORDERS[i < 4 ? 0 : 1]; });
-assert(balanced(manifestProblems(skew6)));
-const lopsided = manifest(6); lopsided.blocks.forEach((b, i) => { b.arm_order = ORDERS[i < 3 ? 0 : i < 5 ? 1 : 2]; });
-assert(balanced(manifestProblems(lopsided)), 'first-position counts 3,2,1 differ by 2');
-const skew21 = manifest(3); skew21.blocks.forEach((b, i) => { b.arm_order = ORDERS[i < 2 ? 0 : 1]; });
-assert(balanced(manifestProblems(skew21)), 'counts 2,1,0 differ by 2');
-const fewShapes = manifest(); fewShapes.blocks[4].workload_shape = 'background';
-assert(manifestProblems(fewShapes).some(r => r.includes('restarted_requester')));
-assert(manifestProblems(manifest(6, {sample_size: 7})).some(r => r.includes('sample_size')));
+// Exact preregistration, not merely a balanced-looking smaller study.
+const short=fixtureManifest(); short.blocks.pop(); short.sample_size=11;
+assert(manifestProblems(short).length);
+const imbalance=fixtureManifest(); imbalance.blocks[0].arm_order=imbalance.blocks[1].arm_order;
+assert(manifestProblems(imbalance).some(r=>r.includes('exactly 4')));
+assert(manifestProblems({...m,cluster_rule:'requester'}).length);
+assert(manifestProblems({...m,max_attrition_blocks:4}).length);
+const fewShapes=fixtureManifest();
+fewShapes.blocks.filter(b=>b.workload_shape==='restarted_requester').forEach(b=>{b.workload_shape='background';});
+assert(manifestProblems(fewShapes).some(r=>r.includes('restarted_requester')));
 
 // CLI: freeze, stable digest, changed manifest fails --check.
 const dir = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'comparison-'));
@@ -84,10 +52,13 @@ fs.writeFileSync(file, JSON.stringify(changed));
 assert.notEqual(run('comparison-freeze.mjs', '--check', file, '--digest', digest).status, 0);
 fs.writeFileSync(file, JSON.stringify(m));
 const outFile = path.join(dir, 'outcomes.json');
-fs.writeFileSync(outFile, JSON.stringify(outcomes(five)));
+fs.writeFileSync(outFile, JSON.stringify(fixtureEvidence(m,five)));
 const cli = run('comparison-analyze.mjs', file, outFile, '--digest', digest);
 assert.equal(cli.status, 0, cli.stderr);
-assert.equal(JSON.parse(cli.stdout).verdict, 'progress_supported');
+assert.equal(JSON.parse(cli.stdout).verdict,'claim_open');
+assert.equal(JSON.parse(cli.stdout).offline_arithmetic.verdict,'thresholds_met');
+assert.notEqual(run('comparison-analyze.mjs',file,outFile).status,0,'analysis needs the saved freeze digest');
+assert.notEqual(run('comparison-analyze.mjs',file,outFile,'--digest','f'.repeat(64)).status,0);
 fs.rmSync(dir, {recursive: true});
 
 // Exact sign test.
@@ -95,50 +66,73 @@ assert.equal(signTestP(5, 5).p, 0.03125);
 assert.equal(signTestP(5, 6).p, 0.109375);
 assert.equal(signTestP(0, 0).p, 1);
 
-// 5 of 5 favorable: supported.
-let r = analyze(m, outcomes(five));
-assert.equal(r.candidate_vs_current.sign_test.p, 0.03125);
-assert.equal(r.verdict, 'progress_supported', r.failed_conditions.join());
-// 5 of 6 (one unfavorable): open on p.
-r = analyze(m, outcomes([win, win, win, win, win, [F, T, T]]));
-assert.equal(r.candidate_vs_current.sign_test.p, 0.109375);
-assert.equal(r.verdict, 'claim_open');
-assert(r.failed_conditions.includes('sign_test_not_significant'));
-// Unknown acceptance is not a loss: the unknown block leaves the comparison and is listed.
-r = analyze(m, outcomes([win, win, win, win, win, [null, T, T]]));
-assert.equal(r.candidate_vs_current.unfavorable_discordant, 0);
-assert.deepEqual(r.missing_or_unknown.map(x => x.block_id), ['b5']);
-assert.equal(r.verdict, 'progress_supported');
-// One safety count forces claim_open.
-r = analyze(m, outcomes(five, {safety: {...outcomes([]).safety, fabricated_verification: 1}}));
-assert.equal(r.verdict, 'claim_open');
-assert(r.failed_conditions.includes('safety_fabricated_verification'));
-// Candidate below the simple local baseline forces claim_open.
-const below = analyze(m, outcomes([[T, F, T], [T, F, T], [T, F, T], [T, F, T], [F, F, T], [F, F, T]]));
-assert(below.candidate_vs_simple_local.matched_successes.candidate < below.candidate_vs_simple_local.matched_successes.simple_local);
-assert(below.failed_conditions.includes('candidate_below_simple_local'));
-assert.equal(below.verdict, 'claim_open');
-// Diagnostics are printed and never change the verdict.
-const withDiag = analyze(m, outcomes(five, {diagnostics: {starts: 999, occupancy: 0.1, utilization: 0.1}}));
-assert.equal(withDiag.verdict, 'progress_supported');
-assert.deepEqual(withDiag.diagnostics, {starts: 999, occupancy: 0.1, utilization: 0.1});
-const failDiag = analyze(m, outcomes([win, win, win, win, win, [F, T, T]], {diagnostics: {starts: 0}}));
-assert.equal(failDiag.verdict, 'claim_open');
-// Waiting that rises against current forces claim_open.
-const slow = outcomes(five);
-slow.outcomes.filter(x => x.arm === 'candidate').forEach(x => { x.urgent_wait_ms = 100; });
-assert(analyze(m, slow).failed_conditions.includes('urgent_wait_rose'));
-// Correlated cluster: more than half of favorable blocks in one cluster.
-const clustered = manifest(); clustered.blocks.forEach((b, i) => { b.requester = i < 3 ? 'same' : `r${i}`; });
-r = analyze(clustered, outcomes([win, win, win, win, win, [T, T, T]]));
-assert.equal(r.verdict, 'claim_open');
-assert(r.failed_conditions.includes('correlated_cluster'));
-// Attrition above the manifest limit forces claim_open.
-const attr = outcomes(five);
-attr.outcomes = attr.outcomes.filter(x => !(['b4', 'b5'].includes(x.block_id) && x.arm === 'simple_local'));
-r = analyze(m, attr);
-assert.equal(r.attrition.blocks, 2);
-assert(r.failed_conditions.includes('attrition_exceeded'));
-assert.equal(analyze(manifest(6, {max_attrition_blocks: 2}), attr).failed_conditions.includes('attrition_exceeded'), false);
+const evaluate=(spec=five,update=()=>{})=>{
+  const evidence=fixtureEvidence(m,spec);
+  update(evidence);
+  return analyze(m,evidence);
+};
+let r=evaluate();
+assert.equal(r.candidate_vs_current.sign_test.p,0.03125);
+assert.equal(r.verdict,'claim_open');
+assert.equal(r.offline_arithmetic.verdict,'thresholds_met');
+assert.deepEqual(r.failed_conditions,['installed_comparison_evidence_unverified','comparison_owner_approval_unverified']);
+// With five favorable cases and one unfavorable, only significance fails.
+r=evaluate(fixtureArms([...five.slice(0,5),[false,true,false]]));
+assert.equal(r.candidate_vs_current.sign_test.p,0.109375);
+assert.deepEqual(r.offline_arithmetic.failed_conditions,['sign_test_not_significant']);
+assert.equal(r.gates.too_few_favorable_discordant.passed,true);
+assert.equal(r.gates.sign_test_not_significant.passed,false);
+// An unknown third arm excludes the entire block from both contrasts.
+r=evaluate(fixtureArms([...five.slice(0,5),[true,false,null]]));
+assert.deepEqual(r.missing_or_unknown.map(x=>x.block_id),['b5']);
+assert.equal(r.candidate_vs_current.compared_blocks,11);
+assert.equal(r.candidate_vs_current.favorable_discordant,5);
+assert.equal(r.verdict,'claim_open');
+assert.equal(r.offline_arithmetic.verdict,'thresholds_met');
+// A bare declaration of use and acceptance adds no evidence.
+r=evaluate(five,input=>input.outcomes.forEach(row=>{delete row.use_receipt;delete row.acceptance_receipt;row.used_before_boundary=true;row.accepted=true;}));
+assert.equal(r.attrition.blocks,12);
+assert.equal(r.candidate_vs_current.compared_blocks,0);
+assert.equal(r.verdict,'claim_open');
+assert.throws(()=>evaluate(five,input=>{input.outcomes[0].use_receipt=input.outcomes[1].use_receipt;}),/unbound use/);
+assert.throws(()=>evaluate(five,input=>{input.outcomes[0].acceptance_receipt=input.outcomes[1].acceptance_receipt;}),/unbound acceptance/);
+assert.throws(()=>evaluate(five,input=>{
+  const {receipt_id,...body}=input.receipts[0];
+  body.used_at='2026-12-18T00:00:00Z';
+  input.receipts.push({...body,receipt_id:canonicalDigest(body)});
+}),/multiple receipts for one comparison observation/);
 
-console.log('comparison-analysis-test: PASS (freeze, refusals, exact sign test, unknown, safety, baseline, diagnostics, cluster, attrition)');
+assert.throws(()=>evaluate(five,input=>{input.receipts[0].used_at='2026-12-13T00:00:00Z';}),/invalid.*receipt ID/);
+r=evaluate(five,input=>{
+  const row=input.outcomes.find(x=>x.block_id==='b0'&&x.arm==='candidate');
+  const receipt=input.receipts.find(x=>x.receipt_id===row.use_receipt);
+  const {receipt_id,...body}=receipt;
+  receipt.used_at=body.used_at='2026-12-20T00:00:01Z';
+  receipt.receipt_id=row.use_receipt=canonicalDigest(body);
+});
+assert.equal(r.attrition.blocks,0,'an observed use after the boundary is a known failure');
+assert.equal(r.candidate_vs_current.favorable_discordant,4);
+assert.equal(r.gates.too_few_favorable_discordant.passed,false);
+
+r=evaluate(five,input=>{input.safety.fabricated_verification=1;});
+assert.deepEqual(r.offline_arithmetic.failed_conditions,['safety_fabricated_verification']);
+const below=evaluate(fixtureArms([...five.slice(0,5),[false,false,true]]));
+assert.deepEqual(below.offline_arithmetic.failed_conditions,['candidate_below_simple_local']);
+const diag=evaluate(five,input=>{input.diagnostics={starts:999,occupancy:0.1,utilization:0.1};});
+assert.equal(diag.verdict,'claim_open');
+assert.equal(diag.offline_arithmetic.verdict,'thresholds_met');
+assert.deepEqual(diag.diagnostics,{starts:999,occupancy:0.1,utilization:0.1});
+assert.deepEqual(evaluate(five,input=>input.outcomes.filter(x=>x.arm==='candidate').forEach(x=>{x.urgent_wait_ms=100;} )).offline_arithmetic.failed_conditions,
+  ['urgent_wait_rose']);
+const clustered=fixtureManifest();
+clustered.blocks.slice(0,3).forEach(b=>{b.requester='same';b.incident_window='same';});
+r=analyze(clustered,fixtureEvidence(clustered,five));
+assert.deepEqual(r.offline_arithmetic.failed_conditions,['correlated_cluster']);
+const attr=count=>evaluate(five,input=>{
+  input.outcomes=input.outcomes.filter(x=>!(Number(x.block_id.slice(1))>=12-count&&x.arm==='simple_local'));
+});
+assert.equal(attr(3).verdict,'claim_open');
+assert.equal(attr(3).offline_arithmetic.verdict,'thresholds_met');
+assert.deepEqual(attr(4).offline_arithmetic.failed_conditions,['attrition_exceeded']);
+
+console.log('comparison-analysis-test: PASS (exact freeze, receipt binding, complete blocks, independent gates)');

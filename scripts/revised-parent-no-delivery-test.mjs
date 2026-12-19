@@ -20,7 +20,7 @@ const pass=message=>console.log(`PASS ${message}`);
 const root=fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP??os.tmpdir(),'rpnd-'));
 const file=path.join(root,'bridge.db');
 let s=new Store(file);
-const restart=()=>{ s.db.close(); s=new Store(file); };
+const restart=()=>{ s.settlement.drain();s.db.close(); s=new Store(file); };
 const claim=id=>s.claim(id,'W1','local-principal',100);
 const finish=id=>s.finish(id,claim(id).claim_id,'completed','summary','result');
 const resultEvent=id=>s.db.prepare("SELECT * FROM notifications WHERE request_id=? AND body IS NULL AND kind IN ('t3','wait') ORDER BY rowid").all(id).map(r=>({...r}));

@@ -22,6 +22,25 @@ export const publisherAttestationFile = grantFile => path.join(path.dirname(gran
 
 const ownerOnly = (stat, mode) => typeof process.getuid === 'function' && stat.uid === process.getuid() && (stat.mode & 0o777) === mode;
 
+// Open the regular owner file itself: never resolve a symlink after checking
+// the filename, and bound the read independently of races on file length.
+function ownedText(file,limit) {
+  const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+  try {
+    const stat=fs.fstatSync(fd);
+    if(!stat.isFile()||stat.nlink!==1||!ownerOnly(stat,0o600)||stat.size>limit)throw new Error('publisher_file_unqualified');
+    const bytes=Buffer.alloc(limit+1);
+    let size=0;
+    while(size<bytes.length) {
+      const n=fs.readSync(fd,bytes,size,bytes.length-size,null);
+      if(!n)break;
+      size+=n;
+    }
+    if(size>limit)throw new Error('publisher_file_unqualified');
+    return bytes.subarray(0,size).toString('utf8');
+  } finally { fs.closeSync(fd); }
+}
+
 // Amendment 4 item 3: every listed field, with its type, and the reserved namespace bound to the route's. Unknown keys are
 // refused, so a credential secret (token, secret, password, ...) can never ride in the attestation; commit_email is the one
 // documented optional field (publisherCommitIdentity below). Returns the name of the first field that fails (never its value), or null.
@@ -56,52 +75,70 @@ export function publisherAttestationProblem(grantFile) {
   catch (error) { return error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? null : 'publisher.json (unreadable)'; }
   if (!stat.isFile()) return 'publisher.json (not a regular file)';
   if (stat.size > 16 * 1024) return 'publisher.json (larger than 16 KiB)';
-  try { attestation = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  if (!ownerOnly(stat, 0o600)) return 'publisher.json (not owner-only, mode 0600)';
+  try { attestation = JSON.parse(ownedText(file,16*1024)); }
   catch (error) {
     if (error?.code === 'ENOENT') return null;
     return error instanceof SyntaxError ? 'publisher.json (not valid JSON)' : 'publisher.json (unreadable)';
   }
   const problem = attestationProblem(attestation);
   if (problem) return problem;
-  if (!ownerOnly(stat, 0o600)) return 'publisher.json (not owner-only, mode 0600)';
   return null;
+}
+
+// A staged local commit needs the attested identity, not a GitHub login.
+export function readPublisherIdentity(grantFile) {
+  if (typeof grantFile !== 'string' || !path.isAbsolute(grantFile)) return null;
+  try {
+    const file=publisherAttestationFile(grantFile), stat=fs.lstatSync(file);
+    if(!stat.isFile()||!ownerOnly(stat,0o600)||stat.size>16*1024) return null;
+    const attestation=JSON.parse(fs.readFileSync(file,'utf8'));
+    if(attestationProblem(attestation)) return null;
+    const covered=new Set(attestation.repositories.map(repo=>repo.toLowerCase()));
+    return {attestation,covers:repo=>typeof repo==='string'&&covered.has(repo.toLowerCase())};
+  } catch { return null; }
 }
 
 // Returns {dir, attestation, covers(repo)}, or null when the credential is not installed in single custody: the folder must be a
 // real owner-only directory (0700) holding an owner-only hosts.yml (0600) that itself holds the token (gh can otherwise keep it in the
 // system keyring, outside the folder that lent commands cannot read), and the attestation must be valid. Null never falls back.
 export function readPublisherCredential(grantFile) {
-  if (typeof grantFile !== 'string' || !path.isAbsolute(grantFile)) return null;
+  const identity=readPublisherIdentity(grantFile);
+  if(!identity) return null;
   const dir = publisherCredentialDir(grantFile);
   try {
-    const folder = fs.lstatSync(dir), hosts = fs.lstatSync(path.join(dir, 'hosts.yml'));
-    if (!folder.isDirectory() || !ownerOnly(folder, 0o700) || !hosts.isFile() || !ownerOnly(hosts, 0o600) || hosts.size > 64 * 1024) return null;
-    if (!/^\s+oauth_token:[ \t]*\S/m.test(fs.readFileSync(path.join(dir, 'hosts.yml'), 'utf8'))) return null;
-    const file = publisherAttestationFile(grantFile), stat = fs.lstatSync(file);
-    if (!stat.isFile() || !ownerOnly(stat, 0o600) || stat.size > 16 * 1024) return null;
-    const attestation = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (attestationProblem(attestation)) return null;
-    const covered = new Set(attestation.repositories.map(repo => repo.toLowerCase()));
-    return { dir, attestation, covers: repo => typeof repo === 'string' && covered.has(repo.toLowerCase()) };
+    const folder = fs.lstatSync(dir);
+    if (!folder.isDirectory() || !ownerOnly(folder, 0o700)) return null;
+    if (!/^\s+oauth_token:[ \t]*\S/m.test(ownedText(path.join(dir, 'hosts.yml'), 64 * 1024))) return null;
+    return {dir,...identity};
   } catch { return null; }
 }
 
-// Every other way gh or git could find a GitHub login. The publisher environment drops them all.
-const OTHER_CREDENTIALS = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_CONFIG_DIR', 'XDG_CONFIG_HOME',
-  'SSH_AUTH_SOCK', 'SSH_ASKPASS', 'GIT_ASKPASS', 'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM',
-  'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT'];
-const clean = base => Object.fromEntries(Object.entries(base).filter(([key]) => !OTHER_CREDENTIALS.includes(key) && !/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key)));
+// The publisher child does not inherit Git routing, shell startup, proxies, loaders,
+// helpers, TLS overrides, an alternate login, or an agent socket.
+const publisherPath=[path.dirname(process.execPath),'/usr/local/bin','/usr/bin','/bin','/opt/homebrew/bin'].join(path.delimiter);
+export const publisherProcessEnv = home => ({PATH:publisherPath,HOME:home,LANG:'C.UTF-8',LC_ALL:'C.UTF-8'});
+export const publisherGhEnv = credential => ({
+  ...publisherProcessEnv(credential.dir),GH_CONFIG_DIR:credential.dir,GH_HOST:'github.com',GH_PROMPT_DISABLED:'1',
+  GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0',GIT_ALLOW_PROTOCOL:'https',
+});
 
-// gh reads only the publisher folder.
-export const publisherGhEnv = (credential, base = process.env) => ({ ...clean(base), GH_CONFIG_DIR: credential.dir, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1' });
+// A configured executable belongs to the owner service; no checkout-relative tool.
+export function publisherExecutable(value, fallback) {
+  if(value===undefined||value===fallback)return fallback;
+  if(typeof value!=='string'||!path.isAbsolute(value)||/[\u0000-\u001f\u007f]/u.test(value))
+    throw new Error('publisher_executable_unqualified');
+  return value;
+}
 
-// git reaches GitHub only over HTTPS with the publisher login: no global or system config (so no url.insteadOf to ssh), every other
-// credential helper reset, ssh disabled outright, no askpass program from the checkout, and gh (reading the publisher folder) as the one helper.
-export function publisherGitEnv(credential, base = process.env, gh = base.DALAN_GH || 'gh') {
+export function publisherGitEnv(credential, base = process.env, gh = publisherExecutable(base.DALAN_GH,'gh')) {
+  gh=publisherExecutable(gh,'gh');
   const quoted = "'" + String(gh).replaceAll("'", "'\\''") + "'";
-  const config = [['credential.helper', ''], ['credential.helper', '!' + quoted + ' auth git-credential'], ['protocol.ssh.allow', 'never'], ['core.askPass', '']];
-  return { ...publisherGhEnv(credential, base), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'false',
-    GIT_CONFIG_COUNT: String(config.length), ...Object.fromEntries(config.flatMap(([key, value], i) => [[`GIT_CONFIG_KEY_${i}`, key], [`GIT_CONFIG_VALUE_${i}`, value]])) };
+  const config = [['credential.helper', ''], ['credential.helper', '!' + quoted + ' auth git-credential'], ['protocol.ssh.allow', 'never'],
+    ['core.askPass', ''], ['core.hooksPath','/dev/null'], ['core.fsmonitor','false'], ['core.attributesFile','/dev/null'],
+    ['http.sslVerify','true'], ['http.followRedirects','false']];
+  return { ...publisherGhEnv(credential), GIT_ATTR_NOSYSTEM:'1',GIT_NO_REPLACE_OBJECTS:'1',GIT_SSH_COMMAND:'false',
+    GIT_CONFIG_COUNT: String(config.length), ...Object.fromEntries(config.flatMap(([key, value], i) => [['GIT_CONFIG_KEY_'+i, key], ['GIT_CONFIG_VALUE_'+i, value]])) };
 }
 
 // The author and committer of every publication commit (v3 Amendment: the dedicated publisher login's identity). The name is the

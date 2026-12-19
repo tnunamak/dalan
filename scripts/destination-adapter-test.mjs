@@ -12,6 +12,7 @@ import { createDestinations, destinationName, registerDestination, validT3Thread
 import { parseDelivery } from '../src/delivery.mjs';
 import { Store } from '../src/store.mjs';
 import { sendArgs, marker, inspectThread, deliverT3, reconcileMarker, readArgs, createArgs, threadSendArgs, waitArgs, classifyThread, generationDrift } from '../src/t3.mjs';
+import { T3PreDispatchAuthError, T3PreDispatchError, resultDeliveryIds } from '../src/t3-transport.mjs';
 import { r4ThreadStates, r4Inspect } from './fixtures/t3-r4-thread-states.mjs';
 // The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
 const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
@@ -113,8 +114,8 @@ const items={
 const watchRow=(over={})=>baseRow({status:'claimed',watch:{state:'fired',notification_id:'evt_watch'},...over});
 
 // One scenario: rows[i] is what store.get returns on its i-th call (last repeats); inspect/quiet likewise per call.
-async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:{})],inspect=[{state:'active'},{state:'active'}],quiet=[null,null],paused=false,pauseOnSecondInspect=false,attemptCurrent=true,send=async()=>({}),attempts=0,dryRun=false,maxRetry=8,crash=false}) {
-  const seen={gets:0,order:[],inspects:[],quietCalls:0,quieted:[],held:[],notified:[],sends:[],sendOptions:[],logs:[],exits:[]};
+async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:{})],inspect=[{state:'active'},{state:'active'}],quiet=[null,null],paused=false,pauseOnSecondInspect=false,attemptCurrent=true,send=async()=>({}),attempts=0,dryRun=false,maxRetry=8,crash=false,ackLedger=null}) {
+  const seen={settled:[],claims:0,gets:0,order:[],inspects:[],quietCalls:0,quieted:[],held:[],notified:[],sends:[],sendOptions:[],logs:[],exits:[]};
   const pick=(list,i)=>list[Math.min(i,list.length-1)];
   const store={
     get(id) { assert.equal(id,rid); return pick(rows,seen.gets++); },
@@ -123,7 +124,10 @@ async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:
     quietDelivery(id,reason) { seen.quieted.push([id,reason]); },
     holdDelivery(id,reason) { seen.held.push([id,reason]); },
   };
-  const destination=createT3Destination({ w2Wake: openT3Gate, store,
+  const destination=createT3Destination({ w2Wake:{
+    claimThread:(...args)=>{seen.claims++;return openT3Gate.claimThread(...args);},
+    settleThread:(_key,outcome,options)=>{seen.settled.push({outcome,options});return {ok:true};},
+  }, store,ackLedger,
     inspectThread:async(t,e)=>{ const step=pick(inspect,seen.inspects.length); seen.inspects.push([t,e]); seen.order.push('inspect'); if(pauseOnSecondInspect&&seen.inspects.length===2) seen.pauseRaised=true; if(step instanceof Error) throw step; return step; },
     callT3:async(argv,input,options)=>{ seen.sends.push([argv,input]); seen.sendOptions.push(options); seen.order.push('send'); return send(argv,input); },
     quiet:()=>{ seen.order.push('quiet'); return pick(quiet,seen.quietCalls++); },
@@ -163,8 +167,9 @@ await row('assignment delivery tuple backfills legacy rows, survives reopen, and
       if(store.db.prepare('PRAGMA table_info(assignments)').all().some(column=>column.name===field))
         store.db.exec('ALTER TABLE assignments DROP COLUMN '+field);
     }
+    store.settlement.drain(); // anchor the clock so the reopened store keeps admitting
     store.db.exec('PRAGMA user_version=72');
-    store.db.close();
+    store.settlement.drain();store.db.close();
     store=new Store(file);
     assert.deepEqual(deliveryTuple(store,'req_old_none'),wantTuple('none',null));
     assert.deepEqual(deliveryTuple(store,'req_old_t3'),wantTuple('t3','legacy:thread'));
@@ -190,7 +195,7 @@ await row('assignment delivery tuple backfills legacy rows, survives reopen, and
     assert.deepEqual(deliveryTuple(store,'req_bare_ok'),wantTuple('t3','fixture:bare'));
     // A rewound marker must never retry ALTER on existing columns.
     store.db.exec('PRAGMA user_version=72');
-    store.db.close();
+    store.settlement.drain();store.db.close();
     store=new Store(file);
     assert.deepEqual(deliveryTuple(store,'req_old_t3'),wantTuple('t3','legacy:thread'));
     assert.deepEqual(deliveryTuple(store,'req_tuple_peer'),wantTuple('peer','abc','2'));
@@ -219,7 +224,7 @@ await row('legacy delivery tuple migration does not change retry identity or rou
       legacy.run('req_legacy_'+id,'{}','fixture','','','queued',new Date().toISOString(),mode);
     for(const field of ['delivery_adapter','delivery_address','delivery_adapter_version'])
       store.db.exec('ALTER TABLE assignments DROP COLUMN '+field);
-    store.db.exec('PRAGMA user_version=72');store.db.close();
+    store.db.exec('PRAGMA user_version=72');store.settlement.drain();store.db.close();
 
     store=new Store(file);
     assert.equal(store.submit(retryPayload,parsed,'fixture-env','fixture-owner').duplicate,true);
@@ -240,7 +245,7 @@ await row('legacy delivery tuple migration does not change retry identity or rou
       await assert.rejects(routes.for(saved),{code:'INVALID_DELIVERY_MODE'});
     }
     const before=sample.map(([id])=>deliveryTuple(store,'req_legacy_'+id));
-    store.db.close();store=new Store(file);
+    store.settlement.drain();store.db.close();store=new Store(file);
     assert.deepEqual(sample.map(([id])=>deliveryTuple(store,'req_legacy_'+id)),before);
   } finally {
     if(store?.db.isOpen)store.db.close();
@@ -298,12 +303,12 @@ await row('quiet after first inspect → quietDelivery + notify, pending, one in
     assert.equal(seen.inspects.length,1); assert.equal(seen.quietCalls,1); expectNoSend(seen);
   }
 });
-await row('quiet wins over paused and inactive thread (check order)',async()=>{
+await row('a stopped parent wins over quiet and paused (check order)',async()=>{
   const {result,seen}=await run({quiet:['assignment delivery muted'],paused:true,inspect:[{state:'stopped'}]});
-  assert.equal(result.state,'pending'); assert.equal(result.reason,''); assert.equal(seen.quieted.length,1);
+  assert.equal(result.state,'suppressed'); assert.equal(seen.quieted.length,0);
 });
 await row('paused before send → pending "bridge paused before send"',async()=>{
-  const {result,seen}=await run({paused:true,inspect:[{state:'stopped'}]});
+  const {result,seen}=await run({paused:true});
   assert.deepEqual(result,{state:'pending',reason:'bridge paused before send',sendStarted:false}); assert.equal(seen.quieted.length,0); expectNoSend(seen);
 });
 await row('cancelled between attempt and send → suppressed "request resolved before send"',async()=>{
@@ -317,7 +322,7 @@ await row('watch resolved before send (finished, not fired, superseded) → supp
   }
 });
 await row('precedence: paused before resolved, resolved before inactive thread',async()=>{
-  let {result}=await run({paused:true,rows:[baseRow(),baseRow({status:'cancelled'})],inspect:[{state:'stopped'}]});
+  let {result}=await run({paused:true,rows:[baseRow(),baseRow({status:'cancelled'})]});
   assert.deepEqual(result,{state:'pending',reason:'bridge paused before send',sendStarted:false});
   ({result}=await run({rows:[baseRow(),baseRow({status:'cancelled'})],inspect:[{state:'uncertain_lifecycle'}]}));
   assert.deepEqual(result,{state:'suppressed',reason:'request resolved before send',sendStarted:false});
@@ -325,7 +330,7 @@ await row('precedence: paused before resolved, resolved before inactive thread',
 await row('first inspect not active → suppressed "thread <state>", uncertain_lifecycle → uncertain',async()=>{
   for(const state of ['stopped','settled','archived','deleted','cancelled','canceled','unavailable']) {
     const {result,seen}=await run({inspect:[{state}]});
-    assert.deepEqual(result,{state:'suppressed',reason:`thread ${state}`,sendStarted:false}); assert.equal(seen.inspects.length,1); expectNoSend(seen);
+    assert.deepEqual(result,{state:'suppressed',reason:['stopped','cancelled','canceled'].includes(state)?'inbox_only:parent_stopped':`thread ${state}`,sendStarted:false}); assert.equal(seen.inspects.length,1); expectNoSend(seen);
   }
   const {result,seen}=await run({inspect:[{state:'uncertain_lifecycle'}]});
   assert.deepEqual(result,{state:'uncertain',reason:'thread uncertain_lifecycle',sendStarted:false}); assert.equal(seen.inspects.length,1); expectNoSend(seen);
@@ -453,7 +458,7 @@ await row('generation seam: capture writes one opaque string, readGeneration rea
   assert.equal(await none.capture({mode:'none'}),null); assert.equal(none.readGeneration({parent_generation:captured}),null); assert.deepEqual(await none.canAdmitContinuation({}),{ok:true});
 });
 await row('quiet after second inspect → quietDelivery + notify, pending, two inspects',async()=>{
-  const {result,seen}=await run({quiet:[null,'protected T3 destination'],inspect:[{state:'active'},{state:'stopped'}]});
+  const {result,seen}=await run({quiet:[null,'protected T3 destination'],inspect:[{state:'active'},{state:'settled'}]});
   assert.deepEqual(result,{state:'pending',reason:'',sendStarted:false});
   assert.deepEqual(seen.quieted,[['evt_t3','protected T3 destination']]); assert.deepEqual(seen.notified,[rid]); assert.equal(seen.inspects.length,2); expectNoSend(seen);
 });
@@ -461,7 +466,7 @@ await row('second inspect await rechecks pause, cancellation, target/body bindin
   const cases=[
     {name:'paused',pauseOnSecondInspect:true,rows:[baseRow(),baseRow(),baseRow()],expected:'pending'},
     {name:'cancelled',rows:[baseRow(),baseRow(),baseRow({status:'cancelled'})],expected:'suppressed'},
-    {name:'rebound',rows:[baseRow(),baseRow(),baseRow({thread_id:'thread-new',delivery_mode:'t3:thread-new'})],expected:'pending'},
+    {name:'rebound',rows:[baseRow(),baseRow(),baseRow({thread_id:'thread-new',delivery_mode:'t3:thread-new'})],expected:'suppressed'},
     {name:'body changed',rows:[baseRow(),baseRow(),baseRow({report:{...report,summary:'changed'}})],expected:'pending'},
     {name:'attempt changed',attemptCurrent:false,expected:'pending'},
   ];
@@ -473,7 +478,7 @@ await row('second inspect await rechecks pause, cancellation, target/body bindin
 });
 await row('second inspect not active → suppressed / uncertain',async()=>{
   let {result,seen}=await run({inspect:[{state:'active'},{state:'stopped'}]});
-  assert.deepEqual(result,{state:'suppressed',reason:'thread stopped',sendStarted:false}); assert.equal(seen.inspects.length,2); expectNoSend(seen);
+  assert.deepEqual(result,{state:'suppressed',reason:'inbox_only:parent_stopped',sendStarted:false}); assert.equal(seen.inspects.length,2); expectNoSend(seen);
   ({result,seen}=await run({inspect:[{state:'active'},{state:'uncertain_lifecycle'}]}));
   assert.deepEqual(result,{state:'uncertain',reason:'thread uncertain_lifecycle',sendStarted:false}); expectNoSend(seen);
 });
@@ -493,7 +498,31 @@ await row('delivered + crash hook → exit(72); non-delivered + crash hook → n
   assert.deepEqual((await run({crash:true,inspect:[{state:'stopped'}]})).seen.exits,[]);
   assert.deepEqual((await run({crash:true,send:async()=>{ throw new Error('boom'); }})).seen.exits,[]);
 });
-const authError=()=>{ throw new Error('T3 command exit 1: Invalid session credential'); };
+const authError=()=>{ throw new T3PreDispatchAuthError('fixture refusal before dispatch'); };
+for(const [label,kind,error] of [
+  ['auth prose','t3',new Error('Invalid session credential')],
+  ['unverified child auth code','blocker',Object.assign(new Error('fixture child diagnostic'),{t3ErrorCode:'T3_PRE_DISPATCH_AUTH'})],
+  ['unconfirmed auth process stop','t3',Object.assign(new T3PreDispatchAuthError('fixture process stop unconfirmed'),{cleanupUnconfirmed:true})],
+  ['auth retry without stable identity','watch',new T3PreDispatchError('fixture before dispatch')],
+]) await row(label+' stays uncertain',async()=>{
+  const {result,seen}=await run({kind,...(kind==='watch'?{rows:[watchRow()]}:{}),send:async()=>{throw error;}});
+  assert.deepEqual(result,{state:'uncertain',reason:'T3 send unconfirmed',sendStarted:true});
+  assert.deepEqual(seen.settled,[{outcome:'unknown',options:undefined}]);
+  assert.equal(seen.sends.length,1);
+});
+await row('trusted pre-dispatch retries retain the exact attempt identity and existing ACK wins over any send',async()=>{
+  const first=await run({send:authError});
+  const second=await run({send:authError,attempts:1});
+  assert.deepEqual(first.seen.settled,[{outcome:'rejected',options:{retry:true}}]);
+  const ids=result=>result.seen.sendOptions.map(({resultDelivery:{jobId,effectId}})=>resultDeliveryIds(jobId,effectId));
+  assert.deepEqual(ids(first),ids(second));
+  assert.equal(ids(first).length,1);
+  assert.deepEqual(first.seen.sends,second.seen.sends);
+  const ack=await run({send:authError,ackLedger:{key:()=> 'fixture-ack',has:()=>true}});
+  assert.equal(ack.result.state,'delivered');
+  assert.equal(ack.seen.claims,0);
+  expectNoSend(ack.seen);
+});
 await row('pre-accept auth rejection below max → pending, will retry',async()=>{
   const {result}=await run({send:authError,attempts:0});
   assert.deepEqual(result,{state:'pending',reason:'pre-accept auth rejection (attempt 1/8), will retry',sendStarted:true});
@@ -544,9 +573,9 @@ await row('admit: protected destination refused unless allowMain',async()=>{
 });
 await row('reconcile: passes marker outcome through, error → ambiguous',async()=>{
   const args=[];
-  const ok=createT3Destination({w2Wake:openT3Gate,store:{},reconcileMarker:async(...a)=>{ args.push(a); return {state:'confirmed'}; }});
+  const ok=createT3Destination({w2Wake:openT3Gate,store:{get:()=>baseRow()},reconcileMarker:async(...a)=>{ args.push(a); return {state:'confirmed'}; }});
   assert.deepEqual(await ok.reconcile({id:'evt_t3'},baseRow()),{state:'confirmed'}); assert.deepEqual(args,[[thread,environment,'evt_t3']]);
-  const bad=createT3Destination({w2Wake:openT3Gate,store:{},reconcileMarker:async()=>{ throw new Error('t3 down'); }});
+  const bad=createT3Destination({w2Wake:openT3Gate,store:{get:()=>baseRow()},reconcileMarker:async()=>{ throw new Error('t3 down'); }});
   assert.deepEqual(await bad.reconcile({id:'evt_t3'},baseRow()),{state:'ambiguous',reason:'T3 reconciliation unavailable'});
 });
 

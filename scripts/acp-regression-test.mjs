@@ -107,10 +107,14 @@ try {
     git('checkout', 'a.py');
   });
 
-  await step('a build accepts untracked-only files (its patch applies to pushed HEAD) and refuses tracked changes', async () => {
-    // builds: the patch applies to pushed HEAD, so untracked files cannot change it; the marker stays the first line
+  await step('a build refuses untracked work before sending, builds on a clean checkout, and refuses tracked changes', async () => {
+    // r091-v3-w2-portable-continuation: untracked files are unpublished work a worker cannot see, so a build stops with the typed reason
+    // and never silently becomes a build on pushed HEAD. The marker stays the first line once the checkout is clean.
     const cfg = join(root, 'producer.json'); fs.writeFileSync(cfg, JSON.stringify({ repo_selection: { exclude: [] }, deny_path_terms: [] }));
     process.env.DOT_ACP_BUILD_OWNERS = 'example-org'; process.env.DOT_ACP_REPO_CONFIG = cfg;
+    assert.ok(git('status', '--porcelain', '--untracked-files=all').includes('??'), 'the checkout has untracked work here');
+    await assert.rejects(prep('[dot-build] a.py\nChange x to 3.'), error => error.code === 'build_input_unpublished' && /untracked work/.test(error.message), 'untracked work refuses a build');
+    git('clean', '-fdq');
     const build = await prep('[dot-build] a.py\nChange x to 3.');
     assert.equal(build.execution_scope, 'implementation'); assert.equal(build.inputs[0].base_sha, head); assert.ok(build.brief.startsWith('[dot-build] a.py'), 'no note before the build marker');
     write('a.py', 'x = 2\n');

@@ -27,11 +27,11 @@ import { controlService } from '../src/service-update-runtime.mjs';
   function runRecovery(published) {
     const calls=[];
     const invoke=new Function('readReceipt','pendingInstallPath','readPendingInstall','routeNotDispatched',
-      'observeRetainedRoute','closeExactRoute','fs','fail',source.slice(start,end)+'\n}\nreturn uninstallServiceLocked;')(
+      'observeRetainedRoute','closeExactRoute','fs','fail','defaultPath','requireRecoveryReadback',source.slice(start,end)+'\n}\nreturn uninstallServiceLocked;')(
       ()=>null,()=>'/pending',()=>({home:'/fixture',operationId:'fixture'}),()=>false,
       async()=>({state:'known',view:{state:'released',cleanup:{state:'confirmed'},published,handle:'fixture'}}),
       async()=>{calls.push('close');return {removed:false,detail:'fixture'};},
-      {rmSync:()=>calls.push('removed receipt')},message=>{throw new Error(message);});
+      {rmSync:()=>calls.push('removed receipt')},message=>{throw new Error(message);},defaultPath,()=>assert.fail('no receipt means no recovery readback'));
     return {calls, done:invoke({home:'/fixture',confirmRouteStop:async()=>true},
       {env:{},platform:'linux',gozar:{}})};
   }
@@ -156,13 +156,65 @@ try {
   // ---- plists are well formed and keep the rules of the launchd design ---------------------------------------------------------------
   const plist = servicePlist({ unit: 'dalan-abc', node: '/opt/homebrew/bin/node', home: '/Users/t/svc', port: 8789 });
   assert.match(plist, /<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>/, 'restart after a crash, not after a clean exit');
-  assert.match(plist, /service recover --home \/Users\/t\/svc --quiet &amp;&amp; exec \/opt\/homebrew\/bin\/node \/Users\/t\/svc\/current\/src\/server\.mjs/, 'recovery runs before the server');
+  assert.match(plist, /service recover --home \/Users\/t\/svc --quiet; case \$\? in 0\) exec \/opt\/homebrew\/bin\/node \/Users\/t\/svc\/current\/src\/server\.mjs/, 'recovery runs before the server');
   assert.ok(plist.includes(MARKER) && plist.includes('/Users/t/svc/logs/bridge.err.log'));
   assert.throws(() => servicePlist({ unit: 'x', node: '/opt/h omebrew/node', home: '/Users/t/svc', port: 1 }), /safe absolute path/);
   const update = updatePlist({ unit: 'dalan-abc', node: '/opt/homebrew/bin/node', home: '/Users/t/svc' });
   assert.match(update, /<string>org\.dalan\.dalan-abc-update<\/string>/);
   assert.match(update, /service<\/string>\s*<string>update/);
   assert.equal(update, updatePlist({ unit: 'dalan-abc', node: '/opt/homebrew/bin/node', home: '/Users/t/svc' }), 'the update time depends only on the home');
+
+  // Exercise only fake manager calls. Reinstalling without a flag preserves the
+  // recorded choice, and the schedule never directly launches an update command.
+  for (const platform of ['linux', 'darwin']) {
+    const box = seamsFor(platform + '-schedule', platform);
+    const receiptAt = home => JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));
+    const install = (...flags) => serviceMain(['install', '--accept-same-uid', '--worker', 'muse', '--route', 'work', ...flags],
+      { ...box.seams, out: () => {} });
+    const callsFrom = offset => platform === 'linux' ? systemctlCalls.slice(offset).map(args=>args.join(' ')) : box.launchctl.log.slice(offset);
+    const offset = () => platform === 'linux' ? systemctlCalls.length : box.launchctl.log.length;
+    let before = offset();
+    const first = await install();
+    const {unit,unit_dir} = receiptAt(first.home);
+    const update = platform === 'linux' ? `${unit}-update.timer` : launchdLabels(unit).update;
+    const schedule = path.join(unit_dir, platform==='linux'?update:`${update}.plist`);
+    const enabling = line => platform==='linux' ? line===`systemctl --user enable --now ${update}` : line.startsWith('bootstrap ')&&line.endsWith(schedule);
+    assert.equal(receiptAt(first.home).auto_update,false);
+    assert.equal(callsFrom(before).some(enabling),false);
+    if(platform==='darwin')assert.equal(fs.existsSync(schedule),false);
+    before=offset();
+    await install('--auto-update');
+    assert.equal(receiptAt(first.home).auto_update,true);
+    assert.equal(callsFrom(before).filter(enabling).length,1);
+    const scheduleText=fs.readFileSync(schedule,'utf8');
+    if(platform==='linux') {
+      assert.match(scheduleText,/^OnCalendar=daily$/m);
+      assert.match(scheduleText,/^RandomizedDelaySec=1h$/m);
+      const command=fs.readFileSync(path.join(unit_dir,`${unit}-update.service`),'utf8');
+      assert.ok(command.includes(`${first.home}/current/bin/dalan.mjs service update --home ${first.home} --json`));
+      assert.ok(callsFrom(before).every(line=>!/^systemctl --user (?:start|restart).*update\.service/.test(line)));
+    } else {
+      assert.match(scheduleText,/<key>StartCalendarInterval<\/key>/);
+      assert.doesNotMatch(scheduleText,/<key>RunAtLoad<\/key>/);
+      assert.ok(callsFrom(before).every(line=>!(line.startsWith('kickstart ')&&line.includes(update))));
+    }
+    await install();
+    assert.equal(receiptAt(first.home).auto_update,true);
+    assert.equal(fs.readFileSync(schedule,'utf8'),scheduleText,'same schedule and command after a flagless reinstall');
+    before=offset();
+    await install('--no-auto-update');
+    assert.equal(receiptAt(first.home).auto_update,false);
+    if(platform==='linux') assert.ok(callsFrom(before).includes(`systemctl --user disable --now ${update}`));
+    else {
+      assert.ok(callsFrom(before).includes(`bootout user/501/${update}`));
+      assert.equal(box.launchctl.loaded.has(update),false);
+      assert.equal(fs.existsSync(schedule),false);
+    }
+    before=offset();
+    await install();
+    assert.equal(receiptAt(first.home).auto_update,false);
+    assert.equal(callsFrom(before).some(enabling),false,'opt-out persists without an enabling flag');
+  }
 
   // ---- macOS: one command, then nothing to change on the second run -----------------------------------------------------------------
   const mac = seamsFor('mac', 'darwin');

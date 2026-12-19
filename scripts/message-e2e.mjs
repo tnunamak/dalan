@@ -192,8 +192,8 @@ async function main() {
 
   assert(JSON.stringify((await callTool(secret,'get',{request_id:requestId})).owner_notes)===JSON.stringify(beforeRestart.owner_notes),'notes lost across restart');
   await callTool(secret,'finish',{request_id:requestId,claim_id:claim.claim_id,outcome:'completed',summary:'done',result:'done'});
-  await waitFor(async()=> (await sent()).some(x=>x.input.includes('Request '+requestId+': completed')),'result delivery');
-  for(const item of (await sent()).filter(x=>x.input.includes('Attention: request '+requestId)||x.input.includes('Request '+requestId+': completed'))) {
+  await waitFor(async()=> (await sent()).some(x=>x.input.includes('Result ready for request '+requestId+'.')),'result delivery');
+  for(const item of (await sent()).filter(x=>x.input.includes('Attention: request '+requestId)||x.input.includes('Result ready for request '+requestId+'.'))) {
     assert(JSON.stringify(item.args)===JSON.stringify(['threads','send','--thread','thread_active','--stdin','--if-busy','steer']),'unexpected result/watch argv');
   }
   for(const status of ['settled','archived']) {
@@ -284,9 +284,9 @@ async function main() {
     await callTool(secret, 'finish', { request_id: workIds[0], claim_id: claim.claim_id, outcome: 'completed', result: 'done' });
     const stale = await callTool(secret, 'get', {request_id:lateId});
     const staleList = (await callTool(secret, 'list_pending', {})).assignments.find(entry=>entry.message_id===lateId);
-    assert(stale.message?.bound_request_id===workIds[0] && stale.message.stale===true &&
-      staleList?.request_id===lateId && staleList.bound_request_id===workIds[0] && staleList.stale===true,
-      'a closed-work note remains clearable but is marked stale in both worker reads');
+    // A note bound to closed work stays readable and clearable by id, marked stale, and no longer takes a place in the pending list.
+    assert(stale.message?.bound_request_id===workIds[0] && stale.message.stale===true && staleList===undefined,
+      'a closed-work note remains clearable by id, is marked stale, and is left out of the pending list');
     const lateAck = await callTool(secret, 'ack_message', { message_id: lateId });
     assert(lateAck.message.status === 'acknowledged', 'closed work still permits clearing the inbox message');
     const terminal = await cli('get', workIds[0]);

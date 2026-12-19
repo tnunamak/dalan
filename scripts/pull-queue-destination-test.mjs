@@ -6,6 +6,7 @@ import os from 'node:os';
 import {Store} from '../src/store.mjs';
 import {parseWorkers} from '../src/workers.mjs';
 import {routingPolicy} from '../src/pull-queue.mjs';
+import {w1Live,W1_DISCOVERY_WINDOW_M,W1_DISCOVERY_SLICES_PER_CALL} from '../src/w1-chooser.mjs';
 const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','pull-dest-'));
 const declaration={provider:'Fixture provider',operator:'Fixture owner',data_categories:['assignment'],retention:'one day',training:'none',terms:'v1'};
 let connections={alpha:['conn-alpha'],beta:['conn-beta']},provider='Fixture provider';
@@ -140,6 +141,22 @@ test('a filtered work page caps admission checks and resumes after the last scan
     if(assignment.brief==='Filtered') throw new Error('filtered');
   };
   const page=queue.list('alpha',admit);
+  if(w1Live()) {
+    // W1 (M-501, M-496): page one leads with the pull domain's next grant even when it lies beyond the rows one page scans, and
+    // judges each scanned row again (discovery and the listing-order check), so the admission checks exceed the scan cap of 200
+    // by a bounded amount: the scan rows plus at most one discovery pass of W1_DISCOVERY_SLICES_PER_CALL windows of
+    // W1_DISCOVERY_WINDOW_M rows for each of the two execution kinds. The scan still stops at its cap and resumes after it.
+    assert.ok(attempts>=200&&attempts<=200+2*W1_DISCOVERY_WINDOW_M*W1_DISCOVERY_SLICES_PER_CALL,`bounded admission checks: ${attempts}`);
+    assert.deepEqual(page.items.map(item=>item.request_id),['req_visible_background'],'page one leads with the domain head found beyond the scan');
+    assert.ok(page.next_page_request_id);
+    const before=attempts;
+    submit('req_outside_snapshot',{brief:'Visible'});
+    const next=queue.list('alpha',admit,page.next_page_request_id);
+    assert.deepEqual(next.items,[],'the head listed on page one is left out of the later page; the filtered rows stay filtered');
+    assert.equal(next.next_page_request_id,null);
+    assert.ok(attempts-before<=200,`the resumed page scans only the rows after the last scanned one: ${attempts-before}`);
+    return;
+  }
   assert.equal(attempts,200);
   assert.deepEqual(page.items,[]);
   assert.ok(page.next_page_request_id);

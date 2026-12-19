@@ -59,6 +59,57 @@ export const planDigest = spec => {
 };
 export const companionReceipt = (receipt, spec, frozenDigest) => ({ plan_digest: /^[0-9a-f]{64}$/.test(frozenDigest ?? '') ? frozenDigest : planDigest(spec), base_sha: receipt.base_sha, path: receipt.path, digest: receipt.digest, issuer: COMPANION_ISSUER, repo: receipt.repo, algorithm: receipt.algorithm });
 
+// Bridge-owned provenance, not runner text. An owner definition includes the
+// normalized setup; a prepared environment's key names that setup's cached inputs/toolchain.
+export function ownerCheckReceipt(spec,baseSha,{frozenDigest,prepared,companion}={}) {
+  if(!spec?.argv||!(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).test(baseSha??''))return null;
+  const definition=planDigest(spec);
+  if(DIGEST.test(frozenDigest??'')&&frozenDigest!==definition)
+    throw failure('verification_definition_changed','the owner check no longer matches its frozen definition; no setup or command ran');
+  const setup=spec.setup?{
+    state:prepared?.state??'not_prepared',digest:planDigest(spec.setup),
+    ...(prepared?{environment_key:prepared.key}:{}),
+  }:{state:'none'};
+  return {plan_digest:definition,base_sha:baseSha,issuer:COMPANION_ISSUER,setup,...(companion?{companion}:{})};
+}
+
+// The two reader surfaces use one closed projection. Raw setup argv, local
+// cache paths, unknown keys, or a companion attributed to another plan never pass it.
+// One companion receipt, validated on its own: identity, issuer, algorithm, and
+// the plan/base it claims when the caller can name them.
+export function publicCompanionReceipt(value,{plan,base}={}) {
+  if(!value||value.issuer!==COMPANION_ISSUER||!DIGEST.test(value.plan_digest??'')||
+     !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.base_sha??'')||
+     (plan!==undefined&&value.plan_digest!==plan)||(base!==undefined&&value.base_sha!==base)||
+     value.algorithm!==COMPANION_DIGEST_ALGORITHM)return null;
+  try {
+    const identity=normalizeCompanion({repo:value.repo,path:value.path,digest:value.digest});
+    return {...identity,plan_digest:value.plan_digest,base_sha:value.base_sha,issuer:COMPANION_ISSUER,algorithm:COMPANION_DIGEST_ALGORITHM};
+  } catch {return null;}
+}
+export function publicOwnerCheckReceipt(value,{plan,base}={}) {
+  // The expected base is required: without it a receipt minted for another base
+  // would pass projection, so a caller that cannot name its base gets no receipt.
+  if(!value||value.issuer!==COMPANION_ISSUER||!DIGEST.test(value.plan_digest??'')||
+     !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.base_sha??'')||
+     !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base??'')||value.base_sha!==base||
+     (plan!==undefined&&value.plan_digest!==plan))return null;
+  const {setup,companion,plan_digest,base_sha,issuer}=value;
+  let prepared;
+  if(setup?.state==='none')prepared={state:'none'};
+  else if(setup?.state==='not_prepared'&&DIGEST.test(setup.digest??''))prepared={state:setup.state,digest:setup.digest};
+  else if(['prepared','reused'].includes(setup?.state)&&DIGEST.test(setup.digest??'')&&
+      /^[a-f0-9]{64}\/[a-f0-9]{64}$/.test(setup.environment_key??''))
+    prepared={state:setup.state,digest:setup.digest,environment_key:setup.environment_key};
+  else return null;
+  let verified;
+  if(companion!==undefined) {
+    verified=publicCompanionReceipt(companion,{plan:plan_digest,base:base_sha});
+    if(!verified)return null;
+  }
+  return {plan_digest,base_sha,issuer,setup:prepared,...(verified?{companion:verified}:{})};
+}
+
 // The verified bytes, frozen where a check can mount them read-only: one owner-owned file in a directory named by its digest.
 // A file already there is used only if its bytes still hash to the name; anything else is replaced.
 export const companionStore = ({ cacheDir } = {}) => path.resolve(cacheDir ?? defaultPath(os.homedir(), '.dot-bridge/companions'));

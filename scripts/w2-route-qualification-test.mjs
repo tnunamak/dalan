@@ -5,7 +5,7 @@ import { strict as assert } from 'node:assert';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
-  certifyRoute, describeRouteQualification, qualifyRoute, routeQualification, decideRoute, ROUTE_CERT_MAX_MS, ROUTE_CERT_MEANING,
+  certifyRoute, describeRouteQualification, qualifyRoute, routeQualification, decideRoute, ROUTE_CERT_MAX_MS, ROUTE_CERT_MEANING, W24_PARTS, recordW24Receipt, qualifySessionRoute,
 } from '../src/w2-route-qualification.mjs';
 
 const route='harness:claude@worker-a', paired='chatgpt-dots';
@@ -119,4 +119,41 @@ test('the same receipts cannot re-issue a certificate after a permission drift o
   const fresh={qualified:true,reasons:[],receipt_refs:[{...refs[0],receipt_id:'r9',evidence_ref:'ref-new'}]};
   assert.equal(qualify({fingerprint:changed,decide:()=>fresh}).ok,true,'new evidence under the new permission re-certifies');
   assert.equal(db.prepare('SELECT count(*) n FROM w2_route_certificates').get().n,2);
+});
+
+test('unscoped W2.4 rows cannot qualify a session route',t=>{
+  const {db}=fixture(t);
+  for(const part of W24_PARTS)recordW24Receipt(db,{part,evidenceRef:'fixture-legacy-'+part,now:stamp});
+  const session={route:'harness:fixture',installation,fingerprint,now:nowAt()};
+  assert.equal(qualifySessionRoute(db,session).detail,'w24_receipt_unscoped');
+});
+
+test('session proof is exact, expires at the earliest part, and cannot be stretched by replay',t=>{
+  const {db}=fixture(t);
+  const scope={route:'harness:fixture',installation,fingerprint};
+  const put=(part,index=0,over={})=>recordW24Receipt(db,{part,evidenceRef:`scoped-${part}-${index}`,scope,now:stamp+index,...over});
+  for(const part of W24_PARTS)put(part);
+  const input={...scope,now:nowAt()}, good=qualifySessionRoute(db,input);
+  assert.equal(good.ok,true);
+  assert.equal(good.certificate.expires_at_ms,stamp+ROUTE_CERT_MAX_MS);
+  assert.equal(qualifySessionRoute(db,{...input,route:'harness:elsewhere'}).detail,'w24_receipt_missing');
+  const successor={...input,installation:{...installation,incarnation:2}};
+  assert.equal(qualifySessionRoute(db,successor).detail,'other_pairing');
+  assert.equal(describeRouteQualification(db,{...successor,paired_route:'host-receipt'}).successor.label,'successor, uncertified');
+  assert.equal(qualifySessionRoute(db,{...input,fingerprint:{...fingerprint,release:'new-edition'}}).detail,'release_drift');
+  assert.throws(()=>put('installation',0,{scope:{...scope,route:'harness:elsewhere'}}),{code:'w24_receipt_other_binding'});
+  const late=stamp+ROUTE_CERT_MAX_MS;
+  assert.equal(qualifySessionRoute(db,{...input,now:nowAt(late)}).detail,'w24_receipt_expired');
+  for(const part of W24_PARTS)put(part,0,{now:late});
+  assert.equal(qualifySessionRoute(db,{...input,now:nowAt(late)}).detail,'w24_receipt_expired');
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_route_certificates').get().n,1);
+  for(const part of W24_PARTS)put(part,1,{now:late});
+  assert.equal(qualifySessionRoute(db,{...input,now:nowAt(late)}).ok,true);
+});
+
+test('a passing worker route receipt cannot be reused by a different installed route',t=>{
+  const {certify}=fixture(t);
+  assert.equal(certify().ok,true);
+  assert.equal(certify({route:'harness:other'}).detail,'other_pairing');
+  assert.equal(certify({now:nowAt(stamp+ROUTE_CERT_MAX_MS)}).detail,'expired');
 });

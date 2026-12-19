@@ -21,7 +21,7 @@ test('result delivery identity survives reopen and never invents an attempt or e
     assert.equal(first.result_delivery.event_id,first.delivery.find(({kind})=>kind==='wait').id);
     assert.equal(first.result_delivery.attempt_state,'not_attempted');
     assert.equal(first.result_delivery.acknowledgment,'not_observed');
-    store.db.close();store=new Store(db,{resumeIdleMs:0});
+    store.settlement.drain();store.db.close();store=new Store(db,{resumeIdleMs:0});
     assert.deepEqual(store.get(id).result_delivery,first.result_delivery);
     // Model an unrecoverable or expired notification that never started.
     store.db.prepare("UPDATE notifications SET state='suppressed',last_error='assignment expired' WHERE id=?").run(first.result_delivery.event_id);

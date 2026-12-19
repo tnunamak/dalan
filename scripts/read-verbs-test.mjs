@@ -184,6 +184,26 @@ try {
   const oldEvidenceBytes=fs.readFileSync(file);
   assert.ok(page('jobs','--status','cancelled').jobs.every(x=>x.compute_stop_evidence?.state==='unverified'));
   assert.deepEqual(fs.readFileSync(file),oldEvidenceBytes,'compatibility read must not migrate the store');
+  // A result stays private while its owner check runs, as `dalan get` keeps it (W5-47-P2b).
+  const pendingDB = openWitnessedDb(file);
+  try {
+    pendingDB.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)').run('fixture-receipt','req_read_0000','{}');
+    pendingDB.prepare(`INSERT INTO delegated_result_obligations(report_id,request_id,kind,state,operation_id,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?)`).run('fixture-receipt','req_read_0000','verification','open','fixture-receipt:verification',
+      '2026-11-03T00:00:00.000Z','2026-11-03T00:00:00.000Z');
+  } finally { pendingDB.close(); }
+  const checkingPage = page('jobs');
+  const checking = checkingPage.jobs.find(row => row.request_id === 'req_read_0000');
+  assert.equal(checking.status, 'checking');
+  assert.equal(checking.result, null);
+  assert.equal(checking.summary, null);
+  assert.ok(!JSON.stringify(checkingPage).includes('report body'), 'a pending owner check must not leak the result');
+  const settledDB = openWitnessedDb(file);
+  try { settledDB.prepare("UPDATE delegated_result_obligations SET state='done' WHERE operation_id='fixture-receipt:verification'").run(); }
+  finally { settledDB.close(); }
+  const settled = page('jobs').jobs.find(row => row.request_id === 'req_read_0000');
+  assert.equal(settled.status, 'finished');
+  assert.equal(settled.result, 'report body');
   console.log('PASS read verbs: fields, filters, tied-time cursor, events, schema_version, errors, read-only database and cancelled compute evidence');
 } finally {
   store?.db.close();

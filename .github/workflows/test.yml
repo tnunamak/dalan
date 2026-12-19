@@ -10,10 +10,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # Only a newer push to the same PR cancels a run. Main keeps at most one run
-  # going and one waiting: a burst of merges tests the newest main once, and a
-  # run in progress always finishes. A release tag gets its own run of the exact tagged commit.
-  group: tests-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.event_name == 'push' && 'main') || github.ref }}
+  # Only a newer push to the same PR cancels a run. Separate main push tips
+  # cannot replace one another in GitHub's pending queue. A multi-commit push
+  # still tests only its tip. Release tags retain their own exact-commit run.
+  group: tests-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.event_name == 'push' && format('main-{0}', github.sha)) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -41,6 +41,22 @@ jobs:
       - run: npm ci
       - run: node scripts/check-test-performance.mjs
       - run: node --test scripts/test-performance.test.mjs
+      - name: Short disposable requester acceptance
+        # Must outlast the harness's 180 s submit-to-claim failure threshold
+        # (CLAIM_LATENCY_LIMIT_MS) plus this test file, bridge startup, the
+        # other variants and teardown, or a slow claim is killed by the step
+        # timeout with no acceptance table instead of the harness's FAIL row.
+        timeout-minutes: 6
+        env:
+          DALAN_CONSUMER: owner-digest
+          DALAN_HOST_CHECK_UNIT_SUFFIX: accept-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          node --import ./src/test-support/fixture-consumer-preload.mjs --test scripts/short-acceptance.test.mjs
+          node --import ./src/test-support/fixture-consumer-preload.mjs scripts/short-acceptance.mjs
+      - run: node --test scripts/release-checkpoints-test.mjs
+      - name: Release PR crosswalk must be reviewed before merging
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/v')
+        run: node scripts/check-release-crosswalk.mjs
 
   test-plan:
     name: Plan full test coverage

@@ -1,9 +1,10 @@
 // Fill in what a plain request leaves out, on the requester side, before any
 // bridge check runs: the full commit for a named repository, the whole
-// repository as scope, and host execution so a build's own tests run. Every
+// repository as scope. Execution belongs to bridge admission. Every
 // filled field is reported back to the caller; nothing here grants authority,
 // and the bridge still applies its own repository, scope and worker checks.
 import { execFile } from 'node:child_process';
+import { requesterRepositoryAllowance } from './requester-repo-policy.mjs';
 import { isCommitSha } from './assignment-input.mjs';
 import { validPrBase } from './publication-binding.mjs';
 
@@ -78,6 +79,20 @@ export async function resolveGithubCommit(repo, ref) {
   throw Object.assign(new Error(`could not resolve ${ref ?? 'the default branch'} of ${repo} to a pushed commit`), { code: 'base_unresolved' });
 }
 
+function checkRepository(repo, allowRepository) {
+  if (allowRepository && (!REPO.test(repo??'') || allowRepository(repo)!==true))
+    throw Object.assign(new Error('The requested repository is outside the configured allowlist'),{code:'repo_not_allowed'});
+}
+export async function resolveRepositoryPin(repo, ref, {resolve=resolveGithubCommit,allowRepository}={}) {
+  checkRepository(repo,allowRepository);
+  if (fullShaAnyCase(ref)) return ref.toLowerCase();
+  const resolved=await resolve(repo,ref);
+  if(!fullShaAnyCase(resolved)) throw Object.assign(new Error('Could not resolve the base to a full commit SHA'),{code:'base_unresolved'});
+  checkRepository(repo,allowRepository);
+  return resolved.toLowerCase();
+}
+const inputRepo = input => repositoryAlias(input)?.github_repo ?? input?.github_repo;
+
 // The bridge admits only typed inputs and refuses a repository named by a branch, tag or short name (src/w4-route.mjs).
 // Packaging is the caller's job (v3 "Portable context"), so the requester tools pin here, before anything is sent:
 // a pin whose base_sha or head_sha names a ref gets the commit that ref names now, and the older repository entry
@@ -93,11 +108,12 @@ export function repositoryAlias(input) {
 // The branch the requester named, kept beside the commit it resolved to (W3-11): the pull request for this job's patch goes to that
 // branch. Only a plain branch name is kept; a commit SHA, a pull request name or a full ref names no branch to publish to.
 const namedBranch = ref => typeof ref === 'string' && ref !== 'HEAD' && !/^[a-f0-9]{4,40}$/i.test(ref) && !/^(?:#|pull\/|refs\/)/.test(ref) && validPrBase(ref) ? { base_ref: ref } : {};
-export async function pinRepositoryInputs(inputs, { resolve = resolveGithubCommit } = {}) {
+export async function pinRepositoryInputs(inputs, { resolve, allowRepository } = {}) {
+  for (const name of inputs.map(inputRepo)) if(typeof name==='string') checkRepository(name,allowRepository);
   const filled = [];
   const commit = async (repo, ref, label) => {
     if (fullShaAnyCase(ref)) return ref.toLowerCase();
-    const sha = await resolve(repo, ref);
+    const sha = await resolveRepositoryPin(repo,ref,{resolve,allowRepository});
     filled.push(`${label}: ${ref ?? 'default branch'} -> ${sha}`);
     return sha;
   };
@@ -124,19 +140,22 @@ function bridgeWidensReadOnly(a) {
   return a.execution_scope === 'read-only' && a.read_paths === undefined && a.read_list === undefined && a.scope_text === undefined &&
     a.protocol === undefined && !(Array.isArray(a.output_paths) && a.output_paths.length) && inputs.length <= 1 && inputs[0]?.input_patch === undefined;
 }
-export async function completeRequest(args, { resolve = resolveGithubCommit } = {}) {
+export async function completeRequest(args, { resolve, allowRepository=requesterRepositoryAllowance() } = {}) {
   const filled = [];
   const out = { ...args, assignment: args.assignment === undefined ? undefined : { ...args.assignment } };
+  if (out.repo !== undefined) checkRepository(out.repo,allowRepository);
+  for (const name of (Array.isArray(out.assignment?.inputs)?out.assignment.inputs.map(inputRepo):[]))
+    if(typeof name==='string') checkRepository(name,allowRepository);
   if (out.repo !== undefined && !fullShaAnyCase(out.base)) {
     const ref = out.base;
-    out.base = await resolve(out.repo, ref);
+    out.base = await resolveRepositoryPin(out.repo,ref,{resolve,allowRepository});
     // An explicit target branch (base_ref) is the requester's selection and wins over the branch the work starts from.
     if (out.base_ref === undefined) Object.assign(out, namedBranch(ref));
     filled.push(`base: ${ref === undefined ? 'default branch' : ref} -> ${out.base}`);
   } else if (out.repo !== undefined) out.base = out.base.toLowerCase();
   const a = out.assignment;
   if (a && Array.isArray(a.inputs)) {
-    const pinned = await pinRepositoryInputs(a.inputs, { resolve });
+    const pinned = await pinRepositoryInputs(a.inputs, { resolve, allowRepository });
     a.inputs = pinned.inputs;
     filled.push(...pinned.filled);
   }
@@ -152,10 +171,6 @@ export async function completeRequest(args, { resolve = resolveGithubCommit } = 
     if (bridgeWidensReadOnly(a)) delete a.scope_paths;
     else a.scope_paths = ['.'];
     filled.push('scope_paths: whole repository (secret files stay withheld)');
-  }
-  if (a && pinned && a.execution_scope === 'implementation' && out.execution === undefined) {
-    out.execution = 'host';
-    filled.push('execution: host (the bridge runs the change\'s tests before the result returns)');
   }
   return { args: out, filled };
 }

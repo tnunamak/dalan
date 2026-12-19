@@ -4,12 +4,12 @@
 // keeps its original deadline and never re-binds, substitutes or regrants itself.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 
-const home = mkdtempSync(join(tmpdir(), 'dalan-w4-input-authority-'));
+const home = mkdtempSync(join(realpathSync(tmpdir()), 'dalan-w4-input-authority-'));
 process.env.DALAN_WORKSPACE_ROOT = join(home, 'ws'); // src/workspace.mjs reads its root at import
 process.env.DOT_BRIDGE_MIN_FREE_BYTES = '0';
 const artifactsDir = join(home, 'ws', 'artifacts');
@@ -162,10 +162,24 @@ test('W4-46 RevokeAfterAdmissionBlocksTheJobKeepsItsDeadlineAndLeavesAnOpenClaim
   assert.deepEqual(envelope(s, 'rev-run'), before, 'the original deadline is kept');
   // A new job naming a revoked artifact is refused at admission.
   assert.equal(refusal(() => consumer(s, 'rev-new', art))?.code, 'input_scope_revoked');
+  assert.equal(s.hasQueuedFor(['dot']), false, 'a blocked queued row cannot wake the worker');
+  // Simulate the old lease entering the idle-claim scan without mutating the original claim.
+  s.idleClaims=()=>[claimBefore];
+  assert.equal(s.hasWakeFor('dot'), false, 'a blocked old claim cannot wake the worker');
+  const diagnostic = s.pendingResumeOffers('dot').find(row => row.request_id === 'rev-run');
+  assert.equal(diagnostic?.blocked, true, 'internal diagnosis retains the blocked resume');
   // The blocked job is no queue head: a later job is listed and starts.
   submit(s, payload('rev-next'));
-  assert.deepEqual(s.listPending('dot').filter(r => r.request_id.startsWith('rev-')).map(r => [r.request_id, !!r.blocked]), [['rev-next', false], ['rev-wait', true]]);
+  assert.deepEqual(s.listPending('dot').filter(r => r.request_id.startsWith('rev-')).map(r => [r.request_id, !!r.blocked]), [['rev-next', false], ['rev-run', true], ['rev-wait', true]]);
+  // Both the queued block and a former grant whose lease expired must stay out of the worker poll.
+  const poll=()=>s.listPending('dot',{workerPoll:true,withMessages:false});
+  const worker=poll();
+  assert.deepEqual(worker.map(r=>r.request_id),['rev-next']);
+  assert.doesNotMatch(JSON.stringify(worker),/rev-(?:wait|run)|notes|input_scope_revoked/);
+  s.owner('rev-wait','owner');
+  assert.deepEqual(s.inputAuthority.view('rev-wait').inputs,[{alias:'notes',state:'input_scope_revoked'}]);
   assert.ok(claim(s, 'rev-next').claim_id);
+  assert.deepEqual(poll(),[], 'only held rows remain; worker sees ordinary empty');
   s.db.close();
 });
 

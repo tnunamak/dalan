@@ -13,7 +13,10 @@ import { defaultPath } from '../src/paths.mjs';
 import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { HANDOFF_ACQUISITION_PREFIX, pausedClaimMessage, Store } from '../src/store.mjs';
+import { pendingWaitGate } from '../src/pending-wait-gate.mjs';
+import { handoffSkipMarks } from '../src/handoff-skip.mjs';
 import { Workspace } from '../src/workspace.mjs';
+import { w1Live } from '../src/w1-chooser.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
@@ -86,7 +89,7 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   };
   // A raw JSON-RPC POST, for frames the helpers above do not build (an explicit notifications/cancelled, a chosen request id).
   const post = (body, signal) => fetch(`http://127.0.0.1:${port}/${secret}/mcp`, { method: 'POST', signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-  return { rpc, ok, post, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue };
+  return { rpc, ok, post, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue, home };
 }
 const pass = message => console.log(`PASS ${message}`);
 
@@ -145,6 +148,39 @@ const pass = message => console.log(`PASS ${message}`);
   pass('an opted-in batch worker receives eight compact working-lease grants and exact replay');
 }
 
+// Delayed failure exchange continuation: the original failed reply returns before ready_at, so it names the exact
+// authorized continuation; retrying that same finish inside the window collects one same-domain successor, and a
+// further retry only replays it. (Legacy exchange here: the verified W1 path shares this finishReply wiring and
+// additionally requires the exact builtin transport run, which this local fixture cannot present.)
+{
+  const b = await startBridge('delayed-exchange-continuation', {finish_handoff: {wait_ms: 0, max_jobs: 1, lease: 'working'}},
+    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}, worker_run_cap_ms: {dot: 120000}});
+  try {
+    const held = await b.claimNew('req_delayed_failed');
+    const failed = await b.finish(held, { outcome: 'failed', summary: 'could not do it', result: 'blocked: could not do it' });
+    assert.equal(failed.finish_exchange?.disposition, 'open', 'the failed finish leaves its exchange open until ready_at');
+    assert.match(failed.guidance ?? '', /Retry this exact finish/, 'the original reply names the authorized continuation');
+    assert.equal(failed.next_job, undefined);
+    await b.submit('req_delayed_same');
+    const other = await b.admin('/submit', { delivery: 'none', owner_token: 'synthetic-owner-capability', execution: 'worker', assignment: assignment('req_delayed_other') });
+    assert.equal(other.status, 200, JSON.stringify(other));
+    const early = await b.finish(held, { outcome: 'failed', summary: 'could not do it', result: 'blocked: could not do it' });
+    assert.equal(early.next_job, undefined, 'a retry before ready_at grants nothing');
+    assert.equal((await b.ok('get', { request_id: 'req_delayed_same' })).status, 'queued');
+    await sleep(31000);
+    const collected = await b.finish(held, { outcome: 'failed', summary: 'could not do it', result: 'blocked: could not do it' });
+    const grant = collected.next_job ?? collected.handoff_claims?.[0];
+    assert.equal(grant?.request_id, 'req_delayed_same', JSON.stringify(collected).slice(0, 500));
+    assert.ok(grant.claim_id);
+    assert.equal(collected.finish_exchange?.disposition, 'granted');
+    assert.equal(collected.finish_exchange?.taken_request_id, 'req_delayed_same');
+    assert.equal((await b.ok('get', { request_id: 'req_delayed_other' })).status, 'queued', 'another domain is not granted under the released seat');
+    const again = await b.finish(held, { outcome: 'failed', summary: 'could not do it', result: 'blocked: could not do it' });
+    assert.equal(again.handoff_replays?.[0]?.claim_id, grant.claim_id, 'a further retry only replays the collected grant');
+  } finally { await b.stop(); }
+  pass('a delayed failure exchange is collected by retrying the exact failed finish inside its window');
+}
+
 // M-086: with W1 live and no route-width record, one finish grants one seat even when max_jobs is 8.
 {
   const b = await startBridge('w1-width-cap', {finish_handoff: {wait_ms: 0, max_jobs: 8, lease: 'working'}},
@@ -154,9 +190,16 @@ const pass = message => console.log(`PASS ${message}`);
     const held = await b.claimNew('req_w1_width_initial');
     for (let i=0;i<4;i++) await b.submit(`req_w1_width_queue_${i}`);
     const result = await b.finish(held);
-    assert.equal(result.handoff_claims?.length ?? (result.next_job?1:0), 1, JSON.stringify(result).slice(0,500));
+    // With W1 live a finish grants a seat only to the exact verified bridge run (r091-v3-w1-exchange-scope). This local fixture
+    // presents no builtin transport run, so the finish grants none; the positive one-seat grant of a verified run with four queued jobs is pinned in
+    // src/w1-exchange-scope.test.mjs ('with many queued jobs and no recorded route width...'). What this fixture still pins: width 1 unrecorded, never more than one seat, nothing taken.
+    assert.equal(result.handoff_claims?.length ?? (result.next_job?1:0), 0, JSON.stringify(result).slice(0,500));
+    assert.deepEqual(result.route_width, { width: 1, source: 'default', generation: 0 });
+    assert.equal(result.finish_exchange?.disposition, 'held');
+    assert.equal(result.finish_exchange?.hold_reason, 'run_binding_unverified');
+    assert.equal((await b.queuedIds()).filter(id => id.startsWith('req_w1_width_queue_')).length, 4, 'no queued job was taken');
   } finally { await b.stop(); }
-  pass('M-086 unqualified route: max_jobs 8 finish grants one seat');
+  pass('M-086 unqualified route: max_jobs 8 finish grants at most one seat, and none without a verified run');
 }
 if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
 
@@ -223,8 +266,10 @@ if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
   try {
     const held = await b.claimNew('req_exchange_domain_failed');
     const failed = await b.finish(held, { outcome: 'failed', summary: 'could not do it', result: 'blocked: could not do it' });
-    assert.equal(failed.finish_exchange?.disposition, 'open', 'the failed finish leaves its exchange open until ready_at');
-    
+    // With W1 live only the exact verified bridge run may open the exchange window (r091-v3-w1-exchange-scope). This local fixture
+    // presents no builtin transport run, so the exchange is held at once; the domain bound itself is pinned in src/w1-exchange.test.mjs.
+    assert.equal(failed.finish_exchange?.disposition, 'held', 'a finish without a verified run holds its exchange');
+    assert.equal(failed.finish_exchange?.hold_reason, 'run_binding_unverified');
     const other = await b.admin('/submit', { delivery: 'none', owner_token: 'synthetic-owner-capability', execution: 'worker', assignment: assignment('req_exchange_domain_other') });
     assert.equal(other.status, 200, JSON.stringify(other));
     await sleep(31000);
@@ -233,6 +278,94 @@ if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
     assert.equal((await b.ok('get', { request_id: 'req_exchange_domain_other' })).status, 'queued');
   } finally { await b.stop(); }
   pass('a poll handoff under a finish exchange offers only the released seat\'s domain');
+}
+
+// R-33b: the per-slice re-check of a waiting list_pending. Many waiters of one worker share one readiness scan; the scan
+// runs again only after a store change or the rescan interval; a worker holds at most maxWaiters waits at once.
+{
+  let scans = 0, stamp = 0, clock = 0, queued = false;
+  const gate = pendingWaitGate({ scan: () => { scans++; return queued; }, stamp: () => stamp, now: () => clock, rescanMs: 5000, maxWaiters: 2 });
+  // Twenty waiters, eight quiet slices of 500 ms: one scan, where each waiter used to scan every slice (160 scans).
+  for (let slice = 0; slice < 8; slice++, clock += 500) for (let waiter = 0; waiter < 20; waiter++) assert.equal(gate.ready('dot'), false);
+  assert.equal(scans, 1, `quiet slices scanned ${scans} times`);
+  // With no write, the rescan interval still bounds how stale the shared answer can be (a lease can lapse without a write).
+  clock = 5000;
+  assert.equal(gate.ready('dot'), false);
+  assert.equal(scans, 2, 'the rescan interval forces one scan');
+  // A write (a submit or a wake) changes the stamp: the next slice scans and sees the work, so the wait still ends early.
+  stamp++; queued = true;
+  assert.equal(gate.ready('dot'), true);
+  assert.equal(scans, 3);
+  for (let waiter = 0; waiter < 20; waiter++) assert.equal(gate.ready('dot'), true);
+  assert.equal(scans, 3, 'the other waiters read the shared answer');
+  // A fresh check always scans, and each worker has its own answer.
+  assert.equal(gate.ready('dot', true), true);
+  assert.equal(gate.ready('other'), true);
+  assert.equal(scans, 5);
+  // A scan that writes does not make the next slice scan again.
+  const writing = pendingWaitGate({ scan: () => { scans++; stamp++; return false; }, stamp: () => stamp, now: () => clock });
+  scans = 0;
+  for (let waiter = 0; waiter < 5; waiter++) writing.ready('dot');
+  assert.equal(scans, 1, 'a scan that writes is not repeated');
+  // The waiter cap: two waits for a worker, the third refused; a leave frees a place; another worker is not affected.
+  assert.equal(gate.enter('dot'), true);
+  assert.equal(gate.enter('dot'), true);
+  assert.equal(gate.enter('dot'), false, 'the third concurrent waiter is refused');
+  assert.equal(gate.enter('other'), true);
+  gate.leave('dot');
+  assert.equal(gate.waiting('dot'), 1);
+  assert.equal(gate.enter('dot'), true);
+  gate.leave('dot'); gate.leave('dot'); gate.leave('other');
+  assert.equal(gate.waiting('dot'), 0);
+  pass('pending_wait: waiters share one readiness scan per store change, rescanned on an interval, and a worker holds at most the capped waits');
+}
+
+// R-33c: the mark a waited finish handoff leaves for the next list_pending. A take uses it up once; it lapses after the
+// window, and every note or take drops lapsed marks, so the map does not grow with connections that never list again.
+{
+  let clock = 0;
+  const marks = handoffSkipMarks({ windowMs: 60000, now: () => clock });
+  assert.equal(marks.take('a'), false, 'no finish, no skip');
+  marks.note('a');
+  assert.equal(marks.take('b'), false, 'another connection does not use the mark');
+  assert.equal(marks.take('a'), true, 'the first list that would wait skips the wait');
+  assert.equal(marks.take('a'), false, 'only the first');
+  marks.note('a'); clock += 60000;
+  assert.equal(marks.take('a'), false, 'a mark as old as the window has lapsed');
+  marks.note('a'); marks.note('b'); clock += 60001; marks.note('c');
+  assert.equal(marks.size, 1, 'a note drops lapsed marks');
+  clock += 60000; marks.take('x');
+  assert.equal(marks.size, 0, 'a take drops lapsed marks');
+  pass('handoff skip: a waited finish spares only the next list that would wait, and marks lapse after the window');
+}
+
+// R-33d: a held list_pending whose connection drops during the wait records nothing (no listing, pickup poll or capacity
+// observation), so a worker that is gone is not credited with a fresh poll. A list that completes is recorded, once.
+{
+  const b = await startBridge('pending-wait-abort', { pending_wait: true }, { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+  const listing = id => {
+    const db = new DatabaseSync(defaultPath(b.home, '.local/share/dot-bridge', 'bridge.db'), { readOnly: true });
+    try { const row = db.prepare('SELECT last_seen_listed_at AS seen, listed_count AS n FROM assignments WHERE request_id=?').get(id); return { seen: row.seen ?? null, n: Number(row.n ?? 0) }; } finally { db.close(); }
+  };
+  try {
+    const id = 'req_pending_wait_abort', ctl = new AbortController();
+    const held = b.ok('list_pending', { free_slots: 1, wait_ms: 8000 }, ctl.signal)
+      .then(() => 'answered', error => { if (error?.name !== 'AbortError') throw error; return 'aborted'; });
+    // A second list on the same connection answers waited_ms 0 at once only while the first one is waiting.
+    for (let probe = 0; probe < 200 && (await b.ok('list_pending', { free_slots: 1, wait_ms: 1 })).waited_ms !== 0; probe++);
+    await b.submit(id);
+    ctl.abort();
+    assert.equal(await held, 'aborted', 'the held list answered before the connection dropped');
+    // Let the server finish the dropped call before reading the ledger.
+    await b.rpc('get', { request_id: id });
+    assert.deepEqual(listing(id), { seen: null, n: 0 }, 'a list whose caller left during the wait records no listing');
+    const reply = await b.ok('list_pending', { free_slots: 1 });
+    assert.ok(reply.assignments.some(x => x.request_id === id), JSON.stringify(reply.assignments));
+    const after = listing(id);
+    assert.ok(after.seen, 'a list that completes is recorded');
+    assert.equal(after.n, 1, 'and counted once');
+  } finally { await b.stop(); }
+  pass('pending_wait: a list whose connection drops during the wait records no poll; a completed list is recorded once');
 }
 
 // Real Store, synthetic jobs and a fake clock: only a recorded start promotes the lease.
@@ -437,7 +570,9 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
     for (let n = 0; n < 64; n++) {
       const id = `req_skip_${String(n).padStart(3, '0')}`;
       store.submit(assignment(id), { mode: 'none' }, null, 'owner');
-      (n % 2 ? excluded : lapsed).add(id);
+      // With W1 live a row this finish already tried stays an older queued head the chooser serves first, so a later row could
+      // not be claimed past it (allocation_order); only a lapsed row is outside the handoff's order. Every fixture row lapses.
+      (n % 2 && !w1Live() ? excluded : lapsed).add(id);
     }
     store.handoffLapsed = id => lapsed.has(id);
     const tail = 'req_tail_eligible';
@@ -446,6 +581,25 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
     assert.equal(store.listPending('dot').some(row => row.request_id === tail), false);
     const picked = store.nextQueued(1, null, 'dot', { applyHint: false, handoffExclusions: excluded });
     assert.equal(picked.next_queued?.[0]?.request_id, tail);
+  } finally { store.db.close(); }
+}
+
+// W1: a row this finish already tried (handoff exclusion) but did not lapse is still a selectable older head, so the handoff
+// offers nothing behind it, as a claim past it would be refused. Once the row lapses, it is outside the handoff's order and
+// the fresh tail is offered. This pins the excluded-mix case that the lapsed-only fixture above no longer covers.
+if (w1Live()) {
+  const now = Date.parse('2026-11-27T00:00:00.000Z');
+  const store = new Store(':memory:', { now: () => now });
+  try {
+    const head = 'req_excluded_head', tail = 'req_excluded_tail', lapsed = new Set();
+    store.submit(assignment(head), { mode: 'none' }, null, 'owner');
+    store.submit(assignment(tail), { mode: 'none' }, null, 'owner');
+    store.handoffLapsed = id => lapsed.has(id);
+    const behind = store.nextQueued(1, null, 'dot', { applyHint: false, handoffExclusions: new Set([head]) });
+    assert.equal(behind.next_queued?.[0]?.request_id, undefined, 'an excluded but selectable head hides the tail under W1');
+    lapsed.add(head);
+    const after = store.nextQueued(1, null, 'dot', { applyHint: false, handoffExclusions: new Set([head]) });
+    assert.equal(after.next_queued?.[0]?.request_id, tail, 'a lapsed head is outside the handoff order, so the tail is offered');
   } finally { store.db.close(); }
 }
 
@@ -510,10 +664,10 @@ for(const [configured,global,expected] of [[900000,1200000,900000],[undefined,12
   assert.deepEqual(parse({ wait_ms: 45000 }), { waitMs: 45000, maxJobs: 1, idleLeaseMs: 120000 });
   assert.deepEqual(parse({ max_jobs: 1 }), { waitMs: 20000, maxJobs: 1, declaredMaxJobs: 1, idleLeaseMs: 120000 });
   assert.deepEqual(parse({ wait_ms: 0, max_jobs: 8 }), { waitMs: 0, maxJobs: 8, declaredMaxJobs: 8, idleLeaseMs: 120000 });
-  assert.deepEqual(parse({ idle_lease_ms: 60000 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 60000 });
+  assert.deepEqual(parse({ idle_lease_ms: 60000 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 60000, declaredIdleLeaseMs: 60000 });
   assert.deepEqual(parse({ only_when_empty: true }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000, onlyWhenEmpty: true });
   assert.deepEqual(parse({ only_when_empty: false }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 120000 });
-  assert.deepEqual(parse({ idle_lease_ms: 1000 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 1000 });
+  assert.deepEqual(parse({ idle_lease_ms: 1000 }), { waitMs: 20000, maxJobs: 1, idleLeaseMs: 1000, declaredIdleLeaseMs: 1000 });
   assert.deepEqual(parse({ lease: 'idle' }), parse({}));
   assert.deepEqual(parse({ lease: 'working' }), { waitMs: 20000, maxJobs: 1, lease: 'working' });
   assert.throws(() => parse({lease:'working',idle_lease_ms:1000}), /idle_lease_ms cannot be used/);
@@ -1144,6 +1298,99 @@ try {
     await b.submit('req_hl_fresh');
     assert.equal((await b.finish(f2)).next_job?.request_id, 'req_hl_fresh', 'the fresh row behind the lapsed one is handed, hint or not');
     pass('claim hint + finish handoff: the handoff pick ignores the hint and reaches the fresh row behind a lapsed one');
+  }
+
+  // R-33: list_pending can wait a bounded time for work, so a chat worker is not ended by the first empty listing.
+  // Only a worker that opts in with pending_wait waits, and only when it declares free slots and claims are accepted.
+  {
+    const b = await startBridge('pending-wait', { pending_wait: { max_wait_ms: 8000 } }, { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+    try {
+      const timed = async args => { const t0 = performance.now(); const reply = await b.ok('list_pending', args); return { reply, ms: performance.now() - t0 }; };
+      // (b) Nothing arrives: the wait runs to the cap and returns the ordinary reply plus waited_ms.
+      const plain = await b.ok('list_pending', { free_slots: 1 });
+      const empty = await timed({ free_slots: 1, wait_ms: 1500 });
+      assert.ok(empty.ms >= 1400, `empty wait returned after ${empty.ms} ms`);
+      assert.ok(empty.reply.waited_ms >= 1400 && empty.reply.waited_ms <= 3000, JSON.stringify(empty.reply.waited_ms));
+      assert.deepEqual(empty.reply.assignments, []);
+      assert.deepEqual(Object.keys(empty.reply).filter(key => key !== 'waited_ms').sort(), Object.keys(plain).sort());
+      pass('pending_wait: an empty wait returns at the cap with the ordinary reply and waited_ms');
+
+      // (a) Work queued 1 s into the wait ends it early, and the reply lists that job.
+      const early = timed({ free_slots: 1, wait_ms: 8000 });
+      await sleep(1000);
+      // (d) During the wait no claim, lane or slot is held for the waiter.
+      const during = await b.ok('list_pending', { free_slots: 1 });
+      assert.equal(during.free_lanes, plain.free_lanes, 'the wait holds no lane');
+      assert.equal(during.handoff_claims, undefined, 'the wait holds no claim');
+      await b.submit('req_pw_late');
+      const late = await early;
+      assert.ok(late.ms >= 900 && late.ms < 6000, `the wait returned after ${late.ms} ms`);
+      assert.deepEqual(late.reply.assignments.map(x => x.request_id), ['req_pw_late']);
+      assert.ok(late.reply.waited_ms >= 900 && late.reply.waited_ms < 6000, JSON.stringify(late.reply.waited_ms));
+      assert.equal((await b.ok('get', { request_id: 'req_pw_late' })).status, 'queued', 'the wait claimed nothing');
+      pass('pending_wait: work queued during the wait ends it early and is listed, with no claim or lane held');
+
+      // (e) A second waiter on the same connection answers at once instead of waiting a second time.
+      const claimed = await b.ok('claim', { request_id: 'req_pw_late', claimant: 'fixture-worker' });
+      const first = timed({ free_slots: 1, wait_ms: 3000 });
+      await sleep(300);
+      const second = await timed({ free_slots: 1, wait_ms: 3000 });
+      assert.ok(second.ms < 1000, `the second waiter took ${second.ms} ms`);
+      assert.equal(second.reply.waited_ms, 0);
+      const firstDone = await first;
+      assert.ok(firstDone.ms >= 2500, `the first waiter returned after ${firstDone.ms} ms`);
+      pass('pending_wait: one waiter per connection; a concurrent second waiter does not wait again');
+
+      // A worker that declares no free slot is answered at once.
+      const full = await timed({ free_slots: 0, wait_ms: 3000 });
+      assert.ok(full.ms < 1000, `free_slots 0 waited ${full.ms} ms`);
+      assert.equal(full.reply.waited_ms, 0);
+      await b.finish(claimed);
+    } finally { await b.stop(); }
+  }
+
+  // (c) A worker that has not opted in is answered at once, whatever wait_ms it sends.
+  {
+    const b = await startBridge('pending-wait-off', {}, { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+    try {
+      const t0 = performance.now();
+      const reply = await b.ok('list_pending', { free_slots: 1, wait_ms: 3000 });
+      assert.ok(performance.now() - t0 < 1000, 'a worker without pending_wait does not wait');
+      assert.equal(reply.waited_ms, 0);
+      pass('pending_wait: a worker that has not opted in is answered at once');
+    } finally { await b.stop(); }
+  }
+
+  // R-33c: right after a finish whose handoff waited for work and found none, the next list_pending that would wait answers at
+  // once. A list answered at once for another reason (no free slot) does not use up that skip, and only the first list is spared.
+  {
+    const b = await startBridge('pending-wait-after-handoff', { finish_handoff: { wait_ms: 300 }, pending_wait: true }, { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+    try {
+      await b.finish(await b.claimNew('req_pw_handoff'));
+      const full = await b.ok('list_pending', { free_slots: 0, wait_ms: 3000 });
+      assert.equal(full.waited_ms, 0);
+      const t0 = performance.now();
+      const reply = await b.ok('list_pending', { free_slots: 1, wait_ms: 3000 });
+      assert.ok(performance.now() - t0 < 1000, 'the list after a waited handoff finish does not wait, even after a refused list');
+      assert.equal(reply.waited_ms, 0);
+      const t1 = performance.now();
+      await b.ok('list_pending', { free_slots: 1, wait_ms: 1000 });
+      assert.ok(performance.now() - t1 >= 900, 'the skip covers only the first list after the finish');
+      pass('pending_wait: the list right after a waited handoff finish does not wait a second time, and a refused list leaves the skip');
+    } finally { await b.stop(); }
+  }
+
+  // R-33c: a finish whose handoff did not wait (wait_ms 0) leaves no skip, so the next list waits as usual.
+  {
+    const b = await startBridge('pending-wait-after-instant-handoff', { finish_handoff: { wait_ms: 0 }, pending_wait: true }, { max_claimed_outer_assignments: 4 }, { DALAN_CATALOG_PROFILE: 'batch-claim-v1' });
+    try {
+      await b.finish(await b.claimNew('req_pw_instant'));
+      const t0 = performance.now();
+      const reply = await b.ok('list_pending', { free_slots: 1, wait_ms: 1000 });
+      assert.ok(performance.now() - t0 >= 900, 'a finish that did not wait leaves no skip');
+      assert.ok(reply.waited_ms >= 900, JSON.stringify(reply.waited_ms));
+      pass('pending_wait: a finish whose handoff did not wait leaves the next list free to wait');
+    } finally { await b.stop(); }
   }
 
 } finally {

@@ -1,7 +1,7 @@
 // What the owner would be alerted about and has not seen (v3 W2.1: the inbox stays complete when nothing is sent).
 // Read-only aggregation over rows the Store already keeps. It sends nothing and never changes the attention opt-in default.
 import { progressType } from './lifecycle.mjs';
-import { defaultInboxScope, streamRef } from './w2-owner-inbox-stream.mjs';
+import { defaultInboxScope, streamRef, PARKED_EFFECT_IS_LATEST } from './w2-owner-inbox-stream.mjs';
 
 /** The kinds counted as unseen, in the order `dalan status` prints them. */
 export const OWNER_UNSEEN_KINDS=Object.freeze(['blocked_notes','blocked_results','open_questions','held','refused_notes']);
@@ -37,7 +37,7 @@ export const UNSEEN_SQL=Object.freeze({
   // shows as parked, and follow-ups held for a result. The ? is the JSON active-scope list from activeInboxScopes.
   held:`SELECT count(*) n,min(created_at) oldest FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
     UNION ALL SELECT count(*),min(f) FROM (SELECT MIN(first_at) f FROM w2_inbox_dispositions WHERE disposition IN ('held','parked') AND owner_ref='bridge-local-admin' AND filter='*' AND scope_request='' AND (installation_ref||char(0)||stream_ref) IN (SELECT value FROM json_each(?)) GROUP BY event_id)
-    UNION ALL SELECT count(*),min(reserved_ms) FROM w2_effects WHERE owner_ref='owner' AND state IN ('held','rejected_before_accept','uncertain')
+    UNION ALL SELECT count(*),min(reserved_ms) FROM w2_effects e WHERE e.owner_ref='owner' AND e.state IN ('held','rejected_before_accept','uncertain') AND ${PARKED_EFFECT_IS_LATEST}
     UNION ALL SELECT count(*),min(created_at) FROM held_followups WHERE state='held'`,
   // notify_owner calls that reached no channel. The audit row is the typed disposition (result_status says why).
   refused_notes:`SELECT count(*) n,min(at) oldest FROM t3_audit WHERE tool='notify_owner' AND result_status LIKE 'error:%' AND at>=?`,

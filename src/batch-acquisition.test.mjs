@@ -6,7 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
+import { w1Live } from './w1-chooser.mjs';
 import { LEGACY_PROFILE } from './workers.mjs';
+import { formatStatusSummary } from './status-summary.mjs';
 
 const subject='local-principal',worker='dot',claimant='batch-fixture';
 const start=Date.parse('2026-11-27T00:00:00Z');
@@ -79,6 +81,57 @@ test('ordinary fresh claims fill available slots before any lane reports work',a
   assert.ok(reply.acquisition_receipt.slots.every(x=>x.status==='granted'));
 });
 
+test('an eight-job batch cannot exceed its two open lanes, even with stale advice',async t=>{
+  const ids=Array.from({length:8},(_,i)=>'batch_lane_'+i);
+  const {store}=fixture(t,ids,{capacity:8,limits:{leaseMs:3600000,laneCapacity:4}});
+  const claim=take(store);
+  assert.ok(claim(ids[0],'already-running-0','queued').claim_id);
+  assert.ok(claim(ids[1],'already-running-1','queued').claim_id);
+  const {available}=store.batchClaimRoom(subject,worker,4,8);
+  assert.equal(available,2);
+  const batch=await store.claimBatch({...options,next:8,available:8,acquisitionId:'lane-cap'},claim);
+  assert.deepEqual(batch.claims.map(row=>row.request_id),ids.slice(2,4));
+  assert.deepEqual(batch.acquisition_receipt.slots.slice(2),[
+    ...ids.slice(4).map((id,i)=>noGrant(i+2,'capacity_unavailable',id)),
+    noGrant(6,'no_eligible_work'),noGrant(7,'no_eligible_work'),
+  ]);
+});
+
+// Live W1 refuses a claim that skips the head of the queue, so a later job cannot be staged to take the lane while the head
+// is prepared; the clamp itself is covered under W1 by the eight-job test above.
+test('a batch rechecks lane capacity after an asynchronous preparation',{skip:w1Live()&&'live W1 refuses a claim ahead of the head'},async t=>{
+  const ids=['prepared_lane_fixture','competing_lane_fixture'];
+  const {store}=fixture(t,ids,{capacity:8,limits:{leaseMs:3600000,laneCapacity:1}});
+  const claim=take(store);
+  const batch=await store.claimBatch({...options,next:1,available:1,acquisitionId:'lane-race'},async(...args)=>{
+    await Promise.resolve();
+    assert.ok(claim(ids[1],'competing-lane','queued').claim_id);
+    return claim(...args);
+  });
+  assert.deepEqual(batch.claims,[]);
+  assert.equal(batch.acquisition_receipt.slots[0].reason,'capacity_unavailable');
+  assert.equal(store.get(ids[0]).status,'queued');
+});
+
+test('status counts each system hand-back once by worker and reporting window',t=>{
+  const {store,advance}=fixture(t,['returned_count_fixture']);
+  advance(26*3_600_000);
+  const now=store.nowMs(), id='returned_count_fixture';
+  const record=store.db.prepare(`INSERT INTO lifecycle_events(request_id,type,at,actor,source,reason,worker)
+    VALUES(?,?,?,?,?,?,?)`);
+  const mark=(ago,name=worker,type='abandoned',reason='unworked: no evidence',actor='system',source='live')=>
+    record.run(id,type,new Date(now-ago).toISOString(),actor,source,reason,name);
+  mark(0); mark(3_600_000); mark(23*3_600_000); mark(24*3_600_000+1);
+  mark(0,worker,'detach'); mark(0,worker,'abandoned','silent: no progress');
+  mark(0,worker,'abandoned','worker_released'); mark(0,worker,'abandoned','unworked: owner note','owner');
+  mark(0,worker,'abandoned','unworked: backfilled','system','backfill'); mark(-1);
+  mark(0,'other-worker');
+  const status=store.status();
+  assert.deepEqual(status.by_worker[worker].unworked_handbacks,{last_hour:2,last_24h:3});
+  assert.deepEqual(status.by_worker['other-worker'].unworked_handbacks,{last_hour:1,last_24h:1});
+  assert.match(formatStatusSummary(status,{home:'/fixture',now}),/Worker dot: .*hand-backs without work: 2 in 1 h, 3 in 24 h/);
+});
+
 test('batch unstarted cap is transactional and a duplicate cannot consume another slot',async t=>{
   const ids=['capped_first_fixture','capped_second_fixture','capped_third_fixture'];
   // A partial limits object replaces the defaults, so give the lease the default hour explicitly.
@@ -99,8 +152,10 @@ test('batch unstarted cap is transactional and a duplicate cannot consume anothe
 test('an empty batch replays its original zero-grant receipt with capacity now available',async t=>{
   const {store,open}=fixture(t,['batch_zero_fixture']);
   const empty=await store.claimBatch({...options,available:0},impossible);
+  // With live W1 a receipt also names the route width it was planned under (row r091-v3-w1-route-width); without W1 it has no such field.
   assert.deepEqual(empty,{claims:[],retry:false,acquisition_receipt:{
     acquisition_id:options.acquisitionId,slots:[noGrant(0,'capacity_unavailable'),noGrant(1,'capacity_unavailable')],
+    ...(w1Live()?{route_width:{source:'fixture',width:8}}:{}),
   }});
   const reopened=open();
   assert.deepEqual(await reopened.claimBatch(options,impossible),{...empty,retry:true});
@@ -250,6 +305,7 @@ test('claims opened with one read and then left go back to the queue, and the ne
     assert.equal(store.claimExpiries(id),0,'a hand-back is not a lease or silence expiry');
     assert.equal(store.recordSuccessfulClaimWork(id,held[id].claim_id,subject,worker),false,'the old grant is fenced');
   }
+  assert.deepEqual(store.status().by_worker[worker].unworked_handbacks,{last_hour:3,last_24h:3});
   // With only the working claim held, the worker may take the next job.
   assert.ok(claim(next,'next-after','queued').claim_id);
 });
@@ -501,7 +557,8 @@ test('OrdinaryBatchScansPastFilteredHeadAndStopsAtRequestedReadyCount',async t=>
   seen.length=0;
   const result=await store.claimBatch({...options,acquisitionId:'ready-scan-bounded'},take(store));
   assert.deepEqual(result.claims.map(grant=>grant.request_id),good.slice(0,2));
-  assert.deepEqual(seen,[...hidden,...good.slice(0,2)],'do not evaluate an untouched tail after filling the original plan');
+  // Fair claim order re-checks a row it is about to offer, so a row can be seen twice; none past the original plan is ever seen.
+  assert.deepEqual([...new Set(seen)],[...hidden,...good.slice(0,2)],'do not evaluate an untouched tail after filling the original plan');
   assert.equal(store.get(good[2]).status,'queued');
 });
 
@@ -541,8 +598,68 @@ test('StreamingBatchPreviewKeepsApprovedReservationPriorityAndWorkerScope',t=>{
   calls.length=0;
   const ready=store.ordinaryBatchReady(worker,2);
   assert.deepEqual(ready.map(row=>row.request_id),[reserved,normal]);
-  assert.deepEqual(calls,[[reserved,worker],[normal,worker]]);
+  // Fair claim order re-checks each row it offers, so a row can be seen twice; the order of first sight is the scan order.
+  assert.deepEqual([...new Map(calls.map(call=>[call.join('|'),call])).values()],[[reserved,worker],[normal,worker]]);
   assert.equal(store.batchClaimRoom(subject,worker,6,6).reservedId,reserved);
+});
+
+test('a late queued reservation takes the first bounded batch slot and only its own credit',async t=>{
+  const routeWidthEnforced=process.env.DALAN_W1_LIVE==='1';
+  for(const [width,busy] of [[1,true],[1,false],[2,false]]) {
+    await t.test(`route width ${width}, ${busy?'only reserved credit':'one ordinary lane'}`,async t=>{
+      const running='batch_reservation_running',older='batch_reservation_older',reserved='batch_reservation_late';
+      const {store,advance}=fixture(t,busy?[running]:[],{capacity:2,limits:{leaseMs:3600000,laneCapacity:2},
+        w1QualifiedReservationWidth:width});
+      const put=request_id=>store.submit({
+        schema_version:1,request_id,brief:'Ordinary reservation fixture.',inputs:[],
+        expected_output:'Result',execution_scope:'read-only',
+      },{mode:'none'},null,'owner');
+      if(busy)assert.ok(take(store)(running,'existing-lane','queued').claim_id);
+      advance(1000); put(older);
+      advance(1000); put(reserved);
+      assert.deepEqual(store.ordinaryBatchReady(worker,1).map(x=>x.request_id),[older]);
+      // Only the issuance of the live reservation is simulated; listing, plan,
+      // per-grant admission and durable accounting are the real Store methods.
+      const state=store.db.prepare('SELECT status FROM assignments WHERE request_id=?');
+      store.admissionReservation=name=>name===worker&&state.get(reserved).status==='queued'?{request_id:reserved}:null;
+      const room=store.batchClaimRoom(subject,worker,2,2);
+      const offered=busy?1:2;
+      const prepared=[];
+      const result=await store.claimBatch({...options,available:offered,acquisitionId:'late-reservation'},(id,key,mode)=>{
+        prepared.push(id);
+        return take(store)(id,key,mode);
+      });
+      const ordinary=!busy&&(!routeWidthEnforced||width===2);
+      const ids=ordinary?[reserved,older]:[reserved];
+      assert.deepEqual(prepared,ids);
+      assert.deepEqual(result.claims.map(x=>x.request_id),ids);
+      assert.equal(room.free_lanes,busy?0:1);
+      assert.equal(room.reservedId,reserved);
+      assert.equal(room.available,offered);
+      assert.equal(store.get(older).status,ordinary?'claimed':'queued');
+      if(!ordinary)assert.deepEqual(result.acquisition_receipt.slots[1],noGrant(1,routeWidthEnforced?'reservation_width':'capacity_unavailable'));
+      assert.equal(store.freeLanes(subject,worker),busy||ordinary?0:1);
+    });
+  }
+});
+
+test('a filtered reservation never lends its held lane to an ordinary batch candidate',async t=>{
+  const running='batch_filtered_reservation_running',older='batch_filtered_reservation_older',reserved='batch_filtered_reservation_late';
+  const {store}=fixture(t,[running,older,reserved],{capacity:2,limits:{leaseMs:3600000,laneCapacity:2},
+    repositoryOfferReady:payload=>payload.request_id!==reserved});
+  assert.ok(take(store)(running,'existing-filtered-lane','queued').claim_id);
+  store.admissionReservation=name=>name===worker?{request_id:reserved}:null;
+  assert.equal(store.ordinaryBatchReady(worker,1)[0].request_id,older);
+  const room=store.batchClaimRoom(subject,worker,2,2);
+  assert.equal(room.free_lanes,0);
+  assert.equal(room.reservedId,null);
+  assert.equal(room.available,0);
+  // A stale positive caller-side offer must still not spend the held lane.
+  const result=await store.claimBatch({...options,next:1,available:1,acquisitionId:'filtered-reservation'},impossible);
+  assert.deepEqual(result.claims,[]);
+  assert.deepEqual(result.acquisition_receipt.slots,[noGrant(0,'capacity_unavailable',older)]);
+  assert.equal(store.get(older).status,'queued');
+  assert.equal(store.get(reserved).status,'queued');
 });
 
 function freshPrepFixture(t,ids,limits={}) {
@@ -733,7 +850,9 @@ test('RevokedBatchConnectionDoesNotOpenAnotherPreparation',async t=>{
   live=true;
   const replay=await store.claimBatch(batch,grant);
   assert.deepEqual(replay.claims.map(g=>g.claim_id),[issued.claim_id]);
-  assert.deepEqual(replay.acquisition_receipt.slots[1],noGrant(1,'interrupted',ids[1]));
+  // A connection revoked mid-batch: with live W1 the planned route reservation names the refusal of every slot still pending
+  // (row r091-v3-w1-route-width, also asserted in scripts/w1-route-reservation.test.mjs); without W1 the slot is only interrupted.
+  assert.deepEqual(replay.acquisition_receipt.slots[1],noGrant(1,w1Live()?'connection_not_live':'interrupted',ids[1]));
 });
 
 test('PausedBatchDoesNotPrepareLaterFreshSlotsButReplaysHeldReceipt',async t=>{

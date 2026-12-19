@@ -8,6 +8,7 @@ import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import * as W from '../src/w2-effects.mjs';
+import {bindOwnerAttention} from '../src/owner-attention.mjs';
 
 const T0=Date.UTC(2034,0,1,12,0,0), MIN=60000;
 const digest=text=>createHash('sha256').update(text).digest('hex');
@@ -40,14 +41,17 @@ test('W2a-27: an occurrence that has an effect row cannot be reserved through an
 });
 
 test('W2a-27: a definite pre-accept refusal lets an alert, never a continuation, take the owner\'s new route', t => {
-  const {effects,reserve,tx}=ledger(t);
-  for(const route of ['a1','a2']) effects.bind({owner:'o',kind:'attention',route,enabled:true,maxUnitCost:0});
-  const alert=over=>tx(()=>effects.reserve({owner:'o',requestId:'',eventId:'cond-1',kind:'attention',route:'a1',caller:'receiver',bodyDigest:digest('b'),cost:0,...over}));
+  const {db,effects,reserve,tx}=ledger(t);
+  bindOwnerAttention(db,effects,'a1','o');
+  effects.bind({owner:'o',kind:'attention',route:'t3:a2',enabled:true,maxUnitCost:0});
+  const alert=over=>tx(()=>effects.reserve({owner:'o',requestId:'',eventId:'cond-1',kind:'attention',route:'t3:a1',caller:'receiver',bodyDigest:digest('b'),cost:0,...over}));
   const a=alert(); assert.equal(a.state,'reserved');
   effects.markSending(a.effectKey);
-  assert.equal(alert({route:'a2',revision:1}).reason,'occurrence_route_switch_refused','a sending alert never switches');
+  assert.equal(alert({route:'t3:a2',revision:1}).reason,'occurrence_route_switch_refused','a sending alert never switches');
   effects.transition(a.effectKey,'sending','rejected_before_accept','not_accepted');
-  assert.equal(alert({route:'a2',revision:1}).state,'reserved');
+  assert.equal(alert({route:'t3:a2',revision:1}).reason,'occurrence_route_switch_refused','enabled is not separately selected');
+  bindOwnerAttention(db,effects,'a2','o');
+  assert.equal(alert({route:'t3:a2',revision:1}).state,'reserved');
   const c=reserve({job:5}); effects.markSending(c.effectKey); effects.transition(c.effectKey,'sending','rejected_before_accept','x');
   assert.equal(reserve({job:5,route:'r2',revision:1}).reason,'occurrence_route_switch_refused');
 });

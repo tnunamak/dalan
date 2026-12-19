@@ -1,3 +1,4 @@
+import {fixtureMaterialize} from './lib/w4-publication-fixture.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -6,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { materialize } from '../src/patch-apply.mjs';
+import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { loadStewardPolicy, validateStewardPolicy } from '../src/steward-policy.mjs';
 import { acquirePassLock, openRecord, readLastPass } from '../src/steward-record.mjs';
 import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
@@ -93,7 +95,7 @@ const policyOf = repos => ({ ...validateStewardPolicy({ schema_version: 1, publi
 const repoEntry = (extra = {}) => ({ clone: '/work/widget', publish: true, ...extra });
 const repair = (extra = {}) => ({ worker: 'builder', execution: 'host', max_fix_attempts: 2, ...extra });
 const finishedJob = (id, { repo = REPO, at = '2026-12-10T00:00:00.000Z', scope = 'implementation', base = sha('base') } = {}) => ({
-  request_id: id, status: 'finished', assignment: { inputs: [{ github_repo: repo, base_sha: base }], execution_scope: scope },
+  request_id: id, status: 'finished', target_worker:'builder', execution:'host', assignment: { inputs: [{ github_repo: repo, base_sha: base }], execution_scope: scope, scope_paths:['src/widget.js'] },
   report: { outcome: 'completed', created_at: at, workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: `art_${id}`, size: 10, sha256: 'f'.repeat(64) } } } });
 const check = (name, state = 'failed', workflow = null) => ({ name, workflow, state, detailsUrl: null, jobId: '1' });
 const pull = (id, headSha, extra = {}) => ({ number: 1, head: `dalan/${id}`, headSha, base: 'main', state: 'open', merged: false, mergeable: 'mergeable', url: `https://github.com/${REPO}/pull/${extra.number ?? 1}`, checks: [], ...extra });
@@ -156,7 +158,7 @@ test('a finished patch is published once and never twice', async () => {
   const w = world({ repos: { [REPO]: repoEntry() } });
   w.addJob(finishedJob('job-alpha-1'));
   const first = await w.pass();
-  assert.deepEqual(w.calls.materialize, [{ id: 'job-alpha-1', clone: '/work/widget', prBase: null }]);
+  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-alpha-1', clone: '/work/widget', prBase: null }]);
   assert.equal(first.counts.published, 1);
   assert.match(first.actions[0].result, /published https:\/\/github.com\/acme\/widget\/pull\/1/);
   assert.ok(w.record.isPushed(REPO, 1, sha('head-job-alpha-1')));
@@ -188,7 +190,7 @@ test('pr_base reaches publication, and exclude patterns hold a job back without 
   w.addJob(finishedJob('exact-id-1'));
   w.addJob(finishedJob('job-keep-1'));
   const pass = await w.pass();
-  assert.deepEqual(w.calls.materialize, [{ id: 'job-keep-1', clone: '/work/widget', prBase: 'ship' }]);
+  assert.deepEqual(w.calls.materialize.map(({recordPrepared,...rest})=>rest), [{ id: 'job-keep-1', clone: '/work/widget', prBase: 'ship' }]);
   assert.deepEqual(pass.actions.filter(item => item.result === 'excluded').map(item => item.object).sort(), ['draft-notes-7', 'exact-id-1']);
   assert.equal(w.record.get('publish:draft-notes-7'), null);
   assert.equal(w.record.get('excluded:draft-notes-7').action, 'excluded');
@@ -553,7 +555,7 @@ test('a failing pull request gets one fix job per head, and a retry resends the 
   assert.equal(sent.request_id, jobId('fix', head));
   assert.deepEqual(sent.inputs, [{ github_repo: REPO, base_sha: head }]);
   assert.equal(sent.execution_scope, 'implementation');
-  assert.deepEqual(sent.scope_paths, ['.']);
+  assert.deepEqual(sent.scope_paths, ['src/widget.js']);
   assert.match(sent.brief, /expected 1 to equal 2/);
   assert.deepEqual([w.calls.submit[1].worker, w.calls.submit[1].execution], ['builder', 'host']);
   assert.equal(ok.counts.fix_submitted, 1);
@@ -1040,20 +1042,29 @@ test('request IDs are unique per repository and always fit the limit, and a job 
   assert.ok(long.endsWith(`-123456789-${head.slice(0, 12)}`));
   // Two repositories with the same pull request number and head each get their own job.
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }), 'other/widget': repoEntry({ repair: repair() }) } });
-  w.owned.add('job-shared-1');
-  for (const repo of [REPO, 'other/widget']) {
-    w.record.addPushed(repo, 1, head);
-    w.pulls.set(repo, [pull('job-shared-1', head, { checks: [check('unit')] })]);
+  const other='other/widget';
+  const historical=(id,repo)=>finishedJob(id,{repo,at:'2026-11-30T00:00:00.000Z'});
+  const failed=(repo,id)=>pull(id,head,{url:`https://github.com/${repo}/pull/1`,checks:[check('unit')]});
+  w.addJob(historical('job-shared-1',REPO));
+  for (const repo of [REPO,other]) {
+    w.record.addPushed(repo,1,head);
+    w.pulls.set(repo,[failed(repo,'job-shared-1')]);
   }
+  // Same head and PR number do not bridge repository authority.
+  const held=await w.pass();
+  assert.equal(w.calls.submit.length,1);
+  assert.ok(held.actions.some(item=>item.object===other+'#1'&&item.result.includes('repair_authority_changed')));
+  w.addJob(historical('job-other-1',other));
+  w.pulls.set(other,[failed(other,'job-other-1')]);
   await w.pass();
   const ids = w.calls.submit.map(call => JSON.parse(call.payload).request_id);
   assert.deepEqual(ids.sort(), [jobId('fix', head, 1, REPO), jobId('fix', head, 1, 'other/widget')].sort());
   // Repositories whose slugs are the same, with the same pull request number and head, each get their own job too.
   const twins = world({ repos: { 'a-b/c': repoEntry({ repair: repair() }), 'a/b-c': repoEntry({ repair: repair() }) } });
-  twins.owned.add('job-twins-1');
-  for (const repo of ['a-b/c', 'a/b-c']) {
-    twins.record.addPushed(repo, 1, head);
-    twins.pulls.set(repo, [pull('job-twins-1', head, { checks: [check('unit')] })]);
+  for (const [repo,id] of [['a-b/c','job-twins-1'],['a/b-c','job-twins-2']]) {
+    twins.addJob(historical(id,repo));
+    twins.record.addPushed(repo,1,head);
+    twins.pulls.set(repo,[failed(repo,id)]);
   }
   const twinPass = await twins.pass();
   assert.deepEqual(twinPass.errors, []);
@@ -1061,9 +1072,9 @@ test('request IDs are unique per repository and always fit the limit, and a job 
   // A job whose repository name is too long to fit whole is still found from its key alone.
   const LONG = `${'o'.repeat(39)}/${'r'.repeat(100)}`;
   const v = world({ repos: { [LONG]: repoEntry({ repair: repair() }) } });
-  v.owned.add('job-long-name');
-  v.record.addPushed(LONG, 1, head);
-  v.pulls.set(LONG, [pull('job-long-name', head, { checks: [check('unit')] })]);
+  v.addJob(historical('job-long-name',LONG));
+  v.record.addPushed(LONG,1,head);
+  v.pulls.set(LONG,[failed(LONG,'job-long-name')]);
   await v.pass();
   const sent = JSON.parse(v.calls.submit[0].payload).request_id;
   assert.equal(sent.length, 128);
@@ -1214,7 +1225,7 @@ test('a preview, a check and a status cannot write to the record', async () => {
 
 // ---------------------------------------------------------------- GitHub helpers on a stand-in gh
 
-const publisherOf = principal => ({ attestation: { principal } });
+const verifiedPublisherLogin = principal => principal;
 function fakeGh(replies) {
   const dir = scratch('gh'), trace = path.join(dir, 'trace.log'), file = path.join(dir, 'gh');
   fs.writeFileSync(file, `#!${process.execPath}
@@ -1244,7 +1255,7 @@ test('every open pull request is listed, then the recently closed and merged one
     { match: ['merged'], stdout: [row(501, 'MERGED')] },
   ]);
   const { listDalanPulls } = await import('../src/steward-github.mjs');
-  const pulls = await gh.use(() => listDalanPulls(REPO, publisherOf('acme')));
+  const pulls = await gh.use(() => listDalanPulls(REPO, verifiedPublisherLogin('acme')));
   assert.equal(pulls.length, 452, 'older open pull requests are not dropped; a number seen twice counts once');
   assert.deepEqual(pulls.filter(item => item.number > 450).map(item => [item.number, item.state, item.merged]), [[500, 'closed', false], [501, 'merged', true]]);
   assert.equal(pulls.find(item => item.number === 1).state, 'open');
@@ -1261,11 +1272,11 @@ test('pull requests on the old name and on a content-addressed name are both fou
   // A fork or another author can reuse a visible Dalan branch name: only same-repository publisher pull requests are listed.
   const gh = fakeGh([{ match: ['api', 'user'], stdout: 'owner-ambient\n' }, { match: ['open'], stdout: [row(1, 'dalan/job-legacy-1'), row(2, V1), row(3, 'dalan/v1/short'), row(4, 'dalan/v1/' + 'C3'.repeat(20)), row(5, 'feature/x'), row(6, V1, { isCrossRepository: true, headRepositoryOwner: { login: 'mallory' }, author: { login: 'mallory' } }), row(7, V1, { author: { login: 'mallory' } }), row(8, V1, { headRepositoryOwner: { login: 'mallory' } })] }, { match: ['closed'], stdout: [] }, { match: ['merged'], stdout: [] }]);
   const { listDalanPulls } = await import('../src/steward-github.mjs');
-  assert.deepEqual((await gh.use(() => listDalanPulls(REPO, publisherOf('acme')))).map(item => item.number).sort(), [1, 2]);
-  // R-125: the pull requests are the publisher login's, not the ambient gh login's; the login is the attestation's principal, case aside.
-  assert.deepEqual((await gh.use(() => listDalanPulls(REPO, publisherOf('ACME')))).map(item => item.number).sort(), [1, 2]);
-  assert.deepEqual(await gh.use(() => listDalanPulls(REPO, publisherOf('owner-ambient'))), [], 'the owner login opened none of them');
-  assert.deepEqual(await gh.use(() => listDalanPulls(REPO, null)), [], 'no publisher credential, no Dalan pull requests');
+  assert.deepEqual((await gh.use(() => listDalanPulls(REPO, verifiedPublisherLogin('acme')))).map(item => item.number).sort(), [1, 2]);
+  // R-125: the pull requests are the publisher login's, not the ambient gh login's; only the independently verified login is supplied, case aside.
+  assert.deepEqual((await gh.use(() => listDalanPulls(REPO, verifiedPublisherLogin('ACME')))).map(item => item.number).sort(), [1, 2]);
+  assert.deepEqual(await gh.use(() => listDalanPulls(REPO, verifiedPublisherLogin('owner-ambient'))), [], 'the owner login opened none of them');
+  assert.deepEqual(await gh.use(() => listDalanPulls(REPO, null)), [], 'no independently verified login, no Dalan pull requests');
   assert.equal(gh.calls().filter(args => args[0] === 'api').length, 0, 'the ambient login is not even read');
 
   // A content-addressed branch belongs to the job the steward published it for.
@@ -1289,9 +1300,21 @@ test('pull requests on the old name and on a content-addressed name are both fou
   u.pulls.set(REPO, [{ ...pull('x', sha('u'), { checks: [check('unit')] }), head: V1_UNKNOWN }]);
   assert.deepEqual((await u.pass()).actions, []);
   assert.deepEqual(u.calls.submit, []);
-  u.owned.add('job-known-1'); u.record.addPushed(REPO, 1, sha('u'));
+  const historical = finishedJob('job-known-1', { at: '2026-11-30T00:00:00.000Z' });
+  const withoutScope = structuredClone(historical);
+  delete withoutScope.assignment.scope_paths;
+  u.addJob(withoutScope);
+  u.record.addPushed(REPO, 1, sha('u'));
   u.ops.requestIdForBranch = (branch, repo) => (branch === V1_UNKNOWN && repo === REPO ? 'job-known-1' : null);
+  const unproven = await u.pass();
+  assert.ok(unproven.actions.some(item => item.result.includes('repair_authority_changed')));
+  assert.deepEqual(u.calls.submit, []);
+  // Branch attribution is not a write grant. The original same-owner result supplies it separately.
+  u.addJob(historical);
   assert.equal((await u.pass()).counts.fix_submitted, 1);
+  assert.deepEqual(JSON.parse(u.calls.submit[0].payload).scope_paths, historical.assignment.scope_paths);
+  assert.equal(u.calls.submit[0].worker, historical.target_worker);
+  assert.equal(u.calls.submit[0].execution, historical.execution);
 
   // A legacy name still names its job on its own.
   const l = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
@@ -1374,6 +1397,25 @@ test('a branch published without a pull request is decided by the branch: applie
   assert.deepEqual(dry.calls.decide, []);
 });
 
+// Only this disposable adapter translates the already validated fixture HTTPS URL.
+// No connection to GitHub, host credentials or installed helper leaves these tests.
+function localPreview(bare,clone) {
+  const repo='example/fixture',url='https://github.com/example/fixture.git';
+  const deps={run:(cwd,args,{env,input,encoding='utf8'})=>{
+    if(args[0]==='config'&&args.includes('--get-all'))return {status:0,stdout:url+'\0'};
+    if(args.includes('ls-remote')||args.includes('fetch')){
+      assert.notEqual(cwd,clone,'transport never enters the owner clone');
+      assert.ok(args.includes(url));
+      args=['-c','protocol.file.allow=always',...args.map(arg=>arg===url?bare:arg)];
+    }
+    return spawnSync('git',['-C',cwd,...args],{env,input,encoding});
+  }};
+  return {
+    tip:base=>baseTipOrNull({clone,repo,remote:'origin',base},deps),
+    changes:(baseTip,selector)=>changesOnBase({clone,repo,remote:'origin',base:'main',baseTip,...selector},deps),
+  };
+}
+
 test('deciding a branch with no pull request only reads the remote', () => {
   const { bare, clone } = repoFixture('branchdecide');
   const other = scratch('branchdecide-other');
@@ -1387,14 +1429,14 @@ test('deciding a branch with no pull request only reads the remote', () => {
   const pushes = path.join(scratch('watch2'), 'pushes.log');
   watchedRemote(bare, pushes);
   const refsBefore = git(bare, 'for-each-ref');
-  const baseTip = () => baseTipOrNull({ clone, remote: 'origin', base: 'main' });
-  const ask = () => changesOnBase({ clone, remote: 'origin', baseTip: baseTip(), branch, headSha: head });
+  const preview=localPreview(bare,clone),baseTip=()=>preview.tip('main');
+  const ask = () => preview.changes(baseTip(),{branch,headSha:head});
   assert.equal(ask(), false, 'the base does not hold the branch yet');
   fs.writeFileSync(path.join(clone, 'b.txt'), 'new file\n');
   git(clone, 'add', '-A'); git(clone, 'commit', '-qm', 'squashed'); git(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
   const afterPush = git(bare, 'for-each-ref'); fs.rmSync(pushes, { force: true });
   assert.equal(ask(), true, 'a squash of the same changes counts');
-  assert.equal(changesOnBase({ clone, remote: 'origin', baseTip: baseTip(), branch: 'main', headSha: head }), null, 'a name that is not a dalan branch is not read');
+  assert.equal(preview.changes(baseTip(),{branch:'main',headSha:head}), null, 'a name that is not a dalan branch is not read');
   assert.equal(fs.existsSync(pushes), false, 'the remote received no push');
   assert.equal(git(bare, 'for-each-ref'), afterPush);
   assert.notEqual(refsBefore, afterPush);
@@ -1570,7 +1612,8 @@ test('a closed pull request counts as landed only when merging it into the base 
   git(other, 'commit', '-qam', 'more work');
   const head = git(other, 'rev-parse', 'HEAD');
   git(other, 'push', '-q', 'origin', 'HEAD:refs/pull/7/head');
-  const ask = () => changesOnBase({ clone, remote: 'origin', baseTip: baseTipOrNull({ clone, remote: 'origin', base: 'main' }), number: 7, headSha: head });
+  const preview=localPreview(bare,clone);
+  const ask=()=>preview.changes(preview.tip('main'),{number:7,headSha:head});
   assert.equal(ask(), false, 'the base does not hold the work yet');
   // The same changes land on main as one squashed commit made elsewhere, after other work.
   fs.writeFileSync(path.join(clone, 'c.txt'), 'unrelated\n');
@@ -1586,10 +1629,73 @@ test('a closed pull request counts as landed only when merging it into the base 
   git(clone, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
   assert.equal(ask(), false);
   // A head that cannot be fetched, or a bad input: git cannot tell.
-  const tip = baseTipOrNull({ clone, remote: 'origin', base: 'main' });
-  assert.equal(changesOnBase({ clone, remote: 'origin', baseTip: tip, number: 8, headSha: 'f'.repeat(40) }), null);
-  assert.equal(changesOnBase({ clone, remote: 'origin', baseTip: tip, number: 7, headSha: 'nope' }), null);
-  assert.equal(baseTipOrNull({ clone, remote: 'origin', base: 'gone' }), null);
+  const tip=preview.tip('main');
+  assert.equal(preview.changes(tip,{number:8,headSha:'f'.repeat(40)}), null);
+  assert.equal(preview.changes(tip,{number:7,headSha:'nope'}), null);
+  assert.equal(preview.tip('gone'), null);
+});
+
+test('Steward preview leaves the owner Git database byte-for-byte unchanged', async t => {
+  const snapshot = dir => {
+    return fs.readdirSync(dir,{recursive:true}).sort().map(name=>{
+      const file=path.join(dir,name),st=fs.lstatSync(file);
+      return [name,st.mode,st.mtimeMs,st.isDirectory()?'directory':st.isSymbolicLink()?fs.readlinkSync(file):
+        createHash('sha256').update(fs.readFileSync(file)).digest('hex')];
+    });
+  };
+  function prepared() {
+    const {bare,clone} = repoFixture('readonly-preview');
+    const other = scratch('readonly-preview-other');
+    const cloned=spawnSync('git', ['clone','-q',bare,other], {encoding:'utf8'});
+    assert.equal(cloned.status,0,cloned.stderr);
+    git(other,'config','user.name','Fixture');
+    git(other,'config','user.email','fixture@example.test');
+    const original=git(other,'rev-parse','HEAD');
+    fs.writeFileSync(path.join(other,'base-only.txt'),'change on main\n');
+    git(other,'add','-A');git(other,'commit','-qm','ahead of the owner');
+    const base=git(other,'rev-parse','HEAD');
+    git(other,'push','-q','origin','HEAD:refs/heads/main');
+    git(other,'checkout','-qb','reviewed',original);
+    fs.writeFileSync(path.join(other,'head-only.txt'),'independent reviewed change\n');
+    git(other,'add','-A');git(other,'commit','-qm','reviewed');
+    const head=git(other,'rev-parse','HEAD');
+    git(other,'push','-q','origin','HEAD:refs/pull/17/head');
+    fs.symlinkSync('a.txt',path.join(clone,'owner-link'));
+    return {clone,bare,base,head,preview:localPreview(bare,clone)};
+  }
+  await t.test('lookup of a base not in the owner repo does not import objects',()=>{
+    const {clone,base,preview}=prepared(), before=snapshot(clone);
+    assert.equal(preview.tip('main'),base);
+    assert.deepEqual(snapshot(clone),before);
+  });
+  const oldTmp=process.env.TMPDIR, cache=scratch('readonly-preview-temp');
+  process.env.TMPDIR=cache;
+  t.after(()=>{if(oldTmp===undefined)delete process.env.TMPDIR;else process.env.TMPDIR=oldTmp;});
+  await t.test('both exact commits can be fetched privately when absent from the owner repo',()=>{
+    const {clone,base,head,preview}=prepared(), before=snapshot(clone);
+    assert.equal(preview.changes(base,{number:17,headSha:head}),false);
+    assert.deepEqual(snapshot(clone),before);
+    assert.deepEqual(fs.readdirSync(cache),[],'the combined fetch leaves no temporary evidence store');
+  });
+  await t.test('linked owner worktree and common Git database are read-only',()=>{
+    const {clone,bare,base,head}=prepared();
+    const linked=path.join(scratch('readonly-preview-linked'),'work');
+    git(clone,'worktree','add','-q','--detach',linked);
+    const before=[snapshot(clone),snapshot(linked)];
+    assert.equal(localPreview(bare,linked).changes(base,{number:17,headSha:head}),false);
+    assert.deepEqual([snapshot(clone),snapshot(linked)],before);
+    assert.deepEqual(fs.readdirSync(cache),[]);
+  });
+  for(const hasHead of [false,true]) await t.test(hasHead?'merge computation leaves no new owner tree':'fetching missing head stays private',()=>{
+    const {clone,base,head,preview}=prepared();
+    git(clone,'fetch','-q','--no-write-fetch-head','origin','main');
+    if(hasHead)git(clone,'fetch','-q','--no-write-fetch-head','origin','refs/pull/17/head');
+    const before=snapshot(clone);
+    assert.equal(preview.changes(base,{number:17,headSha:head}),false);
+    assert.equal(preview.changes(base,{number:18,headSha:'f'.repeat(40)}),null);
+    assert.deepEqual(snapshot(clone),before);
+    assert.deepEqual(fs.readdirSync(cache),[],'every temporary evidence store is removed');
+  });
 });
 
 // ---------------------------------------------------------------- materialize into a named base branch
@@ -1607,9 +1713,13 @@ function materializeFixture({ mainHasShip = false } = {}) {
   git(clone, 'checkout', '-q', 'main');
   const url = `https://github.com/${REPO}.git`;
   git(clone, 'remote', 'set-url', 'origin', url);
+  let candidateTree;
   const patchAtShip = (() => {
     git(clone, 'checkout', '-q', '--detach', shipBase);
     const patch = patchOf(clone, () => fs.writeFileSync(path.join(clone, 'new.txt'), 'hello\n'));
+    fs.writeFileSync(path.join(clone,'new.txt'),'hello\n');
+    git(clone,'add','new.txt');candidateTree=git(clone,'write-tree');
+    git(clone,'reset','-q','--hard',shipBase);
     git(clone, 'checkout', '-q', 'main');
     return patch;
   })();
@@ -1622,11 +1732,16 @@ function materializeFixture({ mainHasShip = false } = {}) {
     const flag=name=>require('node:fs').existsSync(__dirname+'/'+name);
     if(flag('fail-update-ref')&&args.includes('update-ref')) process.exit(1);
     if(flag('fail-base-fetch')&&args.some(a=>a.startsWith('+refs/heads/'))) process.exit(1);
-    process.exit(spawnSync('git',mapped,{stdio:'inherit'}).status??1);`);
+    process.exit(spawnSync('git',mapped,{stdio:'inherit',env:{...process.env,...(network&&mapped.includes(${JSON.stringify(bare)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}}).status??1);`);
   executable(path.join(dir, 'gh'), `
     const fs=require('node:fs'),{execFileSync}=require('node:child_process'); const args=process.argv.slice(2);${ghTargetStub('args')}
-    if(args[0]==='auth') process.exit(0);
+    if(args[0]==='auth'){ console.log('Logged in to github.com account fixture'); process.exit(0); }
     else if(args[0]==='repo'&&args[1]==='view') console.log('main');
+    else if(args[0]==='pr'&&args[1]==='list'){
+      // Honest lookup: the pull requests this fake created for the asked head, none otherwise.
+      const asked=args[args.indexOf('--head')+1];
+      let made=[]; try{ made=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').filter(Boolean).map(l=>JSON.parse(l)); }catch{}
+      for(const c of made) if(c[c.indexOf('--head')+1]===asked) console.log('https://github.com/${REPO}/pull/5'); }
     else if(args[0]==='pr'&&args[1]==='create'){ fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
       fs.writeFileSync(${JSON.stringify(head)},JSON.stringify({head:args[args.indexOf('--head')+1],base:args[args.indexOf('--base')+1]}));
       console.log('https://github.com/${REPO}/pull/5'); }
@@ -1640,13 +1755,13 @@ function materializeFixture({ mainHasShip = false } = {}) {
   const job = (id, base, patch) => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: { relationship_id: 'rel_1', ended: false, publish_grant: [`repo:${REPO}`] },
     assignment: { title: 'Add new file', inputs: [{ github_repo: REPO, base_sha: base }], execution_scope: 'implementation', scope_paths: ['.'] },
     report: { outcome: 'completed', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt-1', delegated_result: { requirements:{publication:'draft'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, summary: 'Added a file.',
-      workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: 'art_fixture1', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
+      workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: 'art_fixture1', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } },{tree:candidateTree});
   const publish = async (id, base, prBase, extra = {}) => {
     const previous = { git: process.env.DALAN_GIT, gh: process.env.DALAN_GH };
     process.env.DALAN_GIT = path.join(dir, 'git'); process.env.DALAN_GH = path.join(dir, 'gh');
     try {
       const got = job(id, base, patchAtShip);
-      return await materialize({ id, got, grantFile, dir: clone, standingOnly: true, prBase, ledger: testLedger(), ...extra, recheck: async () => structuredClone(got), download: async () => patchAtShip });
+      return await fixtureMaterialize({ id, got, grantFile, dir: clone, standingOnly: true, prBase, ledger: testLedger(), ...extra, recheck: async () => structuredClone(got), download: async () => patchAtShip },patchAtShip,{objectSource:bare});
     } finally {
       for (const [name, value] of [['DALAN_GIT', previous.git], ['DALAN_GH', previous.gh]]) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
     }
@@ -1764,7 +1879,8 @@ test('adopt makes a pull request published by hand the steward\'s to repair, and
   const dataDir = path.join(home, '.local/share/dot-bridge/steward');
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const handHead = sha('published by hand before the steward existed');
-  w.owned.add('job-hand-1');
+  // This older owned result holds the original repair authority, but predates auto-publication.
+  const historical = w.addJob(finishedJob('job-hand-1', { at: '2026-11-30T00:00:00.000Z' }));
   w.pulls.set(REPO, [pull('job-hand-1', handHead, { checks: [check('unit')] })]);
   const deps = { home, root: home, receipts: path.join(home, 'receipts') };
   const seams = { ops: w.ops };
@@ -1803,10 +1919,25 @@ test('adopt makes a pull request published by hand the steward\'s to repair, and
   assert.equal(rows.find(row => row.key === `human_owned:${REPO}#1`), undefined);
   const plain = await stewardCommand(['adopt', `${REPO}#1`], deps, seams);
   assert.match(plain.result, /adopted acme\/widget#1: its head [a-f0-9]{7} now counts as Dalan's/);
-  // The next pass repairs it like any other, and a person's later push still ends the steward's work.
+  // Adoption establishes branch ownership, not a write grant. Unscoped historical work still refuses.
+  w.addJob({ ...historical, assignment: { ...historical.assignment, scope_paths: ['.'] } });
+  const unproven = await stewardCommand(['tick', '--json'], deps, seams);
+  assert.ok(unproven.result.actions.some(item => item.result.includes('repair_authority_changed')));
+  assert.deepEqual(w.calls.submit, []);
+  w.addJob(historical);
+  // With original authority, it repairs like any other; a later human push still ends its work.
   const after = await stewardCommand(['tick', '--json'], deps, seams);
   assert.deepEqual(after.result.actions.map(item => item.action), ['submit_fix']);
   assert.equal(w.calls.submit.length, 1);
+  assert.deepEqual(JSON.parse(w.calls.submit[0].payload).scope_paths, historical.assignment.scope_paths);
+  assert.equal(w.calls.submit[0].worker, historical.target_worker);
+  assert.equal(w.calls.submit[0].execution, historical.execution);
+  w.pulls.set(REPO,[pull('job-hand-1',handHead,{state:'closed',merged:true,mergeCommit:sha('historical-merge')})]);
+  const merged=await stewardCommand(['tick','--json'],deps,seams);
+  assert.ok(merged.result.actions.some(action=>action.result==='adopted_pr_merged'));
+  assert.deepEqual(w.calls.decide,[]);
+  assert.deepEqual(w.calls.integrated,[]);
+  assert.ok(openAndRead(dataDir)[0].some(row=>row.key===`pr:${REPO}#1`&&row.detail==='adopted_pr_merged'));
   const stranger = sha('a person pushed after the adoption');
   w.pulls.set(REPO, [pull('job-hand-1', stranger, { checks: [check('unit')] })]);
   const handed = await stewardCommand(['tick', '--json'], deps, seams);
@@ -1830,4 +1961,299 @@ test('a kept fix that cannot be built names the real publisher problem (R-127)',
   const file = path.join(dir, 'publisher.json'), good = JSON.parse(fs.readFileSync(file, 'utf8'));
   fs.writeFileSync(file, JSON.stringify({ ...good, custody: undefined }), { mode: 0o600 });
   await assert.rejects(ops().buildFix(args), error => /publisher_attestation_invalid: publisher\.json fails on custody/.test(error.message) && !/no usable commit identity/.test(error.message));
+});
+
+test('a lost publication reply hydrates the exact checkpointed draft without publishing twice', async () => {
+  const id='job-frozen-draft', {w,head}=await retainedPublication(id);
+  assert.equal(JSON.parse(w.record.get('publication_prepared:'+id).detail).head,head);
+  w.record.close();
+  w.record=openRecord(w.dir,{now:()=>w.clock});
+  w.advance(3_600_001);
+  const matching=w.ops.readPublicationReceipt;
+  w.ops.readPublicationReceipt=async ()=>({...await matching(),commit_oid:sha('not-the-candidate')});
+  await w.pass();
+  assert.equal(w.record.isPushed(REPO,1,head),false);
+  assert.equal(w.calls.materialize.length,1);
+  w.ops.readPublicationReceipt=matching;
+  await w.pass();
+  assert.equal(w.calls.materialize.length,1);
+  assert.equal(w.record.isPushed(REPO,1,head),true);
+});
+
+test('a repair retry keeps the original narrow authority and refuses changed worker policy',async ()=>{
+  const w=world({repos:{[REPO]:repoEntry({repair:repair()})}}),id='job-frozen-scope';
+  const head=await publishAndWatch(w,id,{checks:[check('unit')]});
+  const original=w.jobs.get(id);
+  Object.assign(original,{target_worker:'builder',execution:'host'});
+  original.assignment.scope_paths=['src/widget.js'];
+  w.failSubmit=1;
+  await w.pass();
+  assert.deepEqual(JSON.parse(w.calls.submit[0].payload).scope_paths,['src/widget.js']);
+  w.policy=policyOf({[REPO]:repoEntry({repair:repair({worker:'other'})})});
+  const result=await w.pass();
+  assert.equal(w.calls.submit.length,1);
+  assert.ok(result.actions.some(x=>x.result.includes('repair_authority_changed')));
+});
+
+test('a locally built change at a closed or merged head is not evidence of publication or use',async ()=>{
+  const w=world({repos:{[REPO]:repoEntry({decide_merged:true})}}),id='job-local-fix';
+  await publishAndWatch(w,id);
+  const head=sha('only-built'),obj=REPO+'#1';
+  w.record.begin({key:'apply:fixture-local',object:obj,action:'apply_fix',input:'fixture'});
+  w.record.settle('apply:fixture-local','terminal',JSON.stringify({reason:'fix_ready',sha:head}));
+  w.onBase=true;
+  for(const merged of [false,true]){
+    w.pulls.set(REPO,[pull(id,head,{state:'closed',merged,mergeCommit:sha('merge-fixture')})]);
+    await w.pass();
+  }
+  assert.deepEqual(w.calls.decide,[]);
+  assert.deepEqual(w.calls.integrated,[]);
+  assert.deepEqual(w.calls.changesOnBase,[]);
+});
+
+async function retainedPublication(id, { selected='draft', stage='observed_draft', terminal='published' } = {}) {
+  const w=world({repos:{[REPO]:repoEntry()}}), job=w.addJob(finishedJob(id));
+  const head=sha(id), base=job.assignment.inputs[0].base_sha, generation=1, operation=id+'~'+generation;
+  const fields=['acme','github.com','acme','widget','acme','widget','refs/heads/main',base,id,generation,head];
+  const named=encodePublicationRef(fields), branch=named.ref.slice('refs/heads/'.length);
+  const prepared={operation,repo:REPO,branch,head,base:'main',base_oid:base,generation,intent_sha256:named.sha256,selected_effect:selected};
+  w.materializeImpl=async ({recordPrepared})=>{recordPrepared(prepared);throw new Error('fixture reply lost');};
+  await w.pass();
+  const receipt={op_id:operation,request_id:id,repo:REPO,branch_ref:named.ref,commit_oid:head,stage,terminal,
+    generation,intent_sha256:named.sha256,intent_fields:fields,
+    binding:{effect:{selected},repo_name_at_reserve:REPO,base:{ref:'refs/heads/main',oid:base}},
+    reconcile_deadline_ms:w.clock.getTime()+100,
+    pr_url:stage==='observed_draft'?'https://github.com/'+REPO+'/pull/1':null};
+  w.ops.readPublicationReceipt=async (request,op)=>{
+    assert.equal(request,id);assert.equal(op,operation);return receipt;
+  };
+  w.advance(3_600_001);
+  return {w,head,receipt,prepared};
+}
+
+test('frozen publication recovers independently of current exclusions, cutover and enabled repositories',async ()=>{
+  const id='job-read-retained-when-disabled', {w,head}=await retainedPublication(id);
+  w.policy=policyOf({[REPO]:repoEntry({publish:false,exclude:[id]})});
+  w.policy.publish_since='2027-01-01T00:00:00Z';
+  w.record.note('ineligible:'+id,id,'ineligible','{"reason":"stale prior scan"}');
+  const res=await w.pass();
+  assert.equal(res.counts.published,1);
+  assert.equal(w.calls.materialize.length,1);
+  assert.equal(w.record.isPushed(REPO,1,head),true);
+});
+
+test('frozen draft never becomes a branch-only completion without a confirmed draft',async ()=>{
+  const id='job-retained-draft-missing', {w,receipt}=await retainedPublication(id,{stage:'observed_branch'});
+  receipt.terminal_detail={draft:'not_created'};
+  const result=await w.pass();
+  assert.equal(result.counts.published,0);
+  assert.equal(result.counts.needs_owner,1);
+  assert.equal(w.record.get('publish:'+id).state,'terminal');
+  assert.equal(w.calls.materialize.length,1);
+});
+
+test('frozen refused, conflicted or expired-uncertain publication never rematerializes',async ()=>{
+  for(const [terminal,stage] of [['refused_before_write','reserved_branch'],['observed_conflict','observed_branch'],
+    ['publication_indeterminate','dispatch_uncertain'],['no_change','reserved_branch'],[null,'dispatch_uncertain']]){
+    const id='job-retained-'+(terminal??'past-bound');
+    const {w}=await retainedPublication(id,{terminal,stage});
+    const result=await w.pass();
+    assert.equal(result.counts.published,0,terminal);
+    assert.equal(result.counts.needs_owner,1,terminal);
+    assert.equal(w.calls.materialize.length,1,terminal);
+  }
+});
+
+test('frozen publication dry-run reads without writing or invoking the publication ledger mutation route',async ()=>{
+  const {w}=await retainedPublication('job-retained-preview');
+  const before=w.record.all();
+  const routes=[];
+  const ops=createStewardOps({home:w.dir,receipts:w.dir,receiptFor:()=>({token:'fixture-owner'}),
+    request:async (route,method)=>{routes.push([route,method]);return {};}} ,{policy:w.policy});
+  await ops.readPublicationReceipt('job-retained-preview','job-retained-preview~1');
+  assert.deepEqual(routes,[['/publication/show?op=job-retained-preview~1&stored=1','GET']]);
+  const result=await w.pass({dryRun:true});
+  assert.equal(result.counts.published,0);
+  assert.ok(result.actions.some(row=>/would_recover/.test(row.result)));
+  assert.deepEqual(w.record.all(),before);
+  assert.equal(w.calls.materialize.length,1);
+});
+
+test('repair retry keeps the exact payload across unrelated policy and publisher grant edits',async ()=>{
+  const w=world({repos:{[REPO]:repoEntry({repair:repair()})}}),id='job-repair-policy-noise';
+  await publishAndWatch(w,id,{checks:[check('unit')]});
+  w.failSubmit=1;
+  await w.pass();
+  const [first]=w.calls.submit;
+  assert.ok(first);
+  w.policy=policyOf({[REPO]:repoEntry({repair:repair()}),'acme/else':repoEntry({publish:false})});
+  w.policy.policy_sha256='unrelated-policy-edit';
+  w.grant='unrelated-publication-grant-edit';
+  await w.pass();
+  assert.equal(w.calls.submit.length,2);
+  assert.deepEqual(w.calls.submit[1],first);
+});
+
+test('repair refuses blocked or capability-bound originals without weakening scope',async ()=>{
+  for (const change of ['blocked','capability','ended']) {
+    const w=world({repos:{[REPO]:repoEntry({repair:repair()})}}),id='job-repair-'+change;
+    await publishAndWatch(w,id,{checks:[check('unit')]});
+    const original=w.jobs.get(id);
+    if(change==='blocked') original.report.outcome='blocked';
+    if(change==='capability') original.required_capabilities=['fixture-capability'];
+    if(change==='ended') original.publication_authority={ended:true};
+    const result=await w.pass();
+    assert.equal(result.counts.needs_owner,1,change);
+    assert.equal(w.calls.submit.length,0,change);
+  }
+});
+
+test('confirmed published PR readback accepts GitHub repository name casing',async ()=>{
+  const w=world({repos:{[REPO]:repoEntry()}}),id='job-case-insensitive-readback';
+  await publishAndWatch(w,id);
+  const head=sha('head-'+id);
+  w.pulls.set(REPO,[pull(id,head,{state:'closed',merged:true,mergeCommit:sha('case-merge'),url:'https://github.com/Acme/Widget/pull/1'})]);
+  await w.pass();
+  assert.equal(w.calls.decide.length,1);
+  assert.equal(w.calls.integrated.length,1);
+});
+
+test('older repair with no frozen scope recovers an exact prior admission, never a new submission',async ()=>{
+  const w=world({repos:{[REPO]:repoEntry({repair:repair()})}}),id='job-old-repair-admission';
+  await publishAndWatch(w,id,{checks:[check('unit')]});
+  w.failSubmit=1;
+  await w.pass();
+  const [submitted]=w.calls.submit, job=JSON.parse(submitted.payload);
+  const [intent]=w.record.byAction('fix_job');
+  w.record.forget('repair_scope:'+intent.key);
+  const missing=await w.pass();
+  assert.equal(missing.counts.needs_owner,1);
+  assert.equal(w.calls.submit.length,1);
+  w.addJob({request_id:job.request_id,assignment:job,status:'queued',target_worker:submitted.worker,execution:submitted.execution});
+  const recovered=await w.pass();
+  assert.ok(recovered.actions.some(action=>action.result==='recovered exact existing repair; nothing sent'));
+  assert.equal(w.calls.submit.length,1);
+  assert.equal(w.record.get(intent.key).state,'done');
+});
+
+test('frozen branch completion accepts only the exact intent and explicit branch selection',async ()=>{
+  const {w,receipt}=await retainedPublication('job-retained-branch',{selected:'branch',stage:'observed_branch'});
+  const saved=receipt.intent_sha256;
+  receipt.intent_sha256='a'.repeat(64);
+  const mismatch=await w.pass();
+  assert.equal(mismatch.counts.published,0);
+  assert.equal(mismatch.counts.needs_owner,1);
+  assert.equal(w.calls.materialize.length,1);
+  receipt.intent_sha256=saved;
+  const recovered=await w.pass();
+  assert.equal(recovered.counts.published,1);
+  assert.ok(recovered.actions.some(action=>action.result==='recovered exact published branch receipt'));
+});
+
+test('frozen legacy checkpoint with null binding recovers an exact published receipt',async ()=>{
+  const {w,receipt,head}=await retainedPublication('job-retained-legacy-binding');
+  receipt.binding=null;
+  const result=await w.pass();
+  assert.equal(result.counts.published,1);
+  assert.equal(w.record.isPushed(REPO,1,head),true);
+});
+
+test('frozen exact observed receipt with null terminal completes locally',async ()=>{
+  const {w}=await retainedPublication('job-retained-observed-nonterminal',{terminal:null});
+  const result=await w.pass();
+  assert.equal(result.counts.published,1);
+  assert.equal(w.record.get('publish:job-retained-observed-nonterminal').state,'done');
+});
+
+test('frozen checkpoint without a publish row settles terminal on a non-published receipt',async ()=>{
+  const id='job-retained-no-publish-row';
+  const {w}=await retainedPublication(id,{terminal:'refused_before_write',stage:'reserved_branch'});
+  w.record.forget('publish:'+id);
+  const result=await w.pass();
+  assert.equal(result.counts.needs_owner,1);
+  assert.equal(w.record.get('publish:'+id).state,'terminal');
+  const again=await w.pass();
+  assert.equal(again.counts.needs_owner,0);
+});
+
+test('pre-existing exact branch and draft with no ledger operation settles from the verified result',async ()=>{
+  const id='job-preexisting-exact-branch', w=world({repos:{[REPO]:repoEntry()}}), job=w.addJob(finishedJob(id));
+  const head=sha(id), base=job.assignment.inputs[0].base_sha;
+  const fields=['acme','github.com','acme','widget','acme','widget','refs/heads/main',base,id,1,head];
+  const named=encodePublicationRef(fields), branch=named.ref.slice('refs/heads/'.length);
+  w.materializeImpl=async ({recordPrepared})=>{
+    recordPrepared({operation:id+'~1',repo:REPO,branch,head,base:'main',base_oid:base,generation:1,intent_sha256:named.sha256,selected_effect:'draft'});
+    return {pr_url:'https://github.com/'+REPO+'/pull/7',verified_head_sha:head,branch,target_base:'main'};
+  };
+  w.ops.readPublicationReceipt=async ()=>null;
+  const result=await w.pass();
+  assert.equal(result.counts.published,1);
+  assert.equal(w.record.get('publish:'+id).state,'done');
+  assert.equal(w.record.isPushed(REPO,7,head),true);
+});
+
+async function preexistingResult(id, selected, result, receipt=null) {
+  const w=world({repos:{[REPO]:repoEntry()}}), job=w.addJob(finishedJob(id));
+  const head=sha(id), base=job.assignment.inputs[0].base_sha;
+  const fields=['acme','github.com','acme','widget','acme','widget','refs/heads/main',base,id,1,head];
+  const named=encodePublicationRef(fields), branch=named.ref.slice('refs/heads/'.length);
+  w.materializeImpl=async ({recordPrepared})=>{
+    recordPrepared({operation:id+'~1',repo:REPO,branch,head,base:'main',base_oid:base,generation:1,intent_sha256:named.sha256,selected_effect:selected});
+    return {verified_head_sha:head,branch,target_base:'main',...result};
+  };
+  w.ops.readPublicationReceipt=async ()=>typeof receipt==='function'?receipt({head,base,fields,named,branch}):receipt;
+  return {w,head,base,fields,named,branch};
+}
+
+test('pre-existing exact branch-only result settles done with no pull request',async ()=>{
+  const id='job-preexisting-branch-only';
+  const {w,head,branch}=await preexistingResult(id,'branch',{published:true,pr_url:null});
+  const result=await w.pass();
+  assert.equal(result.counts.published,1);
+  const row=w.record.get('publish:'+id);
+  assert.equal(row.state,'done');
+  assert.deepEqual(JSON.parse(row.detail),{url:null,pr:null,repo:REPO,branch,base:'main',head});
+});
+
+test('verified materialize result that does not match the frozen selected effect or base never settles done',async ()=>{
+  const cases=[
+    ['job-mismatch-draft-branch-only','draft',{published:true,pr_url:null}],
+    ['job-mismatch-branch-pr','branch',{published:true,pr_url:'https://github.com/'+REPO+'/pull/7'}],
+    ['job-mismatch-draft-base','draft',{pr_url:'https://github.com/'+REPO+'/pull/7',target_base:'other'}],
+    ['job-mismatch-branch-base','branch',{published:true,pr_url:null,target_base:'other'}],
+  ];
+  for(const [id,selected,result] of cases){
+    const {w}=await preexistingResult(id,selected,result);
+    const pass=await w.pass();
+    assert.equal(pass.counts.published,0,id);
+    assert.notEqual(w.record.get('publish:'+id).state,'done',id);
+  }
+});
+
+test('verified materialize result does not bypass a present publication receipt',async ()=>{
+  const id='job-receipt-not-bypassed';
+  const {w}=await preexistingResult(id,'draft',
+    {pr_url:'https://github.com/'+REPO+'/pull/7'},
+    ({head,base,fields,named})=>({op_id:id+'~1',request_id:id,repo:REPO,branch_ref:named.ref,commit_oid:head,stage:'observed_branch',
+     terminal:'published',generation:1,intent_sha256:named.sha256,intent_fields:fields,pr_url:null,
+     binding:{effect:{selected:'draft'},repo_name_at_reserve:REPO,base:{ref:'refs/heads/main',oid:base}}}));
+  const result=await w.pass();
+  assert.equal(result.counts.published,0);
+  assert.equal(w.record.get('publish:'+id).state,'terminal');
+  assert.ok(result.actions.some(row=>row.result.includes('original_draft_not_confirmed')));
+});
+
+test('legacy receipt with inconsistent stage and pull request url is a mismatch, never terminalled as a draft',async ()=>{
+  const id='job-legacy-inconsistent';
+  const {w,receipt}=await retainedPublication(id,{stage:'observed_branch'});
+  receipt.binding=null;
+  receipt.pr_url='https://github.com/'+REPO+'/pull/1';
+  const checkpoint=JSON.parse(w.record.get('publication_prepared:'+id).detail);
+  delete checkpoint.selected_effect;
+  w.record.note('publication_prepared:'+id,id,'publication_prepared',JSON.stringify(checkpoint));
+  const result=await w.pass();
+  assert.equal(result.counts.published,0);
+  assert.equal(result.counts.needs_owner,1);
+  assert.notEqual(w.record.get('publish:'+id).state,'terminal');
+  assert.ok(result.actions.some(row=>row.result.includes('publication_receipt_mismatch')));
 });

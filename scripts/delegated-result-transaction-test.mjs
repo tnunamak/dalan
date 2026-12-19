@@ -5,10 +5,13 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { projectLegacyResult } from '../src/delegated-result-fields.mjs';
 import { Store } from '../src/store.mjs';
+import { requirePublicationTarget } from '../src/delegated-frozen-requirements.mjs';
+import { fixturePublicationLedger } from './lib/w4-publication-fixture.mjs';
 import { Workspace } from '../src/workspace.mjs';
 import { readFrozenRequirements, readFrozenPlanUnavailable, isCheckStillPermitted } from '../src/delegated-frozen-requirements.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
 import { ownerReportProjection } from '../src/owner-report-return.mjs';
+import { FINISH_MATERIALIZATION } from '../src/delegated-materialized-candidate.mjs';
 
 const owner='fixture-owner', subject='fixture-subject', worker='dot';
 function fixture(t) {
@@ -16,7 +19,7 @@ function fixture(t) {
   const path=join(dir,'isolated.sqlite');
   let store=new Store(path);
   t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
-  return {get store(){return store;}, reopen(){store.db.close();store=new Store(path);return store;}};
+  return {get store(){return store;}, reopen(){store.settlement.drain();store.db.close();store=new Store(path);return store;}};
 }
 function start(store,id) {
   const p={schema_version:1,request_id:id,brief:'Observe atomic recording of result fields',
@@ -123,7 +126,7 @@ test('opening a v78 store twice preserves the existing result and lifecycle',t=>
     ALTER TABLE check_jobs DROP COLUMN delegated_finish_facts; PRAGMA user_version=78;`);
   for(let i=0;i<2;i++) {
     const store=f.reopen();
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,89);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,90);
     assert.equal(JSON.stringify(rawReport()),reportBefore);
     assert.equal(JSON.stringify(lifecycle()),lifecycleBefore);
     assert.equal(JSON.stringify(store.get(id).report),JSON.stringify(before));
@@ -369,4 +372,176 @@ test('ReadOnlyResultSaysNoChangeToCheck: a job with no change never blames a mis
   store.finish(id,claim,'completed','review done','findings',subject,null,worker,null,null);
   const {verification}=store.get(id).report.delegated_result;
   assert.deepEqual([verification.state,verification.reason,verification.plan,verification.checks],['not_run','no_change_to_check',null,[]]);
+});
+
+// A branch job is not admitted by this build (no qualified route; r091 publication source). The landing ledger under test handles
+// results that exist anyway, so this fixture Store admits the job with its target but never overrides the production write fence.
+class HistoricalIntakeStore extends Store {
+  requirePublicationAdmission(payload) {
+    requirePublicationTarget(payload,{ownerPrBase:this.ownerPrBaseAtAdmission(payload)});
+  }
+}
+
+function landingFixture(t,{approval=true,publication='branch',observation='confirmed',qualification=true,canonical=false}={}) {
+  const dir=mkdtempSync(join(tmpdir(),'dalan-landing-ledger-'));
+  const file=join(dir,'result.sqlite'), id='result-with-landing', repo='fixture/repo', base='a'.repeat(40), tree='c'.repeat(64), head='d'.repeat(40);
+  let now=Date.parse('2026-12-18T06:00:00Z'), reads=0, current=observation, confirmed=null;
+  const deadline=now+(canonical?900_000:30_000);
+  let op, observationAt;
+  const open=()=>fixturePublicationLedger(new HistoricalIntakeStore(file,{now:()=>now,...(qualification?{readDelegatedLandingProof:exact=>{
+    reads++;
+    confirmed??={...exact,operation_id:id+'~1',branch_ref:op?.branch_ref??('refs/heads/dalan/v1/'+head),head_sha:head,
+      verification_receipt_id:'verify-exact',w4_receipt_id:'qualified-w4',deadline_ms:deadline,authority_until_ms:deadline+10_000};
+    return current===null?null:{...confirmed,qualification:'exact_w3_w4',observed_ms:observationAt??now,
+      observation:current==='wrong'||current==='wrong-patch'?'confirmed':current,
+      ...(current==='wrong'?{operation_id:id+'~2'}:current==='wrong-patch'?{patch_sha256:'9'.repeat(64)}:{})};
+  }}:{})}),repo);
+  let store=open();
+  t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
+  const p={schema_version:1,request_id:id,brief:'Fixture branch publication',execution_scope:'implementation',
+    expected_output:'fixture',publication,inputs:[{github_repo:repo,base_sha:base,base_ref:'main'}]};
+  store.submit(p,{mode:'none'},null,owner,false,null,'normal',null,p,null,worker,'worker');
+  if(approval) {
+    store.db.prepare(`INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at)
+      VALUES('fixture-landing-grant','["requester"]','fixture','outbound_only','unknown','none',?)`).run(store.stamp());
+    store.setPublishGrant('fixture-landing-grant',['repo:'+repo]);
+    store.db.prepare("UPDATE assignments SET relationship_id='fixture-landing-grant' WHERE request_id=?").run(id);
+  }
+  if(canonical) {
+    const reserved=store.publication.reserve({stage:'branch',request_id:id,repo,fields:['fixture','github.com','fixture','repo','fixture','repo','refs/heads/main',base,id,1,head]});
+    assert.equal(reserved.ok,true);
+    op=reserved.op;
+  }
+  const grant=store.claim(id,'fixture',subject,10,null,worker,'first',120_000);
+  const claim=grant.claim_id, epoch=grant.epoch, report_id='report_00000000-0000-4000-8000-000000000001';
+  const patch={artifact_id:'art_landing_patch_fixture',kind:'patch',size:8,sha256:finalDiff};
+  store.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,origin_claim_id,origin_epoch)
+    VALUES(?,?,?,'patch','inert-fixture-only',?,?,1,?,?,?)`)
+    .run(patch.artifact_id,id,claim,patch.size,patch.sha256,store.stamp(),claim,epoch);
+  const materialization={request_id:id,claim_id:claim,epoch,report_id,base_sha:base,patch_sha256:patch.sha256,
+    candidate:{request_id:id,report_id,base_sha:base,patch_sha256:patch.sha256,tree_digest:tree,git_tree:'e'.repeat(40),materialized_path:dir}};
+  const complete=()=>store.finish(id,claim,'completed','fixture complete','exact retained result',subject,null,worker,null,
+    ()=>({base_sha:base,diff_sha256:patch.sha256,diff_bytes:patch.size,diff_omissions_total:0,patch_artifact:patch,
+      [FINISH_MATERIALIZATION]:materialization}));
+  const status=()=>store.get(id).report.delegated_result;
+  return {get store(){return store;}, id,deadline,complete,status,readCount:()=>reads,
+    setObservation(value){current=value;}, setTime(value){now=value;},
+    reopen(){store.db.close();store=open();},
+    recordLate(){
+      const out=store.publication.observe({op_id:op.op_id,kind:'branch_head',head});
+      assert.equal(out.op.terminal,'publication_indeterminate');
+      const observed=out.op.observations.at(-1);
+      observationAt=observed.at_ms;
+      return observed;
+    }};
+}
+
+test('E8 landing needs both branch intent and exact owner authority, without enabling a default route',t=>{
+  for(const [options,reason] of [
+    [{publication:'patch_only'},'landing_owner_approval_missing'],
+    [{approval:false},'landing_owner_approval_missing'],
+    [{qualification:false},'landing_route_unqualified'],
+    [{observation:'wrong-patch'},'landing_route_unqualified']
+  ]) {
+    const f=landingFixture(t,options);
+    f.complete();
+    const view=f.status();
+    assert.equal(view.landing.state,'not_requested');
+    assert.equal(view.landing.reason,reason);
+    assert.match(view.landing.remedy,/Ask the owner/);
+    assert(!view.obligations.some(o=>o.kind==='landing'));
+    assert.equal(f.readCount(),options.observation==='wrong-patch'?1:0);
+  }
+});
+
+test('E8 a confirmed exact owner branch and its one outbox commit with the report',t=>{
+  const f=landingFixture(t), {db}=f.store;
+  db.exec(`CREATE TEMP TRIGGER fail_landing BEFORE INSERT ON delegated_result_obligations WHEN NEW.kind='landing'
+    BEGIN SELECT RAISE(ABORT,'landing fixture lost transaction'); END`);
+  assert.throws(()=>f.complete(),/landing fixture lost transaction/);
+  assert.deepEqual(counts(f.store),[0,0,0]);
+  assert.equal(db.prepare("SELECT count(*) n FROM notifications WHERE request_id=? AND kind='wait'").get(f.id).n,0);
+  db.exec('DROP TRIGGER fail_landing');
+  const done=f.complete();
+  f.reopen();
+  assert.equal(f.complete().receipt_id,done.receipt_id);
+  const view=f.status(), row=f.store.get(f.id);
+  assert.equal(row.report.result,'exact retained result');
+  assert.equal(view.landing.state,'published');
+  assert.equal(view.landing.operation_id,f.id+'~1');
+  assert.deepEqual(view.obligations.map(o=>[o.kind,o.state]),[['delivery','open'],['landing','done']]);
+  assert.equal(view.obligations[0].operation_id,row.result_delivery.event_id);
+  assert.deepEqual(counts(f.store),[1,1,2]);
+});
+
+test('E8 uncertain exact operation holds the terminal outbox and settles once from readback or at its original bound',t=>{
+  for(const resolution of ['confirmed','unresolved']) {
+    const f=landingFixture(t,{observation:'unresolved'});
+    const first=f.complete();
+    const event=f.store.get(f.id).result_delivery.event_id;
+    assert.deepEqual(f.status().completion,{state:'provisional',pending:['landing']});
+    assert.equal(f.store.claimWaiterDelivery(f.id,0),null);
+    assert.equal(f.store.startAttempt(event),null,'the exact outbox cannot bypass the hold');
+    assert.equal(f.store.verificationSettling(f.id),true);
+    f.reopen();
+    f.setObservation('wrong');
+    f.setTime(f.deadline-1);
+    assert.equal(f.complete().receipt_id,first.receipt_id);
+    assert.equal(f.status().landing.state,'pending','another operation cannot settle this branch');
+    assert.equal(f.store.claimWaiterDelivery(f.id,0),null);
+    f.setObservation(resolution);
+    if(resolution==='unresolved')f.setTime(f.deadline);
+    assert.equal(f.status().landing.state,resolution==='confirmed'?'published':'indeterminate');
+    assert.deepEqual(f.status().completion,{state:'terminal'});
+    assert.equal(f.store.claimWaiterDelivery(f.id,0).id,event);
+    f.store.settleWaiterDelivery(event,false);
+    f.reopen();
+    f.setObservation('confirmed');
+    assert.equal(f.store.claimWaiterDelivery(f.id,0),null);
+    assert.equal(f.status().landing.state,resolution==='confirmed'?'published':'indeterminate');
+    assert.equal(f.status().obligations.find(o=>o.kind==='delivery').state,'done');
+  }
+});
+
+test('E8 keeps the original terminal and links one authorized late publication observation',t=>{
+  const f=landingFixture(t,{observation:'unresolved',canonical:true});
+  const first=f.complete();
+  f.setTime(f.deadline);
+  assert.equal(f.status().landing.state,'indeterminate');
+  const event=f.store.get(f.id).result_delivery.event_id;
+  assert.equal(f.store.claimWaiterDelivery(f.id,0).id,event);
+  f.store.settleWaiterDelivery(event,false);
+  const prior=f.store.continuingEvents(f.id,owner,{limit:100}).next_cursor;
+  const binding={installation:'fixture-poll-only',harness:'fixture-inbox'};
+  const read=()=>f.store.readW2InboxPage(f.id,owner,binding,{limit:32});
+  const ordinary=read();
+  assert(ordinary.events.some(e=>e.kind==='completed'));
+  assert.equal(f.store.acknowledgeW2InboxPage(f.id,owner,binding,ordinary).position,ordinary.through);
+  assert.equal(f.status().landing.late_evidence,undefined);
+  f.setTime(f.deadline+1);
+  f.setObservation('confirmed');
+  assert.equal(f.status().landing.late_evidence,undefined,'a callback alone is not a retained W3 receipt');
+  const observation=f.recordLate();
+  f.setObservation('wrong');
+  assert.equal(f.status().landing.late_evidence,undefined);
+  f.setObservation('confirmed');
+  f.reopen();
+  const result=f.status();
+  assert.equal(result.landing.state,'indeterminate');
+  assert.equal(result.completion.state,'terminal');
+  assert.deepEqual(result.landing.late_evidence,{operation_id:f.id+'~1',revision:observation.revision,
+    observed_at:new Date(f.deadline+1).toISOString(),disposition:'historical_exact_branch'});
+  assert.equal(f.complete().receipt_id,first.receipt_id);
+  f.reopen();
+  assert.deepEqual(f.status().landing.late_evidence,result.landing.late_evidence);
+  assert.equal(f.store.claimWaiterDelivery(f.id,0),null);
+  assert.throws(()=>f.store.continuingEvents(f.id,'unrelated-owner',{after:prior}),/owner|not found/i);
+  const notices=f.store.continuingEvents(f.id,owner,{after:prior}).events;
+  assert.deepEqual(notices.map(x=>[x.kind,x.operation,x.revision]),[['publication_evidence',f.id+'~1',observation.revision]]);
+  const page=read();
+  assert.deepEqual(page.events.map(x=>[x.sequence,x.kind]),[[notices[0].seq,'publication_evidence']]);
+  assert.equal(f.store.acknowledgeW2InboxPage(f.id,owner,binding,page).position,page.through);
+  assert.deepEqual(read().events,[]);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM delegated_landing_corrections').get().n,1);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM publication_observations WHERE kind=\'branch_head\'').get().n,1);
 });

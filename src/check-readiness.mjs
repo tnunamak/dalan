@@ -114,7 +114,7 @@ function observedBinary(name, dirs) {
 export function observeHostChecks(assignment, {
   input = assignment.inputs?.[0], execution = 'host', mirror, specs = {}, unobserved = null,
   binDirs = sandboxBinDirs, nodeVersion = process.versions.node,
-  refuse = hostCheckRefusal, authorizeNamed = hostCheckAuthorization, readPinned = pinnedFileKind,
+  refuse = hostCheckRefusal, authorizeNamed = hostCheckAuthorization, readPinned = pinnedFileKind, preparedDefinitions,
 } = {}) {
   const requested = (Array.isArray(assignment.checks) ? assignment.checks.slice(0, 8) : []).map((_, i) => `named/${i + 1}`);
   const ids = [...new Set([...requested, 'default', ...Object.keys(specs)])];
@@ -165,6 +165,7 @@ export function observeHostChecks(assignment, {
       }
       if (facts.includes('absent')) return observation(id, 'prerequisite_absent');
       if (!facts.length || facts.includes('unknown')) return unknown('prerequisite_not_observed');
+      preparedDefinitions?.set(id,spec);
       return observation(id, 'prerequisites_observed');
     } catch { return unknown('observation_unavailable'); }
   });
@@ -204,7 +205,7 @@ export function admitImplementation(assignment, options = {}) {
     specs = {};
   }
   const observationOptions = { input, execution, mirror, specs, binDirs: probeOptions.binDirs, nodeVersion: probeOptions.nodeVersion,
-    unobserved: prepared ? 'checkout_prepared_not_observed' : null };
+    unobserved: prepared ? 'checkout_prepared_not_observed' : null, preparedDefinitions:probeOptions.preparedDefinitions };
   const withObservation = result => ({ ...result, host_check_observation: observeHostChecks(assignment, observationOptions) });
   let tree = null;
   const treeFiles = () => tree ??= repoFiles(mirror, input.base_sha);

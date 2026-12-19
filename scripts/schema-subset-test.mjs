@@ -1,6 +1,7 @@
 // The JSON-Schema subset that registered tools use. Everything it cannot check must be refused at register time.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { cpuSamples } from './lib/test-cpu-samples.mjs';
 import { compileSchema, validateValue, SchemaError, SUBSET_LIMITS } from '../src/schema-subset.mjs';
 
 const refuses = schema => { try { compileSchema(schema); } catch (e) { assert(e instanceof SchemaError, String(e)); return e.message; } assert.fail('expected SchemaError'); };
@@ -73,9 +74,10 @@ test('pattern: only the closed form is admitted; it matches, and invalid or unsa
 
 test('evil input against a safe pattern cannot hang: strings are length-capped before the pattern runs', () => {
   const schema = { type: 'object', properties: { s: { type: 'string', pattern: '^[a-z]+$', maxLength: 50 } } };
-  const started = Date.now();
-  assert.equal(errorsFor(schema, { s: `${'a'.repeat(100000)}!` }).length, 1);
-  assert(Date.now() - started < 500);
+  assert.deepEqual(errorsFor(schema, { s: `${'a'.repeat(100000)}!` }),
+    [`value: larger than the ${SUBSET_LIMITS.maxBytes}-byte size cap`]);
+  // Within the total byte cap, report the field's own cap, not a pattern failure.
+  assert.deepEqual(errorsFor(schema, { s: `${'a'.repeat(60)}!` }), ['value.s: longer than 50']);
 });
 
 test('nesting depth is capped at 6 in schemas and in values', () => {
@@ -123,9 +125,9 @@ test('every admitted form finishes fast on an 8,000 character adversarial input'
   for (const pattern of ['^[a-z]+$', '^[a-z]*$', '^[a-f0-9]{64}$', '^job-[0-9]+$', '^aaaa[a-z]{0,9999}$', '^[a-z0-9_-]{1,}$', '^\\d+$']) {
     const compiled = compileSchema({ type: 'object', properties: { s: { type: 'string', pattern, maxLength: 8000 } } });
     for (const s of inputs) {
-      const started = process.hrtime.bigint();
-      validateValue(compiled, { s });
-      assert(Number(process.hrtime.bigint() - started) / 1e6 < 50, pattern);
+      assert.equal(validateValue(compiled, { s }).length === 0, new RegExp(pattern).test(s), pattern);
+      const [ms] = cpuSamples([() => validateValue(compiled, { s })], 5);
+      assert(ms < 50, "admitted pattern used " + ms.toFixed(1) + " CPU ms: " + pattern);
     }
   }
 });

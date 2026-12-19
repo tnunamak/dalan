@@ -12,7 +12,7 @@
 // repository through the bridge mirror (a fetch may refresh that cache); that is the only side effect.
 import { acceptabilityOf } from './refusal-acceptability.mjs';
 import { submissionLimits, instructionBytes, malformedSubmissionBytes, secretDiagnosticField } from './submission-policy.mjs';
-import { HOST_CHECK_SCOPE_FIX, safeExcludedScopePath } from './requester-advice.mjs';
+import { HOST_CHECK_SCOPE_FIX, safeAcceptanceCheckDetail, safeExcludedScopePath } from './requester-advice.mjs';
 import { admitInputKinds } from './w4-route.mjs';
 import { PUBLICATION_TARGET_FIX } from './delegated-frozen-requirements.mjs';
 import { decodeRequesterLocalContext, requesterLocalContextMarker, requesterLocalContextMaxBytes } from './requester-local-context.mjs';
@@ -114,7 +114,10 @@ export function reasonsFromError(error) {
   const message = String(error?.message ?? error);
   if(['invalid_acceptance_checks','acceptance_check_not_authorized','owner_verification_plan_invalid','owner_verification_config_unavailable'].includes(error?.code))
     return [{verdict:'reject',code:error.code,field:'required_acceptance_checks',message,
-      fix:'Use named checks authorized by the repository owner verification plan.'}];
+      fix:'Use named checks authorized by the repository owner verification plan, or omit the field.',
+      ...(error.code==='invalid_acceptance_checks'?{acceptance_check:safeAcceptanceCheckDetail(error.acceptance_check)}:{})}];
+  if(error?.code==='publication_route_unqualified')
+    return [{verdict:'reject',code:error.code,field:'publication',message,fix:error.fix}];
   if(error?.code==='invalid_publication')
     return [{verdict:'reject',code:error.code,field:'publication',message,
       fix:'Set publication to patch_only, branch or draft (dalan submit --publication VALUE, or assignment.publication).'}];

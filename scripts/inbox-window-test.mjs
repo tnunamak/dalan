@@ -8,7 +8,7 @@ import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {ownerReceiptFile} from '../src/paths.mjs';
-import {INBOX_READ_HARD_CAP_MS,INBOX_SLOW_EMPTY_NOTICE,inboxNoticeOutcome,noticeAfterRead} from '../src/inbox.mjs';
+import {INBOX_READ_HARD_CAP_MS,INBOX_NOTICE_READ_BUDGET_MS,INBOX_SLOW_EMPTY_NOTICE,inboxNoticeOutcome,noticeAfterRead} from '../src/inbox.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname);
 const OLD_RECEIPTS=5000, TIME_BUDGET_MS=5000, MAX_OWNER_STATE_READS=3;
@@ -16,6 +16,7 @@ const OLD_RECEIPTS=5000, TIME_BUDGET_MS=5000, MAX_OWNER_STATE_READS=3;
 // for process start and printing. A regression to about 9 s fails this.
 const SILENT_RECENT_BUDGET_MS=INBOX_READ_HARD_CAP_MS+1500;
 const DAY=86400000, now=Date.now();
+const session='595cb45e-a67f-4ec0-8c62-727ae9870028',consumer='session:claude:'+session;
 const recentId='req_recent_unread_job', staleId='req_older_than_window_job', badPageId='req_recent_on_failing_page';
 const jobs=new Map([[recentId,now-3600000],[staleId,now-10*DAY]]);
 const parent=await mkdtemp(join(process.env.TMPDIR??tmpdir(),'wi-'));
@@ -36,36 +37,42 @@ const faux=http.createServer((req,res)=>{
       recentCalls++; if(hangRecent) return; if(recentStatus!==200) return send(recentStatus,{error:'fixture'});
       if(req.headers['x-operator-key']!=='fixture-operator-key') return send(401,{error:'operator key'});
       const since=Number(url.searchParams.get('since'));
-      return send(200,{ids:[...jobs].filter(([,at])=>at>=since).map(([id])=>id),more:false});
+      const scope=url.searchParams.get('consumer');
+      if(scope!==null&&scope!==consumer) return send(200,{ids:[],more:false});
+      return send(200,{...(scope?{consumer:scope}:{}),ids:[...jobs].filter(([,at])=>at>=since).map(([id])=>id),more:false});
     }
     if(url.pathname==='/owner-states') {
       reads++;
       if(hangPages) return;
       if(legacyPages) return send(404,{error:'no such route'});
-      const {items}=JSON.parse(data);
+      const {items,notice_consumer}=JSON.parse(data);
+      if(notice_consumer!==undefined&&notice_consumer!==consumer) return send(200,{states:[],refill:{}});
       if(failPagesWithout&&!items.some(i=>i.id===failPagesWithout)) return send(503,{error:'fixture page failed'});
-      return send(200,{states:items.map(i=>jobs.has(i.id)?state(i.id,jobs.get(i.id)):{request_id:i.id,status:'finished',inbox:{target_worker:'dot',brief:'old',finished_at:new Date(now-90*DAY).toISOString(),consumed:true,decision:'accepted'}}),refill:{}});
+      return send(200,{states:items.map(i=>jobs.has(i.id)?{...state(i.id,jobs.get(i.id)),...(notice_consumer===consumer?{notice_consumer}:{})}:{request_id:i.id,status:'finished',inbox:{target_worker:'dot',brief:'old',finished_at:new Date(now-90*DAY).toISOString(),consumed:true,decision:'accepted'}}),refill:{}});
     }
     send(404,{error:'not found'});
   });
 });
 await new Promise((ok,bad)=>{faux.once('error',bad);faux.listen(join(dir,'admin.sock'),ok);});
 const env={...process.env,HOME:home,DALAN_HOME:home,NODE_ENV:'test'};
-for(const k of ['CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','DALAN_CONSUMER']) delete env[k];
+for(const k of ['CODEX_THREAD_ID','DALAN_CONSUMER']) delete env[k];
+env.CLAUDE_CODE_SESSION_ID=session;
 const cli=(...argv)=>new Promise(r=>{const t=performance.now(),c=spawn(process.execPath,['bin/dalan.mjs',...argv],{cwd:repo,env,stdio:['ignore','pipe','pipe']});const deadline=setTimeout(()=>c.kill(),10000);deadline.unref();let stdout='',stderr='';c.stdout.on('data',b=>stdout+=b);c.stderr.on('data',b=>stderr+=b);c.on('close',code=>{clearTimeout(deadline);r({code,stdout,stderr,ms:performance.now()-t});});});
 const reset=()=>{reads=0;recentCalls=0;recentStatus=200;failPagesWithout=null;hangPages=false;hangRecent=false;legacyPages=false;};
 // The notice deadline decisions, deterministically on an injected clock: a synchronous receipt walk that
 // crosses the cap with nothing owned still prints the timeout notice, and a bare ETIMEDOUT before the cap
 // (a connect timeout, not the wall timer) does not.
 assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:0}),'timeout');
-assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS-1,ownedSize:0}),'empty');
+// W2b-73: with no read origin (0) the read budget is the nearer limit, so "within budget" is just under it.
+assert.equal(inboxNoticeOutcome({nowMs:INBOX_NOTICE_READ_BUDGET_MS-1,ownedSize:0}),'empty');
+assert.equal(inboxNoticeOutcome({nowMs:INBOX_NOTICE_READ_BUDGET_MS,ownedSize:0}),'timeout');
 assert.equal(inboxNoticeOutcome({nowMs:0,ownedSize:1,error:Object.assign(new Error('connect timed out'),{code:'ETIMEDOUT'})}),'error');
 assert.equal(inboxNoticeOutcome({nowMs:0,ownedSize:1,error:Object.assign(new Error('wall timer'),{code:'ETIMEDOUT',[Symbol.for('dalan.admin_timed_out')]:true})}),'timeout');
 assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,error:new Error('late page error')}),'timeout');
 // A legacy bridge (no error object) or a thrown local-read error after the cap is a timeout too; within
 // budget the legacy outcome and the ordinary error are unchanged.
 assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,legacy:true}),'timeout');
-assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS-1,ownedSize:1,legacy:true}),'legacy');
+assert.equal(inboxNoticeOutcome({nowMs:INBOX_NOTICE_READ_BUDGET_MS-1,ownedSize:1,legacy:true}),'legacy');
 assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,error:new Error('late local read failed')}),'timeout');
 // A read that succeeds but ends past the cap with nothing new is not silent: the session is told the check was
 // slow and found nothing new, in the timeout notice's voice. Within the cap an empty read stays quiet, and a slow
@@ -73,7 +80,7 @@ assert.equal(inboxNoticeOutcome({nowMs:INBOX_READ_HARD_CAP_MS,ownedSize:1,error:
 assert.match(INBOX_SLOW_EMPTY_NOTICE,/inbox check was slow and found nothing new.*dalan inbox/i);
 assert.deepEqual(noticeAfterRead([],{nowMs:INBOX_READ_HARD_CAP_MS}),{notice:INBOX_SLOW_EMPTY_NOTICE,items:[]});
 assert.deepEqual(noticeAfterRead([],{nowMs:INBOX_READ_HARD_CAP_MS+2500}),{notice:INBOX_SLOW_EMPTY_NOTICE,items:[]});
-assert.deepEqual(noticeAfterRead([],{nowMs:INBOX_READ_HARD_CAP_MS-1}),{notice:null,items:[]});
+assert.deepEqual(noticeAfterRead([],{nowMs:INBOX_NOTICE_READ_BUDGET_MS-1}),{notice:null,items:[]});
 const slowFound=noticeAfterRead([{request_id:'req_slow_but_found',status:'finished',title:'fixture slow',updated_at:'2026-01-01T00:00:00.000Z',group:'finished_unread'}],{nowMs:INBOX_READ_HARD_CAP_MS});
 assert.match(slowFound.notice,/^Dalan: 1 finished job you have not read: req_slow_but_found/);
 assert.deepEqual(slowFound.items,[{request_id:'req_slow_but_found',status:'finished',title:'fixture slow',updated_at:'2026-01-01T00:00:00.000Z'}]);
@@ -115,6 +122,8 @@ try {
   assert.deepEqual(JSON.parse(r.stdout).items,[]);
   assert.equal(recentCalls,1);
   assert.equal(reads,0,'the slow recent route exhausted the shared budget');
+  // The earlier notice already announced this job; a session that never saw it needs a fresh announcement ledger.
+  await rm(join(dir,'inbox-noticed'),{recursive:true,force:true});
   // 4. Owner-state pages that never answer: the notice process still prints its JSON and exits inside the hook's 10 s kill.
   reset(); hangPages=true;
   r=await cli('inbox','--notice','--json');

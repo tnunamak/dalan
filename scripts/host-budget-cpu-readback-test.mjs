@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -34,10 +35,12 @@ cp.spawn=(command)=>{
 };
 syncBuiltinESMExports();\n`);
   const service=new URL('../src/host-budget-service.mjs',import.meta.url).pathname;
+  // The service requires the withheld-name manifest (row r091-large-withheld-manifest); this fixture withholds nothing.
+  const maskManifest={count:0,pages:0,sha256:createHash('sha256').update('').digest('hex')};
   for(const value of ['20000 10000','max 10000','0 10000','10000 0','-1 10000','10000 -1','10000','10000 10000 extra','Infinity 10000','1.5 10000','9007199254740993 9007199254740994']) {
     const result=spawnSync(process.execPath,['--import',preload,service],{
       env:{...process.env,CPU_READBACK_CONTROL:value},encoding:'utf8',timeout:5000,
-      input:JSON.stringify({budgets:{memory_bytes:201326592,processes:32,cpu_ms:1000}})+'\n',
+      input:JSON.stringify({budgets:{memory_bytes:201326592,processes:32,cpu_ms:1000},maskManifest})+'\n',
     });
     assert.ifError(result.error);
     assert.notEqual(result.status,0,`unsafe CPU readback accepted: ${value}`);
@@ -47,7 +50,7 @@ syncBuiltinESMExports();\n`);
   for(const value of ['10000 10000','5000 10000','20000 20000']) {
     const result=spawnSync(process.execPath,['--import',preload,service],{
       env:{...process.env,CPU_READBACK_CONTROL:value},encoding:'utf8',timeout:5000,
-      input:JSON.stringify({budgets:{memory_bytes:201326592,processes:32,cpu_ms:1000}})+'\n',
+      input:JSON.stringify({budgets:{memory_bytes:201326592,processes:32,cpu_ms:1000},maskManifest})+'\n',
     });
     assert.ifError(result.error);
     assert.equal(result.status,0,result.stderr);

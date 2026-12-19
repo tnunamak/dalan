@@ -9,7 +9,7 @@ import {parseWorkers} from './workers.mjs';
 
 const connection='socket-fixture-connection', subject='fixture-subject', request='fixture_ordinary_job', sub='fixture-subscription';
 const workers=parseWorkers({workers:{['dot']:{unmediated_effects:false}}},{builtin:true,builtinConnectionIds:()=>[connection]});
-function fixture(t,optionsOverride={}){
+function fixture(t,optionsOverride={},subscriptionMs=3600000){
   const home=mkdtempSync(join(tmpdir(),'ordinary-rewake-')),file=join(home,'fixture.db');
   let now=Date.parse('2026-12-05T17:00:00.000Z'),live=true;
   const options={capacity:8,now:()=>now,workers,destinationProfile:()=>workers,connectionIsLive:id=>live&&id===connection,...optionsOverride};
@@ -21,7 +21,7 @@ function fixture(t,optionsOverride={}){
   let store=open();
   t.after(()=>{store.db.close();rmSync(home,{recursive:true,force:true});});
   store.subscribe(sub,'https://inert-rewake.invalid/hook','synthetic-fixture-key',
-    new Date(now+3600000).toISOString(),subject,'dot',{builtin:true,issuer:'fixture',connection_id:connection,connection:{worker:'dot'}});
+    new Date(now+subscriptionMs).toISOString(),subject,'dot',{builtin:true,issuer:'fixture',connection_id:connection,connection:{worker:'dot'}});
   const p={schema_version:1,request_id:request,expected_output:'exact fixture',brief:'synthetic authorized caller work',inputs:[],execution_scope:'read-only'};
   const submit=id=>{
     const assignment={...p,request_id:id};
@@ -109,6 +109,62 @@ test('a delayed head cannot starve another eligible assignment on the same conne
   assert.equal(retry.wake_kind,'rewake');
 });
 
+
+test('a new named wake reaches the worker while an old job is in backoff',t=>{
+  const hour=3_600_000, cadence=90_000;
+  const f=fixture(t,{batchWorkerWakes:true},6*hour), fresh='fixture_fresh_after_backoff';
+  const first=f.list()[0], initial=f.store.startAttempt(first.id,null);
+  assert.ok(initial);
+  f.store.finishAttempt(first.id,initial.attempt_id,'delivered');
+  f.advance(2*hour);
+  f.observe(2);
+  assert.equal(f.tick(),1,'the old job can use its already due re-wake');
+  const old=f.list().at(-1), sentOld=f.store.startAttempt(old.id,null);
+  assert.ok(sentOld);
+  f.store.finishAttempt(old.id,sentOld.attempt_id,'delivered');
+  f.advance(1);
+  f.submit(fresh);
+  const waiting=f.list(fresh)[0], started=f.store.startAttempt(waiting.id,null);
+  assert.ok(started,'available lane accepts the first wake for a newly eligible job');
+  assert.equal(JSON.parse(started.body).data.request_id,fresh,'a named callback routes to the new job, not the old one');
+  assert.match(JSON.parse(started.body).data.title,/oldest/,'named wake tells the worker to claim oldest first');
+  assert.ok(JSON.parse(started.body).data.title.length<=160);
+  f.store.finishAttempt(waiting.id,started.attempt_id,'delivered');
+  assert.equal(f.store.get(fresh).status,'queued','callback acceptance is not provider activation or a claim');
+  assert.equal(f.store.get(request).status,'queued');
+  f.advance(cadence-2);
+  f.observe(2);
+  assert.equal(f.tick(),0,'the 90-second re-wake cadence remains in force');
+  assert.equal(f.list().length,2,'new arrival does not re-wake the older job early');
+  assert.equal(f.list(fresh).length,1,'new arrival is not re-woken early either');
+});
+
+test('a named wake for newer work still tells the worker to claim oldest first',t=>{
+  const f=fixture(t), fresh='fixture_newer_named_job';
+  f.advance(1);
+  f.submit(fresh);
+  const event=JSON.parse(f.list(fresh)[0].body);
+  assert.equal(event.data.request_id,fresh,'exact-job routing is preserved');
+  assert.match(event.data.title,/claim oldest first via list_pending/);
+});
+
+test('queue-head title counts the lane set aside for the named queue head',t=>{
+  const f=fixture(t), fresh='fixture_legacy_newer_job';
+  f.advance(1);
+  f.submit(fresh);
+  // A legacy ownerless newer job is not ordinary, so its wake names the queue head,
+  // whose set-aside lane counts as free in the wake's free_lanes and must count in its title too.
+  f.store.db.prepare('UPDATE assignments SET owner_hash=NULL WHERE request_id=?').run(fresh);
+  f.store.db.prepare('DELETE FROM notifications WHERE request_id=?').run(fresh);
+  f.store.admissionReservation=worker=>worker==='dot'?{request_id:request,subscription_id:sub}:null;
+  const subRow=f.store.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(sub);
+  f.store.submitWake(fresh,subRow);
+  const event=JSON.parse(f.list(fresh).at(-1).body);
+  assert.equal(event.data.request_id,request);
+  assert.equal(event.data.free_lanes,8);
+  assert.match(event.data.title,/\(8 free lanes\)/);
+  assert.match(event.data.title,/claim oldest first via list_pending/);
+});
 
 test('eight distinct callbacks fill eight lanes for a worker that claims one job per callback',t=>{
   const f=fixture(t), ids=[request];

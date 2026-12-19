@@ -44,11 +44,15 @@ export function normalizeSetup(setup) {
 const TOOLCHAIN_ROOTS = [
   /^(.*\/mise\/installs\/[^/]+\/[^/]+)\//, /^(.*\/\.rustup\/toolchains\/[^/]+)\//, /^(.*\/\.asdf\/installs\/[^/]+\/[^/]+)\//,
   /^(.*\/\.sdkman\/candidates\/[^/]+\/[^/]+)\//, /^(.*\/\.nvm\/versions\/node\/[^/]+)\//, /^(.*\/\.pyenv\/versions\/[^/]+)\//,
-  /^(.*\/\.dotnet)\//, /^(\/opt\/[^/]+)\//, /^(\/usr\/local\/go)\//,
+  /^(.*\/\.dotnet)\//, /^(.*\/\.rbenv\/versions\/[^/]+)\//, /^(\/opt\/[^/]+)\//, /^(\/usr\/local\/go)\//,
 ];
 const VISIBLE = ['/usr/', '/lib/', '/lib64/', '/bin/', '/etc/alternatives/'];
 const visibleInSandbox = file => VISIBLE.some(prefix => file.startsWith(prefix));
 const SANDBOX_PATH = ['/usr/bin', '/bin'];
+// These launchers are not standalone binaries. Binding just the outside
+// executable does not make its sibling runtime or installation available.
+const SDK_LAUNCHERS = new Set(['mvn', 'mvnDebug', 'gradle', 'java', 'javac', 'bundle', 'bundler', 'ruby', 'dotnet']);
+const PREREQUISITES = { mvn: 'java', mvnDebug: 'java', gradle: 'java', gradlew: 'java', bundle: 'ruby', bundler: 'ruby' };
 // Paths that exist only inside the sandbox, such as a virtual environment setup made in /cache.
 const SANDBOX_OWN = ['/cache/', '/workspace/', '/budget/', '/runtime/', '/tmp/', '/home/worker/'];
 // The sandbox supplies these itself: the bridge's own Node.js at /runtime, and npm, npx and a stub systemctl in /budget/bin.
@@ -100,24 +104,141 @@ export const fileIdentity = (name, real, now = Date.now()) => {
 let osRelease;
 const systemIdentity = () => osRelease ??= (() => { try { return hash(fs.readFileSync('/etc/os-release')); } catch { return null; } })();
 
-export function resolveToolchain(commands, { cwd = process.cwd(), env = process.env } = {}) {
-  const binds = [], pathDirs = [], identity = [], missing = [];
-  const seenRoots = new Set(), seenNames = new Set();
-  for (const name of commands) {
+// Resolve the one npm mount used by both the cache identity and the host runner.
+export function resolveGuestNpmMount(nodePath) {
+  const install = fs.realpathSync(path.resolve(path.dirname(nodePath), '..'));
+  if (install === path.parse(install).root) throw changingTool();
+  const pending = ['lib', 'node_modules', 'npm'].map(part => ({ part, required: false }));
+  let dir = install, links = 0, components = 0;
+  while (pending.length) {
+    if (++components > 256) throw changingTool();
+    const { part, required } = pending.shift();
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (dir === install) throw changingTool();
+      dir = path.dirname(dir);
+      continue;
+    }
+    const next = path.join(dir, part);
+    let stat;
+    try { stat = fs.lstatSync(next); }
+    catch (error) { if (!required && error.code === 'ENOENT') return null; throw error; }
+    if (stat.isDirectory()) { dir = next; continue; }
+    if (!stat.isSymbolicLink() || ++links > 32) throw changingTool();
+    let target = fs.readlinkSync(next);
+    if (path.isAbsolute(target)) {
+      if (target !== install && !target.startsWith(install + path.sep)) throw changingTool();
+      target = target.slice(install.length);
+      dir = install;
+    }
+    // Process raw components in order: normalizing away a link/.. can
+    // turn a different on-disk path into an apparently safe lexical path.
+    pending.unshift(...target.split(path.sep).map(part => ({ part, required: true })));
+  }
+  if (dir === install) throw changingTool();
+  return dir;
+}
+
+// Hash the mounted distribution, including dependencies, not npm from PATH.
+const MAX_NPM_FILES = 20000, MAX_NPM_BYTES = 128 * 1024 ** 2;
+function mountedNpmIdentity(root) {
+  if (root === null) return 'absent';
+  if (!fs.lstatSync(path.join(root, 'bin')).isDirectory()) throw changingTool();
+  for (const rel of ['package.json', 'bin/npm-cli.js', 'bin/npx-cli.js']) {
+    if (!fs.lstatSync(path.join(root, rel)).isFile()) throw changingTool();
+  }
+  const records = new Map(), stamps = new Map();
+  let bytesLeft = MAX_NPM_BYTES;
+  const visit = rel => {
+    if (records.size >= MAX_NPM_FILES || rel.split('/').length > 64) throw changingTool();
+    const file = path.join(root, rel), st = fs.lstatSync(file);
+    const stamp = toolStamp(st), mode = st.mode & 0o7777;
+    stamps.set(rel, stamp);
+    if (st.isDirectory()) {
+      records.set(rel, ['dir', mode]);
+      const entries = fs.opendirSync(file);
+      try {
+        for (let ent; (ent = entries.readSync());) visit(rel ? rel + '/' + ent.name : ent.name);
+      } finally { entries.closeSync(); }
+    } else if (rel && st.isSymbolicLink()) {
+      const target = fs.readlinkSync(file);
+      if (path.isAbsolute(target)) throw changingTool();
+      records.set(rel, ['link', path.posix.normalize(path.posix.join(path.posix.dirname(rel), target)), target]);
+    } else if (rel && st.isFile()) {
+      if (st.size > bytesLeft) throw changingTool();
+      bytesLeft -= st.size;
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        if (toolStamp(fs.fstatSync(fd)) !== stamp) throw changingTool();
+        const bytes = Buffer.allocUnsafe(st.size);
+        for (let at = 0; at < bytes.length;) {
+          const n = fs.readSync(fd, bytes, at, bytes.length - at, null);
+          if (!n) throw changingTool();
+          at += n;
+        }
+        if (toolStamp(fs.fstatSync(fd)) !== stamp) throw changingTool();
+        records.set(rel, ['file', mode, hash(bytes)]);
+      } finally { fs.closeSync(fd); }
+    } else throw changingTool();
+  };
+  visit('');
+  for (const [rel, record] of records) {
+    // Never follow npm links on the host. Only accept targets observed in the
+    // mounted tree; absolute, escaping, chained and dangling links are unproven.
+    if (record[0] === 'link' && !['file', 'dir'].includes(records.get(record[1])?.[0])) throw changingTool();
+    if (toolStamp(fs.lstatSync(path.join(root, rel))) !== stamps.get(rel)) throw changingTool();
+  }
+  for (const rel of ['package.json', 'bin/npm-cli.js', 'bin/npx-cli.js']) {
+    if (records.get(rel)?.[0] !== 'file') throw changingTool();
+  }
+  return hash(JSON.stringify([...records.keys()].sort().map(rel => [rel, records.get(rel)])));
+}
+
+const GUEST_ALIASES = new Map([
+  ['/runtime/node', 'node'], ['/budget/bin/npm', 'npm'], ['/budget/bin/npx', 'npx'],
+]);
+const guestCommand = name => GUEST_PROVIDED.has(name) ? name : GUEST_ALIASES.get(name);
+function mountedNodeIdentity(nodePath) {
+  const st = fs.statSync(nodePath);
+  if (!st.isFile() || st.size > 256 * 1024 ** 2) throw changingTool();
+  const identity = fileIdentity('node', nodePath);
+  if (!identity.sha256) throw changingTool();
+  return identity;
+}
+
+export function resolveToolchain(commands, { cwd = process.cwd(), env = process.env, nodePath = process.execPath, preparedSetup = false } = {}) {
+  const binds = [], pathDirs = [], identity = [], missing = [], unsupported = [];
+  const seenRoots = new Set(), seenNames = new Set(), selected = new Map();
+  // The guest exposes npm to all prepared setups, including opaque shell wrappers.
+  const requiresNpm = commands.some(name => ['npm', 'npx'].includes(guestCommand(name)));
+  const requested = (preparedSetup ? [...commands, 'npm'] : commands).flatMap(name => {
+    if(typeof name!=='string') return [name];
+    const prerequisite=PREREQUISITES[path.basename(name)];
+    return typeof prerequisite==='string'?[name,prerequisite]:[name];
+  });
+  for (const name of requested) {
     if (typeof name !== 'string' || !name || seenNames.has(name)) continue;
     seenNames.add(name);
     let real = null;
+    if (guestCommand(name)) { selected.set(name,null); continue; }
     if (path.isAbsolute(name)) {
       if (SANDBOX_OWN.some(prefix => name.startsWith(prefix))) continue;
-      if (visibleInSandbox(name)) { if (executable(name)) identity.push(fileIdentity(name, fs.realpathSync(name))); continue; }
-      real = executable(name) ? unwrap(path.basename(name), name, cwd, env) : null;
+      if (visibleInSandbox(name)&&executable(name)) {
+        real=fs.realpathSync(name);
+        if(visibleInSandbox(real)) { selected.set(name,real); continue; }
+      } else if (executable(name)) real=unwrap(path.basename(name),name,cwd,env);
       if (!real) { missing.push(name); continue; }
     } else {
       if (name.includes('/')) continue; // ./gradlew and friends come from the repository itself
-      if (GUEST_PROVIDED.has(name)) { identity.push({ name, guest: process.version }); continue; }
-      const system = SANDBOX_PATH.map(dir => path.join(dir, name)).find(executable);
-      if (system) { identity.push(fileIdentity(name, fs.realpathSync(system))); continue; }
-      for (const dir of searchDirs(env)) {
+      const sandboxDirectories = [...pathDirs, ...SANDBOX_PATH];
+      const system = sandboxDirectories.map(dir => path.join(dir, name)).find(executable);
+      if (system) {
+        real=fs.realpathSync(system);
+        if(visibleInSandbox(real)||pathDirs.includes(path.dirname(real))) {
+          selected.set(name,real); continue;
+        }
+      }
+      for (const dir of real?[]:searchDirs(env)) {
         const candidate = path.join(dir, name);
         if (!executable(candidate)) continue;
         real = unwrap(name, candidate, cwd, env);
@@ -125,16 +246,81 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
       }
       if (!real) { missing.push(name); continue; }
     }
-    identity.push(fileIdentity(name, real));
-    if (visibleInSandbox(real)) { if (!pathDirs.includes(path.dirname(real))) pathDirs.push(path.dirname(real)); continue; }
     const root = TOOLCHAIN_ROOTS.map(pattern => pattern.exec(real)?.[1]).find(Boolean);
+    const absoluteAlias=path.isAbsolute(name)&&!visibleInSandbox(name)&&root&&!name.startsWith(root+'/');
+    if(SDK_LAUNCHERS.has(path.basename(name))&&((!visibleInSandbox(real)&&!root)||absoluteAlias)) {
+      unsupported.push(name);
+      continue;
+    }
+    selected.set(name,real);
+    if (visibleInSandbox(real)) { if (!pathDirs.includes(path.dirname(real))) pathDirs.push(path.dirname(real)); continue; }
     if (root) {
       if (!seenRoots.has(root)) { seenRoots.add(root); binds.push({ host: root, dest: root }); }
       if (!pathDirs.includes(path.dirname(real))) pathDirs.push(path.dirname(real));
     } else if (!path.isAbsolute(name)) binds.push({ host: real, dest: '/budget/bin/' + name });
     else binds.push({ host: real, dest: name });
   }
-  return { binds, pathDirs, identity, missing };
+  // Discovery above composes the complete mount and PATH plan. An SDK added by
+  // any later command can shadow an earlier discovery in that final PATH.
+  // Resolve without host PATH or new binds; only the sandbox's existing views
+  // may supply the executable now.
+  const covered = file => visibleInSandbox(file) || [...seenRoots].some(root => file.startsWith(root+'/'));
+  const finalPath = [...new Set([...pathDirs, ...SANDBOX_PATH])];
+  const finalCommand = name => {
+    const isolated = binds.find(bind => bind.dest === '/budget/bin/'+name);
+    if (isolated) return isolated.host;
+    for (const dir of finalPath) {
+      // The sandbox creates /bin -> /usr/bin; do not inspect a separate host /bin.
+      const candidate = path.join(dir === '/bin' ? '/usr/bin' : dir,name);
+      let st;
+      try { st = fs.statSync(candidate); }
+      catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+        // An unresolved symlink is not proof of an absent earlier candidate.
+        try { if (fs.lstatSync(candidate).isSymbolicLink()) return null; }
+        catch (missing) { if (missing.code !== 'ENOENT' && missing.code !== 'ENOTDIR') throw missing; }
+        continue;
+      }
+      if (!st.isFile() || !(st.mode & 0o111)) continue;
+      const real = fs.realpathSync(candidate);
+      return covered(candidate) && covered(real) ? real : null;
+    }
+    return null;
+  };
+  let guestNode, guestNpm, guestNpmMount;
+  const unverified = [];
+  for (const name of seenNames) {
+    if (path.isAbsolute(name) && !selected.has(name)) continue; // sandbox-owned path, or already refused
+    if (!path.isAbsolute(name) && name.includes('/')) continue;
+    const guest = guestCommand(name);
+    if (guest) {
+      if (!preparedSetup || guest === 'systemctl') {
+        identity.push({ name, guest: process.version });
+      } else {
+        try {
+          const node = guestNode ??= mountedNodeIdentity(nodePath);
+          if (guest !== 'node' && guestNpmMount === undefined) guestNpmMount = resolveGuestNpmMount(nodePath);
+          const npm = guest === 'node' ? null : guestNpm ??= mountedNpmIdentity(guestNpmMount);
+          if (npm === 'absent' && requiresNpm) throw changingTool();
+          identity.push({ name, guest_node: node.sha256, ...(npm ? { guest_npm: npm } : {}) });
+        } catch { unverified.push(name); }
+      }
+      continue;
+    }
+    // Keep existing typed discovery refusals; do not bless a command that
+    // could not be resolved/approved during bind discovery.
+    if (!selected.has(name)) continue;
+    let real;
+    try { real = path.isAbsolute(name) ? selected.get(name) : finalCommand(name); }
+    catch { real = null; }
+    if (real === null) unsupported.push(name);
+    else identity.push(fileIdentity(name,real));
+  }
+  return { binds, pathDirs, identity, missing, unsupported, unverified, ...(guestNpmMount === undefined ? {} : { guestNpmMount }) };
+}
+
+export function toolchainLayoutError(unsupported) {
+  return failure('toolchain_unsupported_layout', `${unsupported.join(', ')} could not be resolved within the sandbox's visible system paths and supported SDK layouts; install a supported toolchain on the bridge computer`);
 }
 
 export function toolchainMissingError(missing) {
@@ -145,7 +331,9 @@ export function toolchainMissingError(missing) {
 // and the sorted mask set: setup without masks may copy a tracked sensitive file into /cache, so a job masking that file must
 // never reuse (mount) that copy. `read(name)` returns the base commit's bytes, or null only when the path is absent; a read
 // failure throws setup_input_unverified rather than publishing under the absent key. The default reads the files in dir.
-function inputs(dir, setup, toolchain, { repo = null, read, masks = [] } = {}) {
+function inputs(dir, setup, toolchain, { repo = null, read, masks = [], companion = null } = {}) {
+  if (toolchain.unverified?.length)
+    throw failure('setup_toolchain_unverified', `could not verify the mounted toolchain for ${toolchain.unverified.join(', ')}; no environment was prepared or reused`);
   const root = path.resolve(dir);
   read ??= name => readRegular(path.join(root, name), true);
   const files = {};
@@ -156,8 +344,8 @@ function inputs(dir, setup, toolchain, { repo = null, read, masks = [] } = {}) {
     files[name] = bytes === null || bytes === undefined ? null : hash(bytes);
   }
   const maskSet = [...new Set((masks ?? []).filter(name => typeof name === 'string' && name))].sort();
-  const identity = { repo, inputs: files, argv: setup.argv, masks: maskSet, toolchain: toolchain.identity, system: systemIdentity(), platform: process.platform, arch: process.arch };
-  return { root, identity, name: hash(JSON.stringify({ repo, files })), key: hash(JSON.stringify({ argv: identity.argv, masks: maskSet, toolchain: identity.toolchain, system: identity.system, platform: identity.platform, arch: identity.arch })) };
+  const identity = { repo, inputs: files, argv: setup.argv, masks: maskSet, ...(companion?{companion}:{}), toolchain: toolchain.identity, toolchainPath: toolchain.pathDirs ?? [], system: systemIdentity(), platform: process.platform, arch: process.arch };
+  return { root, identity, name: hash(JSON.stringify({ repo, files })), key: hash(JSON.stringify({ argv: identity.argv, masks: maskSet, ...(companion?{companion}:{}), toolchain: identity.toolchain, toolchainPath: identity.toolchainPath, system: identity.system, platform: identity.platform, arch: identity.arch })) };
 }
 const entryPath = (base, input) => path.join(base, input.name, input.key);
 
@@ -214,8 +402,8 @@ export function setupNetworkMissing(exists = fs.existsSync) {
   return ['pasta', 'ip'].filter(name => !SYSTEM_BIN.some(dir => exists(path.join(dir, name))));
 }
 
-export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, budgets, exportBase, run, maskPaths = () => [], masks = [], cancelled, cacheDir, maxBytes = PREPARED_ENV_MAX_BYTES, _sharedRetry = false }) {
-  const input = inputs(dir, setup, toolchain, { repo, read, masks }), base = preparedEnvStore({ cacheDir });
+export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, budgets, exportBase, run, maskPaths = () => [], masks = [], cancelled, cacheDir, maxBytes = PREPARED_ENV_MAX_BYTES, companionMount = null, companion = null, _sharedRetry = false }) {
+  const input = inputs(dir, setup, toolchain, { repo, read, masks, companion }), base = preparedEnvStore({ cacheDir });
   const found = lookup(input, base);
   if (found) return Promise.resolve({ ...found, state: 'reused' });
   const missingNetwork = setupNetworkMissing();
@@ -227,7 +415,7 @@ export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, b
     // caused by that job (its cancellation, a busy host, or its smaller budget): retry once under its own signal/budgets.
     const firstJobOnly = ['setup_cancelled', 'host_busy'].includes(error?.code) || /budget exceeded/.test(error?.message ?? '');
     if (_sharedRetry || !firstJobOnly || cancelled?.()) throw error;
-    return preparePreparedEnv({ dir, setup, toolchain, repo, read, budgets, exportBase, run, maskPaths, masks, cancelled, cacheDir, maxBytes, _sharedRetry: true });
+    return preparePreparedEnv({ dir, setup, toolchain, repo, read, budgets, exportBase, run, maskPaths, masks, cancelled, cacheDir, maxBytes, companionMount, companion, _sharedRetry: true });
   });
   const work = (async () => {
     fs.mkdirSync(base, { recursive: true, mode: 0o700 });
@@ -238,7 +426,7 @@ export function preparePreparedEnv({ dir, setup, toolchain, repo = null, read, b
       const source = path.join(stage, 'source'), env = path.join(stage, 'env');
       fs.mkdirSync(source, { mode: 0o700 }); fs.mkdirSync(env, { mode: 0o700 });
       exportBase(source);
-      const result = await run({ dir: source, budgets, phases: [{ name: 'setup', argv: setup.argv }], setupCache: env, setupMaxBytes: maxBytes, toolchain, maskPaths: maskPaths(source), cancelled });
+      const result = await run({ dir: source, budgets, phases: [{ name: 'setup', argv: setup.argv }], setupCache: env, setupMaxBytes: maxBytes, toolchain, maskPaths: maskPaths(source), companionMount, cancelled });
       const phase = result.phases?.find(p => p.name === 'setup');
       if (result.cancelled || result.error === 'cancelled')
         throw failure('setup_cancelled', `setup ${JSON.stringify(setup.argv.join(' '))} was cancelled before it finished; no environment published${tail(result.bytes)}`);

@@ -77,6 +77,38 @@ const NAME=/^[A-Za-z0-9_.:@%-]{1,256}$/;
 const COUNTING_SQL=COUNTING_STATES.map(s=>`'${s}'`).join(',');
 const requireTransaction=db=>{ if(!db.isTransaction) throw new Error('w2_transaction_required'); };
 
+// Old T3 rows do not inherit a fresh dispatch grant on upgrade. Freeze their
+// original event and opaque route identity once; unknowns can only be read back.
+const legacyT3Binding=({receipt_id,thread_id,environment_id,target_worker,parent_generation})=>
+  sha(JSON.stringify([receipt_id??null,thread_id??null,environment_id??null,target_worker??null,parent_generation??null]));
+export function migrateLegacyT3Readback(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS w2_legacy_t3_readback(
+    event_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, binding_sha256 TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('accepted','unknown')))`);
+  // Called in the Store migration transaction; marker and evidence commit together.
+  const marker='w2:legacy-t3-readback-v1';
+  if(db.prepare('SELECT 1 FROM bridge_state WHERE key=?').get(marker))return;
+  const rows=db.prepare(`SELECT n.id,n.request_id,r.receipt_id,a.thread_id,a.environment_id,a.target_worker,a.parent_generation,
+    EXISTS(SELECT 1 FROM legacy_result_acks l
+      WHERE l.request_id=n.request_id AND l.event_id=n.id AND l.report_receipt_id=r.receipt_id
+        AND l.thread_id=a.thread_id AND l.environment_id=a.environment_id) AS accepted
+    FROM notifications n JOIN assignments a USING(request_id) LEFT JOIN reports r USING(request_id)
+    WHERE a.delivery_adapter='t3' AND n.kind IN ('t3','blocker','watch','break')
+      AND (n.attempts>0 OR n.state IN ('sending','delivered','uncertain','uncertain_terminal'))
+      AND NOT EXISTS(SELECT 1 FROM w2_effects e WHERE e.request_id=n.request_id AND e.event_id=n.id AND e.action_kind='continue')`);
+  const insert=db.prepare('INSERT OR IGNORE INTO w2_legacy_t3_readback VALUES(?,?,?,?)');
+  for(const row of rows.iterate())insert.run(row.id,row.request_id,legacyT3Binding(row),row.accepted?'accepted':'unknown');
+  db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(marker,'1');
+}
+
+export function legacyT3Readback(db,eventId,row) {
+  const bound=db.prepare('SELECT * FROM w2_legacy_t3_readback WHERE event_id=?').get(eventId);
+  if(!bound)return null;
+  return bound.state==='accepted'&&bound.request_id===row.request_id&&
+    bound.binding_sha256===legacyT3Binding({...row,receipt_id:row.report?.receipt_id})
+    ?'accepted':'unknown';
+}
+
 export function migrateW2Effects(db) {
   upgradeEffectsTable(db);
 
@@ -86,6 +118,10 @@ export function migrateW2Effects(db) {
       generation INTEGER NOT NULL CHECK(generation>=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
       max_unit_cost INTEGER NOT NULL CHECK(max_unit_cost>=0), created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
       UNIQUE(owner_ref,kind,route));
+    CREATE TABLE IF NOT EXISTS w2_approved_attention_routes(
+      owner_ref TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose IN ('alert','worker_note')),
+      binding_id TEXT NOT NULL REFERENCES w2_bindings(binding_id), generation INTEGER NOT NULL,
+      PRIMARY KEY(owner_ref,purpose));
     CREATE TABLE IF NOT EXISTS w2_effects(
       effect_key TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
       event_id TEXT NOT NULL, action_kind TEXT NOT NULL CHECK(action_kind IN ('continue','attention')),
@@ -103,6 +139,8 @@ export function migrateW2Effects(db) {
     CREATE INDEX IF NOT EXISTS w2_attempts_route ON w2_attempts(binding_id,started_ms);
     CREATE INDEX IF NOT EXISTS w2_effects_window ON w2_effects(owner_ref,action_kind,reserved_ms);
     CREATE INDEX IF NOT EXISTS w2_effects_root ON w2_effects(owner_ref,action_kind,root_ref);
+    -- The status view's newest effects of one owner: walked backwards from the end of this index, it stops after its LIMIT without sorting the ledger.
+    CREATE INDEX IF NOT EXISTS w2_effects_recent ON w2_effects(owner_ref,updated_ms);
     CREATE TABLE IF NOT EXISTS w2_job_chain(
       request_id TEXT PRIMARY KEY, root_id TEXT NOT NULL, depth INTEGER NOT NULL CHECK(depth>=0), parent_id TEXT, at_ms INTEGER NOT NULL);
     CREATE TRIGGER IF NOT EXISTS w2_job_chain_no_update BEFORE UPDATE ON w2_job_chain BEGIN SELECT RAISE(ABORT,'w2_job_chain_immutable'); END;
@@ -220,7 +258,13 @@ export const t3RouteOf=threadId=>{
 /** The reservation gates, wired to the owner policy and the paired installation (both transaction-only, both return {ok}|{ok:false,reason}).
  *  Continuation needs quiet hours/presence and a verified installation (a T3 thread route needs no installation: see isT3Route).
  *  Attention is an alert, not a start: only the quiet-hours part of the policy applies and no installation is needed. */
+// Brand carried by the default gates and their check function (R-34): wrapping the gates object (spread,
+// Object.assign, Object.create, or reusing its check) carries the brand/identity forward, so the wall-clock
+// refusal in createW2Effects cannot be dodged by wrapping. A hand-written check that merely delegates to
+// w2Gates.check is a custom gate: its author owns whether it needs wall time, as with any custom gates.
+const W2_GATES_REQUIRE_WALL_CLOCK=Symbol('w2GatesRequireWallClock');
 export const w2Gates=Object.freeze({
+  [W2_GATES_REQUIRE_WALL_CLOCK]:true,
   check(db,{binding,installationId=null,incarnation=null,credential=null,wallNow,needCredential=true}) {
     if(binding.kind==='attention') {
       const policy=continuationPolicyGate(db,{owner:binding.owner_ref,now:wallNow});
@@ -237,6 +281,7 @@ export const w2Gates=Object.freeze({
     return null;
   },
 });
+Object.defineProperty(w2Gates.check,W2_GATES_REQUIRE_WALL_CLOCK,{value:true});
 
 /** Called by pairInstallation/depairInstallation inside their transaction. Live callers must wrap it and override `now`
  *  with the ledger clock (`fence:(db,args)=>w2EffectFence(db,{...args,now:store.nowMs()})`, as src/w2-wake-service.mjs
@@ -260,8 +305,10 @@ export function w2EffectFence(db,{installationId,incarnation,reason='installatio
 
 export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates,costCeilings=W2_COST_CEILINGS}) {
   // The default gates judge quiet hours and credentials on wall time; silently reusing the ledger clock for them
-  // would judge both on ledger time after a host sleep, so the caller must name its wall clock (R-30a).
-  if(gates===w2Gates&&typeof wallClock!=='function') throw new TypeError('w2_clocks_required');
+  // would judge both on ledger time after a host sleep, so the caller must name its wall clock (R-30a). The brand/check identity above makes this hold for a wrapped default gates object too (R-34).
+  const usesDefaultGates=gates===w2Gates||gates?.[W2_GATES_REQUIRE_WALL_CLOCK]===true
+    ||gates?.check===w2Gates.check||gates?.check?.[W2_GATES_REQUIRE_WALL_CLOCK]===true;
+  if(usesDefaultGates&&typeof wallClock!=='function') throw new TypeError('w2_clocks_required');
   wallClock??=clock;
   const row=effectKey=>db.prepare('SELECT * FROM w2_effects WHERE effect_key=?').get(effectKey);
   const view=(r,replayed)=>({state:r.state,reason:r.reason??null,effectKey:r.effect_key,replayed,expiresMs:r.expires_ms,
@@ -283,6 +330,22 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     return bindingFor(owner,kind,route);
   }
 
+  // Only bindOwnerAttention calls this after applying the separately
+  // approved current owner configuration; a bare enabled binding is not
+  // proof that its route was selected for any earlier alert.
+  function selectAttentionRoute(owner,purpose,binding) {
+    requireTransaction(db);
+    db.prepare('DELETE FROM w2_approved_attention_routes WHERE owner_ref=? AND purpose=?').run(owner,purpose);
+    if(binding?.enabled===1&&binding.owner_ref===owner&&binding.kind==='attention')
+      db.prepare('INSERT INTO w2_approved_attention_routes VALUES(?,?,?,?)').run(owner,purpose,binding.binding_id,binding.generation);
+  }
+  function approvedAttentionMove(written,binding) {
+    if(!binding||binding.enabled!==1)return false;
+    const prior=db.prepare('SELECT route FROM w2_bindings WHERE binding_id=? AND owner_ref=?').get(written.binding_id,written.owner_ref);
+    const purpose=prior?.route.startsWith('t3-notes:')?'worker_note':'alert';
+    return !!db.prepare(`SELECT 1 FROM w2_approved_attention_routes WHERE owner_ref=? AND purpose=?
+      AND binding_id=? AND generation=?`).get(written.owner_ref,purpose,binding.binding_id,binding.generation);
+  }
   /** The caps of v3:360/362, counted from the ledger. A typed reason, or null when there is room. */
   function capRefusal({owner,kind,binding,rootRef,now,cost=0}) {
     const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
@@ -345,8 +408,13 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       .get(owner,requestId,eventId,kind);
     // v3:475: a retired occurrence keeps its dedup row and is never fresh again, on any route, revision or digest.
     if(written?.state==='retired') return {state:'refused',reason:'occurrence_retired',replayed:false};
-    if(written&&written.binding_id!==binding?.binding_id&&!(kind==='attention'&&written.state==='rejected_before_accept'))
+    const moving=written&&written.binding_id!==binding?.binding_id;
+    if(moving&&!(kind==='attention'&&written.state==='rejected_before_accept'&&approvedAttentionMove(written,binding)))
       return {state:'refused',reason:'occurrence_route_switch_refused',replayed:false};
+    // Backfilled legacy non-sends had no permit window; an actual prepared
+    // attempt never gets a new window just because its route changed.
+    if(kind==='attention'&&written?.state==='rejected_before_accept'&&written.expires_ms>written.ready_ms&&now>=written.expires_ms)
+      return {state:'refused',reason:'retry_window_expired',replayed:false};
     const existing=db.prepare('SELECT * FROM w2_effects WHERE owner_ref=? AND request_id=? AND revision=? AND event_id=? AND action_kind=?')
       .get(owner,requestId,revision,eventId,kind);
     if(existing) {
@@ -357,9 +425,17 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
         // done with it). The next claim of the same caller, binding and digest swaps it for a fresh token, once; any later replay gets
         // none and cannot start.
         if(fenced&&existing.state==='reserved'&&existing.fence_token?.startsWith(RETRY_PENDING)&&existing.next_attempt_ms!==null) {
+          if(now<existing.next_attempt_ms)return {state:'refused',reason:'retry_backoff',replayed:false};
+          const exactHost=installationId===existing.installation_id&&incarnation===existing.incarnation&&sessionId===existing.session_id;
+          if(!exactHost||cost!==existing.cost)return {state:'refused',reason:'retry_attempt_binding_changed',replayed:false};
+          const stopped=existing.session_id===null?stopGeneration===null:DIGEST.test(String(stopGeneration));
+          if(!stopped)return {state:'refused',reason:'retry_stop_unverified',replayed:false};
+          const gated=gates?.check?.(db,{binding,installationId,incarnation,credential,wallNow:wallClock()});
+          if(gated)return {state:gated.state,reason:gated.reason,replayed:false};
           const fence=randomBytes(16).toString('hex');
-          db.prepare('UPDATE w2_effects SET fence_token=? WHERE effect_key=? AND fence_token=?').run(fence,existing.effect_key,existing.fence_token);
-          return {...view(existing,true),fence};
+          db.prepare('UPDATE w2_effects SET fence_token=?,stop_generation=? WHERE effect_key=? AND fence_token=?')
+            .run(fence,stopGeneration,existing.effect_key,existing.fence_token);
+          return {...view(row(existing.effect_key),true),fence};
         }
         return view(existing,true);
       }
@@ -388,9 +464,10 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     if(!binding||binding.enabled!==1) return {state:'inbox_only',reason:'inbox_only:no_binding',replayed:false};
     const limits=W2_LIMITS[kind];
     const rootRef=requestId===''?`condition:${eventId}`:rootOf(requestId);
-    const readyRaw=kind==='continue'?readyOf(requestId,eventId):now;
+    const anchored=kind==='attention'&&written?.state==='rejected_before_accept'&&written.expires_ms>written.ready_ms;
+    const readyRaw=kind==='continue'?readyOf(requestId,eventId):anchored?written.ready_ms:now;
     const ready=NAT(readyRaw)?readyRaw:null;
-    const expires=(ready??now)+(kind==='continue'?limits.windowMs:ATTENTION_WINDOW_MS); // anchored on durable readiness: a retry never renews it
+    const expires=anchored?written.expires_ms:(ready??now)+(kind==='continue'?limits.windowMs:ATTENTION_WINDOW_MS); // anchored on durable readiness: a retry never renews it
     const write=(state,reason)=>{
       const key=effectKeyOf(owner,requestId,revision,eventId,kind,binding.generation);
       const fence=fenced&&state==='reserved'?randomBytes(16).toString('hex'):null;
@@ -427,6 +504,8 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       // v3:404: only the holder of the fence starts, and only under the binding generation it was reserved under.
       if(typeof fence!=='string') return 'fence_required';
       if(fence!==current.fence_token) return 'fence_mismatch';
+    }
+    if(current.fence_token||current.action_kind==='attention') {
       const bound=db.prepare('SELECT enabled,generation FROM w2_bindings WHERE binding_id=?').get(current.binding_id);
       if(!bound||bound.enabled!==1||bound.generation!==current.generation) return 'epoch_fenced';
     }
@@ -553,11 +632,51 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       out[kind]={owner_24h:{used,limit:ownerLimit,remaining:Math.max(0,ownerLimit-used)},binding_limit_24h:bindingLimit,
         ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h}),bindings};
     }
-    out.recent=db.prepare(`SELECT e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
+    const hostRows=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='w2_host_receipts'").get();
+    out.recent=db.prepare(`SELECT e.effect_key,e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
       JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.owner_ref=? ORDER BY e.updated_ms DESC,e.rowid DESC LIMIT 20`).all(owner)
-      .map(r=>({request_id:r.request_id||null,event_id:r.event_id,kind:r.kind,state:displayStage(r.state,r.kind==='continue'&&HOST_RECEIPT_LIVE),reason:r.reason,route:r.route,ledger_updated_ms:r.updated_ms})); // ledger time, not wall time: no ISO rendering (R-31e)
+      .map(r=>{
+        const compatibility=r.kind!=='continue'||r.route.startsWith('t3:');
+        let observations;
+        if(hostRows&&!compatibility) {
+          const accepted=db.prepare('SELECT accepted_ms FROM w2_host_acceptances WHERE effect_key=?').get(r.effect_key);
+          const receipts=db.prepare(`SELECT stage,payload_b64,verified_ms FROM w2_host_receipts WHERE effect_key=?
+            AND stage IN ('receiver_stored','turn_started') ORDER BY verified_ms DESC, rowid DESC LIMIT 12`).all(r.effect_key);
+          const executed=receipts.find(x=>{
+            if(x.stage!=='turn_started')return false;
+            try { const evidence=JSON.parse(Buffer.from(x.payload_b64,'base64url')).execution;
+              return evidence?.kind==='host_run'&&/^[-A-Za-z0-9_]{8,128}$/.test(evidence.run_id??''); }catch{return false;}
+          });
+          const stored=receipts.find(x=>x.stage==='receiver_stored');
+          const watch=db.prepare('SELECT fetched_ms FROM w2_resume_fetch_watch WHERE effect_key=?').get(r.effect_key);
+          observations={host_accepted_ledger_ms:accepted?.accepted_ms??null,receiver_input_stored_verified_ledger_ms:stored?.verified_ms??null,
+            matching_turn_verified_ledger_ms:executed?.verified_ms??null,owner_read_observed_ledger_ms:watch?.fetched_ms??null,
+            explicit_owner_use_recorded:r.state==='used'};
+        }
+        // Legacy input-marker receipts and T3 acknowledgments did not prove execution. Preserve their ledger/charge as written.
+        const live=!compatibility&&HOST_RECEIPT_LIVE&&!(observations&&r.state==='turn_started'&&observations.matching_turn_verified_ledger_ms===null);
+        const reason=r.route.startsWith('t3:')&&r.reason?.startsWith('host_accepted:t3')?
+          r.reason.replace('host_accepted:t3','transport_accepted:t3'):r.reason;
+        return {request_id:r.request_id||null,event_id:r.event_id,kind:r.kind,state:displayStage(r.state,live),reason,route:r.route,
+          ledger_updated_ms:r.updated_ms,...(observations?{observations}:{})};
+      }); // Ledger observation times only; cross-host lag cannot be inferred.
     return out;
   }
 
-  return {bind,reserve,markSending,startSending,sendRefusal,retry,transition,startRead,status,retireExpired,get:row};
+  // Owner job readback only. This is this job's retained ledger debit, not a provider bill or a rolling pool balance.
+  function jobAccounting(owner,requestId) {
+    const charged=db.prepare(`SELECT count(*) AS records,
+      count(CASE WHEN action_kind='continue' AND state IN (${COUNTING_SQL}) THEN 1 END) AS turns,
+      coalesce(sum(CASE WHEN action_kind='continue' AND state IN (${COUNTING_SQL}) THEN cost END),0) AS cost,
+      count(CASE WHEN action_kind='attention' AND state IN (${COUNTING_SQL}) THEN 1 END) AS notices
+      FROM w2_effects WHERE owner_ref=? AND request_id=?`).get(owner,requestId);
+    if(!charged.records) return null;
+    const last=db.prepare(`SELECT action_kind AS kind,state,reason,updated_ms AS recorded_at_ms FROM w2_effects
+      WHERE owner_ref=? AND request_id=? AND state IN ('held','suppressed','retired','expired') AND reason IS NOT NULL
+      ORDER BY updated_ms DESC,rowid DESC LIMIT 1`).get(owner,requestId);
+    return {last_held:last?{...last}:null,charged_cap:{continue:{effects:charged.turns,reserved_cost_units:charged.cost},
+      attention:{effects:charged.notices}}};
+  }
+
+  return {bind,selectAttentionRoute,reserve,markSending,startSending,sendRefusal,retry,transition,startRead,status,jobAccounting,retireExpired,get:row};
 }

@@ -31,6 +31,8 @@ try {
   // finished -> untouched
   assert.deepEqual(store.cancelIfQueued('req_ciq_claimed'),{request_id:'req_ciq_claimed',status:'finished',cancelled:false});
   assert.throws(()=>store.cancelIfQueued('req_ciq_missing'),/assignment not found/);
+  // A separate connection opens this database with open work, so it needs the settlement clock anchor a running bridge keeps.
+  store.settlement.drain();
   // A separate connection holds an uncommitted claim while a cancel connection competes for the write lock.
   store.submit(payload('req_ciq_race'),none,'env','owner',false,null,'normal',meta);
   const claimWins=await competingWrites(join(dir,'bridge.db'),[

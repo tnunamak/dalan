@@ -226,8 +226,10 @@ test('the receipt plan_digest is the frozen normalized-definition digest (M-226)
   assert.equal(planDigest(withBuild), planDigest(owner), 'first_party_build must not change the plan digest');
   assert.equal((await prepare(repo, base, withBuild)).companion.plan_digest, planDigest(owner));
   // On the owner-verification leg the frozen digest itself is put in the receipt verbatim.
-  const frozen = 'f'.repeat(64);
+  const frozen = planDigest(owner);
   assert.equal((await prepare(repo, base, withBuild, { planDigest: frozen })).companion.plan_digest, frozen);
+  await assert.rejects(prepare(repo, base, withBuild, { planDigest: 'f'.repeat(64) }),
+    error => error.code === 'verification_definition_changed');
   // A malformed override never reaches a receipt; the normalized digest is used instead.
   assert.equal((await prepare(repo, base, withBuild, { planDigest: 'nope' })).companion.plan_digest, planDigest(owner));
 });

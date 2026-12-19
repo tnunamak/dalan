@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {fixtureMaterialize} from './lib/w4-publication-fixture.mjs';
 // A change published from a base that moved is the original verified commit, never a rebase (v3:479). Offline: a local bare repository
 // stands in for GitHub (a git wrapper maps the GitHub push URL to it) and a fake gh records every call.
 import assert from 'node:assert/strict';
@@ -31,7 +32,9 @@ try {
   const base = git(work, 'rev-parse', 'HEAD');
   // The worker changed line 5 of a.txt on that base.
   fs.writeFileSync(path.join(work, 'a.txt'), lines(10).replace('line 5\n', 'line five\n'));
-  const patch = Buffer.from(git(work, 'diff') + '\n'); git(work, 'checkout', '--', 'a.txt');
+  const patch = Buffer.from(git(work, 'diff') + '\n');
+  git(work,'add','a.txt');const candidateTree=git(work,'write-tree');
+  git(work,'reset','HEAD','--','a.txt');git(work,'checkout','--','a.txt');
   git(work, 'remote', 'set-url', 'origin', remote);
   git(root, 'clone', '-q', bare, other);
   const advance = (file, text, message) => { fs.writeFileSync(path.join(other, file), text); git(other, 'add', '.'); git(other, 'commit', '-m', message); git(other, 'push', 'origin', 'main'); return git(other, 'rev-parse', 'HEAD'); };
@@ -40,11 +43,16 @@ try {
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
     if(args.includes('merge-base')&&fs.existsSync(${JSON.stringify(path.join(root, 'compare-fails'))})) process.exit(128);
-    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
+    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(remote)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
-    if(a[0]==='auth') process.exit(0);
+    if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); };
     if(a[0]==='repo') console.log('main');
+    else if(a[0]==='pr'&&a[1]==='list') {
+      // Honest lookup: every pull request created earlier for the asked head, none otherwise.
+      const head=a[a.indexOf('--head')+1], made=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x)).filter(x=>x[0]==='gh'&&x[1]==='pr'&&x[2]==='create'&&x[x.indexOf('--head')+1]===head);
+      for(const _ of made) console.log('https://github.com/example-owner/example-repo/pull/1');
+    }
     else if(a[1]==='create') console.log('https://github.com/example-owner/example-repo/pull/'+(1+fs.readFileSync(${JSON.stringify(trace)},'utf8').split('\\n').filter(l=>l.startsWith('["gh","pr","create"')).length));
     else if(a[0]==='api') {
       const created=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x)).filter(x=>x[0]==='gh'&&x[2]==='create').at(-1);
@@ -62,10 +70,10 @@ try {
   const makeRow = (id, publication = 'draft', base_advance = 'allow_same_ref', pr_base = 'main') => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: 'example-owner/example-repo', base_sha: base }] },
     report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { requirements: { publication, ...(base_advance === null ? {} : { base_advance }), ...(pr_base === null ? {} : { pr_base }) }, verification: bridgeVerified },
-      workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
+      workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } },{tree:candidateTree});
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, drafts = () => calls(/^\["gh","pr","create"/);
-  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ledger: testLedger(), ...extra });
+  const publish = (row, extra = {}) => fixtureMaterialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ledger: testLedger(), ...extra }, patch);
   const remoteBranches = () => git(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan');
   const nothingPushed = async (promiseOrResult, label) => {
     const before = pushes(), made = drafts().length;
@@ -153,7 +161,10 @@ try {
   const overridden = await publish(makeRow('moved_named_2', 'draft', 'allow_same_ref', 'release'), { ...qualified, prBase: 'main' });
   assert.equal(overridden.target_base, 'main');
   const stewardDefault = await publish(makeRow('moved_named_3', 'draft', 'allow_same_ref', null), { ...qualified, defaultPrBase: 'release' });
-  assert.equal(stewardDefault.target_base, 'release');
+  assert.equal(stewardDefault.reason, 'publication_binding_unavailable');
+  const frozenProject=makeRow('moved_frozen_project','draft','allow_same_ref',null);
+  frozenProject.report.delegated_result.requirements.owner_pr_base='release';
+  assert.equal((await publish(frozenProject,{...qualified,defaultPrBase:'main'})).target_base,'release');
   // M-048 (v3:577): no branch named anywhere is no binding. The repository default branch is never read; nothing is pushed.
   const noneNamed = await nothingPushed(publish(makeRow('moved_named_4', 'draft', 'allow_same_ref', null), qualified), 'no branch named');
   assert.equal(noneNamed.published, false); assert.equal(noneNamed.reason, 'publication_binding_unavailable');

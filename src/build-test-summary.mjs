@@ -1,0 +1,71 @@
+import { parseTestSummary } from './delegated-candidate-verifier.mjs';
+import { checkRunOutcome } from './delegated-result-fields.mjs';
+
+const code = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : null;
+const checkName = value => typeof value === 'string' && /^[A-Za-z0-9_./-]{1,128}$/.test(value) ? value : 'owner check';
+const artifact = value => typeof value === 'string' && /^art_[A-Za-z0-9_-]{8,128}$/.test(value) ? value : null;
+const sha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const list = value => Array.isArray(value) ? value : [];
+const counts = value => value && ['tests','pass','fail','skipped'].every(key=>Number.isSafeInteger(value[key])&&value[key]>=0) ? value : null;
+const output = receipts => {
+  const ids = [...new Set(receipts.map(run=>artifact(run?.output_artifact_id)).filter(Boolean))];
+  return ids.length ? `; output: ${ids.slice(0,3).join(', ')}${ids.length>3?' (more in the full record)':''}` : '; output unavailable';
+};
+function checkText(label,exit,count) {
+  if(!count) return `${label} exited ${exit}; no test count reported`;
+  if(count.tests===0) return `${label} selected no tests (no_tests_ran)`;
+  return `${label} reported ${count.pass} passed, ${count.fail} failed, ${count.skipped} skipped (${count.tests} test${count.tests===1?'':'s'}; exit ${exit})`;
+}
+
+// Only bridge evidence on the exact report; never infer what ran from the
+// worker's result text or promote a workspace observation to owner verification.
+export function buildTestSummary(job) {
+  const report=job?.report, delegated=report?.delegated_result, v=delegated?.verification;
+  if(job?.assignment?.execution_scope!=='implementation'||!report||!v||
+      job.status==='checking'||v.reason==='verification_pending'||
+      list(delegated.obligations).some(r=>r.kind==='verification'&&r.state==='open'&&r.operation_id===report.receipt_id+':verification')) return null;
+  const receipts=list(delegated.receipts?.e5_check_runs);
+  const exact=list(v.checks).filter(c=>c?.selector&&c.check_run_id&&['passed','failed'].includes(c.state));
+  if(exact.length&&['passed','failed','partial'].includes(v.state)) {
+    // A selector names the nominal plan; it is not proof. Owner verification
+    // is claimed only when every shown check has exactly one durable E5
+    // receipt bound to this job, report, plan, candidate tree, run and exit.
+    const proof=exact.map(c=>{
+      const sameRun=receipts.filter(r=>r?.run_id===c.check_run_id);
+      const r=sameRun.length===1?sameRun[0]:null;
+      return r&&r.check_id===c.check_id&&c.selector.check_id===c.check_id&&
+        r.plan_id===c.selector.plan?.id&&r.plan_version===c.selector.plan?.version&&
+        (job.request_id==null||r.request_id===job.request_id)&&
+        (report.receipt_id==null||r.report_id===report.receipt_id)&&
+        (c.candidate?.tree_digest==null||r.candidate_tree_digest===c.candidate.tree_digest)&&
+        r.state===c.state&&Number.isSafeInteger(r.exit_code)&&
+        (c.state==='passed'?r.exit_code===0:r.exit_code!==0)&&
+        (c.result?.exit_code==null||r.exit_code===c.result.exit_code)?r:null;
+    });
+    if(proof.some(r=>!r)) return 'Tests: owner verification not established (check_receipt_absent).';
+    const lines=exact.map(c=>checkText(checkName(c.check_id),c.result?.exit_code??(c.state==='passed'?0:'nonzero'),counts(c.runner_reported_test_count)));
+    return `Tests: owner verification ${v.state}; ${lines.slice(0,3).join('; ')}${lines.length>3?'; more checks in the full record':''}${output(proof)}.`;
+  }
+  const ev=report.workspace_evidence, patch=ev?.patch_artifact;
+  const digest=patch?.kind==='patch'&&patch.sha256===ev.diff_sha256&&sha(patch.sha256)?patch.sha256:null;
+  const rows=list(ev?.checks).filter(c=>digest&&c?.evidence?.input_phase==='check'&&c.evidence.input_diff_sha256===digest);
+  const latest=new Map(rows.map(c=>[c.check_id,c]));
+  const checked=[...latest.values()].filter(c=>c.status==='completed'&&c.stop_verified===true&&checkRunOutcome(c)==='ran'&&Number.isSafeInteger(c.exit_code));
+  if(checked.length) {
+    const lines=checked.map(c=>checkText(checkName(c.check_id),c.exit_code,counts(parseTestSummary(c.output_preview).test_count)));
+    const prepared=checked.some(c=>sha(c.evidence?.host_budget?.dependencies?.lock_sha256))?'; dependencies prepared from the base lockfile':'';
+    const ownerReason=v.reason&&v.reason!=='owner_plan_not_recorded'&&code(v.reason)?`; separate owner verification: ${v.reason}`:'';
+    return `Tests: workspace check (not independent verification); ${lines.slice(0,3).join('; ')}${lines.length>3?'; more checks in the full record':''}${prepared}${ownerReason}${output(checked)}.`;
+  }
+  const skipped=list(ev?.checks_skipped).at(-1)?.reason?.match(/^[a-z][a-z0-9_]{0,63}(?=$|:|;)/)?.[0];
+  const outcome=[...latest.values()].at(-1);
+  const workspaceReason=outcome?.status==='skipped'?'checks_skipped'
+    :outcome&&checkRunOutcome(outcome)==='timed_out'?'check_timed_out'
+    :outcome&&checkRunOutcome(outcome)==='indeterminate'?'host_stop_unverified':code(skipped);
+  const reason=(v.reason==='owner_plan_not_recorded'||!v.reason?workspaceReason:null)??code(v.reason)??'check_not_run';
+  if(reason==='host_stop_unverified'||reason==='check_timed_out') return `Tests: outcome unconfirmed (${reason}).`;
+  // No cases observed can also mean no stop proof or a result not independently verifiable.
+  if(reason==='evidence_below_minimum'||reason==='verification_permission_changed'||reason==='verification_permission_unavailable')
+    return `Tests: owner verification not established (${reason}).`;
+  return `Tests: not run (${reason}).`;
+}

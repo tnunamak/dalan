@@ -102,7 +102,13 @@ test('an own-address install and its running service load no provider package, r
   assert.deepEqual(named, [], 'no provider variable is looked up by name');
   assert.ok(lookups.get('DALAN_GOZAR_SERVICE') >= 1, 'the switch that turns the provider off is read');
   // The canary credential is in the process environment and in the state folders; nothing the server wrote holds it.
-  for (const file of files(home).filter(f => !f.startsWith(path.join(home, 'current') + path.sep) && !stateDirs.some(dir => f.startsWith(dir + path.sep)) && fs.statSync(f).size < 5e6))
-    assert.ok(!fs.readFileSync(file).includes(canary), `${file} holds the canary credential`);
+  for (const file of files(home).filter(f => !f.startsWith(path.join(home, 'current') + path.sep) && !stateDirs.some(dir => f.startsWith(dir + path.sep))))
+  {
+    // A database side file (-shm, -wal) can vanish between the listing and the read when the service closes its last connection;
+    // a file that is gone holds nothing. Every file that still exists is read and checked.
+    let bytes;
+    try { if (fs.statSync(file).size >= 5e6) continue; bytes = fs.readFileSync(file); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    assert.ok(!bytes.includes(canary), `${file} holds the canary credential`);
+  }
   assert.doesNotMatch(stderr, new RegExp(canary), 'the canary credential is not printed');
 });

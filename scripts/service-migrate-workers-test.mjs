@@ -355,10 +355,21 @@ try {
       const { written, parsed } = handoff(name, value);
       assert.equal(Object.hasOwn(written, 'max_jobs'), false, name + ': no max_jobs is written when the source declared none');
       assert.equal(parsed.declaredMaxJobs, undefined, name + ': the new home declares no route-width bound');
+      assert.equal(Object.hasOwn(written, 'idle_lease_ms'), false, name + ': no idle timeout is written when the source declared none');
+      assert.equal(parsed.idleLeaseMs, 120000, name + ': the runtime still uses the default idle timeout');
+      assert.equal(parsed.declaredIdleLeaseMs, undefined, name + ': the idle timeout remains implicit');
+    }
+    for (const idle_lease_ms of [1000, 120000]) {
+      const { written, parsed } = handoff('idle-' + idle_lease_ms, { lease: 'idle', idle_lease_ms });
+      assert.equal(written.idle_lease_ms, idle_lease_ms);
+      assert.equal(parsed.idleLeaseMs, idle_lease_ms);
+      assert.equal(parsed.declaredIdleLeaseMs, idle_lease_ms, 'even a value equal to the default remains explicitly declared');
     }
     const explicit = handoff('explicit', { wait_ms: 0, max_jobs: 4, lease: 'working' });
     assert.equal(explicit.written.max_jobs, 4);
     assert.equal(explicit.parsed.declaredMaxJobs, 4, 'an explicit max_jobs still migrates as a declared bound');
+    assert.equal(explicit.written.lease, 'working');
+    assert.equal(Object.hasOwn(explicit.written, 'idle_lease_ms'), false);
   }
   console.log('PASS migration preserves worker policy and audited workspace flags; re-enrolment manifest omits credentials, encrypted records and old approval authority; sources unchanged');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

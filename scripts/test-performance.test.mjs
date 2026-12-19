@@ -143,6 +143,132 @@ test('fixture performance checks name each violated decision', () => {
   assert.match(violations.join('\n'), /in-memory admission databases/);
 });
 
+test('fixture wait lint counts returned sleeps and complete AbortSignal observation windows', () => {
+  const file = 'scripts/observation-test.mjs';
+  const source = `
+    import { once } from 'node:events';
+    import { setTimeout as sleep } from 'node:timers/promises';
+    const sample = ms => once(AbortSignal.timeout(ms), 'abort').catch(() => {});
+    const fakeRead = () => { return sleep(2_000).then(() => []); };
+    const SECOND = 1_000;
+    await sample(3 * SECOND);
+    const signal = AbortSignal.timeout(25);
+    await once(signal, 'abort');
+  `;
+  assert.deepEqual(checkFixturePerformance({[file]: source}, {[file]: [3,5025]}), []);
+  assert.match(checkFixturePerformance({[file]: source}, {[file]: [3,5024]}).join(''), /3 calls, 5025 ms/);
+});
+
+test('fixture wait lint excludes readiness and rejection guards but charges resolving timers', () => {
+  const file = 'scripts/readiness-test.mjs';
+  const source = `
+    import { once } from 'node:events';
+    import { setTimeout as pause } from 'node:timers/promises';
+    const deadline = AbortSignal.timeout(10_000);
+    await once(child, 'ready', {signal: deadline});
+    await Promise.race([ready, once(AbortSignal.timeout(12_000), 'abort')]);
+    await Promise.race([ready, pause(6_000)]);
+    await new Promise(resolve => { child.once('ready', resolve); setTimeout(resolve, 7_000); });
+    const timeout = new Promise((_, reject) => setTimeout(() => reject(Error('startup')), 8_000));
+    await Promise.race([ready, timeout]);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    clearTimeout(setTimeout(() => fail('watchdog'), 20_000));
+    await observe.ready();
+    function fake() { return pause(10).then(() => {}); }
+    // return pause(999);
+    const example = "return pause(999);";
+  `;
+  assert.deepEqual(checkFixturePerformance({[file]: source}, {[file]: [2,40]}), []);
+  assert.match(checkFixturePerformance({[file]: source}, {[file]: [2,39]}).join(''), /2 calls, 40 ms/);
+});
+
+test('fixture wait lint charges races with no independent event', () => {
+  const file = 'scripts/timer-only-test.mjs';
+  const source = `
+    import { setTimeout as pause } from 'node:timers/promises';
+    import { once } from 'node:events';
+    const short = pause(9000);
+    await Promise.race([short.then(() => 'done'), pause(10000)]);
+    await Promise.race([once(AbortSignal.timeout(25), 'abort'), pause(35)]);
+    await Promise.race([new Promise(resolve => setTimeout(resolve, 6)), pause(7)]);
+  `;
+  assert.match(checkFixturePerformance({[file]: source}, {}).join(''), /6 calls, 19073 ms/);
+});
+
+test('fixture wait lint identifies resolving and rejecting timers regardless of callback names', () => {
+  const file = 'scripts/timer-resolver-test.mjs';
+  const source = `
+    await new Promise(_ => setTimeout(_, 90));
+    await new Promise((_, fail) => setTimeout(() => fail(Error('guard')), 100));
+    await new Promise((fail, resolve) => setTimeout(fail, 110));
+  `;
+  assert.match(checkFixturePerformance({[file]: source}, {}).join(''), /2 calls, 200 ms/);
+});
+
+test('fixture wait lint follows lexical binding for shadowed resolver names', () => {
+  const file = 'scripts/timer-resolver-shadow-test.mjs';
+  const source = `
+    await new Promise(resolve => {
+      setTimeout(resolve, 90);
+      const unrelated = resolve => resolve();
+      unrelated(() => {});
+    });
+    await new Promise(resolve => {
+      setTimeout(resolve, 110);
+      const unrelated = ({resolve}) => resolve();
+      unrelated({resolve: () => {}});
+    });
+    await new Promise(resolve => {
+      setTimeout(resolve, 120);
+      { const resolve = () => {}; resolve(); }
+    });
+    await new Promise(resolve => {
+      setTimeout(resolve, 100);
+      child.once('ready', resolve);
+    });
+  `;
+  assert.match(checkFixturePerformance({[file]: source}, {}).join(''), /3 calls, 320 ms/);
+});
+
+test('fixture wait lint sees a var hoisted from an if block in an unrelated function', () => {
+  const file = 'scripts/timer-resolver-hoisted-var-test.mjs';
+  const source = `
+    await new Promise(resolve => {
+      setTimeout(resolve, 90);
+      function unrelated() {
+        if (ready) { var resolve; }
+        resolve();
+      }
+    });
+  `;
+  assert.match(checkFixturePerformance({[file]: source}, {}).join(''), /1 calls, 90 ms/);
+});
+
+test('fixture wait lint treats a class static block as its own var scope', () => {
+  const file = 'scripts/timer-resolver-static-block-test.mjs';
+  // A var nested in a block inside a static block hoists to that static
+  // block, so this resolve() is shadowed and the timer is still a wait.
+  const shadowed = `
+    await new Promise(resolve => {
+      setTimeout(resolve, 90);
+      class Unrelated { static { if (ready) { var resolve; } resolve(); } }
+    });
+  `;
+  assert.match(checkFixturePerformance({[file]: shadowed}, {}).join(''), /1 calls, 90 ms/);
+  // That same var does not bind in the enclosing function, so this
+  // resolve() is a second exit and the timer is only a guard.
+  const enclosing = `
+    await new Promise(resolve => {
+      setTimeout(resolve, 90);
+      function unrelated() {
+        class Unrelated { static { var resolve; } }
+        resolve();
+      }
+    });
+  `;
+  assert.deepEqual(checkFixturePerformance({[file]: enclosing}, {}), []);
+});
+
 test('each optimized fixture rejects a regression to its former setup', () => {
   const cases = [
     ['dalan-try-test', "const again = startTry(['--home', home])", "const again = startTry(['--home', otherHome])", /one persisted trial home/],
@@ -273,3 +399,38 @@ fs.writeFileSync(target, 'package');
     assert.equal(readFileSync(path.join(archives, 'strace_1%3a2_amd64.deb'), 'utf8'), 'package');
   });
 }
+
+test('each main push tip has its own test slot without changing PR cancellation or the exact-SHA publish gate',()=>{
+  const workflow=readFileSync(new URL('../.github/workflows/test.yml',import.meta.url),'utf8');
+  const group=workflow.match(/^  group: (tests-.*)$/m)?.[1];
+  assert.ok(group,'the concurrency group is missing');
+  assert.match(group,/github\.event\.pull_request\.number \|\| \(github\.ref == 'refs\/heads\/main' && github\.event_name == 'push' && format\('main-\{0\}', github\.sha\)\) \|\| github\.ref/,
+    'a newer main push must not replace an older pending main tip, but PRs and other refs keep their existing keys');
+  assert.match(workflow,/^  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
+  const publish=readFileSync(new URL('../.github/workflows/publish.yml',import.meta.url),'utf8');
+  assert.match(publish,/git merge-base --is-ancestor "\$GITHUB_SHA" origin\/main/);
+  assert.match(publish,/--workflow test\.yml --commit "\$GITHUB_SHA" --event push/);
+  assert.match(publish,/select\(\.conclusion=="success"\)/);
+  assert.match(publish,/No completed Tests run on \$GITHUB_SHA after 45 minutes; no release/);
+});
+
+test('port race registration preserves preexisting manifest positions and leaves the new command unreviewed',()=>{
+  const text=readFileSync(new URL('./test-segments.json',import.meta.url),'utf8');
+  const manifest=JSON.parse(text);
+  const policy=JSON.parse(readFileSync(new URL('./test-qualification-policy.json',import.meta.url),'utf8'));
+  const previousLast=manifest.indexOf('node --test src/t3-wait-transport.test.mjs');
+  const added=manifest.indexOf('node --test src/port-race.test.mjs');
+  assert.ok(previousLast>=0 && added>previousLast,'new fixture must follow the old manifest rather than shifting its ordinals');
+  assert.equal(policy.manifest_sha256,hash(text));
+  assert.ok(![...policy.host,...policy.local,...policy.loopback].includes(added+1));
+});
+
+test('the shared try lifecycle requires four portless attempts and one intentional changed route',()=>{
+  const source=readFileSync(new URL('./dalan-try-test.mjs',import.meta.url),'utf8');
+  const path='scripts/dalan-try-test.mjs';
+  const limits=JSON.parse(readFileSync(new URL('./test-wait-budgets.json',import.meta.url),'utf8'));
+  assert.deepEqual(checkFixturePerformance({[path]:source},limits),[]);
+  const changed=source.replace("const again = startTry(['--home', home])","const again = startTry(['--home', home, '--port', String(port)])");
+  assert.notEqual(changed,source);
+  assert.match(checkFixturePerformance({[path]:changed},limits).join('\n'),/one persisted trial home/);
+});

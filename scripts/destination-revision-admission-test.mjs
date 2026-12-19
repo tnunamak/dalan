@@ -30,12 +30,14 @@ function fixture(t,{declared=true,durable=false}={}) {
   const file=path.join(dir,'bridge.db'),database=durable?file:':memory:';
   const store=new Store(database,{workers:current,destinationProfile:()=>current,now:()=>now,resumeIdleMs:1});
   t.after(()=>{if(store.db.isOpen)store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
-  return {dir,file,store,set:p=>{current=p;},clock:ms=>{now+=ms;},get current(){return current;}};
+  return {dir,file,store,set:p=>{current=p;},clock:ms=>{now+=ms;},get now(){return now;},get current(){return current;}};
 }
 function submit(f,id,revision=disclose(f.current)?.revision,extra={}) {
   const a={...assignment(id),...extra};
-  return f.store.submit(a,{mode:'none'},'','owner',false,null,'normal',{source:'agent'},
+  const result=f.store.submit(a,{mode:'none'},'','owner',false,null,'normal',{source:'agent'},
     a,null,'alpha','worker','worker',null,null,null,null,revision??null);
+  f.store.settlement.drain();
+  return result;
 }
 const claim=(f,id,who='run',acquisition='acq')=>f.store.claim(id,who,'subject',100,null,'alpha',acquisition,10);
 function refusal(fn,code) {
@@ -258,7 +260,7 @@ for(const mode of ['takeover','reclaim','idle-rotation','resume']) test('fresh e
 
 test('bound job fails closed without current declaration/resolver after restart',t=>{
   const f=fixture(t,{durable:true}),id='req_destination_restart';submit(f,id);
-  const restarted=new Store(f.file,{workers:profile(null)});
+  f.store.settlement.drain();const restarted=new Store(f.file,{workers:profile(null),now:()=>f.now});
   try {refusal(()=>restarted.claim(id,'run','subject',100,null,'alpha','acq',10),'destination_configuration_invalid');}
   finally {restarted.db.close();}
   f.set(profile(null));refusal(()=>claim(f,id),'destination_changed');
@@ -523,7 +525,8 @@ test('runnable idle claims and messages precede blocked work at the list cap',t=
   assert.equal(items.length,50);
   // v3 W1.1 (lines 191, 193; audit ruling on W1-08): the idle claim's resume is a new epoch behind the job queued before it,
   // and the poll offers only what the claim would grant, so it waits; the message and the queued job lead the list.
-  assert.deepEqual(items.slice(0,2).map(x=>x.request_id),[message,queued]);
+  // rel91: the claimable job comes ahead of the inbox message.
+  assert.deepEqual(items.slice(0,2).map(x=>x.request_id),[queued,message]);
   assert.ok(items.slice(2).every(x=>x.blocked));
   assert.ok(items.some(x=>x.request_id===blockedIdle));
   assert.ok(!items.some(x=>x.request_id===idle));
@@ -895,7 +898,7 @@ for(const change of ['live','revoked','missing-grant','expired','replacement']) 
   const authFile=auth.db.location();
   auth.close();f.store.db.close();
   const reopened=new AsStore(authFile),current=profile(declaration(),['acme/project'],worker=>reopened.liveConnectionIds(worker));
-  const store=new Store(f.file,{workers:current,destinationProfile:()=>current,connectionIsLive:id=>reopened.connectionIsLive(id)});
+  const store=new Store(f.file,{workers:current,destinationProfile:()=>current,connectionIsLive:id=>reopened.connectionIsLive(id),now:()=>f.now});
   t.after(()=>{store.db.close();reopened.close();});
   const send=c=>store.claim(id,'run','subject',100,null,'alpha','acq',10,null,c.connection_id);
   if(change==='live')assert.ok(send(a).claim_id);

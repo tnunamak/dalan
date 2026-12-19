@@ -4,66 +4,148 @@ import { test } from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
 import {RECENT_INBOX_ID_LIMIT,ensureRecentOwnerInboxIndexes,recentOwnerRequestIds} from './w2-owner-inbox.mjs';
 import { readInboxPages, INBOX_READ_HARD_CAP_MS } from './inbox.mjs';
+// A namespace import, so a name missing before W2b-73 fails its own test rather than the whole file.
+import * as inbox from './inbox.mjs';
 
 const BUDGET = 300, CAP = 900, FIRST_LATE = 450; // 450 ms is past the 300 ms budget, like 4.5 s past 3 s
 const receipt = id => ({ id, token: 'cap-' + id });
 const many = n => Array.from({ length: n }, (_, i) => receipt('req_' + i));
 const stateFor = items => ({ states: items.map(i => ({ request_id: i.id, status: 'finished' })) });
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-// delays[pageIndex] = ms before answering; null = never answers (until aborted).
-const reader = delays => {
-  let call = 0; const seen = [];
+// Give readInboxPages one elapsed clock for both deadline math and timer scheduling.
+function virtualReader(t, delays) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 2000, call = 0;
+  t.mock.method(performance, 'now', () => now);
+  const seen = [], aborted = [];
   const read = (items, timeoutMs, signal) => {
-    const delay = delays[call++]; seen.push(timeoutMs);
-    if (delay === null) return new Promise((_, reject) => { const stop = () => reject(new Error('abandoned')); signal?.addEventListener('abort', stop, { once: true }); setTimeout(stop, 4000).unref(); });
-    return sleep(delay).then(() => stateFor(items));
+    const page = ++call, delay = delays[page - 1];
+    seen.push({ page, timeoutMs });
+    return new Promise((resolve, reject) => {
+      let timer;
+      const stop = () => {
+        clearTimeout(timer);
+        aborted.push(page);
+        reject(new Error('abandoned'));
+      };
+      signal.addEventListener('abort', stop, { once: true });
+      if (delay !== null) timer = setTimeout(() => {
+        signal.removeEventListener('abort', stop);
+        resolve(stateFor(items));
+      }, delay);
+    });
   };
-  return { read, seen };
-};
-const timed = async fn => { const t = performance.now(); const value = await fn(); return { value, ms: performance.now() - t }; };
+  async function advance(ms) {
+    now += ms;
+    t.mock.timers.tick(ms);
+    // An event-loop turn drains the page promise/arm/abort microtasks, without a timed wait.
+    await new Promise(setImmediate);
+  }
+  return { read, seen, aborted, advance };
+}
+
+async function readAtDeadline(t, delays, receipts, options, end, firstAnswer = null) {
+  const fixture = virtualReader(t, delays);
+  const start = performance.now();
+  const extra = options.originAge === undefined ? {} : { originMs: start - options.originAge };
+  let completedAt, value;
+  const completion = readInboxPages(many(receipts), fixture.read, { ...options, ...extra }).then(result => {
+    completedAt = performance.now() - start;
+    value = result;
+  });
+  if (firstAnswer !== null) {
+    await fixture.advance(firstAnswer);
+    assert.equal(completedAt, undefined, 'one answer must leave the unread page outstanding');
+  }
+  await fixture.advance(end - (firstAnswer ?? 0) - 1);
+  assert.equal(completedAt, undefined, 'must remain open just before the deadline');
+  assert.deepEqual(fixture.aborted, [], 'must not abort any page before the deadline');
+  await fixture.advance(1);
+  assert.equal(completedAt, end, 'must complete at the exact virtual deadline');
+  await completion;
+  return { value, ...fixture };
+}
 
 test('the hard cap is a named constant under the hook kill', () => {
   assert.equal(INBOX_READ_HARD_CAP_MS, 6000);
   assert.ok(INBOX_READ_HARD_CAP_MS < 10000);
 });
 
-test('a first page that answers after budgetMs is still returned; the silent page is named', async () => {
-  const { read } = reader([FIRST_LATE, null]);
-  const { value, ms } = await timed(() => readInboxPages(many(501), read, { budgetMs: BUDGET, hardCapMs: CAP }));
+// W2b-73: the session-start notice judges its read from when the read began, not from process start, which
+// includes Node start-up and imports. The whole-process ceiling (INBOX_READ_HARD_CAP_MS) still stops every path.
+test('slow start-up and a fast read: the normal outcome, not timeout or slow', () => {
+  const origin = INBOX_READ_HARD_CAP_MS - 300, now = origin + 100; // start-up took most of the ceiling; the read took 100 ms
+  assert.equal(inbox.inboxNoticeOutcome({ nowMs: now, originMs: origin, ownedSize: 0 }), 'empty');
+  assert.equal(inbox.inboxNoticeOutcome({ nowMs: now, originMs: origin, ownedSize: 2 }), 'read');
+  // A fast read whose bookkeeping ends just past the ceiling: nothing new stays quiet, since the read was not slow.
+  assert.deepEqual(inbox.noticeAfterRead([], { nowMs: INBOX_READ_HARD_CAP_MS + 50, originMs: INBOX_READ_HARD_CAP_MS - 100 }), { notice: null, items: [] });
+});
+
+test('a slow read: its own time past the read budget gives the timeout and slow notices', () => {
+  const budget = inbox.INBOX_NOTICE_READ_BUDGET_MS;
+  assert.ok(Number.isInteger(budget) && budget > 0 && budget < INBOX_READ_HARD_CAP_MS, 'the read budget is a named constant inside the ceiling');
+  const origin = 200, now = origin + budget;
+  assert.equal(inbox.inboxNoticeOutcome({ nowMs: now, originMs: origin, ownedSize: 0 }), 'timeout');
+  assert.deepEqual(inbox.noticeAfterRead([], { nowMs: now, originMs: origin }), { notice: inbox.INBOX_SLOW_EMPTY_NOTICE, items: [] });
+  assert.deepEqual(inbox.noticeAfterRead([], { nowMs: now - 1, originMs: origin }), { notice: null, items: [] });
+});
+
+test('the whole-process ceiling still stops every path', () => {
+  assert.equal(inbox.inboxNoticeOutcome({ nowMs: INBOX_READ_HARD_CAP_MS, originMs: INBOX_READ_HARD_CAP_MS - 10, ownedSize: 0 }), 'timeout');
+  assert.equal(typeof inbox.noticeReadDeadline, 'function', 'the notice read has a deadline helper');
+  for (const origin of [0, 100, 2000, INBOX_READ_HARD_CAP_MS - 1, INBOX_READ_HARD_CAP_MS + 500])
+    assert.ok(inbox.noticeReadDeadline(origin) <= INBOX_READ_HARD_CAP_MS, `the read for origin ${origin} never runs past the ceiling`);
+  assert.equal(inbox.noticeReadDeadline(100), 100 + inbox.INBOX_NOTICE_READ_BUDGET_MS, 'a quick start gets the whole read budget');
+  assert.equal(inbox.noticeReadDeadline(2000), INBOX_READ_HARD_CAP_MS, 'a slow start is cut at the ceiling');
+});
+
+test('a first page that answers after budgetMs is still returned; the silent page is named', async t => {
+  const { value, aborted } = await readAtDeadline(t, [FIRST_LATE, null], 501,
+    { budgetMs: BUDGET, hardCapMs: CAP }, FIRST_LATE + BUDGET, FIRST_LATE);
   assert.equal(value.states.length, 500);
   assert.deepEqual(value.partial_read, { failed_pages: [2], unresolved_receipts: 1 });
   assert.equal(value.error, undefined);
-  assert.ok(ms >= FIRST_LATE - 20 && ms < FIRST_LATE + BUDGET + 200, `ended after ${Math.round(ms)} ms`);
+  assert.deepEqual(aborted, [2]);
 });
 
-test('after the first page answers the read ends budgetMs later, not at the hard cap', async () => {
-  const { read } = reader([20, 20, null]);
-  const { value, ms } = await timed(() => readInboxPages(many(1001), read, { budgetMs: BUDGET, hardCapMs: CAP }));
+test('after the first page answers the read ends budgetMs later, not at the hard cap', async t => {
+  const { value, aborted } = await readAtDeadline(t, [20, 20, null], 1001,
+    { budgetMs: BUDGET, hardCapMs: CAP }, 20 + BUDGET, 20);
   assert.equal(value.states.length, 1000);
   assert.deepEqual(value.partial_read, { failed_pages: [3], unresolved_receipts: 1 });
-  assert.ok(ms >= BUDGET - 20 && ms < CAP - 150, `ended after ${Math.round(ms)} ms`);
+  assert.deepEqual(aborted, [3]);
 });
 
-test('when no page ever answers the read ends at the hard cap with an error', async () => {
-  const { read, seen } = reader([null]);
-  const { value, ms } = await timed(() => readInboxPages(many(3), read, { budgetMs: BUDGET, hardCapMs: CAP }));
+test('when no page ever answers the read ends at the hard cap with an error', async t => {
+  const { value, seen, aborted } = await readAtDeadline(t, [null], 3,
+    { budgetMs: BUDGET, hardCapMs: CAP }, CAP);
   assert.deepEqual(value.states, []);
-  assert.ok(value.error, 'a silent bridge is an error, not an empty inbox');
-  assert.ok(ms >= CAP - 20 && ms < CAP + 300, `ended after ${Math.round(ms)} ms`);
-  assert.ok(seen[0] <= CAP, 'the per-page timeout is the time left to the hard cap');
+  assert.deepEqual(value.partial_read, { failed_pages: [1], unresolved_receipts: 3 });
+  assert.equal(value.error?.code, 'ETIMEDOUT', 'a silent bridge is an error, not an empty inbox');
+  assert.deepEqual(seen, [{ page: 1, timeoutMs: CAP }]);
+  assert.deepEqual(aborted, [1]);
 });
 
-test('the recovery caller short budget still ends quickly', async () => {
-  const { read } = reader([null]);
-  const { value, ms } = await timed(() => readInboxPages(many(3), read, { budgetMs: 100, hardCapMs: 100 }));
-  assert.ok(value.error);
-  assert.ok(ms < 400, `ended after ${Math.round(ms)} ms`);
+test('the recovery caller short budget still ends quickly', async t => {
+  const { value, seen, aborted } = await readAtDeadline(t, [null], 3, { budgetMs: 100, hardCapMs: 100 }, 100);
+  assert.equal(value.error?.code, 'ETIMEDOUT');
+  assert.deepEqual(seen, [{ page: 1, timeoutMs: 100 }]);
+  assert.deepEqual(aborted, [1]);
 });
 
-test('the cap can count from an origin already in the past', async () => {
-  const { read } = reader([null]);
-  const { ms } = await timed(() => readInboxPages(many(1), read, { budgetMs: BUDGET, hardCapMs: CAP, originMs: performance.now() - (CAP - 150) }));
-  assert.ok(ms < 400, `ended after ${Math.round(ms)} ms`);
+test('the cap can count from an origin already in the past', async t => {
+  const { value, seen, aborted } = await readAtDeadline(t, [null], 1,
+    { budgetMs: BUDGET, hardCapMs: CAP, originAge: CAP - 150 }, 150);
+  assert.equal(value.error?.code, 'ETIMEDOUT');
+  assert.deepEqual(seen, [{ page: 1, timeoutMs: 150 }]);
+  assert.deepEqual(aborted, [1]);
+});
+
+test('a late first answer cannot extend the hard cap', async t => {
+  const { value, aborted } = await readAtDeadline(t, [800, null], 501,
+    { budgetMs: BUDGET, hardCapMs: CAP }, CAP, 800);
+  assert.equal(value.states.length, 500);
+  assert.deepEqual(value.partial_read, { failed_pages: [2], unresolved_receipts: 1 });
+  assert.deepEqual(aborted, [2]);
 });
 
 test('startup inbox uses indexed recent windows without changing the owner result', () => {

@@ -132,7 +132,7 @@ function validateAfter(body) {
 
 // Handles a submit that carries `after`. Returns the reply to send (a held, repeated or cancelled receipt), or null after rewriting
 // `body` in place into the ordinary submit of a predecessor that already ended: follows added, prior result appended.
-export function submitAfter(store, body) {
+export function submitAfter(store, body, {admitNew=()=>{}}={}) {
   const { priorId, passResult, onFailure } = validateAfter(body);
   const db = store.db, id = body.assignment.request_id, ownerHash = sha(body.owner_token);
   store.owner(priorId, body.after.prior_token);
@@ -143,6 +143,7 @@ export function submitAfter(store, body) {
     const a = old.state === 'released' ? db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id) : null;
     return { request_id: id, status: a?.status ?? (old.state === 'held' ? 'held' : 'cancelled'), after: priorId, duplicate: true, ...(old.state === 'cancelled' ? { cancelled_reason: old.reason } : {}) };
   }
+  admitNew(); // Exact retries return above; a held row is itself new admission.
   if (chainDepth(db, priorId) + 1 > MAX_CHAIN_DEPTH) throw new Error(`chain_too_deep: a chain holds at most ${MAX_CHAIN_DEPTH} jobs after the first`);
   const follows = { prior_id: priorId, prior_token: body.after.prior_token };
   const outcome = priorOutcome(db, priorId);

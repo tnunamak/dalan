@@ -14,7 +14,7 @@ try {
     registry.initializeT3Grants(['t3_thread_read','t3_thread_wait','t3_thread_send'],['dot']);
     registry.grant('t3_thread_read','dot',{threads});
     registry.grant('t3_thread_wait','dot',{threads:[]});
-    registry.grant('t3_thread_send','dot',null);
+    assert.throws(()=>registry.grant('t3_thread_send','dot',null),{code:'invalid_tool'});
   } finally {store.db.close();}
   const cli=spawnSync(process.execPath,['bin/dot-worker.mjs','grants','--json'],{env:{...process.env,HOME:adapter.home},encoding:'utf8'});
   assert.equal(cli.status,0,cli.stderr);
@@ -22,7 +22,7 @@ try {
   const row=tool=>grants.find(grant=>grant.tool===tool&&grant.worker==='dot');
   assert.deepEqual(row('t3_thread_read')?.scope,{threads});
   assert.deepEqual(row('t3_thread_wait')?.scope,{threads:[]});
-  assert.equal(row('t3_thread_send')?.scope,null);
-  for(const tool of ['t3_thread_read','t3_thread_wait','t3_thread_send']) assert.equal(row(tool).expires_at,null,'registry enrollment has no deadline; active access still uses scope and the live job');
+  assert.equal(row('t3_thread_send'),undefined);
+  for(const tool of ['t3_thread_read','t3_thread_wait']) assert.equal(row(tool).expires_at,null,'registry enrollment has no deadline; active access still uses scope and the live job');
   console.log('PASS grants inventory preserves scoped, empty and job-derived C3 thread restrictions');
 } finally {await adapter.close();}

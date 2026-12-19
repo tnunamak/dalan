@@ -25,7 +25,7 @@ function add(n, { kind = 'review', finishedAt = new Date(t0).toISOString() } = {
 const events = (n, type) => db.prepare('SELECT reason FROM lifecycle_events WHERE request_id=? AND type=? ORDER BY id').all(rid(n), type).map(e => e.reason);
 const rowsOf = n => db.prepare('SELECT decision,actor,via FROM decisions WHERE request_id=? ORDER BY id').all(rid(n)).map(r => ({ ...r }));
 
-assert.equal(db.prepare('PRAGMA user_version').get().user_version,89);
+assert.equal(db.prepare('PRAGMA user_version').get().user_version,90);
 assert.deepEqual(decisionTypes, ['accepted', 'applied', 'useful_no_change', 'useful_negative', 'not_useful', 'stale']);
 for (let n = 1; n <= 12; n++) add(n, { kind: n <= 6 ? 'review' : 'build' });
 
@@ -69,7 +69,7 @@ db.prepare("INSERT INTO notifications(id,request_id,kind,state,created_at) VALUE
 assert.equal(inboxItem(state(12)).group, 'finished_unread', 'a delivered T3 notice is transport, not a read: the result stays unread');
 assert.equal(inboxItem({ ...state(10), inbox: { ...state(10).inbox, decision: undefined } }), null, 'an older bridge without the field is not asked');
 const box = buildInbox([state(10), state(11), state(12), state(1)], 'all');
-assert.deepEqual(box.counts, { finished_unread: 2, question: 0, undecided: 1, cancelled_unread: 0, held_wake: 0 });
+assert.deepEqual(box.counts, { finished_unread: 2, question: 0, undecided: 1, cancelled_unread: 0, held_wake: 0, dot_pickup_stall: 0 });
 assert.match(formatInbox(box), /undecided  req_10_aaaaaaaa.*dalan decide req_10_aaaaaaaa accepted\|applied/);
 assert.ok(formatInbox(box).indexOf('finished_unread') < formatInbox(box).indexOf('undecided'));
 
@@ -157,21 +157,21 @@ for (const version of [42, 43]) {
   assert.deepEqual(s.db.prepare('PRAGMA foreign_key_check').all(), []);
   assert.equal(s.latestDecision('orphan').decision, 'accepted', 'read-only legacy projection remains unchanged');
   assert.deepEqual(projectionRows(s.db), expectedHistory, 'upgrade must persist the existing legacy projection');
-  assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,89);
+  assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,90);
   assert.equal(s.latestDecision('history').decision, 'not_useful', 'source ID order, not timestamp order, determines latest');
   assert.equal(s.latestDecision('unknown'), null, 'read/completion/integration do not imply a decision');
   assert.equal(s.ownerInbox('history').decision, 'not_useful');
   assert.throws(() => s.db.exec("UPDATE decisions SET note='changed'"), /append-only/);
   assert.throws(() => s.db.exec('DELETE FROM decisions'), /append-only/);
   const before = projectionRows(s.db);
-  s.db.close();
+  s.settlement.drain();s.db.close();
   s = new Store(file, {now: () => migrationNow});
   assert.deepEqual(projectionRows(s.db), before, 'reopen does not duplicate');
   assert.ok(retainLifecycle(s).rolled_up > 0, 'real guarded retention removes old synthetic source rows');
   assert.equal(s.db.prepare('SELECT count(*) n FROM lifecycle_events').get().n, 0);
   assert.deepEqual(projectionRows(s.db), before, 'decisions survive source retention');
   assert.equal(s.latestDecision('history').at, laterIdAt);
-  s.db.close();
+  s.settlement.drain();s.db.close();
   s = new Store(file, {now: () => migrationNow});
   assert.deepEqual(projectionRows(s.db), before);
   s.db.close();
@@ -185,7 +185,7 @@ assert.deepEqual(projectionRows(migrated.db), [
 assert.equal(migrated.latestDecision('explicit').decision, 'useful_negative');
 const once = projectionRows(migrated.db);
 dropEmptyPost54FixtureState(migrated.db);
-migrated.db.exec('PRAGMA user_version=43'); migrated.db.close();
+migrated.db.exec('PRAGMA user_version=43'); migrated.settlement.drain();migrated.db.close();
 migrated = new Store(explicitFile, {now: () => migrationNow});
 assert.deepEqual(projectionRows(migrated.db), once, 'replaying migration does not append duplicate projections');
 migrated.db.close();

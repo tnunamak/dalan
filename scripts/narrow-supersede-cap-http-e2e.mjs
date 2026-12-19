@@ -2,7 +2,6 @@
 // H2: the HTTP admission check must agree with Store.submit on supersede cap room.
 import assert from 'node:assert/strict';
 import { harness } from './fault-cancel-finish-e2e.mjs';
-import { w1Live } from '../src/w1-chooser.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -47,9 +46,7 @@ try {
   const waitingBody={delivery:'none',owner_token:waiting.owner,assignment:waiting.assignment,max_queued:1,caller_waiting:true};
   const waitingPreview=await h.admin('/submit-preview',waitingBody);
   assert.equal(waitingPreview.body.verdict,'admissible',JSON.stringify(waitingPreview.body));
-  // The bridge inherits this process's W1 go-live switch (src/w1-chooser.mjs w1Live). Off (main 1078975b): the waiting
-  // caller goes first, so nothing is ahead. On, v3 W1-10 (Amendment 1): caller_waiting orders no job, so the one queued job is ahead (5b49394b).
-  assert.equal(waitingPreview.body.admission.ahead.count,w1Live()?1:0);
+  assert.equal(waitingPreview.body.admission.ahead.count,1,'the waiting marker does not skip the queued job');
   assert.equal((await submit(waiting,{caller_waiting:true,refuse_defer:true})).status,200);
   h.inspect(s=>assert.equal(s.db.prepare('SELECT caller_waiting FROM assignments WHERE request_id=?').get(waiting.id).caller_waiting,1));
   const waitingFull=await submit(over,{caller_waiting:true,refuse_defer:true});
@@ -58,8 +55,9 @@ try {
     const invalid=await submit(over,{caller_waiting});
     assert.match(invalid.body.error,/invalid caller_waiting/);
   }
-  // M-220: at full settlement capacity a plain submit is refused, but a supersede or a
-  // withdrawing correction frees its own slot in the same transaction, so it is admitted.
+  // M-220: at full settlement capacity a plain submit is refused, but a supersede frees its own slot in the same
+  // transaction, so it is admitted. Dalan row r091-v3-w4-successor-capacity: a withdrawing correction no longer
+  // borrows the prior job's reservation; at full capacity it is refused with a receipt and the prior is unchanged.
   const openEnvelopes=()=>h.inspect(s=>s.db.prepare("SELECT count(*) n FROM settlement_envelopes WHERE state IN ('open','isolated')").get().n);
   const plain=(f,extra={})=>h.admin('/submit',{delivery:'none',owner_token:f.owner,assignment:f.assignment,...extra});
   assert.equal(openEnvelopes(),2,'winner and waiting job fill settlement capacity');
@@ -75,13 +73,19 @@ try {
   assert.ok(winner,'one concurrent replacement is still queued');
   const correcting=h.fixture();
   const corrected=await plain(correcting,{command_key:'m220-withdraw-prior',revises:{prior_id:winner.id,prior_token:winner.owner,withdraw_prior:true,require_active_prior:true}});
-  assert.equal(corrected.status,200,JSON.stringify(corrected.body));
-  h.inspect(s=>{assert.equal(s.get(winner.id).status,'cancelled');assert.equal(s.get(correcting.id).status,'queued');});
-  assert.equal(openEnvelopes(),2,'withdrawing correction at full capacity leaves occupancy unchanged');
+  assert.equal(corrected.status,409,JSON.stringify(corrected.body));
+  assert.equal(corrected.body.code,'successor_settlement_capacity_full',JSON.stringify(corrected.body));
+  assert.equal(corrected.body.request_certainty,'declined',JSON.stringify(corrected.body));
+  const receipt=corrected.body.successor_refusal;
+  assert.match(receipt?.receipt_id??'',/^srf_[a-f0-9-]{36}$/,JSON.stringify(corrected.body));
+  assert.equal(receipt.code,'successor_settlement_capacity_full');assert.equal(receipt.link,'withdrawing_revision');
+  assert.equal(receipt.allocated,false);assert.equal(receipt.request_id,correcting.id);assert.equal(receipt.original.request_id,winner.id);
+  h.inspect(s=>{assert.equal(s.get(winner.id).status,'queued');assert.equal(s.hasAssignment(correcting.id),false);});
+  assert.equal(openEnvelopes(),2,'refused withdrawing correction at full capacity leaves occupancy unchanged');
   const stillFull=await plain(h.fixture());
   assert.notEqual(stillFull.status,200,JSON.stringify(stillFull.body));
   assert.match(stillFull.body.error,/settlement_capacity_full/,JSON.stringify(stillFull.body));
-  console.log('PASS M-220 supersede and withdrawing correction admitted at full settlement capacity');
+  console.log('PASS M-220 supersede admitted and withdrawing correction refused with a receipt at full settlement capacity');
   console.log('PASS waiting caller HTTP preview, admission, cap and boolean validation');
   console.log('PASS H2 at-cap replacement over HTTP (refuse_defer, preview, defer_queued), forged target token, plain at-cap refusal, two concurrent replacements');
   passed=true;

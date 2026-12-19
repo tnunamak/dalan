@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { CONTINUATION_UNAVAILABLE, claudeAncestor, continuationUnavailableReason, inspectClaudeSession, recordSession } from './wake.mjs';
 import { W2_LIMITS } from './w2-effects.mjs';
 import { AUTO_CONTINUATION_REFUSAL } from './w2-auto-continuation.mjs';
+import {guardStockHarnessLaunch} from './harness-account-launch.mjs';
 
 /** `bridge` is the bridge's `/w2/wake/status`: whether automatic continuation is live there, and why not. The owner's switch is
  *  read only from it (v3:463: one Store owns current authorization), so status cannot disagree with the bridge. The caps are the
@@ -29,7 +30,7 @@ const unavailable=(reason,fix,detail)=>Object.assign(new Error(reason===AUTO_CON
   ?`${AUTO_CONTINUATION_REFUSAL}: this release does not start a session by itself`:`${continuationUnavailableReason} (${reason}${typeof detail==='string'?`:${detail}`:''})`),
   {code:reason===AUTO_CONTINUATION_REFUSAL?AUTO_CONTINUATION_REFUSAL:reason==='route_unqualified'?'route_unqualified':CONTINUATION_UNAVAILABLE,
   fix:[...(fix?[fix]:[]),'read results with: dalan inbox --all (each finished job is kept there)']});
-const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_hours --evidence REF | dalan wake w24 status';
+const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_hours --evidence REF [--clarify] | dalan wake w24 status';
 /** `dalan wake policy` cap flags and the policy cap each sets (src/w2-owner-policy.mjs POLICY_CAP_FIELDS). */
 const CAP_FLAGS=Object.freeze({'--max-per-chain':'chain','--max-per-binding-24h':'binding24h','--max-per-owner-24h':'owner24h'});
 const POLICY_USAGE='usage: dalan wake policy [--zone IANA_ZONE] [--quiet HH:MM-HH:MM[,...]] [--presence-required | --no-presence-required] [--max-per-chain N] [--max-per-binding-24h N] [--max-per-owner-24h N]';
@@ -81,12 +82,12 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
     if(sub==='status'&&rest.length===1) return ask('w24','GET');
     const evidence=value('--evidence');
     if(sub!=='record'||!part||part.startsWith('--')||!evidence) throw new Error(W24_USAGE);
-    const result=await ask('w24','POST',{part,evidence_ref:evidence});
+    const result=await ask('w24','POST',{part,evidence_ref:evidence,...(rest.includes('--clarify')?{route:'harness:claude:clarify'}:{})});
     if(!result?.ok) throw Object.assign(new Error(`${result?.reason??'bridge_refused'}: ${result?.detail??'the bridge did not record the W2.4 pass'}`),{code:result?.reason??'bridge_refused'});
     return result;
   }
   if(action==='present') {
-    // Run by the Claude Code UserPromptSubmit hook: the owner typed, so they are present for five minutes. Never fails the prompt.
+    // Session hook only, not proof of human presence. Never fails the prompt.
     try { return await ask('present','POST',{surface:'user-prompt-hook'}); } catch { return {ok:false,reason:'bridge_unavailable'}; }
   }
   if(action==='record') {
@@ -120,9 +121,11 @@ export function markerWatcher(file,from,marker) {
 export const userRecordWith=(file,from,marker)=>markerWatcher(file,from,marker)();
 
 /** Resume the recorded session with the prompt, then print a delivered receipt only when the transcript shows a new user record
- *  carrying the effect id. Anything else prints nothing and exits non-zero: the bridge records the send as uncertain. */
+ *  carrying the effect id. This receipt means stored input only, not an observed turn or model execution.
+ *  Anything else prints nothing and exits non-zero: the bridge records the send as uncertain. */
 export async function resumeRun([harness,sessionId,effectId,prompt],{dataDir,env=process.env,timeoutMs=Math.min(Number(env.DALAN_RESUME_RUN_TIMEOUT_MS)||22000,25000),pollMs=100}) {
   if(harness!=='claude'||!sessionId||!effectId||!prompt) throw new Error('usage: dalan resume-run claude SESSION_ID EFFECT_ID PROMPT');
+  guardStockHarnessLaunch({dataDir,effectId,harness});
   const target=inspectClaudeSession({dataDir,sessionId});
   if(target.nativeFollower!==false) throw new Error('only sessions started at a Claude terminal can be woken; the result stays in the inbox');
   if(target.state!=='active') throw new Error(`session is ${target.state}`);
@@ -136,6 +139,7 @@ export async function resumeRun([harness,sessionId,effectId,prompt],{dataDir,env
   const from=fs.statSync(file).size, marker=wakeMarker(effectId);
   let failed=null, exited=false;
   const sawMarker=markerWatcher(file,from,marker);
+  guardStockHarnessLaunch({dataDir,effectId,harness});
   const child=spawn('claude',[`--resume=${sessionId}`,'-p',`${prompt}\n${marker}`],{detached:true,stdio:'ignore',
     cwd:cwd&&fs.existsSync(cwd)?cwd:undefined,env:childEnv});
   child.once('error',error=>{ failed=error; });

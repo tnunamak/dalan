@@ -19,7 +19,7 @@ test('old retained history is backfilled as history only; a filtered empty page 
   store.db.exec(`DROP TRIGGER continuing_events_follow_lifecycle; DROP TRIGGER continuing_events_prune_lifecycle;
     DROP TABLE continuing_events; DROP TABLE continuing_question_declines;
     DELETE FROM bridge_state WHERE key='continuing-events-backfill-v1';`);
-  store.db.close();
+  store.settlement.drain();store.db.close();
   store=new Store(file);
   try{
     assert.throws(()=>store.continuingEvents(job,'different owner'),/invalid owner capability/);
@@ -165,4 +165,33 @@ test('the two-clarification cap counts distinct (job, question) pairs across a r
     // Reusing q1 with new text on a later job of the chain is a third clarification, not a replay.
     assert.throws(()=>store.askQuestion(next,followGrant.claim_id,'q1','A new question reusing the id?',subject),/two clarifications/);
   }finally{store.db.close();}
+}));
+
+test('same-owner lost withdrawal replies replay once across reboot; changed key is a typed conflict',()=>fixture(file=>{
+  const queued='r091_keyed_withdraw_queued', active='r091_keyed_withdraw_held';
+  const firstKey='r091-exact-withdrawal-fixture';
+  let store=new Store(file);
+  let withdrawn, retained;
+  try {
+    store.submit(payload(queued),none,null,owner);
+    withdrawn=store.cancelIfQueued(queued,{key:firstKey,owner});
+    assert.equal(withdrawn.disposition,'withdrawn_while_queued');
+    store.submit(payload(active),none,null,owner);
+    const claim=store.claim(active,'cli',subject,4);
+    retained=store.cancelIfQueued(active,{key:firstKey,owner});
+    assert.equal(retained.disposition,'already_accepted');
+    assert.equal(retained.offer_at_decision.started_at,null);
+    assert.equal(store.get(active).status,'claimed');
+    assert.ok(claim.epoch>=1);
+  } finally {store.db.close();}
+  store=new Store(file);
+  try {
+    assert.deepEqual(store.cancelIfQueued(queued,{key:firstKey,owner}),withdrawn);
+    assert.deepEqual(store.cancelIfQueued(active,{key:firstKey,owner}),retained);
+    assert.throws(()=>store.cancelIfQueued(queued,{key:firstKey,owner:'foreign-fixture'}),/invalid owner capability/);
+    assert.throws(()=>store.cancelIfQueued(queued,{key:'r091-changed-withdrawal-fixture',owner}),
+      error=>error.code==='withdrawal_key_conflict');
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM offer_withdraw_receipts').get().n,2);
+    assert.equal(store.continuingEvents(active,owner).events.filter(e=>e.kind==='accepted').length,1);
+  } finally {store.db.close();}
 }));

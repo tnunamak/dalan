@@ -12,7 +12,7 @@ import { randomBytes, randomUUID, createHmac } from 'node:crypto';
 import { Store } from '../src/store.mjs';
 import { completeJsonLines } from './jsonl.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
-import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { fixtureEnv, FIXTURE_PRELOAD_NODE_OPTIONS } from '../src/test-support/fixture-env.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 import { turnWakeOn } from './lib/wake-on-fixture.mjs';
 const repo=resolve(new URL('..',import.meta.url).pathname);
@@ -29,7 +29,7 @@ export async function harness(label,{legacyHome=false,isolatedServiceHome=false,
   if(legacyHome)await mkdir(join(home,'.config/dot-bridge'),{recursive:true});
   const dbPath=defaultPath(home,'.local/share/dot-bridge/bridge.db');
   const thread='00000000-0000-4000-8000-000000000001';
-  const inherited=cleanEnvironment?fixtureEnv(home):process.env;
+  const inherited=cleanEnvironment?fixtureEnv(home,{NODE_OPTIONS:FIXTURE_PRELOAD_NODE_OPTIONS}):process.env;
   const env={...inherited,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',
     DOT_BRIDGE_ENABLE_WORKSPACE:'0',DOT_BRIDGE_T3_DRY_RUN:'0',DOT_BRIDGE_CRASH_AT:'',DOT_BRIDGE_CRASH_REQUEST_ID:'',
     PATH:join(home,'bin')+':'+inherited.PATH,NODE_ENV:'test',DALAN_T3CODE_BIN:join(home,'bin/t3code')};
@@ -48,7 +48,9 @@ export async function harness(label,{legacyHome=false,isolatedServiceHome=false,
     "} else if(args.includes('send')) {let body='';process.stdin.on('data',b=>body+=b);process.stdin.on('end',()=>{fs.appendFileSync(file,JSON.stringify(body)+'\\n');console.log(JSON.stringify({ok:true,data:{sent:true}}));});}",
     "else {console.error('unexpected fake T3 call');process.exitCode=1;}"
   ].join('\n'),{mode:0o755});
-  const t3Fixture=await startT3ResultFixture({home,threadId:thread,fakeCommand:join(home,'bin/t3code')});
+  let t3Fixture;
+  try { t3Fixture=await startT3ResultFixture({home,threadId:thread,fakeCommand:join(home,'bin/t3code')}); }
+  catch(error) { await rm(home,{recursive:true,force:true}); throw error; }
   Object.assign(env,t3Fixture.env);
   let service,secret,port;
   const sockets=new Set();
@@ -195,8 +197,8 @@ async function main() {
     },'authorized sends',30000);
     await sleep(600);
     const sends=await h.sends();
-    for(const id of cancelledIds)assert.equal(sends.filter(s=>s.includes('Request '+id+':')).length,0,'late evidence woke owner');
-    for(const id of finishedIds)assert.equal(sends.filter(s=>s.includes('Request '+id+':')).length,1,'finish wake count');
+    for(const id of cancelledIds)assert.equal(sends.filter(s=>s.includes('Result ready for request '+id+'.')).length,0,'late evidence woke owner');
+    for(const id of finishedIds)assert.equal(sends.filter(s=>s.includes('Result ready for request '+id+'.')).length,1,'finish wake count');
     console.log('PASS both serialized controls, late evidence, terminal authority, duplicate receipts and actual owner-send counts');
     passed=true;
   } finally {if(passed)h.beginPassedTeardown();await h.close();}

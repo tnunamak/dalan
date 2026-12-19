@@ -4,22 +4,27 @@
 // inbox. Driven through the real T3 destination and the real W2 wake service on an in-memory ledger; only T3 itself is faked.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {AckLedger} from '../src/ack-ledger.mjs';
 import {DatabaseSync} from 'node:sqlite';
+import {inboxItem} from '../src/inbox.mjs';
 import {createT3Destination} from '../src/destinations/t3.mjs';
 import {T3PreDispatchError} from '../src/t3-transport.mjs';
 import {W2_LIMITS,continuationCaps,createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {migrateW2HostReceipt,reconcileAfterRestart} from '../src/w2-host-receipt.mjs';
 import {generateReceiptKeyPair,migrateW2Installation,repairInstallation} from '../src/w2-installation.mjs';
-import {W24_PARTS,recordW24Receipt} from '../src/w2-route-qualification.mjs';
+import {W24_PARTS} from '../src/w2-route-qualification.mjs';
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
-import {CLARIFY_ROUTE,MASTER_ROUTE,createW2Wake} from '../src/w2-wake-service.mjs';
+import {CLARIFY_ROUTE,MASTER_ROUTE,createW2Wake,sessionFingerprint} from '../src/w2-wake-service.mjs';
 import {wakeCommand,wakeStatus} from '../src/wake-cli.mjs';
 
 const T0=Date.UTC(2026,11,15,3,0,0); // 21:00 in Chicago
 const THREAD='thread-0001', ENV='env-1';
 const generation={threadId:THREAD,environmentId:ENV,runId:'r1',ordinal:1};
 
-function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,policy={timeZone:'UTC'},withWake=true,paired=true}={}) {
+function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,policy={timeZone:'UTC'},withWake=true,paired=true,realAck=false,legacyAck=false}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
   db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, target_worker TEXT NOT NULL)');
@@ -33,11 +38,12 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   // and lets the route-record decision pass, so these tests reach the gates they name.
   const wake=createW2Wake({store,clock:()=>w.now,talk:async()=>assert.fail('a T3 start never talks to the wake runner'),
     runnerFile:'/x',resumeCli:'/y',stateDir:'/z',autoContinuationEnabled,servingReleaseId:'fixture-release',bridgeUid:1000,
+    observeSessionFingerprint:inst=>sessionFingerprint(inst,'fixture-supervisor-edition'),
     observeRouteFingerprint:inst=>({release:'fixture-release',protocol:'fixture-v1',permission:`installation:${inst.installationId}`}),
-    routeDecide:()=>({qualified:true,reasons:[],receipt_refs:[{receipt_id:'fixture-r1',scenario:'submit',work_id:'req_fixture_1',attempt_id:'run_fixture_1',evidence_ref:'fixture-ref-1'}]})});
+    routeDecide:({paired_route})=>paired_route!=='chatgpt-dots'?{qualified:false,reasons:['no fixture receipts'],receipt_refs:[]}:{qualified:true,reasons:[],receipt_refs:[{receipt_id:'fixture-r1',scenario:'submit',work_id:'req_fixture_1',attempt_id:'run_fixture_1',evidence_ref:'fixture-ref-1'}]}});
   if(paired) {
-    for(const part of W24_PARTS) recordW24Receipt(db,{part,evidenceRef:`fixture-w24-${part}`,now:T0});
     tx(()=>repairInstallation(db,{owner:'owner',harness:'claude',receiptPublicKeyPem:generateReceiptKeyPair().publicKeyPem,isolation:'isolated-account',osUid:996,now:T0}));
+    for(const route of [MASTER_ROUTE,CLARIFY_ROUTE])for(const part of W24_PARTS)assert.equal(wake.w24Record({route,part,evidenceRef:`fixture-${route}-${part}`}).ok,true);
   }
   if(policy) wake.policy(policy);
   if(wakeOn) tx(()=>{
@@ -47,7 +53,15 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   w.now+=1000;
   const sends=[], quieted=[];
   const t3={fail:null,failSettle:0};
-  const acks=new Set(), ackLedger={key:(...a)=>JSON.stringify(a),has:k=>acks.has(k),record:k=>acks.add(k)};
+  const acks=new Map();
+  const ackDir=realAck?mkdtempSync(join(tmpdir(),'readback-t3-ack-')):null;
+  const ackFile=ackDir&&join(ackDir,'ack.db');
+  let diskAck=ackFile?new AckLedger(ackFile):null;
+  if(ackDir) t.after(()=>{diskAck.close();rmSync(ackDir,{recursive:true,force:true});});
+  const reopenAck=()=>{ diskAck.close();diskAck=new AckLedger(ackFile); };
+  const ackLedger=realAck?{
+    key:(...a)=>diskAck.key(...a),has:k=>diskAck.has(k),exactEffect:k=>diskAck.exactEffect(k),hasExactLegacyAck:k=>diskAck.hasExactLegacyAck(k),record:(key,at,effect)=>diskAck.record(key,at,legacyAck?null:effect),
+  }:{key:(...a)=>JSON.stringify(a),has:k=>acks.has(k),exactEffect:k=>acks.get(k),record:(k,_at,effectKey)=>acks.set(k,effectKey)};
   // `failSettle` makes the next N W2 settle writes throw, as a transient Store failure after T3 took the command.
   const gate=withWake?{...wake,settleThread:(...a)=>{ if(t3.failSettle>0) { t3.failSettle--; throw new Error('fixture: transient W2 write failure'); } return wake.settleThread(...a); }}:null;
   const destStore={get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,breakNoticeMoot:()=>false,
@@ -57,18 +71,18 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
     callT3:async(...args)=>{ if(t3.fail) { const error=t3.fail; t3.fail=null; throw error; } sends.push(args); return {}; }});
   let n=0;
   // A finished job on the T3 route, submitted now (after wake on), and its result notification.
-  const job=(kind='t3',{submittedAt=w.now}={})=>{
+  const job=(kind='t3',{submittedAt=w.now,worker='dot'}={})=>{
     const requestId=`req_t3gate_${String(++n).padStart(4,'0')}`;
-    db.prepare("INSERT INTO assignments VALUES(?, 'dot')").run(requestId);
+    db.prepare("INSERT INTO assignments VALUES(?, ?)").run(requestId,worker);
     rows.set(requestId,{request_id:requestId,status:kind==='blocker'?'claimed':'finished',delivery_mode:`t3:${THREAD}`,thread_id:THREAD,environment_id:ENV,
-      target_worker:'dot',revision:0,created_at:new Date(submittedAt).toISOString(),ready:w.now,
+      target_worker:worker,revision:0,created_at:new Date(submittedAt).toISOString(),ready:w.now,
       parent_generation:JSON.stringify(generation),report:{outcome:'completed',summary:'done'}});
     const item={id:`n_${requestId}`,request_id:requestId,kind,...(kind==='blocker'?{body:JSON.stringify({note:'Which branch?'})}:{})};
     return item;
   };
   const send=(item,attempts=0)=>destination.send(item,{started:{attempt_id:'a1',attempts}});
   const effect=item=>db.prepare('SELECT * FROM w2_effects WHERE event_id=?').get(item.id);
-  return {db,w,wake,effects,destination,sends,quieted,t3,job,send,effect,tx,rows};
+  return {db,w,wake,effects,destination,sends,quieted,t3,job,send,effect,tx,rows,reopenAck};
 }
 
 test('an allowed T3 result proceeds once, under one charged effect on the thread binding', async t => {
@@ -80,6 +94,23 @@ test('an allowed T3 result proceeds once, under one charged effect on the thread
   assert.equal(e.state,'host_accepted'); assert.equal(e.cost,1);
   assert.equal(f.db.prepare('SELECT route FROM w2_bindings WHERE binding_id=?').get(e.binding_id).route,`t3:${THREAD}`);
   assert.equal(f.wake.status().ledger.continue.owner_24h.used,1);
+});
+
+test('an unqualified target worker leaves the T3 result in the inbox without reserving a wake', async t => {
+  const f=fixture(t);
+  // Both workers are mapped, but only dot has qualifying fixture evidence for this same concrete thread.
+  assert.equal((await f.send(f.job())).state,'delivered');
+  const item=f.job('t3',{worker:'muse'});
+  const out=await f.send(item);
+  assert.deepEqual(out,{state:'suppressed',reason:'inbox_only:route_unqualified',sendStarted:false});
+  assert.equal(f.sends.length,1,'only the qualified worker sent a fixture wake');
+  assert.equal(f.effect(item),undefined,'no reservation for the unread result');
+  const row=f.rows.get(item.request_id);
+  const inbox=inboxItem({request_id:row.request_id,status:row.status,inbox:{
+    target_worker:row.target_worker,brief:'fixture result',finished_at:row.created_at,outcome:row.report.outcome,
+    consumed:false,delivered_t3:out.state==='delivered',decision:null}});
+  assert.equal(inbox?.group,'finished_unread');
+  assert.deepEqual(inbox.next,[`dalan get ${item.request_id}`]);
 });
 
 test('with the release switch off, a T3 start is refused with auto_continuation_not_enabled and nothing is sent', async t => {
@@ -260,6 +291,52 @@ test('R-070: T3 took the turn but the W2 write failed: the exact retry repairs t
   assert.equal((await f.send(item,2)).state,'delivered'); assert.equal(f.sends.length,1);
 });
 
+test('restart recovers an exact durable T3 receipt without another send or changing the inbox report', async t=>{
+  const f=fixture(t,{realAck:true});
+  const item=f.job();
+  const original=f.rows.get(item.request_id);
+  const report=JSON.stringify(original.report);
+  f.t3.failSettle=1;
+  assert.equal((await f.send(item)).state,'pending');
+  f.reopenAck();
+  f.tx(()=>reconcileAfterRestart(f.db,f.effects));
+  assert.equal(f.effect(item).state,'uncertain');
+  const moved={...original,environment_id:'other-fixture-environment'};
+  f.rows.set(item.request_id,moved);
+  assert.equal((await f.destination.reconcilePositiveAck(item,moved)).state,'ambiguous');
+  assert.equal(f.effect(item).state,'uncertain');
+  f.rows.set(item.request_id,original);
+  assert.equal((await f.destination.reconcilePositiveAck(item,original)).state,'confirmed');
+  assert.equal(f.effect(item).state,'host_accepted');
+  assert.equal((await f.send(item)).state,'delivered');
+  assert.equal(f.sends.length,1);
+  assert.equal(JSON.stringify(f.rows.get(item.request_id).report),report);
+});
+
+test('a legacy durable ACK repairs only its exact T3 occurrence after restart, without another send', async t=>{
+  const f=fixture(t,{realAck:true,legacyAck:true}), item=f.job(), row=f.rows.get(item.request_id);
+  f.t3.failSettle=1;
+  assert.equal((await f.send(item)).state,'pending');
+  f.reopenAck();
+  f.tx(()=>reconcileAfterRestart(f.db,f.effects));
+  for(const [field,value] of [['revision',1],['thread_id','fixture-different-thread'],['request_id','fixture-different-request']]) {
+    const original=row[field]; row[field]=value;
+    await f.destination.reconcilePositiveAck(item,row);
+    assert.equal(f.effect(item).state,'uncertain',field);
+    row[field]=original;
+  }
+  await f.destination.reconcilePositiveAck({...item,id:'fixture-different-event'},row);
+  row.report.summary='A different summary';
+  await f.destination.reconcilePositiveAck(item,row);
+  assert.equal(f.effect(item).state,'uncertain','no repair from a different event or body');
+  row.report.summary='done';
+  assert.equal((await f.destination.reconcilePositiveAck(item,row)).state,'confirmed');
+  assert.equal(f.effect(item).state,'host_accepted');
+  assert.equal((await f.send(item)).state,'delivered');
+  assert.equal(f.sends.length,1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM w2_effects').get().n,1);
+});
+
 // R-157: a watch or usage-break notice is sent with the same `threads send` as a result, so it starts a turn and takes the same gate.
 test('R-157 a watch or break notice is refused with the owner switch off and sent once with it on', async t => {
   for(const kind of ['watch','break']) {
@@ -278,17 +355,18 @@ test('R-157 a watch or break notice is refused with the owner switch off and sen
   }
 });
 
-// R-163: a human-only question is attention for the human, not a model clarification, so `dalan wake on` alone lets it reach the thread.
-test('R-163 a human-only question reaches the thread with wake on and no clarification switch; an ordinary question does not', async t => {
-  const f=fixture(t,{clarify:false});
-  const human=f.job('blocker');
-  human.body=JSON.stringify({note:'Approve the deploy?',purpose:'human_decision'});
-  const out=await f.send(human);
-  assert.deepEqual([out.state,f.sends.length],['delivered',1],JSON.stringify(out));
-  const ordinary=await f.send(f.job('blocker'));
-  assert.deepEqual([ordinary.state,ordinary.reason,f.sends.length],['suppressed','inbox_only:clarify_off',1]);
+test('human-only questions stay in the inbox even with the clarification budget enabled', async t => {
+  const f=fixture(t,{clarify:true});
+  for(const purpose of ['human_decision','authentication','tool_permission']) {
+    const human=f.job('blocker');
+    human.body=JSON.stringify({note:'Inert owner decision',purpose});
+    const out=await f.send(human);
+    assert.deepEqual([out.state,out.reason,f.sends.length],['suppressed','inbox_only:human_question',0]);
+    assert.equal(f.effect(human),undefined);
+  }
+  assert.equal((await f.send(f.job('blocker'))).state,'delivered','ordinary opt-in clarification remains allowed');
+  assert.equal(f.sends.length,1);
 });
-
 // R-156 (v3:64): no paired installation refuses a T3 start even with the owner's switch on: fail closed, nothing is sent.
 test('R-156 a T3 start with no paired installation is refused with installation_missing and nothing is sent', async t => {
   const f=fixture(t,{paired:false});

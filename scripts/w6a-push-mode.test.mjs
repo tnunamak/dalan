@@ -57,7 +57,7 @@ test('push shows only for a verified, unexpired, unrevoked receiver; a hook sign
   // A receiver that answers the challenge: push, and work queued now is woken.
   const good = await receiver({ answer: true }); sinks.push(good);
   assert.ok(!(await subscribe(bridge, lark.access, good.url)).error);
-  assert.deepEqual(view(bridge, 'lark'), { mode: 'push', unattended: true, push: 'live_verified' });
+  assert.deepEqual(view(bridge, 'lark'), { mode: 'push', unattended: false, push: 'live_verified' });
   queue(bridge, 'lark', 'req_push_live');
   assert.ok(wakesFor(bridge, 'req_push_live') > 0, 'a verified receiver is sent a wake for queued work');
 
@@ -76,7 +76,7 @@ test('push shows only for a verified, unexpired, unrevoked receiver; a hook sign
 
   // A fresh challenge makes it push again; removing the subscription ends push at once.
   assert.ok(!(await subscribe(bridge, lark.access, good.url, 10 * MINUTE)).error);
-  assert.deepEqual(view(bridge, 'lark'), { mode: 'push', unattended: true, push: 'live_verified' });
+  assert.deepEqual(view(bridge, 'lark'), { mode: 'push', unattended: false, push: 'live_verified' });
   assert.ok(!(await unsubscribe(bridge, lark.access, good.url)).error);
   const after = view(bridge, 'lark');
   assert.equal(after.mode === 'push', false, 'a removed receiver is not push');

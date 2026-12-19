@@ -10,7 +10,8 @@ import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {defaultPath} from '../src/paths.mjs';
 import {loadWorkers,destinationDisclosure} from '../src/workers.mjs';
-import {assertA2aRequesterConfig,createA2aRequester} from '../src/a2a-requester.mjs';
+import {assertA2aRequesterConfig,createA2aRequester,assertInstalledA2aRequester} from '../src/a2a-requester.mjs';
+import {ACCOUNT,builtinIssuer} from '../src/as.mjs';
 import {loadA2aOwnerConfig,createA2aOwnerWorker} from '../src/a2a-owner-worker.mjs';
 
 const args=process.argv.slice(2),opt=name=>{const i=args.indexOf(name);return i<0?null:args[i+1];};
@@ -42,14 +43,22 @@ try{
     // The requester lines are read from the drop-in the service will load, then run through the startup rule.
     const text=fs.readFileSync(dropin,'utf8'),get=k=>text.match(new RegExp('^Environment=DALAN_A2A_REQUESTER_'+k+'=(.+)$','m'))?.[1]?.trim();
     const [rw,rc,rt]=[get('WORKER'),get('CONNECTION'),get('TARGET')];
-    assertA2aRequesterConfig({builtin:true,worker:rw,connection:rc,target:rt,workers});
     const asConfig=JSON.parse(fs.readFileSync(path.join(configDir,'as.json'),'utf8'));
+    const installedOrigin=new URL(asConfig.public_url).origin;
+    const prefix=/^BRIDGE_PATH_SECRET=([a-f0-9]{64})$/m.exec(fs.readFileSync(path.join(configDir,'env'),'utf8'))?.[1];
+    if(!prefix)fail('The installed bridge resource path is unavailable');
+    const issuer=builtinIssuer(asConfig.public_url,new URL('/'+prefix+'/mcp',asConfig.public_url));
+    const now=Date.now();
+    const requesterApproval=assertA2aRequesterConfig({builtin:true,worker:rw,connection:rc,target:rt,workers,
+      origin:get('ORIGIN'),installedOrigin,issuer,subject:get('SUBJECT'),clientId:get('CLIENT_ID'),expiresAt:get('APPROVED_UNTIL'),now});
     const db=new DatabaseSync(path.join(configDir,'as.sqlite'),{readOnly:true});
     let live;
-    try{live=db.prepare('SELECT connection_id,scopes FROM connections WHERE worker=? AND revoked_at IS NULL').get(rw);}finally{db.close();}
+    try{live=db.prepare('SELECT connection_id,client_id,scopes FROM connections WHERE worker=? AND revoked_at IS NULL').get(rw);}finally{db.close();}
     assert.ok(live,`no active connection for requester worker ${rw}; pair it first`);
     assert.equal(live.connection_id,rc,'the drop-in pins a connection that is not the active one');
-    assert.ok(['dalan.read','dalan.work'].every(x=>live.scopes.split(/\s+/).includes(x)),'the requester connection needs dalan.read and dalan.work');
+    // Builtin AS emits the fixed ACCOUNT subject, not a connections-table
+    // column. Compare the same full principal the route will actually receive.
+    assertInstalledA2aRequester(requesterApproval,{issuer,account:ACCOUNT,worker:rw,connection:live,now});
     const endpoint=new URL('/a2a',asConfig.public_url).href;
     createA2aRequester({db:new DatabaseSync(':memory:'),endpoint,worker:rt,authorize:()=>false,credential:()=>'x',admin:async()=>{throw Error('no request');}});
     requester=` requester=${rw} target=${rt} connection=${rc} a2a_url=${endpoint}`;

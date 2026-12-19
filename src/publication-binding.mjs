@@ -8,7 +8,7 @@ export const validPrBase = name => typeof name === 'string' && /^[A-Za-z0-9][A-Z
 
 // A branch a person can name as a target: validPrBase plus what git refuses or reads differently (HEAD, a refs/ path, an empty
 // part, a part that starts with a period, a trailing period). namedBranch in requester-defaults excludes HEAD and refs/ too.
-export const plainBranchName = name => validPrBase(name) && name !== 'HEAD' && !name.startsWith('refs/') && !name.endsWith('.') &&
+export const plainBranchName = name => validPrBase(name) && name.toUpperCase() !== 'HEAD' && !name.startsWith('refs/') && !name.endsWith('.') &&
   name.split('/').every(part => part !== '' && !part.startsWith('.') && !part.endsWith('.') && !part.endsWith('.lock'));
 
 // What the owner may choose per repository for a base that moved (v3:479, v3:595). Frozen with the job at admission.
@@ -38,7 +38,7 @@ export const PUBLICATION_SCAN_RULES_VERSION = 'dalan-publication-text-scan-v1';
 // The immutable binding of one publication (v3:454, v3:471, W3-10, W3-29, W3-38), stored beside the ref identity in the ledger at
 // reserve. It is not part of the ref hash: the ref names an intent, the binding says what the intent was read against.
 // `target` is the first read of the publication target under the publisher login (src/publication-target.mjs).
-export function buildPublicationBinding({ repo, baseRef, baseOid, target, policyRevision, baseAdvance, qualification, publisher, outgoingDigest, scanEpoch }) {
+export function buildPublicationBinding({ repo, baseRef, baseOid, target, policyRevision, baseAdvance, qualification, publisher, outgoingDigest, scanEpoch, outgoing }) {
   const base = { repo_id: target.repo_id, owner_id: target.owner_id, ref: baseRef, oid: baseOid };
   return {
     schema: 'dalan.publication_binding.v1',
@@ -53,7 +53,7 @@ export function buildPublicationBinding({ repo, baseRef, baseOid, target, policy
     publisher: { principal: publisher.attestation.principal, credential_id: publisher.attestation.credential_id },
     audience: { visibility: target.visibility },
     ...(target.protection_sources ? { protection_sources: { ...target.protection_sources } } : {}),
-    outgoing: { head_digest: outgoingDigest },
+    outgoing: { head_digest: outgoingDigest, ...outgoing },
     scan: { rules_version: PUBLICATION_SCAN_RULES_VERSION, epoch: scanEpoch },
   };
 }
@@ -68,18 +68,34 @@ export function buildPublicationBinding({ repo, baseRef, baseOid, target, policy
 export function bindingMismatch(stored, fresh) {
   const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
   return [
+    ['sealed_patch_sha256', stored.sealed_patch_sha256, stored.sealed_patch_sha256===undefined?undefined:fresh.sealed_patch_sha256],
     ['forge', stored.forge, fresh.forge], ['base', stored.base, fresh.base], ['head', stored.head, fresh.head],
     ['policy_revision', stored.policy_revision, fresh.policy_revision], ['base_advance', stored.base_advance, fresh.base_advance],
     ['publisher', stored.publisher?.principal?.toLowerCase(), fresh.publisher?.principal?.toLowerCase()],
     ['audience.visibility', stored.audience?.visibility, fresh.audience?.visibility],
+    ['outgoing', stored.outgoing, fresh.outgoing], ['scan', stored.scan, fresh.scan],
     ['qualification.state', stored.qualification?.state, fresh.qualification?.state],
     ['qualification.receipt_id', stored.qualification?.receipt_id, fresh.qualification?.receipt_id],
   ].filter(([, a, b]) => !same(a, b)).map(([name]) => name);
 }
 
+// Effects are ordered by what gets sent: both selections can create a branch, only a draft also creates a pull request.
+export function publicationEffectChange(before, after) {
+  if (!['branch', 'draft'].includes(before) || !['branch', 'draft'].includes(after)) return 'unbound';
+  if (before === after) return 'same';
+  return before === 'draft' ? 'narrowing' : 'widening';
+}
+
+export const publicationEffectRefusals = Object.freeze({
+  publication_effect_unbound: 'the earlier publication has no comparable effect binding; start a separate publication with --new-operation',
+  publication_effect_widening: 'the earlier publication selected a branch only and cannot be widened to a draft; start a separate publication with --new-operation',
+  publication_effect_superseded: 'the owner selected branch-only in a newer linked operation; this earlier draft cannot be sent, but its recorded evidence can still be read',
+  publication_effect_requires_owner_link: 'changing a draft to a branch needs the owner’s explicit --branch-only selection and a new linked operation',
+});
+
 // The pull request base of a publication (W3-11, M-048, M-509): the owner's --base, else the branch the requester named, else the owner's
-// binding frozen at admission, else the steward's current default. Never the repository's default branch.
-export function publicationBase({prBase=null,frozen=null,defaultPrBase=null}={}) {
-  const valid=value=>typeof value==='string'&&validPrBase(value)?value:null;
-  return valid(prBase)??valid(frozen?.pr_base)??valid(frozen?.owner_pr_base)??valid(defaultPrBase);
+// binding frozen at admission. Never infer a default from current configuration or repository state.
+export function publicationBase({prBase=null,frozen=null}={}) {
+  const valid=value=>plainBranchName(value)?value:null;
+  return prBase!==null?valid(prBase):valid(frozen?.pr_base)??valid(frozen?.owner_pr_base);
 }

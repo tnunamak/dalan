@@ -204,9 +204,18 @@ function plannedCheck(checkId, observations, missingReason) {
   const receipts = Array.isArray(row.receiptIds) ? row.receiptIds.filter(id) : [];
   const reason = row.state === 'passed' ? null :
     reasonCode(row.reason) ? row.reason : row.state === 'failed' ? 'bridge_check_failed' : 'bridge_check_not_run';
+  // Distinct attempts stay distinct (r091 W5): red then green is labelled flaky and both attempts are
+  // shown; the witnessed failure above still decides the row, never a latest-wins rewrite.
+  const attempts = observations.length > 1 ? observations.map(attempt => ({
+    run_id: attempt.runId, state: attempt.state,
+    reason: attempt.state === 'passed' ? null : reasonCode(attempt.reason) ? attempt.reason
+      : attempt.state === 'failed' ? 'bridge_check_failed' : 'bridge_check_not_run'
+  })) : null;
   return {
     check_id: checkId, state: row.state, reason, check_run_id: row.runId,
-    receipt_ids: [...new Set([row.runId, ...receipts])], evidence: checkEvidenceClass({ state: row.state, case_observation: row.caseObservation })
+    receipt_ids: [...new Set([row.runId, ...receipts])], evidence: checkEvidenceClass({ state: row.state, case_observation: row.caseObservation }),
+    ...(attempts ? { attempts, ...(attempts.some(attempt => attempt.state === 'failed') &&
+      attempts.some(attempt => attempt.state === 'passed') ? { flaky: true } : {}) } : {})
   };
 }
 

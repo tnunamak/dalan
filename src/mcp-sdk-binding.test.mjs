@@ -1,5 +1,8 @@
-import {readFileSync} from 'node:fs';
+import {readFileSync,mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
 import {Readable} from 'node:stream';
+import {spawnSync} from 'node:child_process';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {Client} from '@modelcontextprotocol/client';
@@ -113,6 +116,67 @@ test('SDK HTTP disconnect cannot publish a later result frame',async()=>{
   resolveDispatch({jsonrpc:'2.0',id:42,result:{}});
   await new Promise(r=>setImmediate(r));
   assert.equal(publish,0);
+});
+
+test('legacy SDK disconnect releases a pending exchange and a fresh connection reads the same receipt',{timeout:2500},async t=>{
+  const legacyHeaders={'mcp-protocol-version':'2025-11-25'};
+  const started=Promise.withResolvers(), sendReply=Promise.withResolvers(), ac=new AbortController();
+  const store=new Store(':memory:');
+  t.after(()=>store.db.close());
+  let issued=0,frames=0,receipt;
+  const statement='fixture-completed-work', owner='fixture-owner';
+  store.submit({schema_version:1,request_id:statement,brief:'A read-only fixture',inputs:[],
+    expected_output:'One result',execution_scope:'read-only'},{mode:'none'},null,owner);
+  const grant=store.claim(statement,'fixture worker');
+  const pending=sdkHttpExchange({rpc:rpc(7,'tools/call',{name:'finish'}),headers:legacyHeaders,signal:ac.signal,
+    dispatch:message=>{
+      // An irreversible fake result has already committed independently of its lost response.
+      const done=store.finish(statement,grant.claim_id,'completed','fixture complete','original answer');
+      receipt={receipt_id:done.receipt_id,status:'finished'};
+      issued++;started.resolve();
+      return sendReply.promise.then(()=>({jsonrpc:'2.0',id:message.id,result:receipt}));
+    },onFrame:()=>frames++});
+  const completion=pending.then(exchange=>({exchange}),error=>({error}));
+  t.after(()=>sendReply.resolve());
+  await started.promise;
+  ac.abort();
+  let timer;
+  const old=await Promise.race([completion,new Promise(r=>{timer=setTimeout(()=>r('HANG'),300);})]);
+  clearTimeout(timer);
+  assert.notEqual(old,'HANG','the RPC exchange must terminate without waiting for app work that ignores the signal');
+  assert.equal(old.error?.name,'AbortError');
+  assert.equal(cancelHttpRequest({requestId:7,headers:legacyHeaders}),0,'the disconnect removed the old request registration');
+
+  const recovered=await sdkHttpExchange({rpc:rpc(7,'tools/call',{name:'get'}),headers:legacyHeaders,
+    dispatch:async message=>{
+      store.owner(statement,owner);
+      const row=store.get(statement);
+      return {jsonrpc:'2.0',id:message.id,result:{receipt_id:row.report.receipt_id,status:row.status}};
+    }});
+  try { assert.deepEqual((await recovered.response.json()).result,receipt); }
+  finally { await recovered.close(); }
+  sendReply.resolve();
+  await new Promise(r=>setImmediate(r));
+  assert.equal(issued,1);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(statement).n,1);
+  assert.equal(frames,0,'the disconnected exchange cannot emit its late frame or touch the fresh exchange');
+});
+
+test('an already-disconnected HTTP fixture cannot enter the SDK dispatcher',{timeout:1000},async()=>{
+  const ac=new AbortController();
+  ac.abort();
+  let turns=0;
+  const result=rpc(99,'ping');
+  const pending=sdkHttpExchange({rpc:result,signal:ac.signal,dispatch:async()=>{
+    turns++;return {jsonrpc:'2.0',id:99,result:{}};
+  }});
+  let timer;
+  const observed=await Promise.race([pending.then(()=>null,error=>error),
+    new Promise(r=>{timer=setTimeout(()=>r('HANG'),300);})]);
+  clearTimeout(timer);
+  assert.equal(turns,0,'no app dispatch is authorized after disconnect');
+  assert.notEqual(observed,'HANG');
+  assert.equal(observed?.name,'AbortError');
 });
 
 // A dispatch that waits until its request signal aborts (a stand-in for a long poll), or for `ms`.
@@ -287,9 +351,12 @@ test('a refused pin names the check that refused it',()=>{
     error=>error.continuing_selection_code==='no_eligible_worker'&&error.continuing_selection_detail===undefined);
 });
 
-test('continuing exact replay, follow and owner history preserve the stored worker after availability flips',()=>{
+test('continuing exact replay, follow and owner history preserve the stored worker after availability flips',t=>{
   const workers=parseWorkers({workers:{alpha:{},beta:{}},default_execution:'none'},{builtin:true});
-  const store=new Store(':memory:',{workers});
+  const root=mkdtempSync(join(tmpdir(),'dalan-fixture-handle-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const open=()=>new Store(join(root,'store.sqlite'),{workers});
+  let store=open();
   const author='fixture-owner',handle='sg_'+'a'.repeat(22),first='fixture_sticky_initial',next='fixture_sticky_follow';
   function original(id){return {request_id:id,schema_version:1,brief:'Read one inert item.',inputs:[],
     expected_output:'One observation.',execution_scope:'read-only'};}
@@ -320,6 +387,25 @@ test('continuing exact replay, follow and owner history preserve the stored work
     assert.deepEqual(store.subagentHistory(handle,author).work.map(x=>[x.request_id,x.selected_worker]),
       [[first,'alpha'],[next,'alpha']]);
     assert.equal(store.db.prepare('SELECT COUNT(*) n FROM assignments').get().n,2);
+    const page=store.subagentHistory(handle,author,0,1);
+    assert.equal(page.work[0].request_id,first);
+    store.db.close();
+    try {
+      const script=`
+        import assert from 'node:assert/strict';
+        import { Store } from ${JSON.stringify(new URL('./store.mjs',import.meta.url).href)};
+        const [file,handle,author,cursor,expected]=process.argv.slice(1);
+        const store=new Store(file);
+        try {
+          assert.equal(store.subagentOwner(handle,author).target_worker,'alpha');
+          assert.deepEqual(store.subagentHistory(handle,author,Number(cursor),1).work.map(x=>x.request_id),[expected]);
+          assert.throws(()=>store.subagentHistory(handle,'another-fixture-owner',Number(cursor),1),/subagent_unavailable/);
+        } finally { store.db.close(); }`;
+      const reopened=spawnSync(process.execPath,['--input-type=module','-e',script,join(root,'store.sqlite'),
+        handle,author,String(page.next_after),next],{encoding:'utf8',timeout:10_000});
+      assert.equal(reopened.status,0,reopened.stderr||String(reopened.error??''));
+    } finally { store=open(); }
+
   }finally{store.db.close();}
 });
 

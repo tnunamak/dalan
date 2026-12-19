@@ -57,18 +57,20 @@ try {
   const git = (...args) => { const r = spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', '-C', join(work, 'w'), ...args], { encoding: 'utf8', env: gitEnv() }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
   // Five selected-worker/read-only observations recommend a window longer than the old 30-minute ACP default.
   {
-    let sampleNow=Date.now();const now=sampleNow,store=new Store(join(home,'.local/share/dalan/bridge.db'),{now:()=>sampleNow});
-    for(let i=0;i<5;i++) {
-      const id=`queue_history_${i}`;
+    const now=Date.now();let sampleNow=now;const store=new Store(join(home,'.local/share/dalan/bridge.db'),{now:()=>sampleNow});store.settlement.drain();store.settlement.attestClock('fixture');store.settlement.drain();
+    // The bridge clock only moves forward: submit all five, then claim each an hour later.
+    const ids=[0,1,2,3,4].map(i=>`queue_history_${i}`);
+    for(const [i,id] of ids.entries()) {
       const payload={schema_version:1,request_id:id,brief:'synthetic queue history',inputs:[],expected_output:'none',execution_scope:'read-only'};
-      sampleNow=now-2*60*60_000;
       store.submit(payload,{mode:'none'},null,`history-owner-${i}`,false,null,'normal',{source:'agent',task_kind:'read-only'},payload,null,'dot');
-      sampleNow=now-60*60_000+i*1000;
+    }
+    for(const [i,id] of ids.entries()) {
+      sampleNow=now+60*60_000+i*1000;
       store.lifecycle(id,'claimed','worker:fixture','synthetic queue history',{claim_id:`history_claim_${i}`,epoch:1,worker:'dot'});
     }
-    sampleNow=now;
+    sampleNow=now+2*60*60_000;
     const first=store.defaultValidUntil('dot','read-only'),other=store.defaultValidUntil('lark','read-only');
-    assert.equal(first.source,'queue_p90');assert.ok(Date.parse(first.valid_until)-now>30*60_000);assert.equal(other.source,'insufficient_history');store.db.close();
+    assert.equal(first.source,'queue_p90');assert.ok(Date.parse(first.valid_until)-sampleNow>30*60_000);assert.equal(other.source,'insufficient_history');store.settlement.drain();store.db.close();
   }
   spawnSync('git', ['init', '-q', '--bare', join(work, 'origin.git')], { env: gitEnv() }); spawnSync('git', ['init', '-q', '-b', 'main', join(work, 'w')], { env: gitEnv() });
   await writeFile(join(work, 'w', 'a.txt'), 'one\n'); await writeFile(join(work, 'w', '.env.base'), 'SENSITIVE\n');

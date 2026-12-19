@@ -20,14 +20,14 @@ test('transport acceptance does not acknowledge; only exact owner receipt surviv
     assert.ok(attempted);
     store.finishAttempt(event,attempted.attempt_id,'delivered');
     assert.equal(store.get(id).result_delivery.acknowledgment,'not_observed');
-    store.db.close();store=new Store(db);
+    store.settlement.drain();store.db.close();store=new Store(db);
     const full={eventId:event,receiptId:report.receipt_id,threadId:thread,environmentId:environment};
     for(const wrong of [{eventId:'different-event'},{receiptId:'different-receipt'},{threadId:'other-thread'},{environmentId:'other-environment'}])
       assert.throws(()=>store.ackLegacyResult(id,owner,{...full,...wrong}),/result delivery not available/);
     assert.throws(()=>store.ackLegacyResult(id,'different-owner',full),/invalid owner capability/);
     assert.equal(store.get(id).result_delivery.acknowledgment,'not_observed');
     const first=store.ackLegacyResult(id,owner,full);
-    store.db.close();store=new Store(db);
+    store.settlement.drain();store.db.close();store=new Store(db);
     assert.deepEqual(store.ackLegacyResult(id,owner,full),first);
     const status=store.get(id).result_delivery;
     assert.equal(status.event_id,event);

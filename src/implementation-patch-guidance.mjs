@@ -19,11 +19,12 @@ export function repositoryReadJob(assignment) {
 // Only for a job the bridge found eligible (src/worker-self-push.mjs): the worker setting is on, the job asked, the repository
 // is on the worker's allowlist and the owner's grant covers it. The branch lies outside refs/heads/dalan/v1/, which W3 publication
 // owns. The worker still returns the sealed patch, and a returned patch is published only through the owner's materialize.
-// The pull request must carry only the worker's patch, so its base is the branch the job's own base commit came from: the one its input
-// names (never the brief's prose). A job that names none opens it against the default branch only when the pinned base commit is on it.
-const pullRequestTarget=baseRef=>typeof baseRef==='string'&&validPrBase(baseRef)
-  ?`and open a draft pull request against the branch ${baseRef}, the branch this job's base commit was taken from, even if the brief names a different base branch.`
-  :"and, only if that base commit is on the repository's default branch (check with git merge-base --is-ancestor), open a draft pull request against the default branch. If it is not, open no pull request, push the branch alone and say so in the report: a pull request against a branch that lacks the base commit would carry every commit the default branch does not have.";
+// A draft should carry only the worker's patch. Use the branch named by the input (never the brief),
+// or the default if none was named. In either case the name alone does not prove ancestry.
+const pullRequestTarget=baseRef=>{
+  const target=typeof baseRef==='string'&&validPrBase(baseRef)?`the branch ${baseRef}`:"the repository's default branch";
+  return `and, only if the pinned base commit is an ancestor of the current tip of ${target} (check with git merge-base --is-ancestor), open a draft pull request against that branch. If that ancestry cannot be confirmed, open no pull request, push the branch alone and say so in the report: a pull request against a branch that lacks the base commit can contain changes outside the worker's patch.`;
+};
 const inputBaseRef=assignment=>{
   const pinned=(assignment?.inputs??[]).filter(input=>typeof input?.github_repo==='string');
   return pinned.length===1&&typeof pinned[0].base_ref==='string'?pinned[0].base_ref:null;

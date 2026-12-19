@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath } from './paths.mjs';
 import { Store } from './store.mjs';
+import { W4_CLOCK_DRIFT_PPM } from './w4-clock.mjs';
 import { fixtureEnv } from './test-support/fixture-env.mjs';
 
 const subject='local-principal',worker='dot',claimant='w1-holds';
@@ -232,7 +233,7 @@ test('slow wall-clock drift trips the W4 clock: new grants are refused and a hol
 // on a new boot whose wall clock jumped past a hold's cutoff is ambiguity, not progress: the bridge's maintenance round
 // (server maintain: settlement drain, then expireAllocatorHolds) must not release the hold early or grant new work until
 // the W4 clock requalifies.
-test('after a restart on a new boot past a hold cutoff, maintenance keeps the hold and refuses grants until W4 requalifies',t=>{
+test('after a restart on a new boot past a hold cutoff, maintenance keeps the hold until clock attestation and drain',t=>{
   const root=mkdtempSync(path.join(os.homedir(),'.tmp','dalan-w1-holds-'));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const file=path.join(root,'store.db'), settlement={intervalMs:0,maxDrainAgeMs:1_000_000,maxOldestDueAgeMs:1_000_000};
@@ -253,8 +254,14 @@ test('after a restart on a new boot past a hold cutoff, maintenance keeps the ho
   assert.equal(store.allocatorHold(h.id).expired_at,null);
   assert.equal(store.status().clock.state,'clock_unverified');
   assert.equal(refusal(()=>store.assertTrustedClock()).error,'clock_unverified');
-  // Wall and elapsed time agree for the requalify window; the overdue cohort drains, then the hold ends at its own cutoff.
+  // Steady samples on a different boot cannot bridge the unobserved gap.
   for(let i=0;i<8;i++){c.wall+=20_000;c.mono+=20_000;maintain(store);}
+  assert.equal(store.status().clock.state,'clock_unverified');
+  assert.equal(store.allocatorHold(h.id).expired_at,null);
+  assert.equal(refusal(()=>store.assertTrustedClock()).error,'clock_unverified');
+  // Fixture operator has verified the synthetic host clock; attestation still requires the normal drain.
+  assert.equal(store.settlement.attestClock('fixture-operator').status,'draining');
+  maintain(store);
   assert.equal(store.status().clock.state,'trusted');
   assert.ok(store.allocatorHold(h.id).expired_at,'the hold ends once trusted time proves its cutoff passed');
 });
@@ -265,10 +272,17 @@ test('hold expiry waits for the trusted lower bound under clock uncertainty',t=>
   const {store,c}=armed(t);
   const h=hold(store,{capability:'uncertainty-cap'});
   c.wall+=300_000;c.mono+=300_000;store.settlement.drain();
-  assert.equal(store.assessClock().lower_ms,h.until_wall_ms-2_000);
+  assert.equal(store.assessClock().lower_ms,h.until_wall_ms-2_000-Math.ceil(300_000*W4_CLOCK_DRIFT_PPM/1e6));
   assert.deepEqual(store.expireAllocatorHolds(),[],'wall time at the cutoff is not proof the cutoff passed');
   assert.equal(store.liveAllocatorHolds().length,1);
   c.wall+=2_000;c.mono+=2_000;store.settlement.drain();
+  assert.deepEqual(store.expireAllocatorHolds(),[],'base margin alone does not cover elapsed-clock drift');
+  const remaining=Math.ceil(302_000*W4_CLOCK_DRIFT_PPM/(1e6-W4_CLOCK_DRIFT_PPM));
+  c.wall+=remaining-1;c.mono+=remaining-1;store.settlement.drain();
+  assert.equal(store.assessClock().lower_ms,h.until_wall_ms-1);
+  assert.deepEqual(store.expireAllocatorHolds(),[]);
+  c.wall++;c.mono++;store.settlement.drain();
+  assert.equal(store.assessClock().lower_ms,h.until_wall_ms);
   assert.deepEqual(store.expireAllocatorHolds(),[h.id]);
 });
 

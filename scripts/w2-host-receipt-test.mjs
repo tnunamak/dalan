@@ -8,8 +8,9 @@ import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
 import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
-import {authMessage,authenticateInstallation,generateReceiptKeyPair,ISOLATION,migrateW2Installation,pairInstallation} from '../src/w2-installation.mjs';
+import {authMessage,authenticateInstallation,depairInstallation,generateReceiptKeyPair,ISOLATION,migrateW2Installation,pairInstallation} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
+import {createResumeDestination,promptFor,resultDigest} from '../src/destinations/resume.mjs';
 import {fakeRunner,signed} from './w2-fake-runner.mjs';
 import {DELIVERY_ATTEMPTS,deliverContinuation,hostAccept,markContinuationUsed,migrateW2HostReceipt,noteResumeFetch,readBack,readStopGeneration,
   reconcileAfterRestart,recordReceipt,runnerCommand,talkToRunner} from '../src/w2-host-receipt.mjs';
@@ -54,11 +55,11 @@ function claimed(w,{requestId,bodyDigest,...ctx}) {
   return w.effects.markSending(r.effectKey)?{state:'sending',effectKey:r.effectKey}:{state:'refused',reason:'inbox_only:window_expired'};
 }
 
-function deliver(w,runner,{requestId='req1',stop=STOP,current=STOP,prompt='Dalan result for request req1.'}={}) {
+function deliver(w,runner,{requestId='req1',stop=STOP,current=STOP,prompt='Dalan result for request req1.',authorizeStart=null,authorityAtAccept}={}) {
   const bodyDigest=sha(prompt), generation=w.binding().generation;
   return deliverContinuation({store:w.store,effects:w.effects,command:{argv:['runner'],tail:[],ownerExec:'direct',env:{}},
     installation:w.installation,expectedKey:w.keyFor(requestId),generation,bodyDigest,sessionId:SESSION,stopGeneration:stop,prompt,
-    currentStopGeneration:()=>current,now:()=>w.clock.now,wallNow:w.wall,talk:runner.talk,
+    currentStopGeneration:()=>current,authorizeStart,authorityAtAccept,now:()=>w.clock.now,wallNow:w.wall,talk:runner.talk,
     claim:ctx=>claimed(w,{requestId,bodyDigest,...ctx})});
 }
 
@@ -79,6 +80,33 @@ test('a stopped session is accepted once, started once, and its signed receipt p
   assert.equal(w.row(w.keyFor('req1')).reason,'used:owner_integrated','named for the owner use receipt, not a read');
 });
 
+test('a foreign tuple cannot close or refund the live permit; the exact installation can still accept',t=>{
+  const w=world(t);
+  const nonce=randomBytes(32).toString('base64url');
+  const tuple={...w.installation,credential:w.tx(()=>authenticateInstallation(w.db,{...w.installation,nonce,
+    signature:sign(null,authMessage({nonce,...w.installation}),createPrivateKey(w.keys.privateKeyPem)).toString('base64url'),now:w.wall()})).credential};
+  const bodyDigest=sha('inert'),work=w.tx(()=>claimed(w,{...tuple,requestId:'req1',bodyDigest,sessionId:SESSION,stopGeneration:STOP}));
+  assert.equal(work.state,'sending');
+  const exact={...tuple,effectKey:work.effectKey,generation:w.binding().generation,bodyDigest,sessionId:SESSION,
+    stopGeneration:STOP,currentStopGeneration:STOP,now:w.clock.now,wallNow:w.wall()};
+  const before=w.row(work.effectKey);
+  for(const material of [{bodyDigest:sha('another')},{sessionId:'another-session'},{stopGeneration:sha('other-stop')},{credential:'bad'}]){
+    const declined=w.tx(()=>hostAccept(w.db,w.effects,{...exact,...material}));
+    assert.equal(declined.ok,false);
+    assert.deepEqual(w.row(work.effectKey),before,'refusal conveyed no negative acceptance proof');
+  }
+  assert.equal(w.tx(()=>hostAccept(w.db,w.effects,exact)).ok,true);
+  assert.equal(w.row(work.effectKey).state,'host_accepted');
+});
+test('route qualification removed after sending is proved at the exact host accept before turn',async t=>{
+  const w=world(t);let live=true,seen=0;
+  const runner=fakeRunner(w,{before:{accept:()=>{live=false;}}});
+  const out=await deliver(w,runner,{authorityAtAccept:()=>{seen++;return live?{ok:true}:{ok:false,reason:'route_unqualified'};}});
+  assert.equal(seen,1);
+  assert.equal(out.state,'held');
+  assert.equal(runner.calls.ownerTurns,0);
+  assert.equal(w.row(w.keyFor('req1')).reason,'preaccept_rejected:route_unqualified');
+});
 test('hostAccept and recordReceipt refuse a non-integer wall time instead of judging credentials on it (R-31c)', t => {
   const w=world(t);
   assert.throws(()=>w.tx(()=>hostAccept(w.db,w.effects,{...w.installation,credential:'x',effectKey:'eff_x',generation:1,
@@ -142,7 +170,8 @@ test('a signature made for one use is refused in the others: auth proof, receipt
   const key=w.keyFor('req1'), effect=w.row(key);
   assert.equal(effect.state,'uncertain');
   const {installationId,incarnation,kid}=w.installation;
-  const facts={v:1,installation_id:installationId,incarnation,kid,effect_key:key,generation:effect.generation,body_digest:effect.body_digest,stage:'turn_started'};
+  const facts={v:1,installation_id:installationId,incarnation,kid,effect_key:key,generation:effect.generation,body_digest:effect.body_digest,
+    stage:'turn_started',session_id:SESSION,acceptance_seq:w.fixtureAcceptance.get(key),execution:{kind:'host_run',run_id:'fixture-run'}};
   const receipt=signed(w.keys,kid,{...facts,session_id:SESSION,observed_at_ms:w.wall(),receipt_id:'rcpt-0000000001'});
   const answer=signed(w.keys,kid,{...facts,query_id:'qid-0000000001'});
   const nonce=randomBytes(32).toString('base64url');
@@ -317,6 +346,73 @@ test('after a bridge restart, sending is released as not accepted; host_accepted
   assert.equal(w.row(a.effectKey).state,'rejected_before_accept'); assert.deepEqual(pending,[b.effectKey]);
 });
 
+test('a rotated or disabled binding holds an accepted effect as typed uncertainty without readback', async t=>{
+  for(const restart of [true,false]) {
+    const w=world(t), runner=fakeRunner(w,{queryStage:'turn_started'}), key=w.keyFor('req1');
+    const interrupted={...runner,talk:async(command,args,handle)=>{
+      if(args[0]==='query')return {final:null};
+      await runner.talk(command,args,msg=>msg.op==='receipt'?null:handle(msg));
+      return {final:null};
+    }};
+    // Stop after acceptance, before its first query finishes; let restart or the direct
+    // readback path see an already-changed binding while the row is still host_accepted.
+    let release, accepted;
+    const blocked=new Promise(resolve=>{release=resolve;});
+    const reached=new Promise(resolve=>{accepted=resolve;});
+    const delivery=deliver(w,{...interrupted,talk:async(command,args,handle)=>{
+      if(args[0]==='query') {accepted(); await blocked; return {final:null};}
+      return interrupted.talk(command,args,handle);
+    }});
+    await reached;
+    const row=w.row(key);
+    assert.equal(row.state,'host_accepted');
+    w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:ROUTE,enabled:restart,maxUnitCost:restart?2:1}));
+    try {
+      if(restart) assert.deepEqual(w.tx(()=>reconcileAfterRestart(w.db,w.effects)),[]);
+      else assert.deepEqual(await readBack({store:w.store,effects:w.effects,command:{},row,queryId:'changed-binding-query',
+        talk:()=>assert.fail('changed binding must not query'),now:()=>w.clock.now,wallNow:w.wall}),
+        {ok:false,reason:'receipt_binding_changed'});
+      assert.deepEqual([w.row(key).state,w.row(key).reason],['uncertain','uncertain:readback_receipt_binding_changed']);
+      assert.equal(runner.calls.ownerTurns,1);
+    } finally { release(); await delivery; }
+  }
+});
+
+test('restart queries an accepted resume whose reply and first readback were lost, never a second turn',async t=>{
+  const w=world(t), runner=fakeRunner(w,{queryStage:'turn_started'});
+  const key=w.keyFor('req1'), home='/fixture/readback-home', item={request_id:'req1',id:'evt1',kind:'t3'};
+  const report={outcome:'completed',summary:'Original fixture',result:'Original inbox result'};
+  const row={request_id:item.request_id,delivery_mode:ROUTE,revision:0,status:'finished',report,environment_id:'fixture-env',target_worker:'dot',
+    parent_generation:JSON.stringify({harness:'claude',session_id:SESSION,bridge_home:home,offered_at:T0})};
+  const original=JSON.stringify(report);
+  const plain=promptFor(item,row), last=plain.lastIndexOf('\n');
+  const prompt=`${plain.slice(0,last)}\nResult digest: sha256:${resultDigest(row)}${plain.slice(last)}`;
+  const restarted=createResumeDestination({store:{db:w.db,get:()=>row},resumeBridgeHome:home,
+    runResume:()=>assert.fail('receipt readback cannot start a session')});
+  const loseResponses={...runner,talk:async(command,args,handle)=>{
+    if(args[0]==='query') return {final:null};
+    await runner.talk(command,args,msg=>msg.op==='receipt'?null:handle(msg));
+    return {final:null};
+  }};
+  assert.equal((await deliver(w,loseResponses,{prompt})).state,'uncertain');
+  assert.equal(runner.calls.ownerTurns,1);
+  assert.deepEqual(w.tx(()=>reconcileAfterRestart(w.db,w.effects)),[key]);
+  assert.equal((await restarted.reconcilePositiveAck(item,row)).state,'ambiguous');
+  const read=await readBack({store:w.store,effects:w.effects,command:{},row:w.row(key),queryId:'restart-fixture-query',
+    talk:runner.talk,now:()=>w.clock.now,wallNow:w.wall});
+  assert.equal(read.ok,true);
+  assert.equal(w.row(key).state,'turn_started');
+  assert.equal((await restarted.reconcilePositiveAck(item,row)).state,'confirmed');
+  report.result='Different result bytes';
+  assert.equal((await restarted.reconcilePositiveAck(item,row)).state,'ambiguous');
+  report.result='Original inbox result';
+  assert.equal(JSON.stringify(report),original);
+  w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:ROUTE,enabled:false,maxUnitCost:1}));
+  assert.equal((await restarted.reconcilePositiveAck(item,row)).state,'ambiguous');
+  assert.equal(runner.calls.ownerTurns,1);
+  assert.deepEqual(w.tx(()=>reconcileAfterRestart(w.db,w.effects)),[]);
+});
+
 test('a same-UID installation continues ordinary work but not protected work', async t => {
   const w=world(t);
   const keys=generateReceiptKeyPair();
@@ -333,14 +429,20 @@ test('a same-UID installation continues ordinary work but not protected work', a
   assert.equal(runner.calls.ownerTurns,1);
 });
 
-test('the stop generation is the session id and its last transcript record', t => {
+test('native stop generation requires the exact conversation on its latest record', t => {
   const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','w2hr-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const file=path.join(dir,'s.jsonl');
-  fs.writeFileSync(file,JSON.stringify({type:'user',uuid:'u1'})+'\n'+JSON.stringify({type:'assistant',uuid:'u2'})+'\n');
-  const first=readStopGeneration(SESSION,file);
-  assert.equal(first,sha(`${SESSION}\nu2`));
-  fs.appendFileSync(file,JSON.stringify({type:'user',uuid:'u3'})+'\n');
-  assert.notEqual(readStopGeneration(SESSION,file),first);
+  const append=record=>fs.appendFileSync(file,JSON.stringify(record)+'\n');
+  append({type:'user',sessionId:SESSION,uuid:'u1'});
+  append({type:'assistant',sessionId:SESSION,uuid:'u2'});
+  assert.equal(readStopGeneration(SESSION,file),sha(`${SESSION}\nu2`));
+  assert.equal(readStopGeneration('66666666-7777-4888-9999-000000000000',file),null);
+  append({type:'assistant',uuid:'unbound'});
+  assert.equal(readStopGeneration(SESSION,file),null,'no older record can identify the latest unidentified turn');
+  append({type:'user',sessionId:SESSION,uuid:'u3'});
+  assert.equal(readStopGeneration(SESSION,file),sha(`${SESSION}\nu3`));
+  fs.appendFileSync(file,'{"type":"assistant"');
+  assert.equal(readStopGeneration(SESSION,file),null,'an incomplete footer cannot prove the current stop');
   assert.equal(readStopGeneration(SESSION,path.join(dir,'missing.jsonl')),null);
 });
 
@@ -475,4 +577,145 @@ test('a missed fetch from a wake reserved before wake off then on does not hold 
   assert.equal(w.tx(()=>sweepResumeFetch(w.db,{now:T0+DAY+RESUME_FETCH_WINDOW_MS})),1);
   assert.equal(w.row(w.keyFor('req1')).reason,'resume_no_fetch');
   assert.equal(describeInstallation(w.db,{owner:'owner',harness:'claude'}).hold,undefined,'the owner switched wake on after that wake was reserved');
+});
+
+test('scope revoked between authenticated reservation and fake host acceptance starts no turn',async t=>{
+  const w=world(t);let current=true;
+  const runner=fakeRunner(w,{before:{accept:()=>{current=false;}}});
+  const out=await deliver(w,runner,{authorizeStart:()=>current});
+  assert.equal(out.state,'held');
+  assert.equal(w.row(w.keyFor('req1')).reason,'preaccept_rejected:binding_changed');
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_acceptances').get().n,0);
+  assert.equal(runner.calls.ownerTurns,0);
+});
+
+test('revoked owner route does not query a paired runner or accept a late old receipt',async t=>{
+  const w=world(t);
+  await deliver(w,fakeRunner(w,{dieAt:'after-accept'}));
+  const row=w.row(w.keyFor('req1'));
+  w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:ROUTE,enabled:false,maxUnitCost:1}));
+  const late=fakeRunner(w,{queryStage:'turn_started'});
+  const answer=await readBack({store:w.store,effects:w.effects,command:{argv:['fixture'],tail:[]},row,
+    queryId:'qid-0000001',talk:late.talk,now:()=>w.clock.now,wallNow:w.wall});
+  // The accepted effect is held as typed uncertainty (fxl-doc-readback-restart), never queried or resent.
+  assert.deepEqual(answer,{ok:false,reason:'receipt_binding_changed'});
+  assert.equal(w.row(row.effect_key).state,'uncertain');
+  assert.equal(late.calls.queries,0);
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_receipts').get().n,0);
+});
+
+test('binding change during local query does not promote old start evidence',async t=>{
+  const w=world(t);
+  await deliver(w,fakeRunner(w,{dieAt:'after-accept'}));
+  const row=w.row(w.keyFor('req1'));
+  const late=fakeRunner(w,{queryStage:'turn_started'});
+  const result=await readBack({store:w.store,effects:w.effects,command:{argv:['fixture'],tail:[]},row,queryId:'qid-0000002',
+    talk:async(...args)=>{
+      const answer=await late.talk(...args);
+      w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:ROUTE,enabled:false,maxUnitCost:1}));
+      return answer;
+    },now:()=>w.clock.now,wallNow:w.wall});
+  assert.equal(late.calls.queries,1);
+  assert.deepEqual(result,{ok:false,reason:'binding_revoked'});
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_receipts').get().n,0);
+});
+
+
+test('de-pair fences native readback before invocation and local answers cannot outlive the query',async t=>{
+  const w=world(t);
+  await deliver(w,fakeRunner(w,{dieAt:'after-accept'}));
+  const row=w.row(w.keyFor('req1'));
+  const late=fakeRunner(w,{queryStage:'turn_started'});
+  const read=async talk=>readBack({store:w.store,effects:w.effects,command:{argv:['fixture'],tail:[]},row,queryId:'qid-0000003',
+    talk,now:()=>w.clock.now,wallNow:w.wall});
+  assert.deepEqual(await read(async(...args)=>{
+    const answer=await late.talk(...args);
+    w.clock.now+=60000;
+    return answer;
+  }),{ok:false,reason:'query_window_expired'});
+  w.tx(()=>depairInstallation(w.db,{installationId:w.installation.installationId,now:w.wall()}));
+  assert.deepEqual(await read(late.talk),{ok:false,reason:'installation_revoked'});
+  assert.equal(late.calls.queries,1);
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_receipts').get().n,0);
+});
+
+test('a paired fixture observation must match the original session and establish more than input storage',async t=>{
+  const w=world(t);
+  const runner=fakeRunner(w,{dieAt:'after-accept'});
+  await deliver(w,runner);
+  const key=w.keyFor('req1'), effect=w.row(key);
+  const acceptance=w.db.prepare('SELECT acceptance_seq FROM w2_host_acceptances WHERE effect_key=?').get(key).acceptance_seq;
+  const {installationId,incarnation,kid}=w.installation;
+  const facts={v:1,installation_id:installationId,incarnation,kid,effect_key:key,generation:effect.generation,body_digest:effect.body_digest,
+    session_id:SESSION,acceptance_seq:acceptance,observed_at_ms:w.wall()};
+  const write=payload=>w.tx(()=>recordReceipt(w.db,w.effects,signed(w.keys,kid,payload),{now:w.clock.now,wallNow:w.wall(),expectedEffectKey:key}));
+  assert.equal(write({...facts,receipt_id:'fixture-wrong-session',session_id:'fixture-other-session',
+    stage:'turn_started',execution:{kind:'host_run',run_id:'fixture-run'}}).reason,'receipt_session_mismatch');
+  assert.equal(write({...facts,receipt_id:'fixture-input-only',stage:'turn_started'}).reason,'receipt_execution_unproven');
+  assert.equal(write({...facts,receipt_id:'fixture-storage-state',stage:'receiver_stored'}).ok,true);
+  assert.equal(w.row(key).state,'uncertain','storage says nothing about execution');
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_resume_fetch_watch').get().n,0);
+  const observed=()=>w.effects.status('owner',w.clock.now).recent.find(x=>x.request_id==='req1').observations;
+  assert.equal(observed().receiver_input_stored_verified_ledger_ms,T0);
+  assert.equal(observed().matching_turn_verified_ledger_ms,null);
+  assert.equal(observed().explicit_owner_use_recorded,false);
+  assert.equal(write({...facts,receipt_id:'fixture-correct-run',stage:'turn_started',
+    execution:{kind:'host_run',run_id:'fixture-run'}}).state,'turn_started');
+  assert.equal(observed().matching_turn_verified_ledger_ms,T0);
+  w.tx(()=>noteResumeFetch(w.db,{requestId:'req1',now:T0+1}));
+  assert.equal(observed().owner_read_observed_ledger_ms,T0+1);
+  assert.equal(observed().explicit_owner_use_recorded,false,'owner read is not use');
+  w.tx(()=>markContinuationUsed(w.db,w.effects,{requestId:'req1'}));
+  assert.equal(observed().explicit_owner_use_recorded,true);
+});
+
+test('receipt readback keeps exact query scope and deadline, and never reroutes a weaker host observation',async t=>{
+  const w=world(t);
+  await deliver(w,fakeRunner(w,{queryStage:'host_accepted',dieAt:'after-accept'}));
+  const key=w.keyFor('req1');
+  assert.equal(w.row(key).state,'host_accepted','an exact host acceptance read is not an unknown or a started turn');
+  const row=w.row(key);
+  const fixture=fakeRunner(w,{queryStage:'turn_started'});
+  const read=(queryId,talk)=>readBack({store:w.store,effects:w.effects,command:{argv:['r'],tail:[]},row,queryId,talk,
+    now:()=>w.clock.now,wallNow:w.wall});
+  const wrong=await read('fixture-query-foreign',(_,args)=>{
+    const received=args.slice();
+    received[2]='eff_fixture_other';
+    return fixture.talk(null,received);
+  });
+  assert.equal(wrong.reason,'receipt_effect_mismatch');
+  const expired=await read('fixture-query-expired',async (...args)=>{
+    const reply=await fixture.talk(...args);
+    w.clock.now+=60_000;
+    return reply;
+  });
+  assert.equal(expired.reason,'query_window_expired');
+  assert.notEqual(w.row(key).state,'turn_started');
+  assert.equal(w.db.prepare("SELECT count(*) n FROM w2_host_receipts WHERE stage='turn_started'").get().n,0);
+});
+
+test('a changed observation cannot reuse a signed receipt ID',async t=>{
+  const w=world(t);
+  await deliver(w,fakeRunner(w,{dieAt:'after-accept'}));
+  const key=w.keyFor('req1'), row=w.row(key);
+  const {installationId,incarnation,kid}=w.installation;
+  const facts={v:1,installation_id:installationId,incarnation,kid,effect_key:key,generation:row.generation,body_digest:row.body_digest,
+    session_id:SESSION,acceptance_seq:w.fixtureAcceptance.get(key),observed_at_ms:w.wall(),receipt_id:'fixture-one-receipt'};
+  const write=value=>w.tx(()=>recordReceipt(w.db,w.effects,signed(w.keys,kid,value),{now:w.clock.now,wallNow:w.wall(),expectedEffectKey:key}));
+  assert.equal(write({...facts,stage:'receiver_stored'}).ok,true);
+  assert.equal(write({...facts,stage:'receiver_stored'}).replayed,true);
+  assert.equal(write({...facts,stage:'turn_started',execution:{kind:'host_run',run_id:'fixture-run'}}).reason,'receipt_replay_mismatch');
+  assert.equal(w.row(key).state,'uncertain');
+});
+
+test('an unavailable consent recheck fails closed at fake host acceptance',async t=>{
+  const w=world(t);
+  const runner=fakeRunner(w);
+  let calls=0;
+  const out=await deliver(w,runner,{authorizeStart:()=>{calls++;throw new Error('synthetic authority unavailable');}});
+  assert.equal(calls,1,'the host boundary must recheck consent');
+  assert.equal(out.state,'held');
+  assert.equal(w.row(w.keyFor('req1')).reason,'preaccept_rejected:binding_changed');
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_acceptances').get().n,0);
+  assert.equal(runner.calls.ownerTurns,0);
 });

@@ -30,13 +30,14 @@ export function manifestProblems(manifest) {
     if (new Set(ids).size !== ids.length) problems.push(`${key} values must be unique`);
   }
   for (const b of blocks) {
+    if (Date.parse(b.use_by) <= Date.parse(manifest.frozen_at)) problems.push(`block ${b.block_id}: use_by must follow the freeze`);
     if (ARMS.some(arm => !b.arm_order.includes(arm))) problems.push(`block ${b.block_id}: arm_order must be a permutation of the three arms`);
   }
   const missingShapes = SHAPES.filter(s => !blocks.some(b => b.workload_shape === s));
   if (missingShapes.length) problems.push(`workload shapes not covered: ${missingShapes.join(', ')}`);
   const first = ARMS.map(arm => blocks.filter(b => b.arm_order[0] === arm).length);
-  if (Math.max(...first) - Math.min(...first) > 1) {
-    problems.push(`arm order is unbalanced: first-position counts ${ARMS.map((arm, i) => `${arm}=${first[i]}`).join(' ')} differ by more than 1`);
+  if (first.some(n => n !== 4)) {
+    problems.push(`arm order is unbalanced: first-position counts ${ARMS.map((arm, i) => `${arm}=${first[i]}`).join(' ')} must be exactly 4 for each arm`);
   }
   return problems;
 }
@@ -54,7 +55,7 @@ function main(argv) {
   const digestAt = args.indexOf('--digest');
   const expected = check ? args[digestAt + 1] : null;
   const files = check ? args.filter((_, i) => i !== digestAt && i !== digestAt + 1) : args;
-  if (files.length !== 1 || (check && !/^[a-f0-9]{64}$/.test(expected ?? ''))) {
+  if (files.length !== 1 || (check && (digestAt < 0 || !/^[a-f0-9]{64}$/.test(expected ?? '')))) {
     console.error('usage: comparison-freeze.mjs FILE | comparison-freeze.mjs --check FILE --digest SHA256');
     return 2;
   }

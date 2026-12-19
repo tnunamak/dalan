@@ -41,7 +41,7 @@ function migrateExistingCopy() {
   chmodSync(`${copy}.secrets`,0o700);
   chmodSync(`${copy}.secrets/storage.key`,0o600);
   const migrated=new Store(copy);
-  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,89,'migration version');
+  assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,90,'migration version');
   assert.equal(migrated.get(oldId).delivery_mode,'t3:mcp:12345678-1234-1234-1234-123456789abc','legacy delivery');
   migrated.db.close();
 }
@@ -161,6 +161,7 @@ try {
 
   const badDeliveryId=aliasId,goodDeliveryId=`req_${randomUUID()}`;
   const goodCreated=await submit(`t3:${drainThread}`,goodDeliveryId);assert.equal(goodCreated.code,0,goodCreated.stderr);
+  await claimAlone(goodDeliveryId,'delivery-test'); // a question notice is current only while its job is claimed at the epoch the notice names
   const pause=await run([process.execPath,'bin/dalan.mjs','pause','--reason','quarantine test']);assert.equal(pause.code,0,pause.stderr);
   const db=new DatabaseSync(join(home,'.local','share','dot-bridge','bridge.db'));
   try {
@@ -171,7 +172,8 @@ try {
     // moment it became ready (v3:476), which for this row is when it was written.
     const writtenAt=Date.now();
     insert.run(`evt_bad_${randomUUID()}`,badDeliveryId,JSON.stringify({note:'bad destination fixture'}),new Date(writtenAt-2000).toISOString());
-    insert.run(`evt_good_${randomUUID()}`,goodDeliveryId,JSON.stringify({note:'valid destination fixture'}),new Date(writtenAt-1000).toISOString());
+    const goodEpoch=db.prepare("SELECT epoch FROM claims WHERE request_id=? AND state='active'").get(goodDeliveryId).epoch;
+    insert.run(`evt_good_${randomUUID()}`,goodDeliveryId,JSON.stringify({note:'valid destination fixture',epoch:goodEpoch,owner_note_seq:0}),new Date(writtenAt-1000).toISOString());
     db.exec('COMMIT');
   } catch(error) {
     try { db.exec('ROLLBACK'); } catch {}
@@ -196,6 +198,7 @@ try {
   const quarantined=badDrain.delivery.find(item=>item.kind==='blocker');
   assert.equal(quarantined.state,'suppressed');assert.match(quarantined.last_error,/invalid delivery mode/);
   assert.equal(goodDrain.delivery.find(item=>item.kind==='blocker')?.state,'delivered','valid row did not deliver after malformed row');
+  assert.equal((await run([process.execPath,'bin/dalan.mjs','cancel',goodDeliveryId,'--json'])).code,0); // release the claim the notice needed
   const ackId=`req_${randomUUID()}`;
   const cli=(...args)=>run([process.execPath,'bin/dalan.mjs',...args,'--json']);
   const offered=await submit(`t3:${drainThread}`,ackId);assert.equal(offered.code,0,offered.stderr);

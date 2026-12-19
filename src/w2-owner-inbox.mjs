@@ -1,7 +1,9 @@
 import {createHash} from 'node:crypto';
+import {isSessionNoticeConsumer} from './consumer.mjs';
 import {ownerAccessError} from './requester-advice.mjs';
 import {expectedW2ReadbackHorizon} from './w2-submit-consent.mjs';
 import {W2_RETURN_MODES,ARTIFACT_BROKEN_RECOVERY} from './w2-return-journal.mjs';
+import {W2_ARCHIVE_PLATFORM_UNSUPPORTED,W2_ARCHIVE_PLATFORM_MESSAGE} from './w2-artifact-retention.mjs';
 
 // Read-only recovery of one original request. No cursor, installation claim, notification or legacy fallback.
 const jobPath='/owner/v1/job';
@@ -154,7 +156,14 @@ export function serveW2ReportProjection({store,method,parameters,owner,res}) {
     throw new Error('invalid W2 report projection');
   let bytes;
   try { bytes=store.readW2Report(requestId,owner,{receiptId,artifactId,size,sha256}); }
-  catch(error) { if(error?.owner_access_unavailable!==true)throw error; }
+  catch(error) {
+    if(error?.code===W2_ARCHIVE_PLATFORM_UNSUPPORTED) {
+      res.writeHead(501,{'content-type':'application/json','cache-control':'no-store'});
+      res.end(JSON.stringify({code:W2_ARCHIVE_PLATFORM_UNSUPPORTED,error:W2_ARCHIVE_PLATFORM_MESSAGE}));
+      return true;
+    }
+    if(error?.owner_access_unavailable!==true)throw error;
+  }
   if(!bytes)throw ownerAccessError('W2 report unavailable for this receipt');
   const chunk=bytes.subarray(offset,offset+W2_REPORT_CHUNK_BYTES);
   res.writeHead(200,{'content-type':'application/octet-stream','cache-control':'no-store',
@@ -213,9 +222,11 @@ const BLOCKER_LIKE=['%BLOCKED:%','%QUESTION:%'];
  * they are bounded too: at most RECENT_INBOX_ID_LIMIT of them, oldest first, and `more_questions` (also folded into `more`)
  * says newer ones were cut; they surface as the older ones are answered, so no question starves behind newer arrivals.
  */
-export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT}) {
+export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT,consumer,offset,after}) {
+  if(consumer!==undefined) return recentSessionNoticeIds(db,{sinceMs,limit,consumer,offset,after});
   if(!Number.isFinite(sinceMs))throw new Error('since must be a time in milliseconds');
   const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),RECENT_INBOX_ID_LIMIT);
+  const hasLiveness=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_liveness'").get();
   const hasPolicy=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_work_orders'").get();
   // Open questions page outside the caller's bound: the cap counts only other rows (rn is per open_q partition), so newer
   // recent ids can never cut an old question; `more` still reports recent rows past the cap. The question partition has its own
@@ -234,10 +245,41 @@ export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT}) 
         AND NOT EXISTS(SELECT 1 FROM reports r WHERE r.request_id=a.request_id)
         AND EXISTS(SELECT 1 FROM progress p WHERE p.request_id=a.request_id AND (p.note LIKE ?2 OR p.note LIKE ?3))
       UNION ALL SELECT request_id,created_at,0 FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')
+      ${hasLiveness?"UNION ALL SELECT request_id,strftime('%Y-%m-%dT%H:%M:%fZ',requester_ms/1000.0,'unixepoch'),0 FROM worker_liveness WHERE requester_ms IS NOT NULL AND closed_ms IS NULL":''}
       ${hasPolicy?'UNION ALL SELECT request_id,created_at,0 FROM policy_work_orders WHERE created_at>=?1 OR cancelled_at>=?1':''}
     ) GROUP BY request_id
     ) WHERE rn<=CASE open_q WHEN 1 THEN ?5 ELSE ?4 END ORDER BY at DESC`).all(since,BLOCKER_LIKE[0],BLOCKER_LIKE[1],cap+1,RECENT_INBOX_ID_LIMIT+1);
   const moreQuestions=rows.some(r=>r.open_q&&r.rn>RECENT_INBOX_ID_LIMIT);
   return {ids:rows.filter(r=>r.open_q?r.rn<=RECENT_INBOX_ID_LIMIT:r.rn<=cap).map(r=>r.request_id),
     more:moreQuestions||rows.some(r=>!r.open_q&&r.rn>cap),more_questions:moreQuestions};
+}
+
+
+// Startup needs terminal notices only, not the owner's global recent history.
+// Apply the exact consumer before ordering/limiting so no global identifiers
+// are sent to the hook and another stream cannot crowd its rows out.
+// Walk unread terminal jobs oldest first. Keyset paging cannot skip a still
+// unread later row just because an earlier row is read or moves forward.
+export function recentSessionNoticeIds(db,{sinceMs,consumer,limit=RECENT_INBOX_ID_LIMIT,offset=0,after=null}) {
+  if(!isSessionNoticeConsumer(consumer)) return {ids:[],more:false};
+  if(!Number.isFinite(sinceMs)) throw new Error('since must be a time in milliseconds');
+  if(after!==null&&(!iso(after.at)||!shortId(after.id))) throw new Error('invalid startup inbox cursor');
+  const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),RECENT_INBOX_ID_LIMIT);
+  // Offset is only for older clients. A cursor always takes precedence.
+  const skip=after===null&&Number.isFinite(offset)?Math.max(0,Math.trunc(offset)):0;
+  const rows=db.prepare(`SELECT request_id,max(at) AS at FROM (
+    SELECT a.request_id,r.created_at AS at FROM reports r JOIN assignments a ON a.request_id=r.request_id
+      WHERE r.created_at>=?1 AND a.status='finished' AND a.consumer=?2
+        AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed')
+    UNION ALL SELECT request_id,cancelled_at AS at FROM assignments
+      WHERE cancelled_at>=?1 AND status='cancelled' AND consumer=?2 AND owner_read_at IS NULL
+    ) GROUP BY request_id HAVING ?5 IS NULL OR (max(at),request_id)>(?5,?6)
+    ORDER BY at ASC,request_id ASC LIMIT ?3 OFFSET ?4`).all(since,consumer,cap+1,skip,after?.at??null,after?.id??null);
+  const more=rows.length>cap, last=rows[cap-1];
+  return {consumer,ids:rows.slice(0,cap).map(row=>row.request_id),more,...(more?{next_cursor:{at:last.at,id:last.request_id}}:{})};
+}
+
+export function sessionNoticeOwnsRequest(db,requestId,consumer) {
+  return isSessionNoticeConsumer(consumer)
+    && db.prepare('SELECT consumer FROM assignments WHERE request_id=?').get(requestId)?.consumer===consumer;
 }

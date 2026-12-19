@@ -8,7 +8,7 @@ export const readCommittedVerificationRequirements=()=>null;
 // Exported for the per-reason fixes in src/forge-verification.mjs.
 export const typedReasons=new Set(['host_busy','host_execution_not_admitted','verification_install_unsupported','verification_definition_changed','host_execution_input_mismatch','check_not_allowlisted','host_immutable_snapshot_unavailable','scope_paths_read_isolation_unavailable','owner_verification_sensitive_paths_present','credential_isolation_unavailable','host_stop_unverified','host_execution_unavailable','candidate_changed','dependency_preparation_failed','dependency_preparation_timed_out',
   'companion_declaration_missing','companion_digest_mismatch','owner_plan_invalid','owner_verification_config_unavailable','setup_cancelled',
-  'sensitive_policy_unavailable','no_tests_ran']);
+  'sensitive_policy_unavailable','no_tests_ran','verification_timed_out','verification_cancelled']);
 const inFlightByStore=new WeakMap();
 export function scheduleCommittedVerification(store,{requestId,reportId,readRequirements=readCommittedVerificationRequirements,
   stillPermitted,canConsumeReceipts=checkIds=>checkIds.every(checkId=>stillPermitted(checkId)===true),
@@ -38,9 +38,12 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
     const absent=new Map();
     // A process crash leaves the open row intact. No failure is invented.
     // All runner observations are bound by the existing verifier.
-    const result=await verifyMaterializedCandidate({frozen,candidate,stillPermitted,readTreeDigest,
+    const stillOpen=()=>!!pending();
+    const result=await verifyMaterializedCandidate({frozen,candidate,
+      stillPermitted:checkId=>stillOpen()&&stillPermitted(checkId),readTreeDigest,
       runCheck:async spec=>{
-        const answer=await runCheck(spec);
+        if(!stillOpen()) return {state:'not_run',reason:'verification_no_longer_open'};
+        const answer=await runCheck(spec,{stillOpen});
         if(answer?.state==='not_run'&&typedReasons.has(answer.reason)) absent.set(spec.check_id,answer.reason);
         return answer;
       }});
@@ -64,6 +67,18 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
       if(check&&dependencies.has(check.check_id)) check.dependencies=dependencies.get(check.check_id);
 
     return store.transaction(()=>{
+      // A lost stop is evidence about the original invoked run, not a verdict about the current candidate.
+      // Persist only that adverse evidence on its original obligation, including when the candidate changed.
+      if(verification.host_stop==='unverified') {
+        const stoppedUnknown=receipts.filter(receipt=>receipt.host_stop==='unverified')
+          .map(({request_id,report_id,check_id,run_id,candidate_tree_digest,reason,host_stop})=>
+            ({request_id,report_id,check_id,run_id,candidate_tree_digest,state:'not_run',reason,host_stop}));
+        const leg={state:'not_run',reason:'host_stop_unverified',host_stop:'unverified'};
+        const settled=db.prepare(`UPDATE delegated_result_obligations SET state='indeterminate',receipt=?,updated_at=?
+          WHERE report_id=? AND request_id=? AND kind='verification' AND operation_id=? AND state='open'`)
+          .run(JSON.stringify({...leg,verification:leg,receipts:stoppedUnknown}),now(),reportId,requestId,operationId).changes;
+        return settled?{verification:leg,receipts:stoppedUnknown}:null;
+      }
       const exact=privateCandidate();
       if(!exact||exact.report_id!==reportId||exact.tree_digest!==candidate.tree_digest||
         exact.materialized_path!==candidate.materialized_path) return null;

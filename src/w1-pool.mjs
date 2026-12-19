@@ -103,7 +103,9 @@ function poolCharges(store,pool,stops=null) {
   // W1-05 (v3 W1.1: "migration/legacy claims ... count"): a claim written before claims.worker existed carries the column default
   // 'unknown'. It is still a held seat, so it counts against the pool its job targets (the default, first configured
   // pool when no target is recorded: NULL or the empty migration default), with the same lease rule as a live claim.
-  for(const claim of store.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker='unknown' AND (a.target_worker=? OR (? AND (a.target_worker IS NULL OR a.target_worker='')))").all(pool,pool===store.workers.workers.keys().next().value?1:0))
+  // CROSS JOIN keeps the open assignments as the driving table: the planner would otherwise start from claims through the
+  // (worker,state) returning-poll index, a low-cardinality equality that reads the claim history.
+  for(const claim of store.db.prepare("SELECT c.* FROM assignments a CROSS JOIN claims c ON c.request_id=a.request_id WHERE a.status='claimed' AND c.state='active' AND c.worker='unknown' AND (a.target_worker=? OR (? AND (a.target_worker IS NULL OR a.target_worker='')))").all(pool,pool===store.workers.workers.keys().next().value?1:0))
     if(!store.leaseExpired(claim)||!store.expiredEpochReleasable(claim)) charged.set(claim.request_id,claim.subject);
   const subjectOf=store.db.prepare('SELECT subject FROM claims WHERE request_id=?');
   for(const {request_id} of stops??store.chargesWithoutStopProof(pool))
@@ -260,7 +262,7 @@ export function poolStatus(store,pool) {
   // With one tenant, C_t = K; a recorded C_t is shown but is not a partition in force.
   const tenants=state.tenants.map(t=>({tenant:t.tenant,cap_c:state.cap_k,cap_c_recorded:t.cap_c,generation:t.generation,charges:charged.size}));
   return {pool,cap_k:state.cap_k,cap_k_source:state.cap_k_source,cap_k_configured:state.cap_k_configured,generation:state.generation,recorded:state.recorded,
-    profile:state.profile,enrolled_tenants:Math.max(enrolledTenantCount(store),state.enrolled_tenants),tenant_partitions_unbuilt:!!tenantPartitionsUnbuilt(store),updated_by:state.updated_by,updated_at:state.updated_at,
+    profile:state.profile,...(state.cap_k_configured===null&&store.w1StartupConfig&&store.w1StartupPoolLimits?.get(pool)===state.cap_k?{cap_k_config_generation:store.w1StartupConfig.generation}:{}),enrolled_tenants:Math.max(enrolledTenantCount(store),state.enrolled_tenants),tenant_partitions_unbuilt:!!tenantPartitionsUnbuilt(store),updated_by:state.updated_by,updated_at:state.updated_at,
     charges:charged.size,over_cap:charged.size>state.cap_k,tenants};
 }
 

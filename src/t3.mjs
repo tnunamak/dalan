@@ -5,16 +5,14 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dispatchT3Result } from './t3-transport.mjs';
+import { dispatchT3Result, T3PreDispatchError, T3PreDispatchAuthError } from './t3-transport.mjs';
 
 export const sendArgs = (threadId,kind) => ['threads','send','--thread',threadId,'--stdin','--if-busy','steer'];
 export const marker = id => `[dot-bridge event ${id}]`;
-// Failures known to come before T3 could accept the message, matched by code: in this process (error.code) or as the code
-// Dalan's T3 command printed (t3ErrorCode). A send whose process cleanup is unconfirmed is never one. The message match is for a
-// CLI that predates the codes (the fixture CLIs still print it); Dalan's own command emits T3_PRE_DISPATCH_AUTH instead.
-const preDispatchCode = (error, codes) => !error?.cleanupUnconfirmed && (codes.includes(error?.code) || codes.includes(error?.t3ErrorCode));
-export const preAcceptAuthRejection = error => preDispatchCode(error, ['T3_PRE_DISPATCH_AUTH']) || (!error?.cleanupUnconfirmed && /invalid session credential/i.test(error?.message ?? ''));
-export const preDispatchFailure = error => preDispatchCode(error, ['T3_PRE_DISPATCH', 'T3_PRE_DISPATCH_AUTH']);
+// Result dispatch runs in this process. Only its own structured pre-dispatch
+// failures prove no message was sent; diagnostics and child exit codes do not.
+export const preDispatchFailure = error => error instanceof T3PreDispatchError && !error.cleanupUnconfirmed;
+export const preAcceptAuthRejection = error => error instanceof T3PreDispatchAuthError && preDispatchFailure(error);
 export const authRetryMax = () => { const n=Number(readEnv('DALAN_T3_AUTH_RETRY_MAX')); return Number.isInteger(n)&&n>=1?n:8; };
 export const t3Origin = 'http://127.0.0.1:3773';
 
@@ -262,11 +260,11 @@ export function generationDrift(recorded,current) {
 export function classifyThread(thread) {
   if(thread.deletedAt) return {state:'deleted'};
   if(thread.archivedAt) return {state:'archived'};
+  if(['stopped','settled','archived','deleted','cancelled','canceled'].includes(thread.status)) return {state:thread.status};
   const runStatus=thread.latestRun?.status;
   if(heldRunStatuses.includes(runStatus)) return {state:'held',reason:`latest run ${runStatus}`};
   // Fail closed: only a status Dalan knows to be runnable lets a wake through. A thread with no run yet has none to check.
   if(thread.latestRun&&!runnableRunStatuses.includes(runStatus)) return {state:'held',reason:`latest run status ${JSON.stringify(runStatus??null)} is not recognized`};
-  if(['stopped','settled','archived','deleted','cancelled','canceled'].includes(thread.status)) return {state:thread.status};
   if(thread.status==='active') return {state:'active'};
   return {state:'uncertain_lifecycle'};
 }

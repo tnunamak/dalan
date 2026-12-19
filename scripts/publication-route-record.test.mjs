@@ -1,3 +1,4 @@
+import {fixtureMaterialize} from './lib/w4-publication-fixture.mjs';
 // The GitHub publication route needs a qualification record, and publication refuses an unqualified route (W3-02, v3:445, v3:476).
 // Offline: a local bare repository stands in for GitHub (a git wrapper maps the GitHub push URL to it) and a fake gh records every call.
 import test, {before, after} from 'node:test';
@@ -24,7 +25,7 @@ const live = {receipt_id: 'l1', kind: 'live', issuer: 'owner', date: '2026-12-14
   publication: {branch_ref: 'refs/heads/dalan/v1/bridge_request_1', head_sha: 'a'.repeat(40)}};
 const route = (receipts, state) => ({route_id: 'github-create-once', forge: 'github.com', object_format: 'sha1', effects: ['branch_create_once', 'draft_pr'], namespace: 'refs/heads/dalan/v1/', state, receipts});
 const recordFile = (name, record) => { const file = path.join(root, name + '.json'); fs.writeFileSync(file, JSON.stringify(record)); return file; };
-let base, patch, n = 0;
+let base, patch, candidateTree, n = 0;
 
 before(() => {
   process.env.HOME = path.join(root, 'home'); fs.mkdirSync(process.env.HOME);
@@ -34,16 +35,24 @@ before(() => {
   sh(work, 'add', '.'); sh(work, 'commit', '-m', 'base'); sh(work, 'remote', 'add', 'origin', bare); sh(work, 'push', 'origin', 'main');
   base = sh(work, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(work, 'a.txt'), 'one\n2\nthree\n');
-  patch = Buffer.from(sh(work, 'diff') + '\n'); sh(work, 'checkout', '--', 'a.txt');
+  patch = Buffer.from(sh(work, 'diff') + '\n');
+  sh(work,'add','a.txt');candidateTree=sh(work,'write-tree');
+  sh(work,'reset','HEAD','--','a.txt');sh(work,'checkout','--','a.txt');
   sh(work, 'remote', 'set-url', 'origin', remote);
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
-    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
+    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(remote)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
-    if(a[0]==='auth') process.exit(0);
+    if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(a[0]==='repo') console.log('main');
+    else if(a[0]==='pr'&&a[1]==='list') {
+      const head=a[a.indexOf('--head')+1], into=a.includes('--base')?a[a.indexOf('--base')+1]:null;
+      const created=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x))
+        .filter(x=>x[0]==='gh'&&x[1]==='pr'&&x[2]==='create'&&x[x.indexOf('--head')+1]===head&&(!into||x[x.indexOf('--base')+1]===into));
+      if(created.length) console.log('https://github.com/example-owner/example-repo/pull/1');
+    }
     else if(a[1]==='create') console.log('https://github.com/example-owner/example-repo/pull/1');
     else if(a[0]==='api') {
       const created=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x)).filter(x=>x[0]==='gh'&&x[2]==='create').at(-1);
@@ -56,15 +65,18 @@ before(() => {
 });
 after(() => fs.rmSync(root, {recursive: true, force: true}));
 
+const exactChecks=value=>bindCheckReceipts(value,{tree:candidateTree});
 const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)) : [];
 const pushes = () => calls(/^\["git".*"push"/).length, ghCalls = () => calls(/^\["gh"/).length, drafts = () => calls(/^\["gh","pr","create"/).length;
-const publish = (file, { publication = 'draft', ...extra } = {}) => {
+const publish = (file, { publication = 'draft', missingWitness = false, sealedTree = candidateTree, ...extra } = {}) => {
   const id = 'route_gate_' + (++n);
-  const row = bindCheckReceipts({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
+  const row = exactChecks({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
     report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication, pr_base: 'main'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});
-  return materialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, routeRecordFile: file, ledger: testLedger(), ...extra});
+  row.report.delegated_result.candidate.git_tree=sealedTree;
+  if(missingWitness) row.publication_source=null;
+  return fixtureMaterialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, routeRecordFile: file, ledger: testLedger(), ...extra}, patch);
 };
 
 test('a record with no receipts refuses publication with route_unqualified and makes no git push or gh call', async () => {
@@ -83,6 +95,23 @@ test('W3-02 an unqualified route refuses a branch-only publication too, with zer
   assert.equal(result.published, false); assert.equal(result.reason, 'route_unqualified'); assert.equal(result.refusal, 'route_unqualified');
   assert.equal(result.patch_available, true);
   assert.equal(pushes(), pushesBefore, 'no push'); assert.equal(ghCalls(), ghBefore, 'no gh call');
+});
+
+test('a qualified route cannot supply a missing W4 source witness', async () => {
+  const pushesBefore = pushes(), ghBefore = ghCalls();
+  const result = await publish(recordFile('qualified-no-w4', route([amendment], 'qualified_fenced')), {missingWitness:true});
+  assert.equal(result.published, false);
+  assert.equal(result.refusal, 'w4_class_missing');
+  assert.equal(pushes(), pushesBefore);
+  assert.equal(ghCalls(), ghBefore);
+});
+
+test('a qualified route still refuses a sealed tree different from the prepared patch', async () => {
+  const pushesBefore = pushes(), draftsBefore = drafts();
+  await assert.rejects(publish(recordFile('qualified-tree-mismatch', route([amendment], 'qualified_fenced')),
+    {sealedTree:'9'.repeat(40)}), {refusal:'verified_candidate_tree_mismatch',outcome:'refused_before_write',patch_available:true});
+  assert.equal(pushes(), pushesBefore);
+  assert.equal(drafts(), draftsBefore);
 });
 
 test('an amendment receipt qualifies and fences the route, and a draft opens', async () => {
@@ -141,13 +170,13 @@ const flipDuring = async (name, flipOnCall, change) => {
     receipt: () => fs.writeFileSync(file, JSON.stringify(route([amendment2], 'qualified_fenced'))),
   }[change];
   const id = 'route_flip_' + (++n);
-  const row = bindCheckReceipts({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
+  const row = exactChecks({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
     report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication: 'draft', pr_base: 'main'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});
   const p0 = pushes(), d0 = drafts();
-  const error = await materialize({id, got: row, dir: work, grantFile, download: async () => patch, routeRecordFile: file, ledger: testLedger(),
-    recheck: async () => { calls++; if (calls === flipOnCall) flip(); return row; }}).then(() => null, e => e);
+  const error = await fixtureMaterialize({id, got: row, dir: work, grantFile, download: async () => patch, routeRecordFile: file, ledger: testLedger(),
+    recheck: async () => { calls++; if (calls === flipOnCall) flip(); return row; }}, patch).then(() => null, e => e);
   return {error, pushes: pushes() - p0, drafts: drafts() - d0};
 };
 

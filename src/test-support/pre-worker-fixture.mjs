@@ -14,6 +14,12 @@ const post54Tables = [
   'worker_runs', 'worker_run_limits', 'worker_sessions',
 ];
 
+// The returning-poll triggers and index read claims.worker and claims.connection_id; a historical database has none of them.
+export function dropReturningPollObjects(db) {
+  for (const { type, name } of db.prepare("SELECT type,name FROM sqlite_schema WHERE name LIKE 'returning\\_%' ESCAPE '\\' AND type IN ('trigger','index')").all())
+    db.exec(`DROP ${type.toUpperCase()} IF EXISTS "${name}"`);
+}
+
 function validateEmptyPost54State(db) {
   const hasRelationship = !!db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='relationship_id'").get();
   if (hasRelationship && db.prepare('SELECT 1 FROM assignments WHERE relationship_id IS NOT NULL LIMIT 1').get())
@@ -86,6 +92,8 @@ export function preWorkerFixture(store) {
     db.prepare('UPDATE claims SET lease_deadline_monotonic_ms=NULL,lease_boot_id=NULL').run();
   dropEmptyPost54FixtureState(db);
   db.prepare("DELETE FROM bridge_state WHERE key='continuing-events-backfill-v1'").run();
+  // The old-schema database predates the legacy T3 readback pass, whose marker the current open wrote.
+  db.prepare("DELETE FROM bridge_state WHERE key='w2:legacy-t3-readback-v1'").run();
   db.exec('DROP TRIGGER IF EXISTS subscriptions_encrypted_insert; DROP TRIGGER IF EXISTS subscriptions_encrypted_update');
   for(const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE '%_immutable' OR name='claims_lane_key_epoch' OR name LIKE 'w1\\_claims\\_%' ESCAPE '\\' OR name LIKE 'w1\\_witness\\_claims\\_%' ESCAPE '\\')").all()) db.exec(`DROP TRIGGER ${row.name}`);
   db.exec(`DROP INDEX artifacts_alias;
@@ -94,7 +102,8 @@ export function preWorkerFixture(store) {
     ALTER TABLE lifecycle_events DROP COLUMN worker;
     CREATE TRIGGER lifecycle_events_no_update BEFORE UPDATE ON lifecycle_events BEGIN SELECT RAISE(ABORT,'lifecycle events are append-only'); END;`);
   // A historical database has none of the read indexes that Store adds at start; one of them covers target_worker.
-  db.exec('DROP INDEX IF EXISTS assignments_worker_status; DROP INDEX IF EXISTS claims_worker_time');
+  db.exec('DROP INDEX IF EXISTS assignments_worker_status; DROP INDEX IF EXISTS claims_worker_time; DROP INDEX IF EXISTS messages_unread_inbox');
+  dropReturningPollObjects(db);
   for(const [table,cols] of Object.entries({assignments:['target_worker'],messages:['target_worker'],claims:['worker','lane_key','lane_scope','connection_id'],subscriptions:['worker','connection'],reports:['worker'],progress:['worker'],claim_denials:['worker']}))
     for(const column of cols) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
   db.exec(`CREATE TABLE worker_calls_old (subject TEXT NOT NULL,minute INTEGER NOT NULL,tool TEXT NOT NULL,count INTEGER NOT NULL DEFAULT 0,bytes INTEGER,PRIMARY KEY(subject,minute,tool));

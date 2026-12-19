@@ -9,6 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { applyPatch, baseProblem, decodePatchPathOutput, detectPresentPatches, listPatchFiles, patchMatchesWorktree, readMaterializeGrant, worktreeRoot } from '../src/patch-apply.mjs';
 import { startAdapter } from './acp-client.mjs';
+import { fixtureMaterialize } from './lib/w4-publication-fixture.mjs';
+import { testLedger } from './lib/test-ledger.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { publisherAttestationFile } from '../src/publisher-credential.mjs';
 import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
@@ -23,7 +25,7 @@ const sha = b => createHash('sha256').update(b).digest('hex');
 // A checkout at BASE, and the patch the worker would build there (a.txt one -> uno, plus a new file).
 const main = repo('main'); write(main, 'a.txt', 'one\ntwo\n'); const BASE = commit(main, 'base');
 write(main, 'a.txt', 'uno\ntwo\n'); write(main, 'new.txt', 'hello\n'); git(main, 'add', '-A');
-const PATCH = Buffer.from(git(main, 'diff', '--cached', '--binary') + '\n'); git(main, 'reset', '-q', '--hard');
+const PATCH = Buffer.from(git(main, 'diff', '--cached', '--binary') + '\n'); const candidateTree=git(main,'write-tree'); git(main, 'reset', '-q', '--hard');
 assert.match(PATCH.toString(), /diff --git a\/a.txt b\/a.txt/);
 
 // Decode the inspection frame in isolation; no malformed input is applied to a repository.
@@ -223,10 +225,11 @@ fs.writeFileSync(path.join(receipts, createHash('sha256').update(RID).digest('he
 let evidenceSha = sha(PATCH), served = PATCH, decided = [], getStatus = 'finished', reportOutcome = 'completed', correctionLandsDuringDownload = false, corrected = false;
 // The fake bridge's apply reservation: null, 'applying', 'applied' or 'released'. dropConfirm loses the confirm; the other flags break one step.
 let reservation = null, dropConfirm = false, correctionAfterReserve = false, releaseReasons = [], attemptNo = 0, currentAttempt = null, takeoverAfterReserve = false, artifactGate = null, artifactSeen = null;
+const readFixture=peek=>bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { execution_scope:'implementation',scope_paths:['.'],inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && (reservation !== 'applying' || peek === '1') ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, receipt_id: 'receipt_' + RID, delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } },{tree:candidateTree});
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/status') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({default_worker:'dot'})); }
-  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && (reservation !== 'applying' || url.searchParams.get('peek') === '1') ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } }))); }
+  if (url.pathname === '/get') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify(readFixture(url.searchParams.get('peek')))); }
   if (url.pathname === '/artifact') { if (artifactSeen) artifactSeen(); if (artifactGate) return artifactGate.then(() => { if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); res.end(served); }); if (correctionLandsDuringDownload) corrected = true; res.setHeader('x-artifact-sha256', sha(served)); res.setHeader('content-type', 'application/octet-stream'); return res.end(served); }
   if (url.pathname === '/decide') { let b = ''; req.on('data', c => b += c); req.on('end', () => {
     const body = JSON.parse(b), json = (code, value) => { res.statusCode = code; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };
@@ -294,16 +297,17 @@ try {
     const result = JSON.parse(trial.stdout);
     assert.equal(result.repo, 'example-owner/example-repo');
     assert.equal(result.base_sha, CLI_BASE);
-    assert.ok(result.files.includes('new.txt'));
     assert.equal(result.decision.branch, 'dalan/' + RID);
-    assert.equal(result.decision.push, key === 'org:EXAMPLE-OWNER' || key === 'repo:example-owner/EXAMPLE-REPO');
+    assert.equal(result.decision.push,false);
+    // A refusal before any write is reported as the typed refusal, with the patch kept (r091-v3-w3-publication-source).
+    if(key==='org:EXAMPLE-OWNER'||key==='repo:example-owner/EXAMPLE-REPO')
+      assert.deepEqual([result.outcome,result.refusal,result.decision.reason,result.patch_available],['refused_before_write','w4_class_missing','w4_class_missing',true]);
   }
   grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],policy_revision: 'fixture-1', mode: 'per_pr'}));
   const prompted = await preview();
   assert.equal(prompted.code, 0, prompted.stderr);
-  assert.deepEqual(JSON.parse(prompted.stdout).decision, {
-    push:false, draft_pr:false, needs_approval:true, branch:'dalan/'+RID, reason:'per_pr_approval_required',
-  });
+  const promptedResult=JSON.parse(prompted.stdout);
+  assert.deepEqual([promptedResult.outcome,promptedResult.refusal,promptedResult.decision.reason,promptedResult.patch_available],['refused_before_write','w4_class_missing','w4_class_missing',true]);
   // The hook points only at a local bare fixture. No GitHub API or push is used.
   const bare = path.join(base, 'materialize-remote.git');
   git(base,'init','--quiet','--bare',bare);
@@ -323,13 +327,13 @@ try {
     const fs=require('node:fs'), {spawnSync}=require('node:child_process');
     const args=process.argv.slice(2);
     if(args.includes('push') && fs.existsSync(${JSON.stringify(fail)})) process.exit(17);
-    const child=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});
+    const child=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(remote)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});
     process.exit(child.status ?? 1);
   `);
   executable(ghBin,`
     const fs=require('node:fs'),{execFileSync}=require('node:child_process');
     const args=process.argv.slice(2);${ghTargetStub('args')}
-    if(args[0]==='auth') process.exit(0);
+    if(args[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(args[0]==='repo' && args[1]==='view') console.log('main');
     else if(args[0]==='pr' && args[1]==='create') {
       fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
@@ -337,15 +341,17 @@ try {
       // The draft is created, but the create call itself reports failure.
       if(fs.existsSync(${JSON.stringify(createFails)})) process.exit(1);
       console.log('https://github.com/example-owner/example-repo/pull/1');
-    } else if(args[0]==='pr' && args[1]==='list' && fs.existsSync(${JSON.stringify(createFails)})) {
-      console.log('https://github.com/example-owner/example-repo/pull/1');
+    } else if(args[0]==='pr' && args[1]==='list') {
+      // Honest lookup: the draft this fake already created for the asked head, none before that.
+      const made=fs.existsSync(${JSON.stringify(pull)})?JSON.parse(fs.readFileSync(${JSON.stringify(pull)},'utf8')):null;
+      if(made&&made.head===args[args.indexOf('--head')+1]) console.log('https://github.com/example-owner/example-repo/pull/1');
     } else if(args[0]==='api' && args[1]==='repos/example-owner/example-repo/pulls/1') {
       const pull=JSON.parse(fs.readFileSync(${JSON.stringify(pull)},'utf8'));
       const sha=execFileSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+pull.head],{encoding:'utf8'}).trim();
       console.log(['example-owner/example-repo',sha,pull.head,'example-owner/example-repo',pull.base,'open','true'].join(' '));
     } else process.exit(1);
   `);
-  const materialize = (...flags) => new Promise(resolve => {
+  const materializeCli = (...flags) => new Promise(resolve => {
     const child=spawn(process.execPath,[new URL('../bin/dot-worker.mjs',import.meta.url).pathname,'materialize',RID,'--dir',checkout,'--json',...flags],{
       env:{...process.env,HOME:home,DALAN_GIT:gitBin,DALAN_GH:ghBin},stdio:['ignore','pipe','pipe']
     });
@@ -354,6 +360,19 @@ try {
     child.stderr.on('data',b=>stderr+=b);
     child.on('close',code=>resolve({code,stdout,stderr}));
   });
+  const materialize=async(...flags)=>{
+    const saved={HOME:process.env.HOME,DALAN_GIT:process.env.DALAN_GIT,DALAN_GH:process.env.DALAN_GH};
+    Object.assign(process.env,{HOME:home,DALAN_GIT:gitBin,DALAN_GH:ghBin});
+    try {
+      const result=await fixtureMaterialize({id:RID,got:readFixture('1'),dir:checkout,grantFile:fixtureConfig,
+        prBase:'main',ledger:testLedger(),approve:flags.includes('--approve'),download:async()=>PATCH,
+        recheck:async()=>readFixture('1')},PATCH);
+      return {code:0,stdout:JSON.stringify(result),stderr:''};
+    } catch(error) { return {code:1,stdout:'',stderr:error.message}; }
+    finally { for(const [k,v] of Object.entries(saved)) { if(v===undefined)delete process.env[k];else process.env[k]=v; } }
+  };
+  const refusedCli=await materializeCli('--approve');
+  assert.match(refusedCli.stdout+refusedCli.stderr,/w4_class_missing/,'no CLI flag creates the missing publication authority');
   const legacyBranch='refs/heads/dalan/'+RID;
   let branch;
   const worktrees=git(checkout,'worktree','list','--porcelain');

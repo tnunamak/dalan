@@ -74,7 +74,11 @@ try {
   assert.equal(detect({ 'Gemfile.lock': '' }), null, 'no test task and no spec/: no guess');
 
   c = detect({ 'App.sln': '', 'global.json': '' });
-  assert.deepEqual([c.argv, c.setup.argv, c.inputs], [['dotnet', 'test', '--no-restore'], ['dotnet', 'restore'], ['App.sln', 'global.json']]);
+  assert.equal(c.refused.reason,'unsupported_check_layout');
+  c = detect({ 'App.csproj': '<Project/>', 'global.json': '{}', 'packages.lock.json': '{}' });
+  assert.deepEqual(c.setup.argv, ['dotnet','restore','./App.csproj','--locked-mode']);
+  assert.match(c.argv[2], /restore.*--source \/cache\/nuget.*&& dotnet test.*--no-restore/);
+  assert.deepEqual(c.inputs,['App.csproj','packages.lock.json','global.json']);
 
   c = detect({ 'package.json': JSON.stringify({ scripts: { test: 'node --test' } }), 'package-lock.json': '{}' });
   assert.equal(c.ecosystem, 'node');
@@ -89,7 +93,7 @@ try {
   assert.equal(detect({ 'package.json': '{}' }), null, 'package.json without a test script and nothing else');
 
   // Every detected setup passes the same normalizer the bridge applies to owner checks.
-  for (const files of [{ 'uv.lock': '', 'pyproject.toml': '' }, { 'requirements.txt': '' }, { 'Cargo.toml': '' }, { 'pom.xml': '' }, { 'App.csproj': '' }]) {
+  for (const files of [{ 'uv.lock': '', 'pyproject.toml': '' }, { 'requirements.txt': '' }, { 'Cargo.toml': '' }, { 'pom.xml': '' }, { 'App.csproj': '', 'packages.lock.json': '{}' }]) {
     const found = detect(files);
     const spec = normalizeOwnerCheck({ argv: found.argv, setup: found.setup }, 'default');
     assert.deepEqual(spec.setup, found.setup);
@@ -105,7 +109,7 @@ try {
   assert.match(detect({ 'Cargo.toml': '' }).note, /Cargo\.lock/, 'cargo without a lockfile notes it is unpinned');
   assert.match(detect({ 'pom.xml': '' }).note, /not pinned|may change/i, 'maven setup notes unpinned resolution');
   assert.match(detect({ 'Gemfile.lock': '', Gemfile: '', 'spec/a_spec.rb': '' }).note, /Gemfile\.lock|network/i, 'bundler setup has a note');
-  assert.match(detect({ 'App.csproj': '' }).note, /packages\.lock\.json/, 'dotnet without a lockfile notes it is unpinned');
+  assert.match(detect({ 'App.csproj': '' }).refused.message, /packages\.lock\.json/, 'dotnet without a lockfile notes it is unpinned');
   assert.match(detect({ 'build.gradle': '', gradlew: '' }).note, /gradle\.lockfile/, 'gradle without a lockfile notes it is unpinned');
   console.log('ecosystem-checks: ok');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

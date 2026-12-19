@@ -3,8 +3,9 @@ import { test } from 'node:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { inspectOwnerOffer } from '../src/owner-offer-inspection.mjs';
 import { requesterEvidenceOffer } from '../src/requester-evidence-offer.mjs';
-import {createRequesterWorkRoute, withoutRepeatedRepository, workOfferRepositoryRefusal} from '../src/mcp-stdio.mjs';
+import {createRequesterWorkRoute, handleFrame, withoutRepeatedRepository, workOfferRepositoryRefusal} from '../src/mcp-stdio.mjs';
 
 const assignment={schema_version:1,request_id:'fixture_offer_1206',brief:'Read a selected fixture.',inputs:[],execution_scope:'read-only',expected_output:'report'};
 const subagent_id='sg_'+'a'.repeat(24);
@@ -78,7 +79,7 @@ test('CLI receipt recovery guidance is reserved for exact accepted work without 
 
   const refused=await offer({isError:true,structuredContent:{...ids,code:'offer_refused',
     request_certainty:'declined',cli_receipt:'unavailable'}});
-  assert.deepEqual(refused,{exitCode:1,value:{code:'offer_refused',request_certainty:'declined',
+  assert.deepEqual(refused,{exitCode:1,value:{code:'offer_refused',request_certainty:'declined',remedy:'review_refusal',
     error:'The offer was refused. No new work was created.'}});
 });
 
@@ -259,4 +260,205 @@ test('a top-level repo repeated as the only input, with no commit, is the shorth
     {repo:pin.github_repo,assignment:{inputs:[{github_repo:pin.github_repo,path:'docs'}]}},
     {assignment:{inputs:[{github_repo:pin.github_repo}]}},
   ]) assert.equal(withoutRepeatedRepository(kept),kept);
+});
+
+test('uncertain CLI offer preserves only the matching canonical recovery fingerprint',async t=>{
+  const {args}=fixture(t);
+  const {createHash}=await import('node:crypto');
+  const request_id=assignment.request_id;
+  const subagent_id='sg_'+createHash('sha256').update(request_id).digest('base64url');
+  const key={request_id,subagent_id,offer_fingerprint:'f'.repeat(64)};
+  let calls=0;
+  const offer=(recovery)=>requesterEvidenceOffer(args,{work:async name=>{
+    calls++; assert.equal(name,'dalan_work_offer');
+    return {isError:true,structuredContent:{code:'owner_result_unconfirmed',request_certainty:'unconfirmed',
+      recovery,retryable:true,fix:'resend this offer',private_body:'inert private text'}};
+  }});
+  const exact=await offer({tool:'dalan_work_recover',arguments:{...key,opaque_private:'inert private text'}});
+  assert.deepEqual(exact.value.recovery,{tool:'dalan_work_recover',arguments:key});
+  assert.equal(exact.value.remedy,'recover_exact_offer');
+  assert.equal(exact.value.request_certainty,'unconfirmed');
+  assert.doesNotMatch(JSON.stringify(exact),/retryable|resend|inert private text/);
+  const wrong=await offer({tool:'dalan_work_recover',arguments:{...key,subagent_id:'sg_'+'a'.repeat(43)}});
+  assert.equal(wrong.value.remedy,'inspect_original_id');
+  assert.equal(wrong.value.recovery.arguments.offer_fingerprint,undefined);
+  assert.equal(calls,2,'the wrapper never resubmits or recovers on its own');
+});
+
+test('a changed withdrawal key is a typed refusal, not a lost reply or a retry hint',async()=>{
+  const {ownerProblem}=await import('../src/owner-http-problems.mjs');
+  const key={request_id:'r091_fixture_key_conflict',subagent_id:'sg_'+'w'.repeat(32),command_key:'r091-wrong-fixture-key'};
+  const raw={code:'withdrawal_key_conflict',request_certainty:'declined'};
+  const route=createRequesterWorkRoute({credential:()=> 'inert-owner-capability',call:async(url,{method})=>{
+    if(url.startsWith('/get?'))return {request_id:key.request_id,subagent_id:key.subagent_id,offer:{state:'accepted'}};
+    assert.equal(url,'/cancel-if-queued'); assert.equal(method,'POST');
+    throw Object.assign(new Error('inert private error'),{kind:'http',http_status:409,...raw});
+  }});
+  const result=await route('dalan_work_withdraw',key);
+  assert.equal(result.isError,true);
+  assert.equal(result.structuredContent.code,'withdrawal_key_conflict');
+  assert.equal(result.structuredContent.remedy,'inspect_original_withdrawal');
+  assert.equal(result.structuredContent.request_certainty,'declined');
+  assert.doesNotMatch(JSON.stringify(result),/retry|recovery|inert private error|r091-wrong-fixture-key/);
+  const problem=ownerProblem(409,{...raw,error:'inert private error'});
+  assert.equal(problem.status,409);
+  assert.match(problem.type,/withdrawal-key-conflict$/);
+  assert.doesNotMatch(JSON.stringify(problem),/inert private error|retry/);
+});
+
+test('absolute or traversal context selectors are refused before reading work files or resolving an offer',async t=>{
+  const {root,args}=fixture(t);
+  let read=0,work=0,complete=0,bridge=0,capture=0;
+  const route=createRequesterWorkRoute({
+    complete:async params=>{complete++;return {args:params,filled:[]};},
+    credential:()=> 'inert-owner',
+    call:async()=>{bridge++;return {};},
+    capture:()=>{capture++;throw new Error('owned fixture must not be read');},
+  });
+  for(const selector of [join(root,'evidence.md'),'C:/fixture/evidence.md','../evidence.md','file:///fixture/evidence.md']) {
+    const cliArgs=args.map(x=>x==='evidence.md'?selector:x);
+    const adapters={read:()=>{read++;return assignment;},work:async()=>{work++;return {};}};
+    const cli=await requesterEvidenceOffer(cliArgs,adapters);
+    const follow=await requesterEvidenceOffer([subagent_id,'fixture_prior_1206','--file',args[1],'--context-file',selector,'--json'],
+      {...adapters,follow:true});
+    const direct=await route('dalan_work_offer',{
+      assignment,worker:'dot',execution:'none',local_context_file:selector,require_local_context:true,
+    });
+    assert.deepEqual({read,work,complete,bridge,capture},{read:0,work:0,complete:0,bridge:0,capture:0});
+    assert.equal(cli.exitCode,2);
+    assert.equal(cli.value.code,'context_invalid_selection');
+    assert.equal(cli.value.request_certainty,'not_sent');
+    assert.deepEqual(follow,cli);
+    assert.equal(direct.structuredContent.code,'context_invalid_selection');
+    assert.equal(direct.structuredContent.request_certainty,'not_sent');
+    assert.equal(JSON.stringify([cli,direct]).includes(selector),false,'refusal must not copy the selector');
+  }
+});
+
+test('repo-less prose mentioning an owned filename stays text and does not select the file',async t=>{
+  const {root}=fixture(t);
+  const prose={...assignment,brief:'Discuss the examples named evidence.md and '+join(root,'evidence.md')+'.'};
+  let capture=0, payload;
+  const route=createRequesterWorkRoute({
+    complete:async args=>({args,filled:[]}),
+    credential:()=> 'inert-owner',
+    capture:()=>{capture++;throw new Error('prose cannot select bytes');},
+    call:async (pathname,options)=>{
+      if(pathname.startsWith('/subagent?')) return {subagent_id:new URL(pathname,'https://fixture.invalid').searchParams.get('id'),work:[]};
+      assert.equal(pathname,'/submit');
+      payload=options.payload;
+      return {request_id:assignment.request_id,subagent_id:payload.subagent_id,status:'queued'};
+    },
+  });
+  const result=await route('dalan_work_offer',{assignment:prose,worker:'dot',execution:'none'});
+  assert.equal(result.isError,undefined,JSON.stringify(result));
+  assert.equal(capture,0);
+  assert.equal(payload.assignment.brief,prose.brief);
+  assert.deepEqual(payload.assignment.inputs,[]);
+  assert.equal(JSON.stringify(payload).includes('x'.repeat(200)),false);
+});
+
+test('only the explicitly selected repo-less document crosses the inert owner route',async t=>{
+  const {root,args}=fixture(t);
+  const {createHash}=await import('node:crypto');
+  const {realpathSync}=await import('node:fs');
+  const canonicalRoot=realpathSync(root); // The hosted runner may expose tmpdir through an alias.
+  const {captureRequesterLocalContext,decodeRequesterLocalContext}=await import('../src/requester-local-context.mjs');
+  const selected='Only these synthetic notes were selected.';
+  const file=join(root,'evidence.md');
+  writeFileSync(file,selected);
+  writeFileSync(join(root,'withheld.md'),'Synthetic excluded file, not part of the selected context.');
+  const offered={...assignment,brief:'Compare this evidence with the filename withheld.md mentioned here.'};
+  writeFileSync(args[1],JSON.stringify(offered));
+  let sent=0,selections=[];
+  const route=createRequesterWorkRoute({
+    complete:async args=>({args,filled:[]}),
+    credential:()=> 'inert-owner',
+    capture:(selection,maxBytes)=>{
+      selections.push(selection);
+      return captureRequesterLocalContext({root:canonicalRoot,selection,maxBytes,localRequester:true,
+        policy:{excludedPaths:['withheld.md'],credentialPathTerms:[]}});
+    },
+    call:async (pathname,{payload})=>{
+      if(pathname==='/requester-capabilities')return {selected_context_max_bytes:1024};
+      if(pathname.startsWith('/subagent?')) return {subagent_id:new URL(pathname,'https://fixture.invalid').searchParams.get('id'),work:[]};
+      assert.equal(pathname,'/submit'); sent++;
+      const attached=decodeRequesterLocalContext(payload.assignment.brief);
+      assert.deepEqual(payload.assignment.inputs,[]);
+      assert.deepEqual(attached,{text:selected,manifest:{version:1,kind:'requester_text',display_name:'evidence.md',
+        encoding:'utf-8',byte_length:Buffer.byteLength(selected),sha256:createHash('sha256').update(selected).digest('hex')}});
+      assert.equal(JSON.stringify(payload).includes(root),false);
+      assert.equal(JSON.stringify(payload).includes(canonicalRoot),false);
+      assert.equal(JSON.stringify(payload).includes('Synthetic excluded file'),false);
+      return {request_id:assignment.request_id,subagent_id:payload.subagent_id,status:'queued'};
+    },
+  });
+  const result=await requesterEvidenceOffer(args,{work:route});
+  assert.equal(result.exitCode,0,JSON.stringify(result));
+  assert.equal(sent,1);
+  assert.deepEqual(selections,['evidence.md']);
+});
+
+test('fingerprintless advice is status only and never takes in an earlier result',async t=>{
+  const {args}=fixture(t);
+  const inconclusive=await requesterEvidenceOffer(args,{work:async()=>{throw new Error('discarded response');}});
+  const original=inconclusive.value.recovery;
+  assert.equal(original.tool,'dalan_work_recover');
+  assert.equal(original.arguments.inspect_only,true,'unbound advice must be explicitly non-consuming');
+  const calls=[],marked=[];
+  const route=createRequesterWorkRoute({credential:()=> 'inert-owner',remember:(...args)=>marked.push(args),call:async(url,{method})=>{
+    calls.push([url,method]);
+    const parsed=new URL(url,'http://fixture.invalid');
+    if(parsed.searchParams.get('receive'))marked.push('consumed');
+    return {request_id:original.arguments.request_id,subagent_id:original.arguments.subagent_id,
+      status:'finished',inspection:'status_only',report:{result:'earlier fixture prose'},consumption:[{body:'not ours'}]};
+  }});
+  const frame=await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:original.tool,arguments:original.arguments}},
+    {requesterWork:route});
+  assert.equal(frame.error,undefined);
+  const result=frame.result;
+  assert.deepEqual(result.structuredContent,{request_id:original.arguments.request_id,subagent_id:original.arguments.subagent_id,
+    status:'finished',inspection:'status_only',request_certainty:'unconfirmed',offer_identity_verified:false});
+  assert.match(calls[0][0],/^\/owner-offer-inspect\?/);
+  assert.doesNotMatch(calls[0][0],/receive|reader|fingerprint/);
+  assert.deepEqual(marked,[]);
+  assert.doesNotMatch(JSON.stringify(result),/earlier fixture prose|not ours/);
+});
+
+test('status-only inspection never falls back to a legacy consuming read; exact recovery remains consuming',async()=>{
+  const inner={request_id:'fixture_exact_offer',subagent_id:'sg_'+'s'.repeat(32)},calls=[];
+  const route=createRequesterWorkRoute({credential:()=> 'inert-owner',call:async(url)=>{
+    calls.push(url);
+    if(url.startsWith('/owner-offer-inspect?'))throw Object.assign(new Error('unknown endpoint'),{http_status:404,kind:'http'});
+    const parsed=new URL(url,'http://fixture.invalid');
+    assert.equal(parsed.searchParams.get('receive'),'recover');
+    assert.equal(parsed.searchParams.get('offer_fingerprint'),'f'.repeat(64));
+    return {...inner,offer_identity_verified:true,status:'finished',report:{result:'matching original result'}};
+  }});
+  const inspected=await route('dalan_work_recover',{...inner,inspect_only:true});
+  assert.equal(inspected.isError,true);
+  assert.equal(inspected.structuredContent.code,'offer_inspection_unavailable');
+  assert.equal(calls.length,1);
+  const exact=await route('dalan_work_recover',{...inner,offer_fingerprint:'f'.repeat(64)});
+  assert.equal(exact.structuredContent.report.result,'matching original result');
+  assert.equal(calls.length,2);
+});
+
+test('owner inspection authenticates first and reads only matching membership status',()=>{
+  const requestId='earlier_fixture_work',subagentId='sg_'+'o'.repeat(32),calls=[];
+  const store={
+    owner(id,token){calls.push('owner');assert.equal(id,requestId);if(token!=='fixture-owner')throw Error('denied');},
+    db:{prepare(sql){calls.push('query');assert.match(sql,/SELECT a.status/);assert.doesNotMatch(sql,/report|artifact|prose|assignment\.payload/);
+      return {get(id,handle){assert.equal(id,requestId);return handle===subagentId?{status:'finished',private:'unselected'}:undefined;}};}},
+    get(){assert.fail('no full result projection');},
+    recordFetched(){assert.fail('no fetch');},
+    receiveResult(){assert.fail('no result consumption');},
+    settlement:{settleDueOriginal(){assert.fail('no lazy settlement');}},
+  };
+  assert.throws(()=>inspectOwnerOffer(store,{requestId,subagentId,token:'another-owner'}),/denied/);
+  assert.deepEqual(calls,['owner']);
+  assert.throws(()=>inspectOwnerOffer(store,{requestId,subagentId:'sg_'+'x'.repeat(32),token:'fixture-owner'}),/assignment not found/);
+  assert.deepEqual(inspectOwnerOffer(store,{requestId,subagentId,token:'fixture-owner'}),
+    {request_id:requestId,subagent_id:subagentId,status:'finished',inspection:'status_only'});
+  assert.deepEqual(calls,['owner','owner','query','owner','query']);
 });

@@ -8,9 +8,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store, UNCERTAIN_DELIVERY_MAX_AGE_MS } from '../src/store.mjs';
-import { CONFIRMATION_TTL_MS, consumeConfirmation, requireConfirmation, scopeSnapshot, settleConfirmation } from '../src/scope-confirmation.mjs';
+import { CONFIRMATION_TTL_MS, consumeConfirmation, currentConfirmation, requireConfirmation, scopeConfirmationProof, scopeSnapshot, settleConfirmation } from '../src/scope-confirmation.mjs';
 import { w2EffectFence } from '../src/w2-effects.mjs';
 import { NOTICE_RECONCILE_GRACE_MS } from '../src/w4-obligation-kinds.mjs';
+import { W4_CLOCK_MAX_GROWTH_MS } from '../src/w4-clock.mjs';
 
 const MIN = 60_000;
 const home = mkdtempSync(join(tmpdir(), 'dalan-w4-kinds-'));
@@ -32,6 +33,11 @@ const sha = s => createHash('sha256').update(s).digest('hex');
 const hold = (s, id) => s.transaction(() => requireConfirmation(s.db, {
   snapshot: scopeSnapshot({ payload: payload(id), worker: 'dot', delivery: { mode: 'none' }, disclosure: null, execution: 'local', exceeds: ['repo'] }),
   ownerHash: 'owner-hash', nowMs: s.nowMs(), stamp: s.stamp }));
+const settle=(s,requestId,decision)=>s.transaction(()=>{
+  const nowMs=s.nowMs(), preview=currentConfirmation(s.db,requestId,nowMs), secret='synthetic independent owner fixture';
+  return settleConfirmation(s.db,{requestId,revision:preview.revision,decision,nowMs,stamp:s.stamp,
+    evidence:{role:'owner',secret,proof:scopeConfirmationProof(secret,preview,decision)}});
+});
 const scopeRow = (s, id) => s.db.prepare('SELECT * FROM scope_confirmations WHERE request_id=? ORDER BY id DESC LIMIT 1').get(id);
 
 test('ProposalIsReservedWithItsHeldPreviewAndRefusedWhenFull', () => {
@@ -54,13 +60,13 @@ test('ProposalEndsNormallyWhenConsumedDeclinedOrSuperseded', () => {
   const { store } = open();
   hold(store, 'p-use');
   const use = scopeRow(store, 'p-use');
-  store.transaction(() => settleConfirmation(store.db, { requestId: 'p-use', revision: use.revision, decision: 'confirm', nowMs: store.nowMs(), stamp: store.stamp }));
+  settle(store,'p-use','confirm');
   assert.equal(ended(store, 'proposal', `scope:${use.id}`).state, 'open', 'a confirmed preview stays open until a job uses it');
-  store.transaction(() => consumeConfirmation(store.db, 'p-use', store.stamp));
+  store.transaction(() => consumeConfirmation(store.db,{snapshot:JSON.parse(use.snapshot),ownerHash:use.owner_hash,binding:String(use.id),nowMs:store.nowMs(),stamp:store.stamp}));
   assert.deepEqual(ended(store, 'proposal', `scope:${use.id}`), { state: 'settled', outcome: 'completed' });
   hold(store, 'p-no');
   const no = scopeRow(store, 'p-no');
-  store.transaction(() => settleConfirmation(store.db, { requestId: 'p-no', revision: no.revision, decision: 'decline', nowMs: store.nowMs(), stamp: store.stamp }));
+  settle(store,'p-no','decline');
   assert.deepEqual(ended(store, 'proposal', `scope:${no.id}`), { state: 'settled', outcome: 'cancelled' });
   hold(store, 'p-sup');
   const first = scopeRow(store, 'p-sup');
@@ -73,7 +79,7 @@ test('ProposalExpiresAtItsDeadline', () => {
   const { store, clock } = open();
   hold(store, 'p-late');
   const row = scopeRow(store, 'p-late');
-  store.transaction(() => settleConfirmation(store.db, { requestId: 'p-late', revision: row.revision, decision: 'confirm', nowMs: store.nowMs(), stamp: store.stamp }));
+  settle(store,'p-late','confirm');
   hold(store, 'p-quiet');
   clock.t = CONFIRMATION_TTL_MS + MIN;
   assert.equal(store.settlement.drain().status, 'verified');
@@ -267,8 +273,11 @@ test('DrainClearsNDueRowsWithinTheMeasuredBound', () => {
   const view = store.settlement.status().drain_bound;
   assert.equal(view.label, 'first_sample');
   assert.deepEqual(view.B, { value: B, source: 'measured', backlog_rounds: N / B - 1 });
-  assert.equal(view.T_ms, T); assert.equal(view.S_ms, S); assert.equal(view.N, N);
-  assert.equal(view.bound_ms, bound);
+  // A witnessed clock's qualified interval can lag true time by its whole maximum width, so the reported bound carries that width
+  // (twice the uncertainty plus the growth cap); the observed lateness above stays within the tighter configured bound.
+  const width = 2 * (S + W4_CLOCK_MAX_GROWTH_MS), widened = width + Math.ceil(N / B) * T;
+  assert.equal(view.T_ms, T); assert.equal(view.S_ms, width); assert.equal(view.N, N);
+  assert.equal(view.bound_ms, widened);
   assert.ok(view.max_lateness_ms <= bound && view.max_lateness_ms >= S);
   assert.equal(view.bound_held, true);
   assert.equal(view.removed_rows, N);

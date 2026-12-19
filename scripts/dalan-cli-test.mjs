@@ -6,6 +6,28 @@ import os from 'node:os';
 import path from 'node:path';
 import { followTarget } from '../src/follow-current.mjs';
 import { requesterEvidenceOffer } from '../src/requester-evidence-offer.mjs';
+import { defaultPath, ownerReceiptFile } from '../src/paths.mjs';
+
+test('publication resolve checks its arguments before contacting the bridge', t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-cli-resolve-'));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const requestId='resolve_fixture', op=`${requestId}~1`;
+  const receipts=path.join(defaultPath(home,'.local/share/dot-bridge'),'receipts');
+  fs.mkdirSync(receipts,{recursive:true,mode:0o700});
+  fs.writeFileSync(ownerReceiptFile(receipts,requestId),JSON.stringify({request_id:requestId,token:'fixture'}),{mode:0o600});
+  const env={...process.env,HOME:home,DALAN_HOME:home};
+  const run=(...rest)=>spawnSync(process.execPath,['bin/dalan.mjs','publication','resolve',op,'accept_observed',...rest],{env,encoding:'utf8'});
+  for(const rest of [['--reason','checked','extra'],['--reason','first','--reason','second'],['--reason','checked','--unknown'],['--reason','--json'],['--reason','checked','--json','--json']]) {
+    const output=run(...rest);
+    assert.equal(output.status,1,output.stderr);
+    assert.match(output.stderr,/usage: dalan publication show/,output.stderr);
+  }
+  const accepted=run('--reason','checked','--json');
+  assert.equal(accepted.status,1,accepted.stderr);
+  assert.doesNotMatch(accepted.stderr,/usage: dalan publication show/,accepted.stderr);
+  assert.match(accepted.stderr,/cannot reach the bridge/,accepted.stderr);
+});
+
 test('dalan prints help and lists workers without a deprecation notice',()=>{
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-cli-'));
   try {

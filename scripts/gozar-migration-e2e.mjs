@@ -14,7 +14,7 @@ import { beginPairing, openSession } from '../src/demo-worker.mjs';
 import { CRASH_POINTS, fenceLegacyRecords, legacyRecordFiles, migrateLegacyRoute, unfenceLegacyRecords } from '../src/gozar-routes.mjs';
 import { readJournal, readRouteSetting, writeJournal } from '../src/route-setting.mjs';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
-import { reservedPort } from '../src/test-support/port.mjs';
+import { fixtureListening } from '../src/test-support/port.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { markTestHuman } from '../src/human-confirmation.mjs';
 
@@ -47,7 +47,7 @@ async function legacyInstall() {
   const root = path.join(tmp, name);
   const home = path.join(root, 'home');
   fs.mkdirSync(home, { recursive: true });
-  let port = await reservedPort();
+  let port = 0;
   const origin = `https://legacy-${counter}.route.invalid`;
   const host = new URL(origin).host;
   const env = { PATH: process.env.PATH, HOME: home, DALAN_AUTH_MODE: 'builtin', DALAN_GOZAR_SERVICE: '1', DALAN_PORT: String(port) };
@@ -55,29 +55,16 @@ async function legacyInstall() {
   await run('init', '--worker', 'hosted', '--public-url', origin);
   const configDir = defaultPath(home, '.config/dot-bridge');
   const log = path.join(home, 'server.log');
-  let server = null, startedOnce = false;
-  const start = async (attempts = 3) => {
-    fs.writeFileSync(log, '');
-    server = spawn(process.execPath, [path.join(repo, 'src/server.mjs')], { env, cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
-    const closed = new Promise(resolve => server.once('close', resolve));
+  let server=null;
+  const start=async ()=>{
+    fs.writeFileSync(log,'');
+    server=spawn(process.execPath,[path.join(repo,'src/server.mjs')],{env,cwd:repo,stdio:['ignore','pipe','pipe']});
     children.add(server);
-    for (const stream of [server.stdout, server.stderr]) stream.on('data', chunk => fs.appendFileSync(log, chunk));
-    for (let waited = 0; !/MCP listening/.test(fs.readFileSync(log, 'utf8')); waited += 50) {
-      if (server.exitCode !== null || server.signalCode !== null) {
-        await closed;
-        const logged = fs.readFileSync(log, 'utf8');
-        if (!startedOnce && attempts > 1 && /EADDRINUSE/.test(logged)) {
-          children.delete(server);
-          port = await reservedPort();
-          env.DALAN_PORT = String(port);
-          return start(attempts - 1);
-        }
-        throw new Error(`bridge did not start: ${logged}`);
-      }
-      assert.ok(waited < 20_000, 'bridge did not start');
-      await sleepMs(50);
-    }
-    startedOnce = true;
+    for(const stream of [server.stdout,server.stderr])stream.on('data',chunk=>fs.appendFileSync(log,chunk));
+    // The public issuer is the synthetic HTTPS host, not this private relay
+    // target. The first kernel-assigned target then stays fixed for migration.
+    port=await fixtureListening(server,{port,timeout:20_000});
+    env.DALAN_PORT=String(port);
   };
   // The old route: an https host in front of the bridge. The relay sets the public Host, as a route does.
   const relay = http.createServer((req, res) => {

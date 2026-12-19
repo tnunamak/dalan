@@ -220,3 +220,21 @@ test('worker_release is presented once per principal and release, not on every r
     assert.equal(next.pending(firstWorker),null);
   }finally{db.close();}
 });
+
+test('authenticated claim/get keep the current release after notice; a repeat notice never confirms uptake',()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    const release=create(db);
+    release.sent(firstWorker);
+    assert.equal(release.pending(firstWorker),null,'do not repeat poll notices');
+    for(const tool of ['claim','get']){
+      const read=release.pending(firstWorker,{tool});
+      assert.equal(read?.release_id,release.metadata.release_id);
+      assert.equal(read.instructions,release.pending(secondWorker).instructions);
+    }
+    assert.equal(release.pending({...firstWorker,local:true},{tool:'claim'}),null);
+    assert.equal(release.status(['dot'],{currentPrincipals:[firstWorker]}).workers[0].acknowledged_at,null);
+    assert.equal(release.observed(firstWorker,release.metadata),true);
+    assert.equal(release.pending(firstWorker,{tool:'get'}).release_id,release.metadata.release_id);
+  } finally { db.close(); }
+});

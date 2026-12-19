@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { normalizeOwnerCheck, isNamedCheck } from './projects.mjs';
 import { DEFAULT_MIN_EVIDENCE } from './delegated-result-fields.mjs';
-import { BASE_ADVANCE, DEFAULT_BASE_ADVANCE, validPrBase } from './publication-binding.mjs';
+import { BASE_ADVANCE, DEFAULT_BASE_ADVANCE, plainBranchName as validPrBase } from './publication-binding.mjs';
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_.\/-]{1,128}$/.test(value) &&
   !['__proto__','constructor','prototype'].includes(value);
@@ -67,6 +67,11 @@ export function migrateFrozenPublication(db) {
       request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
       fields TEXT NOT NULL CHECK(json_valid(fields))
     );
+    CREATE TRIGGER IF NOT EXISTS frozen_publication_fixed BEFORE UPDATE ON frozen_publication
+      BEGIN SELECT RAISE(ABORT,'frozen_publication_immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS frozen_publication_no_direct_delete BEFORE DELETE ON frozen_publication
+      WHEN EXISTS(SELECT 1 FROM assignments WHERE request_id=OLD.request_id)
+      BEGIN SELECT RAISE(ABORT,'frozen_publication_immutable'); END;
   `);
 }
 // The branch the requester named at submit for the pinned repository (input field base_ref). Optional; a name that is not one valid
@@ -107,6 +112,31 @@ export function freezePublication(assignment,{baseAdvance,ownerPrBase}={}) {
   const ownerBase=pinnedBaseRef(assignment)===undefined?owned:undefined;
   return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),...(ownerBase!==undefined?{owner_pr_base:ownerBase}:{}),base_advance:advance};
 }
+// No qualified whole route exists for an admitted publication leg in this build.
+export function requirePublicationRoute(assignment) {
+  const effect=publicationIntent(assignment);
+  if(effect!=='branch'&&effect!=='draft') return;
+  throw Object.assign(refuse('publication_route_unqualified',
+    `Publication ${effect} needs a qualified route; this job was not admitted. No branch or draft will be created.`),
+    {fix:'If a sealed patch is enough, explicitly resubmit with publication: patch_only (CLI: --publication patch_only).'});
+}
+export function publicationScopeDigest(assignment) {
+  return fingerprint({execution_scope:assignment.execution_scope,scope_paths:assignment.scope_paths??[],
+    scope_text:assignment.scope_text??null,output_paths:assignment.output_paths??[]});
+}
+// Owner readback exposes only an opaque binding, never the owner identifier or request digest.
+export function publicationSourceWitness(frozen, assignment, execution, deliveryAdapter, relationship) {
+  const source=frozen?.source, pin=assignment?.inputs?.length===1?assignment.inputs[0]:null;
+  if(source?.version!==1||!pin||source.work_id!==assignment.request_id||
+    source.repository?.name!==pin.github_repo||source.repository?.oid!==pin.base_sha||
+    source.scope_sha256!==publicationScopeDigest(assignment)||source.execution!==execution||
+    source.delivery_mode!==deliveryAdapter||source.relationship_id!==relationship||
+    source.disclosure!=='not_qualified') return null;
+  return {source_sha256:fingerprint({source,publication:frozen.publication??null,base_ref:frozen.base_ref??null,
+    owner_pr_base:frozen.owner_pr_base??null,base_advance:frozen.base_advance}),
+    scope_sha256:source.scope_sha256,delivery_adapter:source.delivery_mode,
+    operation:frozen.publication??null,base_ref:frozen.base_ref??null,base_advance:frozen.base_advance};
+}
 export function recordFrozenPublication(db, requestId, frozen) {
   if (!db.isTransaction) throw new Error('frozen publication requires the admission transaction');
   db.prepare('INSERT INTO frozen_publication(request_id,fields) VALUES(?,?)').run(requestId, JSON.stringify(frozen));
@@ -123,10 +153,16 @@ export function readFrozenPublication(db, requestId) {
  * acceptance_checks: [allowed named checks]}. Both lists name existing
  * entries under the same owner-controlled repo's checks object.
  */
-function acceptanceList(assignment) {
+function acceptanceList(assignment, guidance = () => null) {
   const provided=Object.hasOwn(assignment,'required_acceptance_checks')?assignment.required_acceptance_checks:[];
-  if(!Array.isArray(provided)||!Array.from(provided).every(safeId))
-    throw refuse('invalid_acceptance_checks','required_acceptance_checks must be a list of named owner check IDs.');
+  const invalid=Array.isArray(provided)?Array.from(provided).findIndex(value=>!safeId(value)):0;
+  if (invalid!==-1) {
+    const field=Array.isArray(provided)?`required_acceptance_checks[${invalid}]`:'required_acceptance_checks';
+    const ids=guidance();
+    const known=ids?.length ? `Authorized check IDs: ${ids.join(', ')}.` : ids ? 'This repository has no authorized acceptance check IDs.' : '';
+    throw Object.assign(refuse('invalid_acceptance_checks',
+      `${field} must ${Array.isArray(provided)?'be a named owner check ID':'be a JSON array of named owner check IDs'}, not free text or a command. ${known || 'Ask the repository owner for verification_plan.acceptance_checks.'} If you have no authorized IDs, omit this field.`),{acceptance_check:{index:Array.isArray(provided)&&invalid<=65535?invalid:null,allowed_ids:ids}});
+  }
   return [...new Set(provided)];
 }
 function pinnedImplementationRepo(assignment) {
@@ -144,8 +180,19 @@ function normalizedDefinition(catalog, checkId) {
   }
   catch { return null; } // raw argv and config errors are never requester text
 }
+function acceptanceGuidance(assignment, ownerConfig) {
+  const repo=pinnedImplementationRepo(assignment);
+  if(repo===null) return null;
+  const entry=own(ownerConfig,repo), plan=own(entry,'verification_plan'), catalog=own(entry,'checks');
+  if(!record(plan)||!safeId(plan.id)||!validVersion(plan.version)||!record(catalog)||!validIds(plan.checks)) return null;
+  try { evidenceMinimums(plan); } catch { return null; }
+  if (own(plan,'allow_partial')!==undefined && typeof plan.allow_partial!=='boolean') return null;
+  const ids=own(plan,'acceptance_checks')??[];
+  if(!validIds(ids)||[...new Set([...plan.checks,...ids])].some(id=>!normalizedDefinition(catalog,id))) return null;
+  return ids.slice(0,16);
+}
 export function freezeRequirements(assignment, ownerConfig) {
-  const acceptance=acceptanceList(assignment);
+  const acceptance=acceptanceList(assignment,()=>acceptanceGuidance(assignment,ownerConfig));
   const repo=pinnedImplementationRepo(assignment);
   const entry=repo===null?null:own(ownerConfig,repo);
   const configured=own(entry,'verification_plan');
@@ -199,7 +246,10 @@ export const knownPlanUnavailable = value => Object.values(PLAN_UNAVAILABLE_REAS
 // What a receipt records when an owner plan was frozen but its record cannot be read: the plan exists, so it is never reported as absent.
 export const UNREADABLE_PLAN_REASON = PLAN_UNAVAILABLE_REASONS.owner_verification_plan_invalid;
 function frozenPlan(assignment,{execution,readConfig,onWarning=()=>{}}) {
-  const acceptance=acceptanceList(assignment);
+  const acceptance=acceptanceList(assignment,()=>{
+    if(!pinnedImplementationRepo(assignment)) return null;
+    try { return acceptanceGuidance(assignment,readConfig()); } catch { return null; }
+  });
   if(!acceptance.length&&(execution!=='host'||!pinnedImplementationRepo(assignment))) return null;
   if(!pinnedImplementationRepo(assignment)) return freezeRequirements(assignment,{});
   let config;

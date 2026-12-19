@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {fixtureMaterialize,fixturePublicationLedger} from './lib/w4-publication-fixture.mjs';
 // The W3 publication ledger (v3 W3.3/W3.4): one durable record per publication, called from the one publication path.
 // Real bridge Store in a private TMPDIR, real local git with a bare remote standing in for GitHub, and a stub gh that records its calls.
 // One named test per row: W3-15, W3-31, W3-32, W3-36, W3-40, W3-43, W3-44, W3-45, W3-48.
@@ -9,8 +10,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { materialize, newOperationNote, publicationFailureText as publicationFailure, publicationReasonHelp } from '../src/patch-apply.mjs';
+import { ghLoginCount, listPatchFiles, materialize, newOperationNote, publicationFailureText as publicationFailure, publicationReasonHelp } from '../src/patch-apply.mjs';
 import { bindingMismatch } from '../src/publication-binding.mjs';
 import { Store } from '../src/store.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
@@ -36,7 +38,9 @@ function fixture(root) {
   gitIn(work, 'remote', 'add', 'origin', bare); gitIn(work, 'push', 'origin', 'main');
   const base = gitIn(work, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(work, 'a.txt'), lines(10).replace('line 5\n', 'line five\n'));
-  const patch = Buffer.from(gitIn(work, 'diff') + '\n'); gitIn(work, 'checkout', '--', 'a.txt');
+  const patch = Buffer.from(gitIn(work, 'diff') + '\n');
+  gitIn(work,'add','a.txt');const candidateTree=gitIn(work,'write-tree');
+  gitIn(work,'reset','HEAD','--','a.txt');gitIn(work,'checkout','--','a.txt');
   gitIn(work, 'remote', 'set-url', 'origin', REMOTE);
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
@@ -46,11 +50,24 @@ function fixture(root) {
       const ref=args.at(-1).split(':').at(-1);
       spawnSync('git',['--git-dir',${JSON.stringify(bare)},'update-ref',ref,fs.readFileSync(${JSON.stringify(path.join(root, 'race'))},'utf8').trim()]);
     }
-    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
+    const headObservation=${JSON.stringify(path.join(root,'draft-head-observation'))};
+    if(args.includes('ls-remote')&&args.includes(${JSON.stringify(REMOTE)})&&args.at(-1).startsWith('refs/heads/dalan/v1/')&&fs.existsSync(headObservation)) {
+      const result=fs.readFileSync(headObservation,'utf8');
+      if(result==='late') fs.writeFileSync(headObservation+'.observed','1');
+      if(result==='unknown') { console.log('unreadable fixture observation'); process.exit(0); }
+      if(result==='changed') { console.log('9'.repeat(40)+' '+args.at(-1)); process.exit(0); }
+    }
+    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(REMOTE)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
-    if(a[0]==='auth') process.exit(0);
+    if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(a[0]==='repo') console.log('main');
+    else if(a[0]==='pr'&&a[1]==='list') {
+      // Honest lookup: one line for every pull request this fake created for the asked head, none otherwise.
+      const head=a[a.indexOf('--head')+1];
+      const made=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x)).filter(x=>x[0]==='gh'&&x[1]==='pr'&&x[2]==='create'&&x[x.indexOf('--head')+1]===head);
+      made.forEach((_,i)=>console.log('https://github.com/${REPO}/pull/'+(i+1)));
+    }
     else if(a[1]==='create') console.log('https://github.com/${REPO}/pull/'+(1+fs.readFileSync(${JSON.stringify(trace)},'utf8').split('\\n').filter(l=>l.startsWith('["gh","pr","create"')).length));
     else if(a[0]==='api') {
       const created=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x)).filter(x=>x[0]==='gh'&&x[2]==='create').at(-1);
@@ -67,10 +84,10 @@ function fixture(root) {
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
     report: { outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id,
       delegated_result: { requirements: { publication: 'draft', ...(prBase ? { pr_base: prBase } : {}) }, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } },
-      workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
+      workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } },{tree:candidateTree});
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
-  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, routeQualified: () => true, ...extra });
+  const publish = (row, extra = {}) => fixtureMaterialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, routeQualified: () => true, ...extra }, patch);
   return { root, bare, work, trace, base, patch, makeRow, calls, pushes, creates, publish, grantFile,
     remoteBranches: () => gitIn(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan').split('\n').filter(Boolean) };
 }
@@ -88,7 +105,7 @@ function ledgerOver(store, { trace, hooks = {}, before = {} } = {}) {
     observe: call('observe', p => store.publication.observe(p)), complete: call('complete', p => store.publication.complete(p)),
     check: call('check', p => store.publication.check(p)), peek: call('peek', p => store.publication.peek(p)) };
 }
-const openStore = (dir, clock) => new Store(path.join(dir, 'bridge.db'), { now: () => clock.t });
+const openStore = (dir, clock) => fixturePublicationLedger(new Store(path.join(dir, 'bridge.db'), { now: () => clock.t }),REPO);
 const tmp = name => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), name)));
 const payload = id => ({ schema_version: 1, request_id: id, brief: 'Synthetic case', inputs: [], execution_scope: 'read-only', expected_output: 'text' });
 const sha = n => String(n).repeat(40).slice(0, 40);
@@ -99,10 +116,10 @@ const reserveBranch = (store, id, extra) => store.publication.reserve({ stage: '
 if (childRoot) {
   // Child: publish through the shared Store file and die between the push and its settle (the reply to the push is never recorded).
   const spec = JSON.parse(fs.readFileSync(path.join(childRoot, 'child.json'), 'utf8'));
-  const store = new Store(path.join(childRoot, 'bridge.db'));
+  const store = fixturePublicationLedger(new Store(path.join(childRoot, 'bridge.db')),REPO);
   const ledger = ledgerOver(store, { trace: spec.trace, before: { settle: () => process.kill(process.pid, 'SIGKILL') } });
-  await materialize({ id: spec.row.request_id, got: spec.row, dir: spec.work, grantFile: spec.grantFile, download: async () => Buffer.from(spec.patch, 'base64'),
-    recheck: async () => spec.row, routeQualified: () => true, ledger });
+  await fixtureMaterialize({ id: spec.row.request_id, got: spec.row, dir: spec.work, grantFile: spec.grantFile, download: async () => Buffer.from(spec.patch, 'base64'),
+    recheck: async () => spec.row, routeQualified: () => true, ledger }, Buffer.from(spec.patch,'base64'));
   process.exit(0);
 }
 
@@ -372,7 +389,8 @@ test('W3-43 a dispatch with no settle is uncertain and is read back read-only, n
     // The process dies after the push: every call to the Store after the reserve is lost.
     const inner = ledgerOver(store, { trace: f.trace });
     let reserved = false;
-    const dying = { check: inner.check, reserve: async p => { if (reserved) throw new Error('process gone'); const r = await inner.reserve(p); reserved = true; return r; },
+    // The draft intent is readable (peek works); only the claim reserve and later calls are lost: the original ledger_unconfirmed path.
+    const dying = { check: inner.check, peek: inner.peek, reserve: async p => { if (reserved) throw new Error('process gone'); const r = await inner.reserve(p); reserved = true; return r; },
       settle: async () => { throw new Error('process gone'); }, observe: async () => { throw new Error('process gone'); }, complete: async () => { throw new Error('process gone'); } };
     const first = await refused(f.publish(f.makeRow('ledger_crash_1'), { ledger: dying }));
     assert.ok(reserved); assert.equal(f.pushes(), 1); assert.equal(f.creates(), 0);
@@ -403,6 +421,18 @@ test('W3-43 a dispatch with no settle is uncertain and is read back read-only, n
     assert.equal(two.stage, 'dispatch_uncertain'); assert.equal(two.terminal, null);
     assert.ok(two.observations.some(o => o.kind === 'branch_head' && o.data.head === null), 'absence is an observation, not a conclusion');
     s2.db.close(); fs.rmSync(g.root, { recursive: true, force: true });
+    // r091-wide-draft-login-mutants: when the Store is unreachable for the draft intent too, the draft route stays fenced before any claim
+    // is attempted. Same crash, no readable intent: still one push and no draft.
+    {
+      const h = fixture(tmp('w3-43d-')), s3 = openStore(h.root, clock), inner3 = ledgerOver(s3, { trace: h.trace });
+      let reserved3 = false;
+      const gone = async () => { throw new Error('process gone'); };
+      const blind = { check: inner3.check, reserve: async p => { if (reserved3) throw new Error('process gone'); const r = await inner3.reserve(p); reserved3 = true; return r; }, settle: gone, observe: gone, complete: gone };
+      const blindFirst = await refused(h.publish(h.makeRow('ledger_crash_3'), { ledger: blind }));
+      assert.ok(reserved3); assert.equal(h.pushes(), 1); assert.equal(h.creates(), 0);
+      assert.equal(blindFirst.publicationCode, 'authority'); assert.equal(blindFirst.local_code, 'draft_route_unfenced');
+      s3.db.close(); fs.rmSync(h.root, { recursive: true, force: true });
+    }
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
@@ -656,6 +686,43 @@ test('W3-18 a later owner selection that changes the base or narrows the effect 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+const b2Effect = selected => ({ effect: { declared: 'draft', selected } });
+const b2Reserve = (store, id, binding, options = {}) => store.publication.reserve({
+  stage: 'branch', ...intent(id, options), binding, ...(options.link ? { link: options.link } : {}),
+});
+function b2Fixture(fn) {
+  const root = tmp('w3-b2-'), store = openStore(root, { t: Date.parse('2026-12-14T10:00:00Z') });
+  try { fn((...args) => b2Reserve(store, ...args), store); }
+  finally { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); }
+}
+test('B2 old bindings cannot be reused by a modern publisher', () => b2Fixture((reserve, store) => {
+  const legacy = reserve('b2_legacy_job', null);
+  assert.equal(legacy.ok, true);
+  const unbound = reserve('b2_legacy_job', b2Effect('draft'));
+  assert.equal(unbound.code, 'publication_effect_unbound');
+  assert.match(unbound.message, /--new-operation/);
+  assert.equal(store.publication.show(legacy.op.op_id).binding, null);
+}));
+test('B2 a branch cannot be widened to a draft in place or by changing base', () => b2Fixture(reserve => {
+  const branch = reserve('b2_branch_job', b2Effect('branch'));
+  assert.equal(branch.ok, true);
+  assert.equal(reserve('b2_branch_job', b2Effect('draft')).code, 'publication_effect_widening');
+  assert.equal(reserve('b2_branch_job', b2Effect('draft'), {generation:2,base:sha(3),
+    link:{from:branch.op.op_id,reason:'owner_base',declared:'draft',selected:'draft'}}).code, 'publication_effect_widening');
+}));
+test('B2 narrowing needs an owner link, and can coincide with changing base', () => b2Fixture(reserve => {
+  const draft = reserve('b2_draft_job', b2Effect('draft'));
+  assert.equal(draft.ok, true);
+  assert.equal(reserve('b2_draft_job', b2Effect('branch')).code, 'publication_effect_requires_owner_link');
+  assert.equal(reserve('b2_draft_job', b2Effect('branch'), {generation:2}).code, 'publication_effect_requires_owner_link');
+  for (const [generation,base,reason] of [[2,sha(1),'owner_narrowed'],[3,sha(3),'owner_base']]) {
+    const narrow = reserve('b2_draft_job', b2Effect('branch'), {generation,base,
+      link:{from:draft.op.op_id,reason,declared:'draft',selected:'branch'}});
+    assert.equal(narrow.ok, true, JSON.stringify(narrow));
+    assert.equal(narrow.op.binding.effect.selected, 'branch');
+  }
+}));
+
 test('W3-18 materialize: --base chosen later after a first publication creates a linked intent under a new number, and a draft for a branch job writes nothing', async () => {
   const root = tmp('w3-18b-'), clock = { t: Date.now() };
   try {
@@ -800,7 +867,7 @@ test('W3-48 a process killed between the push and the settle can never lead to a
   const root = tmp('w3-48-'), clock = { t: Date.now() };
   try {
     const f = fixture(root);
-    const store = new Store(path.join(root, 'bridge.db'), { now: () => clock.t });
+    const store = fixturePublicationLedger(new Store(path.join(root, 'bridge.db'), { now: () => clock.t }), REPO);
     const killChild = row => {
       fs.writeFileSync(path.join(root, 'child.json'), JSON.stringify({ row, work: f.work, grantFile: f.grantFile, trace: f.trace, patch: f.patch.toString('base64') }));
       const r = spawnSync(process.execPath, [new URL(import.meta.url).pathname], { env: { ...process.env, W3_LEDGER_CHILD: root }, encoding: 'utf8', timeout: 120000 });
@@ -1225,7 +1292,8 @@ test('R-003 a dry run on a job with no named base names the same blocker the rea
 test('R-012/R-013/R-014 a new target follows a conflict, ends a row already past its bound first, and ignores another repository', async () => {
   const root = tmp('r012-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
   try {
-    const store = openStore(root, clock);
+    // The stand-in class check admits both repositories this case reserves for; the other-repository rule is about ordering, not admission.
+    const store = fixturePublicationLedger(new Store(path.join(root, 'bridge.db'), { now: () => clock.t }), [REPO, 'example-owner/other-repo']);
     const link = id => ({ from: id + '~1', reason: 'owner_new_target', declared: 'draft', selected: 'draft' });
     const second = (id, extra) => store.publication.reserve({ stage: 'branch', ...intent(id, { generation: 2, head: sha(4), ...extra }), link: link(id) });
     // R-012: an earlier generation that ended in a conflict is settled for the owner's explicit new target.
@@ -1322,5 +1390,169 @@ test('R-205 --new-operation is never silently ignored: any outcome that started 
 
 test('R-006 a removed base-fetch option is refused, never silently ignored', async () => {
   for (const option of [{ fetchBase: false }, { fetchBase: true }, { quietFetch: true }])
-    await assert.rejects(materialize({ id: 'job_1', got: { request_id: 'job_1' }, ...option }), /fetchBase and quietFetch are no longer options/, JSON.stringify(option));
+    await assert.rejects(fixtureMaterialize({ id: 'job_1', got: { request_id: 'job_1' }, ...option }), /fetchBase and quietFetch are no longer options/, JSON.stringify(option));
+});
+
+test('draft authentication evidence is exactly one positively parsed login', () => {
+  assert.equal(ghLoginCount(''), 0);
+  assert.equal(ghLoginCount('github.com\n  ✓ Logged in to github.com account (keyring)'), 0);
+  assert.equal(ghLoginCount('github.com\n  ✓ Logged in to github.com account fixture-owner (keyring)\n  - Active account: true'), 1);
+  assert.equal(ghLoginCount('Logged in to github.com as fixture-owner\nLogged in to github.com account fixture-second (keyring)'), 2);
+  assert.equal(ghLoginCount('Logged in to github.com account fixture-owner\nLogged in to github.com account ???'), 0);
+});
+
+test('draft reservation alone cannot establish original dispatch evidence', () => {
+  const root = tmp('r091-draft-evidence-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  const store = openStore(root, clock), P = store.publication;
+  try {
+    const cases = ['unspent', 'expired', 'sent', 'unknown'];
+    for (const state of cases) {
+      const id = 'fixture_draft_evidence_' + state;
+      const op = branchSeen(store, id);
+      const reserved = P.reserve({ stage: 'draft', ...intent(id) });
+      assert.equal(reserved.ok, true);
+      if (state === 'expired') clock.t += PUBLICATION_CLAIM_MS;
+      if (state === 'sent' || state === 'unknown') assert.equal(P.settle({ op_id: op.op_id, claim: reserved.claim, outcome: state }).ok, true);
+      const observed = P.observe({ op_id: op.op_id, kind: 'draft', exact: true, pr_url: PR(9), state: 'open' }).op;
+      const attributable = state === 'sent' || state === 'unknown';
+      assert.equal(observed.observations.at(-1).data.attributable, attributable, state);
+      assert.equal(observed.stage === 'observed_draft', attributable, state);
+      assert.equal(observed.pr_url, attributable ? PR(9) : null, state);
+      if (state === 'expired') {
+        assert.equal(P.resolve({ op_id: op.op_id, action: 'accept_observed', reason: 'fixture exact readback' }).code, 'observation_does_not_match');
+      }
+    }
+  } finally { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+const b2ObserveBranch = (store, op) =>
+  store.publication.observe({op_id:op.op_id,kind:'branch_head',head:op.commit_oid}).op;
+const b2Draft = (store,id,options={}) =>
+  store.publication.reserve({stage:'draft',...intent(id,options),binding:b2Effect('draft')});
+const b2Link = (from,reason,selected) => ({from:from.op_id,reason,declared:'draft',selected});
+
+test('B2 linked branch-only selection refuses a fresh draft across earlier base generations',()=>b2Fixture((reserve,store)=>{
+  const id='b2_old_draft_reserve';
+  const first=b2ObserveBranch(store,reserve(id,b2Effect('draft')).op);
+  const rebase=reserve(id,b2Effect('draft'),{generation:2,base:sha(3),link:b2Link(first,'owner_base','draft')});
+  assert.equal(rebase.ok,true);
+  b2ObserveBranch(store,rebase.op);
+  const narrowed=reserve(id,b2Effect('branch'),{generation:3,base:sha(4),link:b2Link(rebase.op,'owner_base','branch')});
+  assert.equal(narrowed.ok,true);
+  const before=store.publication.forRequest(id);
+  for(const options of [{},{generation:2,base:sha(3)}])
+    assert.equal(b2Draft(store,id,options).code,'publication_effect_superseded');
+  assert.equal(reserve(id,b2Effect('draft'),{generation:4,base:sha(5),link:b2Link(first,'owner_base','draft')}).code,
+    'publication_effect_superseded','a later base selection cannot restore the superseded draft in the same lineage');
+  assert.deepEqual(store.publication.forRequest(id),before,'no old claim, epoch, evidence or immutable intent changed');
+}));
+
+test('B2 a granted draft loses dispatch after the linked branch-only choice but old exact evidence still reads',()=>b2Fixture((reserve,store)=>{
+  const id='b2_old_draft_dispatch';
+  const first=b2ObserveBranch(store,reserve(id,b2Effect('draft')).op);
+  const draft=b2Draft(store,id);
+  const check={op_id:first.op_id,claim:draft.claim,epoch:draft.epoch};
+  assert.equal(store.publication.check(check).ok,true);
+  const narrower=reserve(id,b2Effect('branch'),{generation:2,link:b2Link(first,'owner_narrowed','branch')});
+  assert.equal(narrower.ok,true);
+  assert.equal(store.publication.check(check).code,'publication_effect_superseded');
+  assert.equal(store.publication.show(first.op_id).stage,'reserved_draft','do not claim physical nonapplication or discard the old receipt');
+  // A reservation alone is not dispatch evidence (R-091): the old draft is attributable once its send is settled, even after the choice narrowed.
+  assert.equal(store.publication.settle({op_id:first.op_id,claim:draft.claim,outcome:'unknown'}).ok,true);
+  const pr_url='https://github.com/example-owner/example-repo/pull/7';
+  const readback=store.publication.observe({op_id:first.op_id,kind:'draft',exact:true,pr_url,state:'open'});
+  assert.equal(readback.op.pr_url,pr_url);
+  assert.equal(readback.op.binding.effect.selected,'draft');
+  assert.equal(store.publication.peek({op_id:first.op_id}).op.pr_url,pr_url,'exact readback remains available');
+  assert.equal(store.publication.complete({op_id:first.op_id}).ok,true);
+  b2ObserveBranch(store,narrower.op);
+  assert.equal(store.publication.complete({op_id:narrower.op.op_id}).ok,true);
+  const next=reserve(id,b2Effect('draft'),{generation:3,base:sha(4),link:b2Link(narrower.op,'owner_new_target','draft')});
+  assert.equal(next.ok,true,'the independently authorized selection keeps its own effect');
+  b2ObserveBranch(store,next.op);
+  const nextDraft=b2Draft(store,id,{generation:3,base:sha(4)});
+  assert.equal(store.publication.check({op_id:next.op.op_id,claim:nextDraft.claim,epoch:nextDraft.epoch}).ok,true);
+}));
+
+// The fake provider forks Node from private Git working directories. Keep the
+// supplied fixture preload resolvable there, and prevent the enclosing checkout
+// from influencing apply --numstat in the otherwise repository-free temp dir.
+function draftHeadFixture(t,root) {
+  const keys=['TMPDIR','HOME','NODE_OPTIONS','DALAN_GIT','DALAN_GH','GIT_CEILING_DIRECTORIES','GIT_ALLOW_PROTOCOL','GIT_CONFIG_NOSYSTEM'];
+  const saved=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
+  t.after(()=>{for(const key of keys) {
+    if(saved[key]===undefined) delete process.env[key]; else process.env[key]=saved[key];
+  }});
+  const preload=fs.realpathSync(fileURLToPath(new URL('../src/test-support/fixture-consumer-preload.mjs',import.meta.url)));
+  assert.ok(fs.statSync(preload).isFile());
+  if(process.env.NODE_OPTIONS) process.env.NODE_OPTIONS=process.env.NODE_OPTIONS.replace(
+    /--import=\.\/src\/test-support\/fixture-consumer-preload\.mjs(?=\s|$)/g,()=> '--import='+JSON.stringify(preload));
+  process.env.TMPDIR=root;
+  process.env.GIT_CEILING_DIRECTORIES=root;
+  process.env.GIT_ALLOW_PROTOCOL='file';
+  process.env.GIT_CONFIG_NOSYSTEM='1';
+  const f=fixture(root), inspection=fs.mkdtempSync(path.join(root,'inspect-'));
+  assert.deepEqual(listPatchFiles(inspection,f.patch),['a.txt']);
+  return f;
+}
+
+for (const [at, observation, code, stage] of [
+  ['peek','changed','draft_head_changed',null],
+  ['draft-check','unknown','draft_head_unverified','reserved_draft'],
+]) test('draft creation requires a fresh exact head at '+at, async t => {
+  const root=tmp('r091-draft-head-'), clock={t:Date.parse('2026-12-14T10:00:00Z')};
+  const store=openStore(root,clock);
+  try {
+    const f=draftHeadFixture(t,root), row=f.makeRow('fixture_draft_head_'+at);
+    const change=()=>fs.writeFileSync(path.join(root,'draft-head-observation'),observation);
+    let branchStage;
+    const ledger=ledgerOver(store,{trace:f.trace,hooks:{
+      peek:(_payload,reply)=>{if(at==='peek'){branchStage=reply.op?.stage;change();}},
+      check:(_payload,reply)=>{if(at==='draft-check'&&reply.op?.stage==='reserved_draft')change();},
+    }});
+    await assert.rejects(f.publish(row,{ledger}),error=>{
+      assert.equal(f.pushes(),1);
+      assert.equal(f.creates(),0);
+      assert.equal(error.local_code,code);
+      assert.equal(error.remote_effect.draft_attempted,false);
+      return true;
+    });
+    const [intent]=store.publication.forRequest(row.request_id);
+    if (at==='peek') assert.ok(['dispatched_branch','observed_branch'].includes(branchStage));
+    assert.equal(intent.stage,stage??branchStage);
+    const draftReservations=f.calls(/^\["ledger","reserve","draft"/);
+    assert.equal(draftReservations.length,at==='peek'?0:1);
+  } finally {store.db.close();fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('draft creation refuses an expired claim after a slow exact-head probe', async t => {
+  const root=tmp('r091-draft-head-'), clock={t:Date.parse('2026-12-14T10:00:00Z')};
+  const store=openStore(root,clock);
+  try {
+    const f=draftHeadFixture(t,root), row=f.makeRow('fixture_draft_head_late');
+    const observation=path.join(root,'draft-head-observation');
+    let draftDeadline, expiredCheck=false;
+    const ledger=ledgerOver(store,{trace:f.trace,hooks:{
+      check:(_payload,reply)=>{
+        if(reply.ok&&reply.op?.stage==='reserved_draft') {
+          draftDeadline=reply.op.issue_deadline_ms;
+          fs.writeFileSync(observation,'late');
+        }
+      },
+    },before:{
+      check:()=>{if(fs.existsSync(observation+'.observed')) {
+        assert.ok(Number.isFinite(draftDeadline));
+        clock.t=draftDeadline;
+        expiredCheck=true;
+      }},
+    }});
+    await assert.rejects(f.publish(row,{ledger}),error=>{
+      assert.ok(expiredCheck,'the Store checked after the provider probe');
+      assert.match(error.message,/issue.deadline|claim/i);
+      assert.equal(f.pushes(),1);
+      assert.equal(f.creates(),0);
+      assert.equal(error.remote_effect.draft_attempted,false);
+      return true;
+    });
+  } finally {store.db.close();fs.rmSync(root,{recursive:true,force:true});}
 });

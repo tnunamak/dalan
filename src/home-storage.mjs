@@ -29,14 +29,18 @@ const SYNC_SEGMENTS = new Map([
 const SYNC_SEGMENT_PAIRS = [['Library', 'Mobile Documents', 'iCloud Drive'], ['Library', 'CloudStorage', 'cloud storage provider']];
 
 // lstat never follows a symlink: a link inside the path cannot make an outside folder look like ours.
-const lstatExists = file => { try { fs.lstatSync(file); return true; } catch { return false; } };
+const lstatExists = file => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
 
 // Resolve through the nearest existing ancestor, so the walk follows where the data really lives.
 function physicalPath(dir) {
   const rest = [];
   for (let at = path.resolve(dir); ; at = path.dirname(at)) {
-    try { return path.join(fs.realpathSync(at), ...rest.reverse()); } catch { rest.push(path.basename(at)); }
-    if (path.dirname(at) === at) return path.resolve(dir);
+    try { return path.join(fs.realpathSync(at), ...rest.reverse()); }
+    catch (error) {
+      // Do not walk past an unreadable component or a dangling link.
+      if (error.code !== 'ENOENT' || lstatExists(at) || path.dirname(at) === at) throw error;
+      rest.push(path.basename(at));
+    }
   }
 }
 
@@ -78,7 +82,12 @@ function observeType(dir, platform, statfs) {
 
 export function observeHomeStorage(dir, { platform = process.platform, statfs = fs.statfsSync, exists = lstatExists } = {}) {
   const { fstype, magic } = observeType(dir, platform, statfs);
-  const sync_markers = syncMarkers(dir, exists);
+  let sync_markers;
+  try { sync_markers = syncMarkers(dir, exists); }
+  catch {
+    return { path: dir, fstype, sync_markers: [], supported: 'unknown', inspection_failed: true,
+      reason: `the physical path or sync markers of ${dir} could not be verified` };
+  }
   let supported, reason;
   if (UNSUPPORTED_FS_MAGIC.has(magic)) {
     supported = false;
@@ -97,6 +106,7 @@ export function observeHomeStorage(dir, { platform = process.platform, statfs = 
 }
 
 export function homeStorageRefusal(observation) {
+  if (observation.inspection_failed) return `home_storage_unverified: ${observation.reason}. Retry when the storage can be inspected.`;
   return observation.supported === false
     ? `home_storage_unsupported: ${observation.reason}. Use a home on a local, unsynced disk.` : null;
 }
@@ -107,7 +117,7 @@ export const storageObservationRecord = o => ({ fstype: o.fstype, sync_markers: 
 export function worstObservation(dirs, options = {}) {
   const observe = options.observe ?? observeHomeStorage;
   const seen = dirs.map(dir => observe(dir, options));
-  return seen.find(o => o.supported === false) ?? seen.find(o => o.supported === 'unknown') ?? seen[0];
+  return seen.find(o => o.supported === false) ?? seen.find(o => o.inspection_failed) ?? seen.find(o => o.supported === 'unknown') ?? seen[0];
 }
 
 // A service home is observed at its root and at the data, config (keys, authorization database) and state roots; the worst observation stands.

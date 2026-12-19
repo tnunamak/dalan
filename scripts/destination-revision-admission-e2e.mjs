@@ -188,9 +188,10 @@ try {
   assert.equal(missing.status,400);assert.equal(missing.body.destination.error,'destination_approval_required');
 
   publish();const drift=assignment('req_http_destination_drift');await accepted(drift);publish('Provider B');
-  // Pre-claim exposure remains intentionally visible; this gate is not egress protection.
+  // Ready polling suppresses held work. Exact get retains its own pre-claim read semantics.
   assert.match((await rpc('get',{request_id:drift.request_id})).assignment.brief,/CANARY/);
-  assert.match((await rpc('list_pending',{})).assignments.find(x=>x.request_id===drift.request_id).title,/CANARY/);
+  assert.equal((await rpc('list_pending',{})).assignments.some(x=>x.request_id===drift.request_id),false,
+    'a job blocked by destination drift is not a ready offer');
   const denied=await rpc('claim',{request_id:drift.request_id,claimant:'drift'});
   assert.match(denied.error,/destination_changed/);assert.equal(count('claims',drift.request_id),0);
   assertWorkerGet(await rpc('get',{request_id:drift.request_id}));
@@ -235,7 +236,7 @@ try {
   assert.ok((await rpc('claim',{request_id:normal.request_id,claimant:'fixture-worker'})).claim_id);
   assert.equal((await admin('/submit',waitingBody)).body.duplicate,true);
 
-  console.log('PASS destination disclosure and claim admission HTTP; pre-claim disclosure remains possible');
+  console.log('PASS destination disclosure and claim admission HTTP; destination drift is absent from ready offers');
 } finally {
   db?.close();
   if(server&&!exited){server.kill('SIGTERM');await new Promise(resolve=>server.once('exit',resolve));}

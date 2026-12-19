@@ -48,6 +48,7 @@ try {
   const {id,c,b}=job('stop-observation');
   assert.equal(observer.getObservation(id),null);
   store.cancel(id,'cancel',{key:'cancel',revision:store.protocolRevision(id)},'owner');
+  assert.ok(store.chargesWithoutStopProof('dot').some(row=>row.request_id===id));
   const terminal=store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
   const originalClaim=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
   store.db.close();store=open();observer=create();
@@ -55,6 +56,11 @@ try {
   await refused(id,()=>observer.observeStop(id,'W1',input(id,'forged')),/unauthorized/);
   await refused(id,()=>observer.observeStop(id,authority,{...input(id,'extra'),principal:'service'}),/invalid_input/);
   await refused(id,()=>observer.observeStop(id,authority,input(id,'bare')),/stop_evidence_invalid/);
+  // A denied/unobservable physical stop is an observation, never a new slot.
+  evidence.set('not-stopped',{binding:b,verified:true,stopped:false,remaining_pids:[]});
+  await observer.observeStop(id,authority,input(id,'denied-stop','unverified','not-stopped'));
+  assert.ok(store.chargesWithoutStopProof('dot').some(row=>row.request_id===id));
+  assert.equal(store.stopUnprovedHold(id,c.claim_id).resolved_at,null);
   evidence.set('E1',valid(b));
   for(const [key,value] of [['job','wrong'],['claim','wrong'],['epoch',c.epoch+1],
       ['invocation','wrong'],['scope','wrong'],['observer','wrong']]) {
@@ -74,6 +80,7 @@ try {
   const cmd=input(id,'confirmed'),beforeRevision=store.protocolRevision(id),beforeEvents=store.protocolFacts(id).length;
   const reply=await observer.observeStop(id,authority,cmd);
   assert.equal(reply.revision,beforeRevision+1);assert.equal(reply.stop,'confirmed');
+  assert.ok(!store.chargesWithoutStopProof('dot').some(row=>row.request_id===id));
   assert.equal(store.protocolFacts(id).length,beforeEvents+1);
   assert.equal(store.protocolFacts(id).at(-1).type,'stop_observed');
   assert.equal(store.protocolFacts(id).at(-1).state,'cancelled');
@@ -131,6 +138,14 @@ try {
     stillExpired('after the sweep');
     const hold=store.stopUnprovedHold(late.id,late.c.claim_id);
     assert.equal(hold.fence_refused,'native_protocol_job');assert.equal(hold.resolved_at,null,'a refused call is not the holder returning');
+    const heldLanes=store.freeLanes('subject','dot',20,20);
+    await refused(late.id,()=>observer.observeStop(late.id,null,input(late.id,'outside-stop')), /unauthorized/);
+    await refused(late.id,()=>observer.observeStop(late.id,authority,input(late.id,'missing-stop','confirmed','missing-proof')), /stop_evidence_invalid/);
+    evidence.set('not-stopped',{...valid(late.b),stopped:false,remaining_pids:[42]});
+    assert.equal((await observer.observeStop(late.id,authority,input(late.id,'unverified-stop','unverified','not-stopped'))).stop,'unverified');
+    assert.equal(store.stopUnprovedHold(late.id,late.c.claim_id).resolved_at,null);
+    assert.equal(store.freeLanes('subject','dot',20,20),heldLanes,'unverified stop keeps its lane charged');
+    assert.ok(!store.listPending('dot').some(row=>row.request_id===late.id));
     evidence.set('late-stop',valid(late.b));
     await observer.observeStop(late.id,authority,input(late.id,'late-stop','confirmed','late-stop'));
     assert.equal(store.db.prepare('SELECT resolution FROM stop_unproved_holds WHERE request_id=?').get(late.id).resolution,'stop_proved');

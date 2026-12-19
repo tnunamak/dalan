@@ -82,14 +82,20 @@ test('RecipientBindingPreservesOneW2Effect',()=>{
     validatedAddress:'fixture-address',host:'fixture.invalid',automatic:true };
   const obs={ effectKey:binding.effectKey,recipient:binding.recipient,generation:1,
     connectedAddress:'fixture-address',tlsHost:'fixture.invalid',host:'fixture.invalid',independentlyObserved:true };
+  assert.deepEqual(qualifyRecipientFixture(binding,obs),refused,'missing no-redirect and no-proxy witness');
+  Object.assign(obs,{redirected:false,proxied:false});
   const first=qualifyRecipientFixture(binding,obs);
-  assert.deepEqual(first,{ status:'fixture-receipt-eligible',effectKey:'fixture-effect',recipient:'fixture-recipient' });
+  assert.deepEqual(first,{ status:'fixture-receipt-eligible',effectKey:'fixture-effect',recipient:'fixture-recipient',
+    generation:1,validatedAddress:'fixture-address',host:'fixture.invalid' });
   assert.deepEqual(qualifyRecipientFixture(binding,{...obs,connectedAddress:'alternate'}),refused,'UnboundRecipientConnect');
-  for(const change of [{tlsHost:'other'},{host:'other'},{redirected:true},{effectKey:'another'},{generation:2}])
+  for(const change of [{tlsHost:'other'},{host:'other'},{redirected:true},{proxied:true},{proxied:undefined},{effectKey:'another'},{generation:2}])
     assert.deepEqual(qualifyRecipientFixture(binding,{...obs,...change}),refused);
   assert.deepEqual(qualifyRecipientFixture({...binding,approved:false},obs),refused);
   assert.deepEqual(qualifyRecipientFixture({...binding,automatic:false},obs),{status:'inbox-only'});
   const old={...first,status:'fixture-effect-uncertain'};
   assert.deepEqual(qualifyRecipientFixture(binding,obs,old),old);
+  assert.deepEqual(qualifyRecipientFixture({...binding,generation:2},{...obs,generation:2},old),refused);
+  assert.deepEqual(qualifyRecipientFixture({...binding,validatedAddress:'alternate'},
+    {...obs,connectedAddress:'alternate'},old),refused);
   assert.deepEqual(qualifyRecipientFixture({...binding,recipient:'alternate'}, {...obs,recipient:'alternate'},old),refused);
 });

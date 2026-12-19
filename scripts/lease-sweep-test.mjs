@@ -324,4 +324,42 @@ const stoppedOutcome=(fn,pattern)=>{
   stoppedOutcome(()=>s.claim(id,'dot','local-principal',2,null,'dot','protocol-run',HOUR,{key:'claim',revision:1}),/lease_expired/);
   log('live protocol replay decorates old-shape progress, but expired replay cannot continue');
 }
+// R-19-P2c: the same phase note sent again with nothing done in between is a heartbeat and renews nothing (R-19), but the same
+// note after a check ran on the claim reports that phase again (a second test run) and renews the lease and the work clock.
+{
+  const s=fresh('repeat-phase'),id='repeat-phase';
+  submit(s,id); const c=claim(s,id);
+  const lease=()=>s.db.prepare('SELECT lease_deadline_at d,last_substantive_progress_at p FROM claims WHERE request_id=?').get(id);
+  const t0=now;
+  s.progress(id,c.claim_id,'phase: running the tests');
+  assert(lease().d===iso(t0+HOUR)&&lease().p===iso(t0),'the first phase note renews');
+  now+=10*MIN;
+  s.progress(id,c.claim_id,'phase: running the tests');
+  assert(lease().d===iso(t0+HOUR)&&lease().p===iso(t0),'an idle repeat of the note is a heartbeat: no renewal');
+  const add=s.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,finished_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?,?)");
+  add.run('check_queued_phase',id,c.claim_id,'tests','','queued',iso(now),null,null);
+  now+=5*MIN;
+  s.progress(id,c.claim_id,'phase: running the tests');
+  assert(lease().d===iso(t0+HOUR)&&lease().p===iso(t0),'a queued check is not substantive work');
+  s.db.prepare("UPDATE check_jobs SET status='failed',finished_at=? WHERE id=?").run(iso(now),'check_queued_phase');
+  now+=5*MIN;
+  s.progress(id,c.claim_id,'phase: running the tests');
+  assert(lease().d===iso(t0+HOUR)&&lease().p===iso(t0),'a check refused before start is not substantive work');
+  add.run('check_repeat_phase',id,c.claim_id,'tests','','running',iso(now),null,JSON.stringify({host:{reason:'durable_host_admission_pending'}}));
+  now+=MIN;
+  s.recordCheckLaunchForDeadline(id,c.claim_id,'dot','check_repeat_phase');
+  now+=10*MIN;
+  s.db.prepare("UPDATE check_jobs SET status='completed',finished_at=? WHERE id=?").run(iso(now),'check_repeat_phase');
+  now+=9*MIN;
+  s.progress(id,c.claim_id,'phase: running the tests');
+  assert(lease().d===iso(now+HOUR),`a repeat after a check ran renews the lease (deadline ${lease().d})`);
+  assert(lease().p===iso(now),'a repeat after a check ran is substantive progress');
+  now+=10*MIN;
+  s.progress(id,c.claim_id,'phase: running the tests');
+  assert(lease().p===iso(now-10*MIN),'a further repeat with no new work is a heartbeat again');
+  now+=25*MIN;
+  s.sweepStaleLeases();
+  assert(row(s,id).status==='claimed','the renewed claim is not swept at the old deadline');
+  log('a repeated phase note renews only after work happened since the last substantive note');
+}
 console.log('lease-sweep-test ok');

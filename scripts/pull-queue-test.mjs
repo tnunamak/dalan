@@ -146,7 +146,7 @@ try {
   for(const mode of ['child','parent','committed']) {
     const id='req_pull_crash_'+mode;put(id);
     const child=spawnSync(process.execPath,[crashFile,mode,id],{timeout:10000});assert.equal(child.signal,'SIGKILL',child.stderr?.toString());
-    store.db.close();store=new Store(path.join(root,'store.db'),{workers:profile,capacity:50,destinationProfile:()=>profile});
+    store.settlement.drain();store.db.close();store=new Store(path.join(root,'store.db'),{workers:profile,capacity:50,destinationProfile:()=>profile});
     const row=store.pullQueue.row(id);
     if(mode==='committed') {
       const receipt=JSON.parse(row.receipt),retry=acquire(id);

@@ -183,6 +183,33 @@ test('caller_waiting orders no job: H stays FIFO by service sequence (Amendment 
   assert.ok(claim(store, 'H1').claim_id);
 });
 
+for (const live of [false, true]) for (const surface of ['list_pending', 'admission forecast']) {
+  test(`caller_waiting does not change cross-domain ${surface} (W1 ${live ? 'on' : 'off'})`, t => {
+    const saved = process.env.DALAN_W1_LIVE;
+    t.after(() => { if (saved === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = saved; });
+    if (live) process.env.DALAN_W1_LIVE = '1'; else delete process.env.DALAN_W1_LIVE;
+    const { open, tick } = fixture(t);
+    const store = open();
+    submit(store, 'L-first', 'background');
+    submit(store, 'H-older');
+    submit(store, 'H-waiting');
+    // Same timestamp forces rowid to break the tie across separate fairness domains.
+    store.db.prepare("UPDATE assignments SET caller_waiting=1,required_capabilities=? WHERE request_id='H-waiting'").run('["fixture-profile"]');
+    assert.notEqual(store.w1DomainOf(store.db.prepare("SELECT * FROM assignments WHERE request_id='H-older'").get()).key,
+      store.w1DomainOf(store.db.prepare("SELECT * FROM assignments WHERE request_id='H-waiting'").get()).key);
+    if (surface === 'list_pending') {
+      const expected = ['H-older', 'H-waiting', 'L-first'];
+      assert.deepEqual(store.listPending().map(row => row.request_id), expected);
+      assert.deepEqual(store.queuedRows().map(row => row.request_id), expected);
+      return;
+    }
+    assert.equal(store.admissionAnswer(worker, 'read-only', 'normal', { excludeIds: ['H-waiting'] }).ahead.count, 1);
+    assert.equal(store.admissionAnswer(worker, 'read-only', 'normal', { excludeIds: ['H-older'] }).ahead.count, 0);
+    tick();
+    assert.equal(store.admissionAnswer(worker, 'read-only', 'normal', { callerWaiting: true }).ahead.count, 2);
+  });
+}
+
 test('legacy admission ends at the contract-v1 cutover; a held legacy claim keeps its rights (Amendment 6 W1-19)', t => {
   assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.84');
   assert.equal(w1LegacyAdmissionClosed('0.9.80'), false);
@@ -323,7 +350,12 @@ test('the discovery cursor persists across reopen and reaches a target beyond th
   const scan = store.db.prepare('SELECT high_water,cursor FROM w1_scan').get();
   assert.deepEqual({ ...scan }, { high_water: row(store, 'T').service_sequence, cursor: row(store, 'B2').service_sequence });
   assert.equal(charges(store), 0);
-  assert.equal(store.w1AllocationStatus().domains[0].scan.state, 'scan_in_progress');
+  const partial = store.w1AllocationStatus().domains[0].scan;
+  assert.equal(partial.state, 'scan_in_progress');
+  tick(60_000); // Elapsed time and status reads are not durable scan or grant opportunities.
+  assert.deepEqual(store.w1AllocationStatus().domains[0].scan, partial);
+  assert.deepEqual(pointers(store), []);
+  assert.equal(charges(store), 0);
   submit(store, 'N1'); // a new arrival queues beyond the high-water and does not restart the pass
   store.db.close();
   store = block(open());
@@ -331,8 +363,9 @@ test('the discovery cursor persists across reopen and reaches a target beyond th
   assert.equal(claim(store, 'T').request_id, 'T');
   assert.equal(store.db.prepare('SELECT count(*) n FROM w1_scan').get().n, 0, 'a grant ends the pass');
   const status = store.w1AllocationStatus().domains.find(d => d.pool === worker);
-  // Audit ruling 12-15 R2 (refined): N is the W4 settlement capacity, so a default bridge reports a qualified bound (src/w1-discovery-bound.test.mjs).
-  assert.equal(status.discovery.qualified, true);
+  // This trace progressed, but the runtime cannot promise it on paths that revalidate or rewind.
+  assert.equal(status.discovery.qualified, false);
+  assert.equal(status.discovery.reason_code, 'cursor_progress_unproved');
   assert.equal(status.discovery.bound_source, 'w4_admission_bound');
   assert.equal(status.discovery.n_source, 'w4_settlement_capacity');
   assert.equal(status.pointer_index, 1);

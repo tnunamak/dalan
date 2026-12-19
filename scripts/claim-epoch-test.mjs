@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
+import { pollGeneration } from '../src/w4-returning-poll.mjs';
 import { openWitnessedDb } from '../src/test-support/witnessed-db.mjs';
 
 // These cases cover the plain claim contract; the resume wake (idle own claims rotate on claim) is covered by resume-wake-test.
@@ -41,7 +42,7 @@ try {
     raw.close();
     now+=2*LEASE; // req_old_idle is far past its lease when the migration runs
     s=open('migrate');
-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,89);
+    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,90);
     for(const [id,c] of [['req_old_fresh',fresh],['req_old_idle',idle]]) {
       const r=row(s,id);
       assert.equal(r.claim_id,c.claim_id,'migration changed a claim_id');assert.equal(r.epoch,1);assert.equal(r.state,'active');assert.equal(r.abandoned_at,null);
@@ -57,7 +58,7 @@ try {
     assert.equal(s.claims().find(c=>c.request_id==='req_old_idle').expired,false,'grant remains valid after its accepted progress');
     assert.equal(s.claim('req_old_fresh','dot','subject_a',6).claim_id,fresh.claim_id,'pre-migration claim retry changed the claim_id');
     s.db.close();
-    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,89);s.db.close();
+    s=open('migrate');assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,90);s.db.close();
   }
   pass('v19 migration keeps claim_ids valid at epoch 1, abandons nothing, reopens cleanly');
 
@@ -382,7 +383,7 @@ try {
     assert.equal(events(),1,'abandon did not queue an availability event');
     assert.ok(s.listPending().some(x=>x.request_id==='req_ab'),'abandoned assignment missing from list_pending');
     assert.deepEqual(s.claims(),[],'abandoned claim listed as active');
-    assert.equal(s.attention('subject_a').length,0);
+    assert.equal(s.attention('subject_a','dot',pollGeneration({subject:'subject_a'})).length,0);
     assert.throws(()=>s.progress('req_ab',c1.claim_id,'stale','subject_a'),/^Error: invalid claim$/);
     assert.throws(()=>s.finish('req_ab',c1.claim_id,'completed','stale','stale','subject_a'),/^Error: invalid claim$/);
     assert.throws(()=>s.resume('req_ab','subject_a'),/no active claim for this subject/);

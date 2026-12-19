@@ -1,3 +1,4 @@
+import {artifactProjectionRefusal,matchesArtifactProjection,requestsOnwardProjection,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
 import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitMaxFor,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
 import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
@@ -13,16 +14,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { redactLogEntry, redactOutput, redactSinkText } from './redaction.mjs';
+import { hasSecretContent, redactLogEntry, redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { recordClaimInternalError } from './claim-internal-error.mjs';
-import { encodeRequesterResult } from './owner-report-return.mjs';
+import { encodeRequesterResult, isOwnerWorkReply } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
 import { completeRequest, repositoryAlias } from './requester-defaults.mjs';
 import { statusVerdict } from './status-summary.mjs';
 import { docsUrl } from './docs-url.mjs';
-import { adviceFor, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
+import { adviceFor, definiteAcceptanceCheckError, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { REQUESTER_CANCEL_REASON_MAX_BYTES } from './protocol-owner-mutations.mjs';
 import { adminRequest } from './admin-http-client.mjs';
@@ -35,9 +36,9 @@ import { callerWakeDecision, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BI
 import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-recovery.mjs';
 import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
-import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
+import { assertPortableRequesterMetadata, assertRequesterContextSelector, captureRequesterLocalContext, requesterAdvertisedContextLimit, requesterLocalContextSelection, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
-import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
+import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
 import { consumerCandidates, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
@@ -45,7 +46,8 @@ const MODERN_VERSION = '2026-07-28';
 const VERSION_META = 'io.modelcontextprotocol/protocolVersion';
 const CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
 const SERVER_INFO = { name: 'dalan-mcp', version: '1' };
-const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge and the job format versions it accepts (supported_assignment_versions), dalan_publish previews or opens a finished patch as a draft pull request. At the start of a session, call dalan_inbox once: it lists finished results you have not read, including jobs from earlier sessions; tell the user about them. For reconnectable ordinary work, start with dalan_work_offer and save the two returned IDs.';
+const WORK_VERSION_META = 'dalan/workContractVersion';
+const INSTRUCTIONS = 'Local requester tools for a Dalan bridge: dalan_submit queues a job, dalan_wait waits for it; on a waiting question call dalan_questions, dalan_answer, then dalan_wait again. dalan_result reads the report, dalan_status shows the bridge and the job format versions it accepts (supported_assignment_versions), dalan_publish previews or opens a finished patch as a draft pull request. At the start of a session, call dalan_inbox once: it lists finished results you have not read, including jobs from earlier sessions; tell the user about them. For reconnectable ordinary work, start with dalan_work_offer and save the two returned IDs. Work contract version: '+WORK_CONTRACT_VERSION+' (separate from assignment format and MCP protocol).';
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const RESULT_CAP_BYTES = 32 * 1024;
@@ -68,20 +70,21 @@ const submitProperties = {
     required: [], properties: { request_id: requestId, schema_version: { type: 'integer', enum: [1, 2] }, brief: { type: 'string', description: 'The job text, used exactly as written.' }, inputs: { type: 'array', description: 'Repository pins, [] for none.' },
       expected_output: { type: 'string', description: 'What the report should contain.' },
       execution_scope: { type: 'string', enum: workExecutionScopes, description: 'read-only (default) or implementation (the worker may change files).' },
-      required_acceptance_checks: { type: 'array', items: { type: 'string', maxLength: 128 },
-        description: 'Mandatory named acceptance checks from the repository owner verification plan; not commands.' },
+      required_acceptance_checks: { type: 'array', items: { type: 'string', maxLength: 128,
+          pattern: '^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_./-]{1,128}$' }, examples: [['unit']],
+        description: 'Optional JSON array of exact owner check IDs (1–128 ASCII letters, digits, underscore, dot, slash or hyphen; not reserved object-property names), never free text or commands. Ask the repository owner for verification_plan.acceptance_checks. Example ["unit"] only if that plan authorizes unit. Omit if you have no authorized IDs. Put free-text acceptance wishes in assignment.brief.' },
       publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published. branch and draft need the repository owner check plan.' } } },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: ['normal', 'background'], description: 'Queue priority (default normal).' },
   consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in. Leave it out to use the current agent session; pass it only for a real name (a t3 thread, steward, owner-digest or an existing session id), never a placeholder. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. A job with no consumer is refused.' },
   action: { type: 'string', minLength: 1, maxLength: 280, description: 'What the consumer will do with the result, one line (for example: merge into v3-all if tests pass, or read and answer the owner\'s question). Required on job format version 2; a job that says nothing about it is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
-  repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository and a build defaults to host execution, so its tests run.' },
+  repo: { type: 'string', description: 'GitHub owner/repo, with an empty assignment.inputs. Scope defaults to the whole repository. The bridge selects omitted execution from its current policy.' },
   base: { type: 'string', description: 'Where the work starts: a commit SHA, a branch, or #N for a pull request head. Omit for the default branch. A branch named here is also the target branch a published patch goes to.' },
   base_ref: { type: 'string', maxLength: 200, description: 'The target branch a published patch goes to, such as main, recorded with the job at submit (with repo and base). A job with publication branch or draft and no target branch is refused at submit, unless the owner set pr_base for the repository; the default branch is never used as a target.' },
   worker: { type: 'string', description: 'Name of the worker to queue for. Optional with a one-worker profile.' },
   return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
-  execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Leave out for a repository change: it then runs the change\'s tests on the owner\'s machine before the result returns (host). worker or none turns those tests off.' }
+  execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Omit to use the bridge policy. Only host requests owner-host checks, subject to authorization. Worker checks are worker-attested; none requests no execution.' }
 };
 
 // The three tools that queue a job also take the CLI's --brief shorthand: no assignment object is needed.
@@ -92,7 +95,7 @@ const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
 const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
 export const TOOLS = [
   { name: 'dalan_submit', title: 'Submit a job',
-    description: 'Queue a bounded job for a Dalan worker (same checks as `dalan submit`). Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe.',
+    description: 'Queue a bounded job for a Dalan worker (same checks as `dalan submit`). Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe. If supplied, required_acceptance_checks must be an array of exact repository-owner check IDs.',
     inputSchema: { type: 'object', additionalProperties: false, required: [], properties: {
       ...jobProperties,
       tools: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,63}$' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. List them with dalan_tools.' },
@@ -215,7 +218,9 @@ const localSelectionProps = {
   require_local_context:{type:'boolean',description:'Refuse without creating a job if no local_context_file is provided.'},
 };
 function workTool(name,title,description,properties,required,readOnlyHint=false,destructiveHint=false) {
-  return {name,title,description,inputSchema:{type:'object',additionalProperties:false,properties,required},
+  return {name,title,description,inputSchema:{type:'object',additionalProperties:false,properties:{
+    ...properties,contract_version:{type:'integer',default:WORK_CONTRACT_VERSION,description:'Optional continuing work contract pin; distinct from the assignment schema.'}
+  },required},
     annotations:{title,readOnlyHint,destructiveHint,idempotentHint:true,openWorldHint:false}};
 }
 const continuingAssignment = {
@@ -241,10 +246,10 @@ const offerFingerprintInput = {type:'string',pattern:'^[a-f0-9]{64}$',
 patternMessages.set(submitProperties.return_to,'is not none or resume:<harness>:<session-id>');
 patternMessages.set(offerFingerprintInput,'is not the fingerprint returned for an unconfirmed offer');
 const workTools = [
-  workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
+  workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks. If supplied, required_acceptance_checks must be an array of exact repository-owner check IDs.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,overlap:{type:'boolean',default:false,description:'Set true only to deliberately start new work on this handle while its previous offer is still open. Default: Dalan refuses with subagent_offer_unresolved.'},...localSelectionProps},['assignment']),
   workTool('dalan_work_recover','Recover work','Give subagent_id for continuing work, or request_id alone for a job sent with dalan_submit. After an unconfirmed offer, use the complete recovery arguments from its reply.',
-    {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput,consumer:{type:'string',maxLength:300,description:'Plain work only: who takes the result in, as submit names it (leave out for the current agent session; a placeholder is replaced by it). The read counts as taken in for this reader.'}},[],true),
+    {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput,inspect_only:{type:'boolean',description:'Inspect the authorized status of the two supplied IDs without taking in a result. It does not verify an unconfirmed offer.'},consumer:{type:'string',maxLength:300,description:'Plain work only: who takes the result in, as submit names it (leave out for the current agent session; a placeholder is replaced by it). The read counts as taken in for this reader.'}},[],true),
   workTool('dalan_work_artifact','Read exact work artifact','Return bounded sealed bytes for this authorized work and subagent, including intermediate artifacts before finish.',
     {...workIdProps,artifact_id:workArtifactId},['subagent_id','request_id','artifact_id'],true),
   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
@@ -356,6 +361,7 @@ export function cliError(run, label, requestId) {
     return { isError: true, value: { ...requesterTransportFields(context,{mayHaveReachedBridge:false}), code:'cli_exec_failed', retryable: false } };
   }
   if (body) {
+    if(mutation&&definiteAcceptanceCheckError(body)) return {isError:true,value:requesterErrorFields(body,{mutationSent:true,action:label})};
     const advice=safeRequesterAdvice(body.requester_advice);
     if(advice.some(item=>item.code==='owner_access_unavailable'))
       return {isError:true,value:requesterErrorFields({owner_access_unavailable:true})};
@@ -415,6 +421,10 @@ export function projectAdmission(admission) {
     if (latency.censored) answer.latency.censored = pick(latency.censored, ['expired_unclaimed', 'cancelled_unclaimed', 'claimed_not_started', 'finished_unobserved_start']);
     for (const key of ['claimed', 'started']) if (latency[key]) answer.latency[key] = pick(latency[key], ['n', 'p50_ms', 'p90_ms', 'insufficient_history']);
   }
+  if (admission.w5) {
+    answer.w5=pick(admission.w5,['readiness','verification','evidence_class']);
+    if(admission.w5.preparation)answer.w5.preparation=pick(admission.w5.preparation,['state','reason','test_result','verification']);
+  }
   if (admission.track_record) answer.track_record = recordProjection(admission.track_record);
   if (admission.claim_to_report) answer.claim_to_report = claimDurationProjection(admission.claim_to_report);
   if (admission.session_length) answer.session_length = sessionLengthProjection(admission.session_length);
@@ -423,7 +433,7 @@ export function projectAdmission(admission) {
 const projectAnswer = value => ({ ...value, ...(value.admission ? { admission: projectAdmission(value.admission) } : {}),
   ...(value.track_record ? { track_record: recordProjection(value.track_record) } : {}) });
 
-const forecastAnswer = value => Object.fromEntries(['verdict', 'reasons', 'admission', 'track_record']
+const forecastAnswer = value => Object.fromEntries(['verdict', 'reasons', 'admission', 'track_record','execution','check_preparation']
   .filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 
 function taskInstructionFields(args) {
@@ -752,12 +762,12 @@ function localWorkLink() {
     returnRoute:requesterWakeDecision,
     readingSession:()=>{ try { return currentSession({dataDir})?.session_id??null; } catch { return null; } },
     savedOwnerCredential:id=>savedWorkOwnerCredential(path.join(dataDir,'receipts'),id),
-    capture:(selection,maxBytes)=>{
+    capture:(selection,maxBytes,credentialPathTerms=[])=>{
       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
       if(!root)throw Object.assign(new Error('context_root_unavailable'),{code:'context_root_unavailable'});
       const policy=sensitivePolicyPaths();
       return captureRequesterLocalContext({root,selection,maxBytes,localRequester:true,
-        policy:{excludedPaths:policy.paths,credentialPathTerms:[],error:policy.error}});
+        policy:{excludedPaths:policy.paths,credentialPathTerms,error:policy.error}});
     },
   };
 }
@@ -824,6 +834,10 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       return value;
     }
   }
+  // Legacy owner receipts can open genuinely unbound work. They cannot
+  // replace a different binding the bridge actually identified.
+  const matchesHandle=(reply,handle,holder,token)=>reply?.subagent_id===handle||
+    (holder.token!==token&&reply?.subagent_id==null);
   // One bounded, verified read of a sealed artifact listed on the job, for the continuing-work subagent handle.
   async function readArtifact(work,id,token,handle,holder) {
     const suffix='?id='+esc(work);
@@ -831,7 +845,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     let view;
     try { view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder); }
     catch { throw reject(); }
-    if(view?.request_id!==work||(holder.token===token&&view.subagent_id!==handle))throw reject();
+    if(view?.request_id!==work||!matchesHandle(view,handle,holder,token))throw reject();
     const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
     if(matches.length!==1)throw reject();
     const {sha256,size}=matches[0];
@@ -847,12 +861,14 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||
       !Number.isSafeInteger(size)||size<0||size>MCP_ARTIFACT_MAX_BYTES)throw reject();
     let body;
-    try {body=await call('/artifact?id='+esc(id),{method:'GET',token:holder.token,
+    const wrongIdentity=()=>unavailable(NATIVE_HTTP_IDENTITY_MISMATCH,artifactProjectionRefusal(NATIVE_HTTP_IDENTITY_MISMATCH).message);
+    try {body=await call('/artifact?id='+esc(id)+'&work='+esc(work),{method:'GET',token:holder.token,
       responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});}
-    catch {throw reject();}
+    catch(error) {throw error?.code===NATIVE_HTTP_IDENTITY_MISMATCH?wrongIdentity():reject();}
+    if(!matchesArtifactProjection(body,work,id))throw wrongIdentity();
     if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
       createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw reject();
-    const structuredContent={subagent_id:handle,request_id:work,artifact_id:id,sha256,size};
+    const structuredContent={...(view.subagent_id===handle?{subagent_id:handle}:{}),request_id:work,artifact_id:id,sha256,size};
     return {structuredContent,content:[{type:'resource',resource:{
       uri:'dalan://work/'+esc(work)+'/artifact/'+esc(id),mimeType:'application/octet-stream',
       blob:body.bytes.toString('base64'),
@@ -876,6 +892,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     }
   }
   return async (name,rawArgs) => {
+    const incompatible=workContractVersionRefusal(rawArgs?.contract_version);
+    if(incompatible)return asResult({isError:true,value:incompatible});
     let mutationSent=false;
     let pendingOffer=null, pendingWithdraw=null;
     const correcting=name==='dalan_work_correct';
@@ -886,6 +904,29 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
         const refusal=workInstructionRefusal(name,rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
+        if(rawArgs.local_context_file!==undefined) {
+          try { requesterLocalContextSelection(rawArgs.local_context_file); }
+          catch(error) {
+            throw unavailable(error.code,'Select a relative Markdown or text file under the configured local root. No request was submitted.');
+          }
+        }
+      }
+      const offering=name==='dalan_work_offer'||name==='dalan_work_follow'||correcting;
+      const portable=(assignment,args)=>{
+        if(hasSecretContent([assignment,args.task,args.action]))
+          throw unavailable('context_sensitive_content_withheld','Recognized sensitive content was withheld. No request was submitted.');
+        try {
+          assertPortableRequesterMetadata(assignment);
+          assertPortableRequesterMetadata({repo:args.repo,base:args.base,base_ref:args.base_ref});
+          if(args.local_context_file!==undefined)assertRequesterContextSelector(args.local_context_file);
+        } catch(e) {
+          throw unavailable(e.code,'Use only relative portable input selectors and metadata. No request was submitted.');
+        }
+      };
+      if(offering) {
+        if(rawArgs.require_local_context===true&&rawArgs.local_context_file===undefined)
+          throw unavailable('context_selection_required','Select one relative local text file before offering this work.');
+        portable(rawArgs.assignment,rawArgs);
       }
       // Selected-local-context implementation already has a stricter pre-I/O
       // validator with stable refusal codes. Keep checking raw shorthand here
@@ -899,9 +940,10 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       }
       if(rawArgs.assignment!==undefined&&(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting)) {
         try { ({args,filled}=await complete(rawArgs)); }
-        catch(e) { throw unavailable(e?.code==='invalid_repo'||e?.code==='invalid_base'||e?.code==='base_unresolved'?e.code:'request_incomplete',String(e?.message??e).slice(0,300)+' No request was submitted.'); }
+        catch(e) { throw unavailable(['invalid_repo','invalid_base','base_unresolved','repo_not_allowed'].includes(e?.code)?e.code:'request_incomplete',String(e?.message??e).slice(0,300)+' No request was submitted.'); }
       }
       let a=args.assignment===undefined?null:normalizedAssignment(args);
+      if(offering&&a)portable(a,args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
       if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting){
@@ -958,13 +1000,36 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         } catch {
           throw unavailable('context_limit_unavailable','The local bridge did not advertise a usable selected-text limit. No request was submitted.');
         }
-        try { a=withRequesterLocalContext(a,capture(args.local_context_file,maxBytes),maxBytes); }
+        const pathTerms=a.deny_path_terms??[];
+        if(!Array.isArray(pathTerms)||pathTerms.length>128||
+           pathTerms.some(term=>typeof term!=='string'||!term.trim()||term.length>128||/[\x00-\x1f\x7f]/.test(term)))
+          throw unavailable('context_policy_unavailable','The selected file policy could not be checked. No request was submitted.');
+        try { a=withRequesterLocalContext(a,capture(args.local_context_file,maxBytes,pathTerms),maxBytes); }
         catch(e) {
           const code=typeof e?.code==='string'&&/^context_[a-z_]{1,80}$/.test(e.code)?e.code:'context_selection_unavailable';
           throw unavailable(code,code==='context_too_large'
             ? `Select Markdown or text up to ${maxBytes.toLocaleString('en-US')} UTF-8 bytes. No request was submitted.`
             : 'The selected local text could not be shared. No request was submitted.');
         }
+      }
+      if(name==='dalan_work_recover'&&args.inspect_only===true) {
+        const {request_id:work,subagent_id:handle}=args;
+        if(!work||!handle||args.after!==undefined||args.consumer!==undefined||args.offer_fingerprint!==undefined)
+          throw fail('inspect_only requires request_id and subagent_id, without offer_fingerprint, consumer or after');
+        const token=credential(handle);
+        let result;
+        try {
+          result=await sendOwner(work,'/owner-offer-inspect?id='+esc(work)+'&subagent_id='+esc(handle),token);
+        } catch {
+          // An older server has no endpoint. Never substitute /get: even a
+          // peek there can record a fetch, before any recovery receipt exists.
+          throw unavailable('offer_inspection_unavailable','The bridge could not inspect the original ID without taking in a result. The offer remains unconfirmed; do not submit again.');
+        }
+        if(result?.request_id!==work||result.subagent_id!==handle||result.inspection!=='status_only'||
+           !['queued','claimed','checking','finished','cancelled'].includes(result.status))
+          throw unavailable('offer_inspection_unavailable','The bridge did not return matching status-only inspection. The offer remains unconfirmed; do not submit again.');
+        return asResult({value:{request_id:work,subagent_id:handle,status:result.status,inspection:'status_only',
+          request_certainty:'unconfirmed',offer_identity_verified:false}});
       }
       // Recover plain work with the original saved owner authority, never a
       // guessed continuing handle or an operator capability.
@@ -982,7 +1047,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           return asResult({value:{request_id:work,status:'not_found',request_certainty:'absent',
             requester_advice:[adviceFor('unknown_request')]}});
         }
-        if(result?.request_id!==work)throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request.');
+        if(!isOwnerWorkReply(result,work))throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request.');
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
@@ -1037,7 +1102,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           (correcting&&(reply.withdraw_prior!==true||reply.require_active_prior!==true))) {
           throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching work receipt. Recover the original request ID before retrying.');
         }
-        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','return_record','return_binding']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
+        return asResult({value:{...pick(reply,['subagent_id','request_id','status','duplicate','admission','execution','return_record','return_binding','repository_patch_target']),...(name==='dalan_work_follow'?{continuity:continuityLabel(),prior_result_carried:reply.prior_result_carried===true}:{}),selected_worker:reply.selected_worker??null,...(w2ReturnStatement(reply.return_record)?{result_waits:w2ReturnStatement(reply.return_record)}:{}),...(filled.length?{filled_in:filled}:{}),...(correcting?{prior_request_id:prior,withdraw_prior:true,require_active_prior:true}:{}),...receiptStatus(a.request_id,token,delivery)}});
       }
       if(name==='dalan_work_recover'&&args.request_id===undefined) {
         if(args.offer_fingerprint!==undefined) throw fail('offer_fingerprint requires request_id');
@@ -1068,13 +1133,13 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         // report unless the bridge confirmed the fingerprint for this handle.
         if(fingerprint!==undefined&&(result?.offer_identity_verified!==true||
           result.request_id!==work||result.subagent_id!==handle)) return unverified();
-        if(result?.request_id!==work||(holder.token===token&&result.subagent_id!==handle))
+        if(!isOwnerWorkReply(result,work)||!matchesHandle(result,handle,holder,token))
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
         return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
-          subagent_id:result.subagent_id??handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token),
+          ...(result.subagent_id===handle?{subagent_id:handle}:{}),...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token),
           ...(notice?{session_notice:notice}:{})}});
       }
       if(name==='dalan_work_artifact') return await readArtifact(work,args.artifact_id,token,handle,holder);
@@ -1092,13 +1157,17 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(name==='dalan_work_use') {
         mutationSent=true;
         const receipt=await sendOwner(work,'/use',token,'POST',{id:work,subagent_id:handle,use:args.use,...(args.reason===undefined?{}:{reason:args.reason})},holder);
-        if(receipt?.request_id!==work||receipt.subagent_id!==handle)
-          throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching use receipt. Check the original request before retrying.');
+        const revised=receipt?.refused==='result_revised'&&typeof receipt.revised_by==='string'&&!!receipt.revised_by;
+        const exactUse=receipt?.refused===undefined&&receipt?.contract_version===WORK_CONTRACT_VERSION&&
+          receipt.use===args.use&&(receipt.reason??null)===(args.reason??null)&&
+          typeof receipt.duplicate==='boolean'&&typeof receipt.recorded_at==='string'&&Number.isFinite(Date.parse(receipt.recorded_at));
+        if(receipt?.request_id!==work||receipt.subagent_id!==handle||(!revised&&!exactUse))
+          throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching use receipt. Check the original request before retrying the same use.');
         return asResult({value:receipt});
       }
       if(name==='dalan_work_withdraw') {
         const view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder);
-        if(view?.request_id!==work||!isRecord(view.offer)) throw ownerUnsupported();
+        if(view?.request_id!==work||(view.subagent_id!=null&&view.subagent_id!==handle)||!isRecord(view.offer)) throw ownerUnsupported();
         pendingWithdraw={subagent_id:handle,request_id:work,command_key:args.command_key};
         mutationSent=true;
         const result=await sendOwner(work,'/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key},holder);
@@ -1108,6 +1177,11 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       }
       throw fail('unknown continuing work operation');
     } catch(e) {
+      if(pendingWithdraw&&e?.kind==='http'&&e.http_status===409&&e.code==='withdrawal_key_conflict'&&e.request_certainty==='declined') {
+        return asResult({isError:true,value:{code:'withdrawal_key_conflict',request_certainty:'declined',
+          request_id:pendingWithdraw.request_id,subagent_id:pendingWithdraw.subagent_id,
+          remedy:'inspect_original_withdrawal',error:'This withdrawal key conflicts with the original decision. Inspect the offer and its original receipt; this request made no change.'}});
+      }
       // A lost reply names the exact safe retry: recover the offer, or withdraw again with the same command_key.
       const recoveryFor=fields=>fields.request_certainty!=='unconfirmed'?{}
         :pendingOffer?{subagent_id:pendingOffer.subagent_id,request_id:pendingOffer.request_id,
@@ -1229,7 +1303,8 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         catch(error){return rpcError(id,error.code??-32603,error.message,error.data);}
       }
       case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : PROTOCOL_VERSIONS[0],
-        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions });
+        capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions,
+        _meta:{[WORK_VERSION_META]:WORK_CONTRACT_VERSION} });
       case 'ping': return ok({});
       case 'tools/list': return ok(modern ? {tools:[...toolsFor(clientProfile),...workTools,...(advertiseTasks?[delegateTool]:[])],ttlMs:0,cacheScope:'private'} : {tools:[...toolsFor(clientProfile),...workTools]});
       case 'tools/call': {
@@ -1239,11 +1314,20 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         }
         const workTool = workTools.find(tool=>tool.name===params.name);
         if(workTool) {
+          if(workTool.name==='dalan_work_artifact'&&[params.arguments,params._meta].some(value=>isRecord(value)&&requestsOnwardProjection(value))) {
+            const refusal=artifactProjectionRefusal(ONWARD_PROJECTION_UNQUALIFIED);
+            return ok(asResult({isError:true,value:{code:refusal.code,error:refusal.message}}));
+          }
+          const incompatible=workContractVersionRefusal(params.arguments?.contract_version);
+          if(incompatible)return ok(asResult({isError:true,value:incompatible}));
           if(isRecord(params.arguments)&&params.arguments.require_native_tasks===true) {
             if(!hasTasks)return missingTasks();
             return rpcError(id,-32602,'This ordinary application tool does not use native Tasks; call dalan_delegate explicitly.');
           }
-          return ok(await invokeTool(workTool,params.arguments,args=>requesterWork(workTool.name,args)));
+          return ok(await invokeTool(workTool,params.arguments,args=>{
+            const {contract_version,...operation}=args;
+            return requesterWork(workTool.name,operation);
+          }));
         }
         const waitCap=params.name==='dalan_wait'&&isRecord(params.arguments)&&Number.isInteger(params.arguments.timeout_seconds)?requesterWaitMaxFor(clientProfile):WAIT_MAX;
         const callArgs=waitCap<params.arguments?.timeout_seconds?{...params.arguments,timeout_seconds:waitCap}:params.arguments;

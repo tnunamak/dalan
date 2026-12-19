@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { defaultPath } from '../src/paths.mjs';
 import * as service from '../src/service.mjs';
+import { managedEntries as entriesForFiles } from '../src/service-manifest.mjs';
 const { installService: install, uninstallService } = service;
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 
@@ -595,8 +596,8 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   assert.match(fs.readFileSync(strayResult.resource_url_file, 'utf8'), /^https:\/\/stray\.example\.test\/[^/]+\/mcp\n$/);
   const legacyFile = path.join(xdg, 'systemd/user', legacyResult.unit);
   const fresh = fs.readFileSync(legacyFile, 'utf8');
-  assert.match(fresh, new RegExp(`^ExecStart=/usr/bin/node .*src/server\\.mjs\\nExecStartPre=/usr/bin/node \\S+/current/bin/dalan\\.mjs service recover --home ${legacyHome} --quiet\\n`, 'm'));
-  fs.writeFileSync(legacyFile, fresh.split('\n').filter(l => !l.startsWith('ExecStartPre=')).join('\n'), { mode: 0o600 });
+  assert.match(fresh, new RegExp(`^ExecStart=/usr/bin/node .*src/server\\.mjs\\nExecCondition=/usr/bin/node \\S+/current/bin/dalan\\.mjs service recover --home ${legacyHome} --quiet\\n`, 'm'));
+  fs.writeFileSync(legacyFile, fresh.split('\n').filter(l => !l.startsWith('ExecCondition=')).join('\n'), { mode: 0o600 });
   // A 0.6.x receipt predates the install manifest, so it records no unit fingerprints to compare against.
   {
     const { managed_entries: _entries, manifest_schema: _schema, operation_id: _operation, ...legacyFields } = JSON.parse(fs.readFileSync(legacyReceipt, 'utf8'));
@@ -612,8 +613,18 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
     } finally { fs.rmdirSync(handoff); }
   });
   await legacyInstall();
-  assert.equal(fs.readFileSync(legacyFile, 'utf8'), fresh, 'a unit from 0.6.x without ExecStartPre is still enrolled and gains recovery');
+  assert.equal(fs.readFileSync(legacyFile, 'utf8'), fresh, 'a unit from 0.6.x without ExecCondition is still enrolled and gains recovery');
   assert.equal(fs.lstatSync(legacyReceipt).mode & 0o777, 0o600, 'enrolling the legacy unit kept its rewritten receipt private');
+  // A genuine preceding generated unit can be refreshed; a manifest that no longer matches still fences owner edits.
+  fs.writeFileSync(legacyFile, fresh.replace('ExecCondition=', 'ExecStartPre='), { mode: 0o600 });
+  await assert.rejects(legacyInstall(), /managed.*(?:edited|changed)|managed_entry_drift/i);
+  const priorReceipt = JSON.parse(fs.readFileSync(legacyReceipt, 'utf8'));
+  priorReceipt.managed_entries = priorReceipt.managed_entries.map(entry =>
+    entry.id === path.basename(legacyFile) ? entriesForFiles(path.dirname(legacyFile), [entry.id])[0] : entry);
+  fs.writeFileSync(legacyReceipt, JSON.stringify(priorReceipt), { mode: 0o600 });
+  await legacyInstall();
+  assert.equal(fs.readFileSync(legacyFile, 'utf8'), fresh, 'refresh recognizes the previous exact ExecStartPre definition');
+
   const beforeUninstall = fs.readFileSync(legacyReceipt, 'utf8');
   await assert.rejects(uninstallService({ home: legacyHome, confirmRouteStop: async () => true }, {
     env, platform: 'linux', gozar: legacyGozar,

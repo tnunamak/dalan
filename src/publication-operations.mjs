@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { continuingEvent } from './continuing-events.mjs';
-import { bindingMismatch } from './publication-binding.mjs';
+import { bindingMismatch, publicationEffectChange, publicationEffectRefusals } from './publication-binding.mjs';
+import { verifiedPreparedObject } from './publication-prepare.mjs';
 
 // v3 W3.3/W3.4: one durable row per publication. The row holds the immutable intent, the branch and optional draft stages, one dispatch
 // claim at a time, two never-reset deadlines and an append-only list of observations. The Store is the only clock and the only writer;
@@ -21,6 +22,18 @@ const RANK = Object.freeze({ reserved_branch: 1, dispatched_branch: 2, observed_
 const sha40 = /^[a-f0-9]{40}$/, requestPattern = /^[-\w]{8,128}$/, repoPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const text = (value, max) => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max) : '';
 const refuse = (code, extra = {}) => ({ ok: false, code, ...extra });
+
+const storedEffect = op => op.binding ? JSON.parse(op.binding).effect : null;
+const effectRefusal = code => refuse(code, { message: publicationEffectRefusals[code] });
+const compareEffects = (before, after, linked) => {
+  // A pair of old-style Store callers keeps its existing behavior. A modern selection cannot adopt an unbound row.
+  if (before == null && after == null) return null;
+  const transition = publicationEffectChange(before?.selected, after?.selected);
+  if (transition === 'unbound') return effectRefusal('publication_effect_unbound');
+  if (transition === 'widening') return effectRefusal('publication_effect_widening');
+  if (transition === 'narrowing' && !linked) return effectRefusal('publication_effect_requires_owner_link');
+  return null;
+};
 
 export const publicationOperationId = (requestId, generation) => requestId + '~' + generation;
 export const publicationRequestOf = opId => { const match = /^([-\w]{8,128})~[1-9]\d{0,8}$/.exec(opId ?? ''); return match ? match[1] : null; };
@@ -64,14 +77,64 @@ export function migratePublicationBinding(db) {
   // W3-18: a later owner selection is a new intent linked to the one it follows. The link is written once, with the new intent.
   if (!db.prepare("SELECT 1 FROM pragma_table_info('publication_operations') WHERE name='linked_from'").get()) db.exec('ALTER TABLE publication_operations ADD COLUMN linked_from TEXT');
   db.exec(`CREATE TRIGGER IF NOT EXISTS publication_operations_link_fixed BEFORE UPDATE OF linked_from ON publication_operations
-    BEGIN SELECT RAISE(ABORT,'publication_intent_immutable'); END;`);
+    BEGIN SELECT RAISE(ABORT,'publication_intent_immutable'); END;
+    CREATE INDEX IF NOT EXISTS publication_operations_selection_parent
+      ON publication_operations(json_extract(linked_from,'$.from'));`);
 }
 
 const isOid = value => typeof value === 'string' && sha40.test(value);
 
-export function createPublicationOperations({ db, clock, transaction }) {
+// A reservation proves authorization to attempt a send, not that a send
+// happened. In particular, an expired unspent reservation is an uncertainty
+// fence, not positive dispatch evidence.
+export function hasDraftDispatchEvidence(op, observations = op?.observations) {
+  if (op?.stage === 'dispatched_draft') return true;
+  if (op?.stage !== 'observed_draft' && !(op?.stage === 'dispatch_uncertain' && op.uncertain_stage === 'draft')) return false;
+  return Array.isArray(observations) && observations.some(row => row.stage === 'draft' && (
+    (row.kind === 'draft_dispatch_sent' && row.data?.epoch === op.epoch)
+    || (row.kind === 'draft' && row.data?.dispatch_proved === true && row.data?.epoch === op.epoch)
+    // These older receipts already distinguish a real send from mere expiry.
+    || (row.kind === 'dispatch_uncertain' && (row.data?.reason === 'no_positive_reply' ||
+      (row.data?.reason === 'reconcile_deadline' && row.data?.was === 'dispatched_draft')))
+  ));
+}
+
+// The old writer did not store a positive send receipt. Its exact terminal
+// observation can identify a draft for readback, but never proves dispatch.
+export function hasLegacyTerminalDraftHistory(op) {
+  if (op?.terminal !== 'published' || op.stage !== 'observed_draft' ||
+      op.terminal_detail?.stage !== 'observed_draft' || !repoPattern.test(op.repo ?? '') ||
+      !Array.isArray(op.observations)) return false;
+  const prefix = 'https://github.com/' + op.repo.toLowerCase() + '/pull/';
+  if (!op.pr_url?.toLowerCase().startsWith(prefix) || !/^[1-9]\d*$/.test(op.pr_url.slice(prefix.length))) return false;
+  const rows = op.observations.filter(row => row.stage === 'draft');
+  // The old writer could attribute an exact observation after mere expiry;
+  // that lineage cannot be recovered through the legacy-only path.
+  if (rows.some(row => row.kind === 'dispatch_uncertain' &&
+    (row.data?.reason === 'claim_not_settled' || row.data?.was === 'reserved_draft'))) return false;
+  return rows.some(row => row.kind === 'draft' && row.data?.exact === true &&
+    row.data.state === 'open' && row.data.attributable === true && row.data.epoch === op.epoch &&
+    row.data.pr_url === op.pr_url && !Object.hasOwn(row.data, 'dispatch_proved'));
+}
+
+
+export function createPublicationOperations({ db, clock, transaction, writeRefusal = null }) {
   const get = opId => db.prepare('SELECT * FROM publication_operations WHERE op_id=?').get(opId);
   const byRef = ref => db.prepare('SELECT * FROM publication_operations WHERE branch_ref=?').get(ref);
+  // A recorded branch-only selection withdraws its ancestors' permission to dispatch a draft.
+  // Follow selection links only; an independently authorized --new-operation starts its own lineage.
+  // The old record and claim are retained for evidence because a send could have crossed before the selection.
+  const draftSuperseded = op => Boolean(db.prepare(`WITH RECURSIVE selections(op_id,generation,branch_only) AS (
+    SELECT op_id,generation,0 FROM publication_operations WHERE op_id=?
+    UNION ALL
+    SELECT child.op_id,child.generation,
+      COALESCE(json_extract(child.linked_from,'$.selected')='branch'
+        AND json_extract(child.binding,'$.effect.selected')='branch',0)
+    FROM selections parent JOIN publication_operations child
+      ON json_extract(child.linked_from,'$.from')=parent.op_id
+    WHERE parent.branch_only=0 AND child.request_id=? AND lower(child.repo)=lower(?)
+      AND child.generation>parent.generation AND json_extract(child.linked_from,'$.reason') IN ('owner_base','owner_narrowed')
+  ) SELECT 1 FROM selections WHERE branch_only=1 LIMIT 1`).get(op.op_id,op.request_id,op.repo));
   const revisionOf = opId => db.prepare('SELECT COALESCE(MAX(revision),0) AS n FROM publication_observations WHERE op_id=?').get(opId).n;
   const rankOf = op => RANK[op.stage] ?? RANK[op.prior_stage] ?? 0;
   const priorEffect = op => {
@@ -154,7 +217,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
       reconcile_deadline_ms: op.reconcile_deadline_ms, created_ms: op.created_ms, pr_url: op.pr_url, tombstone: op.tombstone === 1,
       resolution: op.resolution ? JSON.parse(op.resolution) : null,
       observations: db.prepare('SELECT revision,at_ms,kind,stage,data,notice FROM publication_observations WHERE op_id=? ORDER BY revision').all(op.op_id)
-        .map(row => ({ ...row, data: JSON.parse(row.data) })),
+        .map(row => ({ ...row, ...(row.kind === 'provider_nonapplication' ? { owner_stated: true } : {}), data: JSON.parse(row.data) })),
     };
   };
   const checkIntent = input => {
@@ -168,6 +231,14 @@ export function createPublicationOperations({ db, clock, transaction }) {
     // The binding is optional for a caller that predates it; a caller that sends one sends a bounded record.
     const binding = input.binding ?? null;
     if (binding !== null && (typeof binding !== 'object' || Array.isArray(binding) || JSON.stringify(binding).length > 4096)) return refuse('intent_invalid', { message: 'the publication binding must be one small record' });
+    if(binding?.outgoing?.closure_sha256!==undefined) {
+      const out=binding.outgoing, digest=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
+      if(out.commit!==fields[10]||out.parent!==fields[7]||out.ref!==encoded.ref||!isOid(out.tree)||
+         ![out.head_digest,out.closure_sha256,out.scope_sha256,out.draft_sha256].every(digest))
+        return refuse('intent_invalid',{message:'outgoing evidence must name the exact ref, commit, parent, tree and digests'});
+    }
+    if(binding?.prepared_object!==undefined&&(!verifiedPreparedObject(binding.prepared_object,{head:fields[10],parent:fields[7]})||
+      binding.outgoing?.head_digest!==binding.prepared_object.sha256))return refuse('prepared_object_mismatch');
     // W3-18: the link to the intent an owner's later selection follows: {from, reason, declared, selected}, one small record.
     const link = input.link ?? null;
     const effects = ['branch', 'draft'];
@@ -183,6 +254,10 @@ export function createPublicationOperations({ db, clock, transaction }) {
     const from = get(link.from);
     if (!from || from.request_id !== input.request_id || from.repo.toLowerCase() !== input.repo.toLowerCase() || from.generation >= fields[9]) return refuse('link_invalid', { message: 'the earlier publication is not one of this job and repository, or is not older' });
     const before = JSON.parse(from.intent_fields);
+    const frozenEffect=from.binding?JSON.parse(from.binding).effect?.declared:null;
+    if(frozenEffect&&frozenEffect!==link.declared)return refuse('broadens_declared_effect',{message:'the linked selection cannot change the original declared effect'});
+    if(input.binding?.effect&&(input.binding.effect.declared!==link.declared||input.binding.effect.selected!==link.selected))
+      return refuse('link_invalid',{message:'the linked selection must match the proposed binding'});
     if (link.reason === 'owner_new_target') {
       // A separate publication follows only settled ones of this job and repository: nothing in flight and no indeterminate send the owner has not
       // resolved. A conflict ends its lineage for good (v3:608), so it is settled: the new intent names another ref and sends nothing to the old one.
@@ -194,11 +269,20 @@ export function createPublicationOperations({ db, clock, transaction }) {
       if (open) return refuse('earlier_publication_unresolved', { message: 'generation ' + open.generation + ' of this job ' + (open.terminal
         ? 'ended publication_indeterminate and has not been resolved (dalan publication resolve ' + publicationOperationId(input.request_id, open.generation) + ' ...)'
         : 'is still in flight (' + open.stage + ')') });
-    } else if (link.reason === 'owner_base') {
-      if (before[6] === fields[6] && before[7] === fields[7]) return refuse('link_not_a_selection', { message: 'the base is the same' });
     } else {
-      const was = from.binding ? JSON.parse(from.binding).effect?.selected : null;
-      if (was !== 'draft' || link.selected !== 'branch') return refuse('link_not_a_selection', { message: 'the effect is not narrower than the earlier intent' });
+      if (link.reason === 'owner_base' && before[6] === fields[6] && before[7] === fields[7])
+        return refuse('link_not_a_selection', { message: 'the base is the same' });
+      if (link.reason === 'owner_narrowed' && link.selected !== 'branch')
+        return refuse('link_not_a_selection', { message: 'the effect is not narrower than the earlier intent' });
+      const old = storedEffect(from), next = input.binding?.effect;
+      const blocked = compareEffects(old, next, true);
+      if (blocked) return blocked;
+      if (!old || !next) return effectRefusal('publication_effect_unbound');
+      if (next.declared !== link.declared || next.selected !== link.selected)
+        return refuse('link_invalid', { message: 'the linked effect must agree with the new binding' });
+      if (link.reason === 'owner_narrowed' && old.selected !== 'draft')
+        return refuse('link_not_a_selection', { message: 'the effect is not narrower than the earlier intent' });
+      if (next.selected === 'draft' && draftSuperseded(from)) return effectRefusal('publication_effect_superseded');
     }
     return null;
   };
@@ -207,6 +291,8 @@ export function createPublicationOperations({ db, clock, transaction }) {
     // The stored operation for the caller that must check an old fact against it (who the publisher was when the branch was sent).
     peek: input => transaction(() => { const op = get(input?.op_id); return { ok: true, op: op ? view(sweep(op)) : null }; }),
     show: opId => transaction(() => { const op = get(opId); return view(op && sweep(op)); }),
+    // Historical readback must not advance a publication or settle its deadlines.
+    readStored: opId => view(get(opId)),
     // The bridge's periodic maintenance (v3:495): an unresolved operation reaches its bound without any caller touching it.
     // M-024: any row past its reconciliation bound is due, in every stage, not only an uncertain one; sweep gives it its one terminal.
     // Returns how many operations ended as publication_indeterminate in this pass; an operation that ends published is not counted (R-018).
@@ -218,17 +304,22 @@ export function createPublicationOperations({ db, clock, transaction }) {
       for (const { op_id } of due) if (sweep(get(op_id)).terminal === 'publication_indeterminate') ended++;
       return ended;
     }),
+    latestForRequest: requestId => view(db.prepare(
+      'SELECT * FROM publication_operations WHERE request_id=? ORDER BY generation DESC LIMIT 1').get(requestId)),
     forRequest: requestId => db.prepare('SELECT op_id FROM publication_operations WHERE request_id=? ORDER BY generation').all(requestId)
       .map(row => get(row.op_id)).map(view),
 
     // Insert the intent (first call) and claim the next stage. Granted only when nothing else can be in flight, nothing ended the
     // operation and the deadline allows a fresh dispatch. Every refusal leaves zero writes to the forge to be made by the caller.
     reserve: input => transaction(() => {
+      const denied=writeRefusal?.(input);
+      if(denied)return refuse(denied);
       const stage = input?.stage;
       if (stage !== 'branch' && stage !== 'draft') return refuse('stage_invalid');
       const checked = checkIntent(input);
       if (checked.ok === false) return checked;
       const { encoded, fields, binding, link } = checked;
+      if (stage === 'draft' && binding?.effect?.selected === 'branch') return effectRefusal('publication_effect_widening');
       const generation = fields[9], opId = publicationOperationId(input.request_id, generation), now = clock();
       const held = byRef(encoded.ref);
       let op = held ?? get(opId);
@@ -236,6 +327,14 @@ export function createPublicationOperations({ db, clock, transaction }) {
         if (stage !== 'branch') return refuse('stage_order', { message: 'a draft needs its branch first' });
         const linkRefusal = link && checkLink(link, input, fields);
         if (linkRefusal) return linkRefusal;
+        if (!link) {
+          const previous = db.prepare('SELECT binding FROM publication_operations WHERE request_id=? AND lower(repo)=? AND generation<? ORDER BY generation DESC LIMIT 1')
+            .get(input.request_id, input.repo.toLowerCase(), generation);
+          if (previous) {
+            const blocked = compareEffects(storedEffect(previous), binding?.effect, false);
+            if (blocked) return blocked;
+          }
+        }
         db.prepare(`INSERT INTO publication_operations(op_id,request_id,generation,repo,intent_sha256,intent_fields,branch_ref,commit_oid,epoch,stage,
           claim_id,claim_stage,claim_expires_ms,issue_deadline_ms,reconcile_deadline_ms,created_ms,binding,linked_from) VALUES(?,?,?,?,?,?,?,?,1,'reserved_branch',?,'branch',?,?,?,?,?,?)`)
           .run(opId, input.request_id, generation, input.repo, encoded.sha256, JSON.stringify(fields), encoded.ref, fields[10], randomUUID(), now + PUBLICATION_CLAIM_MS,
@@ -246,6 +345,8 @@ export function createPublicationOperations({ db, clock, transaction }) {
       // The same ref, or the same (job, generation), is held by a different immutable intent: refuse, never overwrite or suffix.
       if (held && held.intent_sha256 !== encoded.sha256) return refuse('ref_held_by_other_intent', { op: view(op) });
       if (!held) return refuse('generation_conflict', { op: view(op) });
+      const blocked = compareEffects(storedEffect(op), binding?.effect, false);
+      if (blocked) return { ...blocked, op: view(op) };
       op = sweep(op);
       if (op.tombstone === 1) return refuse('tombstoned', { op: view(op) });
       if (op.terminal === 'published' && stage === 'branch') {
@@ -256,8 +357,10 @@ export function createPublicationOperations({ db, clock, transaction }) {
       if (op.terminal) return refuse('terminal', { terminal: op.terminal, op: view(op) });
       // The same publication is reserved again (the draft after the branch, or a run after a crash): what it was read against must
       // still be true. A different repository or owner ID, base, policy revision, base_advance or publisher principal refuses, with nothing sent.
-      if (op.binding && binding) {
-        const changed = bindingMismatch(JSON.parse(op.binding), binding);
+      const storedBinding=op.binding?JSON.parse(op.binding):null;
+      if(storedBinding?.outgoing?.closure_sha256&&!binding)return refuse('binding_changed',{changed:['outgoing'],op:view(op)});
+      if (storedBinding && binding) {
+        const changed = bindingMismatch(storedBinding, binding);
         if (changed.length) return refuse('binding_changed', { changed, op: view(op) });
       }
       if (clockBehind(op)) return refuse('clock_discontinuity', { op: view(op) });
@@ -272,6 +375,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
         return rankOf(op) >= 2 ? refuse('branch_drifted', { op: view(op) }) : refuse('claim_unavailable', { op: view(op) });
       }
       if (rankOf(op) !== 3) return refuse(rankOf(op) > 3 ? 'draft_already_dispatched' : 'stage_order', { op: view(op) });
+      if (draftSuperseded(op)) return { ...effectRefusal('publication_effect_superseded'), op: view(op) };
       if (now >= op.issue_deadline_ms) return refuse('issue_deadline_passed', { op: view(op) });
       // Each new claim of the same intent raises the epoch; it never goes down and nothing resets it (v3 Amendment 8, W3-42/48).
       db.prepare("UPDATE publication_operations SET stage='reserved_draft',prior_stage=?,claim_id=?,claim_stage='draft',claim_expires_ms=?,epoch=epoch+1 WHERE op_id=?")
@@ -288,9 +392,12 @@ export function createPublicationOperations({ db, clock, transaction }) {
       op = sweep(op);
       if (op.terminal) return refuse('terminal', { terminal: op.terminal, op: view(op) });
       if (!op.claim_id || op.claim_id !== input.claim || !Number.isSafeInteger(input.epoch) || op.epoch !== input.epoch) return refuse('claim_stale', { op: view(op) });
+      const denied=writeRefusal?.(view(op));
+      if(denied)return refuse(denied,{op:view(op)});
       if (clockBehind(op)) return refuse('clock_discontinuity', { op: view(op) });
       // v3:600: the issue deadline bounds the send itself, not only the claim. A claim granted just before it sends nothing after it.
       if (clock() >= op.issue_deadline_ms) return refuse('issue_deadline_passed', { op: view(op) });
+      if (op.claim_stage === 'draft' && draftSuperseded(op)) return { ...effectRefusal('publication_effect_superseded'), op: view(op) };
       return { ok: true, epoch: op.epoch, op: view(op) };
     }),
 
@@ -304,6 +411,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
       if (!['sent', 'unknown'].includes(input.outcome)) return refuse('outcome_invalid');
       const was = op.claim_stage;
       if (input.outcome === 'sent') {
+        if (was === 'draft') appendObservation(op, 'draft_dispatch_sent', was, { epoch: op.epoch });
         db.prepare("UPDATE publication_operations SET stage=?,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL WHERE op_id=?").run('dispatched_' + was, op.op_id);
       } else {
         db.prepare("UPDATE publication_operations SET stage='dispatch_uncertain',uncertain_stage=?,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL WHERE op_id=?").run(was, op.op_id);
@@ -340,12 +448,12 @@ export function createPublicationOperations({ db, clock, transaction }) {
       }
       if (kind === 'draft') {
         const exact = input.exact === true && typeof input.pr_url === 'string' && /^https:\/\/github\.com\/[^\s]{1,400}$/.test(input.pr_url);
-        const attributable = (RANK[op.stage] ?? 0) >= 4 || (op.stage === 'dispatch_uncertain' && op.uncertain_stage === 'draft');
+        const attributable = hasDraftDispatchEvidence(view(op)) && (!op.pr_url || !exact || input.pr_url === op.pr_url);
         const late = op.terminal === 'publication_indeterminate' && exact && attributable && op.uncertain_stage === 'draft';
         // attributable and epoch say whether this read-back came under the current draft claim; accept_observed takes no other (v3:609).
-        const revision = appendObservation(op, 'draft', 'draft', { pr_url: exact ? input.pr_url : null, exact, state: text(input.state, 32), attributable, epoch: op.epoch }, { notice: late });
+        const revision = appendObservation(op, 'draft', 'draft', { pr_url: exact ? input.pr_url : null, exact, state: text(input.state, 32), attributable, dispatch_proved: attributable, epoch: op.epoch }, { notice: late });
         if (exact && attributable) {
-          const promote = !op.terminal && (['reserved_draft', 'dispatched_draft'].includes(op.stage) || (op.stage === 'dispatch_uncertain' && op.uncertain_stage === 'draft'));
+          const promote = !op.terminal && (op.stage === 'dispatched_draft' || (op.stage === 'dispatch_uncertain' && op.uncertain_stage === 'draft'));
           if (promote) db.prepare("UPDATE publication_operations SET stage='observed_draft',uncertain_stage=NULL,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL,pr_url=? WHERE op_id=?").run(input.pr_url, op.op_id);
         }
         // A pull request at this ref with another head or base contradicts the intent: the lineage ends and nothing is sent again (W3-43).
@@ -401,7 +509,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
         // A row recorded before attributable and epoch existed carries neither, and row.stage is 'draft' for every draft observation
         // (observe records it unconditionally), so nothing in such a row shows it was recorded under a draft claim rather than before
         // one was granted. It therefore cannot be accepted; a fresh exact read-back under the current claim records both fields.
-        const underClaim = data => data.attributable === true && data.epoch === op.epoch;
+        const underClaim = data => hasDraftDispatchEvidence(op, seen) && data.attributable === true && data.epoch === op.epoch;
         const match = stage === 'branch' ? seen.find(row => row.kind === 'branch_head' && row.data.exact === true)
           : seen.find(row => row.kind === 'draft' && row.stage === 'draft' && row.data.exact === true && underClaim(row.data));
         if (!match) return refuse('observation_does_not_match', { op: view(op) });

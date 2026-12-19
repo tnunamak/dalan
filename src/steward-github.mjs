@@ -4,7 +4,6 @@ import { spawnSync } from 'node:child_process';
 import { ghEnv } from './gh-env.mjs';
 import { redactSinkText } from './redaction.mjs';
 import { checkKey } from './steward.mjs';
-import { publisherGhEnv } from './publisher-credential.mjs';
 import { isDalanBranch } from './publication-ref.mjs';
 
 export const MAX_EXCERPT_LINES_PER_CHECK = 25;
@@ -52,16 +51,11 @@ export function pullByNumber(repo, number) {
 
 // Every open pull request whose branch Dalan names, however many are open, and the recently closed or merged ones (for decisions,
 // which need no checks). `gh` counts a merged pull request apart from a closed one.
-export function listDalanPulls(repo, publisher = null) {
-  // A branch name is visible to anyone, so the name alone proves nothing: a fork (or another author) can open a pull request
-  // whose head branch is literally a published Dalan branch. Keep only same-repository pull requests opened by the publisher
-  // credential. The attestation's principal may be a display name (publisherCommitIdentity allows one when commit_email
-  // is set) or stale, so it is not the login: ask the publisher credential itself, through its own gh environment, who
-  // it is. No credential, no Dalan pull requests. Missing identity fields fail closed: a credential with no folder to
-  // ask can only be believed when its principal is login-shaped, never a display name.
-  const principal = String(publisher?.attestation?.principal ?? '').trim();
-  const login = publisher?.dir ? gh(['api', 'user', '--jq', '.login'], { env: publisherGhEnv(publisher) }).trim().toLowerCase()
-    : /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(principal) ? principal.toLowerCase() : '';
+export function listDalanPulls(repo, verifiedPublisherLogin = null) {
+  // The caller must supply separately verified identity; discovery cannot
+  // consult the publisher token or infer identity from a branch or display name.
+  const login=typeof verifiedPublisherLogin==='string'&&/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(verifiedPublisherLogin)
+    ? verifiedPublisherLogin.toLowerCase() : '';
   if (!login) return [];
   const owner = String(repo).split('/')[0].toLowerCase();
   const own = row => isDalanBranch(row.headRefName) && row.isCrossRepository === false && login !== '' &&

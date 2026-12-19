@@ -1,8 +1,10 @@
+import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { assignmentDeliveryMuted, parseResumeAddress, resumeRouteOf } from './index.mjs';
 import { W2_OWNER } from '../w2-effects.mjs';
+import {proveW2WakeArchive} from '../w2-artifact-retention.mjs';
 import { MASTER_ROUTE } from '../w2-wake-service.mjs';
 import { isConsumerName, UNNAMED_LEGACY } from '../consumer.mjs';
 
@@ -209,22 +211,37 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
   const answer=(state,reason='',sendStarted=false)=>({state,reason,sendStarted});
   function hold(item,reason) { store.holdDelivery(item.id,reason);notify(item.request_id);return answer('pending',reason); }
   function localFence(item,row,started) {
+    const questionRefusal=questionDeliveryRefusal(store,item);
+    if(questionRefusal) return answer('suppressed',questionRefusal);
     if(muted(row)) { store.quietDelivery(item.id,muted(row));notify(item.request_id);return answer('pending',muted(row)); }
     if(store.paused()) return answer('pending','bridge paused before send');
-    if(row.status==='cancelled'||!recoverPrompt(item,row)) return answer('suppressed','request resolved or notification unavailable');
+    if(row.status==='cancelled'||store.w2OccurrenceCurrent?.(item.request_id,item.id)===false||!recoverPrompt(item,row)) return answer('suppressed','request resolved or notification unavailable');
     if(!started?.attempt_id||!store.deliveryAttemptIsCurrent?.(item.id,started.attempt_id))
       return answer('pending','delivery attempt changed before send');
     return null;
   }
   const uncertain=sendStarted=>answer('uncertain','resume send unconfirmed; recover the original work from the inbox',sendStarted);
+  function hasVerifiedResumeStart(item,row,prompt) {
+    const revision=Number.isSafeInteger(row.revision)&&row.revision>=0?row.revision:0;
+    try { return !!store.db?.prepare(`SELECT 1 FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
+      JOIN w2_installations i ON i.installation_id=e.installation_id AND i.incarnation=e.incarnation
+      JOIN w2_host_receipts r ON r.effect_key=e.effect_key AND r.installation_id=i.installation_id AND r.incarnation=i.incarnation
+      WHERE e.owner_ref=? AND e.request_id=? AND e.event_id=? AND e.revision=? AND e.body_digest=?
+        AND e.action_kind='continue' AND e.caller='receiver' AND e.state IN ('turn_started','used')
+        AND b.route=? AND b.enabled=1 AND b.generation=e.generation AND i.state='active' AND r.stage='turn_started'`)
+      .get(W2_OWNER,row.request_id,item.id,revision,createHash('sha256').update(prompt).digest('hex'),`resume:${resumeRouteOf(row)}`); }
+    catch { return false; }
+  }
   async function reconcile(item,row) {
     try {
       const latest=store.get(item.request_id), prompt=recoverPrompt(item,latest);
       // Match acknowledgements made before the no-shell instruction or the typed recover call.
       const previous=prompt?.replace('Only dalan_work_recover reads the result. Shell commands are not available in this turn.\n','');
       const legacy=legacyPromptFor(item,latest);
-      if(ledger&&prompt&&sameRow(row,latest)&&binding(latest).ok&&
-        [prompt,previous,legacy].some(text=>text&&ledger.has(ackKey(item,latest,text)))) return {state:'confirmed'};
+      if(prompt&&sameRow(row,latest)&&binding(latest).ok) {
+        if(ledger&&[prompt,previous,legacy].some(text=>text&&ledger.has(ackKey(item,latest,text)))) return {state:'confirmed'};
+        if(hasVerifiedResumeStart(item,latest,prompt)) return {state:'confirmed',reason:'recovered from exact signed resume receipt'};
+      }
     } catch {}
     return {state:'ambiguous',reason:'no matching durable resume acknowledgment; recover the original work from the inbox'};
   }
@@ -235,6 +252,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     if(!effects||typeof store.transaction!=='function') return {ok:false,reason:'inbox_only:ledger_unavailable'};
     const route=`resume:${resumeRouteOf(row)}`, revision=Number(row.revision);
     const run=()=>{
+      if(store.w2OccurrenceCurrent?.(item.request_id,item.id)===false)return {state:'refused',reason:'occurrence_no_longer_current'};
       // v3:434: a continuation only for an explicitly enabled exact requester binding. A session's binding is derived only by a
       // job submitted after the latest `dalan wake on`: a disabled one is never re-enabled, and a missing one is never created,
       // by an older job (or one with no submit time). Every other result stays in the inbox.
@@ -276,17 +294,19 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         if(!ledger) return hold(item,'durable resume acknowledgment ledger unavailable');
         const ack=ackKey(item,row,prompt), attempt=attemptKey(item,row);
         if(ledger.has(ack)) return answer('delivered','recovered from durable resume acknowledgment');
-        if(ledger.has(attempt)) return uncertain(false);
+        if(ledger.has(attempt)) return hasVerifiedResumeStart(item,row,prompt)?answer('delivered','recovered from exact signed resume receipt'):uncertain(false);
         const initial=await inspect(row); if(!initial.ok) return hold(item,initial.reason);
+        const archive=proveW2WakeArchive(store,row,item,started);
+        if(!archive.ok)return answer('suppressed',archive.reason);
         const latest=await inspect(row);
-        const current=store.get(item.request_id);
+        const current={...store.get(item.request_id)};
         if(!sameRow(row,current)) return hold(item,'resume binding changed before send');
         const finalStop=localFence(item,current,started); if(finalStop) return finalStop;
         if(recoverPrompt(item,current)!==prompt) return hold(item,'resume notification changed before send');
         if(!latest.ok) return hold(item,latest.reason);
         if(initial.createdAt!==latest.createdAt) return hold(item,'resume binding changed before send');
         if(ledger.has(ack)) return answer('delivered','recovered from durable resume acknowledgment');
-        if(ledger.has(attempt)) return uncertain(false);
+        if(ledger.has(attempt)) return hasVerifiedResumeStart(item,row,prompt)?answer('delivered','recovered from exact signed resume receipt'):uncertain(false);
 
         // The Store's action ledger decides whether this wake may start (v3:347, 356, 358, 360): one reserve in one transaction,
         // then `sending` made durable before anything can start a turn. A refusal is a typed `inbox_only:` reason, never a retry.
@@ -298,8 +318,11 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         let startBytes=null;
         const authorize=()=>{
           const now=store.get(item.request_id);
-          if(now?.status==='cancelled') return {qualified:false,reason:'withdrawn'};
+          if(now?.status==='cancelled'||store.w2OccurrenceCurrent?.(item.request_id,item.id)===false)
+            return {qualified:false,reason:'withdrawn'};
           if(muted(now)||store.paused()) return {qualified:false,reason:'muted'};
+          const proof=proveW2WakeArchive(store,now,item,started,archive.reference);
+          if(!proof.ok)return {qualified:false,reason:proof.reason.slice('inbox_only:'.length)};
           return {qualified:true};
         };
         const loadBytes=reference=>{
@@ -309,8 +332,18 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           if(text===null) throw new Error('reference missing');
           return Buffer.from(text);
         };
+        // Recheck after asynchronous runner authentication and again at host acceptance.
+        const currentScope=()=>{
+          const live=store.get(item.request_id);
+          if(!sameRow(current,live)||live.revision!==current.revision||recoverPrompt(item,live)!==prompt)
+            return {reason:'inbox_only:binding_changed'};
+          const fence=localFence(item,live,started);
+          return fence?{reason:typedReason(fence.reason)}:{live};
+        };
         const claim=(ctx=null)=>{
-          const claimed=reserveWake(current,item,prompt,ctx);
+          const {live,reason}=currentScope();
+          if(!live) return {state:'refused',reason};
+          const claimed=reserveWake(live,item,prompt,ctx);
           if(claimed.uncertain) return {state:'uncertain'};
           if(!claimed.ok) return {state:'refused',reason:claimed.reason};
           const read=store.w2Effects.startRead({effectKey:claimed.effectKey,...wake,authorize,loadBytes});
@@ -322,8 +355,8 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           startBytes=read.bytes.toString('utf8');
           // v3:404: only the claimant that reserved the occurrence holds its fence. One that merely replays it, or whose binding
           // changed, is refused with a typed reason; the effect and the inbox result are left as they were.
-          const started=store.w2Effects.startSending(claimed.effectKey,{fence:claimed.fence});
-          if(!started.ok) return {state:'refused',reason:typedReason(started.reason)};
+          const sending=store.w2Effects.startSending(claimed.effectKey,{fence:claimed.fence});
+          if(!sending.ok) return {state:'refused',reason:typedReason(sending.reason)};
           // Fence the non-idempotent side effect. A crash anywhere after writing the marker can lose a wake, but it must not
           // wake a session a second time blindly.
           ledger.record(attempt);
@@ -343,7 +376,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         // A runner that calls `claim` itself needs the bytes on its command line before that call (the host receipt protocol), so it
         // gets them up front and `claim` still refuses the start. Every other runner gets only what the start read returned.
         const result=await runner({harness:latest.saved.harness,sessionId:latest.saved.session_id,prompt:runnerClaims?prompt:startBytes,effectId:effectFor(item),
-          kind:item.kind,route:`resume:${resumeRouteOf(current)}`,revision:Number(current.revision)||0,claim});
+          kind:item.kind,route:`resume:${resumeRouteOf(current)}`,revision:Number(current.revision)||0,claim,authorizeStart:()=>!!currentScope().live});
         if(!sendStarted) return result?.state==='uncertain'?uncertain(false):result?.state==='pending'?answer('pending',typedReason(result?.reason)):answer('suppressed',typedReason(result?.reason));
         // No refund for an ambiguous acceptance (v3:360). A runner with host receipts settled the effect from its signed
         // receipt; these interim edges are only for a runner without one.

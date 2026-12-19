@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
+import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 import { LEGACY_PROFILE } from './workers.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 
@@ -18,7 +19,7 @@ function fixture() {
   const clock = { now: Date.parse('2026-12-15T00:00:00.000Z') };
   // The worker declares it cannot act outside Dalan, so only the mark can hold a quiet job here.
   const workers = { ...LEGACY_PROFILE, workers: new Map([['dot', { ...LEGACY_PROFILE.workers.get('dot'), unmediatedEffects: false }]]) };
-  const s = new Store(join(home, `s${n++}.db`), { now: () => clock.now, capacity: 2, limits, workers });
+  const s = new Store(join(home, `s${n++}.db`), { now: () => clock.now, capacity: 2, limits, workers, ownerIssuer: ownerIssuerFingerprint('fixture-operator-key') });
   s.startedMs = clock.now - HOUR;
   return { s, clock };
 }
@@ -142,4 +143,22 @@ test('M-319: the hold remedy says revocation frees the lane only when the epoch 
   assert.deepEqual(s.sweepStaleLeases().held, ['remedy'], 'revocation alone did not free the exposed epoch');
   const remedy = s.get('remedy').claim.stop_unproved.remedy;
   assert.match(remedy, /only when the epoch was never exposed/);
+});
+
+test('a granted tool named in a claim reply is remembered on that epoch only', () => {
+  const { s, clock } = fixture();
+  submit(s, 'named-tool'); submit(s, 'ordinary');
+  const grant=claim(s, 'named-tool', 'acq-1');
+  claim(s, 'ordinary', 'acq-2');
+  grantTool(s, 'fixture_named_tool');
+  assert.equal(s.markClaimToolExposure({requestId:'named-tool',claimId:grant.claim_id,epoch:grant.epoch,
+    worker:'dot',subject:'local-principal'},'attached_tools_grant',['fixture_named_tool']),true);
+  assert.equal(row(s, 'ordinary').effect_exposed_at, null);
+  revoke(s, 'fixture_named_tool');
+  clock.now += HOUR + MIN;
+  const sweep=s.sweepStaleLeases();
+  assert.deepEqual([...sweep],['ordinary']);
+  assert.deepEqual(sweep.held,['named-tool']);
+  assert.match(hold(s,'named-tool').fence_refused,/^exposed_unproven: attached_tools_grant/);
+  s.db.close();
 });

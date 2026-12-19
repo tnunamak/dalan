@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { Store } from '../src/store.mjs';
+import { dropReturningPollObjects } from '../src/test-support/pre-worker-fixture.mjs';
 
 const home=await mkdtemp(join(tmpdir(),'dalan-bridge-expiry-requeue-'));
 const assert=(ok,message)=>{if(!ok) throw new Error(message);};
@@ -317,12 +318,12 @@ try {
       reports:s.db.prepare('SELECT * FROM reports ORDER BY request_id').all(),
     });
     const before=snapshot();
-    s.db.exec('DROP TRIGGER IF EXISTS w1_assignments_service_sequence_forward; DROP TABLE policy_work_orders; DROP TABLE destination_blocks; DROP TABLE destination_approvals; ALTER TABLE claims DROP COLUMN connection_id; ALTER TABLE claims DROP COLUMN destination_revision; ALTER TABLE assignments DROP COLUMN expiry_requeues; PRAGMA user_version=58;');s.db.close();
+    dropReturningPollObjects(s.db);s.db.exec('DROP TRIGGER IF EXISTS w1_assignments_service_sequence_forward; DROP TABLE policy_work_orders; DROP TABLE destination_blocks; DROP TABLE destination_approvals; ALTER TABLE claims DROP COLUMN connection_id; ALTER TABLE claims DROP COLUMN destination_revision; ALTER TABLE assignments DROP COLUMN expiry_requeues; PRAGMA user_version=58;');s.settlement.drain();s.db.close();
     s=new Store(file,{now:()=>now,limits});
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===89,'F6 expected schema 89');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===90,'F6 expected schema 90');
     deepStrictEqual(snapshot(),before);
     assert(s.db.prepare('SELECT expiry_requeues FROM assignments').all().every(r=>r.expiry_requeues===0),'F6 existing rows not initialized');
-    s.progress('mg_claimed',c.claim_id,'claim survived migration','local-principal');s.db.close();
+    s.progress('mg_claimed',c.claim_id,'claim survived migration','local-principal');s.settlement.drain();s.db.close();
     s=new Store(file,{now:()=>now,limits});assert(s.get('mg_queued').expiry_requeues===0&&s.get('mg_finished').report.outcome==='completed','F6 reopen lost data');s.db.close();
     log('F6 populated v58 migration preserves queued/claimed/finished rows and active claim, initializes zero, reopens');
   }
@@ -330,7 +331,7 @@ try {
   // migration 59 on a fresh database: column present, existing rows default to 0.
   {
     const s=fresh('migration');
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===89,'schema 89 after migration 59');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===90,'schema 90 after migration 59');
     assert(s.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='expiry_requeues'").get(),'expiry_requeues column missing');
     s.submit(payload('mg_job',iso(now+HOUR)),{mode:'none'},'','owner');
     assert(s.get('mg_job').expiry_requeues===0,'fresh row default: '+s.get('mg_job').expiry_requeues);

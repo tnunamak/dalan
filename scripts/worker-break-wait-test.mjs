@@ -7,6 +7,7 @@ import { runInNewContext } from 'node:vm';
 import { Store } from '../src/store.mjs';
 import { parsePrompt } from '../src/acp-bridge.mjs';
 import { safeRequesterAdvice } from '../src/requester-advice.mjs';
+import { isRequesterResultChecking } from '../src/requester-result-view.mjs';
 
 const source = await readFile(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
 const start = source.indexOf('\nasync function waitLoop('), end = source.indexOf('\nasync function handleQuestions(', start);
@@ -47,7 +48,7 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
       now += after;
       return { status };
     },
-    safeRequesterAdvice,
+    safeRequesterAdvice, isRequesterResultChecking,
     refuse: (message, details) => Object.assign(new Error(message), details),
     readRowOrThrow: async () => row(index), resultText: async () => 'synthetic result', takeIn: async () => null, trackBuild: () => {},
   });
@@ -151,7 +152,7 @@ for (const active of [true, 'absent', null]) {
     assert.notEqual(store.admissionAnswer('dot','read-only','normal').worker_state,'break');
     const legacyOpen=store.db.prepare('SELECT id FROM worker_breaks WHERE until IS NULL').get();
     assert.equal(legacyOpen,undefined,'older bridge query cannot mistake the sibling hold for a primary hold');
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,89);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,90);
     store.setBreak('primary new hold');
     store.recordWorkerCall('secondary-fixture','list_pending','lark');
     assert.equal(store.holdingBreak('lark'),null);

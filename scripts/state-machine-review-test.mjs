@@ -50,7 +50,7 @@ const rows=(store,id)=>store.db.prepare('SELECT * FROM notifications WHERE reque
     // Retain realistic send evidence as well as the old body and notification ID.
     store.db.prepare('UPDATE notifications SET state=?,attempt_id=?,attempt_started_at=?,attempts=2 WHERE id=?').run(state,'original-attempt',store.stamp(),notice.id);
     const before={...rows(store,id)[0]};assert.equal(before.body,JSON.stringify({note:question}));
-    store.db.close();store=new Store(file,{now:()=>now});
+    store.settlement.drain();store.db.close();store=new Store(file,{now:()=>now});
     store.progress(id,claim.claim_id,question);store.progress(id,claim.claim_id,question);
     assert.deepEqual(rows(store,id).map(row=>({...row})),[before],'upgrade changed notification identity or transport evidence');
     // Even a same-millisecond answer must open a new generation, not match all legacy text.
@@ -66,7 +66,7 @@ const rows=(store,id)=>store.db.prepare('SELECT * FROM notifications WHERE reque
   t.mock.timers.enable({apis:['Date'],now});
   const seedFile=path.join(root,`tie-${state}-seed.db`);
   const seed=new ParentStore(seedFile,{now:()=>now});
-  seed.submit(payload(id),{mode:'none'},null,'owner');const claim=seed.claim(id,'holder');seed.db.close();
+  seed.submit(payload(id),{mode:'none'},null,'owner');const claim=seed.claim(id,'holder');seed.settlement.drain();seed.db.close();
   const histories=['answer-first','question-first'].map(order=>{
     const file=path.join(root,`tie-${state}-${order}.db`);fs.copyFileSync(seedFile,file);
     const parent=new ParentStore(file,{now:()=>now});
@@ -103,7 +103,7 @@ const rows=(store,id)=>store.db.prepare('SELECT * FROM notifications WHERE reque
     const fresh=store.claimWaiterDelivery(id,0);assert.ok(fresh,'an undelivered post-answer question was suppressed');
     assert.notEqual(fresh.id,original.id);assert.deepEqual(JSON.parse(fresh.body),{note:question,epoch:claim.epoch,owner_note_seq:1});
     store.settleWaiterDelivery(fresh.id);
-    store.db.close();store=new Store(file,{now:()=>now});
+    store.settlement.drain();store.db.close();store=new Store(file,{now:()=>now});
     store.progress(id,claim.claim_id,question);store.progress(id,claim.claim_id,question);
     assert.equal(rows(store,id).length,2,'restart created another notification in the same generation');
     assert.equal(store.claimWaiterDelivery(id,0),null,'retry delivered the modern generation twice');
@@ -119,7 +119,7 @@ test('C3 upgrade: a later claim cannot reuse a legacy question generation',{skip
   const first=store.claim(id,'holder');store.progress(id,first.claim_id,question);
   const original=store.claimWaiterDelivery(id,0);store.settleWaiterDelivery(original.id);
   const current=store.resume(id,'local-principal');
-  store.db.close();store=new Store(file,{now:()=>now});
+  store.settlement.drain();store.db.close();store=new Store(file,{now:()=>now});
   store.progress(id,current.claim_id,question);store.progress(id,current.claim_id,question);
   assert.equal(rows(store,id).length,2);assert.equal(rows(store,id)[1].state,'pending');
   assert.equal(rows(store,id)[0].id,original.id);assert.equal(rows(store,id)[0].state,'delivered');

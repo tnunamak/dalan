@@ -38,6 +38,16 @@ export function checkWorkerPushAsk({wanted,asker,stored,assignment,routed=false,
   return wanted===true?{asked_by:asker}:null;
 }
 
+// Previewing a changed preference is advisory, not a valid retry or proof of
+// push permission. Keep the role and request-shape checks on the hypothetical
+// ask. The caller must still verify the saved job identity and owner receipt.
+export function previewWorkerPushAsk(options) {
+  const {wanted,stored,existing}=options;
+  checkWorkerPushAsk({...options,existing:false});
+  if(!existing||wanted===undefined||wanted===Boolean(stored))return null;
+  return {requested:wanted,saved:Boolean(stored),new_request_required:true};
+}
+
 // The branch a worker is told to use. Outside the reserved publisher namespace by construction.
 export function workerPushBranch(worker,requestId) {
   if(typeof worker!=='string'||!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||typeof requestId!=='string'||!/^[-\w]{8,128}$/.test(requestId)) return null;

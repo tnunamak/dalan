@@ -3,6 +3,7 @@ import { preWorkerFixture } from '../src/test-support/pre-worker-fixture.mjs';
 // Lifecycle events at store level with a fake clock: one event per transition in the same transaction, append-only
 // triggers, backfill of a pre-v21 database, metrics math on a hand-built timeline, and the retention roll-up.
 import assert from 'node:assert/strict';
+import { cpuSamples } from './lib/test-cpu-samples.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -65,7 +66,7 @@ try {
       const candidate=s.status();
       assert.deepEqual(candidate.ordinary_dot_rewake,{
         subscriptions_with_intent:2,generations_for_retained_jobs:5,last_intent_at:at(-8),
-        wake_states_24h:{delivered:3,pending:1},claim_delay_24h:{observed:4,p50_ms:MIN}
+        wake_states_24h:{delivered:3,pending:1},claim_delay_24h:{basis:'same_request_after_callback_intent',causal:false,observed:4,p50_ms:MIN}
       });
       s.ordinaryRewakeStatus=function() {
         const recent=at(-1440);
@@ -83,7 +84,7 @@ try {
           WHERE n.wake_kind='rewake' AND n.created_at>=? AND n.state='delivered') WHERE claim_at IS NOT NULL`).all(recent);
         const delays=hops.map(r=>Date.parse(r.claim_at)-Date.parse(r.created_at)).sort((a,b)=>a-b);
         return {...summary,wake_states_24h:Object.fromEntries(rows.map(r=>[r.state,r.n])),
-          claim_delay_24h:{observed:delays.length,p50_ms:delays.length?delays[Math.ceil(delays.length/2)-1]:null}};
+          claim_delay_24h:{basis:'same_request_after_callback_intent',causal:false,observed:delays.length,p50_ms:delays.length?delays[Math.ceil(delays.length/2)-1]:null}};
       };
       assert.deepEqual(s.status(),candidate,'changing the driving tables must not change status');
     } finally { s.db.close(); }
@@ -306,7 +307,7 @@ try {
     s.db.close();
     now+=HOUR;
     s=open('backfill');
-    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,89);
+    assert.equal(s.db.prepare('PRAGMA user_version').get().user_version,90);
     const rows=s.db.prepare('SELECT * FROM lifecycle_events ORDER BY id').all();
     assert.ok(rows.every(e=>e.source==='backfill'&&e.actor==='system'),'backfilled rows not marked');
     assert.deepEqual(types(s,'req_b1'),['queued','claimed','working','waiting','completed','blocked','delivery_uncertain','reconciled','delivery_sent']);
@@ -417,13 +418,30 @@ try {
     // The lane count is the denominator: the same timeline with 1 lane is saturated more often and halves the denominator.
     const one=lifecycleMetrics(s,{laneCapacity:1}).lane_utilization.last_24h;
     assert.equal(one.utilization.denominator_ms,DAY); assert.equal(one.utilization.lanes,1);
-    // Scales near-linearly with history. Wall time on a loaded host says nothing, so compare two sizes measured in the
-    // same run (best of 3 each): 4x the jobs may cost at most 6x (linear is 4x and measures near 3x, quadratic 16x), plus 25 ms of jitter.
-    const bulk=(from,to)=>{ s.db.exec('BEGIN'); for(let i=from;i<to;i++) { const id=`req_l_bulk${i}`; row(id,'finished'); ev(`bulk${i}`,['queued',-(i%160)*HOUR/2],['claimed',-(i%160)*HOUR/2+MIN],['working',-(i%160)*HOUR/2+2*MIN],['completed',-(i%160)*HOUR/2+3*MIN]); } s.db.exec('COMMIT'); };
-    const best=()=>Math.min(...[0,1,2].map(()=>{ const t0=performance.now(); lifecycleMetrics(s); return performance.now()-t0; }));
-    bulk(0,1000); const small=best(); bulk(1000,4000); const large=best();
-    assert.ok(large<6*small+25,`metrics grow faster than linearly: ${large.toFixed(1)} ms for 4000 jobs vs ${small.toFixed(1)} ms for 1000`);
     s.db.close();
+    // Keep fixtures resident so the two warm sizes can be interleaved. Four times
+    // the history may take at most six times the CPU (quadratic would take 16).
+    const metricsSample=count=>{
+      const fixture=open(`metrics-sample-${count}`), db=fixture.db;
+      const insertJob=db.prepare("INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,owner_hash,review,delivery,priority) VALUES(?,?,'h','','','finished',?,'o',0,'none','normal')");
+      const insertEvent=db.prepare("INSERT INTO lifecycle_events(request_id,claim_id,epoch,type,at,actor,source,reason) VALUES(?,?,1,?,?,'system','live',NULL)");
+      db.exec('BEGIN');
+      for(let i=0;i<count;i++) {
+        const id=`req_l_bulk${i}`, offset=-(i%160)*HOUR/2;
+        insertJob.run(id,JSON.stringify(payload(id)),new Date(N-30*HOUR).toISOString());
+        ['queued','claimed','working','completed'].forEach((type,j)=>
+          insertEvent.run(id,`claim_${id}_1`,type,new Date(N+offset+j*MIN).toISOString()));
+      }
+      db.exec('COMMIT');
+      return fixture;
+    };
+    const samples=[1000,4000].map(metricsSample);
+    try {
+      const [small,large]=cpuSamples(samples.map(fixture=>()=>lifecycleMetrics(fixture)));
+      assert.ok(small>0&&large<6*small,`metrics grow faster than linearly: ${large.toFixed(1)} CPU ms for 4000 jobs vs ${small.toFixed(1)} CPU ms for 1000`);
+    } finally {
+      for(const fixture of samples) fixture.db.close();
+    }
     // No events at all: unknown with a reason, never zero or idle.
     const empty=open('lanes-empty'), e=lifecycleMetrics(empty).lane_utilization.last_7d; empty.db.close();
     assert.equal(e.utilization.value,null); assert.match(e.utilization.unknown_reason,/no covered time/); assert.equal(e.idle_while_queued.value,null);

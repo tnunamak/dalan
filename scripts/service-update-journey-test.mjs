@@ -60,7 +60,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     const timer = setTimeout(() => child.kill('SIGKILL'), 4000);
     await exited; clearTimeout(timer); child = null;
   }
-  async function start() {
+  async function start({ awaitRecoveryPoint = false } = {}) {
     const receipt = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json')));
     const selected = fs.realpathSync(path.join(home, 'current'));
     child = spawn(process.execPath, [path.join(selected, 'src/server.mjs')], { cwd: selected, env: {
@@ -68,9 +68,18 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: '1', DALAN_ENABLE_T3_TOOLS: '1',
     }, stdio: ['ignore', 'ignore', 'pipe'] });
     errors = ''; child.stderr.on('data', b => { errors = (errors + b).slice(-3000); });
-    for (let i = 0; i < 120; i++) {
+    // The first recovery point is a separate backup run; give it room on a loaded machine.
+    for (let i = 0; i < (awaitRecoveryPoint ? 600 : 120); i++) {
       if (child.exitCode !== null) throw new Error(`fixture bridge failed: ${errors}`);
-      try { await probeService(home, { ...receipt, repo: selected }); return; } catch {}
+      // A managed home holds new work until its first verified recovery point exists (fxl4-v3-w6-restore-recovery); the owner sees
+      // it clear on its own within seconds, so a fixture that submits waits for that exact state. A start inside an update must not
+      // wait: the check only runs once the updater closes its window, after this restart returns.
+      try {
+        const probe = await probeService(home, { ...receipt, repo: selected });
+        if (!awaitRecoveryPoint) return;
+        if (probe.recovery_point?.state === 'held') throw new Error(`recovery point held: ${probe.recovery_point.message}`);
+        if (probe.recovery_point?.state === 'verified' || probe.recovery_point?.state === 'not_required') return;
+      } catch (error) { if (/recovery point held/.test(error.message)) throw error; }
       await delay(50);
     }
     throw new Error(`fixture bridge timed out: ${errors}`);
@@ -99,7 +108,7 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
     await installService(installOptions, { env, platform: 'linux', repo, gozar, consent, spawn: (command) => ({ status: 0, stdout: command === 'gozar' ? JSON.stringify({ schemaVersion: 1, route: { origin: installOptions.origin, target: installOptions.target, verification: { status: 'verified' } } }) : '' }), waitForSocket: async () => true });
     assert.equal(reviewed.length, 1, 'the initial install asks for consent');
     assert.deepEqual(approvals, reviewed, 'the initial allocation consumes the reviewed digest');
-    await start();
+    await start({ awaitRecoveryPoint: true });
     const receipt = JSON.parse(fs.readFileSync(path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json')));
     const originalVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'))).version;
     const [major, minor, patch] = originalVersion.split(/[+-]/, 1)[0].split('.').map(Number);

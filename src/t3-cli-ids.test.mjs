@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { threadSendArgs } from './t3.mjs';
@@ -217,9 +217,37 @@ test('R-077: the same key with another message or model selection is refused; th
     assert.equal(exact.code, 0); assert.equal(exact.body.data.message.messageId, first.messageId);
     assert.equal(commands.length, before);
   } finally { view.exposeMessages = false; }
-  // The parameters are part of the ids, so another body under the same key never borrows the old command id.
-  const other = await send(idle, 'different body, key seen only by T3', ['--idempotency-key', 'bind-key-1', '--provider', 'codex', '--model', 'm1']);
-  assert.notEqual(other.commandId, first.commandId);
+  // The accepting CLI process has exited; the bounded view is no longer carrying the message.
+  // Check the stable digest without submitting new content under the same key.
+  const [, keyDigest, paramsPrefix] = first.messageId.split(':');
+  const record = JSON.parse(readFileSync(join(t3Home, '.dalan-keyed-sends', `${keyDigest}.json`), 'utf8'));
+  assert.match(record.params, /^[0-9a-f]{64}$/);
+  assert.equal(record.params.slice(0, 32), paramsPrefix);
+});
+
+test('an exact readback restores a missing historical key binding without another dispatch',async()=>{
+  const args=['--idempotency-key','legacy-binding-fixture'];
+  const first=await send(idle,'historical fixture message',args);
+  const [,keyDigest,paramsPrefix]=first.messageId.split(':');
+  const file=join(t3Home,'.dalan-keyed-sends',`${keyDigest}.json`);
+  rmSync(file); // Historical accepted sends had no saved binding.
+  view.exposeMessages=true;
+  try{
+    const before=commands.length;
+    const retry=await t3cli(['threads','send','--thread',idle,'--stdin',...args],'historical fixture message');
+    assert.equal(retry.code,0,JSON.stringify(retry.body));
+    assert.equal(retry.body.data.receipt.replayed,true);
+    assert.equal(commands.length,before);
+    assert.equal(JSON.parse(readFileSync(file,'utf8')).params.slice(0,32),paramsPrefix);
+    writeFileSync(file,''); // A legacy interrupted write is not proof of a different message.
+    const acceptedButUnreadable=await t3cli(['threads','send','--thread',idle,'--stdin',...args],'historical fixture message');
+    assert.equal(acceptedButUnreadable.body.data.receipt.replayed,true);
+    assert.equal(acceptedButUnreadable.body.data.receipt.binding_warning,'T3_IDEMPOTENCY_BINDING_UNREADABLE');
+    view.exposeMessages=false;
+    const unreadable=await t3cli(['threads','send','--thread',idle,'--stdin',...args],'historical fixture message');
+    assert.equal(unreadable.body.error.code,'T3_IDEMPOTENCY_BINDING_UNREADABLE');
+    assert.equal(commands.length,before);
+  }finally{view.exposeMessages=false;}
 });
 
 test('R-078: a --timeout beyond the documented bound, or too long to be a safe integer, is refused', async () => {

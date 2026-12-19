@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Per-claimant claim capacity: each subject counts only its own active claims; status keeps the global count.
 import assert from 'node:assert/strict';
+import { cpuSamples } from './lib/test-cpu-samples.mjs';
 import fs, { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -53,11 +54,11 @@ const oldIdleMinutes=(start,now,cap,claims,waits)=>{
 
   const claims=Array.from({length:20000},(_,i)=>[i*1000,i*1000+45000]);
   const waits=Array.from({length:400},(_,i)=>[i*50000,i*50000+10000]);
-  const started=performance.now();
-  countReserveIdleMinutes(0,24*60*MIN,8,claims,waits);
-  const elapsed=performance.now()-started;
-  assert.ok(elapsed<300,`20,000 intervals took ${elapsed.toFixed(1)} ms, expected under 300 ms`);
-  pass(`20,000 claim intervals sweep in ${elapsed.toFixed(1)} ms`);
+  const run=()=>countReserveIdleMinutes(0,24*60*MIN,8,claims,waits);
+  assert.equal(run(),oldIdleMinutes(0,24*60*MIN,8,claims,waits));
+  const [elapsed]=cpuSamples([run]);
+  assert.ok(elapsed<300,`20,000 intervals took ${elapsed.toFixed(1)} CPU ms, expected under 300 CPU ms`);
+  pass(`20,000 claim intervals sweep in ${elapsed.toFixed(1)} CPU ms`);
 }
 
 try {
@@ -135,10 +136,13 @@ try {
 
   {
     const file=join(dir,'named-cap.json');
-    for(const invalid of [null,[],{dot:0},{dot:11},{dot:1.5},{dot:'1'},{'Bad Worker':1}]) {
+    for(const invalid of [null,[],{dot:-1},{dot:11},{dot:1.5},{dot:'1'},{'Bad Worker':1}]) {
       writeFileSync(file,JSON.stringify({worker_max_claims:invalid}),{mode:0o600}); chmodSync(file,0o600);
       assert.throws(()=>loadRedeliveryLimits(file),/invalid worker_max_claims/);
     }
+    // Row fxl-f3-config-migrations-v2: explicit claim caps including zero stay enforced; a negative one is still refused.
+    writeFileSync(file,JSON.stringify({worker_max_claims:{dot:0}}),{mode:0o600}); chmodSync(file,0o600);
+    assert.deepEqual(loadRedeliveryLimits(file).workerMaxClaims,{dot:0});
     writeFileSync(file,JSON.stringify({worker_max_claims:{dot:1}}),{mode:0o600}); chmodSync(file,0o600);
     const workerMaxClaims=loadRedeliveryLimits(file).workerMaxClaims;
     assert.deepEqual(workerMaxClaims,{dot:1});
@@ -418,7 +422,7 @@ try {
       s.claim('claimed','fixture-worker');
       submit(s,'normal');
       s.db.exec('ALTER TABLE assignments DROP COLUMN reserve_hold; PRAGMA user_version=75');
-      s.db.close();
+      s.settlement.drain();s.db.close();
       s=new Store(file);
       assert.deepEqual(s.db.prepare('SELECT reserve_hold FROM assignments ORDER BY request_id').all().map(row=>row.reserve_hold),
         [0,0,1],'only queued waiting callers receive a migrated hold');

@@ -115,7 +115,7 @@ try {
   const submit=(execution,extra={})=>{
     const id=`req_${randomUUID()}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'report',execution_scope:'implementation',...extra};
     const store=new Store(dbPath);
-    try{store.submit(assignment,'thread','environment','auto-check-owner',false,null,'normal',null,assignment,null,null,execution);}finally{store.db.close();}
+    try{store.submit(assignment,'thread','environment','auto-check-owner',false,null,'normal',null,assignment,null,null,execution);}finally{store.settlement.drain();store.db.close();}
     return id;
   };
   const rows=(sql,...args)=>{const db=new Store(dbPath);try{return db.db.prepare(sql).all(...args);}finally{db.db.close();}};
@@ -247,7 +247,7 @@ try {
     const report=reportStore.get(refused).report;
     assert.equal(report.workspace_evidence.checks_skipped.length,1);
     const { buildResultText } = await import('../src/acp-bridge.mjs');
-    assert.match(buildResultText(reportStore.get(refused),'DONE',null),/check not run/i);
+    assert.match(buildResultText(reportStore.get(refused),'DONE',null),/^Tests: not run \(host_execution_not_used\)\.$/m);
   } finally { reportStore.db.close(); }
   console.log('PASS a refused check is counted once and remains in the build result');
 
@@ -428,12 +428,52 @@ try {
   assert.equal(turned.deferred,true,JSON.stringify(turned));
   assert.equal(turned.reason,'sealed_patch_is_completed');
   assert.equal(rows('SELECT 1 FROM reports WHERE request_id=?',sp).length,0);
-  assert.equal(rows("SELECT 1 FROM artifacts WHERE request_id=? AND kind='patch'",sp).length,0,'the turned-back finish keeps no patch artifact');
+  // A tested patch is retained as one exact sealed artifact for recovery (row r091-g11-failed-with-good-patch); the turned-back
+  // finish still stores no report, leaves the job claimed and names no result artifact.
+  const retainedPatches=rows("SELECT id,sealed,size,sha256 FROM artifacts WHERE request_id=? AND kind='patch'",sp);
+  assert.equal(retainedPatches.length,1,'the turned-back finish retains exactly the one checked patch: '+JSON.stringify(retainedPatches));
+  assert.equal(retainedPatches[0].sealed,1);
+  assert.equal(retainedPatches[0].sha256,rows("SELECT diff_sha256 FROM check_jobs WHERE request_id=? AND status='completed'",sp)[0]?.diff_sha256,'the retained patch is byte-identical to the diff the check observed');
+  assert.equal(rows("SELECT status FROM assignments WHERE request_id=?",sp)[0]?.status,'claimed','the turned-back finish leaves the job claimed');
   await call('finish',{request_id:sp,claim_id:spClaim,outcome:'completed',summary:'Patch sealed; typecheck not run',result:'Patch sealed.\nNot run: typecheck.'});
   const spReport=rows('SELECT outcome,workspace_evidence FROM reports WHERE request_id=?',sp)[0];
   assert.equal(spReport.outcome,'completed');
-  assert(JSON.parse(spReport.workspace_evidence).patch_artifact?.size>0,'the completed report keeps the sealed patch');
+  const stored=JSON.parse(spReport.workspace_evidence).patch_artifact;
+  assert(stored?.size>0,'the completed report keeps the sealed patch');
+  assert.equal(stored.sha256,retainedPatches[0].sha256,'the stored patch is byte-identical to the one the check observed');
   console.log('PASS a sealed patch finished blocked for a caveat is turned back once and then stored as completed');
+
+  // Owner selection and the real check receipt, not a worker's narrative, are
+  // what the requester gets for passing and failing changed-test fixtures.
+  fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{
+    default:{argv:['/runtime/node','-e','throw Error("unexpected default check")'],host_budget:budget,timeout_ms:15000,output_bytes:8192},
+    tests:{argv:['/runtime/node','--test','{test_files}'],test_path_globs:['test/*.test.mjs'],host_budget:budget,timeout_ms:15000,output_bytes:8192}
+  }}}),{mode:0o600});
+  allow(['default','tests']);
+  for(const pass of [true,false]) {
+    const changed=submit('host'), claim_id=await claimJob(changed), filename='test/changed.test.mjs';
+    const testPatch=`diff --git a/${filename} b/${filename}\nnew file mode 100644\n--- /dev/null\n+++ b/${filename}\n@@ -0,0 +1,2 @@\n+import test from 'node:test';\n+test('selected changed test',()=>{${pass?'':'throw Error("intentionally red fixture")'}});\n`;
+    await call('apply_patch',{request_id:changed,claim_id,patch:testPatch});
+    const report='The usable implementation is returned unchanged.';
+    await call('finish',{request_id:changed,claim_id,outcome:'completed',summary:'Implementation ready',result:report});
+    const waited=await waitForResult(changed);
+    assert.equal(waited.report_result,report);
+    assert.deepEqual(events(changed).map(e=>e.type),['check_started',pass?'check_passed':'check_failed'],JSON.stringify(events(changed)));
+    assert.match(events(changed).at(-1).reason,/check_id=tests/);
+    const check=ownerReport(changed).workspace_evidence.checks.at(-1);
+    assert.deepEqual(check.evidence.test_paths,[filename]);
+    assert.equal(check.evidence.input_phase,'check');
+    assert.match(check.evidence.host_budget.dependencies.lock_sha256,/^[a-f0-9]{64}$/);
+    assert.match(waited.test_summary,pass?/^Tests: .*1 passed, 0 failed/:/^Tests: .*0 passed, 1 failed/);
+    assert.match(waited.test_summary,/prepared from the base lockfile/);
+    assert.ok(waited.test_summary.includes(check.output_artifact_id));
+    assert.equal(waited.test_summary.includes('\n'),false);
+  }
+  // No allowed test request is not a blocked outcome and still returns the implementation.
+  const unrun=await waitForResult(f);
+  assert.equal(unrun.report_result,'done');
+  assert.equal(ownerReport(f).outcome,'completed');
+  assert.equal(unrun.test_summary,'Tests: not run (host_execution_not_used).');
 
   // 15. A blocked report with a change also gets its tests run, and the check chosen is the test-file check that matches the change.
   fs.writeFileSync(path.join(config,'checks.json'),JSON.stringify({'example-owner/fixture':{checks:{

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { formatGetSummary, formatGetEndNote } from './get-summary.mjs';
 import { applyPatch } from './patch-apply.mjs';
+import { workerPushGuidance } from './implementation-patch-guidance.mjs';
 
 const display = { id: 'fixture-job', cli: 'dalan', decideWords: 'accepted' };
 const job = artifact => ({ status: 'finished', artifacts: [], report: {
@@ -37,4 +38,12 @@ test('a zero-byte snapshot is not promoted as a partial patch or an acceptance',
   const record = job({ artifact_id: 'art_empty', size: 0 });
   assert.doesNotMatch(formatGetSummary(record, display), /Partial patch:|decide .* accepted/);
   assert.equal(formatGetEndNote(record, display), null);
+});
+
+test('draft guidance requires proof against the named branch and keeps the branch-only fallback', () => {
+  const named = workerPushGuidance('worker/fixture/example', 'release/next');
+  assert.match(named,/only if the pinned base commit is an ancestor of the current tip of the branch release\/next \(check with git merge-base --is-ancestor\), open a draft pull request against that branch\./);
+  assert.match(named,/If that ancestry cannot be confirmed, open no pull request, push the branch alone and say so in the report/);
+  assert.doesNotMatch(named,/against the repository's default branch/);
+  assert.match(workerPushGuidance('worker/fixture/example'),/only if the pinned base commit is an ancestor of the current tip of the repository's default branch/);
 });

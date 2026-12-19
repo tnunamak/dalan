@@ -112,7 +112,7 @@ test('upgrade: legacy bridge_state receipts backfill by stable key, once, with n
   assert.equal(state('old-logged'),'uncertain','a log-only alert is never assumed sent');
   assert.equal(state('old-unconfirmed'),'uncertain');
   assert.equal(state('old-nothread'),'rejected_before_accept');
-  optIn(h,'thread-a');
+  bindOwnerAttention(h.db,h.effects,'thread-a');
   const a=h.attention('thread-a');
   for(const id of ['old-accepted','old-written','old-logged','old-unconfirmed','old-nothread']) await a.alert('Notice','x',id);
   assert.deepEqual(h.sent.map(x=>x.message),['Notice\nx'],'only the one definite non-send is tried again; accepted and unconfirmed legacy alerts are not');

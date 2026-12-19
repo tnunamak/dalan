@@ -1,3 +1,4 @@
+import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { secretContentRule } from './redaction.mjs';
 import { acceptabilityOf, withAcceptability } from './refusal-acceptability.mjs';
 
@@ -8,6 +9,7 @@ const facts = new Map(Object.entries({
   missing_scope:['admission','The job needs an explicit repository scope.','Add the permitted repository-relative files or directories to scope_paths.'],
   missing_inputs:['admission','Repository scope has no pinned input.','Add the permitted repository and exact base revision, or remove the repository scope.'],
   pinned_source_unavailable:['admission','The exact pinned revision is unavailable to this worker.','No job was created. Pin a base_sha that exists in the repository and is available to the approved worker. Do not substitute another revision.'],
+  invalid_acceptance_checks:['admission','required_acceptance_checks must be a list of named owner check IDs.','Remove required_acceptance_checks or use only check IDs listed in the repository owner\'s verification_plan.acceptance_checks; omit the field if you have no authorized IDs. Put free-text acceptance wishes in the brief.'],
   invalid_field:['admission','An assignment field has the wrong type.','Use the documented field type and revalidate the assignment.'],
   invalid_schema:['admission','The submission has invalid fields.','Correct the assignment fields and validate the same intended work before offering it again.'],
   invalid_path:['admission','A scope path is not repository-relative.','Use explicit repository-relative file or directory paths.'],
@@ -75,6 +77,7 @@ const facts = new Map(Object.entries({
   bounded_archive_read_scope_unknown:['runner','The archive read is not under a live claim on a job that has that archive input.','Read only an archive input your claimed job names, by its alias.'],
   input_scope_revoked:['activation','A job input was revoked or granted again as a new generation after the job was admitted, so the job will not start with it. Its original deadline still ends it.','Send a new job that names the input\'s current generation; this job is not rebound or substituted.'],
   input_bytes_unavailable:['activation','A job input\'s admitted bytes are gone or changed, so the job will not start with them. Its original deadline still ends it.','Prepare the input as a new sealed artifact and send a new job that names it.'],
+  successor_settlement_capacity_full:['admission','The linked job did not get a settlement reservation. The prior job and receipt are unchanged.','Wait for settlement room, then retry with current owner authority for the linked job.'],
   settlement_capacity_full:['admission','The bridge already holds as many open jobs as it can promise to settle.','Wait for open jobs to end, or ask the bridge operator to raise settlement_capacity in limits.json.'],
   settlement_service_unverified:['activation','The bridge cannot show that it is ending overdue jobs on time.','Wait for the bridge to recover, or ask the operator to read `dalan status` and the bridge log for settlement_drain_error.'],
   settlement_fault:['activation','This job is held for repair after the bridge could not end it cleanly.','Read the job with `dalan get ID`; the operator repairs it. Other jobs are not affected.'],
@@ -191,7 +194,29 @@ const isPinnedInputRefusal=error=>error?.message===pinnedInputRefusal||
 // The refusal's class comes from its cause when the bridge named one; an unconfirmed send is unknown whatever its cause.
 const classOf=fields=>['owner_result_unconfirmed','owner_response_unavailable'].includes(fields.code)?fields.code:(fields.cause_code??fields.code);
 export const requesterErrorFields=(error,options)=>{const fields=requesterErrorFieldsUnclassed(error,options);return withAcceptability(fields,classOf(fields));};
+export function safeAcceptanceCheckDetail(value) {
+  const index=Number.isSafeInteger(value?.index)&&value.index>=0&&value.index<=65535?value.index:null;
+  const ids=value?.allowed_ids;
+  const safeId=id=>typeof id==='string'&&/^[A-Za-z0-9_.\/-]{1,128}$/.test(id)&&
+    !['__proto__','constructor','prototype'].includes(id)&&!secretContentRule(id);
+  const allowed_ids=Array.isArray(ids)&&ids.length<=16&&Array.from(ids).every(safeId)&&new Set(ids).size===ids.length?[...ids]:null;
+  return {index,allowed_ids};
+}
+export function definiteAcceptanceCheckError(error) {
+  if(error?.kind!=='http'||![400,422].includes(error.http_status)||error.request_certainty!=='declined') return null;
+  const reason=Array.isArray(error.reasons)?error.reasons.find(r=>r?.code==='invalid_acceptance_checks'):undefined;
+  if(!reason&&error.code!=='invalid_acceptance_checks') return null;
+  const detail=safeAcceptanceCheckDetail(reason?.acceptance_check??error.acceptance_check);
+  const field=detail.index===null?'required_acceptance_checks':`required_acceptance_checks[${detail.index}]`;
+  const item=adviceFor('invalid_acceptance_checks');
+  // The bridge's own verdict is kept when it is one Dalan knows; a missing or unknown verdict is never replaced by a guess.
+  const verdict=[error.verdict,reason?.verdict].find(value=>verdicts.has(value));
+  return {code:item.code,cause_code:item.code,...(verdict?{verdict}:{}),field,request_certainty:'declined',acceptance_check:detail,
+    error:`${field} must contain named owner check IDs, not commands or free text.`,requester_advice:[item]};
+}
 function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
+  const acceptanceCheck=definiteAcceptanceCheckError(error);
+  if(acceptanceCheck) return acceptanceCheck;
   if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code)) {
     const item=adviceFor(error.code);
     return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
@@ -200,6 +225,17 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
 
   if(['unknown_request','owner_unattributable'].includes(error?.code)&&typeof error?.message==='string') {
     return {code:error.code,cause_code:error.code,request_certainty:'not_sent',error:error.message.slice(0,400)};
+  }
+  if(error?.kind==='transport'&&error.request_certainty==='not_sent') {
+    return requesterTransportFields({action,mutation:mutationSent},{mayHaveReachedBridge:false});
+  }
+  if(error?.kind==='http'&&error.http_status===503&&error.code==='bridge_quiescing'&&error.request_certainty==='declined') {
+    return {code:error.code,cause_code:error.code,request_certainty:'declined',
+      error:'The bridge declined this request while preparing to restart. Retry once it reopens.'};
+  }
+  if(error?.kind==='http'&&error.http_status===503&&error.code==='recovery_point_unverified'&&error.request_certainty==='declined') {
+    return {code:error.code,cause_code:error.code,request_certainty:'declined',
+      error:'New work is on hold until a backup is verified. Run `dalan backup` for this service home; Dalan will check it again.'};
   }
   const advice=adviceFromVerdict(error);
   const access=error?.owner_access_unavailable===true||
@@ -219,6 +255,17 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     return {code:'owner_request_refused',cause_code:item.code,verdict:'clarify',field:'inputs',
       request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }
+  // The bridge has one fixed public reason for malformed check IDs. Keep its
+  // code and exact wording without echoing arbitrary text from a backend.
+  // The error action labels the refusal; it does not establish certainty.
+  if((action==='submit'||error?.action==='submit')&&error?.kind==='http'&&[400,422].includes(error.http_status)&&
+      error.request_certainty==='declined'&&(advice.some(item=>item.code==='invalid_acceptance_checks')||
+      [error.code,error.cause_code].includes('invalid_acceptance_checks'))) {
+    const item=adviceFor('invalid_acceptance_checks');
+    return {code:item.code,cause_code:item.code,...(verdicts.has(error.verdict)?{verdict:error.verdict}:{}),
+      field:'required_acceptance_checks',
+      request_certainty:'declined',error:item.cause,requester_advice:[item]};
+  }
   if(advice.length) {
     const definite=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty!=='unconfirmed';
     const uncertain=mutationSent&&!definite;
@@ -232,15 +279,26 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
   // not uncertain, even when it names no reason this requester knows.
   const declined=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty==='declined';
   if(declined) {
+    if(error.code===SUCCESSOR_CAPACITY_FULL) {
+      const item=adviceFor(error.code), successor_refusal=safeSuccessorCapacityRefusal(error.successor_refusal);
+      if(successor_refusal)return {code:error.code,cause_code:error.code,request_certainty:'declined',
+        error:item.cause,requester_advice:[item],successor_refusal};
+    }
     // Some native HTTP refusals keep a typed admission code but carry no reasons array.
     // Only trust an existing closed admission code; never mirror the raw backend detail.
     const typed=[error.cause_code,error.code].map(adviceFor).find(item=>item?.stage==='admission');
     if(typed) {
       const item=hasPathDetail(typed.code)?scopedAdvice(typed.code):typed;
-      return {code:'owner_request_refused',cause_code:item.code,request_certainty:'declined',
+      const knownFields=new Set([...pathFields,'assignment','checks','publication','base_ref','return_mode','worker_push','valid_until','required_acceptance_checks']);
+      return {code:'owner_request_refused',cause_code:item.code,
+        ...(verdicts.has(error.verdict)?{verdict:error.verdict}:{}),
+        ...(knownFields.has(error.field)?{field:error.field}:{}),
+        request_certainty:'declined',
         error:item.cause,requester_advice:[item]};
     }
-    const item=adviceFor('owner_request_refused');
+    const generic=adviceFor('owner_request_refused');
+    const item=action==='submit'?{...generic,cause:'The bridge declined this offer without a supported reason.',
+      fix:'No job was created. Check the offer against the tool schema or ask the bridge operator for the refusal detail.'}:generic;
     return {code:item.code,cause_code:item.code,request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }
   const code=mutationSent||error?.kind!=='http'?'owner_result_unconfirmed':'owner_request_refused';

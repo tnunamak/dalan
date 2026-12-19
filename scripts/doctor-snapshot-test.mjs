@@ -10,7 +10,9 @@ import { adminSocketPath } from '../src/admin-socket.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { buildDoctorLayers, formatDoctorLayers } from '../src/doctor-layers.mjs';
-import { schemaRefusalFix } from '../src/db-backup.mjs';
+import { listCopies, schemaRefusalFix } from '../src/db-backup.mjs';
+import { sealFile, snapshotKey } from '../src/upgrade-snapshot.mjs';
+import { randomBytes } from 'node:crypto';
 import { historyState, homeIdOf, writeWitness } from '../src/restore-witness.mjs';
 
 const cli=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
@@ -34,24 +36,26 @@ function fixture(t) {
   fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{fixture:{repos:[]}}}),{mode:0o600});
   const db=path.join(data,'bridge.db'), opened=path.join(home,'opened');
   fs.writeFileSync(db,'not a database; fixture probe',{mode:0o600});
-  return {home,config,data,db,opened,env:{HOME:home,DALAN_HOME:home,DOCTOR_DB_OPENED:opened,DALAN_MIN_FREE_BYTES:'1'}};
+  // A healthy fixture snapshot answers at once; a generous doctor budget keeps a loaded runner from reading it as a hang.
+  return {home,config,data,db,opened,env:{HOME:home,DALAN_HOME:home,DOCTOR_DB_OPENED:opened,DALAN_MIN_FREE_BYTES:'1',DALAN_DOCTOR_SNAPSHOT_TIMEOUT_MS:'30000'}};
 }
 const getLayer=(out,name)=>out.layers.find(row=>row.name===name);
 function runAsync(env,argv=args) {
   return new Promise((resolve,reject)=>{
     const child=spawn(process.execPath,argv,{env,stdio:['ignore','pipe','pipe']});
     let stdout='',stderr='';
-    const deadline=setTimeout(()=>child.kill('SIGKILL'),5000);
+    // Only a guard against a hung doctor: node startup, the CLI's imports and the snapshot budget all have to fit in it.
+    const deadline=setTimeout(()=>child.kill('SIGKILL'),60000);
     child.stdout.setEncoding('utf8').on('data',part=>stdout+=part);
     child.stderr.setEncoding('utf8').on('data',part=>stderr+=part);
     child.once('error',error=>{clearTimeout(deadline);reject(error);});
-    child.once('close',code=>{clearTimeout(deadline);resolve({code,stdout,stderr});});
+    child.once('close',(code,signal)=>{clearTimeout(deadline);if(signal)reject(new Error(`doctor was killed by ${signal}: ${stderr}`));else resolve({code,stdout,stderr});});
   });
 }
 
-test('plain doctor offline reports unknown service facts without opening Store',t=>{
+test('DoctorWritesStore: plain doctor offline reports unknown service facts without opening or creating Store',t=>{
   const f=fixture(t);
-  const out=spawnSync(process.execPath,args,{env:f.env,encoding:'utf8',timeout:5000});
+  const out=spawnSync(process.execPath,args,{env:f.env,encoding:'utf8',timeout:60000});
   assert.equal(out.status,0,out.stderr);
   assert.equal(fs.existsSync(f.opened),false,'neither a working nor failed SQLite open is allowed');
   assert.equal(fs.readFileSync(f.db,'utf8'),'not a database; fixture probe');
@@ -62,6 +66,11 @@ test('plain doctor offline reports unknown service facts without opening Store',
   assert.equal(report.first_blocking,'home_platform_service');
   assert.equal(getLayer(report,'home_platform_service').facts.port_bound,null);
   assert.equal(getLayer(report,'w2_readiness').status,'unknown');
+  fs.rmSync(f.db);
+  const empty=spawnSync(process.execPath,args,{env:f.env,encoding:'utf8',timeout:5000});
+  assert.equal(empty.status,0,empty.stderr);
+  assert.equal(fs.existsSync(f.opened),false,'no SQLite open even when there is no Store');
+  assert.equal(fs.existsSync(f.db),false,'doctor did not initialize a Store');
 });
 
 test('plain doctor reads a bounded operator snapshot; rejects stale versioned state',async t=>{
@@ -82,7 +91,7 @@ test('plain doctor reads a bounded operator snapshot; rejects stale versioned st
   try {
     const live=await runAsync(f.env);
     assert.equal(live.code,0,live.stderr);
-    assert.deepEqual(received,[['GET','/doctor/snapshot',operator],['GET','/service-check',operator]],'two read-only GETs: the snapshot, then the schema from the service check');
+    assert.deepEqual(received,[['GET','/doctor/snapshot',operator]],'plain doctor reads only the authenticated snapshot');
     const report=JSON.parse(live.stdout);
     assert.equal(report.snapshot_schema_version,1);
     assert.equal(getLayer(report,'home_platform_service').status,'observed');
@@ -105,11 +114,11 @@ test('plain doctor reads a bounded operator snapshot; rejects stale versioned st
 
 test('doctor states that the T3 stop fence is check-then-send and automatic T3 continuation stays held',t=>{
   const f=fixture(t);
-  const plain=spawnSync(process.execPath,['--import',tripwire,cli,'doctor'],{env:f.env,encoding:'utf8',timeout:5000});
+  const plain=spawnSync(process.execPath,['--import',tripwire,cli,'doctor'],{env:f.env,encoding:'utf8',timeout:60000});
   assert.equal(plain.status,0,plain.stderr);
   const line='T3 stop fence: a check, then a send, not atomic; a stopped then resumed T3 parent can look eligible, so automatic T3 continuation stays held.';
   assert.equal(plain.stdout.split('\n').filter(row=>row===line).length,1);
-  const json=JSON.parse(spawnSync(process.execPath,args,{env:f.env,encoding:'utf8',timeout:5000}).stdout);
+  const json=JSON.parse(spawnSync(process.execPath,args,{env:f.env,encoding:'utf8',timeout:60000}).stdout);
   assert.equal(json.t3.stop_fence,line);
 });
 
@@ -182,14 +191,16 @@ test('P2-4: a refusal during an update or restart is named, not snapshot_unavail
 
 test('a running service that does not answer in time is named snapshot_timed_out, and doctor does not tell the owner to update',async t=>{
   await withSnapshot(t,()=>({hang:true}),async f=>{
-    const report=JSON.parse((await runAsync(f.env)).stdout);
+    // A short snapshot budget makes the hang case quick; the 60 s guard in runAsync never decides it.
+    const env={...f.env,DALAN_DOCTOR_SNAPSHOT_TIMEOUT_MS:'200'};
+    const report=JSON.parse((await runAsync(env)).stdout);
     const found=report.layers.flatMap(l=>l.findings??[]).find(x=>x.id==='snapshot_unavailable');
     assert.equal(found?.reason,'snapshot_timed_out');
     assert.doesNotMatch(found.remedy,/service update/,'a busy service is not an older release');
     assert.match(found.remedy,/did not answer in time/);
     assert.equal(report.owner_attention.reason,'snapshot_timed_out');
     assert.equal(getLayer(report,'w2_readiness').facts.reason,'snapshot_timed_out');
-    assert.match((await runAsync(f.env,plainArgs)).stdout,/the service did not answer in time/);
+    assert.match((await runAsync(env,plainArgs)).stdout,/the service did not answer in time/);
   });
   // An older release that has no snapshot route still gets the update remedy.
   await withSnapshot(t,()=>({status:404,body:{error:'not found'}}),async f=>{
@@ -236,7 +247,7 @@ test('server: /doctor/snapshot needs the operator key, returns only allowlisted 
   const ok=await admin('/doctor/snapshot','doctor-srv-operator');
   assert.equal(ok.status,200,ok.text);
   const body=JSON.parse(ok.text);
-  assert.deepEqual(Object.keys(body).sort(),['captured_at_ms','clock','expired_grants','owner_attention','port_bound','resource_origin','schema_version','update_restore_marker','update_restore_marker_mode_ok','workers']);
+  assert.deepEqual(Object.keys(body).sort(),['captured_at_ms','clock','expired_grants','owner_attention','port_bound','resource_origin','schema_version','serving_release','serving_schema','setup_readiness','update_restore_marker','update_restore_marker_mode_ok','workers']);
   assert.deepEqual(Object.keys(body.clock).sort(),['reason','status']);
   assert.ok(['verified','draining','unverified'].includes(body.clock.status),'M-070: the snapshot carries the bridge clock state');
   assert.deepEqual(body.expired_grants,[],'M-070: no connection, so no expired grant');
@@ -280,7 +291,7 @@ function assertActionable(report,label) {
 
 test('findings: stale plan, home drift, silent worker, clock and token expiry carry an actor and a remedy',async t=>{
   const offline=fixture(t);
-  const off=JSON.parse(spawnSync(process.execPath,args,{env:offline.env,encoding:'utf8',timeout:5000}).stdout);
+  const off=JSON.parse(spawnSync(process.execPath,args,{env:offline.env,encoding:'utf8',timeout:60000}).stdout);
   assertActionable(off,'offline');
   for(const [label,extra,id,reason] of [
     ['stale plan',{install_plan_sha256:'not-the-plan-digest'},'stale_plan','installer-plan-binding-mismatch'],
@@ -366,15 +377,15 @@ test('W6b-33: store_unsupported names unsupported storage and a newer schema; un
   const none=rows({});
   assert.deepEqual(none.map(r=>[r.status,r.reason,r.actor]),[['unknown','store_not_observed','owner']]);
   assert.ok(none[0].remedy);
-  // End to end: the CLI reads the schema from /service-check and never opens the database.
-  await withSnapshot(t,req=>({body:req.url==='/service-check'?{schema_version:99999}:goodSnapshot()}),async f=>{
+  // End to end: the CLI reads the serving schema from the authenticated snapshot and never opens the database.
+  await withSnapshot(t,()=>({body:goodSnapshot({serving_schema:99999})}),async f=>{
     const out=await runAsync(f.env);
     assert.equal(out.code,0,out.stderr);
     const row=JSON.parse(out.stdout).layers[0].findings.find(entry=>entry.id==='store_unsupported');
     assert.deepEqual([row.status,row.reason],['blocked','schema_newer_than_release']);
     assert.equal(fs.existsSync(f.opened),false,'doctor must never open a SQLite file');
   });
-  await withSnapshot(t,req=>req.url==='/service-check'?{status:500,body:{error:'x'}}:{body:goodSnapshot()},async f=>{
+  await withSnapshot(t,()=>({body:goodSnapshot()}),async f=>{
     const row=JSON.parse((await runAsync(f.env)).stdout).layers[0].findings.find(entry=>entry.id==='store_unsupported');
     assert.equal(row.status==='ok',false);
     assert.equal(fs.existsSync(f.opened),false);
@@ -426,7 +437,9 @@ test('M-070/M-096/M-252/M-327: clock, expired grants, a wrong-mode restore marke
   const text=formatDoctorLayers(run({clock:{status:'unverified',reason:'x'},expired_grants:['fixture']},{homeStorage:{fstype:'unknown',sync_markers:[],supported:'unknown'}}));
   for(const remedy of [clock.remedy,tokens[0].remedy]) assert.ok(text.includes(`    fix (owner): ${remedy}`),`missing fix line for ${remedy}`);
   assert.ok(text.some(line=>/^ {4}fix \(owner\): .*(Linux|by hand)/.test(line)),'an unknown finding also prints its fix');
-  assert.equal(formatDoctorLayers(healthy).some(line=>line.includes('fix (')),false,'ok findings print no fix');
+  assert.deepEqual(formatDoctorLayers(healthy).filter(line=>line.includes('fix (')),
+    healthy.layers.flatMap(layer=>layer.findings).filter(f=>f.status!=='ok'&&f.remedy).map(f=>`    fix (${f.actor}): ${f.remedy}`),
+    'only independently missing or blocked facts get a fix');
 });
 
 // M-290: the newer-schema refusal must not recommend an in-place restore the witness check would refuse.
@@ -469,4 +482,25 @@ test('schema refusal fix reads the issuer key from the home config folder',t=>{
   const fix=schemaRefusalFix(live,1);
   assert.match(fix,/^Fix: stop the service, then run `dalan restore .*bridge\.db\.backup-20260101T000000Z\.bak`/);
   assert.doesNotMatch(fix,/no copy this Dalan can open/);
+});
+
+// Sealed copy whose header records no schema must not be silently excluded from restore advice:
+// it is listed with the gap named, and the advice opens it to learn the schema inside.
+test('schema refusal fix considers a sealed copy with no recorded schema',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'d-schema-sealed-'));
+  const witness=path.join(dir,'witness');
+  const prior=process.env.DALAN_WITNESS_DIR; process.env.DALAN_WITNESS_DIR=witness;
+  t.after(()=>{ if(prior===undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR=prior; fs.rmSync(dir,{recursive:true,force:true}); });
+  const make=(file,schema)=>{ const db=new DatabaseSync(file);
+    db.exec(`CREATE TABLE assignments (request_id TEXT, payload_hash TEXT, created_at TEXT, cancelled_at TEXT); PRAGMA user_version=${schema};`);
+    db.prepare('INSERT INTO assignments VALUES (?,?,?,NULL)').run('a','h','2026-01-01T00:00:00Z'); db.close(); };
+  const live=path.join(dir,'bridge.db'), plain=path.join(dir,'plain.db'), copy=path.join(dir,'bridge.db.backup-20260101T000000Z.bak');
+  make(plain,1); make(live,2);
+  const key=randomBytes(32), secrets=`${live}.secrets`;
+  fs.mkdirSync(secrets,{mode:0o700}); fs.writeFileSync(path.join(secrets,'storage.key'),key,{mode:0o600});
+  sealFile(plain,copy,snapshotKey(key),{kind:'backup'}); // no schema, no history_digest in header
+  const listed=listCopies(live,1).find(e=>e.path===copy);
+  assert.equal(listed.schema,null); assert.match(listed.problem,/does not record its schema/);
+  writeWitness(witness,homeIdOf(live),{kind:'backup',state:historyState(plain),issuer:null,copy:path.basename(copy)});
+  assert.match(schemaRefusalFix(live,1),/dalan restore .*bridge\.db\.backup-20260101T000000Z\.bak.*\(schema 1\)/);
 });

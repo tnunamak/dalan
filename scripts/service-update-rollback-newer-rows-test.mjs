@@ -19,7 +19,8 @@ function openDb(file) { return new DatabaseSync(file); }
 function seedDb(file) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = openDb(file);
-  db.exec(`CREATE TABLE assignments(request_id TEXT PRIMARY KEY, payload_hash TEXT, created_at TEXT, cancelled_at TEXT);
+  db.exec(`PRAGMA user_version=1;
+    CREATE TABLE assignments(request_id TEXT PRIMARY KEY, payload_hash TEXT, created_at TEXT, cancelled_at TEXT);
     CREATE TABLE claims(claim_id TEXT PRIMARY KEY, request_id TEXT);
     CREATE TABLE reports(receipt_id TEXT PRIMARY KEY, request_id TEXT, outcome TEXT);
     INSERT INTO assignments VALUES('job-1','h1','2026-12-14T00:00:00Z',NULL);
@@ -55,11 +56,11 @@ function fixture(onCandidateRestart, { onRollbackStop, candidateDown = false, re
       const version = JSON.parse(fs.readFileSync(path.join(selected, 'package.json'), 'utf8')).version;
       const expected = JSON.parse(fs.readFileSync(path.join(rcpt?.repo ?? path.join(h, 'current'), 'package.json'), 'utf8')).version;
       if (version !== expected) throw new Error('service self-check version does not match selected package');
-      return { version, catalogs, enable_workspace: false };
+      return { version, catalogs, enable_workspace: false, schema_version: 1 };
     },
     probeCandidate: async (_h, _r, repo) => ({ version: JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version, catalogs }),
-    // This fixture's candidate is a bare package with no Store; the rollback guard, not the migration rehearsal, is under test.
-    rehearseMigration: rehearseMigration ?? (async () => null),
+    // Explicit exact same-schema rehearsal; no migration custody is inferred from a missing report.
+    rehearseMigration: rehearseMigration ?? (async () => ({ok:true,schema_from:1,schema_to:1,migration_ms:1})),
     controlService: async (_r, action) => { actions.push(action); if (action === 'stop' && ++stops === 2) onRollbackStop?.(dbFile); if (action === 'restart' && ++restarts === 1) { onCandidateRestart?.(dbFile); throw new Error('candidate restart failed'); } },
     healthTimeoutMs: 200,
   };
@@ -193,7 +194,7 @@ test('recovery at service start takes the same decision as the live rollback', a
   const f = fixture();
   // Interrupt after the switch: snapshot taken, new service already wrote a job, journal says switched.
   const snapshot = path.join(f.home, 'update-backup', 'snapshot');
-  fs.mkdirSync(snapshot, { recursive: true });
+  fs.mkdirSync(snapshot, { recursive: true }); fs.chmodSync(path.dirname(snapshot), 0o700); // the updater's own folder is private
   fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
   fs.cpSync(path.join(f.home, '.local'), path.join(snapshot, '.local'), { recursive: true });
   fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': true })));
@@ -268,7 +269,7 @@ test('after a refused rollback the install record names the release that is sele
 test('recovery at service start moves the install record to the selected release too', async () => {
   const f = fixture();
   const snapshot = path.join(f.home, 'update-backup', 'snapshot');
-  fs.mkdirSync(snapshot, { recursive: true });
+  fs.mkdirSync(snapshot, { recursive: true }); fs.chmodSync(path.dirname(snapshot), 0o700); // the updater's own folder is private
   fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
   fs.cpSync(path.join(f.home, '.local'), path.join(snapshot, '.local'), { recursive: true });
   fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': true })));
@@ -310,7 +311,7 @@ const rehearsalSeam = (rewrite, { afterCopy } = {}) => async ({ home }) => {
   if (rewrite) { const db = openDb(copy); try { rewrite(db); } finally { db.close(); } }
   const migrated = migrationEffect(before, historyState(copy, { shape: before.fact_shape }));
   afterCopy?.(live);
-  return { schema_from: 0, schema_to: 1, ok: true, migration_ms: 1, migrated };
+  return { schema_from: 1, schema_to: 1, ok: true, migration_ms: 1, migrated };
 };
 const execOn = sql => file => { const db = openDb(file); try { db.exec(sql); } finally { db.close(); } };
 
@@ -348,10 +349,32 @@ test('a row the old service committed after the rehearsal copy and before it sto
   try { assert.equal(db.prepare("SELECT COUNT(*) AS n FROM owner_decisions WHERE decision_id='decision-drain'").get().n, 1, 'the row the saved copy holds is back'); } finally { db.close(); }
 });
 
-test('with no rehearsal report the version-1 decision stands and never blocks a rollback (M-506)', async () => {
-  const f = fixture(execOn("INSERT INTO owner_decisions VALUES('decision-2','relationship-2','granted')"));
+// A rehearsal that succeeded but could not report the candidate's effect leaves only the version-1 history digest, which does not
+// cover owner decisions. A grant revoked during the health window must still refuse the rollback rather than be undone by it.
+test('an owner decision committed after the snapshot refuses the rollback when the rehearsal reported no effect', async () => {
+  const f = fixture(execOn("UPDATE owner_decisions SET decision='revoked' WHERE decision_id='decision-1'"),
+    { rehearseMigration: async () => ({ schema_from: 1, schema_to: 1, ok: true, migration_ms: 1 }) });
+  await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_past_new_commit: the update could not be undone/);
+  assert.equal(outcomeOf(f.home), 'rollback_past_new_commit');
+  const db = openDb(f.dbFile);
+  try { assert.equal(db.prepare("SELECT decision FROM owner_decisions WHERE decision_id='decision-1'").get().decision, 'revoked', 'the revocation is kept'); } finally { db.close(); }
+  assertForwardRepair(f);
+});
+
+test('with no reported effect and no new owner facts, the rollback still happens', async () => {
+  const f = fixture(undefined, { rehearseMigration: async () => ({ schema_from: 1, schema_to: 1, ok: true, migration_ms: 1 }) });
   await assert.rejects(updateService({ home: f.home }, f.seams), /candidate restart failed/);
   assert.equal(outcomeOf(f.home), 'rolled_back');
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
+});
+
+test('a managed store without exact rehearsal evidence refuses before stopping or switching', async () => {
+  const f = fixture(undefined,{rehearseMigration:async()=>null});
+  const before=rows(f.dbFile);
+  await assert.rejects(updateService({ home: f.home }, f.seams), {code:'upgrade_inputs_unverified'});
+  assert.deepEqual(f.actions,[]);
+  assert.deepEqual(rows(f.dbFile),before);
+  assert.equal(fs.realpathSync(path.join(f.home,'current')),f.repo);
 });
 
 // A saved copy taken from a service that was killed holds a live bridge.db-wal and -shm. Reading its history opens the database, which rewrites
@@ -360,7 +383,7 @@ test('with no rehearsal report the version-1 decision stands and never blocks a 
 test('a saved copy with a live -wal and -shm is rolled back, and reading it leaves the sealed snapshot untouched', () => {
   const f = fixture();
   const snapshot = path.join(f.home, 'update-backup', 'snapshot');
-  fs.mkdirSync(snapshot, { recursive: true });
+  fs.mkdirSync(snapshot, { recursive: true }); fs.chmodSync(path.dirname(snapshot), 0o700); // the updater's own folder is private
   fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
   fs.cpSync(path.join(f.home, '.local'), path.join(snapshot, '.local'), { recursive: true });
   const savedDb = path.join(snapshot, '.local', 'share', 'dalan', 'bridge.db');

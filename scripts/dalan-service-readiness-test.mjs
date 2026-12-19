@@ -19,7 +19,7 @@ const tripwires = 'data:text/javascript,' + encodeURIComponent(`
   import net from 'node:net';
   import os from 'node:os';
   import { guardSqliteOpens } from ${JSON.stringify(sqliteGuard)};
-  const trip = name => { throw Error('readiness unexpectedly invoked ' + name); };
+  const trip = name => { process.stderr.write('readiness unexpectedly invoked ' + name); throw Error('readiness unexpectedly invoked ' + name); };
   // The hosted uid may not have a passwd entry. Only unit generation needs
   // the operator home to choose a stable Node path; keep it in this fixture.
   if (process.argv[2] === 'service' && process.argv[3] === 'install' &&
@@ -37,8 +37,19 @@ const tripwires = 'data:text/javascript,' + encodeURIComponent(`
   for (const operation of ['openSync', 'readFileSync']) {
     const actual = fs[operation];
     fs[operation] = (target, ...options) => {
-      if (/(?:^|\\/)(?:resource-url|bridge\\.db|as\\.sqlite)$/.test(String(target))) trip(String(target));
+      if (/(?:^|\\/)(?:resource-url|bridge\\.db|as\\.sqlite|operator\\.key|acp-secret|home-owner\\.sqlite)(?:$|[-.])/.test(String(target))) trip('private file read');
       return actual(target, ...options);
+    };
+  }
+  if (process.argv[2] === 'doctor') {
+    for (const operation of ['writeFileSync', 'appendFileSync', 'renameSync', 'unlinkSync', 'mkdirSync', 'rmSync']) {
+      fs[operation] = () => trip('filesystem ' + operation);
+    }
+    const open = fs.openSync;
+    fs.openSync = (target, flags, ...options) => {
+      if (typeof flags === 'string' ? !['r','rs','sr'].includes(flags)
+        : (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_TRUNC))) trip('filesystem write/open');
+      return open(target, flags, ...options);
     };
   }
   syncBuiltinESMExports();
@@ -108,7 +119,7 @@ const json = (home, selected = home) => {
 const LOCAL_STORAGE = { fstype: 'local', sync_markers: [], supported: true };
 const report = (installation, reason, home_storage = LOCAL_STORAGE) => ({
   schema_version: 1, installation, reason, runtime: 'not-checked', managed_readiness: 'unqualified', home_storage,
-  ...(installation === 'unknown' ? {} : { managed_entries: 'unrecorded' }),
+  ...(installation === 'unknown' ? {} : { managed_entries: 'unrecorded', artifact_pin:null, worker_mcp:'not_checked', requester_mcp:'not_checked' }),
 });
 
 
@@ -204,10 +215,26 @@ test('DoctorReadsImmutableProjectionWithoutEffects', t => {
   fs.mkdirSync(path.join(dummy, 'bin'));
   fs.writeFileSync(path.join(dummy, 'bin', 'dalan.mjs'), 'throw Error("wrong diagnostic version");');
   fs.symlinkSync(dummy, path.join(home, 'current'), 'dir');
-  const before = fs.readFileSync(file);
-  assert.deepEqual(json(home), report('recorded', 'installer-record-present'));
-  assert.deepEqual(fs.readFileSync(file), before);
+  const config = path.dirname(file);
+  for (const name of ['bridge.db', 'home-owner.sqlite', 'operator.key', 'acp-secret']) {
+    fs.writeFileSync(path.join(config, name), 'inert sentinel, not a credential', { mode: 0o600 });
+  }
+  const snapshot = () => fs.readdirSync(config).sort().map(name => {
+    const entry = path.join(config, name), st = fs.statSync(entry);
+    return [name, st.mode, st.ino, st.mtimeNs ?? st.mtimeMs, fs.readFileSync(entry).toString('hex')];
+  });
+  const before = snapshot();
+  const first = launch(home);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.stderr, '', 'a swallowed attempt to open SQLite, probe or read a token still fails');
+  assert.deepEqual(JSON.parse(first.stdout), report('recorded', 'installer-record-present'));
+  assert.deepEqual(snapshot(), before);
   assert.deepEqual(fs.readdirSync(home).sort(), ['.config', 'current']);
+  receipt(home, { ...record(home), schema_version: 2 });
+  const unknown = launch(home);
+  assert.equal(unknown.status, 0, unknown.stderr);
+  assert.equal(unknown.stderr, '');
+  assert.deepEqual(JSON.parse(unknown.stdout), report('unknown', 'installer-record-unusable'));
   receipt(home, { ...record(home), enrollment_pending: true });
   assert.deepEqual(json(home), report('enrollment-pending', 'installer-enrollment-pending'));
   const plain = launch(home, ['--readiness']);

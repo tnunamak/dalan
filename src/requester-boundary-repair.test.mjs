@@ -175,7 +175,7 @@ test('evidence CLI preserves only the original identity for read-only recovery o
       assert.equal(reply.value.request_certainty,'unconfirmed');
       assert.equal(reply.value.request_id,id);
       assert.equal(reply.value.subagent_id,handle);
-      assert.deepEqual(reply.value.recovery,{tool:'dalan_work_recover',arguments:original});
+      assert.deepEqual(reply.value.recovery,{tool:'dalan_work_recover',arguments:{...original,inspect_only:true}});
     }
   }
 });

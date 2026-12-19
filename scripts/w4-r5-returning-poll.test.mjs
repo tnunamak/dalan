@@ -117,8 +117,7 @@ test('ReturningPollPreservesOriginalDeadlineAndOrder', t => {
   // K=2 tuples by earliest deadline, R=2 members each in deadline order: d1,d2 (first tuple) and e1 (second).
   assert.deepEqual([...offered].sort(), ['d1', 'd2', 'e1']);
   assert.equal(new Set(offered).size, offered.length, 'no duplicate offer');
-  // R-067: a claim past the K*R bound is not read or written by the poll (no stored finding, one excess count); the
-  // owner read still says why it is not offered.
+  // R-067: a claim not evaluated by the bounded scan receives no stored finding; the owner can still see why it was not offered.
   assert.deepEqual(f.findings('d3'), []);
   assert.deepEqual(f.findings('h1'), []);
   assert.equal(f.store.returningPoll.scan(f.store.idleClaims('dot'), { worker: 'dot', generation: pollGeneration({ builtin: true, connection_id: a, subject: SUBJECT }) }).excess, 2);
@@ -158,6 +157,23 @@ test('ReturningPollOverBudgetOffersNothing', t => {
   f.submit('slow'); f.claim('slow', a); f.clock(MIN);
   assert.deepEqual(f.resumes(a), []);
   assert.deepEqual(f.findings('slow'), [{ code: 'eligibility_unverified', reason: 'scan_over_budget' }]);
+});
+
+test('ReturningPollRetriesOverBudgetSuppressedOfferBeforeLaterDeadline', t => {
+  let reads = 0;
+  const f = fixture(t, { returningPoll: { candidatesPerPoll: 1, scanBudgetMs: 50,
+    elapsed: () => reads++ === 0 ? 0 : 100 } });
+  const a = f.pair('A');
+  f.submit('earlier'); f.claim('earlier', a);
+  f.clock(1);
+  f.submit('later'); f.claim('later', a);
+  f.clock(MIN);
+  assert.ok(f.envelope('earlier').due_ms < f.envelope('later').due_ms);
+  assert.deepEqual(f.resumes(a), []);
+  assert.deepEqual(f.findings('earlier'), [{ code: 'eligibility_unverified', reason: 'scan_over_budget' }]);
+  assert.deepEqual(f.resumes(a), ['earlier']);
+  assert.deepEqual(f.findings('earlier'), []);
+  assert.deepEqual(f.resumes(a), ['later']);
 });
 
 test('ReturningPollDoesNotDiscloseBlockedMetadata', t => {
@@ -233,4 +249,176 @@ test('ExternalCredentialFindsItsOwnHeldClaimOnReturn', t => {
   const taken = claimAs({ subject: 'subject_c', client_id: 'client-2' }, 'other', 'acq-other-2');
   assert.notEqual(taken.resumed, true, 'another credential is not a resume');
   assert.equal(f.lastClaimReason('other'), 'takeover');
+});
+
+test('a generic poll lists only ready work while the owner retains the held row', t => {
+  const f = fixture(t, {builtin: false});
+  const held = 'held-fixture-item', ready = 'ready-fixture-item';
+  const poll = () => f.poll(null);
+  f.submit(held);
+  // A stand-in for an existing repository or destination hold. No repository,
+  // credential change or external action is involved.
+  f.store.destinationBlockRecheck = () => id => id === held;
+  assert.deepEqual(poll(), [], 'no ready rows');
+  assert.equal(f.store.batchClaimRoom(SUBJECT, 'dot', 6, 100).ready_queued, 0);
+  assert.deepEqual(f.store.nextQueued(5, null, 'dot', {generation: 'subject:account'}), {});
+  f.submit(ready);
+  assert.deepEqual(poll().map(row => row.request_id), [ready]);
+  assert.match(poll()[0].title, /ready-fixture-item/);
+  const pickup = f.store.batchClaimRoom(SUBJECT, 'dot', 6, 100);
+  assert.equal(pickup.ready_queued, 1);
+  const offered = f.store.listPending('dot', {
+    generation: 'subject:account', pickupIds: new Set(pickup.ready.map(row => row.request_id)),
+  });
+  assert.deepEqual(offered.map(row => row.request_id), [ready]);
+  f.store.recordListed(offered, pickup.available, 'dot');
+  const seen = id => f.store.db.prepare('SELECT last_seen_listed_at FROM assignments WHERE request_id=?').get(id).last_seen_listed_at;
+  assert.equal(seen(held), null);
+  assert.equal(seen(ready), new Date(f.now()).toISOString());
+  assert.deepEqual(f.store.nextQueued(5, null, 'dot', {generation: 'subject:account'}).next_queued.map(row => row.request_id), [ready]);
+  assert.equal(f.store.get(held).assignment.brief, 'returning poll held-fixture-item');
+  assert.ok(f.store.listPending('dot').some(row => row.request_id === held && row.blocked));
+});
+
+test('a known note remains visible for the worker’s live claim and an offered continuation', t => {
+  const f = fixture(t, {builtin: false});
+  const id = 'fixture-note-item', generation = 'subject:account';
+  f.submit(id);
+  const first = f.claim(id, null);
+  f.store.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)')
+    .run('fixture-note', id, new Date(f.now()).toISOString(), 'Please include the summary.');
+  const expected = [{request_id: id, note_count: 1}];
+  assert.deepEqual(f.store.attention(SUBJECT, 'dot', generation), expected);
+  f.clock(MIN);
+  const makeResumeIds = () => new Set(f.poll(null).filter(item => item.resume).map(item => item.request_id));
+  assert.deepEqual([...makeResumeIds()], [id]);
+  assert.deepEqual(f.store.attention(SUBJECT, 'dot', generation, makeResumeIds()), expected);
+  f.store.destinationBlockRecheck = () => () => true;
+  assert.deepEqual([...makeResumeIds()], []);
+  assert.deepEqual(f.store.attention(SUBJECT, 'dot', generation, makeResumeIds()), []);
+  assert.equal(f.store.get(id).claim.claim_id, first.claim_id);
+});
+
+test('ReturningPollScanBoundedOnLargeHeldPopulation', t => {
+  // The scan is bounded by an indexed query on the held population before it builds or window-binds IDs:
+  // with 3,000 held claims in 6 tuples, an SQL seek limits examined candidates before rejection or sorting.
+  // A rejection-heavy prefix uses one budget; a second poll resumes at the exact next deadline.
+  const f = fixture(t, { returningPoll: { candidatesPerPoll: 32 } });
+  const a = f.pair('A');
+  const db = f.store.db;
+  f.submit('seed'); f.claim('seed', a);
+  const base = f.envelope('seed').due_ms;
+  db.prepare("UPDATE assignments SET execution='class0' WHERE request_id='seed'").run();
+  const seedRows = Object.fromEntries(['assignments', 'claims', 'settlement_envelopes'].map(table =>
+    [table, { ...db.prepare(`SELECT * FROM ${table} WHERE request_id='seed'`).get() }]));
+  delete seedRows.settlement_envelopes.seq;
+  const inserters = Object.fromEntries(Object.entries(seedRows).map(([table, row]) => {
+    const cols = Object.keys(row);
+    return [table, [db.prepare(`INSERT INTO ${table}(${cols}) VALUES(${cols.map(() => '?')})`), cols]];
+  }));
+  const insert = (table, row) => { const [stmt, cols] = inserters[table]; stmt.run(...cols.map(c => row[c])); };
+  const TUPLES = 6, PER_TUPLE = 500;
+  f.store.transaction(() => {
+    for (let tuple = 0; tuple < TUPLES; tuple++) for (let i = tuple === 0 ? 1 : 0; i < PER_TUPLE; i++) {
+      const id = `bulk-${tuple}-${i}`;
+      insert('assignments', { ...seedRows.assignments, request_id: id, execution: `class${tuple}` });
+      insert('claims', { ...seedRows.claims, request_id: id, claim_id: `claim-${id}` });
+      insert('settlement_envelopes', { ...seedRows.settlement_envelopes, request_id: id, obligation_id: id, due_ms: base + tuple * 1_000_000 + i * 1000 });
+    }
+  });
+  f.clock(MIN);
+  // Foreign rows, earlier by deadline, must not consume any of this generation's budget.
+  const foreign = 'foreign-fixture-connection';
+  db.prepare("UPDATE claims SET connection_id=? WHERE request_id LIKE 'bulk-5-%'").run(foreign);
+  db.prepare("UPDATE settlement_envelopes SET due_ms=due_ms-6000000 WHERE request_id LIKE 'bulk-5-%'").run();
+  const realEligible = f.store.isIdleClaim.bind(f.store);
+  const examined = [];
+  f.store.isIdleClaim = c => {
+    examined.push(c.request_id);
+    return c.request_id !== 'seed' && !/^bulk-0-(?:[1-9]|[12]\d|3[01])$/.test(c.request_id) && realEligible(c);
+  };
+  const prepare = db.prepare.bind(db);
+  const plans = [], fetched = [];
+  db.prepare = (sql, ...opts) => {
+    const stmt = prepare(sql, ...opts);
+    if (!sql.includes('returning_poll_deadline_seek')) return stmt;
+    return new Proxy(stmt, { get: (target, key) => {
+      const value = target[key];
+      if (key === 'all') return (...args) => {
+        plans.push(prepare('EXPLAIN QUERY PLAN '+sql).all(...args).map(row => row.detail).join('\n'));
+        const rows = value.apply(target, args);
+        fetched.push(rows.map(row => row.request_id));
+        return rows;
+      };
+      return typeof value === 'function' ? value.bind(target) : value;
+    } });
+  };
+  const scope = { worker: 'dot', generation: pollGeneration({ builtin: true, connection_id: a, subject: SUBJECT }) };
+  let first, second;
+  try {
+    first = f.store.returningPoll.scan(null, scope);
+    assert.equal(examined.length, 32, 'the total reject work must not exceed one budget');
+    assert.equal(first.offered.length, 0);
+    second = f.store.returningPoll.scan(null, scope);
+  } finally { db.prepare = prepare; }
+  assert.equal(examined.length, 48, 'the second poll stops decisions at R even when more keys fit');
+  assert.deepEqual(fetched.map(rows=>rows.length),[32,32]);
+  assert.equal(new Set(fetched.flat()).size, 64, 'the next poll seeks strictly after the last exact deadline key');
+  assert.deepEqual(second.offered.map(c => c.request_id), Array.from({length:16}, (_, i) => `bulk-0-${32+i}`));
+  assert.equal(plans.length, 2);
+  for (const plan of plans) {
+    assert.match(plan,/SEARCH .*COVERING INDEX returning_poll_deadline_seek.*worker=\?.*builtin=\?.*generation=\?.*\(has_due,due,settlement_seq,request_id\)>\(\?,\?,\?,\?\)/);
+    assert.doesNotMatch(plan,/TEMP B-TREE|SCAN /);
+  }
+  assert.deepEqual(f.findings('bulk-5-0'), [], 'another credential is never read or written by the poll');
+  assert.equal(f.store.returningPoll.requesterView('bulk-4-0').returning_worker.reason, 'scan_bound');
+});
+
+test('ReturningPollDeadlineProjectionTracksTransactionalRekey', t => {
+  const f=fixture(t);
+  const a=f.pair('A');
+  f.submit('earlier'); f.clock(20); f.submit('later');
+  f.claim('earlier',a); f.claim('later',a);
+  const db=f.store.db, initial=f.envelope('earlier').due_ms;
+  const lookup=id => db.prepare('SELECT generation,due FROM returning_poll_deadline WHERE request_id=?').get(id);
+  assert.equal(lookup('earlier').due,initial);
+  assert.throws(()=>f.store.transaction(()=>{
+    db.prepare('UPDATE settlement_envelopes SET due_ms=? WHERE request_id=?').run(initial+300,'earlier');
+    assert.equal(lookup('earlier').due,initial+300);
+    throw new Error('fixture rollback');
+  }),/fixture rollback/);
+  assert.equal(lookup('earlier').due,initial);
+  db.prepare('UPDATE settlement_envelopes SET due_ms=? WHERE request_id=?').run(initial+300,'earlier');
+  f.clock(MIN);
+  const scope={worker:'dot',generation:pollGeneration({builtin:true,connection_id:a})};
+  assert.deepEqual(f.store.returningPoll.scan(null,scope).offered.map(c=>c.request_id),['later','earlier']);
+  db.prepare('UPDATE claims SET connection_id=? WHERE request_id=?').run('new-fixture-binding','earlier');
+  assert.equal(lookup('earlier').generation,'connection:new-fixture-binding');
+  assert.deepEqual(f.store.returningPoll.scan(null,scope).offered.map(c=>c.request_id),['later']);
+  db.prepare("UPDATE assignments SET status='finished' WHERE request_id='later'").run();
+  assert.equal(lookup('later'),undefined,'terminal history is not in the held search index');
+});
+
+test('owner-note attention is scoped to the exact credential even under one subject', t => {
+  const f = fixture(t, {builtin:false});
+  const generation = client => pollGeneration({subject:SUBJECT, client_id:client});
+  for(const client of ['note-client-a','note-client-b']){
+    f.submit(client);
+    grantCredential.run(generation(client),()=>f.claim(client,null));
+    f.store.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)')
+      .run(`fixture-note-${client}`,client,new Date(f.now()).toISOString(),'Fixture private note');
+  }
+  for(const client of ['note-client-a','note-client-b'])
+    assert.deepEqual(f.store.attention(SUBJECT,'dot',generation(client)),[{request_id:client,note_count:1}]);
+  assert.deepEqual(f.store.attention(SUBJECT,'dot',generation('wrong')),[]);
+  assert.deepEqual(f.store.attention('other-subject','dot',generation('note-client-a')),[]);
+  assert.deepEqual(f.store.attention(SUBJECT,'dot',pollGeneration({subject:SUBJECT})),[]);
+});
+
+test('unattributed owner-note attention is typed before consulting any claim row', () => {
+  const unopened = {db:{prepare:()=>assert.fail('must not read owner-note claims without a generation')}};
+  for (const generation of [null,undefined,false,'']) {
+    assert.throws(() => Store.prototype.attention.call(unopened,SUBJECT,'dot',generation),
+      {code:'principal_unverified',message:/^principal_unverified:/});
+  }
 });

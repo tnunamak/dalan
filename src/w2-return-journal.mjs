@@ -1,10 +1,11 @@
 import {createHash} from 'node:crypto';
-import {exactOwnerArtifact,normalizeW2Horizon,readVerifiedOwnerBytes} from './w2-artifact-retention.mjs';
+import {exactOwnerArtifact,normalizeW2Horizon,readAnchoredOwnerArchive,readVerifiedOwnerBytes} from './w2-artifact-retention.mjs';
 import {parseW2SubmitConsent,assertW2SubmitReceipt} from './w2-submit-consent.mjs';
 import {migrateJobDeletion} from './job-delete.mjs';
 import {ORDINARY_RETENTION_DAYS} from './ordinary-retention.mjs';
 
-// v3 W2.1: every admitted job seals a return record. v1 offers exactly these two; receiver_actuated has no v1 record.
+// v3 W2.1: these are the current admitted modes. A receiver-actuated mode requires its own qualified admission
+// issuer and runtime fence; an unqualified submit cannot mint either by naming it.
 export const W2_RETURN_MODES=Object.freeze(['inbox_only','native_followed']);
 // v3:379: a promised artifact missing inside its horizon is a broken recovery contract, never metadata-only success.
 export const ARTIFACT_BROKEN_RECOVERY='broken_recovery_contract';
@@ -42,6 +43,12 @@ export function migrateW2ReturnJournal(db) {
   if(!have.has('metadata_seconds'))db.exec('ALTER TABLE w2_return_binding ADD COLUMN metadata_seconds INTEGER NOT NULL DEFAULT 2592000 CHECK(metadata_seconds>=2592000)');
   if(!have.has('owner_hash'))db.exec('ALTER TABLE w2_return_binding ADD COLUMN owner_hash TEXT');
   if(!have.has('relationship'))db.exec("ALTER TABLE w2_return_binding ADD COLUMN relationship TEXT NOT NULL DEFAULT 'owner_inbox'");
+  // Historical rows are not evidence of a newer sealed receiver, revision or command. Do not invent these on migration.
+  if(!have.has('admission_seal'))db.exec(`ALTER TABLE w2_return_binding ADD COLUMN admission_seal TEXT
+    CHECK(admission_seal IS NULL OR (
+      json_valid(admission_seal) AND json_extract(admission_seal,'$.version') IS 1
+      AND json_extract(admission_seal,'$.work') IS request_id
+      AND json_extract(admission_seal,'$.delivery.mode') IS mode))`);
   db.exec('DROP TRIGGER IF EXISTS w2_return_binding_no_update');
   db.exec(`UPDATE w2_return_binding SET owner_hash=(SELECT owner_hash FROM assignments WHERE assignments.request_id=w2_return_binding.request_id)
     WHERE owner_hash IS NULL AND EXISTS(SELECT 1 FROM assignments WHERE assignments.request_id=w2_return_binding.request_id AND assignments.owner_hash IS NOT NULL)`);
@@ -52,7 +59,8 @@ export function migrateW2ReturnJournal(db) {
     CREATE TRIGGER w2_return_binding_no_update BEFORE UPDATE ON w2_return_binding
     WHEN NOT (OLD.owner_hash IS NULL AND NEW.owner_hash IS NOT NULL AND OLD.request_id=NEW.request_id
       AND OLD.seconds=NEW.seconds AND OLD.minimum_seconds=NEW.minimum_seconds AND OLD.mode=NEW.mode
-      AND OLD.explicit=NEW.explicit AND OLD.metadata_seconds=NEW.metadata_seconds AND OLD.relationship=NEW.relationship)
+      AND OLD.explicit=NEW.explicit AND OLD.metadata_seconds=NEW.metadata_seconds AND OLD.relationship=NEW.relationship
+      AND OLD.admission_seal IS NEW.admission_seal)
     BEGIN SELECT RAISE(ABORT,'w2_return_binding_immutable'); END;`);
   migrateW2ReturnImmutability(db);
 }
@@ -108,13 +116,21 @@ export const W2_UNBOUND_RELATIONSHIP='owner_inbox';
 /** The opt-in W2 submit binds its declared horizon; the Store admission path seals the default (explicit:false). `relationship` is
  *  the validated relationship id the request was admitted under, sealed once with the rest of the record (R-072); null seals the
  *  unbound value. The inbox route is a separate fact (`inbox` in w2ReturnRecord), not this field. */
-export function bindW2Return(db,id,horizon,{mode=W2_DEFAULT_RETURN_MODE,explicit=true,relationship=null}={}) {
+export function bindW2Return(db,id,horizon,{mode=W2_DEFAULT_RETURN_MODE,explicit=true,relationship=null,admission=null}={}) {
   if(!horizon)return;
   assertTransaction(db);
   if(!W2_RETURN_MODES.includes(mode))throw new Error('w2_return_mode_unsupported');
   if(relationship!==null&&(typeof relationship!=='string'||relationship===''))throw new Error('w2_return_relationship_invalid');
-  db.prepare('INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds,mode,explicit,relationship) VALUES(?,?,?,?,?,?)')
-    .run(id,horizon.seconds,horizon.minimum_seconds,mode,explicit?1:0,relationship??W2_UNBOUND_RELATIONSHIP);
+  const admittedRelationship=relationship??W2_UNBOUND_RELATIONSHIP;
+  // The optional input comes only from the Store's admission transaction, never from a requester/worker body.
+  const seal=admission&&{version:1,work:id,revision:admission.revision,owner_hash:admission.ownerHash,
+    relationship:admittedRelationship,consumer:admission.consumer,intent_digest:admission.intent,
+    command_key_digest:admission.commandKeyDigest,
+    delivery:{mode,native_route:mode==='native_followed'?admission.nativeRoute:null,receiver:null},
+    result:{audience:'original_owner',recovery:'owner_inbox',metadata_seconds:W2_DEFAULT_RETENTION_SECONDS,
+      guaranteed_bytes:explicit?{kind:'owner-report',seconds:horizon.seconds,minimum_seconds:horizon.minimum_seconds}:null}};
+  db.prepare('INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds,mode,explicit,relationship,admission_seal) VALUES(?,?,?,?,?,?,?)')
+    .run(id,horizon.seconds,horizon.minimum_seconds,mode,explicit?1:0,admittedRelationship,seal?JSON.stringify(seal):null);
 }
 
 /** One plain sentence for a submit receipt: nobody is woken, and the result still waits. */
@@ -257,11 +273,18 @@ function matchesOriginalTerminal(row) {
  */
 export function verificationOpen(db,id) {
   try {
-    return !!db.prepare("SELECT 1 FROM delegated_result_obligations WHERE request_id=? AND kind='verification' AND state='open' LIMIT 1").get(id);
+    return !!db.prepare("SELECT 1 FROM delegated_result_obligations WHERE request_id=? AND (kind='verification' AND state='open' OR kind='landing' AND state='unresolved') LIMIT 1").get(id);
   } catch(error) {
     if(/no such table/.test(String(error?.message)))return false;
     throw error;
   }
+}
+
+// A digest-valid open descriptor is not a current index binding. Both
+// descriptor projection and byte recovery require the same stored custody.
+function sameArtifactBinding(candidate,current) {
+  return !!candidate&&!!current&&current.path===candidate.path&&current.claim_id===candidate.claim_id&&
+    current.origin_claim_id===candidate.origin_claim_id&&current.origin_epoch===candidate.origin_epoch;
 }
 
 /** Authenticated owner read only: unchanged legacy routing, no dispatch, and no artifact bodies. */
@@ -293,8 +316,7 @@ export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
   // An open file can still verify after its private index has been retired or rebound.
   // Keep availability tied to the same committed reference, without exposing its path.
   const current=verified?exactOwnerArtifact(db,id,ref):null;
-  const sameBinding=current!==null&&current.path===candidate.path&&current.claim_id===candidate.claim_id&&
-    current.origin_claim_id===candidate.origin_claim_id&&current.origin_epoch===candidate.origin_epoch;
+  const sameBinding=sameArtifactBinding(candidate,current);
   // Sample time after the last read; a backwards/unavailable clock cannot establish readiness.
   const checkedAt=verified?now():null;
   const verifiedTime=epochMs(checkedAt)&&checkedAt>=at;
@@ -308,7 +330,7 @@ export function readW2Return(db,id,{at,reader,now=()=>at}={}) {
 }
 
 /** Exact original-owner archive read after Store authorization; never substitute a legacy artifact or report. */
-export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
+export function readW2Archive(db,id,reference,{at,reader=readAnchoredOwnerArchive,now=()=>at}={}) {
   if(!reference||!epochMs(at)||verificationOpen(db,id))return null;
   const {receiptId,artifactId,size,sha256}=reference;
   if(typeof receiptId!=='string'||typeof artifactId!=='string'||!Number.isSafeInteger(size)||size<1||
@@ -321,8 +343,10 @@ export function readW2Archive(db,id,reference,{at,reader,now=()=>at}={}) {
   if(!matchesOriginalTerminal(terminal)||!matchesOriginalAdmission(terminal,id))return null;
   const cutoff=witnessedCutoff(terminal);
   if(cutoff===null||at<terminal.occurred_ms||at>=cutoff)return null;
-  const bytes=readVerifiedOwnerBytes(exactOwnerArtifact(db,id,{kind:'owner-report',artifact_id:artifactId,size,sha256}),reader);
-  if(!bytes)return null;
+  const ref={kind:'owner-report',artifact_id:artifactId,size,sha256};
+  const candidate=exactOwnerArtifact(db,id,ref);
+  const bytes=readVerifiedOwnerBytes(candidate,reader,{reportUnsupported:true});
+  if(!bytes||!sameArtifactBinding(candidate,exactOwnerArtifact(db,id,ref))||verificationOpen(db,id))return null;
   const checkedAt=now();
   return epochMs(checkedAt)&&checkedAt>=at&&checkedAt<cutoff?bytes:null;
 }

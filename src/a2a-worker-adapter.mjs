@@ -39,6 +39,12 @@ export function createApprovedA2aClient(card,{endpoint,authenticatedFetch}){
 export function createA2aWorkerAdapter({db,client,route,authorize,finish,question,authorizeAnswer=()=>true,consumeAnswer=()=>{},reconcileOperation,now=Date.now}){
   if(!validId(route?.id)||route?.qualified!==true||typeof authorize!=='function'||typeof finish!=='function'||typeof question!=='function')
     fail('a2a_route_unqualified');
+  const atomic=fn=>{
+    if(db.isTransaction) return fn();
+    db.exec('BEGIN IMMEDIATE');
+    try{const out=fn();db.exec('COMMIT');return out;}
+    catch(error){db.exec('ROLLBACK');throw error;}
+  };
   db.exec(`
     CREATE TABLE IF NOT EXISTS outbound_a2a_operations(
       op_id TEXT PRIMARY KEY,binding TEXT NOT NULL,kind TEXT NOT NULL,scope_key TEXT NOT NULL UNIQUE,intent_hash TEXT NOT NULL,
@@ -50,6 +56,17 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     CREATE TABLE IF NOT EXISTS outbound_a2a_cancellations(
       binding TEXT PRIMARY KEY, state TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS outbound_a2a_cancel_retries(
+      binding TEXT PRIMARY KEY, used INTEGER NOT NULL CHECK(used IN (0,1))
+    );
+    CREATE TRIGGER IF NOT EXISTS outbound_a2a_cancel_resend_used
+    AFTER UPDATE OF state ON outbound_a2a_cancellations
+    WHEN OLD.state<>'cancel_unresolved' AND NEW.state='cancel_unresolved'
+    BEGIN
+      INSERT INTO outbound_a2a_cancel_retries(binding,used) VALUES(NEW.binding,1)
+        ON CONFLICT(binding) DO UPDATE SET used=1;
+    END;
+
     CREATE TABLE IF NOT EXISTS outbound_a2a_inputs(
       binding TEXT PRIMARY KEY, question_id TEXT NOT NULL, message_id TEXT NOT NULL
     );`);
@@ -162,10 +179,44 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     async cancel(ctx){
       const b=check(ctx), bound=current(b);
       if(!bound)return {state:'acceptance_unresolved',compute_stopped:null};
-      const start=db.prepare("INSERT OR IGNORE INTO outbound_a2a_cancellations VALUES(?,'cancel_unresolved')").run(b);
-      if(!start.changes){
-        const old=db.prepare('SELECT state FROM outbound_a2a_cancellations WHERE binding=?').get(b).state;
-        return {state:old,...(old==='cancel_unresolved'?{}:{cancel_request_acknowledged:true}),compute_stopped:null};
+      // Old rows have no resend history. Keep their acknowledgement but
+      // grant no fresh resend. The companion table keeps the original
+      // positional insert compatible with a rollback binary.
+      const start=atomic(()=>{
+        const changed=db.prepare("INSERT OR IGNORE INTO outbound_a2a_cancellations(binding,state) VALUES(?,'cancel_unresolved')").run(b).changes;
+        if(changed) db.prepare('INSERT INTO outbound_a2a_cancel_retries(binding,used) VALUES(?,0)').run(b);
+        return changed;
+      });
+      const retryUsed='COALESCE((SELECT r.used FROM outbound_a2a_cancel_retries r WHERE r.binding=outbound_a2a_cancellations.binding),1)';
+      const read=()=>db.prepare(`SELECT state,${retryUsed} AS retry_used FROM outbound_a2a_cancellations WHERE binding=?`).get(b);
+      const view=({state})=>({state,...(state==='cancel_unresolved'?{}:{cancel_request_acknowledged:true}),compute_stopped:null});
+      if(!start){
+        const old=read();
+        const terminal=new Set(['completed','failed','rejected','canceled']);
+        // An uncertain dispatch is never repeated. An observation is not a
+        // dispatch, so leave the last acknowledgement durable while reading.
+        if(old.state==='cancel_unresolved'||terminal.has(old.state)) return view(old);
+        let observed;
+        try {
+          const task=await client.getTask({tenant:'',id:bound.task_id,historyLength:0},{signal:signalFor(ctx)});
+          check(ctx);taskBinding(b,task);
+          observed=state[task.status.state];
+        } catch(error) {
+          if(error?.code?.startsWith('a2a_')) throw error;
+          return view(read());
+        }
+        if(terminal.has(observed)){
+          db.prepare(`UPDATE outbound_a2a_cancellations SET state=? WHERE binding=? AND state=? AND ${retryUsed}=?`)
+            .run(observed,b,old.state,old.retry_used);
+          return view(read());
+        }
+        if(old.retry_used) return view(read());
+        // Only the winner may dispatch. A restart after this write cannot
+        // distinguish no-send from a lost response, so keep the fence.
+        // The resend marker is written by the same SQLite state change.
+        const retry=db.prepare(`UPDATE outbound_a2a_cancellations SET state='cancel_unresolved' WHERE binding=? AND state=? AND ${retryUsed}=0`)
+          .run(b,old.state);
+        if(!retry.changes) return view(read());
       }
       try{const task=await client.cancelTask({tenant:'',id:bound.task_id},{signal:signalFor(ctx)});
         check(ctx);taskBinding(b,task);

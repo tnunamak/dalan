@@ -11,16 +11,16 @@ function withContext(brief, context) {
 
 // The bridge-appended brief suffix and its strip pattern live in submission-policy.mjs, beside the note builder.
 export { withoutBridgeSuffix };
-export function stripPacked(brief) {
+export function stripPacked(brief,context) {
   const header = /^<!-- dot-context v1 ([a-f0-9]{64}) (\d+) -->\n/.exec(brief);
-  if (!header) return withoutBridgeSuffix(brief);
+  if (!header) return withoutBridgeSuffix(brief,context);
   const end = brief.indexOf(endContext, header[0].length);
   if (end < 0) return brief;
   const start = end + endContext.length, original = brief.slice(start, start + Number(header[2]));
   const tail = brief.slice(start + original.length);
   // The bridge can append its scope note and allow-list after admission. Verify the stored requester slice, and accept
   // only those known suffixes; arbitrary trailing text must still fail the attach guard.
-  if (tail && withoutBridgeSuffix(tail) !== '') return brief;
+  if (tail && withoutBridgeSuffix(tail,context) !== '') return brief;
   return hash(original) === header[1] ? original : brief;
 }
 

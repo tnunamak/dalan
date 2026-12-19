@@ -18,9 +18,11 @@ if (process.argv[2] === '--crash-cleanup') {
   new Store(process.argv[4]); process.exit(2);
 }
 if (process.argv[2] === '--fail-dir') {
+  // The first directory sync is the start fence recording a first-start database (src/restore-start-fence.mjs); the failure still lands on the Store's
+  // second one, the sync after the key is published.
   const fsync = fs.fsyncSync; let directorySyncs = 0;
   fs.fsyncSync = function(fd) {
-    if (fs.fstatSync(fd).isDirectory() && ++directorySyncs === 2) throw new Error('synthetic directory sync failure');
+    if (fs.fstatSync(fd).isDirectory() && ++directorySyncs === 3) throw new Error('synthetic directory sync failure');
     return fsync.call(this, fd);
   };
   try { new Store(process.argv[3]); process.exit(2); } catch { process.exit(0); }

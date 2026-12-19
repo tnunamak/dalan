@@ -307,6 +307,24 @@ for(const purpose of ['human_decision','authentication','tool_permission']) {
     assert.equal(store.db.prepare('SELECT answer FROM job_questions WHERE request_id=?').get(id).answer,'Synthetic answer');
   });
 }
+test('W2b-20: model clarification opt-in does not block an unmarked operator answer to a human question',t=>{
+  const store=new Store(':memory:');
+  t.after(()=>store.db.close());
+  const id='req_w2b_opted_in_human';
+  submit(store,id);
+  const claim=store.claim(id,'fixture-worker','local-principal',8).claim_id;
+  store.askQuestion(id,claim,'Q','Which fixture option?','local-principal','dot',null,null,'human_decision');
+  store.setModelClarificationOptIn(true);
+  assert.equal(store.modelAnswerOptIn(),true);
+  const before=rowsOf(store,id);
+  assert.throws(()=>store.answerQuestion(id,'Q','Synthetic model answer',{key:'same-key'},null,'operator',
+    {answered_by:'model'}),err=>err.code==='FORBIDDEN'&&/reserved for a human/.test(err.message));
+  assert.equal(rowsOf(store,id),before,'an explicitly model-marked attempt must not consume the key or write an answer');
+  assert.equal(store.answerQuestion(id,'Q','Synthetic operator answer',{key:'same-key'},null,'operator').answered,true);
+  assert.equal(store.db.prepare('SELECT answer FROM job_questions WHERE request_id=?').get(id).answer,'Synthetic operator answer');
+  assert.equal(store.modelAnswerOptIn(),true,'ordinary model clarification was never disabled');
+});
+
 test('W2b-20: a clarification question stays answerable with no stated authority',t=>{
   const store=new Store(':memory:');
   t.after(()=>store.db.close());

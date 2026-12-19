@@ -3,10 +3,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { verificationSummary } from './forge-verification.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
+import { isSessionNoticeConsumer } from './consumer.mjs';
 // How many unrecognised receipt IDs the plain-text inbox names; the JSON form lists all of them.
 export const UNKNOWN_IDS_SHOWN=5;
-export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake'];
+export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake','dot_pickup_stall'];
 export const decideWords='accepted|applied|useful_no_change|useful_negative|not_useful';
 const firstLine=text=>{ const line=String(text).split('\n').find(l=>l.trim())?.trim()??''; return line.length>100?line.slice(0,97)+'...':line; };
 
@@ -16,13 +18,17 @@ const firstLine=text=>{ const line=String(text).split('\n').find(l=>l.trim())?.t
 export function inboxItem(state) {
   const v=state.inbox;
   if(!v||state.error) return null;
+  if(state.status==='cancelled'&&v.cancelled_by_owner===true)return null;
   const item=ownerItem(state,v), held=v.held_wake;
   // Additive JSON: independent observations; null means the owner-state source did not supply that fact.
   const evidence=state.status==='finished'?{
     // A notice that could not be confirmed is unknown, not false: it keeps its reason and the way to recover it.
     notice_delivered:v.delivered_t3!==true&&v.delivery_unknown?null:typeof v.delivered_t3==='boolean'?v.delivered_t3:null,
     ...(v.delivered_t3!==true&&v.delivery_unknown?{notice_delivery:v.delivery_unknown}:{}),
+    ...(state.verification_evidence?{verification_evidence:state.verification_evidence}:{}),
     result_consumed:typeof v.consumed==='boolean'?v.consumed:null,
+    ...(['attested_exit','observed_cases','none'].includes(v.verification?.evidence)?{verification:v.verification}:{}),
+    ...(v.requester_pickup?{requester_pickup:v.requester_pickup}:{}),
     ...(typeof v.superseded_by==='string'?{superseded_by:v.superseded_by}:{}),
   }:{};
   if(!held) return item?{...item,...evidence}:item;
@@ -39,7 +45,7 @@ function ownerItem(state,v) {
   // Only observed consumption may advance to a decision prompt. An already known decision does not re-enter review.
   if(state.status==='finished'&&v.consumed===true&&v.decision===null) return {group:'undecided',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[`dalan decide ${state.request_id} ${decideWords}`]};
   if(state.status==='cancelled'&&!v.read&&!v.cancelled_by_owner) return {group:'cancelled_unread',...base,...failure,...(v.failure_type==='expired'?{expired:true}:{}),status:state.status,reason:v.cancelled_reason,updated_at:v.cancelled_at,next:[get]};
-  if(state.status!=='finished'&&state.status!=='cancelled'&&v.unanswered_blocker) {
+  if(!['finished','cancelled','checking'].includes(state.status)&&v.unanswered_blocker) {
     const question=/^\s*QUESTION:/im.test(v.unanswered_blocker.text);
     const next=question?[
       `dalan questions ${state.request_id} --json`,
@@ -48,6 +54,10 @@ function ownerItem(state,v) {
       `Only for a legacy progress note, after the lookup shows no matching identified question: dalan note ${state.request_id} "..." --json`,
     ]:[`${get} --json`];
     return {group:'question',...base,status:question?'question':'blocker',text:firstLine(v.unanswered_blocker.text),updated_at:v.unanswered_blocker.at,next};
+  }
+  if(state.status==='queued'&&v.dot_pickup_stall) {
+    const {at,alternate_offer,continuity}=v.dot_pickup_stall;
+    return {group:'dot_pickup_stall',...base,status:state.status,updated_at:at,alternate_offer,continuity,next:[get]};
   }
   return null;
 }
@@ -70,7 +80,9 @@ export function buildInbox(states,scope,{cutoff=null,streamIds=new Set()}={}) {
   const delivered_t3=states.filter(s=>!s.error&&s.status==='finished'&&s.inbox&&!s.inbox.consumed&&s.inbox.delivered_t3).length;
   const unknown=states.filter(s=>s.error).map(s=>s.request_id);
   const counts=Object.fromEntries(inboxGroups.map(g=>[g,items.filter(i=>i.group===g).length]));
-  return {scope,total:items.length,counts,hidden_older,delivered_t3,items,...(unknown.length?{unknown}:{})};
+  const verification_pending=states.filter(s=>!s.error&&s.status==='checking'&&s.verification_evidence)
+    .map(s=>({request_id:s.request_id,verification_evidence:s.verification_evidence}));
+  return {scope,total:items.length,counts,hidden_older,delivered_t3,items,...(verification_pending.length?{verification_pending}:{}),...(unknown.length?{unknown}:{})};
 }
 
 
@@ -80,18 +92,25 @@ export function buildInbox(states,scope,{cutoff=null,streamIds=new Set()}={}) {
 //
 // The hard cap is under the 10 s kill of the SessionStart hook that runs `dalan inbox --notice`. That process also spends
 // time before this read: node start-up and imports (about 0.3 s, over 1 s on a loaded host) and one /owner-inbox/recent call
-// (2-8 s seen at load 85, though it is not on the hook's critical path when it fails fast). The notice path therefore passes
-// originMs 0, so the cap counts from process start and the output is printed with about 4 s to spare. A caller whose total wait must be shorter passes its own hardCapMs.
+// (2-8 s seen at load 85, though it is not on the hook's critical path when it fails fast). For the notice it is the
+// whole-process ceiling, counted from process start, so the output is printed with about 4 s to spare. A caller whose total wait must be shorter passes its own hardCapMs.
 export const INBOX_READ_HARD_CAP_MS = 6000;
-// What the session-start notice does at a decision point, on the performance.now() clock (origin: process start).
+// W2b-73: the notice's own read budget, counted from when the notice begins reading (after start-up and imports).
+export const INBOX_NOTICE_READ_BUDGET_MS = 5500;
+// When the notice's read must stop: its read budget from originMs or the whole-process ceiling, whichever comes first.
+export const noticeReadDeadline = (originMs, {readBudgetMs = INBOX_NOTICE_READ_BUDGET_MS, capMs = INBOX_READ_HARD_CAP_MS} = {}) =>
+  Math.min(capMs, originMs + readBudgetMs);
+// What the session-start notice does at a decision point, on the performance.now() clock. nowMs against capMs is the
+// whole-process ceiling (origin: process start); nowMs - originMs against readBudgetMs is the read itself (origin: the
+// notice's read start, 0 for a caller that has none). Either one exhausted is a timeout.
 // The receipt walks before the page read are synchronous and can cross the cap after an earlier check, so the
 // caller re-checks here after building its owned set: past the cap it prints the timeout notice even when
 // nothing is owned, instead of staying silent. A page error is the wall timer only when the cap is exhausted
 // or it carries the dalan.admin_timed_out mark; a bare ETIMEDOUT (a connect timeout) is an ordinary error.
 // The same check guards the legacy return and the catch-all, so a slow local walk that then throws, or a
 // legacy answer that lands past the cap, still prints the timeout notice instead of staying silent.
-export function inboxNoticeOutcome({nowMs, capMs = INBOX_READ_HARD_CAP_MS, ownedSize, error = null, legacy = false}) {
-  if (nowMs >= capMs || error?.[Symbol.for('dalan.admin_timed_out')]) return 'timeout';
+export function inboxNoticeOutcome({nowMs, capMs = INBOX_READ_HARD_CAP_MS, originMs = 0, readBudgetMs = INBOX_NOTICE_READ_BUDGET_MS, ownedSize, error = null, legacy = false}) {
+  if (nowMs >= capMs || nowMs - originMs >= readBudgetMs || error?.[Symbol.for('dalan.admin_timed_out')]) return 'timeout';
   if (legacy || error) return legacy ? 'legacy' : 'error';
   return ownedSize === 0 ? 'empty' : 'read';
 }
@@ -147,8 +166,10 @@ export function formatInbox(inbox) {
   const partial=inbox.partial_read?`Inbox partially read: could not check ${inbox.partial_read.unresolved_receipts} receipt(s) on ${inbox.partial_read.failed_pages.length} page(s). Try again for the full inbox.`:'';
   const gaps=(inbox.inbox_gaps??[]).map(g=>terminalSafeLine(`gap  ${g.requestId??'-'}  ${g.reason}  (an item the bridge could not show; it is not lost)`));
   // A finished job whose owner check is still open is waiting, not lost: the result shows here when the check settles.
-  const waiting=(inbox.inbox_held??[]).map(h=>terminalSafeLine(`held  ${h.request_id??'-'}  ${h.reason}  (finished; waiting for its owner check to settle, then it shows here)`));
-  gaps.push(...waiting);
+  const byPending=new Map((inbox.verification_pending??[]).map(h=>[h.request_id,h.verification_evidence]));
+  const waiting=(inbox.inbox_held??[]).map(h=>terminalSafeLine(`held  ${h.request_id??'-'}  ${byPending.has(h.request_id)?verificationSummary(byPending.get(h.request_id)):h.reason}  (result unavailable until verification settles)`));
+  const heldIds=new Set((inbox.inbox_held??[]).map(h=>h.request_id));
+  gaps.push(...waiting,...(inbox.verification_pending??[]).filter(h=>!heldIds.has(h.request_id)).map(h=>terminalSafeLine(`checking  ${h.request_id}  ${verificationSummary(h.verification_evidence)}`)));
   // A wake or alert the bridge could not send stays parked with the reason it recorded; the result itself is still listed.
   gaps.push(...(inbox.inbox_parked_effects??[]).map(p=>terminalSafeLine(`parked  ${p.requestId??'-'}  ${p.state}  ${p.reason}  (a ${p.kind} the bridge did not send; the result is not lost)`)));
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
@@ -160,13 +181,35 @@ export function formatInbox(inbox) {
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
     const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:'';
     const superseded=i.superseded_by?` [superseded by ${i.superseded_by}; kept as evidence, not sent to the parent]`:'';
-    const delivered=i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':
-      i.group==='finished_unread'&&i.notice_delivery?` [notice delivery unknown: ${i.notice_delivery.uncertain_reason??'no reason recorded'}; the result is recoverable here]`:'';
-    const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+delivered+superseded+held;
+    const pickup=i.requester_pickup;
+    const pickupFacts=pickup?[pickup.host_start.state==='observed'?'host start observed':'host start unknown',
+      pickup.requester_read.state==='observed'?'result read observed':'result read not observed']:[];
+    const pickupHint=pickup&&pickup.notification.state!=='not_requested'?[
+      pickup.notification.state==='accepted'?'notice accepted':
+        pickup.notification.state==='held'?`notice held: ${pickup.notification.reason}`:
+          `notice acceptance unknown: ${pickup.notification.reason}`,
+      ...pickupFacts,
+      'the result is recoverable here',
+    ].join('; '):null;
+    // The persisted delivery disposition is independent of pickup evidence.
+    const uncertain=i.group==='finished_unread'&&i.notice_delivery?.delivery==='unknown';
+    const delivered=uncertain?` [${[
+      `notice delivery unknown: ${i.notice_delivery.uncertain_reason??'no reason recorded'}`,
+      'the result is recoverable here',...pickupFacts,
+    ].join('; ')}]`:pickupHint?` [${pickupHint}]`:
+      i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':'';
+    const verification=i.verification_evidence?` [${verificationSummary(i.verification_evidence)}]`:'';
+    const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:i.group==='dot_pickup_stall'?
+      ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+delivered+superseded+held+verification;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${i.status}  ${i.updated_at??''}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }
   lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${unrecognised?`; ${unrecognised}`:''}`);
   return lines.join('\n');
+}
+
+// A scoped server read names its exact consumer on every returned row.
+export function sessionNoticeStates(states,consumer) {
+  return isSessionNoticeConsumer(consumer)?states.filter(state=>state?.notice_consumer===consumer&&!state.error):[];
 }
 
 // Session-start notices. A notice is local attention, not an owner read: an empty marker file per finished job, made with an
@@ -174,6 +217,12 @@ export function formatInbox(inbox) {
 // no longer unread, so it is never announced. Markers older than the window are removed; their jobs are outside it too.
 export const noticeWindowMs=7*86400000;
 const noticeGroups=new Set(['finished_unread','cancelled_unread']);
+// Which of these ids have no notice marker yet. The startup notice pages past a page whose jobs
+// were all announced already instead of re-reading their states; ids outside the marker shape
+// claimNotices accepts are never announced, so they do not count as unannounced either.
+export function unannouncedNoticeIds(dir,ids) {
+  return ids.filter(id=>/^[-\w]{8,128}$/.test(id)&&!fs.existsSync(path.join(dir,id)));
+}
 export function claimNotices(dir,items,{now=Date.now()}={}) {
   fs.mkdirSync(dir,{recursive:true,mode:0o700});
   for(const name of fs.readdirSync(dir)) {
@@ -188,13 +237,14 @@ export function claimNotices(dir,items,{now=Date.now()}={}) {
   }
   return fresh;
 }
-// The session-start notice after a read that succeeded. A read that ends past the hard cap with nothing new is not
-// silent: the session is told the check was slow and found nothing new, in the same voice as the timeout notice. Within
-// the cap an empty read stays quiet; a slow read that found jobs announces them as usual.
+// The session-start notice after a read that succeeded. A read that itself took its whole budget (nowMs - originMs, so
+// slow start-up does not count) with nothing new is not silent: the session is told the check was slow and found nothing
+// new, in the same voice as the timeout notice. Within budget an empty read stays quiet; a slow read that found jobs
+// announces them as usual.
 export const INBOX_SLOW_EMPTY_NOTICE='The inbox check was slow and found nothing new. Run `dalan inbox` to see everything.';
-export function noticeAfterRead(fresh,{nowMs,capMs=INBOX_READ_HARD_CAP_MS}={}) {
+export function noticeAfterRead(fresh,{nowMs,originMs=0,readBudgetMs=INBOX_NOTICE_READ_BUDGET_MS}={}) {
   const items=fresh.map(i=>({request_id:i.request_id,status:i.status,title:i.title,updated_at:i.updated_at}));
-  if(!fresh.length&&nowMs>=capMs) return {notice:INBOX_SLOW_EMPTY_NOTICE,items};
+  if(!fresh.length&&nowMs-originMs>=readBudgetMs) return {notice:INBOX_SLOW_EMPTY_NOTICE,items};
   return {notice:formatNotice(fresh),items};
 }
 // One line for every job announced at this session start.
@@ -203,4 +253,56 @@ export function formatNotice(items,{shown=5}={}) {
   const listed=items.slice(0,shown).map(i=>`${i.request_id}${i.status==='finished'?'':` (${i.status})`} "${i.title.length>60?i.title.slice(0,57)+'...':i.title}"`);
   const more=items.length>shown?`, and ${items.length-shown} more`:'';
   return terminalSafeLine(`Dalan: ${items.length} finished job${items.length===1?'':'s'} you have not read: ${listed.join(', ')}${more}. Read one with dalan_result or dalan get ID; list all with dalan_inbox or dalan inbox --all.`);
+}
+
+const INBOX_TIMEOUT_NOTICE='The inbox could not be read in time. Run `dalan inbox` to try again.';
+export async function scanSessionInboxNotice({consumer,noticeDir,readRecentWindow,nativeInboxReceipts,readPage,wallNow=Date.now,monotonicNow=()=>performance.now(),originMs=0,deadlineMs=INBOX_READ_HARD_CAP_MS}) {
+  const timeoutNotice=()=>({notice:INBOX_TIMEOUT_NOTICE,items:[],error:'inbox read timed out'});
+  if(!consumer) return {notice:null,items:[]};
+  try {
+    // A bridge that cannot attest this scope must not fall back to an owner-wide notice.
+    // Pages are oldest-first: page past jobs already announced (or already read, so never
+    // announced) until a page yields a fresh notice or the window is exhausted, so jobs past
+    // one page are reached instead of the same first page being re-fetched at every start.
+    const producer=consumer.slice(consumer.lastIndexOf(':')+1);
+    const observedAt=wallNow(), cutoff=observedAt-noticeWindowMs;
+    let native, after=null, offset=0;
+    const seenPages=new Set();
+    for(;;) {
+      const recent=await readRecentWindow(cutoff,deadlineMs,consumer,offset,after);
+      if(recent?.timed_out||monotonicNow()>=deadlineMs) return timeoutNotice();
+      if(!recent||recent.ids.size===0) return {notice:null,items:[]};
+      const next=recent.next_cursor;
+      const validNext=next&&typeof next.at==='string'&&typeof next.id==='string'&&recent.ids.has(next.id);
+      const pageKey=validNext?JSON.stringify([next.at,next.id]):[...recent.ids].join('\n');
+      // Old servers ignoring offsets, or any server repeating a cursor,
+      // cannot make the hook spin until timeout.
+      if(seenPages.has(pageKey)) return noticeAfterRead([],{nowMs:monotonicNow(),originMs});
+      seenPages.add(pageKey);
+      const candidates=unannouncedNoticeIds(noticeDir,[...recent.ids]);
+      const local=new Map(recent.receipts.map(r=>[r.id,r]));
+      const owned=[];
+      if(candidates.length) {
+        if(candidates.some(id=>!local.has(id))) native??=new Map(nativeInboxReceipts(producer).map(r=>[r.id,r]));
+        for(const id of candidates) {
+          const receipt=local.get(id)??native?.get(id);
+          if(receipt) owned.push(receipt);
+        }
+      }
+      // Even one synchronous walk can run across the cap.
+      if(inboxNoticeOutcome({nowMs:monotonicNow(),originMs,ownedSize:owned.length})==='timeout') return timeoutNotice();
+      let fresh=[];
+      if(owned.length) {
+        const read=await readInboxPages(owned,readPage,{originMs,hardCapMs:deadlineMs-originMs});
+        if((read.legacy||read.error)&&inboxNoticeOutcome({nowMs:monotonicNow(),originMs,ownedSize:owned.length,error:read.error??null,legacy:read.legacy===true})==='timeout') return timeoutNotice();
+        if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
+        const items=buildInbox(sessionNoticeStates(read.states,consumer),consumer,{cutoff}).items.filter(i=>noticeGroups.has(i.group));
+        if(items.length) fresh=claimNotices(noticeDir,items,{now:observedAt});
+      }
+      if(fresh.length||!recent.more) return noticeAfterRead(fresh,{nowMs:monotonicNow(),originMs});
+      if(validNext) after=next;
+      else if(after) return noticeAfterRead([],{nowMs:monotonicNow(),originMs}); // never mix cursor and offset mid-scan
+      offset+=recent.ids.size; // older scoped servers may still use offsets
+    }
+  } catch(error) { return inboxNoticeOutcome({nowMs:monotonicNow(),originMs,ownedSize:1,error})==='timeout'?timeoutNotice():{notice:null,items:[],error:String(error?.message??error)}; }
 }

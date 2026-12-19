@@ -15,7 +15,7 @@ import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal, remoteF
 import { ownerStatuses, scanOwnerReceipts } from './steward-receipts.mjs';
 import * as github from './steward-github.mjs';
 import { loadOwnerWorkers } from './workers.mjs';
-import { PUBLISHER_ATTESTATION_FIELDS, publisherAttestationProblem, readPublisherCredential } from './publisher-credential.mjs';
+import { PUBLISHER_ATTESTATION_FIELDS, publisherAttestationProblem, readPublisherIdentity } from './publisher-credential.mjs';
 import { readEnv } from './env.mjs';
 
 const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -34,17 +34,25 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     statuses: (items, options) => ownerStatuses((route, method, payload) => deps.request(route, method, payload), items, options),
     getJob,
     owns: id => fs.existsSync(ownerReceiptFile(deps.receipts, id)),
-    listPulls: repo => fetchGithub.listDalanPulls(repo, readPublisherCredential(grantFile)),
+    listPulls() {
+      throw Object.assign(new Error('publisher_identity_unverified: automatic pull-request discovery needs independently verified publisher identity. No publisher credential was opened; review the known pull requests yourself.'),{local_code:'publisher_identity_unverified'});
+    },
     baseFailures: (repo, branch) => fetchGithub.baseBranchFailures(repo, branch),
     failureBrief: (repo, failed) => fetchGithub.failureBrief(repo, failed),
     getPull: (repo, number) => fetchGithub.pullByNumber(repo, number),
-    baseTip: (repo, entry, base) => baseTipOrNull({ clone: entry.clone, remote: remoteFor(entry.clone, repo), base }),
-    changesOnBase: (repo, entry, pull, baseTip) => changesOnBase({ clone: entry.clone, remote: remoteFor(entry.clone, repo), baseTip, ...(pull.number ? { number: pull.number } : { branch: pull.head }), headSha: pull.headSha }),
+    // The pass supplies only a previously recorded exact repository/number.
+    getRecordedPull: (repo, number) => fetchGithub.pullByNumber(repo, number),
+    baseTip: (repo, entry, base) => baseTipOrNull({ clone: entry.clone, repo, remote: remoteFor(entry.clone, repo), base }),
+    changesOnBase: (repo, entry, pull, baseTip) => changesOnBase({ clone: entry.clone, repo, remote: remoteFor(entry.clone, repo), base: pull.base ?? entry.pr_base, baseTip, ...(pull.number ? { number: pull.number } : { branch: pull.head }), headSha: pull.headSha }),
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
-    async materialize({ id, clone, prBase }) {
+    async materialize({ id, clone, prBase, recordPrepared }) {
       const got = await getJob(id), h = headers(id);
-      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, defaultPrBase: prBase, ledger: publicationLedgerOver((route, payload) => deps.request(route, 'POST', payload, h)),
+      return materialize({ id, got, grantFile, dir: clone, standingOnly: true, defaultPrBase: prBase, recordPrepared, ledger: publicationLedgerOver((route, payload) => deps.request(route, 'POST', payload, h)),
         recheck: () => getJob(id), download: art => deps.downloadBytes(art.artifact_id, h) });
+    },
+    async readPublicationReceipt(id, operation) {
+      const reply=await deps.request('/publication/show?op='+encodeURIComponent(operation)+'&stored=1','GET',null,headers(id));
+      return reply?.op ?? null;
     },
     // The job a content-addressed branch was published for, from the publication record.
     requestIdForBranch: (branch, repo) => readPublicationByBranch(grantFile, branch, { repo })?.request_id ?? null,
@@ -52,7 +60,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     async buildFix({ clone, repo, branch, expectedSha, got, art, message }) {
       // The owner's publisher setting is judged before the patch is even downloaded (v3:591): a setting only the owner can change is
       // not retried, and the refusal names which part is missing or invalid.
-      const publisher = readPublisherCredential(grantFile);
+      const publisher = readPublisherIdentity(grantFile);
       if (!publisher) {
         const field = publisherAttestationProblem(grantFile);
         if (field) throw Object.assign(new Error(`steward: publisher_attestation_invalid: publisher.json fails on ${field}, so no fix commit was built. Fix: correct that field in publisher.json (required: ${PUBLISHER_ATTESTATION_FIELDS.filter(name => name !== 'commit_email').join(', ')})`), { local_code: 'publisher_attestation_invalid' });
@@ -132,6 +140,9 @@ async function adopt(target, { policy, ops, dir, json }) {
   const unlock = acquirePassLock(dir), record = openRecord(dir);
   try {
     record.addPushed(entry.name, pr, pull.headSha);
+    const expected=`https://github.com/${entry.name.toLowerCase()}/pull/${pr}`;
+    if(pull.number===pr&&String(pull.url).toLowerCase()===expected&&/^[a-f0-9]{40}$/.test(pull.headSha))
+      record.note(`adopt:${entry.name}#${pr}`,`${entry.name}#${pr}`,'adopt',JSON.stringify({job:jobId,head:pull.headSha,pr,branch:pull.head,url:pull.url}));
     record.forget(`human_owned:${entry.name}#${pr}`);
     record.forget(`pr:${entry.name}#${pr}`);
   } finally { record.close(); unlock(); }

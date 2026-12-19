@@ -6,12 +6,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { reservedPort } from '../src/test-support/port.mjs';
+import { fixtureListening, reservedPort } from '../src/test-support/port.mjs';
 import { CALLBACK, Vendor } from './live-trial/fake-vendor.mjs';
 import { markTestHuman } from '../src/human-confirmation.mjs';
 
 export const repo = path.resolve(new URL('..', import.meta.url).pathname);
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // A bridge process in built-in authorization mode with its own home. Host checks are switched ON, so a refused host check
 // below is refused for lack of a grant, not because the feature is off.
@@ -37,18 +36,22 @@ export class Bridge {
     return { code: r.status, stdout: r.stdout, stderr: r.stderr, json: () => JSON.parse(r.stdout) };
   }
   async start() {
-    this.port = await reservedPort();
+    this.port = 1; // private setup placeholder; no listener or client uses it
     this.pub = `http://127.0.0.1:${this.port}`;
     fs.mkdirSync(this.config, { recursive: true });
     fs.writeFileSync(path.join(this.config, 'workers.json'), JSON.stringify({ workers: this.workers }), { mode: 0o600 });
     const init = this.cli(['as-init', '--public-url', this.pub]);
     assert.equal(init.code, 0, init.stderr + init.stdout);
-    this.child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env: this.env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let ready = false; this.stderr = '';
-    this.child.stdout.on('data', b => { if (/MCP listening on/.test(String(b))) ready = true; });
-    this.child.stderr.on('data', b => { this.stderr += b; });
-    for (let i = 0; i < 400 && !ready && this.child.exitCode === null; i++) await sleep(50);
-    assert.ok(ready, `bridge did not start: ${this.stderr}`);
+    await reservedPort({attempts:3,start:async port=>{
+      this.port=port; this.pub=`http://127.0.0.1:${port}`;
+      const asFile=path.join(this.config,'as.json');
+      const asConfig=JSON.parse(fs.readFileSync(asFile,'utf8'));
+      fs.writeFileSync(asFile,JSON.stringify({...asConfig,public_url:this.pub})+'\n',{mode:0o600});
+      this.child=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env:this.env,stdio:['ignore','pipe','pipe']});
+      this.stderr='';
+      this.child.stderr.on('data',b=>{this.stderr+=b;});
+      await fixtureListening(this.child,{port,timeout:20_000});
+    }});
     const secret = fs.readFileSync(path.join(this.config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
     this.resource = `${this.pub}/${secret}/mcp`;
     assert.equal(this.cli(['connect', 'allow-callback', CALLBACK]).code, 0);

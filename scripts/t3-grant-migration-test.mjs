@@ -21,14 +21,15 @@ try {
   store.submit({schema_version:1,request_id:'req_migration',brief:'retained payload',inputs:[],expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'owner');
   // Rewind only C3's scope addition, retaining unrelated later schema fields.
   // The current Store must restore scope without changing any other data or schema.
+  store.settlement.drain(); // anchor the clock so the reopened store keeps granting
   store.db.exec('ALTER TABLE tool_grants DROP COLUMN scope; PRAGMA user_version=68;');
   assert(store.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='parent_generation'").get());
   assert(store.db.prepare("SELECT 1 FROM pragma_table_info('job_questions') WHERE name='purpose'").get());
   const before=snapshot(store.db);
-  store.db.close();
+  store.settlement.drain();store.db.close();
   store=new Store(file);
   const after=snapshot(store.db);
-  assert.equal(after.version,89,'schema 68 must advance through the current migrations to 89');
+  assert.equal(after.version,90,'schema 68 must advance through the current migrations to 90');
   const grant=after.tables.tool_grants[0];
   assert.equal(grant.scope,null);
   assert.deepEqual(after.tables.tool_grants.map(({scope,...row})=>row),before.tables.tool_grants);
@@ -36,8 +37,10 @@ try {
   assert.deepEqual(withoutGrants(after.tables),withoutGrants(before.tables),'migration changed unrelated data');
   assert.deepEqual(after.schema.filter(s=>s.name!=='tool_grants'),before.schema.filter(s=>s.name!=='tool_grants'),'migration changed unrelated schema');
   assert.equal(store.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+  store.settlement.drain(); // the running bridge's drain writes its clock; reopening must then change nothing on top of that
+  const closed=snapshot(store.db);
   store.db.close();
   store=new Store(file);
-  assert.deepEqual(snapshot(store.db),after,'reopening schema 89 must change nothing');
-  console.log(`MIGRATION: 68 -> ${after.version}; scope added; ${after.tables.tool_grants.length} existing grant preserved; reopen 89 unchanged`);
+  assert.deepEqual(snapshot(store.db),closed,'reopening schema 90 must change nothing');
+  console.log(`MIGRATION: 68 -> ${after.version}; scope added; ${after.tables.tool_grants.length} existing grant preserved; reopen 90 unchanged`);
 } finally {store?.db.close();fs.rmSync(home,{recursive:true,force:true});}

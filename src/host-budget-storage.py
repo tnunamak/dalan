@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Trusted source producer and namespace-init supervisor for one resource envelope."""
+import atexit
 import ctypes
 import hashlib
 import base64
@@ -105,17 +106,29 @@ if sys.argv[1] != '--inside':
     if sys.version_info < (3, 12):
         raise RuntimeError('Python 3.12+ with safe tar extraction required')
     config = json.loads(sys.argv[1])
+    manifest = config.get('maskManifest')
+    if manifest is not None:
+        with os.fdopen(3, 'rb') as stream:
+            mask_paths = json.loads(stream.read())
+        if (not isinstance(mask_paths, list) or not all(isinstance(name, str) for name in mask_paths)
+                or len(mask_paths) != manifest['count']
+                or hashlib.sha256('\n'.join(mask_paths).encode()).hexdigest() != manifest['sha256']):
+            raise RuntimeError('mask manifest digest mismatch')
+        config['maskPaths'] = mask_paths
     node = config['node']
-    npm = os.path.abspath(os.path.join(os.path.dirname(node), '../lib/node_modules/npm'))
+    npm = config['npmMount']
     read_fd, write_fd = os.pipe()
     config_fd=os.memfd_create('dot-host-config')
     guest_config = dict(config)
+    # The guest never needs the withheld names; keep them out of /config.json.
+    guest_config['maskPaths'] = []
+    guest_config.pop('maskManifest', None)
     if config['dependencies']:
         guest_config['dependencies'] = {key: value for key, value in config['dependencies'].items() if key not in ('treePath', 'workspaceTrees')}
     if config.get('goModules'):
         guest_config['goModules'] = {key: value for key, value in config['goModules'].items() if key != 'treePath'}
     # The guest learns only that this is a setup run, never the owner's host paths.
-    for key in ('preparedEnv', 'toolchain', 'companion'):
+    for key in ('preparedEnv', 'toolchain', 'companion', 'npmMount'):
         guest_config.pop(key, None)
     if config.get('setupCache'):
         guest_config['setupCache'] = True
@@ -141,7 +154,7 @@ if sys.argv[1] != '--inside':
     if config.get('executionInputSha256'):
         digest_helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'host-budget-content-digest.py')
         command += ['--ro-bind', digest_helper, '/host-budget-content-digest.py']
-    if os.path.isdir(npm):
+    if npm is not None:
         command += ['--ro-bind', npm, '/runtime/npm']
     # Tools cache and bundle under node_modules (vite's config bundle goes to .vite-temp and aborts the run without it). Where a prepared tree
     # carries one of these empty mount points, a small tmpfs goes over it: the tree stays read-only, the writes vanish with the sandbox, and
@@ -176,10 +189,27 @@ if sys.argv[1] != '--inside':
     if config.get('goModules'):
         command += ['--ro-bind', config['goModules']['treePath'], '/budget/cache/go/pkg/mod']
     # Empty sensitive files and host-approved source overlays stay read-only.
-    for name in config['maskPaths']:
-        empty=os.memfd_create('dot-host-mask')
-        extra_fds.append(empty)
-        command += ['--ro-bind-data', str(empty), '/budget/workspace/' + name]
+    # One shared empty host file backs every mask bind: no per-file descriptor, and one source path however many names are withheld.
+    # (A single shared memfd for --ro-bind-data is not usable: bwrap releases the descriptor after a use, so a second mask can fail
+    # with "Bad file descriptor".) The bind list itself goes through bwrap's --args descriptor (NUL-separated), never argv: a large
+    # withheld manifest would otherwise exceed the exec argv capacity of bwrap -- and, on setup runs, of the pasta launcher carrying
+    # it -- while every mask must still be applied. The descriptor is in extra_fds, so both launch paths (pass_fds, and send_fds
+    # through the setup launcher, which restores the same numbers) deliver it at the number named in argv.
+    if config['maskPaths']:
+        mask_dir = tempfile.mkdtemp(prefix='dalan-mask-')
+        atexit.register(shutil.rmtree, mask_dir, True)
+        empty = os.path.join(mask_dir, 'empty')
+        open(empty, 'wb').close()
+        os.chmod(empty, 0o444)
+        mask_args=os.memfd_create('dot-host-mask-args')
+        extra_fds.append(mask_args)
+        payload=b'\0'.join(part.encode() for name in config['maskPaths']
+                              for part in ('--ro-bind', empty, '/budget/workspace/' + name)) + b'\0'
+        view=memoryview(payload)
+        while view:
+            view=view[os.write(mask_args, view):]
+        os.lseek(mask_args,0,0)
+        command += ['--args', str(mask_args)]
     # The namespace has only `lo`, but the NAME localhost needs files too. Bridge-generated, host-data-free and read-only:
     # public names still fail at once because there is no resolver and no route.
     # Setup also needs DNS and the system CA certificates; nothing else of /etc.

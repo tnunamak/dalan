@@ -352,6 +352,10 @@ test('cancelling a held job ends it but keeps its lane charged until stop proof'
   assert.equal(hold(s,'cancel-held').resolved_at,null,'the hold stays open');
   assert.ok(refusal(()=>s.progress('cancel-held',old.claim_id,'late note')),'the cancelled run is refused');
   assert.equal(s.status().lease_recovery.by_worker.dot.held_stop_unproved,1);
+  assert.match(result.stop_report,/lane remains charged while the stop is unverified/);
+  assert.match(refusal(()=>s.finish('cancel-held',old.claim_id,'completed','expired fixture','not retained'))??'',/expired claim cannot submit/);
+  assert.equal(s.get('cancel-held').late_evidence,null,'an expired old claim does not add evidence');
+  assert.ok(!s.listPending('dot').some(item=>item.request_id==='cancel-held'));
   s.transaction(()=>s.resolveStopUnprovedInTransaction('cancel-held',old.claim_id,'stop_proved','observer:fixture: stopped'));
   assert.equal(lane(s),2,'stop proof frees the lane');
 });
@@ -364,6 +368,17 @@ test('cancelling a running job with outside effects holds its run and keeps the 
   assert.equal(row.claim_id,c.claim_id); assert.match(row.reason,/^cancelled: owner stop/); assert.equal(row.resolved_at,null);
   assert.equal(row.fence_refused,'outside_effect_tools: fixture_publish');
   assert.equal(lane(s),1,'the cancel does not free the lane');
+  assert.match(refusal(()=>s.finish('cancel-live',c.claim_id,'completed','foreign fixture','not retained','unrelated subject'))??'',/claim/);
+  assert.equal(s.get('cancel-live').late_evidence,null);
+  const data='x'.repeat(Store.lateEvidenceLimits.result+20);
+  assert.match(refusal(()=>s.finish('cancel-live',c.claim_id,'completed','bounded fixture',data))??'',/audit evidence only/);
+  assert.equal(s.get('cancel-live').report,null);
+  assert.equal(s.get('cancel-live').late_evidence.truncated,true);
+  assert.equal(s.db.prepare('SELECT length(result) n FROM late_evidence WHERE request_id=?').get('cancel-live').n,Store.lateEvidenceLimits.result);
+  assert.equal(lane(s),1,'late evidence does not prove physical stop');
+  assert.throws(()=>s.owner('cancel-live','unrelated fixture'));
+  assert.ok(!s.listPending('dot').some(item=>item.request_id==='cancel-live'));
+
 });
 
 test('cancelling a running native protocol job holds its run too', ()=>{

@@ -1,9 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {writeRouteRecords} from './route-records-fixture.mjs';
 import {loadRouteRecords} from '../../qualification/route-records.mjs';
 import {markTestHuman} from '../human-confirmation.mjs';
 export const FIXTURE_CALLER='claude-code-terminal';
+// A bridge process that needs a wake turned on starts with the same fixture preload as a test run: it names the consumer of each
+// submitted job and gives the scratch bridge its fixed supervisor edition (W2.4). It is opt-in (extra.NODE_OPTIONS = this value):
+// the preload also scrubs inherited Git configuration, which other fixtures rely on.
+const FIXTURE_PRELOAD=fileURLToPath(new URL('./fixture-consumer-preload.mjs',import.meta.url));
+export const FIXTURE_PRELOAD_NODE_OPTIONS=`--disable-warning=ExperimentalWarning --import=${JSON.stringify(FIXTURE_PRELOAD)}`;
 export function fixtureEnv(home, extra={}) {
   for(const dir of ['tmp','.tmp','.cache','.config','.local/share','.local/state'])
     fs.mkdirSync(path.join(home,dir),{recursive:true});

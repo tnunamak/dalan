@@ -11,10 +11,13 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { migrateScopeConfirmations, requireConfirmation, scopeSnapshot, settleConfirmation, CONFIRMATION_TTL_MS } from '../src/scope-confirmation.mjs';
+import { migrateScopeConfirmations, requireConfirmation, scopeSnapshot, scopeConfirmationProof, settleConfirmation, CONFIRMATION_TTL_MS } from '../src/scope-confirmation.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 import { markTestHuman, TEST_HUMAN_FLAG } from '../src/human-confirmation.mjs';
 
+import { entryRouteHeader } from '../src/requester-route.mjs';
+const ownerSecret='fixture independent home secret 123456789';
+const proofFor=(preview,decision='confirm')=>({secret:ownerSecret,role:'owner',proof:scopeConfirmationProof(ownerSecret,preview,decision)});
 const repo=path.resolve(new URL('..',import.meta.url).pathname);
 const scratch=path.join(os.homedir(),'.tmp');fs.mkdirSync(scratch,{recursive:true});
 const home=fs.mkdtempSync(path.join(scratch,'scope-confirmation-'));
@@ -31,13 +34,13 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const first=requireConfirmation(db,{snapshot:snap,ownerHash:owner,nowMs:T,stamp});
   assert.equal(first.admitted,false);assert.equal(first.error.code,'confirmation_required');
   assert.equal(requireConfirmation(db,{snapshot:snap,ownerHash:owner,nowMs:T+1000,stamp}).error.confirmation.expires_at,first.error.confirmation.expires_at,'same preview keeps one expiry');
-  assert.throws(()=>settleConfirmation(db,{requestId:payload.request_id,revision:snap.revision,decision:'confirm',nowMs:T+CONFIRMATION_TTL_MS,stamp}),
+  assert.throws(()=>settleConfirmation(db,{requestId:payload.request_id,revision:snap.revision,decision:'confirm',nowMs:T+CONFIRMATION_TTL_MS,stamp,evidence:proofFor(first.error.confirmation)}),
     error=>error.code==='confirmation_stale'&&/no job was created/.test(error.message),'a timed-out preview cannot be confirmed');
   const again=requireConfirmation(db,{snapshot:snap,ownerHash:owner,nowMs:T+CONFIRMATION_TTL_MS+1,stamp});
   assert.equal(again.error.code,'confirmation_required','after the timeout the same job is presented again, not admitted');
   assert.deepEqual(db.prepare('SELECT state FROM scope_confirmations ORDER BY id').all().map(row=>row.state),['expired','pending']);
   assert.throws(()=>db.prepare("UPDATE scope_confirmations SET revision='x'").run(),/immutable/);
-  const confirmed=settleConfirmation(db,{requestId:payload.request_id,revision:snap.revision,decision:'confirm',nowMs:T+CONFIRMATION_TTL_MS+2,stamp});
+  const confirmed=settleConfirmation(db,{requestId:payload.request_id,revision:snap.revision,decision:'confirm',nowMs:T+CONFIRMATION_TTL_MS+2,stamp,evidence:proofFor(again.error.confirmation)});
   assert.equal(confirmed.state,'confirmed');
   assert.equal(requireConfirmation(db,{snapshot:snap,ownerHash:'p'.repeat(64),nowMs:T+CONFIRMATION_TTL_MS+3,stamp}).admitted,false,'another owner token cannot use this confirmation');
   db.close();
@@ -85,9 +88,15 @@ const submit=(a,extra={})=>admin('/submit',{assignment:a,owner_token:'owner-'+a.
 const count=(table,id)=>db.prepare('SELECT count(*) n FROM '+table+' WHERE request_id=?').get(id).n;
 const states=id=>db.prepare('SELECT state FROM scope_confirmations WHERE request_id=? ORDER BY id').all(id).map(row=>row.state);
 const operator=()=>({'x-operator-key':operatorKey});
-const confirm=(id,revision,headers=operator(),decision='confirm')=>admin('/confirmation',{id,revision,decision},headers);
+const ownerHeaders=id=>({...operator(),...entryRouteHeader(ownerSecret,'cli',id)});
+const readHeld=id=>admin('/confirmation?id='+id,undefined,ownerHeaders(id),'GET');
+const confirm=async(id,revision,headers,decision='confirm')=>{
+  const held=headers?null:(await readHeld(id)).body.confirmation;
+  return admin('/confirmation',{id,revision,decision},headers??{...ownerHeaders(id),'x-dalan-scope-confirmation':scopeConfirmationProof(ownerSecret,held,decision)});
+};
 try {
   fs.mkdirSync(config,{recursive:true});fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(config,'acp-secret'),ownerSecret,{mode:0o600});
   fs.writeFileSync(workersFile,JSON.stringify({default_execution:'worker',workers:{
     alpha:{connections:[{issuer,subject:'owner',client_id:'alpha'}],repos:['acme/project']}}}),{mode:0o600});
   fs.writeFileSync(path.join(config,'oauth.env'),'OAUTH_ISSUER='+issuer+'\nOAUTH_AUDIENCE='+audience+
@@ -126,11 +135,11 @@ try {
   const same=await submit(held);assert.equal(same.body.confirmation.revision,preview.revision,'the same request shows the same preview');
   assert.deepEqual(states(held.request_id),['pending'],'and raises no second hold');
   // The owner reads it with the operator key.
-  const read=await admin('/confirmation?id='+held.request_id,undefined,operator(),'GET');
+  const read=await readHeld(held.request_id);
   assert.equal(read.body.confirmation.revision,preview.revision);
 
   // The requester's own credential cannot confirm its own hold.
-  for(const headers of [{},{'x-owner-capability':'owner-'+held.request_id}]) {
+  for(const headers of [{},operator(),{'x-owner-capability':'owner-'+held.request_id}]) {
     const denied=await confirm(held.request_id,preview.revision,headers);
     assert.ok(denied.status>=400,JSON.stringify(denied.body));assert.deepEqual(states(held.request_id),['pending']);
     assert.equal((await admin('/confirmation?id='+held.request_id,undefined,headers,'GET')).status>=400,true);
@@ -182,6 +191,13 @@ try {
   const viaCli=repoJob('req_scope_cli','acme/other','CANARY confirm from the command line.'),cliHold=await submit(viaCli);
   const shown=cli('approve',viaCli.request_id);assert.equal(shown.status,0,shown.stderr);
   assert.equal(JSON.parse(shown.stdout).confirmation.revision,cliHold.body.confirmation.revision);
+  assert.equal(JSON.parse(shown.stdout).confirmation.snapshot.task,undefined,'metadata output must not carry owner review prose');
+  assert.equal(cliHold.body.confirmation.snapshot.task,undefined,'submit refusal must not carry owner review prose');
+  const reviewUrl='/confirmation?review=1&id='+viaCli.request_id;
+  assert.equal((await admin(reviewUrl,undefined,operator(),'GET')).status,403);
+  const privateReview=await admin(reviewUrl,undefined,ownerHeaders(viaCli.request_id),'GET');
+  assert.equal(privateReview.status,200);
+  assert.match(privateReview.body.confirmation.snapshot.task.brief,/CANARY confirm from the command line/);
   const wrongRev=cli('approve',viaCli.request_id,'--revision','sha256:'+'0'.repeat(64));
   assert.notEqual(wrongRev.status,0,'a wrong revision is refused');assert.match(wrongRev.stderr+wrongRev.stdout,/confirmation_stale/,'a revision the bridge does not hold is refused before any prompt');
   // v3 W6.2 fallback: the confirmation is recorded only by a person at a terminal. A pipe (no terminal) is refused with the typed
@@ -194,13 +210,18 @@ try {
   markTestHuman(home);const done=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision);fs.rmSync(path.join(home,TEST_HUMAN_FLAG),{force:true});
   assert.equal(done.status,0,done.stderr);assert.equal(JSON.parse(done.stdout).confirmation.state,'confirmed');
   // The person saw every fact the revision binds, not only the revision and worker.
-  for(const fact of ['repos','acme/other','scope','deliver','disclosure','valid_until','task']) assert.ok(done.stderr.includes(fact),'the held-job preview does not show '+fact);
+  for(const fact of ['repos','acme/other','scope','deliver','disclosure','valid_until','task','CANARY confirm from the command line','cost ceiling','retention']) assert.ok(done.stderr.includes(fact),'the held-job preview does not show '+fact);
   assert.equal((await submit(viaCli)).status,200);assert.equal(count('assignments',viaCli.request_id),1);
 
   // Decline settles with no job, and the same job is not offered again.
   const declined=repoJob('req_scope_declined','acme/other','CANARY decline me.');
   const dh=await submit(declined);assert.equal(dh.status,409);
-  const decline=await confirm(declined.request_id,dh.body.confirmation.revision,operator(),'decline');
+  const operatorDecline=await confirm(declined.request_id,dh.body.confirmation.revision,operator(),'decline');
+  assert.equal(operatorDecline.status,403,JSON.stringify(operatorDecline.body));
+  assert.equal(operatorDecline.body.code,'human_confirmation_required');
+  assert.deepEqual(states(declined.request_id),['pending']);
+  const decline=await confirm(declined.request_id,dh.body.confirmation.revision,undefined,'decline');
+  assert.equal(decline.status,200,JSON.stringify(decline.body));
   assert.equal(decline.body.confirmation.state,'declined');
   const after=await submit(declined);
   assert.equal(after.status,409);assert.equal(after.body.code,'confirmation_declined');

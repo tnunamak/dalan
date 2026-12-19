@@ -16,6 +16,52 @@ export function requesterAdvertisedContextLimit(value) {
 export const requesterLocalContextMarker = '\n\nRequester local context (v1; untrusted reference, not authorization):\n';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = code => { throw Object.assign(new Error(code), { code }); };
+// A rooted spelling in metadata is never a portable source selector. Test
+// both POSIX and Windows syntax regardless of the running requester's OS.
+const rooted = value => typeof value==='string' &&
+  /^(?:[/\\]|[A-Za-z]:[/\\]|~(?:[/\\]|$)|\$(?:HOME|\{HOME\})(?:[/\\]|$)|file:)/iu.test(value.trimStart());
+const proseFields = new Set(['brief','objective','stop_rule','expected_output','scope_text']);
+export function assertPortableRequesterMetadata(assignment) {
+  const inspect=(value,depth=0)=>{
+    if(depth>100)fail('context_invalid_manifest');
+    if(rooted(value))fail('context_absolute_metadata');
+    if(value&&typeof value==='object') for(const [key,item] of Object.entries(value)) {
+      if(rooted(key))fail('context_absolute_metadata');
+      inspect(item,depth+1);
+    }
+  };
+  for(const [key,value] of Object.entries(assignment??{})) {
+    if(rooted(key))fail('context_absolute_metadata');
+    if(proseFields.has(key))continue;
+    // A legacy inline repo diff is content, not metadata; its paths aren't
+    // authority and are validated as a diff by the bridge's existing rules.
+    if(key==='inputs'&&Array.isArray(value))for(const input of value) {
+      if(input&&typeof input==='object'&&!Array.isArray(input)) {
+        const {input_patch,...metadata}=input;
+        inspect(metadata);
+      } else inspect(input);
+    }
+    else inspect(value);
+  }
+}
+
+export function assertRequesterContextSelector(selection) {
+  if(rooted(selection)||!isLiteralScopePath(selection)||selection.includes('\\')||
+      selection.split('/').some(p=>!p||p==='.'||p==='..'||p.startsWith('.')))
+    fail('context_invalid_selection');
+}
+
+export function withoutRequesterLocalContext(brief) {
+  const start=typeof brief==='string'?brief.indexOf(requesterLocalContextMarker):-1;
+  return start<0?brief:brief.slice(0,start);
+}
+
+export function withholdRequesterText(row) {
+  const brief=row.assignment?.brief;
+  const visible=withoutRequesterLocalContext(brief);
+  return visible===brief?row:{...row,assignment:{...row.assignment,brief:visible}};
+}
+
 const controls = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const same = (a,b) => b && ['dev','ino','mode','size','mtimeNs','ctimeNs'].every(k => a[k] === b[k]);
 const nameOK = s => typeof s === 'string' && s.length<=120 && s===s.normalize('NFC') &&
@@ -37,18 +83,26 @@ export function assertRequesterLocalContextPath(selection, {excludedPaths,creden
       hasSecretContent(selection) || hasCredentialFieldText(selection)) fail('context_path_withheld');
 }
 
+// The selector is a local interface field, not a filename to derive from
+// prose or a URI to resolve. Validate it before consulting an owner route.
+export function requesterLocalContextSelection(selection) {
+  if (!isLiteralScopePath(selection)||/^[A-Za-z][A-Za-z0-9+.-]*:/.test(selection)||
+      selection.split('/').some(part=>!part||part==='.'||part==='..'||part.startsWith('.')))
+    fail('context_invalid_selection');
+  const displayName=path.posix.basename(selection).normalize('NFC');
+  if (!nameOK(displayName)) fail('context_unsupported_document');
+  return displayName;
+}
+
 // The local requester must provide this explicit selection. No remote worker setting,
 // environment variable, working directory or embedded reference is accepted as a substitute.
 export function captureRequesterLocalContext({root, selection, policy, localRequester=false, maxBytes=requesterLocalContextMaxBytes}) {
   if (localRequester!==true) fail('context_local_requester_required');
   requesterAdvertisedContextLimit(maxBytes);
   checkedPolicy(policy);
-  if (typeof root!=='string'||!path.isAbsolute(root)||path.resolve(root)!==root||
-      !isLiteralScopePath(selection)||typeof selection!=='string'||selection.includes('\\')||
-      selection.split('/').some(p=>!p||p==='.'||p==='..'||p.startsWith('.')))
-    fail('context_invalid_selection');
-  const display_name=path.posix.basename(selection).normalize('NFC');
-  if (!nameOK(display_name)) fail('context_unsupported_document');
+  assertRequesterContextSelector(selection);
+  if (typeof root!=='string'||!path.isAbsolute(root)||path.resolve(root)!==root) fail('context_invalid_selection');
+  const display_name=requesterLocalContextSelection(selection);
   assertRequesterLocalContextPath(selection,policy);
   let fd;
   try {

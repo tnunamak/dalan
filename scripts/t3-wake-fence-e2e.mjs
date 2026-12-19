@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
-import { reservedPort } from '../src/test-support/port.mjs';
+import { fixtureListening } from '../src/test-support/port.mjs';
 import { dispatchT3Result, resultDeliveryIds } from '../src/t3-transport.mjs';
 import { classifyThread } from '../src/t3.mjs';
 import { r4ThreadStates } from './fixtures/t3-r4-thread-states.mjs';
@@ -26,7 +26,8 @@ const repo = resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = join(os.homedir(), '.tmp');
 mkdirSync(tempRoot, { recursive: true });
 const home = mkdtempSync(join(tempRoot, 'dalan-wake-fence-'));
-const port = Number(process.env.WAKE_FENCE_PORT) || await reservedPort();
+const fixedPort=Number(process.env.WAKE_FENCE_PORT)||0;
+let port=fixedPort;
 const thread = '00000000-0000-4000-8000-0000000000f1';
 const environmentId = 'fake-environment';
 const env = {
@@ -67,10 +68,10 @@ async function waitFor(fn, label, timeout = 10000) {
 const inspectCalls = () => { try { return readFileSync(join(home, 't3-argv.jsonl'), 'utf8').split('\n').filter(l => /"(inspect|read)"/.test(l)).length; } catch { return 0; } };
 async function start(crash, requestId) {
   env.DOT_BRIDGE_CRASH_AT = crash || ''; env.DOT_BRIDGE_CRASH_REQUEST_ID = requestId || '';
-  service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let output = '';
-  service.stdout.on('data', b => output += b); service.stderr.on('data', b => process.stderr.write(b));
-  await waitFor(() => output.includes('MCP listening'), 'server ready');
+  service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env:{...env,DOT_BRIDGE_PORT:String(fixedPort)}, stdio: ['ignore', 'pipe', 'pipe'] });
+  service.stderr.on('data',b=>process.stderr.write(b));
+  port=await fixtureListening(service,{port:fixedPort,timeout:10_000});
+  env.DOT_BRIDGE_PORT=String(port);
 }
 async function stop() {
   const child = service;
@@ -128,7 +129,7 @@ if(sub==='inspect'||sub==='read') {
   console.log(JSON.stringify({ok:true,data:{runtime:{environmentId:'${environmentId}'},thread}}));
 } else if(sub==='send') {
   let body='';process.stdin.on('data',x=>body+=x);
-  process.stdin.on('end',()=>{fs.appendFileSync(transcript,JSON.stringify(body)+'\\n');if(body.includes('QRECEIPT')&&fs.existsSync(path.join(home,'hang-receipt'))){fs.unlinkSync(path.join(home,'hang-receipt'));setTimeout(()=>process.exit(75),30000);return;}if(body.includes('QRECEIPT')&&fs.existsSync(path.join(home,'drop-receipt'))){fs.unlinkSync(path.join(home,'drop-receipt'));process.exit(75);}console.log(JSON.stringify({ok:true,data:{}}));});
+  process.stdin.on('end',()=>{fs.appendFileSync(transcript,JSON.stringify(body)+'\\n');const hangFile=path.join(home,'hang-receipt');const hangFor=fs.existsSync(hangFile)?fs.readFileSync(hangFile,'utf8'):'';if((body.includes('QRECEIPT')||(hangFor.length>1&&body.includes(hangFor)))&&fs.existsSync(hangFile)){fs.unlinkSync(path.join(home,'hang-receipt'));setTimeout(()=>process.exit(75),30000);return;}if(body.includes('QRECEIPT')&&fs.existsSync(path.join(home,'drop-receipt'))){fs.unlinkSync(path.join(home,'drop-receipt'));process.exit(75);}console.log(JSON.stringify({ok:true,data:{}}));});
 } else {console.error('unexpected t3code call');process.exit(9);}
 `, { mode: 0o755 });
   await mkdir(join(home, '.config/dalan'), { recursive: true, mode: 0o700 });
@@ -333,7 +334,8 @@ if(sub==='inspect'||sub==='read') {
   const doneBlind = `req_${randomUUID()}`;
   await submit(doneBlind);
   const doneBlindClaim = await tool('claim', { request_id: doneBlind, claimant: 'dot' });
-  await writeFile(join(home, 'hang-receipt'), '1');
+  // A completion's wake names the request and carries none of the report text (row r091-v3-w2-artifact-retention), so the host hangs on the request id.
+  await writeFile(join(home, 'hang-receipt'), doneBlind);
   ticketLimit = tickets + 1;
   await tool('finish', { request_id: doneBlind, claim_id: doneBlindClaim.claim_id, outcome: 'completed', summary: 'QRECEIPT done', result: 'QRECEIPT done' });
   await waitFor(async () => { const n = resultNotice(doneBlind); return n && (await marked(n.id)).length === 1; }, 'destination accepted the completion without returning a response');
@@ -575,7 +577,7 @@ if(sub==='inspect'||sub==='read') {
     // The Store keeps the string as given and never parses it: text that is not JSON reads back unchanged.
     reopened.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run('opaque, not json', first);
     assert(reopened.get(first).parent_generation === 'opaque, not json', 'the Store changed or parsed the opaque generation');
-    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 89, 'schema version is not 89');
+    assert(reopened.db.prepare('PRAGMA user_version').get().user_version === 90, 'schema version is not 90');
   } finally { reopened.db.close(); }
   log('migration 68: both nullable columns added in one step from schema 67, old rows read NULL, then the later steps run and the version is 84');
   t3Fixture.beginPassedTeardown();

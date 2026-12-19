@@ -8,12 +8,13 @@
 // session from the matching `t3 auth session issue`, and the `t3 thread start` command. It never runs `t3code`, which on a
 // desktop install is the T3 app itself, and it never opens T3's databases.
 import { execFile } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { t3Home, runtime, cliCommand, issueSession, revokeSession, authenticatedRequest, rpcRequest } from './t3-transport.mjs';
+import { writeAtomic } from './as-files.mjs';
 
 const execFileAsync = promisify(execFile);
 const activeStatuses = new Set(['preparing', 'starting', 'running', 'waiting']);
@@ -43,9 +44,15 @@ const readStdin = async () => {
   return Buffer.concat(chunks).toString('utf8');
 };
 
+export function assertT3Environment(actual, expected) {
+  if(expected!==undefined&&(!actual||actual!==expected))
+    throw new T3CliError('T3_AUDIENCE_CHANGED','T3 effect refused: the approved environment is not current');
+}
+
 // One T3 session per command: issued for this call, revoked when it ends, never printed.
-async function withSession(fn) {
+async function withSession(fn, expectedEnvironment) {
   const target = await runtime(t3Home());
+  assertT3Environment(target.environmentId,expectedEnvironment);
   const command = await cliCommand(target.serverVersion);
   const session = await issueSession(command, target.baseDir);
   try { return await fn({ ...target, command, token: session.token }); }
@@ -54,14 +61,22 @@ async function withSession(fn) {
 
 const get = (s, pathname) => authenticatedRequest(s.origin, s.token, pathname);
 
-async function dispatch(s, command) {
-  const issued = await authenticatedRequest(s.origin, s.token, '/api/auth/websocket-ticket', 'POST');
+export async function dispatch(s, command, {expectedEnvironment,readRuntime=runtime,request=authenticatedRequest,invoke=rpcRequest}={}) {
+  const issued = await request(s.origin, s.token, '/api/auth/websocket-ticket', 'POST');
   if (typeof issued?.ticket !== 'string' || !issued.ticket) throw new T3CliError('T3_TICKET', 'T3 did not issue a WebSocket ticket');
   const url = new URL('/ws', s.origin);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.searchParams.set('wsTicket', issued.ticket);
   url.searchParams.set('orchestrationProtocol', '2');
-  return rpcRequest(url, 'orchestration.dispatchCommand', { commandId: `dalan:${randomUUID()}`, ...command });
+  if(expectedEnvironment!==undefined) {
+    const fresh=await readRuntime(s.baseDir);
+    assertT3Environment(fresh?.environmentId,expectedEnvironment);
+    if(fresh.origin!==s.origin||fresh.serverVersion!==s.serverVersion||fresh.baseDir!==s.baseDir)
+      throw new T3CliError('T3_AUDIENCE_CHANGED','T3 effect refused: the approved session target is not current');
+  }
+  // No await between the final local environment observation and handing
+  // the command to transport; this is not an atomic remote compare-and-send.
+  return invoke(url, 'orchestration.dispatchCommand', { commandId: `dalan:${randomUUID()}`, ...command });
 }
 
 // The server's bounded thread view: the thread record, its recent runs and recent messages. A missing thread is null.
@@ -191,31 +206,28 @@ function sendIds(threadId, text, key, selection) {
 
 // A projection snapshot is not a transaction: two racing keyed sends can both read a thread with no message for the key and
 // both dispatch, even with conflicting payloads. So before dispatching a keyed send, atomically compare-and-record the key
-// (thread+key, via keyRecord) against the canonical payload digest (params) in a file under the T3 home: creating the file
-// with 'wx' is the atomic step, and it is durable across the separate CLI processes. A racing send with the same digest is
-// an exact retry and may dispatch (T3 replays its command id); a different digest is refused. The owner removes the record
-// only after a successful dispatch (the projection then carries the key), and re-reads the projection after recording, so a
-// send that records just after a racer finished still sees that racer's message. A record left by a failed or crashed send
-// stays: exact retries still pass, conflicting reuse stays refused.
+// (thread+key, via keyRecord) against the canonical payload digest (params) in a file under the T3 home. A create-only
+// atomic write publishes a complete record before dispatch. Keep the binding after acceptance: bounded readback is not
+// permanent history. Pre-upgrade sends can be backfilled only while their exact accepted message is still visible.
 function recordKeyedSend(s, keyRecord, params) {
   const dir = join(s.baseDir, '.dalan-keyed-sends');
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = join(dir, `${keyRecord}.json`);
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const fd = openSync(file, 'wx');
-      try { writeSync(fd, JSON.stringify({ params })); } finally { closeSync(fd); }
-      return () => { try { unlinkSync(file); } catch {} };
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    }
-    let recorded = null;
-    try { recorded = JSON.parse(readFileSync(file, 'utf8'))?.params; } catch {}
-    if (recorded === params) return null;
-    // The owner may be between creating the file and writing the digest; wait briefly, then fail closed.
-    if (typeof recorded !== 'string' && attempt < 50) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); continue; }
-    throw new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content');
+  try {
+    writeAtomic(file, JSON.stringify({ params }), { createOnly: true });
+    return () => { try { unlinkSync(file); } catch {} };
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
   }
+  let recorded;
+  try {
+    const stat=lstatSync(file);
+    if(stat.isFile()&&stat.size<=256)recorded=JSON.parse(readFileSync(file,'utf8'))?.params;
+  } catch { /* An unreadable record cannot authorize a send or prove a conflict. */ }
+  if(typeof recorded!=='string'||!(/^[a-f0-9]{64}$/.test(recorded)))
+    throw new T3CliError('T3_IDEMPOTENCY_BINDING_UNREADABLE','threads send: the saved key binding is unreadable; no message was dispatched');
+  if(recorded===params)return null;
+  throw new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content');
 }
 
 // A positive whole number of seconds within the documented bound, or null. A longer digit string would convert to Infinity or lose
@@ -247,13 +259,25 @@ export async function run(argv, stdin = readStdin) {
     if (typeof text !== 'string' || !text) throw new T3CliError('T3_USAGE', 'threads send: no message');
     return withSession(async s => {
       const projection = await bounded(s, flags.thread);
-      if (!projection) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
+      if (!projection||flags['expected-environment']!==undefined&&projection.thread?.id!==flags.thread)
+        throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
       const { commandId, messageId, keyPrefix, keyRecord, params } = sendIds(flags.thread, text, idempotencyKey, selection);
       // An accepted exact request is looked up before any state gate (R-076): its answer is the past acceptance, whatever the thread
       // has become since (settled, archived), and wake authorization applies only to work that is about to be dispatched. The same
       // key on other parameters is refused, never answered with the old message's receipt (R-077).
       const earlier = (projection.messages ?? []).map(message => message?.id).filter(id => typeof id === 'string');
-      if (earlier.includes(messageId)) return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } };
+      if (earlier.includes(messageId)) {
+        const receipt={replayed:true,commandId};
+        if(keyRecord) {
+          try { recordKeyedSend(s,keyRecord,params); }
+          catch(error) {
+            // A local write failure cannot erase exact positive readback. Name
+            // the missing persistence without echoing path or filesystem data.
+            receipt.binding_warning=error instanceof T3CliError?error.code:'T3_IDEMPOTENCY_BINDING_UNAVAILABLE';
+          }
+        }
+        return { thread: { id: flags.thread }, message: { messageId }, receipt, runtime: { environmentId: s.environmentId } };
+      }
       if (keyPrefix && earlier.some(id => id.startsWith(keyPrefix))) throw new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content');
       const state = lifecycle(projection.thread);
       if (state === 'deleted' || state === 'archived') throw new T3CliError(state === 'deleted' ? 'THREAD_DELETED' : 'THREAD_ARCHIVED', `thread is ${state}`);
@@ -261,17 +285,18 @@ export async function run(argv, stdin = readStdin) {
       const releaseRecord = keyRecord ? recordKeyedSend(s, keyRecord, params) : null;
       if (releaseRecord) {
         const fresh = await bounded(s, flags.thread);
+        if(flags['expected-environment']!==undefined&&fresh?.thread?.id!==flags.thread)
+          throw new T3CliError('THREAD_NOT_FOUND','thread not found');
         const freshEarlier = (fresh?.messages ?? []).map(message => message?.id).filter(id => typeof id === 'string');
-        if (freshEarlier.includes(messageId)) { releaseRecord(); return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } }; }
+        if (freshEarlier.includes(messageId)) { return { thread: { id: flags.thread }, message: { messageId }, receipt: { replayed: true, commandId }, runtime: { environmentId: s.environmentId } }; }
         if (keyPrefix && freshEarlier.some(id => id.startsWith(keyPrefix))) { releaseRecord(); throw new T3CliError('T3_IDEMPOTENCY_CONFLICT', 'threads send: this --idempotency-key was already used for a different message or model selection; use a new key for new content'); }
       }
       const receipt = await dispatch(s, {
         type: 'message.dispatch', commandId, threadId: flags.thread, messageId, text, attachments: [], createdBy: 'user', creationSource: 'web',
         dispatchMode: dispatchModeFor(projection, flags['if-busy']), ...(selection ? { modelSelection: selection } : {}),
-      });
-      releaseRecord?.();
+      },{expectedEnvironment:flags['expected-environment']});
       return { thread: { id: flags.thread }, message: { messageId }, receipt, runtime: { environmentId: s.environmentId } };
-    });
+    },flags['expected-environment']);
   }
   if (key === 'threads create') {
     unsupported(flags, ['env-mode', 'project-policy', 'wait', 'timeout'], 'threads create');

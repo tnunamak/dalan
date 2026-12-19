@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from './store.mjs';
+import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 import { LEGACY_PROFILE } from './workers.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 
@@ -19,7 +20,7 @@ test('every claim is marked before its reply and sits in exactly one accounted s
   const clock = { now: Date.parse('2026-12-15T00:00:00.000Z') };
   const file = join(home, 'bridge.db');
   const workers = { ...LEGACY_PROFILE, workers: new Map([['dot', { ...LEGACY_PROFILE.workers.get('dot'), unmediatedEffects: false }]]) };
-  const s = new Store(file, { now: () => clock.now, capacity: 6, limits, workers });
+  const s = new Store(file, { now: () => clock.now, capacity: 6, limits, workers, ownerIssuer: ownerIssuerFingerprint('fixture-operator-key') });
   s.startedMs = clock.now - HOUR;
   const other = new DatabaseSync(file, { readOnly: true });
   const seen = id => other.prepare('SELECT exposed_at,effect_exposed_at FROM claims WHERE request_id=?').get(id);
@@ -65,7 +66,7 @@ test('every claim is marked before its reply and sits in exactly one accounted s
 function fixture(name) {
   const clock = { now: Date.parse('2026-12-15T00:00:00.000Z') };
   const workers = { ...LEGACY_PROFILE, workers: new Map([['dot', { ...LEGACY_PROFILE.workers.get('dot'), unmediatedEffects: false }]]) };
-  const s = new Store(join(home, `${name}.db`), { now: () => clock.now, capacity: 6, limits, workers });
+  const s = new Store(join(home, `${name}.db`), { now: () => clock.now, capacity: 6, limits, workers, ownerIssuer: ownerIssuerFingerprint('fixture-operator-key') });
   s.startedMs = clock.now - HOUR;
   const submit = id => s.submit({ schema_version: 1, request_id: id, brief: id, inputs: [], expected_output: 'r', execution_scope: 'read-only' }, { mode: 'none' }, '', 'owner');
   const claim = id => { submit(id); return s.claim(id, 'dot', 'local-principal', 6, null, 'dot', `acq-${id}`); };

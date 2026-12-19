@@ -16,7 +16,7 @@ const SAFE_REASON = /^[a-z0-9_]{1,50}$/, WORKER_NAME = /^[a-z][a-z0-9_-]{0,31}$/
 
 export function buildDoctorLayers(facts) {
   const { homeSelected, running, snapshot, snapshotReason, diskFree, diskFloor = DOCTOR_DISK_FLOOR_BYTES, resourceOrigin, hostReady, hostReason, workers,
-    serviceInstall = null, homeStorage = null, homeStorageReason = null, cli = 'dalan', homeArg = 'DIR', hostRemedy = 'see docs/operations.md', workerIdleMs = DOCTOR_WORKER_IDLE_MS, serviceSchema = null, supportedSchema = null } = facts;
+    serviceInstall = null, artifactPin = null, homeStorage = null, homeStorageReason = null, cli = 'dalan', homeArg = 'DIR', hostRemedy = 'see docs/operations.md', workerIdleMs = DOCTOR_WORKER_IDLE_MS, serviceSchema = null, supportedSchema = null } = facts;
   const tri = value => typeof value === 'boolean' ? value : null;
   const home = [];
   if (!homeSelected) home.push(finding('no_bridge_home', 'blocked', 'no_bridge_home_selected', `export DALAN_HOME=DIR for a bridge home, or run: ${cli} try`));
@@ -25,6 +25,14 @@ export function buildDoctorLayers(facts) {
     ['update_in_progress', 'sealing'].includes(snapshotReason) ? `wait for the update or restart to finish, then run ${cli} doctor again`
       : snapshotReason === 'snapshot_timed_out' ? `the service is running but did not answer in time, so it is overloaded or stuck; an update does not fix this. Run ${cli} doctor again in a minute; if it still times out, check the service's CPU use and log (${cli} service status --home ${homeArg} shows how it runs)`
       : `restart the service on the current release so it serves the doctor snapshot: ${cli} service update --home ${homeArg}`));
+  const setup=snapshot?.setup_readiness;
+  const supplying=setup!==null&&typeof setup==='object';
+  const releaseMatches=artifactPin!==null&&typeof snapshot?.serving_release==='string'&&artifactPin.version===snapshot.serving_release;
+  if(artifactPin!==null&&typeof snapshot?.serving_release==='string'&&!releaseMatches)
+    home.push(finding('serving_release_drift','blocked','serving_release_not_pinned',`review the exact release pin and serving version before changing the service: ${cli} service status --home ${homeArg}`));
+  else if(setup?.artifact!=='verified')
+    home.push(finding('pinned_artifact','unknown',artifactPin?'artifact_pin_not_verified':'artifact_pin_not_observed',
+      'verify the exact installed package against the owner-approved release; a saved install record is not serving proof'));
   if (snapshot?.port_bound === false) home.push(finding('port_not_bound', 'blocked', 'public_port_not_bound', `restart the service and check that its port is free: ${cli} service status --home ${homeArg}`));
   // A marker the updater did not leave as a 0600 file still holds the update window (service-update-gate.mjs), so it is reported, never ignored.
   if (snapshot?.update_restore_marker === true && snapshot.update_restore_marker_mode_ok === false) home.push(finding('unresolved_restore', 'blocked', 'update_restore_marker_wrong_mode',
@@ -63,6 +71,18 @@ export function buildDoctorLayers(facts) {
     ? [finding('token_expiry', 'unknown', 'token_expiry_not_observed', `${cli} doctor reads expired connections from the running service's built-in sign-in; start the service on the current release (${cli} service update --home ${homeArg}), then run ${cli} doctor again`)]
     : expired.length === 0 ? [finding('token_expiry', 'ok', 'no_expired_grants')]
       : expired.map(name => finding('token_expiry', 'blocked', `worker_${name}_grant_expired`, `the connection of worker "${name}" has expired; pair it again: ${cli} connect start --worker ${name}`));
+  if(supplying&&setup.origin!=='verified')identity.push(finding('origin_assurance','unknown','origin_not_verified',
+    'the owner must verify the selected origin; a claimed origin, link, or callback alone is not proof'));
+  for(const [role,key] of [['worker','worker_mcp'],['requester','requester_mcp']])
+    if(setup?.[key]!=='confirmed')identity.push(finding(key,'unknown',setup?.[key]==='server_observed'?'mcp_reply_observed_not_confirmed':'first_mcp_not_observed',
+      role==='worker'?'verify the paired worker’s first MCP exchange using the approved worker connection'
+        :'verify a separate authorized requester’s first MCP exchange; a worker reply or owner self-check does not count'));
+  if(supplying&&setup.restore_witness!=='verified')
+    home.push(finding('restore_witness','unknown','restore_witness_not_verified',
+      `have the owner verify an exact backup and independent witness before any in-place restore; use ${cli} restore FILE without --yes for a separate plan`));
+  if(supplying&&setup.independent_receipt!=='verified')
+    home.push(finding('independent_receipt','unknown','independent_receipt_not_verified',
+      'have an independent checker verify the installed setup and record its receipt; diagnostics alone do not establish it'));
   const scope = [];
   if (hostReady === false) scope.push(finding('host_executor_not_ready', 'blocked', hostReason ?? 'host_executor_not_ready', hostRemedy));
   const w2 = Array.isArray(workers) ? workers.filter(row => row.last_activity_age_ms !== null && row.last_activity_age_ms > workerIdleMs)
@@ -76,6 +96,8 @@ export function buildDoctorLayers(facts) {
     else if (row.unmediated_effects === true) w2.push({ ...finding('worker_unmediated_effects', 'ok', `worker_${row.name}_unmediated_effects_possible`),
       note: `worker "${row.name}": this worker can act outside Dalan with its own credentials; a fenced run may still push to GitHub` });
   }
+  if(supplying&&!['qualified_push','qualified_pull_only'].includes(setup.wake))w2.push(finding('wake_chain','unknown','wake_chain_not_verified',
+    'verify the installed trigger through authenticated pull, grant, and substantive start; spaced pulls do not prove a timer, and a manual pull is not unattended'));
   const status = (findings, observed) => findings.some(f => f.status === 'blocked') ? 'blocked' : observed ? 'observed' : 'unknown';
   const layer = (name, findings, observed, facts) => ({ name, status: status(findings, observed), facts, findings });
   const layers = [
@@ -88,12 +110,26 @@ export function buildDoctorLayers(facts) {
     layer('scope_capacity_checks', scope, hostReady === true, { host_executor_ready: tri(hostReady) }),
     layer('w2_readiness', w2, Array.isArray(workers), { workers, reason: Array.isArray(workers) ? null : snapshotReason }),
   ];
-  return { layers, first_blocking: layers.find(entry => entry.status === 'blocked')?.name ?? null };
+  const identityOf=value=>['confirmed','server_observed'].includes(value)?value:'not_observed';
+  const observedPulls=Array.isArray(setup?.first_worker_observations)?setup.first_worker_observations.slice(0,16).filter(row=>WORKER_NAME.test(row?.worker??''))
+    .map(row=>({worker:row.worker,mcp:identityOf(row.mcp),authenticated_pull:row.authenticated_pull==='spaced_pulls_observed'?'spaced_pulls_observed':'not_observed',
+      timer:'not_observed',unattended:false})):[];
+  const first_blocking=layers.find(entry=>entry.status==='blocked')?.name??null;
+  const setup_readiness={
+    managed_readiness:setup?.managed_readiness==='verified'&&releaseMatches&&!first_blocking&&setup.artifact==='verified'&&
+      setup.worker_mcp==='confirmed'&&setup.requester_mcp==='confirmed'&&setup.origin==='verified'&&setup.restore_witness==='verified'&&setup.independent_receipt==='verified'&&['qualified_push','qualified_pull_only'].includes(setup.wake)?'verified':'unqualified',
+    artifact_pin:artifactPin,
+    serving_release:typeof snapshot?.serving_release==='string'&&snapshot.serving_release.length<=64&&/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(snapshot.serving_release)?snapshot.serving_release:null,
+    worker_mcp:identityOf(setup?.worker_mcp),requester_mcp:identityOf(setup?.requester_mcp),wake:['qualified_push','qualified_pull_only'].includes(setup?.wake)?setup.wake:'not_qualified',restore_witness:setup?.restore_witness==='verified'?'verified':'not_verified',independent_receipt:setup?.independent_receipt==='verified'?'verified':'not_verified',worker_observations:observedPulls,
+  };
+  return { layers, first_blocking, setup_readiness };
 }
 
 // Plain text: each layer, then one indented fix line (actor and remedy) under it for every finding that is not ok.
-export function formatDoctorLayers({ layers, first_blocking }) {
-  return ['setup layers:', ...layers.flatMap(entry => {
+export function formatDoctorLayers({ layers, first_blocking, setup_readiness }) {
+  const ready=setup_readiness?[`Managed readiness: ${setup_readiness.managed_readiness}. Worker MCP: ${setup_readiness.worker_mcp}; requester MCP: ${setup_readiness.requester_mcp}.`,
+    ...(setup_readiness.artifact_pin?[`Recorded artifact: ${setup_readiness.artifact_pin.version} (${setup_readiness.artifact_pin.integrity}); serving release: ${setup_readiness.serving_release??'not observed'}.`]:[])]:[];
+  return [...ready,'setup layers:', ...layers.flatMap(entry => {
     const why = entry.findings.filter(f => f.status === 'blocked').map(f => `${f.id}: ${f.reason}`).join('; ');
     return [`  ${entry.name}: ${entry.status === 'unknown' ? 'not observed' : entry.status}${why ? ` (${why})` : ''}`,
       ...entry.findings.filter(f => f.status !== 'ok' && f.remedy).map(f => `    fix (${f.actor}): ${f.remedy}`)];

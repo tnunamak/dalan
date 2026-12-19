@@ -98,16 +98,9 @@ export function parseResumeAddress(address) {
 
 registerDestination('resume',{
   version:'1', qualification:'compatibility', readback:'transport',form:'resume:<harness>:<session-id>',
-  // The legacy resume runner only proves the message was sent. The W2 host receipt (src/w2-host-receipt.mjs) verifies a signed
-  // turn_started for the exact effect, so once the CURRENT paired installation (active, same incarnation) holds a verified
-  // turn_started receipt in the bridge db the caller names, this route reads back a turn, not merely a notification (M-241).
-  // A receipt of a depaired or superseded installation does not count, and a caller's own assertion is not evidence.
-  readbackFor:evidence=>{
-    try {
-      return evidence?.db?.prepare(`SELECT 1 AS one FROM w2_host_receipts r JOIN w2_installations i ON i.installation_id=r.installation_id
-        AND i.incarnation=r.incarnation AND i.state='active' WHERE r.stage='turn_started' LIMIT 1`).get()?'turn':'transport';
-    } catch { return 'transport'; }
-  },
+  // Only the wake service can read current qualification for the scoped receipt.
+  // Without that owner-bound read-only view, resume proves notification only.
+  readbackFor:evidence=>evidence?.w2Wake?.currentResumeTurnReadback?.()===true?'turn':'transport',
   // Store routes use the bare mode for loading and retain the complete address as thread_id.
   routes:(value,address)=>value==='resume'||!!parseResumeAddress(typeof value==='string'?address:value?.address),
   parse:parseResumeAddress,

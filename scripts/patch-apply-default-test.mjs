@@ -88,9 +88,9 @@ test('materialize rejects invalid or oversized sealed lengths before fixture I/O
   const from = source.indexOf('export async function materialize('), end = source.indexOf('  const temp=fs.realpathSync', from);
   assert.ok(from >= 0 && end > from);
   const preflight = new Function('readMaterializeGrant', 'materializeDecision', 'publicationBudget',
-    'MAX_MATERIALIZE_PATCH_BYTES', 'draftRouteQualified', 'publicationRouteQualified',
+    'MAX_MATERIALIZE_PATCH_BYTES', 'draftRouteQualified', 'publicationRouteQualified','publicationBase',
     source.slice(from, end).replace('export ', '') + 'return budget; } return materialize;')(
-    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024, () => true, () => ({qualified: true, fenced: true}),
+    () => null, () => ({push: false}), () => 'before fixture I/O', 64 * 1024 * 1024, () => true, () => ({qualified: true, fenced: true}),publicationBase,
   );
   const row = size => ({request_id: 'fixture', status: 'finished',
     report: {workspace_evidence: {patch_artifact: {artifact_id: 'fixture', size, sha256: 'a'.repeat(64)}}},
@@ -150,12 +150,13 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
   };
   const row = bindCheckReceipts(rawRow);
   const events = [], commitDates = [];
+  let credentialReads=0;
   const selected = { ...row, ...initial };
   const materialize = new Function(
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'patchEditedFiles', 'materializePatch', 'publicationError',
-    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential',
-    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'publicationBase', 'checkReceiptProblem', 'w4DisclosureGate',
+    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential', 'publisherAttestationProblem',
+    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'publicationBase', 'checkReceiptProblem', 'w4DisclosureGate', 'gitEnv', 'publisherProcessEnv',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
     () => gates ? (gates.policy ? { ...gates.policy, revision: { id: 'fixture-1', digest: 'fixture' } } : gates.policy) : ({}),
@@ -177,8 +178,10 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     },
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}), 'refused_before_write',
-    () => ({ dir: '/fixture-publisher', covers: () => true }),
-    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, publicationBase, checkReceiptProblem, w4DisclosureGate,
+    () => { credentialReads++; return gates?.missingCredential ? null : { dir: '/fixture-publisher', covers: () => true }; },
+    () => null,
+    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, publicationBase, checkReceiptProblem, (_got,{destinations})=>destinations.every(repo=>typeof repo==='string')?
+      {label:'exact inert fixture class'}:{refusal:'w4_class_missing'}, ()=>({}), ()=>({}),
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({
@@ -190,8 +193,23 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
       return current;
     },
   });
-  return { run, events, row, commitDates };
+  return { run, events, row, commitDates, credentialReads:()=>credentialReads };
 }
+
+test('only an approved publication accesses dedicated publisher custody',async()=>{
+  const authority={relationship_id:'relationship-fixture',publish_grant:['repo:fixture/repo']};
+  const policy={policy_revision:'fixture-1',mode:'per_pr',draft:true,grant:['repo:fixture/repo']};
+  for(const options of [{dryRun:true},{},{standingOnly:true}]){
+    const probe=materializeFenceProbe([],{publication_authority:authority},{policy});
+    const result=await probe.run(options);
+    assert.equal(result.published,false);
+    assert.equal(probe.credentialReads(),0);
+  }
+  const missing=materializeFenceProbe([],{publication_authority:authority},{policy,missingCredential:true});
+  assert.equal((await missing.run({approve:true})).reason,'publisher_credential_missing');
+  assert.equal(missing.credentialReads(),1);
+  assert.equal(missing.events.some(e=>e.startsWith('existing-writer')),false);
+});
 
 test('a publication preview never writes, and a per-job approval cannot replace either grant', async () => {
   const covering = { relationship_id: 'relationship-fixture', publish_grant: ['repo:fixture/repo'] };
@@ -426,7 +444,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const legacyRef = 'refs/heads/dalan/fixture-request';
   const ref = encodePublicationRef(['fixture', 'github.com', 'fixture', 'repo', 'fixture', 'repo', 'refs/heads/main', base, 'fixture-request', 1, head]).ref;
   const seal = createHash('sha256').update(body).digest('hex');
-  const row = stdout => ({ status: 0, stdout, stderr: '' });
+  const row = stdout => ({ status: 0, pid: 4242, stdout, stderr: '' });
   let postCheck = false, remoteHead = priorTip === 'exact' ? head : priorTip;
   let remoteReads = 0, disclosed = [];
   const forgeCommands = [];
@@ -443,8 +461,8 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     }
     if (args.includes('ls-tree')) return row(Buffer.from('item.txt\0'));
     if (args.includes('rev-parse') && args.includes('--show-toplevel')) return row('/fixture/repo');
-    if (args.includes('remote') && args.includes('get-url')) return row('https://github.com/fixture/repo');
-    if (args.includes('remote')) return row('origin');
+    if(args.includes('--get-regexp')&&args.includes('--no-includes'))
+      return row('remote.origin.url\nhttps://github.com/fixture/repo\0');
     if (args[0] === 'cat-file' && args[1] === 'commit') {
       assert.deepEqual(args, ['cat-file', 'commit', head]);
       assert.equal(encoding, 'buffer');
@@ -515,13 +533,13 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     'path', 'materializeRepo', 'spawnSync', 'process', 'publisherGhEnv', 'publisherGitEnv', 'publisherRemote', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
     'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef', 'ghLoginCount', 'refusedBeforeWrite',
-    'readPublicationTarget', 'judgeTarget', 'grantError', 'publisherCommitIdentity', 'w4DisclosureGate',
+    'readPublicationTarget', 'judgeTarget', 'grantError', 'publisherCommitIdentity', 'w4DisclosureGate', 'publisherExecutable', 'publisherProcessEnv',
     source.slice(marker, end).replaceAll('export function', 'function') + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
     (program, args) => {
       if (program === 'fixture-git') return gitReply(args);
-      if (args[0] === 'auth') return row('');
+      if (args[0] === 'auth') return row('Logged in to github.com account fixture');
       // The publication target reads (publisher login, visibility, branch rules, who opened the pull request) are not draft commands.
       if (args[0] === 'api') {
         const jq = args[args.indexOf('--jq') + 1];
@@ -536,7 +554,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
       forgeCommands.push(args);
       if (args.includes('view')) return row('main');
       if (args.includes('create')) {
-        if (loseDraftReply) return { status: 1, stdout: '', stderr: '' };
+        if (loseDraftReply) return { status: 1, pid: 4242, stdout: '', stderr: '' };
         return row('https://github.com/fixture/repo/pull/1');
       }
       if (args.includes('list')) return row(listedDraft ? 'https://github.com/fixture/repo/pull/1' : '');
@@ -551,9 +569,11 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     (error, refusal) => Object.assign(error, { outcome: 'refused_before_write', refusal, patch_available: true }),
     readPublicationTarget, judgeTarget,
     (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code, outcome: 'refused_before_write', refusal: code, patch_available: true }),
-    publisherCommitIdentity, w4DisclosureGate,
+    publisherCommitIdentity, (_got,{inputRepo,destinations})=>destinations.every(repo=>repo===inputRepo)?
+      {label:'exact inert fixture class'}:{refusal:'w4_class_missing'}, (value,fallback)=>value??fallback, ()=>({}),
   );
   const run = () => producer({
+    got:{report:{delegated_result:{candidate:{git_tree:tree,base_sha:base}}}},
     publisher: { dir: '/fixture-publisher', covers: () => true, attestation: { principal: 'fixture' } }, dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
     commitDate: '1700000000 +0000', repo: 'fixture/repo', branch: 'dalan/fixture-request', baseAdvance: 'allow_same_ref', title, buildDescription: () => description, prBase: 'main', draft: true,
     introduction, budget: {
@@ -817,13 +837,16 @@ test('materialize reads the exact prepared blobs with local-only Git, but deleti
   const plain = preparedCommitProbe();
   assert.equal((await plain.run()).verified_head_sha, plain.head);
   const reads = plain.commands.filter(args => args.includes('--batch-check') || args.includes('--batch'));
-  assert.deepEqual(reads, [['cat-file', '--batch-check'], ['cat-file', '--batch'], ['cat-file', '--batch-check']]);
+  const metadata=['cat-file','--batch-check'], bytes=['cat-file','--batch'];
+  // First check changed blobs; then scan the complete closure while preparing
+  // and again at both branch and draft dispatch cuts.
+  assert.deepEqual(reads,[metadata,bytes,...Array.from({length:3},()=>[metadata,metadata,bytes]).flat()]);
   const remove = preparedCommitProbe({
     rawChanges: materializeRawChange({ newMode: '000000', newObject: '0'.repeat(40), status: 'D' }),
   });
   await remove.run();
-  // Only the W3-27 enumeration (commit and tree) is typed; no blob is read.
-  assert.deepEqual(remove.commands.filter(args => args.includes('--batch-check') || args.includes('--batch')), [['cat-file', '--batch-check']]);
+  // Prepare and both dispatch cuts type the commit/tree. No deleted blob leaves.
+  assert.deepEqual(remove.commands.filter(args => args.includes('--batch-check') || args.includes('--batch')),[metadata,metadata,metadata]);
 });
 
 test('materialize retains a sealed patch when its prepared bytes are a standard LFS pointer', async () => {

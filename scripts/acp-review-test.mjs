@@ -47,7 +47,7 @@ async function fixture(test) {
       const body = bytes ? JSON.parse(bytes) : {}, rid = url.searchParams.get('id') ?? body.id ?? body.assignment?.request_id;
       if (await hook({ req, res, url, body, rid, json })) return;
       const row = rows.get(rid);
-      if (url.pathname === '/get') return row ? json(res, {target_worker:'dot',...row}) : json(res, { error: 'assignment not found' }, 400);
+      if (url.pathname === '/get') return row ? json(res, {target_worker:'dot',request_id:rid,...row}) : json(res, { error: 'assignment not found' }, 400);
       if (url.pathname === '/status') return json(res, { default_worker: 'dot', counts: [], throttle: {} });
       if (url.pathname === '/submit-preview') return json(res, { dry_run: true, stored: false, verdict: 'admissible', reasons: [] });
       if (url.pathname === '/submit') { rows.set(rid, { assignment: body.assignment, target_worker: body.worker ?? 'dot', status: 'queued' }); return json(res, { status: 'queued' }); }
@@ -856,8 +856,7 @@ registerCase(30, async () => fixture(async f => {
     assert.throws(() => store.submit(...waitingArgs('invalid_waiting', 'true')), /invalid caller_waiting/);
   } finally { store.db.close(); }
 }));
-// The W1 go-live switch (src/w1-chooser.mjs w1Live) decides claim order: off keeps main's order, on applies v3 W1.
-// Cases 31 and 34 assert both modes, so the switched-off path stays identical to main (1078975b).
+// Caller waiting never changes order, with or without the W1 chooser.
 const withW1 = async (on, run) => {
   const saved = process.env.DALAN_W1_LIVE;
   if(on) process.env.DALAN_W1_LIVE = '1'; else delete process.env.DALAN_W1_LIVE;
@@ -870,13 +869,11 @@ registerCase(31, async () => fixture(async f => {
       store.submit(...waitingArgs('older_backlog', false));
       store.submit(...waitingArgs('background_last', true, 'background'));
       store.submit(...waitingArgs('later_waiting'));
-      // Off (main): a waiting caller's job goes first. On, v3 W1-10 (Amendment 1): H is first in first out and
-      // caller_waiting orders no job. Background (L) is served last in both modes.
-      const expected = on ? ['older_backlog', 'later_waiting', 'background_last'] : ['later_waiting', 'older_backlog', 'background_last'];
+      const expected = ['older_backlog', 'later_waiting', 'background_last'];
       assert.deepEqual(store.listPending().map(x => x.request_id), expected, `W1 ${on ? 'on' : 'off'}`);
       assert.deepEqual(store.queuedRows().map(x => x.request_id), expected, `W1 ${on ? 'on' : 'off'}`);
-      assert.equal(store.admissionAnswer('dot', 'read-only', 'normal', {excludeIds:['later_waiting']}).ahead.count, on ? 1 : 0,
-        on ? 'the older normal job is ahead of the waiting one' : 'nothing is ahead of the waiting one');
+      assert.equal(store.admissionAnswer('dot', 'read-only', 'normal', {excludeIds:['later_waiting']}).ahead.count, 1,
+        'the older normal job is ahead of the waiting one');
       const claimed = await store.claimBatch({next:3,available:3,worker:'dot',subject:'local-principal',claimant:'test',acquisitionId:'waiting_order'},
         (id, acquisitionId, mode) => store.claim(id, 'test', 'local-principal', 3, null, 'dot', acquisitionId, undefined, undefined, null, mode));
       // Off: one poll starts every job it asked for. On, v3 W1-03: an unqualified route starts one new job per poll.
@@ -904,12 +901,11 @@ registerCase(34, async () => fixture(async f => {
     try {
       store.submit(...waitingArgs('old_row', false));
       store.db.exec('ALTER TABLE assignments DROP COLUMN caller_waiting; PRAGMA user_version=73;');
-      store.db.close(); store = new Store(file);
+      store.settlement.drain();store.db.close(); store = new Store(file);
       assert.equal(store.db.prepare('SELECT caller_waiting FROM assignments').get().caller_waiting, null);
       assert.equal(store.status().by_worker.dot.queued_waiting, 0);
       assert.equal(store.submit(...waitingArgs('migrated_waiting')).duplicate, false);
-      // Off (main): the new waiting job goes first. On, v3 W1-10: caller_waiting orders no job, so the older row stays first.
-      assert.deepEqual(store.listPending().map(x => x.request_id), on ? ['old_row', 'migrated_waiting'] : ['migrated_waiting', 'old_row'], `W1 ${on ? 'on' : 'off'}`);
+      assert.deepEqual(store.listPending().map(x => x.request_id), ['old_row', 'migrated_waiting'], `W1 ${on ? 'on' : 'off'}`);
     } finally { store.db.close(); }
   });
 }));
@@ -1144,7 +1140,10 @@ registerCase(42, async () => fixture(async f => {
   const sha = git('rev-parse', 'HEAD');
   git('remote', 'add', 'origin', 'https://github.com/example/selected.git');
   git('update-ref', 'refs/remotes/origin/main', sha);
-  const a = await f.adapter();
+  // A configured owner and exclusion list are required before a build of this repository is considered (row r091-harness-repo-resolver).
+  const producer = join(f.home, 'producer.json');
+  await writeFile(producer, JSON.stringify({repo_selection:{exclude:[]}, deny_path_terms:[]}), {mode:0o600});
+  const a = await f.adapter({DALAN_ACP_REPO_CONFIG:producer, DOT_ACP_BUILD_OWNERS:'example'});
   async function review(id, expectedSha = sha) {
     const sid = (await a.newSession(f.cwd)).sessionId;
     const prompt = a.prompt(sid, `[dot-decision:${id}]\nreview the checkout`);
@@ -1177,6 +1176,11 @@ registerCase(42, async () => fixture(async f => {
   const build = await bounded(a.prompt(sid, '[dot-decision:review_dirty_build]\n[dot-build] tracked.txt\nedit the checkout'));
   assert.match(build.error?.message, /needs a clean checkout/);
   assert.equal(f.rows.has('review_dirty_build'), false);
+  // Control: with no configured owner list the same build is refused for the repository before the checkout state matters.
+  const bare = await f.adapter();
+  const bareBuild = await bounded(bare.prompt((await bare.newSession(f.cwd)).sessionId, '[dot-decision:review_unconfigured_build]\n[dot-build] tracked.txt\nedit the checkout'));
+  assert.match(bareBuild.error?.message, /outside the configured allowlist/);
+  assert.equal(f.rows.has('review_unconfigured_build'), false);
 }));
 
 registerCase(43, async () => fixture(async f => {
@@ -1615,10 +1619,10 @@ registerCase(102, async () => fixture(async f => {
   const first=adapter.prompt(sid,`[dot-decision:${rid}]\nOriginal objective must remain attached.`);
   await waitFor(()=>f.rows.has(rid),'original task');
   adapter.cancel(sid);await bounded(first);
-  const started=performance.now();
   const steered=adapter.prompt(sid,'A follow-up correction.');void steered.catch(()=>{});
   await waitFor(async()=> (await f.state(sid))?.pending?.notes?.includes('A follow-up correction.'),'steer reattachment');
-  assert(performance.now()-started<2000,'actual prompt reattachment is inside the grace window');
+  // The original row remains queued and no cancellation reached the fixture:
+  // this is the outcome of steering before the grace withdrawal, not a CPU deadline.
   assert.equal(f.rows.size,1);assert.equal(cancels,0);assert.equal(f.rows.get(rid).status,'queued');
   f.finish(rid,'ORIGINAL WORK RESULT');await bounded(steered);
   assert.equal(cancels,0);
@@ -2275,11 +2279,12 @@ registerCase(606, async () => fixture(async f => {
   const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
   const running=adapter.prompt(sid,`[dot-decision:${rid}]\nA result whose text cannot be built.`);
   await f.waitForAdmission(sid, rid);
-  // A build result reads its patch artifact to build the text; this fixture bridge serves no artifacts, so the read fails.
+  // A build result builds its text from the row's evidence. Since a build returns a patch only (row fxl2-v3-w3-publication-source),
+  // an unreadable patch artifact no longer fails the build of the text, so the fixture carries evidence the text cannot be built from.
   const row=f.rows.get(rid);
   row.assignment={...row.assignment,brief:'[dot-build]\nFix the fixture.'};
   f.finish(rid,'RESULT NEVER SHOWN');
-  row.report.workspace_evidence={patch_artifact:{artifact_id:'artifact_missing_fixture',size:5}};
+  row.report.workspace_evidence={checks:'not a list of checks'};
   const outcome=await bounded(running);
   assert.ok(outcome.error,`the turn fails when its text cannot be built: ${JSON.stringify(outcome)}`);
   assert.ok(!gets.includes('recover'),`a result that was never shown must not be consumed: ${JSON.stringify(gets)}`);

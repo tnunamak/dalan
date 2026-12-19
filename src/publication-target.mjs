@@ -3,7 +3,7 @@
 // A protected branch is the comparison target, never the destination of a push, so only the namespace Dalan writes to is judged here.
 // Pure over one injected reader: `gh(args, label)` returns the trimmed text of a gh call made with the publisher login, or throws.
 
-export const TARGET_CODES = Object.freeze(['protected_namespace', 'namespace_unavailable', 'visibility_changed', 'publisher_identity_mismatch', 'repository_identity_changed']);
+export const TARGET_CODES = Object.freeze(['protected_namespace', 'namespace_unavailable', 'visibility_changed', 'publisher_identity_mismatch', 'repository_identity_changed', 'publication_audience_unenforced']);
 const VISIBILITIES = new Set(['public', 'private', 'internal']);
 
 // Three small reads. jq keeps each answer to one word, so a wrapped or odd reply is rejected rather than half read.
@@ -84,7 +84,7 @@ export function patternMatches(pattern, branch) {
 }
 
 // The first read is the baseline. A later read must match it. Returns null when the target is as it was and writable, else the cause.
-export function judgeTarget(read, { baseline = null, principal }) {
+export function judgeTarget(read, { baseline = null, principal, requireExistingBranch = false, requireEnforceableAudience = false }) {
   if (read.problem) return read.problem;
   if (read.login.toLowerCase() !== String(principal).toLowerCase()) {
     return { code: 'publisher_identity_mismatch', detail: 'gh is signed in as ' + read.login + ', but the publisher attestation names ' + principal };
@@ -96,12 +96,21 @@ export function judgeTarget(read, { baseline = null, principal }) {
   if (read.classic_protection !== false && read.protection_sources?.branch !== 'absent') {
     return { code: 'namespace_unavailable', detail: 'classic branch protection for the dalan/ branch namespace could not be certified' };
   }
+  // A new draft reserve needs the branch itself: only a readable existing branch attested
+  // unprotected (classic_protection false, branch source 'false') may proceed. The recorded
+  // absent state above is for certification before branch creation, not for reserving a draft.
+  if (requireExistingBranch && !(read.classic_protection === false && read.protection_sources?.branch === 'false')) {
+    return { code: 'namespace_unavailable', detail: 'no readable existing non-protected dalan/ branch was recorded (the branch is recorded absent or its protection could not be read), so a draft cannot be reserved against it' };
+  }
   // The repository is the one first read, by the forge's own IDs: a rename keeps them, a repository deleted and created again does not.
   if (baseline && (read.repo_id !== baseline.repo_id || read.owner_id !== baseline.owner_id)) {
     return { code: 'repository_identity_changed', detail: 'the repository or its owner is not the one first read (GitHub ID ' + baseline.repo_id + ' under owner ' + baseline.owner_id + ' became ' + read.repo_id + ' under ' + read.owner_id + ')' };
   }
   if (baseline && read.visibility !== baseline.visibility) {
     return { code: 'visibility_changed', detail: 'the repository was ' + baseline.visibility + ' when publication began and is ' + read.visibility + ' now' };
+  }
+  if(requireEnforceableAudience&&read.visibility!=='public') {
+    return {code:'publication_audience_unenforced',detail:'the publishing route cannot enforce a private audience at the time of sending'};
   }
   return null;
 }

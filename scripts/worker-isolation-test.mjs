@@ -479,7 +479,7 @@ await check('a verified worker re-subscribe replaces a revoked connection withou
   const expires=new Date(Date.now()+hours(48)).toISOString(),url='http://127.0.0.1/rotated';
   store.subscribe('sub_dot',url,'secret',expires,'owner','dot',connection('old-client'));
   const id=rid('rotate');store.submit(assignment(id),{mode:'none'},null,'owner');
-  store.db.close();store=new Store(file,{workers:profile('new-client')});
+  store.settlement.drain();store.db.close();store=new Store(file,{workers:profile('new-client')});
   assert.equal(store.activeSubscriptions().length,0);
   assert.equal(store.db.prepare("SELECT state FROM subscriptions WHERE id='sub_dot'").get().state,'revoked');
   assert.throws(()=>store.subscribe('sub_dot',url,'secret',expires,'owner','dot',connection('old-client')),/unknown_connection/);
@@ -539,7 +539,7 @@ await check('subscriber capacity, send-time checks and liveness survive both pro
     for(const id of ids) store.submit(assignment(id),{mode:'none'},null,'owner');
     if(existing) store.claim(ids[0],'dot','owner',2);
     const recorded=store.db.prepare('SELECT request_id,lane_key,lane_scope FROM claims').all();
-    store.db.close();store=new Store(file,{now:()=>now,capacity:2,workers:reverse?LEGACY_PROFILE:profile});
+    store.settlement.drain();store.db.close();store=new Store(file,{now:()=>now,capacity:2,workers:reverse?LEGACY_PROFILE:profile});
     assert.deepEqual(store.db.prepare('SELECT request_id,lane_key,lane_scope FROM claims').all(),recorded);
     for(let i=existing?1:0;i<2;i++) store.claim(ids[i],'dot','owner',2);
     if(!existing) assert.throws(()=>store.claim(ids[2],'dot','owner',2),/capacity_full/);
@@ -569,7 +569,7 @@ await check('claim admission counts recorded lanes after either profile switch a
     for(const id of ids) store.submit(assignment(id),{mode:'none'},null,'owner');
     const claims=ids.slice(0,2).map(id=>store.claim(id,'dot','owner',2,null,'dot','admission-run'));
     const recorded=store.db.prepare('SELECT request_id,lane_key,lane_scope FROM claims ORDER BY request_id').all();
-    store.db.close();store=new Store(file,{now:()=>now,capacity:2,workers:reverse?LEGACY_PROFILE:profile});
+    store.settlement.drain();store.db.close();store=new Store(file,{now:()=>now,capacity:2,workers:reverse?LEGACY_PROFILE:profile});
     assert.throws(()=>store.claim(ids[2],'dot','owner',2),/capacity_full/);
     assert.deepEqual(store.db.prepare('SELECT request_id,lane_key,lane_scope FROM claims ORDER BY request_id').all(),recorded);
     assert.equal(store.subscriptionFreeLanes({principal:'owner',worker:'dot'},2,2),0);
@@ -1671,13 +1671,13 @@ await check('migration identity is durable from a synthesized schema 34; abandon
   }
   const file=path.join(root,'identity-synthesized.db'),old=new Store(file);preWorkerFixture(old);
   assert.equal(old.db.prepare('PRAGMA user_version').get().user_version,34);old.db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,89);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,90);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
 await historicalCheck('migration identity is durable from the pre-public base release',[BASE_COMMIT],async()=>{
   const Old=await baseStore(),file=path.join(root,'identity.db');new Old(file).db.close();
-  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,89);
+  const next=new Store(file);assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,90);
   assert.equal(next.db.prepare('SELECT identity FROM schema_migrations').get().identity,'s1v2-worker-facts-20261022');next.db.close();
 });
 
@@ -1685,7 +1685,7 @@ await check('an identified review-build version 35 DB drops the obsolete subscri
   const file=path.join(root,'review-v35.db'),old=new Store(file);
   old.db.exec("ALTER TABLE subscriptions ADD COLUMN lane_key TEXT NOT NULL DEFAULT 'old-lane'; CREATE TRIGGER subscriptions_lane_key_immutable BEFORE UPDATE OF lane_key ON subscriptions BEGIN SELECT RAISE(ABORT,'immutable'); END;");old.db.close();
   const next=new Store(file);
-  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,89);
+  assert.equal(next.db.prepare('PRAGMA user_version').get().user_version,90);
   assert.equal(next.db.prepare("SELECT 1 FROM pragma_table_info('subscriptions') WHERE name='lane_key'").get(),undefined);next.db.close();
 });
 
@@ -1734,7 +1734,7 @@ await historicalCheck('v0.2.0 live claim survives upgrade to schema 89',['v0.2.0
     old.db.close(); old = null;
 
     current = new Store(file, options);
-    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,89);
+    assert.equal(current.db.prepare('PRAGMA user_version').get().user_version,90);
     const migrated = current.get(inFlight);
     assert.equal(migrated.status, 'claimed');
     assert.equal(migrated.claim.state, 'active');

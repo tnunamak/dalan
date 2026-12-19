@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { createT3Destination } from '../src/destinations/t3.mjs';
 import { resultDeliveryIds } from '../src/t3-transport.mjs';
+import './t3-result-live-proof.test.mjs';
 // The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
 const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 

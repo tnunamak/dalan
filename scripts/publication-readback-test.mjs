@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {fixtureMaterialize} from './lib/w4-publication-fixture.mjs';
 // W3-04, W3-29, W3-33, W3-38, W3-39: Dalan reads the publication target (protection of the dalan/ branch namespace, repository
 // visibility, the publisher login) before it writes and again before each later write, adopts a pull request after a lost create only when
 // the publisher login opened it, and never shows a draft link as verified. Offline: a local bare repository stands in for GitHub and a fake gh
@@ -36,15 +37,17 @@ try {
   git(work, 'add', '.'); git(work, 'commit', '-m', 'base'); git(work, 'remote', 'add', 'origin', bare); git(work, 'push', 'origin', 'main');
   const base = git(work, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(work, 'a.txt'), lines(10).replace('line 5\n', 'line five\n'));
-  const patch = Buffer.from(git(work, 'diff') + '\n'); git(work, 'checkout', '--', 'a.txt');
+  const patch = Buffer.from(git(work, 'diff') + '\n');
+  git(work,'add','a.txt');const candidateTree=git(work,'write-tree');
+  git(work,'reset','HEAD','--','a.txt');git(work,'checkout','--','a.txt');
   git(work, 'remote', 'set-url', 'origin', remote);
 
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
-    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
+    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(remote)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
   // The fake gh. Every call is traced with the config folder it ran under. Pull requests live in prs.json.
-  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);
+  executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);process.env.DALAN_FIXTURE_TARGET=${JSON.stringify(targetFile)};
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a,{config:process.env.GH_CONFIG_DIR??null,token:process.env.GH_TOKEN??null}])+'\\n');
     const prs=()=>{try{return JSON.parse(fs.readFileSync(${JSON.stringify(prsFile)},'utf8'))}catch{return[]}};
     const jq=a.includes('--jq')?a[a.indexOf('--jq')+1]:'';
@@ -54,7 +57,7 @@ try {
       const sha=p.sha??spawnSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+p.head],{encoding:'utf8'}).stdout.trim();
       console.log(['example-owner/example-repo',sha,p.head,'example-owner/example-repo','main',p.state,'true'].join(' ')); process.exit(0); }
     ${ghTargetStub()}
-    if(a[0]==='auth') process.exit(0);
+    if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(a[0]==='repo') { console.log('main'); process.exit(0); }
     if(a[0]==='pr'&&a[1]==='list'){ const state=a[a.indexOf('--state')+1]; const head=a[a.indexOf('--head')+1];
       for(const p of prs()) if(p.head===head&&(state==='all'||state===p.state)) console.log('https://github.com/${REPO}/pull/'+p.n); process.exit(0); }
@@ -72,16 +75,16 @@ try {
   const makeRow = (id, publication = 'draft') => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line five', inputs: [{ github_repo: REPO, base_sha: base }] },
     report: { outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { requirements: { publication, pr_base: 'main' }, verification: bridgeVerified },
-      workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
+      workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } },{tree:candidateTree});
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, creates = () => calls(/^\["gh","pr","create"/).length;
   const setTarget = value => fs.writeFileSync(targetFile, JSON.stringify(value));
   const setPrs = value => fs.writeFileSync(prsFile, JSON.stringify(value));
   const remoteBranches = () => git(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan');
-  const reset = (target = { visibility: 'private' }, mode = 'ok') => { setTarget(target); setPrs([]); fs.writeFileSync(createFile, mode); };
+  const reset = (target = { visibility: 'public' }, mode = 'ok') => { setTarget(target); setPrs([]); fs.writeFileSync(createFile, mode); };
   // `recheck` hands the same row back, and lets a test change the world between two reads: steps[n] runs on the nth recheck.
-  const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
-    recheck: async () => { steps[n++]?.(); return row; }, ledger: testLedger(), ...extra }); };
+  const publish = (row, { steps = [], ...extra } = {}) => { let n = 0; return fixtureMaterialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch,
+    recheck: async () => { steps[n++]?.(); return row; }, ledger: testLedger(), ...extra }, patch); };
   const writes = async (label, fn) => {
     const pushed = pushes(), made = creates(), branches = remoteBranches();
     const error = await fn().then(() => assert.fail(label + ': should have been refused'), e => e);
@@ -94,53 +97,56 @@ try {
 
   // W3-04: a protected or unreadable publication namespace means no write.
   await named('W3-04', async () => {
-    reset({ visibility: 'private', rules: 2 });
+    reset({ visibility: 'public', rules: 2 });
     const protectedError = await writes('protected namespace', () => publish(makeRow(nextId('ns'))));
     assert.equal(protectedError.refusal, 'protected_namespace'); assert.equal(protectedError.outcome, REFUSED_BEFORE_WRITE); assert.equal(protectedError.patch_available, true);
     // The read is for the very branch that would be pushed, and nothing was pushed to GitHub's namespace before it.
     const probe = calls(/rules\/branches/).at(-1)[2];
     assert.match(probe, /^repos\/example-owner\/example-repo\/rules\/branches\/dalan\/v1\/[a-f0-9]{40}$/);
-    reset({ visibility: 'private', fail: true });
+    reset({ visibility: 'public', fail: true });
     const unavailable = await writes('unreadable namespace', () => publish(makeRow(nextId('ns'))));
     assert.equal(unavailable.refusal, 'namespace_unavailable'); assert.equal(unavailable.outcome, REFUSED_BEFORE_WRITE); assert.equal(unavailable.patch_available, true);
     for (const code of ['protected_namespace', 'namespace_unavailable', 'visibility_changed', 'publisher_identity_mismatch']) {
       assert.match(publicationReasonHelp(code, 'job_1'), /Fix: .+/, code + ' has a fix');
     }
-    reset({ visibility: 'private', rules: 0 });
+    reset({ visibility: 'public', rules: 0 });
     const ok = await publish(makeRow(nextId('ns'), 'branch'));
     assert.equal(ok.published, true, 'an unprotected namespace publishes'); assert.equal(pushes(), 1);
   });
 
   // W3-29: the visibility read before the push is read again before each later write, and a change refuses.
   await named('W3-29', async () => {
-    reset({ visibility: 'private' });
-    const beforePush = await writes('visibility changed before the push', () => publish(makeRow(nextId('vis')), { steps: [() => setTarget({ visibility: 'public' })] }));
+    reset({visibility:'private'});
+    const onlyObservation=await writes('private snapshot is not audience enforcement',()=>publish(makeRow(nextId('vis'),'branch')));
+    assert.equal(onlyObservation.refusal,'publication_audience_unenforced');
+    reset({ visibility: 'public' });
+    const beforePush = await writes('visibility changed before the push', () => publish(makeRow(nextId('vis')), { steps: [() => setTarget({ visibility: 'private' })] }));
     assert.equal(beforePush.refusal, 'visibility_changed'); assert.equal(beforePush.outcome, REFUSED_BEFORE_WRITE);
-    reset({ visibility: 'private' });
+    reset({ visibility: 'public' });
     const pushed = pushes(), made = creates();
-    const beforeDraft = await publish(makeRow(nextId('vis')), { steps: [undefined, () => setTarget({ visibility: 'public' })] }).then(() => assert.fail('draft must be withheld'), e => e);
+    const beforeDraft = await publish(makeRow(nextId('vis')), { steps: [undefined, () => setTarget({ visibility: 'private' })] }).then(() => assert.fail('draft must be withheld'), e => e);
     assert.equal(pushes(), pushed + 1, 'the branch was pushed before the change'); assert.equal(creates(), made, 'no draft after the change');
     assert.match(beforeDraft.message, /visibility_changed/); assert.equal(beforeDraft.publicationCode, 'authority');
     // The publication record carries the visibility that was read.
-    reset({ visibility: 'private' });
+    reset({ visibility: 'public' });
     const id = nextId('vis');
     const record = await publish(makeRow(id));
-    assert.equal(record.visibility, 'private'); assert.equal(readPublication(grantFile, id).visibility, 'private');
+    assert.equal(record.visibility, 'public'); assert.equal(readPublication(grantFile, id).visibility, 'public');
     const audit = fs.readFileSync(path.join(path.dirname(grantFile), 'materialize-audit.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).find(row => row.request_id === id);
-    assert.equal(audit.visibility, 'private');
+    assert.equal(audit.visibility, 'public');
   });
 
   // W3-33: the target read is part of the push and the draft rechecks, and every read is made as the publisher login.
   await named('W3-33', async () => {
-    reset({ visibility: 'private', user: 'someone-else' });
+    reset({ visibility: 'public', user: 'someone-else' });
     const wrongLogin = await writes('wrong login', () => publish(makeRow(nextId('auth'))));
     assert.equal(wrongLogin.refusal, 'publisher_identity_mismatch'); assert.equal(wrongLogin.outcome, REFUSED_BEFORE_WRITE);
-    reset({ visibility: 'private' });
-    const appeared = await writes('protection appears at the push recheck', () => publish(makeRow(nextId('auth')), { steps: [() => setTarget({ visibility: 'private', rules: 1 })] }));
+    reset({ visibility: 'public' });
+    const appeared = await writes('protection appears at the push recheck', () => publish(makeRow(nextId('auth')), { steps: [() => setTarget({ visibility: 'public', rules: 1 })] }));
     assert.equal(appeared.refusal, 'protected_namespace');
-    reset({ visibility: 'private' });
+    reset({ visibility: 'public' });
     const pushed = pushes(), made = creates();
-    const late = await publish(makeRow(nextId('auth')), { steps: [undefined, () => setTarget({ visibility: 'private', rules: 1 })] }).then(() => assert.fail('draft must be withheld'), e => e);
+    const late = await publish(makeRow(nextId('auth')), { steps: [undefined, () => setTarget({ visibility: 'public', rules: 1 })] }).then(() => assert.fail('draft must be withheld'), e => e);
     assert.equal(pushes(), pushed + 1); assert.equal(creates(), made, 'no draft once the namespace is protected'); assert.match(late.message, /protected_namespace/);
     // Every gh call, reads included, ran under the publisher folder with no token from the environment.
     const ghCalls = calls(/^\["gh"/).filter(call => !(call[1] === 'auth'));
@@ -155,47 +161,58 @@ try {
   // W3-38: after a failed or lost create, read every state, adopt only a pull request the publisher login opened, and never create twice.
   await named('W3-38', async () => {
     // A create that fails while another account already has a pull request for this head: not adopted, no second create.
-    reset({ visibility: 'private' }, 'fail');
+    reset({ visibility: 'public' }, 'fail');
     let id = nextId('pr');
-    const first = await publish(makeRow(id, 'branch'));
+    // A branch-only proof cannot attribute a draft (r091-wide-draft-login-mutants): the later draft widens the stored effect and is refused before it adopts or opens anything.
+    const branchLedger = testLedger();
+    const first = await publish(makeRow(id, 'branch'), { ledger: branchLedger });
     setPrs([{ n: 7, head: first.branch, author: 'intruder', state: 'open' }]);
     const made = creates();
-    const foreign = await publish(makeRow(id)).then(() => assert.fail('a foreign pull request must not be adopted'), e => e);
-    assert.equal(foreign.publicationCode, 'attribution'); assert.equal(creates(), made, 'no create when the branch already existed');
+    const unattributed = await publish(makeRow(id), { ledger: branchLedger }).then(() => assert.fail('a foreign pull request must not be adopted'), e => e);
+    assert.equal(unattributed.local_code, 'publication_effect_widening'); assert.equal(creates(), made, 'no create after a branch-only intent');
+    // The draft intent exists once a draft was dispatched and its create failed; the same Store then reads the foreign pull request and names it, not adopts it.
+    reset({ visibility: 'public' }, 'fail');
+    id = nextId('pr');
+    const draftLedger = testLedger();
+    const draftFailed = await publish(makeRow(id), { ledger: draftLedger }).then(() => assert.fail('a failed create is not a published draft'), e => e);
+    setPrs([{ n: 7, head: draftFailed.remote_effect.branch, author: 'intruder', state: 'open' }]);
+    const madeAfterFail = creates();
+    const foreign = await publish(makeRow(id), { ledger: draftLedger }).then(() => assert.fail('a foreign pull request must not be adopted'), e => e);
+    assert.equal(foreign.publicationCode, 'attribution'); assert.equal(creates(), madeAfterFail, 'no create when the branch already existed');
     // A create that fails on a fresh branch while someone else's pull request now exists for that head: not adopted, and the create is not repeated.
-    reset({ visibility: 'private' }, 'foreign');
+    reset({ visibility: 'public' }, 'foreign');
     const raced = creates();
     const lostToOther = await publish(makeRow(nextId('pr'))).then(() => assert.fail('a pull request by another account must not be adopted'), e => e);
     assert.equal(lostToOther.publicationCode, 'attribution'); assert.equal(creates(), raced + 1, 'one create, never a second');
     assert.match(lostToOther.message, /did not open it/);
     // A create reply that is lost after the pull request was made: the publisher's own pull request is adopted, and only one create was sent.
-    reset({ visibility: 'private' }, 'lose');
+    reset({ visibility: 'public' }, 'lose');
     id = nextId('pr');
     const createdBefore = creates();
     const adopted = await publish(makeRow(id));
     assert.match(adopted.pr_url, /\/pull\/100$/); assert.equal(creates(), createdBefore + 1, 'one create only');
     const listed = calls(/"pr","list"/).at(-1);
     assert.equal(listed[listed.indexOf('--state') + 1], 'all', 'every state is searched');
+    // A draft whose create failed leaves the draft intent in the Store (r091-wide-draft-login-mutants); only a retry against that same Store may adopt.
+    const failedDraft = async () => { reset({ visibility: 'public' }, 'fail'); const id = nextId('pr'), ledger = testLedger();
+      const error = await publish(makeRow(id), { ledger }).then(() => assert.fail('a failed create is not a published draft'), e => e);
+      return { id, ledger, branch: error.remote_effect.branch }; };
     // Create failed and the only pull request is another account's: reported, never adopted, and still one create.
-    reset({ visibility: 'private' }, 'fail');
-    id = nextId('pr');
-    const probe = await publish(makeRow(id, 'branch'));
+    const twoPrs = await failedDraft();
     fs.rmSync(path.join(root, 'ignore'), { force: true });
-    setPrs([{ n: 8, head: probe.branch, author: 'intruder', state: 'open' }, { n: 9, head: probe.branch, author: 'Fixture', state: 'open' }]);
-    const both = await publish(makeRow(id));
+    setPrs([{ n: 8, head: twoPrs.branch, author: 'intruder', state: 'open' }, { n: 9, head: twoPrs.branch, author: 'Fixture', state: 'open' }]);
+    const both = await publish(makeRow(twoPrs.id), { ledger: twoPrs.ledger });
     assert.match(both.pr_url, /\/pull\/9$/, 'the publisher\'s own pull request is the one adopted, whatever the case of its login');
     // The publisher's own pull request for this branch is closed: reported (state changed), never adopted as a draft, no second create.
-    reset({ visibility: 'private' }, 'ok');
-    id = nextId('pr');
-    const prior = await publish(makeRow(id, 'branch'));
+    const prior = await failedDraft();
     setPrs([{ n: 11, head: prior.branch, author: 'fixture', state: 'closed' }]);
     const before = creates();
-    const closed = await publish(makeRow(id)).then(() => assert.fail('a closed pull request is not an open draft'), e => e);
+    const closed = await publish(makeRow(prior.id), { ledger: prior.ledger }).then(() => assert.fail('a closed pull request is not an open draft'), e => e);
     assert.equal(closed.publicationCode, 'identity'); assert.match(closed.message, /state changed/); assert.equal(creates(), before);
     assert.equal(calls(/"pr","list"/).at(-1)[calls(/"pr","list"/).at(-1).indexOf('--state') + 1], 'all', 'a closed pull request is found only because every state is searched');
     // An attributable pull request at another head is still not adopted.
     setPrs([{ n: 12, head: prior.branch, author: 'fixture', state: 'open', sha: 'e'.repeat(40) }]);
-    const moved = await publish(makeRow(id)).then(() => assert.fail('a pull request at another head is not this draft'), e => e);
+    const moved = await publish(makeRow(prior.id), { ledger: prior.ledger }).then(() => assert.fail('a pull request at another head is not this draft'), e => e);
     assert.equal(moved.publicationCode, 'identity'); assert.equal(creates(), before);
   });
 
@@ -225,7 +242,7 @@ try {
     const unknownText = verificationLines(view(() => { throw new Error('forge_ci_unreadable: HTTP 502'); })).join('\n');
     assert.match(unknownText, /Published head: unknown/);
     assert.equal(view(() => 'c'.repeat(40)).published_head.state, 'stale');
-    assert.match(verificationLines(view(() => publication.head_sha)).join('\n'), /Published head: still b{12} \(a draft link, not a merge check\)/);
+    assert.match(verificationLines(view(() => publication.head_sha)).join('\n'), /Published head: still b{12} \(branch observation, not a merge check\)/);
     for (const text of [staleText, unknownText]) assert.doesNotMatch(text.split('Published head:')[1], /verified|mergeable/i);
     // The editor result text: a published draft is read back, not "verified" or "mergeable".
     const reply = buildResultText({ request_id: 'job_1', report: { workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: 'a1', size: 1, sha256: patchSha } } }, assignment: { inputs: [{ github_repo: REPO }] } },

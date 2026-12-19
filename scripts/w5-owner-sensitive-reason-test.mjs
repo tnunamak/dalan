@@ -105,7 +105,7 @@ test('the fix names the worker check only when one completed on the delivered ch
     checks: liveChecks, report: { workspace_evidence: { patch_artifact: { sha256: patch }, checks },
       delegated_result: { verification: { state: 'not_run', reason: REASON } } } });
   const fix = (checks, liveChecks) => verificationEvidence(job(checks, liveChecks)).reasons.find(entry => entry.reason === REASON).fix.join('\n');
-  const clause = /or rely on the worker's verified check/;
+  const clause = /or review the recorded workspace check \(not independent verification\)/;
   const passed = { check_id: 'verify', status: 'completed', phase: 'check', exit_code: 0, diff_sha256: patch };
   assert.doesNotMatch(fix(undefined), clause, 'patch-only result: no worker check');
   assert.doesNotMatch(fix([]), clause);
@@ -119,7 +119,7 @@ test('the fix names the worker check only when one completed on the delivered ch
   assert.doesNotMatch(fix([{ ...passed, diff_sha256: 'b'.repeat(64) }]), clause, 'a check on an earlier change');
   assert.doesNotMatch(fix([{ ...passed, status: 'failed' }]), clause, 'a failed check');
   assert.match(fix([passed]), clause);
-  assert.match(fix([passed]), /remove them from the tree, remove them from your sensitive-paths policy if they aren't secret, or rely on the worker's verified check\./);
+  assert.match(fix([passed]), /remove them from the tree, remove them from your sensitive-paths policy if they aren't secret, or review the recorded workspace check \(not independent verification\)\./);
 
   const { phase, ...row } = passed;
   assert.match(fix(undefined, [{ ...row, evidence: JSON.stringify({ phase }) }]), clause, 'a later check with JSON evidence');

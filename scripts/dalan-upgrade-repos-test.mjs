@@ -57,7 +57,7 @@ test('old worker and omitted worker lists seed once; admissions retain only thei
   for(const worker of ['dot','worker-a','worker-b','worker-c']) {
    const home=path.join(root,worker),config=path.join(home,'.config/dot-bridge'),data=path.join(home,'.local/share/dot-bridge'),workersFile=path.join(config,'workers.json');
    fs.mkdirSync(config,{recursive:true,mode:0o700});fs.mkdirSync(data,{recursive:true});
-   const dbFile=path.join(data,'bridge.db');let store=known(dbFile,worker);history(store,worker,sha);worked(store,worker,sha);store.db.close();
+   const dbFile=path.join(data,'bridge.db');let store=known(dbFile,worker);history(store,worker,sha);worked(store,worker,sha);store.settlement.drain();store.db.close();
    if(worker!=='dot')fs.writeFileSync(workersFile,JSON.stringify({workers:{[worker]:{connections:[{issuer,subject:'fixture',client_id:'fixture-client'}],capabilities:['t3']}}}),{mode:0o600});
    fs.writeFileSync(path.join(config,'oauth.env'),`OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${issuerServer.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=fixture\n`,{mode:0o600});
    const settings={DALAN_AUTH_MODE:'oauth',DALAN_TEST_OAUTH:'1',NODE_ENV:'test',DALAN_GITHUB_URL_ACME_ONE:fixture,DALAN_GITHUB_URL_ACME_TWO:fixture};
@@ -87,7 +87,7 @@ test('old worker and omitted worker lists seed once; admissions retain only thei
    const claimed=await(await fetch(`http://127.0.0.1:${service.port}/${secret}/mcp`,{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'claim',arguments:{request_id:`req_history_${worker}_0`,claimant:'fixture'}}})})).json();assert.equal(claimed.result?.isError,false,JSON.stringify(claimed));
    await service.stop();service=null;
    const before=fs.readFileSync(workerRepoMigrationFile(workersFile),'utf8');
-   store=new Store(dbFile);store.submit(assignment(`req_later_${worker}`,'acme/later',sha),{mode:'none'},null,'fixture-owner',false,null,'normal',null,undefined,null,worker,'none');store.db.close();
+   store=new Store(dbFile);store.submit(assignment(`req_later_${worker}`,'acme/later',sha),{mode:'none'},null,'fixture-owner',false,null,'normal',null,undefined,null,worker,'none');store.settlement.drain();store.db.close();
    service=await start(home,settings);assert.equal(fs.readFileSync(workerRepoMigrationFile(workersFile),'utf8'),before,'restart reseeded history or audit');assert(!loadOwnerWorkers(workersFile).allowsRepo(worker,'acme/later'));assert.equal(readWorkerRepoHistory(auditFile).events.length,1);
    await service.stop();service=null;
    if(worker==='dot') {updateWorkerRepoPolicy(workersFile,'dot','deny','acme/one');assert(!loadOwnerWorkers(workersFile).allowsRepo('dot','acme/one'));assert.equal(readWorkerRepoHistory(auditFile).events.length,2);const grant=cli(['worker','allow','dot','acme/manual','--json']);assert.equal(grant.status,0,grant.stderr);assert(loadOwnerWorkers(workersFile).allowsRepo('dot','acme/manual'));service=await start(home,settings);assert(!loadOwnerWorkers(workersFile).allowsRepo('dot','acme/one'));assert(loadOwnerWorkers(workersFile).allowsRepo('dot','acme/manual'));assert.equal(readWorkerRepoHistory(auditFile).events.length,3);await service.stop();service=null;}

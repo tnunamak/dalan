@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { openSealed, readOwnerKey, sealFile, snapshotKey } from './upgrade-snapshot.mjs';
 import os from 'node:os';
-import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, latestWitness, witnessInsideHome, witnessRootFor, writeWitness } from './restore-witness.mjs';
+import { checkRestore, compareRetainedEffects, defaultWitnessRoot, historyState, homeIdOf, latestWitness, witnessInsideHome, witnessRootFor, writeWitness } from './restore-witness.mjs';
 
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
@@ -35,15 +35,15 @@ test('a sealed copy round-trips at, below and above the chunk size and holds no 
 test('sealing stops with an error if the plain file shrinks during the read', () => {
   const dir = tmp(), plain = path.join(dir, 'p'), sealed = `${plain}.sealed`;
   fs.writeFileSync(plain, Buffer.alloc(10, 1));
-  const realReadSync = fs.readSync;
-  let zeroReads = 0;
-  // Simulate truncation after fstat: every read hits end-of-file before the recorded size. After a few
-  // empty reads, throw a sentinel so an unfixed loop fails this test instead of running forever.
-  fs.readSync = () => { zeroReads += 1; if (zeroReads > 5) throw new Error('sentinel: sealFile kept reading at end-of-file'); return 0; };
-  try {
-    assert.throws(() => sealFile(plain, sealed, KEY, { kind: 'pre-upgrade', schema: 1 }), /shrank|ended before/);
-    assert.equal(zeroReads, 1, 'stops at the first empty read');
-  } finally { fs.readSync = realReadSync; }
+  let zeroReads = 0, source = null;
+  // Simulate truncation after fstat: every read of the plain file hits end-of-file before the recorded size. After a few
+  // empty reads, throw a sentinel so an unfixed loop fails this test instead of running forever. Only reads of the plain
+  // file are cut: the writer's readback of its own output reads the real bytes.
+  const io = { ...fs,
+    openSync: (file, ...rest) => { const fd = fs.openSync(file, ...rest); if (file === plain) source = fd; return fd; },
+    readSync: (fd, ...rest) => { if (fd !== source) return fs.readSync(fd, ...rest); zeroReads += 1; if (zeroReads > 5) throw new Error('sentinel: sealFile kept reading at end-of-file'); return 0; } };
+  assert.throws(() => sealFile(plain, sealed, KEY, { kind: 'pre-upgrade', schema: 1 }, { io }), /shrank|ended before/);
+  assert.equal(zeroReads, 1, 'stops at the first empty read');
   assert.equal(fs.existsSync(sealed), false, 'a cut-short sealed copy is removed, not left readable as sealed');
   sealFile(plain, sealed, KEY, { kind: 'pre-upgrade', schema: 1 });
   openSealed(sealed, KEY, `${plain}.out`);
@@ -237,6 +237,31 @@ test('a restore is refused when the live database holds a fact the copy lacks, a
   fs.rmSync(dir, { recursive: true });
 });
 
+test('a retained-effect refusal names the differing tables', () => {
+  const dir = tmp(), file = path.join(dir, 'data', 'bridge.db'), copyFile = path.join(dir, 'copy.db'), root = path.join(dir, 'witness');
+  fs.mkdirSync(path.dirname(file));
+  const db = database(file), home = homeIdOf(file);
+  factTables(db);
+  db.exec("CREATE TABLE w2_host_receipts (id TEXT PRIMARY KEY); INSERT INTO w2_effects VALUES ('e1','sending',NULL); INSERT INTO w2_host_receipts VALUES ('r1')");
+  db.prepare('VACUUM INTO ?').run(copyFile);
+  const candidate = historyState(copyFile);
+  writeWitness(root, home, { kind: 'backup', state: candidate, issuer: 'g1', copy: 'retained' });
+  // Benign progression of two retained ledgers: the comparison names both, in order.
+  db.exec("UPDATE w2_effects SET state='host_accepted'; INSERT INTO w2_host_receipts VALUES ('r2')");
+  assert.deepEqual(compareRetainedEffects(candidate, historyState(file)),
+    { code: 'rollback_past_new_commit', tables: ['w2_effects', 'w2_host_receipts'] });
+  db.exec("UPDATE w2_effects SET state='sending'; DELETE FROM w2_host_receipts WHERE id='r2'");
+  // A shape change makes one nonempty ledger incomparable: the refusal names it, in the message and as detail.
+  db.exec('ALTER TABLE w2_effects ADD COLUMN note TEXT');
+  const live = historyState(file, { shape: candidate.fact_shape });
+  assert.throws(() => checkRestore({ witnessRoot: root, homeId: home, candidate, issuer: 'g1', live }),
+    error => error.code === 'restore_unverified' && error.reason === 'retained_effect_evidence_incomparable'
+      && error.message.includes('w2_effects') && !error.message.includes('w2_host_receipts')
+      && JSON.stringify(error.tables) === JSON.stringify(['w2_effects']));
+  db.close();
+  fs.rmSync(dir, { recursive: true });
+});
+
 test('every writer and restore use one default witness folder, beside the bridge home and never inside it', () => {
   const saved = { dalan: process.env.DALAN_WITNESS_DIR, legacy: process.env.DOT_BRIDGE_WITNESS_DIR };
   delete process.env.DALAN_WITNESS_DIR; delete process.env.DOT_BRIDGE_WITNESS_DIR;
@@ -285,7 +310,10 @@ test('R-140: a home whose parent folder cannot hold a private witness keeps the 
 test('R-141: reading the witness folder never moves checkpoints; only a writer adopts them', () => {
   const saved = { dalan: process.env.DALAN_WITNESS_DIR, legacy: process.env.DOT_BRIDGE_WITNESS_DIR };
   delete process.env.DALAN_WITNESS_DIR; delete process.env.DOT_BRIDGE_WITNESS_DIR;
-  const dir = tmp(), home = path.join(dir, 'bridge-home'), id = 'ab'.repeat(8);
+  const dir = tmp(), home = path.join(dir, 'bridge-home'), database = path.join(home, '.local/share/dalan/bridge.db');
+  // A reader now follows the database's own ID, so the database folder must exist for its checkpoints to be found.
+  fs.mkdirSync(path.dirname(database), { recursive: true });
+  const id = homeIdOf(database);
   try {
     const old = path.join(home, '.local/share/dalan-witness', id);
     fs.mkdirSync(old, { recursive: true }); fs.writeFileSync(path.join(old, 'checkpoint-0000000001.json'), '{}');

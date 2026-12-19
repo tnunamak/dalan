@@ -35,7 +35,7 @@ if(process.argv[2]==='--decide-child') {
   const root=fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP??os.tmpdir(),'rv-'));
   const file=path.join(root,'bridge.db');
   let s=new Store(file);
-  const restart=()=>{ s.db.close(); s=new Store(file); };
+  const restart=()=>{ s.settlement.drain();s.db.close(); s=new Store(file); };
   // Compare durable rows in a stable order, including tables keyed without rowid.
   const rowsOf=id=>JSON.stringify(s.db.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name").all().flatMap(({name,sql})=>{
     const columns=s.db.prepare('SELECT name,pk FROM pragma_table_info(?)').all(name);
@@ -155,25 +155,38 @@ if(process.argv[2]==='--decide-child') {
     assert.equal(s.latestDecision('job_b3_old_001').decision,'applied');
     pass('(b2) an accepted or applied result stays so; deciding it again after the correction is refused with no new row');
 
-    // ---- (c) An open question survives a correction, and a restart.
+    // ---- (c) An open question keeps its original authority across a refused correction and a restart.
     submit(s,'job_c_old_0001','oc',{m:meta('r1','ctx:c')});
     const cGrant=claim('job_c_old_0001');
     s.askQuestion('job_c_old_0001',cGrant.claim_id,'Q1','which file?');
     const asked=JSON.stringify(s.questions('job_c_old_0001'));
-    submit(s,'job_c_new_0001','nc',{m:meta('r2','ctx:c'),revises:revises('job_c_old_0001','oc')});
-    assert.equal(JSON.stringify(s.questions('job_c_old_0001')),asked,'the open question row is unchanged by the correction');
+    const correct=()=>submit(s,'job_c_new_0001','nc',{m:meta('r2','ctx:c'),revises:revises('job_c_old_0001','oc')});
+    const linksAtQuestion=links();
+    const noCorrection=()=>{
+      assert.throws(correct,/revises_prior_question_open/);
+      assert.equal(s.hasAssignment('job_c_new_0001'),false,'a refused correction creates no successor');
+      assert.deepEqual(links(),linksAtQuestion,'a refused correction writes no link');
+      assert.equal(s.get('job_c_old_0001').revised_by,null);
+    };
+    noCorrection();
+    assert.equal(JSON.stringify(s.questions('job_c_old_0001')),asked,'a refused correction leaves the original question unchanged');
     restart();
     assert.equal(JSON.stringify(s.questions('job_c_old_0001')),asked,'and by a restart');
+    noCorrection();
     assert.throws(()=>s.finish('job_c_old_0001',cGrant.claim_id,'completed','s','r'),error=>error.code==='question_parked');
     s.releaseWorkerClaim('job_c_old_0001',cGrant.claim_id,cGrant.epoch);
     s.answerQuestion('job_c_old_0001','Q1','src/a.mjs');
+    noCorrection(); // Answering does not finish the original question transaction.
     const cNext=claim('job_c_old_0001');
     assert.throws(()=>s.finish('job_c_old_0001',cNext.claim_id,'completed','s','r'),error=>error.code==='QUESTION_OPEN');
-    s.consumeAnswer('job_c_old_0001',cNext.claim_id,'Q1');
+    assert.equal(s.consumeAnswer('job_c_old_0001',cNext.claim_id,'Q1').answer,'src/a.mjs');
+    const consumed=JSON.stringify(s.questions('job_c_old_0001'));
+    assert.equal(correct().status,'queued');
+    assert.equal(JSON.stringify(s.questions('job_c_old_0001')),consumed,'the correction does not rewrite the original consumed question');
     assert.equal(s.markNotesSeenByHolder('job_c_old_0001','local-principal'),true);
     s.finish('job_c_old_0001',cNext.claim_id,'completed','s','r');
     stale(()=>s.decide('job_c_old_0001','accepted'));
-    pass('(c)/(d) an open question survives a correction and a restart, is answered and consumed, and the finished result is then stale');
+    pass('(c)/(d) a correction is refused while the original question waits across restart, then succeeds after consumption and makes the old result stale');
 
     // ---- A cancelled correction does not make the old result stale.
     submit(s,'job_x_old_0001','ox',{m:meta('r1','ctx:x')});

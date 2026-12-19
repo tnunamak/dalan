@@ -9,6 +9,7 @@ import { Store, loadRedeliveryLimits } from './store.mjs';
 import { parseWorkers } from './workers.mjs';
 import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 import { DatabaseSync } from 'node:sqlite';
+import { createToolRegistry } from './tool-registry.mjs';
 
 import { scratchDir } from './test-support/scratch.mjs';
 const home=scratchDir('dalan-w1-retire-');
@@ -476,7 +477,7 @@ test('M-106: a refused call of the held run after its hold restarts the cooling 
   assert.deepEqual(out.review.audit.last_observation,{kind:'fenced_call_refusal',at:new Date(heldAt+25*MIN).toISOString()});
 });
 
-test('M-106: an owner revoking a tool grant of the worker after the hold restarts the cooling floor', ()=>{
+test('M-106: a legacy revoke lacking grant and request IDs conservatively restarts the cooling floor', ()=>{
   const {s,clock}=fixture();
   held(s,clock,'a'); enable(s);
   const heldAt=Date.parse(hold(s,'a').held_at);
@@ -487,6 +488,53 @@ test('M-106: an owner revoking a tool grant of the worker after the hold restart
   clock.now=heldAt+51*MIN;
   assert.equal(decide(s,review(s,'a').review_id).review.audit.last_observation.kind,'grant_revoked');
 });
+
+function revocationFixture() {
+  const {s,clock}=fixture();
+  const registry=createToolRegistry({store:s,handlers:{fixture_probe:{
+    prepareGrant:({scope})=>({request_id:scope.request_id,expires_at:scope.expires_at}),
+    authorizeGrant:()=>false,
+  }}});
+  const start=clock.now;
+  registry.register({name:'fixture_probe',class:'read',description:'inert test registry entry',
+    inputSchema:{type:'object',properties:{},additionalProperties:false},handler:{kind:'fixture_probe'}});
+  const issue=(request_id)=>registry.grant('fixture_probe','dot',{request_id,expires_at:new Date(start+9*HOUR).toISOString()});
+  s.submit(payload('a'),{mode:'none'},'','owner');
+  issue('a'); // A job attachment may be granted when submitted, before the worker claims it.
+  clock.now+=MIN;
+  claim(s,'a','acq-a');
+  clock.now=start+HOUR+2*MIN;
+  assert.deepEqual(s.sweepStaleLeases().held,['a']);
+  enable(s);
+  return {s,clock,registry,issue,heldAt:clock.now};
+}
+
+test('a new revoke of the held job grant records exact provenance and restarts cooling', ()=>{
+  const {s,clock,registry,heldAt}=revocationFixture();
+  clock.now=heldAt+20*MIN;
+  registry.revoke('fixture_probe','dot');
+  clock.now=heldAt+31*MIN;
+  assert.equal(typed(()=>decide(s,review(s,'a').review_id)),'cooling');
+  clock.now=heldAt+51*MIN;
+  assert.equal(decide(s,review(s,'a').review_id).review.audit.last_observation.kind,'grant_revoked');
+  const issued=s.db.prepare("SELECT id FROM tool_registry_log WHERE kind='grant'").get();
+  const revoked=s.db.prepare("SELECT grant_id,request_id FROM tool_registry_log WHERE kind='revoke'").get();
+  assert.equal(revoked.grant_id,issued.id);
+  assert.equal(revoked.request_id,'a');
+});
+
+for(const given of ['another job','the same job after the hold']) {
+  test(`the exact newer revoke of ${given} does not borrow the held grant's history`, ()=>{
+    const {s,clock,registry,issue,heldAt}=revocationFixture();
+    clock.now=heldAt+5*MIN;
+    issue(given==='another job'?'b':'a');
+    clock.now=heldAt+20*MIN;
+    registry.revoke('fixture_probe','dot');
+    clock.now=heldAt+31*MIN;
+    const out=decide(s,review(s,'a').review_id);
+    assert.equal(out.review.audit.last_observation,null);
+  });
+}
 
 // Amendment 1 item 5: fail it if an owner signed alone while a distinct principal exists. The switch does not change that.
 test('M-238: with two enrolled tenants retirement is refused with the W1 switch off too', ()=>{

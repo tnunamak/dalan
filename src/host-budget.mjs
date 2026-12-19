@@ -1,6 +1,7 @@
 import { readEnv } from './env.mjs';
 import fs from 'node:fs';
 import {resolvePreparedNodeModules} from './prepared-node-modules.mjs';
+import {resolveGuestNpmMount} from './prepared-env.mjs';
 import {resolvePreparedGoModules} from './prepared-go-modules.mjs';
 import {resolvePreparedPnpm} from './prepared-pnpm.mjs';
 import path from 'node:path';
@@ -52,6 +53,22 @@ export function parseHostBudget(value) {
 }
 
 const propertyArg = value => '"' + value.replaceAll('%', '%%').replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"';
+
+// The withheld-file manifest has no fixed size cap: it travels as bounded
+// pages after the config line, never inside the 64 KiB serialized config.
+// The service reassembles it and proves count + digest before any launch,
+// so a truncated or altered manifest fails closed instead of unmasking.
+export function maskManifestPages(maskPaths) {
+  const pages=[]; let page=[], bytes=16;
+  for(const name of maskPaths) {
+    const size=Buffer.byteLength(JSON.stringify(name))+1;
+    if(page.length&&bytes+size>16384){pages.push(JSON.stringify({maskPage:page}));page=[];bytes=16;}
+    page.push(name); bytes+=size;
+  }
+  if(page.length) pages.push(JSON.stringify({maskPage:page}));
+  return {manifest:{count:maskPaths.length,pages:pages.length,
+    sha256:createHash('sha256').update(maskPaths.join('\n')).digest('hex')},pages};
+}
 
 export const provesHostNotStarted = ({ spawnError, pid, stopped }) => !!(spawnError && !pid && !stopped);
 
@@ -113,6 +130,12 @@ export async function runHostBudget(options) {
       const result = await runHostBudgetAttempt(options,()=>{spawned=true;});
       if (!result[busyBeforeStart]) return busyRetries ? {...result,busy_retries:busyRetries} : result;
       delete result[busyBeforeStart];
+      // Governed callers wait once in the fair queue, not in competing native retry
+      // loops. A busy reply is not a stop proof, even when no guest bytes arrived.
+      if(options.singleAttempt) {
+        return result.notStarted ? {...result,check_busy:true,busy_retries:0} :
+          {...result,error:'host budget stop unverified: native admission returned busy without an exact stop receipt'};
+      }
       waitStarted ??= performance.now();
       const deadline = waitStarted + busyWait;
       await waitForHostAdmission(Math.min(deadline,performance.now()+1000+Math.random()*2000),cancelled);
@@ -152,6 +175,9 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   const dependencies=setupCache!==null?null:resolvePreparedNodeModules(workingDir)??resolvePreparedPnpm(workingDir);
   const goModules=setupCache!==null?null:resolvePreparedGoModules(workingDir);
   const tools=normalizeToolchain(toolchain);
+  const npmMount=resolveGuestNpmMount(process.execPath);
+  if (toolchain && Object.hasOwn(toolchain, 'guestNpmMount') && toolchain.guestNpmMount!==npmMount)
+    throw new Error('setup_toolchain_unverified: npm mount changed after verification');
   if(preparedEnv!==null&&(typeof preparedEnv?.treePath!=='string'||!path.isAbsolute(preparedEnv.treePath))) throw new Error('invalid prepared environment');
   if(companionMount!==null&&(typeof companionMount?.hostPath!=='string'||!path.isAbsolute(companionMount.hostPath)||!/^\/companions\/[A-Za-z0-9._-]+$/.test(companionMount.sandboxPath))) throw new Error('invalid companion mount');
   const protectedPaths=['node_modules','package.json','package-lock.json','pnpm-lock.yaml','pnpm-workspace.yaml','go.mod','go.sum',...Object.keys(dependencies?.workspaces??{}).flatMap(name=>[`${name}/node_modules`,`${name}/package.json`]),...Object.keys(dependencies?.local_files??{})];
@@ -179,7 +205,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   // home or the publisher credential; otherwise nothing launches and the check is not run (v3 Amendment 3, item 3).
   const isolation=credentialIsolationRefusal([
     ...['/usr','/lib','/lib64','/etc/alternatives'].filter(name=>fs.existsSync(name)).map(name=>['system directory',name]),
-    ['checkout',workingDir],['runtime',process.execPath],['npm install',path.resolve(path.dirname(process.execPath),'../lib/node_modules/npm')],
+    ['checkout',workingDir],['runtime',process.execPath],...(npmMount===null?[]:[['npm install',npmMount]]),
     ...[service,fileURLToPath(new URL('./host-budget-storage.py',import.meta.url)),fileURLToPath(new URL('./host-budget-seccomp.py',import.meta.url)),
       fileURLToPath(new URL('./host-budget-content-digest.py',import.meta.url))].map(file=>['Dalan supervisor',file]),
     ...(dependencies?[dependencies.treePath,...dependencies.workspaceTrees.map(tree=>tree.treePath)]:[]).map(tree=>['prepared dependency tree',tree]),
@@ -191,15 +217,16 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   if(isolation) throw new Error(isolation);
   if(receipts) {
     assertHostReceiptIsolation(receipts.receiptDir,[workingDir,'/usr','/lib','/lib64','/etc/alternatives',process.execPath,
-      path.resolve(path.dirname(process.execPath),'../lib/node_modules/npm'),service,stopRecorder,
+      ...(npmMount===null?[]:[npmMount]),service,stopRecorder,
       cgroupReader,processSignaler,
       fileURLToPath(new URL('./host-budget-storage.py',import.meta.url)),fileURLToPath(new URL('./host-budget-seccomp.py',import.meta.url)),
       ...(executionInputSha256?[fileURLToPath(new URL('./host-budget-content-digest.py',import.meta.url))]:[]),
       ...sourceExemptions.map(entry=>entry.hostPath),...(dependencies?[dependencies.treePath,...dependencies.workspaceTrees.map(tree=>tree.treePath)]:[]),...(goModules?[goModules.treePath]:[]),
       ...tools.binds.map(bind=>bind.host),...(preparedEnv?[preparedEnv.treePath]:[]),...(companionMount?[companionMount.hostPath]:[])]);
   }
-  const config = { dir: workingDir, budgets, phases, maskPaths, sourceExemptions, dependencies, goModules, toolchain: tools,
-    ...(setupCache!==null?{setupCache:fs.realpathSync(setupCache),setupMaxBytes}:{}),...(preparedEnv?{preparedEnv:{treePath:fs.realpathSync(preparedEnv.treePath)}}:{}),...(companionMount?{companion:{hostPath:fs.realpathSync(companionMount.hostPath),sandboxPath:companionMount.sandboxPath}}:{}), ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, ...(receipts?{receipts}:{}),
+  const maskManifest = maskManifestPages(maskPaths);
+  const config = { dir: workingDir, budgets, phases, maskPaths: [], maskManifest: maskManifest.manifest, sourceExemptions, dependencies, goModules, toolchain: tools,
+    ...(setupCache!==null?{setupCache:fs.realpathSync(setupCache),setupMaxBytes}:{}),...(preparedEnv?{preparedEnv:{treePath:fs.realpathSync(preparedEnv.treePath)}}:{}),...(companionMount?{companion:{hostPath:fs.realpathSync(companionMount.hostPath),sandboxPath:companionMount.sandboxPath}}:{}), ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, npmMount, ...(receipts?{receipts}:{}),
     ...(executionInputSha256?{executionInputSha256}:{}) };
   const serialized = JSON.stringify(config);
   if (Buffer.byteLength(serialized) > 65536) throw new Error('host budget configuration exceeds 64 KiB');
@@ -222,7 +249,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   const started=performance.now();
   const child = spawn('/usr/bin/systemd-run', args, { stdio: ['pipe', 'pipe', 'pipe'] });
   onSpawned();
-  child.stdin.write(serialized+'\n');
+  child.stdin.write(serialized+'\n'+(maskManifest.pages.length?maskManifest.pages.join('\n')+'\n':''));
   let buffer = '', message = null, stopped = null, pid = null, stderr = '', invalidResponse = false;
   let callbackError = null, cancellationSent = false, cpuExceeded = false, setupDiskExceeded = false, childClosed = false;
   const pendingNotifications = new Set();

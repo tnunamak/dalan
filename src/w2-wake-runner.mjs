@@ -1,6 +1,8 @@
-// W2 wake installation runner (docs/design/target-architecture-v3.md:358,373,374). One self-contained file: it is installed
-// root-owned as /opt/dalan-wake/w2-wake-runner.mjs and runs as the isolated `dalan-wake` account, so it imports ONLY node:
-// builtins and nothing the owner can write. Do not add relative or package imports, or any dynamic module loading.
+// W2 wake installation runner logic (docs/design/target-architecture-v3.md:358,373,374). Release-owned: the stable
+// root-owned shim (src/w2-wake-runner-shim.mjs, installed as /opt/dalan-wake/w2-wake-runner.mjs) starts this file as the
+// isolated `dalan-wake` account only after its sha256 matches the root-written allowlist, so releases may change this
+// file without a sudo reinstall. It stays one self-contained file importing ONLY node: builtins and nothing the owner
+// can write beyond this verified copy. Do not add relative or package imports, or any dynamic module loading.
 // The bridge is reached only as JSON lines on stdin/stdout (its owner routes sit on a 0600 unix socket this account cannot open).
 import {createHash,createPrivateKey,generateKeyPairSync,randomBytes,sign as signBytes} from 'node:crypto';
 import fs from 'node:fs';
@@ -11,7 +13,7 @@ const EXIT={ok:0,uncertain:2,refused:3,usage:64,internal:70};
 const IO_TIMEOUT_MS=30*1000, OWNER_TIMEOUT_MS=60*1000;
 const SUDO_HELPER='/usr/local/libexec/dalan-wake/resume-claude';
 const STATE_FILE='installation.json';
-const HELD_STAGES=new Set(['host_accepted','turn_started','uncertain']);
+const HELD_STAGES=new Set(['host_accepted','turn_started','receiver_stored','uncertain']);
 
 const sha=value=>createHash('sha256').update(value).digest('hex');
 const b64u=bytes=>Buffer.from(bytes).toString('base64url');
@@ -122,7 +124,8 @@ function runOwner(mode,{account,session,key,prompt}) {
       clearTimeout(timer);
       let parsed=null;
       for(const line of out.trim().split('\n').reverse()) { try { parsed=JSON.parse(line); break; } catch {} }
-      done({delivered:code===0&&parsed?.state==='delivered',why:code===0?'not_delivered':`exit_${code}`});
+      done({delivered:code===0&&parsed?.state==='delivered'&&parsed.session_id===session&&parsed.effect_id===key,
+        why:code===0?'input_not_observed':`exit_${code}`});
     });
   });
 }
@@ -169,14 +172,15 @@ async function start(args,{stateDir}) {
   const held=readEffect(stateDir,key);
   if(held&&HELD_STAGES.has(held.stage)) {
     send({op:'bye'});
-    return {out:{op:'done',stage:held.stage,...(held.receipt_id?{receipt_id:held.receipt_id}:{})},exit:held.stage==='turn_started'?EXIT.ok:EXIT.uncertain};
+    return {out:{op:'done',stage:held.stage,...(held.receipt_id?{receipt_id:held.receipt_id}:{})},exit:held.stage==='receiver_stored'?EXIT.ok:EXIT.uncertain};
   }
   send({op:'accept',credential:cred.credential,effect_key:key,generation,body_digest:digest,session_id:session,stop_generation:stopGeneration});
   const accept=await recv();
   if(accept?.op!=='accept_result'||typeof accept.ok!=='boolean') return notObserved();
   const receipt=(stage,reason)=>({v:1,...common,kid:state.kid,effect_key:key,generation,body_digest:digest,stage,session_id:session,
-    observed_at_ms:Date.now(),receipt_id:b64u(randomBytes(16)),...(reason?{reason}:{})});
-  const base={effect_key:key,generation,body_digest:digest,session_id:session};
+    observed_at_ms:Date.now(),receipt_id:b64u(randomBytes(16)),...(accept.ok?{acceptance_seq:accept.acceptance_seq}:{}),
+    ...(reason?{reason}:{})});
+  const base={effect_key:key,generation,body_digest:digest,session_id:session,...(accept.ok?{acceptance_seq:accept.acceptance_seq}:{})};
   const finish=async(stage,reason,exit)=>{
     const payload=receipt(stage,reason), signed=signPayload(state,payload);
     writeEffect(stateDir,key,{...base,stage,...(reason?{reason}:{}),receipt_id:payload.receipt_id,...signed});
@@ -187,7 +191,7 @@ async function start(args,{stateDir}) {
   if(!accept.ok) return finish('preaccept_rejected',String(accept.reason??'rejected'),EXIT.refused);
   writeEffect(stateDir,key,{...base,stage:'host_accepted',acceptance_seq:accept.acceptance_seq});
   const ran=await runOwner(args['owner-exec'],{account,session,key,prompt:args.prompt});
-  return finish(ran.delivered?'turn_started':'uncertain',ran.delivered?undefined:ran.why,ran.delivered?EXIT.ok:EXIT.uncertain);
+  return finish(ran.delivered?'receiver_stored':'uncertain',ran.delivered?undefined:ran.why,ran.delivered?EXIT.ok:EXIT.uncertain);
 }
 
 function query(args,{stateDir}) {
@@ -196,9 +200,14 @@ function query(args,{stateDir}) {
   if(!state) throw new Fail('not_paired',EXIT.internal);
   const key=args['effect-key'], generation=Number(args.generation), digest=args['body-digest'];
   const rec=readEffect(stateDir,key);
-  const known=rec&&rec.generation===generation&&rec.body_digest===digest;
+  const session=args.session;
+  const known=rec&&rec.generation===generation&&rec.body_digest===digest&&rec.session_id===session;
+  // Earlier runners called an input append turn_started. Preserve the old dedup fence, not the unsupported conclusion.
+  const stage=known?(rec.stage==='turn_started'?'receiver_stored':rec.stage):'not_observed';
   const payload={v:1,query_id:args['query-id'],installation_id:state.installation_id,incarnation:state.incarnation,kid:state.kid,
-    effect_key:key,generation,body_digest:digest,stage:known?rec.stage:'not_observed',...(known&&rec.receipt_id?{receipt_id:rec.receipt_id}:{})};
+    effect_key:key,generation,body_digest:digest,session_id:session,stage,
+    ...(known&&rec.acceptance_seq!==undefined?{acceptance_seq:rec.acceptance_seq}:{}),
+    ...(known&&rec.receipt_id?{receipt_id:rec.receipt_id}:{})};
   return {out:signPayload(state,payload),exit:EXIT.ok};
 }
 

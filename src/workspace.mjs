@@ -1,3 +1,4 @@
+import { FINISH_ATTACHMENT_LIMITS, FINISH_ATTACHMENT_COMMIT_FENCE, finishAttachmentUnavailable } from './finish-result.mjs';
 import { artifactReadyEvent } from './continuing-events.mjs';
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
@@ -23,8 +24,8 @@ import { sweepStoreTombstones } from './prepared-store-prune.mjs';
 import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported, preparedGoStore } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
-import { verifyCompanionBinding, prepareCompanionFile, companionReceipt } from './check-companions.mjs';
-import { normalizeSetup, resolveToolchain, toolchainMissingError, preparePreparedEnv, preparedEnvStore } from './prepared-env.mjs';
+import { verifyCompanionBinding, prepareCompanionFile, companionReceipt, ownerCheckReceipt, publicOwnerCheckReceipt } from './check-companions.mjs';
+import { normalizeSetup, resolveToolchain, toolchainMissingError, toolchainLayoutError, preparePreparedEnv, preparedEnvStore } from './prepared-env.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, SEALED_PATCH_MAX_BYTES, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';
 import { readFrozenRequirements, isCheckStillPermitted, matchesFrozenDefinition, verificationLaunchRefusal } from './delegated-frozen-requirements.mjs';
@@ -32,11 +33,13 @@ import { scheduleCommittedVerification } from './delegated-verification-followup
 import { canAcceptBusyFinish, readPrivateMaterializedCandidate, settleVerificationWithoutRun } from './delegated-results-store.mjs';
 import { withCheckCoverage } from './check-coverage.mjs';
 import { runHostBudget, parseHostBudget } from './host-budget.mjs';
+import { runInCheckerLane } from './checker-lane.mjs';
 import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts.mjs';
 import { uploadedArtifactId, decodeUploadedPatch, UPLOADED_PATCH_MAX_BYTES } from './uploaded-apply-patch.mjs';
 import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
 import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
+import { completeDeletedCandidates as completeCandidateRecords } from './job-delete.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
@@ -215,7 +218,7 @@ function closedWorkspace(a,requestId,claimId,claimEpoch,currentEpoch) {
   if(a.status==='claimed'&&claimEpoch!==undefined&&currentEpoch!==undefined&&claimEpoch!==currentEpoch) return coded('claim_superseded',`claim ${claimId} for ${requestId} was superseded by epoch ${currentEpoch}; stop using this claim. This affects only ${requestId}.`);
   return coded('assignment_not_claimed',`assignment ${requestId} is not claimed (status ${a.status}); its workspace is not open. This affects only ${requestId}.`);
 }
-const CHECK_GUIDANCE='run_check runs a listed check in the bridge sandbox on this claim\'s workspace, with your applied patches. It does not run on your machine. Call run_check with check_id (not check or name) after apply_patch and before finish. If run_check or workspace_result shows check_busy, no test ran; wait briefly and retry the same check. Its receipt is bridge-observed evidence about this workspace and counts over a test you ran yourself, but it is not independent verification: the owner plan checks your sealed result separately after finish. available_check_details says what each id runs. For a patch without a matching check, finish starts the configured check and waits briefly. Finish never waits on a busy host: it stores your report once, and a check still running then is recorded as not run. An earlier check whose stop is not verified (stop_verified null or false, host_stop_unverified) is not a reason to withhold finish or run_check: the bridge starts only a check it can safely start, records any check it does not run as not run, and holds the slot until every stop is verified. Finish with your patch and name the unverified stop in the report. To have a slow check in your report, run it with run_check and wait in workspace_result before finish. Do not edit package manifests, lockfiles, pnpm-workspace.yaml, go.mod, or go.sum in a job; checks prepare dependencies from the base commit only. If a test you would run yourself cannot run because it imports or needs files you were not given, run it with run_check instead: it runs in a bridge copy that has every file except those the owner withheld as sensitive. Finish blocked with tests_not_runnable only if run_check is not offered, no listed check covers the test, or its receipt is not run (for example inputs_withheld or no_tests_selected), and say which in the report.';
+const CHECK_GUIDANCE='run_check runs a listed check in the bridge sandbox on this claim\'s workspace, with your applied patches. It does not run on your machine. Call run_check with check_id (not check or name) after apply_patch and before finish. If run_check or workspace_result shows check_busy, no test ran; wait briefly and retry the same check. Its receipt is bridge-observed evidence about this workspace and counts over a test you ran yourself, but it is not independent verification: the owner plan checks your sealed result separately after finish. available_check_details says what each id runs. For a patch without a matching check, finish starts the configured check and waits briefly. Finish never waits on a busy host: it stores your report once, and a check still running then is recorded as not run. An earlier check whose stop is not verified (stop_verified null or false, host_stop_unverified) is not a reason to withhold finish or run_check: the bridge starts only a check it can safely start, records any check it does not run as not run, and holds the slot until every stop is verified. Finish with your patch and name the unverified stop in the report. To have a slow check in your report, run it with run_check and wait in workspace_result before finish. Do not edit package manifests, lockfiles, pnpm-workspace.yaml, go.mod, or go.sum in a job; checks prepare dependencies from the base commit only. If a test you would run yourself cannot run because it imports or needs files you were not given, run it with run_check instead: it runs in a bridge copy that has every file except those the owner withheld as sensitive. If you have a usable patch, finish completed even if no allowed check can run. Give the implementation result and name the reason the test could not run, for example inputs_withheld or no_tests_selected. Do not replace the implementation report with a blocked analysis.';
 function git(args,opts={}) { const r=spawnSync('git',args,{encoding:'utf8',timeout:10000,maxBuffer:12*1024*1024,...opts,env:gitEnv(opts.env)}); if(r.error||r.status!==0) throw new Error(`git failed: ${(r.stderr||r.error?.message||'').slice(0,300)}`); return r.stdout; }
 function relative(p,allowDot=false) { if (allowDot && (p===undefined||p==='')) return ''; if(typeof p!=='string'||!p||Buffer.byteLength(p)>1024||p.includes('\0')||path.isAbsolute(p)||p.split('/').some(x=>!x||x==='.'||x==='..'||x.toLowerCase()==='.git'||x.includes('\\'))) throw new Error('invalid project-relative path'); return p; }
 function safePath(dir,p,existing=false) { p=relative(p); let cursor=dir; for(const part of p.split('/')) { cursor=path.join(cursor,part); try { if(fs.lstatSync(cursor).isSymbolicLink()) throw new Error('symlink traversal denied'); } catch(e) { if(e.code!=='ENOENT') throw e; if(existing) throw new Error('file not found'); } } return cursor; }
@@ -245,7 +248,7 @@ function baseBlob(dir,baseSha,name) {
 // Version managers (mise, rustup) read tool config from the directory they run in, and mise can run code from a trusted config.
 // Resolve in a private directory that holds only the base commit's tool config files, so a job's edits cannot pick or run the tool.
 const TOOL_CONFIG_FILES=['.tool-versions','mise.toml','.mise.toml','.config/mise.toml','mise.local.toml','rust-toolchain','rust-toolchain.toml','.python-version','.node-version','.nvmrc','.go-version','.java-version','.ruby-version'];
-function resolveBaseToolchain(dir,baseSha,commands) {
+function resolveBaseToolchain(dir,baseSha,commands,preparedSetup) {
   const scratch=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'dalan-toolcfg-'));
   try {
     for(const name of TOOL_CONFIG_FILES) {
@@ -254,7 +257,7 @@ function resolveBaseToolchain(dir,baseSha,commands) {
       fs.mkdirSync(path.dirname(path.join(scratch,name)),{recursive:true,mode:0o700});
       fs.writeFileSync(path.join(scratch,name),bytes,{mode:0o600});
     }
-    return resolveToolchain(commands,{cwd:scratch,env:{...process.env,MISE_TRUSTED_CONFIG_PATHS:scratch}});
+    return resolveToolchain(commands,{cwd:scratch,preparedSetup,env:{...process.env,MISE_TRUSTED_CONFIG_PATHS:scratch}});
   } finally { fs.rmSync(scratch,{recursive:true,force:true}); }
 }
 const gitCrlfToLf=bytes=>Buffer.from(bytes.toString('latin1').replace(/\r\n/g,'\n'),'latin1');
@@ -714,12 +717,20 @@ export function ownerVerificationMaskReason(mask) {
 // Tracked (and untracked, not ignored) sensitive files in the checkout, including files under a directory named like a key
 // (withheldRepoPath, the rule admission withholds by). The check sandbox lays an empty read-only file over each one,
 // including symlinks, so a check cannot read their target or print their contents.
-const MASK_LIMIT=1000;
+function inspectMaskEntry(dir, name) {
+  try { return fs.lstatSync(path.join(dir, name)); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw Object.assign(new Error('credential_isolation_unavailable: could not verify the sensitive-path inventory',
+      { cause: error }), { code: 'credential_isolation_unavailable' });
+  }
+}
+
 export function sensitiveMasks(dir,repo,copyDir) {
   const policy=sensitivePolicyPaths();
   if(policy.error) throw new Error('sensitive_policy_unavailable: restore a valid mode-0600 submission policy');
   const listed=git(['-C',dir,'ls-files','-z','--cached','--others','--exclude-standard'],{maxBuffer:64*1024*1024}).split('\0').filter(Boolean);
-  const paths=[...new Set(listed)].filter(file=>!isGenerated(file)&&withheldRepoPath(file,policy.paths)).filter(file=>{try{const st=fs.lstatSync(path.join(dir,file));return st.isFile()||st.isSymbolicLink();}catch{return false;}}).sort();
+  const paths=[...new Set(listed)].filter(file=>!isGenerated(file)&&withheldRepoPath(file,policy.paths)).filter(file=>{const st=inspectMaskEntry(dir,file);return st?.isFile()||st?.isSymbolicLink();}).sort();
   const sourceExemptions=[];
   for(const approval of policy.sourceExemptions||[]) {
     if(approval.github_repo!==repo||!isSourceExemptionPath(approval.path)||!paths.includes(approval.path)) continue;
@@ -741,7 +752,6 @@ export function sensitiveMasks(dir,repo,copyDir) {
   }
   const exempt=new Set(sourceExemptions.map(entry=>entry.path));
   const maskedPaths=paths.filter(file=>!exempt.has(file));
-  if(maskedPaths.length>MASK_LIMIT) throw new Error(`sensitive_mask_limit: ${maskedPaths.length} sensitive files in the checkout (limit ${MASK_LIMIT}); a check cannot be confined around that many`);
   return {paths:maskedPaths,sourceExemptions,policyError:policy.error};
 }
 // A path as git writes it in a diff header, read back: C-quoted names are decoded.
@@ -1005,6 +1015,14 @@ export function uploadedPatchRefusal(outcome,adoption,adoptionError=null) {
   if(detail===null) return null;
   return `uploaded_patch_not_adopted: the bridge did not apply ${detail}. No report was stored. Apply the change with apply_patch (each call up to 256 KiB) or upload one patch made against the job's base commit, then finish again; or finish blocked with reason patch_does_not_apply.`;
 }
+// After a verified stop, why a hosted owner check produced no exit (r091 W5): a timeout or cancel is
+// its own typed reason, never host unavailability; an observed exit is the result (null here).
+export function verificationHostedReason(hosted,phase) {
+  if(hosted.timedOut) return 'verification_timed_out';
+  if(hosted.cancelled) return 'verification_cancelled';
+  if(!phase||hosted.error||!Number.isInteger(phase.exit?.code)) return 'host_execution_unavailable';
+  return null;
+}
 export class Workspace {
   constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
@@ -1044,12 +1062,27 @@ export class Workspace {
     return removed;
   }
   // The owner deleted the job: its materialized candidate, a copy of the job's source tree, goes with the other bytes. A candidate whose
-  // check or build is still running is left for the orphan sweep, which no longer protects it once the result is gone.
+  // check or build is still running is left for record-scoped retry, not generic orphan removal.
   removeDeletedCandidate(requestId,candidate,candidatesRoot=materializedCandidates) {
     if(this.materializationInFlight?.has(requestId)||this.verificationInFlight?.has(requestId)) return false;
     try { return removeDelegatedCandidate(candidatesRoot,candidate); } catch { return false; }
   }
+  // Complete the durable candidate-cleanup records a job delete wrote in its own transaction (src/job-delete.mjs). Each
+  // directory is removed only after its recorded identity is verified under the private root; a record whose build or check
+  // still runs stays pending. Called right after a delete, at startup and before every orphan sweep, so a crash between a
+  // delete's commit and its directory removal is completed at the next start.
+  completeDeletedCandidates({requestId=null,candidatesRoot=materializedCandidates}={}) {
+    try {
+      return completeCandidateRecords(this.store.db,{root:candidatesRoot,requestId,recheck:recheckDelegatedCandidate,remove:removeDelegatedCandidate,
+        skip:id=>this.materializationInFlight?.has(id)===true||this.verificationInFlight?.has(id)===true,stamp:()=>this.store.stamp()});
+    } catch(error) {
+      console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}));
+      return null;
+    }
+  }
   sweepMaterializedOrphans() {
+    // Record cleanup owns named deletes. The generic sweep leaves every recorded name alone.
+    this.completeDeletedCandidates();
     const building=this.materializingCandidateNames??=new Set();
     return this.candidateSweep??=sweepDelegatedCandidateOrphans(materializedCandidates,this.store.db,building)
       .finally(()=>{this.candidateSweep=null;});
@@ -1062,7 +1095,7 @@ export class Workspace {
     if(claim&&this.store.handoffAwaitingStart(claim)) {
       this.store.assertClaim(requestId,claimId,subject,worker);
       this.store.assertMutationConnection(requestId,claim,connectionId);
-      const current=this.store.get(requestId);
+      const current=this.store.assignmentMetadata(requestId);
       if(current.status==='claimed'&&!current.cancelled_at&&!this.activeChecks.has(requestId)&&
          this.handoffMutationAdmitted(requestId,claimId,current,operation)) {
         this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
@@ -1104,7 +1137,7 @@ export class Workspace {
   }
   context(requestId,claimId,subject,write=false,worker='dot',allowOutputs=false) {
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
-    const a=this.store.get(requestId),claim=this.store.assertClaim(requestId,claimId,subject,worker);
+    const a=this.store.assignmentMetadata(requestId),claim=this.store.assertClaim(requestId,claimId,subject,worker);
     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
     if(write&&a.assignment.execution_scope!=='implementation'&&!(allowOutputs&&outputsOf(a.assignment).size)) throw coded('read_only_assignment',`${requestId} is read-only (execution_scope ${a.assignment.execution_scope}); apply_patch is not allowed for it. This affects only this action on ${requestId}; reads and checks still work.`);
     const input=assignmentInput(a.assignment);
@@ -1245,12 +1278,68 @@ export class Workspace {
     }
     return {patch,sha256:sha(patch),bytes:Buffer.byteLength(patch),omissions,paths:[...changed].sort()};
   }
-  apply(requestId,claimId,subject,patch,worker='dot',connectionId=undefined) { this.context(requestId,claimId,subject,true,worker,true);if(this.store.get(requestId).review) throw new Error(JSON.stringify({error:'review_mode_read_only',message:'apply_patch is disabled for review submissions; read files, run_check, and report findings with finish.'}));const {dir,input,a}=this.ensure(requestId,claimId,subject,false,worker);
+  observedPatchCheck(requestId,claimId,base,digest) {
+    const rows=this.store.db.prepare(`SELECT r.id,r.check_id,r.diff_sha256,r.phase,r.exit_code,r.timed_out,r.evidence,
+        j.status,j.error,j.stop_verified FROM check_jobs j JOIN check_runs r ON r.id=j.id AND
+        r.request_id=j.request_id AND r.claim_id=j.claim_id WHERE j.request_id=? AND j.claim_id=? AND j.diff_sha256=?
+        ORDER BY j.started_at DESC,r.rowid DESC`).all(requestId,claimId,digest);
+    // A real failed test on these bytes is not overwritten by this recovery.
+    if(rows.some(row=>row.phase==='check'&&row.exit_code!==0&&row.exit_code!=null)) return null;
+    return rows.find(row=>{
+      let e;try{e=JSON.parse(row.evidence);}catch{return false;}
+      return row.status==='completed'&&row.stop_verified===1&&row.phase==='check'&&row.exit_code===0&&row.timed_out===0&&
+        !row.error&&['bridge_observed',TRUST.bridge].includes(e?.trust)&&e.execution==='host'&&e.base_sha===base&&
+        this.store.db.prepare(`SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND type='check_passed'
+          AND actor='system' AND source='live' AND reason=?`).get(requestId,claimId,`check_id=${row.check_id};check_run_id=${row.id}`)&&
+        row.diff_sha256===digest&&e.input_phase==='check'&&e.input_diff_sha256===digest&&
+        !e.blocker&&e.cancelled===false&&!e.input_diff_error&&!e.diff_omissions?.length;
+    })??null;
+  }
+
+  retainedCheckedPatch(requestId,claimId,digest,artifactId=null) {
+    const rows=this.store.db.prepare(`SELECT a.* FROM artifacts a WHERE a.request_id=? AND a.claim_id=? AND
+      a.origin_claim_id=? AND a.kind='patch' AND a.sealed=1 AND a.size>0 AND a.sha256=? AND a.retention_until>?
+      AND (? IS NULL OR a.id=?) AND NOT EXISTS(SELECT 1 FROM workspace_artifact_retirements w WHERE w.artifact_id=a.id)
+      ORDER BY a.created_at DESC,a.id DESC`).all(requestId,claimId,claimId,digest,this.store.stamp(),artifactId,artifactId);
+    for(const row of rows) {
+      try {
+        inspectWorkspaceUpload(row);
+        return {artifact_id:row.id,size:row.size,sha256:row.sha256,kind:row.kind};
+      } catch { /* An unreadable or changed artifact proves nothing. */ }
+    }
+    return null;
+  }
+
+  checkedPatchReapplication(requestId,claimId,base,patch,dir,assignment) {
+    if(assignment.execution_scope!=='implementation'||Buffer.byteLength(patch)>262144) return null;
+    const digest=sha(patch);
+    const prior=this.store.db.prepare(`SELECT 1 FROM check_jobs WHERE request_id=? AND claim_id=? AND diff_sha256=?
+      AND status IN ('completed','failed','interrupted') LIMIT 1`).get(requestId,claimId,digest);
+    if(!prior) return null;
+    const current=this.diff(dir,base,null,scopeOf(assignment,trackedAtHead(dir)));
+    if(current.sha256!==digest||current.omissions.length)
+      return {ok:false,error:'checked_patch_input_changed',diff_sha256:current.sha256};
+    const check=this.observedPatchCheck(requestId,claimId,base,digest);
+    const artifact=check&&this.retainedCheckedPatch(requestId,claimId,digest);
+    if(!artifact) return {ok:false,error:'checked_patch_evidence_unavailable',diff_sha256:current.sha256};
+    this.store.db.prepare(`INSERT INTO checked_patch_reapplications VALUES(?,?,?,?,?,?)
+      ON CONFLICT(request_id,claim_id) DO UPDATE SET base_sha=excluded.base_sha,diff_sha256=excluded.diff_sha256,
+      check_run_id=excluded.check_run_id,artifact_id=excluded.artifact_id`)
+      .run(requestId,claimId,base,digest,check.id,artifact.artifact_id);
+    return {ok:false,error:'verified_patch_reapplication_rejected',diff_sha256:digest,
+      checked_patch_reapplication:{state:'verified_patch_reapplication_rejected',base_sha:base,diff_sha256:digest,
+        check_run_id:check.id,artifact_id:artifact.artifact_id}};
+  }
+
+  apply(requestId,claimId,subject,patch,worker='dot',connectionId=undefined) { this.context(requestId,claimId,subject,true,worker,true);if(this.store.assignmentMetadata(requestId).review) throw new Error(JSON.stringify({error:'review_mode_read_only',message:'apply_patch is disabled for review submissions; read files, run_check, and report findings with finish.'}));const {dir,input,a}=this.ensure(requestId,claimId,subject,false,worker);
     assertAssignedPatchPaths(requestId,dir,a.assignment,patch);
-    const files=this.store.transaction(()=>{
-      const current=this.store.get(requestId);
-      this.store.assertClaim(requestId,claimId,subject,worker);
+    const applied=this.store.transaction(()=>{
+      const current=this.store.assignmentMetadata(requestId);
+      const claim=this.store.assertClaim(requestId,claimId,subject,worker);
+      if(connectionId!==undefined)this.store.assertMutationConnection(requestId,claim,connectionId);
       if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
+      const replay=this.checkedPatchReapplication(requestId,claimId,input.base_sha,patch,dir,a.assignment);
+      if(replay) return replay;
       const changed=applyPatchToTree(dir,patch,scopeOf(a.assignment,trackedAtHead(dir)),a.assignment.execution_scope==='implementation',()=>{
         // The validation above may have taken time. Check the lease again before writing.
         this.store.assertClaim(requestId,claimId,subject,worker);
@@ -1259,7 +1348,7 @@ export class Workspace {
       this.noteIgnoredWritten(requestId,dir,changed);
       return changed;
     });
-    return {files,diff_sha256:this.diff(dir,input.base_sha).sha256};
+    return Array.isArray(applied)?{files:applied,diff_sha256:this.diff(dir,input.base_sha).sha256}:applied;
   }
   // Paths a patch wrote that git ignores are outside the candidate source (a check can still run them). They are listed, not refused,
   // and kept beside the workspace (never inside it) until the next receipt carries them.
@@ -1586,7 +1675,7 @@ export class Workspace {
     const grant=this.store.db.prepare('SELECT subject,worker,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
     if(!grant) throw new Error('invalid claim');
     this.store.assertClaim(requestId,claimId,grant.subject,grant.worker);
-    const current=this.store.get(requestId);
+    const current=this.store.assignmentMetadata(requestId);
     if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
     return this.writeArtifactInTransaction(requestId,claimId,kind,bytes,id,onRollback);
   }
@@ -1931,7 +2020,7 @@ export class Workspace {
     const finishFacts={preparation:null,environment:null,host_invoked:false};
     const work=(async()=>{ let scratch=null,hostInvoked=false; try {
       const assertCurrentAuthority=()=>{
-        const assignment=this.store.get(requestId),currentClaim=this.store.assertClaim(requestId,claimId,subject,worker);
+        const assignment=this.store.assignmentMetadata(requestId),currentClaim=this.store.assertClaim(requestId,claimId,subject,worker);
         if(assignment.status!=='claimed'||assignment.cancelled_at||currentClaim.epoch!==claim.epoch) throw closedWorkspace(assignment,requestId,claimId,claim.epoch,currentClaim.epoch);
       };
       // Observe the host candidate once. The execution copy is private and
@@ -1947,7 +2036,7 @@ export class Workspace {
       // One service reservation and one cumulative envelope cover preparation,
       // install and check. Mutations stay in the private tmpfs execution copy.
       assertCurrentAuthority();
-      const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
+      const launchRefusal=hostCheckRefusal(this.store.assignmentMetadata(requestId).assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,this.store.assignmentMetadata(requestId).assignment));
       if(launchRefusal) throw new Error(launchRefusal);
       const preparationStarted=Date.now();
       let environment={state:'none',toolchain:null,preparedEnv:null};
@@ -1962,6 +2051,9 @@ export class Workspace {
         const combined=environment.state!=='none'?environment.state:state;
         if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
         if(finishFacts&&environment.companion) finishFacts.companion=environment.companion;
+        // A named check is requester-declared (it only inherits the owner's setup/companion),
+        // so its plan_digest is not an owner plan receipt and is never stored as one.
+        if(!named&&environment.owner_check)finishFacts.owner_check=environment.owner_check;
       } catch(error) {
         if(finishFacts) finishFacts.preparation={state:'failed',duration_ms:Math.max(0,Date.now()-preparationStarted)};
         throw error;
@@ -2048,6 +2140,16 @@ export class Workspace {
         output_sha256:artifact.sha256,diff_sha256:checkedDiff??diffSha,output_preview:previewHeadTail(redactSecrets(output.toString('utf8')).text),duration_ms:hosted.duration_ms,evidence_ms:evidenceMs,trust:evidence.trust,evidence};
       const saved=this.recordCheckResult(result,rawCombined,checkedDiff,connectionId,finishFacts);
       this.reconcileHostStops(requestId);
+      // Keep one byte-exact, owner-only patch for this observed check. A
+      // copy/seal failure must not change what the test actually reported.
+      if(!a.review&&a.assignment.execution_scope==='implementation'&&inputDiff?.patch&&inputDiff.bytes<=262144&&
+        !inputDiff.omissions.length) {
+        try {
+          if(this.observedPatchCheck(requestId,claimId,input.base_sha,inputDiff.sha256)?.id===checkRunId&&
+            !this.retainedCheckedPatch(requestId,claimId,inputDiff.sha256))
+            this.saveArtifact(requestId,claimId,'patch',Buffer.from(inputDiff.patch));
+        } catch { /* Without the retained exact bytes, recovery is unavailable. */ }
+      }
       return saved;
     } catch(error) {
       if(error.hostInvoked) hostInvoked=true;
@@ -2080,9 +2182,9 @@ export class Workspace {
   // apply (no uploads, not an implementation claim, or the workspace already
   // has a change), {adopted:true,artifact_id} when applied, else
   // {adopted:false,reason,detail}; every attempt leaves a progress note.
-  adoptUploadedPatch(requestId,claimId,subject,worker='dot',artifactIds=[]) {
+  adoptUploadedPatch(requestId,claimId,subject,worker='dot',artifactIds=[],attachments=null) {
     if(!artifactIds?.length) return null;
-    const a=this.store.get(requestId);
+    const a=this.store.assignmentMetadata(requestId);
     if(a.status!=='claimed'||a.review||a.assignment.execution_scope!=='implementation'||a.assignment.paged_read_scope===true) return null;
     const {dir,input}=this.ensure(requestId,claimId,subject,false,worker);
     if(this.diff(dir,input.base_sha).paths.length) return null;
@@ -2091,8 +2193,15 @@ export class Workspace {
       const row=this.store.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND claim_id=? AND kind='upload' AND sealed=1").get(id,requestId,claimId);
       if(!row||row.size<=0||row.size>UPLOADED_PATCH_MAX_BYTES) continue;
       let bytes;
-      try { bytes=fs.readFileSync(row.path); } catch { continue; }
-      if(bytes.length!==row.size||sha(bytes)!==row.sha256) continue;
+      if(attachments) {
+        const pinned=attachments.items.find(item=>item.row.id===row.id);
+        if(!pinned||!pinned.identity)throw finishAttachmentUnavailable();
+        try { bytes=inspectWorkspaceUpload(row,{expectedIdentity:pinned.identity}); }
+        catch { throw finishAttachmentUnavailable(); }
+      } else {
+        try { bytes=fs.readFileSync(row.path); } catch { continue; }
+        if(bytes.length!==row.size||sha(bytes)!==row.sha256) continue;
+      }
       const decoded=decodeUploadedPatch(bytes);
       if(decoded.patch) candidates.push({id,text:decoded.text});
     }
@@ -2105,7 +2214,11 @@ export class Workspace {
     if(!candidates.length) return notAdopted('no_unified_diff',`an uploaded patch: no sealed upload named at finish (${named.join(', ')}) is a usable unified diff`);
     if(candidates.length>1) return notAdopted('more_than_one_patch',`an uploaded patch: more than one upload named at finish is a unified diff (${candidates.map(c=>c.id).join(', ')})`);
     const [{id,text}]=candidates;
-    try { this.apply(requestId,claimId,subject,text,worker); }
+    if(attachments) this.verifyFinishAttachments(attachments,{bytes:false});
+    try {
+      const applied=this.apply(requestId,claimId,subject,text,worker);
+      if(applied?.ok===false) throw new Error(applied.error);
+    }
     catch(error) { return notAdopted('apply_failed',`the uploaded patch ${id}: ${redactSecrets(String(error?.message??error)).text.slice(0,300)}`); }
     note(`[bridge] applied the uploaded patch ${id} to the workspace before checks`);
     return {adopted:true,artifact_id:id};
@@ -2133,7 +2246,7 @@ export class Workspace {
     return unknownTestScope??(ids.includes(CHECK_BEFORE_FINISH)||invalidOwnerChecks.has(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null);
   }
   async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed',deferPending=false}={}) {
-    const a=this.store.get(requestId);
+    const a=this.store.assignmentMetadata(requestId);
     if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
     // A blocked report is checked only when the worker left a change in the workspace; it never creates one.
     if(outcome!=='completed'&&!this.store.db.prepare('SELECT 1 FROM workspaces WHERE request_id=?').get(requestId)) return null;
@@ -2254,9 +2367,15 @@ export class Workspace {
   // Classify original output before redacting metadata and storing the row atomically;
   // preview truncation must not discard skipped-segment metadata.
   recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined,finishFacts=null) {
-    const saved=redactOutput(withCheckCoverage({...result,outcome:checkRunOutcome(result)},output.toString('utf8')));
+    // Full plan/mount provenance exists only when this exact check phase ran, not for an install or busy host.
+    // Named checks store no owner plan receipt (see check()); the projection
+    // also fails closed when the result cannot name its expected base.
+    const ownerCheck=finishFacts?.host_invoked===true&&result.phase==='check'&&!isNamedCheck(result.check_id)?
+      publicOwnerCheckReceipt(finishFacts.owner_check,{base:result.evidence?.base_sha}):null;
+    const observed=ownerCheck?{...result,evidence:{...result.evidence,owner_check:ownerCheck}}:result;
+    const saved=redactOutput(withCheckCoverage({...observed,outcome:checkRunOutcome(observed)},output.toString('utf8')));
     this.store.transaction(()=>{
-      const grant=this.store.db.prepare('SELECT subject,worker,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
+      const grant=this.store.db.prepare('SELECT subject,worker,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.assignmentMetadata(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
       this.store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,diff_sha256,phase,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(saved.id,saved.request_id,saved.claim_id,saved.check_id,saved.exit_code,Number(saved.timed_out),saved.output_artifact_id,saved.output_sha256,saved.duration_ms,new Date().toISOString(),checkedDiff,saved.phase,JSON.stringify(saved.evidence));
       const [type,reason]=saved.blocker?['check_failed',`check_id=${saved.check_id};check_run_id=${saved.id};blocker=${saved.blocker}${saved.check_summary?';'+saved.check_summary:''}`]:checkOutcome(saved,saved);
@@ -2335,17 +2454,28 @@ export class Workspace {
   // A check's commands may live outside /usr (uv, cargo, a JDK): resolve them on the bridge and bind them read-only. When the owner's
   // check declares setup, the environment it builds from the base commit is prepared once per key and mounted at /cache.
   // A job that changed a setup input is refused: the environment would not match the files the check runs on.
+  prepareOwnerSetup(options) { return preparePreparedEnv(options); }
   async prepareEnvironment(dir,baseSha,ownerSpec,spec,options={}) {
     const {repo=null,budgets,maskPaths=[],cancelled}=options;
+    // Recheck the digest before touching the base or preparing anything.
+    // planDigest audit: the only caller passing a frozen digest is owner verification, with
+    // frozen.checkDigests[check_id] -- fingerprint(normalizeOwnerCheck(spec) minus
+    // first_party_build), exactly planDigest(normalized owner spec) here. The ordinary
+    // path passes none and mints planDigest(ownerSpec) from the normalized spec.
+    const frozenPlan=ownerCheckReceipt(ownerSpec,baseSha,{frozenDigest:options.planDigest});
     // The owner-approved companion is verified against the pinned base commit's bytes before any setup or toolchain lookup runs.
     const verified=verifyCompanionBinding({approved:ownerSpec?.companion??null,baseSha,readBlob:name=>baseBlob(dir,baseSha,name)});
     const companion=verified?companionReceipt(verified.receipt,ownerSpec,options.planDigest):null;
+    const receipt=prepared=>frozenPlan?{owner_check:ownerCheckReceipt(ownerSpec,baseSha,{frozenDigest:options.planDigest,prepared,companion:companion??undefined})}:{};
     const companionMount=verified?prepareCompanionFile({bytes:verified.bytes,digest:verified.receipt.digest,name:verified.receipt.path,cacheDir:options.companionCacheDir}):null;
     const setup=normalizeSetup(ownerSpec?.setup);
-    const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]]);
+    const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]],Boolean(setup));
     if(toolchain.missing.length) throw toolchainMissingError(toolchain.missing);
-    const bound=toolchain.binds.length||toolchain.pathDirs.length?{binds:toolchain.binds,pathDirs:toolchain.pathDirs}:null;
-    if(!setup) return {state:'none',toolchain:bound,preparedEnv:null,...(companion?{companion,companionMount}:{})};
+    if(toolchain.unsupported.length) throw toolchainLayoutError(toolchain.unsupported);
+    const npmMount=Object.hasOwn(toolchain,'guestNpmMount')?{guestNpmMount:toolchain.guestNpmMount}:{};
+    const bound=toolchain.binds.length||toolchain.pathDirs.length||Object.hasOwn(npmMount,'guestNpmMount')
+      ?{binds:toolchain.binds,pathDirs:toolchain.pathDirs,...npmMount}:null;
+    if(!setup) return {state:'none',toolchain:bound,preparedEnv:null,...receipt(),...(companion?{companion,companionMount}:{})};
     for(const file of setup.inputs) {
       const compared=comparePinnedDependencyInput(dir,baseSha,file,{optional:true});
       if(compared==='unchanged') continue;
@@ -2358,16 +2488,31 @@ export class Workspace {
       const run=spawnSync('/bin/sh',['-c','git -C "$1" archive --format=tar "$2" | tar -x -C "$3"','sh',dir,baseSha,destination],{env:gitEnv(),stdio:['ignore','ignore','pipe'],timeout:300000});
       if(run.status!==0) throw Object.assign(new Error(`dependencies_install_failed: could not copy the base commit for setup (${String(run.stderr??'').trim().slice(0,300)||run.error?.message||'exit '+run.status})`),{code:'dependencies_install_failed'});
     };
-    const prepared=await preparePreparedEnv({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,masks:maskPaths,
-      maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
-    return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...(companion?{companion,companionMount}:{})};
+    const prepared=await this.prepareOwnerSetup({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,masks:maskPaths,companionMount,
+      companion:verified?{repo:verified.receipt.repo,path:verified.receipt.path,digest:verified.receipt.digest}:null,
+      maskPaths:source=>maskPaths.filter(name=>inspectMaskEntry(source,name)!==null)});
+    return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...receipt(prepared),...(companion?{companion,companionMount}:{})};
   }
-  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted}={}) {
+  async runConfined(requestId,dir,command,spec,options={}) {
+    const {checkRunId}=options;
+    // Legacy/native administrative callers without a durable check identity
+    // retain their existing gate; do not create a weaker proof path for them.
+    if(!checkRunId)return this.runAdmittedCheck(requestId,dir,command,spec,options);
+    const owner=this.store.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(requestId)?.owner_hash;
+    const cancelled=options.cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed');
+    return runInCheckerLane({
+      owner:owner??'legacy-owner',cancelled,
+      verifyStop:()=>readVerifiedHostStop({receiptDir:path.join(root,'host-receipts'),checkRunId}),
+      run:()=>this.runAdmittedCheck(requestId,dir,command,spec,{...options,cancelled,singleAttempt:true}),
+    });
+  }
+
+  async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted,singleAttempt=false}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
-    const refusal=hostCheckRefusal(this.store.get(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
+    const refusal=hostCheckRefusal(this.store.assignmentMetadata(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.assignmentMetadata(requestId).assignment));
     if(refusal) throw new Error(refusal);
-    if(isNamedCheck(checkId)&&Array.isArray(this.store.get(requestId).assignment.checks)&&this.store.get(requestId).assignment.checks.length>0) {
+    if(isNamedCheck(checkId)&&Array.isArray(this.store.assignmentMetadata(requestId).assignment.checks)&&this.store.assignmentMetadata(requestId).assignment.checks.length>0) {
       const missing=missingNamedTarget(dir,expectedSpec);
       if(missing) throw new Error(`check_test_path_missing: ${missing}`);
     }
@@ -2384,11 +2529,11 @@ export class Workspace {
     budgets.wall_ms=Math.min(budgets.wall_ms,spec.timeout_ms??budgets.wall_ms);
     budgets.output_bytes=Math.min(budgets.output_bytes,spec.output_bytes??budgets.output_bytes);
     if(spec.first_party_build) {
-      const fresh=hostCheckAuthorization(repo,checkId,expectedSpec,this.store.get(requestId).assignment);
+      const fresh=hostCheckAuthorization(repo,checkId,expectedSpec,this.store.assignmentMetadata(requestId).assignment);
       if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
         throw new Error('first_party_build_authority_changed');
     }
-    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,
+    return runHostBudget({dir,budgets,singleAttempt,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,
       onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
@@ -2399,7 +2544,7 @@ export class Workspace {
   diffScope(request,dir) { return request.assignment.execution_scope==='implementation'&&!request.review?scopeOf(request.assignment,trackedAtHead(dir)):null; }
   result(requestId,claimId,subject,worker='dot') {
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
-    const a=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);
+    const a=this.store.assignmentMetadata(requestId);this.store.assertClaim(requestId,claimId,subject,worker);
     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
     if(a.assignment.paged_read_scope===true) throw new Error('paged read scope only supports listing and reading files');
     const artifacts=this.store.db.prepare("SELECT COALESCE(client_artifact_id,id) id,size,sha256 FROM artifacts WHERE request_id=? AND claim_id=? AND kind='upload' AND sealed=1").all(requestId,claimId);
@@ -2440,7 +2585,7 @@ export class Workspace {
   verifyCommittedMaterialization(requestId,reportId,candidate) {
     // Typed failures thrown while the environment is prepared; each has its own fix in src/forge-verification.mjs.
     const OWNER_PREPARATION_REFUSALS=new Set(['companion_declaration_missing','companion_digest_mismatch','owner_plan_invalid',
-      'owner_verification_config_unavailable','setup_cancelled','host_busy']);
+      'owner_verification_config_unavailable','setup_cancelled','host_busy','verification_definition_changed']);
     const frozen=readFrozenRequirements(this.store.db,requestId);
     if(!frozen) return null;
     const canConsumeReceipts=checkIds=>{
@@ -2455,11 +2600,12 @@ export class Workspace {
     };
     return scheduleCommittedVerification(this.store,{requestId,reportId,readRequirements:()=>frozen,
       stillPermitted,canConsumeReceipts,readTreeDigest,
-      runCheck:async ({check_id,run_id,materialized_path})=>{
+      runCheck:async ({check_id,run_id,materialized_path},{stillOpen})=>{
         const facts={};
         const notRun=reason=>({state:'not_run',reason,...facts});
+        if(!stillOpen()) return notRun('verification_no_longer_open');
         if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
-        const job=this.store.get(requestId);
+        const job=this.store.assignmentMetadata(requestId);
         const admissionRefusal=verificationLaunchRefusal(frozen,check_id,job.execution);
         if(admissionRefusal) return notRun(admissionRefusal);
         const assignment=job.assignment;
@@ -2498,13 +2644,14 @@ export class Workspace {
           try {mask=sensitiveMasks(materialized_path,frozen.repo,scratch);} catch(error) {return typedRefusal(error);}
           const maskReason=ownerVerificationMaskReason(mask);
           if(maskReason) return notRun(maskReason);
-          const cancelled=()=>!stillPermitted(check_id)||
+          const cancelled=()=>!stillOpen()||!stillPermitted(check_id)||
             readPrivateMaterializedCandidate(this.store.db,requestId)?.tree_digest!==candidate.tree_digest;
           const budgets=parseHostBudget(spec.host_budget);
           // Prepare the environment as the ordinary host check does: the owner's setup command runs on the base commit's
           // files (never the candidate's), and toolchains outside /usr are bound. Nothing from the candidate runs before this.
           let environment;
           try {
+            if(!stillOpen()) return notRun('verification_no_longer_open');
             environment=await this.prepareEnvironment(materialized_path,candidate.base_sha,spec,spec,{repo:frozen.repo,budgets,cancelled,planDigest:frozen.checkDigests[check_id]});
           } catch(error) {
             // Nothing launched: the sandbox could not be shown to hide the publisher credential and the owner home.
@@ -2515,16 +2662,28 @@ export class Workspace {
             return notRun(/\(budget exceeded: wall\)/.test(String(error?.message))?'dependency_preparation_timed_out':'dependency_preparation_failed');
           }
           if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
+          // Stage recheck before the check effect (r091 W5): permission or the frozen definition may
+          // have changed during setup; never launch on the pre-setup reading alone.
+          if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
+          const preLaunch=hostCheckAuthorization(frozen.repo,check_id,spec,assignment);
+          if(preLaunch.refusal||!matchesFrozenDefinition(frozen,check_id,preLaunch.spec))
+            return notRun('verification_definition_changed');
           let hosted;
+          // Keep launch/stop knowledge independent of whether this candidate or policy still qualifies.
+          facts.host_stop='unverified';
           try {
+            if(!stillOpen()) return notRun('verification_no_longer_open');
             hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[],
               toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{
               repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled});
           } catch(error) {return typedRefusal(error);}
+          if(hosted.notStarted===true||hosted.check_busy===true||hosted.error==='check_busy') delete facts.host_stop;
+          else if(hosted.stop?.verified===true) facts.host_stop='verified';
           const checkPhase=hosted.phases?.find(item=>item.name==='check');
           if(!hosted.notStarted&&hosted.check_busy!==true) keepOutput(checkPhase?'check':'not_started',checkPhase?.bytes??hosted.bytes,Math.min(spec.output_bytes??budgets.output_bytes,hosted.budgets?.output_bytes??budgets.output_bytes));
           if(!spec.setup&&(hosted.dependencies||hosted.go_modules)) facts.dependencies=VERIFICATION_DEPENDENCIES.base_lockfile;
           if(environment.companion) facts.companion=environment.companion;
+          if(environment.owner_check)facts.owner_check=environment.owner_check;
           if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
           if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
           const current=hostCheckAuthorization(frozen.repo,check_id,spec,assignment);
@@ -2536,8 +2695,8 @@ export class Workspace {
             return notRun('host_execution_input_mismatch');
           if(hosted.executionInputSha256!==input) return notRun('host_immutable_snapshot_unavailable');
           const phase=hosted.phases.find(item=>item.name==='check');
-          if(!phase||hosted.error||hosted.cancelled||hosted.timedOut||!Number.isInteger(phase.exit?.code))
-            return notRun('host_execution_unavailable');
+          const hostedReason=verificationHostedReason(hosted,phase);
+          if(hostedReason) return notRun(hostedReason);
           // The host saw the command exit. That says nothing about whether any test ran (v3 W5: attested exit).
           return {state:'exited',exit_code:phase.exit.code,execution_input_sha256:input,evidence:'attested_exit',
             output:phase.bytes,toolchain:{node:runtimeVersions().node,environment_lock_sha256:hosted.dependencies?.lock_sha256??null},...facts};
@@ -2639,46 +2798,85 @@ export class Workspace {
     return busyFinishAttempts.get(pending)??null;
   }
 
-  snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,artifactIds,attempt,onRollback) {
+  // The selected immutable rows and file generations travel across the
+  // request's awaits. Unsealed staging, hidden paths and other work are never
+  // eligible. Ordinary inherited seals keep their original provenance.
+  pinFinishAttachments(requestId,claimId,artifactIds,{strict=false}={}) {
+    const plan={requestId,claimId,artifactIds:[...new Set(artifactIds)],strict};
+    try {
+      const {authority,items}=this.readFinishAttachments(plan);
+      const pinned={...plan,authority,items};
+      this.verifyFinishAttachments(pinned);
+      return pinned;
+    } catch {throw finishAttachmentUnavailable();}
+  }
+
+  readFinishAttachments({requestId,claimId,artifactIds,strict}) {
+    const authority=this.store.finishAttachmentAuthority(requestId,claimId);
+    if(!authority||artifactIds.length>FINISH_ATTACHMENT_LIMITS.count) throw finishAttachmentUnavailable();
+    const rows=this.store.assertSealedArtifacts(requestId,claimId,artifactIds);
+    const uploads=rows.filter(row=>row.kind==='upload');
+    if(uploads.some(row=>!Number.isSafeInteger(row.size)||row.size<0||row.size>FINISH_ATTACHMENT_LIMITS.perFileBytes)||
+      uploads.reduce((total,row)=>total+row.size,0)>FINISH_ATTACHMENT_LIMITS.totalBytes) throw finishAttachmentUnavailable();
+    const items=rows.map(row=>{
+      let identity=null;
+      if(row.kind==='upload') {
+        const atOrigin=row.origin_claim_id===claimId&&row.origin_epoch===authority.epoch;
+        // Inheritance is already granted by rebindClaim; retain the original
+        // epoch/claim and require the historical grant still names this job.
+        const inherited=!strict&&Number.isSafeInteger(row.origin_epoch)&&row.origin_epoch>0&&row.origin_epoch<authority.epoch&&
+          !!this.store.db.prepare(`SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND epoch=? AND type='claimed'`)
+            .get(requestId,row.origin_claim_id,row.origin_epoch);
+        if((!atOrigin&&!inherited)||!/^[a-f0-9]{64}$/.test(row.sha256??'')) throw finishAttachmentUnavailable();
+        identity=workspaceArtifactIdentity(row.id,row.path);
+        if(identity===null) throw finishAttachmentUnavailable();
+      }
+      return {row,identity,binding:JSON.stringify([row.id,row.request_id,row.claim_id,row.kind,row.client_artifact_id,
+        row.path,row.size,row.sha256,row.origin_claim_id,row.origin_epoch,row.retention_until])};
+    });
+    // A protocol job's own finish moves its command revision before the evidence is captured; the transaction that owns that
+    // move compares the revision itself, so the pinned authority here keeps every other fact.
+    const {revision,...withoutRevision}=authority;
+    return {authority:JSON.stringify(strict?withoutRevision:authority),items};
+  }
+
+  verifyFinishAttachments(plan,{bytes=true}={}) {
+    try {
+      const {authority,items}=this.readFinishAttachments(plan);
+      if(authority!==plan.authority||items.length!==plan.items.length) throw finishAttachmentUnavailable();
+      for(let i=0;i<items.length;i++) {
+        const current=items[i], pinned=plan.items[i];
+        if(current.binding!==pinned.binding||current.identity!==pinned.identity) throw finishAttachmentUnavailable();
+        if(bytes&&current.row.kind==='upload') inspectWorkspaceUpload(current.row,{expectedIdentity:pinned.identity});
+      }
+      // The first named file may have changed while a later one was being read.
+      if(bytes) this.verifyFinishAttachments(plan,{bytes:false});
+    } catch {throw finishAttachmentUnavailable();}
+  }
+
+  captureFinishAttachments(plan,capture) {
+    if(!this.store.db.isTransaction)throw new Error('finish attachment capture requires a caller-owned transaction');
+    this.verifyFinishAttachments(plan,{bytes:false});
+    const result=capture();
+    this.verifyFinishAttachments(plan);
+    // Only uploads currently have pinned byte generations; other declared
+    // artifacts retain the existing sealed row-binding check.
+    return {...result,[FINISH_ATTACHMENT_COMMIT_FENCE]:()=>{
+      if(!this.store.db.isTransaction)throw new Error('finish attachment verification requires a caller-owned transaction');
+      this.verifyFinishAttachments(plan,{bytes:false});
+    }};
+  }
+
+  snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,artifactIds,attempt,onRollback,attachments=null) {
     const refuse=()=>Object.assign(coded('busy_finish_intake_fenced','The busy check is not a proved no-start for this exact finish.'),{code:'busy_finish_intake_fenced'});
     if(this.activeChecks.has(requestId)||!canAcceptBusyFinish(this.store.db,{
       requestId,claimId,checkRunId:attempt.check_run_id,diffSha:attempt.diff_sha256
     })) throw refuse();
-    const byUpload=rows=>rows.filter(row=>row.kind==='upload');
-    const uploads=byUpload(this.store.assertSealedArtifacts(requestId,claimId,artifactIds));
-    // The busy path must not hold the Store's write lock for unbounded attachment verification.
-    if(uploads.length>UPLOAD_STAGE_JOB.count||uploads.some(row=>!Number.isSafeInteger(row.size)||row.size<0||row.size>8*1024*1024)||
-      uploads.reduce((total,row)=>total+row.size,0)>UPLOAD_STAGE_JOB.bytes) throw refuse();
-    const unavailable=()=>coded('finish_attachment_unavailable','A declared upload could not be verified for this finish. No report was stored.');
-    const binding=row=>JSON.stringify([row.id,row.request_id,row.claim_id,row.client_artifact_id,
-      row.path,row.size,row.sha256,row.origin_claim_id,row.origin_epoch]);
-    const pinned=new Map();
-    try {
-      for(const row of uploads) {
-        const identity=workspaceArtifactIdentity(row.id,row.path);
-        if(identity===null)throw unavailable();
-        pinned.set(row.id,{identity,binding:binding(row)});
-      }
-    } catch {throw unavailable();}
-    const captured=this.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
-    // Recompute after capture: if either the workspace or the saved bytes
-    // changed, the caller rolls the transaction and newly written files back.
+    const plan=attachments??(artifactIds.length?this.pinFinishAttachments(requestId,claimId,artifactIds):null);
+    const capture=()=>this.snapshotInTransaction(requestId,claimId,subject,worker,onRollback);
+    const captured=plan?this.captureFinishAttachments(plan,capture):capture();
     if(!captured||captured.base_sha!==attempt.base_sha||captured.diff_sha256!==attempt.diff_sha256||
       captured.patch_artifact?.sha256!==attempt.diff_sha256) throw refuse();
-    if(pinned.size) {
-      try {
-        const current=byUpload(this.store.assertSealedArtifacts(requestId,claimId,artifactIds));
-        if(current.length!==pinned.size)throw unavailable();
-        for(const row of current) {
-          const prior=pinned.get(row.id);
-          if(prior?.binding!==binding(row))throw unavailable();
-          inspectWorkspaceUpload(row,{expectedIdentity:prior.identity});
-        }
-        // All named generations must still match after the last stream was read.
-        for(const row of current)if(workspaceArtifactIdentity(row.id,row.path)!==pinned.get(row.id).identity)
-          throw unavailable();
-      } catch {throw unavailable();}
-    }
     return captured;
   }
 
@@ -2695,13 +2893,20 @@ export class Workspace {
     if(this.activeChecks.has(requestId)&&!whileCheckRuns)throw new Error('check still running');
     const row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
     if(!row)return null;
-    const result=this.result(requestId,claimId,subject,worker),request=this.store.get(requestId);
+    const result=this.result(requestId,claimId,subject,worker),request=this.store.assignmentMetadata(requestId);
     const diff=this.diff(row.path,result.base_sha,this.diffFilter(request.assignment),this.diffScope(request,row.path));
-    const patch=this.saveArtifactInTransaction(requestId,claimId,'patch',Buffer.from(diff.patch),`art_${randomUUID()}`,onRollback);
+    const replay=this.store.db.prepare('SELECT * FROM checked_patch_reapplications WHERE request_id=? AND claim_id=?').get(requestId,claimId);
+    const match=replay&&replay.base_sha===result.base_sha&&replay.base_sha===row.base_sha&&
+      replay.diff_sha256===diff.sha256&&!diff.omissions.length&&
+      this.observedPatchCheck(requestId,claimId,replay.base_sha,replay.diff_sha256)?.id===replay.check_run_id;
+    const retained=match?this.retainedCheckedPatch(requestId,claimId,diff.sha256,replay.artifact_id):null;
+    const patch=retained??this.saveArtifactInTransaction(requestId,claimId,'patch',Buffer.from(diff.patch),`art_${randomUUID()}`,onRollback);
+    const checked=retained?{checked_patch_reapplication:{state:'verified_patch_reapplication_rejected',base_sha:replay.base_sha,
+      diff_sha256:replay.diff_sha256,check_run_id:replay.check_run_id,artifact_id:retained.artifact_id}}:{};
     // For a bound job the bridge, not the worker, builds the result envelope from this sealed delta.
     const envelope=row.input_commit&&this.store.localAttachmentResults
       ?{[LOCAL_ATTACHMENT_ENVELOPE]:this.store.localAttachmentResults.envelope({work:requestId,repoDir:row.path,delta:patch})}:{};
-    return {...result,artifacts:this.store.sealedUploads(requestId),patch_artifact:patch,...envelope};
+    return {...result,artifacts:this.store.sealedUploads(requestId),patch_artifact:patch,...checked,...envelope};
   }
   chunk(requestId,claimId,subject,id,offset,base64,final=false,expected,worker='dot',onMutation=null,connectionId=undefined) {
     return this.store.transaction(()=>this.chunkInTransaction(requestId,claimId,subject,id,offset,base64,final,expected,worker,onMutation,connectionId));
@@ -2710,7 +2915,7 @@ export class Workspace {
     if(!this.store.db.isTransaction) throw new Error('chunk requires a caller-owned transaction');
     if(onMutation!==null&&typeof onMutation!=='function') throw new Error('invalid native upload callback');
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
-    const a=this.store.get(requestId);const liveClaim=this.store.assertClaim(requestId,claimId,subject,worker);
+    const a=this.store.assignmentMetadata(requestId);const liveClaim=this.store.assertClaim(requestId,claimId,subject,worker);
     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
     if(a.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
     if(typeof id!=='string'||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)) throw new Error('invalid artifact_id: must match art_ followed by 8 to 128 letters, digits, _ or -');
@@ -2719,7 +2924,7 @@ export class Workspace {
     if(!/^([A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)) throw new Error('invalid data_base64: must be standard padded base64 (A-Z a-z 0-9 + /) without line breaks or white space');
     const bytes=Buffer.from(base64,'base64');
     if(bytes.length>65536) throw new Error('chunk too large');
-    const current=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
+    const current=this.store.assignmentMetadata(requestId);this.store.assertClaim(requestId,claimId,subject,worker);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
     let row=this.store.db.prepare("SELECT * FROM artifacts WHERE request_id=? AND COALESCE(client_artifact_id,id)=? AND kind='upload'").get(requestId,id);
     const previous=row?{...row}:null;
     const publishMutation=(duplicate,verifiedBytes)=>{

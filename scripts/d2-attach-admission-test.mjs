@@ -193,6 +193,9 @@ try {
   let startup='';
   for(const stream of [server.stdout,server.stderr]) stream.on('data',b=>{startup+=b;});
   await until(()=>startup.includes('MCP listening'), 'test bridge listening',()=>startup);
+  // This fixture seeds queued jobs before the bridge's first start, so the bridge cannot prove the clock continued across that
+  // gap and admits no new work until the operator attests it (row fxl-v3-w4-clock-source).
+  execFileSync(process.execPath,[fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url)),'settlement','attest-clock'],{env:serverEnv,cwd:process.cwd(),stdio:'pipe'});
   const route=`/get?id=${target}&peek=1`;
   const denied=await rawGet(socket,route+'&admission=1',ownerToken(secret,'admission_wrong_owner_fixture'));
   assert.equal(denied.status,400);
@@ -204,9 +207,12 @@ try {
   const oracle=new Store(dbPath);
   try {
     const expected=oracle.admissionAnswer('dot','read-only','normal',{excludeIds:[target]});
-    const {at: observedAt,ahead,...actual}=observed.admission ?? {};
+    // A queued read also carries the readiness contribution recorded at admission (row r091-deleg-admission-readiness).
+    // A job submitted without a verification plan promises nothing: the contribution says so exactly and is not part of the oracle's facts.
+    const {at: observedAt,ahead,w5,...actual}=observed.admission ?? {};
     const {at: expectedAt,ahead:expectedAhead,...facts}=expected;
     assert.deepEqual(actual,facts);
+    assert.deepEqual(w5,{check_scope:[],plan:null,dependency_mode:null,qualification:'unqualified',evidence_class:null,readiness:'known',verification:'not_promised'});
     assert.equal(ahead.count,1);
     assert.equal(ahead.count,expectedAhead.count);
     assert.ok(Math.abs(ahead.oldest_age_ms-expectedAhead.oldest_age_ms)<=Date.parse(expectedAt)-Date.parse(observedAt)+50);
@@ -218,9 +224,10 @@ try {
   const secondOracle=new Store(dbPath);
   try {
     const expected=secondOracle.admissionAnswer('lark','build','normal',{excludeIds:[second]});
-    const {at: observedAt,ahead,...actual}=secondObserved.admission;
+    const {at: observedAt,ahead,w5,...actual}=secondObserved.admission;
     const {at: expectedAt,ahead:expectedAhead,...facts}=expected;
     assert.deepEqual(actual,facts);
+    assert.deepEqual(w5,{check_scope:[],plan:null,dependency_mode:null,qualification:'unqualified',evidence_class:null,readiness:'known',verification:'not_promised'});
     assert.equal(ahead.count,expectedAhead.count);
     assert.ok(Math.abs(ahead.oldest_age_ms-expectedAhead.oldest_age_ms)<=Date.parse(expectedAt)-Date.parse(observedAt)+50);
   } finally { secondOracle.db.close(); }
@@ -242,9 +249,13 @@ try {
   const advanced=new Store(dbPath);
   try {
     advanced.db.prepare("UPDATE assignments SET priority='background' WHERE request_id=?").run(target);
+    // After the attestation the bridge still ends the overdue seeded jobs before it admits new work (row fxl-v3-w4-clock-source).
     for(const id of ['admission_later_ahead_one','admission_later_ahead_two']) {
       const work=payload(id);
-      advanced.submit(work,{mode:'none'},'',`fixture-${id}`,false,null,'normal',null,work);
+      await until(()=>{
+        try { advanced.submit(work,{mode:'none'},'',`fixture-${id}`,false,null,'normal',null,work); return true; }
+        catch(error) { if(error.code!=='clock_unverified') throw error; return false; }
+      },'intake reopens once the overdue seeded jobs have ended',()=>id);
     }
   } finally { advanced.db.close(); }
 

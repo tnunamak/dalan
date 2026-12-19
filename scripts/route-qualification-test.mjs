@@ -23,6 +23,8 @@ import {checkRelease} from './check-release-route-claims.mjs';
 import {citationHash, checkCitations, rewriteCitations} from '../qualification/citations.mjs';
 import {REQUESTER_CLIENTS} from '../src/requester-client-profile.mjs';
 import {canonicalDigest} from './comparison-freeze.mjs';
+import {comparisonResult} from './comparison-analyze.mjs';
+import {fixtureManifest,fixtureEvidence} from './lib/comparison-test-fixture.mjs';
 
 const root = new URL('..', import.meta.url);
 const ajv = new Ajv({allErrors: true}); addFormats(ajv);
@@ -623,17 +625,22 @@ test('without a bridge database the failure says what to do (C4)', () => {
   assert.match(fs.readFileSync(new URL('qualification/README.md', root), 'utf8'), /no bridge database/);
 });
 
-test('a note that claims better capacity needs a passed comparison (C5)', () => {
+test('a note that claims better capacity needs independently verified installed evidence, and an offline comparison file is not that (C5)', () => {
   const dir = fs.mkdtempSync(path.join(scratch, 'cmp-'));
   fs.mkdirSync(path.join(dir, 'qualification/comparison'), {recursive: true});
-  const manifest = {sample_size: 6};
-  fs.writeFileSync(path.join(dir, 'qualification/comparison/manifest.json'), JSON.stringify(manifest));
-  fs.writeFileSync(path.join(dir, 'qualification/comparison/result.json'), JSON.stringify({verdict: 'progress_supported', manifest_digest: canonicalDigest(manifest)}));
+  const manifest=fixtureManifest(), evidence=fixtureEvidence(manifest);
+  fs.writeFileSync(path.join(dir,'qualification/comparison/manifest.json'),JSON.stringify(manifest));
+  fs.writeFileSync(path.join(dir,'qualification/comparison/evidence.json'),JSON.stringify(evidence));
+  fs.writeFileSync(path.join(dir,'qualification/comparison/result.json'),
+    JSON.stringify(comparisonResult(manifest,evidence,canonicalDigest(manifest),'evidence.json').seal));
   const check = text => { const f = path.join(dir, 'notes.md'); fs.writeFileSync(f, text); return checkRelease({files: [f], root: dir}); };
-  assert.ok(check('- Dalan finishes more jobs.\n').some(v => /capacity or usefulness claim needs a passed comparison/.test(v.message)));
-  assert.ok(check('- Results come back faster.\n').length > 0);
-  assert.deepEqual(check('- Dalan finishes more jobs (qualification/comparison/result.json).\n'), []);
-  assert.ok(check('- Dalan finishes more jobs (qualification/comparison/missing.json).\n').length > 0);
+  // Row fxl-v3-comparison-gates-d (fa23d6170): offline study arithmetic never proves an installed claim, so even a note that cites a
+  // sealed passing comparison, or a missing one, is refused with the same code; a note that makes no claim passes.
+  const codes = text => check(text).map(v => v.code);
+  assert.deepEqual(codes('- Dalan finishes more jobs.\n'), ['installed_comparison_evidence_unverified']);
+  assert.deepEqual(codes('- Results come back faster.\n'), ['installed_comparison_evidence_unverified']);
+  assert.deepEqual(codes('- Dalan finishes more jobs (qualification/comparison/result.json).\n'), ['installed_comparison_evidence_unverified']);
+  assert.deepEqual(codes('- Dalan finishes more jobs (qualification/comparison/missing.json).\n'), ['installed_comparison_evidence_unverified']);
   assert.deepEqual(check('- Fixes a typo in the status message.\n'), []);
 });
 

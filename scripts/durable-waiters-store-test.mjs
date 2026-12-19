@@ -20,7 +20,10 @@ try {
   const payload={schema_version:1,request_id:'native-waiters',brief:'Offline waiter regression',
     inputs:[],execution_scope:'read-only',expected_output:'fixture'};
   const owner='fixture-owner',subject='fixture-subject',job=payload.request_id;
-  store.submit(payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,'dot','worker');
+  // Select a real result consumer; the Store's current admission contract requires one.
+  const submitArgs=[payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,'dot','worker'];
+  submitArgs[28]='owner-digest'; // consumer, after w2Horizon
+  store.submit(...submitArgs);
   const claim=store.claim(job,'fixture',subject,10,null,'dot','waiter-acquisition',10000);
   const schema=store.db.prepare('PRAGMA user_version').get().user_version;
   store.transaction(()=>migrateDurableWaiters(store.db));
@@ -116,6 +119,7 @@ try {
 } finally {store?.db.close();rmSync(dir,{recursive:true,force:true});}
 
 // Two simultaneous owner waits share a terminal result, not an exclusive waiter slot.
+if (!process.argv.includes('--store-only')) {
 {
   const home=mkdtempSync(join(tmpdir(),'owner-wait-http-'));
   const env=fixtureEnv(home,{DOT_BRIDGE_PORT:'0',DOT_BRIDGE_BIND_HOST:'127.0.0.1',
@@ -123,13 +127,16 @@ try {
   const child=spawn(process.execPath,['src/server.mjs'],{cwd:new URL('..',import.meta.url),env,stdio:['ignore','pipe','pipe']});
   const exited=once(child,'exit');
   let log='',port;
+  child.stderr.on('data',chunk=>{log+=chunk;});
   child.stdout.on('data',chunk=>{log+=chunk;port=Number(/MCP listening on 127\.0\.0\.1:(\d+)/.exec(log)?.[1]);});
-  const until=async(predicate,label)=>{
-    for(let i=0;i<120;i++){if(await predicate())return;await new Promise(r=>setTimeout(r,25));}
+  const until=async(predicate,label,attempts=120)=>{
+    for(let i=0;i<attempts;i++){if(await predicate())return;await new Promise(r=>setTimeout(r,25));}
     throw Error(label);
   };
   try {
-    await until(()=>port,'fixture bridge did not start');
+    // A real bridge needs several seconds to open its stores on a busy host; wait for it to listen, and say what it printed if it never does.
+    await until(()=>port||child.exitCode!==null,'fixture bridge did not start',1200);
+    assert.ok(port,'fixture bridge did not start: '+log);
     const homes=['dalan','dot-bridge'];
     const socketPath=homes.map(x=>adminSocketPath(join(home,'.local','share',x))).find(existsSync);
     assert.ok(socketPath,'fixture admin socket is available');
@@ -175,21 +182,23 @@ try {
   const breakEnd=src.indexOf('function waitSummary(',breakBegin);
   assert.ok(breakBegin>=0&&breakEnd>breakBegin);
   const handlers=src.slice(breakBegin,breakEnd)+src.slice(begin,end)+'\n;({attachTerminalWaiter,attachWaiter})';
-  const replies=[], timers=[], attributed=[];
+  const replies=[], timers=[], attributed=[], logged=[];
+  let consumedCalls=0;
   const waiters=new Map();
   let status='claimed', failRecord=false, failBreakRead=false, now=0, activeBreak=null;
   let enteredDestination=false, resumeDestination;
   const destination=new Promise(resolve=>{resumeDestination=resolve;});
   const store={
     verificationSettling:()=>false,
+    requesterRelationshipEnded:()=>false,
     get:id=>({request_id:id,target_worker:'dot',status,delivery_mode:'none'}),
     holdingBreak:()=>{if(failBreakRead)throw Error('synthetic break storage fault');return activeBreak;},
     recordFetched(){if(failRecord)throw Error('synthetic storage fault');},
-    recordConsumed(){},
+    recordConsumed(){consumedCalls++;},
     continuingAttribution(id){attributed.push(id);return {};},
   };
   const {attachTerminalWaiter,attachWaiter}=runInNewContext(handlers,{
-    store,waiters,performance:{now:()=>now},queuedRepositoryBlocker:()=>null,sealing:()=>false,
+    store,waiters,performance:{now:()=>now},ownerWaitResponses:{check:()=>true,current:()=>true},requesterStatus:status=>status,verificationFields:()=>({}),log:entry=>logged.push({...entry}),queuedRepositoryBlocker:()=>null,sealing:()=>false,
     breakWaitReply:()=>({status:'break',report_summary:'worker usage break'}),
     destinations:{for(){enteredDestination=true;return destination;}},
     json:(res,code,value)=>replies.push([code,value.status,value.report_summary]),
@@ -201,8 +210,14 @@ try {
   assert.equal(timers.length,1);
   status='finished';failRecord=true;
   timers.shift()();
-  assert.deepEqual(replies.shift(),[200,'timeout',null]);
+  // The reply is built and sent first; the read is marked only after the response finished (row r091-doc-parent-foreground-stop).
+  // A storage fault in that mark neither changes the reply nor consumes the result: it is logged and a later wait retries.
+  assert.deepEqual(replies.shift(),[200,'finished','one final summary']);
   assert.equal(req.listenerCount('aborted'),0);
+  assert.deepEqual(logged,[]);
+  res.emit('finish');
+  assert.deepEqual(JSON.stringify(logged),JSON.stringify([{kind:'wait_read_mark_failed',request_id:'storage-fault'}]));
+  assert.equal(consumedCalls,0,'a failed read mark must not consume the result');
 
   status='claimed';failRecord=false;
   const waiting=attachWaiter(new EventEmitter(),new EventEmitter(),'pending-destination',1000,true);
@@ -230,7 +245,7 @@ try {
   assert.deepEqual(replies.shift(),[200,'timeout',null]);
   assert.equal(faultReq.listenerCount('aborted'),0);
   assert.equal(faultRes.listenerCount('close'),0);
-  assert.deepEqual(attributed,['storage-fault','break-at-deadline','break-read-fault']);
+  assert.deepEqual(attributed,['break-at-deadline','break-read-fault']);
 }
 // A failed summary must not consume a result or strand the notification claim.
 {
@@ -247,6 +262,7 @@ try {
     const report={status:'finished',report_summary:'original report',outcome:'provider_refusal',report_result:'exact refusal text'};
     const store={
       verificationSettling:()=>false,
+      requesterRelationshipEnded:()=>false,
       get:()=>({request_id:'fixture',status,target_worker:'dot',delivery_mode:'none'}),
       recordFetched:()=>calls.push('fetched'),
       recordConsumed:()=>calls.push('consumed'),
@@ -259,6 +275,7 @@ try {
     const destination=path==='post-destination'?new Promise(resolve=>{resolveDestination=resolve;}):{};
     const {attachTerminalWaiter,attachWaiter,notifyAttachedWaiter}=runInNewContext(handlers,{
       store,waiters,performance:{now:()=>0},queuedRepositoryBlocker:()=>null,activeBreakWait:()=>null,sealing:()=>false,admittedInFlight:0,
+      ownerWaitResponses:{check:()=>true,current:()=>true},requesterStatus:status=>status,verificationFields:()=>({}),log:()=>{},
       destinations:{for:()=>destination},readEnv:()=>undefined,runDrain:()=>{},
       json:(res,code,value)=>{replies.push([code,value]);res.emit('finish');},
       waitSummary:()=>{if(failSummary){failSummary=false;throw Error('fixture summary read failed');}return report;},
@@ -290,3 +307,5 @@ try {
   }
 }
 await import('./protocol-delivery-driver-test.mjs');
+
+}

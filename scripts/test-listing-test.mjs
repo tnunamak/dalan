@@ -6,8 +6,13 @@ import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '..');
 const NOT_IN_SUITE = {
+  'scripts/release/rehearse-upgrade-test.mjs': 'runs through package-contents-test.mjs',
+  'scripts/acceptance/grade-run.test.mjs': 'runs through package-contents-test.mjs',
+  'scripts/release/upgrade-0991-test.mjs': 'runs through package-contents-test.mjs',
   'scripts/acp-malformed-clarification-accept-test.mjs': 'runs through case 108 of acp-review-test.mjs',
   'scripts/update-probe-unsettled-scratch-test.mjs': 'runs through service-update-runtime-test.mjs',
+  'scripts/service-update-probe-deadline-test.mjs': 'runs through service-update-runtime-test.mjs',
+  'scripts/w4-darwin-boot-clock.test.mjs': 'runs through w4-clock.test.mjs',
   'scripts/test-performance.test.mjs': 'runs in the Performance policy PR job',
   'scripts/request-log-material-test.mjs': 'machine-speed scan thresholds run only on demand: npm run test:perf (the suite runs request-log-ratio-test.mjs)',
 };

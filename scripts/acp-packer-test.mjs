@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareAssignment, prepareAssignmentWithContext, withoutNote, NO_REPO_NOTE, TEXT_ONLY_NOTE, namedRepoInputs, repoInputs, sha256 } from '../src/acp-bridge.mjs';
 import { createHash } from 'node:crypto';
-import { validateSubmission, submissionLimits, outputPathsHeading, allowListHeading } from '../src/submission-policy.mjs';
+import { validateSubmission, submissionLimits, outputPathsHeading, allowListHeading, bridgeScopeNote } from '../src/submission-policy.mjs';
 import { withoutBridgeSuffix, stripPacked } from '../src/acp-context.mjs';
 // The bridge's output_paths block is a known suffix: the attach guard still recovers the requester's brief.
 assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.md\nnotes/b.md`),'Brief text');
@@ -39,6 +39,18 @@ assert.equal(withoutBridgeSuffix(`Brief text\n\n${outputPathsHeading}\nnotes/a.m
   assert.equal(stripPacked(fakeOutputTail), fakeOutputTail, 'stripPacked rejects a fake output tail');
 }
 
+// The resume/attach path needs the admitted lists, not only the prose.
+{
+  const original='Prepare the fixture note.';
+  const packed=`<!-- dot-context v1 ${createHash('sha256').update(original).digest('hex')} ${original.length} -->\nfixture context\n<!-- dot-context end -->\n\n${original}`;
+  const scope_paths=['docs/first draft.md'],output_paths=['docs/new note.md'];
+  const suffix=`\n\n${allowListHeading}\n${scope_paths[0]}\n\n${outputPathsHeading}\n${output_paths[0]}`;
+  assert.equal(withoutNote(packed+suffix,{scope_paths,output_paths}),original,'restore original prose with the admitted unusual path lists');
+  assert.equal(withoutNote(packed+suffix,{scope_paths,output_paths:[]}),packed+suffix,'mismatched lists cannot validate the packed tail');
+  const name='docs/fixture, and 7 more';
+  const note=bridgeScopeNote([{path:name}],true);
+  assert.equal(withoutBridgeSuffix(original+note),original,'a literal filename ending like a list marker is still a full name');
+}
 // Exercise only artifact completion with inert emitters and a deterministic clock.
 {
   const source = fs.readFileSync(new URL('../src/acp-bridge.mjs', import.meta.url), 'utf8');
@@ -220,14 +232,15 @@ try {
 
   write('a.txt', 'committed\n');git('commit', '-qam', 'local commit');
   const build = { brief: '[dot-build] a.txt\nUpdate the fixture.' };
-  await assert.rejects(pack(build), /push this branch first: git push origin HEAD:refs\/heads\/main,/);
+  const packBuild = () => prepareAssignment({...request,...build},options,{DALAN_ACP_BUILD_OWNERS:'acme',DALAN_ACP_REPO_CONFIG:cfg});
+  await assert.rejects(packBuild(), /push this branch first: git push origin HEAD:refs\/heads\/main,/);
   git('switch', '--detach', 'HEAD');
   const branchShort = git('rev-parse', '--short=12', 'HEAD');
-  await assert.rejects(pack(build), error => error.message.includes('git push origin HEAD:refs/heads/dalan/' + branchShort + ',')
+  await assert.rejects(packBuild(), error => error.message.includes('git push origin HEAD:refs/heads/dalan/' + branchShort + ',')
     && /HEAD is detached.*push it as a new branch first/.test(error.message) && !/push this branch first/.test(error.message));
   git('switch', 'main');
   write('a.txt', 'worktree change\n');
-  await assert.rejects(pack(build), /commit your changes first/);
+  await assert.rejects(packBuild(), /commit your changes first/);
   git('restore', 'a.txt');
   pass('build checkout refusal distinguishes tracked changes, branch and detached HEAD');
   write('a.txt', 'staged\n');git('add', 'a.txt');write('a.txt', 'final worktree\n');

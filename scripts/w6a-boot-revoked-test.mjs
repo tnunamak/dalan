@@ -14,7 +14,7 @@ try {
   const issuer=`http://127.0.0.1:${adapter.jwksPort}/realms/fake`;
   fs.writeFileSync(path.join(cfg,'workers.json'),JSON.stringify({workers:{kept:{connections:[{issuer,subject:'W1',client_id:'boot-test'}],repos:[]}}}),{mode:0o600});
 
-  const store=new Store(adapter.dbFile);
+  const store=new Store(adapter.dbFile);store.settlement.attestClock('fixture');for(let k=0;k<4;k++)store.settlement.drain();
   const queue=(id,worker)=>{
     const assignment={request_id:id,schema_version:1,brief:'Pick a label.',inputs:[],expected_output:'One label',execution_scope:'read-only'};
     store.submit(assignment,{mode:'none'},null,`owner-${id}`,false,null,'normal',null,assignment,null,worker,null,'none');
@@ -22,7 +22,7 @@ try {
   queue('req_boot_settles','gone'); queue('req_boot_held','gone'); queue('req_boot_kept','kept');
   // The real cancel path refuses this one job, as a row in an unexpected state would.
   store.db.exec("CREATE TRIGGER boot_test_refuse BEFORE UPDATE OF status ON assignments WHEN NEW.request_id='req_boot_held' AND NEW.status='cancelled' BEGIN SELECT RAISE(ABORT,'fixture cancel refused'); END");
-  store.db.close();
+  store.settlement.drain();store.db.close();
 
   await adapter.startServer({DALAN_LEGACY_PROFILE:'0'});
   assert.equal(adapter.serverExited,false,`server stopped during boot: ${adapter.serverLog.slice(-800)}`);

@@ -104,16 +104,16 @@ try {
       await checkTestAlerts(store,event=>logical.push(event));await checkTestAlerts(store,event=>logical.push(event));
       assert.equal(store.db.prepare('SELECT published_at FROM uncertain_delivery_alerts').get().published_at,null,'missing external publisher must not count as external acceptance');
       assert.equal(logical.filter(event=>event.message?.startsWith('uncertain_delivery:')).length,1,'one local logical alert episode while publisher is absent');
-      store.db.close();store=new Store(h.dbPath);
+      store.settlement.drain();store.db.close();store=new Store(h.dbPath);
       await writeFile(config,`NTFY_URL=http://127.0.0.1:${publisher.address().port}/alerts\n`,{mode:0o600});
       await assert.rejects(checkTestAlerts(store,()=>{}),/ntfy HTTP 503/,'the configured publisher never received this alert');
       const pending=store.db.prepare('SELECT * FROM uncertain_delivery_alerts').get();
       assert.equal(pending.published_at,null,'failed publisher was recorded as successful');
-      store.db.close();store=new Store(h.dbPath);
+      store.settlement.drain();store.db.close();store=new Store(h.dbPath);
       store.db.exec("CREATE TRIGGER fail_alert_mark BEFORE UPDATE OF published_at ON uncertain_delivery_alerts BEGIN SELECT RAISE(ABORT,'injected publication record failure'); END");
       await assert.rejects(checkTestAlerts(store,()=>{}),/injected publication record failure/);
       assert.equal(accepted.length,1,'publisher accepted before the local success-record failure');
-      store.db.close();store=new Store(h.dbPath);store.db.exec('DROP TRIGGER fail_alert_mark');
+      store.settlement.drain();store.db.close();store=new Store(h.dbPath);store.db.exec('DROP TRIGGER fail_alert_mark');
       await Promise.all([checkTestAlerts(store,()=>{}),checkTestAlerts(store,()=>{})]);
       assert.equal(accepted.length,2,'at-least-once retry after lost local success record');
       assert.equal(attempts.length,3,'one refused transport and two accepted attempts for one episode');
@@ -121,7 +121,7 @@ try {
       assert.ok(accepted.every(text=>text.includes(`notification ${pending.notification_id}`)),'every transport identifies the same notice');
       assert.equal(store.db.prepare('SELECT count(*) n FROM uncertain_delivery_alerts').get().n,1,'physical retries remain one durable logical episode');
       assert.ok(store.db.prepare('SELECT published_at FROM uncertain_delivery_alerts').get().published_at);
-      store.db.close();store=new Store(h.dbPath);
+      store.settlement.drain();store.db.close();store=new Store(h.dbPath);
       await checkTestAlerts(store,()=>{});
       assert.equal(accepted.length,2,'retries stop after success is recorded, including restart');
     } finally {
@@ -224,8 +224,10 @@ try {
       const claim=await h4.tool('claim',{request_id:f.id,claimant:'late-notice-test',acquisition_id:'late-notice-run'});
       await h4.tool('finish',{request_id:f.id,claim_id:claim.claim_id,outcome:'completed',summary:'retained owner report',result:'full result remains available'});
       await h4.waitFor(async()=> (await h4.ownerGet(f)).delivery.some(n=>n.kind==='t3'&&n.state==='uncertain'),'ambiguous accepted owner notice');
-      const accepted=(await h4.sends()).find(message=>message.includes(`dalan get ${f.id} --json`));
+      // Row r091-v3-w2-artifact-retention: the notice carries a reference to the report, never its text.
+      const accepted=(await h4.sends()).find(message=>message.includes(`Result ready for request ${f.id}.`));
       assert.ok(accepted,'fake receiver retained the accepted owner notice');
+      assert.ok(!accepted.includes('full result remains available'),'the notice names the report by reference and carries none of its text');
       await h4.stop();
       h4.inspect(s=>s.db.prepare("UPDATE notifications SET attempt_started_at=?,last_reconciled_at=NULL,next_at=0 WHERE request_id=? AND kind='t3'").run(new Date(Date.now()-31*60000).toISOString(),f.id));
       await h4.start();

@@ -15,6 +15,7 @@ import { runInNewContext } from 'node:vm';
 import { startAdapter } from './acp-client.mjs';
 import { explicitReadIntent, parseNativeFollow } from '../src/acp-bridge.mjs';
 import { safeRequesterAdvice } from '../src/requester-advice.mjs';
+import { isRequesterResultChecking } from '../src/requester-result-view.mjs';
 
 // Simulate an uncertain submit without sockets or a live worker. A fresh
 // controller gets only the durable pending record, like session/load.
@@ -77,7 +78,7 @@ import { safeRequesterAdvice } from '../src/requester-advice.mjs';
     const waitLoop = runInNewContext(source.slice(from, to) + '\nwaitLoop', {
       Date: { now: () => now }, HEARTBEAT_MS: 5000, OUTAGE_MS: 1500,
       acp: { RequestError: class extends Error {} }, Refusal: class extends Error {},
-      transient: () => false, safeRequesterAdvice,
+      transient: () => false, safeRequesterAdvice, isRequesterResultChecking,
       call: async () => {
         attempts++;
         if (mode === 'recovered' && attempts === 2) return { status: 'finished' };

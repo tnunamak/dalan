@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import {assertBridgeDatabaseOpen,openBridgeDatabaseIfPresent,provisionEmptyBridgeDatabase} from '../src/restore-start-fence.mjs';
+import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile } from '../src/paths.mjs';
@@ -27,10 +29,11 @@ import { formatStatusSummary, ownerAttentionLine, T3_STOP_FENCE_LINE } from '../
 import { explainMetrics } from '../src/lifecycle.mjs';
 import { normalizeMeta, metaFields, deriveObjectives } from '../src/objectives.mjs';
 import { legacyFixLedgerPath } from '../src/legacy-names.mjs';
-import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimNotices, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, inboxNoticeOutcome, noticeAfterRead } from '../src/inbox.mjs';
+import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, sessionNoticeStates, claimNotices, unannouncedNoticeIds, formatNotice, noticeWindowMs, INBOX_READ_HARD_CAP_MS, noticeReadDeadline, inboxNoticeOutcome, noticeAfterRead, scanSessionInboxNotice } from '../src/inbox.mjs';
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
+import { parseToolGrantFlags } from '../src/tool-grant-cli.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
 import { recentJobCliOptions, recentReceiptProofs, recentJobTargetText } from '../src/recent-requester-jobs.mjs';
 import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
@@ -42,6 +45,7 @@ import { RESOURCE_LIMITS_UNAVAILABLE } from '../src/host-execution-policy.mjs';
 import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
 import { connectCommand } from '../src/connect-cli.mjs';
+import { renderScopeConfirmation, scopeConfirmationProof } from '../src/scope-confirmation.mjs';
 import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
@@ -49,7 +53,7 @@ import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
-import { readJobVerification } from '../src/forge-verification.mjs';
+import { readJobVerificationWithRecovery } from '../src/forge-verification.mjs';
 import {readW2InboxViaOwner,readW2ReportViaOwner,readW2AdmissionViaOwner,formatW2Inbox,formatW2Admission} from '../src/w2-owner-inbox.mjs';
 import {adminRequest} from '../src/admin-http-client.mjs';
 import {entryRouteHeader} from '../src/requester-route.mjs';
@@ -64,7 +68,7 @@ import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
 import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
-import { admissionAction, admissionConsumer, consumerCandidates, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
+import { admissionAction, admissionConsumer, consumerCandidates, sessionNoticeConsumer, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import { pinRepositoryInputs, repositoryAlias } from '../src/requester-defaults.mjs';
@@ -152,23 +156,29 @@ function supportStatus(status, { unavailable = false, now = Date.now() } = {}) {
 // Add or remove a worker name in workers.json. A running service reads the names once at start, so the reply names the one
 // restart command that makes it take effect; `remove` also revokes the worker's connect client when the service answers.
 async function workerAddRemove({action,name,file,root,request,operator}) {
-  const dbFile=path.join(root,'bridge.db'),haveDb=fs.existsSync(dbFile);
-  let revoked=false,fenced=[],held=[];
+  const dbFile=path.join(root,'bridge.db');
+  let revoked=false,fenced=[],held=[],fenceStatus='unconfirmed';
   if(action==='add') {
-    if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
-    if(haveDb) {
-      const db=new DatabaseSync(dbFile);
-      try {
+    const db=openBridgeDatabaseIfPresent(dbFile);
+    try {
+      if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
+      if(db) {
         db.exec('PRAGMA busy_timeout=5000');
         if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
-      } finally { db.close(); }
-    }
+      }
+    } finally { db?.close(); }
   } else {
     // Removing a worker never waits for its claimed jobs: revoking authority does not depend on settling the work (v3 W6.1).
     removeWorker(file,name);
     // Queued jobs for the removed worker settle worker_authority_revoked and its claimed jobs are fenced with the same reason;
     // no running service means the next start does both. A fence is not proof the worker stopped.
-    try { ({fenced=[],held=[]}=await request('/worker/removed','POST',{worker:name},{'x-operator-key':operator()})); } catch { /* no running service */ }
+    try {
+      const receipt=await request('/worker/removed','POST',{worker:name},{'x-operator-key':operator()});
+      if(receipt?.worker===name&&receipt.fence_status==='recorded'&&Array.isArray(receipt.fenced)&&Array.isArray(receipt.held)) {
+        ({fenced,held}=receipt);
+        fenceStatus='recorded';
+      }
+    } catch { /* No authenticated receipt: removal of the roster entry does not prove durable fences. */ }
     // The service still knows the name until it restarts, so it can revoke; no service or no connection is not an error.
     try { await request('/connect/revoke','POST',{worker:name},{'x-operator-key':operator()}); revoked=true; } catch { /* no running service, or no active connection */ }
   }
@@ -176,8 +186,9 @@ async function workerAddRemove({action,name,file,root,request,operator}) {
   const restart=serviceRestartCommand(home);
   const next=restart?`Restart the service so it takes effect: ${restart}`:`Restart your Dalan service so it takes effect (no installed service was found for ${home}).`;
   const fence=action==='remove'&&(fenced.length||held.length)?`${fenced.length?`\nFenced ${fenced.length} claimed job${fenced.length===1?'':'s'} (${fenced.join(', ')}): the worker can no longer report on ${fenced.length===1?'it':'them'}. Withdrawing the worker's authority is not proof that its work stopped.`:''}${held.length?`\n${held.length} job${held.length===1?'':'s'} could not be settled yet and stay${held.length===1?'s':''} as ${held.length===1?'it was':'they were'} (${held.map(h=>h.request_id).join(', ')}); a service restart retries ${held.length===1?'it':'them'}.`:''}`:'';
-  const text=`${action==='add'?`added worker ${name} (no repositories granted; use dalan worker allow ${name} OWNER/REPO)`:`removed worker ${name}${revoked?' and revoked its connection':''}`}${fence}\n${next}${action==='add'?`\nThen: dalan connect start --worker ${name}`:''}`;
-  return {worker:name,action,...(action==='remove'?{connection_revoked:revoked,fenced_jobs:fenced,held_jobs:held}:{}),restart_command:restart,text};
+  const unconfirmed=action==='remove'&&fenceStatus==='unconfirmed'?'\nDurable job fencing was not confirmed. Keep this worker out of the roster until the service has reconciled its old grants. This does not prove any run stopped.':'';
+  const text=`${action==='add'?`added worker ${name} (no repositories granted; use dalan worker allow ${name} OWNER/REPO)`:`removed worker ${name}${revoked?' and revoked its connection':''}`}${fence}${unconfirmed}\n${next}${action==='add'?`\nThen: dalan connect start --worker ${name}`:''}`;
+  return {worker:name,action,...(action==='remove'?{connection_revoked:revoked,fence_status:fenceStatus,fenced_jobs:fenced,held_jobs:held}:{}),restart_command:restart,text};
 }
 
 function workerSetup() {
@@ -292,7 +303,9 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
         let value;
         try { value=JSON.parse(out); }
         catch { return transportFailure(new Error('invalid admin response')); }
-        if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,requester_advice:safeRequesterAdvice(value?.requester_advice),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(value?.code==='deleted'?{code:value.code}:{}),...(value?.code==='settlement_capacity_full'?{code:value.code,...(value.subreason?{subreason:value.subreason}:{}),...(value.scope?{scope:value.scope}:{})}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(['consumer_required','consumer_unreachable'].includes(value?.code)&&Array.isArray(value?.fix)?{code:value.code,fix:value.fix}:{}),...(value?.code==='assignment_version_unsupported'?{local_code:value.code,version_refusal:{supported_versions:value.supported_versions,sent_version:value.sent_version,dalan_version:value.dalan_version},fix:[value.fix]}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
+        const successorRefusal=res.statusCode===409&&value?.code===SUCCESSOR_CAPACITY_FULL&&value.request_certainty==='declined'?
+          safeSuccessorCapacityRefusal(value.successor_refusal):null;
+        if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,...(successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{}),requester_advice:safeRequesterAdvice(value?.requester_advice),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(value?.code==='deleted'?{code:value.code}:{}),...(value?.code==='settlement_capacity_full'?{code:value.code,...(value.subreason?{subreason:value.subreason}:{}),...(value.scope?{scope:value.scope}:{})}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(['consumer_required','consumer_unreachable'].includes(value?.code)&&Array.isArray(value?.fix)?{code:value.code,fix:value.fix}:{}),...(value?.code==='assignment_version_unsupported'?{local_code:value.code,version_refusal:{supported_versions:value.supported_versions,sent_version:value.sent_version,dalan_version:value.dalan_version},fix:[value.fix]}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
         else resolve(value);
       });
     });
@@ -392,7 +405,7 @@ function writeReceipt(id, token, body, delivery, review=false, background=false,
   const dir=fs.openSync(receipts,'r'); try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   return receipt(id);
 }
-function operator() { const file=defaultPath(home,'.config/dot-bridge/operator.key'); const mode=fs.statSync(file).mode&0o777; if(mode!==0o600) throw new Error('operator key must be mode 0600'); return fs.readFileSync(file,'utf8').trim(); }
+function operator() { const file=defaultPath(home,'.config/dot-bridge/operator.key'); const mode=fs.statSync(file).mode&0o777; if(mode!==0o600) throw new Error('operator key must be mode 0600'); const value=fs.readFileSync(file,'utf8').trim(); if(!value) throw new Error(`operator key file is empty: ${file}`); return value; }
 // Only local operator reads can recover facade handles without copying its host's secret.
 // A saved receipt always keeps its own authority; this never applies to writes or waits.
 function getReadHeaders(id) {
@@ -426,7 +439,9 @@ async function readAnswerStdin(input) {
 
 // Who checked a finished job's change: owner host, the repository's CI on the published head SHA, or nobody (with the fix).
 function jobVerification(job) {
-  return readJobVerification(job,{grantFile:defaultPath(home,'.config/dot-bridge/materialize.json')});
+  return readJobVerificationWithRecovery(job,{grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
+    readOperation:async id=>(await request('/publication/show?job='+encodeURIComponent(id),'GET',null,
+      {'x-owner-capability':receipt(id).token},1500,true))?.op??null});
 }
 async function waitForAssignment(id, timeout) {
   const seconds=timeout===null?300:Number(timeout);
@@ -607,24 +622,24 @@ async function acknowledgeOwnerInboxStream(stream) {
 // The requests the bridge says changed since `cutoff` (ms), joined to the receipt files this host holds for them. Only those
 // files are opened, by name, so the cost is the window's size, not the host's lifetime receipt count. Null means the bridge
 // has no such route (an older bridge) or could not answer: the caller then walks every receipt, bounded by its read budget.
-async function readRecentWindow(cutoff, deadline = null) {
+async function readRecentWindow(cutoff, deadline = null, consumer = null, offset = 0, after = null) {
   const timeLeft = deadline === null ? 30000 : Math.ceil(deadline-performance.now());
   if(timeLeft<=0) return {timed_out:true};
   let got;
   try {
-    got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff),'GET',null,{'x-operator-key':operator()},timeLeft,deadline!==null);
+    got=await request('/owner-inbox/recent?since='+Math.trunc(cutoff)+(consumer===null?'':'&consumer='+encodeURIComponent(consumer))+(after?'&after_at='+encodeURIComponent(after.at)+'&after_id='+encodeURIComponent(after.id):offset>0?'&offset='+offset:''),'GET',null,{'x-operator-key':operator()},timeLeft,deadline!==null);
   }
   catch(error) {
     if(deadline!==null&&(performance.now()>=deadline||error?.[Symbol.for('dalan.admin_timed_out')])) return {timed_out:true};
     return null;
   }
-  if(!Array.isArray(got?.ids)) return null;
+  if(!Array.isArray(got?.ids)||(consumer!==null&&got.consumer!==consumer)) return null;
   const receiptsFor=[];
   for(const id of got.ids) {
     let r; try { r=JSON.parse(fs.readFileSync(receiptPath(id),'utf8')); } catch { continue; }
     if(r&&typeof r==='object'&&r.request_id===id&&typeof r.token==='string') receiptsFor.push({id,token:r.token,local:true});
   }
-  return {ids:new Set(got.ids),receipts:receiptsFor,more:got.more===true};
+  return {ids:new Set(got.ids),receipts:receiptsFor,more:got.more===true,next_cursor:got.next_cursor};
 }
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
 // With --mark-read it records the owner read, without fetching results, for the listed ids or for items older than --before.
@@ -688,30 +703,13 @@ async function inbox() {
   const byId=new Map(receiptsInScope.map(r=>[r.id,r]));
   return markInboxRead(due.map(i=>byId.get(i.request_id)));
 }
-// One line at session start for finished jobs in this bridge home, from any session, not announced before. Best effort:
+// One line for this session’s own finished jobs, not announced before. Best effort:
 // with no bridge or no receipts it returns no notice and never fails, so a session-start hook stays quiet.
-const INBOX_TIMEOUT_NOTICE='The inbox could not be read in time. Run `dalan inbox` to try again.';
 async function inboxNotice() {
-  const timeoutNotice=()=>({notice:INBOX_TIMEOUT_NOTICE,items:[],error:'inbox read timed out'});
-  try {
-    // Ask the bridge which requests changed inside the notice window and open only those receipts, as `inbox` does; a
-    // bridge without the route (null) is walked receipt by receipt.
-    const recent=await readRecentWindow(Date.now()-noticeWindowMs,INBOX_READ_HARD_CAP_MS);
-    if(recent?.timed_out||performance.now()>=INBOX_READ_HARD_CAP_MS) return timeoutNotice();
-    const owned=new Map(nativeInboxReceipts(null).filter(r=>!recent||recent.ids.has(r.id)).map(r=>[r.id,r]));
-    for(const receipt of recent?recent.receipts:producerReceipts(null,new Map())) owned.set(receipt.id,receipt);
-    // The walks above are synchronous and can cross the cap after the check before them; re-check before an
-    // empty owned set can return silently past the budget.
-    const beforeRead=inboxNoticeOutcome({nowMs:performance.now(),ownedSize:owned.size});
-    if(beforeRead==='timeout') return timeoutNotice();
-    if(beforeRead==='empty') return {notice:null,items:[]};
-    const read=await readInboxPages([...owned.values()],peekInboxPage,{originMs:0});
-    if((read.legacy||read.error)&&inboxNoticeOutcome({nowMs:performance.now(),ownedSize:owned.size,error:read.error??null,legacy:read.legacy===true})==='timeout') return timeoutNotice();
-    if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
-    const fresh=claimNotices(noticeDir,buildInbox(read.states,'all',{cutoff:Date.now()-noticeWindowMs}).items);
-    // A read that ran past the cap and found nothing new says so instead of staying silent.
-    return noticeAfterRead(fresh,{nowMs:performance.now()});
-  } catch(error) { return inboxNoticeOutcome({nowMs:performance.now(),ownedSize:1,error})==='timeout'?timeoutNotice():{notice:null,items:[],error:String(error?.message??error)}; }
+  const readOriginMs=performance.now();
+  const consumer=sessionNoticeConsumer();
+  return scanSessionInboxNotice({consumer,noticeDir,readRecentWindow,nativeInboxReceipts,originMs:readOriginMs,deadlineMs:noticeReadDeadline(readOriginMs),
+    readPage:(items,timeout,signal)=>request('/owner-states','POST',{items,notice_consumer:consumer},{},timeout,true,signal)});
 }
 async function markInboxRead(items) {
   let marked=0, unknown=[];
@@ -836,23 +834,22 @@ async function main() {
     case 'approve': {
       const id=args[0], usage='usage: dalan approve ID [--revision DIGEST [--decline]] [--json]';
       if(!positionalRequestId(id)||args.slice(1).some(a=>!['--revision','--decline','--json'].includes(a)&&a!==option('--revision'))||args.includes('--decline')&&!args.includes('--revision')) throw new Error(usage);
-      const headers={'x-operator-key':operator()}, revision=args.includes('--revision')?option('--revision'):null;
+      const ownerSecret=acpOwnerSecret();
+      if(!ownerSecret) throw Object.assign(new Error('The authenticated home owner credential is unavailable. Use the configured owner home to review held scope; no decision was recorded.'),{code:'human_confirmation_required'});
+      const headers={'x-operator-key':operator(),...entryRouteHeader(ownerSecret,'cli',id)}, revision=args.includes('--revision')?option('--revision'):null;
+      const decision=args.includes('--decline')?'decline':'confirm';
       if(args.includes('--revision')&&!revision) throw new Error('--revision requires a digest');
-      if(revision!==null&&!args.includes('--decline')) {
+      if(revision!==null) {
         // The owner sees the exact held preview and types back its digest; a model's pipe has no terminal and is refused.
         // The digest typed is the bridge's held revision, shown with every fact it binds; a revision the bridge does not hold is refused before any prompt.
-        const held=(await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers))?.confirmation;
+        const held=(await request('/confirmation?review=1&id='+encodeURIComponent(id),'GET',null,headers))?.confirmation;
         if(!held||held.state!=='pending'||held.expired) throw new Error(`No pending confirmation is held for job ${id}${held?` (it is ${held.expired?'expired':held.state})`:''}. Nothing was confirmed.`);
         if(held.revision!==revision) throw Object.assign(new Error(`${adviceRefusal('confirmation_stale',`The held job is now at revision ${held.revision}, not ${revision}.`)} Nothing was confirmed. Run dalan approve ${id} to see it.`),{code:'confirmation_stale'});
-        const s=held.snapshot??{}, line=(k,v)=>`${k.padEnd(12)}${v}`;
-        await requireHuman({digest:held.revision,what:`confirm held job ${id}`,preview:[`Held job ${id}`,line('revision',held.revision),line('worker',s.worker??'unknown'),
-          line('exceeds',(s.exceeds??[]).join(', ')||'the standing scope'),line('repos',(s.scopes?.repositories??[]).join(' ')||'(none)'),
-          line('scope',`${s.scopes?.execution_scope??'?'}, execution ${s.scopes?.execution??'?'}`),line('deliver',JSON.stringify(s.recipients?.deliver??null)),
-          line('disclosure',s.disclosure?s.disclosure.revision:'none'),line('valid_until',s.valid_until??'none'),line('task',`${s.task_digest??'?'} (digest of the brief, inputs and expected output)`),
-          line('expires',held.expires_at)].join('\n')});
+        await requireHuman({digest:held.revision,what:`${decision} held job ${id}`,preview:renderScopeConfirmation(held,{decision})});
+        headers['x-dalan-scope-confirmation']=scopeConfirmationProof(ownerSecret,held,decision);
       }
       result=revision===null?await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers)
-        :await request('/confirmation','POST',{id,revision,decision:args.includes('--decline')?'decline':'confirm'},headers);
+        :await request('/confirmation','POST',{id,revision,decision},headers);
       break;
     }
     case 'grants': {
@@ -911,19 +908,32 @@ async function main() {
         // v3 Amendment 12: the owner's per-worker setting, next to the repository allowlist. Off by default.
         if(!name||!['on','off'].includes(repo)||extra.length) throw new Error('usage: dalan worker push NAME on|off [--json]');
         const set=setWorkerSelfPush(file,name,repo==='on');
-        // R-25: the running bridge re-reads workers.json for the push decision (the same
-        // reload repository allow/deny use), so this takes effect without a restart.
-        result=json?{...set,restart_required:false}:`${name}: worker push ${repo==='on'?'on (a job gets push guidance only when it asks, for an allowed repository)':'off'}${set.changed?'; takes effect on the running bridge, no restart needed':' (already so)'}`;
+        // R-25c: a current bridge re-reads workers.json for the push decision, but that reload
+        // fails closed and an older bridge never does it. Say "no restart needed" only when the
+        // running bridge reports, from that same reload, the setting just written.
+        let confirmed=false,unconfirmed=null;
+        try {
+          const live=await request(`/workers/push?worker=${encodeURIComponent(name)}`,'GET',null,{'x-operator-key':operator()},2500,true);
+          confirmed=live?.loaded===true&&live.known===true&&live.worker_push===(repo==='on');
+          if(!confirmed) unconfirmed=live?.loaded===false?`it could not reload workers.json${live.error?`: ${String(live.error).slice(0,120)}`:''}`:'it does not yet read the new setting';
+        } catch(error) {
+          unconfirmed=error?.http_status===404?'it is older and does not reload this setting':`bridge not reachable: ${String(error?.message??error).slice(0,120)}`;
+        }
+        if(json) result={...set,restart_required:confirmed?false:null,bridge_confirmed:confirmed,...(unconfirmed?{bridge_unconfirmed:unconfirmed}:{})};
+        else { result=`${name}: worker push ${repo==='on'?'on (a job gets push guidance only when it asks, for an allowed repository)':'off'}${set.changed?'':' (already so)'}; ${confirmed?'the running bridge has loaded it, no restart needed':`the running bridge has not confirmed it (${unconfirmed}); restart the Dalan service if it does not take effect`}`; plainOutput=true; }
         break;
       }
       if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json]');
       // Enroll first: a database failure must not leave newly granted repository authority without a relationship.
-      if(action==='allow'&&fs.existsSync(path.join(root,'bridge.db'))) {
-        const db=new DatabaseSync(path.join(root,'bridge.db'));
+      const workerDb=path.join(root,'bridge.db');
+      if(action==='allow') {
+        const db=openBridgeDatabaseIfPresent(workerDb);
         try {
-          db.exec('PRAGMA busy_timeout=5000');
-          if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
-        } finally { db.close(); }
+          if(db) {
+            db.exec('PRAGMA busy_timeout=5000');
+            if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
+          }
+        } finally { db?.close(); }
       }
       result=updateWorkerRepoPolicy(file,name,action,repo);
       if(!json) { result=`${name}: ${result.mode}${result.repos?.length?` (${result.repos.join(', ')})`:''}${result.denied?.length?` except ${result.denied.join(', ')}`:''}${result.reset_to_audited?.length?`\nthe audit log failed its checkpoint, so workers.json was reset to the audited grants; allow again: ${result.reset_to_audited.map(item=>`${item.worker}${item.repos.length?` (${item.repos.join(', ')})`:''}`).join('; ')}`:''}`; plainOutput=true; }
@@ -1145,7 +1155,7 @@ async function main() {
       // Receipts written by earlier releases may carry the old spelling of a source; compare the normalized form.
       const savedMeta=()=>{ try { return normalizeMeta(saved.meta); } catch { return {}; } };
       const conflicts=()=>{ const savedDelivery=saved.delivery ?? (saved.thread ? `t3:${saved.thread}` : null);
-        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven||args.includes('--worker-push')&&saved.worker_push!==true; };
+        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven||!dryRun&&args.includes('--worker-push')&&saved.worker_push!==true; };
       const conflict=()=>Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
       // A refused submit stores no assignment, so its receipt guards nothing. Replace it instead of refusing a corrected retry.
       if(((dryRun&&previewHasReceipt)||(!dryRun&&activeW2))&&conflicts()) throw conflict();
@@ -1215,7 +1225,7 @@ async function main() {
       if(args.includes('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
       if(args.includes('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
-      if(result?.status==='finished') { try { result.verification_evidence=jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
+      if(result?.status==='finished') { try { result.verification_evidence=await jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
       // Discovery labels are not capabilities. Report only the persisted, validated binding.
       const producer=typeof saved.producer==='string'&&producerPattern.test(saved.producer)?saved.producer:null;
       const binding=producer===null?'missing':producer!==producerId()?'different':'saved';
@@ -1261,7 +1271,7 @@ async function main() {
         break;
       }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':'')+readerQuery(),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
-      if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=jobVerification(result);
+      if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=await jobVerification(result);
       // v3 W2b-32: a different session than the job recorded is reading it back; say the original did not resume.
       if(!id.startsWith('msg_')) { let reader=null; try { reader=currentSession({dataDir:root})?.session_id??null; } catch {}
         const notice=newSessionNotice(result?.delivery_mode,reader);
@@ -1379,12 +1389,15 @@ async function main() {
     }
     case 'tool': {
       const rest=args.filter(a=>a!=='--json'),[action,name,workerArg,...extra]=rest;
-      const usage='usage: dalan tool add --file PATH | remove NAME | list | grant NAME WORKER [--for DURATION] | revoke NAME WORKER | save --file PATH | saved | unsave NAME [--json]';
+      const usage='usage: dalan tool add --file PATH | remove NAME | list | grant NAME WORKER [--for DURATION] [--scope-file PATH] | revoke NAME WORKER | save --file PATH | saved | unsave NAME [--json]\nT3 send approval: dalan tool grant t3_thread_send WORKER --for DURATION --scope-file PATH (both flags required).';
       const headers={'x-operator-key':operator()};
       if(action==='list'&&rest.length===1) result=await request('/tools','GET',null,headers);
       else if(action==='add'&&name==='--file'&&workerArg&&!extra.length) result=await request('/tools/add','POST',{spec:JSON.parse(fs.readFileSync(workerArg,'utf8'))},headers);
       else if(action==='remove'&&name&&workerArg===undefined) result=await request('/tools/remove','POST',{name},headers);
-      else if(action==='grant'&&name&&workerArg&&(!extra.length||(extra.length===2&&extra[0]==='--for'&&extra[1]))) result=await request('/tools/grant','POST',{name,worker:workerArg,...(extra.length?{for:extra[1]}:{})},headers);
+      else if(action==='grant'&&name&&workerArg) {
+        const grant=parseToolGrantFlags(name,workerArg,extra,usage);
+        result=await request('/tools/grant','POST',grant,headers);
+      }
       else if(action==='revoke'&&name&&workerArg&&!extra.length) result=await request('/tools/revoke','POST',{name,worker:workerArg},headers);
       else if(action==='save'&&name==='--file'&&workerArg&&!extra.length) result=await request('/tools/save','POST',{spec:JSON.parse(fs.readFileSync(workerArg,'utf8'))},headers);
       else if(action==='saved'&&rest.length===1) result=await request('/tools/saved','GET',null,headers);
@@ -1415,7 +1428,7 @@ async function main() {
       if(args.includes('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; }
       if(!id) throw Object.assign(new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
-      if(result?.status==='finished') { try { result.verification_evidence=jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
+      if(result?.status==='finished') { try { result.verification_evidence=await jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
     case 'note': { const [id,...parts]=args.filter(a=>a!=='--json'); if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw new Error('note accepts only --json as an option'); const text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||!existingRequestId.test(ids[0])) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});break; }
     case 'answer': {
@@ -1519,7 +1532,7 @@ async function main() {
         result=await request('/pool','GET',null,headers);
         const inactive=result.w1_live===false?' [recorded, not in force: the W1 go-live switch is off]':'';
         const widths=new Map((result.route_widths??[]).map(w=>[w.worker,w])),starts=new Map((result.route_pending_starts??[]).map(w=>[w.worker,w]));
-        if(!json) { result=result.pools.map(p=>`${p.pool}: K=${p.cap_k} (${p.cap_k_source==='configured'?'set by the owner':'the worker job limit'}) charged=${p.charges}${p.over_cap?' (over cap: fresh grants refused)':''} generation=${p.generation}${p.recorded?'':' (default, not yet recorded)'}${(w=>w?`\n  route width: ${w.width} per poll${inactive} (${w.source==='record'?`owner record: ${w.evidence}`:'default, no record'}) width-generation=${w.generation}\n  pending-start: ${(s=>s?.qualified?`${s.pending_start_ms} ms${inactive} (owner record: ${s.evidence})`:'unqualified (the bridge-wide start bound applies)')(starts.get(p.pool))}`:'')(widths.get(p.pool))}${(a=>a?`\n  seat accounting: ${Object.entries(a.counts).filter(([,n])=>n).map(([k,n])=>`${k.replace(/_/g,' ')} ${n}`).join(', ')||'no claims'}${a.unaccounted.length?` (UNACCOUNTED, report this: ${a.unaccounted.join(', ')})`:''}${a.unmarked.length?` (unmarked, written before the disclosure mark: ${a.unmarked.length})`:''}`:'')(p.charge_accounting)}\n  tenant: ${p.tenants.map(t=>`${t.tenant}${t.cap_c_recorded===null?'':` (C_t ${t.cap_c_recorded} recorded, not in force)`}`).join(', ')}`).join('\n'); plainOutput=true; }
+        if(!json) { result=result.pools.map(p=>`${p.pool}: K=${p.cap_k} (${p.cap_k_source==='configured'?'set by the owner':'the worker job limit'}) charged=${p.charges}${p.over_cap?' (over cap: fresh grants refused)':''} generation=${p.generation}${p.recorded?'':' (default, not yet recorded)'}${(w=>w?`\n  route width: ${w.effective_width??w.width} per poll${inactive} (${w.installation_qualification==='unqualified'?`installation unqualified; owner ceiling ${w.width}: ${w.evidence}`:w.source==='record'?`owner record: ${w.evidence}`:'default, no record'}) width-generation=${w.generation}\n  pending-start: ${(s=>s?.qualified?`${s.pending_start_ms} ms${inactive} (owner record: ${s.evidence})`:'unqualified (the bridge-wide start bound applies)')(starts.get(p.pool))}`:'')(widths.get(p.pool))}${(a=>a?`\n  seat accounting: ${Object.entries(a.counts).filter(([,n])=>n).map(([k,n])=>`${k.replace(/_/g,' ')} ${n}`).join(', ')||'no claims'}${a.unaccounted.length?` (UNACCOUNTED, report this: ${a.unaccounted.join(', ')})`:''}${a.unmarked.length?` (unmarked, written before the disclosure mark: ${a.unmarked.length})`:''}`:'')(p.charge_accounting)}\n  tenant: ${p.tenants.map(t=>`${t.tenant}${t.cap_c_recorded===null?'':` (C_t ${t.cap_c_recorded} recorded, not in force)`}`).join(', ')}`).join('\n'); plainOutput=true; }
       } else if(sub==='set-cap') { const g=generation(); if(rest.length!==2) throw new Error('usage: dalan pool set-cap WORKER K|live --generation N'); result=await request('/pool','POST',{op:'set_cap',pool:rest[0],cap_k:rest[1]==='live'?null:count(rest[1],'K'),generation:g},headers); }
       else if(sub==='set-width') {
         // W1-03: how many jobs one poll of this worker's route may start. "default" removes the record (width 1).
@@ -1606,8 +1619,10 @@ async function main() {
         if(!publicationOpShape(reply.op)) throw new Error(`the evidence was recorded, but the bridge returned no operation to show; do not record it again, run: ${cli} publication show ${opId}`);
         result=reply.op;
       } else {
-        if(!PUBLICATION_RESOLUTIONS.includes(action)||!option('--reason')||option('--reason').startsWith('--')) throw new Error(usage);
-        const reply=await request('/publication/resolve','POST',{op_id:opId,action,reason:option('--reason')},headers);
+        const rest=args.slice(3), reasonAt=rest.indexOf('--reason'), reason=rest[reasonAt+1];
+        if(!PUBLICATION_RESOLUTIONS.includes(action)||reasonAt<0||!reason||reason.startsWith('--')||
+           rest.some((a,i)=>i!==reasonAt&&i!==reasonAt+1&&a!=='--json')||rest.filter(a=>a==='--json').length>1) throw new Error(usage);
+        const reply=await request('/publication/resolve','POST',{op_id:opId,action,reason},headers);
         if(reply.ok!==true) throw Object.assign(new Error('publication not resolved: '+reply.code),{local_code:reply.code});
         if(!publicationOpShape(reply.op)) throw new Error(`the resolution was recorded, but the bridge returned no operation to show; do not resolve it again, run: ${cli} publication show ${opId}`);
         result=reply.op;
@@ -1825,7 +1840,7 @@ async function main() {
     }
     case 'integrate': { const id=args[0]; if(!positionalRequestId(id)) throw new Error('integrate requires request id'); const revision=option('--revision'), receipt=option('--receipt');
       if(!revision||!receipt) throw new Error(`usage: ${cli} integrate ID --revision SHA --receipt REF [--reason TEXT] (SHA: the commit on your branch that holds the result; REF: a PR URL or repo@ref where the use can be seen)`);
-      result=await request('/lifecycle','POST',{id,type:'integrated',revision,receipt,...(option('--reason')?{reason:option('--reason')}:{})},{'x-operator-key':operator()}); break; }
+      result=await request('/lifecycle','POST',{id,type:'integrated',revision,receipt,...(option('--report-receipt')?{report_receipt_id:option('--report-receipt')}:{}),...(option('--result-digest')?{result_digest:option('--result-digest')}:{}),...(option('--reason')?{reason:option('--reason')}:{})},{'x-operator-key':operator()}); break; }
     case 'metrics': {
       if(args.some((a,i)=>a.startsWith('--')&&!['--json','--since'].includes(a)&&args[i-1]!=='--since')) throw new Error('metrics accepts only --since RFC3339 and --json');
       if(args.includes('--since')&&!option('--since')) throw new Error('--since requires an RFC 3339 time');
@@ -1877,7 +1892,9 @@ async function main() {
       if(profiled&&!legacy&&(!name||name.startsWith('--'))) throw new Error(`init needs --worker NAME to create the first worker profile (or --legacy for an older single-worker host); ${usage}`);
       const config=defaultPath(home,'.config/dot-bridge'), workersFile=path.join(config,'workers.json');
       if(profiled&&!legacy) { parseWorkers({workers:{[name]:{}}},{builtin:true}); if(fs.existsSync(workersFile)) throw new Error(`${workersFile} already exists; init does not overwrite a worker profile`); }
+      assertBridgeDatabaseOpen(path.join(root,'bridge.db'),{allowPristine:true});
       result=initAsFiles(config,{publicUrl,loopback:readEnv('DALAN_LOOPBACK')==='1',allowHttp:process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1'});
+      provisionEmptyBridgeDatabase(path.join(root,'bridge.db'));
       if(profiled&&!legacy) result={...result,workers_profile:{file:writeGenericProfile(workersFile,name,{workspaceAllowed:args.includes('--enable-workspace')}),worker:name,default_execution:'none'}};
       else if(profiled) { writeLegacyMarker(config); result={...result,workers_profile:null,legacy_profile:path.join(config,'legacy-profile')}; console.error('dalan: --legacy wrote no workers.json; it wrote a legacy-profile marker so the server starts in legacy mode. Legacy mode (implicit default worker, t3 capability, host execution) is for older single-worker hosts; new hosts should use --worker NAME.'); }
       break;
@@ -1985,8 +2002,11 @@ async function main() {
       repoWarnings.push(...grantAudit.unaudited.map(({worker,repos})=>`worker "${worker}" has repository grants with no audit record (${repos.join(', ')}), probably from editing workers.json by hand. The bridge records them when it next loads the file and applies them only if that record is written. Use dalan worker allow/deny to change grants.`),
         ...grantAudit.recorded.map(({worker,repos,at})=>`worker "${worker}": the bridge recorded ${repos.join(', ')} at ${at} because the grant had no audit record (workers.json edited by hand, or a list that predates the audit). Confirm you intended it.`));
       let snapshot=null, snapshotReason=running?'snapshot_unavailable':'service_not_running';
+      // The snapshot's answer budget. DALAN_DOCTOR_SNAPSHOT_TIMEOUT_MS overrides the default 1500 ms, so a test can make a hang
+      // quick and a healthy answer on a loaded machine is not mistaken for one.
+      const snapshotMs=(value=>Number.isSafeInteger(value)&&value>0?value:1500)(Number(readEnv('DALAN_DOCTOR_SNAPSHOT_TIMEOUT_MS')));
       if(running) try {
-        const reply=await request('/doctor/snapshot','GET',undefined,{'x-operator-key':operator()},1500,true);
+        const reply=await request('/doctor/snapshot','GET',undefined,{'x-operator-key':operator()},snapshotMs,true);
         const age=Date.now()-reply?.captured_at_ms;
         if(reply?.schema_version===1&&Number.isSafeInteger(reply.captured_at_ms)&&age>=0&&age<=30000) snapshot=reply;
         else snapshotReason='snapshot_stale_or_unsupported';
@@ -2020,22 +2040,20 @@ async function main() {
         const observed=observeServiceHome(home);
         homeStorage=storageObservationRecord(observed);homeStorageReason=observed.reason;
       } catch { homeStorage={fstype:'unknown',sync_markers:[],supported:'unknown'}; /* Storage was not observed: never reported as fine. */ }
-      // The service's database schema comes from /service-check (the doctor snapshot carries only its own format version). Read-only; unreadable stays null.
-      let serviceSchema=null, supportedSchema=null;
+      // Consume one authenticated snapshot. A plain doctor never starts a synthetic MCP probe.
+      const serviceSchema=Number.isSafeInteger(snapshot?.serving_schema)?snapshot.serving_schema:null;
+      let supportedSchema=null;
       try { supportedSchema=(await import('../src/store.mjs')).SUPPORTED_SCHEMA_VERSION; } catch { /* Not observed. */ }
-      if(snapshot) try {
-        const check=await request('/service-check','GET',undefined,{'x-operator-key':operator()},4000,true);
-        if(Number.isSafeInteger(check?.schema_version)) serviceSchema=check.schema_version;
-      } catch { /* Schema was not observed. */ }
+      const installObservation=homeSelected?readServiceReadiness(home):null;
       const envFloor=readEnv('DALAN_MIN_FREE_BYTES'), diskFloor=envFloor!=null&&Number.isSafeInteger(Number(envFloor))?Number(envFloor):DOCTOR_DISK_FLOOR_BYTES;
-      const {layers,first_blocking:firstBlocking}=buildDoctorLayers({homeSelected,running,snapshot,snapshotReason,diskFree,diskFloor,resourceOrigin,
+      const {layers,first_blocking:firstBlocking,setup_readiness:setupReadiness}=buildDoctorLayers({homeSelected,running,snapshot,snapshotReason,diskFree,diskFloor,resourceOrigin,
         hostReady:readiness.ready,hostReason:readiness.reason,workers:workersObserved,platform:process.platform,
-        serviceInstall:homeSelected?readServiceReadiness(home).reason:null,homeStorage,homeStorageReason,serviceSchema,supportedSchema,cli,homeArg:shellQuote(home),
+        serviceInstall:installObservation?.reason??null,artifactPin:installObservation?.artifact_pin??null,homeStorage,homeStorageReason,serviceSchema,supportedSchema,cli,homeArg:shellQuote(home),
         hostRemedy:macHost?macReason:`to turn host checks on, see ${docsUrl('docs/operations.md','execution-capability-and-check-evidence')}`});
       const t3Warnings=readEnv('DALAN_ENABLE_T3_TOOLS')==='1'?[]:[...doctorWorkers.workers].filter(([,worker])=>worker.capabilities.has('t3')).map(([worker])=>`worker "${worker}" has the t3 capability, but reverse-control tools are off; set DALAN_ENABLE_T3_TOOLS=1 (legacy: DOT_BRIDGE_ENABLE_T3_TOOLS=1) to retain them`);
-      result={bridge_home:bridgeHome,snapshot_schema_version:snapshot?.schema_version??null,layers,first_blocking:firstBlocking,owner_alert_channel:ownerAlerts.channel,owner_attention:ownerAlerts,host_executor:{ready:readiness.ready,reason:readiness.reason,pasta,checks_disabled:readiness.reason===RESOURCE_LIMITS_UNAVAILABLE},backend,repository_access:{workers:repoPolicies,warnings:[...repoNotes,...repoWarnings],unaudited_grants:grantAudit.unaudited,audit_integrity_error:grantAudit.integrity_error,changes:repoHistory.events},t3:{enabled:readEnv('DALAN_ENABLE_T3_TOOLS')==='1',warnings:t3Warnings,stop_fence:T3_STOP_FENCE_LINE},
+      result={bridge_home:bridgeHome,snapshot_schema_version:snapshot?.schema_version??null,layers,first_blocking:firstBlocking,setup_readiness:setupReadiness,owner_alert_channel:ownerAlerts.channel,owner_attention:ownerAlerts,host_executor:{ready:readiness.ready,reason:readiness.reason,pasta,checks_disabled:readiness.reason===RESOURCE_LIMITS_UNAVAILABLE},backend,repository_access:{workers:repoPolicies,warnings:[...repoNotes,...repoWarnings],unaudited_grants:grantAudit.unaudited,audit_integrity_error:grantAudit.integrity_error,changes:repoHistory.events},t3:{enabled:readEnv('DALAN_ENABLE_T3_TOOLS')==='1',warnings:t3Warnings,stop_fence:T3_STOP_FENCE_LINE},
         note:macHost?null:`Historical backend values come from ${backend.measured_by.script} (which measured v1). Live capabilities are unknown while the executor is disabled; execution probes report SKIP.`};
-      if(!json) { result=[homeLine,...(bridgeHome.fix&&homeSelected?[`fix: ${bridgeHome.fix}`]:[]),ownerAttentionLine(ownerAlerts),...formatDoctorLayers({layers,first_blocking:firstBlocking}),T3_STOP_FENCE_LINE,macHost?`host executor: ${macReason}`:`host executor: ${backend.name} v${backend.version}: ${readiness.ready?'ready':readiness.reason===RESOURCE_LIMITS_UNAVAILABLE?'off (optional: only jobs that run checks on this computer need it; a first job does not)':`not ready (${readiness.reason})`}`,...(macHost?[]:[`pasta (install phase network): ${pasta??'not found; the install phase fails closed'}`,...(readiness.ready?['declared capabilities:',...Object.entries(backend.capabilities).map(([name,state])=>`  ${name}: ${state}`)]:['declared capabilities: not checked while host checks are off'])]),...(hasProfile?['repository access:',...repoPolicies.map(policy=>`  ${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.denied?.length?` except ${policy.denied.join(', ')}`:''}`),...repoNotes,...[...repoWarnings,...t3Warnings].map(warning=>`WARNING: ${warning}`)]:[]),
+      if(!json) { result=[homeLine,...(bridgeHome.fix&&homeSelected?[`fix: ${bridgeHome.fix}`]:[]),ownerAttentionLine(ownerAlerts),...formatDoctorLayers({layers,first_blocking:firstBlocking,setup_readiness:setupReadiness}),T3_STOP_FENCE_LINE,macHost?`host executor: ${macReason}`:`host executor: ${backend.name} v${backend.version}: ${readiness.ready?'ready':readiness.reason===RESOURCE_LIMITS_UNAVAILABLE?'off (optional: only jobs that run checks on this computer need it; a first job does not)':`not ready (${readiness.reason})`}`,...(macHost?[]:[`pasta (install phase network): ${pasta??'not found; the install phase fails closed'}`,...(readiness.ready?['declared capabilities:',...Object.entries(backend.capabilities).map(([name,state])=>`  ${name}: ${state}`)]:['declared capabilities: not checked while host checks are off'])]),...(hasProfile?['repository access:',...repoPolicies.map(policy=>`  ${policy.worker}: ${policy.mode}${policy.repos?.length?` (${policy.repos.join(', ')})`:''}${policy.denied?.length?` except ${policy.denied.join(', ')}`:''}`),...repoNotes,...[...repoWarnings,...t3Warnings].map(warning=>`WARNING: ${warning}`)]:[]),
         ...(macHost?[]:[readiness.ready?'Host checks are on.':`Host checks are off. The first job does not need them; to turn them on, see ${docsUrl('docs/operations.md', 'execution-capability-and-check-evidence')}`])].join('\n'); plainOutput=true; }
       break;
     }
@@ -2118,4 +2136,4 @@ function humanError(e) {
   }
   return `dalan: ${message}${e.reason?` (${e.code??'no code'}: ${e.reason.split('\n')[0]})`:''}${fix?`\n${fix.map(l=>`dalan: fix: ${l}`).join('\n')}\ndalan: nothing was queued or changed`:''}${verdict?`\n${formatVerdict({verdict:e.verdict,reasons:e.reasons.map(fixFor),bytes,retry_after_seconds:e.retry_after_seconds}).split('\n').map(l=>`dalan: ${l}`).join('\n')}`:''}`;
 }
-main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : humanError(e)); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });
+main().catch(e => { console.error(json ? JSON.stringify({ error:e.message,kind:e.kind??'local',...(e.code==='consumer_unreachable'?{code:e.code}:{}),...(e.suggested_scope_paths?{suggested_scope_paths:e.suggested_scope_paths}:{}),...(e.verdict?{verdict:e.verdict,reasons:e.reasons,bytes:e.bytes,...(e.retry_after_seconds?{retry_after_seconds:e.retry_after_seconds}:{})}:{}),...(e.fix?{fix:e.fix}:{}),...(e.version_refusal??{}),...(Number.isInteger(e.http_status)?{http_status:e.http_status}:{}),...(e.local_code?{code:e.local_code}:{}),...(e.code==='deleted'?{code:e.code}:{}),...(e.successor_refusal?{code:e.code,successor_refusal:e.successor_refusal}:{}),...(e.code==='settlement_capacity_full'?{code:e.code,...(e.subreason?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})}:{}),...(e.reason?{cause_code:e.code??null,reason:e.reason}:{}),...(e.requester_advice?.length?{requester_advice:e.requester_advice}:{}),...(e.request_certainty?{request_certainty:e.request_certainty}:{}),...(e.action?{action:e.action}:{}),...(e.request_id?{request_id:e.request_id}:{}) }) : humanError(e)); process.exitCode = e.verdict&&e.verdict in VERDICT_EXIT ? VERDICT_EXIT[e.verdict] : 1; });

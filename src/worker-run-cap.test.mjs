@@ -86,8 +86,14 @@ test('finish handoff cannot start a new run window; restart grace does not exten
   f.store.finish('parent_job',parent.claim_id,'completed','Finished','Result',subject,null,worker);
   const next=f.claim('handoff_job','handoff-'+parent.claim_id,f.store.workerRunCap(f.row('parent_job')),null,90_000);
   assert.equal(f.store.leaseExpiresAt(f.row('handoff_job')),new Date(start+cap).toISOString());
-  f.tick(9999);f.reopen();f.wall(-120_000);f.tick(1);
+  f.tick(9999);f.store.settlement.drain();f.reopen();f.wall(-120_000);f.tick(1);
   assert.throws(()=>f.store.assertClaim('handoff_job',next.claim_id,subject,worker),/lease_expired/);
+  // A wall clock stepped away from the elapsed relation is not trusted, so nothing is released from it; once it is corrected
+  // the same elapsed run cap releases the claim, and the restart grace did not extend it.
+  assert.equal(f.store.settlement.readClock().status,'unverified');
+  assert.deepEqual(f.store.sweepStaleLeases(20,{handoffsOnly:true,worker}),[]);
+  f.wall(120_000);
+  assert.equal(f.store.settlement.readClock().status,'verified');
   assert.deepEqual(f.store.sweepStaleLeases(20,{handoffsOnly:true,worker}),['handoff_job']);
   assert.equal(f.row('handoff_job').abandon_reason,'run_cap_ended');
 });

@@ -1,3 +1,4 @@
+import { beginDotLivenessAlert, skipDotLivenessAlert, settleDotLiveness } from './dot-liveness.mjs';
 import { defaultPath } from './paths.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
 import { readEnv } from './env.mjs';
@@ -220,6 +221,37 @@ function workerPushMissingConditions(store,status) {
     if(!conditions[condition])conditions[condition]={active:false};
   return conditions;
 }
+export async function sendDotLivenessAlert(store,liveness,policy,sendResult,log) {
+  let attempt;
+  try {
+    // Recheck and take the exact reservation in one writer transaction, before calling the sink.
+    attempt=store.inTransaction(()=>{
+      const {ready,capacity}=store.dotLivenessSnapshot(store.deadlineEligibility(),policy);
+      const reason=capacity.state!=='known'?'capacity_unknown_before_alert':
+        !(capacity.free_lanes>0)?'no_free_lane_before_alert':
+        !ready.has(liveness.request_id)?'not_ready_before_alert':null;
+      if(reason){
+        skipDotLivenessAlert(store,liveness,reason);
+        return false;
+      }
+      return beginDotLivenessAlert(store.db,liveness);
+    });
+  } catch {
+    log({kind:'dot_liveness_alert_recheck_failed'});
+    // No sink call has started. Close this observation episode instead of claiming an unconfirmed send.
+    store.inTransaction(()=>skipDotLivenessAlert(store,liveness,'observation_failed_before_alert'));
+    return;
+  }
+  if(!attempt)return;
+  let accepted=false;
+  try {
+    accepted=(await sendResult('Dalan attention',
+      `dot_pickup_stall: job ${liveness.request_id} remained ready with a free Dot lane in successive samples over ${minutes(liveness.observed_ms)} min. Continuity between samples is unknown. See the requester inbox or dalan status --json.`,
+      `alert:dot_liveness:${liveness.id}`)).ok;
+  } catch { log({kind:'dot_liveness_alert_unconfirmed'}); }
+  finally { settleDotLiveness(store.db,liveness.id,accepted); }
+}
+
 const activeChecks=new WeakMap();
 export function checkAlerts(store,log,ownerAttention) {
   if(activeChecks.has(store)) return activeChecks.get(store);
@@ -232,12 +264,13 @@ async function checkAlertsNow(store,log,ownerAttention) {
   // Optional ntfy page settings cannot block recording deadlines or using the approved T3 route.
   let settings={};try {settings=config();} catch {log({kind:'alert_settings_unavailable'});}
   const send=ownerAttention?.alert??((title,message,key,{logged=false}={})=>{if(!logged)logAlert(log,sanitizeAlertFields(title,message),key,false);return false;});
-  store.sweepDispatchDeadlines();
+  const liveness=store.sweepDispatchDeadlines(limits.dotLivenessLadder??null);
   // Pickup digests run first and isolate their own errors, so an earlier throwing alert cannot starve them.
   const sendResult=ownerAttention?.alertResult??(ownerAttention?.alert
     ?async(...args)=>{const ok=await ownerAttention.alert(...args);return {ok,disposition:ok?'host_accepted':'unconfirmed'};}
     :async(title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return {ok:false,disposition:'no_channel'};});
   try { await pickupNoticeAlerts(store,sendResult,log); } catch(error) { log({kind:'pickup_digest_error',reason:String(error?.message??error)}); }
+  if(liveness)await sendDotLivenessAlert(store,liveness,limits.dotLivenessLadder,sendResult,log);
   // W4: a settlement fault holds one job for repair; tell the operator once per fault (incident id, repair class, no job content).
   const faults=store.settlement.unalertedFaults();
   if(faults.length) {

@@ -258,3 +258,117 @@ test('M-249: a question-park terminal report passes its own reason to onSystemTe
   assert.match(seen[0].receipt, /^report_/);
   assert.equal(seen[0].reason, 'question_unanswered');
 });
+
+const correct = (s, id, prior_id, withdraw = false) => {
+  const p = payload(id);
+  return s.submit(p, { mode: 'none' }, '', 'owner', false, null, 'normal', null, p, null,
+    'dot', null, 'host', null, null, 'correct-' + id, null, null, null, null, null,
+    { prior_id, prior_token: 'owner', ...(withdraw ? { withdraw_prior: true } : {}) });
+};
+
+test('a non-withdrawing correction leaves the exact unanswered question held and creates no successor', () => {
+  const { store } = open();
+  const id = 'awaiting-question', edit = 'correction-successor';
+  submit(store, id);
+  const first = claim(store, id);
+  ask(store, id, first, 'q1');
+  assert.match(refusal(() => correct(store, edit, id)).message, /revises_prior_question_open/);
+  assert.equal(store.hasAssignment(edit), false);
+  assert.equal(park(store, id).state, 'parked');
+  assert.equal(park(store, id).claim_id, first.claim_id);
+  assert.equal(park(store, id).epoch, first.epoch);
+  assert.equal(store.get(id).revised_by, null);
+  assert.equal(answer(store, id, 'q1', 'original answer').answered, true);
+  assert.match(refusal(() => correct(store, edit, id)).message, /revises_prior_question_open/);
+  store.releaseWorkerClaim(id, first.claim_id, first.epoch, 'fixture acknowledged');
+  const later = claim(store, id, 'later-original');
+  assert.equal(later.epoch, first.epoch + 1);
+  assert.equal(store.consumeAnswer(id, later.claim_id, 'q1').answer, 'original answer');
+  assert.equal(correct(store, edit, id).request_id, edit);
+  assert.equal(store.get(id).status, 'claimed', 'the ordinary correction does not withdraw the original');
+});
+
+test('withdrawing correction retires the original question but stop-unproved still charges its lane', () => {
+  const { store } = open();
+  const id = 'awaiting-withdrawal', edit = 'withdrawn-successor';
+  submit(store, id);
+  const first = claim(store, id);
+  ask(store, id, first, 'q1');
+  const remaining = store.freeLanes('local-principal', 'dot', 6, 6);
+  const receipt = correct(store, edit, id, true);
+  assert.equal(receipt.request_id, edit);
+  assert.equal(correct(store, edit, id, true).duplicate, true);
+  assert.equal(store.get(id).status, 'cancelled');
+  assert.equal(store.get(id).revised_by.request_id, edit);
+  assert.equal(store.get(edit).revises.request_id, id);
+  const stoppedQuestion = park(store, id);
+  assert.equal(stoppedQuestion.state, 'retired');
+  assert.equal(stoppedQuestion.claim_id, first.claim_id);
+  assert.equal(stoppedQuestion.epoch, first.epoch);
+  assert.deepEqual(answer(store, id, 'q1', 'late'), { request_id: id, question_id: 'q1', disposition: 'stale' });
+  const oldFinish = refusal(() => store.finish(id, first.claim_id, 'completed', 'late fixture', 'late'));
+  assert.equal(code(oldFinish), 'question_parked');
+  assert.match(oldFinish.message, /will not return to the queue/);
+  assert.equal(report(store, id), undefined);
+  assert.equal(report(store, edit), undefined);
+  assert.equal(store.freeLanes('local-principal', 'dot', 6, 6), remaining);
+  assert.equal(store.stopUnprovedHold(id, first.claim_id).epoch, first.epoch);
+  assert.equal(store.get(id).compute_stopped, false);
+});
+
+test('reopened successor refuses changed answer bytes without spending or exposing a grant', () => {
+  const file=join(home,'restart-answer.db'), id='restart-exact-answer';
+  let store=new Store(file);
+  try {
+    submit(store,id);
+    const first=claim(store,id);
+    const memo='Checkpoint originally saved';
+    store.progress(id,first.claim_id,'CHECKPOINT v1: '+JSON.stringify({key:'fixture-point',summary:memo,artifact_ids:[]}));
+    const checkpoint=store.db.prepare('SELECT seq,intent FROM work_checkpoints WHERE request_id=?').get(id);
+    ask(store,id,first,'q1'); store.releaseWorkerClaim(id,first.claim_id,first.epoch);
+    answer(store,id,'q1','exact fixture answer');
+    const expected=park(store,id).answer_digest;
+    store.settlement.drain();store.db.close(); store=new Store(file);
+    store.db.prepare('UPDATE question_parks SET answer_digest=? WHERE request_id=? AND question_id=?').run('changed fixture bytes',id,'q1');
+    assert.equal(code(refusal(()=>claim(store,id,'run-b'))),'parked_answer_unverified');
+    assert.equal(store.db.prepare('SELECT MAX(epoch) epoch FROM claims WHERE request_id=?').get(id).epoch,first.epoch);
+    store.db.prepare('UPDATE question_parks SET answer_digest=? WHERE request_id=? AND question_id=?').run(expected,id,'q1');
+    store.db.prepare('UPDATE work_checkpoints SET summary=? WHERE seq=?').run('changed checkpoint',checkpoint.seq);
+    assert.equal(code(refusal(()=>claim(store,id,'run-b'))),'parked_answer_unverified');
+    store.db.prepare('UPDATE work_checkpoints SET summary=? WHERE seq=?').run(memo,checkpoint.seq);
+    const next=claim(store,id,'run-b');
+    assert.equal(next.parked_answer.checkpoint_seq,checkpoint.seq);
+    assert.equal(next.parked_answer.answer,'exact fixture answer');
+    assert.equal(next.parked_answer.answer_digest,expected);
+  } finally { store.db.close(); }
+});
+
+test('an unresolved legacy question is held across lease expiry and requeue', () => {
+  const { store, clock } = open();
+  const id = 'legacy-continuing-question';
+  try {
+    submit(store, id);
+    const grant = claim(store, id);
+    // Historic data: the continuing question existed before a park record
+    // was mandatory. Do not create a successor or any outbound action.
+    const askedAt = store.stamp();
+    store.db.prepare(`INSERT INTO job_questions
+      (request_id,question_id,claim_id,epoch,worker,subject,text,asked_at)
+      VALUES(?,?,?,?,?,?,?,?)`).run(id,'legacy-q',grant.claim_id,grant.epoch,
+        'dot','local-principal','Fixture question',askedAt);
+    assert.equal(park(store,id), undefined);
+    assert.equal(store.correctionWaitingForQuestion(id,'claimed'),true);
+    clock.t += 24 * HOUR;
+    const expired=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+    assert.equal(store.leaseExpired(expired),true);
+    assert.equal(store.correctionWaitingForQuestion(id,'claimed'),true);
+    assert.ok([...store.sweepStaleLeases(20)].includes(id));
+    assert.equal(store.get(id).status,'queued');
+    assert.equal(store.correctionWaitingForQuestion(id,'queued'),true);
+    assert.equal(store.correctionWaitingForQuestion(id,'cancelled'),false);
+    store.db.prepare('INSERT INTO continuing_question_declines VALUES(?,?,?,?)').run(id,'legacy-q',grant.epoch+1,store.stamp());
+    assert.equal(store.correctionWaitingForQuestion(id,'queued'),true,'another epoch cannot retire this question');
+    store.db.prepare('UPDATE continuing_question_declines SET epoch=? WHERE request_id=? AND question_id=?').run(grant.epoch,id,'legacy-q');
+    assert.equal(store.correctionWaitingForQuestion(id,'queued'),false,'exact decline proves disposition');
+  } finally { store.db.close(); }
+});

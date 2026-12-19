@@ -85,7 +85,7 @@ test('on a terminal, wait prints one human line and keeps its exit code; piped o
   try {
     const human = await tty(['wait', ID], done.env);
     assert.equal(human.code, 0, human.stdout);
-    assert.ok(human.stdout.split('\n').includes(`Job ${ID}: finished. Read it with: dalan get ${ID}`), human.stdout);
+    assert.ok(human.stdout.split('\n').includes(`Job ${ID}: finished (no change to check). Read it with: dalan get ${ID}`), human.stdout);
     assert.doesNotMatch(human.stdout, /[{}]/);
     const { verificationEvidence } = await import('../src/forge-verification.mjs');
     assert.equal((await piped(['wait', ID], done.env)).stdout, JSON.stringify({ request_id: ID, status: 'finished',

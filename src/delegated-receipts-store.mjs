@@ -1,3 +1,4 @@
+import { publicOwnerCheckReceipt } from './check-companions.mjs';
 // Additive report receipts. Nothing in this module launches an external effect.
 import { decodeRequesterLocalContext } from './requester-local-context.mjs';
 import { knownPlanUnavailable, UNREADABLE_PLAN_REASON } from './delegated-frozen-requirements.mjs';
@@ -58,12 +59,33 @@ export function delegatedInputs(payload) {
 }
 
 const MAX_SIDE_EFFECTS = 32;
-function checkFacts(db,requestId,claimId,candidate) {
+function checkFacts(db,requestId,claimId,candidate,binding={}) {
   // Latest exact candidate's host telemetry is not evidence of a frozen plan or its check verdict.
   const match = candidate && db.prepare(`SELECT id,delegated_finish_facts FROM check_jobs
     WHERE request_id=? AND claim_id=? AND diff_sha256=? AND delegated_finish_facts IS NOT NULL
     ORDER BY started_at DESC,id DESC LIMIT 1`).get(requestId,claimId,candidate.sha256);
   const facts = match ? JSON.parse(match.delegated_finish_facts) : null;
+  // workspace_check names one delivered check: a completed, exit-0 check phase
+  // on this claim and diff, bound to the pinned base and, when a plan was
+  // frozen, to that plan's check list and frozen definition digest. A newer
+  // run of another check (or a failed run) never lends its receipt to the result.
+  const frozenChecks=Array.isArray(binding.frozen?.plan?.checks)
+    ? new Set([...binding.frozen.plan.checks,...(binding.frozen.acceptance??[])]) : null;
+  const ownerRows=candidate&&binding.base?db.prepare(`SELECT r.id,r.check_id,r.evidence FROM check_runs r
+    JOIN check_jobs j ON j.id=r.id AND j.request_id=r.request_id AND j.claim_id=r.claim_id AND j.check_id=r.check_id
+    WHERE r.request_id=? AND r.claim_id=? AND r.diff_sha256=? AND j.diff_sha256=? AND r.phase='check'
+      AND j.status='completed' AND r.exit_code=0 AND r.timed_out=0
+      AND CASE WHEN json_valid(r.evidence) THEN json_type(r.evidence,'$.owner_check')='object' ELSE 0 END
+    ORDER BY j.started_at DESC,r.id DESC LIMIT 32`).all(requestId,claimId,candidate.sha256,candidate.sha256):[];
+  let ownerRun=null,ownerCheck=null;
+  for(const row of ownerRows) {
+    if(frozenChecks&&!frozenChecks.has(row.check_id)) continue;
+    const plan=binding.frozen?.checkDigests?.[row.check_id];
+    if(frozenChecks&&!digest(plan)) continue;
+    const projected=publicOwnerCheckReceipt(JSON.parse(row.evidence).owner_check,
+      {plan:frozenChecks?plan:undefined,base:binding.base});
+    if(projected) { ownerRun=row; ownerCheck=projected; break; }
+  }
   const prep = facts?.preparation, dep = facts?.environment;
   // Look at one extra launched row so the compact receipt can explicitly distinguish a truncated history.
   const launched = db.prepare(`SELECT j.id FROM check_jobs j
@@ -71,6 +93,7 @@ function checkFacts(db,requestId,claimId,candidate) {
     WHERE j.request_id=? AND (r.phase IN ('check','install') OR json_extract(j.delegated_finish_facts,'$.host_invoked')=1)
     ORDER BY j.started_at DESC,j.id DESC LIMIT ?`).all(requestId,MAX_SIDE_EFFECTS+1);
   return {
+    ...(ownerCheck?{workspace_check:{check_run_id:ownerRun.id,check_id:ownerRun.check_id,owner_check:ownerCheck}}:{}),
     environment:match&&digest(dep?.lock_sha256)?{check_run_id:match.id,lock_sha256:dep.lock_sha256}:'none',
     preparation:match&&['prepared','reused','failed'].includes(prep?.state)&&bytes(prep.duration_ms)
       ?{check_run_id:match.id,state:prep.state,duration_ms:prep.duration_ms}:'none',
@@ -85,15 +108,23 @@ export function recordDelegatedReceipts(db,{reportId,requestId,claimId,epoch,not
   const claim=db.prepare('SELECT claimed_at FROM claims WHERE request_id=? AND claim_id=? AND epoch=?')
     .get(requestId,claimId,epoch);
   const first=db.prepare('SELECT at FROM offer_start_evidence WHERE request_id=? AND epoch=?').get(requestId,epoch);
-  const check=checkFacts(db,requestId,claimId,candidate);
+  const frozenRow=db.prepare('SELECT fields FROM frozen_requirements WHERE request_id=?').get(requestId);
+  let frozenRecord=null;
+  try { frozenRecord=frozenRow?JSON.parse(frozenRow.fields):null; } catch { frozenRecord=null; }
+  // The pinned base the delivered candidate was built on; without exactly one
+  // valid pin there is no base to bind a workspace_check receipt to.
+  let pinnedBase=null;
+  try {
+    const inputs=(JSON.parse(assignment?.payload)?.inputs??[]).filter(input=>typeof input?.github_repo==='string');
+    if(inputs.length===1&&/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(inputs[0].base_sha??'')) pinnedBase=inputs[0].base_sha;
+  } catch { pinnedBase=null; }
+  const check=checkFacts(db,requestId,claimId,candidate,{base:pinnedBase,frozen:frozenRecord});
   // M-477: record the owner plan frozen at admission, or why it could not be frozen;
   // 'none' only when no frozen record exists for this request.
   // A database error propagates and fails the report transaction; only a record that is there but unreadable is typed, never 'none'.
   let plan='none';
-  const frozenRow=db.prepare('SELECT fields FROM frozen_requirements WHERE request_id=?').get(requestId);
   if(frozenRow) {
-    let frozen=null;
-    try { frozen=JSON.parse(frozenRow.fields); } catch { frozen=null; }
+    let frozen=frozenRecord;
     const sound=frozen!==null&&typeof frozen==='object'&&!Array.isArray(frozen);
     const unreadable={repo:sound&&typeof frozen.repo==='string'?frozen.repo:null,plan_unavailable:UNREADABLE_PLAN_REASON};
     if(!sound) plan=unreadable;
@@ -116,6 +147,7 @@ export function recordDelegatedReceipts(db,{reportId,requestId,claimId,epoch,not
     environment:check.environment,
     plan,
     preparation:check.preparation,
+    ...(check.workspace_check?{workspace_check:check.workspace_check}:{}),
     queue:{submitted_at:assignment?.created_at??null,claimed_at:claim?.claimed_at??null,
       first_action_at:first?.at??null,finished_at:at},
     side_effects:check.side_effects,

@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store.mjs';
 import { LINKED_REPLACEMENTS_PER_TERMINAL_JOB } from '../src/linked-replacement.mjs';
+import { retainLifecycle } from '../src/lifecycle.mjs';
 
 const assignment=id=>({schema_version:1,request_id:id,brief:'replacement fixture',inputs:[],expected_output:'one result',execution_scope:'read-only'});
 const meta=(revision,key)=>({objective_key:key,revision,task_kind:'fix',source:'agent'});
@@ -19,7 +20,8 @@ const pass=message=>console.log(`PASS ${message}`);
 
 assert.equal(LINKED_REPLACEMENTS_PER_TERMINAL_JOB,1);
 const root=fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP??os.tmpdir(),'lr-'));
-const s=new Store(path.join(root,'bridge.db'));
+let now=Date.parse('2026-12-18T22:00:00Z');
+const s=new Store(path.join(root,'bridge.db'),{now:()=>now});
 const rows=()=>JSON.stringify([s.db.prepare('SELECT count(*) n FROM assignments').get().n,s.db.prepare('SELECT * FROM job_revisions ORDER BY rowid').all().map(r=>({...r})),s.db.prepare('SELECT count(*) n FROM lifecycle_events').get().n]);
 const claim=id=>s.claim(id,'W1','local-principal',100);
 const end=(id,outcome='completed')=>s.finish(id,claim(id).claim_id,outcome,outcome==='blocked'?'reason: other, fixture blocked ending':'ended','no patch');
@@ -52,11 +54,15 @@ try {
   // ---- M-214: a T6 correction sent before the job ended does not use the one replacement.
   submit(s,'lr_g_prior_0001','og',{m:meta('r1','ctx:g')});
   assert.equal(submit(s,'lr_g_corr_0001','ng',{m:meta('r2','ctx:g'),revises:link('lr_g_prior_0001','og')}).status,'queued');
-  await new Promise(r=>setTimeout(r,5));
   end('lr_g_prior_0001','blocked');
+  const priorReport=s.get('lr_g_prior_0001').report;
+  assert.equal(s.db.prepare('SELECT at FROM job_revisions WHERE request_id=?').get('lr_g_corr_0001').at,priorReport.created_at,'preterminal correction and report share the same millisecond');
+  refused(()=>submit(s,'lr_g_wrong_0001','foreign',{m:meta('r3','ctx:g'),revises:link('lr_g_prior_0001','wrong-scope')}),/prior|owner|token/i,'a foreign capability cannot replace the prior');
   assert.equal(submit(s,'lr_g_repl_0001','ng',{m:meta('r3','ctx:g'),revises:link('lr_g_prior_0001','og')}).status,'queued','first post-terminal correction is the replacement');
   refused(()=>submit(s,'lr_g_repl_0002','ng',{m:meta('r4','ctx:g'),revises:link('lr_g_prior_0001','og')}),/replacement_already_linked: lr_g_prior_0001 already has the replacement lr_g_repl_0001/,'second post-terminal replacement');
-  pass('M-214: pre-terminal correction does not count; one post-terminal replacement only');
+  assert.equal(s.get('lr_g_prior_0001').report.receipt_id,priorReport.receipt_id);
+  assert.equal(s.get('lr_g_prior_0001').use_states.used.value,false,'replacement is not proof of result use');
+  pass('M-214: one post-terminal replacement, even when the earlier correction shared the same millisecond');
   s.cancel('lr_g_corr_0001','withdrawn'); s.cancel('lr_g_repl_0001','withdrawn');
 
   // ---- M-215: a completed (read-only, no patch) job is not terminal-no-patch, so the cap does not apply.
@@ -92,4 +98,17 @@ try {
   assert.equal(submit(s,'lr_f_repl_0001','nf',{m:meta('r2','ctx:f'),revises:link('lr_f_prior_0001','oe')}).status,'queued');
   refused(()=>submit(s,'lr_f_repl_0002','ng',{m:meta('r3','ctx:f'),revises:link('lr_f_prior_0001','oe')}),/replacement_already_linked/,'second replacement of a cancelled job');
   pass('a cancelled job gets one replacement');
+
+  // Same-time legacy records are conservative when their exact event ordering has been rolled up.
+  for(const id of ['lr_c_repl_0001','lr_c_repl_0002','lr_d_repl_0001','lr_e_follow_0002','lr_f_repl_0001'])
+    s.cancel(id,'withdrawn');
+  // The fair service order grants only the oldest queued job: clear the still-queued prior of the T6 scenario so the roll-up prior is next.
+  s.cancel('lr_c_prior_0001','withdrawn');
+  submit(s,'lr_roll_prior','or',{m:meta('r1','ctx:roll')});
+  submit(s,'lr_roll_correction','nr',{m:meta('r2','ctx:roll'),revises:link('lr_roll_prior','or')});
+  end('lr_roll_prior','blocked');
+  now+=2*86400000;
+  assert.ok(retainLifecycle(s,1).rolled_up>0);
+  refused(()=>submit(s,'lr_roll_replacement','rr',{m:meta('r3','ctx:roll'),revises:link('lr_roll_prior','or')}),/replacement_already_linked/,'missing exact order evidence remains conservative');
+  pass('without retained ordering evidence the guard still refuses another attempt');
 } finally { try { s.db.close(); } catch {} fs.rmSync(root,{recursive:true,force:true}); }

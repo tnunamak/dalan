@@ -21,6 +21,7 @@ done
 if ! $dry && { $custom_ref || [[ -n "$gate_tarball" ]]; }; then
   echo '--ref and --tarball require --dry-run' >&2; exit 2
 fi
+guard="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/check-release-keeps-main.mjs"
 pkg='@tnunamak/dalan'
 repo='https://github.com/tnunamak/dalan.git'
 mkdir -p "$HOME/.tmp"
@@ -37,6 +38,7 @@ else
   sha="$(git rev-parse "refs/tags/$ref^{commit}")"
   git merge-base --is-ancestor "$sha" origin/main
 fi
+node "$guard" origin/main "$sha"
 git checkout --quiet --detach "$sha"
 [[ -z "$(git status --porcelain)" ]] || { echo 'checkout is not clean' >&2; exit 1; }
 node --input-type=module -e 'import fs from "node:fs"; const p=JSON.parse(fs.readFileSync("package.json")); if(p.name!==process.argv[1]||p.version!==process.argv[2])process.exit(1)' "$pkg" "$version"

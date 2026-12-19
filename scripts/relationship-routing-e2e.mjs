@@ -41,12 +41,19 @@ try {
   const deniedClaim=await a.mcp('W1','claim',{request_id:mixed.assignment.request_id,claimant:'W1',acquisition_id:'ended-candidate'});
   assert.match(deniedClaim.error,/invalid policy relationship binding/);
   assert.equal(a.q('SELECT count(*) n FROM assignments WHERE request_id=?',mixed.assignment.request_id)[0].n,0);
-  // v3 W1.1 (line 191): a worker is granted its pull orders in FIFO order, so the older orders (before the relationship ended,
-  // and the pre-relationships one) are claimed before the live candidate.
-  const claim=await a.mcp('W1','claim',{request_id:initial.assignment.request_id,claimant:'W1',acquisition_id:'after-end'});assert(claim.value,JSON.stringify(claim));
-  assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',initial.assignment.request_id)[0].relationship_id,rel);
+  // A queued order bound to a relationship that has since ended can never be claimed (r091-v3-w6-revoked-worker): the ended
+  // requester's old work is not run. The order with no relationship binding and the live candidate are still granted in FIFO order.
+  const endedClaim=await a.mcp('W1','claim',{request_id:initial.assignment.request_id,claimant:'W1',acquisition_id:'after-end'});
+  assert.match(endedClaim.error,/assignment not found/,JSON.stringify(endedClaim));
+  assert.equal(a.q('SELECT count(*) n FROM assignments WHERE request_id=?',initial.assignment.request_id)[0].n,0,'the ended requester\'s order is never granted');
   const legacyClaim=await a.mcp('W1','claim',{request_id:legacy.assignment.request_id,claimant:'W1',acquisition_id:'legacy-after-end'});assert(legacyClaim.value,JSON.stringify(legacyClaim));
   assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',legacy.assignment.request_id)[0].relationship_id,null);
+  // The ended relationship only closes the order to the worker it bound; the same order is still open to the other worker, and
+  // fair claim order serves it before the younger candidate. The worker with the live relationship takes it first.
+  const initialOptions=JSON.parse(a.q('SELECT options FROM policy_work_orders WHERE request_id=?',initial.assignment.request_id)[0].options);
+  const olderClaim=await a.mcp('W2','claim',{request_id:initial.assignment.request_id,claimant:'W2',acquisition_id:'older-live'});
+  assert(olderClaim.value,JSON.stringify(olderClaim));
+  assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',initial.assignment.request_id)[0].relationship_id,initialOptions.relationships.beta);
   const liveClaim=await a.mcp('W2','claim',{request_id:mixed.assignment.request_id,claimant:'W2',acquisition_id:'live-candidate'});
   assert(liveClaim.value,JSON.stringify(liveClaim));
   assert.equal(a.q('SELECT relationship_id FROM assignments WHERE request_id=?',mixed.assignment.request_id)[0].relationship_id,mixedOptions.relationships.beta);
@@ -69,5 +76,5 @@ try {
   assert.notEqual(allPreview.value?.verdict,'admissible');
   assert.equal((await a.admin('POST','/submit',mixed)).value.duplicate,true);
   assert.deepEqual(JSON.parse(a.q('SELECT options FROM policy_work_orders WHERE request_id=?',mixed.assignment.request_id)[0].options),mixedOptions,'resubmit preserves captured options after both relationships end');
-  console.log('PASS routed work admission fenced and pre-end work acquired after end');
+  console.log('PASS routed work admission fenced; work bound to an ended relationship is never acquired while unbound and live work is');
 } finally {await a.close();}

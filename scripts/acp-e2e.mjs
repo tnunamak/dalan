@@ -112,10 +112,10 @@ try {
   const patch = 'diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n-old\n+new\n+more\n';
   const evRow = { request_id: 'dec_b1234567', assignment: { inputs }, report: { workspace_evidence: { base_sha: 'a'.repeat(40), checks: [{ check_id: 'default', status: 'completed', exit_code: 0, diff_sha256: 'f'.repeat(64) }], patch_artifact: { artifact_id: 'art_x1234567', size: Buffer.byteLength(patch), sha256: sha256(patch) } } } };
   const skippedRow={...evRow,report:{workspace_evidence:{checks:[],checks_skipped:[{reason:'no_changes',at:'earlier'},{reason:'execution_not_host',at:'later'}]}}};
-  assert.match(buildResultText(skippedRow,'DONE',null),/worker checks: none run \(check not run: execution_not_host\)/);
-  assert.match(buildResultText({...evRow,report:{workspace_evidence:{...evRow.report.workspace_evidence,checks_skipped:[{reason:'no_changes'}]}}},'DONE',null),/worker checks: default completed exit 0/);
+  assert.match(buildResultText(skippedRow,'DONE',null),/Workspace checks \(observations, not candidate verification\): none run \(check not run: execution_not_host\)/);
+  assert.match(buildResultText({...evRow,report:{workspace_evidence:{...evRow.report.workspace_evidence,checks_skipped:[{reason:'no_changes'}]}}},'DONE',null),/Workspace checks \(observations, not candidate verification\): default completed exit 0/);
   const ev = buildResultText(evRow, 'DONE', Buffer.from(patch));
-  assert.match(ev, /worker checks: default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/);
+  assert.match(ev, /Workspace checks \(observations, not candidate verification\): default completed exit 0 on diff ffffffffffff/); assert.match(ev, /  a\.py \+2 -1/);
   assert.ok(!ev.includes('```diff') && !ev.includes('+more'), 'sealed patch contents must not enter the transcript');
   assert.match(ev, /dalan artifact art_x1234567 --output/);
   assert.match(buildResultText(evRow, 'DONE', null), /patch: \d+ bytes, sha256 [a-f0-9]{64}, artifact art_x1234567\nFetch:/, 'an unreadable artifact still gives the fetch command');
@@ -158,7 +158,7 @@ try {
     assert.deepEqual(await runBuildProseCheck('example-connectors/example-repo', fixturePatch, { DALAN_ACP_PROSE_CHECK_OWNERS: 'example-connectors' }), { status: 'ERROR', detail: 'prose check command not configured' });
     const proseCheckEnv = { ...process.env, DALAN_ACP_PROSE_CHECK_OWNERS: 'example-connectors', DALAN_ACP_PROSE_CHECK: stub, CAPTURE: capture };
     const pass = await runBuildProseCheck('example-connectors/example-repo', fixturePatch, proseCheckEnv, { refusal: () => null });
-    assert.match(buildResultText(connectorRow, 'DONE', Buffer.from(fixturePatch), pass), /worker checks: default completed exit 0[\s\S]*prose check: PASS; no findings/);
+    assert.match(buildResultText(connectorRow, 'DONE', Buffer.from(fixturePatch), pass), /Workspace checks \(observations, not candidate verification\): default completed exit 0[\s\S]*prose check: PASS; no findings/);
     const checked = await readFile(capture, 'utf8');
     assert.match(checked, /README\.md: new prose[\s\S]*src\/client\.py: # explain the result/);
     assert.doesNotMatch(checked, /old prose|result = 3/);
@@ -682,9 +682,9 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await Promise.race([waitFor(() => status('dec_build_1') === 'queued', 'build submit'), bt.then(r => { if (r.error) throw new Error(JSON.stringify(r.error)); })]);
   const buildRow = JSON.parse(rows('dec_build_1')[0].payload);
   assert.equal(buildRow.execution_scope, 'implementation'); assert.ok(buildRow.brief.startsWith(buildBrief)); assert.deepEqual(buildRow.scope_paths, ['.']); assert.equal(buildRow.output_paths, undefined);
-  // M-509: the build carries the branch its editor session is on as its explicit target, frozen by the bridge at admission.
-  assert.deepEqual(buildRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase, base_ref: 'main' }]);
-  { const d = db(); try { assert.equal(JSON.parse(d.prepare("SELECT fields FROM frozen_publication WHERE request_id='dec_build_1'").get().fields).base_ref, 'main'); } finally { d.close(); } }
+  // ACP freezes the patch-only deliverable without targeting the session branch.
+  assert.deepEqual(buildRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase }]);
+  { const d = db(); try { assert.equal(JSON.parse(d.prepare("SELECT fields FROM frozen_publication WHERE request_id='dec_build_1'").get().fields).publication, 'patch_only'); } finally { d.close(); } }
   { const d = db(); try { assert.deepEqual({ ...d.prepare("SELECT task_kind,source FROM assignments WHERE request_id='dec_build_1'").get() }, { task_kind: 'build', source: 'agent' }); } finally { d.close(); } }
   await finish('dec_build_1', await claim('dec_build_1'), 'BUILD RESULT');
   assert.equal((await bt).result.stopReason, 'end_turn');
@@ -706,20 +706,19 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const roleRow = JSON.parse(rows('dec_build_role')[0].payload);
   assert.equal(roleRow.execution_scope, 'implementation');
   assert.ok(roleRow.brief.startsWith(`[dot-build]\n${roleBrief}`), roleRow.brief);
-  assert.deepEqual(roleRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase, base_ref: 'main' }]);
+  assert.deepEqual(roleRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase }]);
   await finish('dec_build_role', await claim('dec_build_role'), 'ROLE BUILD RESULT');
   assert.equal((await rt).result.stopReason, 'end_turn');
   assert.match(ig.rawText('agent_message_chunk'), /ROLE BUILD RESULT\n\n--- worker build evidence \(request dec_build_role\) ---/);
   console.log('PASS T3 role implementation submits a repository-backed build and returns build evidence');
 
-  // M-509: from a detached HEAD the session is on no branch, so the build names no target: the bridge refuses it at submit with the
-  // one-line fix, and no job is created. Nothing falls back to the repository's default branch.
-  git(work, 'checkout', '-q', '--detach');
-  const detachedBuild = await ig.prompt(bs, '[dot-decision:dec_build_detached]\n[dot-build] a.txt\nIn a.txt, change one to un.');
-  git(work, 'checkout', '-q', 'main');
-  assert.match(detachedBuild.error?.message ?? '', /ACP: use a named checkout branch or ask the owner for pr_base/, JSON.stringify(detachedBuild));
-  assert.equal(rows('dec_build_detached%').length, 0, 'a build with no target submits nothing');
-  console.log('PASS a build from a detached HEAD names no target and is refused at submit with the one-line fix');
+  // Explicit publication never admits a build or falls back to patch-only.
+  for (const mode of ['branch', 'draft']) {
+    const refusedBuild = await ig.prompt(bs, `[dot-decision:dec_build_publish_${mode}]\npublication: ${mode}\n[dot-build] a.txt\nIn a.txt, change one to un.`);
+    assert.equal(refusedBuild.error?.data?.code, 'publication_route_unqualified', JSON.stringify(refusedBuild));
+    assert.match(refusedBuild.error.message, /unavailable.*patch_only/);
+    assert.equal(rows(`dec_build_publish_${mode}%`).length, 0);
+  }
 
   // ---- 8b. cancellation during repository preparation completes before the fallback and submits no job
   const shim = join(workDirs, 'slowgit'); await mkdir(shim, { recursive: true });

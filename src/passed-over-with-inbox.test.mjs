@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
+import { w1Live } from './w1-chooser.mjs';
 import { parseWorkers } from './workers.mjs';
 
 // On a live bridge a requeued job sat first in the worker's list for 50 hours while the worker claimed newer jobs by
@@ -28,6 +29,9 @@ const poll=(store,ids)=>{
   store.recordListed(listed,store.laneState(subject,worker,8,8).free_lanes,worker,true);
   return listed;
 };
+// With W1 live a claim of later work by exact id is refused (allocation_order) while an older job of the same kind
+// waits, so it passes over nothing; the pass-over count below is the order-off behaviour it protects.
+const refusedOrder=(store,id)=>assert.throws(()=>store.claim(id,'dot',subject,8),e=>e.code==='allocation_order',`${id} waits for its turn`);
 const row=(store,id)=>store.db.prepare('SELECT status,passed_over,skipped_at FROM assignments WHERE request_id=?').get(id);
 
 test('exact-id claims of later work count against a requeued head even when the inbox fills the first page',t=>{
@@ -41,12 +45,24 @@ test('exact-id claims of later work count against a requeued head even when the 
   for(const id of later) { advance(MIN); submit(id); }
   assert.ok(held.claim_id);
   const ready=['xr-head',...later];
-  assert.equal(store.listPending(worker).filter(x=>x.kind==='assignment').length,0,'fixture: the plain first page is all inbox messages');
+  // rel91: the plain page now lists claimable jobs ahead of the inbox; the claim's pass-over count is still checked below.
+  assert.notEqual(store.listPending(worker)[0].kind,'message','the plain first page puts jobs ahead of the inbox');
   for(const id of later.slice(0,3)) {
     advance(MIN);
     const listed=poll(store,ready);
     assert.equal(listed[0].request_id,'xr-head','the poll shows the requeued head first');
-    store.claim(id,'dot',subject,8);
+    if(w1Live()) {
+      // M-492: the poll offers jobs in the order claims are granted, so no later job is listed ahead of the head, and
+      // the refused exact-id claim below skips a job the poll listed behind it.
+      const offered=listed.filter(entry=>entry.kind==='assignment'&&!entry.blocked).map(entry=>entry.request_id);
+      assert.deepEqual(offered,ready,`W1 offers the head first and the rest in claim order: ${JSON.stringify(offered)}`);
+      refusedOrder(store,id);
+    } else store.claim(id,'dot',subject,8);
+  }
+  if(w1Live()) {
+    assert.equal(row(store,'xr-head').passed_over,0,'W1 refuses the later claims, so nothing passes over the head');
+    assert.equal(row(store,'xr-head').skipped_at,null);
+    return;
   }
   const skipped=store.get('xr-head').skipped_by_worker;
   assert.equal(skipped?.passed_over,3,`three later claims pass over the head: ${JSON.stringify(row(store,'xr-head'))}`);
@@ -64,10 +80,61 @@ test('a claim far down a long queue still passes over everything ahead of it',t=
   for(const id of ids) { advance(MIN); submit(id); }
   const listed=poll(store,ids.slice(0,8));
   assert.equal(listed.length,50);
+  if(w1Live()) {
+    // M-492: the page lists jobs oldest first, so the refused job is not offered ahead of an older one.
+    const offered=listed.filter(entry=>entry.kind==='assignment'&&!entry.blocked).map(entry=>entry.request_id);
+    assert.deepEqual(offered,ids.slice(0,50),'the full page offers the first fifty queued jobs in W1 order');
+    assert.ok(!offered.includes(ids[53]),'the refused job is not offered');
+    refusedOrder(store,ids[53]);
+    assert.equal(row(store,ids[0]).passed_over,0,'W1 refuses the claim, so the oldest queued job is not passed over');
+    return;
+  }
   store.claim(ids[53],'dot',subject,8);
   assert.equal(row(store,ids[0]).passed_over,1,'the oldest queued job was passed over');
   assert.equal(row(store,ids[52]).passed_over,0,'only jobs the worker had seen listed count');
-  assert.equal(row(store,ids[8]).passed_over,0,'a job never shown to the worker is not counted');
+  // rel91: jobs now list ahead of the inbox, so the page showed queued-00 to queued-49 and the first unshown job is queued-50.
+  assert.equal(row(store,ids[8]).passed_over,1,'a job shown past the pickup ids is counted');
+  assert.equal(row(store,ids[50]).passed_over,0,'a job never shown to the worker is not counted');
+});
+
+test('live W1 distinguishes a finish-local exclusion, a refused pass-over, and an idle skip',t=>{
+  const previous=process.env.DALAN_W1_LIVE;
+  process.env.DALAN_W1_LIVE='1';
+  t.after(()=>{
+    if(previous===undefined) delete process.env.DALAN_W1_LIVE;
+    else process.env.DALAN_W1_LIVE=previous;
+  });
+  const {store,submit,advance,now}=fixture(t);
+  const head='live-head',later='live-later';
+  submit(head);
+  advance(MIN);
+  submit(later);
+  // rel91: the plain page lists claimable jobs ahead of the inbox, so the first page is no longer filled by messages.
+  assert.deepEqual(store.listPending(worker).filter(x=>x.kind==='assignment').map(x=>x.request_id),[head,later],
+    'the ordinary first page lists both queued jobs, oldest first, ahead of the 60 inbox messages');
+  assert.notEqual(store.listPending(worker)[0].kind,'message','the plain first page puts jobs ahead of the inbox');
+
+  const handoff=excluded=>store.nextQueued(1,null,worker,{applyHint:false,handoffExclusions:excluded})
+    .next_queued?.[0]?.request_id;
+  assert.equal(store.handoffLapsed(head,worker),false,'the excluded head has not lapsed');
+  assert.equal(handoff(new Set()),head);
+  assert.equal(handoff(new Set([head])),undefined,'excluding a non-lapsed head does not authorize jumping the queue');
+  assert.equal(handoff(new Set()),head,'a finish-local exclusion does not remove the head from queue order');
+
+  assert.equal(poll(store,[head,later])[0].request_id,head);
+  for(let n=0;n<3;n++) refusedOrder(store,later);
+  assert.deepEqual({...row(store,head)},{status:'queued',passed_over:0,skipped_at:null},
+    'three refused exact-ID claims do not count as successful pass-overs');
+
+  advance(10*MIN-1);
+  assert.equal(poll(store,[head,later])[0].request_id,head);
+  assert.equal(row(store,head).skipped_at,null,'the idle skip must not fire early');
+  advance(1);
+  assert.equal(poll(store,[head,later])[0].request_id,head);
+  const skippedAt=new Date(now()).toISOString();
+  assert.deepEqual({...row(store,head)},{status:'queued',passed_over:0,skipped_at:skippedAt},
+    'a real eligible poll now records a skip, without fabricating a successful pass-over');
+  assert.equal(store.get(head).skipped_by_worker?.at,skippedAt);
 });
 
 // The same crowding hid the queue from three more readers of the plain list: the admission reservation, the lane hints on

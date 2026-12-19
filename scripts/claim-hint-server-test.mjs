@@ -40,9 +40,9 @@ test_H0338();
   assert.ok(start>=0&&end>start);
   const capacity=(free,slots,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
-    slots,describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
+    slots,hintGeneration:()=>'fixture-generation',describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
     recordStarvation:step=>step(),workerStarvation:{observe(){},forget(){}},
-    store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),ready_queued:queued,available:free+reserved}),paused:()=>false,reservationWidth:()=>width},
+    store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),ready_queued:queued,available:free+reserved}),paused:()=>false,reservationWidth:()=>width,routeReservation:()=>({width,source:'record'}),routeReservationView:ticket=>ticket},
   });
   let width=8; // a qualified route; the unqualified width-1 advice is checked below
   assert.match(capacity(3,0),/declared zero free slots/);
@@ -60,10 +60,10 @@ test_H0338();
   const logged=[],starvationObserved=[];
   const reply=runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{assignments:visible},{worker:"dot",subject:"fixture"},"fixture-list",undefined,2)',{
-    describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
+    hintGeneration:()=>'fixture-generation',describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
     visible:waiting.map(request_id=>({request_id})),
     store:{batchClaimRoom:()=>({free_lanes:2,available:2,ready:waiting.map(request_id=>({request_id})),ready_queued:waiting.length,reservedId:null}),
-      claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false,reservationWidth:()=>8},
+      claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false,reservationWidth:()=>8,routeReservation:()=>({width:8,source:'record'}),routeReservationView:ticket=>ticket},
     logPendingReply:(_reply,_principal,callId,evidence)=>logged.push({callId,evidence}),
     recordStarvation:step=>step(),
     workerStarvation:{observe:(principal,slots)=>starvationObserved.push({principal,slots}),forget(){}},
@@ -266,12 +266,13 @@ try {
     assert.equal(widthReply.status,200,'the owner records a route width through the admin socket');
     assert.deepEqual([widthReply.body.width,widthReply.body.source,widthReply.body.generation],[4,'record',1]);
     const four=parse(await rpc('list_pending',{free_slots:4}));
-    assert.equal(four.recommended_claims,2,'broker admission still bounds worker demand');
+    assert.equal(four.recommended_claims,1,'the local unpaired caller cannot use the width record');
+    assert.equal(four.claim_offer.route_width.source,'unqualified_connection');
     assert.equal(four.claim_offer.declared_worker_free_slots,4);
     assert.equal(four.claim_offer.advised_worker_free_slots,null);
     assert.equal(four.claim_offer.effective_worker_slots,4);
     assert.ok(four.claim_offer.limiting_inputs.includes('claimable_lanes'));
-    assert.equal((await decision()).recommended_claims,2);
+    assert.equal((await decision()).recommended_claims,1);
     const operator=fs.readFileSync(path.join(home,'.config/dalan/operator.key'),'utf8').trim();
     assert.equal((await admin('/pause',{reason:'fixture'},{'x-operator-key':operator})).status,200);
     const paused=parse(await rpc('list_pending'));
@@ -294,14 +295,19 @@ try {
     assert.match(inconsistent.content[1].text,/The job is still queued/);
     const args={next:8,claimant:'batch-worker',acquisition_id:'fixture-batch',heartbeat_ms:10000,run_timeout_ms:40000};
     const batch=parse(await rpc('claim',args));
-    assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,2),'only two fresh unstarted grants despite three physical lanes');
+    assert.deepEqual(batch.claims.map(x=>x.assignment.request_id),readyIds.slice(0,1),'the unpaired poll receives one grant');
+    assert.equal(batch.acquisition_receipt.slots[1].reason,'reservation_width');
+    assert.equal(batch.acquisition_receipt.route_width.source,'unqualified_connection');
+    const second=parse(await rpc('claim',{...args,next:1,acquisition_id:'fixture-second-poll'}));
+    assert.deepEqual(second.claims.map(x=>x.request_id),readyIds.slice(1,2));
+    const grants=[...batch.claims,...second.claims];
     assert.equal(batch.acquisition_receipt.slots[2].status,'not_granted');
     assert.equal(parse(await rpc('get',{request_id:readyIds[2]})).status,'queued','the ungranted job remains queued');
-    assert.ok(batch.claims.every(grant=>grant.assignment.brief===undefined&&grant.owner_notes===undefined));
-    assert.ok(Buffer.byteLength(JSON.stringify(batch.claims))<1200,'two grants fit under 600 bytes each');
-    assert.equal(new Set(batch.claims.map(x=>x.claim_id)).size,2);
-    assert.equal(batch.free_lanes,1,'an unstarted limit is not a physical lane limit');
-    assert.ok(batch.claims.every(grant=>grant.heartbeat_interval_ms===10000&&grant.lease_ms===30000&&grant.run_deadline_at));
+    assert.ok(grants.every(grant=>grant.assignment.brief===undefined&&grant.owner_notes===undefined));
+    assert.ok(Buffer.byteLength(JSON.stringify(grants))<1200,'two grants fit under 600 bytes each');
+    assert.equal(new Set(grants.map(x=>x.claim_id)).size,2);
+    assert.equal(second.free_lanes,1,'an unstarted limit is not a physical lane limit');
+    assert.ok(grants.every(grant=>grant.heartbeat_interval_ms===10000&&grant.lease_ms===30000&&grant.run_deadline_at));
     const grant=batch.claims[0];
     const requestOnly=parse(await rpc('get',{request_id:grant.request_id}));
     assert.equal(requestOnly.claim_lease.mode,'request_only');
@@ -317,7 +323,7 @@ try {
     assert.match(changedTiming.content[0].text,/parameters changed/);
     assert.equal(changedTiming.structuredContent.claim_state,'unknown');
     assert.match(changedTiming.content[1].text,/Reconcile the original call/);
-    assertStartupLimited(batch,3);
+    assertStartupLimited(second,3);
     const again=parse(await rpc('claim',args));
     assert.deepEqual(again.claims.map(x=>x.claim_id),batch.claims.map(x=>x.claim_id));
     assert.equal(again.retry,true,'a retry is marked as one');

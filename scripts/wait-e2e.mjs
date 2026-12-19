@@ -65,9 +65,9 @@ try {
   function assertRaceDelivery(payloads,requestId,summary) {
     const matches=deliveries(payloads,requestId);
     assert.equal(matches.length,1,'expected exactly one fallback for the raced request');
-    assert.ok(matches[0].includes(summary),'fallback missing expected summary');
-    // The event carries the summary and a fetch hint, not the result body.
-    assert.ok(matches[0].includes('get '+requestId),'fallback missing fetch hint');
+    // The wake names the finished request and a reference to the authorized result; it carries neither the summary nor the body.
+    assert.ok(matches[0].includes('Result ready for request '+requestId+'.'),'fallback names the finished request');
+    assert.ok(!matches[0].includes(summary),'fallback carries a reference, not the summary');
   }
 
   async function waitAttached() { await waitFor(()=>new Promise((resolve,reject)=>{const req=http.get({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:'/status'},res=>{let out='';res.on('data',b=>out+=b);res.on('end',()=>resolve(JSON.parse(out).owner_waiter_count===1));});req.on('error',reject);}), 'owner waiter attachment'); }

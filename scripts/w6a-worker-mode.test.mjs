@@ -67,7 +67,7 @@ test('a worker mode is recorded with its evidence; manual and unknown are never 
   const accepted = await subscribe(bridge, lark.access, good.url);
   assert.ok(!accepted.error, JSON.stringify(accepted));
   mode = modeOf(bridge, 'lark');
-  assert.deepEqual([mode.declared_mode, mode.evidenced_mode, mode.unattended], [null, 'push', true]);
+  assert.deepEqual([mode.declared_mode, mode.evidenced_mode, mode.unattended], [null, 'push', false]);
   assert.match(mode.evidence, /answered its callback challenge at \d{4}-/);
   assert.ok(Date.parse(mode.since) <= Date.now());
   assert.deepEqual(listed(bridge, 'lark'), mode);
@@ -97,7 +97,7 @@ test('a worker mode is recorded with its evidence; manual and unknown are never 
   assert.equal(modeOf(bridge, 'tide').evidenced_mode, 'unknown', 'a burst inside one minute is not spaced');
   recordPulls(bridge, 'tide', [3, 6]);
   mode = modeOf(bridge, 'tide');
-  assert.deepEqual([mode.evidenced_mode, mode.unattended], ['poll', true]);
+  assert.deepEqual([mode.evidenced_mode, mode.unattended], ['poll', false]);
   assert.match(mode.evidence, /3 list_pending calls in distinct minutes/);
   recordPulls(bridge, 'pulse', [90, 93, 96]);
   mode = modeOf(bridge, 'pulse');

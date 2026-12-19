@@ -15,6 +15,9 @@ import {checkoutWorktreeWithoutFilters} from '../src/integrator.mjs';
 import {prepareT3Audit,initT3Audit,appendT3Audit} from '../src/t3-audit.mjs';
 import {publishAlert,checkAlerts} from '../src/alerts.mjs';
 import {portFromListeningBanner} from '../src/test-support/port.mjs';
+import {adminSocketPath} from '../src/admin-socket.mjs';
+import {fixtureConsumerPreload} from './test-runner-env.mjs';
+import {readLines} from '../src/request-log.mjs';
 
 
 // Known gap on this trunk: a single field such as 'end-to-end success. ... private certificate ...' is masked as armor
@@ -223,43 +226,95 @@ let port=null;
 });
 
 test('an HTTP tool crash returns the tool name and an error id; the detail goes to the request log',async() => {
-  const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp/redaction-crash-'));
-  let port=null;
-  fs.mkdirSync(path.join(dir,'.config/dot-bridge'),{recursive:true});
-  const child=spawn(process.execPath,['src/server.mjs'],{cwd:path.join(import.meta.dirname,'..'),stdio:['ignore','pipe','pipe'],
-    env:{...process.env,HOME:dir,DALAN_LEGACY_PROFILE:'1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',NODE_ENV:'test',DOT_BRIDGE_T3_DRY_RUN:'1'}});
-  let out='';child.stdout.on('data',c=>{out+=c;port=portFromListeningBanner(out);});child.stderr.on('data',()=>{});
-  // An unlabelled value no rule can recognise: only the crash rule keeps it from the client.
-  const stored='zQ8vT3pL6nR1xK4wJ7mB2cY5';
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-http-crash-'));
+  const root=path.join(import.meta.dirname,'..');
+  const requestId='req-crash-0001';
+  // Secret-shaped stored data, as a corrupt row would quote it: an unlabelled value no redaction rule can
+  // recognise (only the generic crash response keeps it from the client) plus a recognisable webhook secret
+  // (which must be masked even in the local request log).
+  const unlabelled='zQ8vT3pL6nR1xK4wJ7mB2cY5';
+  const stored=`${unlabelled} whsec_${OP24}`;
+  const config=path.join(dir,'.config/dot-bridge');
+  const data=path.join(dir,'.local/share/dot-bridge');
+  const socket=adminSocketPath(data);
+  let child,exit,port=null,out='',stderr='';
   try {
-    for(let i=0;i<200&&port===null;i++)await new Promise(r=>setTimeout(r,50));
-    assert(port!==null,'server did not start');
+    fs.mkdirSync(config,{recursive:true});
+    const inject=path.join(dir,'throw-fixture.mjs');
+    // Inject an exact synthetic exception instead of depending on the Node version's JSON.parse diagnostic.
+    fs.writeFileSync(inject,`
+      import {Store} from ${JSON.stringify(new URL('../src/store.mjs',import.meta.url).href)};
+      const crash=()=>{throw new SyntaxError(${JSON.stringify(stored)});};
+      const get=Store.prototype.get;
+      Store.prototype.listPending=crash;
+      Store.prototype.get=function(id,...args) {
+        if(id===${JSON.stringify(requestId)}) crash();
+        return get.call(this,id,...args);
+      };
+    `);
+    child=spawn(process.execPath,['--import',fixtureConsumerPreload(root),'--import',inject,'src/server.mjs'],{
+      cwd:root,stdio:['ignore','pipe','pipe'],
+      // Do not inherit host bridge settings, agents, log rotation, hooks, or credentials.
+      env:{PATH:path.dirname(process.execPath),HOME:dir,TMPDIR:dir,NODE_ENV:'test',DALAN_CONSUMER:'owner-digest',
+        DALAN_LEGACY_PROFILE:'1',DALAN_ALLOW_INSECURE_PUBLIC:'1',DALAN_BIND_HOST:'127.0.0.1',DALAN_PORT:'0',
+        DALAN_T3_DRY_RUN:'1',DALAN_LOOPBACK_PROBE_MS:'0',DALAN_TEST_UNIT_SUFFIX:process.env.DALAN_TEST_UNIT_SUFFIX,
+        DALAN_HOST_CHECK_UNIT_SUFFIX:process.env.DALAN_HOST_CHECK_UNIT_SUFFIX},
+    });
+    exit=new Promise(resolve=>child.once('close',resolve));
+    child.on('error',error=>{stderr+=error.message;});
+    child.stdout.on('data',c=>{out+=c;port=portFromListeningBanner(out);});
+    child.stderr.on('data',c=>{stderr+=c;});
+    for(let i=0;i<200&&port===null&&child.exitCode===null;i++)await new Promise(r=>setTimeout(r,50));
+    assert(port!==null,`fixture server did not start: ${stderr}`);
     const {Store}=await import('../src/store.mjs');
-    const store=new Store(path.join(dir,'.local/share/dot-bridge/bridge.db'));
-    store.submit({schema_version:1,request_id:'req-crash-0001',brief:'crash test',inputs:[],expected_output:'one result',execution_scope:'read-only'},'t','e','owner');
-    // A corrupt row makes JSON.parse throw a SyntaxError that quotes the stored text.
-    store.db.prepare('UPDATE assignments SET payload=? WHERE request_id=?').run(stored,'req-crash-0001');
-    store.db.close();
-    const secret=fs.readFileSync(path.join(dir,'.config/dot-bridge/env'),'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
+    const store=new Store(path.join(data,'bridge.db'));
+    try {
+      store.submit({schema_version:1,request_id:requestId,brief:'crash test',inputs:[],expected_output:'one result',
+        execution_scope:'read-only'},'t','e','owner');
+    } finally { store.db.close(); }
+    const secret=fs.readFileSync(path.join(config,'env'),'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
     const res=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},
+      signal:AbortSignal.timeout(5000),
       body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'list_pending',arguments:{}}})});
     const body=await res.json(),text=body.result?.content?.[0]?.text??'';
     assert.equal(body.result?.isError,true,JSON.stringify(body));
     const id=text.match(/^Error executing tool list_pending \(error id ([0-9a-f]{8})/)?.[1];
     assert(id,`crash text is not generic: ${text}`);
-    assert(!JSON.stringify(body).includes(stored),'crash text leaks stored data to the client');
+    assert(!JSON.stringify(body).includes(unlabelled),'crash text leaks unlabelled stored data to the client');
+    assert(!JSON.stringify(body).includes(OP24),'crash text leaks a secret-shaped stored value to the client');
     const logFile=path.join(dir,'.local/state/dot-bridge/requests.jsonl');
-    assert(fs.readFileSync(logFile,'utf8').includes(id),'the error id is not in the request log');
-    // The admin socket reaches the same corrupt row; its error response passes the same boundary.
+    const entryFor=async id=>{
+      // Read the active log and its retained generations, bounded even if the event was never written.
+      for(let i=0;i<20;i++) {
+        for(const line of readLines(logFile,{missingOk:true})) {
+          const row=JSON.parse(line);
+          if(row.kind==='request_error'&&row.error_id===id)return row;
+        }
+        await new Promise(r=>setTimeout(r,25));
+      }
+    };
+    const logged=await entryFor(id);
+    assert(logged,'the error id is not in the request log');
+    assert.equal(logged.what,'tool list_pending');
+    assert(!JSON.stringify(logged).includes(OP24),'request log leaks a secret-shaped stored value');
+    assert.equal(logged.detail.split('\n')[0],`SyntaxError: ${unlabelled} [redacted secret]`,
+      'the correlated log entry keeps the diagnostic but masks the recognisable secret');
+
     const admin=await new Promise((resolve,reject)=>{
-      const req=http.request({socketPath:path.join(dir,'.local/share/dot-bridge/admin.sock'),path:'/get?id=req-crash-0001',method:'GET',headers:{'x-owner-capability':'owner'}},res=>{
+      const req=http.request({socketPath:socket,path:`/get?id=${requestId}`,method:'GET',
+        headers:{'x-owner-capability':'owner'},signal:AbortSignal.timeout(5000)},res=>{
         let data='';res.on('data',c=>{data+=c;});res.on('end',()=>resolve(data));});
       req.on('error',reject);req.end();
     });
-    assert(!admin.includes(stored.slice(0,10)),`admin error leaks stored data: ${admin}`);
-    assert.match(admin,/error id [0-9a-f]{8}/,`admin crash is not generic: ${admin}`);
+    assert(!admin.includes(unlabelled),`admin error leaks unlabelled stored data: ${admin}`);
+    assert(!admin.includes(OP24),`admin error leaks a secret-shaped stored value: ${admin}`);
+    const adminId=admin.match(/error id ([0-9a-f]{8})/)?.[1];
+    assert(adminId,`admin crash is not generic: ${admin}`);
+    const adminLogged=await entryFor(adminId);
+    assert(!JSON.stringify(adminLogged).includes(OP24),'admin request log leaks a secret-shaped stored value');
+    assert.equal(adminLogged?.detail.split('\n')[0],`SyntaxError: ${unlabelled} [redacted secret]`);
   } finally {
-    child.kill('SIGTERM');await new Promise(r=>child.once('exit',r));
+    if(child) { child.kill('SIGTERM');await exit; }
     fs.rmSync(dir,{recursive:true,force:true});
   }
 });

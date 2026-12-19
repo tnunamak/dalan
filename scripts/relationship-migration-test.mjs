@@ -24,6 +24,9 @@ try {
 
   // Schema 69 includes C3 grant scopes. C2 only adds this nullable assignment reference
   // and the relationships table, so removing those two additions reconstructs its predecessor.
+  // The bridge that wrote the predecessor kept its clock anchor; a reopened database with open work and no anchor is held, which
+  // would be a clock write by the open, not by the migration.
+  store.settlement.drain();
   store.db.exec('ALTER TABLE assignments DROP COLUMN relationship_id; DROP TABLE relationships; PRAGMA user_version=69;');
   const predecessor=snapshot(store.db);
   const assignmentColumns=store.db.prepare("PRAGMA table_info('assignments')").all();
@@ -35,7 +38,7 @@ try {
 
   store=new Store(file);
   const upgraded=snapshot(store.db);
-  assert.equal(upgraded.version,89,'schema 69 must advance to 89 in one open');
+  assert.equal(upgraded.version,90,'schema 69 must advance to 90 in one open');
   assert.deepEqual(upgraded.tables.relationships,[],'new relationships table must be empty');
   assert.ok(upgraded.schema.find(row=>row.type==='table'&&row.name==='relationships'));
   assert.ok(store.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='relationship_id'").get());
@@ -58,6 +61,6 @@ try {
 
   store.db.close();store=null;
   store=new Store(file);
-  assert.deepEqual(snapshot(store.db),upgraded,'reopening schema 89 must change nothing');
-  console.log('MIGRATION: 69 -> 89; 1 C3-scoped grant preserved; reopen 89 unchanged');
+  assert.deepEqual(snapshot(store.db),upgraded,'reopening schema 90 must change nothing');
+  console.log('MIGRATION: 69 -> 90; 1 C3-scoped grant preserved; reopen 90 unchanged');
 } finally {store?.db.close();fs.rmSync(home,{recursive:true,force:true});}

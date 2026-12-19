@@ -13,7 +13,7 @@ import { updateWindowOpen } from '../src/service-update-gate.mjs';
 import { readServiceReadiness, formatServiceReadiness } from '../src/service-readiness.mjs';
 import { serviceRestartCommand } from '../src/service.mjs';
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-update-test-'));
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-update-test-')));
 const release = { name: '@tnunamak/dalan', version: '0.7.0', dist: { integrity: 'sha512-test' } };
 function fixture(overrides = {}) {
   const home = path.join(tmp, Math.random().toString(16).slice(2));
@@ -38,6 +38,64 @@ function fixture(overrides = {}) {
   };
   return { home, events, seams, repo };
 }
+test('legacy issuer omission uses the stable configured generation without accepting a changed candidate', async () => {
+  for (const nextIssuer of ['fixture-issuer', 'different-issuer', undefined]) {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.home, '.config/dot-bridge/as-jwks.json'),
+      JSON.stringify({ signing_kid: 'fixture-issuer' }), { mode: 0o600 });
+    const probe = f.seams.probeService;
+    f.seams.probeService = async home => {
+      const value = await probe(home);
+      return value.version === '0.7.0' ? { ...value, issuer_generation: nextIssuer } : value;
+    };
+    f.seams.rehearseMigration = async () => undefined;
+    if (nextIssuer === 'fixture-issuer') {
+      assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'updated');
+      assert.ok(f.events.includes('stop'));
+    } else {
+      await assert.rejects(updateService({ home: f.home }, f.seams), /issuer key generation/);
+      assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
+    }
+  }
+});
+
+test('legacy issuer omissions do not excuse an observed mismatch or unverified persisted config', async () => {
+  for (const reported of ['different-issuer', undefined]) {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.home, '.config/dot-bridge/as-jwks.json'),
+      JSON.stringify(reported ? { signing_kid: 'fixture-issuer' } : {}), { mode: 0o600 });
+    const probe = f.seams.probeService;
+    f.seams.probeService = async home => ({ ...await probe(home), issuer_generation: reported });
+    f.seams.rehearseMigration = async () => undefined;
+    await assert.rejects(updateService({ home: f.home }, f.seams), { code: 'update_incompatible', reason: 'issuer' });
+    assert.deepEqual(f.events, ['install']);
+  }
+});
+
+test('legacy issuer omission does not permit changed config during rehearsal', async () => {
+  const f = fixture();
+  const issuerFile = path.join(f.home, '.config/dot-bridge/as-jwks.json');
+  fs.writeFileSync(issuerFile, JSON.stringify({ signing_kid: 'fixture-issuer' }), { mode: 0o600 });
+  f.seams.rehearseMigration = async () => {
+    fs.writeFileSync(issuerFile, JSON.stringify({ signing_kid: 'different-issuer' }));
+    return undefined;
+  };
+  await assert.rejects(updateService({ home: f.home }, f.seams), { code: 'update_incompatible', reason: 'config' });
+  assert.deepEqual(f.events, ['install']);
+});
+
+test('update result retains the owner wake step and reports a staging failure', async () => {
+  const handoff = { status: 'allowlist_update_required', sudo_command: 'fixture owner step' };
+  const first = fixture({ wakeShimPreflight: () => handoff });
+  const result = await updateService({home:first.home},first.seams);
+  assert.equal(result.outcome,'updated');
+  assert.deepEqual(result.wake_shim_preflight,handoff);
+  const second = fixture({ wakeShimPreflight: () => { throw new Error('fixture staging error'); } });
+  const failed = await updateService({home:second.home},second.seams);
+  assert.equal(failed.outcome,'updated');
+  assert.equal(failed.wake_shim_preflight?.status,'staging_failed');
+});
+
 test('the updater seals a modern bridge before stopping it and copying state', async () => {
   const f=fixture();
   const probe=f.seams.probeService;
@@ -68,7 +126,8 @@ function interruptedSwitch(f, { config = 'present', receiptCommitted = false } =
   const receiptFile = path.join(f.home, '.config', 'dot-bridge', 'service-install.json');
   const oldReceipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   const txDir = path.join(f.home, 'update-backup'), snapshot = path.join(txDir, 'snapshot');
-  fs.mkdirSync(snapshot, { recursive: true }); fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
+  // The updater makes this folder private, and automatic recovery refuses a backup folder that is not.
+  fs.mkdirSync(snapshot, { recursive: true, mode: 0o700 }); fs.chmodSync(txDir, 0o700); fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
   fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': false })));
   if (receiptCommitted) fs.writeFileSync(receiptFile, JSON.stringify({ ...oldReceipt, repo: candidate, version: '0.7.0' }), { mode: 0o600 });
   if (config === 'missing') fs.rmSync(path.join(f.home, '.config'), { recursive: true, force: true });
@@ -141,20 +200,22 @@ function testReplaceTree() {
   const rename=fs.renameSync;
   const failure=new Error('synthetic restore activation failure');
   fs.renameSync=(from,to)=>{if(from===staging&&to===dst) throw failure; return rename(from,to);};
-  try { assert.throws(()=>replaceTree(src,dst),error=>error===failure); }
+  try { assert.throws(()=>replaceTree(src,dst),{code:'restore_recovery_required'}); }
   finally { fs.renameSync=rename; }
-  assert.equal(fs.readFileSync(path.join(dst,'a.txt'),'utf8'),'old');
-  assert.equal(fs.existsSync(staging),false);
-  assert.equal(fs.readdirSync(home).some(name=>name.startsWith('destination.previous-')),false);
-  replaceTree(src, dst);
-  assert.deepEqual(fs.readdirSync(dst).sort(), ['a.txt', 'b.txt']);
-  assert.equal(fs.readFileSync(path.join(dst, 'a.txt'), 'utf8'), 'new');
-  assert.equal(fs.readFileSync(path.join(dst, 'b.txt'), 'utf8'), 'second');
-  assert.equal(fs.existsSync(staging), false);
+  assert.equal(fs.existsSync(dst),false);
+  assert.equal(fs.readFileSync(path.join(staging,'a.txt'),'utf8'),'new');
+  const aside=fs.readdirSync(home).find(name=>name.startsWith('destination.previous-'));
+  assert.equal(fs.readFileSync(path.join(home,aside,'a.txt'),'utf8'),'old');
+  assert.throws(()=>replaceTree(src,dst),{code:'restore_recovery_required'});
+  const clean=path.join(home,'clean-destination');
+  replaceTree(src, clean);
+  assert.deepEqual(fs.readdirSync(clean).sort(), ['a.txt', 'b.txt']);
+  assert.equal(fs.readFileSync(path.join(clean, 'a.txt'), 'utf8'), 'new');
+  assert.equal(fs.existsSync(clean+'.restore-'+process.pid), false);
   assert.equal(fs.readFileSync(path.join(src, 'a.txt'), 'utf8'), 'new');
-  replaceTree(path.join(home, 'absent'), dst, { copy: () => assert.fail('missing source must not copy') });
-  assert.equal(fs.existsSync(dst), false);
-  assert.equal(fs.existsSync(staging), false);
+  replaceTree(path.join(home, 'absent'), clean, { copy: () => assert.fail('missing source must not copy') });
+  assert.equal(fs.existsSync(clean), false);
+
 }
 
 try {
@@ -200,9 +261,19 @@ try {
     assert.deepEqual(f.events, []);
   }
   {
-    const f = fixture({ latestRelease: async () => ({ ...release, version: '0.6.0' }) });
+    const f = fixture({ latestRelease: async () => ({ ...release, version: '0.6.0' }),
+      probeService: async () => assert.fail('an up-to-date check need not contact the service'),
+      probeCandidate: async () => assert.fail('an up-to-date check has no candidate'),
+      sealServiceRestart: async () => assert.fail('an up-to-date check must not request a drain'),
+    });
+    const receipt = path.join(f.home, '.config', 'dot-bridge', 'service-install.json');
+    const before = fs.readFileSync(receipt,'utf8');
     const r = await updateService({ home: f.home }, f.seams);
     assert.equal(r.outcome, 'up_to_date'); assert.deepEqual(f.events, []);
+    assert.equal(serviceStatus({home:f.home}).auto_update,true);
+    assert.equal(fs.readFileSync(receipt,'utf8'),before,'a scheduled no-op does not change enrollment');
+    assert.equal(fs.realpathSync(path.join(f.home,'current')),f.repo);
+    assert.equal(fs.existsSync(path.join(f.home,'update-transaction.json')),false);
   }
   {
     let guardAtRestart = false;
@@ -292,8 +363,8 @@ try {
   {
     const f = fixture(); await updateService({ home: f.home }, f.seams);
     const unit = fs.readFileSync(path.join(f.home, 'units', 'dalan-unit.service'), 'utf8');
-    const pre = unit.split('\n').filter(l => l.startsWith('ExecStartPre='));
-    assert.deepEqual(pre, [`ExecStartPre=${process.execPath} ${path.join(f.home, 'current')}/bin/dalan.mjs service recover --home ${f.home} --quiet`]);
+    const pre = unit.split('\n').filter(l => l.startsWith('ExecCondition='));
+    assert.deepEqual(pre, [`ExecCondition=${process.execPath} ${path.join(f.home, 'current')}/bin/dalan.mjs service recover --home ${f.home} --quiet`]);
   }
   for (const configState of ['missing', 'partial']) {
     const f = fixture();
@@ -805,6 +876,8 @@ test('service status and readiness report a pending update and kept copies with 
   assert.match(status.pending_update.remedy,/running/);
   const kept=path.join(f.home,'update-backup.kept-20261214T213045-4242');
   fs.mkdirSync(path.join(kept,'update-backup','snapshot'),{recursive:true});
+  // A kept copy now carries the closed update's own marker, and its custody is only confirmed with it.
+  fs.writeFileSync(path.join(kept,'update-transaction.json'),JSON.stringify({phase:'switched'}),{mode:0o600});
   status=serviceStatus({home:f.home});
   assert.deepEqual(status.kept_updates.map(entry=>entry.path),[kept]);
   assert.match(status.kept_updates[0].remedy,/dalan service update[\s\S]*--archive/);
@@ -826,18 +899,18 @@ test('a receipt that records its home through a link is read as that home', () =
   assert.notEqual(readServiceReadiness(home).reason,'installer-record-unusable');
   assert.equal(serviceRestartCommand(home,{platform:'linux'}),'systemctl --user restart dalan-unit.service');
 });
-test('an update 0.9.89 left half done is recovered by this release (its snapshot marker has no version or entries)', () => {
+test('an unsealed 0.9.89 snapshot is preserved for explicit owner recovery', () => {
   const legacy = f => fs.writeFileSync(path.join(f.home, 'update-backup', 'snapshot', '.snapshot-complete.json'), JSON.stringify({ complete: true, roots: { '.config': true, '.local': false } }));
-  const f = fixture(); interruptedSwitch(f); legacy(f);
+  const f = fixture(); const {candidate} = interruptedSwitch(f); legacy(f);
   fs.writeFileSync(path.join(f.home, '.config', 'dot-bridge', 'junk'), 'candidate state');
-  assert.deepEqual(recoverService({ home: f.home }), { outcome: 'recovered' });
-  assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo));
-  assert.equal(fs.existsSync(path.join(f.home, '.config', 'dot-bridge', 'junk')), false);
-  assert.equal(fs.existsSync(path.join(f.home, 'update-transaction.json')), false);
-  // A legacy marker whose roots disagree with the copy is still refused, and a current-format marker still needs its entries.
+  assert.throws(() => recoverService({ home: f.home }), /snapshot integrity is unverified/);
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(candidate));
+  assert.equal(fs.existsSync(path.join(f.home, '.config', 'dot-bridge', 'junk')), true);
+  assert.equal(fs.existsSync(path.join(f.home, 'update-transaction.json')), true);
+  // A legacy marker whose roots disagree with the copy is also refused, and a current-format marker still needs its entries.
   const bad = fixture(); interruptedSwitch(bad);
   fs.writeFileSync(path.join(bad.home, 'update-backup', 'snapshot', '.snapshot-complete.json'), JSON.stringify({ complete: true, roots: { '.config': true, '.local': true } }));
-  assert.throws(() => recoverService({ home: bad.home }), /incomplete for \.local/);
+  assert.throws(() => recoverService({ home: bad.home }), /snapshot integrity is unverified/);
   const half = fixture(); interruptedSwitch(half);
   fs.writeFileSync(path.join(half.home, 'update-backup', 'snapshot', '.snapshot-complete.json'), JSON.stringify({ complete: true, version: 1, roots: { '.config': true, '.local': false } }));
   assert.throws(() => recoverService({ home: half.home }), /integrity manifest/);
@@ -911,4 +984,32 @@ test('a refusal first seen by restoreFiles closes as forward repair, not rollbac
   const status = serviceStatus({ home: f.home });
   assert.equal(status.last_result.outcome, 'rollback_unverified');
   assert.equal(status.last_result.kept, error.kept);
+});
+
+test('update reports an enrolled requester marketplace skipped after the owner edits its registration', async () => {
+  const f=fixture();
+  const old=path.join(f.home,'requester-integrations-0.6.0','codex');
+  const write=(file,body)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,body,{mode:0o600});};
+  write(path.join(old,'.agents/plugins/marketplace.json'),JSON.stringify({name:'dalan-local',plugins:[{name:'dalan',source:{source:'local',path:'./dalan'}}]}));
+  write(path.join(old,'dalan/.codex-plugin/plugin.json'),JSON.stringify({name:'dalan',version:'0.6.0'}));
+  const config=path.join(f.home,'.codex/config.toml');
+  const registration=`[marketplaces.dalan-local]\nsource_type = "local"\nsource = ${JSON.stringify(old)}\n`;
+  write(config,registration);
+  const edited=registration.replace(old,old+'-owner-edit');
+  const {installRelease,controlService}=f.seams;
+  f.seams.installRelease=async (...args)=>{
+    const repo=await installRelease(...args);
+    write(path.join(repo,'integrations/harnesses/codex/generate.mjs'),
+      'export const codexFiles=()=>({".codex-plugin/plugin.json":JSON.stringify({name:"dalan"})});');
+    return repo;
+  };
+  f.seams.controlService=async (...args)=>{
+    if(args[1]==='stop') write(config,edited);
+    await controlService(...args);
+  };
+  const r=await updateService({home:f.home},f.seams);
+  assert.equal(r.outcome,'updated');
+  assert.match(r.cleanup_warning,/requester integration refresh skipped: codex\/dalan-local \(registration_changed\)/);
+  assert.equal(serviceStatus({home:f.home}).last_result.cleanup_warning,r.cleanup_warning);
+  assert.equal(fs.readFileSync(config,'utf8'),edited);
 });

@@ -6,6 +6,32 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {defaultPath,rootWarnings} from '../src/paths.mjs';
 import {workspaceCheck} from '../src/projects.mjs';
+import {defaultWitnessRoot,homeIdOf,witnessRootFor} from '../src/restore-witness.mjs';
+
+test('read-only witness roots follow each database ID after partial adoption',()=>{
+ const parent=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-witness-roots-'));
+ const previous=process.env.DALAN_WITNESS_DIR;
+ process.env.DALAN_WITNESS_DIR='';
+ try {
+  const home=path.join(parent,'bridge'),old=path.join(home,'.local/share/dalan-witness'),current=path.join(parent,'dalan-witness');
+  const data=path.join(home,'.local/share/dalan');
+  fs.mkdirSync(data,{recursive:true});
+  const adopted=path.join(data,'adopted.db'),legacy=path.join(data,'legacy.db'),untracked=path.join(data,'untracked.db');
+  const adoptedID=homeIdOf(adopted),legacyID=homeIdOf(legacy);
+  fs.mkdirSync(path.join(current,adoptedID),{recursive:true});
+  fs.mkdirSync(path.join(old,legacyID),{recursive:true});
+  assert.equal(defaultWitnessRoot(adopted),current);
+  assert.equal(witnessRootFor(home,{dbFile:adopted}),current);
+  assert.equal(defaultWitnessRoot(legacy),old);
+  assert.equal(defaultWitnessRoot(untracked),current);
+  assert.deepEqual(fs.readdirSync(current),[adoptedID]);
+  assert.deepEqual(fs.readdirSync(old),[legacyID]);
+ } finally {
+  if(previous===undefined) delete process.env.DALAN_WITNESS_DIR;
+  else process.env.DALAN_WITNESS_DIR=previous;
+  fs.rmSync(parent,{recursive:true,force:true});
+ }
+});
 const incompleteAdvice={reason:'incomplete_alternate_root',
  next_step:'Keep using the selected root. If you meant to migrate, verify a complete backup before moving anything.'};
 

@@ -2,6 +2,49 @@
 
 This file lists user-visible changes, newest first. Check the section for your target release before you upgrade.
 
+## 0.9.91
+
+Dalan does more to keep your work and backups safe when a disk fills, an update is interrupted, or a worker stops answering. An update that cannot safely roll back keeps its saved copy and tells you why. Workers are offered jobs they can actually take, and you can tell whether a result is still being checked, waiting in your inbox, or sent to its destination. On a Mac, you can download job archives again.
+
+### Before you update
+
+- **Make room and back up on 0.9.90.** Measure the whole service home, not just the database. Leave space for the rollback copy, the backups from both versions, and temporary copies and growth. Then run `dalan backup` while 0.9.90 is still running.
+- **Wait for a verified recovery point.** On a managed install, 0.9.91 verifies a backup it can restore in place. Until one qualifies, existing work can continue but new jobs wait with `recovery_point_unverified`. If it stays held, free room and run `dalan backup` for that home. Older backups can still be read with `dalan restore FILE --archive OUT`; they are not in-place restore points for this version.
+- **Confirm the managed install’s owner.** Before restarting, run `dalan service install` with the same options you used before. Confirm that the owner pin is recorded for this home; do not edit it or copy it from another home. If the owner cannot be confirmed, Dalan refuses to serve rather than assigning the home to a different owner.
+- **Check the two settings files.** The migration fills in a missing publisher namespace and missing worker start windows. It leaves existing values and claim caps, including zero, alone. An unknown key or an unsafe file refuses as `config_migration_refused`; fix only what it names. The old updater does not run this migration for the switch, so inspect the files after first start as the upgrade notes describe.
+- **Regrant only the T3 access you need.** Broad built-in write and send grants are removed on startup. Check `dalan grants --json`. To grant sending again, use an exact scope and expiry: `dalan tool grant t3_thread_send WORKER --for DURATION --scope-file PATH`. Read access is not send permission.
+- **Refresh the wake runner if you use it.** Update the root-owned runner and allowlist using your original privileged install procedure; the 0.9.90 updater will not do this for you. Pair the refreshed installation again, then record the `host_receipt`, `installation`, and `quiet_hours` checks for this release. Check pairing and wake status before relying on unattended wakes.
+- **Expect schema 90.** The database moves to schema 90 on first start. Dalan saves a pre-upgrade copy; do not open the upgraded database with an older binary or assume it can be put back in place.
+- **Refresh requester tools after the switch.** Check installed and marketplace versions with `dalan status`. The old updater cannot refresh them on this switch. Update an old installed plugin in its host, open a new session, and refresh each hosted connection separately.
+
+[Read the full 0.9.91 upgrade notes](docs/releases/0.9.91-upgrade-notes.md).
+
+### Backups, restore, and updates
+
+- **Backup writes.** A backup is not counted as saved if a full disk cuts the write short. Dalan confirms the complete copy before recording it or retiring older backups. If writing and closing both fail, it reports the write error that stopped the backup.
+- **Rotation.** A plain `dalan backup` keeps the two newest verified managed backups by default. Use `--keep N` to change that count or `--out NEW_FILE --json` for a separate archive. A failed or incomplete update does not rotate away older good copies.
+- **Grants during rollback.** A failed update refuses to roll back if doing so would undo a grant or revocation made while it ran. It keeps the saved copy and says whether the newer release answers, rather than claiming the old release safely took over.
+- **Interrupted updates.** Dalan confirms retained data is on disk before clearing the update record. An interrupted restore no longer lets Dalan start with an empty database. If pre-start recovery cannot finish an interrupted update, the bridge stays held instead of restarting in a loop; follow the recovery steps in the upgrade notes.
+- **Restore refusals.** An in-place restore stops when the owner’s saved configuration cannot be verified, when another program may be writing, or when Dalan cannot read the backup’s safety records. A refused restore does not turn the old copy into current data.
+- **Mac archives.** Job archive downloads work again on supported Macs. Unsupported systems still report why a safe read cannot be made.
+
+### Work, inbox, and delivery
+
+- **Offers agree with claims.** Workers see ready jobs they can claim, in the same order as the claim rules. A stalled recipient or a result held for its owner does not stop later eligible work. Chat workers can wait briefly for work without slowing other requests or treating a dropped wait as activity.
+- **Stalls and handbacks.** Status names a stalled worker and when it stalled. Repeated alerts are grouped. A released lane is counted separately from a handback with useful work, and the next authorized worker can see the last safe progress note.
+- **Checks and results.** A job shows “checking” while its owner check runs. An overdue owner check ends as not run instead of leaving the result held forever. A requester can see that a result is checking without receiving its contents early.
+- **Inbox and notices.** A new requester session sees notices for its own work. Checking status is not the same as reading the result. A stopped parent keeps the original result in the inbox; an uncertain send is not repeated just because the response looked like a login error.
+- **Wake evidence.** Status separates an accepted callback from evidence that a worker actually started. A wake requires proof for its current route; a route that is no longer verified leaves work in the inbox rather than looking ready.
+- **Retries.** An uncertain submission or lost reply over a plain MCP connection can be checked against the original receipt. A disconnect does not cancel committed work or give permission to send it again. Agent sessions in T3 Code keep the 0.9.90 connection program in this release and get the same recovery in 0.9.92.
+- **Deleting finished work.** If cleanup is interrupted after a finished job is deleted, the next start can finish removing the recorded work directory. It does not remove a path that now holds something else.
+- **Clocks and status.** Untrusted time holds new grants instead of ending work early. On a Mac, a normal service restart no longer makes the owner confirm the clock. The owner status page counts open lanes without reading a worker’s entire claim history.
+
+### Tools and publishing
+
+- **Saved tools.** You can limit a saved tool by worker, repository, and time. If you replace or revoke it, a job holding the older copy can be refused instead of keeping the old grant. Review saved tools with `dalan tool saved --json`.
+- **Patches and publication.** An editor build with no publication choice can return a sealed patch without calling the publisher. An explicit branch or draft request is not silently converted to patch-only; if the route cannot support it, Dalan tells you before accepting the work. An already-confirmed publication can be read back without publishing again.
+- **Optional requester settings.** If you use agent-to-agent intake, expired approval stops new submits and cancels but keeps exact recovery of older receipts available. Optional account rules also hold a wake when Dalan cannot verify its destination account. Ordinary workers do not need those settings to update.
+
 ## 0.9.90
 
 Results reach the right place, and work left half done ends in a clear state. A worker that claims jobs it never works can be made to give them back, publishing needs only a narrowly scoped publisher login, and a restore, update or upgrade that goes wrong says what happened and what is safe. This release moves the database to a new schema, checks `publisher.json` strictly and needs the wake records made again, so read the first four bullets before you update.

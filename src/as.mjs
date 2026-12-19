@@ -17,6 +17,13 @@ import { refusalText } from './requester-advice.mjs';
 // oidc-provider library. This file holds only configuration, the owner-approval policy around it, and the lookup that turns a
 // bearer token into an approved connection. It implements no OAuth protocol cryptography.
 export const SCOPES = ADVERTISED_SCOPES;
+// The offline requester check uses the same exact issuer as the server;
+// it is the installed resource's path, not merely the public origin.
+export function builtinIssuer(publicUrl,resourceUrl) {
+  const resource=new URL(resourceUrl);
+  if(!/^\/[^/]+\/mcp$/.test(resource.pathname)||resource.search||resource.hash)throw new Error('as: resource needs a secret path prefix and /mcp');
+  return new URL(publicUrl).origin+resource.pathname.slice(0,-4)+'/oauth';
+}
 export const ACCOUNT = 'owner';
 const ACCESS_TOKEN_TTL = 3600;
 // The token rotated away one step ago, presented this soon after, is a concurrent holder of the connection, not a replay
@@ -46,11 +53,24 @@ export function createAs(options) {
   catch (error) { owner.release(); throw error; }
 }
 
-function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }) }, owner) {
+function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, loopback = false, workerNames, workerRepos = () => [], log = () => {}, now = Date.now, onConnectionRevoked = () => {}, t3Tools = false, clockState = () => ({ status: 'verified' }) }, owner) {
   // clockState is a read-only view of the bridge's one W4 authority clock (settlement.readClock). The AS keeps no clock of its own:
   // while it is not 'verified' no fresh authority is issued (no window, approval, code exchange or refresh). Tokens already issued
   // keep working until their recorded expiry; they are neither extended nor refreshed.
-  const assertClock = what => { const v = clockState(); if (v.status !== 'verified') throw Object.assign(new Error(refusalText('clock_unverified', `The bridge cannot bound the current time (${v.reason ?? v.status}), so it ${what}. Tokens already issued keep working until they expire.`)), { code: 'clock_unverified', reason: v.reason ?? null }); };
+  const assertClock = what => {
+    let status, reason;
+    try {
+      const reading = clockState();
+      status = reading?.status;
+      if (status === 'verified') return;
+      reason = reading?.reason ?? null;
+    } catch {
+      // An unavailable Store clock is an unverified reading, not a caller-visible storage error.
+      status = undefined;
+      reason = null;
+    }
+    throw Object.assign(new Error(refusalText('clock_unverified', `The bridge cannot bound the current time (${reason ?? status ?? 'unavailable'}), so it ${what}. Tokens already issued keep working until they expire.`)), { code: 'clock_unverified', reason: reason ?? null });
+  };
   // New consent and discovery offer the T3 scope family only when T3 tools are on. Resource-server info keeps every scope so stored grants are never narrowed.
   const OFFERED = offeredAcceptedScopes(t3Tools);
   const config = loadAsConfig(dir, { allowHttp, loopback });
@@ -58,12 +78,11 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
   owner.pruneKeys(now());
   const keys = loadKeys(dir); // missing, damaged or non-working keys stop the start
   const files = asFiles(dir);
-  const store = new AsStore(files.db, { now, limits: config.limits });
+  const store = new AsStore(files.db, { now, limits: config.limits, managedOwner, assertClock });
   const publicUrl = new URL(config.public_url);
   const resourceUrl = new URL(resource);
-  if (!/^\/[^/]+\/mcp$/.test(resourceUrl.pathname) || resourceUrl.search || resourceUrl.hash) throw new Error('as: resource needs a secret path prefix and /mcp');
-  const PREFIX = `${resourceUrl.pathname.slice(0, -4)}/oauth`;
-  const issuer = `${publicUrl.origin}${PREFIX}`;
+  const issuer = builtinIssuer(publicUrl,resourceUrl);
+  const PREFIX = new URL(issuer).pathname;
   const secure = publicUrl.protocol === 'https:';
   if (!secure && !allowHttp && !loopback) throw new Error('as: an http public_url needs the explicit test flag');
   let patterns = config.patterns;
@@ -506,6 +525,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       return receipt;
     },
     start({ worker, minutes = 10 }) {
+      if(managedOwner!==null)throw Object.assign(new Error('New pairing is disabled on this managed service until a verified private invitation delivery adapter is installed. Keep using existing connections and ask the service installer for a supported enrollment path.'),{code:'private_invitation_unverified'});
       if (!known(worker)) throw new Error(`unknown worker ${JSON.stringify(untrusted(worker, 64))}; configured workers: ${workerNames().join(', ')}`);
       if (!Number.isInteger(minutes) || minutes < 1) throw new Error(`minutes must be an integer from 1 to ${PAIRING_WINDOW_MAX_MINUTES}`);
       if (minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(refusalText('pairing_window_too_long'));
@@ -580,9 +600,9 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
         grantId = await grant.save();
         committed = store.commitApproval({ code: pairing.code, worker, grantId, snapshot: pairing, replace, plan });
       } catch (error) {
-        // Nothing committed. A plan that changed while the grant was saved puts the pairing back as pending, so the owner can
-        // read the new preview and approve that; any other failure ends this pairing.
-        if (error?.code === 'pairing_plan_changed') store.releasePairing(pairing.code); else store.failPairing(pairing.code);
+        // Nothing committed. A plan that changed, or a clock that stopped being verified, while the grant was saved puts
+        // the pairing back as pending, so the owner can approve again once the preview/clock is right; any other failure ends it.
+        if (error?.code === 'pairing_plan_changed' || error?.code === 'clock_unverified') store.releasePairing(pairing.code); else store.failPairing(pairing.code);
         if (grantId) { try { store.revokeGrant(grantId, 'approval_failed'); } catch { /* the grant has no connection row; deleting its rows is enough */ } }
         throw error;
       }

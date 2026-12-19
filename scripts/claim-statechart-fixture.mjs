@@ -31,7 +31,7 @@ export function fixture(t) {
   const options={workers:profile,destinationProfile:()=>profile,now:()=>now,resumeIdleMs:1,connectionIsLive:c=>auth.connectionIsLive(c)};
   let store=new Store(file,options);
   t.after(()=>{store.db.close();auth.close();fs.rmSync(dir,{recursive:true,force:true});});
-  const f={auth,profile,clock:ms=>now+=ms,restart:()=>{store.db.close();store=new Store(file,options);},get store(){return store;},
+  const f={auth,profile,clock:ms=>now+=ms,restart:()=>{store.settlement.drain();store.db.close();store=new Store(file,options);},get store(){return store;},
     approve:(name,w='dot',replace=false)=>approve(auth,name,w,replace)};
   f.submit=(id='req_statechart',revision=workers.destinationDisclosure(profile,'dot','worker',assignment(id)).revision)=>store.submit(assignment(id),{mode:'none'},'','owner',false,null,'normal',{source:'agent'},assignment(id),null,'dot','worker','worker',null,null,null,null,revision);
   f.claim=(id='req_statechart',who='run',acq='acq',conn=f.a.connection_id)=>store.claim(id,who,'owner',100,null,'dot',acq,10,null,conn);

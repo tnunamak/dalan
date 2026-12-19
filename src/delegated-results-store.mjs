@@ -1,5 +1,7 @@
 import { deriveResultFields, explainUnrunVerification, withCheckEvidence } from './delegated-result-fields.mjs';
-import { readFrozenPlanUnavailable, readFrozenRequirements } from './delegated-frozen-requirements.mjs';
+import { readFrozenPlanUnavailable, readFrozenPublication, readFrozenRequirements } from './delegated-frozen-requirements.mjs';
+import { publicationRequestOf, PUBLICATION_RECONCILE_MS } from './publication-operations.mjs';
+import { workGrantProblem } from './publication-authority.mjs';
 import { blockedReportReason } from './finish-result.mjs';
 
 // A finish names an unordered set of artifact IDs. The finalized patch digest
@@ -44,6 +46,14 @@ export function migrateDelegatedResults(db) {
       updated_at TEXT NOT NULL,
       PRIMARY KEY(report_id,kind)
     );
+    -- The overdue-check timer asks for open verification rows by age; without this it walks every obligation ever written.
+    CREATE INDEX IF NOT EXISTS delegated_result_open_verification ON delegated_result_obligations(created_at) WHERE kind='verification' AND state='open';
+    CREATE TABLE IF NOT EXISTS delegated_landing_corrections (
+      report_id TEXT PRIMARY KEY REFERENCES delegated_results(report_id) ON DELETE CASCADE,
+      operation_id TEXT NOT NULL REFERENCES publication_operations(op_id),
+      revision INTEGER NOT NULL,
+      observed_at TEXT NOT NULL
+    );
     -- The legacy notification owns delivery. Observe its exact terminal-report
     -- event, not other events on the request. No new effects are dispatched.
     CREATE TRIGGER IF NOT EXISTS delegated_result_delivery_state
@@ -71,7 +81,9 @@ export function migrateDelegatedResults(db) {
 // and reject only a transition for a notification bound to a result. An
 // unrelated notification type may grow its own state without this projection.
 export function guardDelegatedDeliveryStates(db) {
-  db.exec(`CREATE TRIGGER IF NOT EXISTS delegated_result_delivery_state_guard
+  db.exec(`CREATE INDEX IF NOT EXISTS delegated_landing_unresolved
+    ON delegated_result_obligations(request_id) WHERE kind='landing' AND state='unresolved';
+    CREATE TRIGGER IF NOT EXISTS delegated_result_delivery_state_guard
     BEFORE UPDATE OF state ON notifications
     WHEN OLD.state IS NOT NEW.state
       AND NEW.state NOT IN ('pending','sending','waiting','failed','delivered','suppressed',
@@ -126,6 +138,7 @@ const REFUSED_REASONS=new Set(['permission_withdrawn','verification_permission_c
 const INDETERMINATE_REASONS=new Set(['host_stop_unverified','candidate_changed','candidate_digest_unavailable',
   'host_execution_input_mismatch','candidate_identity_not_recorded']);
 export function verificationObligationState(verification,{terminal=false}={}) {
+  if(verification.host_stop==='unverified') return 'indeterminate';
   if(verification.state==='passed') return 'done';
   if(verification.state==='failed') return 'failed';
   const reasons=[verification.reason,...(verification.checks??[]),...(verification.acceptance??[])]
@@ -134,7 +147,118 @@ export function verificationObligationState(verification,{terminal=false}={}) {
     :reasons.some(reason=>INDETERMINATE_REASONS.has(reason))?'indeterminate':terminal?'refused':'unresolved';
 }
 
-export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate,materializedCandidate,replay}) {
+const digest64=/^[a-f0-9]{64}$/;
+const oid40=/^[a-f0-9]{40}$/;
+const safeReceipt=/^[A-Za-z0-9][A-Za-z0-9_:.~-]{0,159}$/;
+const branchRef=/^refs\/heads\/dalan\/v1\/[a-f0-9]{40}$/;
+const landingFields=['request_id','report_id','repo','base_ref','base_sha','patch_sha256','tree_digest',
+  'operation_id','branch_ref','head_sha','verification_receipt_id','w4_receipt_id','deadline_ms'];
+const proofMatches=(proof,expected)=>proof?.qualification==='exact_w3_w4'&&
+  landingFields.every(field=>proof[field]===expected[field]);
+const confirmedBy=(proof,now)=>proof?.observation==='confirmed'&&Number.isSafeInteger(proof.observed_ms)&&
+  proof.observed_ms<=now&&proof.observed_ms<=proof.deadline_ms;
+const refusedLanding=(reason,remedy)=>({state:'not_requested',reason,remedy});
+const noApproval=()=>refusedLanding('landing_owner_approval_missing','Ask the owner to approve branch publication for this exact result.');
+const unqualified=()=>refusedLanding('landing_route_unqualified','Ask the owner to verify this exact candidate through a qualified branch publisher.');
+const observed=(state,body)=>({state,operation_id:body.operation_id,branch_ref:body.branch_ref,
+  ...(state==='published'?{head_sha:body.head_sha}:{expected_head_sha:body.head_sha}),
+  ...(state==='pending'?{reason:'publication_unresolved',deadline_ms:body.deadline_ms}:
+    state==='indeterminate'?{reason:'publication_indeterminate',remedy:'Reconcile the existing publication operation by its ID. Do not retry it.'}:{})});
+
+// The protected reader consumes only already-recorded owner/W3/W4 evidence.
+// There is no product reader for the qualified route on this version, and
+// worker text, a claimed push and the frozen request cannot fill that gap.
+function landingAtFinish(db,{requestId,receipt,at,outcome,sealedCandidate,materializedCandidate,authority,readProof}) {
+  if(!sealedCandidate)return {landing:{state:'not_requested'}};
+  const frozen=readFrozenPublication(db,requestId);
+  if(outcome!=='completed'||frozen?.publication!=='branch')return {landing:noApproval()};
+  const a=db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(requestId);
+  const pins=JSON.parse(a?.payload??'{}').inputs?.filter(input=>typeof input?.github_repo==='string')??[];
+  if(pins.length!==1||workGrantProblem(authority,pins[0].github_repo))return {landing:noApproval()};
+  const [pin]=pins;
+  const now=Date.parse(at);
+  const exact={request_id:requestId,report_id:receipt,repo:pin.github_repo,base_ref:frozen.base_ref,base_sha:pin.base_sha,
+    patch_sha256:sealedCandidate.sha256,tree_digest:materializedCandidate?.tree_digest};
+  if(materializedCandidate?.state!=='materialized'||materializedCandidate.base_sha!==exact.base_sha||
+     !digest64.test(exact.tree_digest??'')||typeof readProof!=='function')return {landing:unqualified()};
+  let proof;
+  try {proof=readProof(exact);}catch {return {landing:unqualified()};}
+  if(proof?.qualification!=='exact_w3_w4'||!Object.entries(exact).every(([field,value])=>proof[field]===value)||
+     publicationRequestOf(proof.operation_id)!==requestId||!branchRef.test(proof.branch_ref??'')||!oid40.test(proof.head_sha??'')||
+     !safeReceipt.test(proof.verification_receipt_id??'')||!safeReceipt.test(proof.w4_receipt_id??'')||
+     !Number.isSafeInteger(proof.deadline_ms)||proof.deadline_ms>now+PUBLICATION_RECONCILE_MS||
+     !Number.isSafeInteger(proof.authority_until_ms)||proof.deadline_ms>proof.authority_until_ms||
+     !(proof.observation==='unresolved'||confirmedBy(proof,now)))return {landing:unqualified()};
+  const body=Object.fromEntries(landingFields.map(field=>[field,proof[field]]));
+  const state=confirmedBy(proof,now)?'done':proof.deadline_ms<=now?'indeterminate':'unresolved';
+  return {landing:observed(state==='done'?'published':state==='unresolved'?'pending':state,body),body,state};
+}
+
+// Re-read only the exact operation already linked at finish. A nonexistent
+// or unavailable downstream record is neither no-effect proof nor a retry
+// cue. Once the original bound settles indeterminate, it remains terminal.
+export function settleDelegatedLanding(db,{at,requestId=null,readProof=null}) {
+  if(!db.isTransaction)throw new Error('delegated landing settlement requires a transaction');
+  const now=Date.parse(at);
+  if(!Number.isFinite(now))return;
+  const rows=db.prepare(`SELECT report_id,request_id,operation_id,receipt FROM delegated_result_obligations
+    WHERE kind='landing' AND state='unresolved' AND (? IS NULL OR request_id=?)
+    ORDER BY CAST(json_extract(receipt,'$.deadline_ms') AS INTEGER),operation_id LIMIT 100`).all(requestId,requestId);
+  for(const row of rows) {
+    const body=JSON.parse(row.receipt);
+    if(!body||body.operation_id!==row.operation_id||body.report_id!==row.report_id||
+       body.request_id!==row.request_id||!Number.isSafeInteger(body.deadline_ms))continue;
+    let proof;
+    if(now<body.deadline_ms&&requestId!==null&&typeof readProof==='function') {
+      try {proof=readProof(body);}catch { /* no independently confirmed result */ }
+    }
+    const state=now>=body.deadline_ms?'indeterminate':
+      confirmedBy(proof,now)&&proofMatches(proof,body)?'done':null;
+    if(state)db.prepare(`UPDATE delegated_result_obligations SET state=?,updated_at=?
+      WHERE report_id=? AND request_id=? AND operation_id=? AND kind='landing' AND state='unresolved'`)
+      .run(state,at,row.report_id,row.request_id,row.operation_id);
+  }
+}
+
+// W3 already records the monotone observation and the original W2 notice in
+// one transaction. Link that existing revision once. Never call W3 observe
+// again, manufacture a receipt, emit a second notice or change the terminal.
+export function linkLateDelegatedLanding(db,{requestId,at,readProof}) {
+  if(!db.isTransaction)throw new Error('delegated landing correction requires a transaction');
+  const now=Date.parse(at);
+  if(!Number.isFinite(now)||typeof readProof!=='function')return;
+  const row=db.prepare(`SELECT l.report_id,l.operation_id,l.receipt
+    FROM delegated_result_obligations l JOIN reports r ON r.receipt_id=l.report_id AND r.request_id=l.request_id
+    WHERE l.request_id=? AND l.kind='landing' AND l.state='indeterminate' AND r.late=0
+      AND NOT EXISTS(SELECT 1 FROM delegated_landing_corrections c WHERE c.report_id=l.report_id)`).get(requestId);
+  if(!row)return;
+  const body=JSON.parse(row.receipt);
+  if(!body||body.request_id!==requestId||body.report_id!==row.report_id||body.operation_id!==row.operation_id||
+    !Number.isSafeInteger(body.deadline_ms)||now<body.deadline_ms)return;
+  // Look only at the original W3 intent and an attributable exact branch
+  // observation recorded at or after cutoff; the protected reader still
+  // binds the current permission and exact sealed candidate/W4 proof.
+  const observation=db.prepare(`SELECT o.revision,o.at_ms,op.intent_fields
+    FROM publication_operations op JOIN publication_observations o USING(op_id)
+    WHERE op.op_id=? AND op.request_id=? AND op.repo=? AND op.branch_ref=? AND op.commit_oid=?
+      AND op.reconcile_deadline_ms=? AND op.terminal='publication_indeterminate'
+      AND op.uncertain_stage='branch' AND op.tombstone=0
+      AND o.kind='branch_head' AND o.stage='branch' AND o.at_ms>=op.terminal_ms AND o.at_ms>=? AND o.at_ms<=?
+      AND json_extract(o.data,'$.exact')=1 AND json_extract(o.data,'$.head')=op.commit_oid
+      AND o.notice IN ('enqueued','already_noticed','no_destination','undeliverable')
+    ORDER BY o.revision LIMIT 1`).get(body.operation_id,requestId,body.repo,body.branch_ref,body.head_sha,
+      body.deadline_ms,body.deadline_ms,now);
+  if(!observation)return;
+  const intent=JSON.parse(observation.intent_fields);
+  if(!Array.isArray(intent)||intent[6]!=='refs/heads/'+body.base_ref||intent[7]!==body.base_sha)return;
+  let proof;
+  try {proof=readProof(body);}catch{return;}
+  if(!proofMatches(proof,body)||proof.observation!=='confirmed'||proof.observed_ms!==observation.at_ms)return;
+  db.prepare('INSERT INTO delegated_landing_corrections VALUES(?,?,?,?)')
+    .run(row.report_id,row.operation_id,observation.revision,new Date(observation.at_ms).toISOString());
+}
+
+export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate,materializedCandidate,replay,authority,readLandingProof}) {
   if(typeof requestId!=='string'||!requestId) throw new Error('delegated result requires its request id');
   if(!db.isTransaction) throw new Error('delegated result requires the report transaction');
   const candidateDigest=sealedCandidate?.sha256??null;
@@ -156,6 +280,10 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
     bridgeChecks:[],
     notApplied:candidateDigest?[{result_id:receipt,reason:'landing_not_requested'}]:[]
   });
+  const landing=landingAtFinish(db,{requestId,receipt,at,outcome,sealedCandidate,materializedCandidate,authority,readProof:readLandingProof});
+  fields.landing=landing.landing;
+  if(landing.body)fields.not_applied=[];
+  else if(candidateDigest)fields.not_applied=[{result_id:receipt,reason:fields.landing.reason}];
   if(materializedCandidate) fields.candidate=materializedCandidate;
   if(implementation) fields.verification=explainUnrunVerification(fields.verification,
     bridgeVerificationFacts(db,requestId,receipt,candidateDigest??evidence?.diff_sha256));
@@ -184,8 +312,8 @@ export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,ou
     JSON.stringify({state:'not_run',reason:fields.verification.reason}),at,at);
   else if(fields.verification.state!=='not_run') insert.run(receipt,requestId,'verification',
     fields.verification.state==='passed'?'done':'failed',receipt+':verification',JSON.stringify(fields.verification),at,at);
-  if(fields.landing.state!=='not_requested') insert.run(receipt,requestId,'landing','done',
-    receipt+':landing',JSON.stringify(fields.landing),at,at);
+  if(landing.body) insert.run(receipt,requestId,'landing',landing.state,
+    landing.body.operation_id,JSON.stringify(landing.body),at,at);
   insert.run(receipt,requestId,'delivery','open',notificationId,null,at,at);
 }
 
@@ -209,7 +337,7 @@ export function canAcceptBusyFinish(db,{requestId,claimId,checkRunId,diffSha}) {
 export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,disposition='failed') {
   if(!db.isTransaction||!['failed','unresolved'].includes(disposition))
     throw new Error('invalid verification settlement');
-  const receipt=JSON.stringify({state:'not_run',reason});
+  const receipt=JSON.stringify({state:'not_run',reason,...(reason==='verification_timed_out'?{stop_verified:null}:{})});
   const changed=db.prepare(`UPDATE delegated_result_obligations SET state=?,receipt=?,updated_at=?
     WHERE request_id=? AND report_id=? AND kind='verification' AND state='open'`)
     .run(disposition,receipt,at,requestId,reportId).changes;
@@ -220,19 +348,88 @@ export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,dis
   return true;
 }
 
+// W5-47 P2: an owner check that never reports (a host run that hangs, a promise that never settles) would keep a finished
+// job reading as checking, with its result held from every reader, until the next restart. No check of an owner plan runs
+// this long: each check has its own host limit (1200 s by default), so a leg still open after this limit is settled as not
+// run, 'unresolved' and never failed (the worker did nothing wrong), and the result is readable again (build-plan-w5.md:64,
+// TerminalAndDeliveryAreNotBarriers). A late answer from that check finds no open row and changes nothing.
+export const VERIFICATION_OPEN_MAX_MS=3*60*60*1000;
+export function settleOverdueVerifications(db,{nowMs,maxOpenMs=VERIFICATION_OPEN_MAX_MS,at=new Date(nowMs).toISOString()}) {
+  if(!db.isTransaction||!Number.isFinite(nowMs)||!(maxOpenMs>0)) throw new Error('invalid overdue verification settlement');
+  const cutoff=nowMs-maxOpenMs,settled=[];
+  const open=db.prepare(`SELECT request_id,report_id,created_at FROM delegated_result_obligations
+    WHERE kind='verification' AND state='open' AND created_at<=? ORDER BY created_at LIMIT 100`).all(new Date(cutoff).toISOString());
+  for(const row of open) {
+    const opened=Date.parse(row.created_at);
+    if(!Number.isFinite(opened)||opened>cutoff) continue;
+    if(settleVerificationWithoutRun(db,row.request_id,row.report_id,'verification_timed_out',at,'unresolved')) settled.push(row.request_id);
+  }
+  return settled;
+}
+
+// The saved verdict is not itself evidence. Recovery may only promote a
+// settled owner pass joined to the original sealed bytes and owner run receipts.
+function settledPassMatches({leg,candidate,receiptBody,receipt,requestId}) {
+  const plan=receiptBody?.plan, bound=receiptBody?.candidate;
+  const body=leg.receipt, verification=body.verification, runs=body.receipts;
+  const digest=value=>typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
+  if(leg.state!=='done'||body.state!=='passed'||candidate?.state!=='materialized'||
+     candidate.request_id!==requestId||candidate.report_id!==receipt||
+     !bound?.artifact_id||candidate.artifact_id!==bound.artifact_id||
+     !digest(bound.sha256)||candidate.patch_sha256!==bound.sha256||
+     !digest(candidate.tree_digest)||!digest(candidate.execution_input_sha256)||
+     !plan?.id||verification.plan?.id!==plan.id||verification.plan.version!==plan.version||
+     !Array.isArray(plan.checks)||!Array.isArray(plan.acceptance)||!Array.isArray(runs)||
+     !Array.isArray(verification.checks)||!Array.isArray(verification.acceptance)) return false;
+  const exactList=(observed,expected)=>observed.length===expected.length&&
+    expected.every(id=>observed.filter(check=>check?.check_id===id).length===1);
+  if(!exactList(verification.checks,plan.checks)||!exactList(verification.acceptance,plan.acceptance)) return false;
+  const required=new Set([...plan.checks,...plan.acceptance]);
+  const checks=[...verification.checks,...verification.acceptance];
+  return required.size>0&&[...required].every(checkId=>{
+    const matching=checks.filter(check=>check?.check_id===checkId);
+    const runId=matching[0]?.check_run_id;
+    // A check can be in both the default and acceptance lists. It must
+    // name the same run in both places, not manufacture a second check.
+    const count=Number(plan.checks.includes(checkId))+Number(plan.acceptance.includes(checkId));
+    if(matching.length!==count||typeof runId!=='string'||!runId||
+       !matching.every(check=>check.state==='passed'&&check.check_run_id===runId)) return false;
+    const exact=runs.filter(run=>run?.run_id===runId);
+    const run=exact[0];
+    return exact.length===1&&run.request_id===requestId&&run.report_id===receipt&&run.check_id===checkId&&
+      run.plan_id===plan.id&&run.plan_version===plan.version&&run.state==='passed'&&run.exit_code===0&&
+      run.candidate_tree_digest===candidate.tree_digest&&run.start_tree_digest===candidate.tree_digest&&
+      run.end_tree_digest===candidate.tree_digest&&run.execution_input_sha256===candidate.execution_input_sha256&&
+      run.immutable_input_snapshot==='verified';
+  });
+}
+
 export function readDelegatedResult(db,receipt) {
-  const row=db.prepare('SELECT fields FROM delegated_results WHERE report_id=?').get(receipt);
+  const row=db.prepare('SELECT request_id,fields FROM delegated_results WHERE report_id=?').get(receipt);
   if(!row) return null;
   const fields=JSON.parse(row.fields);
   delete fields._busy_finish_replay;
   fields.verification=withCheckEvidence(fields.verification);
   const obligations=db.prepare(`SELECT kind,state,operation_id,receipt,created_at,updated_at
-    FROM delegated_result_obligations WHERE report_id=? ORDER BY kind`).all(receipt)
+    FROM delegated_result_obligations WHERE report_id=? AND request_id=? ORDER BY kind`).all(receipt,row.request_id)
     // Old stores wrote no-op rows; do not expose them as success or refusal.
     .filter(({kind,operation_id})=>!(kind==='verification'&&fields.verification.state==='not_run'&&operation_id!==receipt+':verification')&&
       !(kind==='landing'&&fields.landing.state==='not_requested'))
     .map(entry=>({...entry,receipt:entry.receipt===null?null:JSON.parse(entry.receipt)}));
-  const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=?').get(receipt);
+  const landing=obligations.find(o=>o.kind==='landing'&&o.receipt?.operation_id===o.operation_id);
+  if(landing) {
+    fields.landing=observed(landing.state==='done'?'published':landing.state==='indeterminate'?'indeterminate':'pending',landing.receipt);
+    const pending=obligations.filter(o=>o.kind!=='delivery'&&
+      (o.state==='open'||o.kind==='landing'&&o.state==='unresolved')).map(o=>o.kind);
+    fields.completion=pending.length?{state:'provisional',pending}:{state:'terminal'};
+    if(landing.state!=='done')fields.not_applied=[{result_id:receipt,reason:fields.landing.reason}];
+    if(landing.state==='indeterminate') {
+      const late=db.prepare('SELECT operation_id,revision,observed_at FROM delegated_landing_corrections WHERE report_id=? AND operation_id=?')
+        .get(receipt,landing.operation_id);
+      if(late)fields.landing.late_evidence={...late,disposition:'historical_exact_branch'};
+    }
+  }
+  const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=? AND request_id=?').get(receipt,row.request_id);
   if(fields.candidate?.state==='materialized') {
     const {materialized_path,...publicCandidate}=fields.candidate;
     fields.candidate=publicCandidate;
@@ -245,8 +442,20 @@ export function readDelegatedResult(db,receipt) {
     state!=='open'&&body?.verification&&typeof body.verification==='object'&&!Array.isArray(body.verification)&&
     ['passed','failed','not_run'].includes(body.verification.state));
   if(leg) {
-    fields.verification=withCheckEvidence(leg.receipt.verification);
-    if(receiptBody&&Array.isArray(leg.receipt.receipts)) receiptBody.e5_check_runs=leg.receipt.receipts;
+    if(leg.receipt.verification.state==='passed'&&!settledPassMatches({
+      leg,candidate:fields.candidate,receiptBody,receipt,requestId:row.request_id
+    })) {
+      const reason='verification_receipt_mismatch';
+      fields.verification={state:'not_run',reason,plan:null,checks:[],acceptance:[]};
+      // Do not let a contradictory pass leak through the alternative
+      // evidence list. The original durable records remain unchanged.
+      leg.state='unresolved';
+      leg.receipt={state:'not_run',reason};
+      if(receiptBody) delete receiptBody.e5_check_runs;
+    } else {
+      fields.verification=withCheckEvidence(leg.receipt.verification);
+      if(receiptBody&&Array.isArray(leg.receipt.receipts)) receiptBody.e5_check_runs=leg.receipt.receipts;
+    }
   }
   return {...fields,obligations,...(receiptBody?{receipts:receiptBody}:{})};
 }

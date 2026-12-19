@@ -37,7 +37,7 @@ test('installed descriptions invite proactive repository handoff without moving 
   }
   assert.match(skill,/even when the user does not name Dalan or ask for delegation/);
   assert.match(skill,/parent handles the authorized pull request/);
-  assert.match(agent,/parent handles the authorized pull request/);
+  assert.match(agent,/parent alone handles an authorized pull request/);
 });
 
 test('session start announces unread results through the shipped hook script',()=>{
@@ -79,30 +79,47 @@ test('a tool wait does not count as a Claude model turn; an unobservable counter
   assert.throws(()=>observeClaudeHold(rows.map(r=>r.event==='mcp_wait_started'?{...r,request_id:'replacement'}:r)),/original job/);
 });
 
-// ACC-04: a finished change comes back to the parent with what it needs to
-// publish, the parent opens the draft pull request itself, and nobody is
-// named as the person who merges.
-test('a finished change returns its request_id and checks, and the parent publishes it with dalan_publish',()=>{
-  const files=claudeFiles();
-  const agent=files['agents/dalan.md'];
-  const skill=files['skills/dalan/SKILL.md'];
-  const tools=agent.match(/^tools: (.*)$/m)[1].split(', ');
-  assert.ok(!tools.some(tool=>/publish/.test(tool)),'the subagent must not gain dalan_publish');
-  // Subagent: hands the parent request_id, checks_summary and the exact result; never publishes itself.
+// Check the actual generated packages, not merely their shared source.
+test('finished changes have the same requester handoff in Claude and Codex packages',()=>{
+  const claude=claudeFiles();
+  const codex=codexFiles();
+  for(const [name,text] of Object.entries({
+    'Claude skill':claude['skills/dalan/SKILL.md'],
+    'Claude agent':claude['agents/dalan.md'],
+    'Codex skill':codex['skills/dalan/SKILL.md'],
+    'Codex agent':codex['.codex/agents/dalan.toml'],
+  })){
+    assert.match(text,/report the result briefly/i,name);
+    assert.match(text,/owner's landing process takes over only when verified enabled/,name);
+    assert.match(text,/Do not ask the user to publish/,name);
+    assert.match(text,/Offer .*dalan_publish.* only if the user explicitly asked for a pull request in their own words or the result says automatic landing is unavailable/,name);
+    assert.doesNotMatch(text,/When a change finishes, the parent publishes it|The parent opens a draft pull request with dalan_publish/,name);
+  }
+  const agent=claude['agents/dalan.md'];
+  assert.ok(!agent.match(/^tools: (.*)$/m)[1].split(', ').some(tool=>/publish/.test(tool)));
+  assert.ok(!JSON.parse(codex['.mcp.json']).mcpServers.dalan.enabled_tools.includes('dalan_publish'));
   assert.match(agent,/return the request_id, the checks_summary[^.]*and the exact report\.result/);
-  assert.match(agent,/parent[^.]*dalan_publish/);
-  assert.match(agent,/This agent does not have dalan_publish/);
   assert.match(agent,/Send action \(one line on what the consumer will do with the result\) at the top level, beside assignment, never inside it/);
-  assert.match(agent,/The parent opens a draft pull request with dalan_publish; it merges after review and green checks\./);
-  // Parent: preview first, then publish; read a typed refusal rather than look up the worker's policy.
-  assert.match(skill,/Call `dalan_publish` with that request_id and `dir`/);
-  assert.match(skill,/previews first[^.]*again with `dry_run` false/);
-  assert.match(skill,/draft pull request/);
-  assert.match(skill,/owner_approval_required/);
-  assert.match(skill,/not_published/);
-  assert.match(skill,/Do not look up the worker's publish setting/);
-  assert.match(skill,/merges after review and green checks/);
-  assert.match(skill,/parent handles the authorized pull request/);
+  assert.match(agent,/This agent does not have dalan_publish/);
+  // Snapshot this paragraph in place: separate phrase matches also accept
+  // reversed instructions, negations, and wording moved out of the flow.
+  const publicationParagraph=[
+    'An offer is not authorization to publish.',
+    'When the requester is authorized to open a pull request and the host provides `dalan_publish`, use the original `request_id` and `dir` of the local repository clone with the GitHub push remote.',
+    'Preview first (`dry_run` defaults to true); only proceed with `dry_run: false` when the preview permits it and applicable approvals are satisfied.',
+    'Report `owner_approval_required` or `not_published` as a blocker without asking the user to publish, and do not bypass the refusal or use another route.',
+    'If the tool is unavailable, report the result and request ID without claiming a pull request was opened.',
+  ].join(' ');
+  for(const [name,skill] of Object.entries({
+    'Claude skill':claude['skills/dalan/SKILL.md'],
+    'Codex skill':codex['skills/dalan/SKILL.md'],
+  })){
+    const paragraphs=skill.split(/\r?\n[ \t]*\r?\n/);
+    const handoff=paragraphs.findIndex(p=>p.startsWith('After a finished change,'));
+    assert.notEqual(handoff,-1,`${name}: finished change handoff paragraph`);
+    const publication=paragraphs[handoff+1]?.trim().replace(/\s+/g,' ');
+    assert.equal(publication,publicationParagraph,`${name}: requester publication paragraph`);
+  }
 });
 
 test('no generated text names a person as the one who merges or lands the change',()=>{
@@ -114,4 +131,70 @@ test('no generated text names a person as the one who merges or lands the change
     assert.doesNotMatch(text,/for the owner to land/,file);
     assert.doesNotMatch(text,/returns? [^.\n]* to (?:Tim|the owner|the user)[^.\n]*(?:merge|decides)/i,file);
   }
+});
+
+test('acceptance checks give repairable refusal and exact requester guidance on both harnesses',async()=>{
+  const {evaluateFrozenAdmission}=await import('../../src/delegated-frozen-requirements.mjs');
+  const repo='fixture/project';
+  const assignment={execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]};
+  const bad='run all tests and echo this';
+  const owner={
+    [repo]:{verification_plan:{id:'plan',version:1,checks:['unit'],acceptance_checks:['unit']},
+      checks:{unit:{argv:['node','--version']},other:{argv:['node','--version']}}},
+    'other/private':{verification_plan:{id:'other',version:1,checks:[],acceptance_checks:['foreign']},
+      checks:{foreign:{argv:['node','--version']}}},
+  };
+  const evaluate=(fields,readConfig=()=>owner)=>evaluateFrozenAdmission({...assignment,...fields},{execution:'host',readConfig});
+  assert.throws(()=>evaluate({required_acceptance_checks:[bad]}),error=>{
+    assert.equal(error.code,'invalid_acceptance_checks');
+    assert.match(error.message,/required_acceptance_checks\[0\]/);
+    assert.match(error.message,/Authorized check IDs: unit\./);
+    assert.match(error.message,/omit this field/i);
+    assert.doesNotMatch(error.message,/run all tests|foreign|other/);
+    return true;
+  });
+  assert.throws(()=>evaluate({required_acceptance_checks:[bad]},()=>{throw Error('unavailable');}),
+    error=>error.code==='invalid_acceptance_checks'&&/ask the repository owner/i.test(error.message));
+  assert.deepEqual(evaluate({}).acceptance,[]);
+  assert.deepEqual(evaluate({required_acceptance_checks:['unit']}).acceptance,['unit']);
+  const toolSource=readFileSync(join(root,'../../src/mcp-stdio.mjs'),'utf8');
+  assert.match(toolSource,/required_acceptance_checks:.*?examples: \[\['unit'\]\]/s);
+  assert.match(toolSource,/verification_plan\.acceptance_checks/);
+  assert.match(toolSource,/\.\.\.submitProperties\.assignment\.properties/);
+  for(const files of [claudeFiles(),codexFiles()]){
+    const skill=files['skills/dalan/SKILL.md'];
+    assert.match(skill,/verification_plan\.acceptance_checks/);
+    assert.match(skill,/"required_acceptance_checks": \["unit"\]/);
+    assert.match(skill,/omit the field/i);
+  }
+});
+
+test('continuing requester keeps a closed malformed acceptance check verdict',async()=>{
+  const {freezeRequirements}=await import('../../src/delegated-frozen-requirements.mjs');
+  const {reasonsFromError}=await import('../../src/work-order.mjs');
+  const {requesterErrorFields}=await import('../../src/requester-advice.mjs');
+  const repo='fixture/project';
+  let admission;
+  try {
+    freezeRequirements({execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}],
+      required_acceptance_checks:['unit','untrusted prose']},{
+      [repo]:{verification_plan:{id:'owner-plan',version:1,checks:['unit'],acceptance_checks:['unit']},checks:{unit:{argv:['node','--version']}}}
+    });
+  } catch(e){ admission=e; }
+  assert.equal(admission?.code,'invalid_acceptance_checks');
+  const [reason]=reasonsFromError(admission);
+  const error={kind:'http',http_status:400,request_certainty:'declined',reasons:[{...reason,message:'backend sentinel'}]};
+  for(const action of ['offer','follow','correct','submit']){
+    const out=requesterErrorFields(error,{mutationSent:true,action});
+    assert.equal(out.code,'invalid_acceptance_checks');
+    assert.equal(out.request_certainty,'declined');
+    assert.deepEqual(out.acceptance_check,{index:1,allowed_ids:['unit']});
+    assert.match(out.requester_advice[0].fix,/omit/i);
+    assert.doesNotMatch(JSON.stringify(out),/backend sentinel|untrusted prose|dalan get/);
+  }
+  const unsafe=requesterErrorFields({...error,reasons:[{...reason,acceptance_check:{index:-1,allowed_ids:['bad id']}}]},{mutationSent:true});
+  assert.deepEqual(unsafe.acceptance_check,{index:null,allowed_ids:null});
+  const unknown=requesterErrorFields({...error,http_status:503,request_certainty:'unconfirmed'},{mutationSent:true});
+  assert.equal(unknown.request_certainty,'unconfirmed');
+  assert.equal(unknown.acceptance_check,undefined);
 });

@@ -94,7 +94,7 @@ try {
   const replay=store.finish(id,claim.claim_id,'completed','short summary','short result',subject,null,'dot');
   assert.equal(replay.receipt_id,receipt.receipt_id);
   assert.equal(store.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id=? AND kind='owner-report'").get(id).n,1);
-  store.db.close();store=new Store(join(root,'bridge.sqlite'));
+  store.settlement.drain();store.db.close();store=new Store(join(root,'bridge.sqlite'));
   workspace=new Workspace(store,false);
   assert.equal(store.finish(id,claim.claim_id,'completed','short summary','short result',subject,null,'dot').receipt_id,receipt.receipt_id);
   assert.equal(store.db.prepare("SELECT count(*) n FROM artifacts WHERE request_id=? AND kind='owner-report'").get(id).n,1);
@@ -216,7 +216,7 @@ try {
       }
     }
     // Submitted after the paired jobs finish: the fair queue grants the oldest queued job of a kind first.
-    const httpStore=new Store(join(data,'bridge.db'));httpStore.submit(httpAssignment,{mode:'none'},null,httpOwner,false);httpStore.db.close();
+    const httpStore=new Store(join(data,'bridge.db'));httpStore.submit(httpAssignment,{mode:'none'},null,httpOwner,false);httpStore.settlement.drain();httpStore.db.close();
     const claimed=await call('claim',{request_id:httpId,claimant:'research-worker'});
     const part1='DELIVERABLE part 1/2\n'+('Source findings and evidence. '.repeat(120));
     const part2='DELIVERABLE part 2/2\n'+('Ranked causes, limits, and next steps. '.repeat(100))+' '+canaryToken;
@@ -250,7 +250,7 @@ try {
     assert.equal(check.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type='completed'").get(httpId).n,1);
     check.db.close();
     const splitId='owner-report-http-cross-fields',splitSummary='https://fixture-user:abcdef',splitResult='@remote.invalid/';
-    const splitStore=new Store(join(data,'bridge.db'));splitStore.submit({...httpAssignment,request_id:splitId},{mode:'none'},null,httpOwner,false);splitStore.db.close();
+    const splitStore=new Store(join(data,'bridge.db'));splitStore.submit({...httpAssignment,request_id:splitId},{mode:'none'},null,httpOwner,false);splitStore.settlement.drain();splitStore.db.close();
     const splitClaim=await call('claim',{request_id:splitId,claimant:'research-worker'});
     const longOpen=dash.repeat(5)+begin+' harmless',longClose=privateKeyLabel+dash.repeat(5);
     await call('progress',{request_id:splitId,claim_id:splitClaim.claim_id,note:longOpen});

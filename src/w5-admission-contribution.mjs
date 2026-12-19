@@ -2,10 +2,31 @@
 // owner checks the job will face, how they are prepared, and what is promised. It reads the
 // requirements admission froze, never the owner config again, so the receipt cannot name a
 // plan the frozen requirements do not hold. Pure; no ETA.
+import {matchesFrozenDefinition} from './delegated-frozen-requirements.mjs';
+
 const NOT_PROMISED = unknown => Object.freeze({
   check_scope: Object.freeze([]), plan: null, dependency_mode: null, qualification: 'unqualified',
   evidence_class: null, readiness: unknown ? 'unknown' : 'known', verification: 'not_promised',
 });
+
+// Current v1 has no measured preparation adapter. Static facts may establish
+// ready-to-attempt for the pinned, qualified plan; they never attest execution.
+export function checkPreparation({payload,execution,requirements=null,observation,preparedDefinitions}={}) {
+  if(payload?.execution_scope!=='implementation') return null;
+  const result=reason=>Object.freeze({state:'not_preparable',reason,test_result:'not_run',verification:'unverified'});
+  if(execution!=='host') return result('host_execution_not_selected');
+  if(!requirements?.plan) return result(requirements?.plan_unavailable??'owner_plan_not_recorded');
+  if(Object.values(requirements.plan.min_evidence??{}).includes('observed_cases')) return result('required_evidence_unavailable');
+  if(requirements.setup_checks?.length) return result('owner_setup_not_prepared');
+  const pin=payload.inputs?.[0], ids=Object.keys(requirements.checkDigests??{});
+  if(!pin||requirements.repo!==pin.github_repo||!ids.length||observation?.repository!==pin.github_repo||observation?.base_sha!==pin.base_sha||
+     observation.execution!=='host'||observation.test_result!=='not_run'||observation.omitted_checks!==0)
+    return result('preparation_not_observed');
+  if(!ids.every(id=>observation.checks?.find(row=>row.check_id===id)?.status==='prerequisites_observed' &&
+    matchesFrozenDefinition(requirements,id,preparedDefinitions?.get(id))))
+    return result('preparation_not_observed');
+  return Object.freeze({state:'ready',reason:'pinned_prerequisites_observed',test_result:'not_run',verification:'unverified'});
+}
 
 export function w5AdmissionContribution(requirements, { unknown = false } = {}) {
   if (requirements === null || requirements === undefined) return NOT_PROMISED(unknown);
@@ -23,6 +44,13 @@ export function w5AdmissionContribution(requirements, { unknown = false } = {}) 
     readiness: 'known', // an unready setup refuses the plan at admission
     verification: 'planned',
   });
+}
+
+export function admittedW5(requirements,payload,execution,observation,preparedDefinitions) {
+  const contribution=w5AdmissionContribution(requirements);
+  const preparation=checkPreparation({payload,execution,requirements,observation,preparedDefinitions});
+  const readiness=preparation?.reason==='preparation_not_observed'?'unknown':contribution.readiness;
+  return preparation?Object.freeze({...contribution,readiness,preparation}):contribution;
 }
 
 // Durable copy, written in the admission transaction, so every later read and every replayed

@@ -1,3 +1,5 @@
+import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
+import {ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
 import http from 'node:http';
 import { adminSocketPathError } from './admin-socket.mjs';
 import { safeRequesterAdvice, isContinuingSelectionCode } from './requester-advice.mjs';
@@ -6,6 +8,14 @@ export class BridgeError extends Error {
   constructor(message, kind, httpStatus) { super(message); this.kind = kind; this.http_status = httpStatus ?? null; }
 }
 export const transient = e => e.retryable !== false && (e.kind === 'transport' || e.http_status >= 500);
+
+const restartConnectCodes = new Set(['ECONNREFUSED', 'ENOENT']);
+const failedConnectCodes = new Set([...restartConnectCodes, 'EACCES', 'EPERM']);
+const quiescingReply = (status, value) => status === 503 && value.code === 'bridge_quiescing';
+const declinedQuiescing = (status, value) => quiescingReply(status, value) && value.request_certainty === 'declined';
+export const retryableAdminMutationRefusal = e => e?.retryable !== false &&
+  ((e?.kind === 'transport' && e.request_certainty === 'not_sent' && restartConnectCodes.has(e.code)) ||
+   (e?.kind === 'http' && declinedQuiescing(e.http_status, e)));
 
 const isReplyRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 function validAdminVerdict(value) {
@@ -16,7 +26,7 @@ function validAdminVerdict(value) {
         reason.candidates.every(candidate => typeof candidate === 'string'))));
 }
 
-export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes, responseType } = {}) {
+export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes, responseType, acceptedRecoveryReplay } = {}) {
   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
   const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
   const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
@@ -27,9 +37,21 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
     const socketPathError = adminSocketPathError(socket);
     if (socketPathError) return reject(Object.assign(new BridgeError(socketPathError.message, 'local'), { code: socketPathError.code, fix: socketPathError.fix }));
     const bytes = payload ? JSON.stringify(payload) : '';
-    let timer;
-    const fail = error => { clearTimeout(timer); reject(error instanceof BridgeError ? error : Object.assign(new BridgeError(error.message, 'transport'), { name: error.name })); };
-    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}), ...(subagentOwner ? { 'x-subagent-owner-capability': subagentOwner } : {}) };
+    let timer, connecting = false, connected = false;
+    const fail = (error, requestError = false) => {
+      clearTimeout(timer);
+      const beforeConnect = requestError && connecting && !connected &&
+        error.syscall === 'connect' && failedConnectCodes.has(error.code);
+      const normalized = error instanceof BridgeError ? error :
+        Object.assign(new BridgeError(error.message, 'transport'), { name: error.name });
+      if (normalized.kind === 'transport') {
+        normalized.request_certainty = beforeConnect ? 'not_sent' : 'unconfirmed';
+        if (beforeConnect) normalized.code = error.code;
+      }
+      reject(normalized);
+    };
+    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}), ...(subagentOwner ? { 'x-subagent-owner-capability': subagentOwner } : {}),
+      ...(acceptedRecoveryReplay ? { 'x-dalan-accepted-recovery-replay': acceptedRecoveryReplay } : {}) };
     // A response intrinsically over the cap will be over it on every retry, so it is a
     // deterministic, nonretryable diagnostic (kind 'local'), never a transport error the
     // restart wrapper repeats. Output stays bounded: chunks past the cap are not retained.
@@ -39,6 +61,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
       new BridgeError(`admin response too large: ${method} ${url.pathname} exceeds the ${capBytes}-byte response cap (HTTP ${status}); not retrying`, 'local', status),
       { code: 'admin_response_too_large', retryable: false, cap_bytes: capBytes });
     const req = http.request({ socketPath: socket, path: route, method, headers, signal }, res => {
+      connected = true;
       const chunks = [];
       let received = 0, capped = false;
       const declared = Number(res.headers['content-length']);
@@ -72,7 +95,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             requestId:res.headers['x-dalan-w2-request'],receiptId:res.headers['x-dalan-w2-receipt'],offset:res.headers['x-dalan-w2-offset']});
         }
         if (responseType==='artifact' && res.statusCode===200) {
-          return resolve({bytes:data,sha256:res.headers['x-artifact-sha256']});
+          return resolve({bytes:data,sha256:res.headers['x-artifact-sha256'],
+            requestId:res.headers['x-dalan-artifact-work'],artifactId:res.headers['x-dalan-artifact-id']});
         }
         const out = data.toString('utf8');
         let value;
@@ -84,19 +108,45 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
         }
         if (res.statusCode < 200 || res.statusCode >= 300) {
           const advice=safeRequesterAdvice(value.requester_advice);
+          const successorRefusal=url.pathname==='/submit'&&res.statusCode===409&&value.code===SUCCESSOR_CAPACITY_FULL&&
+            value.request_certainty==='declined'?safeSuccessorCapacityRefusal(value.successor_refusal):null;
+          const quiescing = declinedQuiescing(res.statusCode, value);
+          // Sealed reads use the same closed 503 code without a mutation
+          // decline. Preserve the code for reads, never as write evidence.
+          const quiescingRead = method === 'GET' && quiescingReply(res.statusCode, value);
+          const recoveryDeclined = url.pathname==='/submit' && res.statusCode===503 &&
+            value.code==='recovery_point_unverified' && value.request_certainty==='declined';
+          // Unknown 5xx outcomes may follow a committed mutation. A diagnostic
+          // or a generic certainty string cannot authorize another send.
+          const certainty = res.statusCode >= 500 && !quiescing && !recoveryDeclined
+            ? 'unconfirmed' : value.request_certainty;
           reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
+            successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{},
             value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
-            ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
+            ['unconfirmed','declined'].includes(certainty)?{request_certainty:certainty}:{},
+            quiescing||quiescingRead?{code:'bridge_quiescing',...(value.retryable===false?{retryable:false}:{})}:{},
             isContinuingSelectionCode(value.code)?{code:value.code,...(typeof value.detail==='string'?{detail:value.detail.slice(0,400)}:{}),...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
-            value.code==='subagent_offer_unresolved'&&url.pathname==='/submit'&&typeof value.unresolved_request_id==='string'?{code:value.code,unresolved_request_id:value.unresolved_request_id.slice(0,128),remedies:['wait','stop','overlap']}:{},
-            (['unknown_request','owner_unattributable'].includes(value.code)||
-              url.pathname==='/get'&&['work_offer_conflict','work_offer_unverified'].includes(value.code))?{code:value.code}:{},
+            value.code==='subagent_offer_unresolved'&&url.pathname==='/submit'&&res.statusCode===409&&certainty==='declined'&&typeof value.unresolved_request_id==='string'?{code:value.code,unresolved_request_id:value.unresolved_request_id.slice(0,128),remedies:['wait','stop','overlap']}:{},
+            ((value.code==='unknown_request'&&res.statusCode===404)||(value.code==='owner_unattributable'&&res.statusCode===400)||
+              url.pathname==='/get'&&['work_offer_conflict','work_offer_unverified'].includes(value.code)||
+              url.pathname==='/artifact'&&[ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH].includes(value.code)||
+              url.pathname==='/cancel-if-queued'&&res.statusCode===409&&value.code==='withdrawal_key_conflict')?{code:value.code}:{},
+            responseType==='w2-report'&&url.pathname==='/artifact'&&res.statusCode===501&&value.code==='w2_archive_platform_unsupported'
+              ?{code:value.code,retryable:false}:{},
+            value.code==='recovery_point_unverified'&&url.pathname==='/submit'&&res.statusCode===503
+              ?{code:value.code,retry_after_seconds:value.retry_after_seconds}:{},
             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
         }
         else resolve(value);
       });
     });
-    req.on('error', fail);
+    req.on('socket', socket => {
+      // A reused or already connected socket is never pre-connect evidence.
+      connecting = socket.connecting === true;
+      if (!connecting || req.reusedSocket) connected = true;
+      socket.once('connect', () => { connected = true; });
+    });
+    req.on('error', error => fail(error, true));
     timer = setTimeout(() => req.destroy(new BridgeError(`admin request deadline exceeded (${deadlineMs} ms)`, 'transport')), deadlineMs);
     req.end(bytes);
   });
@@ -105,21 +155,20 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
 // A bridge restart closes the admin socket for about two minutes and, just before it, answers writes with bridge_quiescing.
 // Neither sent anything the bridge acted on, so the call is safe to repeat: a refused connect (the socket is gone or not yet
 // listening) and a bridge_quiescing answer are retried until the budget (DOT_ACP_RESTART_RETRY_MS, default 150 s) is spent.
-// A read (GET) is also retried after a deadline, since repeating a read changes nothing. A write that timed out after it was
+// A read (GET) is also retried after a deadline or a typed quiescing response without a decline. A write that timed out after it was
 // sent is not repeated here: whether it landed is the caller's own idempotency question (request_id conflict handling).
-export async function adminRequestThroughRestart(socket, route, options = {}) {
+export async function adminRequestThroughRestart(socket, route, options = {}, { now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), request = adminRequest } = {}) {
   const budgetMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_MS) : 150000;
   const stepMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS) : 2000;
-  const until = Date.now() + budgetMs;
+  const until = now() + budgetMs;
   const read = (options.method ?? 'GET') === 'GET';
   for (;;) {
-    try { return await adminRequest(socket, route, options); }
+    try { return await request(socket, route, options); }
     catch (e) {
-      const unsent = ['ECONNREFUSED', 'ENOENT'].includes(e.code) || /ECONNREFUSED|ENOENT/.test(e.message ?? '');
-      const quiescing = /bridge_quiescing/.test(e.message ?? '');
-      const retry = e.retryable !== false && e.code !== 'admin_response_too_large' && (unsent || quiescing || (read && e.kind === 'transport'));
-      if (!retry || options.signal?.aborted || Date.now() + stepMs > until) throw e;
-      await new Promise(resolve => setTimeout(resolve, stepMs));
+      const retry = retryableAdminMutationRefusal(e) || (read && e.retryable !== false &&
+        (e.kind === 'transport' || (e.kind === 'http' && quiescingReply(e.http_status, e))));
+      if (!retry || options.signal?.aborted || now() + stepMs > until) throw e;
+      await sleep(stepMs);
     }
   }
 }

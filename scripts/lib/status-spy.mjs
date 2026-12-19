@@ -20,9 +20,19 @@ http.Server.prototype.emit = function (event, req, ...rest) {
   // Work the request started but did not await (a statement on a later turn of the event loop) lands in the log first.
   if (req.url === '/__status_spy') { const res = rest[0]; setImmediate(() => setImmediate(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(log)); })); return true; }
   if (req.url.startsWith('/__idle_spy')) {
-    const res = rest[0], reset = req.url.includes('reset=1'), rows = [...idle.values()];
-    if (reset) idle.clear();
-    res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(rows)); return true;
+    const res = rest[0], query = new URL(req.url, 'http://spy').searchParams;
+    const wait = { res, reset: query.get('reset') === '1',
+      maintenance: Number(query.get('maintenance')), heldWakes: Number(query.get('heldWakes')) };
+    if (![wait.maintenance, wait.heldWakes].every(n => Number.isSafeInteger(n) && n >= 0 && n <= 1000)) {
+      res.writeHead(400); res.end('invalid idle cycle count'); return true;
+    }
+    if (!idleOn || idleWaiter) {
+      res.writeHead(409); res.end('idle spy is disabled or already observing'); return true;
+    }
+    idleWaiter = wait;
+    res.once('close', () => { if (idleWaiter === wait) idleWaiter = null; });
+    resolveIdleObservation();
+    return true;
   }
   if (req.headers['x-status-spy-cold']) for (const store of stores) store.statusReads?.clear();
   return request.run({ id: ++next, path: new URL(req.url, 'http://spy').pathname }, () => emit.call(this, event, req, ...rest));
@@ -39,6 +49,21 @@ DatabaseSync.prototype.prepare = function (...args) {
 const locationOf = db => { try { return db.location?.() ?? null; } catch { return null; } };
 const idle = new Map();
 const idleOn = Boolean(process.env.STATUS_SPY_IDLE);
+let maintenanceCycles = 0, heldWakeCycles = 0, idleWaiter = null, idleReplyScheduled = false;
+function resolveIdleObservation() {
+  const wait = idleWaiter;
+  if (!wait || idleReplyScheduled || maintenanceCycles < wait.maintenance || heldWakeCycles < wait.heldWakes) return;
+  // Give the triggering timer callback its remaining statements before taking the snapshot.
+  idleReplyScheduled = true;
+  setImmediate(() => {
+    idleReplyScheduled = false;
+    if (idleWaiter !== wait || wait.res.destroyed) { resolveIdleObservation(); return; }
+    idleWaiter = null;
+    const rows = [...idle.values()];
+    if (wait.reset) { idle.clear(); maintenanceCycles = 0; heldWakeCycles = 0; }
+    wait.res.writeHead(200, { 'content-type': 'application/json' }); wait.res.end(JSON.stringify(rows));
+  });
+}
 // Up to three frames inside src/, innermost first: "function file:line".
 function framesInSrc() {
   const limit = Error.stackTraceLimit; Error.stackTraceLimit = 60;
@@ -51,34 +76,60 @@ function framesInSrc() {
   }
   return frames;
 }
-function record(db, sql, started, cpuStart) {
+function record(db, sql, started, cpuStart, rows) {
   const at = request.getStore(), ms = performance.now() - started;
-  if (at) { log.push({ request: at.id, path: at.path, db, sql, cache: cacheKeys.at(-1) ?? null, ms }); return; }
+  if (at) { log.push({ request: at.id, path: at.path, db, sql, cache: cacheKeys.at(-1) ?? null, ms, rows }); return; }
   if (!idleOn) return;
   const frames = framesInSrc(), cache = cacheKeys.at(-1) ?? null, key = `${sql}\u0000${frames.join('|')}\u0000${db}\u0000${cache}`;
   const row = idle.get(key) ?? { sql, frames, db, cache, count: 0, ms: 0, cpuMs: 0 };
   // Wall time grows when the host is busy; this thread's CPU time (user plus system, where read() is counted) does not.
   const cpu = process.threadCpuUsage(cpuStart);
   row.count++; row.ms += ms; row.cpuMs += (cpu.user + cpu.system) / 1000; idle.set(key, row);
+  // Count one witnessed read per relevant timer, not distinct SQL or elapsed time. Startup and later windows reset together.
+  if (/\bFROM stop_unproved_holds\b/i.test(sql) && frames.some(frame => frame.includes('host-lent-stop-observer.mjs:'))) {
+    maintenanceCycles++; resolveIdleObservation();
+  }
+  if (/^SELECT \* FROM notifications WHERE held_kind IS NOT NULL\b/i.test(sql)
+      && frames.some(frame => /\breleaseHeldWakes\b.*\bserver\.mjs:/.test(frame))) {
+    heldWakeCycles++; resolveIdleObservation();
+  }
 }
 for (const name of ['all', 'get', 'run', 'iterate']) {
   const original = StatementSync.prototype[name];
   StatementSync.prototype[name] = function (...args) {
     const started = performance.now(), cpu = idleOn ? process.threadCpuUsage() : undefined;
-    try { return original.apply(this, args); } finally { record(fileOf.get(this) ?? null, this.sourceSQL, started, cpu); }
+    let rows = name === 'iterate' ? null : 0;
+    try {
+      const result = original.apply(this, args);
+      if (name === 'all') rows = result.length;
+      else if (name === 'get') rows = Number(result !== undefined);
+      return result;
+    } finally { record(fileOf.get(this) ?? null, this.sourceSQL, started, cpu, rows); }
   };
 }
 // db.exec runs text with no statement object, so the database file is the connection's own.
 const exec = DatabaseSync.prototype.exec;
 DatabaseSync.prototype.exec = function (sql) {
   const started = performance.now(), cpu = idleOn ? process.threadCpuUsage() : undefined;
-  try { return exec.call(this, sql); } finally { record(locationOf(this), sql, started, cpu); }
+  try { return exec.call(this, sql); } finally { record(locationOf(this), sql, started, cpu, 0); }
 };
 // Stores are remembered at construction so a cold request can empty their caches even before the first status read.
 const cachedRead = Store.prototype.cachedStatusRead;
+const fixedCacheTime = Date.now();
 if (cachedRead) Store.prototype.cachedStatusRead = function (key, compute) {
   stores.add(this);
-  return cachedRead.call(this, key, at => { cacheKeys.push(key); try { return compute(at); } finally { cacheKeys.pop(); } });
+  const ownNow = Object.getOwnPropertyDescriptor(this, 'nowMs');
+  // Only the status-cost experiment pins cache time: runner scheduling must not turn a warm probe into a cold one.
+  const fixed = process.env.STATUS_SPY_FIXED_CACHE_TIME === '1' && request.getStore()?.path === '/status';
+  if (fixed) this.nowMs = () => fixedCacheTime;
+  try {
+    return cachedRead.call(this, key, at => { cacheKeys.push(key); try { return compute(at); } finally { cacheKeys.pop(); } });
+  } finally {
+    if (fixed) {
+      if (ownNow) Object.defineProperty(this, 'nowMs', ownNow);
+      else delete this.nowMs;
+    }
+  }
 };
 const status = Store.prototype.status;
 Store.prototype.status = function (...args) { stores.add(this); return status.apply(this, args); };

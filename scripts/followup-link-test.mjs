@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -77,12 +78,13 @@ test('a database already at schema 74 gains the follow-link table on open',async
     // A database as the shipped schema-74 code leaves it: jobs exist, but there is no follow-link table.
     store=new Store(file);
     store.submit({schema_version:1,request_id:'req_upgrade_first',brief:'first job',inputs:[],expected_output:'One line',execution_scope:'read-only'},{mode:'none'},null,'owner');
+    store.settlement.drain(); // anchor the clock: a reopened store with accepted work and no anchor holds new grants
     store.db.exec('DROP TABLE job_follows; PRAGMA user_version=74;');
     assert.equal(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_follows'").get(),undefined);
     store.db.close();store=null;
     // Opening it again must create the follow-link table and advance the schema, then submit and read must work.
     store=new Store(file);
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,89);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,90);
     assert.ok(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_follows'").get());
     store.submit({schema_version:1,request_id:'req_upgrade_second',brief:'second job',inputs:[],expected_output:'One line',execution_scope:'read-only'},{mode:'none'},null,'owner');
     assert.equal(store.get('req_upgrade_second').request_id,'req_upgrade_second');
@@ -90,6 +92,99 @@ test('a database already at schema 74 gains the follow-link table on open',async
     assert.equal(store.get('req_upgrade_first').assignment.brief,'first job');
   } finally {
     store?.db.close();
+    fs.rmSync(home,{recursive:true,force:true});
+  }
+});
+
+test('held followups become claimable in original order during a managed recovery hold',async()=>{
+  const repo=path.resolve(new URL('..',import.meta.url).pathname);
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-held-recovery-'));
+  const env={...fixtureEnv(home),DALAN_CONSUMER:'owner-digest',HOME:home,DALAN_HOME:home,DALAN_PORT:'0',
+    DALAN_ALLOW_INSECURE_PUBLIC:'1',DALAN_BIND_HOST:'127.0.0.1'};
+  let live, socket;
+  async function start(){
+    const child=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});
+    const exited=new Promise(resolve=>child.once('exit',resolve));
+    let out='',err='';
+    child.stdout.on('data',chunk=>out+=chunk);
+    child.stderr.on('data',chunk=>err+=chunk);
+    live={child,exited};
+    for(let i=0;i<400&&child.exitCode===null;i++){
+      const port=/^MCP listening on 127\.0\.0\.1:(\d+)\r?$/m.exec(out)?.[1];
+      socket=/^admin socket (.+)\r?$/m.exec(out)?.[1];
+      if(port&&socket)return Number(port);
+      await wait(25);
+    }
+    assert.fail('local fixture did not start: '+err.slice(-1200));
+  }
+  async function stop(){
+    if(!live)return;
+    if(live.child.exitCode===null&&live.child.signalCode===null)live.child.kill('SIGTERM');
+    await live.exited;
+    live=null;
+  }
+  const cli=(args,input)=>spawnSync(process.execPath,['bin/dalan.mjs',...args,'--json'],{cwd:repo,env,input,encoding:'utf8',timeout:10000});
+  const output=result=>{assert.ifError(result.error);assert.equal(result.status,0,result.stdout+result.stderr);return JSON.parse(result.stdout);};
+  const submit=(request_id,after)=>cli(['submit','--stdin','--queue-anyway',...(after?['--after',after]:[])],
+    JSON.stringify({request_id,schema_version:1,brief:`Fixture ${request_id}`,inputs:[],expected_output:'One line',execution_scope:'read-only'}));
+  const prior='req_recovery_prior',first='req_recovery_first',second='req_recovery_second';
+  try {
+    await start();
+    output(submit(prior));
+    assert.equal(output(submit(first,prior)).status,'held');
+    assert.equal(output(submit(second,first)).status,'held');
+    const config=['dalan','dot-bridge'].map(dir=>path.join(home,'.config',dir)).find(dir=>fs.existsSync(path.join(dir,'env')));
+    const secret=/^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(path.join(config,'env'),'utf8'))[1];
+    const operator=fs.readFileSync(path.join(config,'operator.key'),'utf8').trim();
+    const catalog=await new Promise((resolve,reject)=>{
+      const req=http.get({socketPath:socket,path:'/service-check',headers:{'x-operator-key':operator}},res=>{
+        let text='';
+        res.on('data',chunk=>text+=chunk);
+        res.on('error',reject);
+        res.on('end',()=>{try { assert.equal(res.statusCode,200); resolve(JSON.parse(text)); } catch(error){ reject(error); }});
+      });
+      req.on('error',reject);
+    });
+    await stop();
+    // A real fixture catalog keeps verification postponed without extending the updater rollback fence.
+    fs.writeFileSync(path.join(config,'service-catalog.json'),JSON.stringify({version:catalog.version,catalogs:catalog.catalogs}),{mode:0o600});
+    const port=await start();
+    const rpc=async(name,args)=>{
+      const reply=await fetch(`http://127.0.0.1:${port}/${secret}/mcp`,{method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
+      const wire=await reply.json();
+      assert.equal(wire.result?.isError,false,JSON.stringify(wire));
+      return JSON.parse(wire.result.content[0].text);
+    };
+    const get=id=>output(cli(['get',id]));
+    const expectQueued=async id=>{
+      for(let i=0;i<20;i++){
+        const info=get(id);
+        if(info.status==='queued')return info;
+        assert.equal(info.status,'held');
+        await wait(100);
+      }
+      assert.fail(`${id} stayed held during recovery`);
+    };
+    const finish=async id=>{
+      const claim=await rpc('claim',{request_id:id,claimant:'fixture'});
+      await rpc('finish',{request_id:id,claim_id:claim.claim_id,outcome:'completed',result:'owned fixture result'});
+    };
+    const fresh=submit('req_recovery_fresh');
+    assert.notEqual(fresh.status,0);
+    assert.match(fresh.stdout+fresh.stderr,/New work is on hold/);
+    assert.equal(get(first).status,'held');
+    assert.equal(get(second).status,'held');
+    await finish(prior);
+    assert.equal((await expectQueued(first)).follows.request_id,prior);
+    assert.equal(get(second).status,'held');
+    await finish(first);
+    assert.equal((await expectQueued(second)).follows.request_id,first);
+    const stillHeld=submit('req_recovery_still_fresh');
+    assert.notEqual(stillHeld.status,0);
+    assert.match(stillHeld.stdout+stillHeld.stderr,/New work is on hold/);
+  } finally {
+    await stop();
     fs.rmSync(home,{recursive:true,force:true});
   }
 });
