@@ -42,6 +42,7 @@ const quietIntervals=text=>text===undefined||text===''?[]:text.split(',').map(pa
  *  owner's switch, policy and paired installation in its Store. `request(path,method,body)` reaches the owner routes. */
 export async function wakeCommand(args,{dataDir,env=process.env,request}) {
   const parsed=parsedCommandOptions('wake',args);
+  parsed.assertRequiredValues();
   const [action,...rest]=parsed.tokens.filter(token=>token!=='--json');
   const value=flag=>parsed.has(flag)?parsed.value(flag):undefined;
   const onlyJson=parsed.unknown.length===0&&parsed.controls.every(flag=>flag==='--json');

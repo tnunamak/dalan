@@ -37,6 +37,7 @@
   "node --test scripts/dalan-paths-test.mjs",
   "node --test scripts/dalan-env-test.mjs",
   "node --test scripts/dalan-cli-test.mjs",
+  "node --test scripts/cli-required-value.test.mjs",
   "node --test scripts/dalan-help-test.mjs",
   "node scripts/follow-current-test.mjs",
   "node scripts/doctor-auth-test.mjs",

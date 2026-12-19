@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {parsedCommandOptions,SUBMIT_OPTIONS} from '../src/cli-options.mjs';
+import {parsedCommandOptions} from '../src/cli-options.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
@@ -773,6 +773,7 @@ async function waitDrained() {
 }
 async function main() {
   let result, waitOutput=false, plainOutput=false, earlyId=false, oneLine=false;
+  parsedArgs?.assertRequiredValues();
   const help=resolveHelp([command,...args]);
   if(help){ if(help.stream==='stdout') console.log(help.text); else console.error(help.text); process.exitCode=help.code; return; }
   switch (command) {
@@ -956,7 +957,7 @@ async function main() {
       const stdin=parsedArgs.has('--stdin'), briefGiven=parsedArgs.has('--brief'), briefText=option('--brief');
       if (!file && !stdin && !briefGiven) throw jobFix('submit needs a job: pass --file PATH, --stdin or --brief TEXT', `for the first job: ${cli} submit --worker local --execution none --consumer owner-digest --file first-job.json`, `first-job.json is in ${FIRST_JOB_URL}`, `or for a text-only question: ${cli} submit --worker local --consumer owner-digest --brief "your question"`);
       if ([file,stdin,briefGiven].filter(Boolean).length>1) throw jobFix('submit reads one job: pass exactly one of --file PATH, --stdin and --brief TEXT, not several', 'run the same command again with only one of them');
-      if (briefGiven&&(briefText===undefined||briefText===null||SUBMIT_OPTIONS.includes(briefText)||!briefText.trim())) throw jobFix('--brief needs the text of the job, and it is empty or missing', `pass the text after --brief, in quotes: ${cli} submit --brief "your question"`);
+      if (briefGiven&&(briefText===undefined||briefText===null||!briefText.trim())) throw jobFix('--brief needs the text of the job, and it is empty or missing', `pass the text after --brief, in quotes: ${cli} submit --brief "your question"`);
       let input;
       if (briefGiven) {
         // A text-only job: the text is the brief exactly as typed, with no repository and no file access.

@@ -158,14 +158,14 @@ test('dalan doctor on macOS names no Linux sandbox backend',()=>{
 test('parsed command options do not reinterpret values as flags across command families',async()=>{
   const {parsedCommandOptions}=await import('../src/cli-options.mjs');
   const families=[
-    ['submit',['--objective-key','--worker-push','--dry-run'],'--objective-key','--worker-push','--dry-run'],
-    ['wake',['policy','--zone','--presence-required','--no-presence-required'],'--zone','--presence-required','--no-presence-required'],
-    ['wake',['w24','record','installation','--evidence','--clarify','--json'],'--evidence','--clarify','--json'],
-    ['inbox',['--installation','--mark-read','--all'],'--installation','--mark-read','--all'],
-    ['approve',['fixture-job','--revision','--decline','--json'],'--revision','--decline','--json'],
-    ['wait',['fixture-job','--producer-thread','--drained','--json'],'--producer-thread','--drained','--json'],
-    ['tell',['--worker','--work','literal words','--json'],'--worker','--work','--json'],
-    ...['accept','reject'].map(cmd=>[cmd,['fixture-job','--note','--actor-kind','--json'],'--note','--actor-kind','--json']),
+    ['submit',['--objective-key=--worker-push','--dry-run'],'--objective-key','--worker-push','--dry-run'],
+    ['wake',['policy','--zone=--presence-required','--no-presence-required'],'--zone','--presence-required','--no-presence-required'],
+    ['wake',['w24','record','installation','--evidence=--clarify','--json'],'--evidence','--clarify','--json'],
+    ['inbox',['--installation=--mark-read','--all'],'--installation','--mark-read','--all'],
+    ['approve',['fixture-job','--revision=--decline','--json'],'--revision','--decline','--json'],
+    ['wait',['fixture-job','--producer-thread=--drained','--json'],'--producer-thread','--drained','--json'],
+    ['tell',['--worker=--work','literal words','--json'],'--worker','--work','--json'],
+    ...['accept','reject'].map(cmd=>[cmd,['fixture-job','--note=--actor-kind','--json'],'--note','--actor-kind','--json']),
   ];
   for(const [name,argv,key,value,realFlag] of families){
     const parsed=parsedCommandOptions(name,argv);
@@ -173,10 +173,10 @@ test('parsed command options do not reinterpret values as flags across command f
     assert.equal(parsed.has(value),false,name);
     assert.equal(parsed.has(realFlag),true,name);
   }
-  const repeated=parsedCommandOptions('submit',['--tool','--use-tool','--tool','second','--use-tool','real']);
+  const repeated=parsedCommandOptions('submit',['--tool=--use-tool','--tool','second','--use-tool','real']);
   assert.deepEqual(repeated.values('--tool'),['--use-tool','second']);
   assert.deepEqual(repeated.values('--use-tool'),['real']);
-  assert.deepEqual(parsedCommandOptions('tell',['--worker','--work','message']).positionals,['message']);
+  assert.deepEqual(parsedCommandOptions('tell',['--worker=--work','message']).positionals,['message']);
 });
 
 test('parsed wake keeps evidence and zone data separate from control flags',async()=>{
@@ -190,22 +190,24 @@ test('parsed wake keeps evidence and zone data separate from control flags',asyn
     {'--max-per-chain':'chain'},'policy usage','w24 usage',()=>[],tokenParser);
   const calls=[];
   const options={request:async(...args)=>{calls.push(args);return {ok:true};}};
-  await run(['w24','record','installation','--evidence','--clarify','--json'],options);
+  await run(['w24','record','installation','--evidence=--clarify','--json'],options);
   assert.deepEqual(calls.pop(),['/w2/wake/w24','POST',{part:'installation',evidence_ref:'--clarify'}]);
-  await run(['policy','--zone','--presence-required','--no-presence-required'],options);
+  await run(['policy','--zone=--presence-required','--no-presence-required'],options);
   assert.deepEqual(calls.pop(),['/w2/wake/policy','POST',{time_zone:'--presence-required',presence_required:false}]);
   await assert.rejects(run(['--clarify','on'],options),/usage:/);
+  await assert.rejects(run(['on','--harness','--clarify'],options),{local_code:'missing_option_value'});
   assert.equal(calls.length,0);
 });
 
 test('parsed help and CLI scopes use option roles after validation',async()=>{
   const {resolveHelp}=await import('../src/cli-help.mjs');
+  assert.equal(resolveHelp(['approve','fixture-job','--revision=--help']),null);
   assert.equal(resolveHelp(['approve','fixture-job','--revision','--help']),null);
-  assert.equal(resolveHelp(['wake','w24','record','installation','--evidence','--help']),null);
-  assert.equal(resolveHelp(['submit','--objective-key','--help']),null);
-  assert.equal(resolveHelp(['wait','fixture-job','--producer-thread','--help']),null);
-  assert.equal(resolveHelp(['inbox','--installation','--help']),null);
-  assert.equal(resolveHelp(['accept','fixture-job','--note','--help']),null);
+  assert.equal(resolveHelp(['wake','w24','record','installation','--evidence=--help']),null);
+  assert.equal(resolveHelp(['submit','--objective-key=--help']),null);
+  assert.equal(resolveHelp(['wait','fixture-job','--producer-thread=--help']),null);
+  assert.equal(resolveHelp(['inbox','--installation=--help']),null);
+  assert.equal(resolveHelp(['accept','fixture-job','--note=--help']),null);
   assert.equal(resolveHelp(['approve','fixture-job','--revision','ordinary','--help'])?.code,0);
   const worker=fs.readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
   const range=(a,b)=>worker.slice(worker.indexOf(a),worker.indexOf(b,worker.indexOf(a)+a.length));

@@ -286,6 +286,7 @@ const FREE_TEXT = new Map([
 
 function wantsHelp(command, rest, freeTextCommandHelp) {
   const parsed=parsedCommandOptions(command.name,rest);
+  if(parsed) { try { parsed.assertRequiredValues(); } catch { return false; } }
   if (parsed ? !parsed.has('--help')&&!parsed.has('-h') : !rest.includes('--help')&&!rest.includes('-h')) return false;
   const freeText = FREE_TEXT.get(command.name);
   if (freeText && !freeTextCommandHelp) return false;
