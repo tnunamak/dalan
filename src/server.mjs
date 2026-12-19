@@ -233,6 +233,8 @@ if(oauthMetadata) oauthMetadata.OAUTH_RESOURCE_METADATA=new URL(`/.well-known/oa
 const claimCapacity=loadCapacity();
 const catalogProfile=readEnv('DALAN_CATALOG_PROFILE')||'stable';
 const batchClaimProfile=catalogProfile==='batch-claim-v1';
+// Amendment 14 opt-in: the one setting that turns on executor readiness (poll-borne observations and the claim-time guard).
+const executorReadiness=readEnv('DALAN_EXECUTOR_READINESS')==='1';
 const t3ToolsSetting=readEnv('DALAN_ENABLE_T3_TOOLS')??'0';
 if(!['0','1'].includes(t3ToolsSetting))throw new Error('DALAN_ENABLE_T3_TOOLS must be 0 or 1');
 const t3ToolsEnabled=t3ToolsSetting==='1';
@@ -289,6 +291,7 @@ const pinOffers=createPinOfferReadiness();
 const store = new Store(path.join(dataDir, 'bridge.db'),{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
+  ...(executorReadiness?{executorReadinessGate:{enabled:true}}:{}),
   workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,admitPolicyWorker,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
   readOwnerVerificationConfig:ownerChecks,readBaseAdvance:repo=>baseAdvanceOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),readPrBase:repo=>prBaseOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home,{adopt:true})},
@@ -953,6 +956,13 @@ const tools = [
   { name:'call_tool_read',description:'Run an available read-only tool by name, as listed by list_tools. Pass its schema_hash from list_tools.',inputSchema:schema({tool:short,arguments:{type:'object',additionalProperties:true},schema_hash:hashField,idempotency_key:keyField},['tool','arguments']) },
   { name:'call_tool_write',description:'Run an available tool that changes state or sends something, by name, as listed by list_tools. Requires its schema_hash from list_tools and an idempotency_key that is new for each distinct request.',inputSchema:schema({tool:short,arguments:{type:'object',additionalProperties:true},schema_hash:hashField,idempotency_key:keyField},['tool','arguments','schema_hash','idempotency_key']) }
 ].filter(tool=>(catalogProfile!=='stable'||!['ask_question','consume_answer'].includes(tool.name))&&(t3ToolsEnabled||!tool.name.startsWith('t3_')));
+if(executorReadiness) {
+  const list=tools.find(item=>item.name==='list_pending');
+  list.description+=' Your executor may report its readiness with each poll: generation (your run counter), sequence (rises with each report), free_disk_bytes and workspace_available, and optionally state (ready or draining), valid_for_ms and run_window_ms. While you report not ready or no room, the bridge refuses new claims for you.';
+  list.inputSchema.properties.readiness={type:'object',additionalProperties:false,required:['generation','sequence','free_disk_bytes','workspace_available'],properties:{
+    generation:{type:'integer',minimum:0},sequence:{type:'integer',minimum:1},state:{type:'string',enum:['ready','draining']},
+    free_disk_bytes:{type:'integer',minimum:0},workspace_available:{type:'boolean'},valid_for_ms:{type:'integer',minimum:1},run_window_ms:{type:'integer',minimum:0}}};
+}
 if(batchClaimProfile) {
   const claim=tools.find(item=>item.name==='claim');
   claim.description+=' Use next (1 through 8) instead of request_id to claim as many queued assignments as your own executor has reserved slots for, with one acquisition_id. The reply contains claims and free_lanes.';
@@ -2304,6 +2314,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
     }
     case 'list_pending': {
+      // Record the executor's own report first, so a handoff or batch offer made by this same poll sees it.
+      if(a.readiness!==undefined&&executorReadiness) store.recordExecutorReadiness(worker,connectionId,a.readiness);
       const waited_ms=await waitForPending(principal,a,signal);
       // R-33d: a caller whose connection dropped during the wait is gone; it is not credited with a poll.
       const departed=waited_ms!==null&&!!signal?.aborted;

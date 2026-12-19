@@ -860,5 +860,8 @@
   "node --test scripts/service-upgrade-preflight-test.mjs",
   "node --test scripts/w5-stuck-check-test.mjs",
   "node --test src/offer-claim-agree.test.mjs",
-  "node --test src/worker-stall-nudge.test.mjs"
+  "node --test src/worker-stall-nudge.test.mjs",
+  "node --test scripts/executor-readiness-boundary.test.mjs",
+  "node --test src/executor-readiness-store.test.mjs",
+  "node scripts/executor-readiness-e2e.mjs"
 ]

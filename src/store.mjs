@@ -1,4 +1,5 @@
 import { executorReadinessRefusal } from './executor-readiness-boundary.mjs';
+import { migrateExecutorReadiness, recordExecutorReadiness, executorReadinessFacts, readinessConfig } from './executor-readiness-store.mjs';
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
@@ -627,6 +628,7 @@ export class Store {
   constructor(file, options={}) {
     // Private embedding seam only; no worker payload can configure it.
     this.executorReadinessGate=options.executorReadinessGate??null;
+    this.executorReadinessConfig=readinessConfig(this.executorReadinessGate);
     this.resumeIdleOption=options.resumeIdleMs;
     this.workers=options.workers??LEGACY_PROFILE;
     this.admitClaimCapabilities=options.admitClaimCapabilities??null;
@@ -1636,6 +1638,7 @@ export class Store {
       migrateInputs(this.db);
       migrateInputAuthority(this.db);
       migrateReturningPoll(this.db);
+      migrateExecutorReadiness(this.db); // additive table: an older binary ignores it
       migrateObligationKinds(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
@@ -5710,7 +5713,7 @@ export class Store {
                 continue;
               }
             } catch(error) {
-              if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended'].includes(error?.code))
+              if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended','worker_disk_full','workspace_unavailable','no_compatible_run_window'].includes(error?.code))
                 refused.set(slot,error.code);
               if(error?.code==='capacity_full'||error?.message==='capacity_full'||error?.code==='capacity_unavailable') refused.set(slot,'capacity_unavailable');
               if(error?.message===pausedClaimMessage) refused.set(slot,'admission_paused');
@@ -6572,6 +6575,23 @@ export class Store {
       throw error;
     }
   }
+  // Amendment 14: with the opt-in on, every fresh grant (claim, batch slot, pull acquire, handoff, expired resume) passes here
+  // in its own writer transaction. An observation is not a reservation; a refusal commits nothing and keeps queue position.
+  assertExecutorReady(context) {
+    const gate=this.executorReadinessGate;
+    if(gate?.enabled!==true) return;
+    if(!this.db.isTransaction) protocolError('transaction_required');
+    const facts=(gate.read??(c=>executorReadinessFacts(this.db,{...c,now:this.nowMs(),config:this.executorReadinessConfig})))(context);
+    const reason=facts?.binding?.worker===context.worker&&facts?.binding?.connection===context.connectionId
+      ?executorReadinessRefusal({...facts,enabled:true}):'workspace_unavailable';
+    if(reason) protocolError(reason);
+  }
+  // The worker's own readiness report. Off: nothing is stored. Needs a built-in connection to bind to.
+  recordExecutorReadiness(worker,connectionId,report) {
+    if(this.executorReadinessGate?.enabled!==true) return null;
+    if(typeof connectionId!=='string'||!connectionId) protocolError('readiness_requires_connection');
+    return this.transaction(()=>recordExecutorReadiness(this.db,{worker,connectionId,report,now:this.nowMs(),config:this.executorReadinessConfig}));
+  }
   claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null,runCap=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');
     leaseMs=this.cappedClaimLeaseMs(leaseMs,worker);
@@ -6618,14 +6638,9 @@ export class Store {
     // Exact retries return above. Re-evaluate the required capabilities before granting a new epoch.
     if(a.required_capabilities) this.admitClaimCapabilities?.(worker,a.execution,JSON.parse(a.required_capabilities));
     this.assertAllocatorGrant(worker,a.execution,handoffStartMs===null?'claim':'handoff');
-    if(readinessOptedIn) {
-      // Observe within this same writer, ahead of chooser commits and capacity mutations.
-      // Actual seat checks remain the existing allocator checks below/inside rotation.
-      const facts=this.executorReadinessGate.read?.({id,worker,subject,connectionId,runCap,leaseMs,runTimeoutMs});
-      const reason=facts?.binding?.worker===worker&&facts?.binding?.connection===connectionId
-        ?executorReadinessRefusal({...facts,enabled:true}):'workspace_unavailable';
-      if(reason) protocolError(reason);
-    }
+    // Observe within this same writer, ahead of chooser commits and capacity mutations.
+    // Actual seat checks remain the existing allocator checks below/inside rotation.
+    if(readinessOptedIn) this.assertExecutorReady({id,worker,subject,connectionId,runCap,leaseMs,runTimeoutMs});
     if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
     if(takeover&&this.leaseExpired(old)) this.assertStopProvedForTakeover(old);
     // W4 returning poll: a resume continues the held run's tuple, so only the credential it was granted under may resume it.
@@ -6777,6 +6792,7 @@ export class Store {
       this.assertPoolCapacity(id,old.worker,subject,1);
       this.settlement.assertClaimableInTransaction(id);
       this.assertAllocatorGrant(old.worker,a.execution,'claim');
+      this.assertExecutorReady({id,worker:old.worker,subject,connectionId:connectionId??old.connection_id,runCap:null,leaseMs:this.claimLeaseMs(old),runTimeoutMs:old.run_timeout_ms??null});
     }
     this.assertAttachmentRecipientQualified(id);
     this.assertRegrantReady(old);
