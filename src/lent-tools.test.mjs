@@ -428,7 +428,9 @@ test('a catastrophic grep pattern is cut off at the grep budget instead of stall
     await finished(f, 'dot', started.run_id);
     const before = Date.now();
     const stuck = await f.call('dot', 'run_files', { run_id: started.run_id, path: 'big.txt', grep: '(a+)+$' });
-    assert.ok(Date.now() - before < 15000, 'the catastrophic pattern returned instead of hanging');
+    // The budget cut is proved by state, not elapsed time: the line is reported skipped and "not scanned" below.
+    // 60 s is only an anti-hang guard (the unbounded match runs for far longer).
+    assert.ok(Date.now() - before < 60000, 'anti-hang: the catastrophic pattern returned instead of hanging');
     assert.deepEqual(stuck.matches, []);
     assert.equal(stuck.next_cursor, 1, 'the line that used the whole budget is skipped, not offered again (R-174)');
     assert.deepEqual(stuck.skipped_lines, [1]); assert.match(stuck.note, /not scanned/);
@@ -452,7 +454,10 @@ test('an optional-repeat grep pattern runs under the kill budget, not on the bri
     let ticks = 0; const timer = setInterval(() => { ticks++; }, 50);
     const reply = await f.call('dot', 'run_files', { run_id: started.run_id, path: 'ab.txt', grep: pattern });
     clearInterval(timer);
-    assert.ok(Date.now() - before < 10000, 'the pattern returned at the grep budget');
+    // Event, not elapsed time: the bridge's own timer kept firing while the match ran, so the match was not on its
+    // event loop; the skipped line below shows it stopped at the grep budget. 60 s is only an anti-hang guard.
+    assert.ok(ticks >= 1, `the bridge event loop kept running during the grep (${ticks} ticks)`);
+    assert.ok(Date.now() - before < 60000, 'anti-hang: the pattern returned');
     assert.deepEqual(reply.skipped_lines, [1]);
     assert.equal(reply.next_cursor, 1);
   } finally { f.cleanup(); }

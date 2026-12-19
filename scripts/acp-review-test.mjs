@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -182,9 +182,12 @@ registerCase(2, async () => fixture(async f => {
     const sid = (await a.newSession(f.cwd)).sessionId;
     const prompt = a.prompt(sid, '[dot-decision:review_slow_git]\nslow git acquisition');
     await waitFor(async () => { try { await readFile(marker); return true; } catch { return false; } }, 'git started');
-    const start = performance.now(); a.cancel(sid);
-    assert.equal((await bounded(prompt, 10000)).result?.stopReason, 'cancelled');
-    assert.ok(performance.now() - start < 10000, 'cancel response must arrive while git is still held');
+    a.cancel(sid);
+    // Event order, not elapsed time: Git is released only by this test, after the answer, so an answer at all
+    // means it arrived while Git was still held. The bound is a generous anti-hang guard.
+    const cancelledTurn = await bounded(prompt, 60000);
+    assert.equal(cancelledTurn.result?.stopReason, 'cancelled');
+    assert.equal(existsSync(release), false, 'cancel response must arrive while git is still held');
     // Keep git blocked until the cancellation response, then wait for the post-Git preview boundary.
     await writeFile(release, 'release');
     await bounded(previewEntered.promise, 5000);

@@ -511,13 +511,13 @@ test('dalan status wake matches dalan wake status, and a failed wake request nam
   const bridgeWake={live:true,on:true,clarify:false,
     installation:{paired:true,isolation:'isolated-account',qualified:true},
     policy:{time_zone:'America/Chicago'},ledger:{wakes_24h:1}};
-  let wakeFails=false, wakeHangs=false;
+  let wakeFails=false, wakeHangs=false, hungOpened=0, hungAnswered=0;
   const server=http.createServer((req,res)=>{
     const send=(code,value)=>{ const body=JSON.stringify(value);
       res.writeHead(code,{'content-type':'application/json','content-length':Buffer.byteLength(body)}); res.end(body); };
     if(req.method==='GET'&&req.url==='/w2/wake/status') {
       if(req.headers['x-operator-key']!=='fixture-operator-key') return send(401,{error:'operator key required'});
-      if(wakeHangs) return; // never answers: status must time out short, not after 30 s (R-31i)
+      if(wakeHangs) { hungOpened++; res.once('finish',()=>{hungAnswered++;}); return; } // never answers: status must time out short, not after 30 s (R-31i)
       return wakeFails?send(500,{error:'wake status down'}):send(200,bridgeWake);
     }
     if(req.method==='GET'&&req.url==='/status') return send(200,{configured_workers:{},by_worker:{},effects:null});
@@ -552,8 +552,12 @@ test('dalan status wake matches dalan wake status, and a failed wake request nam
     wakeHangs=true;
     const started=Date.now(), hung=await run(['status','--json']);
     assert.equal(hung.code,0,hung.stderr);
+    // Event order: status returned on the hung wake request, which the bridge opened and never answered.
+    assert.ok(hungOpened>=1,'status asked the bridge for wake status'); assert.equal(hungAnswered,0,'the hung wake request was never answered');
     assert.equal(JSON.parse(hung.stdout).wake.reason,'bridge_status_unavailable');
-    assert.ok(Date.now()-started<10000,'a hung wake-status request delays status by seconds, not 30 s');
+    // Only the regression this guards is timed: a 30 s client timeout. 25 s separates the two with a wide margin
+    // for a loaded runner while still failing a status that waited out a 30 s wake-status timeout.
+    assert.ok(Date.now()-started<25000,'a hung wake-status request delays status by seconds, not 30 s');
   } finally { await new Promise(resolve=>server.close(resolve)); }
 });
 

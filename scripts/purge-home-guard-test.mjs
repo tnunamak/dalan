@@ -312,13 +312,19 @@ test('linux: a unit with too many possible paths to check refuses the purge quic
   try {
     const other = path.join(f.dir, 'bridge-crafted.service');
     fs.writeFileSync(other, `[Service]\nEnvironment=X=${'/a,'.repeat(400)}\n`);
-    const started = Date.now();
-    assert.throws(() => run(['--remove', '--worker', 'fern', '--home', f.home, '--purge-home'], f.seams), error => {
-      assert(error.message.includes('bridge-crafted.service'), error.message);
-      assert.match(error.message, /could not be read/);
-      return true;
-    });
-    assert(Date.now() - started < 5000, 'the check stays fast');
+    // Count work, not time: the file has about 80,000 candidate paths (400 starts, each with up to 400 ends). The
+    // check must give up at its candidate cap without resolving them; resolving each would call realpath once or more.
+    const realpathSync = fs.realpathSync;
+    let resolutions = 0;
+    fs.realpathSync = Object.assign((...args) => { resolutions += 1; return realpathSync(...args); }, { native: realpathSync.native });
+    try {
+      assert.throws(() => run(['--remove', '--worker', 'fern', '--home', f.home, '--purge-home'], f.seams), error => {
+        assert(error.message.includes('bridge-crafted.service'), error.message);
+        assert.match(error.message, /could not be read/);
+        return true;
+      });
+    } finally { fs.realpathSync = realpathSync; }
+    assert(resolutions < 100, `the check stays bounded: ${resolutions} path resolutions for a file with about 80,000 candidates`);
     assert(fs.existsSync(path.join(f.home, '.config/dot-bridge/workers.json')), 'the home is kept');
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });

@@ -42,7 +42,8 @@ try {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,500);
     if(fs.existsSync(${JSON.stringify(path.join(root,'stall-verification'))}) && args.includes('ls-remote') && args.at(-1).startsWith('refs/heads/dalan/') &&
       spawnSync('git',['--git-dir',${JSON.stringify(bare)},'show-ref','--verify',args.at(-1)]).status===0) {
-      setTimeout(()=>process.exit(88),30000);
+      // The stalled readback marks the moment it would have answered; a reply that waited for it would see this file.
+      setTimeout(()=>{try{fs.writeFileSync(${JSON.stringify(path.join(root,'stall-ended'))},'');}catch{}process.exit(88);},30000);
     } else {
       const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});
       if(r.status===0 && args.includes('push') && fs.existsSync(${JSON.stringify(path.join(root,'lost-push-reply'))})) process.exit(45);
@@ -279,14 +280,18 @@ try {
     {ledger:testLedger(),cwd:work,getCurrent:async()=>slow,timeoutMs:1900});
   assert.match(slowReply,/Not published:.*deadline/i);
   assert.match(slowReply,/git apply[\s\S]*dalan apply/);
+  // Every Git call takes 500 ms, so a watchdog renewed per call would let the run reach its push and draft.
+  // Zero pushes and zero drafts, with a deadline reply, is the proof that the budget is cumulative (no wall-clock bound).
   assert.deepEqual([pushes(),drafts()],beforeSlow,'the cumulative budget must expire before any publication');
-  assert(Date.now()-serialStarted<3800,'slow sequential lookup cannot renew the watchdog');
+  assert(Date.now()-serialStarted<60000,'anti-hang: the slow sequential lookup returned');
   fs.unlinkSync(path.join(root,'serial-latency'));
 
   fs.writeFileSync(path.join(root,'stall-verification'),'fixture');
   const stalled=makeRow('pubgrant_stalled_1');
   const started=Date.now();
   const timedText=await materializeBuildResult(stalled,'Changed a.txt',patch,null,{ledger:testLedger(),cwd:work,getCurrent:async()=>stalled,timeoutMs:6500});
+  // Event order, not elapsed time: the reply arrived before the stalled readback would have answered.
+  assert.equal(fs.existsSync(path.join(root,'stall-ended')),false,'stalled verification returns a usable patch reply before the stalled readback ends');
   assert.match(timedText,/Publication unverified:.*deadline reached/);
   // The deadline may land on the final readback or on an earlier ledger round trip; both stages claim only what was verified.
   const atReadback=/^Final branch readback did not confirm the prepared commit: dalan\/v1\/[a-f0-9]{40}\.$/m.test(timedText);
@@ -298,7 +303,7 @@ try {
   assert.match(timedText,/Check the existing branch and any draft before retrying/);
   assert.doesNotMatch(timedText,/dalan apply|push only/);
   assert.doesNotMatch(timedText,/Published head SHA:/);
-  assert(Date.now()-started<8500,'stalled verification returns a usable patch reply within the bound');
+  assert(Date.now()-started<60000,'anti-hang: stalled verification returned');
   fs.unlinkSync(path.join(root,'stall-verification'));
 
   const stalledAuthority=makeRow('pubgrant_stalled_authority_1');

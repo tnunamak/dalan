@@ -419,13 +419,15 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert.equal(literalAttach.result.stopReason, 'end_turn');assert.equal(rows('dec_literal%').length, 1);
   console.log('PASS requester text resembling context framing stays unchanged and re-attaches by its original brief hash');
 
-  // ---- 2. explicitly withdraw queued work: answered within 10 s, assignment cancelled
+  // ---- 2. explicitly withdraw queued work: the turn ends cancelled with the assignment already cancelled
   const root2 = 'dec_cancelq_1', s2 = (await a.newSession(noGit)).sessionId;
   const p2 = a.prompt(s2, `[dot-decision:${root2}]\ncancel me while queued`);
   await waitFor(() => status(root2) === 'queued', 'queued 2');
-  const t2 = Date.now(); a.cancel(s2, {dalanControl:{intent:'withdraw_work',scope:`job:${root2}`}});
-  assert.equal((await p2).result.stopReason, 'cancelled'); assert.ok(Date.now() - t2 < 10000);
-  assert.equal(status(root2), 'cancelled');
+  a.cancel(s2, {dalanControl:{intent:'withdraw_work',scope:`job:${root2}`}});
+  // Event order, not elapsed time: read the row in the same tick the answer arrives, so the withdrawal must have
+  // settled before the turn answered.
+  const answered2 = await p2, statusAtAnswer2 = status(root2);
+  assert.equal(answered2.result.stopReason, 'cancelled'); assert.equal(statusAtAnswer2, 'cancelled');
   console.log('PASS explicit withdrawal while queued cancels the assignment and ends the turn cancelled');
 
   // ---- 3. cancel while claimed revokes authority and reports compute separately
@@ -738,22 +740,25 @@ exec "$FIXTURE_REAL_GIT" "$@"
   await slow.init();
   const sr = (await slow.newSession(work)).sessionId;
   const racing = slow.prompt(sr, '[dot-decision:dec_race_1]\ncancel me while I am being submitted');
-  let cancelSentAt;
+  // Event order, not elapsed time: record whether the turn answered while the Git barrier was still held.
+  let racedSettled = false; racing.then(() => { racedSettled = true; }, () => { racedSettled = true; });
+  let transportAnsweredWhileHeld = false, settledBeforeCancel = true;
   try {
     await waitFor(() => existsSync(gitEntered), 'repository preparation entered the Git barrier');
-    cancelSentAt = performance.now();
+    settledBeforeCancel = racedSettled;
     slow.cancel(sr);
     // Wait for the same ACP transport to process a request sent after the cancellation.
     assert.ok((await slow.newSession(noGit)).sessionId);
+    transportAnsweredWhileHeld = !existsSync(gitReleased);
   } finally {
     await writeFile(gitReleased, '');
   }
+  assert.equal(settledBeforeCancel, false, 'the turn was still in repository preparation when the cancel was sent');
+  assert.equal(transportAnsweredWhileHeld, true, 'the adapter answered a request sent after the cancel while Git was still held');
   const raced = await racing;
   assert.equal(raced.result?.stopReason, 'cancelled', JSON.stringify(raced));
-  const cancelElapsed = performance.now() - cancelSentAt;
-  assert.ok(cancelElapsed < cancelBudgetMs, `preparation must settle before the cancellation fallback; answered in ${cancelElapsed} ms`);
   assert.equal(status('dec_race_1'), undefined, 'a turn cancelled before its submit leaves no job');
-  console.log('PASS a cancel during a slow submit answers in time and no job is submitted after it');
+  console.log('PASS a cancel during a slow submit answers cancelled and no job is submitted after it');
 
   // ---- 9. stdin EOF exits 0 without cancelling anything
   const k = adapter(); await k.init();
