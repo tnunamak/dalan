@@ -29,13 +29,24 @@ const bindable = port => new Promise(resolve => {
 
 // The no-callback form is for legacy/unbound test inputs. The callback form
 // never opens a probe listener; only the actual bind can authorize a retry.
+function retryStride(width) {
+  if(width <= 3) return 1;
+  let step = Math.max(2, Math.floor(width * (.25 + Math.random() * .5)));
+  const gcd = (a,b) => { while(b) [a,b]=[b,a%b]; return a; };
+  // Crossing the range instead of walking neighbors handles occupied blocks.
+  // Coprime steps visit every candidate once even when the range is composite.
+  while(gcd(step,width)!==1) step++;
+  return step;
+}
+
 export async function reservedPort({ low = 20000, attempts = 200, start } = {}) {
   const high = Math.min(ephemeralRange()[0], 32768) - 1;
   const width = high - low + 1;
   if(width < 1) throw new Error(`no candidate port in ${low}-${high}`);
   const offset = Math.floor(Math.random() * width);
+  const stride = retryStride(width);
   for (let i = 0; i < Math.min(attempts,width); i++) {
-    const port = low + (offset+i) % width;
+    const port = low + (offset+i*stride) % width;
     if (!start) {
       if(await bindable(port))return port;
       continue;
@@ -57,25 +68,43 @@ export function listenErrorForFixture(stderr, port) {
 export function fixtureListening(child, {port=0,timeout=15_000}={}) {
   return new Promise((resolve,reject) => {
     let output='',stderr='',settled=false;
+    const stop = () => {
+      if(child.exitCode!==null||child.signalCode!==null)return;
+      try { child.kill('SIGKILL'); } catch { /* preserve the startup failure */ }
+    };
     const finish=(error,actualPort)=>{
       if(settled)return;
       settled=true;
       clearTimeout(timer);
-      if(error)reject(error);else resolve(actualPort);
+      if(error){
+        child.stdout.off('data',onOut);
+        child.stderr.off('data',onErr);
+        child.stdout.resume?.();
+        child.stderr.resume?.();
+        reject(error);
+      }else resolve(actualPort);
     };
     const timer=setTimeout(()=>{
-      if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');
+      stop();
       finish(new Error(`fixture startup timed out: ${stderr}`));
     },timeout);
-    child.stdout.on('data',chunk=>{
+    const onOut=chunk=>{
       if(settled)return;
       output+=String(chunk);
       const actual=portFromListeningBanner(output);
-      if(actual!==null)finish(port&&actual!==port?new Error(`fixture bound ${actual}, expected ${port}`):null,actual);
-    });
-    child.stderr.on('data',chunk=>{if(!settled)stderr+=String(chunk);});
-    child.once('error',error=>finish(error));
+      if(actual===null)return;
+      if(port&&actual!==port){
+        stop();
+        finish(new Error(`fixture bound ${actual}, expected ${port}`));
+      }else finish(null,actual);
+    };
+    const onErr=chunk=>{if(!settled)stderr+=String(chunk);};
+    const onError=error=>finish(error);
+    child.stdout.on('data',onOut);
+    child.stderr.on('data',onErr);
+    child.once('error',onError);
     child.once('close',(code,signal)=>{
+      child.off('error',onError);
       const error=new Error(`fixture exited ${code??signal} before listening: ${stderr}`);
       if(Number.isInteger(code)&&code>0&&listenErrorForFixture(stderr,port))error.code='EADDRINUSE';
       finish(error);

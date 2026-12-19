@@ -287,3 +287,24 @@ test('each main push tip has its own test slot without changing PR cancellation 
   assert.match(publish,/select\(\.conclusion=="success"\)/);
   assert.match(publish,/No completed Tests run on \$GITHUB_SHA after 45 minutes; no release/);
 });
+
+test('port race registration preserves preexisting manifest positions and leaves the new command unreviewed',()=>{
+  const text=readFileSync(new URL('./test-segments.json',import.meta.url),'utf8');
+  const manifest=JSON.parse(text);
+  const policy=JSON.parse(readFileSync(new URL('./test-qualification-policy.json',import.meta.url),'utf8'));
+  const previousLast=manifest.indexOf('node --test src/t3-wait-transport.test.mjs');
+  const added=manifest.indexOf('node --test src/port-race.test.mjs');
+  assert.ok(previousLast>=0 && added>previousLast,'new fixture must follow the old manifest rather than shifting its ordinals');
+  assert.equal(policy.manifest_sha256,hash(text));
+  assert.ok(![...policy.host,...policy.local,...policy.loopback].includes(added+1));
+});
+
+test('the shared try lifecycle requires four portless attempts and one intentional changed route',()=>{
+  const source=readFileSync(new URL('./dalan-try-test.mjs',import.meta.url),'utf8');
+  const path='scripts/dalan-try-test.mjs';
+  const limits=JSON.parse(readFileSync(new URL('./test-wait-budgets.json',import.meta.url),'utf8'));
+  assert.deepEqual(checkFixturePerformance({[path]:source},limits),[]);
+  const changed=source.replace("const again = startTry(['--home', home])","const again = startTry(['--home', home, '--port', String(port)])");
+  assert.notEqual(changed,source);
+  assert.match(checkFixturePerformance({[path]:changed},limits).join('\n'),/one persisted trial home/);
+});

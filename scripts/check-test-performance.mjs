@@ -34,7 +34,9 @@ const fixtureContracts = [
     source => {
       const trial = source.match(/^test\('one persisted trial home[^]*?^\}\);/m)?.[0] ?? '';
       const attempts = trial.match(/\bstart(?:Auto)?Try\(/g)?.length ?? 0;
-      return attempts === 5 && (trial.match(/startTry\(\['--home', home[\],]/g)?.length ?? 0) === attempts &&
+      const portless = (trial.match(/startTry\(\['--home',\s*home\]\)/g)?.length ?? 0) === 4;
+      const changedRoute = (trial.match(/startTry\(\['--home',\s*home,\s*'--port',\s*String\(other\)\]\)/g)?.length ?? 0) === 1;
+      return attempts === 5 && portless && changedRoute &&
         (trial.match(/await t\.test\(/g)?.length ?? 0) === 3 &&
         trial.includes('the occupied-port fixture is closed before rebind');
     }],
