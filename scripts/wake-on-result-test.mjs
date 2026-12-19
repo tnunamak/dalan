@@ -791,7 +791,7 @@ test('dalan wake w24 asks the bridge owner route, and status passes the records 
   assert.deepEqual(wakeStatus({live:false,reason:'route_unqualified',w24}).w24,w24,'dalan wake status --json shows each part\'s record');
 });
 
-test('the real bridge records a W2.4 pass only for the owner, bound to its running release and protocol', async()=>{
+test('the real bridge refuses a W2.4 pass without an exact installed route, for any caller, and reads back its running release and protocol', async()=>{
   const scratch=path.join(os.homedir(),'.tmp'); fs.mkdirSync(scratch,{recursive:true});
   const bridgeHome=fs.mkdtempSync(path.join(scratch,'w24-bridge-'));
   const socket=path.join(bridgeHome,'.local/share/dalan/admin.sock');
@@ -824,31 +824,37 @@ test('the real bridge records a W2.4 pass only for the owner, bound to its runni
       assert.notEqual((await admin('/w2/wake/w24',{part:'installation',evidence_ref:'run-x'},headers)).status,200,'recording needs the owner key');
       assert.notEqual((await admin('/w2/wake/w24',null,headers)).status,200,'reading needs the owner key');
     }
+    // r091-v3-w2-route-expiry: a pass is recorded only against an exact paired route and supervisor edition. This real bridge has none,
+    // so even the owner's command is refused and nothing is recorded; recording and expiry are proved in w2-wake-service-test.mjs.
+    const unrecorded=body=>{
+      assert.deepEqual(body.legacy_unscoped.parts.map(p=>[p.part,p.counts,p.reason]),['host_receipt','installation','quiet_hours'].map(part=>[part,false,'w24_receipt_missing']));
+      assert.deepEqual([body.ok,body.reason],[false,'supervisor_edition_unqualified']);
+      assert.deepEqual([body.clarify.ok,body.clarify.reason],[false,'supervisor_edition_unqualified']);
+    };
     const before=await admin('/w2/wake/w24',null,{'x-operator-key':key});
     assert.equal(before.status,200);
-    assert.deepEqual(before.body.parts.map(p=>p.counts),[false,false,false],'the unauthenticated tries recorded nothing');
-    // The owner's command records each part through the owner route.
+    unrecorded(before.body);
+    assert.deepEqual([before.body.release_version,before.body.protocol_version],[DALAN_VERSION,`w2-host-receipt-v${W2_HOST_RECEIPT_PROTOCOL_VERSION}`],'the readback names the running release and protocol');
+    // The owner's command records each part only against an installed route: here it is refused, and each refusal says why.
     for(const part of ['host_receipt','installation','quiet_hours']) {
       const run=await cli(['wake','w24','record',part,'--evidence',`w24-run-${part}`,'--json']);
-      assert.equal(run.code,0,run.stderr);
-      const recorded=JSON.parse(run.stdout).recorded;
-      assert.deepEqual([recorded.part,recorded.counts,recorded.release_version,recorded.protocol_version],
-        [part,true,DALAN_VERSION,`w2-host-receipt-v${W2_HOST_RECEIPT_PROTOCOL_VERSION}`]);
+      assert.notEqual(run.code,0,`recording ${part} needs an installed route`);
+      assert.match(run.stderr+run.stdout,/installation_missing/);
     }
     const shown=await cli(['wake','w24','status','--json']); assert.equal(shown.code,0,shown.stderr);
-    assert.deepEqual([JSON.parse(shown.stdout).ok,JSON.parse(shown.stdout).release_version],[true,DALAN_VERSION]);
+    unrecorded(JSON.parse(shown.stdout));
+    assert.equal(JSON.parse(shown.stdout).release_version,DALAN_VERSION);
     const status=await cli(['wake','status','--json']); assert.equal(status.code,0,status.stderr);
-    assert.deepEqual(JSON.parse(status.stdout).w24.parts.map(p=>[p.part,p.evidence_ref,p.counts]),
-      ['host_receipt','installation','quiet_hours'].map(part=>[part,`w24-run-${part}`,true]),'dalan wake status --json shows each record');
+    unrecorded(JSON.parse(status.stdout).w24);
     const refused=await cli(['wake','w24','record','presence','--evidence','x','--json']);
-    assert.notEqual(refused.code,0); assert.match(refused.stderr+refused.stdout,/w24_record_invalid/);
+    assert.notEqual(refused.code,0); assert.match(refused.stderr+refused.stdout,/w24_record_invalid|installation_missing/);
     // The command with a key the bridge does not hold is refused too.
     fs.writeFileSync(keyFile,'not-the-owner-key\n',{mode:0o600});
     const wrongKey=await cli(['wake','w24','record','installation','--evidence','intruder','--json']);
     assert.notEqual(wrongKey.code,0,'the command refuses without the owner key');
     fs.writeFileSync(keyFile,`${key}\n`,{mode:0o600});
     const after=await admin('/w2/wake/w24',null,{'x-operator-key':key});
-    assert.equal(after.body.parts.find(p=>p.part==='installation').evidence_ref,'w24-run-installation','the refused command changed nothing');
+    unrecorded(after.body);
   } finally {
     if(server.exitCode===null) { server.kill('SIGTERM'); await once(server,'exit'); }
     fs.rmSync(bridgeHome,{recursive:true,force:true});
