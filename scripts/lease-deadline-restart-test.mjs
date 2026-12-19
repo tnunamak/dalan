@@ -43,6 +43,26 @@ try {
     'a migrated NULL deadline uses the legacy activity and lease duration instead of aborting the sweep');
   store.db.close();store=null;
 
+  // A new, unattested boot must not turn a shifted wall clock into a
+  // new monotonic adjudication of the previous boot's lease.
+  {
+    let wallBefore=start,elapsedBefore=1000;
+    const db=path.join(root,'unknown-boot-lease.db'),rid='legacy-lease-on-old-boot';
+    const read=()=>store.db.prepare('SELECT lease_boot_id,lease_deadline_monotonic_ms,lease_deadline_at FROM claims WHERE request_id=?').get(rid);
+    store=new Store(db,{now:()=>wallBefore,elapsedNow:()=>elapsedBefore,bootId:'fixture-boot-before',limits:{leaseMs:lease}});
+    store.submit({...payload,request_id:rid},{mode:'none'},null,'owner');
+    store.claim(rid,'worker','subject',1,null,'dot',null,lease);
+    assert.equal(store.settlement.drain().status,'verified');
+    const previous=read();
+    store.db.close();store=null;
+    wallBefore+=30*86400000;elapsedBefore=100;
+    store=new Store(db,{now:()=>wallBefore,elapsedNow:()=>elapsedBefore,bootId:'fixture-boot-after',limits:{leaseMs:lease}});
+    assert.notEqual(store.settlement.readClock().status,'verified');
+    assert.deepEqual(read(),previous,'unverified new boot must retain the original lease time evidence');
+    assert.deepEqual(store.sweepStaleLeases(),[],'the unverified clock cannot release the old holder');
+    store.db.close();store=null;
+  }
+
   let wall=start,elapsed=1000;
   const jumpFile=path.join(root,'wall-clock-jump.db');
   const jumpOptions={now:()=>wall,elapsedNow:()=>elapsed,bootId:'test-boot',limits:{leaseMs:lease}};

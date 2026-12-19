@@ -798,11 +798,11 @@ export class Store {
       this.ensureReadIndexes();
       this.ensureMessageRepeatColumns();
       this.pullQueue=new PullQueue(this);
-      this.initializeLeaseClock();
       this.initializeSubscriptionStorage();
       // An injected wall clock with no injected elapsed clock has no elapsed witness for the W4 authority clock.
       this.settlement=createSettlement(this,{...limitsSettlement(this.limits),elapsedWitness:!(options.now&&!options.elapsedNow),...options.settlement});
       installClockWitness(this.db);
+      this.initializeLeaseClock();
       this.inputs=createInputs(this,{repoObject:options.inputRepoObject??defaultInputRepoObject()});
       this.inputAuthority=createInputAuthority(this);
       this.transaction(()=>this.settlement.backfillInTransaction());
@@ -1938,7 +1938,12 @@ export class Store {
       }
       if(!this.leaseBootId) return;
       const current=this.monotonicNow();
+      const qualified=this.settlement.readClock().status==='verified';
       for(const claim of this.db.prepare(`SELECT * FROM claims WHERE ${inFlight} AND (lease_boot_id IS NULL OR lease_boot_id<>?)`).all(this.leaseBootId)) {
+        // Legacy rows with no monotonic evidence still need their one-time
+        // conversion. For a known different boot, retain the old stamp until
+        // trusted time can qualify the relation; never certify raw wall time.
+        if(claim.lease_boot_id!==null&&!qualified)continue;
         const deadline=Date.parse(this.normalLeaseExpiresAt(claim));
         const remaining=Number.isFinite(deadline)?Math.max(0,deadline-this.nowMs()):0;
         this.db.prepare('UPDATE claims SET lease_boot_id=?,lease_deadline_monotonic_ms=? WHERE request_id=?')
