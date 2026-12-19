@@ -901,3 +901,40 @@ test('prepared custody mismatch holds; removed phase does not touch a reused pat
   assert.equal(f.lent.row(removed),undefined);
   assert.equal(fs.existsSync(hold(removed)),false);
 });
+
+for (const probe of ['short log read','apparently absent log','vanished listed output','incomplete out enumeration']) {
+  test('an incomplete capture is retried after reopen: '+probe, async t => {
+    const f=fixture(t),id=f.start(),dir=f.lent.runDir(id);
+    fs.writeFileSync(path.join(dir,'out.log'),'complete log');
+    fs.writeFileSync(path.join(dir,'out','report.txt'),'complete report');
+    const marker=fs.statSync(path.join(dir,'.run-generation'),{bigint:true}).ino;
+    const method=probe==='short log read'?'readSync':probe==='incomplete out enumeration'?'readdirSync':'openSync';
+    const original=fs[method]; let hits=0;
+    fs[method]=(arg,...args)=>{
+      const file=typeof arg==='number'?fs.readlinkSync('/proc/self/fd/'+arg):arg;
+      const selected=probe==='short log read'||probe==='apparently absent log'?file.endsWith('/out.log'):
+        probe==='vanished listed output'?file.startsWith('/proc/self/fd/')&&file.endsWith('/report.txt'):
+        typeof file==='string'&&file.startsWith('/proc/self/fd/')&&fs.readlinkSync(file).endsWith('/out');
+      if(selected) {
+        hits++;
+        if(probe==='short log read')return 0;
+        throw Object.assign(new Error('fixture incomplete filesystem probe'),{code:'ENOENT'});
+      }
+      return original(arg,...args);
+    };
+    try { await f.lent.cancel(id); } finally { fs[method]=original; }
+    assert.equal(hits,1);
+    const terminal=f.lent.row(id);
+    assert.equal(terminal.state,'cancelled');
+    assert.equal(terminal.manifest_pending,'');
+    assert.equal(terminal.manifest_sha256,null);
+    assert.equal(fs.existsSync(path.join(dir,'manifest.json')),false);
+    f.time(30_000);
+    await f.reopen();
+    assert.equal(f.lent.row(id).ended_at,terminal.ended_at);
+    assert.equal(fs.statSync(path.join(dir,'.run-generation'),{bigint:true}).ino,marker);
+    const manifest=JSON.parse(fs.readFileSync(path.join(dir,'manifest.json'),'utf8'));
+    assert.equal(manifest.out_log_sha256,hash('complete log'));
+    assert.deepEqual(manifest.files,[{path:'report.txt',bytes:15,sha256:hash('complete report')}]);
+  });
+}

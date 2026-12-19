@@ -121,10 +121,27 @@ export const openNoFollow = (file, { directory = false } = {}) => fs.openSync(fi
 export const openAt = (dirFd, name, options) => openNoFollow(`/proc/self/fd/${dirFd}/${name}`, options);
 // The run's own out/, never where a link named out/ points.
 export const openOutDir = runDir => openNoFollow(path.join(fs.realpathSync(runDir), 'out'), { directory: true });
+// An incomplete probe must not become durable evidence of missing output.
+const incompleteCapture = () => Object.assign(new Error('run output observation incomplete'), { code: 'EAGAIN' });
+function strictOpenFailure(file, error, { directory = false } = {}) {
+  if (!ABSENT_OUTPUT.has(error.code)) throw error;
+  // Top-level absence/special-file policy is intentional. A plain object still
+  // at this name means the failed open did not prove it was absent.
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (directory ? stat?.isDirectory() : stat?.isFile()) throw incompleteCapture();
+}
 // SHA-256 of the first `size` bytes of an open file.
-const hashFd = (fd, size) => {
+const hashFd = (fd, size, strict = false) => {
   const hash = createHash('sha256'), buffer = Buffer.alloc(Math.max(1, Math.min(1 << 20, size)));
-  for (let at = 0, n; at < size && (n = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - at), at)) > 0; at += n) hash.update(buffer.subarray(0, n));
+  for (let at = 0; at < size;) {
+    const n = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - at), at);
+    if (n === 0) {
+      if (strict) throw incompleteCapture();
+      break;
+    }
+    hash.update(buffer.subarray(0, n));
+    at += n;
+  }
   return hash.digest('hex');
 };
 // Size and SHA-256 (up to `cap` bytes) of the regular file at `file`: undefined when it does not exist, null when it is a link or
@@ -132,33 +149,40 @@ const hashFd = (fd, size) => {
 export function regularDigest(file, cap = RETENTION.perRunBytes, { strict = false } = {}) {
   let fd;
   try { fd = openNoFollow(file); } catch (error) {
-    if (strict && !ABSENT_OUTPUT.has(error.code)) throw error;
+    if (strict) strictOpenFailure(file, error);
     return error.code === 'ENOENT' ? undefined : null;
   }
   try {
     const stat = fs.fstatSync(fd);
-    return stat.isFile() ? { bytes: stat.size, sha256: stat.size <= cap ? hashFd(fd, stat.size) : null } : null;
+    return stat.isFile() ? { bytes: stat.size, sha256: stat.size <= cap ? hashFd(fd, stat.size, strict) : null } : null;
   } finally { fs.closeSync(fd); }
 }
 // The regular files under a run's out/, sorted, at most `max`, each with its size and SHA-256 up to `hashCap` bytes. A linked out/
 // lists nothing; a link, FIFO or device inside it is left out.
 export function listOutFiles(runDir, { max, hashCap, runFd, strict = false }) {
   const files = [];
-  const absent = error => { if (strict && !ABSENT_OUTPUT.has(error.code)) throw error; };
+  const afterObservation = error => {
+    if (strict) throw ABSENT_OUTPUT.has(error.code) ? incompleteCapture() : error;
+  };
   let root;
-  try { root = runFd === undefined ? openOutDir(runDir) : openAt(runFd, 'out', { directory: true }); } catch (error) { absent(error); return files; }
+  try { root = runFd === undefined ? openOutDir(runDir) : openAt(runFd, 'out', { directory: true }); }
+  catch (error) {
+    if (strict) strictOpenFailure(runFd === undefined ? path.join(runDir, 'out') : `/proc/self/fd/${runFd}/out`, error, { directory: true });
+    return files;
+  }
   const walk = (dirFd, rel) => {
     let entries;
-    try { entries = fs.readdirSync(`/proc/self/fd/${dirFd}`, { withFileTypes: true }); } catch (error) { absent(error); return; }
+    try { entries = fs.readdirSync(`/proc/self/fd/${dirFd}`, { withFileTypes: true }); } catch (error) { afterObservation(error); return; }
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (files.length >= max) return;
       if (!entry.isDirectory() && !entry.isFile()) continue;
       let fd;
-      try { fd = openAt(dirFd, entry.name, { directory: entry.isDirectory() }); } catch (error) { absent(error); continue; }
+      try { fd = openAt(dirFd, entry.name, { directory: entry.isDirectory() }); } catch (error) { afterObservation(error); continue; }
       try {
         const stat = fs.fstatSync(fd), p = rel ? path.join(rel, entry.name) : entry.name;
+        if (strict && (stat.isDirectory() !== entry.isDirectory() || stat.isFile() !== entry.isFile())) throw incompleteCapture();
         if (stat.isDirectory()) walk(fd, p);
-        else if (stat.isFile()) files.push({ path: p, bytes: stat.size, sha256: stat.size <= hashCap ? hashFd(fd, stat.size) : null });
+        else if (stat.isFile()) files.push({ path: p, bytes: stat.size, sha256: stat.size <= hashCap ? hashFd(fd, stat.size, strict) : null });
       } finally { fs.closeSync(fd); }
     }
   };
@@ -495,7 +519,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
         const manifest = openAt(fd, 'manifest.json');
         try {
           const stat = fs.fstatSync(manifest);
-          if (!stat.isFile() || stat.size !== Buffer.byteLength(text) || hashFd(manifest, stat.size) !== digest)
+          if (!stat.isFile() || stat.size !== Buffer.byteLength(text) || hashFd(manifest, stat.size, true) !== digest)
             throw new Error('published manifest does not match the terminal record');
           fs.fsyncSync(manifest);
         } finally { fs.closeSync(manifest); }
