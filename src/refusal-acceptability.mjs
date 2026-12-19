@@ -12,7 +12,7 @@ const classes = {
     'host_checks_unrunnable','check_prerequisites_unmet','check_metadata_unreadable','unknown_request','relationship_not_found','relationship_ended',
     'capability_not_enabled','sensitive_policy_unavailable','rate_limited','systemd_unavailable',
     'context_too_large','context_not_plain_text','context_invalid_selection','context_unsupported_document','context_unsupported_file',
-    'context_selection_changed','context_invalid_utf8','context_requires_literal_brief','context_selection_required','context_root_unavailable',
+    'context_selection_changed','context_absolute_metadata','context_invalid_utf8','context_requires_literal_brief','context_selection_required','context_root_unavailable',
     'invalid_work_assignment','implementation_worker_required','implementation_source_required','implementation_writable_scope_required',
     'invalid_repository_inputs','multiple_repository_inputs','invalid_repo','invalid_base','base_unresolved','request_incomplete',
     'note_too_large','output_paths_in_review','output_paths_with_patch','output_path_taken','invalid_input_patch','symlink_in_scope','unknown_override',
@@ -29,7 +29,7 @@ const classes = {
     'owner_result_unconfirmed','owner_request_refused','refused','cli_deadline','cli_exec_failed','wait_interrupted','wait_reply_invalid',
     'wait_identity_mismatch','work_offer_unverified','work_receipt_unconfirmed','work_artifact_unavailable','work_artifact_inline_limit',
     'owner_work_capability_unavailable','active_correction_unavailable','context_limit_unavailable','context_policy_unavailable',
-    'context_selection_unavailable','context_invalid_manifest','context_digest_mismatch','note_reply_invalid','not_published','settlement_fault','eligibility_unverified'],
+    'context_selection_unavailable','context_invalid_manifest','context_digest_mismatch','offer_inspection_unavailable','note_reply_invalid','not_published','settlement_fault','eligibility_unverified'],
 };
 export const REFUSAL_ACCEPTABILITY = Object.freeze(Object.fromEntries(
   Object.entries(classes).flatMap(([cls, codes]) => codes.map(code => [code, cls]))));

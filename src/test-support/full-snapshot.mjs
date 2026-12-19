@@ -30,7 +30,7 @@ const unscopedIgnored=new Set(['alert_cursors','alert_episodes','break_notices',
 // Not scoped to one assignment, but a refused bound call must not change them.
 // hosted_run_caps is keyed by the outer acquisition, which can cover multiple jobs
 // and outlive an individual claim. Compare it globally rather than ignoring it.
-const unscopedCompared=new Set(['publication_observations','relationships','continuing_subagents','hosted_run_caps','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
+const unscopedCompared=new Set(['w1_config_generations','w2_approved_attention_routes','w1_exchange_run_starts','publication_observations','relationships','continuing_subagents','hosted_run_caps','messages','subscriptions','t3_audit','registered_tools','tool_grants','tool_registry_log',
   'tool_outbox','tool_idempotency','tool_post_log','tool_registry_meta','worker_sessions',
   'worker_instruction_releases','worker_instruction_input_shapes','worker_instruction_tool_shapes',
   'worker_instruction_receipts','worker_instruction_session_events','w2_bindings','w2_owner_policy','w2_installations','w2_installation_keys','w2_installation_credentials','w2_installation_fences','w2_installation_holds','w2_w24_receipts','w2_route_certificates','w1_retirement_policy',
@@ -80,6 +80,16 @@ export function fullSnapshot(db,id) {
           AND c.artifact_id=r.artifact_id AND c.path=r.path AND c.file_identity=r.file_identity)
         OR EXISTS(SELECT 1 FROM artifacts a WHERE a.request_id=?1 AND a.id=r.artifact_id AND a.path=r.path)
         ORDER BY ${order}`).all(id);
+      continue;
+    }
+    if(name==='delegated_landing_corrections') {
+      out[name]=db.prepare(`SELECT c.* FROM ${quote(name)} c
+        WHERE EXISTS(SELECT 1 FROM delegated_results d WHERE d.report_id=c.report_id AND d.request_id=?)
+        ORDER BY ${order}`).all(id);
+      continue;
+    }
+    if(name==='successor_capacity_refusals') {
+      out[name]=db.prepare(`SELECT * FROM ${quote(name)} WHERE prior_id=? ORDER BY ${order}`).all(id);
       continue;
     }
     if(name==='workspace_upload_stage_owners') {

@@ -129,6 +129,10 @@
     "imports": [],
     "tokens": 0
   },
+  "src/config-migrations.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
   "src/connect-cli.mjs": {
     "imports": [],
     "tokens": 0
@@ -331,11 +335,19 @@
   },
   "src/offer-claim-agree.test.mjs": {
     "imports": [],
-    "tokens": 5
+    "tokens": 6
   },
   "src/owner-attention.mjs": {
     "imports": [],
     "tokens": 6
+  },
+  "src/owner-http-contract.test.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
+  "src/owner-http-problems.mjs": {
+    "imports": [],
+    "tokens": 1
   },
   "src/owner-report-artifact.mjs": {
     "imports": [],
@@ -449,6 +461,10 @@
     "imports": [],
     "tokens": 2
   },
+  "src/requester-pickup.mjs": {
+    "imports": [],
+    "tokens": 8
+  },
   "src/requester-route.mjs": {
     "imports": [],
     "tokens": 2
@@ -555,7 +571,7 @@
   },
   "src/store.mjs": {
     "imports": [],
-    "tokens": 39
+    "tokens": 46
   },
   "src/submission-policy.mjs": {
     "imports": [],
@@ -569,9 +585,15 @@
     "imports": [],
     "tokens": 0
   },
-  "src/tool-registry.mjs": {
+  "src/tool-grant-cli.mjs": {
     "imports": [],
-    "tokens": 21
+    "tokens": 1
+  },
+  "src/tool-registry.mjs": {
+    "imports": [
+      "./t3.mjs"
+    ],
+    "tokens": 38
   },
   "src/try-command.mjs": {
     "imports": [],
@@ -593,9 +615,37 @@
     "imports": [],
     "tokens": 0
   },
+  "src/w1-head-of-line.test.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
+  "src/w2-artifact-retention.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
+  "src/w2-auto-continuation.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
+  "src/w2-effects.mjs": {
+    "imports": [],
+    "tokens": 6
+  },
+  "src/w2-host-receipt.mjs": {
+    "imports": [],
+    "tokens": 1
+  },
+  "src/w2-wake-service.mjs": {
+    "imports": [],
+    "tokens": 5
+  },
   "src/w4-obligation-kinds.mjs": {
     "imports": [],
     "tokens": 1
+  },
+  "src/w6-revoked-worker.test.mjs": {
+    "imports": [],
+    "tokens": 3
   },
   "src/webhooks.mjs": {
     "imports": [],
@@ -620,21 +670,5 @@
   "src/workspace.mjs": {
     "imports": [],
     "tokens": 0
-  },
-  "src/w2-auto-continuation.mjs": {
-    "imports": [],
-    "tokens": 1
-  },
-  "src/w2-effects.mjs": {
-    "imports": [],
-    "tokens": 2
-  },
-  "src/w2-host-receipt.mjs": {
-    "imports": [],
-    "tokens": 1
-  },
-  "src/w2-wake-service.mjs": {
-    "imports": [],
-    "tokens": 5
   }
 }

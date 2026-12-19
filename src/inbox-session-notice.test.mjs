@@ -14,7 +14,7 @@ const now=Date.parse('2026-12-18T12:00:00Z'), created=new Date(now).toISOString(
 function fixture(t){
   const db=new DatabaseSync(':memory:');
   t.after(()=>db.close());
-  db.exec("CREATE TABLE assignments(request_id TEXT PRIMARY KEY, status TEXT, consumer TEXT, created_at TEXT, cancelled_at TEXT, owner_read_at TEXT);"
+  db.exec("CREATE TABLE assignments(request_id TEXT PRIMARY KEY, status TEXT, consumer TEXT, created_at TEXT, cancelled_at TEXT, owner_read_at TEXT, target_worker TEXT NOT NULL DEFAULT 'dot');"
     +"CREATE TABLE lifecycle_events(request_id TEXT,type TEXT);"
     +"CREATE TABLE reports(request_id TEXT, created_at TEXT);"
     +"CREATE TABLE progress(request_id TEXT, created_at TEXT,note TEXT);"
@@ -34,7 +34,7 @@ test('a fresh session has no startup notice before it owns any finished jobs',t=
 });
 test('its own explicitly scoped finished job appears, and owner listing is unchanged',t=>{
   const db=fixture(t);
-  db.prepare("INSERT INTO assignments VALUES(?,'finished',?,?,NULL,NULL)").run(own,consumer,created);
+  db.prepare("INSERT INTO assignments(request_id,status,consumer,created_at,cancelled_at,owner_read_at,target_worker) VALUES(?,'finished',?,?,NULL,NULL,'dot')").run(own,consumer,created);
   db.prepare('INSERT INTO reports VALUES(?,?)').run(own,created);
   assert.deepEqual(recentOwnerRequestIds(db,{sinceMs,consumer}).ids,[own]);
   assert.deepEqual(recentOwnerRequestIds(db,{sinceMs}).ids,[own]);
@@ -54,7 +54,7 @@ test('more finished jobs than the cap page oldest-first, so none starve behind n
   const jobs=[['fixture-oldest-job',now-300000],['fixture-middle-job',now-200000],['fixture-newest-job',now-100000]];
   for(const [id,at] of jobs) {
     const iso=new Date(at).toISOString();
-    db.prepare("INSERT INTO assignments VALUES(?,'finished',?,?,NULL,NULL)").run(id,consumer,iso);
+    db.prepare("INSERT INTO assignments(request_id,status,consumer,created_at,cancelled_at,owner_read_at,target_worker) VALUES(?,'finished',?,?,NULL,NULL,'dot')").run(id,consumer,iso);
     db.prepare('INSERT INTO reports VALUES(?,?)').run(id,iso);
   }
   const first=recentOwnerRequestIds(db,{sinceMs,consumer,limit:2});
@@ -70,7 +70,7 @@ test('startup scans past a full page of announced jobs and does not read consume
   const noticeDir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-scoped-notice-'));
   t.after(()=>fs.rmSync(noticeDir,{recursive:true,force:true}));
   const jobs=[], finish=(id,at)=>{
-    db.prepare("INSERT INTO assignments VALUES(?,'finished',?,?,NULL,NULL)").run(id,consumer,at);
+    db.prepare("INSERT INTO assignments(request_id,status,consumer,created_at,cancelled_at,owner_read_at,target_worker) VALUES(?,'finished',?,?,NULL,NULL,'dot')").run(id,consumer,at);
     db.prepare('INSERT INTO reports VALUES(?,?)').run(id,at);
     jobs.push({id});
   };
