@@ -127,34 +127,25 @@ try {
     assert.match(JSON.stringify(mcpRouteRefused.structuredContent),/patch_only/);
     assert.equal(stored(mcpNamed),false);
 
-    // ACP: the editor adapter's build from a session on branch topic carries it; from a detached HEAD it carries none and is refused.
+    // ACP's default build is patch-only regardless of the session branch.
     const { prepareAssignmentWithContext } = await import('../src/acp-bridge.mjs');
     const checkout = path.join(home, 'checkout');
     git(home, 'clone', '-q', fixture, checkout);
-    git(checkout, 'checkout', '-q', '-b', 'topic');
-    git(checkout, 'push', '-q', 'origin', 'topic');
-    git(checkout, 'fetch', '-q', 'origin');
     const producer = path.join(home, 'producer.json');
     fs.writeFileSync(producer, JSON.stringify({ repo_selection: { exclude: [] }, deny_path_terms: [] }));
-    const acp = async id => (await prepareAssignmentWithContext({ cwd: checkout, requestId: id, brief: '[dot-build]\nChange safe.txt to say changed',
+    const acp = async () => (await prepareAssignmentWithContext({ cwd: checkout, requestId: `acp_${randomUUID()}`, brief: '[dot-build]\nChange safe.txt to say changed',
       validUntil: new Date(Date.now() + 3600000).toISOString() }, { repoOf: url => (url === fixture ? 'test/fixture' : null) },
     { DALAN_ACP_BUILD_OWNERS: 'test', DALAN_ACP_REPO_CONFIG: producer })).assignment;
-    const onTopic = await acp(`acp_${randomUUID()}`);
-    assert.equal(onTopic.publication, 'branch');
-    assert.equal(onTopic.inputs[0].base_ref, 'topic');
-    const acpRouteRefused = submit(onTopic);
-    assert.notEqual(acpRouteRefused.status,0,output(acpRouteRefused));
-    assert.match(output(acpRouteRefused),/publication_route_unqualified/);
-    assert.equal(stored(onTopic.request_id),false);
-    git(checkout, 'checkout', '-q', '--detach');
-    const detached = await acp(`acp_${randomUUID()}`);
-    assert.equal(Object.hasOwn(detached.inputs[0], 'base_ref'), false);
-    const acpPreview = submit(detached, '--dry-run');
-    assert.deepEqual(JSON.parse(acpPreview.stdout).reasons.map(reason => [reason.code, reason.fix]), [['publication_binding_unavailable', FIX]]);
-    const acpRefused = submit(detached);
-    assert.notEqual(acpRefused.status, 0);
-    assert.ok(output(acpRefused).includes(FIX));
-    assert.equal(stored(detached.request_id), false, 'ACP: no job was created');
+    for (const detached of [false, true]) {
+      if (detached) git(checkout, 'checkout', '-q', '--detach');
+      const assignment = await acp();
+      assert.equal(assignment.publication, 'patch_only');
+      assert.equal(Object.hasOwn(assignment.inputs[0], 'base_ref'), false);
+      const admitted = submit(assignment);
+      assert.equal(admitted.status, 0, output(admitted));
+      assert.equal(stored(assignment.request_id), true);
+      assert.equal(jobsRow(assignment.request_id).target_branch, null);
+    }
   } finally { store.db.close(); }
   console.log('publication-target-admission-test: PASS');
 } finally {

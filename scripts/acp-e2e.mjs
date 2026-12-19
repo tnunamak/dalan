@@ -682,9 +682,9 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await Promise.race([waitFor(() => status('dec_build_1') === 'queued', 'build submit'), bt.then(r => { if (r.error) throw new Error(JSON.stringify(r.error)); })]);
   const buildRow = JSON.parse(rows('dec_build_1')[0].payload);
   assert.equal(buildRow.execution_scope, 'implementation'); assert.ok(buildRow.brief.startsWith(buildBrief)); assert.deepEqual(buildRow.scope_paths, ['.']); assert.equal(buildRow.output_paths, undefined);
-  // M-509: the build carries the branch its editor session is on as its explicit target, frozen by the bridge at admission.
-  assert.deepEqual(buildRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase, base_ref: 'main' }]);
-  { const d = db(); try { assert.equal(JSON.parse(d.prepare("SELECT fields FROM frozen_publication WHERE request_id='dec_build_1'").get().fields).base_ref, 'main'); } finally { d.close(); } }
+  // ACP freezes the patch-only deliverable without targeting the session branch.
+  assert.deepEqual(buildRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase }]);
+  { const d = db(); try { assert.equal(JSON.parse(d.prepare("SELECT fields FROM frozen_publication WHERE request_id='dec_build_1'").get().fields).publication, 'patch_only'); } finally { d.close(); } }
   { const d = db(); try { assert.deepEqual({ ...d.prepare("SELECT task_kind,source FROM assignments WHERE request_id='dec_build_1'").get() }, { task_kind: 'build', source: 'agent' }); } finally { d.close(); } }
   await finish('dec_build_1', await claim('dec_build_1'), 'BUILD RESULT');
   assert.equal((await bt).result.stopReason, 'end_turn');
@@ -706,20 +706,19 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const roleRow = JSON.parse(rows('dec_build_role')[0].payload);
   assert.equal(roleRow.execution_scope, 'implementation');
   assert.ok(roleRow.brief.startsWith(`[dot-build]\n${roleBrief}`), roleRow.brief);
-  assert.deepEqual(roleRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase, base_ref: 'main' }]);
+  assert.deepEqual(roleRow.inputs, [{ github_repo: 'acme/packer', base_sha: buildBase, head_sha: buildBase }]);
   await finish('dec_build_role', await claim('dec_build_role'), 'ROLE BUILD RESULT');
   assert.equal((await rt).result.stopReason, 'end_turn');
   assert.match(ig.rawText('agent_message_chunk'), /ROLE BUILD RESULT\n\n--- worker build evidence \(request dec_build_role\) ---/);
   console.log('PASS T3 role implementation submits a repository-backed build and returns build evidence');
 
-  // M-509: from a detached HEAD the session is on no branch, so the build names no target: the bridge refuses it at submit with the
-  // one-line fix, and no job is created. Nothing falls back to the repository's default branch.
-  git(work, 'checkout', '-q', '--detach');
-  const detachedBuild = await ig.prompt(bs, '[dot-decision:dec_build_detached]\n[dot-build] a.txt\nIn a.txt, change one to un.');
-  git(work, 'checkout', '-q', 'main');
-  assert.match(detachedBuild.error?.message ?? '', /ACP: use a named checkout branch or ask the owner for pr_base/, JSON.stringify(detachedBuild));
-  assert.equal(rows('dec_build_detached%').length, 0, 'a build with no target submits nothing');
-  console.log('PASS a build from a detached HEAD names no target and is refused at submit with the one-line fix');
+  // Explicit publication never admits a build or falls back to patch-only.
+  for (const mode of ['branch', 'draft']) {
+    const refusedBuild = await ig.prompt(bs, `[dot-decision:dec_build_publish_${mode}]\npublication: ${mode}\n[dot-build] a.txt\nIn a.txt, change one to un.`);
+    assert.equal(refusedBuild.error?.data?.code, 'publication_route_unqualified', JSON.stringify(refusedBuild));
+    assert.match(refusedBuild.error.message, /unavailable.*patch_only/);
+    assert.equal(rows(`dec_build_publish_${mode}%`).length, 0);
+  }
 
   // ---- 8b. cancellation during repository preparation completes before the fallback and submits no job
   const shim = join(workDirs, 'slowgit'); await mkdir(shim, { recursive: true });

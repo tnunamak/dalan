@@ -20,7 +20,6 @@ import { readablePath } from './path-syntax.mjs';
 import { readOrCreateSecret, ownerToken } from './owner-capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity, delegatedRole } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
 import { resolveGithubCommit } from './requester-defaults.mjs';
-import { validPrBase } from './publication-binding.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 export { adminRequest, adminRequestThroughRestart, BridgeError, transient } from './admin-http-client.mjs';
 
@@ -95,9 +94,11 @@ export function parsePrompt(prompt, { worker = null } = {}) {
   // Without a token the identity is the text after the T3 preamble, so a resend with or without a role maps to one request.
   const lines = brief.split('\n');
   let priority = 'normal', requirements = [];
-  while (/^(?:priority|requires):/.test(lines[0] ?? '')) {
+  while (/^(?:priority|requires):/.test(lines[0] ?? '') || /^publication:/i.test(lines[0] ?? '')) {
     const line = lines.shift();
-    if (line.startsWith('priority:')) {
+    if (/^publication:/i.test(line)) {
+      validateAcpPublication(line.slice('publication:'.length).trim().toLowerCase());
+    } else if (line.startsWith('priority:')) {
       priority = line.slice(9).trim();
       if (!['normal', 'background'].includes(priority)) throw new Refusal('priority must be normal or background');
     } else requirements = line.slice(9).trim().split(/[,\s]+/).filter(Boolean);
@@ -306,25 +307,6 @@ export async function repoInputs(cwd, { repoOf = githubRepoOf } = {}) {
   return base ? { inputs: [{ github_repo: repo, base_sha: base, head_sha: base }], packBase: base } : { inputs: [], note: NO_REPO_NOTE };
 }
 
-// The branch the editor session's checkout is on, read once when a build's assignment is made (M-509, v3:577). It is the
-// requester's explicit selection of where the published patch goes: sent as the repository input's base_ref, frozen with the job
-// at admission and never looked up again. Only a checkout of the pinned repository whose current branch tip is exactly the pinned
-// commit, with origin holding that branch at the same commit, selects it. A detached HEAD, another repository or a branch at another commit selects nothing; the bridge then refuses
-// the build at submit with its one-line fix. The repository's default branch is never used.
-export async function sessionBranch(cwd, input, { repoOf = githubRepoOf } = {}) {
-  if (!cwd || !input?.github_repo || !/^[a-f0-9]{40}$/.test(input.base_sha ?? '') || !fs.existsSync(cwd)) return null;
-  if (!(await checkoutMatchesInput(cwd, input, repoOf))) return null;
-  const ref = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD']);
-  if (!ref.ok || !ref.out.startsWith('refs/heads/')) return null;
-  const name = ref.out.slice('refs/heads/'.length);
-  const tip = await git(cwd, ['rev-parse', '--verify', '--quiet', `${ref.out}^{commit}`]);
-  if (!(tip.ok && tip.out === input.base_sha && validPrBase(name))) return null;
-  // The publication targets this branch on the remote: origin must hold it at the same commit (read from the remote-tracking ref, no fetch).
-  // A branch that exists only locally selects nothing, so the build is refused at submit with its one-line fix, not after the build cost.
-  const remote = await git(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${name}^{commit}`]);
-  return remote.ok && remote.out === input.base_sha ? name : null;
-}
-
 // This is requester-side evidence only. Report counts without putting local paths into the assignment.
 async function omittedLocalChanges(cwd, base, packedPaths = new Set()) {
   const revisionRange = ['HEAD', '--not', base, '--remotes=origin', '--'];
@@ -439,6 +421,7 @@ export function explicitReadIntent(brief) {
 }
 
 async function prepareUnexplained({ cwd, ...request }, options, env) {
+  if (Object.hasOwn(request, 'publication')) validateAcpPublication(request.publication);
   // A text-only worker cannot open host files, so a brief that names one would end BLOCKED after a wake-up cycle. Refuse
   // at submit, while the sender can still paste the content. URLs and repository-relative names are allowed.
   if (env.DOT_ACP_TEXT_ONLY === '1') {
@@ -480,11 +463,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   }
   let denyPathTerms;
   let brief=request.brief;
-  let target = null;
   if (build) {
-    // A build is published as a branch (ACP_BUILD_PUBLICATION), so it carries the session's branch as its explicit target.
-    target = await sessionBranch(cwd, context.inputs[0], options);
-    if (target) context = { ...context, inputs: [{ ...context.inputs[0], base_ref: target }] };
     const policy = buildRepositoryPolicy(context.inputs[0].github_repo, env);
     if (policy.reason) throw new Refusal(policy.reason);
     denyPathTerms = policy.terms;
@@ -518,9 +497,8 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   // A build of another repository cannot be applied to this checkout; say where it applies.
   const elsewhere = build && selected && !matchesCheckout
     ? ` The current directory is not a checkout of ${input.github_repo}; apply the result with dalan apply <id> --dir <a checkout of ${input.github_repo}>.` : '';
-  // The receipt says where the build's patch is published: the session's branch, or none (the bridge then refuses the build).
-  const targetLine = build ? (target ? ` Target branch: ${target} (this session's branch).` : ' Target branch: none.') : '';
-  return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${base}. ${visibility}${readOnly}${elsewhere}${targetLine}${localChanges}` };
+  const resultLine = build ? ' Patch only; no branch or draft will be created.' : '';
+  return { assignment, repositoryContext: `Repository input: ${input.github_repo} at ${revision} commit ${base}. ${visibility}${readOnly}${elsewhere}${resultLine}${localChanges}` };
 }
 
 // The repository a build works in (v3, native-route build input). The brief names repositories with a full-SHA pin, a pull
@@ -645,14 +623,22 @@ export function buildExecution(env = process.env) {
   return value;
 }
 
-// A build's checked patch is published as a branch on the owner's standing grant; it never asks for a pull request.
-// The requester states this at submit (W3-09, v3:551), so the adapter declares it for every build it sends.
-export const ACP_BUILD_PUBLICATION = 'branch';
+// The ACP prompt's leading publication header and structured preparation input
+// share this gate. Never interpret a required remote deliverable as a patch-only job.
+function validateAcpPublication(publication) {
+  if (publication === 'patch_only') return;
+  const code = ['branch', 'draft'].includes(publication) ? 'publication_route_unqualified' : 'invalid_publication';
+  const message = code === 'publication_route_unqualified'
+    ? `Publication (${publication}) is unavailable. No work was submitted. To receive a patch instead, resubmit with publication: patch_only.`
+    : 'Invalid publication intent. Use publication: patch_only to receive a patch.';
+  throw new Refusal(message, 'admission_refused', { code, refused: code });
+}
+
 export function buildAssignment({ requestId, brief, inputs, validUntil, build = false, denyPathTerms = [] }) {
   return {
     schema_version: 1, request_id: requestId, brief, inputs,
     ...(inputs.length ? { scope_paths: ['.'] } : {}),
-    ...(build ? { deny_path_terms: denyPathTerms, publication: ACP_BUILD_PUBLICATION } : {}),
+    ...(build ? { deny_path_terms: denyPathTerms, publication: 'patch_only' } : {}),
     expected_output: build ? BUILD_OUTPUT : 'A complete answer as plain text. Put the result in the finish call.' +
       (inputs.length ? ' When asked to run checks, use your own permitted tools on the authorized files at the pinned commit. '+
         'Use a disposable checkout only if your repository grant permits it, or use the granted scoped file set. '+
@@ -781,6 +767,9 @@ export const decideHint = rid => `decide: dalan decide ${rid} accepted|applied|u
 // patch is the artifact's bytes (Buffer or string) or null when it could not be read.
 // Publication is best effort: keep all build evidence and the patch on every failure.
 export async function materializeBuildResult(row, text, patch, proseCheck, {cwd, getCurrent, timeoutMs, ledger}, {materializeResult=materialize}={}) {
+  if (row.assignment?.publication === 'patch_only' || row.report?.delegated_result?.requirements?.publication === 'patch_only') {
+    return buildResultText(row,text,patch,proseCheck);
+  }
   let publication;
   try {
     const result=await materializeResult({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
