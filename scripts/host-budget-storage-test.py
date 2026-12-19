@@ -210,9 +210,11 @@ class StorageSupervisorTest(unittest.TestCase):
         triples = [parts[i:i + 3] for i in range(0, len(parts) - 1, 3)]
         self.assertEqual([triple[2] for triple in triples],
                          ['/budget/workspace/' + name for name in names])
-        self.assertTrue(all(triple[0] == '--ro-bind-data' for triple in triples))
+        # One shared empty host file backs every mask (bwrap releases a shared --ro-bind-data descriptor after one use).
+        self.assertTrue(all(triple[0] == '--ro-bind' for triple in triples))
         self.assertEqual(len({triple[1] for triple in triples}), 1)
-        self.assertIn(int(triples[0][1]), captured['pass_fds'])
+        empty = triples[0][1]
+        self.assertTrue(os.path.isfile(empty) and os.path.getsize(empty) == 0)
 
 
 if __name__ == '__main__':
