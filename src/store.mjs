@@ -813,9 +813,20 @@ export class Store {
       this.returningPoll=createReturningPoll(this,options.returningPoll);
       wireObligationKinds(this,{noticeWindowMs:UNCERTAIN_DELIVERY_MAX_AGE_MS});
       this.transaction(()=>backfillObligationKindsInTransaction(this));
-    } catch(error) { this.db.close(); throw error; } finally { storage?.release(); }
-    if(options.markProfileModeSeen===true) this.markProfileModeSeen();
-    if(options.deferSubscriptionRetirement!==true) this.retireUnknownSubscriptions();
+    } catch(error) {
+      try { storage?.release(); } catch { /* Keep the initialization failure. */ }
+      try { this.db.close(); } catch { /* Keep the initialization failure. */ }
+      throw error;
+    }
+    try {
+      storage?.release();
+      if(options.markProfileModeSeen===true) this.markProfileModeSeen();
+      if(options.deferSubscriptionRetirement!==true) this.retireUnknownSubscriptions();
+    } catch(error) {
+      // The constructor still owns the handle until it returns.
+      try { this.db.close(); } catch { /* Keep the failure that prevented transfer. */ }
+      throw error;
+    }
   }
   // The W3 publication ledger: every call is one short transaction under the Store clock.
   get publication() {

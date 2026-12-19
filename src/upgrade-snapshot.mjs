@@ -114,9 +114,12 @@ export function openSealed(file, key, outFile) {
   const { header, raw } = found;
   if (header.v !== 1 || header.key_id !== keyId(key)) throw ownerKeyRequired(`this copy was sealed with a different key than the one in this home (${header.key_id ?? 'unknown'}).`);
   const headerHash = createHash('sha256').update(raw).digest(), prefix = Buffer.from(String(header.nonce_prefix), 'base64');
-  const input = fs.openSync(file, 'r'), output = fs.openSync(outFile, 'wx', 0o600);
-  let done = false;
+  const input = fs.openSync(file, 'r');
+  let output, owned, failure, failed = false, done = false;
+  const recordFailure = error => { if (!failed) { failed = true; failure = error; } };
   try {
+    output = fs.openSync(outFile, 'wx', 0o600);
+    owned = fs.fstatSync(output);
     const size = fs.fstatSync(input).size;
     let position = found.offset, counter = 0;
     while (position < size) {
@@ -136,10 +139,17 @@ export function openSealed(file, key, outFile) {
     }
     if (!done) throw corrupt(file);
     fs.fsyncSync(output);
-    return header;
-  } catch (error) {
-    fs.closeSync(output); fs.closeSync(input);
-    try { fs.unlinkSync(outFile); } catch { /* none */ }
-    throw error;
-  } finally { try { fs.closeSync(output); } catch { /* closed */ } try { fs.closeSync(input); } catch { /* closed */ } }
+  } catch (error) { recordFailure(error); }
+  for (const fd of [output, input]) {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch (error) { recordFailure(error); }
+  }
+  if (failed) {
+    // No successful exclusive open and identity observation means no custody.
+    if (owned) try {
+      const current = fs.lstatSync(outFile);
+      if (current.isFile() && current.dev === owned.dev && current.ino === owned.ino) fs.unlinkSync(outFile);
+    } catch { /* Preserve the primary failure and any ambiguous stage. */ }
+    throw failure;
+  }
+  return header;
 }

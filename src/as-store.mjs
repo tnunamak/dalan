@@ -53,47 +53,52 @@ export class AsStore {
     fs.closeSync(fs.openSync(file, 'a', 0o600));
     fs.chmodSync(file, 0o600);
     this.db = new DatabaseSync(file);
-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;');
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS oidc(
-        model TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, grant_id TEXT, uid TEXT, user_code TEXT,
-        consumed INTEGER, created_at INTEGER NOT NULL, expires_at INTEGER, PRIMARY KEY(model,id)) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS oidc_grant ON oidc(grant_id) WHERE grant_id IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS oidc_uid ON oidc(model,uid) WHERE uid IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS oidc_user_code ON oidc(model,user_code) WHERE user_code IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS oidc_expiry ON oidc(expires_at) WHERE expires_at IS NOT NULL;
-      CREATE TABLE IF NOT EXISTS refresh_receipts(
-        grant_id TEXT PRIMARY KEY, token_id TEXT NOT NULL, deadline INTEGER NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS refresh_heads(
-        grant_id TEXT PRIMARY KEY, payload TEXT NOT NULL, prev_id TEXT, rotated_at INTEGER) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS static_clients(client_id TEXT PRIMARY KEY) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS connections(
-        connection_id TEXT PRIMARY KEY, worker TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL,
-        redirect_uri TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL,
-        revoked_at INTEGER, revoked_reason TEXT);
-      CREATE UNIQUE INDEX IF NOT EXISTS connections_one_active ON connections(worker) WHERE revoked_at IS NULL;
-      CREATE TABLE IF NOT EXISTS pairings(
-        code TEXT PRIMARY KEY, uid TEXT NOT NULL UNIQUE, worker TEXT NOT NULL, client_id TEXT NOT NULL, client_name TEXT,
-        redirect_uri TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','approving','approved','done','failed')),
-        grant_id TEXT, connection_id TEXT);
-      CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY CHECK(id=1), worker TEXT NOT NULL, opened_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS w6_private_invite_uses(invite TEXT PRIMARY KEY, receipt TEXT NOT NULL UNIQUE, used_at INTEGER NOT NULL) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS worker_generations(worker TEXT PRIMARY KEY, generation INTEGER NOT NULL) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS attempt_log(kind TEXT NOT NULL, worker TEXT NOT NULL, at INTEGER NOT NULL);
-      CREATE INDEX IF NOT EXISTS attempt_log_at ON attempt_log(kind,at);
-    `);
-    const columns = this.db.prepare('PRAGMA table_info(windows)').all().map(c => c.name);
-    if (!columns.includes('registrations')) this.db.exec('ALTER TABLE windows ADD COLUMN registrations INTEGER NOT NULL DEFAULT 0');
-    if (!columns.includes('generation')) this.db.exec('ALTER TABLE windows ADD COLUMN generation TEXT');
-    const pairingColumns = this.db.prepare('PRAGMA table_info(pairings)').all().map(c => c.name);
-    if (!pairingColumns.includes('worker_generation')) this.db.exec('ALTER TABLE pairings ADD COLUMN worker_generation INTEGER');
-    if (!pairingColumns.includes('plan_digest')) this.db.exec('ALTER TABLE pairings ADD COLUMN plan_digest TEXT');
-    if (!pairingColumns.includes('private_invite_receipt')) this.db.exec('ALTER TABLE pairings ADD COLUMN private_invite_receipt TEXT');
-    const headColumns = this.db.prepare('PRAGMA table_info(refresh_heads)').all().map(c => c.name);
-    if (!headColumns.includes('prev_id')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN prev_id TEXT');
-    if (!headColumns.includes('rotated_at')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN rotated_at INTEGER');
-    try { this.#initializeCodec(); } catch { this.db.close(); throw new Error('as: encrypted storage could not be opened'); }
+    try {
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;');
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS oidc(
+          model TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, grant_id TEXT, uid TEXT, user_code TEXT,
+          consumed INTEGER, created_at INTEGER NOT NULL, expires_at INTEGER, PRIMARY KEY(model,id)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS oidc_grant ON oidc(grant_id) WHERE grant_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS oidc_uid ON oidc(model,uid) WHERE uid IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS oidc_user_code ON oidc(model,user_code) WHERE user_code IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS oidc_expiry ON oidc(expires_at) WHERE expires_at IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS refresh_receipts(
+          grant_id TEXT PRIMARY KEY, token_id TEXT NOT NULL, deadline INTEGER NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS refresh_heads(
+          grant_id TEXT PRIMARY KEY, payload TEXT NOT NULL, prev_id TEXT, rotated_at INTEGER) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS static_clients(client_id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS connections(
+          connection_id TEXT PRIMARY KEY, worker TEXT NOT NULL, grant_id TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL,
+          redirect_uri TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL,
+          revoked_at INTEGER, revoked_reason TEXT);
+        CREATE UNIQUE INDEX IF NOT EXISTS connections_one_active ON connections(worker) WHERE revoked_at IS NULL;
+        CREATE TABLE IF NOT EXISTS pairings(
+          code TEXT PRIMARY KEY, uid TEXT NOT NULL UNIQUE, worker TEXT NOT NULL, client_id TEXT NOT NULL, client_name TEXT,
+          redirect_uri TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','approving','approved','done','failed')),
+          grant_id TEXT, connection_id TEXT);
+        CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY CHECK(id=1), worker TEXT NOT NULL, opened_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS w6_private_invite_uses(invite TEXT PRIMARY KEY, receipt TEXT NOT NULL UNIQUE, used_at INTEGER NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS worker_generations(worker TEXT PRIMARY KEY, generation INTEGER NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS attempt_log(kind TEXT NOT NULL, worker TEXT NOT NULL, at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS attempt_log_at ON attempt_log(kind,at);
+      `);
+      const columns = this.db.prepare('PRAGMA table_info(windows)').all().map(c => c.name);
+      if (!columns.includes('registrations')) this.db.exec('ALTER TABLE windows ADD COLUMN registrations INTEGER NOT NULL DEFAULT 0');
+      if (!columns.includes('generation')) this.db.exec('ALTER TABLE windows ADD COLUMN generation TEXT');
+      const pairingColumns = this.db.prepare('PRAGMA table_info(pairings)').all().map(c => c.name);
+      if (!pairingColumns.includes('worker_generation')) this.db.exec('ALTER TABLE pairings ADD COLUMN worker_generation INTEGER');
+      if (!pairingColumns.includes('plan_digest')) this.db.exec('ALTER TABLE pairings ADD COLUMN plan_digest TEXT');
+      if (!pairingColumns.includes('private_invite_receipt')) this.db.exec('ALTER TABLE pairings ADD COLUMN private_invite_receipt TEXT');
+      const headColumns = this.db.prepare('PRAGMA table_info(refresh_heads)').all().map(c => c.name);
+      if (!headColumns.includes('prev_id')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN prev_id TEXT');
+      if (!headColumns.includes('rotated_at')) this.db.exec('ALTER TABLE refresh_heads ADD COLUMN rotated_at INTEGER');
+      try { this.#initializeCodec(); } catch { throw new Error('as: encrypted storage could not be opened'); }
+    } catch (error) {
+      try { this.db.close(); } catch { /* Keep the initialization failure. */ }
+      throw error;
+    }
     this.onGrantRevoked = () => {};
     const self = this;
     // oidc-provider builds one adapter object for each model name.

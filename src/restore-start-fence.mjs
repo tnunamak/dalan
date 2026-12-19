@@ -126,7 +126,14 @@ function withNamespace(root,operation,acquire=acquirePrivateLock) {
       pause(10);
     }
   }
-  try { return operation(); } finally { release(); }
+  let result;
+  try { result=operation(); }
+  catch(error) {
+    try { release(); } catch { /* Keep the operation's original refusal. */ }
+    throw error;
+  }
+  release();
+  return result;
 }
 export function withBridgeDatabaseNamespace(file,operation,{acquire,managedHome}={}) {
   return withNamespace(databaseNamespace(file,managedHome),operation,acquire);
@@ -147,15 +154,22 @@ export function openExistingBridgeDatabase(file,construct=url=>new DatabaseSync(
 export function openBridgeDatabase(file,{allowPristine=false,beforeOpen=()=>{},acquire,construct,managedHome}={}) {
   beforeOpen(); // the caller's own refusal (the default-home migration guard) names its reason before the fence does
   assertBridgeDatabaseOpen(file,{allowPristine,managedHome}); // refuse known residue before touching even the lock
-  return withBridgeDatabaseNamespace(file,()=>{
-    const exists=assertBridgeDatabaseOpen(file,{allowPristine,managedHome});
-    if(!exists) {
-      // Explicit standalone Store provisioning, not a SQLite open fallback; it never creates the data folder.
-      try { publishCompletion(file,fs); }
-      catch(error) { throw error.code==='ENOENT'?restoreRecoveryRequired(error):error; }
-    }
-    return openExistingBridgeDatabase(file,construct);
-  },{acquire,managedHome});
+  let db;
+  try {
+    return withBridgeDatabaseNamespace(file,()=>{
+      const exists=assertBridgeDatabaseOpen(file,{allowPristine,managedHome});
+      if(!exists) {
+        // Explicit standalone Store provisioning, not a SQLite open fallback; it never creates the data folder.
+        try { publishCompletion(file,fs); }
+        catch(error) { throw error.code==='ENOENT'?restoreRecoveryRequired(error):error; }
+      }
+      return db=openExistingBridgeDatabase(file,construct);
+    },{acquire,managedHome});
+  } catch(error) {
+    // A namespace release can fail before the successful open reaches its caller.
+    try { db?.close(); } catch { /* Keep the failure that prevented transfer. */ }
+    throw error;
+  }
 }
 
 // For a tool that enrolls rows only when a database already exists: a home with none and no sign of earlier use opens nothing and
