@@ -15,8 +15,8 @@ import { serviceRestartCommand } from '../src/service.mjs';
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-update-test-')));
 const release = { name: '@tnunamak/dalan', version: '0.7.0', dist: { integrity: 'sha512-test' } };
-function fixture(overrides = {}) {
-  const home = path.join(tmp, Math.random().toString(16).slice(2));
+function fixture(overrides = {}, homeLabel = '') {
+  const home = path.join(tmp, homeLabel + Math.random().toString(16).slice(2));
   fs.mkdirSync(path.join(home, '.config', 'dot-bridge'), { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(home, 'versions', '0.6.0'), { recursive: true });
   const repo = path.join(home, 'versions', '0.6.0', 'node_modules', '@tnunamak', 'dalan');
@@ -885,6 +885,28 @@ test('service status and readiness report a pending update and kept copies with 
   assert.equal(ready.pending_update?.phase,'switched');
   assert.deepEqual(ready.kept_updates?.map(entry=>entry.path),[kept]);
   assert.match(formatServiceReadiness(ready),/update[\s\S]*stopped part way|pending update/i);
+});
+
+test('service status quotes recovery and archive paths without changing the suggested commands', () => {
+  const f=fixture({}, 'service home with spaces ');
+  const journal=path.join(f.home,'update-transaction.json');
+  fs.writeFileSync(journal,'unreadable fixture',{mode:0o600});
+  const pending=serviceStatus({home:f.home}).pending_update;
+  assert.equal(pending.phase,'unreadable');
+  assert.ok(pending.remedy.includes(`dalan service recover --home '${f.home}'`));
+  fs.unlinkSync(journal);
+
+  const kept=path.join(f.home,'update-backup.kept-20261214T213045-4243');
+  fs.mkdirSync(path.join(kept,'update-backup','snapshot'),{recursive:true});
+  const saved=path.join(kept,'update-backup','snapshot','.local','share','dot-bridge','bridge.db');
+  const savedJournal=path.join(kept,'update-transaction.json');
+  for (const phase of ['committed','switched']) {
+    fs.writeFileSync(savedJournal,JSON.stringify({phase}),{mode:0o600});
+    const [entry]=serviceStatus({home:f.home}).kept_updates;
+    assert.equal(entry.path,kept);
+    assert.ok(entry.remedy.includes(`dalan restore '${saved}' --archive OUT`));
+    assert.equal(entry.remedy.includes('dalan service update'),phase==='switched');
+  }
 });
 
 // fw-deploy-2 M-276: a receipt that names its home through a link still belongs to that home in every reader.

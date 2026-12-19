@@ -42,6 +42,9 @@ export const switchHealthWindow = (baseMs, rehearsal) => {
   const migration = Number.isSafeInteger(migrationMs) && migrationMs > 0 ? Math.min(migrationMs, MAX_REHEARSAL_MIGRATION_MS) : 0;
   return Math.min(MAX_SWITCH_HEALTH_WINDOW_MS, baseMs + MIGRATION_HEALTH_FACTOR * migration);
 };
+
+// These are POSIX shell examples, not commands the updater executes.
+const recoveryShellWord = value => /^[\w@%+=:,./-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'";
 const fail = message => { throw new Error(message); };
 const privateDir = dir => fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 // A receipt names the home it was installed for; the same directory reached through a link is still that home.
@@ -458,7 +461,7 @@ function refuseRollbackPastNewRows(home, tx) {
     }
   }
   if (before === null && !effectRefusal && rows(now) === 0) return;
-  throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}${effectRefusal ? `. Retained effect table(s) that changed since the saved copy: ${effectRefusal.tables.join(', ')}` : ''}. The earlier release cannot take over newer data, so going on means fixing forward: run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\`, where OUT is a new file path outside the bridge data folder. Your current data is ${live}.`), { code: 'rollback_past_new_commit', ...(effectRefusal ? { reason: effectRefusal.code, tables: effectRefusal.tables } : {}) });
+  throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}${effectRefusal ? `. Retained effect table(s) that changed since the saved copy: ${effectRefusal.tables.join(', ')}` : ''}. The earlier release cannot take over newer data, so going on means fixing forward: run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${recoveryShellWord(saved)} --archive OUT\`, where OUT is a new file path outside the bridge data folder. Your current data is ${live}.`), { code: 'rollback_past_new_commit', ...(effectRefusal ? { reason: effectRefusal.code, tables: effectRefusal.tables } : {}) });
 }
 // A witness that IS a replaced root cannot be parked: parking moves the whole current root aside, the snapshot root is put back,
 // and the finally then deletes that restored root and renames the current one back — a rollback that reports success and changes
@@ -1245,10 +1248,10 @@ function pendingUpdateStatus(home, receipt) {
     ? `launchctl kickstart -k user/${process.getuid()}/${launchdLabels(receipt.unit).service}` : `systemctl --user restart ${receipt.unit}.service`;
   const held = running === false && automaticRecoveryHeld(home);
   const remedy = running === true ? 'An update is running now; wait for it to finish.'
-    : held ? `Automatic recovery is held and retrying the service will not fix it. Keep the journal and backup. With the service stopped, run \`dalan service recover --home ${home}\` to inspect the refusal or complete recovery after correcting the cause.`
+    : held ? `Automatic recovery is held and retrying the service will not fix it. Keep the journal and backup. With the service stopped, run \`dalan service recover --home ${recoveryShellWord(home)}\` to inspect the refusal or complete recovery after correcting the cause.`
     : pending.phase === 'forward_retaining' ? 'Rollback was refused. Keep the active journal and any retained copy; service recovery must confirm that copy before finishing.'
     : pending.phase === 'committed' ? 'The update committed; only its cleanup is left. The next update run or service start removes this record.'
-    : pending.phase === 'unreadable' ? `The update record cannot be read, so the bridge holds every call. Stop the service, run \`dalan service recover --home ${home}\` and read the error it prints.`
+    : pending.phase === 'unreadable' ? `The update record cannot be read, so the bridge holds every call. Stop the service, run \`dalan service recover --home ${recoveryShellWord(home)}\` and read the error it prints.`
     : `An update stopped part way and no updater is running${pending.phase === 'switched' ? ', so the bridge refuses every call' : '; after its drain the bridge may refuse new work'}. Restart the service (${restart}); its start runs \`dalan service recover\` first, which finishes or undoes the update.`;
   return { ...pending, updater_running: running, ...(held ? { recovery_held: true } : {}), remedy };
 }
@@ -1262,7 +1265,7 @@ function keptRemedy(home, kept) {
         active&&marker.dev===active.dev&&marker.ino===active.ino)
       return 'Update fallback custody is not yet confirmed. Keep the journal and all copies unchanged.';
     const found=JSON.parse(fs.readFileSync(savedJournal,'utf8'));
-    if(found.phase==='committed')return `The update committed, but backup retention was not confirmed. The transaction fallback was kept without restoring anything. Keep it until you have a verified replacement; to inspect the old database without replacing anything, run \`dalan restore ${saved} --archive OUT\`.`;
+    if(found.phase==='committed')return `The update committed, but backup retention was not confirmed. The transaction fallback was kept without restoring anything. Keep it until you have a verified replacement; to inspect the old database without replacing anything, run \`dalan restore ${recoveryShellWord(saved)} --archive OUT\`.`;
   } catch { return 'Update fallback custody is not yet confirmed. Keep the journal and all copies unchanged.'; }
-  return `An update could not be undone because your data holds jobs, claims or results newer than the copy saved before it, or could not be read to check; that copy is kept here. Fix forward: run \`dalan service update\` once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\` (OUT: a new file path outside the bridge data folder).`;
+  return `An update could not be undone because your data holds jobs, claims or results newer than the copy saved before it, or could not be read to check; that copy is kept here. Fix forward: run \`dalan service update\` once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${recoveryShellWord(saved)} --archive OUT\` (OUT: a new file path outside the bridge data folder).`;
 }
