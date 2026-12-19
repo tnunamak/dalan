@@ -79,6 +79,11 @@ test('a two-version update refuses config, issuer or Store incompatibility befor
     fs.writeFileSync(path.join(unitDir,'dalan-fixture.service'),`[Service]\nWorkingDirectory=${old}\nExecStart=/fixture/node ${old}/src/server.mjs\n`,{mode:0o600});
     write(receiptFile,{schema_version:1,home,repo:old,version:'1.0.0',unit:'dalan-fixture',unit_dir:unitDir,platform:'linux',node:process.execPath});
     write(path.join(config,'workers.json'),{workers:{w:{}}});
+    // r091-v3-w6-restore-recovery: a managed update that would change the Store schema is refused before anything starts, so this
+    // update keeps the schema of the live Store (a real one on disk) and the candidate must report exactly that schema.
+    const dataDir=path.join(home,'.local/share/dot-bridge');
+    fs.mkdirSync(dataDir,{recursive:true,mode:0o700});
+    new Store(path.join(dataDir,'bridge.db'),{allowDefaultHomeMigration:true}).db.close();
     const bytes=fs.readFileSync(receiptFile);
     const issuerFile=path.join(config,'as-jwks.json');
     write(issuerFile,{signing_kid:'fixture-issuer'});
@@ -91,10 +96,10 @@ test('a two-version update refuses config, issuer or Store incompatibility befor
     const seams={
       latestRelease:async()=>({name:'@tnunamak/dalan',version:'1.0.1',dist:{integrity:'sha512-fixture'}}),
       installRelease:async()=>candidate,observeHomeStorage:()=>({class:'local'}),
-      probeService:async()=>({...common,version:started?'1.0.1':'1.0.0',schema_version:started?83:82,
+      probeService:async()=>({...common,version:started?'1.0.1':'1.0.0',schema_version:SUPPORTED_SCHEMA_VERSION,
         issuer_generation:++oldReads>1&&reason==='issuer'?'changed-issuer':'fixture-issuer'}),
-      probeCandidate:async()=>({...common,version:'1.0.1',schema_version:reason==='store'?84:83,issuer_generation:'scratch-issuer',enable_workspace:reason==='config'}),
-      rehearseMigration:async()=>({schema_from:82,schema_to:83,ok:true}),
+      probeCandidate:async()=>({...common,version:'1.0.1',schema_version:reason==='store'?SUPPORTED_SCHEMA_VERSION+1:SUPPORTED_SCHEMA_VERSION,issuer_generation:'scratch-issuer',enable_workspace:reason==='config'}),
+      rehearseMigration:async()=>({schema_from:SUPPORTED_SCHEMA_VERSION,schema_to:SUPPORTED_SCHEMA_VERSION,ok:true}),
       controlService:noSend,sealServiceRestart:noSend
     };
     if(!reason) {
