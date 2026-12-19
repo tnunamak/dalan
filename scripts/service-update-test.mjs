@@ -1056,3 +1056,45 @@ for (const mode of ['owner-edit','no-drift','copy-refused']) {
     assert.equal(fs.realpathSync(path.join(f.home,'current')),fs.realpathSync(f.repo));
   });
 }
+
+test('rollback retains custody across an indeterminate archive move and next recovery',async()=>{
+  const f=fixture(),leaf=path.join('dot-bridge','rollback-owner-test.json');
+  const file=path.join(f.home,'.config',leaf);
+  const before='old owner fixture', edited='new owner fixture';
+  fs.writeFileSync(file,before,{mode:0o640});
+  const probe=f.seams.probeService,rename=fs.renameSync;
+  let editedOnce=false,failed=false;
+  f.seams.probeService=async(...args)=>{
+    const result=await probe(...args);
+    if(result.version!=='0.7.0')return result;
+    if(!editedOnce){editedOnce=true;fs.writeFileSync(file,edited);}
+    return {...result,version:'fixture-unhealthy'};
+  };
+  fs.renameSync=function(source,destination,...args){
+    if(!failed&&source===path.join(f.home,'update-backup')&&path.basename(path.dirname(destination)).startsWith('update-backup.kept-')){
+      failed=true;throw Object.assign(new Error('fixture archive rename failed'),{code:'EIO'});
+    }
+    return rename.call(this,source,destination,...args);
+  };
+  try {
+    await assert.rejects(updateService({home:f.home},f.seams),error=>{
+      assert.equal(error.code,'restore_recovery_required');
+      assert.match(error.message,/retention is not confirmed/);
+      assert.doesNotMatch(error.message,/were kept/);
+      return true;
+    });
+  } finally {fs.renameSync=rename;}
+  assert.equal(failed,true);
+  const journal=path.join(f.home,'update-transaction.json');
+  const pending=JSON.parse(fs.readFileSync(journal,'utf8'));
+  assert.ok(fs.existsSync(pending.snapshot));
+  assert.equal(fs.readFileSync(file,'utf8'),before);
+  assert.equal(fs.readFileSync(path.join(f.home,pending.rollback_retention.aside,leaf),'utf8'),edited);
+  assert.equal(recoverService({home:f.home}).outcome,'recovered');
+  assert.equal(fs.existsSync(journal),false);
+  const archives=fs.readdirSync(f.home).filter(name=>name.startsWith('update-backup.kept-'));
+  const retained=archives.map(name=>path.join(f.home,name,'changed-config.replaced',leaf)).filter(p=>fs.existsSync(p));
+  assert.equal(retained.length,1);
+  assert.equal(fs.readFileSync(retained[0],'utf8'),edited);
+  assert.equal(fs.readFileSync(file,'utf8'),before);
+});
