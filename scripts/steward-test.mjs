@@ -2014,3 +2014,30 @@ test('a kept fix that cannot be built names the real publisher problem (R-127)',
   fs.writeFileSync(file, JSON.stringify({ ...good, custody: undefined }), { mode: 0o600 });
   await assert.rejects(ops().buildFix(args), error => /publisher_attestation_invalid: publisher\.json fails on custody/.test(error.message) && !/no usable commit identity/.test(error.message));
 });
+
+test('a persistently omitted owner-state item does not pin a legacy cohort', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  const ids = Array.from({ length: 34 }, (_, i) => `omitted-${String(i).padStart(2, '0')}`);
+  const omitted = ids[0], finished = ids.at(-1);
+  for (const id of ids) {
+    w.addJob(finishedJob(id));
+    w.record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason: 'owner_state_error: not_owned', policy: 'policy-1' }));
+  }
+  const batches = [], errors = [];
+  w.ops.statuses = (items, options) => ownerStatuses(async (_route, _method, { items: requested }) => {
+    batches.push(requested.map(item => item.id));
+    return { states: requested.filter(item => item.id !== omitted).map(({ id }) => id === finished
+      ? { request_id: id, status: 'finished' }
+      : { request_id: id, error: 'temporarily_unavailable' }) };
+  }, items, options);
+  for (let pass = 0; pass < 8; pass++) errors.push(...(await w.pass()).errors);
+  assert.ok(batches.every(batch => batch.length <= 32));
+  assert.deepEqual(batches[0], ids.slice(0, 32));
+  assert.deepEqual(w.calls.materialize.map(call => call.id), [finished], 'the finished job beyond the first cohort is processed');
+  assert.ok(batches.slice(1).some(batch => batch.includes(omitted)), 'the omitted receipt is retried on rotation');
+  assert.ok(w.record.get(`ineligible:${omitted}`), 'omission does not settle or forget the ambiguous denial');
+  assert.ok(!w.calls.getJob.includes(omitted), 'omission is not permission to fetch or publish');
+  const omissionErrors = errors.filter(error => error.object === omitted);
+  assert.ok(omissionErrors.length > 0 && omissionErrors.length < 8, 'omissions are visible without being reported every pass');
+  assert.ok(omissionErrors.every(error => error.code === 'owner_state_omitted'));
+});

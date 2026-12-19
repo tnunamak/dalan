@@ -23,6 +23,7 @@ const MAX_APPLY_ERROR_ATTEMPTS = 5;
 // Consecutive non-denial read errors for a recorded denial before it is reported again, so a permanent
 // error misreported as temporary cannot hide a job forever; the count then starts again.
 const MAX_DENIAL_OTHER_ERRORS = 5;
+const OMISSION_REPORT_INTERVAL = 5;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
 const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
 // An apply that cannot work however often it is tried: the patch itself.
@@ -115,10 +116,21 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       if (STEWARD_JOB.test(item.id)) { read.add(item.id); ineligible(item.id, 'steward_job'); continue; }
       candidates.push(item);
     }
-    // A cohort denial whose receipt no longer scans (aged out or deleted) can never be rechecked or
-    // publish: forget its row instead of letting it consume a rotating cohort slot forever.
+    // If a cohort receipt is not found or readable in this scan, forget its denial row so it no longer
+    // consumes a cohort slot. A later scan may find it again and apply the ordinary checks.
     for (const id of recheck) if (!scanned.has(id)) { pruned.add(id); write(() => record.forget(`ineligible:${id}`)); }
     const options = {
+      onOmitted: id => {
+        if (!recheckIds.has(id)) return;
+        // A reply that omits this receipt says nothing about ownership. Keep it in the cohort, but
+        // count this read attempt so it cannot keep later receipts from getting their turn.
+        read.add(id);
+        const detail = parse(record.get(`ineligible:${id}`)?.detail);
+        const sinceReport = (detail.omissions_since_report ?? OMISSION_REPORT_INTERVAL) + 1;
+        const report = sinceReport >= OMISSION_REPORT_INTERVAL;
+        if (report) errors.push({ object: id, code: 'owner_state_omitted', message: 'the bridge omitted this receipt from its owner-state reply; it remains queued for recheck' });
+        write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ ...detail, omissions_since_report: report ? 0 : sinceReport })));
+      },
       onUnreadable: (id, error) => { read.add(id); errors.push({ object: id, message: `its state could not be read: ${first(error?.message)}` }); },
       onItemError: (id, message, classification) => {
         read.add(id);
@@ -167,7 +179,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       await guard(job.id, () => publishOne(job.id));
     }
     // Advance the cohort cursor only after the publish loop, and only over the leading cohort ids that
-    // were actually read (statused, errored, or unreadable) or pruned above: a crash during the loop, or
+    // were accounted for (statused, errored, unreadable, omitted by a completed reply, or pruned): a crash during the loop, or
     // a cohort id the read never reached, leaves the cursor before it so it is retried on the next pass
     // instead of being skipped until the cursor wraps.
     let cursor = null;

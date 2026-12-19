@@ -35,15 +35,19 @@ export function scanOwnerReceipts(directory, { sinceMs, settled = new Set() }) {
 // receipt it cannot read is found; that one is reported and skipped, so a single bad receipt never hides the rest.
 // `request(route, method, payload)` is the CLI's own bridge call.
 // `onItemError(id, message, classification)` receives the bridge's per-receipt error and its optional classification.
-export async function ownerStatuses(request, items, { onUnreadable = () => {}, onItemError = () => {} } = {}) {
+// `onOmitted(id)` receives items absent from a completed batch response, not failed requests.
+export async function ownerStatuses(request, items, { onUnreadable = () => {}, onItemError = () => {}, onOmitted = () => {} } = {}) {
   const out = [];
   const read = async batch => {
     try {
       const reply = await request('/owner-states', 'POST', { items: batch.map(({ id, capability }) => ({ id, capability })) });
+      const missing = new Set(batch.map(({ id }) => id));
       for (const state of reply.states ?? []) {
+        missing.delete(state.request_id);
         if (state.error) onItemError(state.request_id, String(state.error), state.classification);
         else if (state.request_id) out.push({ id: state.request_id, status: state.status });
       }
+      if (Array.isArray(reply.states)) for (const id of missing) onOmitted(id);
     } catch (error) {
       // The bridge being away or restarting says nothing about one receipt.
       if (error?.kind === 'transport' || error?.http_status === 503) throw error;
