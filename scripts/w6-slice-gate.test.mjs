@@ -53,7 +53,7 @@ test('SliceGateRefusesLiveImportOfDeferredSlice', () => {
 });
 
 test('SliceGateRecordNamesEveryFixtureModuleAndNoOneIsImplemented', () => {
-  const onDisk = readdirSync(join(root, 'src')).filter(f => /^w6-.*\.mjs$/.test(f)).map(f => `src/${f}`).sort();
+  const onDisk = readdirSync(join(root, 'src')).filter(f => /^w6-.*\.mjs$/.test(f) && !f.endsWith('.test.mjs')).map(f => `src/${f}`).sort();
   assert.deepEqual([...fixtureModules].sort(), onDisk);
   for (const s of record.slices) assert.equal(s.implementer, null, `${s.slice} has no implementer today`);
 });
