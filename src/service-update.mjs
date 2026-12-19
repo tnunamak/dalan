@@ -739,16 +739,18 @@ export async function updateService({ home, check = false, yes = false, retry = 
     if (candidate !== path.join(versions, r.version, 'node_modules', ...PACKAGE.split('/')) || !candidate.startsWith(`${versions}${path.sep}`) || fs.realpathSync(candidate) !== candidate) fail('candidate repository does not match exact package version path');
     const packageInfo = JSON.parse(fs.readFileSync(path.join(candidate, 'package.json'), 'utf8'));
     if (packageInfo.name !== PACKAGE || packageInfo.version !== r.version) fail('installed candidate package identity does not match registry release');
-    // Wake runner shim preflight: if this release changed the root-owned shim, the update
-    // cannot install it; print the exact one-line sudo step and page the owner once.
-    // Best effort: a preflight failure never blocks the service update itself.
+    // Wake runner preflight stages stale privileged configuration and reports the
+    // owner's install step; a staging failure stays visible without blocking update.
     let wakeShim = null;
     try {
       wakeShim = (seams.wakeShimPreflight ?? wakeShimPreflight)({ home,
         releaseShim: path.join(candidate, 'src/w2-wake-runner-shim.mjs'),
         releaseLogic: path.join(candidate, 'src/w2-wake-runner.mjs'),
         page: seams.pageOwner ?? null });
-    } catch { wakeShim = null; }
+    } catch {
+      wakeShim = { status: 'staging_failed', message: 'Could not stage wake runner configuration; ask the service owner to verify the installed shim and allowlist.' };
+      console.error(`dalan: ${wakeShim.message}`);
+    }
     phase = 'verify_candidate';
     const base = await probeLive(probe, home, receipt), legacy = base.legacy === true;
     const configBeforeCandidate = configurationDigest(home, receipt);

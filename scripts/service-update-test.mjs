@@ -38,6 +38,18 @@ function fixture(overrides = {}) {
   };
   return { home, events, seams, repo };
 }
+test('update result retains the owner wake step and reports a staging failure', async () => {
+  const handoff = { status: 'allowlist_update_required', sudo_command: 'fixture owner step' };
+  const first = fixture({ wakeShimPreflight: () => handoff });
+  const result = await updateService({home:first.home},first.seams);
+  assert.equal(result.outcome,'updated');
+  assert.deepEqual(result.wake_shim_preflight,handoff);
+  const second = fixture({ wakeShimPreflight: () => { throw new Error('fixture staging error'); } });
+  const failed = await updateService({home:second.home},second.seams);
+  assert.equal(failed.outcome,'updated');
+  assert.equal(failed.wake_shim_preflight?.status,'staging_failed');
+});
+
 test('the updater seals a modern bridge before stopping it and copying state', async () => {
   const f=fixture();
   const probe=f.seams.probeService;
