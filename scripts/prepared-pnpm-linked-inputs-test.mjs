@@ -130,7 +130,18 @@ test('warm npm and Go trees still require complete pinned inputs',async t=>{
   write(go,'go.mod','module example.invalid/warm-pin\n\ngo 1.24.0\n');
   write(go,'go.sum','# pinned sum fixture\n');
   write(goNoSum,'go.mod','module example.invalid/absent-sum\n\ngo 1.24.0\n');
-  const npmSha=pin(npm),goSha=pin(go),goNoSumSha=pin(goNoSum);
+  const lockOnly=path.join(root,'npm-lock-only');
+  write(lockOnly,'package-lock.json','{"name":"lock-only","lockfileVersion":3,"packages":{"":{}}}');
+  const invalidLocks=['{broken','{"lockfileVersion":3}','{"lockfileVersion":1,"packages":{}}'].map((body,i)=>{
+    const repo=path.join(root,'npm-invalid-'+i);
+    write(repo,'package.json','{"name":"invalid-lock","private":true}');
+    write(repo,'package-lock.json',body);
+    return {repo,sha:pin(repo)};
+  });
+  const npmSha=pin(npm),goSha=pin(go),goNoSumSha=pin(goNoSum),lockOnlySha=pin(lockOnly);
+  const rootManifest=fs.readFileSync(path.join(npm,'package.json'),'utf8');
+  const rootLock=fs.readFileSync(path.join(npm,'package-lock.json'),'utf8');
+  const rootMod=fs.readFileSync(path.join(go,'go.mod'),'utf8');
   childProcess.spawnSync=(file,args,options)=>{
     if(file==='/usr/bin/go'){
       if(args[0]==='env'&&args[1]==='GOVERSION')return {status:0,stdout:'go1.24.1\n'};
@@ -151,6 +162,16 @@ test('warm npm and Go trees still require complete pinned inputs',async t=>{
   const {Workspace}=await import('../src/workspace.mjs');
   const check=(repo,sha)=>Workspace.prototype.prepareDependencies.call({},repo,sha);
   const npmClean=prepareNodeModules(npm), goClean=prepareGoModules(go), noSum=prepareGoModules(goNoSum);
+  const changedRoot=JSON.stringify({...JSON.parse(rootManifest),description:'changed local fixture'});
+  write(npm,'package.json',changedRoot);
+  const warmRoot=prepareNodeModules(npm);
+  write(npm,'package.json',rootManifest);
+  write(npm,'package-lock.json',rootLock+'\n');
+  const warmLock=prepareNodeModules(npm);
+  write(npm,'package-lock.json',rootLock);
+  write(go,'go.mod',rootMod+'\n// fixture edit\n');
+  const warmMod=prepareGoModules(go);
+  write(go,'go.mod',rootMod);
   const changedManifest='{"name":"helper","version":"1.0.1"}';
   write(npm,manifest,changedManifest);
   const manifestEntry=prepareNodeModules(npm);
@@ -163,7 +184,34 @@ test('warm npm and Go trees still require complete pinned inputs',async t=>{
   assert.notEqual(sumEntry.treePath,goClean.treePath);
   seed=false;
   const initialInstalls=installs;
+  await t.test('root npm manifest and lock and Go module are pinned even with a matching warm tree',async()=>{
+    write(npm,archive,'pinned tarball fixture bytes');
+    write(go,'go.sum','# pinned sum fixture\n');
+    write(npm,'package.json',changedRoot);
+    assert.equal(resolvePreparedNodeModules(npm).treePath,warmRoot.treePath);
+    await assert.rejects(()=>check(npm,npmSha),{code:'dependencies_changed_by_job',message:/package\.json/});
+    write(npm,'package.json',rootManifest);
+    write(npm,'package-lock.json',rootLock+'\n');
+    assert.equal(resolvePreparedNodeModules(npm).treePath,warmLock.treePath);
+    await assert.rejects(()=>check(npm,npmSha),{code:'dependencies_changed_by_job',message:/package-lock\.json/});
+    write(npm,'package-lock.json',rootLock);
+    write(go,'go.mod',rootMod+'\n// fixture edit\n');
+    assert.equal(resolvePreparedGoModules(go).treePath,warmMod.treePath);
+    await assert.rejects(()=>check(go,goSha),{code:'dependencies_changed_by_job',message:/go\.mod/});
+    write(go,'go.mod',rootMod);
+  });
+  await t.test('a pinned unusable lock is distinct from missing pin evidence',async()=>{
+    for(const {repo,sha} of invalidLocks) await assert.rejects(()=>check(repo,sha),{code:'dependencies_unsupported'});
+    await assert.rejects(()=>check(invalidLocks[0].repo,'0'.repeat(40)),{code:'setup_input_unverified'});
+  });
+  await t.test('an absent root manifest on both sides is not an edit or an install',async()=>{
+    assert.equal(await check(lockOnly,lockOnlySha),'none');
+    write(lockOnly,'package.json','{}');
+    await assert.rejects(()=>check(lockOnly,lockOnlySha),{code:'dependencies_changed_by_job',message:/package\.json/});
+    fs.unlinkSync(path.join(lockOnly,'package.json'));
+  });
   await t.test('npm manifest and tarball match the pin before reuse',async()=>{
+    write(npm,archive,'edited tarball fixture bytes');
     assert.equal(resolvePreparedNodeModules(npm).treePath,archiveEntry.treePath);
     await assert.rejects(()=>check(npm,npmSha),{code:'dependencies_changed_by_job',message:/vendor\/tar\.tgz/});
     write(npm,archive,'pinned tarball fixture bytes');write(npm,manifest,changedManifest);
@@ -174,6 +222,7 @@ test('warm npm and Go trees still require complete pinned inputs',async t=>{
     await assert.rejects(()=>check(npm,'0'.repeat(40)),{code:'setup_input_unverified'});
   });
   await t.test('Go sum agrees with the pin before reuse',async()=>{
+    write(go,'go.sum','# changed sum fixture\n');
     assert.equal(resolvePreparedGoModules(go).treePath,sumEntry.treePath);
     await assert.rejects(()=>check(go,goSha),{code:'dependencies_changed_by_job',message:/go\.sum/});
     write(go,'go.sum','# pinned sum fixture\n');

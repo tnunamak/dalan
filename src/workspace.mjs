@@ -2328,17 +2328,31 @@ export class Workspace {
     unchangedFromBase(npmInputs,{optional:true});
     unchangedFromBase(goInputs,{optional:true});
     if(fs.existsSync(path.join(dir,'package-lock.json'))) {
-      unchangedFromBase(npmInputs,undefined,true);
-      // The lock that declares the complete input set is the pinned blob, not
-      // a second read through a potentially changed working-tree lock.
-      let files;
+      unchangedFromBase(['package-lock.json'],undefined,true);
+      unchangedFromBase(['package.json'],{optional:true},true);
+      // Derive local dependencies from the owner's verified lock, not a second working-tree read.
+      // Missing proof and proved-but-unsupported bytes are different requester outcomes.
+      const hasManifest=fs.existsSync(path.join(dir,'package.json'));
+      let lock, manifest;
       try {
-        const lock=baseBlob(dir,baseSha,'package-lock.json');
-        if(lock) files=localInputFiles(lock);
-      } catch { /* A missing proof is never an empty workspace or tarball list. */ }
-      if(!files) {
+        lock=baseBlob(dir,baseSha,'package-lock.json');
+        manifest=hasManifest ? baseBlob(dir,baseSha,'package.json') : null;
+      } catch { /* A failed pinned read is an evidence failure, not an unsupported lock. */ }
+      if(!lock || (hasManifest && !manifest)) {
         const code='setup_input_unverified';
-        throw Object.assign(new Error(`${code}: could not verify package-lock.json dependency inputs against the pinned base commit`),{code});
+        throw Object.assign(new Error(`${code}: could not verify npm inputs against the pinned base commit`),{code});
+      }
+      let unsupported, files;
+      try {
+        const data=JSON.parse(lock);
+        if(![2,3].includes(data?.lockfileVersion) || !data.packages || typeof data.packages!=='object' || Array.isArray(data.packages))
+          unsupported='only npm lockfiles of version 2 or 3 with a packages object are supported';
+        else if(manifest) unsupported=unsupportedDependencies(manifest,lock);
+        if(!unsupported) files=localInputFiles(lock);
+      } catch { unsupported='manifest or lock is not valid JSON'; }
+      if(unsupported) {
+        const code='dependencies_unsupported';
+        throw Object.assign(new Error(`${code}: ${unsupported}`),{code});
       }
       unchangedFromBase(files,undefined,true);
       if(unprepared(resolvePreparedNodeModules)) await prepare(prepareNodeModulesInChild);
