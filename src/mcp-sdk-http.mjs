@@ -65,6 +65,7 @@ export const cancellableHttpRequestCount=rpc=>(Array.isArray(rpc)?rpc:[rpc])
 // dispatch receives a second argument: a signal aborted by client disconnect
 // or by an explicit notifications/cancelled for that request id.
 export async function sdkHttpExchange({rpc,headers,session,stream=false,signal,dispatch,recoverDispatch,internalErrorFrame,onFrame=()=>{}}){
+  signal?.throwIfAborted();
   const scopes=[requestScope(headers,session)];
   const registrations=[];
   // A batch holds several requests; cancelling one must not end the exchange its siblings still answer on.
@@ -72,6 +73,9 @@ export async function sdkHttpExchange({rpc,headers,session,stream=false,signal,d
   let cancelled=false,endCancelled;
   // The SDK transport never settles handleRequest once it is closed under a pending request, so a cancelled exchange ends here.
   const cancelEnded=new Promise(resolve=>{endCancelled=resolve;});
+  const disconnected=Symbol('http exchange disconnected');
+  let endDisconnected;
+  const disconnectEnded=new Promise(resolve=>{endDisconnected=()=>resolve(disconnected);});
   const unregister=entry=>{
     for(const key of entry.keys){
       const controllers=httpInflight.get(key);
@@ -89,6 +93,7 @@ export async function sdkHttpExchange({rpc,headers,session,stream=false,signal,d
   if(!modern&&typeof header==='string')normalized.set('mcp-protocol-version',header);
   const request=new Request('http://mcp.internal.invalid/',{method:'POST',headers:normalized,signal});
   sdk.onmessage=message=>{
+    if(signal?.aborted)return;
     if(message.id===undefined){
       if(message.method==='notifications/cancelled')cancelHttpRequest({requestId:message.params?.requestId,headers,session});
       return;
@@ -102,7 +107,7 @@ export async function sdkHttpExchange({rpc,headers,session,stream=false,signal,d
       }
       registrations.push(entry);
       entry.controller.signal.addEventListener('abort',()=>{
-        if(requestCount<=1){cancelled=true;endCancelled();void sdk.close().catch(()=>{});return;}
+        if(requestCount<=1){cancelled=true;endCancelled();void close().catch(()=>{});return;}
         // Emit the cancelled frame now: dispatch may ignore the signal or
         // settle only after long uninterruptible work, and JSON mode would
         // otherwise hold siblings' responses until it settles. frameSent
@@ -135,24 +140,36 @@ export async function sdkHttpExchange({rpc,headers,session,stream=false,signal,d
       await sdk.send(response,{relatedRequestId:message.id});
     })().catch(()=>sdk.close().catch(()=>{})).finally(()=>{if(entry)unregister(entry);});
   };
-  await sdk.start();
-  const abort=()=>{void sdk.close().catch(()=>{});};
-  signal?.addEventListener('abort',abort,{once:true});
-  const close=async()=>{
+  let closed;
+  const close=()=>{
+    if(closed)return closed;
     signal?.removeEventListener('abort',abort);
     for(const entry of registrations)unregister(entry);
-    await sdk.close();
+    closed=sdk.close();
+    return closed;
+  };
+  const abort=()=>{
+    // The legacy SDK's JSON handler can keep waiting for app dispatch after
+    // its transport is closed. Settle our exchange independently of that
+    // app promise; its existing abort fence still suppresses any late frame.
+    endDisconnected();
+    void close().catch(()=>{});
   };
   try{
+    await sdk.start();
+    signal?.throwIfAborted();
+    signal?.addEventListener('abort',abort,{once:true});
     const handled=modern?sdk.handleMessage(rpc,{request}):sdk.handleRequest(request,{parsedBody:rpc});
     handled.catch(()=>{});
-    const response=await Promise.race([handled,cancelEnded.then(()=>null)]);
+    const response=await Promise.race([handled,cancelEnded.then(()=>null),disconnectEnded]);
+    if(response===disconnected)signal.throwIfAborted();
     // A cancelled request gets no response frame; ending its exchange with 202 mirrors the cancel POST itself.
     if(response===null)return {response:new Response(null,{status:202}),close};
     return {response,close};
   }
   catch(error){
-    await close();
+    await close().catch(()=>{});
+    signal?.throwIfAborted();
     // A cancelled request gets no response frame; ending its exchange with
     // 202 mirrors the cancel POST itself instead of surfacing a transport error.
     if(cancelled)return {response:new Response(null,{status:202}),close};

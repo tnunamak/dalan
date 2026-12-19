@@ -210,3 +210,55 @@ test('timeout between checks preserves unknown stop and prevents a later check',
     assert.deepEqual(JSON.parse(leg.receipt),{state:'not_run',reason:'verification_timed_out',stop_verified:null});
   } finally {db.close();}
 });
+
+const notAttempted='urn:dalan:owner-problem:owner-work-not-attempted';
+const unavailable='urn:dalan:owner-problem:owner-store-unavailable';
+const timeout={code:'t3_metadata_timeout',error:'synthetic private timeout',request_id:'synthetic original receipt',
+  detail:'synthetic internal path',retry_after_seconds:300,owner_token:'synthetic owner'};
+
+test('503 before submission has a distinct fixed problem and no mutation receipt',()=>{
+  const messages=[];
+  const res={writeHead:(...args)=>messages.push(args),end:data=>messages.push(data)};
+  const raw={...timeout,request_certainty:'declined'};
+  assert.equal(tryWriteOwnerProblem(res,503,raw),false);
+  assert.deepEqual(messages,[]);
+  bindOwnerProblemResponse(res);
+  assert.equal(tryWriteOwnerProblem(res,503,raw),true);
+  const [[status,headers],text]=messages;
+  assert.equal(status,503);
+  assert.deepEqual(headers,{'content-type':'application/problem+json','cache-control':'no-store','content-length':Buffer.byteLength(text)});
+  assert.deepEqual(JSON.parse(text),{type:notAttempted,status:503,title:'Owner work not attempted',
+    detail:'This attempt did not submit or change work. If an earlier attempt might have run, reconcile its original request before retrying.',
+    request_certainty:'declined'});
+  assert.doesNotMatch(text,/synthetic|request_id|retry_after_seconds|owner_token/);
+});
+
+test('503 after a possible mutation remains unconfirmed; unrecognized states get only the conservative default',()=>{
+  const messages=[];
+  const res={writeHead:(...args)=>messages.push(args),end:data=>messages.push(data)};
+  bindOwnerProblemResponse(res);
+  assert.equal(tryWriteOwnerProblem(res,503,{...timeout,request_certainty:'unconfirmed'}),true);
+  assert.equal(messages[0][0],503);
+  assert.deepEqual(JSON.parse(messages[1]),{type:unavailable,status:503,title:'Owner store unavailable',
+    detail:'The operation did not return a receipt. Reconcile the original request before retrying.',request_certainty:'unconfirmed'});
+  for(const raw of [{},timeout,{...timeout,request_certainty:'unknown'},
+    {...timeout,request_certainty:'DECLINED'},{...timeout,request_certainty:'not_sent'},
+    {...timeout,code:'unknown_timeout',request_certainty:'declined'},
+    {...timeout,code:'owner_access_unavailable',request_certainty:'declined'},
+    {error:'synthetic says declined',request_certainty:'declined'}]){
+    const problem=ownerProblem(503,raw);
+    assert.equal(problem.type,raw.code==='owner_access_unavailable'?'urn:dalan:owner-problem:owner-not-found':unavailable);
+    assert.equal(Object.hasOwn(problem,'request_certainty'),false);
+    assert.doesNotMatch(JSON.stringify(problem),/synthetic/);
+  }
+  assert.equal(ownerProblem(400,{...timeout,request_certainty:'declined'}).request_certainty,undefined);
+  assert.equal(ownerProblem(500,{...timeout,request_certainty:'declined'}).type,unavailable);
+  assert.equal(ownerProblem(503,{code:'bridge_quiescing',request_certainty:'declined'}).type,'urn:dalan:owner-problem:bridge-quiescing');
+});
+
+test('OpenAPI declares the fixed no-attempt type and a closed non-identifying certainty extension',()=>{
+  const def=api.components.schemas.Problem;
+  assert(def.properties.type.enum.includes(notAttempted));
+  assert.deepEqual(def.properties.request_certainty.enum,['declined','unconfirmed']);
+  assert.equal(def.additionalProperties,false);
+});

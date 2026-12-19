@@ -21,6 +21,7 @@ export const isOwnerProblemResponse=(res,status)=>versioned.has(res)&&status>=40
 const descriptions={
   'owner-not-found':{status:404,title:'Owner resource not found',detail:'The named resource is unavailable under the supplied owner capability.'},
   'unsupported-method':{status:405,title:'HTTP method not allowed',detail:'Use the documented method for this versioned owner operation.'},
+  'owner-work-not-attempted':{status:503,title:'Owner work not attempted',detail:'This attempt did not submit or change work. If an earlier attempt might have run, reconcile its original request before retrying.'},
   'owner-store-unavailable':{status:503,title:'Owner store unavailable',detail:'The operation did not return a receipt. Reconcile the original request before retrying.'},
   'bridge-quiescing':{status:503,title:'Bridge paused for restart',detail:'Retry after the bridge reopens.'},
   'invalid-owner-request':{status:400,title:'Owner request rejected',detail:'Check the documented inputs. If the operation was previously attempted, recover its original receipt before retrying.'},
@@ -29,13 +30,20 @@ const descriptions={
 };
 export function ownerProblem(status,raw={}){
   const hidden=['owner_access_unavailable','unknown_request','owner_unattributable'].includes(raw.code)||typeof raw.error==='string'&&/^(?:invalid owner capability|assignment not found|artifact not found|message not found|not found)$/i.test(raw.error);
+  // Only the trusted metadata-timeout branch currently distinguishes definite
+  // no-effect from uncertainty for the same 503. Never infer it from other
+  // failures, status alone, caller text, or a missing/malformed certainty.
+  const metadataTimeout=status===503&&raw.code==='t3_metadata_timeout';
+  const noEffect=metadataTimeout&&raw.request_certainty==='declined';
   const key=raw.code==='bridge_quiescing'?'bridge-quiescing':hidden||status===404?'owner-not-found':status===405?'unsupported-method':
-    status>=500?'owner-store-unavailable':status===409&&raw.code==='withdrawal_key_conflict'?'withdrawal-key-conflict':status===409&&raw.verdict==='defer'&&raw.request_certainty==='declined'?'admission-deferred':'invalid-owner-request';
-  // Fixed strings only: do not expose submitted text, keys, URL/query, or
-  // enough refusal detail to distinguish wrong-owner from unknown. The sole
-  // extension is the existing, bounded estimate for a definite no-store defer.
+    noEffect?'owner-work-not-attempted':status>=500?'owner-store-unavailable':status===409&&raw.code==='withdrawal_key_conflict'?'withdrawal-key-conflict':
+    status===409&&raw.verdict==='defer'&&raw.request_certainty==='declined'?'admission-deferred':'invalid-owner-request';
+  // Extensions are fixed enum strings and the existing bounded defer hint.
+  // Never echo body text, identifiers, URL/query, or undisclosed refusal detail.
   const retry=key==='admission-deferred'?raw.retry_after_seconds:null;
   return {type:'urn:dalan:owner-problem:'+key,...descriptions[key],
+    ...(key==='owner-work-not-attempted'?{request_certainty:'declined'}:{}),
+    ...(key==='owner-store-unavailable'&&metadataTimeout&&raw.request_certainty==='unconfirmed'?{request_certainty:'unconfirmed'}:{}),
     ...(Number.isSafeInteger(retry)&&retry>=60&&retry<=3600?{retry_after_seconds:retry}:{})};
 }
 export function tryWriteOwnerProblem(res,status,value){

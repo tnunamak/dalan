@@ -118,6 +118,67 @@ test('SDK HTTP disconnect cannot publish a later result frame',async()=>{
   assert.equal(publish,0);
 });
 
+test('legacy SDK disconnect releases a pending exchange and a fresh connection reads the same receipt',{timeout:2500},async t=>{
+  const legacyHeaders={'mcp-protocol-version':'2025-11-25'};
+  const started=Promise.withResolvers(), sendReply=Promise.withResolvers(), ac=new AbortController();
+  const store=new Store(':memory:');
+  t.after(()=>store.db.close());
+  let issued=0,frames=0,receipt;
+  const statement='fixture-completed-work', owner='fixture-owner';
+  store.submit({schema_version:1,request_id:statement,brief:'A read-only fixture',inputs:[],
+    expected_output:'One result',execution_scope:'read-only'},{mode:'none'},null,owner);
+  const grant=store.claim(statement,'fixture worker');
+  const pending=sdkHttpExchange({rpc:rpc(7,'tools/call',{name:'finish'}),headers:legacyHeaders,signal:ac.signal,
+    dispatch:message=>{
+      // An irreversible fake result has already committed independently of its lost response.
+      const done=store.finish(statement,grant.claim_id,'completed','fixture complete','original answer');
+      receipt={receipt_id:done.receipt_id,status:'finished'};
+      issued++;started.resolve();
+      return sendReply.promise.then(()=>({jsonrpc:'2.0',id:message.id,result:receipt}));
+    },onFrame:()=>frames++});
+  const completion=pending.then(exchange=>({exchange}),error=>({error}));
+  t.after(()=>sendReply.resolve());
+  await started.promise;
+  ac.abort();
+  let timer;
+  const old=await Promise.race([completion,new Promise(r=>{timer=setTimeout(()=>r('HANG'),300);})]);
+  clearTimeout(timer);
+  assert.notEqual(old,'HANG','the RPC exchange must terminate without waiting for app work that ignores the signal');
+  assert.equal(old.error?.name,'AbortError');
+  assert.equal(cancelHttpRequest({requestId:7,headers:legacyHeaders}),0,'the disconnect removed the old request registration');
+
+  const recovered=await sdkHttpExchange({rpc:rpc(7,'tools/call',{name:'get'}),headers:legacyHeaders,
+    dispatch:async message=>{
+      store.owner(statement,owner);
+      const row=store.get(statement);
+      return {jsonrpc:'2.0',id:message.id,result:{receipt_id:row.report.receipt_id,status:row.status}};
+    }});
+  try { assert.deepEqual((await recovered.response.json()).result,receipt); }
+  finally { await recovered.close(); }
+  sendReply.resolve();
+  await new Promise(r=>setImmediate(r));
+  assert.equal(issued,1);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(statement).n,1);
+  assert.equal(frames,0,'the disconnected exchange cannot emit its late frame or touch the fresh exchange');
+});
+
+test('an already-disconnected HTTP fixture cannot enter the SDK dispatcher',{timeout:1000},async()=>{
+  const ac=new AbortController();
+  ac.abort();
+  let turns=0;
+  const result=rpc(99,'ping');
+  const pending=sdkHttpExchange({rpc:result,signal:ac.signal,dispatch:async()=>{
+    turns++;return {jsonrpc:'2.0',id:99,result:{}};
+  }});
+  let timer;
+  const observed=await Promise.race([pending.then(()=>null,error=>error),
+    new Promise(r=>{timer=setTimeout(()=>r('HANG'),300);})]);
+  clearTimeout(timer);
+  assert.equal(turns,0,'no app dispatch is authorized after disconnect');
+  assert.notEqual(observed,'HANG');
+  assert.equal(observed?.name,'AbortError');
+});
+
 // A dispatch that waits until its request signal aborts (a stand-in for a long poll), or for `ms`.
 const parked=(ms,calls)=>(m,signal)=>new Promise(resolve=>{
   calls?.push({id:m.id,signal});
