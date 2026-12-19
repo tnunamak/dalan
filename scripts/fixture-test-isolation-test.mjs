@@ -14,6 +14,7 @@ const gitKeys=['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY'
 const cleanEnv=() => {
   const env={...process.env};
   for(const key of [...gitKeys,'NODE_OPTIONS','DALAN_HOST_CHECK_UNIT_SUFFIX','NODE_ENV']) delete env[key];
+  for(const key of Object.keys(env)) if(/^GIT_CONFIG_(COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)$/.test(key)) delete env[key];
   return env;
 };
 function run(bin,args,opts) {
@@ -33,12 +34,16 @@ test('fixture preload uses the working directory Git and a disposable identity a
     const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim();
     const actual=git('rev-parse','--absolute-git-dir');
     git('config','--global','user.name','Disposable Global');
-    console.log(JSON.stringify({actual,name:git('config','--global','user.name'),author:git('var','GIT_AUTHOR_IDENT'),env:Object.keys(process.env)}));
-  `],{cwd:real,env:{...env,GIT_DIR:join(other,'.git')}}));
+    const get=key=>{try{return git('config','--get',key);}catch{return null;}};
+    console.log(JSON.stringify({actual,name:git('config','--global','user.name'),author:git('var','GIT_AUTHOR_IDENT'),leak:get('fixture.leak'),param:get('fixture.param'),env:Object.keys(process.env)}));
+  `],{cwd:real,env:{...env,GIT_DIR:join(other,'.git'),GIT_CONFIG_COUNT:'1',GIT_CONFIG_KEY_0:'fixture.leak',GIT_CONFIG_VALUE_0:'caller',GIT_CONFIG_PARAMETERS:"'fixture.param=caller'"}}));
   assert.equal(got.actual,realpathSync(join(real,'.git')));
   assert.equal(got.name,'Disposable Global');
   assert.match(got.author,/^Dalan Fixture <dalan-fixture@example\.invalid>/);
   assert.ok(!gitKeys.some(key=>got.env.includes(key)));
+  assert.equal(got.leak,null,'caller GIT_CONFIG_COUNT/KEY_0/VALUE_0 must not leak into fixture git');
+  assert.equal(got.param,null,'caller GIT_CONFIG_PARAMETERS must not leak into fixture git');
+  assert.ok(!got.env.some(key=>/^GIT_CONFIG_(COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)$/.test(key)));
   assert.equal(readFileSync(global,'utf8'),'# caller config remains untouched\n');
 });
 test('two fresh fixture processes export distinct unit names, while a supplied suite suffix wins',()=>{
