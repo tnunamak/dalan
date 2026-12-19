@@ -107,22 +107,26 @@ export async function runAcceptance() {
     await h.start();
     await h.wakeOn({caps:{chain:2,binding24h:4,owner24h:4}});
     const socket=adminSocketPath(defaultPath(h.home,'.local/share/dot-bridge'));
-    // Fixed public fixture destination from the disposable bridge harness,
-    // never a name, thread, secret, port or path taken from the caller's home.
-    const mockDelivery='t3:00000000-0000-4000-8000-000000000001';
+    // The disposable bridge harness delivers to its one fixed public fake T3 recipient (never a name, thread, secret, port or path
+    // taken from the caller's home).
     const createRequester=options=>fixtureRequester(socket,randomBytes(32).toString('hex'),options);
-    const wakeCount=async id=>(await h.sends()).filter(s=>s.includes('Request '+id+':')).length;
+    const wakeCount=async id=>(await h.sends()).filter(s=>s.includes('Result ready for request '+id+'.')).length;
     const wakeDelivered=id=>h.inspect(s=>s.get(id).delivery.some(row=>row.kind==='t3'&&row.state==='delivered'));
     const events=(id,type)=>h.inspect(s=>s.db.prepare('SELECT count(*) n FROM lifecycle_events WHERE request_id=? AND type=?').get(id,type).n);
     let primaryId=null;
     const outcome=await runVariants([
       ['Tested patch and mock wake',async mark=>{
-        const ids=requestIds(), request=createRequester({delivery:mockDelivery}), start=performance.now();
+        // A continuing work offer carries the owner's private prose only to a quiet route (none, or a recorded session whose wake is
+        // switched on); a T3 recipient is a wake route, so the server refuses dalan_work_offer to it. This journey therefore submits
+        // through the bridge's own admission route, as the other T3 fake-recipient fixtures do. The offer, recovery, retry and
+        // withdrawal routes of the work tools stay covered by the two journeys below, which use no wake destination.
+        const ids=requestIds(), owner=randomBytes(32).toString('hex'), start=performance.now();
+        const fixture={id:ids.request_id,owner,assignment:offerArgs(ids).assignment};
         primaryId=ids.request_id;
         const trace={requestId:ids.request_id};
         const step=fields=>{Object.assign(trace,fields);mark(fields);};
         mark({requestId:ids.request_id});
-        const placed=await ok(request,'dalan_work_offer',offerArgs(ids));
+        const placed=await h.submit(fixture);
         assert.equal(placed.request_id,ids.request_id);
         step({submittedAt:now()});
         const claim=await h.tool('claim',{request_id:ids.request_id,claimant:'fixture-worker'});
@@ -139,7 +143,7 @@ export async function runAcceptance() {
         step({receipt:finish.receipt_id,finishedAt:now()});
         await h.waitFor(async()=>await wakeCount(ids.request_id)>0&&wakeDelivered(ids.request_id),'recorded synthetic wake and settled delivery',15_000);
         step({wakeAt:now(),wakeCount:await wakeCount(ids.request_id)});
-        const view=await ok(request,'dalan_work_recover',ids);
+        const view=await h.ownerGet(fixture);
         checkJourney(trace,view,result);
       }],
       ['Dropped submit reply',async mark=>{
@@ -190,7 +194,7 @@ export async function runAcceptance() {
     ]);
     if(outcome.ok) {
       const sends=await h.sends();
-      if(sends.length!==1||!sends[0].includes('Request '+primaryId+':')) {
+      if(sends.length!==1||!sends[0].includes('Result ready for request '+primaryId+'.')) {
         outcome.ok=false;
         outcome.rows.push({name:'Mock wake isolation',state:'FAIL',error:'expected only one recorded mock wake, for the finished patch'});
       }
