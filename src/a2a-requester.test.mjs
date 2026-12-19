@@ -443,3 +443,31 @@ test('persisted task resumes across the recovery hold; a typed recovery response
     assert.equal(db.prepare('SELECT submitted FROM inbound_a2a_tasks').get().submitted,1);
   } finally { db.close(); }
 });
+
+for(const certainty of [undefined,'unconfirmed']) test(`recovery-coded admission reply with ${certainty??'missing'} certainty reconciles the exact accepted task`,async()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    let posts=0,reads=0,stored=null;
+    const input=send('uncertain-recovery-op','Keep the original accepted task');
+    const requester=createA2aRequester({db,endpoint,worker:'fixture',credential:id=>'synthetic-'+id,authorize:principal=>principal===a,
+      admin:async(route,{payload})=>{
+        if(route==='/submit'){
+          posts++;
+          stored={request_id:payload.assignment.request_id,subagent_id:payload.subagent_id,status:'queued'};
+          throw Object.assign(Error('fixture uncertain response'),{kind:'http',http_status:503,code:'recovery_point_unverified',
+            ...(certainty===undefined?{}:{request_certainty:certainty})});
+        }
+        assert.equal(route,'/get?id='+encodeURIComponent(stored.request_id)+'&peek=1');
+        reads++;
+        return stored;
+      }});
+    const first=await requester.dispatch(input,a);
+    assert.equal(first.error,undefined);
+    assert.equal(first.result.id,stored.request_id);
+    assert.equal(reads>=1,true);
+    assert.equal(db.prepare('SELECT submitted FROM inbound_a2a_tasks WHERE task_id=?').get(stored.request_id).submitted,1);
+    const again=await requester.dispatch(input,a);
+    assert.equal(again.result.id,first.result.id);
+    assert.equal(posts,1,'reconciled task must never make another submission');
+  } finally {db.close();}
+});
