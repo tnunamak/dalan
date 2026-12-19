@@ -89,8 +89,8 @@ import {workArtifactProjection,bindWorkArtifact,ONWARD_PROJECTION_UNQUALIFIED,NA
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
-import { currentConfirmation, repoConfirmed, requireConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
+import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
@@ -4107,7 +4107,9 @@ const adminServer=http.createServer(async(req,res)=>{
       const role=scopeConfirmationActor({operatorAuthenticated:true,headers:req.headers,requestId,secret});
       if(role!=='owner') throw Object.assign(new Error('Held scope is available from the authenticated home owner CLI.'),{code:'human_confirmation_required'});
       res.setHeader('Cache-Control','no-store');
-      if(req.method==='GET') return json(res,200,{confirmation:currentConfirmation(store.db,requestId,store.nowMs())});
+      if(req.method==='GET') return json(res,200,{confirmation:url.searchParams.get('review')==='1'
+        ? reviewConfirmation(store.db,{requestId,nowMs:store.nowMs(),operatorAuthenticated:true,headers:req.headers,secret})
+        : currentConfirmation(store.db,requestId,store.nowMs())});
       return json(res,200,{confirmation:store.transaction(()=>settleConfirmation(store.db,{requestId,revision:str(body.revision,'revision',128),decision:body.decision,
         nowMs:store.nowMs(),stamp:store.stamp,evidence:{role,secret,proof:req.headers['x-dalan-scope-confirmation']}}))});
     }

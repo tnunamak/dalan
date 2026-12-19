@@ -191,6 +191,13 @@ try {
   const viaCli=repoJob('req_scope_cli','acme/other','CANARY confirm from the command line.'),cliHold=await submit(viaCli);
   const shown=cli('approve',viaCli.request_id);assert.equal(shown.status,0,shown.stderr);
   assert.equal(JSON.parse(shown.stdout).confirmation.revision,cliHold.body.confirmation.revision);
+  assert.equal(JSON.parse(shown.stdout).confirmation.snapshot.task,undefined,'metadata output must not carry owner review prose');
+  assert.equal(cliHold.body.confirmation.snapshot.task,undefined,'submit refusal must not carry owner review prose');
+  const reviewUrl='/confirmation?review=1&id='+viaCli.request_id;
+  assert.equal((await admin(reviewUrl,undefined,operator(),'GET')).status,403);
+  const privateReview=await admin(reviewUrl,undefined,ownerHeaders(viaCli.request_id),'GET');
+  assert.equal(privateReview.status,200);
+  assert.match(privateReview.body.confirmation.snapshot.task.brief,/CANARY confirm from the command line/);
   const wrongRev=cli('approve',viaCli.request_id,'--revision','sha256:'+'0'.repeat(64));
   assert.notEqual(wrongRev.status,0,'a wrong revision is refused');assert.match(wrongRev.stderr+wrongRev.stdout,/confirmation_stale/,'a revision the bridge does not hold is refused before any prompt');
   // v3 W6.2 fallback: the confirmation is recorded only by a person at a terminal. A pipe (no terminal) is refused with the typed
@@ -203,7 +210,7 @@ try {
   markTestHuman(home);const done=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision);fs.rmSync(path.join(home,TEST_HUMAN_FLAG),{force:true});
   assert.equal(done.status,0,done.stderr);assert.equal(JSON.parse(done.stdout).confirmation.state,'confirmed');
   // The person saw every fact the revision binds, not only the revision and worker.
-  for(const fact of ['repos','acme/other','scope','deliver','disclosure','valid_until','task']) assert.ok(done.stderr.includes(fact),'the held-job preview does not show '+fact);
+  for(const fact of ['repos','acme/other','scope','deliver','disclosure','valid_until','task','CANARY confirm from the command line','cost ceiling','retention']) assert.ok(done.stderr.includes(fact),'the held-job preview does not show '+fact);
   assert.equal((await submit(viaCli)).status,200);assert.equal(count('assignments',viaCli.request_id),1);
 
   // Decline settles with no job, and the same job is not offered again.

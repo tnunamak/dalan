@@ -44,7 +44,7 @@ import { RESOURCE_LIMITS_UNAVAILABLE } from '../src/host-execution-policy.mjs';
 import { summarizeRejections, formatRejections } from '../src/rejections.mjs';
 import { VERDICT_EXIT, formatVerdict } from '../src/work-order.mjs';
 import { connectCommand } from '../src/connect-cli.mjs';
-import { scopeConfirmationProof } from '../src/scope-confirmation.mjs';
+import { renderScopeConfirmation, scopeConfirmationProof } from '../src/scope-confirmation.mjs';
 import { requireHuman } from '../src/human-confirmation.mjs';
 import { runAuthCheck } from '../src/auth-check.mjs';
 import { initAsFiles, rotateKeys } from '../src/as-files.mjs';
@@ -841,17 +841,10 @@ async function main() {
       if(revision!==null) {
         // The owner sees the exact held preview and types back its digest; a model's pipe has no terminal and is refused.
         // The digest typed is the bridge's held revision, shown with every fact it binds; a revision the bridge does not hold is refused before any prompt.
-        const held=(await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers))?.confirmation;
+        const held=(await request('/confirmation?review=1&id='+encodeURIComponent(id),'GET',null,headers))?.confirmation;
         if(!held||held.state!=='pending'||held.expired) throw new Error(`No pending confirmation is held for job ${id}${held?` (it is ${held.expired?'expired':held.state})`:''}. Nothing was confirmed.`);
         if(held.revision!==revision) throw Object.assign(new Error(`${adviceRefusal('confirmation_stale',`The held job is now at revision ${held.revision}, not ${revision}.`)} Nothing was confirmed. Run dalan approve ${id} to see it.`),{code:'confirmation_stale'});
-        const s=held.snapshot??{}, line=(k,v)=>`${k.padEnd(12)}${v}`;
-        await requireHuman({digest:held.revision,what:`${decision} held job ${id}`,preview:[`Held job ${id}`,line('revision',held.revision),line('worker',s.worker??'unknown'),
-          line('exceeds',(s.exceeds??[]).join(', ')||'the standing scope'),line('repos',(s.scopes?.repositories??[]).join(' ')||'(none)'),
-          line('paths',JSON.stringify(s.scopes?.paths??null)),line('outputs',JSON.stringify(s.scopes?.output_paths??null)),
-          line('scope',`${s.scopes?.execution_scope??'?'}, execution ${s.scopes?.execution??'?'}`),line('deliver',JSON.stringify(s.recipients?.deliver??null)),
-          line('disclosure',s.disclosure?s.disclosure.revision:'none'),line('valid_until',s.valid_until??'none'),line('task',`${s.task_digest??'?'} (digest of the brief, inputs and expected output)`),
-          line('relationship',s.relationship??'none'),line('options',s.admission??'none'),
-          line('expires',held.expires_at)].join('\n')});
+        await requireHuman({digest:held.revision,what:`${decision} held job ${id}`,preview:renderScopeConfirmation(held,{decision})});
         headers['x-dalan-scope-confirmation']=scopeConfirmationProof(ownerSecret,held,decision);
       }
       result=revision===null?await request('/confirmation?id='+encodeURIComponent(id),'GET',null,headers)
