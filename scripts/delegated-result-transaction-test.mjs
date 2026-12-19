@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { projectLegacyResult } from '../src/delegated-result-fields.mjs';
 import { Store } from '../src/store.mjs';
+import { requirePublicationTarget } from '../src/delegated-frozen-requirements.mjs';
+import { fixturePublicationLedger } from './lib/w4-publication-fixture.mjs';
 import { Workspace } from '../src/workspace.mjs';
 import { readFrozenRequirements, readFrozenPlanUnavailable, isCheckStillPermitted } from '../src/delegated-frozen-requirements.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
@@ -372,20 +374,28 @@ test('ReadOnlyResultSaysNoChangeToCheck: a job with no change never blames a mis
   assert.deepEqual([verification.state,verification.reason,verification.plan,verification.checks],['not_run','no_change_to_check',null,[]]);
 });
 
+// A branch job is not admitted by this build (no qualified route; r091 publication source). The landing ledger under test handles
+// results that exist anyway, so this fixture Store admits the job with its target but never overrides the production write fence.
+class HistoricalIntakeStore extends Store {
+  requirePublicationAdmission(payload) {
+    requirePublicationTarget(payload,{ownerPrBase:this.ownerPrBaseAtAdmission(payload)});
+  }
+}
+
 function landingFixture(t,{approval=true,publication='branch',observation='confirmed',qualification=true,canonical=false}={}) {
   const dir=mkdtempSync(join(tmpdir(),'dalan-landing-ledger-'));
   const file=join(dir,'result.sqlite'), id='result-with-landing', repo='fixture/repo', base='a'.repeat(40), tree='c'.repeat(64), head='d'.repeat(40);
   let now=Date.parse('2026-12-18T06:00:00Z'), reads=0, current=observation, confirmed=null;
   const deadline=now+(canonical?900_000:30_000);
   let op, observationAt;
-  const open=()=>new Store(file,{now:()=>now,...(qualification?{readDelegatedLandingProof:exact=>{
+  const open=()=>fixturePublicationLedger(new HistoricalIntakeStore(file,{now:()=>now,...(qualification?{readDelegatedLandingProof:exact=>{
     reads++;
     confirmed??={...exact,operation_id:id+'~1',branch_ref:op?.branch_ref??('refs/heads/dalan/v1/'+head),head_sha:head,
       verification_receipt_id:'verify-exact',w4_receipt_id:'qualified-w4',deadline_ms:deadline,authority_until_ms:deadline+10_000};
     return current===null?null:{...confirmed,qualification:'exact_w3_w4',observed_ms:observationAt??now,
       observation:current==='wrong'||current==='wrong-patch'?'confirmed':current,
       ...(current==='wrong'?{operation_id:id+'~2'}:current==='wrong-patch'?{patch_sha256:'9'.repeat(64)}:{})};
-  }}:{})});
+  }}:{})}),repo);
   let store=open();
   t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
   const p={schema_version:1,request_id:id,brief:'Fixture branch publication',execution_scope:'implementation',
