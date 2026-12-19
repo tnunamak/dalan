@@ -393,10 +393,13 @@ const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 
-// Reserve the unread continuation before selecting rows. Generic byte
+// Reserve a working continuation before selecting rows. Generic byte
 // truncation can hide it and turn the entire result into unstructured text.
+// A windowed inbox continues to the all-time inbox; an oversized all-time
+// inbox has no window continuation, so it names the exact shell command
+// that reads every item outside the MCP frame limit. Neither marks read.
 function inboxResult(value) {
-  if (!Array.isArray(value?.items) || value.older_unread_continuation?.checked !== false ||
+  if (!Array.isArray(value?.items) ||
       Buffer.byteLength(encodeRequesterResult(value)) <= RESULT_CAP_BYTES) return asResult({value});
   const rows = value.items;
   const header = {
@@ -404,7 +407,10 @@ function inboxResult(value) {
     ...(Number.isSafeInteger(value.total) && value.total >= 0 ? {total:value.total} : {}),
     inbox_truncated:true,
     omitted_items:rows.length,
-    older_unread_continuation:OLDER_UNREAD_CONTINUATION,
+    ...(value.older_unread_continuation?.checked === false
+      ? {older_unread_continuation:OLDER_UNREAD_CONTINUATION}
+      : {inbox_continuation:{next:'dalan inbox --all --since all --json',
+          note:'The full all-time inbox exceeds the MCP frame limit; run the next command to read every item. Nothing was marked read.'}}),
     ...(value.partial_read || value.inbox_recent_more || value.inbox_more || value.inbox_stream_error
       ? {inbox_read_incomplete:true} : {}),
   };

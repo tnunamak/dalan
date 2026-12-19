@@ -92,7 +92,7 @@ test('incorrect digest, missing hash agreement or wrong byte size returns no byt
   }
 });
 
-test('a capped windowed inbox keeps the older unread continuation and marks nothing read',async()=>{
+test('a capped inbox keeps a working continuation and marks nothing read',async()=>{
   const original=childProcess.spawn, calls=[];
   const row=i=>({request_id:'fixture-'+i,group:'finished_unread',summary:'音'.repeat(140)});
   const rows=Array.from({length:180},(_,i)=>row(i));
@@ -135,9 +135,24 @@ test('a capped windowed inbox keeps the older unread continuation and marks noth
     assert.deepEqual((await callTool('dalan_inbox',{since:'7d'})).structuredContent,payload);
     payload={scope:'all',total:1,items:[row(1)]};
     assert.deepEqual((await callTool('dalan_inbox',{since:'all'})).structuredContent,payload);
+    payload={scope:'all',total:rows.length,items:rows};
+    assert.ok(Buffer.byteLength(JSON.stringify(payload))>RESULT_CAP_BYTES);
+    const allTime=await callTool('dalan_inbox',{since:'all'}), allValue=allTime.structuredContent;
+    assert.equal(allValue.scope,'all');
+    assert.equal(allValue.total,rows.length);
+    assert.equal(allValue.inbox_truncated,true);
+    assert.ok(allValue.items.length>0&&allValue.items.length<rows.length);
+    assert.equal(allValue.omitted_items,rows.length-allValue.items.length);
+    assert.deepEqual(allValue.items.map(x=>x.request_id),rows.slice(0,allValue.items.length).map(x=>x.request_id));
+    assert.equal(allValue.inbox_continuation.next,'dalan inbox --all --since all --json');
+    assert.match(allValue.inbox_continuation.note,/Nothing was marked read/);
+    assert.equal(Object.hasOwn(allValue,'older_unread_continuation'),false);
+    assert.ok(Buffer.byteLength(allTime.content[0].text)<=RESULT_CAP_BYTES);
+    assert.deepEqual(JSON.parse(allTime.content[0].text),allValue);
     assert.deepEqual(calls,[
       ['inbox','--all','--since','7d','--json'],['inbox','--all','--since','7d','--json'],
       ['inbox','--all','--since','7d','--json'],['inbox','--all','--since','all','--json'],
+      ['inbox','--all','--since','all','--json'],
     ]);
   } finally {childProcess.spawn=original;syncBuiltinESMExports();}
 });
