@@ -91,7 +91,7 @@ import { currentConfirmation, repoConfirmed, requireConfirmation, scopeConfirmat
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
-import { AckLedger } from './ack-ledger.mjs';
+import { AckLedger, observeDeliveryAcceptance } from './ack-ledger.mjs';
 import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
@@ -3142,7 +3142,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       // Identity the updater compares across a switch: the schema this server opened, its signing key, and its workspace gate.
       const schema_version=store.db.prepare('PRAGMA user_version').get().user_version;
-      return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1,restart_drain:true,schema_version,issuer_generation:issuerGeneration(configDir),enable_workspace:workspaceEnabled});
+      return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1,restart_drain:true,schema_version,issuer_generation:issuerGeneration(configDir),enable_workspace:workspaceEnabled,enable_t3:t3ToolsEnabled});
     }
     if(req.method==='GET'&&url.pathname==='/doctor/snapshot') {
       adminOperator(req);
@@ -4486,7 +4486,7 @@ async function reconcileTick() {
         if(sub&&store.subscriptionActive(sub)&&store.mayAct(sub.worker,item.request_id??item.message_id)) {
           const binding=webhookAckBinding(sub,callbackEnvironment());
           const key=ackLedger.key(item.id,item.body,binding);
-          if(ackLedger.has(key)) outcome={state:'confirmed',reason:'recovered from durable webhook acceptance acknowledgment'};
+          if(observeDeliveryAcceptance(ackLedger,key,{reconciling:true})==='accepted') outcome={state:'confirmed',reason:'recovered from durable webhook acceptance acknowledgment'};
           else outcome={state:'ambiguous',reason:'no durable webhook acceptance acknowledgment'};
         } else outcome={state:'ambiguous',reason:'target webhook subscription is no longer active or authorized'};
       } else {
@@ -4554,7 +4554,7 @@ async function drain() {
             const binding=webhookAckBinding(sub,callbackEnvironment());
             const ack=ackLedger.key(item.id,item.body,binding);
             // An earlier ACK is not a new callback and must not clear callback failures.
-            if(ackLedger.has(ack)) { ackDurablyRecorded=true; state='delivered'; reason='recovered from durable webhook acceptance acknowledgment'; }
+            if(observeDeliveryAcceptance(ackLedger,ack)==='accepted') { ackDurablyRecorded=true; state='delivered'; reason='recovered from durable webhook acceptance acknowledgment'; }
             else {
               const sentAt=Date.now(),sentMono=performance.now();
               let response;

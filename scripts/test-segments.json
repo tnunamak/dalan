@@ -878,5 +878,6 @@
   "node --test scripts/service-owner-binding.test.mjs",
   "node --test scripts/service-recovery-custody.test.mjs",
   "node --test scripts/install-readiness-proof.test.mjs",
-  "node --test scripts/requester-work-contract.test.mjs"
+  "node --test scripts/requester-work-contract.test.mjs",
+  "node --test scripts/backup-compatibility.test.mjs"
 ]

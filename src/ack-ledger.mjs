@@ -81,3 +81,9 @@ export class AckLedger {
   }
   close() { this.db.close(); }
 }
+
+// Positive acceptance is final for the exact event and destination. An uncertain
+// notice with no ACK stays held for reconciliation; it is never a new send.
+export function observeDeliveryAcceptance(ledger,key,{reconciling=false}={}) {
+  return ledger.has(key)?'accepted':reconciling?'hold':'send';
+}
