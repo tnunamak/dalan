@@ -1,4 +1,4 @@
-import { recoveryConfigGeneration } from './service-recovery-custody.mjs';
+import { RECOVERY_CONFIG_MANIFEST_VERSION, recoveryConfigGeneration } from './service-recovery-custody.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -87,7 +87,7 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     const check = new DatabaseSync(scratch, { readOnly: true });
     try { const result = check.prepare('PRAGMA integrity_check').get().integrity_check; if (result !== 'ok') throw new Error(`the copy failed integrity_check (${result})`); } finally { check.close(); }
     if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw new Error('owner configuration changed during the snapshot');
-    sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), backup_scope: 'database_only', config_generation, schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
+    sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), backup_scope: 'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
     writeWitness(witnessRoot ?? defaultWitnessRoot(filename, { adopt: true }), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
   } catch (error) {
     if (error.code!=='EEXIST') try { fs.unlinkSync(dest); } catch { /* nothing was created */ }

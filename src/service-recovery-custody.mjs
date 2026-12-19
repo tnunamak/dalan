@@ -30,35 +30,46 @@ export function requireUpgradeCustody(dbFile,rehearsal) {
   finally { db?.close(); }
 }
 
-const CONFIG_FACTS=['as.json','as-jwks.json','as-cookie-keys.json','as-storage.key','as.sqlite','as.sqlite-wal',
-  'env','oauth.env','acp-secret','operator.key','service-install.json','workers.json','workers-audit-checkpoint.sqlite','workers-audit-checkpoint.sqlite-wal',
-  'workers-audit.jsonl','workers-repos.json','limits.json','publisher.json','materialize.json','steward.json'];
-// Bind exact bytes/modes and absence without storing configuration or a guessable public digest.
+export const RECOVERY_CONFIG_MANIFEST_VERSION = 2;
+const sameStat=(a,b)=>a?.dev===b?.dev&&a?.ino===b?.ino&&a?.ctimeNs===b?.ctimeNs
+  &&a?.mtimeNs===b?.mtimeNs&&a?.mode===b?.mode&&a?.uid===b?.uid&&a?.size===b?.size;
+
+// Version 2 covers every regular file in the managed flat config directory, not
+// a list that can silently omit newly added policy. Unsupported layouts yield
+// no proof, so their database-only backups can still be inspected as archives.
 export function recoveryConfigGeneration(config, key) {
   if(!config)return null;
-  const hash=createHmac('sha256',key).update('dalan-recovery-config-v1\0');
   const unreadable=()=>refuse('restore_config_unverified','The exact owner configuration generation could not be verified. Use a verified backup or open the copy as an isolated archive.');
-  const root=fs.lstatSync(config,{throwIfNoEntry:false});
-  if(!root)return null; // database-only copy, no authority claim
-  if(!root.isDirectory())throw unreadable();
-  const buf=Buffer.alloc(65536);
-  for(const name of CONFIG_FACTS) {
-    const file=path.join(config,name);
-    hash.update(name+'\0');
-    let fd;
-    try { fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK|fs.constants.O_NOFOLLOW); }
-    catch(error) { if(error.code!=='ENOENT')throw unreadable(); hash.update('missing\0'); continue; }
-    try {
-      const before=fs.fstatSync(fd,{bigint:true});
-      if(!before.isFile()||before.uid!==BigInt(process.getuid()))throw unreadable();
-      hash.update(`${before.size}:${before.mode&0o777n}\0`);
-      let count=0n;
-      for(let n;(n=fs.readSync(fd,buf))>0;) { hash.update(buf.subarray(0,n)); count+=BigInt(n); }
-      const after=fs.fstatSync(fd,{bigint:true}), at=fs.lstatSync(file,{bigint:true});
-      if(count!==before.size||after.ctimeNs!==before.ctimeNs||after.mtimeNs!==before.mtimeNs||at.ino!==before.ino||at.dev!==before.dev)throw unreadable();
-    } finally { fs.closeSync(fd); }
-  }
-  return hash.digest('hex');
+  const owner=BigInt(process.getuid()), stat=p=>fs.lstatSync(p,{bigint:true,throwIfNoEntry:false});
+  const hash=createHmac('sha256',key).update('dalan-recovery-config-v'+RECOVERY_CONFIG_MANIFEST_VERSION+'\0');
+  try {
+    const root=stat(config);
+    if(!root)return null;
+    if(!root.isDirectory()||root.uid!==owner)throw unreadable();
+    hash.update(String(root.mode&0o777n)+'\0');
+    const entries=fs.readdirSync(config,{encoding:'buffer'}), seen=[];
+    const names=entries.map(entry=>entry.toString('utf8'));
+    if(entries.some((entry,i)=>!Buffer.from(names[i],'utf8').equals(entry)))return null;
+    names.sort();
+    const buf=Buffer.alloc(65536);
+    for(const name of names) {
+      const file=path.join(config,name), expected=stat(file);
+      if(!expected)throw unreadable();
+      if(!expected.isFile()||expected.uid!==owner)return null;
+      const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK|fs.constants.O_NOFOLLOW);
+      try {
+        const before=fs.fstatSync(fd,{bigint:true});
+        if(!sameStat(before,expected))throw unreadable();
+        hash.update(JSON.stringify([name,String(before.size),String(before.mode&0o777n)])+'\0');
+        let count=0n;
+        for(let n;(n=fs.readSync(fd,buf))>0;) { hash.update(buf.subarray(0,n)); count+=BigInt(n); }
+        if(count!==before.size||!sameStat(before,fs.fstatSync(fd,{bigint:true})))throw unreadable();
+        seen.push([file,before]);
+      } finally { fs.closeSync(fd); }
+    }
+    if(seen.some(([file,before])=>!sameStat(before,stat(file)))||!sameStat(root,stat(config)))throw unreadable();
+    return hash.digest('hex');
+  } catch { throw unreadable(); }
 }
 
 // The home can be moved aside only if it keeps the owner-local readback material. No

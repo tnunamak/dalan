@@ -81,3 +81,32 @@ test('managed uninstall checks recovery before contacting the manager or a route
   assert.equal(fs.existsSync(receipt),true);
   assert.equal(fs.existsSync(h.db),true);
 });
+
+test('restore preview refuses a checks-only change to the managed owner configuration',t=>{
+  const h=make(t),s=new Store(h.db);s.db.close();
+  const checks=path.join(h.config,'checks.json');
+  privateFile(checks,JSON.stringify({fixture:'original'}));
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(plan(h).witness.ok,true);
+  const original=fs.readFileSync(h.db);
+  privateFile(checks,JSON.stringify({fixture:'modified'}));
+  assert.equal(plan(h).witness.code,'restore_config_unverified');
+  assert.deepEqual(fs.readFileSync(h.db),original);
+  privateFile(checks,JSON.stringify({fixture:'original'}));
+  assert.equal(plan(h).witness.ok,true);
+});
+
+test('restore preview refuses unknown config additions and leaves unsupported layouts archive-only',t=>{
+  const h=make(t),s=new Store(h.db);s.db.close();
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(plan(h).witness.ok,true);
+  const future=path.join(h.config,'future-input.json');
+  privateFile(future,JSON.stringify({fixture:'future-input'}));
+  assert.equal(plan(h).witness.code,'restore_config_unverified','new policy input cannot be omitted from the manifest');
+  fs.unlinkSync(future);
+  fs.mkdirSync(path.join(h.config,'nested-input'));
+  assert.equal(plan(h).witness.code,'restore_config_unverified','an unsupported layout is not complete');
+  const incomplete=path.join(h.home,'incomplete.bak');
+  backupDatabase(h.db,{out:incomplete,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(plan({...h,copy:incomplete}).witness.code,'restore_config_unverified','database-only backup exists but is never qualified in-place');
+});
