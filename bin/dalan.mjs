@@ -9,8 +9,20 @@ import { fileURLToPath } from 'node:url';
 import { unsupportedRuntime } from '../src/runtime-check.mjs';
 import { followTarget, handOver } from '../src/follow-current.mjs';
 import { readDefaultHome } from '../src/default-home.mjs';
-import { contractDiscovery } from '../src/contract-versions.mjs';
+import { contractDiscovery, workContractVersionRefusal } from '../src/contract-versions.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
+// An explicit version fence is a leading global option, never part of a job brief or child tool payload.
+const versionFlag='--work-contract-version';
+if(process.argv[2]===versionFlag || process.argv[2]?.startsWith(versionFlag+'=')) {
+  const separate=process.argv[2]===versionFlag;
+  const raw=separate?process.argv[3]:process.argv[2].slice(versionFlag.length+1);
+  const refusal=workContractVersionRefusal(typeof raw==='string'&&/^[1-9]\d*$/.test(raw)?Number(raw):null);
+  if(refusal) {
+    process.stderr.write((process.argv.includes('--json')?JSON.stringify(refusal):`dalan: ${refusal.error} ${refusal.fix}`)+'\n');
+    process.exit(1);
+  }
+  process.argv.splice(2,separate?2:1);
+}
 // These local-only modes must not hand off to an installed program.
 const localReadiness = process.argv[2] === 'doctor' && process.argv.slice(3).includes('--readiness');
 const localUnitPreparation = process.argv[2] === 'service' && process.argv[3] === 'install'

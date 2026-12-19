@@ -874,5 +874,6 @@
   "node --test src/worker-stall-nudge.test.mjs",
   "node --test scripts/service-owner-binding.test.mjs",
   "node --test scripts/service-recovery-custody.test.mjs",
-  "node --test scripts/install-readiness-proof.test.mjs"
+  "node --test scripts/install-readiness-proof.test.mjs",
+  "node --test scripts/requester-work-contract.test.mjs"
 ]

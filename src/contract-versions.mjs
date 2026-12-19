@@ -7,12 +7,27 @@ export const DALAN_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json
 // The continuing work operations (offer, inspect/recover, answer, correct, follow-up, withdraw, fetch result, record use) share
 // one receipt contract and one version. A receipt carries it so a client can tell which contract produced it.
 export const WORK_CONTRACT_VERSION = 1;
+export const workContractDiscovery = () => ({work_contract_version:WORK_CONTRACT_VERSION});
+
+export function workContractVersionRefusal(sent) {
+  if(sent === undefined || sent === WORK_CONTRACT_VERSION) return null;
+  const echoed=Number.isSafeInteger(sent)?sent:null;
+  return {
+    code:'work_contract_version_unsupported',
+    error:`${echoed===null?'The Dalan work contract version must be a supported integer.':`Dalan work contract version ${echoed} is not supported.`} This requester uses version ${WORK_CONTRACT_VERSION}.`,
+    ...workContractDiscovery(),
+    sent_version:echoed,
+    request_certainty:'not_sent',
+    fix:`Use work contract version ${WORK_CONTRACT_VERSION}, or upgrade Dalan to the requested version before retrying.`,
+  };
+}
+
 export const ASSIGNMENT_VERSION_REFUSAL = 'assignment_version_unsupported';
 
 export const isSupportedAssignmentVersion = version => SUPPORTED_ASSIGNMENT_VERSIONS.includes(version);
 
 // What a client can read before it submits: dalan_status, GET /status, `dalan --version --json`.
-export const contractDiscovery = () => ({ supported_assignment_versions: [...SUPPORTED_ASSIGNMENT_VERSIONS], version: DALAN_VERSION });
+export const contractDiscovery = () => ({ supported_assignment_versions: [...SUPPORTED_ASSIGNMENT_VERSIONS], version: DALAN_VERSION, ...workContractDiscovery() });
 
 // The refusal body. `sent_version` is echoed only when it is a safe integer, so a hostile value never reaches a log or a reply.
 export function assignmentVersionRefusal(sent) {
