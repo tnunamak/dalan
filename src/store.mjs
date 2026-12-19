@@ -2755,8 +2755,7 @@ export class Store {
       .all(subagentId,after,limit+1);
     const work=rows.slice(0,limit).map(({request_id})=>{
       const item=this.get(request_id), report=item.report;
-      const waiting=this.waitingOnOwnerAnswer(request_id);
-      return {request_id,selected_worker:item.target_worker,status:item.status,...(waiting?{waiting_on_answer:waiting}:{}),created_at:item.created_at,delivery_mode:item.delivery_mode,return_mode:w2ReturnRecord(this.db,request_id)?.mode??null,follows:item.follows??null,
+      return {request_id,selected_worker:item.target_worker,status:item.status,...this.ownerQuestionFields(request_id),created_at:item.created_at,delivery_mode:item.delivery_mode,return_mode:w2ReturnRecord(this.db,request_id)?.mode??null,follows:item.follows??null,
         revises:item.revises??null,report:report?{receipt_id:report.receipt_id,outcome:report.outcome,
           summary:report.summary,result:report.result,created_at:report.created_at}:null};
     });
@@ -7392,15 +7391,16 @@ export class Store {
     return {recorded:true,blocker_forwarded:isBlocker,...(question?{question_id:question.questionId,duplicate:false}:{}),...(parked?{parked}:{})};
   }
   // Owner-only projection. An unanswered park is independent of the old lease and the queued wire state.
-  waitingOnOwnerAnswer(id) {
+  waitingOnOwnerAnswers(id,questionId=null) {
     const job = this.db.prepare(`SELECT status FROM assignments a WHERE a.request_id=?
       AND NOT EXISTS (SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)`).get(id);
-    if (!['queued','claimed'].includes(job?.status)) return null;
+    if (!['queued','claimed'].includes(job?.status)) return [];
     const questions = this.db.prepare(`SELECT q.*,p.state AS park_state,p.parked_at,p.expires_ms
       FROM job_questions q LEFT JOIN question_parks p USING(request_id,question_id)
-      WHERE q.request_id=? AND q.answered_at IS NULL AND NOT EXISTS
+      WHERE q.request_id=?1 AND (?2 IS NULL OR q.question_id=?2) AND q.answered_at IS NULL AND NOT EXISTS
         (SELECT 1 FROM continuing_question_declines d WHERE d.request_id=q.request_id AND d.question_id=q.question_id)
-      ORDER BY q.rowid`).all(id);
+      ORDER BY q.rowid`).all(id,questionId);
+    const waiting=[];
     for (const q of questions) {
       if (q.park_state !== null) {
         if (q.park_state !== 'parked' || q.expires_ms <= this.nowMs()) continue;
@@ -7409,10 +7409,20 @@ export class Store {
         try { this.assertQuestionGrant(id,q); } catch { continue; }
       }
       const since=q.parked_at??q.asked_at;
-      return {question_id:q.question_id,since, ...(q.purpose!=='clarification'?{human_only:true}:{}),
-        message:`waiting on your answer since ${since} (question ${q.question_id})`};
+      const humanOnly=q.purpose!=='clarification';
+      waiting.push({question_id:q.question_id,since,...(humanOnly?{human_only:true}:{}),
+        message:`waiting on ${humanOnly?'a human operator':'your answer'} since ${since} (question ${q.question_id})`});
     }
-    return null;
+    return waiting;
+  }
+  waitingOnOwnerAnswer(id,questionId=null) { return this.waitingOnOwnerAnswers(id,questionId)[0]??null; }
+  ownerQuestionFields(id,{includeEmpty=false}={}) {
+    const waiting=this.waitingOnOwnerAnswers(id);
+    return waiting.length||includeEmpty?{waiting_on_answer:waiting[0]??null,waiting_on_answers:waiting}:{};
+  }
+  questionReminderCurrent(id,qid) {
+    const waiting=this.waitingOnOwnerAnswer(id,qid);
+    return !!waiting&&!waiting.human_only;
   }
   sweepQuestionReminders(intervalMs) {
     return this.inTransaction(() => {
@@ -7420,18 +7430,22 @@ export class Store {
       const due=this.db.prepare(`SELECT p.* FROM question_parks p JOIN job_questions q USING(request_id,question_id)
         JOIN assignments a USING(request_id) WHERE p.state='parked' AND p.respondent='parent_agent'
         AND p.expires_ms>? AND p.reminder_next_ms<=? AND p.parked_at<=? AND q.answered_at IS NULL
-        AND a.status IN ('queued','claimed') AND NOT EXISTS (SELECT 1 FROM facade_withdrawals f WHERE f.request_id=p.request_id)
+        AND q.purpose='clarification' AND a.status IN ('queued','claimed')
+        AND NOT EXISTS (SELECT 1 FROM facade_withdrawals f WHERE f.request_id=p.request_id)
+        AND NOT EXISTS (SELECT 1 FROM continuing_question_declines d WHERE d.request_id=q.request_id AND d.question_id=q.question_id)
         ORDER BY p.reminder_next_ms,p.parked_at,p.request_id LIMIT 32`).all(now,now,iso(now-intervalMs));
       for (const park of due) {
         const {request_id:id,question_id:qid}=park;
         const wait=intervalMs*2**Math.min(park.reminder_count,3);
         this.db.prepare(`UPDATE question_parks SET reminder_count=reminder_count+1,reminder_next_ms=?
           WHERE request_id=? AND question_id=?`).run(now+wait,id,qid);
-        continuingEvent(this.db,id,'question_open',at,park,`question:reminder:${qid}`);
         // Pending / held / uncertain notices retain their existing retry policy. Do not stack new wakes behind them.
         const pending=this.db.prepare(`SELECT 1 FROM notifications WHERE request_id=? AND state IN ('pending','failed','waiting','sending','quiet','uncertain','uncertain_terminal')
           AND CASE WHEN json_valid(body) THEN json_extract(body,'$.question_reminder')=1 AND json_extract(body,'$.question_id')=? END`).get(id,qid);
-        if (!pending) this.enqueueProgressBlocker(id,park.claim_id,park,`Question ${qid} on job ${id} has been waiting since ${park.parked_at}. Read it with dalan questions ${id} --json.`,{questionId:qid,reminder:true});
+        if (!pending) {
+          this.enqueueProgressBlocker(id,park.claim_id,park,`Question ${qid} on job ${id} has been waiting since ${park.parked_at}. Read it with dalan questions ${id} --json.`,{questionId:qid,reminder:true});
+          continuingEvent(this.db,id,'question_open',at,park,`question:reminder:${qid}`);
+        }
       }
       return due.length;
     });
@@ -8088,7 +8102,7 @@ export class Store {
       // A parked question (v3 W2.3) stays current while its park waits for the answer, though the asking run's claim is over.
       const park=question?parkFor(this.db,row.request_id,body.question_id):null;
       if(park) current=question.answered_at===null&&park.state==='parked'&&park.epoch===body.epoch&&park.expires_ms>this.nowMs()
-        &&(!body.question_reminder||this.waitingOnOwnerAnswer(row.request_id)?.question_id===body.question_id);
+        &&(!body.question_reminder||this.questionReminderCurrent(row.request_id,body.question_id));
       else if(question&&question.answered_at===null&&question.epoch===body.epoch) try{this.assertQuestionGrant(row.request_id,question);current=true;}catch{}
       if(!current) return this.db.prepare("UPDATE notifications SET state='suppressed',last_error='structured question no longer current' WHERE id=? AND state IN ('pending','failed','waiting','quiet')").run(row.id).changes===1;
       return false;
@@ -8196,7 +8210,7 @@ export class Store {
       delivery_unknown:(n=>n?deliveryUnknown(n.state,n.uncertain_reason):null)(one("SELECT state,uncertain_reason FROM notifications WHERE request_id=? AND kind='t3' AND state IN ('uncertain','uncertain_terminal') ORDER BY created_at DESC LIMIT 1",id)),
       cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancelled_by_owner:cancelActor==='owner',read:a.owner_read_at!==null,
       ...this.failureFields(id),
-      waiting_on_answer:this.waitingOnOwnerAnswer(id),
+      ...this.ownerQuestionFields(id,{includeEmpty:true}),
       unanswered_blocker:lastBlocker&&(lastAnswer===null||lastBlocker.created_at>lastAnswer)?{text:lastBlocker.note,at:lastBlocker.created_at}:null,
       // A job with a newer revision keeps its result for reading; the bridge does not send it to the parent (v3 T6).
       superseded_by:this.newerRevision(id)?.request_id??null,

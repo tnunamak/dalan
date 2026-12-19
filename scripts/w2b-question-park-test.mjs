@@ -334,8 +334,57 @@ test('an inbox-only question gets a reminder without changing route; a held remi
   clock.t=2*interval;
   assert.equal(store.sweepQuestionReminders(interval),1);
   assert.equal(notices().length,1);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM continuing_events WHERE request_id=? AND reason=?").get(job,'question:reminder:q-poll').n,1,'a held wake does not stack inbox events');
   assert.equal(store.ownerInbox(job).waiting_on_answer.question_id,'q-poll');
   store.cancel(job);
   clock.t=10*interval;
+  assert.equal(store.sweepQuestionReminders(interval),0);
+});
+
+test('each parked question on a recovered job is reported and reminded independently', () => {
+  const {store,clock}=open(), job='many-waiting';
+  store.submit(payload(job),{mode:'t3',threadId:'22222222-2222-4222-8222-222222222222'},'', 'owner');
+  ask(store,job,claim(store,job),'q-a');
+  store.sweepStaleLeases(20);
+  // Seed a second recovered park directly; ordinary claims must not bypass an open park.
+  store.db.prepare(`INSERT INTO job_questions(request_id,question_id,claim_id,epoch,worker,subject,text,asked_at,purpose)
+    SELECT request_id,'q-b',claim_id,epoch+1,worker,subject,'Second fixture question',asked_at,purpose FROM job_questions WHERE request_id=? AND question_id='q-a'`).run(job);
+  store.db.prepare(`INSERT INTO question_parks(request_id,question_id,epoch,claim_id,purpose,respondent,parked_at,expires_ms,state)
+    SELECT request_id,'q-b',epoch+1,claim_id,purpose,respondent,parked_at,expires_ms,state FROM question_parks WHERE request_id=? AND question_id='q-a'`).run(job);
+  const interval=questionReminderInterval();
+  clock.t=interval;
+  assert.equal(store.sweepQuestionReminders(interval),2);
+  const notices=store.db.prepare("SELECT * FROM notifications WHERE request_id=? AND json_extract(body,'$.question_reminder')=1 ORDER BY rowid").all(job);
+  assert.equal(notices.length,2);
+  assert.ok(store.startAttempt(notices[0].id,null),'first question gets its own dispatchable notice');
+  assert.ok(store.startAttempt(notices[1].id,null),'second question gets its own dispatchable notice');
+  const events=store.db.prepare("SELECT seq FROM continuing_events WHERE request_id=? AND reason LIKE 'question:reminder:%' ORDER BY seq").all(job);
+  const visible=()=>ownerInboxStream(store).read().events.map(e=>e.sequence);
+  assert.ok(events.every(row=>visible().includes(row.seq)),'both question-specific reminders are visible');
+  const inbox=store.ownerInbox(job);
+  assert.equal(inbox.waiting_on_answer.question_id,'q-a','singular field keeps the oldest for compatibility');
+  assert.deepEqual(inbox.waiting_on_answers.map(q=>q.question_id),['q-a','q-b']);
+  const item=inboxItem({request_id:job,status:'queued',inbox});
+  assert.match(item.next.join('\n'),/answer many-waiting q-b/);
+  assert.match(formatGetSummary({...store.get(job),...inbox},{id:job,cli:'dalan'}),/waiting on your answer since .*q-b/);
+  answer(store,job,'q-a','Continue');
+  assert.ok(!visible().includes(events[0].seq),'answer retires only the matching reminder');
+  assert.ok(visible().includes(events[1].seq));
+  assert.equal(store.ownerInbox(job).waiting_on_answer.question_id,'q-b');
+});
+
+test('the human-only headline is for the operator, not the owner agent', () => {
+  const {store,clock}=open(),job='operator-wait';
+  submit(store,job);
+  ask(store,job,claim(store,job),'q-human','human_decision');
+  store.sweepStaleLeases(20);
+  const inbox=store.ownerInbox(job);
+  assert.equal(inbox.waiting_on_answer.human_only,true);
+  assert.match(inbox.waiting_on_answer.message,/human operator.*q-human/);
+  assert.doesNotMatch(formatGetSummary({...store.get(job),...inbox},{id:job,cli:'dalan'}),/waiting on your answer|dalan answer operator-wait/);
+  assert.match(inboxItem({request_id:job,status:'queued',inbox}).text,/human operator.*q-human/);
+  assert.equal(code(refusal(()=>answer(store,job,'q-human','Cannot authorize'))),'FORBIDDEN');
+  const interval=questionReminderInterval();
+  clock.t=2*interval;
   assert.equal(store.sweepQuestionReminders(interval),0);
 });

@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { Store } from '../src/store.mjs';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 
-const adapter=new DotBridgeAdapter();
+const adapter=new DotBridgeAdapter({serverEnv:{DALAN_QUESTION_REMINDER_MINUTES:'1'}});
 const payload=id=>({schema_version:1,request_id:id,brief:'question HTTP fixture',inputs:[],expected_output:'one answer',execution_scope:'read-only'});
 const tool=(worker,name,id,grant,extra={})=>adapter.mcp(worker,name,{request_id:id,claim_id:grant.claim_id,...extra});
 async function job(name) {
@@ -149,6 +149,17 @@ try {
     assert.ok((await workerCall('ask_question',{question_id:'STDIO',text:'Choose the fictional label.'})).value);
     const waiting=await ok('dalan_wait',{request_id:stdioId,timeout_seconds:1});
     assert.equal(waiting.status,'question');
+    assert.equal(waiting.waiting_on_answer.question_id,'STDIO');
+    assert.deepEqual(waiting.waiting_on_answers.map(q=>q.question_id),['STDIO']);
+    const status=await ok('dalan_result',{request_id:stdioId});
+    assert.deepEqual(status.waiting_on_answers.map(q=>q.question_id),['STDIO']);
+    const summary=spawnSync(process.execPath,['bin/dalan.mjs','get',stdioId],{
+      cwd:path.resolve(new URL('..',import.meta.url).pathname),
+      env:{PATH:path.dirname(process.execPath)+':/usr/bin:/bin',HOME:adapter.home,DALAN_CONSUMER:'owner-digest',DALAN_LEGACY_PROFILE:'1',LANG:'C.UTF-8'},
+      encoding:'utf8',timeout:30000,
+    });
+    assert.equal(summary.status,0,summary.stderr);
+    assert.match(summary.stdout,/waiting on your answer since .*STDIO/);
     const listed=await ok('dalan_questions',{id:stdioId});
     assert.equal(listed.questions[0].question_id,'STDIO');
     assert.equal(listed.questions[0].text,'Choose the fictional label.');
@@ -209,6 +220,22 @@ try {
     assert.equal(record.status,'claimed','ordinary correction does not cancel or replace the active claim');
     assert.equal(record.revised_by?.request_id,correctedId);
     assert.ok(record.owner_notes.some(x=>x.text.includes(correctedId)),'the old worker can read the correction note');
+    // The earlier synthetic webhook is not part of this fixture; close it before allowing scheduler dispatch.
+    const cleanupStore=new Store(adapter.dbFile);
+    try { cleanupStore.unsubscribe(subscriber); } finally { cleanupStore.db.close(); }
+    // A separate lease can lapse during the clock advance without affecting the earlier handoff.
+    const reminderId='req_stdio_due_reminder';
+    assert.equal((await ok('dalan_submit',{assignment:payload(reminderId),execution:'none'})).request_id,reminderId);
+    const reminderGrant=(await adapter.mcp('W1','claim',{request_id:reminderId,claimant:'stdio-reminder-worker',lease_ms:60_000})).value;
+    assert.ok(reminderGrant?.claim_id);
+    assert.ok((await tool('W1','ask_question',reminderId,reminderGrant,{question_id:'DUE',text:'Choose another fictional label.'})).value);
+    await adapter.control({op:'advance',to:adapter.now+60_001});
+    await adapter.tick();
+    const reminders=adapter.q("SELECT id,kind FROM notifications WHERE request_id=? AND json_extract(body,'$.question_reminder')=1",reminderId);
+    assert.equal(reminders.length,1,'the production maintenance sweep enqueues the due reminder');
+    assert.equal(reminders[0].kind,'wait','an inbox-only fixture never makes an outbound send');
+    assert.deepEqual((await ok('dalan_result',{request_id:reminderId})).waiting_on_answers.map(q=>q.question_id),['DUE']);
+
     console.log('PASS ordinary stdio question, answer, queued wake, progress, authorized note and correction');
   } finally {
     channel.close();

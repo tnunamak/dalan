@@ -40,7 +40,7 @@ function classify(store,row) {
   // The owner's check is still open: the result is not terminal. Hold the event: it is recorded as held and listed.
   if(store.verificationSettling(id)) return {...base,kind,visible:false,held:OWNER_INBOX_HELD};
   if (row.reason?.startsWith('question:reminder:') &&
-    store.waitingOnOwnerAnswer(id)?.question_id!==row.reason.slice('question:reminder:'.length)) return {...base,kind,visible:false};
+    !store.questionReminderCurrent(id,row.reason.slice('question:reminder:'.length))) return {...base,kind,visible:false};
   let item;
   try {
     const w2=readW2Return(store.db,id,{at:store.nowMs(),now:()=>store.nowMs()});
