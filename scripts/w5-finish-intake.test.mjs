@@ -549,6 +549,21 @@ test('IntakeGateOrder: same-byte replacement between attachment pin and snapshot
   assert.equal(attachment.opened(),0);
 });
 
+test('AttachmentCommitFence: a late synthetic storage loss rolls back the report and its snapshot',t=>{
+  const f=fixture(t),job='fixture-finisher-b',id='art_fixture_late_storage_loss';
+  const artifact=f.upload(id,'fictional bytes'), denials=f.store.recordClaimDenials.bind(f.store);
+  t.mock.method(f.store,'recordClaimDenials',(...args)=>{
+    denials(...args);
+    if(args[0]===job) artifact.disappear();
+  });
+  const current=()=>f.store.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(job);
+  const prior=current();
+  assert.throws(()=>f.finish({capture:'plain',artifactIds:[id]}),{code:'finish_attachment_unavailable'});
+  assert.deepEqual(current(),prior);
+  noReport(f);
+  assert.equal(artifact.opened(),0);
+});
+
 test('AttachmentIntakeCrashMatrix: no ordinary or pending receipt/effect survives a pruned or corrupt upload',async t=>{
   for(const capture of ['plain','pending']) for(const change of ['corrupt','disappear','prune']) await t.test(`${capture}/${change}`,sub=>{
     const f=fixture(sub),job='fixture-finisher-b',id='art_fixture_crash_upload',artifact=f.upload(id,'named bytes');
