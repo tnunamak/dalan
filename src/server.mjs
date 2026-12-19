@@ -2422,7 +2422,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             store.assertWorkerEnrollment(principal.worker);
             return toolRegistry.t3Threads(name,principal);
           },{
-            environment:async()=> (await transport.runtime(transport.t3Home())).environmentId,
+            environment:async({signal})=> (await transport.runtime(transport.t3Home(),{signal})).environmentId,
             callT3:t3.callT3,
             deny:()=>{
               blockedByThreadGrant=true;
@@ -2762,7 +2762,14 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
               catch { throw finishAttachmentUnavailable(); }
             }
           }
-          if(workerWorkspaceEnabled) await workspace.makeRoom(requestId);
+          if(workerWorkspaceEnabled&&(a.outcome==='completed'||a.outcome==='blocked')) await workspace.makeRoomForFinish(requestId,()=>{
+            finishFence();
+            const current=store.get(requestId);
+            if(current.status!=='claimed'||current.cancelled_at||findExisting()||store.heldNativeEpoch(requestId,claimId))return false;
+            store.assertClaim(requestId,claimId,subject,worker,{revive:false});
+            workspaceScopeFence(requestId);
+            return true;
+          });
           // Recheck after the last await. The evidence capture below runs inside the finish transaction, after finishOnce's own
           // connection check, so a patch artifact is never committed for a holder that lost the connection.
           finishFence();

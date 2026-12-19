@@ -1466,6 +1466,14 @@ export class Workspace {
     fence?.();
     await this.cleanupExpired();
   }
+  // A finish may remain valid as a report after its execution authority ends.
+  // Do not admit pressure cleanup on the strength of that report-only custody.
+  async makeRoomForFinish(requestId,authorized) {
+    const reportOnly={};
+    const fence=()=>{if(!authorized())throw reportOnly;};
+    try { await this.makeRoom(requestId,fence); }
+    catch(error) { if(error!==reportOnly)throw error; }
+  }
   // One terminal row's leftovers, removed the same way for the sweep and the finish path: the dependency cache,
   // the checkout (`git worktree remove --force` from its mirror), the ignored-written record, and the workspaces
   // row. `cacheOnly` is the sweep's rule that a cache serves nothing once its row is terminal, even while the

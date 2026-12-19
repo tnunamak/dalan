@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as control from './t3-control.mjs';
 import {Workspace} from './workspace.mjs';
+import {projectT3ListRows,qualifiedT3Read} from './t3-cli.mjs';
 
 const runT3ReadGranted=(...args)=>control.runT3ReadGranted(...args);
 const grant=(env='env-a')=>new Map([[env,new Set(['thread-a'])]]);
@@ -68,4 +69,74 @@ test('workspace admission verifies exact grant, connection and operation before 
   assert.throws(()=>gate('apply_patch'),/does not allow/);
   store.assertMutationConnection=()=>{throw new Error('connection unavailable');};
   assert.throws(()=>gate('list_files'),/connection unavailable/);
+});
+
+test('finish-only custody does not admit shared cleanup even when the finish may return a receipt',async()=>{
+  let reportOnly=true, becomeReportOnly=true, free=0, cleanups=0;
+  const fixture={store:{db:{prepare:()=>({get:()=>null})}},freeBytes:async()=>{free++;reportOnly=becomeReportOnly;return 0;},cleanupExpired:async()=>{cleanups++;},makeRoom:Workspace.prototype.makeRoom};
+  const admit=Workspace.prototype.makeRoomForFinish;
+  await admit.call(fixture,'job',()=>!reportOnly);
+  assert.equal(free,0);
+  reportOnly=false;
+  await admit.call(fixture,'job',()=>!reportOnly);
+  assert.equal(free,1);
+  assert.equal(cleanups,0);
+  reportOnly=false; becomeReportOnly=false;
+  await admit.call(fixture,'job',()=>!reportOnly);
+  assert.equal(cleanups,1);
+});
+
+test('runtime discovery consumes the same wait budget as the following command',async()=>{
+  let now=100,calls=0;
+  await assert.rejects(runT3ReadGranted('t3_thread_wait',{threadId:'thread-a',timeoutMs:3000},()=>grant(),{
+    monotonicMs:()=>now,environment:async()=>{now+=3000;return 'env-a';},
+    callT3:async()=>{calls++;return {runtime:{environmentId:'env-a'},thread:{id:'thread-a'}};},
+  }),/deadline/);
+  assert.equal(calls,0);
+});
+
+test('authorized list passes its scope for pre-cap projection and reports incompleteness without global counts',async()=>{
+  const out=await runT3ReadGranted('t3_thread_list',{projectId:'p1'},()=>grant(),{
+    environment:async()=> 'env-a',
+    callT3:async(argv,input)=>{
+      assert.ok(argv.includes('--scoped-list'));
+      assert.deepEqual(JSON.parse(input),{threads:['thread-a'],projectId:'p1'});
+      return {runtime:{environmentId:'env-a'},truncated:true,total:900,
+        threads:[{id:'thread-a',projectId:'p1'}],projects:[{id:'p1'},{id:'p2'}]};
+    },
+  });
+  assert.equal(out.total,1);
+  assert.equal(out.truncated,true);
+  assert.deepEqual(out.projects.map(p=>p.id),['p1']);
+});
+
+test('trusted read checks the locally pinned service before calling the request seam',async()=>{
+  const read=qualifiedT3Read;
+  const target={environmentId:'env-a', origin:'http://fixture.example',baseDir:'/fixture',serverVersion:'v1'};
+  let observed=0,requested=0;
+  await assert.rejects(read(target,'env-a','/fixture',{
+    readRuntime:async()=>{observed++;return {...target,origin:'http://replacement.example'};},
+    request:async()=>{requested++;return null;},
+  }),{code:'T3_AUDIENCE_CHANGED'});
+  assert.equal(observed,1);
+  assert.equal(requested,0);
+});
+
+
+test('CLI list projects older visible rows before bounded output, without duplicate identity counts',()=>{
+  const old={id:'visible',projectId:'p1',updatedAt:'2000'};
+  const other=Array.from({length:2001},(_,i)=>({id:'synthetic-'+i,projectId:'p2',updatedAt:'2001'}));
+  const shell={threads:[...other,old],archivedThreads:[{...old,archivedAt:'2000'}]};
+  assert.deepEqual(projectT3ListRows(shell,{status:'all',projectIds:new Set(['p1']),allowedThreads:new Set(['visible'])}),[old]);
+});
+
+test('a qualified request uses one pinned origin and verifies its descriptor after read',async()=>{
+  const target={environmentId:'env-a',origin:'http://fixture.example',baseDir:'/fixture',serverVersion:'v1'};
+  const observed=[];
+  const receipt=await qualifiedT3Read(target,'env-a','/fixture',{
+    readRuntime:async()=>{observed.push('descriptor');return target;},
+    request:async origin=>{observed.push(origin);return {inert:true};},
+  });
+  assert.deepEqual(receipt,{inert:true});
+  assert.deepEqual(observed,['descriptor',target.origin,'descriptor']);
 });

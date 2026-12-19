@@ -37,13 +37,16 @@ export function t3Home() {
   return path.resolve(process.env.T3CODE_HOME || path.join(os.homedir(), '.t3'));
 }
 
-export async function runtime(home) {
+const boundedSignal=(ms,signal)=>signal?AbortSignal.any([signal,AbortSignal.timeout(ms)]):AbortSignal.timeout(ms);
+
+export async function runtime(home,{signal}={}) {
   for (const name of ['userdata', 'dev']) {
     try {
-      const value = JSON.parse(await readFile(path.join(home,name,'server-runtime.json'), 'utf8'));
+      signal?.throwIfAborted();
+      const value = JSON.parse(await readFile(path.join(home,name,'server-runtime.json'), {encoding:'utf8',signal}));
       if (value.version === 1 && typeof value.origin === 'string' && typeof value.serverVersion === 'string') {
         const origin = loopbackOrigin(value.origin);
-        const response = await fetch(`${origin}/.well-known/t3/environment`, { signal: AbortSignal.timeout(2500) });
+        const response = await fetch(`${origin}/.well-known/t3/environment`, { signal: boundedSignal(2500,signal) });
         if (!response.ok) continue;
         const descriptor = await response.json();
         if (descriptor.orchestrationProtocolVersion !== protocolVersion || descriptor.serverVersion !== value.serverVersion || typeof descriptor.environmentId !== 'string') continue;
@@ -80,7 +83,7 @@ export async function revokeSession(command, baseDir, sessionId) {
   await execFileAsync(command, ['auth', 'session', 'revoke', sessionId, '--base-dir', baseDir], { timeout: 10000 }).catch(() => {});
 }
 
-export async function authenticatedRequest(origin, token, pathname, method = 'GET') {
+export async function authenticatedRequest(origin, token, pathname, method = 'GET', {signal}={}) {
   // The thread read and the ticket request both come before dispatch, so a timeout or disconnect here, with no response at all or
   // with a body that never arrives, sent nothing and is typed as such (R-083). Loss after dispatch starts is rpcRequest's, and stays uncertain.
   let response;
@@ -88,7 +91,7 @@ export async function authenticatedRequest(origin, token, pathname, method = 'GE
     response = await fetch(new URL(pathname, origin), {
       method,
       headers: { authorization: `Bearer ${token}`, 'x-t3-orchestration-protocol': String(protocolVersion) },
-      signal: AbortSignal.timeout(10000),
+      signal: boundedSignal(10000,signal),
     });
   } catch (error) {
     throw new T3PreDispatchError(`T3 request failed before message dispatch (${error?.name === 'TimeoutError' ? 'timed out' : 'connection failed'})`, { cause: error });

@@ -70,7 +70,7 @@ export function compactThreadList(data,{limit=THREAD_LIST_LIMIT,budget=THREAD_LI
   const counts=new Map();
   for(const t of threads) counts.set(t.projectId??null,(counts.get(t.projectId??null)??0)+1);
   const projects=[...counts].sort((a,b)=>b[1]-a[1]||String(a[0]).localeCompare(String(b[0]))).slice(0,PROJECT_LIMIT).map(([id,count])=>({id,title:clip(titles.get(id),TITLE_MAX),count}));
-  return {threads:shown,total:threads.length,shown:shown.length,truncated:threads.length>shown.length,projects,...(counts.size>projects.length?{projects_total:counts.size}:{}),
+  return {threads:shown,total:threads.length,shown:shown.length,truncated:data?.truncated===true||threads.length>shown.length,projects,...(counts.size>projects.length?{projects_total:counts.size}:{}),
     hint:'narrow with projectId or cwd; full paging after a catalog update'};
 }
 
@@ -98,22 +98,40 @@ export function scopedIdempotencyKey(key, context = {}) {
 const PARTIAL_READ_MIN_MS=1000, PARTIAL_READ_MAX_MS=20000;
 
 // Resolve the bridge's runtime before any protected command, and repeat the live grant at readback.
-export async function runT3ReadGranted(name,args,grants,{environment,callT3:call,deny=()=>{throw new Error('tool unavailable');}}) {
+export async function runT3ReadGranted(name,args,grants,{environment,callT3:call,monotonicMs=()=>performance.now(),deny=()=>{throw new Error('tool unavailable');}}) {
   const listing=name==='t3_thread_list', empty=()=>compactThreadList({});
   if(!grants().size) return listing?empty():deny();
+  const startedMs=monotonicMs(), budgetMs=name==='t3_thread_wait'?waitBudgetMs(args.timeoutMs):15000;
+  const remaining=()=>Math.floor(budgetMs-(monotonicMs()-startedMs));
+  const expired=()=>Object.assign(new Error('T3 read deadline expired'),{t3ErrorCode:'T3_READ_DEADLINE'});
+  const timeout=new AbortController();
+  const timer=setTimeout(()=>timeout.abort(expired()),budgetMs);
   let env;
-  try { env=await environment(); } catch { return listing?empty():deny(); }
+  try { env=await environment({signal:timeout.signal}); }
+  catch { if(timeout.signal.aborted||remaining()<=0)throw expired(); return listing?empty():deny(); }
+  finally { clearTimeout(timer); }
+  if(remaining()<=0)throw expired();
   if(typeof env!=='string'||!env) return listing?empty():deny();
   const allowed=()=>grants().get(env);
+  const invoke=async(argv,input,options={})=>{
+    const left=remaining();
+    if(left<=0)throw expired();
+    const value=await call([...argv,'--expected-environment',env],input,{...options,timeoutMs:Math.min(left,options.timeoutMs??left)});
+    if(remaining()<=0)throw expired();
+    return value;
+  };
   if(listing) {
-    if(!allowed()?.size) return empty();
+    const chosen=new Set(allowed());
+    if(!chosen.size)return empty();
     let data;
-    try { data=await call([...listArgs({status:args.status,workspace_mode:args.workspaceMode}),'--expected-environment',env]); }
-    catch(error) { if(error?.t3ErrorCode==='T3_AUDIENCE_CHANGED') return empty(); throw error; }
+    try {
+      data=await invoke([...listArgs({status:args.status,workspace_mode:args.workspaceMode}),'--scoped-list'],
+        JSON.stringify({threads:[...chosen],projectId:args.projectId,cwd:args.cwd}));
+    } catch(error) { if(error?.t3ErrorCode==='T3_AUDIENCE_CHANGED')return empty();throw error; }
     const threads=allowed();
-    if(data?.runtime?.environmentId!==env||!threads?.size) return empty();
+    if(data?.runtime?.environmentId!==env||!threads?.size||[...chosen].some(id=>!threads.has(id))) return empty();
     const projects=new Map((data.projects??[]).map(p=>[p.id,p]));
-    return compactThreadList({projects:data.projects,threads:(data.threads??[]).filter(t=>threads.has(t.id)
+    return compactThreadList({projects:data.projects,truncated:data.truncated,threads:(data.threads??[]).filter(t=>chosen.has(t.id)
       &&(!args.projectId||t.projectId===args.projectId)&&(!args.cwd||projects.get(t.projectId)?.workspaceRoot===args.cwd))});
   }
   const denyRead=()=>{try { return deny(); } catch(error) { error.t3ReadDenied=true; throw error; }};
@@ -121,20 +139,20 @@ export async function runT3ReadGranted(name,args,grants,{environment,callT3:call
   const checkedCall=async(argv,input,options)=>{
     authorize();
     let data;
-    try { data=await call([...argv,'--expected-environment',env],input,options); }
+    try { data=await invoke(argv,input,options); }
     catch(error) { if(['T3_AUDIENCE_CHANGED','THREAD_NOT_FOUND'].includes(error?.t3ErrorCode)) denyRead(); throw error; }
     authorize();
     if(data?.runtime?.environmentId!==env||data?.thread?.id!==args.threadId) denyRead();
     return data;
   };
   authorize();
-  const result=await runT3Tool(name,args,{},{callT3:checkedCall});
+  const result=await runT3Tool(name,args,{},{callT3:checkedCall,monotonicMs,startedMs});
   authorize();
   return result;
 }
 
 // `deps` lets a test stand in for the T3 call and the monotonic clock.
-export async function runT3Tool(name, a, context = {}, {callT3:call=callT3,monotonicMs=()=>performance.now()}={}) {
+export async function runT3Tool(name, a, context = {}, {callT3:call=callT3,monotonicMs=()=>performance.now(),startedMs:overallStartedMs}={}) {
   switch(name) {
     case 't3_thread_list':
       return withIds(compactThreadList(await call(listArgs({cwd:a.cwd,project:a.projectId,status:a.status,workspace_mode:a.workspaceMode}))));
@@ -151,7 +169,7 @@ export async function runT3Tool(name, a, context = {}, {callT3:call=callT3,monot
       const budgetMs=waitBudgetMs(a.timeoutMs);
       // One end-to-end deadline from here (R-082): session setup, the wait, its cleanup and the partial read all draw on it, and the
       // partial read gets only what is left, never a fresh budget.
-      const startedMs=monotonicMs(), remainingMs=()=>Math.max(0,budgetMs-(monotonicMs()-startedMs));
+      const startedMs=overallStartedMs??monotonicMs(), remainingMs=()=>Math.max(0,budgetMs-(monotonicMs()-startedMs));
       // Reserve part of the caller's budget for CLI session setup before the
       // inner wait starts and for the partial read after it times out, so the
       // outer kill cannot fire before THREAD_WAIT_TIMEOUT and the fallback

@@ -50,16 +50,37 @@ export function assertT3Environment(actual, expected) {
 }
 
 // One T3 session per command: issued for this call, revoked when it ends, never printed.
-async function withSession(fn, expectedEnvironment) {
-  const target = await runtime(t3Home());
+async function withSession(fn, expectedEnvironment, {qualifiedRead=false,signal}={}) {
+  const target = await runtime(t3Home(),{signal});
   assertT3Environment(target.environmentId,expectedEnvironment);
   const command = await cliCommand(target.serverVersion);
   const session = await issueSession(command, target.baseDir);
-  try { return await fn({ ...target, command, token: session.token }); }
+  try { return await fn({ ...target, command, token: session.token, ...(qualifiedRead?{readExpected:expectedEnvironment,readSignal:signal}:{}) }); }
   finally { await revokeSession(command, target.baseDir, session.sessionId); }
 }
 
-const get = (s, pathname) => authenticatedRequest(s.origin, s.token, pathname);
+// This checks our local descriptor, not an authenticated runtime identity in
+// the remote response. The GET remains tied to the saved session's origin.
+export async function qualifiedT3Read(target,expected,path,{readRuntime=runtime,request=authenticatedRequest,signal}={}) {
+  const check=async()=>{
+    signal?.throwIfAborted();
+    let observed;
+    try { observed=await readRuntime(target.baseDir,{signal}); }
+    catch(error) { signal?.throwIfAborted();throw new T3CliError('T3_AUDIENCE_CHANGED','T3 read refused: local session target could not be verified'); }
+    assertT3Environment(observed?.environmentId,expected);
+    if(observed.origin!==target.origin||observed.serverVersion!==target.serverVersion||observed.baseDir!==target.baseDir)
+      throw new T3CliError('T3_AUDIENCE_CHANGED','T3 read refused: the approved session target is not current');
+    signal?.throwIfAborted();
+  };
+  await check();
+  let result;
+  try { result=await request(target.origin,target.token,path,'GET',{signal}); }
+  catch(error) { await check();throw error; }
+  await check();
+  return result;
+}
+const get = (s, pathname) => s.readExpected===undefined?authenticatedRequest(s.origin,s.token,pathname):
+  qualifiedT3Read(s,s.readExpected,pathname,{signal:s.readSignal});
 
 export async function dispatch(s, command, {expectedEnvironment,readRuntime=runtime,request=authenticatedRequest,invoke=rpcRequest}={}) {
   const issued = await request(s.origin, s.token, '/api/auth/websocket-ticket', 'POST');
@@ -90,6 +111,18 @@ const byOrdinal = runs => [...(Array.isArray(runs) ? runs : [])].sort((a, b) => 
 
 // A thread's lifecycle as Dalan names it. A settled thread stays settled until a send wakes it.
 const lifecycle = thread => thread.deletedAt ? 'deleted' : thread.archivedAt ? 'archived' : thread.settledAt ? 'settled' : 'active';
+
+// Make the local projection before applying any presentation limits.
+export function projectT3ListRows(shell,{status='active',projectIds=null,allowedThreads}={}) {
+  const rows=[...(shell?.threads??[]),...(shell?.archivedThreads??[])]
+    .filter(t=>!t.deletedAt&&(!allowedThreads||allowedThreads.has(t.id))&&
+      (!projectIds||projectIds.has(t.projectId))&&(status==='all'||lifecycle(t)===status))
+    .sort((a,b)=>String(b.updatedAt??'').localeCompare(String(a.updatedAt??'')));
+  if(!allowedThreads)return rows;
+  const seen=new Set();
+  return rows.filter(t=>!seen.has(t.id)&&seen.add(t.id));
+}
+
 
 // The thread metadata Dalan reads: lifecycle, latest and active run, queue and open requests.
 export function threadMetadata(projection) {
@@ -175,7 +208,9 @@ async function t3Json(command, args, input) {
 }
 
 async function readThread(s, threadId, flags) {
-  const projection = await bounded(s, threadId);
+  return threadReadView(s,threadId,flags,await bounded(s,threadId));
+}
+function threadReadView(s,threadId,flags,projection) {
   if (!projection||flags['expected-environment']!==undefined&&projection.thread?.id!==threadId) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
   const messages = threadMessages(projection, { detail: flags.detail, turns: count(flags.turns), maxChars: count(flags['max-chars']) });
   const shownRuns = new Set(messages.map(message => message.runId));
@@ -250,7 +285,7 @@ export async function run(argv, stdin = readStdin) {
       return { thread: projection ? threadMetadata(projection) : null, runtime: { environmentId: s.environmentId } };
     });
   }
-  if (key === 'threads read') return withSession(s => readThread(s, flags.thread, flags),flags['expected-environment']);
+  if (key === 'threads read') return withSession(s => readThread(s, flags.thread, flags),flags['expected-environment'],{qualifiedRead:true});
   if (key === 'threads send') {
     const selection = modelSelection(flags, 'threads send');
     const idempotencyKey = flags['idempotency-key'];
@@ -328,32 +363,41 @@ export async function run(argv, stdin = readStdin) {
     if (timeoutSeconds === null) throw new T3CliError('T3_USAGE', `threads wait: --timeout must be a whole number of seconds from 1 to ${MAX_WAIT_SECONDS}`);
     const timeoutMs = timeoutSeconds * 1000;
     return withSession(async s => {
-      const deadline = Date.now() + timeoutMs;
+      const deadline=Date.now()+timeoutMs;
       for (;;) {
+        if (Date.now() >= deadline) throw new T3CliError('THREAD_WAIT_TIMEOUT','T3 wait deadline expired');
         const projection = await bounded(s, flags.thread);
+        if (Date.now() >= deadline) throw new T3CliError('THREAD_WAIT_TIMEOUT','T3 wait deadline expired');
         if (!projection||flags['expected-environment']!==undefined&&projection.thread?.id!==flags.thread) throw new T3CliError('THREAD_NOT_FOUND', 'thread not found');
         const busy = byOrdinal(projection.runs).some(run => activeStatuses.has(run.status) || run.status === 'queued');
-        if (!busy) return readThread(s, flags.thread, { ...flags, turns: flags.turns ?? '1' });
-        if (Date.now() >= deadline) throw new T3CliError('THREAD_WAIT_TIMEOUT', `thread still running after ${timeoutMs / 1000} s`);
+        if (!busy) return threadReadView(s,flags.thread,{...flags,turns:flags.turns??'1'},projection);
         await new Promise(resolve => setTimeout(resolve, Math.min(2000, Math.max(0, deadline - Date.now()))));
       }
-    },flags['expected-environment']);
+    },flags['expected-environment'],{qualifiedRead:true});
   }
   if (key === 'threads list') {
-    // The server's shell snapshot holds every thread's summary in one read. Rows are cut to the fields Dalan shows, newest first.
+    // Filter the local shell projection before the CLI cap; never send worker selectors to T3.
+    let scope;
+    if(flags['scoped-list']) {
+      if(!flags['expected-environment'])throw new T3CliError('T3_USAGE','scoped list requires an expected environment');
+      try {
+        const value=JSON.parse(await stdin());
+        if(!Array.isArray(value.threads)||!value.threads.every(id=>typeof id==='string'&&id)||
+            [value.projectId,value.cwd].some(v=>v!==undefined&&typeof v!=='string'))throw new Error();
+        scope={threads:new Set(value.threads),projectId:value.projectId,cwd:value.cwd};
+      } catch { throw new T3CliError('T3_USAGE','invalid scoped list input'); }
+    }
     return withSession(async s => {
       const shell = await get(s, '/api/orchestration/shell');
       const all = (shell?.projects ?? []).filter(project => !project.deletedAt);
       let projectIds = null;
-      if (flags.project || flags.cwd) {
+      if(scope&&(scope.projectId||scope.cwd))projectIds=new Set(all.filter(p=>(!scope.projectId||p.id===scope.projectId)&&(!scope.cwd||p.workspaceRoot===scope.cwd)).map(p=>p.id));
+      else if (!scope&&(flags.project || flags.cwd)) {
         const chosen = all.filter(project => flags.project ? project.id === flags.project : project.workspaceRoot === flags.cwd);
         if (!chosen.length) throw new T3CliError('PROJECT_NOT_FOUND', 'project not found');
         projectIds = new Set(chosen.map(project => project.id));
       }
-      const status = flags.status ?? 'active';
-      const rows = [...(shell?.threads ?? []), ...(shell?.archivedThreads ?? [])]
-        .filter(t => !t.deletedAt && (!projectIds || projectIds.has(t.projectId)) && (status === 'all' || lifecycle(t) === status))
-        .sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')));
+      const rows=projectT3ListRows(shell,{status:flags.status,projectIds,allowedThreads:scope?.threads});
       const limit = count(flags.limit) ?? 2000;
       const threads = rows.slice(0, limit).map(t => ({
         id: t.id, title: t.title ?? null, projectId: t.projectId ?? null, status: lifecycle(t), runStatus: t.activityRunStatus ?? null,
@@ -363,8 +407,9 @@ export async function run(argv, stdin = readStdin) {
         lineage: t.lineage ?? null, providerInstanceId: t.providerInstanceId ?? null, branch: t.branch ?? null, worktreePath: t.worktreePath ?? null,
         archivedAt: t.archivedAt ?? null, settledAt: t.settledAt ?? null,
       }));
-      return { threads, total: rows.length, truncated: rows.length > threads.length, projects: all.map(project => ({ id: project.id, title: project.title ?? null, workspaceRoot: project.workspaceRoot ?? null })), runtime: { environmentId: s.environmentId } };
-    },flags['expected-environment']);
+      const shownProjects=new Set(threads.map(thread=>thread.projectId));
+      return { threads, total: rows.length, truncated: rows.length > threads.length, projects: all.filter(project=>!scope||shownProjects.has(project.id)).map(project => ({ id: project.id, title: project.title ?? null, workspaceRoot: project.workspaceRoot ?? null })), runtime: { environmentId: s.environmentId } };
+    },flags['expected-environment'],{qualifiedRead:true});
   }
   if (key === 'threads set') throw new T3CliError('T3_UNSUPPORTED', 'threads set: changing a thread\'s provider, model or modes has no equivalent on the supported T3 surface; pass --provider/--model on the next send instead');
   throw new T3CliError('T3_USAGE', `unknown command: ${[group, verb].filter(Boolean).join(' ') || '(none)'}`);
