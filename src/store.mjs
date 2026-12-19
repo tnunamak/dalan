@@ -1,3 +1,4 @@
+import { migrateStatusAssignmentCounts, readStatusAssignmentCounts, statusAssignmentWorkers } from './status-assignment-counts.mjs';
 import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { REVIEW_MARK } from './review-cohort.mjs';
@@ -144,7 +145,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-export const SUPPORTED_SCHEMA_VERSION = 90;
+export const SUPPORTED_SCHEMA_VERSION = 91;
 const ADMISSION_RESERVATION_MS = 15_000;
 // W1-20 v3-silent: a held-job notice the owner channel did not take is retried after ten minutes (src/alerts.mjs).
 const HELD_NOTICE_RETRY_MS = 600_000;
@@ -1637,6 +1638,7 @@ export class Store {
       // sealed pre-upgrade copy and witness checkpoint first.
       migrateDeletedCandidateCleanup(this.db); // Includes the additive path index for existing schema 90.
       if(version<90) this.db.exec('PRAGMA user_version=90;');
+      if(version<91) { migrateStatusAssignmentCounts(this.db); this.db.exec('PRAGMA user_version=91;'); }
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
@@ -9750,7 +9752,7 @@ export class Store {
     // An authorized owner read also runs the due scan, so a notice does not wait for the periodic sweep.
     try { this.scanPickupNotices(); } catch { /* a read still answers */ }
     const queuedExpired=this.queuedExpired(), queuedExpiredRequeued=this.queuedExpiredRequeued();
-    const counts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE status<>'queued' OR (${live(this.nowMs())} AND ${claimable('assignments')}) GROUP BY status`).all().filter(x=>x.count>0);
+    const counts=readStatusAssignmentCounts(this.db,`${live(this.nowMs())} AND ${claimable('assignments')}`);
     const sub=this.db.prepare("SELECT * FROM subscriptions WHERE worker='dot' ORDER BY verified_at DESC LIMIT 1").get();
     const allActive=this.activeSubscriptions();
     const active=allActive.filter(sub=>sub.worker==='dot');
@@ -9796,7 +9798,7 @@ export class Store {
         AND source='live' AND actor='system' AND reason GLOB 'unworked:*' GROUP BY worker`)
       .all(iso(statusNow-HOUR),iso(statusNow-24*HOUR),iso(statusNow))
       .map(({worker,...counts})=>[worker,counts]));
-    const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.claimHistoryWorkers(),...handbacks.keys()]);
+    const workerNames=new Set([...this.workers.workers.keys(),...statusAssignmentWorkers(this.db),...this.claimHistoryWorkers(),...handbacks.keys()]);
     // Work remains eligible while waiting for a lane. Use the same snapshot for worker queue and push status.
     const blocked=this.destinationBlockRecheck(), eligibleByWorker=new Map();
     const liveQueuedRows=this.queuedRows(blocked);
@@ -9819,7 +9821,7 @@ export class Store {
       const workerSubscriptions=allActive.filter(row=>row.worker===worker);
       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
       const requeued=this.queuedExpiredRequeued(worker);
-      const workerCounts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE target_worker=? AND (status<>'queued' OR (${live(this.nowMs())} AND ${claimable('assignments')})) GROUP BY status`).all(worker).filter(row=>row.count>0);
+      const workerCounts=readStatusAssignmentCounts(this.db,`${live(this.nowMs())} AND ${claimable('assignments')}`,worker);
       const liveQueued=liveQueuedRows.filter(row=>row.target_worker===worker);
       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
       const hold=this.holdingBreak(worker);

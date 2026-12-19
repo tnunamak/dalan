@@ -74,9 +74,6 @@ const UNSEEN_SCOPES = unseen.ACTIVE_INBOX_SCOPES_SQL ? [
 // cachedStatusRead key every execution must run under (null: uncached), reason says why the read is intended. Keep entries
 // narrow; a changed statement must earn its entry again. A regular expression is refused: it would have to be anchored at both
 // ends, and then it is an exact string with extra steps.
-const QUEUED_OR_LIVE = "status<>'queued' OR (NOT <EXPIRED> AND <PROTOCOL_LIVE> AND NOT EXISTS (SELECT 1 FROM pr_claim_blocks b WHERE b.request_id=assignments.request_id) AND NOT EXISTS(SELECT 1 FROM question_parks qp WHERE qp.request_id=assignments.request_id AND qp.state='parked'))";
-const GLOBAL_COUNT = `SELECT status,count(*) count FROM assignments WHERE ${QUEUED_OR_LIVE} GROUP BY status`;
-const WORKER_COUNT = `SELECT status,count(*) count FROM assignments WHERE target_worker=? AND (${QUEUED_OR_LIVE}) GROUP BY status`;
 export const ALLOWED = [
   { table: 'assignments', cache: 'use_states', sql: "SELECT count(*) finished, coalesce(sum(EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='stale')),0) stale, coalesce(sum(NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed')),0) unread, coalesce(sum(EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed') OR EXISTS(SELECT 1 FROM workspaces w WHERE w.request_id=a.request_id AND w.fetched_at IS NOT NULL)),0) fetched, coalesce(sum(json_extract(dr.fields,'$.verification.state')='passed'),0) verified, coalesce(sum(EXISTS(SELECT 1 FROM delegated_result_obligations o WHERE o.report_id=r.receipt_id AND o.kind='landing' AND o.state='done' AND json_extract(dr.fields,'$.landing.state') IS NOT 'not_requested') OR EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='applied')),0) landed, coalesce(sum(u.request_id IS NOT NULL OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated')),0) used, coalesce(sum(u.revision IS NULL AND (u.request_id IS NOT NULL OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated'))),0) used_revision_unknown FROM assignments a JOIN reports r ON r.request_id=a.request_id LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id LEFT JOIN owner_use_receipts u ON u.request_id=a.request_id WHERE a.status='finished' AND r.created_at>=? AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed' AND e.reason='deleted')",
     reason: 'owner use counts (useStateCounts, src/owner-use.mjs): the scan is inherent, since about 97% of finished jobs fall in its 30-day window, so an index cannot narrow it; bounded by the 60 s status cache' },
@@ -84,12 +81,15 @@ export const ALLOWED = [
     reason: 'unread results per reader (unreceiptedRows, src/consumption.mjs): counts every finished result nobody took in; bounded by the 60 s status cache' },
   { table: 'reports', sql: 'SELECT rowid row_id,request_id,created_at at FROM reports ORDER BY rowid DESC LIMIT ?',
     cache: null, reason: 'status evidence (src/status-evidence.mjs): walks rowid backwards and stops at LIMIT, so it reads a fixed number of the newest reports' },
-  { table: 'assignments', sql: GLOBAL_COUNT,
-    cache: null, reason: 'status counts by state (Store.status): a whole-table count shipped before 0.9.76, kept here as a known cost; moving it to counters is separate work' },
-  { table: 'assignments', sql: WORKER_COUNT,
-    cache: null, reason: 'per-worker counts by state (Store.status): shipped before 0.9.76, kept here as a known cost; moving it to counters is separate work' },
-  { table: 'assignments', sql: 'SELECT DISTINCT target_worker worker FROM assignments',
-    cache: null, reason: 'worker names (Store.status): reads only the covering assignments_worker_status index; shipped before 0.9.76' },
+  { table: 'status_assignment_counts', cache: null,
+    sql: "SELECT status,sum(count) count FROM status_assignment_counts WHERE status<>'queued' GROUP BY status",
+    reason: 'One counter per worker and stored state, not rows per job; global status needs each worker contribution.' },
+  { table: 'status_assignment_counts', cache: null,
+    sql: "SELECT status,count FROM status_assignment_counts WHERE worker=? AND status<>'queued'",
+    reason: 'Primary-key lookup of the bounded stored status buckets for one worker.' },
+  { table: 'status_assignment_counts', cache: null,
+    sql: 'SELECT DISTINCT worker FROM status_assignment_counts',
+    reason: 'Reads only worker/status buckets; the status response itself names every represented worker.' },
   { table: 'progress', sql: 'SELECT id row_id,request_id,created_at at FROM progress ORDER BY id DESC LIMIT ?',
     cache: null, reason: 'status evidence (src/status-evidence.mjs): walks the primary key backwards and stops at LIMIT, so it reads a fixed number of the newest notes' },
   // Notification states that only a few rows hold at once (live 2026-12-15: 39 held and open, 0 uncertain, 37
