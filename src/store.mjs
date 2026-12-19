@@ -5020,44 +5020,47 @@ export class Store {
     return null;
   }
   subscribe(id, url, secret, expires, principal='local-principal',worker='dot',connection=null) {
-    const old=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(id);
-    if(old&&old.worker!==worker) throw new Error('subscription worker conflict');
-    if(connection&&resolveWorker(this.workers,connection)!==worker) throw new Error('subscription connection conflict');
-    if(connection?.builtin&&(!this.connectionIsLive||!this.connectionIsLive(connection.connection_id))) throw new Error('subscription connection inactive');
-    const recordedConnection=connection?JSON.stringify(canonical(connection)):null;
-    const replacing=old&&(old.connection?JSON.stringify(canonical(this.subscriptionConnection(old))):null)!==recordedConnection;
-    if(replacing&&(!connection||old.principal!==principal||old.url!==url)) throw new Error('subscription identity conflict');
-    if (old && this.subscriptionSecret(old)!==secret) {
-      // A verified connection replacement suppresses pending/failed old-key events in the same
-      // transaction below, so they cannot block recovery with a fresh secret. A sending event's
-      // receipt is still unknown: rotation stays blocked until that attempt settles.
-      const pending=this.db.prepare(`SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN (${replacing?"'sending'":"'pending','sending','failed'"})`).get(id).n;
-      if (pending) {
-        this.db.prepare('UPDATE subscriptions SET rotation_blocked=1 WHERE id=?').run(id);
-        throw Object.assign(new Error('signing_key_rotation_blocked'), { pending });
+    const blocked=this.transaction(() => {
+      const old=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(id);
+      if(old&&old.worker!==worker) throw new Error('subscription worker conflict');
+      if(connection&&resolveWorker(this.workers,connection)!==worker) throw new Error('subscription connection conflict');
+      if(connection?.builtin&&(!this.connectionIsLive||!this.connectionIsLive(connection.connection_id))) throw new Error('subscription connection inactive');
+      const recordedConnection=connection?JSON.stringify(canonical(connection)):null;
+      const replacing=old&&(old.connection?JSON.stringify(canonical(this.subscriptionConnection(old))):null)!==recordedConnection;
+      if(replacing&&(!connection||old.principal!==principal||old.url!==url)) throw new Error('subscription identity conflict');
+      if (old && this.subscriptionSecret(old)!==secret) {
+        // A verified connection replacement suppresses pending/failed old-key events in the same
+        // transaction below, so they cannot block recovery with a fresh secret. A sending event's
+        // receipt is still unknown: rotation stays blocked until that attempt settles.
+        const pending=this.db.prepare(`SELECT count(*) n FROM notifications WHERE subscription_id=? AND state IN (${replacing?"'sending'":"'pending','sending','failed'"})`).get(id).n;
+        if (pending) {
+          this.db.prepare('UPDATE subscriptions SET rotation_blocked=1 WHERE id=?').run(id);
+          return { pending };
+        }
       }
-    }
-    return this.transaction(() => {
-    if(old) this.releaseSubscriptionReservation(id);
-    if(replacing) {
-      // A verified re-subscribe creates a new row for the same worker, never updates an immutable connection.
-      // Retire unsent events before replaying the queue for the new connection under the stable subscription ID.
-      // A sending event is not retired: its receipt is unknown, queueEvent dedupes against it, and
-      // finishAttempt can still record the outcome before any retry is queued.
-      this.db.prepare("UPDATE notifications SET state='suppressed',last_error='subscription connection replaced' WHERE subscription_id=? AND state IN ('pending','failed')").run(id);
-      this.db.prepare('DELETE FROM assignment_reannouncements WHERE subscription_id=?').run(id);
-      this.db.prepare('DELETE FROM subscriptions WHERE id=?').run(id);
-    }
-    this.db.prepare(`INSERT INTO subscriptions(id,principal,url,args,secret,expires_at,verified_at,state,rotation_blocked,worker,connection) VALUES(?,? ,?,'{}',?,?,?,'active',0,?,?)
-      ON CONFLICT(id) DO UPDATE SET secret=excluded.secret,expires_at=excluded.expires_at,verified_at=excluded.verified_at,state='active',auth_failures=0,rotation_blocked=0`).run(id,principal,url,this.sealSubscription(id, 'secret', secret),expires,this.stamp(),worker,recordedConnection === null ? null : this.sealSubscription(id, 'connection', recordedConnection));
-    const queued=this.db.prepare(`SELECT request_id FROM assignments WHERE status='queued' AND NOT ${PARKED_SQL('assignments')} ORDER BY created_at`).all();
-    for (const row of queued) if(!this.uncertainDeliveries(row.request_id)) this.queueEvent(row.request_id,{id},true);
-    for (const row of this.db.prepare("SELECT message_id,preview FROM messages WHERE status='pending' ORDER BY created_at").all()) {
-      const existing=this.db.prepare("SELECT 1 FROM notifications WHERE message_id=? AND subscription_id=? AND state IN ('pending','sending','failed','delivered')").get(row.message_id,id);
-      if(!existing) this.queueMessageEvent(row.message_id,row.preview,{id});
-    }
-    refreshWorkerMode(this.db,worker,this.nowMs());
-  }); }
+      if(old) this.releaseSubscriptionReservation(id);
+      if(replacing) {
+        // A verified re-subscribe creates a new row for the same worker, never updates an immutable connection.
+        // Retire unsent events before replaying the queue for the new connection under the stable subscription ID.
+        // A sending event is not retired: its receipt is unknown, queueEvent dedupes against it, and
+        // finishAttempt can still record the outcome before any retry is queued.
+        this.db.prepare("UPDATE notifications SET state='suppressed',last_error='subscription connection replaced' WHERE subscription_id=? AND state IN ('pending','failed')").run(id);
+        this.db.prepare('DELETE FROM assignment_reannouncements WHERE subscription_id=?').run(id);
+        this.db.prepare('DELETE FROM subscriptions WHERE id=?').run(id);
+      }
+      this.db.prepare(`INSERT INTO subscriptions(id,principal,url,args,secret,expires_at,verified_at,state,rotation_blocked,worker,connection) VALUES(?,? ,?,'{}',?,?,?,'active',0,?,?)
+        ON CONFLICT(id) DO UPDATE SET secret=excluded.secret,expires_at=excluded.expires_at,verified_at=excluded.verified_at,state='active',auth_failures=0,rotation_blocked=0`).run(id,principal,url,this.sealSubscription(id, 'secret', secret),expires,this.stamp(),worker,recordedConnection === null ? null : this.sealSubscription(id, 'connection', recordedConnection));
+      const queued=this.db.prepare(`SELECT request_id FROM assignments WHERE status='queued' AND NOT ${PARKED_SQL('assignments')} ORDER BY created_at`).all();
+      for (const row of queued) if(!this.uncertainDeliveries(row.request_id)) this.queueEvent(row.request_id,{id},true);
+      for (const row of this.db.prepare("SELECT message_id,preview FROM messages WHERE status='pending' ORDER BY created_at").all()) {
+        const existing=this.db.prepare("SELECT 1 FROM notifications WHERE message_id=? AND subscription_id=? AND state IN ('pending','sending','failed','delivered')").get(row.message_id,id);
+        if(!existing) this.queueMessageEvent(row.message_id,row.preview,{id});
+      }
+      refreshWorkerMode(this.db,worker,this.nowMs());
+    });
+    // Commit the durable blocked indicator before surfacing the refusal.
+    if(blocked) throw Object.assign(new Error('signing_key_rotation_blocked'),blocked);
+  }
   unsubscribe(id) { return this.transaction(() => {
     this.releaseSubscriptionReservation(id);
     this.db.prepare("UPDATE subscriptions SET state='revoked' WHERE id=?").run(id);

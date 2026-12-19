@@ -360,6 +360,7 @@
   "node scripts/workspace-nosandbox-e2e.mjs",
   "node scripts/as-request-binding-test.mjs",
   "node scripts/subscription-storage-test.mjs",
+  "node --test src/subscription-rotation-transaction.test.mjs",
   "node scripts/as-key-publication-test.mjs",
   "node scripts/as-encrypted-storage-test.mjs",
   "node scripts/as-consumed-upsert-test.mjs",
