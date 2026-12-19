@@ -36,7 +36,8 @@ test('inbox and native follower recover the original terminal report after Store
   };
   admit(inbox);
   const handle=await route().delegate({assignment:assignment(native)});
-  for(const id of [native,inbox]) {
+  // The fair service order grants one worker's jobs oldest first; the inbox job was submitted before the native one.
+  for(const id of [inbox,native]) {
     const claim=store.claim(id,'fixture',id,20,null,'dot','acq-'+id,10_000);
     store.finish(id,claim.claim_id,'completed','A stable receipt','Original inert result',id,null,'dot');
   }
