@@ -20,6 +20,19 @@ const replace = (t, object, key, fn) => {
   t.after(() => { object[key] = prior; });
 };
 
+// The store refuses a parent folder that others can write to, and a hosted runner's temp folder can be group-writable. A fixture
+// that exercises a store folder shows the parents as private so each test reaches the fault it injects on every host; the injected
+// fault is the only failure, and the folder checks of the store itself are covered by their own tests.
+function privateParents(t, dir, faults = {}) {
+  const parents = new Set();
+  for (let p = path.dirname(dir); ; p = path.dirname(p)) { parents.add(p); if (p === '/') break; }
+  replace(t, fs, 'lstatSync', (original, target, ...args) => {
+    if (faults[target]) throw faults[target];
+    const found = original(target, ...args);
+    return parents.has(target) && found ? Object.assign(Object.create(Object.getPrototypeOf(found)), found, { mode: found.mode & ~0o022 }) : found;
+  });
+}
+
 test('an incomplete home-marker scan cannot attest local unsynced storage', t => {
   const dir = scratch(t), marker = path.join(dir, '.dropbox');
   replace(t, fs, 'lstatSync', (original, target, ...args) => {
@@ -33,6 +46,7 @@ test('an incomplete home-marker scan cannot attest local unsynced storage', t =>
 
 test('failed prepared-store discovery cannot report an empty sweep', t => {
   const dir = scratch(t);
+  privateParents(t, dir);
   replace(t, fs, 'readdirSync', (original, target, ...args) => {
     if (target === dir) throw fault('ENFILE');
     return original(target, ...args);
@@ -45,15 +59,12 @@ test('unreadable stage preserves a lock directory without attempting removal', t
   fs.mkdirSync(stage); fs.mkdirSync(lock);
   fs.utimesSync(lock, new Date(0), new Date(0));
   const attempted = [];
-  replace(t, fs, 'lstatSync', (original, target, ...args) => {
-    if (target === stage) throw fault('ENOMEM');
-    return original(target, ...args);
-  });
+  privateParents(t, dir, { [stage]: fault('ENOMEM') });
   replace(t, fs, 'rmdirSync', (original, target, ...args) => {
     if (target === lock) { attempted.push(target); throw fault('EIO'); }
     return original(target, ...args);
   });
-  try { pruneNodeStore({ base: dir }); } catch (error) { assert.equal(error.code, 'ENOMEM'); }
+  assert.throws(() => pruneNodeStore({ base: dir }), { code: 'ENOMEM' });
   assert.deepEqual(attempted, []);
 });
 
