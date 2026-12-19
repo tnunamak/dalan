@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { defaultPath } from './paths.mjs';
 import { historyState } from './restore-witness.mjs';
+import { rollbackOwnerFacts } from './rollback-owner-facts.mjs';
 import { readOwnerKey } from './upgrade-snapshot.mjs';
 
 const BASE_TIMEOUT_MS = 120_000, GIB = 1024 ** 3;
@@ -76,7 +77,9 @@ export function migrationEffect(before, after) {
   const rewritten_tables = Object.keys(before.fact_shape).filter(table => before.fact_tables[table] !== after.fact_tables[table]).sort();
   const counts = state => Object.entries(state.high_water).filter(([, n]) => typeof n === 'number');
   const counts_changed = counts(before).some(([table, n]) => after.high_water[table] !== n);
-  return { history_changed: before.history_digest !== after.history_digest, counts_changed, rewritten_tables };
+  const from=rollbackOwnerFacts(before),to=rollbackOwnerFacts(after);
+  return { history_changed: before.history_digest !== after.history_digest, counts_changed, rewritten_tables,
+    ...(from&&to?{expected_owner_facts:{version:2,before:from,after:to}}:{}) };
 }
 
 // Offline migration rehearsal. Copies the live database with VACUUM INTO into a private folder under the home's update-backup/,
@@ -84,7 +87,7 @@ export function migrationEffect(before, after) {
 // Returns null when there is no database to rehearse on; otherwise { schema_from, schema_to, ok: true, migration_ms, migrated }, or throws.
 // `migrated` is the migrationEffect of the candidate's open on the copy, so a rollback can compare the live database with the saved copy taken
 // after the old service stopped without counting the migration's own rewrites as new owner facts (M-506). It is best effort: without it the
-// rollback keeps its version-1 decision. The copy itself is never the reference: it is taken before the drain and the stop, so the old service
+// rollback may proceed only if complete direct facts independently agree. The copy itself is never the reference: it is taken before the drain and the stop, so the old service
 // may still commit rows after it.
 export async function rehearseMigration({ home, candidate, node = process.execPath, timeout, minimumSeconds, remainingMs = () => Infinity }) {
   rehearsalTimeoutMs(0, minimumSeconds); // Validate the option even when no database exists.
@@ -128,7 +131,7 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
     if (out.integrity !== 'ok') throw new Error(`the migrated copy failed its integrity check (${String(out.integrity).slice(0, 200)})`);
     if (!Number.isInteger(out.schema_to)) throw new Error('the candidate did not report a schema version');
     let migrated;
-    try { if (premigration) migrated = migrationEffect(premigration, historyState(copy, { shape: premigration.fact_shape })); } catch { /* version-1 fallback */ }
+    try { if (premigration) migrated = migrationEffect(premigration, historyState(copy)); } catch { /* version-1 fallback */ }
     return { schema_from, schema_to: out.schema_to, ok: true, migration_ms, ...(migrated ? { migrated } : {}) };
   } finally { liveKey?.fill(0);fs.rmSync(dir, { recursive: true, force: true }); }
 }
