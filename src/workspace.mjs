@@ -2042,6 +2042,8 @@ export class Workspace {
         const combined=environment.state!=='none'?environment.state:state;
         if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
         if(finishFacts&&environment.companion) finishFacts.companion=environment.companion;
+        // A named check is requester-declared (it only inherits the owner's setup/companion),
+        // so its plan_digest is not an owner plan receipt and is never stored as one.
         if(!named&&environment.owner_check)finishFacts.owner_check=environment.owner_check;
       } catch(error) {
         if(finishFacts) finishFacts.preparation={state:'failed',duration_ms:Math.max(0,Date.now()-preparationStarted)};
@@ -2357,7 +2359,9 @@ export class Workspace {
   // preview truncation must not discard skipped-segment metadata.
   recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined,finishFacts=null) {
     // Full plan/mount provenance exists only when this exact check phase ran, not for an install or busy host.
-    const ownerCheck=finishFacts?.host_invoked===true&&result.phase==='check'?
+    // Named checks store no owner plan receipt (see check()); the projection
+    // also fails closed when the result cannot name its expected base.
+    const ownerCheck=finishFacts?.host_invoked===true&&result.phase==='check'&&!isNamedCheck(result.check_id)?
       publicOwnerCheckReceipt(finishFacts.owner_check,{base:result.evidence?.base_sha}):null;
     const observed=ownerCheck?{...result,evidence:{...result.evidence,owner_check:ownerCheck}}:result;
     const saved=redactOutput(withCheckCoverage({...observed,outcome:checkRunOutcome(observed)},output.toString('utf8')));
@@ -2445,6 +2449,10 @@ export class Workspace {
   async prepareEnvironment(dir,baseSha,ownerSpec,spec,options={}) {
     const {repo=null,budgets,maskPaths=[],cancelled}=options;
     // Recheck the digest before touching the base or preparing anything.
+    // planDigest audit: the only caller passing a frozen digest is owner verification, with
+    // frozen.checkDigests[check_id] -- fingerprint(normalizeOwnerCheck(spec) minus
+    // first_party_build), exactly planDigest(normalized owner spec) here. The ordinary
+    // path passes none and mints planDigest(ownerSpec) from the normalized spec.
     const frozenPlan=ownerCheckReceipt(ownerSpec,baseSha,{frozenDigest:options.planDigest});
     // The owner-approved companion is verified against the pinned base commit's bytes before any setup or toolchain lookup runs.
     const verified=verifyCompanionBinding({approved:ownerSpec?.companion??null,baseSha,readBlob:name=>baseBlob(dir,baseSha,name)});

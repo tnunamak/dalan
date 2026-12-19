@@ -247,8 +247,14 @@ test('one exact owner-plan test receipt says ran and retains the completed repor
     const reportId=f.finish().receipt_id;
     const candidate={state:'materialized',request_id:requestId,report_id:reportId,
       base_sha:BASE,patch_sha256:DIFF,tree_digest:tree,execution_input_sha256:input,materialized_path:'/fictional-w5/candidate'};
+    candidate.artifact_id='fixture-patch-artifact';
     f.store.db.prepare(`UPDATE delegated_results SET fields=json_set(fields,'$.candidate',json(?))
       WHERE request_id=? AND report_id=?`).run(JSON.stringify(candidate),requestId,reportId);
+    // A settled pass is read only against the exact plan and candidate the intake receipt bound.
+    const bodyRow=f.store.db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=? AND request_id=?').get(reportId,requestId);
+    f.store.db.prepare('UPDATE delegated_result_receipts SET body=? WHERE report_id=? AND request_id=?').run(JSON.stringify({
+      ...JSON.parse(bodyRow.body),plan:{id:'fixture-plan',version:1,checks:['changed-test'],acceptance:[]},
+      candidate:{artifact_id:candidate.artifact_id,sha256:DIFF}}),reportId,requestId);
     const get=()=>ownerBuildRead(f.store.get(requestId),{checking:f.store.verificationSettling(requestId),exactOwner:true});
     const pending=get();
     assert.deepEqual(pending,{request_id:requestId,status:'checking',report:null});
