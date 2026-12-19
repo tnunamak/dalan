@@ -89,8 +89,8 @@ import {workArtifactProjection,bindWorkArtifact,ONWARD_PROJECTION_UNQUALIFIED,NA
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
-import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance, recordRequesterJob } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
+import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
@@ -267,7 +267,7 @@ const envDeferQueued=readEnv('DALAN_DEFER_QUEUED')===undefined?null:Number(readE
 if(envDeferQueued!==null&&(!Number.isSafeInteger(envDeferQueued)||envDeferQueued<1)) throw new Error('DALAN_DEFER_QUEUED must be a positive integer');
 loadMainThreadIds();
 t3ReadToolsOff();
-const startupRequesterAllowance=loadRequesterAllowance();
+loadRequesterAllowance(); // Validate startup input; actual admission re-reads its effective policy.
 if(t3ToolsEnabled&&!legacyProfile) {
   const t3Workers=[...workers.workers].filter(([,worker])=>worker.capabilities.has('t3'));
   if(t3Workers.length) {
@@ -707,7 +707,6 @@ if(signal)store.signalPollSubject=worker=>{
 store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
 store.capacity=claimCapacity; store.limits=redeliveryLimits;
-store.bindW1StartupConfig({requesterAllowance:startupRequesterAllowance});
 // Enrollment is not repository policy; a repo edit does not cancel a live
 // claim. Read the current roster without the repo audit, and do not silently
 // fall back to the legacy profile if the named roster disappears.
@@ -731,6 +730,7 @@ if(a2aRouteFile){
     },
   });
 }
+store.bindW1StartupConfig(); // No claim that this covers independently loaded requester or A2A admission policy.
 const workspaceEnabled=!!oauth && readEnv('DALAN_ENABLE_WORKSPACE')==='1';
 const workspace=workspaceEnabled?new Workspace(store,true,{requirePreparedMirror:true}):null;
 const protocolServices=catalogProfile==='protocol-v0'?createProtocolServices(store,{
@@ -2622,10 +2622,15 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const inputView=store.requesterTextForWorker(row,{worker,subject,connection:connectionId,claim_id:inputClaim});
       const visible=row.report&&!activeGrant?withoutOwnerEvidence(inputView):inputView;
       const slot=store.workerSlotFacts(row,worker,subject);
+      let guidanceClaim=null;
+      if(a.claim_id&&store.liveHeldClaim(requestId,a.claim_id,subject,worker)) {
+        try { store.assertWorkerConnection(requestId,a.claim_id,subject,worker,connectionId); guidanceClaim=a.claim_id; }
+        catch { /* Ordinary status still reads; no publication guidance for an unverified holder. */ }
+      }
       return {...withheldFromOtherConnection(publicWorkerGet(withAvailableChecks(visible,true,worker,subject,null,connectionId)),otherConnection),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...(activeGrant&&!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
-        ...pinnedSourceReply(row,principal,connectionId,a),guidance:(slot.slot_note?`${slot.slot_note} `:'')+store.guidanceFor(worker,row.assignment)+checkpointHint(strictJob||!activeGrant)+questionHint(strictJob||!activeGrant)+(pendingCheck?
+        ...pinnedSourceReply(row,principal,connectionId,a),guidance:(slot.slot_note?`${slot.slot_note} `:'')+store.guidanceFor(worker,row.assignment,guidanceClaim)+checkpointHint(strictJob||!activeGrant)+questionHint(strictJob||!activeGrant)+(pendingCheck?
           ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}). Poll workspace_result for its result, or call finish now: finish stores your report once and records a check that has not ended as not run. Do not keep polling get.`:'')};
     }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
@@ -3717,13 +3722,12 @@ const adminServer=http.createServer(async(req,res)=>{
       // and scripts submit without continuing_worker_selection. Corrections and follow-ups continue a job already started.
       // Check and record happen in this synchronous step.
       const heldToAllowance=!committedAtSubmit&&heldToRequesterAllowance();
-      if(heldToAllowance){assertRequesterAllowance(store.db,loadRequesterAllowance(),store.nowMs());recordRequesterJob(store.db,payload.request_id,store.nowMs());}
+      const submit=heldToAllowance?store.submitWithRequesterAllowance.bind(store,loadRequesterAllowance()):store.submit.bind(store);
       mutationMayHaveCommitted=true;
       let result;
       try {
-            result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions});
+            result=submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions});
       } catch(error) {
-        if(heldToAllowance&&!store.hasAssignment(payload.request_id)) store.db.prepare('DELETE FROM requester_allowance_events WHERE request_id=?').run(payload.request_id);
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
         // store.submit is one transaction: when it threw and this request has no row, nothing was queued, so the refusal is definite.
         try { if(!store.hasAssignment(payload.request_id)) mutationMayHaveCommitted=false; } catch { /* unreadable store: stay unconfirmed */ }

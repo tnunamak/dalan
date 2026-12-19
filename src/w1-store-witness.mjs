@@ -224,6 +224,30 @@ export function installClockWitness(db) {
 // The process that already validated and loaded the effective settings supplies an exact projection.
 // A keyed digest keeps even small/guessable policy values out of durable evidence. Timestamps are
 // diagnostics only: current authority is the caller's verified owner and the consumed snapshot.
+// Canonicalize the typed in-memory projection before passing it to the
+// existing digest function. Object insertion order and collection order are
+// not policy. Type tags keep a Map/Set distinct from a lookalike JSON value.
+function canonicalConfig(value, parents=new Set()) {
+  if(value===null) return ['null'];
+  if(typeof value==='undefined') return ['undefined'];
+  if(typeof value==='string'||typeof value==='boolean') return [typeof value,value];
+  if(typeof value==='number') return ['number',Object.is(value,-0)?'-0':String(value)];
+  if(typeof value!=='object'||parents.has(value)) throw new Error('unsupported W1 configuration value');
+  const child=v=>canonicalConfig(v,parents);
+  const byJSON=(a,b)=>{ const x=JSON.stringify(a),y=JSON.stringify(b); return x<y?-1:x>y?1:0; };
+  parents.add(value);
+  try {
+    if(Array.isArray(value)) return ['array',Array.from(value,child)];
+    if(value instanceof Map) return ['map',[...value].map(([k,v])=>[child(k),child(v)]).sort(byJSON)];
+    if(value instanceof Set) return ['set',[...value].map(child).sort(byJSON)];
+    if(Object.getPrototypeOf(value)!==Object.prototype&&Object.getPrototypeOf(value)!==null)
+      throw new Error('unsupported W1 configuration object');
+    return ['object',Object.keys(value).sort().map(k=>[k,child(value[k])])];
+  } finally { parents.delete(value); }
+}
+
+// These SQL triggers enforce Store protocol and append-only structure, not
+// authentication against a process with write access to the SQLite file.
 export function openConfigWitness(db,{stamp,digest}) {
   let pending=null;
   const same=(...actual)=>pending!==null&&actual.length===pending.length&&actual.every((value,i)=>value===pending[i]);
@@ -256,7 +280,7 @@ export function openConfigWitness(db,{stamp,digest}) {
   };
   return {
     observe(source,scope,issuer,snapshot) {
-      const hash=digest([source,scope,issuer,snapshot]);
+      const hash=digest(canonicalConfig([source,scope,issuer,snapshot]));
       const prior=db.prepare('SELECT generation,digest,recorded_at FROM w1_config_generations WHERE source=? AND scope=? ORDER BY generation DESC LIMIT 1').get(source,scope);
       const generation=(prior?.generation??0)+(prior?.digest===hash?0:1);
       const now=stamp(), at=prior?.recorded_at>now?prior.recorded_at:now;

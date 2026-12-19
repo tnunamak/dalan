@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { join } from 'node:path';
 import { checkAlerts } from './alerts.mjs';
 import { Store } from './store.mjs';
+import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 import { LEGACY_PROFILE, parseWorkers } from './workers.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 
@@ -17,7 +18,7 @@ let n = 0;
 function fixture() {
   const clock = { now: Date.parse('2026-12-15T00:00:00.000Z') };
   const workers = { ...LEGACY_PROFILE, workers: new Map([['dot', { ...LEGACY_PROFILE.workers.get('dot'), unmediatedEffects: false }]]) };
-  const s = new Store(join(home, `s${n++}.db`), { now: () => clock.now, capacity: 2, limits, workers });
+  const s = new Store(join(home, `s${n++}.db`), { now: () => clock.now, capacity: 2, limits, workers, ownerIssuer: ownerIssuerFingerprint('fixture-operator-key') });
   s.startedMs = clock.now - HOUR;
   return { s, clock };
 }
@@ -144,7 +145,7 @@ test("an expiry hold's page keeps the bridge's own evidence (tool calls, last to
 function pushFixture({push=true,repos=['owner/example']}={}) {
   const clock = { now: Date.parse('2026-12-15T00:00:00.000Z') };
   const workers = parseWorkers({ workers: { 'dot': { repos, worker_push: push, unmediated_effects: false } } }, { builtin: true });
-  const s = new Store(join(home, `p${n++}.db`), { now: () => clock.now, capacity: 4, limits, workers });
+  const s = new Store(join(home, `p${n++}.db`), { now: () => clock.now, capacity: 4, limits, workers, ownerIssuer: ownerIssuerFingerprint('fixture-operator-key') });
   s.startedMs = clock.now - HOUR;
   return { s, clock };
 }
