@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { Jar, Vendor, form, hit, pkce } from './live-trial/fake-vendor.mjs';
 import { fetchFresh as fetch } from '../src/test-support/fetch.mjs';
 import { fixtureListening, reservedPort } from '../src/test-support/port.mjs';
-import { markTestHuman } from '../src/human-confirmation.mjs';
+import { fixtureHumanArgs } from '../src/test-support/fixture-human-command.mjs';
 
 const repo = process.env.DALAN_REPO ?? path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
@@ -27,8 +27,8 @@ async function check(id, name, fn) {
 class Bridge {
   constructor(name) { this.home = path.join(root, name); this.config = path.join(this.home, '.config/dot-bridge'); }
   get env() { return { ...process.env, HOME: this.home, DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_AUTH_MODE: 'builtin', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', NODE_ENV: 'test' }; }
-  cli(args, input) { markTestHuman(this.home); const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env }, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr, json() { return JSON.parse(r.stdout); } }; }
-  cliAsync(args) { markTestHuman(this.home); return new Promise(resolve => { const c = spawn(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env } }); let stdout = '', stderr = ''; c.stdout.on('data', b => { stdout += b; }); c.stderr.on('data', b => { stderr += b; }); c.on('close', code => resolve({ code, stdout, stderr })); }); }
+  cli(args, input) { const r = spawnSync(process.execPath, [...fixtureHumanArgs, 'bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env }, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr, json() { return JSON.parse(r.stdout); } }; }
+  cliAsync(args) { return new Promise(resolve => { const c = spawn(process.execPath, [...fixtureHumanArgs, 'bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env } }); let stdout = '', stderr = ''; c.stdout.on('data', b => { stdout += b; }); c.stderr.on('data', b => { stderr += b; }); c.on('close', code => resolve({ code, stdout, stderr })); }); }
   async init() {
     this.port = 1; // private setup placeholder; replaced before startup
     this.pub = `http://127.0.0.1:${this.port}`;

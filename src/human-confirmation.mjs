@@ -12,22 +12,13 @@ import { refusalText } from './requester-advice.mjs';
 //
 // This object is the one seam. Production reads the real terminal; a test replaces `interactive` and `typed` in process
 // (pass `human` to the command). A spawned CLI is never trusted from its environment: no variable turns the confirmation
-// off. The two non-terminal ways in are both files inside the home the command runs with, so an inherited or sourced
-// environment alone grants nothing:
-//  - `dalan try` already asked the person on its own terminal, so it hands its approve child a one-use nonce over an
-//    inherited pipe (fd 3) and leaves only the nonce's hash in the trial home; the child consumes the hash file on first
-//    use, so the handoff cannot be replayed by a later process.
-//  - a test stands in for the person by creating the test flag file inside its fixture home (markTestHuman); sourcing a
-//    fixture environment into a real shell creates no flag in the real home.
+// off. An inherited environment alone grants nothing.
+// `dalan try` already asked the person on its own terminal, so it hands its approve child a one-use nonce over an
+// inherited pipe (fd 3) and leaves only the nonce's hash in the trial home; the child consumes the hash file on first
+// use, so the handoff cannot be replayed by a later process.
 export const TYPED_DIGEST_LENGTH = 6;
-export const TEST_HUMAN_FLAG = '.dalan-test-human';
 const HANDOFF_FILE = '.dalan-human-handoff';
 const hashOf = nonce => createHash('sha256').update(nonce).digest('hex');
-
-export function markTestHuman(home) {
-  fs.mkdirSync(home, { recursive: true });
-  fs.writeFileSync(path.join(home, TEST_HUMAN_FLAG), 'test\n', { mode: 0o600 });
-}
 
 // Parent side of the one-use handoff: run `command` with the nonce on fd 3. Resolves with stdout; rejects with an
 // Error whose message is the child's stderr (or stdout, or the spawn error), like the execFile callers it replaces.
@@ -82,14 +73,12 @@ function parentHandoff(env) {
   } catch { /* no fd 3, no handoff file: not a parent handoff */ }
   return handoff;
 }
-const testHuman = env => Boolean(env.HOME) && fs.existsSync(path.join(env.HOME, TEST_HUMAN_FLAG));
-const stoodInFor = env => parentHandoff(env) || testHuman(env);
 
 export const humanSeam = {
-  interactive: (env = process.env) => Boolean(process.stdin.isTTY && process.stdout.isTTY) || stoodInFor(env),
+  interactive: (env = process.env) => Boolean(process.stdin.isTTY && process.stdout.isTTY) || parentHandoff(env),
   show: text => { process.stderr.write(text + '\n'); },
   async typed(prompt, expected, env = process.env) {
-    if (stoodInFor(env)) return expected;
+    if (parentHandoff(env)) return expected;
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
     try { return await new Promise(resolve => rl.question(prompt, resolve)); } finally { rl.close(); }
   },

@@ -1,3 +1,4 @@
+import { fixtureHumanArgs } from '../src/test-support/fixture-human-command.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -270,7 +271,7 @@ try {
   assert.equal(adapter.q1('SELECT state FROM policy_work_orders WHERE request_id=?',timeoutPayload.request_id).state,'queued');
   // Exercise the owner CLI against the real private socket, including the
   // durable receipt used before and after materialization.
-  const cli=(...args)=>new Promise((resolve,reject)=>{const child=spawn(process.execPath,['bin/dalan.mjs',...args],{env:fixtureEnv(adapter.home)});let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('error',reject);child.on('close',code=>resolve({code,stdout,stderr}));});
+  const cli=(...args)=>new Promise((resolve,reject)=>{const child=spawn(process.execPath,[...fixtureHumanArgs, 'bin/dalan.mjs',...args],{env:fixtureEnv(adapter.home)});let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('error',reject);child.on('close',code=>resolve({code,stdout,stderr}));});
   const cliPayload=assignment('req_pull_cli'),jobFile=path.join(adapter.home,'job.json');fs.writeFileSync(jobFile,JSON.stringify(cliPayload));
   let output=await cli('submit','--file',jobFile,'--eligible','alpha,beta','--execution','worker','--json');assert.equal(output.code,0,output.stderr);assert.ok(JSON.parse(output.stdout).work_order_id);
   output=await cli('get',cliPayload.request_id,'--json');assert.equal(output.code,0,output.stderr);assert.equal(JSON.parse(output.stdout).status,'queued');

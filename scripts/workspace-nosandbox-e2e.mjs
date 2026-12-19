@@ -2,6 +2,7 @@
 // Repository and artifact tools with no sandbox: a built-in-auth bridge with workspace on and NO host executor (no bwrap, any platform).
 // Patch, artifact and workspace_result work; run_check is refused with a clear message. Local fixture repo only, no network.
 // Run: node scripts/workspace-nosandbox-e2e.mjs
+import { fixtureHumanArgs } from '../src/test-support/fixture-human-command.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -50,7 +51,7 @@ class Bridge {
     this.resource = `${this.url}/${this.secret}/mcp`;
     return this;
   }
-  cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env, input, encoding: 'utf8', timeout: 30000 }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; }
+  cli(args, input) { const r = spawnSync(process.execPath, [...fixtureHumanArgs, 'bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env, input, encoding: 'utf8', timeout: 30000 }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; }
   async start() {
     const startAt = candidate => new Promise((resolve, reject) => {
       this.port = candidate; this.url = `http://127.0.0.1:${candidate}`; this.resource = `${this.url}/${this.secret}/mcp`;

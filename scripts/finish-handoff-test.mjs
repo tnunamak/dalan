@@ -35,7 +35,7 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot: {
     unmediated_effects: false, connections: [{ issuer: 'https://issuer.test', subject: 'local-principal', client_id: 'fixture' }], ...workerExtra } }, default_execution: 'none' }), { mode: 0o600 });
   env.DALAN_WORKERS_FILE = workersFile;
-  const server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const server = spawn(process.execPath, ['src/test-support/successor-fixture-server.mjs'], { cwd: repo, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '', errors = '', exited = false, port;
   const stopped = new Promise(resolve => server.once('exit', () => { exited = true; resolve(); }));
   server.stdout.on('data', b => { output += b; const m = /^MCP listening on (?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\r?\n/m.exec(output); if (m) port = Number(m[1]); });

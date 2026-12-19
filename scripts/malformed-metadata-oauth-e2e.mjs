@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Reproduce and guard against metadata enrichment stranding an OAuth-authenticated claim.
+import { fixtureHumanArgs } from '../src/test-support/fixture-human-command.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {reservedPort} from '../src/test-support/port.mjs';
@@ -66,7 +67,7 @@ class Bridge {
   }
 
   cli(args, input) {
-    const result = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], {
+    const result = spawnSync(process.execPath, [...fixtureHumanArgs, 'bin/dot-worker.mjs', ...args], {
       cwd: repoRoot, env: this.env, input, encoding: 'utf8', timeout: 30000,
     });
     return { code: result.status, stdout: result.stdout, stderr: result.stderr };

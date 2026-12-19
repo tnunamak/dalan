@@ -30,7 +30,7 @@ const patch = new URL('./fixture-consumer.mjs', import.meta.url).href;
 // A scratch bridge has no real supervisor, edition or recorded worker-route pass to observe, so a bridge process
 // (src/server.mjs or the conformance bootstrap as the entry) is given fixed ones; without them no wake could ever be turned on in a bridge test.
 // Unit tests build their own wake service and are not touched.
-const isWakeService = url => url.startsWith('file:') && url.endsWith('/src/w2-wake-service.mjs') && /[\\/](src[\\/]server|scripts[\\/]conformance[\\/]service-bootstrap)\.mjs$/.test(process.argv[1] ?? '');
+const isWakeService = url => url.startsWith('file:') && url.endsWith('/src/w2-wake-service.mjs') && /[\\/](src[\\/]server|scripts[\\/]conformance[\\/]service-bootstrap|src[\\/]test-support[\\/]successor-fixture-server)\.mjs$/.test(process.argv[1] ?? '');
 const realObservers = 'routeDecide,servingReleaseId=null,observeSessionFingerprint=inst=>sessionFingerprint(inst),observeSupervisor=null,';
 const fixtureObservers = `routeDecide=()=>({qualified:true,reasons:[],receipt_refs:[{receipt_id:'fixture-r1',scenario:'submit',work_id:'req_fixture_1',attempt_id:'run_fixture_1',evidence_ref:'fixture-ref-1'}]}),
   servingReleaseId=null,observeSessionFingerprint=inst=>sessionFingerprint(inst,'fixture-supervisor-edition'),

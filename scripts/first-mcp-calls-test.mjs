@@ -10,13 +10,13 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { beginPairing, openSession, DEMO_REDIRECT } from '../src/demo-worker.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
-import { markTestHuman } from '../src/human-confirmation.mjs';
+import { fixtureHumanArgs } from '../src/test-support/fixture-human-command.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const WORKER = 'acme';
 const home = fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP ?? os.tmpdir(), 'dalan-first-mcp-'));
 const env = { PATH: process.env.PATH, HOME: home, DALAN_CONSUMER: 'owner-digest', DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'protocol-v0' };
-const dalan = args => { markTestHuman(home); return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: env, cwd: repo, timeout: 30_000 },
+const dalan = args => { return new Promise((resolve, reject) => execFile(process.execPath, [...fixtureHumanArgs, path.join(repo, 'bin/dalan.mjs'), ...args], { env: env, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => error ? reject(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`)) : resolve(stdout))); };
 let server, mcp, nextId = 1, passed = false;
 const pending = new Map();

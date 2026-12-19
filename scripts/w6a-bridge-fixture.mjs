@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fixtureListening, reservedPort } from '../src/test-support/port.mjs';
 import { CALLBACK, Vendor } from './live-trial/fake-vendor.mjs';
-import { markTestHuman } from '../src/human-confirmation.mjs';
+import { fixtureHumanArgs } from '../src/test-support/fixture-human-command.mjs';
 
 export const repo = path.resolve(new URL('..', import.meta.url).pathname);
 
@@ -25,14 +25,12 @@ export class Bridge {
     const env = { ...process.env, HOME: this.home, DOT_BRIDGE_PORT: String(this.port), DOT_BRIDGE_AUTH_MODE: 'builtin', DOT_BRIDGE_TEST_OAUTH: '1',
       NODE_ENV: 'test', DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS: '1', DALAN_HOST_CHECKS: '1', DALAN_T3CODE_BIN: path.join(this.home, 'no-t3'),
       };
-    // The test stands in for the person at the terminal who types the digest: a flag file in the fixture home
-    // (src/human-confirmation.mjs), never an environment variable a real shell could inherit.
-    markTestHuman(this.home);
+
     for (const key of Object.keys(env)) if (key.startsWith('DALAN_HOST_CHECK_UNIT')) delete env[key];
     return env;
   }
   cli(args, input) {
-    const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env, input, encoding: 'utf8' });
+    const r = spawnSync(process.execPath, [...fixtureHumanArgs, 'bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env, input, encoding: 'utf8' });
     return { code: r.status, stdout: r.stdout, stderr: r.stderr, json: () => JSON.parse(r.stdout) };
   }
   async start() {

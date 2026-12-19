@@ -10,7 +10,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash, createHmac, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fetchFresh as fetch } from '../src/test-support/fetch.mjs';
-import { markTestHuman } from '../src/human-confirmation.mjs';
+import { fixtureHumanArgs } from '../src/test-support/fixture-human-command.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
@@ -118,8 +118,8 @@ class Bridge {
     await new Promise(resolve => { child.once('exit', resolve); child.kill('SIGTERM'); });
   }
   cli(args, input) {
-    markTestHuman(this.home);
-    const result = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: this.codeRoot, env: this.env, encoding: 'utf8', input });
+
+    const result = spawnSync(process.execPath, [...fixtureHumanArgs, 'bin/dot-worker.mjs', ...args], { cwd: this.codeRoot, env: this.env, encoding: 'utf8', input });
     return { code: result.status, stdout: result.stdout, stderr: result.stderr, json: () => JSON.parse(result.stdout) };
   }
   sql(query, ...args) {

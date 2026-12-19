@@ -50,7 +50,7 @@ fs.writeFileSync(path.join(config, 'workers.json'), JSON.stringify({ workers: { 
 const env = { ...process.env, HOME: home, DALAN_PORT: '0', DALAN_AUTH_MODE: 'oauth', DALAN_TEST_OAUTH: '1',
   DALAN_ROUTE_RECORDS_DIR: writeRouteRecords(path.join(home, 'route-records'), { callers: ['claude-code-terminal'] }), DALAN_TEST_REQUESTER_ROUTE: 'claude-code-terminal',
   DALAN_ENABLE_WORKSPACE: '1', DALAN_T3_DRY_RUN: '1', DALAN_WORKSPACE_ROOT: workRoot, DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE: repoDir };
-const server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+const server = spawn(process.execPath, ['src/test-support/successor-fixture-server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
 let childClosed = false;
 const closed = new Promise(resolve => server.once('close', () => { childClosed = true; resolve(true); }));
 function waitForChildClose(ms) {

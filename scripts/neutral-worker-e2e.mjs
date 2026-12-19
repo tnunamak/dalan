@@ -11,7 +11,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { beginPairing, DEMO_REDIRECT, openSession } from '../src/demo-worker.mjs';
 import { reservedPort } from '../src/test-support/port.mjs';
-import { markTestHuman } from '../src/human-confirmation.mjs';
+import { fixtureHumanArgs } from '../src/test-support/fixture-human-command.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const WORKER = 'assistant';
@@ -28,7 +28,7 @@ const home = fs.mkdtempSync(path.join(tempRoot, 'neutral-'));
 let port = null;
 const env = { PATH: process.env.PATH, HOME: home, DALAN_CONSUMER: 'owner-digest', DALAN_LOOPBACK: '1', DALAN_AUTH_MODE: 'builtin', DALAN_PORT: '0' };
 const seen = [];
-const dalan = args => { markTestHuman(home); return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args], { env: env, cwd: repo, timeout: 30_000 },
+const dalan = args => { return new Promise((resolve, reject) => execFile(process.execPath, [...fixtureHumanArgs, path.join(repo, 'bin/dalan.mjs'), ...args], { env: env, cwd: repo, timeout: 30_000 },
   (error, stdout, stderr) => {
     seen.push([`cli: dalan ${args.slice(0, 2).join(' ')} (stdout)`, stdout], [`cli: dalan ${args.slice(0, 2).join(' ')} (stderr)`, stderr]);
     if (error) { reject(Object.assign(new Error(`dalan ${args.slice(0, 2).join(' ')}: ${(stderr || stdout || error.message).trim()}`), { code: error.code, stdout })); } else { resolve(stdout); }

@@ -58,6 +58,18 @@ const dirUrl = dir => new URL(`file://${dir}/`);
   pass('pairing qualification: per caller, live receipts for every packet scenario, other callers neither add nor subtract');
 }
 
+// The production wiring deliberately has no environment-based route or record selection.
+{
+  const source=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const at=source.indexOf('const successorGate='), until=source.indexOf('successorGate.announce',at);
+  assert.ok(at>=0&&until>at);
+  const routeWiring=source.slice(at,until);
+  assert.doesNotMatch(routeWiring,/readEnv\(|process\.env/);
+  assert.match(routeWiring,/createSuccessorGate\(\{log\}\)/);
+  assert.match(routeWiring,/callerRouteOfJob\(id=>store\.jobRoute\(id\),requestId\)/);
+  assert.match(source,/if\(directEntry\) await main\(\)/);
+}
+
 // ---- the gate ------------------------------------------------------------------------------------------------
 {
   const gate = createSuccessorGate({ dir: dirUrl(recordsDir('gate', { callers: [TERMINAL] })) });
@@ -88,7 +100,7 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot: {
     connections: [{ issuer: 'https://issuer.test', subject: 'local-principal', client_id: 'fixture' }], ...workerExtra } }, default_execution: 'none' }), { mode: 0o600 });
   env.DALAN_WORKERS_FILE = workersFile;
-  const server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const server = spawn(process.execPath, ['src/test-support/successor-fixture-server.mjs'], { cwd: repo, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '', errors = '', exited = false, port;
   const stopped = new Promise(resolve => server.once('exit', () => { exited = true; resolve(); }));
   let listening; const heard = new Promise(resolve => { listening = resolve; });

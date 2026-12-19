@@ -13,7 +13,7 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { migrateScopeConfirmations, requireConfirmation, scopeSnapshot, scopeConfirmationProof, settleConfirmation, CONFIRMATION_TTL_MS } from '../src/scope-confirmation.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
-import { markTestHuman, TEST_HUMAN_FLAG } from '../src/human-confirmation.mjs';
+import { fixtureHumanArgs } from '../src/test-support/fixture-human-command.mjs';
 
 import { entryRouteHeader } from '../src/requester-route.mjs';
 const ownerSecret='fixture independent home secret 123456789';
@@ -187,7 +187,7 @@ try {
   assert.equal(count('assignments',rider.request_id),0);
 
   // The owner's command: with an ID it shows the preview; with the revision it settles that exact preview.
-  const cli=(...args)=>{const extra=typeof args.at(-1)==='object'?args.pop():{};return spawnSync(process.execPath,['bin/dot-worker.mjs',...args,'--json'],{cwd:repo,env:{...env,...extra},encoding:'utf8'});};
+  const cli=(...args)=>{const extra=typeof args.at(-1)==='object'?args.pop():{};const {humanFixture=false,...fixtureEnv}=extra;return spawnSync(process.execPath,[...(humanFixture?fixtureHumanArgs:[]),'bin/dot-worker.mjs',...args,'--json'],{cwd:repo,env:{...env,...fixtureEnv},encoding:'utf8'});};
   const viaCli=repoJob('req_scope_cli','acme/other','CANARY confirm from the command line.'),cliHold=await submit(viaCli);
   const shown=cli('approve',viaCli.request_id);assert.equal(shown.status,0,shown.stderr);
   assert.equal(JSON.parse(shown.stdout).confirmation.revision,cliHold.body.confirmation.revision);
@@ -207,7 +207,7 @@ try {
   assert.notEqual(piped.status,0,'a confirmation without a terminal is refused');
   assert.match(piped.stderr+piped.stdout,/human_confirmation_required/);assert.deepEqual(states(viaCli.request_id),['pending'],'nothing was confirmed');
   assert.equal((await submit(viaCli)).status,409,'the held job is still held');
-  markTestHuman(home);const done=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision);fs.rmSync(path.join(home,TEST_HUMAN_FLAG),{force:true});
+  const done=cli('approve',viaCli.request_id,'--revision',cliHold.body.confirmation.revision,{humanFixture:true});
   assert.equal(done.status,0,done.stderr);assert.equal(JSON.parse(done.stdout).confirmation.state,'confirmed');
   // The person saw every fact the revision binds, not only the revision and worker.
   for(const fact of ['repos','acme/other','scope','deliver','disclosure','valid_until','task','CANARY confirm from the command line','cost ceiling','retention']) assert.ok(done.stderr.includes(fact),'the held-job preview does not show '+fact);

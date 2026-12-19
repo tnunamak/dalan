@@ -22,7 +22,7 @@ import {
   resourceUrlFromManifest,
 } from './common.mjs';
 import { persistenceProof } from './teardown.mjs';
-import { markTestHuman } from '../../src/human-confirmation.mjs';
+import { fixtureHumanArgs } from '../../src/test-support/fixture-human-command.mjs';
 
 const script = name => path.join(REPO, 'scripts/live-trial', `${name}.mjs`);
 const childEnv = {
@@ -126,8 +126,8 @@ function assertSecretAbsent(result, label, secret) {
 
 function ownerClient(manifest) {
   const cli = args => {
-    markTestHuman(manifest.home);
-    const result = spawnSync(process.execPath, [path.join(REPO, 'bin/dalan.mjs'), ...args], {
+
+    const result = spawnSync(process.execPath, [...fixtureHumanArgs, path.join(REPO, 'bin/dalan.mjs'), ...args], {
       cwd: REPO,
       // The dry run stands in for the owner at a terminal, as the other approval tests do; the README's live trial uses a real one.
       env: { HOME: manifest.home, PATH: process.env.PATH ?? '', NODE_ENV: 'test', DOT_BRIDGE_TEST_OAUTH: '1' },

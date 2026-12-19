@@ -160,7 +160,7 @@ import { witnessRootFor } from './restore-witness.mjs';
 import { ISSUE_TRANSPORT_SESSIONS, currentTransportSession, endTransportSession, grantTransportSession, issueTransportSession, observeTransportSession } from './transport-sessions.mjs';
 import { workContinuity } from './work-recovery.mjs';
 
-export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
+export async function main({protocolServiceAdapters,loopbackOnly=false,successorFixture}={}) {
 if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean');
 process.umask(0o077);
 const home = os.homedir();
@@ -389,13 +389,13 @@ if(t3ToolsEnabled) await loadT3Audit();
 const absentId=`req_${randomUUID()}`;
 if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
-// Test seams, not product configuration: where the route records are read from (default: the shipped records), and the
-// caller route of every job. The bridge records a job's caller route at admission (see below), so a successor is
-// offered only when a route wave qualifies that pairing.
-const routeRecordsDir=readEnv('DALAN_ROUTE_RECORDS_DIR');
-const successorGate=createSuccessorGate({dir:routeRecordsDir?pathToFileURL(path.resolve(routeRecordsDir)+path.sep):undefined,log});
-// The caller route is what the bridge recorded at admission (qualification/caller-route.mjs); the test variable only overrides it in fixtures.
-const requesterRouteOf=requestId=>readEnv('DALAN_TEST_REQUESTER_ROUTE')||callerRouteOfJob(id=>store.jobRoute(id),requestId);
+// Installed and direct launches use only shipped route records and admission's stored caller route.
+if(successorFixture&&managedLaunch)throw new Error('successor fixtures are not supported by a managed service');
+const successorGate=successorFixture?.createGate({log})??createSuccessorGate({log});
+const storedRequesterRoute=requestId=>callerRouteOfJob(id=>store.jobRoute(id),requestId);
+const requesterRouteOf=successorFixture
+  ? requestId=>successorFixture.requesterRouteOf(requestId,storedRequesterRoute)
+  : storedRequesterRoute;
 successorGate.announce([...workers.workers].filter(([,w])=>w.finishHandoff).map(([name])=>name));
 // The finish handoff setting, only when the worker's route is qualified for the finished job's caller route (A-23).
 const successorSetting=(worker,requestId)=>successorGate.offered(worker,requesterRouteOf(requestId))?workers.workers.get(worker)?.finishHandoff:undefined;

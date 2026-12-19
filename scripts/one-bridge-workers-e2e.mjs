@@ -11,7 +11,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Vendor, CALLBACK } from './live-trial/fake-vendor.mjs';
 import { fixtureListening, reservedPort } from '../src/test-support/port.mjs';
-import { markTestHuman } from '../src/human-confirmation.mjs';
+import { fixtureHumanArgs } from '../src/test-support/fixture-human-command.mjs';
 
 // BEGIN durable worker policy fixture
 {
@@ -63,8 +63,8 @@ let secret;
 let resource;
 
 function cli(args, input) {
-  markTestHuman(home);
-  const result = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], {
+
+  const result = spawnSync(process.execPath, [...fixtureHumanArgs, 'bin/dot-worker.mjs', ...args], {
     cwd: repo,
     env: serverEnv,
     input,

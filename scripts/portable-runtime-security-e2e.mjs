@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Seven live-process security properties. No production HOME, external IdP, tunnel, or remote repository.
 // Run: node scripts/portable-runtime-security-e2e.mjs
+import { fixtureHumanArgs } from '../src/test-support/fixture-human-command.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -49,7 +50,7 @@ class Bridge {
     this.resource = `${this.url}/${this.secret}/mcp`;
     return this;
   }
-  cli(args, input) { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env, input, encoding: 'utf8', timeout: 30000 }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; }
+  cli(args, input) { const r = spawnSync(process.execPath, [...fixtureHumanArgs, 'bin/dot-worker.mjs', ...args], { cwd: repo, env: this.env, input, encoding: 'utf8', timeout: 30000 }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; }
   async start() {
     const startAt = candidate => new Promise((resolve, reject) => {
       this.port = candidate; this.url = `http://127.0.0.1:${candidate}`; this.resource = `${this.url}/${this.secret}/mcp`;
