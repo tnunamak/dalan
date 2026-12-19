@@ -1859,6 +1859,7 @@ function handOffOnPoll(principal,connectionId,signal) {
       signal?.aborted||quiescing()||store.paused()) return null;
   // list_pending identifies a transport, not the exact acquisition run of a finish.
   // It may replay an already-active grant on this transport, but cannot use a released seat.
+  // A delayed failure exchange is collected only by retrying that exact finish (see finishReply), never by poll.
   const pending=store.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id)
       JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
       WHERE c.worker=? AND c.subject=? AND c.connection_id IS ? AND c.transport_session_id IS ? AND c.state='active'
@@ -2014,13 +2015,18 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
     // A batch worker can opt into multiple successors with its normal working lease.
     // Short idle-lease handoffs still award only one fresh job.
     const workingBatch=batchClaimProfile&&setting.maxJobs>1&&setting.lease==='working';
-    // W1: one exchange per accepted finish. A replayed finish reads the original row and grants nothing more.
+    // W1: one exchange per accepted finish. A replayed finish reads the original row and grants nothing more,
+    // except the one authorized continuation below: a failed finish's exchange opens only at ready_at, after the
+    // original reply has returned, so retrying that exact finish inside the window is how its seat is collected.
+    // Poll cannot do this (it does not identify the exact run); Store.claim still verifies session, domain and run age.
     const oldClaim=verifiedExchange&&reply.duplicate?store.db.prepare('SELECT epoch FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId):null;
     const exchange=!verifiedExchange?openFinishExchangeLegacy({principal,requestId,claimId,outcome,signal}):
       reply.duplicate?(oldClaim?store.w1Exchanges.get(`${requestId}\0${claimId}\0${oldClaim.epoch}`):null):
       openFinishExchange({principal,requestId,claimId,outcome,signal});
     const exchangeOpen=!!exchange&&(verifiedExchange||exchange.transport_session_id===null)&&store.w1Exchanges.mayGrant(exchange);
-    const recoverOnly=reply.duplicate===true||!!exchange&&!exchangeOpen||(batchClaimProfile&&setting.maxJobs>1&&!workingBatch);
+    const delayedExchange=!!exchange&&Date.parse(exchange.ready_at)>Date.parse(exchange.opened_at);
+    const continuation=reply.duplicate===true&&outcome==='failed'&&delayedExchange&&exchangeOpen;
+    const recoverOnly=(reply.duplicate===true&&!continuation)||!!exchange&&!exchangeOpen||(!continuation&&batchClaimProfile&&setting.maxJobs>1&&!workingBatch);
     // Poll refill can add the next job after a start. Preserve replay of earlier larger cohorts.
     // M-086: a finish grants no more fresh seats than the route's reservation width (1 unqualified).
     const widthTicket=store.routeReservation(principal.worker,principal.subject,principal.builtin?(principal.connection_id??''):null);
@@ -2028,6 +2034,8 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
       setting.onPoll?1:Math.min(setting.maxJobs,widthTicket.width);
     const {jobs,replays,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,maxNewJobs,widthTicket,idleLeaseMs:setting.idleLeaseMs,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly,signal,exchange,verifiedExchange}),job=jobs?.[0];
     if(exchangeOpen) disposeFinishExchange(exchange,{job:job??replays?.[0],empty,principal,signal,verifiedExchange});
+    else if(delayedExchange&&exchange.disposition===null&&!store.w1Exchanges.beforeReady(exchange))
+      store.w1Exchanges.dispose(exchange.finish_key,'expired'); // continuation arrived after ends_at: typed zero, not left open
     reply={...reply,...exchangeField(exchange),...(widthTicket.source==='disabled'?{}:{route_width:store.routeReservationView(widthTicket)})};
     log({kind:'finish_handoff',request_id:requestId,next_request_id:job?.request_id??null,jobs:jobs?.length??0,result:job?'claimed':empty?'empty':'none',waited_ms:waited_ms??0});
     const {next_queued,next_action,...rest}=reply;
@@ -2044,6 +2052,11 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
       return {...recovered,...rest,next_job:job,guidance};
     }
     if(replays?.length)return {...recovered,...rest,guidance:'These are replays of existing grants already held, not new handoffs.'};
+    if(delayedExchange&&store.w1Exchanges.beforeReady(exchange))
+      return {...rest,guidance:`Nothing is claimed for you yet: this failed finish's exchange opens at ${exchange.ready_at}. Retry this exact finish (same request_id, claim_id and outcome) at or after that time and before ${exchange.ends_at} to collect one successor in the same domain; list_pending cannot collect it. Do not claim a successor by hand under this exchange.`};
+    const delayedRow=delayedExchange?store.w1Exchanges.get(exchange.finish_key):null;
+    if(delayedRow?.disposition&&delayedRow.disposition!=='granted')
+      return {...rest,guidance:`This failed finish's delayed exchange is not supported for this run (${delayedRow.disposition}${delayedRow.hold_reason?': '+delayedRow.hold_reason:''}), so retrying this finish will not collect a successor. Claim queued work normally with list_pending/claim.`};
     const pausedAfterWait=pausedReply();
     if(pausedAfterWait) return pausedAfterWait;
     if(empty) return {...rest,queue_empty:true,waited_ms,guidance:batchClaimProfile?`Nothing was handed off. ${batchGuidance}`:waited_ms>=1000?`No job was queued for ${Math.round(waited_ms/1000)} seconds. Nothing is claimed for you. End this run; a new assignment wakes you.`:'No job is queued. Nothing is claimed for you. End this run; a new assignment wakes you.'};
