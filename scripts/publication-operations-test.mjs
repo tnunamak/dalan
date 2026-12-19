@@ -46,6 +46,12 @@ function fixture(root) {
       const ref=args.at(-1).split(':').at(-1);
       spawnSync('git',['--git-dir',${JSON.stringify(bare)},'update-ref',ref,fs.readFileSync(${JSON.stringify(path.join(root, 'race'))},'utf8').trim()]);
     }
+    const headObservation=${JSON.stringify(path.join(root,'draft-head-observation'))};
+    if(args.includes('ls-remote')&&args.includes(${JSON.stringify(REMOTE)})&&args.at(-1).startsWith('refs/heads/dalan/v1/')&&fs.existsSync(headObservation)) {
+      const result=fs.readFileSync(headObservation,'utf8');
+      if(result==='unknown') { console.log('unreadable fixture observation'); process.exit(0); }
+      if(result==='changed') { console.log('9'.repeat(40)+' '+args.at(-1)); process.exit(0); }
+    }
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
@@ -1323,4 +1329,33 @@ test('R-205 --new-operation is never silently ignored: any outcome that started 
 test('R-006 a removed base-fetch option is refused, never silently ignored', async () => {
   for (const option of [{ fetchBase: false }, { fetchBase: true }, { quietFetch: true }])
     await assert.rejects(materialize({ id: 'job_1', got: { request_id: 'job_1' }, ...option }), /fetchBase and quietFetch are no longer options/, JSON.stringify(option));
+});
+
+for (const [at, observation, code, stage] of [
+  ['peek','changed','draft_head_changed',null],
+  ['draft-check','unknown','draft_head_unverified','reserved_draft'],
+]) test('draft creation requires a fresh exact head at '+at, async () => {
+  const root=tmp('r091-draft-head-'), clock={t:Date.parse('2026-12-14T10:00:00Z')};
+  const store=openStore(root,clock);
+  try {
+    const f=fixture(root), row=f.makeRow('fixture_draft_head_'+at);
+    const change=()=>fs.writeFileSync(path.join(root,'draft-head-observation'),observation);
+    let branchStage;
+    const ledger=ledgerOver(store,{trace:f.trace,hooks:{
+      peek:(_payload,reply)=>{if(at==='peek'){branchStage=reply.op?.stage;change();}},
+      check:(_payload,reply)=>{if(at==='draft-check'&&reply.op?.stage==='reserved_draft')change();},
+    }});
+    await assert.rejects(f.publish(row,{ledger}),error=>{
+      assert.equal(f.pushes(),1);
+      assert.equal(f.creates(),0);
+      assert.equal(error.local_code,code);
+      assert.equal(error.remote_effect.draft_attempted,false);
+      return true;
+    });
+    const [intent]=store.publication.forRequest(row.request_id);
+    if (at==='peek') assert.ok(['dispatched_branch','observed_branch'].includes(branchStage));
+    assert.equal(intent.stage,stage??branchStage);
+    const draftReservations=f.calls(/^\["ledger","reserve","draft"/);
+    assert.equal(draftReservations.length,at==='peek'?0:1);
+  } finally {store.db.close();fs.rmSync(root,{recursive:true,force:true});}
 });
