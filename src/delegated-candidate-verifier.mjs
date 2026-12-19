@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
+import { prioritizeMaterializedAreas } from './area-coverage.mjs';
 import { deriveResultFields } from './delegated-result-fields.mjs';
 
 const id = value => typeof value === 'string' && value.length > 0 && value === value.trim();
@@ -120,6 +121,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     return empty('verifier_unavailable');
   }
 
+  const routing=prioritizeMaterializedAreas(frozen,candidate,required);
   const receipts = [];
   const comments = new Map();
   let treeProblem = null;
@@ -134,7 +136,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
   const compare = observed => observed === null ? 'candidate_digest_unavailable'
     : observed !== seal.tree_digest ? 'candidate_changed' : null;
 
-  for (const check_id of required) {
+  for (const check_id of routing?.order??required) {
     if (treeProblem) {
       comments.set(check_id, treeProblem);
       continue;
@@ -213,6 +215,8 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     verification: {
       ...verification,
       ...(treeProblem ? {state: 'not_run', reason: treeProblem} : {}),
+      ...(routing?{area_routing:{mode:routing.mode,reason:routing.reason,prioritized_checks:routing.prioritized_checks,
+        full_plan_required:true}}:{}),
       checks: ownerChecks.map(row),
       acceptance: mandatory.map(row)
     },

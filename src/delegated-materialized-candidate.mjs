@@ -146,6 +146,39 @@ function remove(root,dir) {
  * No report or landing side effect is performed here. A failed Git stage is
  * a candidate-none fact; a finish adapter may still record the worker report.
  */
+// The raw NUL form cannot confuse a newline, quote or path delimiter for a
+// second record. No rename inference: the deletion side forces full fallback.
+export function parseMaterializedChangeList(raw) {
+  if(!Buffer.isBuffer(raw)||raw.length===0||raw.length>1024*1024||raw.at(-1)!==0)return null;
+  const text=raw.toString('utf8');
+  if(!Buffer.from(text).equals(raw))return null;
+  const fields=text.slice(0,-1).split('\0'), changes=[], seen=new Set();
+  if(fields.length%2!==0||fields.length>4096)return null;
+  for(let i=0;i<fields.length;i+=2){
+    const meta=/^:([0-7]{6}) ([0-7]{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([A-Z])$/.exec(fields[i]);
+    const path=fields[i+1];
+    if(!meta||!path||seen.has(path))return null;
+    seen.add(path);
+    const [,oldMode,newMode,oldOid,newOid,status]=meta;
+    const zero='0'.repeat(40), regular=/^100(?:644|755)$/;
+    const kind=status==='A'&&oldMode==='000000'&&oldOid===zero&&regular.test(newMode)&&newOid!==zero?'added_regular'
+      :status==='M'&&oldMode===newMode&&regular.test(newMode)&&oldOid!==zero&&newOid!==zero&&oldOid!==newOid?'modified_regular'
+      :'unsupported';
+    changes.push({kind,path});
+  }
+  return changes;
+}
+
+function captureMaterializedChanges(directory,base,tree) {
+  try {
+    const result=spawnSync('git',['-c','protocol.allow=never','-c','core.autocrlf=false',
+      'diff-tree','--raw','--no-renames','--no-commit-id','--no-abbrev','-r','-z',base,tree,'--'], {
+      cwd:directory,timeout:30000,maxBuffer:1024*1024,
+      env:gitEnv({PATH:process.env.PATH??'/usr/bin:/bin',GIT_TERMINAL_PROMPT:'0'})});
+    return result.status===0&&!result.error?parseMaterializedChangeList(result.stdout):null;
+  } catch { return null; }
+}
+
 export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, request_id,
   report_id, base_sha, patch_sha256, patch, directory_name, created_at=new Date().toISOString() }) {
   if(!label(request_id)||!label(report_id)||!sha1(base_sha)||!sha256(patch_sha256)||
@@ -182,10 +215,12 @@ export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, r
       return fail('patch_does_not_apply');
     const git_tree=runGit(directory,['write-tree']);
     if(!sha1(git_tree)) return fail('candidate_tree_unavailable');
+    const changes=captureMaterializedChanges(directory,base_sha,git_tree);
     const executionInput={};
     const tree_digest=digestTree(directory,base_sha,git_tree,executionInput);
     return {candidate:Object.freeze({request_id,report_id,base_sha,patch_sha256,tree_digest,git_tree,
-      execution_input_sha256:executionInput.sha256,materialized_path:directory,created_at}),reason:null};
+      execution_input_sha256:executionInput.sha256,materialized_path:directory,created_at,
+      ...(changes?{changed_path_receipt:{request_id,report_id,base:base_sha,tree:git_tree,tree_digest,patch_sha256,complete:true,changes}}:{})}),reason:null};
   } catch {
     return fail('candidate_materialization_failed');
   }

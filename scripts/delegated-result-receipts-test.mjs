@@ -283,6 +283,9 @@ test('the sealed patch materializes on its pinned base independently of subseque
   assert.equal(readFileSync(join(candidate.materialized_path,'example.txt'),'utf8'),'after\n');
   assert.equal(candidate.base_sha,request.base_sha);
   assert.equal(candidate.patch_sha256,request.patch_sha256);
+  assert.deepEqual(candidate.changed_path_receipt,{request_id:request.request_id,report_id:request.report_id,
+    base:request.base_sha,tree:expectedTree,tree_digest:candidate.tree_digest,patch_sha256:request.patch_sha256,
+    complete:true,changes:[{path:'example.txt',kind:'modified_regular'}]});
   assert.ok(candidate.materialized_path.startsWith(root+'/candidate-'));
   writeFileSync(join(workerWorkspace,'example.txt'),'worker finished earlier\n');
   assert.deepEqual(recheckDelegatedCandidate(root,candidate),{ok:true,tree_digest:candidate.tree_digest});

@@ -255,7 +255,7 @@ export function readDelegatedResult(db,receipt) {
     .map(entry=>({...entry,receipt:entry.receipt===null?null:JSON.parse(entry.receipt)}));
   const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=?').get(receipt);
   if(fields.candidate?.state==='materialized') {
-    const {materialized_path,...publicCandidate}=fields.candidate;
+    const {materialized_path,changed_path_receipt:_privateCoverageReceipt,...publicCandidate}=fields.candidate;
     fields.candidate=publicCandidate;
   }
   const receiptBody=receipts?JSON.parse(receipts.body):null;
