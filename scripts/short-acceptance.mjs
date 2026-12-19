@@ -12,6 +12,7 @@ import {ownerToken} from '../src/owner-capability.mjs';
 import {defaultPath} from '../src/paths.mjs';
 import {harness} from './fault-cancel-finish-e2e.mjs';
 
+export const CLAIM_LATENCY_LIMIT_MS=180_000;
 const prompt='Make the toy greeting return hello, run its unit test, and return the tested patch.';
 const requestIds=()=>({request_id:'accept_'+randomUUID(),subagent_id:'sg_'+randomUUID()});
 const offerArgs=({request_id,subagent_id},brief=prompt)=>({subagent_id,consumer:'owner-digest',assignment:{
@@ -43,7 +44,7 @@ test('greets with hello',()=>assert.equal(greeting(),'hello'));
 export function checkJourney(trace,view,result) {
   const times=['submittedAt','claimedAt','finishedAt','wakeAt'].map(key=>Date.parse(trace[key]));
   assert.ok(times.every(Number.isFinite)&&times.every((at,i)=>i===0||at>=times[i-1]),'missing or out-of-order fixture milestones');
-  assert.ok(Number.isFinite(trace.submitToClaimMs)&&trace.submitToClaimMs>=0&&trace.submitToClaimMs<180_000,'fixture pickup took 180 s or more');
+  assert.ok(Number.isFinite(trace.submitToClaimMs)&&trace.submitToClaimMs>=0&&trace.submitToClaimMs<CLAIM_LATENCY_LIMIT_MS,'fixture pickup took 180 s or more');
   assert.equal(trace.testExit,0,'fixture tests did not pass');
   assert.match(trace.patchSha256,/^[a-f0-9]{64}$/,'tested patch digest missing');
   assert.equal(trace.wakeCount,1,'expected exactly one mock wake');
