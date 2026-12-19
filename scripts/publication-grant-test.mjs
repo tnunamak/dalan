@@ -55,7 +55,13 @@ try {
     }`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);${ghTargetStub()}fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
-    if(a[0]==='repo') console.log('main'); else if(a[1]==='create') {
+    if(a[0]==='repo') console.log('main');
+    else if(a[0]==='pr'&&a[1]==='list') {
+      // Honest lookup: the pull requests this fake already created for the asked head, none otherwise.
+      const head=a[a.indexOf('--head')+1];
+      for(const x of fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(l=>JSON.parse(l)))
+        if(x[0]==='gh'&&x[1]==='pr'&&x[2]==='create'&&x[x.indexOf('--head')+1]===head) console.log('https://github.com/example-owner/example-repo/pull/1');
+    } else if(a[1]==='create') {
       if(fs.existsSync(${JSON.stringify(path.join(root,'move-head'))})) {
         const branch=a[a.indexOf('--head')+1];
         const r=require('node:child_process').spawnSync('git',['--git-dir',${JSON.stringify(bare)},'update-ref','refs/heads/'+branch,${JSON.stringify(base)}]);
@@ -80,7 +86,7 @@ try {
   const exactChecks=value=>bindCheckReceipts(value,{tree:candidateTree});
   const makeRow = (id, over = {}) => exactChecks({ request_id: id, status: 'finished', publication_authority: grantedAuthority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: 'example-owner/example-repo', base_sha: base }] },
-    report: { delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } }, ...over });
+    report: { delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', receipt_id: 'receipt_' + id, workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } }, ...over });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).length : 0;
   const pushes = () => calls(/^\["git".*"push"/), drafts = () => calls(/^\["gh","pr","create"/);
   const publish = (row, recheck = async () => row, extra = {}) => fixtureMaterialize({ id: row.request_id, got: row, dir: work, grantFile: installFile, download: async () => patch, recheck, ledger: testLedger(), ...extra }, patch);
