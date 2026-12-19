@@ -89,6 +89,7 @@ export function publicationEffectChange(before, after) {
 export const publicationEffectRefusals = Object.freeze({
   publication_effect_unbound: 'the earlier publication has no comparable effect binding; start a separate publication with --new-operation',
   publication_effect_widening: 'the earlier publication selected a branch only and cannot be widened to a draft; start a separate publication with --new-operation',
+  publication_effect_superseded: 'the owner selected branch-only in a newer linked operation; this earlier draft cannot be sent, but its recorded evidence can still be read',
   publication_effect_requires_owner_link: 'changing a draft to a branch needs the owner’s explicit --branch-only selection and a new linked operation',
 });
 
