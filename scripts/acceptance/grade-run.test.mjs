@@ -4,6 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from '../../src/store.mjs';
+import { createW2Effects } from '../../src/w2-effects.mjs';
+import { generateReceiptKeyPair, pairInstallation, ISOLATION } from '../../src/w2-installation.mjs';
+import { recordReceipt, noteResumeFetch, sweepResumeFetch, RESUME_FETCH_WINDOW_MS } from '../../src/w2-host-receipt.mjs';
+import { signed } from '../w2-fake-runner.mjs';
 import { gradeFile,gradeRun } from './grade-run.mjs';
 
 const base=Date.parse('2026-01-01T00:00:00Z');
@@ -67,13 +71,16 @@ test('exact Store copy grades pickup, matching checks, observed PR, and refuses 
   assert.throws(()=>gradeFile(dbFile,opts),/without SQLite sidecars/);
 });
 
-test('wake continuation requires a timely, exact result fetch as well as the linked follow-up',t=>{
-  const {db}=new Store(':memory:',{now:()=>base});
+function realRequestRead(t,{readAt=null,childAt=base+700000,missed=false}={}) {
+  const store=new Store(':memory:',{now:()=>base}),{db}=store;
   t.after(()=>db.close());
+  const keys=generateReceiptKeyPair();
+  const inst=store.transaction(()=>pairInstallation(db,{owner:'owner',harness:'claude',
+    receiptPublicKeyPem:keys.publicKeyPem,isolation:ISOLATION.isolated,osUid:995,now:base}));
   db.exec(`
     INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,consumer,review)
       VALUES('job','{}','fixture','','','finished','${ts(1)}','session:claude:fixture',0),
-            ('next','{}','fixture','','','queued','${ts(15)}','session:claude:fixture',0);
+            ('next','{}','fixture','','','queued','${new Date(childAt).toISOString()}','session:claude:fixture',0);
     INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at)
       VALUES('job','claim','completed','fixture','fixture','report','${ts(2)}');
     INSERT INTO notifications(id,kind,request_id,state,created_at)
@@ -83,30 +90,38 @@ test('wake continuation requires a timely, exact result fetch as well as the lin
       VALUES('report','job','delivery','done','delivery','${ts(2)}','${ts(3)}');
     INSERT INTO w2_bindings(binding_id,owner_ref,kind,route,generation,enabled,max_unit_cost,created_ms,updated_ms)
       VALUES('binding','owner','continue','resume:claude:fixture',1,1,1,${base},${base});
-    INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,
-      body_digest,root_ref,caller,installation_id,incarnation,cost,state,ready_ms,expires_ms,reserved_ms,updated_ms)
-      VALUES('effect','owner','job',1,'delivery','continue','binding',1,'fixture','job','native','install',1,1,
-      'turn_started',${base+3000},${base+20000},${base+4000},${base+6000});
-    INSERT INTO w2_host_receipts(receipt_id,effect_key,installation_id,incarnation,kid,stage,source,payload_b64,signature,observed_at_ms,verified_ms)
-      VALUES('receipt','effect','install',1,'fixture','turn_started','receipt','','',${base+5000},${base+5000});
-    INSERT INTO w2_job_chain(request_id,root_id,depth,parent_id,at_ms) VALUES('next','job',1,'job',${base+15000});
+    INSERT INTO w2_job_chain(request_id,root_id,depth,parent_id,at_ms) VALUES('next','job',1,'job',${childAt});
   `);
-  const wake=()=>gradeRun(db,opts).legs.claude.jobs.find(j=>j.request_id==='job').criteria.wake_and_continue;
-  const watch=db.prepare(`INSERT OR REPLACE INTO w2_resume_fetch_watch
-    (effect_key,request_id,installation_id,started_ms,deadline_ms,fetched_ms,missed_ms) VALUES('effect',?,?,?,?,?,?)`);
-  const put=(job,install,fetched,missed)=>watch.run(job,install,base+5000,base+18000,fetched,missed);
-  put('job','install',null,base+18000);
-  assert.equal(wake().status,'PARTIAL','verified turn start and same-consumer follow-up with a recorded missed fetch');
-  db.exec('DELETE FROM w2_resume_fetch_watch');
-  assert.equal(wake().status,'PARTIAL','missing fetch record');
-  for(const [job,install,fetched,missed] of [
-    ['other','install',8000,null],['job','other',8000,null],['job','install',3000,null],
-    ['job','install',15001,null],['job','install',19000,null],['job','install',8000,18000],
+  db.prepare(`INSERT INTO w2_effects(effect_key,owner_ref,request_id,revision,event_id,action_kind,binding_id,generation,
+    body_digest,root_ref,caller,installation_id,incarnation,cost,state,ready_ms,expires_ms,reserved_ms,updated_ms)
+    VALUES('effect','owner','job',1,'delivery','continue','binding',1,'fixture','job','native',?,?,1,
+    'host_accepted',${base+3000},${base+20000},${base+4000},${base+4500})`).run(inst.installationId,inst.incarnation);
+  const now=base+5000;
+  const effects=createW2Effects({db,clock:()=>now,wallClock:()=>now,rootOf:id=>id,readyOf:()=>base});
+  const receipt=signed(keys,inst.kid,{v:1,installation_id:inst.installationId,incarnation:inst.incarnation,kid:inst.kid,
+    effect_key:'effect',generation:1,body_digest:'fixture',stage:'turn_started',observed_at_ms:now,receipt_id:'receipt_fixture'});
+  assert.equal(store.transaction(()=>recordReceipt(db,effects,receipt,{now,wallNow:now})).state,'turn_started');
+  const deadline=now+RESUME_FETCH_WINDOW_MS;
+  if(missed) assert.equal(store.transaction(()=>sweepResumeFetch(db,{now:deadline})),1);
+  if(readAt!==null) assert.equal(noteResumeFetch(db,{requestId:'job',now:readAt}),1);
+  return gradeRun(db,opts).legs.claude.jobs.find(j=>j.request_id==='job').criteria.wake_and_continue;
+}
+
+test('a request read uses the real watch producer but cannot prove resumed report delivery',t=>{
+  const timely=realRequestRead(t,{readAt:base+8000});
+  assert.equal(timely.status,'PARTIAL');
+  assert.equal(timely.evidence.request_read_ms,base+8000);
+  assert.equal(timely.evidence.reason,'recorded_request_read_not_result_fetch_proof');
+});
+
+test('only a request read within deadline and before the follow-up is shown as evidence',t=>{
+  for(const args of [
+    {readAt:base+5000+RESUME_FETCH_WINDOW_MS+1}, // before the later follow-up; fails only the watch deadline
+    {readAt:base+8000,childAt:base+7000}, // inside the watch deadline; fails only the follow-up order
+    {missed:true},{},
   ]){
-    put(job,install,base+fetched,missed===null?null:base+missed);
-    assert.equal(wake().status,'PARTIAL',JSON.stringify({job,install,fetched,missed}));
+    const wake=realRequestRead(t,args);
+    assert.equal(wake.status,'PARTIAL');
+    assert.equal(wake.evidence.request_read_ms,undefined,JSON.stringify(args));
   }
-  put('job','install',base+8000,null);
-  assert.equal(wake().status,'PASS');
-  assert.equal(wake().evidence.fetched_ms,base+8000);
 });
