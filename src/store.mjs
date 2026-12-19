@@ -5058,7 +5058,7 @@ export class Store {
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),...(report?{outcome_stages:outcomeStages(this.db,{id,report,consumer:a.consumer,delivery:resultDelivery,deliveryTerminalReason:terminalNotice?.terminal_reason,digest:this.resultDigest(id)})}:{}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),publication_source:this.publicationSource(id,a),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),...(report?{outcome_stages:outcomeStages(this.db,{id,report,consumer:a.consumer,delivery:resultDelivery,deliveryTerminalReason:terminalNotice?.terminal_reason,digest:this.exactResultDigest(id)})}:{}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),publication_source:this.publicationSource(id,a),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -8948,7 +8948,7 @@ export class Store {
   consumptionFor(id) { return consumptionOf(this.db,id); }
   receiveInTransaction(id,readers,path) {
     if(!readers?.length||this.verificationSettling(id)) return null;
-    const receipt=recordReceipt(this.db,{id,readers,path,at:this.stamp(),digest:()=>this.resultDigest(id)});
+    const receipt=recordReceipt(this.db,{id,readers,path,at:this.stamp(),digest:()=>this.exactResultDigest(id)});
     if(receipt) settleConsumedWaitNotices(this.db,this.stamp(),id);
     // DD5 and v3 Amendment 5, line 61: only an ordinary completed answer
     // defaults to kept. A review still receives its read receipt, not a decision.
@@ -8992,6 +8992,39 @@ export class Store {
     if(!report) return null;
     try { const sha=JSON.parse(report.workspace_evidence??'null')?.patch_artifact?.sha256; if(/^[a-f0-9]{64}$/.test(sha??'')) return sha; } catch {}
     return hash(JSON.stringify(canonical({outcome:report.outcome,summary:report.summary,result:report.result})));
+  }
+  // Strict outcome stages bind to the original report, not a later file
+  // under the same assignment. The finish receipt remains evidence after
+  // the sealed artifact expires; an unbound descriptor never substitutes.
+  exactResultDigest(id) {
+    const report=this.db.prepare(`SELECT r.receipt_id,r.claim_id,r.outcome,r.summary,r.result,r.workspace_evidence,b.body,b.request_id AS bound_request_id
+      FROM reports r JOIN assignments a USING(request_id)
+      LEFT JOIN delegated_result_receipts b ON b.report_id=r.receipt_id
+      WHERE r.request_id=? AND a.status='finished' AND r.late=0`).get(id);
+    if(!report||report.body!==null&&report.bound_request_id!==id)return null;
+    let evidence, bound;
+    try {
+      evidence=JSON.parse(report.workspace_evidence??'null');
+      bound=report.body===null?null:JSON.parse(report.body)?.candidate;
+    }catch{return null;}
+    const patch=evidence?.patch_artifact;
+    if(evidence?.patch_association_note?.code==='ambiguous_sealed_patches')return null;
+    if(patch==null) {
+      if(report.body!==null&&bound!=='none')return null;
+      return hash(JSON.stringify(canonical({outcome:report.outcome,summary:report.summary,result:report.result})));
+    }
+    if(typeof patch.artifact_id!=='string'||!patch.artifact_id||
+      !Number.isSafeInteger(patch.size)||patch.size<=0||!/^[a-f0-9]{64}$/.test(patch.sha256??''))return null;
+    if(report.body!==null)
+      return bound?.artifact_id===patch.artifact_id&&bound.size===patch.size&&bound.sha256===patch.sha256?patch.sha256:null;
+    // Legacy reports can prove a named original patch while its exact
+    // sealed row is retained. Do not guess from unrelated artifacts or rows
+    // without original grant provenance.
+    const old=this.db.prepare(`SELECT 1 FROM artifacts x JOIN claims c USING(request_id)
+      WHERE x.id=? AND x.request_id=? AND x.kind='patch' AND x.sealed=1 AND x.size=? AND x.sha256=?
+        AND x.claim_id=? AND x.origin_claim_id=c.claim_id AND x.origin_epoch=c.epoch AND c.claim_id=?`)
+      .get(patch.artifact_id,id,patch.size,patch.sha256,report.claim_id,report.claim_id);
+    return old?patch.sha256:null;
   }
   // Record a decision on a finished report. Append-only: a different decision is added and the latest wins; the same decision
   // again is a no-op. accepted and applied also write the 'accepted' event, not_useful the legacy reject event, so readers of
@@ -9186,7 +9219,7 @@ export class Store {
     if(exact) {
       const report=this.db.prepare('SELECT r.receipt_id,a.status FROM reports r JOIN assignments a USING(request_id) WHERE r.request_id=?').get(id);
       if(!report||report.status!=='finished'||report.receipt_id!==use.reportReceiptId||
-         this.resultDigest(id)!==use.resultDigest||!given.revision||this.newerRevision(id))
+         typeof use.resultDigest!=='string'||this.exactResultDigest(id)!==use.resultDigest||!given.revision||this.newerRevision(id))
         throw new Error('outcome_receipt_mismatch');
       const prior=this.db.prepare('SELECT result_digest,revision,use_reference FROM outcome_owner_use WHERE report_receipt_id=?').get(report.receipt_id);
       if(prior&&(prior.result_digest!==use.resultDigest||prior.revision!==given.revision||prior.use_reference!==given.receipt))
