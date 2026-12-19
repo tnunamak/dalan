@@ -194,7 +194,7 @@ test('recovery at service start takes the same decision as the live rollback', a
   const f = fixture();
   // Interrupt after the switch: snapshot taken, new service already wrote a job, journal says switched.
   const snapshot = path.join(f.home, 'update-backup', 'snapshot');
-  fs.mkdirSync(snapshot, { recursive: true });
+  fs.mkdirSync(snapshot, { recursive: true }); fs.chmodSync(path.dirname(snapshot), 0o700); // the updater's own folder is private
   fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
   fs.cpSync(path.join(f.home, '.local'), path.join(snapshot, '.local'), { recursive: true });
   fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': true })));
@@ -269,7 +269,7 @@ test('after a refused rollback the install record names the release that is sele
 test('recovery at service start moves the install record to the selected release too', async () => {
   const f = fixture();
   const snapshot = path.join(f.home, 'update-backup', 'snapshot');
-  fs.mkdirSync(snapshot, { recursive: true });
+  fs.mkdirSync(snapshot, { recursive: true }); fs.chmodSync(path.dirname(snapshot), 0o700); // the updater's own folder is private
   fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
   fs.cpSync(path.join(f.home, '.local'), path.join(snapshot, '.local'), { recursive: true });
   fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': true })));
@@ -364,7 +364,7 @@ test('a managed store without exact rehearsal evidence refuses before stopping o
 test('a saved copy with a live -wal and -shm is rolled back, and reading it leaves the sealed snapshot untouched', () => {
   const f = fixture();
   const snapshot = path.join(f.home, 'update-backup', 'snapshot');
-  fs.mkdirSync(snapshot, { recursive: true });
+  fs.mkdirSync(snapshot, { recursive: true }); fs.chmodSync(path.dirname(snapshot), 0o700); // the updater's own folder is private
   fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
   fs.cpSync(path.join(f.home, '.local'), path.join(snapshot, '.local'), { recursive: true });
   const savedDb = path.join(snapshot, '.local', 'share', 'dalan', 'bridge.db');

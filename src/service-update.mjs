@@ -1,4 +1,4 @@
-import {assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,withRestoreTreeNamespace} from './restore-start-fence.mjs';
+import {assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,retainUpdateFallback,restoreRecoveryRequired,UPDATE_CLEANUP_UNCONFIRMED,withRestoreTreeNamespace} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import { retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
 import path from 'node:path';
@@ -11,7 +11,7 @@ import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
 import { autoUpdateUnits, UPDATE_TIMEOUT_MINUTES } from './service-auto-update.mjs';
-import { pendingUpdate, keptUpdates, updaterRunning, beginAutomaticRecovery, automaticRecoveryHeld, validBackupMigration } from './service-update-gate.mjs';
+import { pendingUpdate, keptUpdates, updaterRunning, beginAutomaticRecovery, automaticRecoveryHeld, activeFallbackHoldsData, validBackupMigration } from './service-update-gate.mjs';
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
@@ -154,7 +154,8 @@ export function replaceTree(src, dst, { copy = copyTree } = {}) {
 function replaceTreeUnderNamespace(src,dst,copy) {
   assertRestoreTreeClear(dst);
   if (!present(src)) {
-    fs.rmSync(dst, { recursive: true, force: true });
+    const aside=dst+'.previous-'+randomUUID();
+    if(activateRestoredTree({destination:dst,aside,staging:null}))fs.rmSync(aside,{recursive:true,force:true});
     return;
   }
   const staging = dst + '.restore-' + process.pid;
@@ -352,9 +353,11 @@ function readJournal(home) {
   try { tx = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { fail('update transaction is invalid JSON'); }
   const oldReceipt = tx?.oldReceipt;
   if (!sameHome(tx.home, home) || !oldReceipt || !sameHome(oldReceipt.home, home) || oldReceipt.schema_version !== 1 || !oldReceipt.unit ||
-      !tx.oldRepo || !tx.oldVersion || !tx.snapshot || !['prepared', 'switched', 'committed'].includes(tx.phase)) fail('invalid interrupted update transaction');
+      !tx.oldRepo || !tx.oldVersion || !tx.snapshot || !['prepared', 'switched', 'committed', 'forward_retaining'].includes(tx.phase)) fail('invalid interrupted update transaction');
   if (tx.unitFile !== (oldReceipt.unit && oldReceipt.platform !== 'darwin' ? unitPath(oldReceipt, home) : null) || !tx.oldCatalogs || typeof tx.oldCatalogs !== 'object') fail('update transaction control data is invalid');
   if (path.resolve(realHome(path.dirname(tx.snapshot)), path.basename(tx.snapshot)) !== path.join(home, 'update-backup', 'snapshot')) fail('update transaction snapshot path is invalid');
+  if(tx.phase==='forward_retaining'&&(!KEPT_FORWARD.has(tx.forward_refusal)||typeof tx.candidate!=='string'||
+      typeof tx.fence_release!=='string'||!tx.fence_release))throw restoreRecoveryRequired();
   return { file, tx };
 }
 // Going back to the saved state must not drop jobs, claims, results or other owner facts committed since the snapshot (docs/design/target-architecture-v3.md,
@@ -500,14 +503,33 @@ function adoptCandidate(home, tx) {
     return '';
   } catch (error) { return ` The install record could not be moved to the release selected now (${String(error.message).slice(0, 200)}); run \`dalan service install\` again before the next update.`; }
 }
-function keepForward(home, tx, refusal, state = '') {
-  const adoption = adoptCandidate(home, tx);
-  const kept = path.join(home, `update-backup.kept-${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}-${process.pid}`);
-  fs.mkdirSync(kept, { mode: 0o700 });
-  fs.renameSync(path.join(home, 'update-transaction.json'), path.join(kept, 'update-transaction.json'));
-  fs.renameSync(path.dirname(tx.snapshot), path.join(kept, 'update-backup'));
-  refusal.message += `${state ? ` ${state}` : ''}${adoption} The pending update was closed; its saved copy is kept in ${path.join(kept, 'update-backup')}.`;
-  refusal.kept = kept;
+function keepForward(home,tx,refusal,state='') {
+  const active=readJournal(home);
+  if(!active||active.tx.phase!=='switched'||active.tx.snapshot!==tx.snapshot||
+      active.tx.candidate!==tx.candidate||!KEPT_FORWARD.has(refusal.code))throw restoreRecoveryRequired();
+  const candidateVersion=forwardCandidateVersion(home,active.tx);
+  const retaining={...active.tx,phase:'forward_retaining',forward_refusal:refusal.code,fence_release:candidateVersion};
+  try { atomic(active.file,JSON.stringify(retaining)); }
+  catch(error) {throw restoreRecoveryRequired(error);}
+  // Do not retry rollback if retention is interrupted, even if the original
+  // refusal reason (for example an unobservable database) later clears.
+  return finishForwardRetention(home,retaining,refusal,state);
+}
+function forwardCandidateVersion(home,tx) {
+  try {
+    if(fs.realpathSync(path.join(home,'current'))!==fs.realpathSync(tx.candidate))throw restoreRecoveryRequired();
+    const {version}=JSON.parse(fs.readFileSync(path.join(tx.candidate,'package.json'),'utf8'));
+    if(typeof version!=='string'||!version||(tx.phase==='forward_retaining'&&version!==tx.fence_release))
+      throw restoreRecoveryRequired();
+    return version;
+  } catch(error) {if(error.code==='restore_recovery_required')throw error;throw restoreRecoveryRequired(error);}
+}
+function finishForwardRetention(home,tx,refusal,state='') {
+  forwardCandidateVersion(home,tx);
+  const adoption=adoptCandidate(home,tx);
+  const kept=archiveQualifiedUpdateFallback(home,tx);
+  refusal.message+=`${state?` ${state}`:''}${adoption} The pending update was closed; its saved copy is kept in ${path.join(kept,'update-backup')}.`;
+  refusal.kept=kept;
   return refusal;
 }
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
@@ -540,33 +562,28 @@ function discardJournal(home, tx) {
 // A committed update whose retention gate did not complete keeps its fallback outside the
 // one writable transaction slot. The next update cannot overwrite it and this is not a restore.
 export function archiveCommittedUpdateFallback(home) {
-  const active=path.join(home,'update-backup'), journal=path.join(home,'update-transaction.json');
-  const existing=fs.lstatSync(active,{throwIfNoEntry:false});
-  if(!existing) {
-    fs.rmSync(journal,{force:true}); // The snapshot and its metadata already moved.
-    return null;
-  }
-  if(!existing.isDirectory()||existing.isSymbolicLink())throw new Error('the transaction fallback is not a private directory');
-  const suffix=new Date().toISOString().replace(/[-:.]/g,'').slice(0,15);
-  let kept;
-  for(let n=process.pid;;n++) {
-    kept=path.join(home,`update-backup.kept-${suffix}-${n}`);
-    try {fs.mkdirSync(kept,{mode:0o700});break;}
-    catch(error){if(error.code!=='EEXIST')throw error;}
-  }
-  // Preserve the exact committed marker before moving the data. A crash before moving
-  // the data leaves the active journal/fallback intact; a crash after leaves a complete archive.
-  const savedJournal=path.join(kept,'update-transaction.json');
-  const journalInfo=fs.lstatSync(journal);
-  if(!journalInfo.isFile()||(journalInfo.mode&0o777)!==0o600)
-    throw new Error('the committed transaction marker is not a private file');
-  fs.linkSync(journal,savedJournal);
-  fs.renameSync(active,path.join(kept,'update-backup'));
-  fs.unlinkSync(journal);
-  return kept;
+  const journal=readJournal(home);
+  if(journal?.tx.phase!=='committed')throw restoreRecoveryRequired();
+  return archiveQualifiedUpdateFallback(home,journal.tx);
+}
+function archiveQualifiedUpdateFallback(home,tx) {
+  return retainUpdateFallback(home,{
+    name:()=>{
+      const suffix=new Date().toISOString().replace(/[-:.]/g,'').slice(0,15);
+      for(let n=process.pid;;n++){
+        const candidate=`update-backup.kept-${suffix}-${n}`;
+        if(!present(path.join(home,candidate)))return candidate;
+      }
+    },
+    verify:retained=>validateSnapshot({...tx,snapshot:path.join(retained,'snapshot')}),
+  });
 }
 
 function restoreFromJournal(home, tx) {
+  if(tx.phase==='forward_retaining') {
+    const refusal=Object.assign(new Error('Rollback was refused; the selected release was preserved.'),{code:tx.forward_refusal});
+    return {forward:finishForwardRetention(home,tx,refusal)};
+  }
   if (tx.phase === 'committed') {
     if(Object.hasOwn(tx,'backup_migration')) {
       const kept=archiveCommittedUpdateFallback(home);
@@ -589,26 +606,38 @@ function restoreFromJournal(home, tx) {
 export function recoverService({ home, automatic = false }) {
   home = resolveHome(home);
   const journalFile = path.join(home, 'update-transaction.json');
-  if (!fs.existsSync(journalFile) && !fs.existsSync(path.join(home, 'update-backup'))) return { outcome: 'nothing_pending' };
+  if(!present(journalFile)&&!present(path.join(home,'update-backup')))return {outcome:'nothing_pending'};
   let release;
   try { release = acquireUpdateLock(home); }
   catch (error) { if (/already running/.test(error.message)) return { outcome: 'update_running' }; throw error; }
   const held = { outcome: 'held', message: 'Automatic update recovery is held; the journal was kept. Inspect service status, then run dalan service recover explicitly once the cause is corrected.' };
   try {
-    const hasJournal = fs.existsSync(journalFile);
+    const hasJournal=!!present(journalFile);
     let candidate;
     if(hasJournal)try { candidate=readJournal(home); } catch { /* preserve normal validation and automatic retry accounting */ }
     if(candidate?.tx.phase==='switched')assertRollbackDataCovered(home,candidate.tx);
-    if (automatic && hasJournal && !beginAutomaticRecovery(home)) return held;
+    // Writing the attempt marker would recreate the active path after a
+    // custody move and obscure the exact retained-name restart proof.
+    const archiveOnly=candidate?.tx.phase==='forward_retaining'||candidate?.tx.phase==='committed'&&Object.hasOwn(candidate.tx,'backup_migration');
+    if(automatic&&hasJournal&&!(archiveOnly&&!present(path.join(home,'update-backup')))&&!beginAutomaticRecovery(home))return held;
     removeStaleSavedReads(home);
-    if (!hasJournal) return { outcome:'nothing_pending' };
+    if(!hasJournal) {
+      if(activeFallbackHoldsData(home))throw restoreRecoveryRequired();
+      return {outcome:'nothing_pending'};
+    }
     const journal=readJournal(home);
     if (!journal) return { outcome:'nothing_pending' };
     const warning = restoreFromJournal(home, journal.tx);
     if (warning?.forward) return { outcome: 'rolled_forward', code: warning.forward.code, message: warning.forward.message, kept: warning.forward.kept };
     return { outcome: 'recovered', ...(warning ? { cleanup_warning: warning } : {}) };
   } catch (error) {
-    if (automatic && fs.existsSync(journalFile)) return error.code===uncoveredDataCode?{...held,code:error.code,message:error.message}:held;
+    if(error.code===UPDATE_CLEANUP_UNCONFIRMED) {
+      const cleanup={code:error.code,kept:error.kept,fallback_retained:true,cleanup_warning:error.message};
+      return error.journalUnlinked?{outcome:'recovered',...cleanup}:{...held,...cleanup};
+    }
+    if(automatic&&(error.code==='restore_recovery_required'||error.code===uncoveredDataCode))
+      return {...held,code:error.code,message:error.message};
+    if (automatic && fs.existsSync(journalFile)) return held;
     if (automatic && !fs.existsSync(journalFile)) return { outcome: 'nothing_pending', cleanup_warning: 'saved-read cleanup did not finish' };
     throw error;
   } finally { release(); }
@@ -629,8 +658,12 @@ function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain, r
 }
 async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
   const journal = readJournal(home);
-  if (!journal) return;
+  if(!journal) {
+    if(activeFallbackHoldsData(home))throw restoreRecoveryRequired();
+    return;
+  }
   const { tx } = journal, oldReceipt = tx.oldReceipt;
+  if(tx.phase==='forward_retaining')return restoreFromJournal(home,tx).forward.message;
   if (tx.phase === 'committed') return restoreFromJournal(home, tx);
   if (tx.phase === 'prepared') {
     await control(oldReceipt, 'restart');
@@ -787,6 +820,10 @@ function requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal
   return legacyOmission ? storedIssuer : newReading;
 }
 function failedUpdate(error, phase) {
+  if(error.code==='restore_recovery_required'||error.code===UPDATE_CLEANUP_UNCONFIRMED)
+    return {outcome:error.code,code:error.code,phase,message:error.message,
+      ...(error.kept?{kept:error.kept,fallback_retained:true}:{}),
+      ...(error.rollback_receipt?{rollback_receipt:error.rollback_receipt}:{})};
   const outcome = error.code===uncoveredDataCode?uncoveredDataCode:
     UPDATE_FAILURES.has(error.updateOutcome) || NOT_STARTED.has(error.updateOutcome) ? error.updateOutcome : 'failed';
   return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...((outcome === 'candidate_migration_failed' || KEPT_FORWARD.has(outcome) || outcome===uncoveredDataCode || NOT_STARTED.has(outcome)) && (error.detail||outcome===uncoveredDataCode) ? { message: error.detail??error.message } : {}), ...(KEPT_FORWARD.has(outcome) && error.kept ? { kept: error.kept } : {}), ...(outcome==='update_incompatible'?{compatibility_reason:error.reason}:{}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
@@ -1049,7 +1086,13 @@ export async function updateService({ home, check = false, yes = false, retry = 
             const kept=archiveCommittedUpdateFallback(home);
             if(kept){result.kept=kept;cleanupWarnings.push('The transaction fallback is kept in '+kept+'.');}
           }
-        } catch { cleanupWarnings.push('The committed journal is retained for recovery; do not replace its transaction fallback.'); }
+        } catch(archiveError) {
+          result.cleanup_code=archiveError.code===UPDATE_CLEANUP_UNCONFIRMED?UPDATE_CLEANUP_UNCONFIRMED:'restore_recovery_required';
+          if(archiveError.code===UPDATE_CLEANUP_UNCONFIRMED) {
+            result.kept=archiveError.kept;result.fallback_retained=true;
+            cleanupWarnings.push(archiveError.message);
+          } else cleanupWarnings.push('The committed journal cleanup was not confirmed; keep the transaction fallback and any remaining journal unchanged for recovery.');
+        }
       }
       try { pruneVersions(home, r.version, oldVersion, receipt.repo); } catch { cleanupWarnings.push('version pruning failed'); }
       try { pruneRequesterPlugins(home, r.version, oldVersion, tx.requester_plugins); } catch { cleanupWarnings.push('requester integrations pruning failed'); }
@@ -1094,7 +1137,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
             // journal was already rewritten to name the old release; name the candidate again before it is kept.
             if (KEPT_FORWARD.has(restoreError.code)) {
               databaseRestored = false;
-              try { tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); } catch { /* the kept journal still closes the update */ }
+              // The candidate is about to restart; a failed fence change is a hold, not forward custody.
+              try { tx.fence_release=r.version;atomic(path.join(home,'update-transaction.json'),JSON.stringify(tx)); }
+              catch(error) {throw restoreRecoveryRequired(error);}
               try { await control(receipt, 'restart'); } catch { /* the state sentence says whether it runs */ }
               throw keepForward(home, tx, restoreError, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }));
             }
@@ -1109,7 +1154,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
         fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
       } catch (e) { rollbackError = e; }
       if (rollbackError) {
-        if(rollbackError.code===uncoveredDataCode)throw rollbackError; // keep active journal and both generations in place
+        if([uncoveredDataCode,'restore_recovery_required',UPDATE_CLEANUP_UNCONFIRMED].includes(rollbackError.code)) {
+          rollbackError.rollback_receipt=rollbackReceipt({home,repo:oldRepo,receipt,live:readback,databaseRestored,drain,restoreNote});
+          throw rollbackError;
+        }
         const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`);
         // A refused rollback that closed the update as a forward repair has its own outcome; the record keeps its words and the kept copy.
         if (KEPT_FORWARD.has(rollbackError.code) && rollbackError.kept) Object.assign(e, { updateOutcome: rollbackError.code, detail: rollbackError.message, kept: rollbackError.kept });
@@ -1141,7 +1189,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
 // Only outcomes persisted by updateService are accepted; recovery commands return their own ephemeral status.
 const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
-  'updated', 'failed', 'rolled_back', 'rollback_failed', uncoveredDataCode, 'commit_uncertain', 'managed_entry_drift',
+  'updated', 'failed', 'rolled_back', 'rollback_failed', uncoveredDataCode, 'restore_recovery_required', UPDATE_CLEANUP_UNCONFIRMED, 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
   'live_service_unresponsive', 'update_deadline_reached', 'invalid_settlement_capacity', 'upgrade_custody_unverified', 'upgrade_inputs_unverified', 'update_incompatible', 'config_migration_refused', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
   'migration_health_window_exceeded',
@@ -1151,7 +1199,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
-  'cleanup_warning', 'error', 'phase', 'message', 'compatibility_reason', 'migration_rehearsal', 'config_migrations', 'backup_retention', 'backup_retention_code', 'drain', 'carried_uncertain', 'rollback_receipt', 'kept', 'timestamp',
+  'cleanup_warning', 'cleanup_code', 'fallback_retained', 'code', 'error', 'phase', 'message', 'compatibility_reason', 'migration_rehearsal', 'config_migrations', 'backup_retention', 'backup_retention_code', 'drain', 'carried_uncertain', 'rollback_receipt', 'kept', 'timestamp',
 ];
 
 export function serviceStatus({ home }) {
@@ -1189,6 +1237,7 @@ function pendingUpdateStatus(home, receipt) {
   const held = running === false && automaticRecoveryHeld(home);
   const remedy = running === true ? 'An update is running now; wait for it to finish.'
     : held ? `Automatic recovery is held and retrying the service will not fix it. Keep the journal and backup. With the service stopped, run \`dalan service recover --home ${home}\` to inspect the refusal or complete recovery after correcting the cause.`
+    : pending.phase === 'forward_retaining' ? 'Rollback was refused. Keep the active journal and any retained copy; service recovery must confirm that copy before finishing.'
     : pending.phase === 'committed' ? 'The update committed; only its cleanup is left. The next update run or service start removes this record.'
     : pending.phase === 'unreadable' ? `The update record cannot be read, so the bridge holds every call. Stop the service, run \`dalan service recover --home ${home}\` and read the error it prints.`
     : `An update stopped part way and no updater is running${pending.phase === 'switched' ? ', so the bridge refuses every call' : '; after its drain the bridge may refuse new work'}. Restart the service (${restart}); its start runs \`dalan service recover\` first, which finishes or undoes the update.`;
@@ -1197,8 +1246,14 @@ function pendingUpdateStatus(home, receipt) {
 function keptRemedy(home, kept) {
   const saved = path.join(kept, 'update-backup', 'snapshot', path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db')));
   try {
-    const found=JSON.parse(fs.readFileSync(path.join(kept,'update-transaction.json'),'utf8'));
+    const savedJournal=path.join(kept,'update-transaction.json');
+    const marker=fs.lstatSync(savedJournal,{bigint:true});
+    const active=fs.lstatSync(path.join(home,'update-transaction.json'),{bigint:true,throwIfNoEntry:false});
+    if(!marker.isFile()||!fs.lstatSync(path.join(kept,'update-backup','snapshot'),{throwIfNoEntry:false})?.isDirectory()||
+        active&&marker.dev===active.dev&&marker.ino===active.ino)
+      return 'Update fallback custody is not yet confirmed. Keep the journal and all copies unchanged.';
+    const found=JSON.parse(fs.readFileSync(savedJournal,'utf8'));
     if(found.phase==='committed')return `The update committed, but backup retention was not confirmed. The transaction fallback was kept without restoring anything. Keep it until you have a verified replacement; to inspect the old database without replacing anything, run \`dalan restore ${saved} --archive OUT\`.`;
-  } catch { /* no verified retained phase */ }
+  } catch { return 'Update fallback custody is not yet confirmed. Keep the journal and all copies unchanged.'; }
   return `An update could not be undone because your data holds jobs, claims or results newer than the copy saved before it, or could not be read to check; that copy is kept here. Fix forward: run \`dalan service update\` once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\` (OUT: a new file path outside the bridge data folder).`;
 }
