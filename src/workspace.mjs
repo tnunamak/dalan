@@ -259,7 +259,7 @@ function resolveBaseToolchain(dir,baseSha,commands) {
 }
 const gitCrlfToLf=bytes=>Buffer.from(bytes.toString('latin1').replace(/\r\n/g,'\n'),'latin1');
 const missingDependencyEntry=error=>['ENOENT','ENOTDIR','EISDIR','ELOOP'].includes(error.code);
-export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false}={}) {
+export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false,exactBytes=false}={}) {
   let fd;
   try {
     const name=relative(file);
@@ -289,6 +289,7 @@ export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false}={
     if(!pinnedAttrs||!currentAttrs) return 'unverified';
     if(DEPENDENCY_ATTRIBUTES.some(key=>pinnedAttrs[key]!==currentAttrs[key])) return 'changed';
     if(identical) return 'unchanged';
+    if(exactBytes) return 'changed';
     // An external filter, recoding or ident expansion cannot be verified here by a bounded byte comparison.
     if(['filter','working-tree-encoding','ident'].some(key=>!['unspecified','unset'].includes(pinnedAttrs[key]))) return 'unverified';
     const {text,eol}=pinnedAttrs;
@@ -300,6 +301,32 @@ export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false}={
   } catch(error) {
     return missingDependencyEntry(error)?'changed':'unverified';
   } finally {if(fd!==undefined) fs.closeSync(fd);}
+}
+// Check cache selectors, including absence, then enumerate inputs from the pinned lock.
+export function verifyOwnerCheckDependencyInputs(dir,baseSha) {
+  const check=(file,optional=false)=>{
+    const comparison=comparePinnedDependencyInput(dir,baseSha,file,{optional,exactBytes:true});
+    if(comparison==='unchanged') return;
+    const code=comparison==='changed'?'dependencies_changed_by_job':'setup_input_unverified';
+    throw Object.assign(new Error(`${code}: could not prove ${file} matches the original base commit`),{code});
+  };
+  for(const file of ['package-lock.json','pnpm-lock.yaml','go.mod']) check(file,true);
+  const pinned=file=>{
+    try { return baseBlob(dir,baseSha,file); }
+    catch { throw Object.assign(new Error(`setup_input_unverified: could not read ${file} at the original base commit`),{code:'setup_input_unverified'}); }
+  };
+  const fromLock=(file,enumerate)=>{
+    const bytes=pinned(file);
+    if(!bytes) return;
+    let files;
+    try { files=enumerate(bytes); }
+    catch { throw Object.assign(new Error(`setup_input_unverified: could not enumerate dependencies in pinned ${file}`),{code:'setup_input_unverified'}); }
+    for(const name of files) check(name,name==='pnpm-workspace.yaml');
+  };
+  fromLock('package-lock.json',bytes=>['package.json',...localInputFiles(bytes)]);
+  fromLock('pnpm-lock.yaml',pnpmInputFiles);
+  if(pinned('go.mod')) for(const file of ['go.sum','go.work']) check(file,true);
+  return true;
 }
 // scope_paths is the assignment's read/write allow-list (submission-policy `within`). No scope_paths, or the repo-wide
 // scope ".", means unrestricted, as before. Entries are normalised the same way submission-policy normalises them.
@@ -2374,7 +2401,7 @@ export class Workspace {
       maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
     return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...(companion?{companion,companionMount}:{})};
   }
-  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted}={}) {
+  async runConfined(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,verifyDependencyInputs,onStarted}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
     const refusal=hostCheckRefusal(this.store.get(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
@@ -2400,7 +2427,7 @@ export class Workspace {
       if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
         throw new Error('first_party_build_authority_changed');
     }
-    return runHostBudget({dir,budgets,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,
+    return runHostBudget({dir,budgets,verifyDependencyInputs,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,
       onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
@@ -2475,6 +2502,10 @@ export class Workspace {
         const admissionRefusal=verificationLaunchRefusal(frozen,check_id,job.execution);
         if(admissionRefusal) return notRun(admissionRefusal);
         const assignment=job.assignment;
+        let originalBaseSha;
+        try { originalBaseSha=assignmentInput(assignment).base_sha; }
+        catch { return notRun('candidate_changed'); }
+        if(originalBaseSha!==candidate.base_sha) return notRun('candidate_changed');
         const authorization=hostCheckAuthorization(frozen.repo,check_id,null,assignment);
         if(authorization.refusal) return notRun('check_not_allowlisted');
         if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
@@ -2501,6 +2532,7 @@ export class Workspace {
         const scratch=fs.mkdtempSync(path.join(root,'candidate-check-'));
         // A refusal thrown at a launch step keeps its typed reason; any other error stays bridge_check_not_run.
         const typedRefusal=error=>{
+          if(['dependencies_changed_by_job','setup_input_unverified'].includes(error?.code)) return notRun('dependency_preparation_failed');
           const reason=ownerVerificationScopeReason(String(error?.message),assignment);
           if(reason==='host_execution_unavailable') throw error;
           return notRun(reason);
@@ -2531,11 +2563,12 @@ export class Workspace {
           try {
             hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[],
               toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{
-              repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled});
+              repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled,
+              verifyDependencyInputs:dir=>verifyOwnerCheckDependencyInputs(dir,originalBaseSha)});
           } catch(error) {return typedRefusal(error);}
           const checkPhase=hosted.phases?.find(item=>item.name==='check');
           if(!hosted.notStarted&&hosted.check_busy!==true) keepOutput(checkPhase?'check':'not_started',checkPhase?.bytes??hosted.bytes,Math.min(spec.output_bytes??budgets.output_bytes,hosted.budgets?.output_bytes??budgets.output_bytes));
-          if(!spec.setup&&(hosted.dependencies||hosted.go_modules)) facts.dependencies=VERIFICATION_DEPENDENCIES.base_lockfile;
+          if(!spec.setup&&checkPhase&&hosted.baseLockfileVerified===true) facts.dependencies=VERIFICATION_DEPENDENCIES.base_lockfile;
           if(environment.companion) facts.companion=environment.companion;
           if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
           if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');

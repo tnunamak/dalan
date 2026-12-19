@@ -861,5 +861,5 @@
   "node --test scripts/w5-stuck-check-test.mjs",
   "node --test src/offer-claim-agree.test.mjs",
   "node --test src/worker-stall-nudge.test.mjs",
-  "node --test scripts/prepared-pnpm-linked-inputs-test.mjs"
+  "node --test scripts/prepared-pnpm-linked-inputs-test.mjs scripts/delegated-pnpm-cache-proof-test.mjs"
 ]
