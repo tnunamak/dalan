@@ -122,6 +122,28 @@ test('review reads record a receipt without deciding the result', async t => {
   });
 });
 
+test('non-answer reads keep their receipt without accepting the result by policy', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.db.close());
+  const cases = {
+    check_task: {taskKind:'check'},
+    check_payload: {payloadKind:'check'},
+    conflicting_kinds: {taskKind:'answer',payloadKind:'check'},
+    typed_check: {result:JSON.stringify({kind:'check',summary:'The check passed.'})},
+    audit_task: {taskKind:'audit-review'},
+  };
+  for (const [name, opts] of Object.entries(cases)) await t.test(name, () => {
+    const id = seed(store, `req_dd5_non_answer_${name}`, opts);
+    store.receiveResult(id,[ME],'get');
+    store.receiveResult(id,[ME],'recover');
+    assert.equal(store.consumptionFor(id).length,1);
+    assert.deepEqual(rowsOf(store,id),[]);
+    assert.equal(shows(store,id),null);
+    store.decide(id,'accepted',{actor_kind:'person'});
+    assert.equal(store.latestDecision(id).actor_kind,'person');
+  });
+});
+
 test('an implementation read still leaves acceptance to an explicit decision', t => {
   const store = new Store(path.join(fresh('implementation'), 'bridge.db'));
   t.after(() => store.db.close());

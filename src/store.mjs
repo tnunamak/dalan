@@ -270,12 +270,12 @@ function validateSubmitKey(key) {
 // Admission controls (queue caps, preflights) may change; the accepted job's intent cannot.
 // Intent digests are persisted, so they hash the stored spelling of the source, objective key and task kind: a retry hashes the same before and after the rename.
 const reviewVerdicts=new Set(['approve','approved','request_changes','changes_requested','block','blocked','no_blockers']);
-function structuredReviewResult(result) {
-  // Do not infer a review from words in ordinary answers or fenced examples.
+function structuredNonAnswerResult(result) {
+  // Recognize typed check and review results, not words in ordinary answers or fenced examples.
   if(typeof result!=='string'||!result.trimStart().startsWith('{')) return false;
   try {
     const parsed=JSON.parse(result);
-    return parsed?.kind==='review'||(reviewVerdicts.has(parsed?.verdict)&&Array.isArray(parsed.findings)&&
+    return parsed?.kind==='check'||parsed?.kind==='review'||(reviewVerdicts.has(parsed?.verdict)&&Array.isArray(parsed.findings)&&
       parsed.findings.every(finding=>finding&&typeof finding==='object'&&typeof finding.severity==='string'));
   } catch { return false; }
 }
@@ -8119,9 +8119,14 @@ export class Store {
     // defaults to kept. A review still receives its read receipt, not a decision.
     if(receipt&&!this.producesPatch(id)&&!this.latestDecision(id)&&!this.newerRevision(id)&&
       !this.db.prepare(REVIEW_MARK).get(id)) {
-      const report=this.db.prepare(`SELECT r.outcome,r.result,json_extract(a.payload,'$.execution_scope') scope
+      const report=this.db.prepare(`SELECT r.outcome,r.result,json_extract(a.payload,'$.execution_scope') scope,
+        a.task_kind,json_extract(a.payload,'$.task_kind') payload_kind
         FROM reports r JOIN assignments a USING(request_id) WHERE r.request_id=?`).get(id);
-      if(report?.outcome==='completed'&&!(report.scope==='read-only'&&structuredReviewResult(report.result)))
+      // Untyped legacy read-only tasks keep the answer default. Neither kind field can
+      // override an explicit non-answer in the other.
+      if(report?.outcome==='completed'&&report.scope==='read-only'&&
+        [report.task_kind,report.payload_kind].every(kind=>kind===null||kind==='answer')&&
+        !structuredNonAnswerResult(report.result))
         this.recordDecision(id,'accepted',{actor:'system',via:'consumed',actorKind:'policy'});
     }
     return receipt;

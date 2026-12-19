@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {workOfferFingerprint} from '../src/owner-capability.mjs';
 import {requesterEvidenceOffer} from '../src/requester-evidence-offer.mjs';
 import {Store} from '../src/store.mjs';
 import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
@@ -7,7 +8,7 @@ import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
 const handle='sg_'+ 'a'.repeat(43), old='fixture-active-prior', next='fixture-active-next';
 const owner='fixture-owner-token', worker='dot', delivery={mode:'none'};
 const assignment=(request_id,brief)=>({request_id,schema_version:1,brief,inputs:[],expected_output:'One label',execution_scope:'read-only'});
-const fixture=(t,{authorized=true,supported=true}={})=>{
+const fixture=(t,{authorized=true,supported=true,loseReply=false}={})=>{
   const store=new Store(':memory:');
   t.after(()=>store.db.close());
   const initial=assignment(old,'Choose Cedar.');
@@ -18,17 +19,31 @@ const fixture=(t,{authorized=true,supported=true}={})=>{
   const route=createRequesterWorkRoute({credential:()=>authorized?owner:'foreign-fixture-token',call:async(path,o)=>{
     if(path==='/status') return {owner_features:{continuing_subagents:1,...(supported?{active_correction:1}:{})}};
     if(path.startsWith('/subagent?'))return store.subagentHistory(handle,o.token,0);
+    if (path.startsWith('/get?')) {
+      const url=new URL(path,'https://fixture.invalid');
+      assert.equal(o.method,'GET');
+      assert.equal(o.token,owner);
+      assert.equal(url.searchParams.get('id'),next);
+      assert.equal(url.searchParams.get('subagent_id'),handle);
+      assert.equal(url.searchParams.get('peek'),'1');
+      assert.equal(url.searchParams.get('receive'),'recover');
+      const saved=store.db.prepare("SELECT json_extract(receipt,'$.offer_fingerprint') AS fingerprint FROM owner_submit_commands WHERE request_id=?").get(next);
+      assert.ok(saved?.fingerprint);
+      assert.equal(url.searchParams.get('offer_fingerprint'),saved.fingerprint);
+      return {...store.get(next),subagent_id:handle,offer_identity_verified:true};
+    }
     assert.equal(path,'/submit');
     ++writes;
     const p=o.payload;
     assert.equal(p.continuing_worker_selection,true);
     assert.equal(p.subagent_id,handle);
     assert.equal(p.follows,undefined);
-    const scope={id:p.subagent_id};
+    const scope={id:p.subagent_id,offerFingerprint:workOfferFingerprint(p,o.token)};
     const grant=store.checkSubagentSubmission(p.assignment.request_id,p.owner_token,scope,[p.revises?.prior_id]);
     assert.equal(grant.binding.target_worker,worker);
     const r=store.submit(p.assignment,delivery,null,p.owner_token,false,null,'normal',null,p.assignment,null,
       grant.binding.target_worker,null,'none',null,null,p.command_key,null,null,null,null,null,p.revises,null,undefined,scope);
+    if (loseReply) throw new Error('fixture lost correction reply after commit');
     return {...r,...store.continuingAttribution(p.assignment.request_id)};
   }});
   const dispatch=(brief,id=next)=>handleFrame({jsonrpc:'2.0',id:5,method:'tools/call',params:{name:'dalan_work_correct',
@@ -52,6 +67,23 @@ test('active MCP correction fences stale finish, retains handle and worker, and 
   assert.equal(f.store.hasAssignment('fixture-active-other'),false);
   assert.equal(f.store.subagentHistory(handle,owner,0).work.length,2);
 });
+test('a lost held correction reply replays the exact replacement receipt by get, not submit',async t=>{
+  const f=fixture(t,{loseReply:true});
+  const uncertain=(await f.dispatch('Choose Birch.')).result;
+  assert.equal(uncertain.isError,true);
+  assert.equal(uncertain.structuredContent.request_certainty,'unconfirmed');
+  const {tool,arguments:args}=uncertain.structuredContent.recovery;
+  assert.equal(tool,'dalan_work_recover');
+  const recovered=await f.route(tool,args);
+  assert.equal(recovered.isError,undefined,JSON.stringify(recovered));
+  assert.equal(recovered.structuredContent.request_id,next);
+  assert.equal(recovered.structuredContent.subagent_id,handle);
+  assert.equal(recovered.structuredContent.status,'queued');
+  assert.equal(f.writes(),1);
+  assert.equal(f.store.get(old).authority_revoked,true);
+  assert.equal(f.store.get(old).revised_by.request_id,next);
+});
+
 test('unauthorized or unsupported active correction does not submit or alter prior grant',async t=>{
   for(const options of [{authorized:false},{supported:false}]){
     const f=fixture(t,options);
