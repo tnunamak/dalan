@@ -67,10 +67,10 @@ export function signature(secret, id, timestamp, body) {
 }
 
 // `timeout` below is socket inactivity only: a receiver that sends one byte every few seconds never trips it.
-// The deadline bounds the whole request, response body included, because delivery drains subscribers one at a time.
+// The deadline bounds delivery until response headers, and body collection where required (subscription challenge).
 export const WEBHOOK_DEADLINE_MS = 15000;
 
-export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs = WEBHOOK_DEADLINE_MS, testOnlyCa } = {}) {
+export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs = WEBHOOK_DEADLINE_MS, testOnlyCa, acceptOnHeaders = false } = {}) {
   // The deadline also covers the DNS lookup, whose hostname the subscriber controls.
   const started = Date.now();
   let lookupTimer;
@@ -109,8 +109,10 @@ export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs 
         cb(null, dest.address, family);
       },
     }, res => {
-      // Node's request does not follow redirects. Settle these from the original headers.
-      if (res.statusCode >= 300 && res.statusCode < 400) {
+      // Delivery accepts a validated 2xx status; it does not use the response body.
+      // Settle before disposing of the private agent/socket. Challenges still read the body.
+      if ((acceptOnHeaders && res.statusCode >= 200 && res.statusCode < 300) ||
+          (res.statusCode >= 300 && res.statusCode < 400)) {
         resolve({ status: res.statusCode, body: '' });
         return;
       }

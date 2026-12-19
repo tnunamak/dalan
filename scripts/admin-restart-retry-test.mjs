@@ -204,3 +204,32 @@ test('fake admin: quiescing text alone does not earn a GET retry', async t => {
   await assert.rejects(transport.call('GET'),{http_status:503});
   assert.equal(transport.count(),1);
 });
+
+test('restart retries use only the remaining budget and stop after a cancelled sleep',async()=>{
+  const original=process.env.DOT_ACP_RESTART_RETRY_MS;
+  process.env.DOT_ACP_RESTART_RETRY_MS='150';
+  const absent=Object.assign(new Error('fixture not connected'),{code:'ENOENT',kind:'transport',request_certainty:'not_sent'});
+  try {
+    let time=0;
+    const calls=[];
+    await assert.rejects(adminRequestThroughRestart('/fixture','/wait?timeout=60',{timeoutMs:60000},{
+      now:()=>time,sleep:async ms=>{time+=ms;},
+      request:async (_socket,_route,options)=>{calls.push(options.timeoutMs);if(calls.length===1)throw absent;
+        time+=options.timeoutMs;throw absent;},
+    }),error=>error===absent);
+    assert.deepEqual(calls,[60000,110]);
+    assert.equal(time,150);
+    for(const abort of [false,true]){
+      time=0;let count=0;
+      const controller=new AbortController();
+      await assert.rejects(adminRequestThroughRestart('/fixture','/status',{signal:controller.signal},{
+        now:()=>time,sleep:async ()=>{if(abort)controller.abort();else time=150;},
+        request:async()=>{count++;throw absent;},
+      }),error=>error===absent);
+      assert.equal(count,1);
+    }
+  } finally {
+    if(original===undefined)delete process.env.DOT_ACP_RESTART_RETRY_MS;
+    else process.env.DOT_ACP_RESTART_RETRY_MS=original;
+  }
+});
