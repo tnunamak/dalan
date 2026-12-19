@@ -269,12 +269,14 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       }
       let outcome;
       try {
-        outcome = await ops.buildFix({ clone: entry.clone, repo, branch: pull.head, expectedSha: pull.headSha, got, art, message: `Fix CI on ${pull.head} (${fixId})` });
+        outcome = await ops.buildFix({ clone: entry.clone, repo, branch: pull.head, expectedSha: pull.headSha, originalRequestId: id, got, art, message: `Fix CI on ${pull.head} (${fixId})` });
       } catch (error) {
         // One bad fix never stops the rest of this pull request. A refusal that cannot change ends here; anything else is tried
         // again, up to a cap.
         const message = first(error?.message ?? error);
-        if (APPLY_REFUSALS.has(error?.local_code)) stop(applyKey, fixId, 'apply_refused', error.local_code === 'merge_drops_changes' ? message : `fix job ${fixId} cannot be applied: ${message}`);
+        if (['steward_fix_outside_scope','steward_fix_scope_unverified'].includes(error?.local_code))
+          stop(applyKey, fixId, error.local_code, message);
+        else if (APPLY_REFUSALS.has(error?.local_code)) stop(applyKey, fixId, 'apply_refused', error.local_code === 'merge_drops_changes' ? message : `fix job ${fixId} cannot be applied: ${message}`);
         else if (OWNER_SETTING_REFUSALS.has(error?.local_code)) {
           const note = `fix job ${fixId} cannot be applied: ${message}`;
           write(() => waitRetry(applyKey, error.local_code, { message }));

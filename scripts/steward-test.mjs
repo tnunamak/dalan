@@ -9,7 +9,7 @@ import { materialize } from '../src/patch-apply.mjs';
 import { loadStewardPolicy, validateStewardPolicy } from '../src/steward-policy.mjs';
 import { acquirePassLock, openRecord, readLastPass } from '../src/steward-record.mjs';
 import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
-import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal } from '../src/steward-git.mjs';
+import { assertStewardFixPaths, baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal } from '../src/steward-git.mjs';
 import { failureBrief, failureExcerpt, isStandIn, normalizeCheck, stripAbsolutePaths } from '../src/steward-github.mjs';
 import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
@@ -617,6 +617,7 @@ test('a finished fix is built and kept for the owner, never pushed', async () =>
   assert.equal(w.calls.applyFix.length, 1);
   assert.equal(w.calls.applyFix[0].expectedSha, head);
   assert.equal(w.calls.applyFix[0].branch, 'dalan/job-apply-1');
+  assert.equal(w.calls.applyFix[0].originalRequestId, 'job-apply-1');
   assert.equal(w.calls.applyFix[0].clone, '/work/widget');
   assert.equal(applied.counts.fix_applied, 0);
   assert.equal(applied.counts.needs_owner, 1);
@@ -1474,6 +1475,14 @@ function gitLog(file) {
   return wrapper;
 }
 
+test('steward repair checks both original paths and owner-proven scope before building', () => {
+  const original={execution_scope:'implementation',scope_paths:['src'],output_paths:['notes.txt']};
+  assert.doesNotThrow(()=>assertStewardFixPaths(original,['src/a.txt','notes.txt'],new Set()));
+  assert.throws(()=>assertStewardFixPaths(original,['src/a.txt','docs/a.txt'],new Set()),{local_code:'steward_fix_outside_scope'});
+  assert.throws(()=>assertStewardFixPaths(null,['src/a.txt'],new Set()),{local_code:'steward_fix_scope_unverified'});
+  assert.throws(()=>assertStewardFixPaths({execution_scope:'read-only',output_paths:['notes.txt']},['src/a.txt'],new Set()),{local_code:'steward_fix_outside_scope'});
+});
+
 test('R-079 a missing, out-of-scope or unusable publisher is refused by name before any local preparation', () => {
   const clone = path.join(scratch('nowhere'), 'no-such-clone');
   const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: 'a'.repeat(40), patchBytes: 'x', message: 'Fix', repo: 'example-owner/example-repo' };
@@ -1500,7 +1509,11 @@ test('a sealed patch becomes a commit kept in the clone; nothing is written to t
   const previous = process.env.DALAN_GIT; process.env.DALAN_GIT = gitLog(commands);
   try {
     const refsBefore = git(bare, 'for-each-ref');
-    const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: base, patchBytes: patch, message: 'Fix CI', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } };
+    const input = { clone, remote: 'origin', branch: 'dalan/job-build-1', expectedSha: base, patchBytes: patch, originalAssignment: {execution_scope:'implementation',scope_paths:['a.txt']}, message: 'Fix CI', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } };
+    assert.throws(() => buildFixCommit({...input,originalAssignment:{execution_scope:'implementation',scope_paths:['b.txt']}}),
+      {local_code:'steward_fix_outside_scope'});
+    assert.equal(git(clone,'for-each-ref','refs/dalan/fix-ready'),'');
+    assert.ok(!fs.readFileSync(commands,'utf8').includes('apply --cached'),'scope is checked before the cached apply');
     const first = buildFixCommit(input);
     assert.equal(first.ready, true);
     assert.equal(git(clone, 'rev-parse', `refs/dalan/fix-ready/${first.sha}`), first.sha, 'the commit is kept under a local ref');
@@ -1537,7 +1550,7 @@ test('a fix for a branch that moved is stale and is not built over it', () => {
   git(other, 'add', '.'); git(other, 'commit', '-qm', 'theirs');
   git(other, 'push', '-q', 'origin', 'HEAD:refs/heads/dalan/job-stale-1');
   const moved = git(bare, 'rev-parse', 'refs/heads/dalan/job-stale-1');
-  const result = buildFixCommit({ clone, remote: 'origin', branch: 'dalan/job-stale-1', expectedSha: base, patchBytes: patch, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } });
+  const result = buildFixCommit({ clone, remote: 'origin', branch: 'dalan/job-stale-1', expectedSha: base, patchBytes: patch, originalAssignment: {execution_scope:'implementation',scope_paths:['a.txt']}, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } });
   assert.deepEqual(result, { stale: true });
   assert.equal(git(bare, 'rev-parse', 'refs/heads/dalan/job-stale-1'), moved);
 });
@@ -1547,7 +1560,7 @@ test('a sealed patch that does not apply, changes nothing or carries a secret is
   const base = git(clone, 'rev-parse', 'HEAD');
   git(clone, 'push', '-q', 'origin', `${base}:refs/heads/dalan/job-refuse-1`);
   // The publisher is judged first now (R-079), so a patch refusal below needs one that is usable.
-  const input = { clone, remote: 'origin', branch: 'dalan/job-refuse-1', expectedSha: base, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } };
+  const input = { clone, remote: 'origin', branch: 'dalan/job-refuse-1', expectedSha: base, originalAssignment: {execution_scope:'implementation',scope_paths:['.']}, message: 'Fix', commitDate: '1760000000 +0000', publisher: { attestation: { principal: 'dalan-steward' }, covers: () => true } };
   const bad = Buffer.from('diff --git a/zzz.txt b/zzz.txt\n--- a/zzz.txt\n+++ b/zzz.txt\n@@ -1 +1 @@\n-nothing\n+something\n');
   assert.throws(() => buildFixCommit({ ...input, patchBytes: bad }), /does not apply/);
   assert.throws(() => buildFixCommit({ ...input, branch: 'main', patchBytes: bad }), /dalan branch/);

@@ -49,7 +49,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     // The job a content-addressed branch was published for, from the publication record.
     requestIdForBranch: (branch, repo) => readPublicationByBranch(grantFile, branch, { repo })?.request_id ?? null,
     // Builds the fix commit and keeps it in the clone. Nothing is written to the remote.
-    async buildFix({ clone, repo, branch, expectedSha, got, art, message }) {
+    async buildFix({ clone, repo, branch, expectedSha, originalRequestId, got, art, message }) {
       // The owner's publisher setting is judged before the patch is even downloaded (v3:591): a setting only the owner can change is
       // not retried, and the refusal names which part is missing or invalid.
       const publisher = readPublisherCredential(grantFile);
@@ -58,9 +58,16 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
         if (field) throw Object.assign(new Error(`steward: publisher_attestation_invalid: publisher.json fails on ${field}, so no fix commit was built. Fix: correct that field in publisher.json (required: ${PUBLISHER_ATTESTATION_FIELDS.filter(name => name !== 'commit_email').join(', ')})`), { local_code: 'publisher_attestation_invalid' });
       }
       if (!publisher || !publisher.covers(repo)) throw publisherRefusal(publisher ? 'publisher_credential_scope' : 'publisher_credential_missing', repo);
+      let source;
+      try { source = await getJob(originalRequestId); }
+      catch { throw Object.assign(new Error('the original job’s writable scope could not be read'), { local_code: 'steward_fix_scope_unverified' }); }
+      if (source?.request_id !== originalRequestId || source.status !== 'finished' || source.authority_revoked || source.revised_by ||
+          !source.assignment?.inputs?.some(input => input.github_repo === repo && /^[a-f0-9]{40}$/.test(input.base_sha))) {
+        throw Object.assign(new Error('the original job’s writable scope could not be verified'), { local_code: 'steward_fix_scope_unverified' });
+      }
       const bytes = await deps.downloadBytes(art.artifact_id, headers(got.request_id));
       const recorded = got.report?.created_at, ms = Date.parse(recorded);
-      return buildFixCommit({ clone, remote: remoteFor(clone, repo), branch, expectedSha, patchBytes: bytes, message, repo,
+      return buildFixCommit({ clone, remote: remoteFor(clone, repo), branch, expectedSha, patchBytes: bytes, originalAssignment: source.assignment, message, repo,
         commitDate: Number.isFinite(ms) ? `${Math.floor(ms / 1000)} +0000` : null, publisher });
     },
     submit: ({ payload, worker, execution }) => deps.submitFile(payload, worker, execution),
