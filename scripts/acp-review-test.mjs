@@ -1140,7 +1140,10 @@ registerCase(42, async () => fixture(async f => {
   const sha = git('rev-parse', 'HEAD');
   git('remote', 'add', 'origin', 'https://github.com/example/selected.git');
   git('update-ref', 'refs/remotes/origin/main', sha);
-  const a = await f.adapter();
+  // A configured owner and exclusion list are required before a build of this repository is considered (row r091-harness-repo-resolver).
+  const producer = join(f.home, 'producer.json');
+  await writeFile(producer, JSON.stringify({repo_selection:{exclude:[]}, deny_path_terms:[]}), {mode:0o600});
+  const a = await f.adapter({DALAN_ACP_REPO_CONFIG:producer, DOT_ACP_BUILD_OWNERS:'example'});
   async function review(id, expectedSha = sha) {
     const sid = (await a.newSession(f.cwd)).sessionId;
     const prompt = a.prompt(sid, `[dot-decision:${id}]\nreview the checkout`);
@@ -1173,6 +1176,11 @@ registerCase(42, async () => fixture(async f => {
   const build = await bounded(a.prompt(sid, '[dot-decision:review_dirty_build]\n[dot-build] tracked.txt\nedit the checkout'));
   assert.match(build.error?.message, /needs a clean checkout/);
   assert.equal(f.rows.has('review_dirty_build'), false);
+  // Control: with no configured owner list the same build is refused for the repository before the checkout state matters.
+  const bare = await f.adapter();
+  const bareBuild = await bounded(bare.prompt((await bare.newSession(f.cwd)).sessionId, '[dot-decision:review_unconfigured_build]\n[dot-build] tracked.txt\nedit the checkout'));
+  assert.match(bareBuild.error?.message, /outside the configured allowlist/);
+  assert.equal(f.rows.has('review_unconfigured_build'), false);
 }));
 
 registerCase(43, async () => fixture(async f => {
@@ -2271,11 +2279,12 @@ registerCase(606, async () => fixture(async f => {
   const adapter=await f.adapter(); const sid=(await adapter.newSession(f.cwd)).sessionId;
   const running=adapter.prompt(sid,`[dot-decision:${rid}]\nA result whose text cannot be built.`);
   await f.waitForAdmission(sid, rid);
-  // A build result reads its patch artifact to build the text; this fixture bridge serves no artifacts, so the read fails.
+  // A build result builds its text from the row's evidence. Since a build returns a patch only (row fxl2-v3-w3-publication-source),
+  // an unreadable patch artifact no longer fails the build of the text, so the fixture carries evidence the text cannot be built from.
   const row=f.rows.get(rid);
   row.assignment={...row.assignment,brief:'[dot-build]\nFix the fixture.'};
   f.finish(rid,'RESULT NEVER SHOWN');
-  row.report.workspace_evidence={patch_artifact:{artifact_id:'artifact_missing_fixture',size:5}};
+  row.report.workspace_evidence={checks:'not a list of checks'};
   const outcome=await bounded(running);
   assert.ok(outcome.error,`the turn fails when its text cannot be built: ${JSON.stringify(outcome)}`);
   assert.ok(!gets.includes('recover'),`a result that was never shown must not be consumed: ${JSON.stringify(gets)}`);
