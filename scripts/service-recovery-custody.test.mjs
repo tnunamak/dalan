@@ -110,3 +110,64 @@ test('restore preview refuses unknown config additions and leaves unsupported la
   backupDatabase(h.db,{out:incomplete,configRoot:h.config,witnessRoot:h.witnessRoot});
   assert.equal(plan({...h,copy:incomplete}).witness.code,'restore_config_unverified','database-only backup exists but is never qualified in-place');
 });
+
+test('restore preview binds the supported publisher layout without opening credential files',t=>{
+  const h=make(t),s=new Store(h.db);s.db.close();
+  const publisher=path.join(h.config,'publisher-gh');
+  fs.mkdirSync(publisher,{mode:0o700});
+  const policy=path.join(publisher,'config.yml'), hosts=path.join(publisher,'hosts.yml');
+  const replacement=path.join(h.home,'replacement');
+  privateFile(path.join(h.config,'materialize.json'),'{}');
+  privateFile(path.join(h.config,'publisher.json'),'{}');
+  privateFile(policy,'prompt: disabled\n');
+  privateFile(hosts,'inert fixture\n');
+  privateFile(replacement,'inert fixture\n');
+
+  const opened=watchProtectedFiles(t,[hosts]);
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(plan(h).witness.ok,true);
+  privateFile(policy,'prompt: enabled!\n'); // Same size; bind the actual non-secret bytes.
+  assert.equal(plan(h).witness.code,'restore_config_unverified');
+  privateFile(policy,'prompt: disabled\n');
+  fs.chmodSync(policy,0o640);
+  assert.equal(plan(h).witness.code,'restore_config_unverified');
+  fs.chmodSync(policy,0o600);
+  assert.equal(plan(h).witness.ok,true);
+  const unknown=path.join(publisher,'unknown.yml');
+  privateFile(unknown,'inert fixture\n');
+  assert.equal(plan(h).witness.code,'restore_config_unverified');
+  fs.unlinkSync(unknown);
+  assert.equal(plan(h).witness.ok,true);
+  // Replace with the same mode, size and contents. The file identity is different.
+  fs.renameSync(replacement,hosts);
+  assert.equal(plan(h).witness.code,'restore_config_unverified');
+  assert.deepEqual(opened,[]);
+});
+
+
+function watchProtectedFiles(t,files) {
+  const opened=[];
+  for(const method of ['openSync','readFileSync']) {
+    const original=fs[method];
+    t.mock.method(fs,method,(file,...args)=>{
+      if(files.includes(file)) {
+        opened.push(file);
+        throw new Error('credential fixture must not be opened');
+      }
+      return original(file,...args);
+    });
+  }
+  return opened;
+}
+
+test('flat credential-capable and unclassified entries are verified without opening them',t=>{
+  const h=make(t),s=new Store(h.db);s.db.close();
+  const files=['env','operator.key','new-unclassified.conf'].map(name=>path.join(h.config,name));
+  for(const file of files)privateFile(file,'inert fixture\n');
+  const opened=watchProtectedFiles(t,files);
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(plan(h).witness.ok,true);
+  fs.chmodSync(files[2],0o640);
+  assert.equal(plan(h).witness.code,'restore_config_unverified');
+  assert.deepEqual(opened,[]);
+});

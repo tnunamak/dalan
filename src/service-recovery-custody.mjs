@@ -6,6 +6,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { readOwnerKey } from './upgrade-snapshot.mjs';
 import { SubscriptionCodec } from './subscription-storage.mjs';
+import { PUBLISHER_CREDENTIAL_DIR } from './publisher-credential.mjs';
 
 const refuse=(code,message)=>Object.assign(new Error(message),{code});
 const notReady=()=>refuse('upgrade_custody_unverified','This managed schema change needs a verified owner-encrypted snapshot of the exact Store, configuration, authorization state and retained artifacts. The current database-only backup is not that snapshot. No service switch was started.');
@@ -30,44 +31,71 @@ export function requireUpgradeCustody(dbFile,rehearsal) {
   finally { db?.close(); }
 }
 
-export const RECOVERY_CONFIG_MANIFEST_VERSION = 2;
+export const RECOVERY_CONFIG_MANIFEST_VERSION = 3;
 const sameStat=(a,b)=>a?.dev===b?.dev&&a?.ino===b?.ino&&a?.ctimeNs===b?.ctimeNs
-  &&a?.mtimeNs===b?.mtimeNs&&a?.mode===b?.mode&&a?.uid===b?.uid&&a?.size===b?.size;
+  &&a?.mtimeNs===b?.mtimeNs&&a?.mode===b?.mode&&a?.uid===b?.uid&&a?.size===b?.size&&a?.nlink===b?.nlink;
 
-// Version 2 covers every regular file in the managed flat config directory, not
-// a list that can silently omit newly added policy. Unsupported layouts yield
-// no proof, so their database-only backups can still be inspected as archives.
+// Byte-read only known policy files. Credential-capable entries (including env,
+// operator.key, AS keys/databases and signal tokens), and unclassified flat files,
+// contribute identity without being opened. Do not guess what arbitrary gh files
+// contain: the documented hosts.yml is credential-only and config.yml is policy;
+// any other nested layout is unsupported and cannot qualify for in-place restore.
+const byteBoundConfig = new Set([
+  'checks.json','limits.json','lent-exec.json','materialize.json','publisher.json',
+  'route-reference.json','service-catalog.json','service-install.json',
+  'service-migration.json','steward.json','workers-repos.json','workers.json',
+  PUBLISHER_CREDENTIAL_DIR+'/config.yml',
+]);
+
 export function recoveryConfigGeneration(config, key) {
   if(!config)return null;
   const unreadable=()=>refuse('restore_config_unverified','The exact owner configuration generation could not be verified. Use a verified backup or open the copy as an isolated archive.');
   const owner=BigInt(process.getuid()), stat=p=>fs.lstatSync(p,{bigint:true,throwIfNoEntry:false});
   const hash=createHmac('sha256',key).update('dalan-recovery-config-v'+RECOVERY_CONFIG_MANIFEST_VERSION+'\0');
+  const record=(...fields)=>hash.update(JSON.stringify(fields)+'\0');
   try {
     const root=stat(config);
     if(!root)return null;
     if(!root.isDirectory()||root.uid!==owner)throw unreadable();
-    hash.update(String(root.mode&0o777n)+'\0');
-    const entries=fs.readdirSync(config,{encoding:'buffer'}), seen=[];
-    const names=entries.map(entry=>entry.toString('utf8'));
-    if(entries.some((entry,i)=>!Buffer.from(names[i],'utf8').equals(entry)))return null;
-    names.sort();
-    const buf=Buffer.alloc(65536);
-    for(const name of names) {
-      const file=path.join(config,name), expected=stat(file);
-      if(!expected)throw unreadable();
-      if(!expected.isFile()||expected.uid!==owner)return null;
-      const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK|fs.constants.O_NOFOLLOW);
-      try {
-        const before=fs.fstatSync(fd,{bigint:true});
-        if(!sameStat(before,expected))throw unreadable();
-        hash.update(JSON.stringify([name,String(before.size),String(before.mode&0o777n)])+'\0');
-        let count=0n;
-        for(let n;(n=fs.readSync(fd,buf))>0;) { hash.update(buf.subarray(0,n)); count+=BigInt(n); }
-        if(count!==before.size||!sameStat(before,fs.fstatSync(fd,{bigint:true})))throw unreadable();
-        seen.push([file,before]);
-      } finally { fs.closeSync(fd); }
+    const seen=[], buf=Buffer.alloc(65536);
+    const stable=()=>seen.every(([file,before])=>sameStat(before,stat(file)));
+    function cover(dir, relative, initial) {
+      record('directory',relative,String(initial.mode&0o7777n));
+      seen.push([dir,initial]);
+      const entries=fs.readdirSync(dir,{encoding:'buffer'});
+      if(!sameStat(initial,stat(dir)))throw unreadable();
+      const names=entries.map(entry=>entry.toString('utf8'));
+      if(entries.some((entry,i)=>!Buffer.from(names[i],'utf8').equals(entry)))return false;
+      for(const name of names.sort()) {
+        const file=path.join(dir,name), rel=relative?relative+'/'+name:name, expected=stat(file);
+        if(!expected)throw unreadable();
+        if(expected.uid!==owner)return false;
+        if(rel===PUBLISHER_CREDENTIAL_DIR) {
+          if(!expected.isDirectory()||!cover(file,rel,expected))return false;
+          continue;
+        }
+        if(!expected.isFile()||expected.nlink!==1n)return false;
+        if(relative&&name!=='hosts.yml'&&!byteBoundConfig.has(rel))return false;
+        seen.push([file,expected]);
+        const mode=String(expected.mode&0o7777n), size=String(expected.size);
+        if(!byteBoundConfig.has(rel)) {
+          record('identity',rel,size,mode,...[expected.dev,expected.ino,expected.ctimeNs,expected.mtimeNs].map(String));
+          continue;
+        }
+        const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK|fs.constants.O_NOFOLLOW);
+        try {
+          const before=fs.fstatSync(fd,{bigint:true});
+          if(!sameStat(before,expected)||!sameStat(initial,stat(dir))||!sameStat(root,stat(config)))throw unreadable();
+          record('content',rel,size,mode);
+          let count=0n;
+          for(let n;(n=fs.readSync(fd,buf))>0;) { hash.update(buf.subarray(0,n)); count+=BigInt(n); }
+          if(count!==before.size||!sameStat(before,fs.fstatSync(fd,{bigint:true})))throw unreadable();
+        } finally { fs.closeSync(fd); }
+      }
+      return true;
     }
-    if(seen.some(([file,before])=>!sameStat(before,stat(file)))||!sameStat(root,stat(config)))throw unreadable();
+    if(!cover(config,'',root))return null;
+    if(!stable())throw unreadable();
     return hash.digest('hex');
   } catch { throw unreadable(); }
 }
