@@ -37,8 +37,10 @@ try {
   assert.deepEqual(withoutGrants(after.tables),withoutGrants(before.tables),'migration changed unrelated data');
   assert.deepEqual(after.schema.filter(s=>s.name!=='tool_grants'),before.schema.filter(s=>s.name!=='tool_grants'),'migration changed unrelated schema');
   assert.equal(store.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
-  store.settlement.drain();store.db.close();
+  store.settlement.drain(); // the running bridge's drain writes its clock; reopening must then change nothing on top of that
+  const closed=snapshot(store.db);
+  store.db.close();
   store=new Store(file);
-  assert.deepEqual(snapshot(store.db),after,'reopening schema 89 must change nothing');
+  assert.deepEqual(snapshot(store.db),closed,'reopening schema 90 must change nothing');
   console.log(`MIGRATION: 68 -> ${after.version}; scope added; ${after.tables.tool_grants.length} existing grant preserved; reopen 90 unchanged`);
 } finally {store?.db.close();fs.rmSync(home,{recursive:true,force:true});}
