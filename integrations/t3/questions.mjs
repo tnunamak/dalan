@@ -2,6 +2,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { answerThroughJournal, journalPath, readJournal } from '../../src/answer-journal.mjs';
+import { detachedQuestionRefusal } from '../../src/detached-question-route.mjs';
+
+export { DETACHED_QUESTION_ROUTE_SETTING, DETACHED_QUESTION_ROUTE_UNAVAILABLE, resolveDetachedQuestionRoute, checkDetachedQuestionRouteSetting, detachedQuestionRefusal } from '../../src/detached-question-route.mjs';
 
 // Replay prepared attempts before checking whether a question is still open. A committed
 // answer can already be consumed (or the job finished) when its reply was lost.
@@ -77,4 +80,17 @@ export async function handleQuestions({sessionId, ctl, say, elicit, notice, rece
     ctl.lastBlocker = notice.blocker_text;
     await say('agent_message_chunk', `Work ${rid}: ${notice.blocker_text} (waiting; child turn held).\n\n`);
   }
+}
+
+// A detached clarification ask (no held foreground turn) while the route is off:
+// a typed refusal the requester can read, returned to the caller. This never
+// elicits to the parent agent, never sends a legacy message wake, never creates
+// a remoteChild, and never reuses the running child task node as a question
+// node; elicit/say/call are accepted only so callers can prove they stay unused.
+// Human-only purposes are refused the same way, detached or not. The foreground
+// path above (handleQuestions/recoverAnswers) behaves exactly as before.
+export async function handleDetachedQuestion({workId,questionId,purpose='clarification',setting=undefined,
+    t3ExternalAdmission=undefined,nativeJob=undefined,elicit=undefined,say=undefined,call=undefined}={}) {
+  void elicit; void say; void call;
+  return detachedQuestionRefusal({purpose,setting,t3ExternalAdmission,nativeJob,workId,questionId});
 }

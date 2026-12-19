@@ -2,6 +2,7 @@ import { defaultPath } from './paths.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import { validT3ThreadId } from './delivery.mjs';
+import { resolveDetachedQuestionRoute } from './detached-question-route.mjs';
 
 // A malformed or untrusted limits policy is one typed failure, never a raw
 // SyntaxError/TypeError escaping onto the request path.
@@ -59,4 +60,12 @@ export function t3ReadToolsOff(file=limitsFile(), ownerUid) {
   const value=policy.t3_read_tools??'on';
   if(value!=='on'&&value!=='off') throw new Error('invalid t3_read_tools');
   return value==='off';
+}
+
+// Owner setting detached_question_route: absent or false is off (the default).
+// Turning it on is refused with a typed reason while the bridge cannot show T3
+// external admission; only a caller that can show it passes t3ExternalAdmission.
+export function detachedQuestionRouteSetting(file=limitsFile(), ownerUid, options={}) {
+  const policy = readLimitsPolicy(file, ownerUid);
+  return resolveDetachedQuestionRoute({setting:policy?.detached_question_route,...options});
 }

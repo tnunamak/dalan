@@ -563,6 +563,7 @@
   "node --test src/worker-starvation.test.mjs",
   "node --test src/standing-worker-prompt.test.mjs",
   "node scripts/w1-question-route-test.mjs",
+  "node scripts/detached-question-route-test.mjs",
   "node --test src/blocked-build-keeps-patch.test.mjs",
   "node --test src/continuing-refusal-detail.test.mjs",
   "node --test scripts/answer-journal-io-test.mjs",
