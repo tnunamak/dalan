@@ -2254,7 +2254,8 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
   let inFlightClaim=null;
   try {
     store.assertWorkerEnrollment(principal.worker);
-    if(typeof a?.request_id==='string'&&typeof a?.claim_id==='string'&&store.hasAssignment(a.request_id)&&
+    // Worker get has separate exact-holder observations; status-only reads do not stamp a claim.
+    if(name!=='get'&&typeof a?.request_id==='string'&&typeof a?.claim_id==='string'&&store.hasAssignment(a.request_id)&&
       store.beginCall(a.request_id,a.claim_id,principal.subject,principal.worker)) inFlightClaim=a.claim_id;
     if(name==='claim'&&typeof a?.request_id==='string'&&store.hasAssignment(a.request_id)&&store.mayAct(principal.worker,a.request_id)&&
       !holdsLiveGrant(principal.worker,a.request_id,a.claimant,principal.subject,a.acquisition_id)) {
@@ -2276,7 +2277,7 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
   finally {
     try {
       const rid=a?.request_id;
-      if(typeof rid==='string'&&rid!==absentId&&(registryDefinition||toolNames.has(name))&&!t3Tools.has(name)&&!notifyTools.has(name)) {
+      if(name!=='get'&&typeof rid==='string'&&rid!==absentId&&(registryDefinition||toolNames.has(name))&&!t3Tools.has(name)&&!notifyTools.has(name)) {
         try { store.recordToolActivity(rid,principal.subject,principal.worker,name,{workspace:disabled.has(name),startedWork,error,claimId:a?.claim_id??null,connectionId:principal.builtin?(principal.connection_id??''):null}); } catch { /* activity is diagnostic; never fail the call */ }
       }
     } finally { if(inFlightClaim)store.endCall(inFlightClaim); admittedInFlight--; }
@@ -2324,7 +2325,7 @@ function withClaimErrorAdvice(result,args,principal,recovery) {
 async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null,handoffReservation=null) {
   const t3Audit=(t3Tools.has(name)||notifyTools.has(name))?await loadT3Audit():null;
   if(t3Audit) t3Audit.admitT3Audit(store.db,principal.worker,principal.subject);
-  if(!registryDefinition) store.recordWorkerCall(principal.subject,toolNames.has(name)?name:'unknown',principal.worker,{completedPoll:name!=='list_pending'});
+  if(!registryDefinition&&name!=='get') store.recordWorkerCall(principal.subject,toolNames.has(name)?name:'unknown',principal.worker,{completedPoll:name!=='list_pending'});
   if(t3Tools.has(name)||notifyTools.has(name)) {
     // Denials carry only verified identity, tool and a fixed reason. Never prepare
     // an argument-bearing audit until capability, scope and schema all pass.
@@ -2440,7 +2441,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   // The legacy implicit touch would mutate activity before a rejected CAS.
   const touchedLease=!strictJob&&name!=='release'&&name!=='get'&&!(name==='ask_question'&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.parkedClaim(a.request_id,a.claim_id))&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)
     ? store.touchClaim(a.request_id,a.claim_id,subject,worker,connectionId) : false;
-  if(typeof a.request_id==='string') phaseTrace.action({requestId:a.request_id,tool:name,subject});
+  if(name!=='get'&&typeof a.request_id==='string') phaseTrace.action({requestId:a.request_id,tool:name,subject});
   // Workspace tools (every one, reads included) refuse any caller but the live holding connection. Native jobs skip the implicit
   // touch above, so this is their only check; legacy jobs get a second, post-await check. It runs synchronously right before
   // the tool body, after the tool's last await, so no revoke can land between the check and the write.

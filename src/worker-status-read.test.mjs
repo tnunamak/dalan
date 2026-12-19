@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {Store} from './store.mjs';
 import {projectWorkerStatus} from './worker-status-read.mjs';
@@ -56,8 +57,7 @@ test('authorized holder retains notes and answers, but not claim or owner delive
   assert.equal(reply.questions[0].answer,sentinel);
   assert.equal(reply.questions[0].subject,undefined);
   assert.equal(reply.owner_notes[0].receipt,undefined);
-  assert.equal(reply.other.origin_claim_id,undefined);
-  assert.equal(reply.other.safe,'existing metadata');
+  assert.equal(reply.other,undefined,'undeclared holder response fields are not a contract');
   assert.equal(f.delivered(),1);
   assert.equal(f.questionReads(),1);
   const next='fixture-next-grant';
@@ -77,4 +77,44 @@ test('queued status keeps assignment compatibility but withholds requester conte
   const output=projectWorkerStatus(f.store,queued,f.authority,()=>assert.fail('queued status is not a grant'));
   assert.equal(output.assignment.brief,'public intent');
   assert.doesNotMatch(JSON.stringify(output),new RegExp(sentinel));
+});
+
+test('holder projection is closed at the top and inside admitted inputs, notes, check metadata and questions',t=>{
+  const f=fixture(t), privateMarker='SYNTHETIC_FUTURE_FACET';
+  f.store.questions=()=>[{question_id:'fixture-question',answer:'fixture-answer',future_question:privateMarker,park:{state:'consumed',route:privateMarker}}];
+  const got=projectWorkerStatus(f.store,f.row,f.authority,()=>({
+    ...f.row,thread_id:privateMarker,environment_id:privateMarker,delivery_mode:privateMarker,parent_generation:privateMarker,
+    destination_approval:{route:privateMarker},result_delivery:{other:privateMarker},report:{receipt_id:privateMarker},
+    future_field:{note:privateMarker},artifacts:[{id:'fixture-art',kind:'upload',owner_route:privateMarker}],
+    owner_notes:[{id:'fixture-note',text:'Retained owner note',receipt:privateMarker,future:privateMarker}],
+    assignment:{...f.row.assignment,inputs:[{github_repo:'fixture/repo',base_sha:'a'.repeat(40),private_path:privateMarker}],parent:privateMarker,
+      protocol:{profile:'job-v0',destination:privateMarker},input_files:[{alias:'fixture-spec',kind:'repo_file',repo:'fixture/repo',path:'fixture.md',route:privateMarker}]},
+    checks_pending:true,check_run_id:'fixture-check',
+    available_checks:['default'],available_check_runnable:{default:{runnable:true,route:privateMarker},undeclared:{runnable:false,reason:privateMarker}},
+  }));
+  assert.doesNotMatch(JSON.stringify(got),new RegExp(privateMarker));
+  assert.equal(got.assignment.inputs[0].github_repo,'fixture/repo');
+  assert.equal(got.assignment.protocol.profile,'job-v0');
+  assert.equal(got.assignment.input_files[0].alias,'fixture-spec');
+  assert.equal(got.owner_notes[0].text,'Retained owner note');
+  assert.equal(got.questions[0].answer,'fixture-answer');
+  assert.equal(got.check_run_id,'fixture-check');
+  assert.equal(got.available_check_runnable.default.runnable,true);
+  assert.equal(got.artifacts[0].id,'fixture-art');
+  assert.equal(got.report,null);
+});
+
+test('status-only tool wrapper cannot update the current grant diagnostics through an old claim ID',async t=>{
+  const f=fixture(t), source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
+  const i=source.indexOf('async function tool('), j=source.indexOf('\nfunction claimObservation',i);
+  assert.ok(i>=0&&j>i);
+  const wrapper=new Function('store','dispatchTool','toolNames','skippedCheckActivity','redactNote',
+    'disabled','t3Tools','notifyTools','absentId',
+    'let admittedInFlight=0; const sealing=()=>false,quiescing=()=>false;'+source.slice(i,j)+'\nreturn tool;')(
+    f.store,async()=>({holds_your_slot:false}),new Set(['get']),()=>null,String,new Set(),new Set(),new Set(),'absent');
+  const get=()=>f.store.db.prepare('SELECT tool_calls,last_tool_at,last_seen_note_seq FROM claims WHERE request_id=?').get(id);
+  const before=get();
+  const reply=await wrapper('get',{request_id:id,claim_id:'fixture-old-claim'},{builtin:true,worker,subject,connection_id:'pair-original'});
+  assert.equal(reply.holds_your_slot,false);
+  assert.deepEqual(get(),before);
 });

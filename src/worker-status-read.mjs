@@ -1,31 +1,76 @@
-import { projectWorkerClaim } from './worker-claim-projection.mjs';
 import { withholdRequesterText } from './requester-local-context.mjs';
 
-const capabilityKeys=new Set(['claim_id','origin_claim_id','acquisition_id']);
-function omitWorkerCapabilityKeys(value) {
-  if(Array.isArray(value))return value.map(omitWorkerCapabilityKeys);
-  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value)
-    .filter(([key])=>!capabilityKeys.has(key)).map(([key,child])=>[key,omitWorkerCapabilityKeys(child)]));
-  return value;
-}
-
-function holderResponse(response,questions) {
-  if(response.destination_approval) {
-    const {actor,...approval}=response.destination_approval;
-    response={...response,destination_approval:approval};
+const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+const scalar=value=>value===null||typeof value==='string'||typeof value==='boolean'||Number.isFinite(value);
+const scalarList=value=>Array.isArray(value)?value.filter(scalar):undefined;
+const listOf=project=>value=>Array.isArray(value)?value.filter(object).map(project):undefined;
+// Never reuse a broad Store object at this boundary. Every nested record and
+// list needs its own visible shape; even a known field cannot carry an object
+// unless the worker protocol has a projection for that object.
+function pick(value,fields,nested={}) {
+  if(!object(value))return value===null?null:undefined;
+  const out={};
+  for(const field of fields.split(' '))if(Object.hasOwn(value,field)&&scalar(value[field]))out[field]=value[field];
+  for(const [field,project] of Object.entries(nested))if(Object.hasOwn(value,field)) {
+    const item=project(value[field]);
+    if(item!==undefined)out[field]=item;
   }
-  if(response.owner_notes)response={...response,owner_notes:response.owner_notes.map(({receipt,...note})=>note)};
-  if(questions.length)response={...response,questions:questions.map(({claim_id,subject,...question})=>question)};
-  const {assignment,publication_authority,publication_source,worker_push,outcome_stages,...rest}=response;
-  const projected=rest.claim?{...rest,claim:projectWorkerClaim(rest.claim)}:rest;
-  return Object.hasOwn(response,'assignment')?{...omitWorkerCapabilityKeys(projected),assignment}:omitWorkerCapabilityKeys(projected);
+  return out;
 }
-
-const statusFields=['request_id','status','target_worker','execution','review','created_at','valid_until','cancellation_requested','authority_revoked'];
+const shape=(fields,nested)=>value=>pick(value,fields,nested);
+const artifact=shape('id artifact_id kind size sha256 origin_epoch inherited availability');
+const assignment=shape('schema_version request_id brief objective stop_rule expected_output execution_scope scope_text paged_read_scope filtered_host_read',{
+  inputs:listOf(shape('github_repo base_sha head_sha source_sha input_patch url path artifact_id text body kind name sha256 size')),
+  input_files:listOf(shape('alias kind repo commit path artifact_id producer generation projection sha256 size media_type from')),
+  protocol:shape('profile retain_until_ms'),
+  scope_paths:scalarList,read_paths:scalarList,read_list:scalarList,output_paths:scalarList,deny_path_terms:scalarList,
+  checks:scalarList,required_acceptance_checks:scalarList,scope_excluded:listOf(shape('path reason')),
+});
+const claim=shape('request_id worker epoch state claimed_at last_progress_at last_claim_activity_at lease_expires_at run_deadline_at run_cap_deadline_at heartbeat_interval_ms',{
+  stop_unproved:shape('epoch held_at reason'),
+});
+const question=shape('request_id question_id epoch text asked_at answer answered_at consumed_at disposition decided_at purpose',{
+  park:shape('state expires_at end_reason'),
+});
+const recovery=shape('kind claim_epoch prior_runtime_stop continuity runtime_state context_availability',{
+  checkpoint:shape('summary accepted_at epoch sequence evidence',{artifacts:listOf(artifact)}),
+  handback_note:shape('summary epoch accepted_at evidence'),
+  // Only the prior-result content already qualified by the sealed follow
+  // route is useful here, not a receipt identifier or runtime address.
+  predecessor:shape('kind reason request_id issuer summary result result_sha256 summary_sha256 runtime_state',{omissions:scalarList}),
+  missing_context:scalarList,questions:listOf(shape('question_id purpose epoch state')),
+});
+const run=shape('run_id tool state run_state started_at ended_at argv_digest out_log_sha256 files_withheld cause',{
+  isolation:shape('home network'),exit:shape('code signal timed_out reason'),
+  files:listOf(shape('path size sha256')),
+});
+const statusFields='request_id status target_worker execution review created_at valid_until cancellation_requested authority_revoked';
+function holderResponse(response,questions) {
+  const out=pick(response,`${statusFields} blocked_reason holds_your_slot uses_your_lane progress_due_at checks_pending check_run_id reason guidance available_checks_error check_guidance host_execution_available host_execution_unavailable_reason tool_guidance pinned_input_error pinned_input_fix`,{
+    assignment,claim,owner_notes:listOf(shape('id at text')),progress:listOf(shape('at created_at note blocker worker')),recovery,
+    claim_lease:shape('mode renewed epoch lease_expires_at guidance'),question_limit:shape('limit used remaining'),
+    available_checks:scalarList,available_tools:scalarList,runs:listOf(run),artifacts:listOf(artifact),
+    checks:listOf(shape('check_run_id check_id diff_sha256 status phase exit_code timed_out stop_verified output_artifact_id output_sha256 duration_ms')),
+    worker_check_readiness:shape('state runnable repository commit worker_action'),
+    host_check_availability:shape('execution cause worker_action'),
+    pinned_input_limit:shape('unit maximum observed'),
+    pinned_input_bundle:shape('sha256 pin encoding size offset next_offset data_base64'),
+  });
+  // Dynamic keys identify advertised checks only; never copy arbitrary map entries.
+  const checkIds=new Set(out.available_checks??[]);
+  for(const field of ['available_check_details','available_check_errors','available_check_runnable']) {
+    if(!object(response[field]))continue;
+    const checked=Object.entries(response[field]).filter(([id])=>checkIds.has(id));
+    out[field]=Object.fromEntries(checked.flatMap(([id,value])=>field==='available_check_runnable'
+      ?object(value)?[[id,pick(value,'runnable reason')]]:[]
+      :typeof value==='string'?[[id,value]]:[]));
+  }
+  if(questions.length)out.questions=listOf(question)(questions);
+  return {...out,report:null};
+}
 function statusOnly(row) {
-  const selected=Object.fromEntries(statusFields.filter(field=>Object.hasOwn(row,field)).map(field=>[field,row[field]]));
-  return {...selected,report:null,
-    ...(row.status==='queued'&&row.assignment?{assignment:withholdRequesterText(row).assignment}:{}),
+  return {...pick(row,statusFields),report:null,
+    ...(row.status==='queued'&&row.assignment?{assignment:assignment(withholdRequesterText(row).assignment)}:{}),
     ...((row.report_exists||row.report)?{result_withheld:'This read does not authorize previous work or its receipt. Use the exact receipt recovery or owner route.'}:{})};
 }
 
