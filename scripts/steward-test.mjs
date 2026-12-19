@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { materialize } from '../src/patch-apply.mjs';
+import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { loadStewardPolicy, validateStewardPolicy } from '../src/steward-policy.mjs';
 import { acquirePassLock, openRecord, readLastPass } from '../src/steward-record.mjs';
 import { checkKey, requestIdFor, runStewardPass } from '../src/steward.mjs';
@@ -1926,6 +1927,12 @@ test('adopt makes a pull request published by hand the steward\'s to repair, and
   assert.deepEqual(JSON.parse(w.calls.submit[0].payload).scope_paths, historical.assignment.scope_paths);
   assert.equal(w.calls.submit[0].worker, historical.target_worker);
   assert.equal(w.calls.submit[0].execution, historical.execution);
+  w.pulls.set(REPO,[pull('job-hand-1',handHead,{state:'closed',merged:true,mergeCommit:sha('historical-merge')})]);
+  const merged=await stewardCommand(['tick','--json'],deps,seams);
+  assert.ok(merged.result.actions.some(action=>action.result==='adopted_pr_merged'));
+  assert.deepEqual(w.calls.decide,[]);
+  assert.deepEqual(w.calls.integrated,[]);
+  assert.ok(openAndRead(dataDir)[0].some(row=>row.key===`pr:${REPO}#1`&&row.detail==='adopted_pr_merged'));
   const stranger = sha('a person pushed after the adoption');
   w.pulls.set(REPO, [pull('job-hand-1', stranger, { checks: [check('unit')] })]);
   const handed = await stewardCommand(['tick', '--json'], deps, seams);
@@ -1952,17 +1959,8 @@ test('a kept fix that cannot be built names the real publisher problem (R-127)',
 });
 
 test('a lost publication reply hydrates the exact checkpointed draft without publishing twice', async () => {
-  const w=world({repos:{[REPO]:repoEntry()}}), id='job-frozen-draft';
-  w.addJob(finishedJob(id));
-  const head=sha('authorized-head'), branch='dalan/'+id, url='https://github.com/'+REPO+'/pull/1';
-  w.materializeImpl=async ({recordPrepared})=>{
-    recordPrepared({operation:'fixture-operation',repo:REPO,branch,head,base:'main'});
-    assert.equal(JSON.parse(w.record.get('publication_prepared:'+id).detail).head,head);
-    throw new Error('fixture reply lost');
-  };
-  w.ops.readPublicationReceipt=async ()=>({op_id:'fixture-operation',request_id:id,repo:REPO,branch_ref:'refs/heads/'+branch,
-    commit_oid:head,intent_fields:[null,null,null,null,null,null,'refs/heads/main'],stage:'observed_draft',terminal:'published',pr_url:url});
-  await w.pass();
+  const id='job-frozen-draft', {w,head}=await retainedPublication(id);
+  assert.equal(JSON.parse(w.record.get('publication_prepared:'+id).detail).head,head);
   w.record.close();
   w.record=openRecord(w.dir,{now:()=>w.clock});
   w.advance(3_600_001);
@@ -2006,4 +2004,143 @@ test('a locally built change at a closed or merged head is not evidence of publi
   assert.deepEqual(w.calls.decide,[]);
   assert.deepEqual(w.calls.integrated,[]);
   assert.deepEqual(w.calls.changesOnBase,[]);
+});
+
+async function retainedPublication(id, { selected='draft', stage='observed_draft', terminal='published' } = {}) {
+  const w=world({repos:{[REPO]:repoEntry()}}), job=w.addJob(finishedJob(id));
+  const head=sha(id), base=job.assignment.inputs[0].base_sha, generation=1, operation=id+'~'+generation;
+  const fields=['acme','github.com','acme','widget','acme','widget','refs/heads/main',base,id,generation,head];
+  const named=encodePublicationRef(fields), branch=named.ref.slice('refs/heads/'.length);
+  const prepared={operation,repo:REPO,branch,head,base:'main',base_oid:base,generation,intent_sha256:named.sha256,selected_effect:selected};
+  w.materializeImpl=async ({recordPrepared})=>{recordPrepared(prepared);throw new Error('fixture reply lost');};
+  await w.pass();
+  const receipt={op_id:operation,request_id:id,repo:REPO,branch_ref:named.ref,commit_oid:head,stage,terminal,
+    generation,intent_sha256:named.sha256,intent_fields:fields,
+    binding:{effect:{selected},repo_name_at_reserve:REPO,base:{ref:'refs/heads/main',oid:base}},
+    reconcile_deadline_ms:w.clock.getTime()+100,
+    pr_url:stage==='observed_draft'?'https://github.com/'+REPO+'/pull/1':null};
+  w.ops.readPublicationReceipt=async (request,op)=>{
+    assert.equal(request,id);assert.equal(op,operation);return receipt;
+  };
+  w.advance(3_600_001);
+  return {w,head,receipt,prepared};
+}
+
+test('frozen publication recovers independently of current exclusions, cutover and enabled repositories',async ()=>{
+  const id='job-read-retained-when-disabled', {w,head}=await retainedPublication(id);
+  w.policy=policyOf({[REPO]:repoEntry({publish:false,exclude:[id]})});
+  w.policy.publish_since='2027-01-01T00:00:00Z';
+  w.record.note('ineligible:'+id,id,'ineligible','{"reason":"stale prior scan"}');
+  const res=await w.pass();
+  assert.equal(res.counts.published,1);
+  assert.equal(w.calls.materialize.length,1);
+  assert.equal(w.record.isPushed(REPO,1,head),true);
+});
+
+test('frozen draft never becomes a branch-only completion without a confirmed draft',async ()=>{
+  const id='job-retained-draft-missing', {w,receipt}=await retainedPublication(id,{stage:'observed_branch'});
+  receipt.terminal_detail={draft:'not_created'};
+  const result=await w.pass();
+  assert.equal(result.counts.published,0);
+  assert.equal(result.counts.needs_owner,1);
+  assert.equal(w.record.get('publish:'+id).state,'terminal');
+  assert.equal(w.calls.materialize.length,1);
+});
+
+test('frozen refused, conflicted or expired-uncertain publication never rematerializes',async ()=>{
+  for(const [terminal,stage] of [['refused_before_write','reserved_branch'],['observed_conflict','observed_branch'],
+    ['publication_indeterminate','dispatch_uncertain'],['no_change','reserved_branch'],[null,'dispatch_uncertain']]){
+    const id='job-retained-'+(terminal??'past-bound');
+    const {w}=await retainedPublication(id,{terminal,stage});
+    const result=await w.pass();
+    assert.equal(result.counts.published,0,terminal);
+    assert.equal(result.counts.needs_owner,1,terminal);
+    assert.equal(w.calls.materialize.length,1,terminal);
+  }
+});
+
+test('frozen publication dry-run reads without writing or invoking the publication ledger mutation route',async ()=>{
+  const {w}=await retainedPublication('job-retained-preview');
+  const before=w.record.all();
+  const routes=[];
+  const ops=createStewardOps({home:w.dir,receipts:w.dir,receiptFor:()=>({token:'fixture-owner'}),
+    request:async (route,method)=>{routes.push([route,method]);return {};}} ,{policy:w.policy});
+  await ops.readPublicationReceipt('job-retained-preview','job-retained-preview~1');
+  assert.deepEqual(routes,[['/publication/show?op=job-retained-preview~1&stored=1','GET']]);
+  const result=await w.pass({dryRun:true});
+  assert.equal(result.counts.published,0);
+  assert.ok(result.actions.some(row=>/would_recover/.test(row.result)));
+  assert.deepEqual(w.record.all(),before);
+  assert.equal(w.calls.materialize.length,1);
+});
+
+test('repair retry keeps the exact payload across unrelated policy and publisher grant edits',async ()=>{
+  const w=world({repos:{[REPO]:repoEntry({repair:repair()})}}),id='job-repair-policy-noise';
+  await publishAndWatch(w,id,{checks:[check('unit')]});
+  w.failSubmit=1;
+  await w.pass();
+  const [first]=w.calls.submit;
+  assert.ok(first);
+  w.policy=policyOf({[REPO]:repoEntry({repair:repair()}),'acme/else':repoEntry({publish:false})});
+  w.policy.policy_sha256='unrelated-policy-edit';
+  w.grant='unrelated-publication-grant-edit';
+  await w.pass();
+  assert.equal(w.calls.submit.length,2);
+  assert.deepEqual(w.calls.submit[1],first);
+});
+
+test('repair refuses blocked or capability-bound originals without weakening scope',async ()=>{
+  for (const change of ['blocked','capability','ended']) {
+    const w=world({repos:{[REPO]:repoEntry({repair:repair()})}}),id='job-repair-'+change;
+    await publishAndWatch(w,id,{checks:[check('unit')]});
+    const original=w.jobs.get(id);
+    if(change==='blocked') original.report.outcome='blocked';
+    if(change==='capability') original.required_capabilities=['fixture-capability'];
+    if(change==='ended') original.publication_authority={ended:true};
+    const result=await w.pass();
+    assert.equal(result.counts.needs_owner,1,change);
+    assert.equal(w.calls.submit.length,0,change);
+  }
+});
+
+test('confirmed published PR readback accepts GitHub repository name casing',async ()=>{
+  const w=world({repos:{[REPO]:repoEntry()}}),id='job-case-insensitive-readback';
+  await publishAndWatch(w,id);
+  const head=sha('head-'+id);
+  w.pulls.set(REPO,[pull(id,head,{state:'closed',merged:true,mergeCommit:sha('case-merge'),url:'https://github.com/Acme/Widget/pull/1'})]);
+  await w.pass();
+  assert.equal(w.calls.decide.length,1);
+  assert.equal(w.calls.integrated.length,1);
+});
+
+test('older repair with no frozen scope recovers an exact prior admission, never a new submission',async ()=>{
+  const w=world({repos:{[REPO]:repoEntry({repair:repair()})}}),id='job-old-repair-admission';
+  await publishAndWatch(w,id,{checks:[check('unit')]});
+  w.failSubmit=1;
+  await w.pass();
+  const [submitted]=w.calls.submit, job=JSON.parse(submitted.payload);
+  const [intent]=w.record.byAction('fix_job');
+  w.record.forget('repair_scope:'+intent.key);
+  const missing=await w.pass();
+  assert.equal(missing.counts.needs_owner,1);
+  assert.equal(w.calls.submit.length,1);
+  w.addJob({request_id:job.request_id,assignment:job,status:'queued',target_worker:submitted.worker,execution:submitted.execution});
+  const recovered=await w.pass();
+  assert.ok(recovered.actions.some(action=>action.result==='recovered exact existing repair; nothing sent'));
+  assert.equal(w.calls.submit.length,1);
+  assert.equal(w.record.get(intent.key).state,'done');
+});
+
+test('frozen branch completion accepts only the exact intent and explicit branch selection',async ()=>{
+  const {w,receipt}=await retainedPublication('job-retained-branch',{selected:'branch',stage:'observed_branch'});
+  const saved=receipt.intent_sha256;
+  receipt.intent_sha256='a'.repeat(64);
+  const mismatch=await w.pass();
+  assert.equal(mismatch.counts.published,0);
+  assert.equal(mismatch.counts.needs_owner,1);
+  assert.equal(w.calls.materialize.length,1);
+  receipt.intent_sha256=saved;
+  const recovered=await w.pass();
+  assert.equal(recovered.counts.published,1);
+  assert.ok(recovered.actions.some(action=>action.result==='recovered exact published branch receipt'));
 });

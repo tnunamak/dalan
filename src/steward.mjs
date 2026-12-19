@@ -3,7 +3,7 @@
 // step. Every external effect has a key and an intent row written first, so a repeat pass cannot repeat it.
 import { excludeMatcher, repoPolicy } from './steward-policy.mjs';
 import { sha256 } from './steward-record.mjs';
-import { legacyRequestId } from './publication-ref.mjs';
+import { encodePublicationRef, legacyRequestId } from './publication-ref.mjs';
 
 const HOUR_MS = 3600 * 1000;
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
@@ -13,6 +13,7 @@ const TERMINAL_REASONS = new Set(['relationship_ended', 'patch_outside_scope', '
 // Final refusals only the owner can act on: the pass lists each job once, when it ends, and the bridge pages the owner with it.
 const OWNER_ALERT_REASONS = new Set(['check_receipt_absent', 'check_failed']);
 const MAX_PUBLISH_ERROR_ATTEMPTS = 5;
+const PREPARED_READBACK_GRACE_MS = 15 * 60_000; // Match the core reconciliation horizon; never retry from absence.
 const NO_EVIDENCE = 'no_failure_evidence';
 const MAX_NO_EVIDENCE_PASSES = 3;
 const SUBMIT_LEAD_MS = 48 * HOUR_MS;
@@ -88,6 +89,10 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   const owned = async id => (await ops.owns(id)) || record.get(`publish:${id}`)?.state === 'done';
 
   // ---- 1. Publish finished patches ----
+  // A frozen duty is independent of today's freshly eligible scan. Resolve
+  // it first, even if this repository, its cutoff or the owner grants changed.
+  const preparedIds = new Set(record.byAction('publication_prepared').map(row => row.object));
+  for (const id of preparedIds) await guard(id, () => recoverPrepared(id));
   const publishing = Object.values(policy.repos).some(entry => entry.publish);
   if (publishing) await guard('publish', async () => {
     // Every receipt submitted since a little before the cutover, minus what is already settled. The extra 48 hours let a job
@@ -95,6 +100,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const sinceMs = Date.parse(policy.publish_since) - SUBMIT_LEAD_MS;
     const candidates = [];
     for (const item of await ops.scanReceipts({ sinceMs, settled: record.settledPublishIds(policy.policy_sha256) })) {
+      if (preparedIds.has(item.id)) continue;
       if (STEWARD_JOB.test(item.id)) { ineligible(item.id, 'steward_job'); continue; }
       candidates.push(item);
     }
@@ -118,6 +124,72 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   // the policy file and are forgotten when it changes.
   function ineligible(id, reason, { policyBound = false } = {}) {
     write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason, ...(policyBound ? { policy: policy.policy_sha256 } : {}) })));
+  }
+
+  async function recoverPrepared(id) {
+    const key='publish:'+id,row=record.get(key);
+    if (row?.state==='done'||row?.state==='terminal') return;
+    const checkpoint=record.get('publication_prepared:'+id), prepared=parse(checkpoint?.detail);
+    const owner = (reason, permanent=false) => {
+      if (permanent && row) record.settle(key,'terminal',JSON.stringify({reason,operation:prepared.operation}));
+      act(id,'publish',key,reason+': review the original prepared publication','needs_owner');
+    };
+    if (!prepared.operation) return dryRun
+      ? act(id,'publish',key,'would_leave_prepared_publication_unverified') : owner('publication_checkpoint_unverified');
+    if (dryRun) { act(id,'publish',key,'would_recover_exact_prepared_receipt'); return; }
+    let receipt;
+    try { receipt=await ops.readPublicationReceipt?.(id,prepared.operation); }
+    catch { return owner('publication_readback_unavailable'); }
+    if (!receipt) {
+      const recorded=Date.parse(checkpoint?.created_at);
+      if (!Number.isFinite(recorded)||now().getTime()-recorded>=PREPARED_READBACK_GRACE_MS) return owner('publication_readback_unavailable');
+      act(id,'publish',key,'publication_readback_pending: no receipt yet; no new publication attempted','waiting');
+      return;
+    }
+    let got;
+    try { got=await ops.getJob(id); } catch { return owner('publication_patch_unverified'); }
+    const art=got?.report?.workspace_evidence?.patch_artifact, input=got?.assignment?.inputs?.[0];
+    const fields=receipt.intent_fields, binding=receipt.binding, selected=binding?.effect?.selected;
+    let named;
+    try { named=encodePublicationRef(fields); } catch {}
+    const exact=got?.request_id===id && typeof art?.sha256==='string' && /^[a-f0-9]{64}$/.test(art.sha256) &&
+      prepared.authority?.patch===art.sha256 && (prepared.patch_sha256==null||prepared.patch_sha256===art.sha256) &&
+      typeof prepared.repo==='string' && typeof input?.github_repo==='string' &&
+      input.github_repo.toLowerCase()===prepared.repo.toLowerCase() &&
+      receipt.op_id===prepared.operation && receipt.op_id===id+'~'+receipt.generation && receipt.request_id===id &&
+      String(receipt.repo).toLowerCase()===prepared.repo.toLowerCase() &&
+      named?.ref===receipt.branch_ref && receipt.branch_ref==='refs/heads/'+prepared.branch &&
+      named?.sha256===receipt.intent_sha256 && receipt.commit_oid===prepared.head &&
+      fields?.[6]==='refs/heads/'+prepared.base && fields[7]===input.base_sha && fields[8]===id &&
+      fields[9]===receipt.generation && fields[10]===prepared.head &&
+      (prepared.generation==null||prepared.generation===receipt.generation) &&
+      (prepared.intent_sha256==null||prepared.intent_sha256===receipt.intent_sha256) &&
+      (prepared.base_oid==null||prepared.base_oid===input.base_sha) &&
+      binding?.base?.ref===fields[6] && binding?.base?.oid===fields[7] &&
+      typeof binding?.repo_name_at_reserve==='string' && binding.repo_name_at_reserve.toLowerCase()===prepared.repo.toLowerCase() &&
+      ['branch','draft'].includes(selected) && (prepared.selected_effect==null||prepared.selected_effect===selected);
+    if (!exact) return owner('publication_receipt_mismatch');
+    if (receipt.terminal==='published') {
+      if (selected==='draft' && receipt.stage==='observed_draft' && exactPr(receipt.pr_url,prepared.repo)) {
+        const pr=pullNumber(receipt.pr_url);
+        record.addPushed(prepared.repo,pr,prepared.head);
+        // A prior indeterminate pass may have labelled this very head human
+        // owned. Clear only that exact false observation, never a different head.
+        const humanKey=`human_owned:${prepared.repo}#${pr}`;
+        if(record.get(humanKey)?.detail===prepared.head) record.forget(humanKey);
+        if (!row) record.begin({key,object:id,action:'publish',input:art.sha256});
+        record.settle(key,'done',JSON.stringify({url:receipt.pr_url,pr,repo:prepared.repo,branch:prepared.branch,head:prepared.head,base:prepared.base}));
+        act(id,'publish',key,'recovered exact published draft receipt','published');
+      } else if (selected==='branch' && receipt.stage==='observed_branch' && !receipt.pr_url) {
+        if (!row) record.begin({key,object:id,action:'publish',input:art.sha256});
+        record.settle(key,'done',JSON.stringify({url:null,pr:null,repo:prepared.repo,branch:prepared.branch,head:prepared.head,base:prepared.base}));
+        act(id,'publish',key,'recovered exact published branch receipt','published');
+      } else return owner(selected==='draft'?'original_draft_not_confirmed':'publication_receipt_mismatch',true);
+      return;
+    }
+    if (receipt.terminal || receipt.stage==='dispatch_uncertain' && Number.isFinite(receipt.reconcile_deadline_ms) &&
+      now().getTime()>=receipt.reconcile_deadline_ms) return owner(receipt.terminal??'publication_indeterminate',true);
+    act(id,'publish',key,'publication_readback_pending: no new publication attempted','waiting');
   }
 
   async function publishOne(id) {
@@ -144,41 +216,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     }
     if (dryRun) { act(id, 'publish', key, 'would_publish'); return; }
     const preparedKey=`publication_prepared:${id}`;
-    const prepared=parse(record.get(preparedKey)?.detail);
     const authority={patch:art.sha256,policy:policy.policy_sha256,entry:entry.name,clone:entry.clone,prBase:entry.pr_base??null,grant:ops.grantFingerprint?.()??''};
-    if(prepared.operation) {
-      // Only the owner's exact core receipt can mark the prepared head as published.
-      const receipt=await ops.readPublicationReceipt?.(id,prepared.operation);
-      const exact=prepared.authority?.patch===art.sha256&&prepared.repo===entry.name&&
-        receipt?.op_id===prepared.operation&&receipt.request_id===id&&receipt.repo===prepared.repo&&
-        receipt.branch_ref==='refs/heads/'+prepared.branch&&receipt.commit_oid===prepared.head&&
-        receipt.intent_fields?.[6]==='refs/heads/'+prepared.base;
-      if(exact&&receipt.terminal==='published'&&receipt.stage==='observed_draft'&&exactPr(receipt.pr_url,prepared.repo)) {
-        const pr=pullNumber(receipt.pr_url);
-        record.addPushed(entry.name,pr,prepared.head);
-        record.settle(key,'done',JSON.stringify({url:receipt.pr_url,pr,branch:prepared.branch,head:prepared.head}));
-        act(id,'publish',key,'recovered exact published draft receipt','published');
-        return;
-      }
-      if(exact&&receipt.terminal==='published'&&receipt.stage==='observed_branch'&&!receipt.pr_url) {
-        record.settle(key,'done',JSON.stringify({url:null,pr:null,repo:entry.name,branch:prepared.branch,head:prepared.head,base:prepared.base}));
-        act(id,'publish',key,'recovered exact published branch receipt','published');
-        return;
-      }
-      if((receipt&&!exact) || JSON.stringify(prepared.authority)!==JSON.stringify(authority)) {
-        act(id,'publish',key,'publication_authority_changed: review the original prepared record','needs_owner');
-        return;
-      }
-    }
-    if(prepared.operation&&row?.attempts>=MAX_PUBLISH_ERROR_ATTEMPTS) {
-      act(id,'publish',key,'publication_readback_pending: retry cap reached; review the original prepared record','needs_owner');
-      return;
-    }
     const recordPrepared=next=>{
-      if(!next.operation||next.repo!==entry.name||!fullHead(next.head)) throw new Error('steward could not record exact publication candidate');
-      const value=JSON.stringify({...next,authority});
-      if(prepared.operation&&JSON.stringify(prepared)!==value) throw new Error('steward publication candidate changed; review the original prepared record');
-      if(!prepared.operation) record.note(preparedKey,id,'publication_prepared',value);
+      if(!next.operation||typeof next.repo!=='string'||next.repo.toLowerCase()!==entry.name.toLowerCase()||!fullHead(next.head))
+        throw new Error('steward could not record exact publication candidate');
+      if(record.get(preparedKey)) throw new Error('steward publication candidate already frozen; review the original prepared record');
+      record.note(preparedKey,id,'publication_prepared',JSON.stringify({...next,authority}));
     };
     write(() => record.forget(`excluded:${id}`));
     const intent = record.begin({ key, object: id, action: 'publish', input: art.sha256 ?? art.artifact_id });
@@ -198,14 +241,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       settleRetry(key, 'error', { message: first(error.message) });
       throw error;
     }
-    const checkpoint=parse(record.get(preparedKey)?.detail);
-    if(checkpoint.operation&&(result?.pr_url||result?.published)&&
-      (result.verified_head_sha!==checkpoint.head||result.branch!==checkpoint.branch||
-        (result.pr_url&&!exactPr(result.pr_url,checkpoint.repo)))) {
-      settleRetry(key,'publication_receipt_mismatch');
-      act(id,'publish',key,'publication_receipt_mismatch: use the exact core receipt','needs_owner');
-      return;
-    }
+    if (record.get(preparedKey)) return recoverPrepared(id);
     if (result?.pr_url) {
       const pr = pullNumber(result.pr_url);
       if (pr && result.verified_head_sha) record.addPushed(entry.name, pr, result.verified_head_sha);
@@ -437,16 +473,45 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const scopeSafe=Array.isArray(paths)&&paths.length>0&&!paths.includes('.')&&
       !assignment.deny_path_terms?.length&&!assignment.output_paths?.length&&!assignment.scope_excluded?.length&&
       !assignment.read_paths?.length&&assignment.paged_read_scope!==true;
-    const sameAuthority=original?.request_id===originalId&&original.status==='finished'&&!original.revised_by&&
-      !original.cancellation_requested&&!original.authority_revoked&&assignment?.execution_scope==='implementation'&&
-      assignment.inputs?.length===1&&assignment.inputs[0].github_repo===repo&&
+    const sameAuthority=original?.request_id===originalId&&original.status==='finished'&&original.report?.outcome==='completed'&&!original.revised_by&&
+      !original.cancellation_requested&&!original.authority_revoked&&original.publication_authority?.ended!==true&&
+      (original.required_capabilities==null||Array.isArray(original.required_capabilities)&&original.required_capabilities.length===0)&&
+      assignment?.execution_scope==='implementation'&&assignment.inputs?.length===1&&assignment.inputs[0].github_repo===repo&&
       original.target_worker===entry.repair.worker&&original.execution===entry.repair.execution&&scopeSafe;
-    const snapshot=sameAuthority?JSON.stringify({originalId,repo,head:pull.headSha,paths,worker:original.target_worker,
-      execution:original.execution,policy:policy.policy_sha256,grant:ops.grantFingerprint?.()??''}):null;
+    const projection = value => ({originalId:value.originalId,repo:value.repo,head:value.head,paths:value.paths,
+      worker:value.worker,execution:value.execution});
+    const snapshot=sameAuthority?JSON.stringify(projection({originalId,repo,head:pull.headSha,paths,worker:original.target_worker,
+      execution:original.execution})):null;
     const scopeKey='repair_scope:'+key, priorScope=record.get(scopeKey)?.detail;
-    if(!snapshot||(row?.payload&&!priorScope)||(priorScope&&priorScope!==snapshot)) {
+    if(!snapshot||(priorScope&&JSON.stringify(projection(parse(priorScope)))!==snapshot)) {
       state('needs_owner');
       act(obj,'needs_owner',key,'repair_authority_changed: verify the original worker, execution and repository write scope','needs_owner');
+      return;
+    }
+    if(row?.payload&&!priorScope) {
+      // An earlier version may have died after sending. Only recover an
+      // already admitted, exact narrowly scoped job; don't re-send an old
+      // proposal lacking a frozen authority snapshot.
+      const old=parse(row.payload);
+      let existing;
+      try { existing=await ops.getJob(requestId); } catch {}
+      const known=existing?.assignment;
+      const admitted=existing?.request_id===requestId && ['queued','claimed','finished'].includes(existing.status) &&
+        !existing.authority_revoked && !existing.cancellation_requested && !existing.revised_by && existing.publication_authority?.ended!==true &&
+        existing.target_worker===original.target_worker && existing.execution===original.execution &&
+        (existing.required_capabilities==null||Array.isArray(existing.required_capabilities)&&existing.required_capabilities.length===0) &&
+        known?.request_id===requestId && old.request_id===requestId && old.execution_scope==='implementation' && known.execution_scope==='implementation' &&
+        old.brief===known.brief && old.expected_output===known.expected_output &&
+        JSON.stringify(old.scope_paths)===JSON.stringify(paths)&&JSON.stringify(known.scope_paths)===JSON.stringify(paths)&&
+        JSON.stringify(old.inputs)===JSON.stringify([{github_repo:repo,base_sha:pull.headSha}])&&JSON.stringify(known.inputs)===JSON.stringify(old.inputs);
+      if(admitted) {
+        write(() => { record.note(scopeKey,obj,'repair_scope',snapshot);record.settle(key,'done',JSON.stringify({request_id:requestId,expected_head:pull.headSha})); });
+        state('fix_running');
+        act(obj,'repair_readback',key,dryRun?'would_recover_exact_existing_repair':'recovered exact existing repair; nothing sent');
+      } else {
+        state('needs_owner');
+        act(obj,'needs_owner',key,'repair_scope_unverified: an older repair has no exact admission proof; review it before authorizing a new repair','needs_owner');
+      }
       return;
     }
     const used = record.byAction('fix_job', obj).filter(item => item.payload).length;
@@ -486,11 +551,24 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         await guard(`${name}#${pull.number}`, async () => {
           const id = idForBranch(pull.head, name), obj = `${name}#${pull.number}`;
           if (!id) return;
-          if (!(record.get(`publish:${id}`)?.state === 'done' || record.byAction('fix_job', obj).length)) return;
-          // A known/adopted or locally built head is not evidence this job was used.
-          const published=parse(record.get(`publish:${id}`)?.detail);
-          if(published.head!==pull.headSha || published.pr!==pull.number || published.branch!==pull.head ||
-            published.url!==pull.url || !record.isPushed(name,pull.number,pull.headSha)) return;
+          const publishedRow=record.get(`publish:${id}`), published=parse(publishedRow?.detail);
+          const priorAdoption=parse(record.get(`adopt:${obj}`)?.detail);
+          const samePull = item => item.head===pull.headSha && item.pr===pull.number && item.branch===pull.head &&
+            exactPr(item.url,name) && exactPr(pull.url,name) && pullNumber(item.url)===pull.number &&
+            pullNumber(pull.url)===pull.number && record.isPushed(name,pull.number,pull.headSha);
+          if(publishedRow?.state!=='done'||!samePull(published)) {
+            // An adoption authorizes watching/repair of this exact head. It
+            // does not assert that the original Dalan job was published or
+            // used; record the PR observation under that separate evidence.
+            if (priorAdoption.job===id && samePull(priorAdoption)) {
+              const disposition=pull.merged?'adopted_pr_merged':'adopted_pr_closed';
+              if(record.get(`pr:${obj}`)?.detail!==disposition) {
+                write(() => record.note(`pr:${obj}`,obj,'pr_state',disposition));
+                act(obj,'adoption_readback',`pr:${obj}`,dryRun?'would_record_'+disposition:disposition);
+              }
+            }
+            return;
+          }
           write(() => record.note(`pr:${obj}`, obj, 'pr_state', pull.merged ? 'merged' : 'closed'));
           const jobs = [id];
           if (!jobs.length || jobs.every(jobId => record.get(`decide:${jobId}`)?.state === 'done')) return;

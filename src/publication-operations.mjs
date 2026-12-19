@@ -291,6 +291,8 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
     // The stored operation for the caller that must check an old fact against it (who the publisher was when the branch was sent).
     peek: input => transaction(() => { const op = get(input?.op_id); return { ok: true, op: op ? view(sweep(op)) : null }; }),
     show: opId => transaction(() => { const op = get(opId); return view(op && sweep(op)); }),
+    // Historical readback must not advance a publication or settle its deadlines.
+    readStored: opId => view(get(opId)),
     // The bridge's periodic maintenance (v3:495): an unresolved operation reaches its bound without any caller touching it.
     // M-024: any row past its reconciliation bound is due, in every stage, not only an uncertain one; sweep gives it its one terminal.
     // Returns how many operations ended as publication_indeterminate in this pass; an operation that ends published is not counted (R-018).

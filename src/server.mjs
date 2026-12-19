@@ -4158,7 +4158,9 @@ const adminServer=http.createServer(async(req,res)=>{
         return json(res,200,{ok:true,op:store.publication.latestForRequest(requestId)});
       }
       const opId=str(url.searchParams.get('op'),'op',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op');
-      adminOwner(req,requestId); const op=store.publication.show(opId);
+      adminOwner(req,requestId);
+      if(url.searchParams.get('stored')==='1')return json(res,200,{ok:true,op:store.publication.readStored(opId)});
+      const op=store.publication.show(opId);
       if(!op) throw new Error('publication operation not found');
       return json(res,200,{ok:true,op});
     }

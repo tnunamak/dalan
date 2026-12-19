@@ -51,7 +51,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
         recheck: () => getJob(id), download: art => deps.downloadBytes(art.artifact_id, h) });
     },
     async readPublicationReceipt(id, operation) {
-      const reply=await deps.request('/publication/peek','POST',{op_id:operation},headers(id));
+      const reply=await deps.request('/publication/show?op='+encodeURIComponent(operation)+'&stored=1','GET',null,headers(id));
       return reply?.op ?? null;
     },
     // The job a content-addressed branch was published for, from the publication record.
@@ -140,6 +140,9 @@ async function adopt(target, { policy, ops, dir, json }) {
   const unlock = acquirePassLock(dir), record = openRecord(dir);
   try {
     record.addPushed(entry.name, pr, pull.headSha);
+    const expected=`https://github.com/${entry.name.toLowerCase()}/pull/${pr}`;
+    if(pull.number===pr&&String(pull.url).toLowerCase()===expected&&/^[a-f0-9]{40}$/.test(pull.headSha))
+      record.note(`adopt:${entry.name}#${pr}`,`${entry.name}#${pr}`,'adopt',JSON.stringify({job:jobId,head:pull.headSha,pr,branch:pull.head,url:pull.url}));
     record.forget(`human_owned:${entry.name}#${pr}`);
     record.forget(`pr:${entry.name}#${pr}`);
   } finally { record.close(); unlock(); }
