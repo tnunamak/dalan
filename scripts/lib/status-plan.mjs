@@ -6,6 +6,7 @@
 // fresh store nor the live bridge database has sqlite_stat1), so the result does not depend on data or host load.
 
 import { DatabaseSync } from 'node:sqlite';
+import { statSync } from 'node:fs';
 import * as unseen from '../../src/owner-unseen.mjs';
 import * as chooser from '../../src/w1-chooser.mjs';
 import { KNOWN_READS } from './status-known-reads.mjs';
@@ -235,7 +236,16 @@ export function pathReads(log, path, dbFile, { extra = new Map() } = {}) {
 
 /** The same judgement for statement records {db, sql, cache} that need no request path (the idle spy's table). */
 export function readsOfEntries(entries, dbFile, { extra = new Map(), label = 'idle' } = {}) {
-  const onPath = entries;
+  // SQLite's location and the fixture's spelling may differ under a sandbox or a symlink.
+  // Only the same database file inherits the main bounded-table policy; other databases stay strict.
+  const mainIdentity = statSync(dbFile, { bigint: true });
+  const aliases = new Set([dbFile]);
+  for (const name of new Set(entries.map(entry => entry.db).filter(Boolean))) {
+    if (name === dbFile) continue;
+    const observed = statSync(name, { bigint: true, throwIfNoEntry: false });
+    if (observed?.dev === mainIdentity.dev && observed.ino === mainIdentity.ino) aliases.add(name);
+  }
+  const onPath = entries.map(entry => aliases.has(entry.db) ? { ...entry, db: dbFile } : entry);
   const unattributed = onPath.filter(l => !l.db), sideFiles = [...new Set(onPath.filter(l => l.db && l.db !== dbFile).map(l => l.db))];
   const executedOn = file => {
     const executed = new Map();
