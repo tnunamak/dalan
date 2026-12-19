@@ -72,6 +72,10 @@ test('park frees a fenced lane at once but cannot free unverifiable capacity', (
     ask(store, 'fenced', first, 'q1');
     assert.deepEqual([...store.sweepStaleLeases(20)], ['fenced']);
     assert.equal(lane(store, 'fenced'), 0, 'the asking run no longer holds a lane');
+    assert.equal(store.get('fenced').waiting_for_question?.question_id, 'q1');
+    assert.ok(!pendingIds(store).includes('fenced'), 'the sweep must not reoffer a parked job');
+    assert.equal(store.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE request_id='fenced' AND type='queued' AND reason='requeued'").get().n, 0,
+      'ending the run must not tell the owner that work requeued');
     assert.equal(code(refusal(() => claim(store, 'fenced', 'run-b'))), 'job_parked', 'the freed job still waits for its answer');
     answer(store, 'fenced', 'q1', 'Answer');
     const next = claim(store, 'fenced', 'run-b');
