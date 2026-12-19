@@ -16,7 +16,7 @@ function validAdminVerdict(value) {
         reason.candidates.every(candidate => typeof candidate === 'string'))));
 }
 
-export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes, responseType } = {}) {
+export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes, responseType, acceptedRecoveryReplay } = {}) {
   const positive = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
   const baseMs = positive(process.env.DOT_ACP_HTTP_TIMEOUT_MS, 20000);
   const graceMs = positive(process.env.DOT_ACP_HTTP_GRACE_MS, 1000);
@@ -29,7 +29,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
     const bytes = payload ? JSON.stringify(payload) : '';
     let timer;
     const fail = error => { clearTimeout(timer); reject(error instanceof BridgeError ? error : Object.assign(new BridgeError(error.message, 'transport'), { name: error.name })); };
-    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}), ...(subagentOwner ? { 'x-subagent-owner-capability': subagentOwner } : {}) };
+    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes), ...(token ? { 'x-owner-capability': token } : {}), ...(subagentOwner ? { 'x-subagent-owner-capability': subagentOwner } : {}),
+      ...(acceptedRecoveryReplay ? { 'x-dalan-accepted-recovery-replay': acceptedRecoveryReplay } : {}) };
     // A response intrinsically over the cap will be over it on every retry, so it is a
     // deterministic, nonretryable diagnostic (kind 'local'), never a transport error the
     // restart wrapper repeats. Output stays bounded: chunks past the cap are not retained.
@@ -91,6 +92,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             value.code==='subagent_offer_unresolved'&&url.pathname==='/submit'&&typeof value.unresolved_request_id==='string'?{code:value.code,unresolved_request_id:value.unresolved_request_id.slice(0,128),remedies:['wait','stop','overlap']}:{},
             (['unknown_request','owner_unattributable'].includes(value.code)||
               url.pathname==='/get'&&['work_offer_conflict','work_offer_unverified'].includes(value.code))?{code:value.code}:{},
+            value.code==='recovery_point_unverified'&&url.pathname==='/submit'&&res.statusCode===503
+              ?{code:value.code,retry_after_seconds:value.retry_after_seconds}:{},
             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
         }
         else resolve(value);

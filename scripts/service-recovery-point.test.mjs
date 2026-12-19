@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {spawnSync} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {Store,SUPPORTED_SCHEMA_VERSION as supported} from '../src/store.mjs';
 import {backupDatabase,listCopies,restoreDatabase} from '../src/db-backup.mjs';
 import {openSealed,readOwnerKey,readSealedHeader,sealFile,snapshotKey} from '../src/upgrade-snapshot.mjs';
-import {createRecoveryPointGate,verifyServiceRecoveryPoint} from '../src/service-recovery-point.mjs';
+import {createAcceptedRecoveryReplay,createRecoveryPointGate,verifyServiceRecoveryPoint} from '../src/service-recovery-point.mjs';
 
 function setup(t) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-recovery-point-'));
@@ -60,6 +61,11 @@ test('failed backup holds only the admission callback and retries on a bounded s
   assert.throws(()=>gate.assertOpen(),{code:'recovery_point_unverified'});
   assert.equal(gate.problem().request_certainty,'declined');
   assert.match(gate.status().message,/dalan backup/);
+  const files=[h.dbFile,`${h.dbFile}-wal`];
+  const measured=2*files.reduce((sum,file)=>sum+(fs.statSync(file,{throwIfNoEntry:false})?.size??0),0);
+  assert.equal(gate.status().backup_minimum_free_bytes,measured);
+  assert.equal(gate.problem().backup_minimum_free_bytes,measured);
+  assert.match(gate.problem().error,/bytes of free disk/);
   assert.equal(timers[0].ms,15000);
   timers.shift().fn();await gate.attempt();
   assert.equal(timers[0].ms,30000);
@@ -76,4 +82,62 @@ test('a proof that races a configuration change never opens admission',async t=>
   await gate.attempt();
   assert.equal(gate.status().state,'held');
   assert.equal(timers[0].ms,15000);
+});
+
+test('recovery permits only resume the exact still-held body and never admit a new submit', async t=>{
+  const h=setup(t), replay=createAcceptedRecoveryReplay();
+  const gate=createRecoveryPointGate(h,{required:true,canCheck:()=>false});
+  let stillHeld=true;
+  const old={assignment:{request_id:'already-held',brief:'durable intent'}};
+  assert.throws(()=>gate.assertOpen(),{code:'recovery_point_unverified'});
+  assert.equal(replay.accept(undefined,JSON.stringify(old))(),false);
+  await replay.send(old,()=>stillHeld,async permit=>{
+    assert.equal(replay.accept(permit,JSON.stringify({...old,unsafeNewIntent:true}))(),false);
+    const exact=replay.accept(permit,JSON.stringify(old));
+    assert.equal(exact(),true);
+    assert.equal(replay.accept(permit,JSON.stringify(old))(),false);
+    stillHeld=false;
+    assert.equal(exact(),false);
+    assert.throws(()=>gate.assertOpen(),{code:'recovery_point_unverified'});
+  });
+});
+
+test('a killed managed check loses temporary scratch without losing a qualifying sealed point', t=>{
+  for(const signalledAfterBackup of [false,true]){
+    const h=setup(t);
+    const managed=path.join(h.data,'.service-recovery-work');
+    const script=`
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import {verifyServiceRecoveryPoint} from ${JSON.stringify(new URL('../src/service-recovery-point.mjs',import.meta.url).href)};
+      import {backupDatabase,restoreDatabase} from ${JSON.stringify(new URL('../src/db-backup.mjs',import.meta.url).href)};
+      const h=JSON.parse(process.argv[1]), full=process.argv[2]==='true';
+      verifyServiceRecoveryPoint(h,{
+        backup(db,options){
+          if(full)return backupDatabase(db,options);
+          fs.writeFileSync(path.join(options.scratchDirectory,'pending-fixture'),'disposable bytes');
+          fs.writeFileSync(options.out,'incomplete fixture');
+          process.kill(process.pid,'SIGKILL');
+        },
+        preview(db,file,options){
+          const proof=restoreDatabase(db,file,options);
+          fs.writeFileSync(path.join(options.scratchDirectory,'pending-fixture'),'disposable bytes');
+          process.kill(process.pid,'SIGKILL');
+          return proof;
+        }
+      });
+    `;
+    const child=spawnSync(process.execPath,['--input-type=module','-e',script,JSON.stringify(h),String(signalledAfterBackup)],
+      {encoding:'utf8',timeout:12000});
+    assert.equal(child.signal,'SIGKILL',child.stderr);
+    assert.equal(fs.existsSync(path.join(managed,'scratch','pending-fixture')),true);
+    assert.equal(listCopies(h.dbFile,supported).length,0,'an interrupted candidate is not a retained backup');
+    assert.equal(fs.readdirSync(path.join(managed,'candidate')).length,1);
+    const proof=verifyServiceRecoveryPoint(h,signalledAfterBackup
+      ?{backup:()=>assert.fail('the sealed candidate from the killed check must be recovered')}:undefined);
+    assert.equal(fs.existsSync(path.join(managed,'scratch')),false);
+    assert.equal(fs.readdirSync(path.join(managed,'candidate')).length,0);
+    assert.equal(listCopies(h.dbFile,supported).length,1);
+    assert.equal(restoreDatabase(h.dbFile,proof.file,h).witness.ok,true);
+  }
 });
