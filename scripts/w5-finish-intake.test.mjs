@@ -64,7 +64,8 @@ function storage(t,cut=null) {
       return {run:()=>{step('row commit');row=true;}};
     }},
     assertClaim(){},
-    get:()=>({status:'claimed'})
+    get:()=>({status:'claimed'}),
+    assignmentMetadata:()=>({status:'claimed'})
   };
   return {save:()=>{
     const rollbacks=[];
