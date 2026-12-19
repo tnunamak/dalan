@@ -10,9 +10,10 @@ import {prepare,journalPath} from '../src/answer-journal.mjs';
 import {assertJournalAllowed,pruneExpiredAnswerJournals,sweepAnswerJournalRetention} from '../src/answer-journal-retention.mjs';
 
 const root=fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP??os.tmpdir(),'answer-retention-'));
-const receiptsDir=path.join(root,'receipts');fs.mkdirSync(receiptsDir,{mode:0o700});
 let now=1800000000000;
 const store=new Store(path.join(root,'state.sqlite'),{now:()=>now});
+// The receipts folder sits beside a database that already exists; created first it would look like a lost database.
+const receiptsDir=path.join(root,'receipts');fs.mkdirSync(receiptsDir,{mode:0o700});
 const payload=(id,deadline)=>({schema_version:1,request_id:id,brief:'Offline journal retention',
   inputs:[],scope_paths:[],execution_scope:'read-only',expected_output:'evidence',
   protocol:{profile:'job-v0',source:'source',scope:'scope',policy:'policy',destination:'owner',retain_until_ms:deadline}});

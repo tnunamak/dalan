@@ -34,8 +34,6 @@ function install(root, { kind = 'modern', artifacts = true, checkpoint = false, 
   const home = path.join(root, 'service');
   const data = path.join(home, '.local/share/dalan'), config = path.join(home, '.config/dalan');
   fs.mkdirSync(data, { recursive: true, mode: 0o700 }); fs.mkdirSync(config, { recursive: true, mode: 0o700 });
-  for (const dir of ['receipts', 'artifact-index']) fs.mkdirSync(path.join(data, dir), { mode: 0o700 });
-  fs.writeFileSync(path.join(data, 'receipts/r1.json'), '{}', { mode: 0o600 });
   fs.writeFileSync(path.join(config, 'as-storage.key'), 'a'.repeat(32), { mode: 0o600 });
   fs.writeFileSync(path.join(config, 'operator.key'), 'operator-secret\n', { mode: 0o600 });
   fs.writeFileSync(path.join(config, 'workers-audit.jsonl'), '{"event_id":"e1"}\n', { mode: 0o600 });
@@ -54,6 +52,9 @@ function install(root, { kind = 'modern', artifacts = true, checkpoint = false, 
     store.db.close();
     if (kind === 'modern-no-key') fs.rmSync(path.join(data, 'bridge.db.secrets/storage.key'));
   }
+  // The service stores sit beside a database that already exists; creating them first would look like a lost database.
+  for (const dir of ['receipts', 'artifact-index']) fs.mkdirSync(path.join(data, dir), { mode: 0o700 });
+  fs.writeFileSync(path.join(data, 'receipts/r1.json'), '{}', { mode: 0o600 });
   if (checkpoint) withAuditLock(path.join(config, 'workers.json'), db => db.prepare('INSERT OR REPLACE INTO checkpoint(id,size,sha256,last_event_id) VALUES (1,18,?,?)').run('0'.repeat(64), 'e1'));
   return home;
 }

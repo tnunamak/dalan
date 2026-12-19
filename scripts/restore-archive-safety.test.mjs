@@ -95,7 +95,8 @@ test('--archive marks the copy: one dalan_archive row, mode 0400, and the Store 
   const oldSha = sha(out);
   assert.throws(() => openStore(out), { code: 'archive_not_writable' });
   assert.equal(sha(out), oldSha);
-  assert.deepEqual(fs.readdirSync(path.dirname(out)).sort(), ['old.db'], 'no pre-upgrade copy was made beside the archive');
+  // The start fence's own lock file sits beside any database a Store opens; any other file would be a pre-upgrade copy.
+  assert.deepEqual(fs.readdirSync(path.dirname(out)).filter(name => name !== '.bridge-restore-open.sqlite').sort(), ['old.db'], 'no pre-upgrade copy was made beside the archive');
 });
 
 test('an archive made from the sealed pre-upgrade copy is plain and marked the same way', async () => {

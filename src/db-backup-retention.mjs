@@ -70,10 +70,10 @@ const lock=dbFile=>acquirePrivateLock(path.join(path.dirname(dbFile),'.backup-re
 
 // A custom --out is an explicit archive, not a rotating file. The standard
 // command and the successful updater share a lock for writes and retention.
-export function makeManagedBackup(dbFile,{out,witnessRoot,configRoot,keep=DEFAULT_BACKUP_KEEP}) {
+export function makeManagedBackup(dbFile,{out,witnessRoot,configRoot,managedHome,keep=DEFAULT_BACKUP_KEEP}) {
   const limit=backupKeep(keep),release=lock(dbFile);
   try{
-    const copy=backupDatabase(dbFile,{out,witnessRoot,configRoot});
+    const copy=backupDatabase(dbFile,{out,witnessRoot,configRoot,managedHome});
     if(out)return {...copy,backup_retention:none()};
     try{
       const {copies,refusals}=inventory(dbFile,witnessRoot,['backup']);

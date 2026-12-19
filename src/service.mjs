@@ -1,3 +1,4 @@
+import {provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -301,7 +302,8 @@ function validateWorkspaceRuntime(home) {
 
 // What may sit at the top of a service home. `update-backup.kept-*` is what a refused rollback leaves (src/service-update.mjs `keepForward`): the saved copy
 // of the data from before the update. It is Dalan's own, so a reinstall over the home must not refuse it.
-const SERVICE_HOME_ENTRIES = ['.config', '.local', '.tmp', 'resource-url', 'logs', 'current', 'versions', 'update-result.json', 'update-failed.json', 'update-transaction.json', 'update-backup', 'update-lock.sqlite', 'update-lock.sqlite-journal'];
+// `.bridge-restore-open.sqlite` is the lock that keeps a Store open and a restore apart (src/restore-start-fence.mjs); it is kept, never deleted.
+const SERVICE_HOME_ENTRIES = ['.bridge-restore-open.sqlite', '.config', '.local', '.tmp', 'resource-url', 'logs', 'current', 'versions', 'update-result.json', 'update-failed.json', 'update-transaction.json', 'update-backup', 'update-lock.sqlite', 'update-lock.sqlite-journal'];
 export const isServiceHomeEntry = name => SERVICE_HOME_ENTRIES.includes(name) || /^update-backup\.kept-[0-9TZ]+-[0-9]+$/.test(name);
 function checkHomeScope(home, configDir, o, workers) {
   if (!fs.existsSync(home)) return { receiptFile: path.join(configDir, 'service-install.json'), hasReceipt: false };
@@ -753,6 +755,7 @@ async function installServiceLocked(o, seams) {
   };
   if (!homeScope.hasReceipt) {
     writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_owner_sha256: ownerBinding, install_data_path: bindingData, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, ...storageFields, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
+    provisionEmptyBridgeDatabase(path.join(bindingData,'bridge.db'),{managedHome:o.home});
     requireRecordedPlan = requireRecordedHome = requireRecordedOwner = true;
   }
   if (homeScope.hasReceipt && JSON.stringify(previous.workers) !== JSON.stringify(prepared.workers)) {

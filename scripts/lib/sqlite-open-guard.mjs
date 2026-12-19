@@ -9,7 +9,8 @@ const others = Object.keys(sqlite).filter(name => name !== 'DatabaseSync' && nam
 const wrapper = 'data:text/javascript,' + encodeURIComponent(`
 const sqlite = process.getBuiltinModule('node:sqlite');
 export class DatabaseSync extends sqlite.DatabaseSync {
-  constructor(file, ...rest) { globalThis[Symbol.for('dalan.test.sqliteOpenCheck')](file, ...rest); super(file, ...rest); }
+  // A file: URL (the start fence's no-create open) names the same file as its path.
+  constructor(file, ...rest) { globalThis[Symbol.for('dalan.test.sqliteOpenCheck')](file instanceof URL ? process.getBuiltinModule('node:url').fileURLToPath(file) : file, ...rest); super(file, ...rest); }
 }
 ${others.map(name => `export const ${name} = sqlite.${name};`).join('\n')}
 export default { ...sqlite, DatabaseSync };
