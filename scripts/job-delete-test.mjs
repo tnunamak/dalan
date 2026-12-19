@@ -143,6 +143,46 @@ try {
   assert.equal(shown.code, 'deleted', JSON.stringify(shown));
   assert.equal(shown.http_status, 410);
 
+  // Compose a real isolated unlink and SQLite tombstone with one injected parent-sync error.
+  // Repeating the request reports the original deletion and current pending cleanup; it does not unlink again.
+  const syncRoot=fs.mkdtempSync(path.join(dir,'sync-delete-')), syncId='art_delete_parent_sync01';
+  const syncFile=path.join(syncRoot,syncId), durable=h.fixture();
+  try {
+    await h.submit(durable);
+    const c=h.inspect(s=>s.claim(durable.id,'dot'));
+    h.inspect(s=>s.finish(durable.id,c.claim_id,'completed','synthetic summary','synthetic result'));
+    const content=Buffer.from('synthetic bytes');
+    fs.writeFileSync(syncFile,content);
+    h.inspect(s=>s.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,retention_until) VALUES(?,?,?,?,?,?,?,1,?,?)")
+      .run(syncId,durable.id,c.claim_id,'check-output',syncFile,content.length,createHash('sha256').update(content).digest('hex'),new Date().toISOString(),new Date(Date.now()+86400000).toISOString()));
+    const before=fs.statSync(syncRoot), fsync=fs.fsyncSync;
+    let injected=0, initial, pending;
+    fs.fsyncSync=fd=>{
+      const descriptor=fs.fstatSync(fd);
+      if(descriptor.dev===before.dev&&descriptor.ino===before.ino){
+        injected++;
+        throw Object.assign(Error('synthetic parent sync failure'),{code:'EIO'});
+      }
+      return fsync(fd);
+    };
+    try {
+      initial=h.inspect(s=>s.deleteJob(durable.id,durable.owner));
+      pending=h.inspect(s=>s.deleteJob(durable.id,durable.owner));
+    } finally {
+      fs.fsyncSync=fsync;
+    }
+    assert.equal(injected,1,'replay does not attempt another namespace mutation');
+    assert.equal(initial.files_not_removed,1);
+    assert.equal(fs.existsSync(syncFile),false,'real unlink happened but its directory sync did not');
+    assert.equal(row('SELECT path FROM job_deleted_artifacts WHERE artifact_id=?',syncId).path,syncFile);
+    assert.deepEqual(pending,{...initial,replayed:true});
+    assert.equal(h.inspect(s=>s.retryDeletedFileUnlinks(syncRoot)).removed,1,'the default directory sync completes the pending row');
+    assert.equal(row('SELECT path FROM job_deleted_artifacts WHERE artifact_id=?',syncId).path,null);
+    const complete=h.inspect(s=>s.deleteJob(durable.id,durable.owner));
+    assert.deepEqual(complete,{request_id:durable.id,deleted:true,deleted_at:initial.deleted_at,replayed:true});
+  } finally {
+    fs.rmSync(syncRoot,{recursive:true,force:true});
+  }
   // W2a-61 review 4: a crash between the commit and the unlinks leaves tombstoned files; the retry removes those inside the
   // artifact directory and never touches a path outside it.
   const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'job-delete-root-'));
