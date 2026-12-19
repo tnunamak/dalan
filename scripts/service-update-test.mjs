@@ -983,6 +983,10 @@ test('a refusal first seen by restoreFiles closes as forward repair, not rollbac
   assert.equal(f.events.at(-1), 'restart');
   const status = serviceStatus({ home: f.home });
   assert.equal(status.last_result.outcome, 'rollback_unverified');
+  assert.equal(status.last_result.rollback_receipt.store.database_restored, false);
+  assert.equal(status.last_result.rollback_receipt.artifact.repo, fs.realpathSync(path.join(f.home, 'current')));
+  assert.deepEqual(status.last_result.rollback_receipt.forward_service_observation,{state:'responding',version:'0.7.0'});
+  assert.equal(status.last_result.rollback_receipt.serving.version,'0.7.0');
   assert.equal(status.last_result.kept, error.kept);
 });
 

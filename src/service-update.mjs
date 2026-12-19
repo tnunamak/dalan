@@ -490,11 +490,15 @@ function rollbackRefusal(home, tx) {
 // What is true now, read from the service itself: it answers its health probe or it does not. `running` is the receipt of the release that should be
 // answering (the candidate, since a refused rollback leaves it selected). With `restartIfDown`, a service that does not answer is started once before the
 // sentence is written, so a candidate that crashed before the check does not stay down for lack of anyone to start it.
-async function serviceStateSentence(probe, home, running, { control, restartIfDown = false } = {}) {
+async function serviceStateSentence(probe, home, running, { control, restartIfDown = false, onObservation = () => {} } = {}) {
   const answer = async () => { try { return await probeReady(probe, home, running, 3000); } catch { return null; } };
   let live = await answer();
   if (!live && restartIfDown && control) { try { await control(running, 'restart'); } catch { /* the sentence says whether it runs */ } live = await answer(); }
+  onObservation(live);
   return live ? `The service is running release ${live.version}.` : 'The service is not answering. Start it again; the release selected now is the only one that can open your data.';
+}
+function forwardFailureObservation(live) {
+  return { state: live ? 'responding' : 'not_observed', version: live?.legacy ? null : live?.version ?? null };
 }
 // A refused rollback leaves the candidate selected, so the install receipt must name it, exactly as a commit does: the next update expects the running
 // release to match `receipt.repo`, and the unit file the switch rewrote must match the recorded managed entries. The live service-catalog.json names the
@@ -691,8 +695,10 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     if (refusal) {
       const running = tx.candidate ? { ...oldReceipt, repo: tx.candidate, release_integrity: tx.candidate_integrity ?? null }
         : { ...oldReceipt, repo: tx.oldRepo };
-      const forward = keepForward(home, tx, refusal, await serviceStateSentence(probe, home, running, { control, restartIfDown: !stopped }));
-      outcome.receipt = rollbackReceipt({ home, repo: running.repo, receipt: running, live: null, databaseRestored: false });
+      let observed = null;
+      const forward = keepForward(home, tx, refusal, await serviceStateSentence(probe, home, running, { control, restartIfDown: !stopped, onObservation: live => { observed = live; } }));
+      outcome.receipt = rollbackReceipt({ home, repo: running.repo, receipt: running, live: observed?.legacy ? null : observed, databaseRestored: false });
+      outcome.receipt.forward_service_observation = forwardFailureObservation(observed);
       outcome.receipt.refusal = { code: forward.code, message: forward.message, kept: forward.kept };
       return forward.message;
     }
@@ -1119,12 +1125,14 @@ export async function updateService({ home, check = false, yes = false, retry = 
         throw uncertain;
       }
       let rollbackError, databaseRestored = false, readback, restoreNote;
+      let forwardObserved = null;
+      const onObservation = live => { forwardObserved = live; };
       try {
         if (tx.phase === 'switched') {
           assertRollbackDataCovered(home,tx);
           validateSnapshot(tx);
           const refusal = rollbackRefusal(home, tx);
-          if (refusal) throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }, { control, restartIfDown: true }));
+          if (refusal) throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }, { control, restartIfDown: true, onObservation }));
         }
         await control(receipt, 'stop');
         if (tx.phase === 'switched') {
@@ -1132,7 +1140,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
           const refusal = rollbackRefusal(home, tx);
           if (refusal) {
             try { await control(receipt, 'restart'); } catch { /* the state sentence says whether it runs */ }
-            throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }));
+            throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }, { onObservation }));
           }
         }
         // The old release is about to serve again: the fence must name it before it starts.
@@ -1150,7 +1158,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
               try { tx.fence_release=r.version;atomic(path.join(home,'update-transaction.json'),JSON.stringify(tx)); }
               catch(error) {throw restoreRecoveryRequired(error);}
               try { await control(receipt, 'restart'); } catch { /* the state sentence says whether it runs */ }
-              throw keepForward(home, tx, restoreError, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }));
+              throw keepForward(home, tx, restoreError, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }, { onObservation }));
             }
             restoreNote = `restoring the saved copy failed part way (${String(restoreError.message).slice(0, 200)}); the state of the database is unknown`; throw restoreError;
           }
@@ -1171,7 +1179,11 @@ export async function updateService({ home, check = false, yes = false, retry = 
         // A refused rollback that closed the update as a forward repair has its own outcome; the record keeps its words and the kept copy.
         if (KEPT_FORWARD.has(rollbackError.code) && rollbackError.kept) Object.assign(e, { updateOutcome: rollbackError.code, detail: rollbackError.message, kept: rollbackError.kept });
         else e.updateOutcome = 'rollback_failed';
-        e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e;
+        const keptForward = KEPT_FORWARD.has(rollbackError.code) && !!rollbackError.kept;
+        e.rollback_receipt = keptForward
+          ? {...rollbackReceipt({ home, repo: candidate, receipt: {...receipt, release_integrity:r.dist.integrity}, live: forwardObserved?.legacy ? null : forwardObserved, databaseRestored:false, drain }),
+            forward_service_observation: forwardFailureObservation(forwardObserved)}
+          : rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e;
       }
       error.updateOutcome = error.cutoverOutcome ?? 'rolled_back';
       error.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote });
