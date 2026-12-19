@@ -17,8 +17,8 @@ const NO_EVIDENCE = 'no_failure_evidence';
 const MAX_NO_EVIDENCE_PASSES = 3;
 const SUBMIT_LEAD_MS = 48 * HOUR_MS;
 const MAX_APPLY_ERROR_ATTEMPTS = 5;
-// A scope that cannot be read waits hourly without spending the apply budget, but not forever: after a day of hourly
-// failures it is handed to the owner with the recorded reason instead of silently staying fix_running.
+// A scope read failure charges once per elapsed hour, without spending the apply-error budget.
+// The 24th charged failure hands the fix to the owner instead of leaving it fix_running.
 const MAX_SCOPE_RETRIES = 24;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
 const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
@@ -270,6 +270,13 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied: the pass was interrupted ${intent.attempts - 1} times`);
         continue;
       }
+      const prior = applied?.state === 'retry' ? parse(applied.detail) : {};
+      const scopeRetries = Number.isSafeInteger(prior.scope_retries) ? prior.scope_retries : 0;
+      const previousScopeAt = Number.isFinite(prior.scope_retry_at) ? prior.scope_retry_at :
+        prior.reason === 'steward_fix_scope_retry' && scopeRetries > 0 ? Date.parse(applied.updated_at) : null;
+      const applyErrors = Number.isSafeInteger(prior.apply_errors) ? prior.apply_errors :
+        prior.reason === 'error' ? Math.max(0, intent.attempts - 1) : 0;
+      const retryCounts = { scope_retries: scopeRetries, scope_retry_at: previousScopeAt, apply_errors: applyErrors };
       let outcome;
       try {
         outcome = await ops.buildFix({ clone: entry.clone, repo, branch: pull.head, expectedSha: pull.headSha, originalRequestId: id, got, art, message: `Fix CI on ${pull.head} (${fixId})` });
@@ -281,31 +288,30 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
           stop(applyKey, fixId, error.local_code, message);
         else if (APPLY_REFUSALS.has(error?.local_code)) stop(applyKey, fixId, 'apply_refused', error.local_code === 'merge_drops_changes' ? message : `fix job ${fixId} cannot be applied: ${message}`);
         else if (error?.local_code === 'steward_fix_scope_retry') {
-          // A temporary scope read failure (a bridge or remote outage) waits and retries; it spends no part of the
-          // apply attempt budget, so an outage of several hours cannot end the fix for this head. The scope-retry
-          // count itself is kept in the retry detail (waitRetry resets the attempt budget), and once it reaches
-          // MAX_SCOPE_RETRIES the cause is treated as permanent: the owner is told, with the error recorded.
-          const prior = applied?.state === 'retry' ? parse(applied.detail) : {};
-          const scopeRetries = (prior.reason === 'steward_fix_scope_retry' && Number.isInteger(prior.scope_retries) ? prior.scope_retries : 0) + 1;
-          if (scopeRetries >= MAX_SCOPE_RETRIES) {
-            const note = `fix job ${fixId} cannot be applied: its original scope stayed unreadable after ${scopeRetries} hourly retries: ${message}. Fix: check the original job and its tree, then submit the fix again`;
+          // Policy changes may justify a fresh read, but cannot charge a second failure inside the same hour.
+          const at = now().getTime();
+          const charge = !Number.isFinite(previousScopeAt) || at - previousScopeAt >= HOUR_MS;
+          const counted = scopeRetries + Number(charge);
+          if (counted >= MAX_SCOPE_RETRIES) {
+            const note = `fix job ${fixId} cannot be applied: its original scope stayed unreadable after ${counted} hourly retries: ${message}. Fix: check the original job and its tree, then submit the fix again`;
             stop(applyKey, fixId, error.local_code, note);
             errors.push({ object: obj, message: note });
           } else {
-            write(() => waitRetry(applyKey, error.local_code, { message, scope_retries: scopeRetries }));
-            act(obj, 'apply_fix', applyKey, `waiting: the original scope could not be read (retry ${scopeRetries} of ${MAX_SCOPE_RETRIES}): ${message}`, 'waiting');
+            write(() => waitRetry(applyKey, error.local_code, { ...retryCounts, message, scope_retries: counted, scope_retry_at: charge ? at : previousScopeAt }));
+            act(obj, 'apply_fix', applyKey, `waiting: the original scope could not be read (retry ${counted} of ${MAX_SCOPE_RETRIES}): ${message}`, 'waiting');
             running = held = true;
           }
         } else if (OWNER_SETTING_REFUSALS.has(error?.local_code)) {
           const note = `fix job ${fixId} cannot be applied: ${message}`;
-          write(() => waitRetry(applyKey, error.local_code, { message }));
+          write(() => waitRetry(applyKey, error.local_code, { ...retryCounts, message }));
           act(obj, 'needs_owner', applyKey, note, 'needs_owner');
           stopped = stopped ?? note;
-        } else if (intent.attempts >= MAX_APPLY_ERROR_ATTEMPTS) {
-          stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied after ${intent.attempts} attempts: ${message}`);
-          errors.push({ object: obj, message: `applying ${fixId} gave up after ${intent.attempts} attempts: ${message}` });
+        } else if (applyErrors + 1 >= MAX_APPLY_ERROR_ATTEMPTS || intent.attempts >= MAX_APPLY_ERROR_ATTEMPTS) {
+          const spent = Math.max(applyErrors + 1, intent.attempts);
+          stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied after ${spent} attempts: ${message}`);
+          errors.push({ object: obj, message: `applying ${fixId} gave up after ${spent} attempts: ${message}` });
         } else {
-          settleRetry(applyKey, 'error', { message });
+          settleRetry(applyKey, 'error', { ...retryCounts, message, apply_errors: applyErrors + 1 });
           errors.push({ object: obj, message: `applying ${fixId}: ${message}` });
           running = true;
         }

@@ -82,6 +82,8 @@ A second pass while one is running exits with an error: `another steward pass is
 
 ### When something goes wrong
 
+Before applying a repair, the steward checks the original job’s writable scope. A missing or incomplete read is retried; a verified denial stops the repair. A grant or policy change can prompt another read, but unreadable scope is charged at most once per hour. The 24th charged failure asks you to intervene. Apply errors have a separate five-attempt limit; alternating errors do not reset either limit.
+
 A pass that hits an error (a failed materialize or push, a bridge call that fails, a receipt the bridge cannot read) still finishes the rest of its work, then writes `last-pass.json` with `ok: false` and the errors, and `dalan steward tick` exits 1. The bridge reads that file and raises `ok: false` as `steward_failing`. A pass that never runs, or stops running, leaves the file old, and the bridge raises `steward_stale` once it is more than a few periods old. Both replace the old silent failure, where a missing `node` stopped the old loop for 20 ticks without telling anyone.
 
 If the bridge answers for one receipt with an error of its own (it does not own it, say), the steward writes that job down as `ineligible` with `owner_state_error: <message>` under the current policy, reports it as a pass error the first time, shows it in `dalan steward status`, and does not ask about it again until you change the policy file.

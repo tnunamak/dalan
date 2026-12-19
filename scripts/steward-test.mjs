@@ -656,6 +656,57 @@ test('a temporary scope failure waits past the apply attempt cap and then applie
   assert.equal(JSON.parse(w.record.get(`apply:${fixId}`).detail).reason, 'fix_ready');
 });
 
+test('alternating scope and apply errors preserve both budgets', async () => {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  const head = await publishAndWatch(w, 'job-scope-alternating', { checks: [check('unit')] });
+  await w.pass();
+  const fixId = jobId('fix', head), key = `apply:${fixId}`;
+  w.finishFix(fixId, head);
+  let tries = 0;
+  w.ops.buildFix = async () => {
+    if (++tries % 2 === 1) throw Object.assign(new Error('fixture scope read'), { local_code: 'steward_fix_scope_retry' });
+    throw new Error('fixture application failure');
+  };
+  for (let n = 1; n <= 10; n++) {
+    await w.pass();
+    const row = w.record.get(key), detail = JSON.parse(row.detail);
+    if (n < 10) {
+      assert.equal(row.state, 'retry');
+      assert.equal(detail.scope_retries, Math.ceil(n / 2));
+      assert.equal(detail.apply_errors ?? 0, Math.floor(n / 2));
+      w.advance(3600001);
+    } else {
+      assert.equal(row.state, 'terminal');
+      assert.equal(detail.reason, 'gave_up');
+      assert.match(detail.message, /after 5 attempts/);
+    }
+  }
+  assert.equal(tries, 10);
+});
+
+test('grant edits may recheck unreadable scope without charging it more than hourly', async () => {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  const head = await publishAndWatch(w, 'job-scope-grant-edits', { checks: [check('unit')] });
+  await w.pass();
+  const fixId = jobId('fix', head), key = `apply:${fixId}`;
+  w.finishFix(fixId, head);
+  let tries = 0;
+  w.ops.buildFix = async () => { tries++; throw Object.assign(new Error('fixture scope read'), { local_code: 'steward_fix_scope_retry' }); };
+  await w.pass();
+  const first = JSON.parse(w.record.get(key).detail).scope_retry_at;
+  for (let i = 0; i < 25; i++) {
+    w.grant = 'changed-' + i;
+    await w.pass();
+    assert.equal(w.record.get(key).state, 'retry');
+    assert.equal(JSON.parse(w.record.get(key).detail).scope_retries, 1);
+  }
+  w.advance(3600000);
+  await w.pass();
+  assert.equal(JSON.parse(w.record.get(key).detail).scope_retry_at, first + 3600000);
+  assert.equal(JSON.parse(w.record.get(key).detail).scope_retries, 2);
+  assert.equal(tries, 27);
+});
+
 test('a scope that stays unreadable escalates to the owner after a bounded number of retries', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const head = await publishAndWatch(w, 'job-scope-permanent', { checks: [check('unit')] });
@@ -1631,7 +1682,7 @@ test('steward fetches the original scope tree once from the approved remote when
   assert.notEqual(spawnSync('git',['-C',shallow,'cat-file','-e',original]).status,0);
   const input={clone:shallow,remote:'origin',repo:REPO,branch,expectedSha:tip,patchBytes:bytes,message:'Fix',commitDate:'1700000000 +0000',
     publisher:{attestation:{principal:'dalan-steward'},covers:()=>true}};
-  const originalAssignment={execution_scope:'implementation',scope_paths:['.'],inputs:[{github_repo:REPO,base_sha:original}],deny_path_terms:['a']};
+  const originalAssignment={execution_scope:'implementation',scope_paths:['.'],inputs:[{github_repo:REPO.toUpperCase(),base_sha:original}],deny_path_terms:['a']};
   const commands=path.join(scratch('scope-depth-log'),'commands');
   const previous=process.env.DALAN_GIT;
   process.env.DALAN_GIT=gitLog(commands);
@@ -1979,7 +2030,7 @@ test('steward buildFix distinguishes a missing read from a proven denial before 
   }
   assert.equal(gets,9);
   assert.equal(downloads,0);
-  reply=original;
+  reply={...original,assignment:{inputs:[{...original.assignment.inputs[0],github_repo:REPO.toUpperCase()}]}};
   await assert.rejects(ops.buildFix(fix),/fixture reached download/);
   assert.equal(downloads,1);
 });

@@ -113,7 +113,7 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
     // A later branch may contain paths that were not tracked by the original
     // job. For name-term exceptions, only the original exact tree is proof.
     if (Array.isArray(originalAssignment?.deny_path_terms) && originalAssignment.deny_path_terms.length > 0) {
-      const base = (Array.isArray(originalAssignment.inputs) ? originalAssignment.inputs.find(input => input?.github_repo === repo && sha40.test(input.base_sha ?? '')) : undefined)?.base_sha;
+      const base = (Array.isArray(originalAssignment.inputs) ? originalAssignment.inputs.find(input => typeof input?.github_repo === 'string' && input.github_repo.toLowerCase() === repo.toLowerCase() && sha40.test(input.base_sha ?? '')) : undefined)?.base_sha;
       if (!sha40.test(base ?? ''))
         throw scopeRefusal('steward_fix_scope_unverified', 'the original job does not name a valid exact tree');
       if (!has(base)) {
