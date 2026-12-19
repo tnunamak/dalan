@@ -28,19 +28,41 @@ export const progressType=(note,blocker=false)=>blocker||/^\s*BLOCKED:/im.test(n
 // retainLifecycle sets and clears inside its own transaction. This guards against accidental writes, not against a
 // process that can rewrite the schema.
 const lifecycleTableBody=`id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, claim_id TEXT, epoch INTEGER, type TEXT NOT NULL CHECK(type IN (${lifecycleTypes.map(t=>`'${t}'`).join(',')})), at TEXT NOT NULL, actor TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('live','backfill')), reason TEXT`;
+// Keep migration DDL in code. sqlite_schema is metadata, never a source of executable statements.
+const lifecycleObjects = new Map([
+  ['lifecycle_events_request', {
+    type:'index', drop:'DROP INDEX lifecycle_events_request',
+    create:'CREATE INDEX IF NOT EXISTS lifecycle_events_request ON lifecycle_events(request_id,id)',
+  }],
+  ['lifecycle_events_type_at', {
+    type:'index', drop:'DROP INDEX lifecycle_events_type_at',
+    create:'CREATE INDEX IF NOT EXISTS lifecycle_events_type_at ON lifecycle_events(type,at)',
+  }],
+  ['lifecycle_events_no_update', {
+    type:'trigger', drop:'DROP TRIGGER lifecycle_events_no_update',
+    create:"CREATE TRIGGER IF NOT EXISTS lifecycle_events_no_update BEFORE UPDATE ON lifecycle_events BEGIN SELECT RAISE(ABORT,'lifecycle events are append-only'); END",
+  }],
+  ['lifecycle_events_no_delete', {
+    type:'trigger', drop:'DROP TRIGGER lifecycle_events_no_delete',
+    create:"CREATE TRIGGER IF NOT EXISTS lifecycle_events_no_delete BEFORE DELETE ON lifecycle_events WHEN NOT EXISTS (SELECT 1 FROM lifecycle_retention WHERE id=1 AND cutoff IS NOT NULL AND old.at<cutoff) BEGIN SELECT RAISE(ABORT, 'lifecycle events are append-only'); END",
+  }],
+]);
+const ddlShape=sql=>{
+  const tokens=(sql.match(/'(?:''|[^'])*'|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[^\s]/g)??[])
+    .map(t=>t.startsWith("'")?t:t.toUpperCase());
+  if(tokens[2]==='IF'&&tokens[3]==='NOT'&&tokens[4]==='EXISTS')tokens.splice(2,3);
+  if(tokens.at(-1)===';')tokens.pop();
+  return JSON.stringify(tokens);
+};
+const schemaRefusal=()=>Object.assign(new Error('Unrecognized lifecycle index or trigger; the database was not changed by the rebuild.'),{code:'lifecycle_schema_unrecognized'});
 export const lifecycleSchema=`CREATE TABLE IF NOT EXISTS lifecycle_events (${lifecycleTableBody});
-  CREATE INDEX IF NOT EXISTS lifecycle_events_request ON lifecycle_events(request_id,id);
-  CREATE INDEX IF NOT EXISTS lifecycle_events_type_at ON lifecycle_events(type,at);
   CREATE TABLE IF NOT EXISTS lifecycle_daily (day TEXT NOT NULL, type TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(day,type,kind));
   CREATE TABLE IF NOT EXISTS lifecycle_retention (id INTEGER PRIMARY KEY CHECK(id=1), cutoff TEXT, rolled_up_before TEXT);
   INSERT OR IGNORE INTO lifecycle_retention(id) VALUES(1);
-  CREATE TRIGGER IF NOT EXISTS lifecycle_events_no_update BEFORE UPDATE ON lifecycle_events BEGIN SELECT RAISE(ABORT, 'lifecycle events are append-only'); END;
-  CREATE TRIGGER IF NOT EXISTS lifecycle_events_no_delete BEFORE DELETE ON lifecycle_events WHEN NOT EXISTS (SELECT 1 FROM lifecycle_retention WHERE id=1 AND cutoff IS NOT NULL AND old.at<cutoff) BEGIN SELECT RAISE(ABORT, 'lifecycle events are append-only'); END;`;
+  ${[...lifecycleObjects.values()].map(o=>o.create+';').join('\n')}`;
 
-// Migration 72. Control events carry the scope they acted on and an outcome. A table made by an earlier release also
-// lists the old types in its CHECK, and SQLite cannot widen a CHECK in place, so that table is rebuilt: same rows, same
-// ids, and the stored text of its indexes and triggers is carried over unchanged. A table made by this release
-// (a fresh database) already lists every type and only gains the two columns.
+// Migration 72 widens the existing CHECK by rebuilding the table. Preserve only supported
+// lifecycle objects with code-owned DDL; refuse custom or altered durable definitions before any mutation.
 export function addControlColumns(db) {
   const table=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='lifecycle_events'").get();
   if(!table) return;
@@ -52,6 +74,11 @@ export function addControlColumns(db) {
     return;
   }
   const attached=db.prepare("SELECT type,name,sql FROM sqlite_master WHERE tbl_name='lifecycle_events' AND type IN ('index','trigger') AND sql IS NOT NULL").all();
+  const knownObjects=attached.map(row=>{
+    const expected=lifecycleObjects.get(row.name);
+    if(!expected||expected.type!==row.type||typeof row.sql!=='string'||ddlShape(row.sql)!==ddlShape(expected.create)) throw schemaRefusal();
+    return expected;
+  });
   const columns=db.prepare("SELECT name FROM pragma_table_info('lifecycle_events')").all().map(c=>c.name);
   const wanted=['id','request_id','claim_id','epoch','type','at','actor','source','reason','worker'];
   const missing=wanted.filter(c=>!columns.includes(c));
@@ -62,7 +89,7 @@ export function addControlColumns(db) {
   const unknown=columns.filter(c=>!known.includes(c));
   if(unknown.length) throw new Error(`lifecycle_events has columns this release does not know: ${unknown.join(', ')}; refusing to rebuild it because that would drop their data`);
   const copied=known.filter(c=>columns.includes(c));
-  for(const a of attached) db.exec(`DROP ${a.type.toUpperCase()} ${a.name}`);
+  for(const object of knownObjects) db.exec(object.drop);
   // Build the replacement beside the old table and rename it into place last. Renaming the old table away first would
   // rewrite any child foreign key to the temporary name, leaving it dangling once that table is dropped; dropping the
   // old table with foreign keys on would also fail while a child row references it, so enforcement is paused for the
@@ -84,7 +111,7 @@ export function addControlColumns(db) {
     if(db.prepare("SELECT 1 FROM sqlite_sequence WHERE name='lifecycle_events'").get()) db.prepare("UPDATE sqlite_sequence SET seq=? WHERE name='lifecycle_events'").run(Math.max(issued,kept));
     else db.prepare("INSERT INTO sqlite_sequence(name,seq) VALUES('lifecycle_events',?)").run(Math.max(issued,kept));
   }
-  for(const a of attached) db.exec(a.sql);
+  for(const object of knownObjects) db.exec(object.create);
 }
 
 // What a control verb controlled and what it left alone, as text for the owner. ref is the stored scope.
