@@ -1,5 +1,6 @@
 // Store-level tests of the spaced pickup digest (src/pickup-digest.mjs): injected clock, fake owner-attention sender, no network.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,7 +8,7 @@ import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
 import { parseWorkers } from '../src/workers.mjs';
 import { checkAlerts } from '../src/alerts.mjs';
-import { ownerAttention } from '../src/owner-attention.mjs';
+import { attentionEventId,attentionRoute,bindOwnerAttention,ownerAttention } from '../src/owner-attention.mjs';
 import { runPickupDigests, classifyDisposition, DIGEST_CHUNK_IDS, DIGEST_CHUNK_BYTES, DIGEST_SPACING_MS } from '../src/pickup-digest.mjs';
 
 process.env.DALAN_ALERTS_FILE=join(tmpdir(),'pickup-digest-test-no-alerts.env');
@@ -454,3 +455,67 @@ test('readback and fields expose the digest state',async t=>{
   const item=h.store.status().by_worker.dot.pickup.items[0];
   assert.ok(item.notice_episodes.every(e=>'alerted_at' in e));
 });
+
+function pausedAttentionFixture(h,send,paused) {
+  const {db,w2Effects:effects}=h.store, threadId='inert-owner';
+  h.store.transaction(()=>bindOwnerAttention(db,effects,threadId));
+  return ownerAttention({db,threadId,effects,paused,send,log:()=>{},
+    transact:fn=>h.store.inTransaction(fn),sanitize:(title,message)=>({title,message})});
+}
+
+test('composed pause: a fresh pickup digest retains one key and is accepted only once after resume',async t=>{
+  const h=fixture(t),calls=[],keys=[];
+  let paused=true;
+  const a=pausedAttentionFixture(h,args=>{calls.push(args);return {accepted:true};},()=>paused);
+  const pass=()=>runPickupDigests(h.store,(title,text,key)=>{keys.push(key);return a.alertResult(title,text,key);});
+  h.add(1);h.advance(181*S);h.sweep();
+  await pass();
+  const [held]=h.attempts();
+  assert.equal(held.state,'pending');
+  assert.equal(held.disposition,'delivery_paused');
+  assert.equal(h.store.db.prepare("SELECT count(*) n FROM w2_effects WHERE action_kind='attention'").get().n,0);
+  await pass();
+  assert.deepEqual(h.attempts().map(row=>[row.id,row.state]),[[held.id,'pending']]);
+  assert.equal(calls.length,0);
+  paused=false;
+  await pass(); await pass();
+  assert.deepEqual(h.attempts().map(row=>[row.id,row.state]),[[held.id,'sent']]);
+  assert.equal(new Set(keys).size,1);
+  assert.equal(calls.length,1);
+  assert.equal(h.rows("e.alerted_at IS NOT NULL").length,1);
+});
+
+for(const recorded of ['reserved','sending','uncertain']){
+  test('composed pause: pickup recovery preserves the recorded '+recorded+' disposition without resending',async t=>{
+    const h=fixture(t),calls=[];
+    let paused=false;
+    const transport=args=>{calls.push(args);return undefined;}; // no acceptance receipt
+    let a=pausedAttentionFixture(h,transport,()=>paused);
+    h.add(1);h.advance(181*S);h.sweep();
+    await runPickupDigests(h.store,async(title,text,key)=>{
+      if(recorded==='uncertain'){
+        assert.equal((await a.alertResult(title,text,key)).disposition,'uncertain');
+      } else {
+        const eventId=attentionEventId(key);
+        const item=h.store.transaction(()=>h.store.w2Effects.reserve({owner:'owner',requestId:'',eventId,kind:'attention',
+          route:attentionRoute('inert-owner'),caller:'receiver',bodyDigest:createHash('sha256').update(eventId).digest('hex'),cost:0}));
+        assert.equal(item.state,'reserved');
+        if(recorded==='sending')assert.ok(h.store.w2Effects.markSending(item.effectKey));
+      }
+      throw new Error('fixture interrupt before pickup settlement');
+    });
+    const [pending]=h.attempts();
+    assert.equal(pending.state,'pending');
+    const effects=()=>h.store.db.prepare("SELECT effect_key,state FROM w2_effects WHERE action_kind='attention'").all();
+    const before=effects(); assert.equal(before[0].state,recorded);
+    h.reopen(); paused=true;
+    a=pausedAttentionFixture(h,transport,()=>paused);
+    const pass=()=>runPickupDigests(h.store,a.alertResult);
+    await pass();
+    assert.deepEqual(h.attempts().map(row=>[row.id,row.state,row.disposition]),[[pending.id,'uncertain',recorded]]);
+    assert.deepEqual(effects(),before,'pause never changes or replaces the prior W2 frame');
+    paused=false; await pass();
+    assert.equal(h.attempts().length,1,'there is no new attempt after resuming');
+    assert.equal(calls.length,recorded==='uncertain'?1:0);
+  });
+}

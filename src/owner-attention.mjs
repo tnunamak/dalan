@@ -167,6 +167,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     throw new Error('owner thread returned no acceptance receipt');
   }
   const accepted=new Set(['host_accepted','turn_started','used']);
+  const unresolved=new Set(['reserved','sending','uncertain']);
   // One effect: reserve (Store transaction) -> sending (durable, before the call) -> settle from the outcome.
   // Returns {ok,disposition}. Never sends twice for one key: any existing row other than a fresh reservation means no send here.
   async function effect(eventId,body,route=attentionRoute(threadId),requestId='') {
@@ -178,7 +179,12 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
       // Already delivered, on this route or on a legacy one: final. Report it done so the caller stops raising it.
       if(last&&accepted.has(last.state)) return {state:last.state,replayed:true};
       // Worker notes reach this shared gate after the notification ledger yields. An idle pause spends no attention reservation.
-      if(paused()) return {state:DELIVERY_PAUSED};
+      if(paused()) {
+        // Pause proves nothing about an earlier frame. Keep the existing occurrence
+        // unresolved so recovery cannot make a new key for the same notice.
+        if(last&&unresolved.has(last.state)) return {state:last.state,replayed:true};
+        return {state:DELIVERY_PAUSED};
+      }
       // A cap-suppressed alert never reached the host: the ledger re-raises it as the next revision once the cap has room.
       const again=last&&(last.state==='rejected_before_accept'||(last.state==='suppressed'&&String(last.reason).startsWith('suppressed:attention_cap')));
       const revision=last?(again?last.revision+1:last.revision):0;
@@ -223,7 +229,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,paused=()=>f
     return ledger.send(`owner-thread:${id}:${worker}`,fields.message,dedupe,async()=>{
       const result=await effect(`notify:${worker}:${digest(dedupe)}`,`${fields.title}\n${fields.message}`,workerNotesRoute(id));
       if(result.ok) return true;
-      if(result.disposition==='uncertain'||result.disposition==='sending'||result.disposition==='reserved') throw result.error??new Error('uncertain notification: owner thread did not confirm the send');
+      if(unresolved.has(result.disposition)) throw result.error??new Error('uncertain notification: owner thread did not confirm the send');
       throw noReceipt(`owner notification not sent (${result.disposition})`,result.disposition===DELIVERY_PAUSED?DELIVERY_PAUSED:undefined);
     });
   }
