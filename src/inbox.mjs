@@ -211,6 +211,12 @@ export function sessionNoticeStates(states,consumer) {
 // no longer unread, so it is never announced. Markers older than the window are removed; their jobs are outside it too.
 export const noticeWindowMs=7*86400000;
 const noticeGroups=new Set(['finished_unread','cancelled_unread']);
+// Which of these ids have no notice marker yet. The startup notice pages past a page whose jobs
+// were all announced already instead of re-reading their states; ids outside the marker shape
+// claimNotices accepts are never announced, so they do not count as unannounced either.
+export function unannouncedNoticeIds(dir,ids) {
+  return ids.filter(id=>/^[-\w]{8,128}$/.test(id)&&!fs.existsSync(path.join(dir,id)));
+}
 export function claimNotices(dir,items,{now=Date.now()}={}) {
   fs.mkdirSync(dir,{recursive:true,mode:0o700});
   for(const name of fs.readdirSync(dir)) {
