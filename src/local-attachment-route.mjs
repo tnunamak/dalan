@@ -1,3 +1,4 @@
+import {readSealedArtifact} from './confined-descriptor.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -107,8 +108,7 @@ export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed
     const item={work:r.request_id,sealed:true,patch_sha256:r.sha256,expires_at:Number.isSafeInteger(expires_at)?expires_at:null};
     if(mode!=='bytes')return item;
     let bytes;
-    try { bytes=fs.readFileSync(r.path); } catch { return null; }
-    if(bytes.length!==r.size||sha(bytes)!==r.sha256)return null;
+    try { bytes=readSealedArtifact(artifactRoot,r,LOCAL_ATTACHMENT_MAX_PATCH_BYTES); } catch { return null; }
     return {...item,bytes};
   };
   const parentsForWork=work=>db.prepare(`SELECT prior_id AS prior FROM job_revisions WHERE request_id=?

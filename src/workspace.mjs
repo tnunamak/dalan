@@ -1,3 +1,4 @@
+import {descriptorPath,openAnchoredDirectory,openAnchoredChild,openAnchoredEntry,readExactAt,fileIdentity,sameFileAt,readSealedArtifact} from './confined-descriptor.mjs';
 import { FINISH_ATTACHMENT_LIMITS, FINISH_ATTACHMENT_COMMIT_FENCE, finishAttachmentUnavailable } from './finish-result.mjs';
 import { artifactReadyEvent } from './continuing-events.mjs';
 import { workspaceRoot } from './paths.mjs';
@@ -357,13 +358,43 @@ function outputDirectoryHint(file,outputs) {
   const parent=[...outputs].find(p=>file.startsWith(`${p}/`));
   return parent?` output_paths entry ${parent} names one new file, not a directory. List each new file in output_paths (for example ${file}); ask the owner to resubmit with the exact file paths.`:'';
 }
-// The on-disk spelling of `file` relative to the worktree (native realpath returns the stored case on macOS), so the
-// scope and exclusion checks see the real path as well as the requested one.
-function realRelative(dir,file,fallback) { try { const rel=path.relative(fs.realpathSync.native(dir),fs.realpathSync.native(file)); return rel&&!rel.startsWith('..')&&!path.isAbsolute(rel)?rel.split(path.sep).join('/'):fallback; } catch { return fallback; } }
 function requireScope(p,scope) { if(!inScope(p,scope)) throw new Error(`path outside scope_paths: ${p}${outputDirectoryHint(p,scope?.outputs??[])}`); }
 // Walk from `start` and stop at `max` files. Large repos used to throw 'file tree limit' on every call,
 // so the worker could not list anything; now it gets the first `max` files and truncated:true.
-export function guardedFiles(dir,start='',max=2000,scope=null,after='') { const out=[];let truncated=false,passed=!after; function walk(base,depth) { if(out.length>=max) { truncated=true; return; } if(depth>16) { truncated=true; return; } const entries=fs.readdirSync(path.join(dir,base),{withFileTypes:true}).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0); for(const ent of entries) { if(out.length>=max) { truncated=true; return; } if(ent.name.toLowerCase()==='.git') continue; const rel=base?`${base}/${ent.name}`:ent.name; if(ent.isSymbolicLink()) continue; if(ent.isDirectory()) { if(leadsToScope(rel,scope)) walk(rel,depth+1); } else if(ent.isFile()&&inScope(rel,scope)) { if(!passed) { if(rel===after) passed=true; } else out.push(rel); } } } if(start&&!fs.lstatSync(path.join(dir,start)).isDirectory()) return {files:inScope(start,scope)?[start]:[],truncated:false}; walk(start,0); if(!passed) throw new Error('cursor not found: list again from the start'); return {files:out,truncated}; }
+export function guardedFiles(dir,start='',max=2000,scope=null,after='',heldRoot=null) {
+  const root=heldRoot??openAnchoredDirectory(dir);
+  try {
+    const first=start?openAnchoredEntry(root,relative(start).split('/')):root;
+    try {
+      const out=[];let truncated=false,passed=!after;
+      const stat=fs.fstatSync(first);
+      if(!stat.isDirectory())return {files:stat.isFile()&&inScope(start,scope)?[start]:[],truncated:false};
+      function walk(fd,base,depth) {
+        if(out.length>=max||depth>16){truncated=true;return;}
+        const entries=fs.readdirSync(descriptorPath(fd),{withFileTypes:true}).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+        for(const ent of entries) {
+          if(out.length>=max){truncated=true;return;}
+          if(ent.name.toLowerCase()==='.git'||ent.isSymbolicLink())continue;
+          const rel=base?`${base}/${ent.name}`:ent.name;
+          if(!(ent.isDirectory()?leadsToScope(rel,scope):ent.isFile()&&inScope(rel,scope)))continue;
+          let child;
+          try {child=openAnchoredChild(fd,ent.name,{directory:ent.isDirectory()});}
+          catch(error) {if(['ENOENT','ELOOP','ENOTDIR','confined_path_unavailable'].includes(error.code))continue;throw error;}
+          try {
+            const observed=fs.fstatSync(child);
+            if(ent.isDirectory()&&observed.isDirectory())walk(child,rel,depth+1);
+            else if(ent.isFile()&&observed.isFile()) {
+              if(!passed){if(rel===after)passed=true;}else out.push(rel);
+            }
+          } finally {fs.closeSync(child);}
+        }
+      }
+      walk(first,start,0);
+      if(!passed)throw new Error('cursor not found: list again from the start');
+      return {files:out,truncated};
+    } finally {if(first!==root)fs.closeSync(first);}
+  } finally {if(heldRoot===null)fs.closeSync(root);}
+}
 function patchPaths(patch) {
   const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false,hunkOld=0,hunkNew=0;
   for(const line of patch.split('\n')) {
@@ -1181,26 +1212,41 @@ export class Workspace {
     const {dir,a}=this.ensure(requestId,claimId,subject,false,worker),scope=scopeOf(a.assignment,trackedAtHead(dir));
     relative(p,true);
     if(p&&!leadsToScope(p,scope)) throw new Error(`path outside scope_paths: ${p}`);
-    const start=p?safePath(dir,p):null;
-    if(start&&!leadsToScope(realRelative(dir,start,p),scope)) throw new Error(`path outside scope_paths: ${p}`);
-    const missing=start&&!fs.lstatSync(start,{throwIfNoEntry:false});
-    const outputs=outputsOf(a.assignment);
-    const creatable=(!cursor||missing)&&outputs.size?[...outputs].filter(output=>{
-      if(!inScope(output,scope)||(p&&!output.startsWith(p+'/'))) return false;
-      try { fs.lstatSync(safePath(dir,output)); return false; }
-      catch(error) { return error.code==='ENOENT'; }
-    }).sort():undefined;
-    if(missing) {
-      if(!creatable?.length) throw new Error('file not found');
-      if(cursor) throw new Error('cursor not found: list again from the start');
-      return {files:[],truncated:false,creatable};
-    }
-    const listed=guardedFiles(dir,p,limit,scope,cursor);
+    const rootFd=openAnchoredDirectory(dir);
+    let listed,creatable;
+    try {
+      const exists=name=>{
+        try {const fd=openAnchoredEntry(rootFd,name.split('/'));fs.closeSync(fd);return true;}
+        catch(error){if(error.code==='ENOENT')return false;throw error;}
+      };
+      const missing=p&&!exists(p), outputs=outputsOf(a.assignment);
+      creatable=(!cursor||missing)&&outputs.size?[...outputs].filter(output=>{
+        if(!inScope(output,scope)||(p&&!output.startsWith(p+'/')))return false;
+        try {return !exists(relative(output));} catch {return false;}
+      }).sort():undefined;
+      if(missing){
+        if(!creatable?.length)throw new Error('file not found');
+        if(cursor)throw new Error('cursor not found: list again from the start');
+        return {files:[],truncated:false,creatable};
+      }
+      listed=guardedFiles(dir,p,limit,scope,cursor,rootFd);
+    } finally {fs.closeSync(rootFd);}
     const reply=listed.truncated?{files:listed.files,truncated:true,next_cursor:listed.files.at(-1)}:{files:listed.files,truncated:false};
     if(creatable) reply.creatable=creatable;
     return reply;
   }
-  read(requestId,claimId,subject,p,start=1,max=200,worker='dot') { const {dir,a}=this.ensure(requestId,claimId,subject,false,worker);relative(p);requireScope(p,scopeOf(a.assignment,trackedAtHead(dir)));const file=safePath(dir,p,true);requireScope(realRelative(dir,file,p),scopeOf(a.assignment,trackedAtHead(dir)));const st=fs.statSync(file);if(!st.isFile()||st.size>1024*1024) throw new Error('file not readable');const whole=fs.readFileSync(file,'utf8');
+  read(requestId,claimId,subject,p,start=1,max=200,worker='dot') {
+    const {dir,a}=this.ensure(requestId,claimId,subject,false,worker);
+    relative(p);requireScope(p,scopeOf(a.assignment,trackedAtHead(dir)));
+    const rootFd=openAnchoredDirectory(dir);let whole;
+    try {
+      const fd=openAnchoredEntry(rootFd,p.split('/'));
+      try {
+        const st=fs.fstatSync(fd);
+        if(!st.isFile()||st.size>1024*1024)throw new Error('file not readable');
+        whole=readExactAt(fd,st.size).toString('utf8');
+      } finally {fs.closeSync(fd);}
+    } finally {fs.closeSync(rootFd);}
     // Names no longer gate code files (submission-policy codeFile), so content does: every secret value is replaced before the line window and the 32 KiB cut, so no fragment of one reaches the worker. `redacted` tells the worker a value was masked.
     const {text:clean,redacted}=redactSecrets(whole);
     const lines=clean.split('\n'),window=lines.slice(start-1,start-1+max);
@@ -2930,7 +2976,7 @@ export class Workspace {
     const publishMutation=(duplicate,verifiedBytes)=>{
       if(!onMutation) return;
       const native=this.store.db.prepare('SELECT * FROM artifacts WHERE id=?').get(row.id);
-      const actual=verifiedBytes??fs.readFileSync(native.path);
+      const actual=verifiedBytes;
       if(actual.length!==native.size) throw new Error('artifact integrity failure');
       const result=onMutation({row:native,duplicate,offset,chunkSize:bytes.length,chunkSha256:sha(actual.subarray(offset,offset+bytes.length)),size:actual.length,sha256:sha(actual),reference:native.id});
       if(result&&typeof result.then==='function') throw new Error('async native upload callback forbidden');
@@ -2940,7 +2986,7 @@ export class Workspace {
       if(!final||typeof expected!=='string'||expected.toLowerCase()!==row.sha256||offset+bytes.length!==row.size)
         throw new Error('artifact sealed');
       // A matching tail is not proof that the complete sealed artifact survived.
-      const actual=inspectWorkspaceUpload(row);
+      const actual=readSealedArtifact(artifacts,row,8*1024*1024);
       if(!actual.subarray(offset).equals(bytes)) throw new Error('artifact sealed');
       publishMutation(true,actual);
       return {artifact_id:id,offset:row.size,sealed:true,sha256:row.sha256};
@@ -2972,51 +3018,85 @@ export class Workspace {
       // once bound, requeue/restart cannot move the existing owner charge.
       if(!owner) this.store.db.prepare('INSERT INTO workspace_upload_stage_owners(artifact_id,principal) VALUES(?,?)').run(row.id,subject);
     }
-    if(!fs.existsSync(row.path)) {
-      if(row.size!==0) throw new Error('upload file missing');
-      const {id:allocatedId,path:allocatedPath}=row;
-      let allocatedFd;
-      // Pin the inode until the transaction decides: a replacement file
-      // cannot inherit this allocation's rollback cleanup.
+    if(row.path!==path.join(artifacts,row.id)||!/^art_[A-Za-z0-9_-]{8,128}$/.test(row.id))throw new Error('artifact integrity failure');
+    const bound=this.store.db.prepare('SELECT file_identity,prefix_sha256 FROM workspace_upload_stage_files WHERE artifact_id=?').get(row.id);
+    const workspaceFd=openAnchoredDirectory(root);
+    let rootFd;
+    try {rootFd=openAnchoredChild(workspaceFd,'artifacts',{directory:true});}
+    catch(error) {fs.closeSync(workspaceFd);throw error;}
+    const closeRoot=()=>{try{fs.closeSync(rootFd);}finally{fs.closeSync(workspaceFd);}};
+    let fd,created=false,size;
+    try {
+      const {O_RDWR,O_CREAT,O_EXCL}=fs.constants;
+      if(bound)fd=openAnchoredChild(rootFd,row.id,{access:O_RDWR});
+      else {
+        if(row.size!==0)throw new Error('upload generation is unavailable; restart with a new artifact ID');
+        // A legacy or unindexed existing name cannot supply generation proof.
+        try {fd=openAnchoredChild(rootFd,row.id,{access:O_RDWR|O_CREAT|O_EXCL});}
+        catch(error){if(error.code==='EEXIST')throw new Error('upload generation is unavailable; restart with a new artifact ID');throw error;}
+        created=true;
+      }
       this.store.onArtifactTransactionEnd(state=>{
-        if(allocatedFd===undefined) return;
         try {
-          if(state!=='rolling_back') return;
-          const allocated=regularArtifactIdentity(fs.fstatSync(allocatedFd,{bigint:true}));
-          if(workspaceArtifactIdentity(allocatedId,allocatedPath)!==allocated) return;
-          fs.unlinkSync(allocatedPath);
-          syncArtifactDirectories();
-        } finally {fs.closeSync(allocatedFd);}
+          if(created&&state==='rolling_back'&&sameFileAt(fd,rootFd,row.id)){
+            fs.unlinkSync(descriptorPath(rootFd,row.id));
+            fs.fsyncSync(rootFd);
+          }
+        } finally {try{fs.closeSync(fd);}finally{closeRoot();}}
       });
-      allocatedFd=fs.openSync(allocatedPath,'wx+',0o600);
-    }
-    const readAt=position=>{const previous=Buffer.alloc(bytes.length),fd=fs.openSync(row.path,'r');try{fs.readSync(fd,previous,0,bytes.length,position);}finally{fs.closeSync(fd);}return previous;};
-    const actual=fs.statSync(row.path).size;
-    if(actual<row.size) throw new Error('upload file truncated');
+    } catch(error) {try{if(fd!==undefined)fs.closeSync(fd);}finally{closeRoot();}throw error;}
+    const before=fs.fstatSync(fd,{bigint:true}), identity=fileIdentity(before);
+    if(!sameFileAt(fd,rootFd,row.id)||(bound&&bound.file_identity!==identity))throw new Error('artifact generation changed');
+    const limit=8*1024*1024,actual=Number(before.size);
+    if(actual>limit)throw new Error('artifact too large');
+    if(actual<row.size)throw new Error('upload file truncated');
+    if(bound&&sha(readExactAt(fd,row.size))!==bound.prefix_sha256)throw new Error('artifact generation changed');
+    const append=(start,skip=0)=>{
+      for(let n=skip;n<bytes.length;) {
+        const wrote=fs.writeSync(fd,bytes,n,bytes.length-n,start+n);
+        if(!wrote)throw new Error('failed to write upload');
+        n+=wrote;
+      }
+      fs.fsyncSync(fd);
+    };
     if(actual>row.size) {
       const partial=actual-row.size;
-      if(row.size+bytes.length>8*1024*1024) throw new Error('artifact too large');
-      if(offset!==row.size||partial>bytes.length||!readAt(offset).subarray(0,partial).equals(bytes.subarray(0,partial))) throw new Error('interrupted upload differs; operator repair required');
-      if(partial<bytes.length) {const fd=fs.openSync(row.path,'a');try{let written=partial;while(written<bytes.length)written+=fs.writeSync(fd,bytes,written,bytes.length-written);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
+      if(row.size+bytes.length>limit)throw new Error('artifact too large');
+      if(offset!==row.size||partial>bytes.length||!readExactAt(fd,partial,offset).equals(bytes.subarray(0,partial)))
+        throw new Error('interrupted upload differs; operator repair required');
+      if(partial<bytes.length)append(offset,partial);
       this.store.db.prepare('UPDATE artifacts SET size=? WHERE id=?').run(row.size+bytes.length,row.id);
     } else if(offset<row.size) {
-      if(offset+bytes.length>row.size||!readAt(offset).equals(bytes)) throw new Error('conflicting chunk retry');
+      if(offset+bytes.length>row.size||!readExactAt(fd,bytes.length,offset).equals(bytes))throw new Error('conflicting chunk retry');
     } else if(offset===row.size) {
-      if(row.size+bytes.length>8*1024*1024) throw new Error('artifact too large');
-      const fd=fs.openSync(row.path,'a');try{let written=0;while(written<bytes.length)written+=fs.writeSync(fd,bytes,written,bytes.length-written);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+      if(row.size+bytes.length>limit)throw new Error('artifact too large');
+      append(offset);
       this.store.db.prepare('UPDATE artifacts SET size=? WHERE id=?').run(row.size+bytes.length,row.id);
     } else throw new Error('wrong upload offset');
-    const size=fs.statSync(row.path).size;
-    let verifiedBytes;
+    const after=fs.fstatSync(fd,{bigint:true});
+    size=Number(after.size);
+    const storedSize=this.store.db.prepare('SELECT size FROM artifacts WHERE id=?').get(row.id).size;
+    if(size!==storedSize||size>limit||!sameFileAt(fd,rootFd,row.id))throw new Error('artifact generation changed');
+    const verifiedBytes=readExactAt(fd,size);
+    const verified=fs.fstatSync(fd,{bigint:true});
+    if(after.size!==verified.size||after.mtimeNs!==verified.mtimeNs||after.ctimeNs!==verified.ctimeNs||!sameFileAt(fd,rootFd,row.id)||
+        bound&&sha(verifiedBytes.subarray(0,row.size))!==bound.prefix_sha256)
+      throw new Error('artifact generation changed');
+    const digest=sha(verifiedBytes);
     if(final) {
-      if(typeof expected!=='string'||!expected) throw new Error('final chunk needs sha256: the 64 hex digits of the whole file');
+      if(typeof expected!=='string'||!expected)throw new Error('final chunk needs sha256: the 64 hex digits of the whole file');
       expected=expected.toLowerCase();
-      verifiedBytes=inspectWorkspaceUpload({...row,size,sha256:expected},{sync:true});
+      if(digest!==expected)throw new Error('artifact digest mismatch');
+      fs.fsyncSync(fd);fs.fsyncSync(rootFd);fs.fsyncSync(workspaceFd);
+      const synced=fs.fstatSync(fd,{bigint:true});
+      if(synced.size!==verified.size||synced.mtimeNs!==verified.mtimeNs||synced.ctimeNs!==verified.ctimeNs||
+        !sameFileAt(fd,rootFd,row.id))throw new Error('artifact generation changed');
       this.store.db.prepare('UPDATE artifacts SET sha256=?,sealed=1 WHERE id=?').run(expected,row.id);
       this.store.db.prepare('DELETE FROM workspace_upload_stage_owners WHERE artifact_id=?').run(row.id);
-      // The listed artifact id (the one the requester reads with), not the worker's upload alias.
+      this.store.db.prepare('DELETE FROM workspace_upload_stage_files WHERE artifact_id=?').run(row.id);
       artifactReadyEvent(this.store.db,requestId,liveClaim,{artifact_id:row.id,sha256:expected,size,revision:this.store.protocolRevision(requestId)},this.store.stamp());
-    }
+    } else this.store.db.prepare(`INSERT INTO workspace_upload_stage_files(artifact_id,file_identity,prefix_sha256) VALUES(?,?,?)
+      ON CONFLICT(artifact_id) DO UPDATE SET prefix_sha256=excluded.prefix_sha256`).run(row.id,identity,digest);
     publishMutation(!!previous&&previous.size===size&&!!previous.sealed===final,verifiedBytes);
     if(connectionId!==undefined) {
       // Start only after accepted bytes (or the first nonempty seal), not a repeated or invalid upload.
@@ -3025,5 +3105,5 @@ export class Workspace {
     }
     return {artifact_id:id,offset:size,sealed:final,sha256:final?expected:null};
   }
-  artifact(id,requestId) { this.store.assertProtocolAvailable(requestId);const row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND sealed=1').get(id,requestId);if(!row) throw new Error('artifact not found');const bytes=fs.readFileSync(row.path);if(bytes.length!==row.size||sha(bytes)!==row.sha256) throw new Error('artifact integrity failure');return {row,bytes}; }
+  artifact(id,requestId) { this.store.assertProtocolAvailable(requestId);const row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND sealed=1').get(id,requestId);if(!row) throw new Error('artifact not found');const bytes=readSealedArtifact(artifacts,row,row.kind==='patch'?SEALED_PATCH_MAX_BYTES:8*1024*1024);return {row,bytes}; }
 }

@@ -171,6 +171,7 @@
   "DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL=1 node scripts/workspace-e2e.mjs",
   "node scripts/workspace-scope-test.mjs",
   "node scripts/workspace-list-cursor-test.mjs",
+  "node --test scripts/confined-workspace.test.mjs",
   "node scripts/read-file-window-test.mjs",
   "node scripts/workspace-untracked-symlink-test.mjs",
   "node scripts/check-discovery-symlink-test.mjs",

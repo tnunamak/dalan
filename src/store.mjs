@@ -787,6 +787,10 @@ export class Store {
           artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,
           principal TEXT NOT NULL
         ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS workspace_upload_stage_files (
+          artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,
+          file_identity TEXT NOT NULL, prefix_sha256 TEXT NOT NULL
+        ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS artifacts_upload_stage_request ON artifacts(request_id)
           WHERE kind='upload' AND sealed=0;`);
       this.deadlines=new DispatchDeadlines(this.db,{observeSettlements:options.observeDispatchDeadlineSettlements===true});

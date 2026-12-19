@@ -861,10 +861,21 @@ function uploadStorage(t) {
   t.mock.method(fs,'writeFileSync',(name,data,opts)=>{
     assert.equal(opts.flag,'wx');allocate(name,data);
   });
-  t.mock.method(fs,'openSync',(name,mode)=>{
-    if(name===folder||name===root) assert.notEqual(typeof mode,'string');
-    else if(mode==='wx+') allocate(name,Buffer.alloc(0));
-    else {
+  // Resolve only already-held descriptor names in this synthetic FS.
+  function throughFd(name) {
+    const match=typeof name==='string'?/^\/proc\/self\/fd\/(\d+)(?:\/(.*))?$/.exec(name):null;
+    if(!match)return name;
+    const opened=fds.get(Number(match[1]));
+    assert.ok(opened,'directory descriptor is still held');
+    return match[2]?join(opened.name,match[2]):opened.name;
+  }
+  t.mock.method(fs,'openSync',(input,mode)=>{
+    const name=throughFd(input);
+    if(name==='/'||name===folder||name===root)assert.notEqual(typeof mode,'string');
+    else if(mode==='wx+'||typeof mode==='number'&&(mode&fs.constants.O_EXCL)) {
+      if(contents!==undefined)throw Object.assign(new Error('fixture path already exists'),{code:'EEXIST'});
+      allocate(name,Buffer.alloc(0));mode='r+';
+    } else {
       inside(name);assert.equal(name,filePath);
       if(typeof mode==='number') {
         assert.ok(mode&fs.constants.O_NOFOLLOW);assert.ok(mode&fs.constants.O_NONBLOCK);
@@ -872,7 +883,7 @@ function uploadStorage(t) {
       }
       assert.ok(['r','r+','a'].includes(mode));
     }
-    const fd=nextFd++;fds.set(fd,{name,mode,generation});return fd;
+    const fd=nextFd++;fds.set(fd,{name,mode,generation,dirty:false});return fd;
   });
   const readable=fd=>{
     const opened=fds.get(fd);assert.equal(opened?.name,filePath);return opened;
@@ -885,32 +896,34 @@ function uploadStorage(t) {
     else {assert.equal(requireDescriptor,false,'final seal must not reopen its verified payload by pathname');inside(subject);assert.equal(subject,filePath);}
     return Buffer.from(contents);
   });
-  t.mock.method(fs,'writeSync',(fd,data,offset,length)=>{
-    assert.equal(readable(fd).mode,'a');
+  t.mock.method(fs,'writeSync',(fd,data,offset,length,position)=>{
+    const opened=readable(fd);assert.ok(['a','r+'].includes(opened.mode));opened.dirty=true;
+    assert.ok(position===undefined||position===contents.length);
     contents=Buffer.concat([contents,data.subarray(offset,offset+length)]);
     return length;
   });
   t.mock.method(fs,'fsyncSync',fd=>{
-    const {name,mode}=fds.get(fd);
-    if(name===folder){
+    const opened=fds.get(fd);
+    if(opened.name===folder){
       step('artifact directory');durableDirectory=true;
       if(replaceOnDirSync){replaceOnDirSync=false;generation=++serial;}
     }
-    else if(name===root){step('workspace directory');durableRoot=true;}
+    else if(opened.name===root){step('workspace directory');durableRoot=true;}
     else {
-      readable(fd);step(mode==='a'?'append bytes':'sealed bytes');
+      readable(fd);step(opened.dirty?'append bytes':'sealed bytes');opened.dirty=false;
       durableBytes=Buffer.from(contents);
     }
   });
   t.mock.method(fs,'statSync',name=>{inside(name);return {size:contents.length};});
   const fileIdentity=inode=>({dev:7n,ino:BigInt(inode),size:BigInt(contents.length),mtimeNs:1n,ctimeNs:2n,isFile:()=>true});
-  t.mock.method(fs,'lstatSync',name=>{
+  t.mock.method(fs,'lstatSync',input=>{
+    const name=throughFd(input);
     if(name===root||name===folder) return {isDirectory:()=>true};
     inside(name);return contents===undefined?undefined:fileIdentity(generation);
   });
   t.mock.method(fs,'fstatSync',fd=>fileIdentity(readable(fd).generation));
-  t.mock.method(fs,'unlinkSync',name=>{
-    assert.equal(name,filePath);assert.ok(contents);assert.equal(store.db.isTransaction,true);
+  t.mock.method(fs,'unlinkSync',input=>{
+    assert.equal(throughFd(input),filePath);assert.ok(contents);assert.equal(store.db.isTransaction,true);
     removed.push(generation);contents=undefined;
   });
   t.mock.method(fs,'closeSync',fd=>{assert.equal(fds.delete(fd),true);});
@@ -1200,9 +1213,8 @@ test('SealGcPowerCut: a prior stage and a conflicting file generation are not er
   }),/synthetic changed identity/);
   assert.equal(f.row(),undefined);assert.equal(f.body(),'kept');
   assert.deepEqual(f.removed,[]);assert.equal(f.openCount(),0);
-  assert.equal(f.upload(0,'kept',false).offset,4);
-  assert.throws(()=>f.upload(0,'kept',true,textHash('different')),/artifact digest mismatch/);
-  assert.equal(f.row().size,4);assert.equal(f.body(),'kept');
+  assert.throws(()=>f.upload(0,'kept',false),/upload generation is unavailable/);
+  assert.equal(f.row(),undefined);assert.equal(f.body(),'kept');
   assert.deepEqual(f.removed,[]);
 });
 
