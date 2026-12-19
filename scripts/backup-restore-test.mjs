@@ -865,3 +865,44 @@ test('restore digest covers durable batch admission while ignoring pickup observ
     assert.notEqual(first.fact_tables.bridge_state,settled.fact_tables.bridge_state);
   } finally { db.close(); }
 });
+
+test('staged release diagnostic separates writer from maker and never prints raw fields',async()=>{
+  const api=await import('../src/db-backup.mjs');
+  const stageWriter={schema_release:null,schema_release_unreadable:true};
+  const legacy=api.restoreReleaseFields({created_by_release:'0.9.92',schema_release:null},stageWriter);
+  assert.deepEqual(legacy,{created_by_release:'0.9.92',schema_release:null,schema_release_unreadable:true,
+    schema_release_unreadable_source:'staged_database'});
+  assert.match(api.restoreWriterAdvice(91,legacy),/staged database.*unreadable/);
+  const exact=api.restoreReleaseFields({created_by_release:'0.9.92',schema_release:'0.9.81'},stageWriter);
+  assert.equal(api.restoreWriterAdvice(91,exact),'Dalan 0.9.81, the release that wrote schema 91');
+  const malformed=api.restoreReleaseFields({created_by_release:'invalid maker',schema_release:'invalid writer'},stageWriter);
+  assert.equal(malformed.created_by_release_unreadable,true);
+  assert.doesNotMatch(api.restoreWriterAdvice(91,malformed),/invalid|0\.9\.92/);
+  assert.match(api.restoreWriterAdvice(91,malformed),/copy header.*unreadable/);
+  const unknown=api.restoreReleaseFields({created_by_release:'0.9.92'},{schema_release:'0.9.81'});
+  assert.match(api.restoreWriterAdvice(91,unknown),/not recorded/);
+  assert.equal(api.restoreReleaseFields(null,{schema_release:'0.9.81'}).schema_release,'0.9.81');
+});
+
+test('staged release diagnostic consumes only the bound header after integrity, before compatibility refusal',async()=>{
+  const api=await import('../src/db-backup.mjs');
+  const source=fs.readFileSync(new URL('../src/db-backup.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('    const found = inspectDatabase(stage.staged');
+  const end=source.indexOf('    if (header && header.history_digest',start);
+  const data=({integrity='ok'}={})=>({
+    stage:{staged:'synthetic-stage',header:{created_by_release:'0.9.92',schema_release:'0.9.81'}},
+    inspectDatabase:(file,options)=>{
+      assert.equal(file,'synthetic-stage');
+      assert.equal(options.integrity,true);
+      return {schema:91,has_jobs_table:true,integrity};
+    },
+    fail:(code,message)=>Object.assign(new Error(message),{code}),file:'synthetic-source',supported:90,
+    historyState:()=>assert.fail('too-new and integrity refusal must stop before reading history'),
+    readSealedHeader:()=>assert.fail('the original source header must not be read again'),
+    archiveRefusal:()=>assert.fail('this fixture has no archive marker'),
+    restoreReleaseFields:api.restoreReleaseFields,restoreWriterAdvice:api.restoreWriterAdvice,
+  });
+  const check=values=>new Function(...Object.keys(values),source.slice(start,end))(...Object.values(values));
+  assert.throws(()=>check(data()),error=>error.code==='restore_too_new'&&/Install Dalan 0\.9\.81/.test(error.message)&&!/0\.9\.92/.test(error.message));
+  assert.throws(()=>check(data({integrity:'not ok'})),error=>error.code==='restore_corrupt'&&!/Install/.test(error.message));
+});
