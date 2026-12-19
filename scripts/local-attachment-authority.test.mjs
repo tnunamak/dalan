@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { Store } from '../src/store.mjs';
 import { localAttachmentAuthority, migrateLocalAttachments } from '../src/local-attachment-authority.mjs';
 import { spawnSync } from 'node:child_process';
 import { captureLocalAttachment } from '../src/local-attachment-capture.mjs';
@@ -221,4 +222,60 @@ test('invalid capture, missing consent, revoked or expired snapshot never releas
   assert.throws(()=>f.read(),{code:'attachment_revoked'});
   assert.throws(()=>f.verify(r.binding_sha256),{code:'attachment_revoked'});
   f.unchanged();
+});
+
+test('RevocationCannotReviveFinishOrRecipient',t=>{
+  const queueDir=fs.mkdtempSync(path.join(os.tmpdir(),'revoked-finish-queue-'));
+  const file=path.join(queueDir,'bridge.db');
+  const open=()=>new Store(file,{allowDefaultHomeMigration:true});
+  let queue=open();
+  t.after(()=>{queue.db.close();fs.rmSync(queueDir,{recursive:true,force:true});});
+  const owner='inert-fixture-owner', rel='rel_exact';
+  queue.db.prepare(`INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at)
+    VALUES(?,'requester','fixture-side','outbound_only','unknown','none',?)`).run(rel,queue.stamp());
+  for(const work of ['retained','unsubmitted']){
+    queue.submit({schema_version:1,request_id:work,brief:'Return one inert label.',inputs:[],
+      expected_output:'text',execution_scope:'read-only'},{mode:'none'},null,owner);
+    queue.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id=?').run(rel,work);
+  }
+  const done=queue.claim('retained','fixture runner');
+  queue.finish('retained',done.claim_id,'completed','kept','original label');
+  const report=queue.get('retained').report;
+  const pending=queue.claim('unsubmitted','fixture runner');
+  assert.equal(queue.endRelationship(rel).fenced,1);
+  queue.db.close();
+  queue=open();
+  assert.throws(()=>queue.finish('unsubmitted',pending.claim_id,'completed','late','not a new report'),
+    /assignment_cancelled.*requester_authority_revoked/);
+  assert.equal(queue.get('unsubmitted').report,null);
+  queue.owner('retained',owner);
+  assert.deepEqual(queue.get('retained').report,report);
+
+  // The separate registered local-attachment recipient route is not the owner receipt.
+  const f=fixture(t);
+  f.seal('retained'); f.seal('unsubmitted');
+  const original=f.finish('retained');
+  assert.equal(original.authoritative,true);
+  const accepted=f.accept('retained');
+  const exact=f.context('unsubmitted');
+  assert.deepEqual(f.tx(()=>f.store.read(exact)).bytes,fixtureBytes);
+  f.time(20);
+  f.revoke('unsubmitted');
+  f.revoke('retained');
+  f.restart();
+
+  const read=()=>f.tx(()=>f.store.read(exact));
+  assert.throws(read,{code:'attachment_revoked'},'the same previously authorized recipient is now denied');
+  assert.throws(()=>f.store.admit({work:exact.work,recipient}),{code:'attachment_revoked'});
+  const late=f.finish(exact.work);
+  assert.equal(late.authoritative,false,'late evidence is not an authoritative finish');
+  assert.deepEqual(f.finish(exact.work),late,'the exact late retry stays historical');
+  assert.throws(()=>f.accept(exact.work),{code:'attachment_revoked'});
+  assert.equal(f.db().prepare('SELECT finished FROM local_attachment_bindings WHERE work=?').get(exact.work).finished,null);
+
+  const retained=f.db().prepare('SELECT finished FROM local_attachment_bindings WHERE work=?').get('retained');
+  assert.deepEqual(JSON.parse(retained.finished),original);
+  assert.deepEqual(f.accept('retained'),accepted,'owner can recover the prior exact receipt without granting a new acceptance');
+  assert.throws(()=>f.store.reopen({work:'retained',capability:exact.recipient,includeBytes:true}),{code:'attachment_owner_required'});
+  assert.equal(f.store.reopen({work:'retained',capability:cap}).worker_access,false);
 });
