@@ -49,13 +49,13 @@ await row('M-004: a worker summary with line breaks and an instruction arrives a
   assert.deepEqual(sends,[message]);
 });
 
-await row('M-077: a typed failure before dispatch is retried as pending, then ends uncertain at the bound',async()=>{
+await row('M-077: a typed failure before dispatch is retried as pending, then ends suppressed after exact rejection at the bound',async()=>{
   const before=new transport.T3PreDispatchError('T3 auth session issue failed');
   assert.equal(before.code,'T3_PRE_DISPATCH');
   let {result}=await send({callT3:async()=>{ throw before; }});
   assert.deepEqual(result,{state:'pending',reason:'T3 failed before dispatch (attempt 1/8), will retry',sendStarted:true});
   ({result}=await send({callT3:async()=>{ throw before; },attempts:7}));
-  assert.deepEqual(result,{state:'uncertain',reason:'T3 failed before dispatch for 8 attempts',sendStarted:true});
+  assert.deepEqual(result,{state:'suppressed',reason:'T3 failed before dispatch for 8 attempts',sendStarted:true});
   ({result}=await send({callT3:async()=>{ throw new Error('T3 closed before dispatch response'); }}));
   assert.deepEqual(result,{state:'uncertain',reason:'T3 send unconfirmed',sendStarted:true},'an untyped failure may follow dispatch');
   // A child-reported code alone is not evidence for the stable-ID delivery path.

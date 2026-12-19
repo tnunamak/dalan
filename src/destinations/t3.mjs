@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
 import { readEnv } from '../env.mjs';
 import * as t3 from '../t3.mjs';
+import { t3CleanupOutcome } from '../t3-transport.mjs';
 import { loadMainThreadIds } from '../limits.mjs';
 import {proveW2WakeArchive} from '../w2-artifact-retention.mjs';
 
@@ -211,33 +212,43 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                 // Only results and worker questions use the transport with stable command/message IDs.
                 const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id}:undefined;
                 try {
-                    await callT3(t3.sendArgs(final.thread_id),finalMessage,resultDelivery?{resultDelivery}:undefined);
+                    let cleanupUnconfirmed=false;
+                    try { await callT3(t3.sendArgs(final.thread_id),finalMessage,resultDelivery?{resultDelivery}:undefined); }
+                    catch(error) {
+                      if(!resultDelivery||t3CleanupOutcome(error)!=='accepted')throw error;
+                      cleanupUnconfirmed=true;
+                      log({kind:'t3_credential_revocation_unconfirmed',event_id:item.id,dispatch_outcome:'accepted'});
+                    }
                     // The acknowledgment is durable first: T3 has the turn, so a W2 write that fails now is repaired on replay, never resent.
                     if(ack) ackLedger.record(ack,undefined,claimed?.effectKey??null);
                     const settled=settle('accepted');
                     if(settled.ok) state='delivered';
                     else if(ack) { state='pending'; reason='T3 accepted; W2 receipt repair pending'; }
                     else { state='uncertain'; reason='T3 send unconfirmed'; }
+                    if(cleanupUnconfirmed) reason=state==='delivered'
+                      ?'T3 accepted; credential revocation unconfirmed':reason+'; credential revocation unconfirmed';
                 }
                 catch(error) {
-                  const attempt=started.attempts+1;
-                  // A typed refusal before dispatch sent nothing: the ledger records it as rejected before accept, and a retry
-                  // is allowed only while both this destination's bound and the ledger's (attempts, backoff, window) allow it.
-                  const preAccept=resultDelivery&&t3.preAcceptAuthRejection(error);
-                  const preDispatch=resultDelivery&&!preAccept&&t3.preDispatchFailure(error);
-                  if(preAccept||preDispatch) {
-                    const again=settle('rejected',{retry:attempt<authRetryMax()});
-                    // The next try waits for the ledger's backoff, so an early try does not spend one of this destination's attempts.
-                    retryInMs=again.retryInMs;
-                    if(attempt<authRetryMax()&&!again.ok) { state='suppressed'; reason=again.reason; }
-                    else if(preAccept) {
-                      if(attempt<authRetryMax()) { state='pending'; reason=`pre-accept auth rejection (attempt ${attempt}/${authRetryMax()}), will retry`; }
-                      else { state='uncertain'; reason=`pre-accept auth rejection persisted for ${attempt} attempts`; }
+                  const cleanup=resultDelivery?t3CleanupOutcome(error):null;
+                  if(cleanup) {
+                    log({kind:'t3_credential_revocation_unconfirmed',event_id:item.id,dispatch_outcome:cleanup});
+                    settle('unknown');
+                    state='uncertain';
+                    reason=cleanup==='not_dispatched'?'T3 did not dispatch; credential revocation unconfirmed':
+                      'T3 send and credential revocation unconfirmed';
+                  } else if(resultDelivery&&t3.preDispatchFailure(error)) {
+                    const attempt=started.attempts+1, max=authRetryMax(), retry=attempt<max;
+                    const auth=t3.preAcceptAuthRejection(error);
+                    const again=settle('rejected',{retry});
+                    // Transport proved no dispatch, but the exact durable rejection also
+                    // has to land before this notification can report a terminal refusal.
+                    if(!again.ok) { state='uncertain'; reason='T3 pre-dispatch rejection not durably confirmed'; }
+                    else if(retry) {
+                      state='pending'; retryInMs=again.retryInMs;
+                      reason=`${auth?'pre-accept auth rejection':'T3 failed before dispatch'} (attempt ${attempt}/${max}), will retry`;
                     } else {
-                      // A typed failure before dispatch sent nothing, and the delivery ids are stable, so a retry is safe. After the
-                      // bound it ends uncertain, as any unconfirmed send does.
-                      if(attempt<authRetryMax()) { state='pending'; reason=`T3 failed before dispatch (attempt ${attempt}/${authRetryMax()}), will retry`; }
-                      else { state='uncertain'; reason=`T3 failed before dispatch for ${attempt} attempts`; }
+                      state='suppressed';
+                      reason=auth?`pre-accept auth rejection persisted for ${attempt} attempts`:`T3 failed before dispatch for ${attempt} attempts`;
                     }
                   } else { settle('unknown'); state='uncertain'; reason='T3 send unconfirmed'; }
                 }

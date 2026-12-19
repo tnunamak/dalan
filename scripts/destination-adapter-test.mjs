@@ -12,6 +12,7 @@ import { createDestinations, destinationName, registerDestination, validT3Thread
 import { parseDelivery } from '../src/delivery.mjs';
 import { Store } from '../src/store.mjs';
 import { sendArgs, marker, inspectThread, deliverT3, reconcileMarker, readArgs, createArgs, threadSendArgs, waitArgs, classifyThread, generationDrift } from '../src/t3.mjs';
+import * as transport from '../src/t3-transport.mjs';
 import { T3PreDispatchAuthError, T3PreDispatchError, resultDeliveryIds } from '../src/t3-transport.mjs';
 import { r4ThreadStates, r4Inspect } from './fixtures/t3-r4-thread-states.mjs';
 // The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
@@ -114,7 +115,7 @@ const items={
 const watchRow=(over={})=>baseRow({status:'claimed',watch:{state:'fired',notification_id:'evt_watch'},...over});
 
 // One scenario: rows[i] is what store.get returns on its i-th call (last repeats); inspect/quiet likewise per call.
-async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:{})],inspect=[{state:'active'},{state:'active'}],quiet=[null,null],paused=false,pauseOnSecondInspect=false,attemptCurrent=true,send=async()=>({}),attempts=0,dryRun=false,maxRetry=8,crash=false,ackLedger=null}) {
+async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:{})],inspect=[{state:'active'},{state:'active'}],quiet=[null,null],paused=false,pauseOnSecondInspect=false,attemptCurrent=true,send=async()=>({}),attempts=0,dryRun=false,maxRetry=8,crash=false,ackLedger=null,settleReply={ok:true}}) {
   const seen={settled:[],claims:0,gets:0,order:[],inspects:[],quietCalls:0,quieted:[],held:[],notified:[],sends:[],sendOptions:[],logs:[],exits:[]};
   const pick=(list,i)=>list[Math.min(i,list.length-1)];
   const store={
@@ -126,7 +127,7 @@ async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:
   };
   const destination=createT3Destination({ w2Wake:{
     claimThread:(...args)=>{seen.claims++;return openT3Gate.claimThread(...args);},
-    settleThread:(_key,outcome,options)=>{seen.settled.push({outcome,options});return {ok:true};},
+    settleThread:(_key,outcome,options)=>{seen.settled.push({outcome,options});return settleReply;},
   }, store,ackLedger,
     inspectThread:async(t,e)=>{ const step=pick(inspect,seen.inspects.length); seen.inspects.push([t,e]); seen.order.push('inspect'); if(pauseOnSecondInspect&&seen.inspects.length===2) seen.pauseRaised=true; if(step instanceof Error) throw step; return step; },
     callT3:async(argv,input,options)=>{ seen.sends.push([argv,input]); seen.sendOptions.push(options); seen.order.push('send'); return send(argv,input); },
@@ -523,14 +524,41 @@ await row('trusted pre-dispatch retries retain the exact attempt identity and ex
   assert.equal(ack.seen.claims,0);
   expectNoSend(ack.seen);
 });
+await row('cleanup failure remains separate from exact message acceptance or non-dispatch',async()=>{
+  assert.equal(typeof transport.withT3SessionCleanup,'function');
+  const revoke=async()=>{throw new Error('fixture revocation failed');};
+  const revokeFailure=action=>transport.withT3SessionCleanup(action,revoke);
+  const accepted=await run({send:()=>revokeFailure(async()=>({accepted:true}))});
+  assert.deepEqual(accepted.result,{state:'delivered',reason:'T3 accepted; credential revocation unconfirmed',sendStarted:true});
+  assert.deepEqual(accepted.seen.settled,[{outcome:'accepted',options:undefined}]);
+  const refused=await run({send:()=>revokeFailure(authError),attempts:7});
+  assert.deepEqual(refused.result,{state:'uncertain',reason:'T3 did not dispatch; credential revocation unconfirmed',sendStarted:true});
+  assert.deepEqual(refused.seen.settled,[{outcome:'unknown',options:undefined}]);
+  const ambiguous=await run({send:()=>revokeFailure(async()=>{throw new Error('fixture unknown');}),attempts:7});
+  assert.equal(ambiguous.result.reason,'T3 send and credential revocation unconfirmed');
+  assert.deepEqual(ambiguous.seen.settled,[{outcome:'unknown',options:undefined}]);
+  await assert.rejects(()=>transport.withT3SessionCleanup(authError,async()=>{}),T3PreDispatchAuthError);
+});
+await row('exhaustion is terminal only for authoritative no-dispatch with exact durable rejection',async()=>{
+  for(const send of [authError,()=>{throw new T3PreDispatchError('fixture before dispatch');}]) {
+    const proved=await run({send,attempts:7});
+    assert.equal(proved.result.state,'suppressed');
+    assert.deepEqual(proved.seen.settled,[{outcome:'rejected',options:{retry:false}}]);
+    const uncommitted=await run({send,attempts:7,settleReply:{ok:false,reason:'fixture effect changed'}});
+    assert.equal(uncommitted.result.state,'uncertain');
+  }
+  const untrusted=await run({send:()=>{throw Object.assign(new Error('fixture declined'),{code:'T3_PRE_DISPATCH_AUTH'});},attempts:7});
+  assert.equal(untrusted.result.state,'uncertain');
+  assert.deepEqual(untrusted.seen.settled,[{outcome:'unknown',options:undefined}]);
+});
 await row('pre-accept auth rejection below max → pending, will retry',async()=>{
   const {result}=await run({send:authError,attempts:0});
   assert.deepEqual(result,{state:'pending',reason:'pre-accept auth rejection (attempt 1/8), will retry',sendStarted:true});
   assert.equal((await run({send:authError,attempts:1,maxRetry:3})).result.reason,'pre-accept auth rejection (attempt 2/3), will retry');
 });
-await row('pre-accept auth rejection at max → uncertain, persisted',async()=>{
+await row('pre-accept auth rejection at max → suppressed after durable rejection',async()=>{
   const {result}=await run({send:authError,attempts:7});
-  assert.deepEqual(result,{state:'uncertain',reason:'pre-accept auth rejection persisted for 8 attempts',sendStarted:true});
+  assert.deepEqual(result,{state:'suppressed',reason:'pre-accept auth rejection persisted for 8 attempts',sendStarted:true});
   assert.equal((await run({send:authError,attempts:9})).result.reason,'pre-accept auth rejection persisted for 10 attempts');
 });
 await row('other send error → uncertain with a safe reason',async()=>{

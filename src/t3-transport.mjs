@@ -77,7 +77,9 @@ export async function issueSession(command, baseDir) {
 }
 
 export async function revokeSession(command, baseDir, sessionId) {
-  await execFileAsync(command, ['auth', 'session', 'revoke', sessionId, '--base-dir', baseDir], { timeout: 10000 }).catch(() => {});
+  await execFileAsync(command, ['auth', 'session', 'revoke', sessionId, '--base-dir', baseDir], { timeout: 10000 }).catch(() => {
+    throw Object.assign(new Error('T3 credential revocation unconfirmed'),{code:'T3_CREDENTIAL_REVOCATION_UNCONFIRMED'});
+  });
 }
 
 export async function authenticatedRequest(origin, token, pathname, method = 'GET') {
@@ -161,6 +163,30 @@ export async function dispatchWithSession(origin, token, threadId, message, ids,
   return rpcRequest(wsUrl, 'orchestration.dispatchCommand', command);
 }
 
+class T3CleanupUnconfirmed extends Error {
+  constructor(dispatchOutcome) {
+    super('T3 credential revocation unconfirmed');
+    this.code='T3_CREDENTIAL_REVOCATION_UNCONFIRMED';
+    this.dispatchOutcome=dispatchOutcome;
+  }
+}
+export const t3CleanupOutcome=error=>error instanceof T3CleanupUnconfirmed?error.dispatchOutcome:null;
+
+// Cleanup is an independent result. Preserve positive acceptance, or typed
+// non-dispatch, without letting failed revocation authorize another dispatch.
+export async function withT3SessionCleanup(dispatch, revoke) {
+  let value,failure,failed=false;
+  try { value=await dispatch(); }
+  catch(error) { failed=true; failure=error; }
+  try { await revoke(); }
+  catch {
+    throw new T3CleanupUnconfirmed(!failed?'accepted':
+      failure instanceof T3PreDispatchError&&!failure.cleanupUnconfirmed?'not_dispatched':'unknown');
+  }
+  if(failed)throw failure;
+  return value;
+}
+
 export async function dispatchT3Result(threadId, environmentId, jobId, effectId, message, options = {}) {
   const ids = resultDeliveryIds(jobId, effectId);
   const home = await t3Home();
@@ -168,10 +194,8 @@ export async function dispatchT3Result(threadId, environmentId, jobId, effectId,
   if (target.environmentId !== environmentId) throw new T3PreDispatchError('T3 environment binding changed');
   const command = await cliCommand(target.serverVersion);
   const session = await issueSession(command, target.baseDir);
-  try {
+  return withT3SessionCleanup(async()=>{
     options.onSession?.(session.sessionId);
-    return await dispatchWithSession(target.origin, session.token, threadId, message, ids, options);
-  } finally {
-    await revokeSession(command, target.baseDir, session.sessionId);
-  }
+    return dispatchWithSession(target.origin, session.token, threadId, message, ids, options);
+  },()=>revokeSession(command,target.baseDir,session.sessionId));
 }
