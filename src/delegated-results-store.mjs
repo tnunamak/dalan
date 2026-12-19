@@ -245,7 +245,28 @@ export function canAcceptBusyFinish(db,{requestId,claimId,checkRunId,diffSha}) {
 export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,disposition='failed') {
   if(!db.isTransaction||!['failed','unresolved'].includes(disposition))
     throw new Error('invalid verification settlement');
-  const receipt=JSON.stringify({state:'not_run',reason});
+  const details={state:'not_run',reason};
+  if(reason==='verification_timed_out') {
+    const hasFence=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_verification_attempt_runs'").get();
+    const attempt=hasFence?db.prepare(`SELECT a.attempt_id FROM delegated_verification_attempts a
+      JOIN delegated_result_obligations o ON o.operation_id=a.operation_id
+      WHERE a.request_id=? AND a.report_id=? AND o.request_id=a.request_id AND o.report_id=a.report_id
+        AND o.kind='verification' AND o.state='open'`).get(requestId,reportId):null;
+    if(attempt) {
+      const reserved=db.prepare(`SELECT run_id FROM delegated_verification_attempt_runs
+        WHERE attempt_id=? ORDER BY run_id`).all(attempt.attempt_id);
+      details.dispatch_state=reserved.length?'dispatch_unconfirmed':'not_dispatched';
+      // Reserved IDs are UUIDs; no input paths, definitions, plan or frozen
+      // authority survive. A malformed ID is omitted, but does not prove no dispatch.
+      const safeIds=reserved.map(row=>row.run_id)
+        .filter(id=>typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id));
+      if(safeIds.length) details.run_ids=safeIds;
+    } else {
+      // A schema-89 legacy/open obligation is not proof that no host work ran.
+      details.dispatch_state='dispatch_not_recorded';
+    }
+  }
+  const receipt=JSON.stringify(details);
   const changed=db.prepare(`UPDATE delegated_result_obligations SET state=?,receipt=?,updated_at=?
     WHERE request_id=? AND report_id=? AND kind='verification' AND state='open'`)
     .run(disposition,receipt,at,requestId,reportId).changes;

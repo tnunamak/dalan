@@ -132,8 +132,11 @@ function verificationFixture(t,suffix) {
   const tmp=fs.mkdtempSync(join(os.tmpdir(),'w5-attempt-'+suffix+'-'));
   const requestId='fixture-'+suffix+'-job', reportId='fixture-'+suffix+'-report';
   const sha='8'.repeat(64), input='7'.repeat(64);
-  const store=new Store(join(tmp,'work.sqlite'),{now:()=>Date.parse(STAMP)});
-  t.after(()=>{store.db.close();fs.rmSync(tmp,{recursive:true,force:true});});
+  const file=join(tmp,'work.sqlite');
+  const store=new Store(file,{now:()=>Date.parse(STAMP)});
+  let closed=false;
+  const close=()=>{ if(!closed){ store.db.close(); closed=true; } };
+  t.after(()=>{close();fs.rmSync(tmp,{recursive:true,force:true});});
   store.db.prepare(`INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,consumer)
     VALUES(?,'{}','fixture','','','finished',?,'owner-digest')`).run(requestId,STAMP);
   store.db.prepare(`INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at)
@@ -146,7 +149,7 @@ function verificationFixture(t,suffix) {
     VALUES(?,?,'verification','open',?,?,?)`).run(reportId,requestId,reportId+':verification',STAMP,STAMP);
   const frozen={plan:{id:'fixture-plan',version:1,checks:['unit']},acceptance:[]};
   const count=table=>store.db.prepare('SELECT count(*) n FROM '+table).get().n;
-  return {store,requestId,reportId,input,
+  return {store,file,close,requestId,reportId,input,
     options:{requestId,reportId,readRequirements:()=>frozen,stillPermitted:()=>true,readTreeDigest:()=>sha},
     exited:{state:'exited',exit_code:0,execution_input_sha256:input,output:'\u2139 tests 1\n\u2139 pass 1\n\u2139 fail 0'},
     obligation:()=>store.db.prepare("SELECT state,receipt FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(reportId),
@@ -188,6 +191,59 @@ test('a throw after a run id is reserved still never starts verification again',
   assert.equal(await scheduleCommittedVerification(f.store,{...f.options,now:()=>STAMP,
     runCheck:async ()=>{ runs++; return f.exited; }}),null);
   assert.equal(runs,1,'a retry never starts a second verification');
+});
+
+test('timeout after dispatch retains only exact run IDs through a Store reopen, never relaunches', async t => {
+  const f=verificationFixture(t,'timeout-after-dispatch');
+  let runs=0, stamps=0, runId;
+  await assert.rejects(scheduleCommittedVerification(f.store,{...f.options,now:()=>{
+    if(++stamps===3) throw new Error('fixture receipt settlement failed');
+    return STAMP;
+  },runCheck:async spec=>{runs++;runId=spec.run_id;return f.exited;}}), /fixture receipt settlement failed/);
+  assert.equal(runs,1);
+  assert.equal(f.attemptRuns(),1);
+  // A malformed historical ID must not bring arbitrary bytes into owner evidence.
+  const {attempt_id}=f.store.db.prepare('SELECT attempt_id FROM delegated_verification_attempts').get();
+  f.store.db.prepare('INSERT INTO delegated_verification_attempt_runs VALUES(?,?,?,?)')
+    .run(attempt_id,'fixture-corrupt','/fixture/private/path',STAMP);
+  f.close();
+  const reopened=new Store(f.file,{now:()=>Date.parse(STAMP)+1});
+  try {
+    const {settleOverdueVerifications}=await import('../src/delegated-results-store.mjs');
+    reopened.transaction(()=>settleOverdueVerifications(reopened.db,{nowMs:Date.parse(STAMP)+1,maxOpenMs:1}));
+    const obligation=reopened.db.prepare("SELECT state,receipt FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(f.reportId);
+    assert.equal(obligation.state,'unresolved');
+    assert.deepEqual(JSON.parse(obligation.receipt),{
+      state:'not_run',reason:'verification_timed_out',dispatch_state:'dispatch_unconfirmed',run_ids:[runId],
+    });
+    assert.equal(reopened.db.prepare('SELECT count(*) n FROM delegated_verification_attempts').get().n,0,'frozen binding was pruned');
+    assert.equal(reopened.db.prepare('SELECT count(*) n FROM delegated_verification_attempt_runs').get().n,0,'private reservation rows were pruned');
+    assert.equal(await scheduleCommittedVerification(reopened,{...f.options,runCheck:async()=>{runs++;return f.exited;}}),null);
+    assert.equal(runs,1);
+  } finally { reopened.db.close(); }
+});
+
+test('timeout without a reservation is reported separately from unconfirmed dispatch', async t => {
+  const f=verificationFixture(t,'timeout-before-dispatch');
+  // Model the process dying after seizure but before any check reservation.
+  f.store.db.prepare(`INSERT INTO delegated_verification_attempts
+    (report_id,request_id,operation_id,attempt_id,binding,reserved_at) VALUES(?,?,?,?,?,?)`)
+    .run(f.reportId,f.requestId,f.reportId+':verification','fixture-attempt','{}',STAMP);
+  const {settleOverdueVerifications}=await import('../src/delegated-results-store.mjs');
+  f.store.transaction(()=>settleOverdueVerifications(f.store.db,{nowMs:Date.parse(STAMP)+1,maxOpenMs:1}));
+  assert.equal(f.obligation().state,'unresolved');
+  assert.deepEqual(JSON.parse(f.obligation().receipt),{
+    state:'not_run',reason:'verification_timed_out',dispatch_state:'not_dispatched',
+  });
+});
+
+test('timeout does not claim stop or non-start for an untracked legacy obligation', async t => {
+  const f=verificationFixture(t,'timeout-untracked');
+  const {settleOverdueVerifications}=await import('../src/delegated-results-store.mjs');
+  f.store.transaction(()=>settleOverdueVerifications(f.store.db,{nowMs:Date.parse(STAMP)+1,maxOpenMs:1}));
+  assert.deepEqual(JSON.parse(f.obligation().receipt),{
+    state:'not_run',reason:'verification_timed_out',dispatch_state:'dispatch_not_recorded',
+  });
 });
 
 test('the attempt fence installs on a pre-existing schema-89 database', async t => {
