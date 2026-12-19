@@ -224,8 +224,10 @@ try {
       const claim=await h4.tool('claim',{request_id:f.id,claimant:'late-notice-test',acquisition_id:'late-notice-run'});
       await h4.tool('finish',{request_id:f.id,claim_id:claim.claim_id,outcome:'completed',summary:'retained owner report',result:'full result remains available'});
       await h4.waitFor(async()=> (await h4.ownerGet(f)).delivery.some(n=>n.kind==='t3'&&n.state==='uncertain'),'ambiguous accepted owner notice');
-      const accepted=(await h4.sends()).find(message=>message.includes(`dalan get ${f.id} --json`));
+      // Row r091-v3-w2-artifact-retention: the notice carries a reference to the report, never its text.
+      const accepted=(await h4.sends()).find(message=>message.includes(`Result ready for request ${f.id}.`));
       assert.ok(accepted,'fake receiver retained the accepted owner notice');
+      assert.ok(!accepted.includes('full result remains available'),'the notice names the report by reference and carries none of its text');
       await h4.stop();
       h4.inspect(s=>s.db.prepare("UPDATE notifications SET attempt_started_at=?,last_reconciled_at=NULL,next_at=0 WHERE request_id=? AND kind='t3'").run(new Date(Date.now()-31*60000).toISOString(),f.id));
       await h4.start();
