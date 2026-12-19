@@ -10,10 +10,49 @@ import { marked } from 'marked';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
-const packed = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
-const entry = Array.isArray(packed) ? packed[0] : Object.values(packed)[0];
+
+// `npm pack --json` prints an array of package entries under npm 11 and an object of package entries under npm 12.
+// Read either shape, and refuse anything that is not a list of complete entries instead of guessing at a file list.
+function isPackEntry(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+    && typeof value.name === 'string' && typeof value.version === 'string' && typeof value.filename === 'string'
+    && Array.isArray(value.files) && value.files.every(file => file && typeof file === 'object' && typeof file.path === 'string');
+}
+function packEntries(output) {
+  const parsed = JSON.parse(output);
+  let entries = [];
+  if (Array.isArray(parsed)) entries = parsed;
+  else if (parsed && typeof parsed === 'object') entries = isPackEntry(parsed) ? [parsed] : Object.values(parsed);
+  assert.ok(entries.length > 0 && entries.every(isPackEntry), 'npm pack --json printed package entries with file lists');
+  return entries;
+}
+
+const packedEntries = packEntries(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+assert.equal(packedEntries.length, 1, 'packing the checkout yields one package');
+const [entry] = packedEntries;
+assert.equal(entry.name, pkg.name, 'the pack list is for this package');
+assert.equal(entry.version, pkg.version, 'the pack list is for this version');
 const dependencies = entry.files.filter(file => file.path.startsWith('node_modules/')).map(file => file.path);
 const candidate = pkg.dependencies['@tnunamak/gozar'].startsWith('file:vendor/');
+
+test('the pack list reader accepts the npm 11 array and npm 12 object shapes and nothing else', () => {
+  const one = { id: 'x@1.0.0', name: 'x', version: '1.0.0', filename: 'x-1.0.0.tgz', integrity: 'sha512-a', files: [{ path: 'a.mjs', size: 1, mode: 420 }, { path: 'package.json', size: 2, mode: 420 }] };
+  const two = { ...one, id: 'y@2.0.0', name: 'y', version: '2.0.0', filename: 'y-2.0.0.tgz', files: [{ path: 'b.mjs', size: 1, mode: 420 }] };
+  assert.deepEqual(packEntries(JSON.stringify([one])), [one], 'npm 11 array, one package');
+  assert.deepEqual(packEntries(JSON.stringify([one, two])), [one, two], 'npm 11 array, several packages');
+  assert.deepEqual(packEntries(JSON.stringify({ 'x@1.0.0': one })), [one], 'npm 12 object, one package');
+  assert.deepEqual(packEntries(JSON.stringify({ 'x@1.0.0': one, 'y@2.0.0': two })), [one, two], 'npm 12 object, several packages');
+  assert.deepEqual(packEntries(JSON.stringify(one)), [one], 'a bare entry object');
+  for (const bad of [
+    '[]', '{}', 'null', '"x"', '42',
+    JSON.stringify({ x: { name: 'x' } }),
+    JSON.stringify([{ ...one, files: 'a.mjs' }]),
+    JSON.stringify([{ ...one, files: [{ size: 1 }] }]),
+    JSON.stringify({ 'x@1.0.0': one, extra: 'nope' }),
+    JSON.stringify([one, null]),
+  ]) assert.throws(() => packEntries(bad), undefined, `rejects ${bad}`);
+});
+
 test('the temporary candidate is the only bundled dependency', () => {
   if (candidate) {
     assert.ok(dependencies.includes('node_modules/@tnunamak/gozar/package.json'));
@@ -228,7 +267,7 @@ test('an offline packed install returns a first job with the built-in worker and
     }
     const inputs = new Map([[pkg.name + '@' + pkg.version, repo]]);
     for (const item of locations.values()) if (item && !inputs.has(item.id)) inputs.set(item.id, item.directory);
-    const artifacts = new Map(JSON.parse(npm(['pack', '--json', '--pack-destination', archives, ...inputs.values()]))
+    const artifacts = new Map(packEntries(npm(['pack', '--json', '--pack-destination', archives, ...inputs.values()]))
       .map(item => [item.name + '@' + item.version, item]));
     const packedLock = id => {
       const item = artifacts.get(id);
