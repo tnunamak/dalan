@@ -656,6 +656,37 @@ test('a temporary scope failure waits past the apply attempt cap and then applie
   assert.equal(JSON.parse(w.record.get(`apply:${fixId}`).detail).reason, 'fix_ready');
 });
 
+test('a scope that stays unreadable escalates to the owner after a bounded number of retries', async () => {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  const head = await publishAndWatch(w, 'job-scope-permanent', { checks: [check('unit')] });
+  await w.pass();
+  const fixId = jobId('fix', head);
+  w.finishFix(fixId, head);
+  let tries = 0;
+  w.ops.buildFix = async () => { tries++; throw Object.assign(new Error('scope fixture unreadable'), { local_code: 'steward_fix_scope_retry' }); };
+  let last;
+  for (let i = 1; i <= 24; i++) {
+    last = await w.pass();
+    if (i < 24) {
+      assert.equal(w.record.get(`apply:${fixId}`).state, 'retry', `failure ${i} still waits`);
+      assert.equal(JSON.parse(w.record.get(`apply:${fixId}`).detail).scope_retries, i);
+      w.advance(3600001);
+    }
+  }
+  assert.equal(tries, 24);
+  assert.equal(w.record.get(`apply:${fixId}`).state, 'terminal', 'bounded retries end instead of hourly forever');
+  const detail = JSON.parse(w.record.get(`apply:${fixId}`).detail);
+  assert.equal(detail.reason, 'steward_fix_scope_retry');
+  assert.match(detail.message, /24.*scope fixture unreadable/);
+  assert.equal(last.counts.needs_owner, 1);
+  assert.ok(last.actions.some(item => item.action === 'needs_owner' && /scope fixture unreadable/.test(item.result)));
+  assert.ok(last.errors.some(item => /scope fixture unreadable/.test(item.message)), 'recorded error');
+  assert.equal(w.record.get(`pr:${REPO}#1`).detail, 'needs_owner');
+  w.advance(3600001);
+  await w.pass();
+  assert.equal(tries, 24, 'no further hourly retry after escalation');
+});
+
 test('a finished fix is built and kept for the owner, never pushed', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const head = await publishAndWatch(w, 'job-apply-1', { checks: [check('unit')] });
@@ -1598,7 +1629,7 @@ test('steward fetches the original scope tree once from the approved remote when
   const shallow=scratch('scoped-shallow');
   git(shallow,'clone','--quiet','--depth','1','--branch',branch,`file://${bare}`,'.');
   assert.notEqual(spawnSync('git',['-C',shallow,'cat-file','-e',original]).status,0);
-  const input={clone:shallow,remote:'origin',repo:REPO,branch,expectedSha:tip,patchBytes:bytes,message:'Fix',
+  const input={clone:shallow,remote:'origin',repo:REPO,branch,expectedSha:tip,patchBytes:bytes,message:'Fix',commitDate:'1700000000 +0000',
     publisher:{attestation:{principal:'dalan-steward'},covers:()=>true}};
   const originalAssignment={execution_scope:'implementation',scope_paths:['.'],inputs:[{github_repo:REPO,base_sha:original}],deny_path_terms:['a']};
   const commands=path.join(scratch('scope-depth-log'),'commands');
@@ -1612,6 +1643,9 @@ test('steward fetches the original scope tree once from the approved remote when
     assert.deepEqual(fetches(),[`fetch --no-tags --no-write-fetch-head origin ${original}`]);
     assert.match(buildFixCommit({...input,originalAssignment:{...originalAssignment,inputs:[null,{github_repo:REPO,base_sha:'not-a-sha'},{github_repo:REPO,base_sha:original}]}}).sha,/^[a-f0-9]{40}$/,
       'null and invalid duplicate inputs do not hide the valid proof');
+    for (const inputs of [{github_repo:REPO,base_sha:original},'not-an-array'])
+      assert.throws(()=>buildFixCommit({...input,originalAssignment:{...originalAssignment,inputs}}),
+        {local_code:'steward_fix_scope_unverified'},'non-array inputs give the typed scope error');
     const missing='f'.repeat(40), tree=base_sha=>[{github_repo:REPO,base_sha}];
     assert.throws(()=>buildFixCommit({...input,originalAssignment:{...originalAssignment,inputs:tree(missing)}}),
       {local_code:'steward_fix_scope_retry'});

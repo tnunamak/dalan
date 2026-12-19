@@ -17,6 +17,9 @@ const NO_EVIDENCE = 'no_failure_evidence';
 const MAX_NO_EVIDENCE_PASSES = 3;
 const SUBMIT_LEAD_MS = 48 * HOUR_MS;
 const MAX_APPLY_ERROR_ATTEMPTS = 5;
+// A scope that cannot be read waits hourly without spending the apply budget, but not forever: after a day of hourly
+// failures it is handed to the owner with the recorded reason instead of silently staying fix_running.
+const MAX_SCOPE_RETRIES = 24;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
 const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
 // An apply that cannot work however often it is tried: the patch itself.
@@ -279,9 +282,20 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         else if (APPLY_REFUSALS.has(error?.local_code)) stop(applyKey, fixId, 'apply_refused', error.local_code === 'merge_drops_changes' ? message : `fix job ${fixId} cannot be applied: ${message}`);
         else if (error?.local_code === 'steward_fix_scope_retry') {
           // A temporary scope read failure (a bridge or remote outage) waits and retries; it spends no part of the
-          // apply attempt budget, so an outage of several hours cannot end the fix for this head.
-          write(() => waitRetry(applyKey, error.local_code, { message }));
-          running = true;
+          // apply attempt budget, so an outage of several hours cannot end the fix for this head. The scope-retry
+          // count itself is kept in the retry detail (waitRetry resets the attempt budget), and once it reaches
+          // MAX_SCOPE_RETRIES the cause is treated as permanent: the owner is told, with the error recorded.
+          const prior = applied?.state === 'retry' ? parse(applied.detail) : {};
+          const scopeRetries = (prior.reason === 'steward_fix_scope_retry' && Number.isInteger(prior.scope_retries) ? prior.scope_retries : 0) + 1;
+          if (scopeRetries >= MAX_SCOPE_RETRIES) {
+            const note = `fix job ${fixId} cannot be applied: its original scope stayed unreadable after ${scopeRetries} hourly retries: ${message}. Fix: check the original job and its tree, then submit the fix again`;
+            stop(applyKey, fixId, error.local_code, note);
+            errors.push({ object: obj, message: note });
+          } else {
+            write(() => waitRetry(applyKey, error.local_code, { message, scope_retries: scopeRetries }));
+            act(obj, 'apply_fix', applyKey, `waiting: the original scope could not be read (retry ${scopeRetries} of ${MAX_SCOPE_RETRIES}): ${message}`, 'waiting');
+            running = held = true;
+          }
         } else if (OWNER_SETTING_REFUSALS.has(error?.local_code)) {
           const note = `fix job ${fixId} cannot be applied: ${message}`;
           write(() => waitRetry(applyKey, error.local_code, { message }));
