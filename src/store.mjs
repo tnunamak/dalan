@@ -3282,13 +3282,15 @@ export class Store {
   // Text of a wake that names the queue head when several items wait: the worker claims oldest first via list_pending.
   queueHeadTitle(eligible,free) { return eligible.length>1?`${eligible.length} assignments queued (${free} free ${free===1?'lane':'lanes'}); claim oldest first via list_pending: ${JSON.parse(eligible[0].payload).brief}`:null; }
   // An ordinary named route can start one run for the exact assignment named.
-  // New submissions on that route each get their own wake; list_pending still
-  // supplies the worker's claim order. Other routes still name the queue head.
+  // New submissions on that route each get their own wake, but when older
+  // eligible work waits the wake still says to claim oldest first via
+  // list_pending, so exact-job routing does not weaken queue-head fairness.
+  // Other routes still name the queue head as the routed job.
   submitWake(id,sub) {
-    if(this.namedWakeSubscription(sub)&&this.ordinaryRewake(sub,id))return this.queueEvent(id,sub);
+    const named=this.namedWakeSubscription(sub)&&this.ordinaryRewake(sub,id);
     const eligible=this.rewakeCandidates(sub.id);
     if(eligible.length>1&&eligible[0].request_id!==id&&eligible.some(x=>x.request_id===id))
-      return this.queueEvent(id,sub,false,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,this.limits.laneCapacity??6)),'submit',eligible[0].request_id);
+      return this.queueEvent(id,sub,false,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,this.limits.laneCapacity??6)),'submit',named?id:eligible[0].request_id);
     return this.queueEvent(id,sub);
   }
   isReleaseProbeId(id) {
@@ -3313,7 +3315,7 @@ export class Store {
     // worker that keeps its own count can see the bridge's. A lane this wake reserved for the named job counts as free.
     const named=this.namedWakeSubscription(sub), freeLanes=named?this.subscriptionFreeLanes(sub,undefined,undefined,typeof names==='string'?names:id):null;
     const wakeTitle=this.batchWorkerWakes&&named
-      ? `Call list_pending first; you have ${freeLanes} free ${freeLanes===1?'lane':'lanes'}. Use claim_command once to start ready work in one batch. The request ID routes this wake; it is not a claim.`
+      ? `Call list_pending first; you have ${freeLanes} free ${freeLanes===1?'lane':'lanes'}. Use claim_command once to claim oldest work first in one batch. Request ID routes this wake; not a claim.`
       : title??payload.brief;
     const eventId=`evt_${randomUUID()}`, body=JSON.stringify({eventId,name:'assignment.available',timestamp:this.stamp(),
       data:{request_id:names,title:wakeTitle.slice(0,160),...(named?{free_lanes:freeLanes}:{})},cursor:null});
