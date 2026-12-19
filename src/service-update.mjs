@@ -478,6 +478,15 @@ function refuseWitnessAtReplacedRoot(home, witness = witnessRootFor(home)) {
 function rollbackRefusal(home, tx) {
   try { refuseRollbackPastNewRows(home, tx); refuseWitnessAtReplacedRoot(home); return null; } catch (error) { if (['rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root'].includes(error.code)) return error; throw error; }
 }
+// A reachable legacy listener does not report a serving version. The disk
+// version on that fallback is for migration compatibility, not evidence.
+function servingObservation(live, selectedVersion = null) {
+  if(live?.legacy===true) return {state:'legacy_reachable',version:null};
+  if(typeof live?.version==='string'&&/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(live.version)&&live.version.length<=64)
+    return {state:'version_observed',version:live.version,...(selectedVersion!==null&&{matches_selected:live.version===selectedVersion})};
+  return {state:'unobserved',version:null};
+}
+
 // What is true now, read from the service itself: it answers its health probe or it does not. `running` is the receipt of the release that should be
 // answering (the candidate, since a refused rollback leaves it selected). With `restartIfDown`, a service that does not answer is started once before the
 // sentence is written, so a candidate that crashed before the check does not stay down for lack of anyone to start it.
@@ -485,7 +494,10 @@ async function serviceStateSentence(probe, home, running, { control, restartIfDo
   const answer = async () => { try { return await probeReady(probe, home, running, 3000); } catch { return null; } };
   let live = await answer();
   if (!live && restartIfDown && control) { try { await control(running, 'restart'); } catch { /* the sentence says whether it runs */ } live = await answer(); }
-  return live ? `The service is running release ${live.version}.` : 'The service is not answering. Start it again; the release selected now is the only one that can open your data.';
+  const observed=servingObservation(live);
+  if(observed.state==='legacy_reachable') return 'The legacy service endpoint responds, but its serving release could not be observed.';
+  if(observed.state==='version_observed') return `The service reports release ${observed.version}.`;
+  return 'The service did not provide a serving release. Run dalan doctor to check it; the selected package is not proof it is running.';
 }
 // A refused rollback leaves the candidate selected, so the install receipt must name it, exactly as a commit does: the next update expects the running
 // release to match `receipt.repo`, and the unit file the switch rewrote must match the recorded managed entries. The live service-catalog.json names the
@@ -649,8 +661,10 @@ function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain, r
   let packageVersion = null, currentLink = null;
   try { packageVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version; } catch { /* reported as null */ }
   try { currentLink = fs.realpathSync(path.join(home, 'current')); } catch { /* reported as null */ }
+  const observed=servingObservation(live,packageVersion);
   return {
-    serving: live ? { version: live.version, schema_version: live.schema_version ?? null, issuer_generation: live.issuer_generation ?? null } : null,
+    serving: observed.state==='version_observed' ? { version: observed.version, schema_version: live.schema_version ?? null, issuer_generation: live.issuer_generation ?? null } : null,
+    serving_observation: observed,
     artifact: { repo, release_integrity: receipt?.release_integrity ?? null },
     executable: { package_version: packageVersion, current_link: currentLink },
     store: { database_restored: databaseRestored === null ? null : !!databaseRestored, ...(databaseRestored === null ? { database_restore_note: restoreNote ?? 'the restore began and did not finish; the state of the database is unknown' } : {}), drain: drain ?? null },
@@ -760,6 +774,13 @@ function outOfTime(leftMs, neededMs, after) {
   const detail = `there is not enough time left in this run to switch and, if needed, go back before the ${UPDATE_TIMEOUT_MINUTES}-minute limit of the update timer (${Math.max(0, Math.round(leftMs / 1000))} s left, ${Math.round(neededMs / 1000)} s needed). ${after} The release is not marked failed; the next run tries again.`;
   return Object.assign(new Error(detail), { updateOutcome: 'update_deadline_reached', cutoverOutcome: 'update_deadline_reached', detail });
 }
+async function unchangedSelection(probe,home,receipt,selectedVersion,latestVersion) {
+  let live;
+  try { live=await probe(home,receipt,{timeout:1500,observeVersion:true}); } catch { /* Do not infer down or old from an unavailable observation. */ }
+  return {outcome:'up_to_date',current_version:selectedVersion,selected_version:selectedVersion,latest_version:latestVersion,
+    serving_observation:servingObservation(live,selectedVersion)};
+}
+
 // Typed outcomes of an update that stopped before switching. They do not mark the release as failed.
 const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached', 'migration_health_window_exceeded', 'invalid_settlement_capacity', 'upgrade_custody_unverified', 'upgrade_inputs_unverified', 'update_incompatible', 'config_migration_refused']);
 async function probeLive(probe, home, receipt) {
@@ -852,7 +873,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
       const current = JSON.parse(fs.readFileSync(path.join(active, 'package.json'), 'utf8')).version;
       phase = 'check_release';
       const r = await latest(receipt); const forward = releaseVersion(r, current);
-      checked = { outcome: forward ? 'update_available' : 'up_to_date', current_version: current, latest_version: r.version };
+      checked = { outcome: forward ? 'update_available' : 'up_to_date', current_version: current, selected_version: current,
+        latest_version: r.version, serving_observation: {state:'not_checked',version:null} };
       // The dry run of the config migrations this update would run: what each would change, read from the files now.
       if (forward) {
         try { checked.config_migrations = planConfigMigrations({ home, fromVersion: current, toVersion: r.version }); }
@@ -908,7 +930,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
     const workers = actualWorkers(home);
     phase = 'check_release';
     const r = await latest(receipt), forward = releaseVersion(r, oldVersion);
-    if (!forward) { result = { outcome: 'up_to_date', current_version: oldVersion, latest_version: r.version }; return result; }
+    if (!forward) {
+      // No install or restart is requested. Observe the running version once,
+      // separately from the now-current selection and without a cutover inference.
+      result = await unchangedSelection(probe,home,{...receipt,repo:oldRepo},oldVersion,r.version);
+      return result;
+    }
     const failed = readFailed(home, { repo: oldRepo, version: oldVersion, receipt });
     if (!retry && failed && failed.version === r.version && failed.integrity === r.dist.integrity) {
       const reason = failed.outcome === 'commit_uncertain' ? 'has an uncertain earlier commit' : 'was rolled back earlier';
@@ -1197,7 +1224,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
 const UPDATE_RESULT_FIELDS = [
-  'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
+  'outcome', 'current_version', 'selected_version', 'serving_observation', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
   'cleanup_warning', 'cleanup_code', 'fallback_retained', 'code', 'error', 'phase', 'message', 'compatibility_reason', 'migration_rehearsal', 'config_migrations', 'backup_retention', 'backup_retention_code', 'drain', 'carried_uncertain', 'rollback_receipt', 'kept', 'timestamp',
 ];
@@ -1224,7 +1251,7 @@ export function serviceStatus({ home }) {
       last_result = { status: 'unavailable', reason: 'malformed' };
     }
   }
-  return { version, auto_update: receipt.auto_update ?? false, steward: receipt.steward ?? false, trust: trustFromReceipt(receipt), last_result, failed_release: readFailed(home, { repo, version, receipt })?.version ?? null,
+  return { version, selected_version:version, serving_observation:{state:'not_checked',version:null}, auto_update: receipt.auto_update ?? false, steward: receipt.steward ?? false, trust: trustFromReceipt(receipt), last_result, failed_release: readFailed(home, { repo, version, receipt })?.version ?? null,
     pending_update: pendingUpdateStatus(home, receipt), kept_updates: keptUpdates(home).map(kept => ({ path: kept, remedy: keptRemedy(home, kept) })) };
 }
 // An update journal left on disk, whether an updater still holds it, and what the owner does about it (v3 docs/design/target-architecture-v3.md:799).

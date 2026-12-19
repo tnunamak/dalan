@@ -249,7 +249,8 @@ export async function probeService(home, _receipt, options = {}) {
   const deadline = performance.now() + timeout;
   const expected = expectedProbe(home, _receipt);
   let value;
-  try { value = validateProbe(await requestJson('http://localhost/service-check', { socketPath, headers: { 'x-operator-key': operator }, timeout }), expected); }
+  const validation = options.observeVersion === true ? {} : expected;
+  try { value = validateProbe(await requestJson('http://localhost/service-check', { socketPath, headers: { 'x-operator-key': operator }, timeout }), validation); }
   catch (error) {
     // A 0.6.0 or 0.6.1 server answers on its admin socket but has no /service-check. That is a running legacy server with no update gate:
     // the updater stops it, switches the package and starts it again. Its catalogs are unknown, so none are compared.

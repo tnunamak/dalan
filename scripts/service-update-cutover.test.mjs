@@ -14,6 +14,47 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const scratch = () => fs.realpathSync(fs.mkdtempSync(path.join(process.env.HOME, '.tmp', 'dalan-cutover-')));
 const mk = t => { fs.mkdirSync(path.join(process.env.HOME, '.tmp'), { recursive: true }); const d = scratch(); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
+test('selected package and observed serving version are distinct, including legacy reachability', async () => {
+  const source=fs.readFileSync(new URL('../src/service-update.mjs',import.meta.url),'utf8');
+  const chunk=(from,to,fallback=from)=>{
+    const start=source.includes(from)?source.indexOf(from):source.indexOf(fallback);
+    return start===-1?'':source.slice(start,source.indexOf(to,start));
+  };
+  const fakes={readFileSync:()=>JSON.stringify({version:'1.1.0'}),realpathSync:()=>'/fixture/selected'};
+  const {unchangedSelection,serviceStateSentence,rollbackReceipt}=new Function('fs','path','probeReady',[
+    chunk('// A reachable legacy listener','// A refused rollback leaves the candidate','// What is true now'),
+    chunk('function rollbackReceipt','async function recover('),
+    chunk('async function unchangedSelection','// Typed outcomes of an update'),
+    'return {unchangedSelection:typeof unchangedSelection==="function"?unchangedSelection:null,serviceStateSentence,rollbackReceipt};',
+  ].join('\n'))(fakes,path,(probe,home,receipt)=>probe(home,receipt));
+  const selected={repo:'/fixture/selected'};
+  let live={version:'1.0.0',schema_version:91}, reads=0;
+  const probe=async(_home,receipt,options)=>{
+    assert.deepEqual(receipt,selected);
+    if(options) assert.deepEqual(options,{timeout:1500,observeVersion:true});
+    reads++;
+    if(!live) throw Error('fake service unavailable');
+    return live;
+  };
+  live={legacy:true,version:'1.1.0',self_check:false};
+  assert.doesNotMatch(await serviceStateSentence(probe,'/fixture',selected),/1\.1\.0/);
+  const retained=rollbackReceipt({home:'/fixture',repo:selected.repo,receipt:selected,live,databaseRestored:false});
+  assert.equal(retained.serving,null);
+  assert.equal(retained.executable.package_version,'1.1.0');
+  assert.deepEqual(retained.serving_observation,{state:'legacy_reachable',version:null});
+  live={version:'1.0.0',schema_version:91}; reads=0;
+  const check=()=>unchangedSelection(probe,'/fixture',selected,'1.1.0','1.1.0');
+  const first=await check();
+  assert.equal(first.outcome,'up_to_date');
+  assert.equal(first.selected_version,'1.1.0');
+  assert.deepEqual(first.serving_observation,{state:'version_observed',version:'1.0.0',matches_selected:false});
+  assert.equal(reads,1,'the no-op makes one bounded observation');
+  live={legacy:true,version:'1.1.0',self_check:false};
+  assert.deepEqual((await check()).serving_observation,{state:'legacy_reachable',version:null});
+  live=null;
+  assert.deepEqual((await check()).serving_observation,{state:'unobserved',version:null});
+});
+
 test('an invalid update journal makes `service recover` exit nonzero, so the unit does not serve', t => {
   const home = mk(t);
   fs.writeFileSync(path.join(home, 'update-transaction.json'), '{not json', { mode: 0o600 });
