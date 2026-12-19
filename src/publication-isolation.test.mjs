@@ -58,6 +58,7 @@ test('local preparation refuses checked-tree disagreement, unsupported entries, 
   const {createHash}=await import('node:crypto');
   const {bindCheckReceipts}=await import('../scripts/lib/check-receipt-fixture.mjs');
   const {installFixturePublisher,ghTargetStub}=await import('../scripts/lib/publisher-fixture.mjs');
+  const {fixtureMaterialize}=await import('../scripts/lib/w4-publication-fixture.mjs');
   const root=mkdtempSync(path.join(tmpdir(),'publication-isolation-'));
   const old={git:process.env.DALAN_GIT,gh:process.env.DALAN_GH};
   const git=(...args)=>{
@@ -103,8 +104,8 @@ test('local preparation refuses checked-tree disagreement, unsupported entries, 
           report:{outcome:'completed',receipt_id:'fixture_receipt',created_at:'2026-12-18T00:00:00.000Z',
             delegated_result:{requirements:{publication:'branch',pr_base:'main'},verification:{state:'passed',checks:[{check_id:'unit',state:'passed'}]}},
             workspace_evidence:{base_sha:base,patch_artifact:{artifact_id:'fixture_blob',size:diff.length,sha256:sha(diff)}}}},{tree});
-        return publication.materialize({id,got:row,dir:root,grantFile,download:async()=>diff,recheck:async()=>row,
-          ledger:{peek:()=>({op:null}),reserve(intent){sealed.push(intent);return {ok:false,code:'fixture_no_send'};}},timeoutMs:20000});
+        return fixtureMaterialize({id,got:row,dir:root,grantFile,download:async()=>diff,recheck:async()=>row,
+          ledger:{peek:()=>({op:null}),reserve(intent){sealed.push(intent);return {ok:false,code:'fixture_no_send'};}},timeoutMs:20000},diff);
       };
       await assert.rejects(run(patch.diff,'0'.repeat(40)),e=>e.refusal==='verified_candidate_tree_mismatch');
       await assert.rejects(run(link.diff,link.tree),e=>e.refusal==='unsupported_entry:symlink');
