@@ -56,8 +56,14 @@ export function readStartupCredential(file,maxBytes,createText) {
   const dir=path.dirname(file);
   const fail=entry=>errorFor('unsafe_startup_credential',entry,
     'expected a private regular file owned by this user with one link and bounded contents, in a directory not writable by others');
+  // A read-only managed inspection may run before its configured directory
+  // exists. Absence is not authority to create or change anything.
+  try {
+    if(createText===undefined&&!fs.lstatSync(dir,{throwIfNoEntry:false}))return null;
+  } catch { throw fail(dir); }
   const parent=privateDirectory(dir,fail,{strict:false});
   let opened=openRetained(file,fail);
+  if(!opened&&createText===undefined)return null;
   if(!opened) {
     const data=Buffer.from(createText(),'utf8');
     if(!data.length||data.length>maxBytes)throw fail(file);

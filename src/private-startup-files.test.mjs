@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import * as binding from './service-home-binding.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
 const entry = new URL('./private-startup-files.mjs',import.meta.url);
@@ -113,4 +114,89 @@ test('serving path validates retained storage before probing SQLite and prepares
   assert.match(source,/hasInstalledDatabase\(checkPrivateBridgeDb\(dataDir\)\)/);
   assert.match(source,/const bridgeDb=checkPrivateBridgeDb\(dataDir,\{create:true\}\);\s*\S[\s\S]*?new Store\(bridgeDb,/);
   assert.doesNotMatch(source,/chmodSync\((?:envPath|operatorFile),/);
+});
+
+function managedFixture(t) {
+  const home=fs.realpathSync(base(t)), config=path.join(home,'.config/dalan'), data=path.join(home,'.local/share/dalan');
+  for(const dir of [config,data])fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  const keyFile=path.join(config,'operator.key'),receiptFile=path.join(config,'service-install.json'),key='b'.repeat(64);
+  const receipt={schema_version:1,home,unit:'fixture',install_data_path:data};
+  receipt.install_owner_sha256=binding.verifyManagedServiceOwner(home,config,key,receipt);
+  fs.writeFileSync(keyFile,key+'\n',{mode:0o600});
+  fs.writeFileSync(receiptFile,JSON.stringify(receipt),{mode:0o600});
+  return {home,config,data,keyFile,receiptFile,key,receipt};
+}
+const held={code:'service_owner_binding_mismatch'};
+
+test('managed startup refuses unsafe key and receipt permissions without repair',t=>{
+  const f=managedFixture(t);
+  const readKey=()=>binding.readServiceOperatorKey(f.config,{startup:true});
+  const readReceipt=()=>binding.inspectManagedServiceStartup(f.home,f.config,f.data,{managedLaunch:true});
+  assert.equal(readKey(),f.key);
+  assert.deepEqual(readReceipt(),{data:f.data,receipt:f.receipt});
+  for(const [file,read] of [[f.keyFile,readKey],[f.receiptFile,readReceipt]]) {
+    fs.chmodSync(file,0o644);
+    assert.throws(read,held);
+    assert.equal(mode(file),0o644);
+    fs.chmodSync(file,0o600);
+  }
+  fs.unlinkSync(f.keyFile);
+  assert.throws(readKey,held);
+  assert.equal(fs.existsSync(f.keyFile),false);
+});
+
+test('managed startup holds on replacement of either verified descriptor during reading',t=>{
+  const f=managedFixture(t);
+  for(const [file,read] of [[f.keyFile,()=>binding.readServiceOperatorKey(f.config,{startup:true})],
+    [f.receiptFile,()=>binding.inspectManagedServiceStartup(f.home,f.config,f.data,{managedLaunch:true})]]) {
+    const retained=file+'.original', bytes=fs.readFileSync(file), inode=fs.lstatSync(file).ino, original=fs.readSync;
+    let swapped=false;
+    fs.readSync=(fd,...args)=>{
+      if(!swapped&&fs.fstatSync(fd).ino===inode) {
+        swapped=true;
+        fs.renameSync(file,retained);
+        fs.writeFileSync(file,bytes,{mode:0o600});
+      }
+      return original(fd,...args);
+    };
+    try { assert.throws(read,held); } finally { fs.readSync=original; }
+    assert.equal(swapped,true);
+    assert.deepEqual(fs.readFileSync(file),bytes);
+    assert.deepEqual(fs.readFileSync(retained),bytes);
+  }
+});
+
+test('managed startup keeps canonical data aliases; its verified receipt is not reopened through compatibility mode',t=>{
+  const f=managedFixture(t);
+  const alias=path.join(f.home,'.local/share/dot-bridge');
+  fs.symlinkSync(f.data,alias);
+  const checked=binding.inspectManagedServiceStartup(f.home,f.config,alias,{managedLaunch:true});
+  assert.deepEqual(checked,{data:f.data,receipt:f.receipt});
+  assert.equal(binding.bindManagedServiceOwner(f.home,f.config,alias,binding.readServiceOperatorKey(f.config,{startup:true}),checked.receipt),f.receipt.install_owner_sha256);
+  const source=fs.readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
+  assert.match(source,/readServiceOperatorKey\(configDir,\{startup:true\}\)/);
+  assert.match(source,/bindManagedServiceOwner\([^\n]*\.\.\.inspected\.receipt/);
+  assert.doesNotMatch(source,/readManagedInstallReceipt\(configDir,selectedDataDir\)/);
+});
+
+test('managed startup never creates absent records and refuses linked or oversized records',t=>{
+  const f=managedFixture(t);
+  const missing=path.join(f.home,'not-yet-created');
+  assert.deepEqual(binding.inspectManagedServiceStartup(f.home,missing,f.data),{receipt:null,data:f.data});
+  assert.throws(()=>binding.inspectManagedServiceStartup(f.home,missing,f.data,{managedLaunch:true}),held);
+  assert.equal(fs.existsSync(missing),false);
+  for(const [file,read,limit] of [[f.keyFile,()=>binding.readServiceOperatorKey(f.config,{startup:true}),256],
+    [f.receiptFile,()=>binding.inspectManagedServiceStartup(f.home,f.config,f.data,{managedLaunch:true}),1024*1024]]) {
+    const link=file+'.link';
+    fs.linkSync(file,link);
+    assert.throws(read,held);
+    fs.unlinkSync(link);
+    fs.renameSync(file,link);
+    fs.symlinkSync(link,file);
+    assert.throws(read,held);
+    fs.unlinkSync(file);
+    fs.writeFileSync(file,Buffer.alloc(limit+1,120),{mode:0o600});
+    assert.throws(read,held);
+    assert.equal(fs.statSync(file).size,limit+1);
+  }
 });

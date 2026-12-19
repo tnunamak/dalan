@@ -136,7 +136,7 @@ import { logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
 import { checkPrivateBridgeDirectory, checkPrivateBridgeDb, readStartupCredential } from './private-startup-files.mjs';
-import { inspectManagedServiceStartup, bindManagedServiceOwner, managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey } from './service-home-binding.mjs';
+import { inspectManagedServiceStartup, bindManagedServiceOwner, managedServiceDataPath, readServiceOperatorKey } from './service-home-binding.mjs';
 import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
@@ -239,9 +239,8 @@ if(managedInstall) {
   const inspected=inspectManagedServiceStartup(home,configDir,selectedDataDir,{managedLaunch:true});
   if(inspected.data!==dataDir||JSON.stringify(inspected.receipt)!==JSON.stringify(managedInstall))
     throw Object.assign(new Error('The managed Dalan install receipt changed during startup.'),{code:'service_owner_binding_mismatch'});
-  const current=readManagedInstallReceipt(configDir,selectedDataDir);
-  operatorKey=readServiceOperatorKey(configDir);
-  managedOwner=bindManagedServiceOwner(home,configDir,selectedDataDir,operatorKey,{...current,install_data_path:dataDir});
+  operatorKey=readServiceOperatorKey(configDir,{startup:true});
+  managedOwner=bindManagedServiceOwner(home,configDir,selectedDataDir,operatorKey,{...inspected.receipt,install_data_path:dataDir});
 } else {
   operatorKey=readStartupCredential(operatorFile,256,()=>randomBytes(32).toString('hex')+'\n').trim();
   if(!operatorKey)throw new Error('operator key is empty');
