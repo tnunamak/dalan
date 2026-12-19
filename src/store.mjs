@@ -21,7 +21,7 @@ import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,recordWorkCheckpointProjection,projectWorkRecovery,workContinuity} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,migrateW1PullOrders,orderTurnError,PULL_PAGE_PREFIX} from './pull-queue.mjs';
-import { defaultPath } from './paths.mjs';
+import { defaultPath, workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import { validateOwnerNote } from './submission-policy.mjs';
 import { artifactSecretRule, hasCredentialFieldText, hasSecretContent, redactOutput } from './redaction.mjs';
@@ -3212,8 +3212,9 @@ export class Store {
   }
   // v3 Amendment 5 item 2 (W2a-61): the owner deletes a finished or cancelled job. Bytes go at once, whatever the retention.
   // Owner revocation must call removeJobBytesInTransaction/unlinkJobBytes (src/job-delete.mjs) too: one place takes the bytes.
-  deleteJob(id,ownerToken) {
+  deleteJob(id,ownerToken,artifactRoot=path.join(workspaceRoot(),'artifacts')) {
     this.owner(id,ownerToken,{deleted:true});
+    if(typeof artifactRoot!=='string'||!artifactRoot)throw new TypeError('artifact cleanup root is required');
     const row=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
     if(!row)throw Object.assign(new Error('only a stored job can be deleted'),{code:'delete_not_stored'});
     const prior=jobDeletion(this.db,id);
@@ -3231,11 +3232,12 @@ export class Store {
         this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,'stale','deleted by owner','system','delete',?,'policy',NULL)").run(id,at);
       return removed;
     });
-    const failed=unlinkTombstonedFiles(this.db,{ids}).failed;
-    return {request_id:id,deleted:true,deleted_at:at,replayed:false,...(failed.length?{files_not_removed:failed.length}:{})};
+    const {failed,refused}=this.retryDeletedFileUnlinks(artifactRoot,ids);
+    const filesNotRemoved=failed.length+refused.length;
+    return {request_id:id,deleted:true,deleted_at:at,replayed:false,...(filesNotRemoved?{files_not_removed:filesNotRemoved}:{})};
   }
   // Retry the unlink of tombstoned files a crash left behind. Only files inside `root` (the artifact directory) are removed.
-  retryDeletedFileUnlinks(root) { return unlinkTombstonedFiles(this.db,{root}); }
+  retryDeletedFileUnlinks(root,ids=null) { return unlinkTombstonedFiles(this.db,{root,ids}); }
   protocolListingLive(id) {
     const protocol=this.getProtocol(id);
     return !protocol||protocol.retain_until_ms>this.nowMs()&&!!this.db.prepare('SELECT 1 FROM job_retention_policy WHERE job=?').get(id)&&!this.db.prepare('SELECT 1 FROM job_retention_tombstones WHERE job=?').get(id);

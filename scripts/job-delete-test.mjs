@@ -7,10 +7,36 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { defaultPath, ownerReceiptFile } from '../src/paths.mjs';
+import { defaultPath, ownerReceiptFile, workspaceRoot } from '../src/paths.mjs';
 import { buildInbox } from '../src/inbox.mjs';
 import * as journal from '../src/w2-return-journal.mjs';
 import { harness } from './fault-cancel-finish-e2e.mjs';
+
+// Inert method wiring: pass the ordinary configured root to the existing guard,
+// both during an owner delete and during retry. Never delete a file here.
+{
+  const storeSource=fs.readFileSync(new URL('../src/store.mjs',import.meta.url),'utf8');
+  const begin=storeSource.indexOf('  deleteJob(id,'),end=storeSource.indexOf('\n  protocolListingLive(',begin);
+  assert.ok(begin>=0&&end>begin);
+  const guardCalls=[], root='/fixture/workspace/artifacts', id='fixture-job', token='fixture-owner';
+  const guard=(db,options)=>{guardCalls.push({db,options});return {removed:0,failed:[],refused:['fixture record']};};
+  const Stub=Function('path','workspaceRoot','jobDeletion','removeJobBytesInTransaction','unlinkTombstonedFiles',
+    'return class {\n'+storeSource.slice(begin,end)+'\n}')(
+    path,()=>'/fixture/workspace',()=>null,()=>['fixture-artifact'],guard);
+  const store=new Stub();
+  const db=store.db={prepare:sql=>({
+    get:()=>sql.startsWith('SELECT status')?{status:'finished'}:undefined,
+    run:()=>{},
+  })};
+  store.owner=(job,key)=>assert.deepEqual([job,key],[id,token]);
+  store.stamp=()=> '2026-12-19T00:00:00.000Z';
+  store.transaction=fn=>fn();
+  store.consumeOnce=()=>{};
+  const result=store.deleteJob(id,token,root);
+  store.retryDeletedFileUnlinks(root);
+  assert.deepEqual(guardCalls,[{db,options:{root,ids:['fixture-artifact']}},{db,options:{root,ids:null}}]);
+  assert.equal(result.files_not_removed,1,'a guarded refusal is not reported as physical cleanup');
+}
 
 const h = await harness('job-delete', {isolatedServiceHome:true,cleanEnvironment:true});
 let passed = false;
@@ -32,7 +58,10 @@ try {
       .run(receipt, f.id, JSON.stringify({reason: 'synthetic reason'}));
   });
   const bytes = Buffer.from('artifact bytes');
-  const file = path.join(dir, 'art_deletefixture01');
+  // This harness uses its own HOME and strips inherited workspace overrides.
+  const artifactRoot = path.join(workspaceRoot(h.home, {}), 'artifacts');
+  fs.mkdirSync(artifactRoot, { recursive:true, mode:0o700 });
+  const file = path.join(artifactRoot, 'art_deletefixture01');
   fs.writeFileSync(file, bytes);
   h.inspect(s => s.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,retention_until) VALUES(?,?,?,?,?,?,?,1,?,?)")
     .run('art_deletefixture01', f.id, claim.claim_id, 'check-output', file, bytes.length, createHash('sha256').update(bytes).digest('hex'), new Date().toISOString(), new Date(Date.now() + 30 * 86400000).toISOString()));

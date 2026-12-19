@@ -196,7 +196,8 @@ const repoCacheKey=repo=>typeof repo!=='string'||!repo?null:`r-${sha(repo)}`;
 const workerCacheKey=worker=>`w-${sha(String(worker))}`;
 const npmCacheKey=(worker,repo)=>{const repoKey=repoCacheKey(repo);return repoKey?`${workerCacheKey(worker)}-${repoKey}`:null;};
 const payloadRepo=payload=>{try{return JSON.parse(payload).inputs?.[0]?.github_repo;}catch{return undefined;}};
-const worktrees=path.join(root,'worktrees'), artifacts=path.join(root,'artifacts'), caches=path.join(root,'caches'), sharedNpm=path.join(caches,'shared','npm');
+export const WORKSPACE_ARTIFACT_ROOT=path.join(root,'artifacts');
+const worktrees=path.join(root,'worktrees'), artifacts=WORKSPACE_ARTIFACT_ROOT, caches=path.join(root,'caches'), sharedNpm=path.join(caches,'shared','npm');
 // Scoped, calm errors for a workspace that is closed to this claim. Each names the request and says only that request is affected.
 // Callers match `error`, not the prose. Same JSON-in-message shape as review_mode_read_only.
 const coded=(error,message)=>new Error(JSON.stringify({error,message}));
