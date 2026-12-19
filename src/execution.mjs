@@ -23,7 +23,8 @@ export const CAPABILITY_NAMES = Object.freeze([
 export const CAPABILITY_STATES = Object.freeze(['verified', 'unsupported', 'unknown']);
 
 export const ADAPTER_CAPABILITY_NAMES = Object.freeze(['identified_questions']);
-const REQUIRED_CAPABILITY_NAMES = Object.freeze([...CAPABILITY_NAMES, ...ADAPTER_CAPABILITY_NAMES]);
+export const PINNED_CHECKOUT_PREPARED_DEPENDENCIES = 'pinned_checkout_prepared_dependencies';
+const REQUIRED_CAPABILITY_NAMES = Object.freeze([...CAPABILITY_NAMES, ...ADAPTER_CAPABILITY_NAMES, PINNED_CHECKOUT_PREPARED_DEPENDENCIES]);
 
 export function parseRequiredCapabilities(value) {
   if (value === undefined || value === null) return null;
@@ -139,6 +140,7 @@ export function admitAdapterCapabilities(adapter, required, catalogProfile, {reg
     : adapter === 'registry-questions-v1' ? catalogProfile === 'batch-claim-v1' && registryQuestions
     : true;
   for (const name of required ?? []) {
+    if(name===PINNED_CHECKOUT_PREPARED_DEPENDENCIES)continue; // exact executor evidence is checked by the grant writer
     const state = profileMatches ? qualification?.capabilities[name] ?? 'unknown' : 'unknown';
     if (state !== 'verified') throw new Error(
       'capability_not_available: ' + name + ' (adapter ' + (adapter ?? 'undeclared') + ' declares ' + state + ')');

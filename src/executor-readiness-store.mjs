@@ -27,8 +27,11 @@ export function migrateExecutorReadiness(db) {
     free_disk_bytes INTEGER NOT NULL, workspace_available INTEGER NOT NULL CHECK(workspace_available IN (0,1)),
     run_window_end INTEGER,
     failure_sequence INTEGER NOT NULL DEFAULT 0,
+    pinned_checkout_prepared_dependencies TEXT,
     PRIMARY KEY(worker,connection_id)
   ) WITHOUT ROWID`);
+  if(!db.prepare("SELECT 1 FROM pragma_table_info('executor_readiness') WHERE name='pinned_checkout_prepared_dependencies'").get())
+    db.exec('ALTER TABLE executor_readiness ADD COLUMN pinned_checkout_prepared_dependencies TEXT');
 }
 
 // The worker's own report. Times are durations from the bridge's receipt, never the worker's clock.
@@ -54,7 +57,7 @@ export function parseReadinessReport(report) {
 // Call inside a transaction. A late generation never revives a replaced executor and an old or repeated sequence is
 // ignored. A failed observation stays on record as failure_sequence: only a strictly newer ready observation of the
 // same generation clears it (the guard compares sequences), so a probe after cleanup alone does not make the executor eligible.
-export function recordExecutorReadiness(db, { worker, connectionId, report, now, config }) {
+export function recordExecutorReadiness(db, { worker, connectionId, report, now, config, verifyPinnedCheckoutPreparedDependencies }) {
   const next = parseReadinessReport(report);
   const prev = db.prepare('SELECT generation,sequence,failure_sequence FROM executor_readiness WHERE worker=? AND connection_id=?').get(worker, connectionId);
   if (prev && next.generation < prev.generation) return { accepted: false, reason: 'stale_generation' };
@@ -63,13 +66,25 @@ export function recordExecutorReadiness(db, { worker, connectionId, report, now,
   const state = !next.workspaceAvailable ? 'unavailable' : next.freeDiskBytes < config.minFreeDiskBytes ? 'disk_full' : next.state;
   const failureSequence = state === 'ready' ? (sameGeneration ? prev.failure_sequence : 0) : next.sequence;
   const validFor = Math.min(next.validForMs ?? config.maxValidityMs, config.maxValidityMs);
-  db.prepare(`INSERT INTO executor_readiness(worker,connection_id,generation,sequence,observed_at,valid_through,state,free_disk_bytes,workspace_available,run_window_end,failure_sequence)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?)
+  // Only the exact trusted internal verifier may attest. Never accept a
+  // worker-reported capability bit or carry proof over to a newer generation/sequence.
+  let verified=false;
+  if(state==='ready'&&typeof verifyPinnedCheckoutPreparedDependencies==='function') {
+    try {
+      const proof=verifyPinnedCheckoutPreparedDependencies(Object.freeze({
+        worker,connectionId,generation:next.generation,sequence:next.sequence,observedAt:now,validThrough:now+validFor,
+      }));
+      if(proof?.then)Promise.resolve(proof).catch(()=>{});
+      verified=proof===true;
+    } catch { /* only the ordinary readiness observation survives */ }
+  }
+  db.prepare(`INSERT INTO executor_readiness(worker,connection_id,generation,sequence,observed_at,valid_through,state,free_disk_bytes,workspace_available,run_window_end,failure_sequence,pinned_checkout_prepared_dependencies)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(worker,connection_id) DO UPDATE SET generation=excluded.generation,sequence=excluded.sequence,observed_at=excluded.observed_at,
       valid_through=excluded.valid_through,state=excluded.state,free_disk_bytes=excluded.free_disk_bytes,workspace_available=excluded.workspace_available,
-      run_window_end=excluded.run_window_end,failure_sequence=excluded.failure_sequence`)
+      run_window_end=excluded.run_window_end,failure_sequence=excluded.failure_sequence,pinned_checkout_prepared_dependencies=excluded.pinned_checkout_prepared_dependencies`)
     .run(worker, connectionId, next.generation, next.sequence, now, now + validFor, state, next.freeDiskBytes, next.workspaceAvailable ? 1 : 0,
-      next.runWindowMs === undefined ? null : now + next.runWindowMs, failureSequence);
+      next.runWindowMs === undefined ? null : now + next.runWindowMs, failureSequence, verified?`${next.generation}:${next.sequence}`:null);
   return { accepted: true, state };
 }
 
@@ -90,6 +105,7 @@ export function executorReadinessFacts(db, { id, worker, connectionId, runTimeou
       ...(row.run_window_end === null ? {} : { earlierRunEnd: row.run_window_end }),
     },
     failureSequence: row.failure_sequence, now,
+    pinnedCheckoutPreparedDependencies:row.pinned_checkout_prepared_dependencies===`${row.generation}:${row.sequence}`,
     duration: config.durationMs, returnReserve: config.returnReserveMs,
     providerEnd: FAR, leaseEnd: FAR,
     runEnd: Number.isSafeInteger(runTimeoutMs) ? now + runTimeoutMs : FAR,

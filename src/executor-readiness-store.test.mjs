@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Store } from './store.mjs';
 import { LEGACY_PROFILE } from './workers.mjs';
 import { parseReadinessReport } from './executor-readiness-store.mjs';
+import { parseRequiredCapabilities } from './execution.mjs';
 import { w1Live } from './w1-chooser.mjs';
 process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';
 
@@ -58,7 +59,7 @@ test('migration: a database from before the table gains it on open and keeps its
   raw.close();
   const upgraded = f.open(copy);
   assert.deepEqual(upgraded.db.prepare("SELECT name FROM pragma_table_info('executor_readiness') ORDER BY cid").all().map(r => r.name),
-    ['worker', 'connection_id', 'generation', 'sequence', 'observed_at', 'valid_through', 'state', 'free_disk_bytes', 'workspace_available', 'run_window_end', 'failure_sequence']);
+    ['worker', 'connection_id', 'generation', 'sequence', 'observed_at', 'valid_through', 'state', 'free_disk_bytes', 'workspace_available', 'run_window_end', 'failure_sequence', 'pinned_checkout_prepared_dependencies']);
   assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, version, 'the additive table needs no schema step');
   assert.equal(upgraded.db.prepare('SELECT count(*) n FROM assignments').get().n, 3, 'existing rows survive');
   assert.equal(upgraded.recordExecutorReadiness(worker, conn, report(1)).accepted, true);
@@ -246,4 +247,54 @@ test('expired resume is a fresh grant and passes readiness like a claim', t => {
   f.store.recordExecutorReadiness(worker, conn, report(3));
   assert.equal(code(resume), 'granted');
   assert.equal(f.store.db.prepare("SELECT epoch FROM claims WHERE request_id='job-1'").get().epoch, 2);
+});
+
+test('pinned checkout with prepared dependencies is an immutable requirement and needs exact trusted proof',async t=>{
+  const cap='pinned_checkout_prepared_dependencies';
+  assert.deepEqual(parseRequiredCapabilities([cap,cap]),[cap]);
+  assert.throws(()=>parseReadinessReport(report(1,{[cap]:'verified'})),/unknown field/);
+  const configure=(gate)=>{
+    const f=fixture(t,{ids:[],gate});
+    const payload={schema_version:1,request_id:'pinned',brief:'Inert checkout contract.',inputs:[],expected_output:'Result',execution_scope:'read-only'};
+    const submit=required=>f.store.submit(payload,{mode:'none'},null,'owner',false,null,'normal',null,payload,null,'dot','worker','worker',required);
+    submit([cap]);
+    assert.deepEqual(f.store.get('pinned').required_capabilities,[cap]);
+    assert.equal(submit(null).duplicate,true,'legacy omitted retry does not change the existing requirement');
+    assert.throws(()=>submit(['identified_questions']),/already exists|not identical|conflict|different/);
+    assert.deepEqual(f.store.get('pinned').required_capabilities,[cap]);
+    return f;
+  };
+  const unavailable='pinned_checkout_prepared_dependencies_unavailable';
+  for(const gate of [null,{enabled:true},{enabled:true,verifyPinnedCheckoutPreparedDependencies:()=>Promise.resolve(true)}]){
+    const f=configure(gate);
+    f.store.recordExecutorReadiness(worker,conn,report(1));
+    assert.equal(code(()=>f.claim('pinned','attempt')),unavailable);
+    assert.equal(f.queueState('pinned').claims,0);
+  }
+  const noProof=configure({enabled:true});
+  const batch=await noProof.store.claimBatch({next:1,available:1,worker,subject,connectionId:conn,claimant:'batch',acquisitionId:'batch-pinned',leaseMs:60_000},
+    (id,acq,mode,cap)=>noProof.store.claim(id,'batch',subject,8,null,worker,acq,60_000,undefined,conn,mode,null,null,cap));
+  assert.deepEqual(batch.claims,[]);
+  assert.deepEqual(batch.acquisition_receipt.slots.map(s=>s.reason),[unavailable]);
+  const gate={enabled:true,verifyPinnedCheckoutPreparedDependencies:proof=>proof.worker===worker&&proof.connectionId===conn&&proof.generation===1&&proof.sequence===2};
+  const f=configure(gate), before=f.queueState('pinned');
+  f.store.recordExecutorReadiness(worker,conn,report(2));
+  f.store.recordExecutorReadiness(worker,'conn-2',report(2));
+  assert.equal(code(()=>f.claim('pinned','wrong',{connection:'conn-2'})),unavailable);
+  f.store.recordExecutorReadiness(worker,conn,report(3));
+  assert.equal(code(()=>f.claim('pinned','revoked')),unavailable);
+  assert.deepEqual(f.queueState('pinned'),before,'refusal creates no claim or event and leaves queue position');
+  const aged=configure(gate);
+  aged.store.recordExecutorReadiness(worker,conn,report(2,{valid_for_ms:100}));
+  aged.tick(101);
+  assert.equal(code(()=>aged.claim('pinned','stale')),'workspace_unavailable');
+  assert.equal(aged.queueState('pinned').claims,0);
+  const retained=configure(gate);
+  retained.store.recordExecutorReadiness(worker,conn,report(2));
+  // A write by an old binary did not know the proof column; the exact stamp still fences it.
+  retained.store.db.prepare('UPDATE executor_readiness SET generation=2,sequence=1 WHERE worker=? AND connection_id=?').run(worker,conn);
+  assert.equal(code(()=>retained.claim('pinned','old-proof')),unavailable);
+  const fresh=configure(gate);
+  fresh.store.recordExecutorReadiness(worker,conn,report(2));
+  assert.ok(fresh.claim('pinned','approved').claim_id);
 });

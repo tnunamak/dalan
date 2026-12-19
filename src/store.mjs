@@ -1,3 +1,4 @@
+import { PINNED_CHECKOUT_PREPARED_DEPENDENCIES } from './execution.mjs';
 import { executorReadinessRefusal } from './executor-readiness-boundary.mjs';
 import { migrateWorkspaceReclaim } from './workspace-reclaim.mjs';
 import { migrateExecutorReadiness, recordExecutorReadiness, executorReadinessFacts, readinessConfig } from './executor-readiness-store.mjs';
@@ -4386,7 +4387,8 @@ export class Store {
   // A native protocol grant never comes back to continue or renew: its fixed deadline ends its rights (v3:195, v3:412).
   // Its run can still send stop evidence or its terminal finish (finishing), which ends the epoch in the same transaction.
   reviveHeldClaim(c,{finishing=false}={}) {
-    if(this.isProtocolJob(c.request_id)&&!finishing) return false;
+    const native=this.isProtocolJob(c.request_id);
+    if(!(native&&finishing)&&(native||this.requiresPinnedCheckout(this.db.prepare('SELECT required_capabilities FROM assignments WHERE request_id=?').get(c.request_id)))) return false;
     if(this.stopUnprovedHold(c.request_id,c.claim_id)?.reason===PARK_HOLD_REASON) return false; // a run that asked a question is over
     if(this.stopUnprovedHold(c.request_id,c.claim_id)?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`)) return false; // W1-46: the owner took the job back
     // A native run's late finish: the result keeps grant_ended_before_finish as its reason (delegated-results-store.mjs).
@@ -5716,7 +5718,7 @@ export class Store {
                 continue;
               }
             } catch(error) {
-              if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended','worker_disk_full','workspace_unavailable','no_compatible_run_window'].includes(error?.code))
+              if(['unstarted_claim_limit','queue_entry_changed','run_cap_ended','worker_disk_full','workspace_unavailable','no_compatible_run_window','pinned_checkout_prepared_dependencies_unavailable'].includes(error?.code))
                 refused.set(slot,error.code);
               if(error?.code==='capacity_full'||error?.message==='capacity_full'||error?.code==='capacity_unavailable') refused.set(slot,'capacity_unavailable');
               if(error?.message===pausedClaimMessage) refused.set(slot,'admission_paused');
@@ -6580,11 +6582,19 @@ export class Store {
   }
   // Amendment 14: with the opt-in on, every fresh grant (claim, batch slot, pull acquire, handoff, expired resume) passes here
   // in its own writer transaction. An observation is not a reservation; a refusal commits nothing and keeps queue position.
-  assertExecutorReady(context) {
+  requiresPinnedCheckout(row) {
+    return JSON.parse(row?.required_capabilities??'[]').includes(PINNED_CHECKOUT_PREPARED_DEPENDENCIES);
+  }
+  assertExecutorReady(context,{pinnedCheckout=false}={}) {
     const gate=this.executorReadinessGate;
+    const unavailable='pinned_checkout_prepared_dependencies_unavailable';
+    if(pinnedCheckout&&(gate?.enabled!==true||typeof gate.verifyPinnedCheckoutPreparedDependencies!=='function'||
+      typeof context.connectionId!=='string'||!context.connectionId))protocolError(unavailable);
     if(gate?.enabled!==true) return;
     if(!this.db.isTransaction) protocolError('transaction_required');
-    const facts=(gate.read??(c=>executorReadinessFacts(this.db,{...c,now:this.nowMs(),config:this.executorReadinessConfig})))(context);
+    const read=c=>executorReadinessFacts(this.db,{...c,now:this.nowMs(),config:this.executorReadinessConfig});
+    const facts=(pinnedCheckout?read:gate.read??read)(context);
+    if(pinnedCheckout&&facts?.pinnedCheckoutPreparedDependencies!==true)protocolError(unavailable);
     const reason=facts?.binding?.worker===context.worker&&facts?.binding?.connection===context.connectionId
       ?executorReadinessRefusal({...facts,enabled:true}):'workspace_unavailable';
     if(reason) protocolError(reason);
@@ -6593,7 +6603,8 @@ export class Store {
   recordExecutorReadiness(worker,connectionId,report) {
     if(this.executorReadinessGate?.enabled!==true) return null;
     if(typeof connectionId!=='string'||!connectionId) protocolError('readiness_requires_connection');
-    return this.transaction(()=>recordExecutorReadiness(this.db,{worker,connectionId,report,now:this.nowMs(),config:this.executorReadinessConfig}));
+    return this.transaction(()=>recordExecutorReadiness(this.db,{worker,connectionId,report,now:this.nowMs(),config:this.executorReadinessConfig,
+      verifyPinnedCheckoutPreparedDependencies:this.executorReadinessGate.verifyPinnedCheckoutPreparedDependencies}));
   }
   claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null,runCap=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');
@@ -6620,7 +6631,8 @@ export class Store {
     if(park&&takeover&&this.stopUnprovedHold(id,old.claim_id)?.reason===PARK_HOLD_REASON&&!this.expiredEpochReleasable(old)) throw parkedHolderRefusal(id,park);
     // The held run repeats its own claim (same claimant, subject and acquisition): it continues under the same epoch.
     const holderReturns=takeover&&acquisitionId!==null&&old.claimant===claimant&&old.subject===subject&&old.acquisition_id===acquisitionId;
-    const readinessOptedIn=this.executorReadinessGate?.enabled===true;
+    const pinnedCheckout=this.requiresPinnedCheckout(a);
+    const readinessOptedIn=pinnedCheckout||this.executorReadinessGate?.enabled===true;
     if(holderReturns&&!readinessOptedIn) this.holdExpiredForHolder(old);
     if(holderReturns&&!readinessOptedIn&&this.leaseExpired(old)&&this.stopUnprovedHold(id,old.claim_id)) {
       this.assertRetryConnection(id,old,worker,connectionId);
@@ -6643,7 +6655,7 @@ export class Store {
     this.assertAllocatorGrant(worker,a.execution,handoffStartMs===null?'claim':'handoff');
     // Observe within this same writer, ahead of chooser commits and capacity mutations.
     // Actual seat checks remain the existing allocator checks below/inside rotation.
-    if(readinessOptedIn) this.assertExecutorReady({id,worker,subject,connectionId,runCap,leaseMs,runTimeoutMs});
+    if(readinessOptedIn) this.assertExecutorReady({id,worker,subject,connectionId,runCap,leaseMs,runTimeoutMs},{pinnedCheckout});
     if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
     if(takeover&&this.leaseExpired(old)) this.assertStopProvedForTakeover(old);
     // W4 returning poll: a resume continues the held run's tuple, so only the credential it was granted under may resume it.
@@ -6795,7 +6807,7 @@ export class Store {
       this.assertPoolCapacity(id,old.worker,subject,1);
       this.settlement.assertClaimableInTransaction(id);
       this.assertAllocatorGrant(old.worker,a.execution,'claim');
-      this.assertExecutorReady({id,worker:old.worker,subject,connectionId:connectionId??old.connection_id,runCap:null,leaseMs:this.claimLeaseMs(old),runTimeoutMs:old.run_timeout_ms??null});
+      this.assertExecutorReady({id,worker:old.worker,subject,connectionId:connectionId??old.connection_id,runCap:null,leaseMs:this.claimLeaseMs(old),runTimeoutMs:old.run_timeout_ms??null},{pinnedCheckout:this.requiresPinnedCheckout(a)});
     }
     this.assertAttachmentRecipientQualified(id);
     this.assertRegrantReady(old);
