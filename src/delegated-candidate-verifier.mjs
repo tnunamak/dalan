@@ -121,6 +121,9 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
   const receipts = [];
   const comments = new Map();
   let treeProblem = null;
+  // Uncertainty fence (r091 W5): a check whose stop is not verified, or a runner lost mid-check, may
+  // still be running. No later check launches on an assumed stop; each carries the uncertainty reason.
+  let stopUncertainty = null;
   const readDigest = async () => {
     try {
       const observed = await readTreeDigest(seal);
@@ -133,6 +136,10 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     : observed !== seal.tree_digest ? 'candidate_changed' : null;
 
   for (const check_id of required) {
+    if (stopUncertainty) {
+      comments.set(check_id, stopUncertainty);
+      continue;
+    }
     if (treeProblem) {
       comments.set(check_id, treeProblem);
       continue;
@@ -155,10 +162,10 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
 
     const run_id = randomUUID();
     const started_at = new Date().toISOString();
-    let output;
+    let output, runnerLost = false;
     try {
       output = await runCheck({ check_id, run_id, materialized_path: seal.materialized_path });
-    } catch { /* infrastructure failure is not a product check failure */ }
+    } catch { runnerLost = true; /* infrastructure failure is not a product check failure */ }
     const finished_at = new Date().toISOString();
     const end = await readDigest();
     treeProblem = compare(end);
@@ -175,7 +182,12 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     // A zero exit that ran no tests is not a pass (only when the summary was read and says zero). It did not check the
     // change, and it is not a test failure either, so it is not run (v3 W5.4: separate test failures from other failures).
     const noTests = exit === 0 && !treeProblem && summary.test_count?.tests === 0;
-    const reason = treeProblem ?? attestationReason ?? (exit === null ? 'bridge_check_not_run' : noTests ? 'no_tests_ran' : exit === 0 ? null : 'bridge_check_failed');
+    // A typed not-run reason from the runner (timeout, cancel, unverified stop, changed definition,
+    // unavailable host) is the check's reason, not a generic bridge_check_not_run.
+    const runnerReason = exit === null && output?.state === 'not_run' &&
+      typeof output.reason === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(output.reason) ? output.reason : null;
+    if (runnerLost || runnerReason === 'host_stop_unverified') stopUncertainty = 'host_stop_unverified';
+    const reason = treeProblem ?? attestationReason ?? (exit === null ? runnerReason ?? (runnerLost ? 'host_stop_unverified' : 'bridge_check_not_run') : noTests ? 'no_tests_ran' : exit === 0 ? null : 'bridge_check_failed');
     const state = treeProblem || exit === null || noTests ? 'not_run' : exit === 0 ? 'passed' : 'failed';
     receipts.push({
       request_id: seal.request_id, report_id: seal.report_id,

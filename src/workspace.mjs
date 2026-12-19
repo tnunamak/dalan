@@ -1005,6 +1005,14 @@ export function uploadedPatchRefusal(outcome,adoption,adoptionError=null) {
   if(detail===null) return null;
   return `uploaded_patch_not_adopted: the bridge did not apply ${detail}. No report was stored. Apply the change with apply_patch (each call up to 256 KiB) or upload one patch made against the job's base commit, then finish again; or finish blocked with reason patch_does_not_apply.`;
 }
+// After a verified stop, why a hosted owner check produced no exit (r091 W5): a timeout or cancel is
+// its own typed reason, never host unavailability; an observed exit is the result (null here).
+export function verificationHostedReason(hosted,phase) {
+  if(hosted.timedOut) return 'verification_timed_out';
+  if(hosted.cancelled) return 'verification_cancelled';
+  if(!phase||hosted.error||!Number.isInteger(phase.exit?.code)) return 'host_execution_unavailable';
+  return null;
+}
 export class Workspace {
   constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
@@ -2550,6 +2558,12 @@ export class Workspace {
             return notRun(/\(budget exceeded: wall\)/.test(String(error?.message))?'dependency_preparation_timed_out':'dependency_preparation_failed');
           }
           if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
+          // Stage recheck before the check effect (r091 W5): permission or the frozen definition may
+          // have changed during setup; never launch on the pre-setup reading alone.
+          if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
+          const preLaunch=hostCheckAuthorization(frozen.repo,check_id,spec,assignment);
+          if(preLaunch.refusal||!matchesFrozenDefinition(frozen,check_id,preLaunch.spec))
+            return notRun('verification_definition_changed');
           let hosted;
           try {
             if(!stillOpen()) return notRun('verification_no_longer_open');
@@ -2573,8 +2587,8 @@ export class Workspace {
             return notRun('host_execution_input_mismatch');
           if(hosted.executionInputSha256!==input) return notRun('host_immutable_snapshot_unavailable');
           const phase=hosted.phases.find(item=>item.name==='check');
-          if(!phase||hosted.error||hosted.cancelled||hosted.timedOut||!Number.isInteger(phase.exit?.code))
-            return notRun('host_execution_unavailable');
+          const hostedReason=verificationHostedReason(hosted,phase);
+          if(hostedReason) return notRun(hostedReason);
           // The host saw the command exit. That says nothing about whether any test ran (v3 W5: attested exit).
           return {state:'exited',exit_code:phase.exit.code,execution_input_sha256:input,evidence:'attested_exit',
             output:phase.bytes,toolchain:{node:runtimeVersions().node,environment_lock_sha256:hosted.dependencies?.lock_sha256??null},...facts};
