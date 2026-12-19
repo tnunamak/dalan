@@ -466,3 +466,38 @@ test('unreadable exact ask produces one typed gap without hiding healthy asks', 
     assert.equal(snapshot(),count,'projection must not emit another notification');
   } finally { store.db.close(); }
 });
+
+test('unreadable exact reminder produces one typed gap without hiding healthy reminders or asks', () => {
+  const {store,clock}=open(), bad='bad-reminder-lookup', good='healthy-reminder-lookup';
+  try {
+    submit(store,bad); ask(store,bad,claim(store,bad),'q-bad');
+    submit(store,good); ask(store,good,claim(store,good),'q-good');
+    store.sweepStaleLeases(20);
+    const interval=questionReminderInterval();
+    clock.t=interval;
+    assert.equal(store.sweepQuestionReminders(interval),2);
+    const seq=(id,reason)=>store.db.prepare('SELECT seq FROM continuing_events WHERE request_id=? AND reason=?').get(id,reason).seq;
+    const expected=[seq(bad,'question:ask:q-bad'),seq(good,'question:ask:q-good'),seq(good,'question:reminder:q-good')].sort((a,b)=>a-b);
+    const unreadable=seq(bad,'question:reminder:q-bad');
+    const notifications=()=>store.db.prepare('SELECT id,state,attempts FROM notifications ORDER BY id').all();
+    const before=notifications();
+    const reminder=store.questionReminderCurrent.bind(store), lookup=store.waitingOnOwnerAnswer.bind(store);
+    let inReminder=false,hits=0;
+    store.questionReminderCurrent=(id,q)=>{
+      inReminder=true;
+      try { return reminder(id,q); } finally { inReminder=false; }
+    };
+    store.waitingOnOwnerAnswer=(id,q)=>{
+      if(inReminder&&id===bad&&q==='q-bad') {
+        hits++;
+        throw Object.assign(new Error('fixture lookup I/O failure'),{code:'EIO'});
+      }
+      return lookup(id,q);
+    };
+    const page=ownerInboxStream(store).read();
+    assert.equal(hits,1);
+    assert.deepEqual(page.events.map(e=>e.sequence),expected);
+    assert.deepEqual(page.gaps.map(g=>[g.sequence,g.reason]),[[unreadable,'state_unreadable']]);
+    assert.deepEqual(notifications(),before,'reading the projection must not enqueue or attempt delivery');
+  } finally { store.db.close(); }
+});
