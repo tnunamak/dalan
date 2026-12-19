@@ -273,6 +273,7 @@
   "node scripts/cleanup-nonblocking-e2e.mjs",
   "DOT_BRIDGE_ALLOW_SHARED_NET_INSTALL=1 node scripts/workspace-disk-test.mjs",
   "node scripts/worker-break-test.mjs",
+  "node scripts/failure-type-test.mjs",
   "node scripts/claim-denial-test.mjs",
   "node scripts/worker-break-e2e.mjs",
   "node scripts/expiry-sweep-test.mjs",
