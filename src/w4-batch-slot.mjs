@@ -36,10 +36,12 @@ export function reserveBatchSlotsInTransaction(store, digest, slots) {
   const capR = store.settlement.relationshipCapacity(), wanted = new Map();
   const relationships = new Map();
   for (const slot of pending) {
-    const relationship = db.prepare("SELECT relationship FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(slot.request_id)?.relationship
+    const job = db.prepare("SELECT relationship,state FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(slot.request_id);
+    const relationship = job?.relationship
       ?? db.prepare('SELECT relationship_id FROM assignments WHERE request_id=?').get(slot.request_id)?.relationship_id ?? 'direct';
     relationships.set(slot.slot, relationship);
-    wanted.set(relationship, (wanted.get(relationship) ?? 0) + 1);
+    // Existing open jobs already paid the relationship charge; legacy rows without one still pay.
+    if (relationship !== 'direct' && job?.state !== 'open') wanted.set(relationship, (wanted.get(relationship) ?? 0) + 1);
   }
   for (const [relationship, count] of wanted) {
     const held = store.settlement.weightedOccupancy(relationship);

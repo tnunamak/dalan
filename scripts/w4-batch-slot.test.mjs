@@ -36,7 +36,7 @@ const claims = store => store.db.prepare('SELECT request_id, acquisition_id FROM
 
 test('RejectedBatchLeavesNoReservations: a batch the bridge cannot hold whole is refused with no plan, slot, claim or grant', async () => {
   const ids = ['b1', 'b2', 'b3'];
-  for (const [settlement, scope] of [[{ capacity: 10 }, 'tenant'], [{ capacity: 100, relationshipCapacity: 10 }, 'relationship']]) {
+  for (const [settlement, scope] of [[{ capacity: 10 }, 'tenant']]) {
     const { store } = fixture(ids, settlement);
     let granted = 0;
     await assert.rejects(store.claimBatch(batch('too-big'), () => { granted++; }), error => {
@@ -182,10 +182,10 @@ test('owner limits reserve room for a second relationship across ordinary and ba
     const refused=e=>e.code==='settlement_capacity_full'&&e.scope==='relationship';
     assert.throws(()=>admit('rela04','relation_a'),refused);
     assert.equal(store.hasAssignment('rela04'),false);
-    await assert.rejects(store.claimBatch(batch('relation-a-too-big',2),()=>assert.fail('no grant may begin')),refused);
-    assert.deepEqual(slots(store),[]);
-    assert.deepEqual(plans(store),[]);
-    assert.deepEqual(claims(store),[]);
+    const claimed=await store.claimBatch(batch('relation-a-already-charged',2),take(store));
+    assert.equal(claimed.claims.length,2,'slots for admitted work use tenant room even with an explicit relationship cap');
+    assert.equal(slots(store).filter(row=>row.state==='settled').length,2);
+    assert.equal(claims(store).length,2);
     admit('relb01','relation_b');
     assert.equal(store.hasAssignment('relb01'),true);
     for (const cap of [18, 19, 20]) assert.throws(()=>load(cap),{code:'invalid_settlement_relationship_capacity'});
@@ -232,6 +232,62 @@ test('default leaves one weighted job for a second enrolled relationship without
       }
     } finally {store.db.close();}
   }
+});
+
+const enrollForCapacity = (store,{ended=false}={}) => {
+  const q=store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at,ended_at) VALUES(?,'[]',?,'service_native','new_work','none',?,?)");
+  const stamp=new Date(start).toISOString();
+  q.run('relation_a','dot',stamp,null);
+  q.run('relation_b','bee',stamp,ended?stamp:null);
+};
+
+test('a small tenant keeps one admission even with two relationships',()=>{
+  for(const capacity of [3,4,5,6]){
+    const {store}=fixture([],{capacity});
+    try{
+      enrollForCapacity(store);
+      admitRelationship(store,'small-capacity-job','relation_a');
+      assert.equal(store.hasAssignment('small-capacity-job'),true);
+      assert.equal(store.settlement.relationshipCapacity(),capacity<6?capacity:3);
+    }finally{store.db.close();}
+  }
+});
+
+test('a direct job does not consume a relationship ceiling',async()=>{
+  const {store}=fixture([],{capacity:15,relationshipCapacity:3});
+  try{
+    enrollForCapacity(store);
+    store.db.prepare("UPDATE relationships SET counterpart_ref='muse' WHERE relationship_id='relation_a'").run();
+    for(let i=0;i<3;i++){
+      const args=[{schema_version:1,request_id:'direct-job-'+i,brief:'Direct capacity fixture.',inputs:[],expected_output:'Result',execution_scope:'read-only'},{mode:'none'},null,'owner'];
+      args[28]='owner-digest';
+      store.submit(...args);
+    }
+    assert.equal(store.settlement.weightedOccupancy('direct'),9);
+    const result=await store.claimBatch(batch('direct-at-ceiling',3),take(store));
+    assert.equal(result.claims.length,3);
+  }finally{store.db.close();}
+});
+
+test('an already-charged relationship can batch claim at its ceiling',async()=>{
+  const {store}=fixture([],{capacity:12});
+  try{
+    enrollForCapacity(store);
+    for(let i=0;i<3;i++)admitRelationship(store,'batch-at-threshold-'+i,'relation_a');
+    assert.equal(store.settlement.weightedOccupancy('relation_a'),9);
+    const result=await store.claimBatch(batch('relationship-at-ceiling',3),take(store));
+    assert.equal(result.claims.length,3);
+    assert.equal(slots(store).filter(slot=>slot.state==='settled').length,3);
+  }finally{store.db.close();}
+});
+
+test('an ended relationship does not reduce the surviving relationship ceiling',()=>{
+  const {store}=fixture([],{capacity:12});
+  try{
+    enrollForCapacity(store,{ended:true});
+    for(let i=0;i<4;i++)admitRelationship(store,'only-active-'+i,'relation_a');
+    assert.equal(store.settlement.weightedOccupancy('relation_a'),12);
+  }finally{store.db.close();}
 });
 
 test('a legacy batch slot without a job envelope is charged to the recorded relationship',()=>{
