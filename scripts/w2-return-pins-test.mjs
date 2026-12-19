@@ -249,7 +249,7 @@ test('owner events are built only by the journal adapter and owner-attention is 
   assert.doesNotMatch(attention,/owner-wake-envelope|owner-feed-cloud-events|ownerWakeEnvelope|cloudevents/i);
 });
 
-test('native polling does not mark a result received until a readable terminal report; no host acceptance or turn is implied',async t=>{
+test('native polling stays a peek even when a terminal reply is lost; no host acceptance or turn is implied',async t=>{
   const f=taskFixture(t,{status:'queued'});
   const taskId=await f.ready();
   assert.deepEqual(f.calls.read,[true]);
@@ -260,10 +260,19 @@ test('native polling does not mark a result received until a readable terminal r
   assert.deepEqual(f.calls.read,[true,true]);
   f.row.status='finished';
   f.row.report={outcome:'completed',summary:'Fictional result.',result:'One label'};
+  f.row.w2_return={state:'verification_pending'};
+  const held=await f.route.request('tasks/get',{taskId},{});
+  assert.equal(held.status,'working');
+  assert.equal(held.result,undefined);
+  assert.deepEqual(f.calls.read,[true,true,true]);
+  delete f.row.w2_return;
+  // Drop a readable reply as if transport lost it. Preparing bytes is not an explicit result read.
+  await f.route.request('tasks/get',{taskId},{});
+  assert.deepEqual(f.calls.read,[true,true,true,true]);
   const read=await f.route.request('tasks/get',{taskId},{});
   assert.equal(read.status,'completed');
   assert.equal(read.result.structuredContent.report.result,'One label');
-  assert.deepEqual(f.calls.read,[true,true,true,false]);
+  assert.deepEqual(f.calls.read,[true,true,true,true,true]);
   assert.deepEqual(read.result.structuredContent.native_return,{
     result_readback:'prepared_for_caller',host_acceptance:'not_observed',turn_start:'not_observed',automatic_resume:'not_armed'});
   // The fake client, not the bridge's readback, owns separately observed native stages.
@@ -280,4 +289,5 @@ test('native polling does not mark a result received until a readable terminal r
   const reopened=await f.route.request('tasks/get',{taskId},{});
   assert.equal(reopened.result.structuredContent.report.result,'One label');
   assert.equal(reopened.result.structuredContent.native_return.host_acceptance,'not_observed');
+  assert.deepEqual(f.calls.read,[true,true,true,true,true,true]);
 });
