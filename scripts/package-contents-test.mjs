@@ -9,6 +9,7 @@ import path from 'node:path';
 import { marked } from 'marked';
 import './release/rehearse-upgrade-test.mjs';
 import './acceptance/grade-run.test.mjs';
+import './release/upgrade-0991-test.mjs';
 
 // npm's launcher may also resolve `node` via PATH. Prefer both tools from
 // the running Node installation, while retaining PATH as npm's fallback.

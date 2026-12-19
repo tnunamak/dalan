@@ -8,6 +8,7 @@ const root = path.resolve(import.meta.dirname, '..');
 const NOT_IN_SUITE = {
   'scripts/release/rehearse-upgrade-test.mjs': 'runs through package-contents-test.mjs',
   'scripts/acceptance/grade-run.test.mjs': 'runs through package-contents-test.mjs',
+  'scripts/release/upgrade-0991-test.mjs': 'runs through package-contents-test.mjs',
   'scripts/acp-malformed-clarification-accept-test.mjs': 'runs through case 108 of acp-review-test.mjs',
   'scripts/update-probe-unsettled-scratch-test.mjs': 'runs through service-update-runtime-test.mjs',
   'scripts/service-update-probe-deadline-test.mjs': 'runs through service-update-runtime-test.mjs',
