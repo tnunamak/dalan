@@ -4820,7 +4820,8 @@ export class Store {
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:parseCapabilityRow(a.required_capabilities).required,...(parseCapabilityRow(a.required_capabilities).malformed?{required_capabilities_malformed:true}:{}),review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    const capabilities=this.readCapabilityRow(a);
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:capabilities.required,...(capabilities.malformed?{required_capabilities_malformed:true}:{}),review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -5962,6 +5963,11 @@ export class Store {
     this.malformedCapabilityRowsLogged.add(key);
     try { this.onMalformedRequiredCapabilities?.(a?.request_id??null); } catch { /* diagnostic only */ }
   }
+  readCapabilityRow(a) {
+    const row=parseCapabilityRow(a.required_capabilities);
+    if(row.malformed)this.noteMalformedCapabilityRow(a);
+    return row;
+  }
   // Only a public-tool requirement fails closed. A malformed row naming no
   // public tool stays visible (logged, and shown separately to the owner); a
   // malformed row naming one is hidden until the row is repaired, as is a
@@ -5969,8 +5975,7 @@ export class Store {
   // and generation (undefined generation: the current route, as at submit).
   nativeToolVisible(a,worker,generation=undefined) {
     if(!a?.required_capabilities)return true;
-    const row=parseCapabilityRow(a.required_capabilities);
-    if(row.malformed)this.noteMalformedCapabilityRow(a);
+    const row=this.readCapabilityRow(a);
     if(!row.publicTools.length)return true;
     if(row.malformed||a.target_worker!==worker||generation===null||generation===false)return false;
     try { this.nativeToolAdmission.assert(worker,row.required,generation); return true; }
@@ -6652,8 +6657,7 @@ export class Store {
       if(batchMode!=='retry') {this.touchHeldClaim(id,old.claim_id,subject,worker);this.markNotesSeen(id,subject,worker);}
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationClaimFields(id)};
     }
-    const capabilityRow=parseCapabilityRow(a.required_capabilities);
-    if(capabilityRow.malformed)this.noteMalformedCapabilityRow(a);
+    const capabilityRow=this.readCapabilityRow(a);
     if(capabilityRow.malformed&&capabilityRow.publicTools.length)throw requiredToolRefusal(capabilityRow.publicTools);
     const required=a.required_capabilities?capabilityRow.required:null;
     this.nativeToolAdmission.assert(worker,required,commitGeneration(subject,connectionId));
@@ -8126,7 +8130,7 @@ export class Store {
       this.db.prepare("UPDATE notifications SET state='suppressed',last_error='protocol retention expired' WHERE id=?").run(id);return null;
     }
     if(row.kind==='event'&&(row.wake_kind==='submit'||row.wake_kind==='rewake')) {
-      let named; try { named=JSON.parse(row.body)?.data?.request_id; } catch { /* not an assignment event body */ }
+      const named=this.workerWakeNamedRequest(row);
       if(this.isReleaseProbeId(row.request_id)||named!==row.request_id&&this.isReleaseProbeId(named)){
         this.db.prepare("UPDATE notifications SET state='suppressed',last_error='explicit release diagnostic' WHERE id=?").run(id);
         return null;
@@ -8134,11 +8138,7 @@ export class Store {
       // Proof may have expired since the wake was queued: hold the send
       // unsuppressed until the named work is visible again, so a fresh
       // verification still wakes the worker exactly once.
-      const wakeSub=this.db.prepare('SELECT worker FROM subscriptions WHERE id=?').get(row.subscription_id);
-      for(const wakeId of new Set([row.request_id,named])) {
-        const wakeRow=wakeId?this.db.prepare('SELECT request_id,target_worker,required_capabilities FROM assignments WHERE request_id=?').get(wakeId):null;
-        if(wakeRow&&wakeSub&&!this.nativeToolVisible(wakeRow,wakeSub.worker))return null;
-      }
+      if(!this.workerWakeProofReady(row,named)) return null;
       if(!this.workerWakeSourceReady(row)) return null;
       const blocked=this.db.prepare(`SELECT 1 FROM pr_claim_blocks
         WHERE request_id IN (?1,CASE WHEN json_valid(?2) THEN json_extract(?2,'$.data.request_id') END)`).get(row.request_id,row.body);
@@ -8522,6 +8522,18 @@ export class Store {
     this.suppressFinishedQuestions();
     return rows;
   }); }
+  workerWakeNamedRequest(row) {
+    try { return JSON.parse(row.body)?.data?.request_id; } catch { return undefined; }
+  }
+  workerWakeProofReady(row,named) {
+    const wakeSub=this.db.prepare('SELECT worker FROM subscriptions WHERE id=?').get(row.subscription_id);
+    if(!wakeSub)return true; // Missing subscriptions still take their ordinary dispatch-time suppression path.
+    for(const wakeId of new Set([row.request_id,named])) {
+      const wakeRow=wakeId?this.db.prepare('SELECT request_id,target_worker,required_capabilities FROM assignments WHERE request_id=?').get(wakeId):null;
+      if(wakeRow&&!this.nativeToolVisible(wakeRow,wakeSub.worker))return false;
+    }
+    return true;
+  }
   workerWakeSourceReady(row,blocked=this.destinationBlockRecheck()) {
     if(row.kind!=='event'||!['submit','rewake'].includes(row.wake_kind))return true;
     const offered=this.db.prepare(`SELECT request_id,payload,target_worker,execution FROM assignments WHERE request_id=COALESCE(
@@ -8536,7 +8548,10 @@ export class Store {
   due() {
     const blocked=this.destinationBlockRecheck();
     return this.db.prepare(`SELECT * FROM notifications WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=? AND ${RESULT_SETTLED} ORDER BY next_at,created_at,id`)
-      .iterate(Date.now()).filter(row=>this.workerWakeSourceReady(row,blocked)).take(10).toArray();
+      .iterate(Date.now()).filter(row=>this.workerWakeSourceReady(row,blocked))
+      // An ordinary wake awaiting proof must not take a dispatch slot. Leave it unchanged and recheck at send time too.
+      .filter(row=>row.kind!=='event'||!['submit','rewake'].includes(row.wake_kind)||this.workerWakeProofReady(row,this.workerWakeNamedRequest(row)))
+      .take(10).toArray();
   }
   uncertain(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND (? IS NULL OR request_id=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC").all(id??null,id??null); }
   uncertainOne(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND request_id=? ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC LIMIT 1").get(id)??null; }

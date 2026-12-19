@@ -173,3 +173,51 @@ test('malformed capability rows are logged and shown separately; only public-too
   assert.equal(toolRead.status,'queued');
   assert.deepEqual([...f.malformedLogged].sort(),['malformed_plain_job','malformed_tool_job']);
 });
+test('ten gated wakes do not delay later ordinary notifications',async t=>{
+  const f=fixture(t,true,{connectionIsLive:()=>true});
+  await f.verify(search);
+  for(let i=0;i<10;i++) f.submit('review_wait_'+i,[search]);
+  f.submit('review_ordinary',null);
+  for(let i=0;i<11;i++){
+    const id=i===10?'review_ordinary':'review_wait_'+i;
+    const sub='review-sub-'+i;
+    f.store.subscribe(sub,'http://127.0.0.1/hook'+i,'fixture-signing-value',new Date(base+3600_000).toISOString(),'local-principal','dot',{builtin:true,issuer:'fixture',connection_id:'fixture-connection',connection:{worker:'dot'}});
+    f.store.queueEvent(id,{id:sub},true);
+    assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM notifications WHERE request_id=? AND subscription_id=?').get(id,sub).n,1);
+  }
+  f.store.db.prepare("UPDATE notifications SET state='delivered'").run();
+  for(let i=0;i<11;i++) f.store.db.prepare("UPDATE notifications SET state='pending',next_at=? WHERE request_id=? AND subscription_id=?").run(i,i===10?'review_ordinary':'review_wait_'+i,'review-sub-'+i);
+  f.advance(100);
+  const due=f.store.due();
+  assert.ok(due.some(row=>row.request_id==='review_ordinary'),'a persistently gated prefix must not monopolize the delivery batch');
+  assert.deepEqual(due.map(row=>row.request_id),['review_ordinary']);
+  assert.ok(f.store.startAttempt(due[0].id,null),'the later ordinary wake can proceed');
+  const held=f.store.db.prepare("SELECT id,request_id,state,attempts FROM notifications WHERE state='pending' AND subscription_id LIKE 'review-sub-%' AND request_id LIKE 'review_wait_%' ORDER BY next_at").all();
+  assert.equal(held.length,10);
+  for(const row of held) {
+    assert.equal(f.store.startAttempt(row.id,null),null,'a direct send still rechecks exact proof');
+    assert.equal(row.state,'pending');
+    assert.equal(row.attempts,0);
+  }
+  assert.deepEqual(f.store.due(),[],'held rows cannot spin through the batch');
+  await f.verify(search);
+  const restored=f.store.due();
+  assert.deepEqual(restored.map(row=>row.id),held.map(row=>row.id),'new proof restores the existing queue rows');
+  assert.ok(f.store.startAttempt(restored[0].id,null));
+  assert.equal(f.store.startAttempt(restored[0].id,null),null,'the existing notification has only one attempt');
+});
+
+test('an owner read is enough to log a malformed capability row exactly once',async t=>{
+  const f=fixture(t);
+  await f.verify(search);
+  f.submit('malformed_read_first',[search]);
+  f.store.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run('["web_search",','malformed_read_first');
+  assert.deepEqual(f.malformedLogged,[]);
+  const job=f.store.get('malformed_read_first');
+  assert.deepEqual(job.required_capabilities,[search]);
+  assert.equal(job.required_capabilities_malformed,true);
+  assert.deepEqual(f.malformedLogged,['malformed_read_first']);
+  assert.equal(f.store.get('malformed_read_first').required_capabilities_malformed,true);
+  assert.deepEqual(f.store.listPending('dot',{generation:generationKey}),[]);
+  assert.deepEqual(f.malformedLogged,['malformed_read_first'],'later owner and worker reads share the diagnostic dedupe');
+});
