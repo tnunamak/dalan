@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {submitCliOptions,SUBMIT_OPTIONS,validateSubmitControls} from '../src/submit-controls.mjs';
+import {INVALID_SUBMIT_CONTROLS,submitCliOptions,SUBMIT_OPTIONS,validateSubmitCliEarly,validateSubmitControls} from '../src/submit-controls.mjs';
 import {cancelJsonRequested,localCancelArguments} from '../src/protocol-owner-mutations.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
@@ -305,7 +305,7 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
         catch { return transportFailure(new Error('invalid admin response')); }
         const successorRefusal=res.statusCode===409&&value?.code===SUCCESSOR_CAPACITY_FULL&&value.request_certainty==='declined'?
           safeSuccessorCapacityRefusal(value.successor_refusal):null;
-        if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,...(successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{}),requester_advice:safeRequesterAdvice(value?.requester_advice),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(value?.code==='deleted'?{code:value.code}:{}),...(value?.code==='settlement_capacity_full'?{code:value.code,...(value.subreason?{subreason:value.subreason}:{}),...(value.scope?{scope:value.scope}:{})}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(['consumer_required','consumer_unreachable'].includes(value?.code)&&Array.isArray(value?.fix)?{code:value.code,fix:value.fix}:{}),...(value?.code==='assignment_version_unsupported'?{local_code:value.code,version_refusal:{supported_versions:value.supported_versions,sent_version:value.sent_version,dalan_version:value.dalan_version},fix:[value.fix]}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
+        if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,...(successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{}),requester_advice:safeRequesterAdvice(value?.requester_advice),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(value?.code==='deleted'?{code:value.code}:{}),...(res.statusCode===400&&value?.code===INVALID_SUBMIT_CONTROLS&&['/submit','/submit-preview','/owner/v1/job/submit-w2','/owner/v1/job/preview-w2'].includes(route)?{local_code:INVALID_SUBMIT_CONTROLS}:{}),...(value?.code==='settlement_capacity_full'?{code:value.code,...(value.subreason?{subreason:value.subreason}:{}),...(value.scope?{scope:value.scope}:{})}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(['consumer_required','consumer_unreachable'].includes(value?.code)&&Array.isArray(value?.fix)?{code:value.code,fix:value.fix}:{}),...(value?.code==='assignment_version_unsupported'?{local_code:value.code,version_refusal:{supported_versions:value.supported_versions,sent_version:value.sent_version,dalan_version:value.dalan_version},fix:[value.fix]}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
         else resolve(value);
       });
     });
@@ -938,6 +938,7 @@ async function main() {
     }
     case 'submit': {
       if(submitOptions.unknown.length) throw new Error(`submit: unknown option ${JSON.stringify(submitOptions.unknown[0])}. See the options with: dalan submit --help`);
+      validateSubmitCliEarly(submitOptions);
       let activeW2=null;
       const request=async(path,method,payload,headers,...rest)=>{
         const envelope=w2SubmitEnvelope(path,payload,activeW2);

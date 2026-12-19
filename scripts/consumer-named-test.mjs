@@ -850,3 +850,57 @@ test('submit admission keyed waiting compatibility requires an exact authorized 
   assert.throws(()=>store.checkRetry(...wire('owner',key,{...payload,brief:'Different retained job.'})),/KEY_CONFLICT/);
   assert.throws(()=>store.checkRetry(...wire('other')),/owner/);
 });
+
+test('submit admission reserves preview and rejects bad explicit timeout before reading a job',async()=>{
+  const controls=await import('../src/submit-controls.mjs');
+  const cli=fs.readFileSync(path.join(repo,'bin/dot-worker.mjs'),'utf8');
+  const start=cli.indexOf("    case 'submit': {")+"    case 'submit': {".length;
+  const early=cli.slice(start,cli.indexOf('      let activeW2=null;',start));
+  const enter=new Function('submitOptions','validateSubmitCliEarly',early);
+  const ambiguous=controls.submitCliOptions(['--objective-key','--dry-run','--json']);
+  assert.equal(ambiguous.has('--dry-run'),true);
+  const fields=field=>error=>error?.code===controls.INVALID_SUBMIT_CONTROLS&&error.reasons[0].field===field;
+  assert.throws(()=>enter(ambiguous,controls.validateSubmitCliEarly),fields('--objective-key'));
+  for(const args of [['--timeout'],['--timeout','0'],['--timeout','3601'],['--timeout','1.5'],['--timeout','nope'],['--timeout','7','--timeout','0']])
+    assert.throws(()=>enter(controls.submitCliOptions(args),controls.validateSubmitCliEarly),fields('--timeout'));
+  assert.doesNotThrow(()=>enter(controls.submitCliOptions(['--wait','--timeout','3600','--dry-run']),controls.validateSubmitCliEarly));
+});
+
+test('submit admission owner CLI projects only the named typed refusal on its 400 submit routes',async()=>{
+  const controls=await import('../src/submit-controls.mjs');
+  const cli=fs.readFileSync(path.join(repo,'bin/dot-worker.mjs'),'utf8');
+  const start=cli.indexOf('        const successorRefusal=');
+  const end=cli.indexOf('        else resolve(value);',start);
+  const adapt=new Function('value','route','res','reject','resolve','SUCCESSOR_CAPACITY_FULL','safeRequesterAdvice','INVALID_SUBMIT_CONTROLS',cli.slice(start,end)+'else resolve(value);');
+  const refusal={error:'fixture refusal',code:controls.INVALID_SUBMIT_CONTROLS,verdict:'reject',reasons:[],request_certainty:'declined'};
+  const response=(route,value=refusal,statusCode=400)=>{
+    let result;
+    const done=item=>{result=item;};
+    adapt(value,route,{statusCode},done,done,'capacity',()=>[],controls.INVALID_SUBMIT_CONTROLS);
+    return result;
+  };
+  assert.equal(response('/submit').local_code,controls.INVALID_SUBMIT_CONTROLS);
+  assert.equal(response('/owner/v1/job/submit-w2').local_code,controls.INVALID_SUBMIT_CONTROLS);
+  assert.equal(response('/get').local_code,undefined);
+  assert.equal(response('/submit',{...refusal,code:'arbitrary_fixture'}).local_code,undefined);
+  assert.equal(response('/submit',refusal,403).local_code,undefined);
+});
+
+test('submit admission typed held and routed controls precede semantic checks',async()=>{
+  const controls=await import('../src/submit-controls.mjs');
+  const http=fs.readFileSync(path.join(repo,'src/server.mjs'),'utf8');
+  const start=http.indexOf('async function submitPolicy(body,req,dryRun) {')+'async function submitPolicy(body,req,dryRun) {'.length;
+  const policy=new Function('body','req','dryRun','store','PULL_PAGE_PREFIX','validateSubmitControls',
+    http.slice(start,http.indexOf('  const consumer=',start)));
+  const opts={assignment:job(),consumer:false,max_queued:0};
+  const typed={code:controls.INVALID_SUBMIT_CONTROLS};
+  assert.throws(()=>policy(opts,{method:'POST',headers:{}},false,{pullQueue:{row:()=>null}},'pull_',controls.validateSubmitControls),typed);
+  const first=http.indexOf("    if(url.pathname==='/submit-preview'&&body.after!==undefined)");
+  const end=http.indexOf('      const reply=submitAfter',first);
+  const held=new Function('body','url','store','hasHeldFollowup','validateSubmitControls','admissionConsumer',http.slice(first,end)+'}');
+  const ownerRun=(body,pathname,hasHeld=false)=>held(body,{pathname},{hasAssignment:()=>false,db:{}},()=>hasHeld,controls.validateSubmitControls,()=>{throw new Error('semantic consumer sentinel');});
+  const invalid={assignment:job(),consumer:42,after:{}};
+  assert.throws(()=>ownerRun(invalid,'/submit'),typed);
+  assert.throws(()=>ownerRun({assignment:job(),after:{}},'/submit-preview'),typed);
+  assert.throws(()=>ownerRun(invalid,'/submit',true),/semantic consumer sentinel/); // exact existing envelope remains for held authorization
+});

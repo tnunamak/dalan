@@ -2189,6 +2189,10 @@ function admitPolicyWorker(worker,assignment,execution,approvedRevision) {
 const policyPage=(worker,cursor=null)=>store.pullQueue.list(worker,admitPolicyWorker,cursor);
 async function submitPolicy(body,req,dryRun) {
   if(req.method!=='POST')throw new Error('policy submit requires POST');
+  const id=body.assignment?.request_id;
+  const old=typeof id==='string'&&/^[-\w]{8,128}$/.test(id)&&!id.startsWith(PULL_PAGE_PREFIX)?store.pullQueue.row(id):null;
+  // Existing policy receipts still pass the owner + exact stored intent comparison below.
+  validateSubmitControls(body,{preview:dryRun,route:'policy',legacyPolicyReplay:!!old});
   if(body.worker!==undefined||body.relationship_id!==undefined||body.command_key!==undefined||body.supersedes!==undefined||body.revises!==undefined||body.follows!==undefined||body.caller_waiting!==undefined||body.required_capabilities!==undefined||body.max_queued!==undefined||body.defer_queued!==undefined||body.destination_revision!==undefined) throw new Error('routing v1 cannot combine single-target, relationship, command, supersede, revise or capacity options');
   if(!body.assignment||typeof body.assignment!=='object'||Array.isArray(body.assignment)||typeof body.assignment.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.assignment.request_id)||body.assignment.request_id.startsWith(PULL_PAGE_PREFIX)) throw new Error('invalid assignment request_id');
   if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment inputs');
@@ -2196,9 +2200,7 @@ async function submitPolicy(body,req,dryRun) {
   const sentConsumer=typeof body.consumer==='string'?body.consumer:undefined;
   if(typeof body.assignment.brief!=='string'||!body.assignment.brief.trim()||typeof body.assignment.expected_output!=='string'||typeof body.assignment.execution_scope!=='string')throw new Error('invalid assignment: needs schema_version 1, brief, inputs, expected_output and execution_scope');
   const identity=renderAssignment(body.assignment),routing=routingPolicy(body.routing,identity),owner=str(body.owner_token,'owner_token',128);
-  const old=store.pullQueue.row(identity.request_id),oldOptions=old?JSON.parse(old.options):null;
-  // Existing policy receipts still pass the owner + exact stored intent comparison below.
-  validateSubmitControls(body,{preview:dryRun,route:'policy',legacyPolicyReplay:!!old});
+  const oldOptions=old?JSON.parse(old.options):null;
   // A retry that omits the consumer keeps the admitted one, so an exact retry returns its original receipt; a different consumer is changed intent.
   const consumer=old&&sentConsumer===undefined?null:admissionConsumer(sentConsumer,body.assignment.schema_version);
   if(old) assertSameConsumer(oldOptions?.consumer??null,consumer);
@@ -3336,12 +3338,16 @@ const adminServer=http.createServer(async(req,res)=>{
       parseWorkerPushAsk(body.worker_push);
       checkWorkerPushAsk({wanted:body.worker_push,asker:'requester',stored:null,assignment:null,routed:true});
     }
-    if(url.pathname==='/submit-preview'&&body.after!==undefined) throw new Error('after is judged when the predecessor ends; --dry-run cannot preview it');
+    if(url.pathname==='/submit-preview'&&body.after!==undefined) validateSubmitControls(body,{preview:true,route:'held'});
     const submitsAfter=url.pathname==='/submit'&&body.after!==undefined;
     if(submitsAfter) {
+      const id=body.assignment?.request_id;
+      const heldReplayCandidate=typeof id==='string'&&hasHeldFollowup(store.db,id);
+      // Existing held offers must reach their owner and exact retained-envelope comparison.
+      if(!heldReplayCandidate) validateSubmitControls(body,{route:'held'});
       // A held job is replayed later, so a missing consumer is refused now, not when the predecessor ends.
       const heldConsumer=admissionConsumer(typeof body.consumer==='string'?body.consumer:undefined,body.assignment?.schema_version);
-      if(!(typeof body.assignment?.request_id==='string'&&(store.hasAssignment(body.assignment.request_id)||hasHeldFollowup(store.db,body.assignment.request_id))))
+      if(!heldReplayCandidate&&!(typeof id==='string'&&store.hasAssignment(id)))
         assertReachable(heldConsumer,body,parseDelivery(body.delivery===undefined?'none':body.delivery),selectReachabilityDisposition('held'));
       admissionAction(body.action,body.assignment?.schema_version);
       // A predecessor still open: the submit is held and answered here. One that ended: body is rewritten and submitted below.

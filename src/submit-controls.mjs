@@ -60,9 +60,21 @@ export function submitCliOptions(args) {
     const token=args[i], isValue=SUBMIT_VALUES.includes(token);
     if(!isValue&&!SUBMIT_FLAGS.includes(token)) { if(token.startsWith('-'))unknown.push(token); continue; }
     const found=parsed.get(token)??[];
-    found.push(isValue?args[++i]:true);
+    // Preview is a safety control, never a value for a preceding bare option.
+    const candidate=args[i+1];
+    found.push(isValue?(candidate===undefined||candidate==='--dry-run'?undefined:args[++i]):true);
     parsed.set(token,found);
   }
   return {has:flag=>parsed.has(flag),value:flag=>parsed.has(flag)?parsed.get(flag)[0]:null,
     values:flag=>parsed.get(flag)??[],unknown};
+}
+
+export function validateSubmitCliEarly(options) {
+  for(const flag of SUBMIT_VALUES)
+    if(options.values(flag).includes(undefined))throw invalid(flag,'requires a value');
+  for(const raw of options.values('--timeout')) {
+    const timeout=Number(raw);
+    if(!Number.isInteger(timeout)||timeout<1||timeout>3600)
+      throw invalid('--timeout','must be an integer from 1 to 3600 seconds');
+  }
 }
