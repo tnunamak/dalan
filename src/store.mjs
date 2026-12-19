@@ -3208,9 +3208,24 @@ export class Store {
     const fields=['brief','objective','stop_rule','expected_output','execution_scope','inputs','input_files',
       'scope_text','scope_paths','read_paths','read_list','output_paths','deny_path_terms','checks','paged_read_scope','filtered_host_read'];
     const material=Object.fromEntries(fields.filter(k=>Object.hasOwn(assignment,k)).map(k=>[k,assignment[k]]));
+    // Exclusions are a set of admitted records. Keep all facts in each record,
+    // but don't let the policy walk's order or duplicate records change identity.
+    const exclusions=assignment.scope_excluded;
+    if(Array.isArray(exclusions)&&exclusions.length)
+      material.scope_excluded=[...new Set(exclusions.map(entry=>JSON.stringify(canonical(entry))))].sort().map(entry=>JSON.parse(entry));
+    // The admission plan removes duplicate check IDs, preserving first-seen
+    // order; that order can decide which check runs before a deadline.
+    const required=assignment.required_acceptance_checks;
+    if(Array.isArray(required)&&required.length)material.required_acceptance_checks=[...new Set(required)];
     // Native source and scope name material; its policy, delivery, retention and mutable revision do not.
     if(assignment.protocol) material.native_input={source:assignment.protocol.source,scope:assignment.protocol.scope};
     return 'sha256:'+hash(JSON.stringify(canonical(['dalan-material-input-v1',material])));
+  }
+  // /get selects the owner projection explicitly. An operator peek, a held
+  // proposal, or a non-admission read does not get a material identifier.
+  ownerMaterialRevisionProjection(id,ownerToken,{operatorPeek}={}) {
+    if(operatorPeek!==false||!this.hasAssignment(id))return {};
+    return {material_revision:this.ownerMaterialRevision(id,ownerToken)};
   }
   protocolRevision(id) { return this.db.prepare('SELECT revision FROM claim_command_revisions WHERE job=?').get(id)?.revision??null; }
   protocolFacts(id) { return this.db.prepare('SELECT seq,event_type AS type,at,epoch,revision,state,details FROM protocol_events WHERE request_id=? ORDER BY seq').all(id).map(r=>({...r,details:JSON.parse(r.details)})); }
