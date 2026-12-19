@@ -1,3 +1,4 @@
+import {patchEvidenceMismatch} from './patch-evidence-binding.mjs';
 import { FINISH_ATTACHMENT_LIMITS, FINISH_ATTACHMENT_COMMIT_FENCE, finishAttachmentUnavailable } from './finish-result.mjs';
 import { artifactReadyEvent } from './continuing-events.mjs';
 import { workspaceRoot } from './paths.mjs';
@@ -2883,6 +2884,8 @@ export class Workspace {
     if(!row)return null;
     const result=this.result(requestId,claimId,subject,worker),request=this.store.get(requestId);
     const diff=this.diff(row.path,result.base_sha,this.diffFilter(request.assignment),this.diffScope(request,row.path));
+    if(result.diff_sha256!==diff.sha256||result.diff_bytes!==diff.bytes)
+      throw patchEvidenceMismatch('the workspace diff changed before the finish snapshot could seal it');
     const replay=this.store.db.prepare('SELECT * FROM checked_patch_reapplications WHERE request_id=? AND claim_id=?').get(requestId,claimId);
     const match=replay&&replay.base_sha===result.base_sha&&replay.base_sha===row.base_sha&&
       replay.diff_sha256===diff.sha256&&!diff.omissions.length&&

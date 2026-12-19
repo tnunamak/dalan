@@ -62,6 +62,7 @@ import { parseDelivery, routeQualification } from '../src/destinations/index.mjs
 import { cliCommand } from '../src/cli-name.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
+import { assertPatchEvidenceBinding } from '../src/patch-evidence-binding.mjs';
 import { applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
@@ -1717,7 +1718,7 @@ async function main() {
       }});
       if(!id) throw new Error('apply requires request id (optional --dir PATH, default the current directory; --release gives up an uncertain apply)');
       const headers={'x-owner-capability':receipt(id).token};
-      const got=await request('/get?id='+encodeURIComponent(id),'GET',null,headers); indexArtifacts(id,got);
+      const got=await request('/get?id='+encodeURIComponent(id),'GET',null,headers);
       const open=got.apply?.state==='applying';
       if(args.includes('--release')) {
         // Gives up an uncertain apply on purpose, without writing or restoring any file. The job stays not applied.
@@ -1727,6 +1728,8 @@ async function main() {
         if(!json) { result=`released the apply in progress for ${id}; it is not applied and no file was changed`; plainOutput=true; }
         break;
       }
+      assertPatchEvidenceBinding(got.report);
+      indexArtifacts(id,got);
       const dir=path.resolve(option('--dir')??process.cwd());
       if(got.report?.workspace_evidence?.local_attachment) {
         // A job that used sent local changes applies only onto a checkout that still holds exactly those changes.

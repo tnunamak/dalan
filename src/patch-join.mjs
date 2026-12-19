@@ -1,3 +1,4 @@
+import {assertPatchEvidenceBinding} from './patch-evidence-binding.mjs';
 // Patch join: for each job, one line per link of the chain
 //   request -> sealed artifact -> eligible host selector -> actual run -> verified candidate -> push -> use
 // Each link is present, missing or not_applicable; a present link names the row it came from and when. The join only
@@ -5,7 +6,7 @@
 //
 // Where each link is recorded today (read from the writers, not assumed):
 //   request   assignments (created_at).
-//   artifact  artifacts, kind 'patch', sealed=1 (workspace.mjs seals it at finish).
+//   artifact  the report's designated sealed patch; only legacy reports without an identity use the old artifact link.
 //   selector  assignments.target_worker (immutable) with required_capabilities; no host run is owed when execution='none'.
 //   run       claims (one row per job, claimed_at, worker).
 //   verified  integration_verifications status 'verified' through integration_candidates (receipt-backed).
@@ -31,8 +32,9 @@ export const QUERIES = Object.freeze({
   job: "SELECT request_id,created_at,execution,target_worker,required_capabilities,review,task_kind,json_extract(payload,'$.execution_scope') scope FROM assignments WHERE request_id=?",
   artifact: "SELECT id,created_at FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 ORDER BY created_at,id LIMIT 1",
   run: 'SELECT claim_id,claimed_at,worker FROM claims WHERE request_id=?',
-  report: 'SELECT r.receipt_id,r.created_at,dr.fields FROM reports r LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id WHERE r.request_id=?',
-  hostVerified: "SELECT v.verification_id,v.recorded_at FROM integration_candidates c JOIN integration_verifications v ON v.candidate_id=c.candidate_id WHERE c.request_id=? AND v.status='verified' ORDER BY v.recorded_at LIMIT 1",
+  report: 'SELECT r.receipt_id,r.created_at,r.claim_id,r.late,r.workspace_evidence,dr.fields,b.body,b.request_id AS bound_request_id FROM reports r LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id LEFT JOIN delegated_result_receipts b ON b.report_id=r.receipt_id WHERE r.request_id=?',
+  boundArtifact: "SELECT id,created_at FROM artifacts WHERE request_id=? AND id=? AND kind='patch' AND sealed=1 AND sha256=? AND size=? AND claim_id=? AND origin_claim_id=?",
+  hostVerified: "SELECT v.verification_id,v.recorded_at FROM integration_candidates c JOIN integration_verifications v ON v.candidate_id=c.candidate_id WHERE c.request_id=? AND v.status='verified' AND (? IS NULL OR (c.patch_digest=? AND v.patch_digest=?)) ORDER BY v.recorded_at LIMIT 1",
   publication: "SELECT op_id,pr_url,created_ms,terminal_ms,terminal_detail FROM publication_operations WHERE request_id=? AND tombstone=0 AND (terminal='published' OR stage IN ('observed_branch','observed_draft')) ORDER BY generation DESC LIMIT 1",
   landing: "SELECT o.operation_id,o.updated_at,json_extract(dr.fields,'$.landing.state') landing_state FROM reports r JOIN delegated_results dr ON dr.report_id=r.receipt_id JOIN delegated_result_obligations o ON o.report_id=r.receipt_id AND o.kind='landing' AND o.state='done' WHERE r.request_id=?",
   ownerUse: 'SELECT revision,at FROM owner_use_receipts WHERE request_id=?',
@@ -74,6 +76,34 @@ export function joinJobs(db, ids) {
   return ids.map(id => joinJob(run, id));
 }
 
+function reportArtifact(run,id,report,fields) {
+  if(!report)return missing();
+  // An existing finish association (or explicit no-patch receipt) forbids
+  // selecting an old check-input artifact as the deliverable.
+  const evidence=parseFields(report?.workspace_evidence);
+  const descriptor=evidence?.patch_artifact;
+  const receipt=parseFields(report.body);
+  const bad=code=>({state:'missing',code});
+  if((report?.workspace_evidence!=null&&!evidence)||(report?.body!=null&&(!receipt||report.bound_request_id!==id))||
+     evidence?.patch_association_note?.code==='ambiguous_sealed_patches') return bad('patch_artifact_binding_unverified');
+  if(!descriptor&&evidence?.diff_sha256!=null) return bad('patch_artifact_binding_unverified');
+  if(!descriptor&&receipt==null) {
+    const legacy=run.artifact.get(id);
+    return legacy?present('artifact',legacy.id,legacy.created_at):missing();
+  }
+  if(!descriptor&&receipt?.candidate==='none') return missing();
+  if(!descriptor?.artifact_id||!report?.claim_id||report.late||
+     !/^[a-f0-9]{64}$/.test(descriptor.sha256??'')||!Number.isSafeInteger(descriptor.size)||descriptor.size<=0)
+    return bad('patch_artifact_binding_unverified');
+  if(receipt!=null&&(receipt.candidate?.artifact_id!==descriptor.artifact_id||
+     receipt.candidate?.sha256!==descriptor.sha256||receipt.candidate?.size!==descriptor.size))
+    return bad('patch_artifact_mismatch');
+  try { assertPatchEvidenceBinding({workspace_evidence:evidence,delegated_result:fields}); }
+  catch { return bad('patch_artifact_mismatch'); }
+  const found=run.boundArtifact.get(id,descriptor.artifact_id,descriptor.sha256,descriptor.size,report.claim_id,report.claim_id);
+  return found?{...present('artifact',found.id,found.created_at),sha256:descriptor.sha256}:bad('patch_artifact_binding_unverified');
+}
+
 function joinJob(run, id) {
   const job = run.job.get(id);
   if (!job) return { request_id: id, links: { request: missing() }, first_missing: 'request', complete: false };
@@ -81,8 +111,9 @@ function joinJob(run, id) {
   const none = reason => notApplicable(reason);
   const links = { request: present('assignment', id, job.created_at) };
 
-  const artifact = patchJob ? run.artifact.get(id) : null;
-  links.artifact = !patchJob ? none('no patch expected') : artifact ? present('artifact', artifact.id, artifact.created_at) : missing();
+  const report = run.report.get(id);
+  const fields = parseFields(report?.fields);
+  links.artifact = patchJob ? reportArtifact(run,id,report,fields) : none('no patch expected');
 
   links.selector = job.execution === 'none' ? none('no host run owed')
     : job.target_worker ? present('target_worker', `${job.target_worker}${job.required_capabilities ? ` ${job.required_capabilities}` : ''}`, job.created_at)
@@ -91,10 +122,9 @@ function joinJob(run, id) {
   const claim = run.run.get(id);
   links.run = claim ? present('claim', claim.claim_id, claim.claimed_at) : missing();
 
-  const report = run.report.get(id);
-  const fields = parseFields(report?.fields);
   const checks = fields?.verification?.state === 'passed' ? fields.verification : null;
-  const host = patchJob ? run.hostVerified.get(id) : null;
+  const patchSha=links.artifact.sha256??null;
+  const host = patchJob ? run.hostVerified.get(id,patchSha,patchSha,patchSha) : null;
   if (!patchJob) links.verified = none('no patch expected');
   else if (host) links.verified = present('host_verification', host.verification_id, host.recorded_at);
   else links.verified = missing();

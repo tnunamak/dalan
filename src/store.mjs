@@ -1,3 +1,4 @@
+import {assertPatchEvidenceBinding} from './patch-evidence-binding.mjs';
 import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { REVIEW_MARK } from './review-cohort.mjs';
@@ -9107,11 +9108,24 @@ export class Store {
   // The digest a decision judges: the sealed patch artifact's sha256 when one exists, else a sha256 over the
   // canonical report text (outcome, summary, result with sorted keys). Null when there is no report yet.
   resultDigest(id) {
+    const report=this.db.prepare(`SELECT r.outcome,r.summary,r.result,r.workspace_evidence,
+      b.report_id AS bound_report_id FROM reports r
+      LEFT JOIN delegated_result_receipts b ON b.report_id=r.receipt_id
+      WHERE r.request_id=?`).get(id);
+    if(report) {
+      let evidence;
+      try {
+        evidence=JSON.parse(report.workspace_evidence??'null');
+        assertPatchEvidenceBinding({workspace_evidence:evidence});
+      } catch { return null; }
+      // A bound report (including a receipt declaring no patch) must not
+      // borrow the digest of a later file carrying the same request id.
+      if(report.bound_report_id!=null||evidence?.patch_artifact!=null||evidence?.diff_sha256!=null)
+        return this.exactResultDigest(id);
+    }
     const patch=this.db.prepare("SELECT sha256 FROM artifacts WHERE request_id=? AND kind='patch' AND sealed=1 AND sha256 IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1").get(id);
     if(patch&&/^[a-f0-9]{64}$/.test(patch.sha256)) return patch.sha256;
-    const report=this.db.prepare('SELECT outcome,summary,result,workspace_evidence FROM reports WHERE request_id=?').get(id);
     if(!report) return null;
-    try { const sha=JSON.parse(report.workspace_evidence??'null')?.patch_artifact?.sha256; if(/^[a-f0-9]{64}$/.test(sha??'')) return sha; } catch {}
     return hash(JSON.stringify(canonical({outcome:report.outcome,summary:report.summary,result:report.result})));
   }
   // Strict outcome stages bind to the original report, not a later file

@@ -853,6 +853,7 @@
   "node --test scripts/consumer-reachable-test.mjs",
   "node --test scripts/resume-prompt-reference-test.mjs",
   "timeout --kill-after=5s 120s node scripts/patch-join-test.mjs",
+  "node --test scripts/patch-evidence-binding-test.mjs",
   "timeout --kill-after=5s 120s node scripts/review-cohort-freeze-test.mjs",
   "node --test scripts/migration-failure-rehearsal-test.mjs",
   "node --test scripts/w6-slice-gate.test.mjs",
