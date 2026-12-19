@@ -77,7 +77,7 @@ import { testLedger } from './lib/test-ledger.mjs';
   assert.equal(publicFrozenRequirements({ repo, plan: { id: 'p', version: 1, checks: [] }, acceptance: [] }, null, 'owner_plan_invalid').plan_unavailable, undefined, 'a real plan wins');
   assert.throws(() => requirePublicationTarget(job({ publication: 'pull_request' })), error => error.code === 'invalid_publication', 'an unknown intent keeps its own refusal');
   // The editor adapter declares a branch for every build it sends, and nothing for a read-only job.
-  assert.equal(buildAssignment({ requestId: 'acp_build_1', brief: '[dot-build] x', inputs: [], build: true }).publication, 'branch');
+  assert.equal(buildAssignment({ requestId: 'acp_build_1', brief: '[dot-build] x', inputs: [], build: true }).publication, 'patch_only');
   assert.equal(Object.hasOwn(buildAssignment({ requestId: 'acp_read_1', brief: 'x', inputs: [] }), 'publication'), false);
 }
 

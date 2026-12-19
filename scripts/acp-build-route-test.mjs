@@ -8,7 +8,8 @@ import os from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { gitEnv } from '../src/git-env.mjs';
-import { parsePrompt, mentionedRepos, buildIneligible, prepareAssignmentWithContext, isBuild } from '../src/acp-bridge.mjs';
+import { parsePrompt, mentionedRepos, buildIneligible, prepareAssignmentWithContext, materializeBuildResult, sha256, isBuild } from '../src/acp-bridge.mjs';
+import { requirePublicationRoute } from '../src/delegated-frozen-requirements.mjs';
 import { envelope } from './acp-t3-fixtures.mjs';
 import { promptText } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
 
@@ -105,10 +106,11 @@ test('a build from a clean pushed checkout works in that checkout', async () => 
   const { calls, resolveCommit } = resolver();
   const { assignment, repositoryContext } = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit });
   assert.equal(assignment.execution_scope, 'implementation');
-  // The checkout is on main: that branch is the build's explicit publication target (M-509).
-  assert.deepEqual(assignment.inputs, [{ github_repo: 'acme/own', base_sha: own.head(), head_sha: own.head(), base_ref: 'main' }]);
+  assert.deepEqual(assignment.inputs, [{ github_repo: 'acme/own', base_sha: own.head(), head_sha: own.head() }]);
   assert.match(repositoryContext, /^Repository input: acme\/own at pushed commit/);
-  assert.match(repositoryContext, /Target branch: main \(this session's branch\)\./);
+  assert.equal(assignment.publication, 'patch_only');
+  assert.doesNotThrow(() => requirePublicationRoute(assignment));
+  assert.match(repositoryContext, /Patch only; no branch or draft/);
   // Linking the checkout's own repository changes nothing and resolves nothing.
   const linked = await prepare(own.work, '[dot-build]\nIn github.com/acme/own and github.com/acme/elsewhere, add a test.', { resolveCommit });
   assert.deepEqual(linked.assignment.inputs, assignment.inputs);
@@ -132,6 +134,23 @@ test('a build that links another repository works on its default branch, whateve
   } finally { run(other.work, 'reset', '-q', '--hard', 'origin/main'); }
 });
 
+test('a patch-only result hands back the sealed patch without calling publication', async () => {
+  const { assignment } = await prepare(own.work, '[dot-build]\nAdd a test.');
+  const patch = Buffer.from('sealed patch fixture');
+  const row = { request_id: assignment.request_id, assignment,
+    report: { outcome: 'completed', workspace_evidence: { patch_artifact: {
+      artifact_id: 'art_patch_only', size: patch.length, sha256: sha256(patch),
+    } } } };
+  let called = false;
+  const result = await materializeBuildResult(row, 'Build finished.', patch, null, {}, {
+    materializeResult: async () => { called = true; throw new Error('unexpected publication call'); },
+  });
+  assert.equal(called, false);
+  assert.match(result, /art_patch_only/);
+  assert.match(result, /dalan apply build_route_1/);
+  assert.doesNotMatch(result, /Not published:/);
+});
+
 test('an explicit pin or pull request link selects the build base', async () => {
   const { calls, resolveCommit } = resolver();
   const sha = 'd'.repeat(40);
@@ -148,7 +167,7 @@ test('an explicit pin or pull request link selects the build base', async () => 
 test('a brief that names the current checkout builds there; a pin cited for reference does not move the build', async () => {
   const { calls, resolveCommit } = resolver();
   const cited = await prepare(own.work, `[dot-build]\nIn github.com/acme/own, port the fix from acme/target@${'e'.repeat(40)}.`, { resolveCommit });
-  assert.deepEqual(cited.assignment.inputs, [{ github_repo: 'acme/own', base_sha: own.head(), head_sha: own.head(), base_ref: 'main' }]);
+  assert.deepEqual(cited.assignment.inputs, [{ github_repo: 'acme/own', base_sha: own.head(), head_sha: own.head() }]);
   const head = await prepare(own.work, `[dot-build]\nBuild on acme/own@${own.head()}.`, { resolveCommit });
   assert.deepEqual(head.assignment.inputs, cited.assignment.inputs);
   // A pin of the checkout's own repository at another commit, or its pull request, keeps the earlier refusal.
@@ -159,34 +178,28 @@ test('a brief that names the current checkout builds there; a pin cited for refe
   assert.deepEqual(calls, []);
 });
 
-// M-509 (v3:577): a build is published as a branch, so it needs a target someone selected. The editor session's own branch is that
-// selection: read once, when the assignment is made, and sent as base_ref. Nothing else is guessed, least of all a default branch.
-test('a build sends the branch its session is on as the explicit target, and nothing when there is no such branch', async () => {
-  const { calls, resolveCommit } = resolver();
-  run(own.work, 'checkout', '-qb', 'feature/x');
-  try {
-    // A branch that exists only in this checkout selects nothing (R-090): origin must hold it at the same commit.
-    const localOnly = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit });
-    assert.equal(Object.hasOwn(localOnly.assignment.inputs[0], 'base_ref'), false);
-    assert.match(localOnly.repositoryContext, /Target branch: none\./);
-    run(own.work, 'push', '-qu', 'origin', 'feature/x');
-    const onBranch = await prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit });
-    assert.equal(onBranch.assignment.publication, 'branch');
-    assert.equal(onBranch.assignment.inputs[0].base_ref, 'feature/x', 'the branch the session is on, not main');
-    assert.match(onBranch.repositoryContext, /Target branch: feature\/x \(this session's branch\)\./);
-    // A detached local checkout is not a default build destination.
-    run(own.work, 'checkout', '-q', '--detach');
-    await assert.rejects(prepare(own.work, '[dot-build]\nAdd a test.', { resolveCommit }),refused('build_needs_repository'));
-  } finally { run(own.work, 'checkout', '-q', 'main'); run(own.work, 'branch', '-qD', 'feature/x'); run(own.work, 'push', '-q', 'origin', '--delete', 'feature/x'); }
-  // Another repository's default branch is resolved to a commit to work on, never taken as the target.
-  const elsewhere = await prepare(own.work, '[dot-build]\nRepository: github.com/acme/target.\nAdd a test.', { resolveCommit });
-  assert.equal(Object.hasOwn(elsewhere.assignment.inputs[0], 'base_ref'), false);
-  assert.match(elsewhere.repositoryContext, /Target branch: none\./);
-  // A read is never published and carries no target.
-  const read = await prepare(own.work, 'Explain a.txt.', { resolveCommit });
-  assert.equal(Object.hasOwn(read.assignment.inputs[0], 'base_ref'), false);
-  assert.doesNotMatch(read.repositoryContext, /Target branch/);
-  assert.deepEqual(calls, [['acme/target', undefined]]);
+// Publication requests appear in the ACP prompt header, not inferred from prose or checkout state.
+for (const mode of ['branch', 'draft']) {
+  const typedPublicationRefusal = error => error.failure_type === 'admission_refused' &&
+    error.code === 'publication_route_unqualified' && error.message.includes(mode) &&
+    /unavailable.*patch_only/i.test(error.message);
+  test(`ACP prompt requesting ${mode} receives a typed refusal before preparation`, () => {
+    const prompt = promptText([{ type: 'text', text: envelope(`${ATTRIBUTION}${ROLE('implementation')}publication: ${mode}\nAdd a test.`) }]);
+    assert.throws(() => parsePrompt(prompt), typedPublicationRefusal);
+  });
+  test(`ACP preparation rejects structured ${mode} instead of substituting patch-only`, async () => {
+    await assert.rejects(prepareAssignmentWithContext({
+      cwd: own.work, requestId: 'build_publish', brief: '[dot-build]\nAdd a test.', publication: mode,
+      validUntil: '2099-01-01T00:00:00Z',
+    }, { repoOf }, env), typedPublicationRefusal);
+  });
+}
+
+test('explicit patch_only is accepted without interpreting later brief prose as a publication directive', async () => {
+  const parsed = parsePrompt('publication: patch_only\n[dot-build]\nAssess publication: draft behavior.');
+  assert.equal(parsed.brief, '[dot-build]\nAssess publication: draft behavior.');
+  const { assignment } = await prepare(own.work, parsed.brief);
+  assert.equal(assignment.publication, 'patch_only');
 });
 
 test('a build that cannot get a published repository is refused at submit with a typed reason', async () => {
