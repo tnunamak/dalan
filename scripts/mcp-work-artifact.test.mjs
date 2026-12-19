@@ -18,7 +18,7 @@ function fixture({wrongWork=false,wrongHandle=false,foreign=false,mismatch=false
       throw Object.assign(new Error('private foreign diagnostic'),{owner_access_unavailable:true});
     assert.equal(options.token,legacyOwner?'fixture-home-authority':'fixture-authority');
     if(route==='/get?id='+work+'&peek=1')return {request_id:wrongWork?'other_fixture_artifact_job':work,
-      ...(legacyOwner?{}:{subagent_id:wrongHandle?'sg_'+'f'.repeat(43):handle}),status:'claimed',
+      ...(wrongHandle?{subagent_id:'sg_'+'f'.repeat(43)}:legacyOwner?{}:{subagent_id:handle}),status:'claimed',
       artifacts:missing?[]:[{id:art,size:large?512*1024+1:wrongSize?14:15,sha256:badDigest?'fixture-not-a-digest':sha256}]};
     assert.ok(['/artifact?id='+art,'/artifact?id='+art+'&work='+work].includes(route));
     assert.equal(options.responseType,'artifact');
@@ -128,4 +128,11 @@ test('private HTTP joins the exact work before reading metadata; plain local rea
     assert.throws(()=>bindWorkArtifact({projection,authenticate,find(){return row;}}),{code:'native_http_identity_mismatch'});
   assert.deepEqual(bindWorkArtifact({projection,authenticate,find:id=>{trace.push(['find',id]);return {request_id:work};}}),{request_id:work});
   assert.deepEqual(trace,[['auth',work],['auth',work],['auth',work],['find',art]]);
+});
+
+test('the original owner may not label another continuing handle as the requested artifact',async()=>{
+  const f=fixture({legacyOwner:true,wrongHandle:true}),r=(await f.dispatch()).result;
+  assert.equal(r.structuredContent.code,'work_artifact_unavailable');
+  assert.ok(!r.content.some(x=>x.type==='resource'));
+  assert.deepEqual(f.calls.map(x=>x.route),['/get?id='+work+'&peek=1','/get?id='+work+'&peek=1']);
 });

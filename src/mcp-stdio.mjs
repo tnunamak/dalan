@@ -829,6 +829,10 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       return value;
     }
   }
+  // Legacy owner receipts can open genuinely unbound work. They cannot
+  // replace a different binding the bridge actually identified.
+  const matchesHandle=(reply,handle,holder,token)=>reply?.subagent_id===handle||
+    (holder.token!==token&&reply?.subagent_id==null);
   // One bounded, verified read of a sealed artifact listed on the job, for the continuing-work subagent handle.
   async function readArtifact(work,id,token,handle,holder) {
     const suffix='?id='+esc(work);
@@ -836,7 +840,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     let view;
     try { view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder); }
     catch { throw reject(); }
-    if(view?.request_id!==work||(holder.token===token&&view.subagent_id!==handle))throw reject();
+    if(view?.request_id!==work||!matchesHandle(view,handle,holder,token))throw reject();
     const matches=Array.isArray(view.artifacts)?view.artifacts.filter(row=>row?.id===id||row?.artifact_id===id):[];
     if(matches.length!==1)throw reject();
     const {sha256,size}=matches[0];
@@ -859,7 +863,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     if(!matchesArtifactProjection(body,work,id))throw wrongIdentity();
     if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
       createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw reject();
-    const structuredContent={subagent_id:handle,request_id:work,artifact_id:id,sha256,size};
+    const structuredContent={...(view.subagent_id===handle?{subagent_id:handle}:{}),request_id:work,artifact_id:id,sha256,size};
     return {structuredContent,content:[{type:'resource',resource:{
       uri:'dalan://work/'+esc(work)+'/artifact/'+esc(id),mimeType:'application/octet-stream',
       blob:body.bytes.toString('base64'),
@@ -1077,13 +1081,13 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         // report unless the bridge confirmed the fingerprint for this handle.
         if(fingerprint!==undefined&&(result?.offer_identity_verified!==true||
           result.request_id!==work||result.subagent_id!==handle)) return unverified();
-        if(result?.request_id!==work||(holder.token===token&&result.subagent_id!==handle))
+        if(result?.request_id!==work||!matchesHandle(result,handle,holder,token))
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
         return asResult({allowOwnerExact:true,value:{...pick(result,['request_id','status','report','progress','selected_worker','offer','worker_runs','worker_published','checks','artifacts','owner_report_exact']),...(CONTINUITY_LABELS.includes(result.continuity)?{continuity:result.continuity}:{}),
-          subagent_id:result.subagent_id??handle,...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token),
+          ...(result.subagent_id===handle?{subagent_id:handle}:{}),...(readable.length?{requester_advice:readable}:{}),...receiptStatus(work,holder.token),
           ...(notice?{session_notice:notice}:{})}});
       }
       if(name==='dalan_work_artifact') return await readArtifact(work,args.artifact_id,token,handle,holder);
@@ -1107,7 +1111,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       }
       if(name==='dalan_work_withdraw') {
         const view=await sendOwner(work,'/get'+suffix+'&peek=1',token,'GET',undefined,holder);
-        if(view?.request_id!==work||!isRecord(view.offer)) throw ownerUnsupported();
+        if(view?.request_id!==work||(view.subagent_id!=null&&view.subagent_id!==handle)||!isRecord(view.offer)) throw ownerUnsupported();
         pendingWithdraw={subagent_id:handle,request_id:work,command_key:args.command_key};
         mutationSent=true;
         const result=await sendOwner(work,'/cancel-if-queued',token,'POST',{id:work,command_key:args.command_key},holder);
