@@ -1630,6 +1630,12 @@ export class Store {
       );
       CREATE TRIGGER IF NOT EXISTS worker_authority_fence_immutable BEFORE UPDATE ON worker_authority_fences
       BEGIN SELECT RAISE(ABORT,'worker authority fence is immutable'); END;`);
+      // A grant row carries the id of its issuance audit row; a revoke retains it after the grant is gone.
+      // NULL is deliberately not backfilled: old records cannot identify the grant that was revoked.
+      for(const [table,column,type] of [['tool_grants','grant_id','INTEGER'],['tool_registry_log','grant_id','INTEGER'],['tool_registry_log','request_id','TEXT']]) {
+        if(!this.db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name=?`).get(column))
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+      }
       migrateFrozenPublication(this.db);
       migrateSuccessorCapacity(this.db);
       migratePublicationBinding(this.db);

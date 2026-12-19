@@ -64,10 +64,12 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
   const windows = new Map();
   const record = entry => {
     const row = { at: iso(now()), kind: entry.kind, tool: entry.tool ?? null, worker: entry.worker ?? null,
-      args_digest: entry.args_digest ?? null, outcome: entry.outcome, schema_hash: entry.schema_hash ?? null };
-    db.prepare('INSERT INTO tool_registry_log(at,kind,tool,worker,args_digest,outcome,schema_hash) VALUES(?,?,?,?,?,?,?)')
-      .run(row.at, row.kind, row.tool, row.worker, row.args_digest, row.outcome, row.schema_hash);
+      args_digest: entry.args_digest ?? null, outcome: entry.outcome, schema_hash: entry.schema_hash ?? null,
+      grant_id: entry.grant_id ?? null, request_id: entry.request_id ?? null };
+    const inserted = db.prepare('INSERT INTO tool_registry_log(at,kind,tool,worker,args_digest,outcome,schema_hash,grant_id,request_id) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(row.at, row.kind, row.tool, row.worker, row.args_digest, row.outcome, row.schema_hash, row.grant_id, row.request_id);
     try { audit?.(row); } catch { /* an audit sink must not break the registry */ }
+    return inserted.lastInsertRowid;
   };
   const getTool = name => db.prepare('SELECT * FROM registered_tools WHERE name=?').get(name);
   // The registry version moves on every register, remove, grant, revoke, enable and disable, and never goes back.
@@ -245,23 +247,34 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     atomically(() => {
       const reserved = scopedGrantWorker(worker);
       const remove = db.prepare('DELETE FROM tool_grants WHERE tool=? AND worker=?');
+      const entry = { kind, tool: name, worker, outcome: 'ok', schema_hash: row.schema_hash };
+      bump();
       if (kind === 'revoke') {
+        // Capture before deleting, within the same transaction. Record each row actually removed.
+        const grants = db.prepare(`SELECT grant_id,CASE WHEN json_valid(scope) THEN json_extract(scope,'$.request_id') END request_id
+          FROM tool_grants WHERE tool=? AND worker IN (?,?) ORDER BY worker`).all(name, worker, reserved);
         remove.run(name, worker);
         remove.run(name, reserved);
         dropQueued(name, worker);
-      } else if (restricted) {
+        if (!grants.length) record({ ...entry, outcome: 'no_grant' });
+        for (const grant of grants) record({ ...entry, ...grant });
+        return;
+      }
+      let change;
+      if (restricted) {
         const bound = impl.prepareGrant({ worker, scope });
         remove.run(name, worker);
-        db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope,expires_at) VALUES(?,?,?,?,NULL) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope,granted_at=excluded.granted_at,expires_at=NULL')
+        change = db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope,expires_at) VALUES(?,?,?,?,NULL) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope,granted_at=excluded.granted_at,expires_at=NULL')
           .run(name, reserved, iso(now()), JSON.stringify(bound));
       } else {
         if (readGrant(name, reserved)) refuse('invalid_tool', 'revoke the assignment grant before adding a worker-wide grant');
-        if (scope === undefined && expiresAt === null) db.prepare('INSERT OR IGNORE INTO tool_grants(tool,worker,granted_at) VALUES(?,?,?)').run(name,worker,iso(now()));
-        else if (scope === undefined) db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET granted_at=excluded.granted_at,expires_at=excluded.expires_at').run(name, worker, iso(now()), expiresAt);
-        else db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope,expires_at=COALESCE(excluded.expires_at,tool_grants.expires_at)').run(name, worker, iso(now()), scope===null?null:JSON.stringify(scope), expiresAt);
+        if (scope === undefined && expiresAt === null) change = db.prepare('INSERT OR IGNORE INTO tool_grants(tool,worker,granted_at) VALUES(?,?,?)').run(name,worker,iso(now()));
+        else if (scope === undefined) change = db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET granted_at=excluded.granted_at,expires_at=excluded.expires_at').run(name, worker, iso(now()), expiresAt);
+        else change = db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope,expires_at=COALESCE(excluded.expires_at,tool_grants.expires_at)').run(name, worker, iso(now()), scope===null?null:JSON.stringify(scope), expiresAt);
       }
-      bump();
-      record({ kind, tool: name, worker, outcome: 'ok', schema_hash: row.schema_hash });
+      const grantID = record(entry);
+      if (change.changes) db.prepare('UPDATE tool_grants SET grant_id=? WHERE tool=? AND worker=?')
+        .run(grantID, name, restricted ? reserved : worker);
     });
     const stored = kind === 'grant' ? readGrant(name, worker) ?? readGrant(name, scopedGrantWorker(worker)) : null;
     return { name, worker, granted: kind === 'grant', expires_at: stored?.expires_at ?? null };

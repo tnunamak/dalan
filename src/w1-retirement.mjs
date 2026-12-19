@@ -92,11 +92,9 @@ const retiredStillPossiblyRunning=(store,pool)=>store.db.prepare("SELECT count(*
 // expiry arm, issued no earlier than the held claim was claimed (either worker form), and scoped to this request where the
 // scope names one. A grant
 // made after the hold (the old epoch is already fenced) or an assignment grant scoped to another job is not one, so
-// unrelated grant churn cannot push the cooling floor past the cutoff. A revoke is logged under the public worker name for both
-// the worker-wide and the '@worker' grant, so one match covers both forms; the log has no job or grant identity, so a revoke
-// cannot be told apart from a revoke of a pre-hold grant for the same tool and worker: it counts whenever any such pre-hold
-// grant was logged before it (a later post-hold grant must not mask it), and is excluded only when every grant logged before
-// it came after the hold. Ambiguity therefore extends cooling rather than letting retirement proceed without it.
+// unrelated grant churn cannot push the cooling floor past the cutoff. New revokes name the exact issuance row and the scoped
+// request. Worker-wide grants have no request identity; their timing is only evidence of potential availability. Legacy revokes
+// retain the original conservative rule: unless all earlier same-tool, same-worker grants were after the hold, count the revoke.
 function lastObservation(store,review) {
   const now=new Date(store.nowMs()).toISOString();
   const grantExpiry="COALESCE(g.expires_at,CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.expires_at') END)";
@@ -104,8 +102,12 @@ function lastObservation(store,review) {
     UNION ALL SELECT 'late_evidence',max(created_at) FROM late_evidence WHERE request_id=? AND claim_id=?
     UNION ALL SELECT 'late_report',max(created_at) FROM reports WHERE request_id=? AND claim_id=? AND late=1
     UNION ALL SELECT 'grant_revoked',max(r.at) FROM tool_registry_log r WHERE r.kind='revoke' AND r.worker=?
-      AND COALESCE((SELECT max(julianday(g.at)<=julianday(?)) FROM tool_registry_log g WHERE g.kind='grant' AND g.tool IS r.tool
-        AND g.worker=r.worker AND g.id<r.id),1)
+      AND r.outcome<>'no_grant'
+      AND ((r.grant_id IS NULL AND COALESCE((SELECT max(julianday(g.at)<=julianday(?)) FROM tool_registry_log g
+        WHERE g.kind='grant' AND g.tool IS r.tool AND g.worker=r.worker AND g.id<r.id),1))
+        OR (r.grant_id IS NOT NULL AND (r.request_id IS NULL OR r.request_id=?) AND EXISTS(
+          SELECT 1 FROM tool_registry_log g WHERE g.id=r.grant_id AND g.kind='grant' AND g.worker=r.worker AND g.tool IS r.tool
+            AND g.id<r.id AND julianday(g.at)<=julianday(?))))
     UNION ALL SELECT 'grant_expired',max(${grantExpiry}) FROM tool_grants g
       WHERE (g.worker=? OR (g.worker=? AND CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.request_id')=? END))
         AND (CASE WHEN json_valid(g.scope) THEN json_extract(g.scope,'$.request_id') END IS NULL
@@ -113,7 +115,8 @@ function lastObservation(store,review) {
         AND julianday(g.granted_at)>=julianday((SELECT claimed_at FROM claims WHERE request_id=? AND claim_id=? AND epoch=?))
         AND julianday(g.granted_at)<=julianday(?) AND ${grantExpiry} IS NOT NULL AND ${grantExpiry}<=?`)
     .all(review.request_id,review.claim_id,review.request_id,review.claim_id,review.request_id,review.claim_id,
-      review.pool,review.held_at,review.pool,`@${review.pool}`,review.request_id,review.request_id,
+      review.pool,review.held_at,review.request_id,review.held_at,
+      review.pool,`@${review.pool}`,review.request_id,review.request_id,
       review.request_id,review.claim_id,review.epoch,review.held_at,now);
   let latest=null;
   for(const row of rows) if(row.at&&ms(row.at)>ms(review.held_at)&&(!latest||ms(row.at)>ms(latest.at))) latest={kind:row.kind,at:row.at};
