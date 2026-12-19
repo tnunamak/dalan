@@ -76,6 +76,12 @@ export function programDirs(nodePath, wrapper, pathValue = '') {
 }
 export const runId = ({ requestId, tool, schemaHash, key }) => sha256(canonical([requestId, tool, schemaHash, key])).slice(0, 16);
 const iso = ms => new Date(ms).toISOString();
+function lentExitTimeMs(value) {
+  if (typeof value !== 'string' || value.length > 40 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value)) return null;
+  const ms = Date.parse(value);
+  // Date.parse can roll invalid calendar dates forward. Do not age out unknown history.
+  return Number.isFinite(ms) && iso(ms).slice(0, 19) === value.slice(0, 19) ? ms : null;
+}
 const run = (file, args, { timeoutMs = 15_000, env } = {}) => new Promise(resolve => {
   execFile(file, args, { timeout: timeoutMs, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, ...(env ? { env } : {}) }, (error, stdout, stderr) => resolve({ ok: !error, stdout, stderr: String(stderr ?? '').slice(0, 400), code: error?.code }));
 });
@@ -246,6 +252,14 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0'], ['claim_live_seen_ms', 'INTEGER'], ['isolation', 'TEXT'], ['manifest_pending', 'TEXT'], ['manifest_dir_identity', 'TEXT'], ['manifest_dir_generation','TEXT'], ['manifest_evidence_ms','INTEGER'], ['manifest_retry_started_ms', 'INTEGER'], ['manifest_retry_next_ms', 'INTEGER'], ['manifest_retry_attempts', 'INTEGER NOT NULL DEFAULT 0'], ['expiry_cleanup', 'TEXT']]) {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('lent_runs') WHERE name=?").get(name)) db.exec(`ALTER TABLE lent_runs ADD COLUMN ${name} ${type}`);
   }
+  db.function('dalan_lent_exit_time_ms', { deterministic: true }, lentExitTimeMs);
+  db.function('dalan_lent_exit_time_iso', { deterministic: true }, value => {
+    const ms = lentExitTimeMs(value);
+    return ms === null ? null : iso(ms);
+  });
+  // One atomic, repeatable metadata update. Captured/published evidence and its digests are immutable.
+  db.exec(`UPDATE lent_runs SET ended_at=dalan_lent_exit_time_iso(ended_at)
+    WHERE ended_at <> dalan_lent_exit_time_iso(ended_at)`);
   const row = id => db.prepare('SELECT * FROM lent_runs WHERE id=?').get(id);
   // Permit one missed reconcile, not the whole wall limit on a cached working row. The flag authorizes no new epoch.
   const holdingClaim = () => db.prepare(`SELECT 1 FROM lent_runs r JOIN assignments a USING (request_id)
@@ -620,8 +634,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       if (!valid) return null;
       // Only these fields are taken from a file the command can also write. ended_at must be a real ISO time that is not in the
       // future, else the bridge's own time is used where the record is stored.
-      const at = typeof exit.ended_at === 'string' && exit.ended_at.length <= 40 && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(exit.ended_at) ? Date.parse(exit.ended_at) : NaN;
-      return { code: exit.code, signal: exit.signal ?? null, ...(Number.isFinite(at) && at <= now() + 60_000 ? { ended_at: exit.ended_at } : {}), ...(exit.wrapper_terminated === true ? { wrapper_terminated: true } : {}) };
+      const at = lentExitTimeMs(exit.ended_at);
+      return { code: exit.code, signal: exit.signal ?? null, ...(at !== null && at <= now() + 60_000 ? { ended_at: iso(at) } : {}), ...(exit.wrapper_terminated === true ? { wrapper_terminated: true } : {}) };
     } catch { return null; } finally { fs.closeSync(fd); }
   };
   // An exit.json that is a link, a directory or holds something other than a record: the command touched it (the bridge
@@ -967,7 +981,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
         } catch { log({ kind:'lent_purge_mark_failed', run_id:r.id }); }
       }
     }
-    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_dir_generation,manifest_sha256,expiry_cleanup FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND manifest_pending IS NULL AND ended_at IS NOT NULL AND COALESCE(manifest_evidence_ms, unixepoch(ended_at)*1000) < ? ORDER BY rowid").all(t - RETENTION.rowMs)) {
+    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_dir_generation,manifest_sha256,expiry_cleanup FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND manifest_pending IS NULL AND ended_at IS NOT NULL AND COALESCE(manifest_evidence_ms, dalan_lent_exit_time_ms(ended_at)) < ? ORDER BY rowid").all(t - RETENTION.rowMs)) {
       try {
         // Legacy rows expire as metadata only. An exact bound row remains a
         // retry locator unless removed or its entry is proved absent/replaced.
