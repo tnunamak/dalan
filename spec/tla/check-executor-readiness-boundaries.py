@@ -91,6 +91,49 @@ case(chooser, "unfair", ["HeadRetainsPosition"], spec="SpecWithoutFairness", pro
 target(chooser, "witness_skip", "NoSkipWitness", "OfferTail", "Choose")
 
 
+
+recovery = "ExecutorRecoveryAdmission"
+case(recovery, "safety", ["OnlyGrantAfterVerifiedSuccess", "OnlyFreshPlanCanGrant",
+                          "RefusalKeepsQueueAndOneCredit"])
+target(recovery, "grant_after_failed_probe", "OnlyGrantAfterVerifiedSuccess",
+       "CleanupAck", "RefuseOldPlan", "FailedProbe", "TryFailedProbe",
+       fault="grant_after_failed_probe")
+target(recovery, "grant_after_inconclusive_probe", "OnlyGrantAfterVerifiedSuccess",
+       "CleanupAck", "RefuseOldPlan", "InconclusiveProbe", "TryInconclusiveProbe",
+       fault="grant_after_inconclusive_probe")
+target(recovery, "reuse_refused_plan", "OnlyFreshPlanCanGrant",
+       "PlanOriginal", "RefuseOldPlan", "ObserveNewSuccess", "WriterGrant",
+       fault="reuse_refused_plan")
+target(recovery, "witness_ordered_recovery", "NoOrderedRecoveryWitness",
+       "ObserveOriginal", "PlanOriginal", "BeginCleanup", "CleanupAck",
+       "RefuseOldPlan", "FailedProbe", "TryFailedProbe", "InconclusiveProbe",
+       "TryInconclusiveProbe", "ObserveNewSuccess", "PlanFresh", "WriterGrant")
+
+changing = "ExecutorChangingChooser"
+dynamic_progress = "ContinuouslyEligibleTailProgress"
+case(changing, "safety", ["FreshEligibilityAtGrant", "HeadKeepsOrderAndCredit"], prop=dynamic_progress)
+target(changing, "chooser_trusts_old_eligibility", "FreshEligibilityAtGrant",
+       "PlanHead", "Invalidate", "RejectInvalidPlan", fault="chooser_trusts_old_eligibility")
+case(changing, "chooser_blocks_recovered_tail", ["HeadKeepsOrderAndCredit"],
+     prop=dynamic_progress, fault="chooser_blocks_recovered_tail",
+     expected=(13, "liveness", dynamic_progress),
+     actions=("PlanHead", "Invalidate", "RejectInvalidPlan", "TailRecovers"))
+target(changing, "witness_changing_eligibility", "NoChangingEligibilityWitness",
+       "PlanHead", "Invalidate", "RejectInvalidPlan", "TailRecovers", "ChooseTail")
+
+two_epoch = "ExecutorTwoEpochReceipts"
+case(two_epoch, "safety", ["SeparateExactReceipts", "OldReplayCannotReopenAuthority",
+                           "ExactReleaseBeforeSuccessor"])
+target(two_epoch, "swap_epoch_receipts", "SeparateExactReceipts", "CommitSuccessor",
+       "Crash", "Restart", fault="swap_epoch_receipts")
+target(two_epoch, "reopen_old_epoch", "OldReplayCannotReopenAuthority",
+       "CommitSuccessor", "Crash", "Restart", "ReplayOriginal", fault="reopen_old_epoch")
+target(two_epoch, "accept_wrong_release_epoch", "ExactReleaseBeforeSuccessor",
+       "CommitOriginal", "ReleaseOriginal", fault="accept_wrong_release_epoch")
+target(two_epoch, "witness_two_epochs", "NoTwoEpochReplayWitness",
+       "CommitOriginal", "LoseOriginalReply", "ReleaseOriginal", "CommitSuccessor",
+       "LoseSuccessorReply", "Crash", "Restart", "ReplayOriginal", "ReplaySuccessor")
+
 def verify(checker, receipts):
     receipts.mkdir(parents=True, exist_ok=True)
     if any(receipts.iterdir()):
