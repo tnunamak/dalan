@@ -73,7 +73,7 @@ await row('M-077: the transport types its failures before dispatch (no runtime, 
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   try {
     const origin=`http://127.0.0.1:${server.address().port}`;
-    await assert.rejects(transport.authenticatedRequest(origin,'token','/read'),error=>error.code==='T3_PRE_DISPATCH'&&error.status===500&&error.reason==='fixture');
+    await assert.rejects(transport.authenticatedRequest(origin,'token','/read'),error=>error.code==='T3_PRE_DISPATCH'&&error.status===500&&error.reason===undefined&&error.message==='T3 read failed with HTTP 500');
     // M-231: the pre-dispatch transport creates its own typed 401 error.
     await assert.rejects(transport.authenticatedRequest(origin,'token','/auth'),error=>error.code==='T3_PRE_DISPATCH_AUTH'&&t3.preAcceptAuthRejection(error));
   } finally { server.close(); }
@@ -121,6 +121,29 @@ await row('M-105: another T3 environment answering keeps the delivery pending in
 await row('M-308: preparing and waiting runs are active, as the transport treats them',()=>{
   for(const status of ['preparing','waiting'])
     assert.deepEqual(t3.classifyThread({id:threadId,status:'active',latestRun:{runId:'run_1',ordinal:1,status}}),{state:'active'},status);
+});
+
+await row('T3 read and child diagnostics never project arbitrary prose',async()=>{
+  const transportText=fs.readFileSync(new URL('../src/t3-transport.mjs',import.meta.url),'utf8');
+  const callText=transportText.slice(transportText.indexOf('export async function authenticatedRequest'),
+    transportText.indexOf('export function dispatchMode')).replace('export async','async');
+  let parsed=false;
+  const read=Function('fetch','protocolVersion','T3PreDispatchError','T3PreDispatchAuthError',
+    callText+'\nreturn authenticatedRequest;')(
+      async()=>({ok:false,status:503,json:async()=>{parsed=true;return {reason:'ordinary remote note'};}}),
+      2,transport.T3PreDispatchError,transport.T3PreDispatchAuthError);
+  await assert.rejects(read('https://fixture.invalid','fixture','/read'),error=>error.code==='T3_PRE_DISPATCH'&&
+    error.status===503&&error.reason===undefined&&error.message==='T3 read failed with HTTP 503');
+  assert.equal(parsed,false);
+
+  const cliText=fs.readFileSync(new URL('../src/t3-cli.mjs',import.meta.url),'utf8');
+  const childText=cliText.slice(cliText.indexOf('async function t3Json('),cliText.indexOf('async function readThread'));
+  const run=Function('execFileAsync','T3CliError',childText+'\nreturn t3Json;')(
+    ()=>Object.assign(Promise.reject(Object.assign(new Error('ordinary child note'),
+      {code:17,stderr:'ordinary stderr note'})),{child:{stdin:{on(){},end(){}}}}),
+    class extends Error {constructor(code,message){super(message);this.code=code;}});
+  await assert.rejects(run('fixture',['thread','start'],'ordinary input'),
+    error=>error.code==='T3_COMMAND'&&error.message==='T3 command failed: exit status 17');
 });
 
 if(failed.length) { console.error(`t3 requester untrusted and retry: ${failed.length} rows failed`); process.exit(1); }

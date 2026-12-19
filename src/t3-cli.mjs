@@ -170,7 +170,13 @@ async function t3Json(command, args, input) {
     pending.child.stdin.end(input ?? '');
     ({ stdout } = await pending);
   }
-  catch (error) { throw new T3CliError('T3_COMMAND', `t3 ${args.slice(0, 2).join(' ')} failed: ${(error.stderr || error.message || '').toString().slice(0, 500)}`); }
+  catch (error) {
+    // The child owns both its diagnostic streams and its error prose.
+    const reason = error?.code === 'ENOENT' ? 'command unavailable'
+      : Number.isInteger(error?.code) && error.code > 0 && error.code <= 255 ? `exit status ${error.code}`
+        : error?.signal || error?.killed ? 'stopped before returning a result' : 'execution failed';
+    throw new T3CliError('T3_COMMAND', `T3 command failed: ${reason}`);
+  }
   try { return JSON.parse(stdout); } catch { throw new T3CliError('T3_COMMAND', `t3 ${args.slice(0, 2).join(' ')} printed invalid JSON`); }
 }
 

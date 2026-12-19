@@ -16,6 +16,21 @@ const assert=(x,m)=>{if(!x)throw new Error(m);};
 const secret='whsec_'+Buffer.alloc(32,7).toString('base64');
 const listen=server=>new Promise(resolve=>server.listen(0,'127.0.0.1',()=>resolve(server.address().port)));
 const sockets=new Set(),track=server=>{server.on('connection',s=>{sockets.add(s);s.on('close',()=>sockets.delete(s));});return server;};
+// Inject the ordinary callback response at the exact subscribe boundary without a listener.
+{
+  const source=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const body=source.slice(source.indexOf('async function subscribe('),source.indexOf('// Errors written by Dalan'));
+  const observed=[];
+  const subscribe=Function('validEventParams','str','validSecret','subId','randomBytes','randomUUID','workerWakeBodyRefusal',
+    'sendWebhook','timingSafeEqual','log','store','WEBHOOK_TRANSPORT_UNSUPPORTED',body+'\nreturn subscribe;')(
+      ()=>true,x=>x,()=>true,()=> 'fixture',()=>Buffer.from('fixture'),()=> 'fixture',()=>null,
+      async()=>({status:200,body:'ordinary callback note'}),()=>false,row=>observed.push(row),
+      {subscribe:()=>strictAssert.fail('a malformed callback is not enrolled')},'unsupported');
+  await strictAssert.rejects(subscribe({delivery:{url:'https://fixture.invalid'}},{}),
+    error=>error.code===-32015&&error.data.reason==='callback_error');
+  strictAssert.deepEqual(observed,[{kind:'verification_failed',subscription_id:'fixture',stage:'response_parse',reason:'callback_error'}]);
+}
+
 const trickle=track(http.createServer((req,res)=>{req.resume();res.writeHead(200,{'content-type':'text/plain'});const t=setInterval(()=>res.write('x'),100);res.on('close',()=>clearInterval(t));}));
 const idempotencyKeys=[];
 const normal=track(http.createServer((req,res)=>{idempotencyKeys.push(req.headers['idempotency-key']);req.resume();res.writeHead(200,{'content-type':'application/json'});res.end('{"ok":true}');}));

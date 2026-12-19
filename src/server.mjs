@@ -2933,17 +2933,23 @@ async function subscribe(p,principal) {
   const url = str(p.delivery.url, 'url', 2048), signingSecret=p.delivery.secret;
   if (!validSecret(signingSecret)) throw new Error('invalid signing secret');
   const sub=subId(url,principal.subject,principal.worker),challenge=randomBytes(24).toString('base64url');
+  let stage='prepare';
   try {
     const verification=JSON.stringify({type:'verification',challenge}),refused=workerWakeBodyRefusal(verification);
     if(refused) throw new Error(refused);
+    stage='transport';
     const response=await sendWebhook(url,signingSecret,`msg_verification_${randomUUID()}`,sub,verification);
+    stage='response_status';
     if(response.status<200||response.status>=300) throw new Error('challenge_failed');
+    stage='response_parse';
     const received=JSON.parse(response.body).challenge;
+    stage='challenge';
     const left=Buffer.from(challenge),right=Buffer.from(received||'');
     if(left.length!==right.length||!timingSafeEqual(left,right)) throw new Error('challenge_failed');
   } catch(error) {
-    log({kind:'verification_failed',subscription_id:sub,reason:error.message});
-    const e=new Error('CallbackEndpointError'); e.code=-32015; e.data={reason:error.code===WEBHOOK_TRANSPORT_UNSUPPORTED?'unsupported':error.message==='challenge_failed'?'challenge_failed':error.message==='timeout'?'timeout':'callback_error'}; throw e;
+    const reason=error.code===WEBHOOK_TRANSPORT_UNSUPPORTED?'unsupported':error.message==='challenge_failed'?'challenge_failed':error.message==='timeout'?'timeout':'callback_error';
+    log({kind:'verification_failed',subscription_id:sub,stage,reason});
+    const e=new Error('CallbackEndpointError'); e.code=-32015; e.data={reason}; throw e;
   }
   const ttl=Math.min(Number.isFinite(p.ttlMs)?Math.max(60000,p.ttlMs):7*86400000,7*86400000),expires=new Date(Date.now()+ttl).toISOString();
   const connection=principal.builtin
