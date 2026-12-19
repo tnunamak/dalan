@@ -27,7 +27,11 @@ test('a note is queued until a worker response carries it, then delivered exactl
   assert.ok(Number.isFinite(Date.parse(first.at)));
   // Later worker reads and a second note do not rewrite the first receipt.
   const worker=await j.mcp('get',{});
-  assert.deepEqual(worker.owner_notes,[{id:note.id,at:note.at,text:note.text}],'the worker sees the note without the sender receipt');
+  const [shown]=worker.owner_notes;
+  assert.deepEqual({id:shown.id,at:shown.at,text:shown.text},{id:note.id,at:note.at,text:note.text});
+  assert.equal(shown.receipt,undefined,'the worker sees the note without the sender receipt');
+  assert.equal(shown.kind,'note');
+  assert.ok(Number.isSafeInteger(shown.revision_seq));
   await j.mcp('get',{});
   assert.deepEqual((await j.owner()).owner_notes[0].receipt,first);
   assert.equal(j.deliveries().length,1);

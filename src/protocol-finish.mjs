@@ -50,13 +50,14 @@ export class ProtocolFinishTurnBack extends Error {
   constructor(reply){super('protocol_finish_deferred');this.reply=reply;}
 }
 
-export function finishProtocol(store,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence=null,connectionId=null) {
+export function finishProtocol(store,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence=null,connectionId=null,noteAcks=[]) {
   // Parent never routes cancelled native finishes back here. Native finish owns
   // its late-evidence transaction and throws only after that audit commits.
   if(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status==='cancelled')
     return store.finish(id,claimId,outcome,summary,result,subject,evidence,worker,null,null,connectionId);
   const rollback=[];
   try {return store.transaction(()=>{
+    const ackWasLive=!noteAcks.length||store.liveForNoteAck(id,claimId);
     const claim=store.assertFinishClaim(id,claimId,subject,worker,{finishing:true});
     // Commit-time authority gates both a fresh finish and a stored receipt replay.
     store.assertMutationConnection(id,claim,connectionId);
@@ -70,7 +71,7 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
     // The client key is advisory (v3:679,702): replay identity is the finish
     // payload alone, so a regenerated summary, a reordered artifact set, or a
     // fresh key after a lost response still recovers the stored receipt.
-    const args={outcome,summary,result,artifact_ids:ids};
+    const args={outcome,summary,result,artifact_ids:ids,...(noteAcks.length?{note_acks:noteAcks}:{})};
     const report=store.db.prepare('SELECT receipt_id,claim_id,worker,outcome,summary,result FROM reports WHERE request_id=?').get(id);
     if(report) {
       const binding=store.db.prepare('SELECT identity,receipt FROM immutable_result_bindings WHERE job=?').get(id);
@@ -143,7 +144,7 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
             store.assertQuestionsResolved(id,claimId,outcome);
             checkBlockedReportReason(effective.outcome,effective.summary);
             const captured=captureEvidence?captureEvidence(cleanup=>rollback.push(cleanup)):evidence;
-            const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId,ids),acceptance:'unreviewed'};
+            const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId,ids,noteAcks,ackWasLive),acceptance:'unreviewed'};
             // A turn-back cannot commit any part of the transactional late revive.
             if(native.deferred&&native.terminal===false)throw new ProtocolFinishTurnBack(native);
             store.protocolEventInTransaction(id,'finished',{receipt_id:native.receipt_id,outcome:effective.outcome},claim.epoch);

@@ -50,6 +50,7 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     CREATE TABLE IF NOT EXISTS outbound_a2a_cancellations(
       binding TEXT PRIMARY KEY, state TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS outbound_a2a_cancel_details(binding TEXT PRIMARY KEY,attempted_at TEXT,acknowledged INTEGER NOT NULL DEFAULT 0,reason_code TEXT);
     CREATE TABLE IF NOT EXISTS outbound_a2a_inputs(
       binding TEXT PRIMARY KEY, question_id TEXT NOT NULL, message_id TEXT NOT NULL
     );`);
@@ -123,9 +124,53 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     if(old.question_id)await consumeAnswer(ctx,old.question_id);
     return {state:'accepted',operation_id:op,task_id:task.id,context_id:task.contextId,replayed:true};
   }
+  const terminalCancel=new Set(['completed','failed','rejected','canceled']);
+  const finishCancel=new Set(['failed','rejected','canceled']);
+  function cancelView(status,detail) {
+    const stopped=finishCancel.has(status), unknown=status==='cancel_unresolved'||status==='acceptance_unresolved';
+    const reason=stopped||status==='completed'?'adapter_task_terminal':unknown?(detail?.reason_code??'adapter_cancel_unresolved'):null;
+    return {state:status,...(detail?.acknowledged===1?{cancel_request_acknowledged:true}:{}),compute_stopped:null,
+      compute_stop:{state:stopped?'stopped_verified':status==='completed'?'already_terminal':unknown?'stop_unknown':'stop_requested',
+        adapter:'a2a',attempted_at:detail?.attempted_at??null,evidence:terminalCancel.has(status)?'a2a_task_terminal:'+status:null,reason_code:reason}};
+  }
+  function savedCancel(b) {
+    const row=db.prepare('SELECT state FROM outbound_a2a_cancellations WHERE binding=?').get(b);
+    if(!row)return null;
+    const detail=db.prepare('SELECT * FROM outbound_a2a_cancel_details WHERE binding=?').get(b);
+    return cancelView(row.state,detail??{acknowledged:Number(row.state!=='cancel_unresolved')});
+  }
+  function advanceCancel(b,status) {
+    db.prepare("UPDATE outbound_a2a_cancellations SET state=? WHERE binding=? AND state NOT IN ('completed','failed','rejected','canceled')").run(status,b);
+  }
+  async function cancellationIO(ctx,call) {
+    const controller=new AbortController();
+    const timeout=Math.max(1,Math.min(5000,ctx.deadline_ms-now()));
+    let timer;
+    try {
+      return await Promise.race([new Promise((_,reject)=>{timer=setTimeout(()=>{
+        const error=Object.assign(Error('adapter cancel timed out'),{name:'TimeoutError'});
+        controller.abort(error);reject(error);
+      },timeout)}),Promise.resolve().then(()=>call(controller.signal))]);
+    } finally {clearTimeout(timer);}
+  }
+  async function observeCancel(ctx,b,bound) {
+    const before=savedCancel(b);
+    if(terminalCancel.has(before.state))return before;
+    db.prepare('INSERT OR IGNORE INTO outbound_a2a_cancel_details(binding,acknowledged) VALUES(?,?)').run(b,Number(before.cancel_request_acknowledged===true));
+    try {
+      const task=await cancellationIO(ctx,signal=>client.getTask({tenant:'',id:bound.task_id,historyLength:0},{signal}));
+      check(ctx);taskBinding(b,task);
+      const status=state[task.status.state];
+      if(terminalCancel.has(status)||before.cancel_request_acknowledged===true)advanceCancel(b,status);
+    } catch(error) {
+      if(error?.code?.startsWith('a2a_'))throw error;
+    }
+    return savedCancel(b);
+  }
   async function inspect(ctx){
     const b=check(ctx),bound=current(b);
     if(!bound)return {state:'acceptance_unresolved'};
+    if(savedCancel(b))return observeCancel(ctx,b,bound);
     if(bound.finish_receipt)return {state:'completed',receipt_id:bound.finish_receipt,replayed:true};
     const task=await client.getTask({tenant:'',id:bound.task_id,historyLength:0},{signal:signalFor(ctx)});
     check(ctx);taskBinding(b,task);
@@ -161,40 +206,21 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     recover,inspect,
     async cancel(ctx){
       const b=check(ctx), bound=current(b);
-      if(!bound)return {state:'acceptance_unresolved',compute_stopped:null};
-      const start=db.prepare("INSERT OR IGNORE INTO outbound_a2a_cancellations VALUES(?,'cancel_unresolved')").run(b);
-      if(!start.changes){
-        const old=db.prepare('SELECT state FROM outbound_a2a_cancellations WHERE binding=?').get(b).state;
-        const terminal=new Set(['completed','failed','rejected','canceled']);
-        const memoized=()=>({state:old,...(old==='cancel_unresolved'?{}:{cancel_request_acknowledged:true}),compute_stopped:null});
-        // Never replay a dispatch whose response is unknown. Acknowledged but
-        // nonterminal cancellation can be checked again under this exact claim.
-        if(old==='cancel_unresolved'||terminal.has(old))return memoized();
-        const retry=db.prepare("UPDATE outbound_a2a_cancellations SET state='cancel_unresolved' WHERE binding=? AND state=?")
-          .run(b,old);
-        if(!retry.changes)return {state:'cancel_unresolved',compute_stopped:null};
-        let observed;
-        try {
-          const task=await client.getTask({tenant:'',id:bound.task_id,historyLength:0},{signal:signalFor(ctx)});
-          check(ctx);taskBinding(b,task);
-          observed=state[task.status.state];
-        } catch(error) {
-          // This attempt only read provider state; there was no cancel to reconcile.
-          db.prepare('UPDATE outbound_a2a_cancellations SET state=? WHERE binding=?').run(old,b);
-          if(error?.code?.startsWith('a2a_'))throw error;
-          return memoized();
-        }
-        if(terminal.has(observed)){
-          db.prepare('UPDATE outbound_a2a_cancellations SET state=? WHERE binding=?').run(observed,b);
-          return {state:observed,cancel_request_acknowledged:true,compute_stopped:null};
-        }
-      }
-      try{const task=await client.cancelTask({tenant:'',id:bound.task_id},{signal:signalFor(ctx)});
+      if(!bound)return cancelView('acceptance_unresolved',null);
+      const start=db.prepare("INSERT OR IGNORE INTO outbound_a2a_cancellations(binding,state) VALUES(?,'cancel_unresolved')").run(b);
+      if(!start.changes)return observeCancel(ctx,b,bound);
+      db.prepare('INSERT INTO outbound_a2a_cancel_details(binding,attempted_at) VALUES(?,?) ON CONFLICT(binding) DO UPDATE SET attempted_at=COALESCE(outbound_a2a_cancel_details.attempted_at,excluded.attempted_at)').run(b,new Date(now()).toISOString());
+      try {
+        const task=await cancellationIO(ctx,signal=>client.cancelTask({tenant:'',id:bound.task_id},{signal}));
         check(ctx);taskBinding(b,task);
-        const status=state[task.status.state];
-        db.prepare('UPDATE outbound_a2a_cancellations SET state=? WHERE binding=?').run(status,b);
-        return {state:status,cancel_request_acknowledged:true,compute_stopped:null};}
-      catch(error){if(error?.code?.startsWith('a2a_'))throw error;return {state:'cancel_unresolved',compute_stopped:null};}
+        db.prepare('UPDATE outbound_a2a_cancel_details SET acknowledged=1 WHERE binding=?').run(b);
+        advanceCancel(b,state[task.status.state]);
+      } catch(error) {
+        if(error?.code?.startsWith('a2a_'))throw error;
+        const reason=error?.name==='TimeoutError'?'adapter_cancel_timeout':'adapter_cancel_unresolved';
+        db.prepare('UPDATE outbound_a2a_cancel_details SET reason_code=? WHERE binding=?').run(reason,b);
+      }
+      return savedCancel(b);
     }
   };
 }

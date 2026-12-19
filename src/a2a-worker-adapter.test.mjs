@@ -32,7 +32,6 @@ test('SDK worker lifecycle preserves authorization, original task identity and s
     await assert.rejects(adapter.answer(ctx,'answer-q','wrong','response'),{code:'a2a_question_binding_mismatch'});
     await adapter.answer(ctx,'answer-q',waiting.question_id,'response');
     assert.equal(sends,2);
-    assert.deepEqual(await adapter.cancel(ctx),{state:'canceled',cancel_request_acknowledged:true,compute_stopped:null});
     remote=task(F,{artifacts:[{parts:[part('exact result\r\n')]}]});
     assert.equal((await adapter.inspect(ctx)).receipt_id,'report_fixture');
     assert.equal((await adapter.inspect(ctx)).replayed,true);
@@ -41,7 +40,7 @@ test('SDK worker lifecycle preserves authorization, original task identity and s
     await assert.rejects(adapter.inspect(ctx),{code:'a2a_claim_or_destination_unavailable'});
   }finally{db.close();}
 });
-test('retry reads acknowledged nonterminal cancellation before a second cancel',async()=>{
+test('retry only reads acknowledged nonterminal cancellation',async()=>{
   const W=TaskState.TASK_STATE_WORKING;
   for(const next of [W,C]){
     const db=new DatabaseSync(':memory:');
@@ -52,13 +51,33 @@ test('retry reads acknowledged nonterminal cancellation before a second cancel',
         async cancelTask(){return task(++writes===1?W:C);}},question(){},finish(){}});
     try{
       await flow.offer(c,'offer','fixture work');
-      assert.equal((await flow.cancel(c)).state,'working');
-      assert.deepEqual(await flow.cancel(c),{state:'canceled',cancel_request_acknowledged:true,compute_stopped:null});
-      assert.equal((await flow.cancel(c)).state,'canceled');
-      assert.equal(reads,1);
-      assert.equal(writes,next===W?2:1);
+      assert.equal((await flow.cancel(c)).compute_stop.state,'stop_requested');
+      const read=await flow.cancel(c);
+      assert.equal(read.compute_stop.state,next===W?'stop_requested':'stopped_verified');
+      assert.equal(read.compute_stopped,null,'legacy stop evidence is unchanged');
+      assert.equal((await flow.cancel(c)).state,next===W?'working':'canceled');
+      assert.equal(reads,next===W?2:1);
+      assert.equal(writes,1);
     }finally{db.close();}
   }
+});
+test('a lost cancellation reply stays unknown until the same task is observed terminal',async()=>{
+  const db=new DatabaseSync(':memory:');
+  const W=TaskState.TASK_STATE_WORKING;
+  let remote=task(W), writes=0;
+  const flow=createA2aWorkerAdapter({db,route:{id:'approved',qualified:true},now:()=>1000,authorize:()=>true,
+    client:{async sendMessage(){return {task:task(Q)};},async getTask(){return remote;},
+      async cancelTask(){writes++;throw Error('synthetic lost reply');}},question(){},finish(){}});
+  try {
+    await flow.offer(ctx,'offer','fixture work');
+    assert.equal((await flow.cancel(ctx)).compute_stop.state,'stop_unknown');
+    assert.equal((await flow.cancel(ctx)).compute_stop.state,'stop_unknown');
+    remote=task(F);
+    const observed=await flow.inspect(ctx);
+    assert.equal(observed.compute_stop.state,'already_terminal');
+    assert.equal(observed.cancel_request_acknowledged,undefined);
+    assert.equal(writes,1);
+  } finally { db.close(); }
 });
 test('lost remote reply across restart reconciles only exact operation without another remote send',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'outbound-a2a-fixture-')),file=join(dir,'state.db');

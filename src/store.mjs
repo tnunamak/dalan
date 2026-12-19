@@ -1,3 +1,4 @@
+import { NOTE_ACK_SCHEMA, noteAcksInTransaction } from './note-ack-core.mjs';
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
@@ -749,6 +750,7 @@ export class Store {
             REFERENCES workspace_artifact_retirements(artifact_id,path,file_identity) ON DELETE CASCADE
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS note_deliveries (note_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, delivered_at TEXT NOT NULL, claim_id TEXT, epoch INTEGER) WITHOUT ROWID;
+        ${NOTE_ACK_SCHEMA}
         CREATE INDEX IF NOT EXISTS notifications_due ON notifications(state,next_at);`);
       this.migrate();
       this.db.exec(`
@@ -1939,7 +1941,15 @@ export class Store {
     const jobs=this.db.prepare('SELECT id,status,stop_verified,stop_evidence FROM check_jobs WHERE request_id=? ORDER BY started_at').all(id);
     const unverified=jobs.filter(j=>j.status==='running'||j.stop_verified!==1).map(j=>({check_run_id:j.id,status:j.status,reason:j.status==='running'?'check_still_running':j.stop_evidence?Object.values(JSON.parse(j.stop_evidence)).find(x=>x&&typeof x==='object'&&!x.verified)?.reason:'stop_not_verified'}));
     const reason=!cancelled?'not_cancelled':!jobs.length?'no_host_sandbox_ran':unverified.length?'stop_not_verified':'verified';
-    return {compute_stopped:reason==='verified',sandbox_stop:{reason,host_sandboxes:jobs.length,unverified}};
+    const sandbox_stop={reason,host_sandboxes:jobs.length,unverified};
+    const a=cancelled?this.db.prepare('SELECT cancelled_at FROM assignments WHERE request_id=?').get(id):null;
+    const ran=!!(a&&this.db.prepare("SELECT 1 FROM claims WHERE request_id=?").get(id));
+    const shape=a?(reason==='verified'
+      ?{state:'stopped_verified',adapter:'bridge_host',evidence:'host_sandbox_verified',reason_code:'host_sandbox_verified'}
+      :jobs.length?{state:'stop_unknown',adapter:'bridge_host',evidence:null,reason_code:'host_sandbox_unverified'}
+      :ran?{state:'not_stoppable',adapter:'pull_worker',evidence:null,reason_code:'worker_pull_no_interrupt'}
+      :{state:'not_started',adapter:null,evidence:null,reason_code:'never_claimed'}):null;
+    return {compute_stopped:reason==='verified',sandbox_stop,...(shape?{compute_stop:{...shape,attempted_at:a.cancelled_at??null}}:{})};
   }
   // First owner read of a terminal assignment; a no-op while it is live or has no workspace.
   recordFetched(id) { this.db.prepare("UPDATE workspaces SET fetched_at=? WHERE request_id=? AND fetched_at IS NULL AND EXISTS(SELECT 1 FROM assignments a WHERE a.request_id=workspaces.request_id AND a.status IN ('finished','cancelled'))").run(this.stamp(),id); }
@@ -3849,7 +3859,10 @@ export class Store {
   markNotesSeen(id,subject,worker='dot') { if(!this.mayAct(worker,id)) return; const held=this.db.prepare("SELECT claim_id,epoch FROM claims WHERE request_id=? AND subject=? AND worker=? AND state='active'").get(id,subject,worker); if(held) this.recordNoteDeliveries(id,held.claim_id,held.epoch); this.db.prepare("UPDATE claims SET last_seen_note_seq=COALESCE((SELECT max(sequence) FROM owner_notes n WHERE n.request_id=claims.request_id),0) WHERE request_id=? AND subject=? AND worker=? AND state='active'").run(id,subject,worker); }
   // A note is delivered when a worker response that carries it is built for the live claim: claim, resume, reclaim or get.
   // The first such response writes the receipt row; later ones change nothing (INSERT OR IGNORE on the note id).
-  recordNoteDeliveries(id,claimId,epoch) { this.db.prepare('INSERT OR IGNORE INTO note_deliveries(note_id,request_id,delivered_at,claim_id,epoch) SELECT id,request_id,?,?,? FROM owner_notes WHERE request_id=?').run(this.stamp(),claimId,epoch,id); }
+  recordNoteDeliveries(id,claimId,epoch) {
+    this.db.prepare('INSERT OR IGNORE INTO note_deliveries(note_id,request_id,delivered_at,claim_id,epoch) SELECT id,request_id,?,?,? FROM owner_notes WHERE request_id=?').run(this.stamp(),claimId,epoch,id);
+    this.db.prepare('INSERT OR IGNORE INTO note_ack_carriers(note_id,claim_id,epoch) SELECT id,?,? FROM owner_notes WHERE request_id=?').run(claimId,epoch,id);
+  }
   // One UPDATE per tool call that names an assignment; it matches only that worker's active claim, so a denied or foreign call counts nowhere.
   recordToolActivity(id,subject,worker,tool,{workspace=false,startedWork=false,error=null,connectionId=null,claimId=null}={}) { return this.inTransaction(()=>{
     const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND subject=? AND worker=? AND state='active'").get(id,subject,worker);
@@ -4938,13 +4951,24 @@ export class Store {
     if(evidence) this.db.prepare(`INSERT ${replace?'OR REPLACE ':''}INTO pr_preflights(request_id,phase,evidence) VALUES(?,?,?)`).run(id,phase,JSON.stringify(evidence));
   }
   hasAssignment(id) { return !!this.db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(id); }
-  ownerNotes(id) { return this.db.prepare('SELECT id,at,text FROM owner_notes WHERE request_id=? ORDER BY sequence').all(id); }
+  ownerNotes(id) {
+    return this.db.prepare(`SELECT n.id,n.at,n.text,n.sequence AS revision_seq,k.revises_request_id,k.corrected_by
+      FROM owner_notes n LEFT JOIN note_correction_kind k ON n.id=k.note_id WHERE n.request_id=? ORDER BY n.sequence`).all(id)
+      .map(({revises_request_id,corrected_by,...note})=>({...note,kind:revises_request_id?'correction':'note',...(revises_request_id?{revises_request_id,corrected_by}:{})}));
+  }
   // What the sender learns about each note: queued (no worker response has carried it yet), delivered (with the time and claim epoch
   // of the first response that did), or superseded (the job ended first, so no worker will read it).
   ownerNoteReceipts(id) {
     const ended=['finished','cancelled'].includes(this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status);
-    return this.db.prepare('SELECT n.id,n.at,n.text,d.delivered_at,d.claim_id,d.epoch FROM owner_notes n LEFT JOIN note_deliveries d ON d.note_id=n.id WHERE n.request_id=? ORDER BY n.sequence').all(id)
-      .map(({delivered_at,claim_id,epoch,...note})=>({...note,receipt:delivered_at?{state:'delivered',at:delivered_at,claim_id,epoch}:ended?{state:'superseded',reason:'the job ended before a worker read this note'}:{state:'queued',since:note.at}}));
+    const delivered=new Map(this.db.prepare('SELECT * FROM note_deliveries WHERE request_id=?').all(id).map(row=>[row.note_id,row]));
+    const acked=new Map(this.db.prepare('SELECT * FROM note_acks WHERE request_id=?').all(id).map(row=>[row.note_id,row]));
+    return this.ownerNotes(id).map(note=>{
+      const delivery=delivered.get(note.id), ack=acked.get(note.id);
+      if(!delivery)return {...note,receipt:ended?{state:'superseded',reason:'the job ended before a worker read this note'}:{state:'queued',since:note.at}};
+      return {...note,receipt:{state:ack?.disposition??'delivered',at:delivery.delivered_at,claim_id:delivery.claim_id,epoch:delivery.epoch,
+        ...(ack?{ack:{contract_version:1,disposition:ack.disposition,revision_seq:ack.revision_seq,at:ack.acked_at,epoch:ack.epoch,claim_id:ack.claim_id,
+          ...(ack.reason_code?{reason_code:ack.reason_code}:{})}}:{})}};
+    });
   }
   // A clarification row keeps the shape it had before purposes existed; a row with another purpose shows it.
   questions(id) { this.assertProtocolAvailable(id);return this.db.prepare('SELECT q.*, d.decided_at AS declined_at FROM job_questions q LEFT JOIN continuing_question_declines d USING(request_id,question_id) WHERE q.request_id=? ORDER BY q.rowid').all(id).map(({purpose,declined_at,...row})=>{
@@ -5309,7 +5333,8 @@ export class Store {
     if(!['queued','claimed'].includes(this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(priorId).status)) return;
     const text=Store.revisionNoteText(successorId,inputRevision);
     try { validateOwnerNote(text,this.ownerNotes(priorId)); } catch { return; }
-    this.noteInTransaction(priorId,text,'bridge');
+    const note=this.noteInTransaction(priorId,text,'bridge');
+    this.db.prepare('INSERT INTO note_correction_kind(note_id,revises_request_id,corrected_by) VALUES(?,?,?)').run(note.id,priorId,successorId);
   }
   tell(text,worker=null,work=null) { return this.transaction(() => {
     if(work) {
@@ -7299,19 +7324,24 @@ export class Store {
     catch {return null;}
     return projectWorkRecovery(this,id,grant);
   }
-  progress(id,claimId,note,subject='local-principal',blocker=false,worker='dot',question=null,ctx=null,connectionId=null) {
+  liveForNoteAck(id,claimId) {
+    const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
+    return !!claim&&!this.leaseExpired(claim)&&!this.stopUnprovedHold(id,claimId);
+  }
+  progress(id,claimId,note,subject='local-principal',blocker=false,worker='dot',question=null,ctx=null,connectionId=null,noteAcks=[]) {
     const result=this.transaction(()=>{
+      const ackWasLive=!noteAcks.length||this.liveForNoteAck(id,claimId);
       if(!this.isProtocolJob(id)) {
-        if(!question&&isRecoveryCheckpoint(note)) {
+        if(!question&&!noteAcks.length&&isRecoveryCheckpoint(note)) {
           if(blocker)throw new Error('checkpoint must not be a blocker message');
           return saveWorkCheckpoint(this,{work:id,claimId,subject,worker,connectionId},note);
         }
         this.assertMutationConnection(id,this.assertClaim(id,claimId,subject,worker),connectionId);
-        return this.progressInTransaction(id,claimId,note,subject,blocker,worker,question,{expectedEnd:ctx?.expected_end});
+        return this.progressInTransaction(id,claimId,note,subject,blocker,worker,question,{expectedEnd:ctx?.expected_end,noteAcks,ackWasLive});
       }
       const receipt=this.protocolMutationInTransaction(id,claimId,subject,worker,
-        {...ctx,operation:question?'ask':'progress',args:{note,blocker,question}},()=>{
-          const value=this.progressInTransaction(id,claimId,note,subject,blocker,worker,question,{expectedEnd:ctx?.expected_end});
+        {...ctx,operation:question?'ask':'progress',args:{note,blocker,question,...(noteAcks.length?{note_acks:noteAcks}:{})}},()=>{
+          const value=this.progressInTransaction(id,claimId,note,subject,blocker,worker,question,{expectedEnd:ctx?.expected_end,noteAcks,ackWasLive});
           if(value.duplicate===true)protocolError('question_exists');
           this.protocolEventInTransaction(id,question?'questioned':'progressed',
             question?{question_id:question.questionId}:{note,blocker},this.assertClaim(id,claimId,subject,worker).epoch);
@@ -7322,7 +7352,7 @@ export class Store {
     // Decorate after replay validation too, including receipts stored before this field existed.
     return question?result:nonterminalOutcome(id,{...result,...this.heartbeatForHeldClaim(id,claimId,worker)});
   }
-  progressInTransaction(id,claimId,note,subject='local-principal',blocker=false,worker='dot',question=null,{acceptedCheckpoint=false,expectedEnd=null}={}) {
+  progressInTransaction(id,claimId,note,subject='local-principal',blocker=false,worker='dot',question=null,{acceptedCheckpoint=false,expectedEnd=null,noteAcks=[],ackWasLive=false}={}) {
     if(!this.db.isTransaction) throw new Error('progress requires a caller-owned transaction');
     const claim=this.assertClaim(id,claimId,subject,worker);
     const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
@@ -7387,8 +7417,9 @@ export class Store {
     const isBlocker=blocker||/^\s*(?:BLOCKED:|QUESTION:)/im.test(note);
     this.lifecycle(id,question?'waiting':progressType(note,blocker),`worker:${subject}`,question?`question:ask:${question.questionId}`:null,claim);
     if(isBlocker) this.enqueueProgressBlocker(id,claimId,claim,note,question);
+    const ackResults=noteAcks.length?noteAcksInTransaction(this.db,{requestId:id,claimId,epoch:claim.epoch,status:a.status,live:ackWasLive,at},noteAcks):null;
     const parked=parks?parkQuestionInTransaction(this,claim,question):null;
-    return {recorded:true,blocker_forwarded:isBlocker,...(question?{question_id:question.questionId,duplicate:false}:{}),...(parked?{parked}:{})};
+    return {recorded:true,blocker_forwarded:isBlocker,...(question?{question_id:question.questionId,duplicate:false}:{}),...(parked?{parked}:{}),...(ackResults?{ack_results:ackResults}:{})};
   }
   enqueueProgressBlocker(id,claimId,claim,note,question) {
     if(!this.db.isTransaction) throw new Error('blocker notification requires a transaction');
@@ -7407,7 +7438,7 @@ export class Store {
   static resultAuthority(late) { return {result_authority:!late,status:late?'cancelled':'finished',terminal:true}; }
   static clipBytes(text,max) { const buf=Buffer.from(text); if(buf.length<=max) return text; let end=max; while(end>0&&(buf[end]&0xC0)===0x80) end--; return buf.subarray(0,end).toString(); }
   static lateEvidenceLimits={summary:4096,result:64*1024};
-  finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
+  finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null,replayArtifactIds=[],noteAcks=[]) {
     // The same deadline that closes keep also closes result authority, even before the sweep runs.
     this.applyFacadeWithdrawal(id);
     const protocol=this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled';
@@ -7415,10 +7446,10 @@ export class Store {
     // Preserve the worker's text; only the explicit runtime cause changes classification.
     if (!protocol && outcome==='blocked' && reportedRefusalKind(summary,result)) outcome=PROVIDER_REFUSAL;
     const rollback=[];
-    const writeReport=capture=>this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,capture,connectionId,replayArtifactIds);
+    const writeReport=capture=>this.finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,capture,connectionId,replayArtifactIds,noteAcks);
     let done;
     try {
-      if(protocol) return finishProtocol(this,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence,connectionId);
+      if(protocol) return finishProtocol(this,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence,connectionId,noteAcks);
       done=this.transaction(()=>writeReport(captureEvidence?()=>captureEvidence(cleanup=>rollback.push(cleanup)):null));
     } catch(error) {
       for(const cleanup of rollback)cleanup();
@@ -7511,7 +7542,8 @@ export class Store {
     // Preserve submitted text as an exact replay binding; the stored result remains untouched.
     return {outcome:'failed',summary:`every apply_patch was rejected; last: ${attempts.last_rejection||'patch refused'}\n${summary}`};
   }
-  finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
+  finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null,replayArtifactIds=[],noteAcks=[],ackWasLive=undefined) {
+    const canAck=(!noteAcks.length||this.liveForNoteAck(id,claimId))&&ackWasLive!==false;
     const claim=this.assertFinishClaim(id,claimId,subject,worker);
     this.assertMutationConnection(id,claim,connectionId);
     // A bound job finishes only through the bridge-built envelope below. Nothing wires
@@ -7530,7 +7562,7 @@ export class Store {
       if(submitted===null||stored!==submitted) throw new Error(JSON.stringify({error:'already_accepted',
         message:'This request already has a different accepted outcome, result or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
         request_id:id,receipt_id:old.receipt_id}));
-      const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)};
+      const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; const savedAcks=this.db.prepare('SELECT ack_results FROM note_finish_ack_results WHERE receipt_id=?').get(old.receipt_id); return {...(savedAcks?{ack_results:JSON.parse(savedAcks.ack_results)}:{}),...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)};
     }
     checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
     const a=this.db.prepare('SELECT status,cancelled_reason,payload,json_extract(payload,\'$.execution_scope\') execution_scope FROM assignments WHERE request_id=?').get(id);
@@ -7606,6 +7638,8 @@ export class Store {
     const recordedAt=this.nowMs();
     if(this.facadeWithdrawalDue(id,recordedAt)) throw new FacadeFinishCutoff(recordedAt);
     this.db.prepare('INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,workspace_evidence,worker) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,claimId,outcome,summary,result,receipt,iso(recordedAt),0,encodedEvidence,worker);
+    const ackResults=noteAcks.length?noteAcksInTransaction(this.db,{requestId:id,claimId,epoch:claim.epoch,status:a.status,live:canAck&&this.liveForNoteAck(id,claimId),at:iso(recordedAt)},noteAcks):null;
+    if(ackResults)this.db.prepare('INSERT INTO note_finish_ack_results(receipt_id,ack_results) VALUES(?,?)').run(receipt,JSON.stringify(ackResults));
     this.insertWorkerPublished(id,claimId,workerPublished);
     // completed means the worker filed its terminal report; acceptance is only ever the owner's accept event.
     this.lifecycle(id,'completed',`worker:${subject}`,`outcome=${outcome}`,claim);
@@ -7625,7 +7659,7 @@ export class Store {
       notificationId,at:iso(recordedAt),candidate:sealedCandidate});
     this.updatePickupClock(claim.worker);
     this.laneFreed();
-    return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker,{generation:claimGeneration(claim)})};
+    return {...(ackResults?{ack_results:ackResults}:{}),...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:receipt,request_id:id,duplicate:false,late:false,...Store.resultAuthority(false),...this.nextQueued(this.freeLanes(claim.subject,claim.worker),id,worker,{generation:claimGeneration(claim)})};
   }
   armFacadeWithdrawal(id, intent) {
     return this.transaction(() => {
@@ -7740,7 +7774,8 @@ export class Store {
       this.db.prepare("UPDATE notifications SET state='suppressed' WHERE request_id=? AND state IN ('pending','failed','waiting')").run(id);
       this.db.prepare("UPDATE watches SET state='suppressed',updated_at=? WHERE request_id=? AND state IN ('armed','fired')").run(this.stamp(),id);
     }
-    return {request_id:id,status:'cancelled',cancellation_requested:true,authority_revoked:true,compute_stopped:false,stop_report:this.stopReport(id,a.status)};
+    return {request_id:id,status:'cancelled',cancellation_requested:true,authority_revoked:true,
+      ...this.sandboxStop(id,true),stop_report:this.stopReport(id,a.status)};
   }
   // Plain words for what a cancel did and did not stop, from the state the job was in when it was cancelled.
   stopReport(id,was) {
