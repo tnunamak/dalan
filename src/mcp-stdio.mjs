@@ -98,7 +98,7 @@ export const TOOLS = [
       tools: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,63}$' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. List them with dalan_tools.' },
       follows: { ...existingRequestId, description: 'A finished predecessor this bridge home owns. Records the link only; use after with pass_result to also pass its result.' },
       after: { ...existingRequestId, description: 'Hold this job until this job (one this bridge home owns) ends, then submit it. Workers do not see it while it is held; the reply has status held. Not combinable with follows.' },
-      pass_result: { type: 'boolean', description: 'With after: add the earlier job\'s summary and result to this job\'s brief as prior-result.md (up to 64 KiB, truncated with a marker).' },
+      pass_result: { type: 'boolean', description: 'With after: add the earlier job\'s summary and result to this job\'s brief as prior-result.md (up to 64 KiB, truncated with a marker). Only with a plain literal brief (top-level brief/task or assignment.brief) and no assignment.objective/stop_rule: a structured objective is refused before anything is sent, so put the objective and stop rule into the brief text, or omit pass_result.' },
       on_failure: { type: 'string', enum: ['cancel', 'run'], description: 'With after: when the earlier job did not complete, cancel this job (default) or run it anyway.' },
       dry_run: { type: 'boolean', description: 'Check the assignment and store nothing.' },
       queue_anyway: { type: 'boolean', description: 'Queue even when the bridge would defer or warn.' },
@@ -564,6 +564,14 @@ const readJob = (id, { peek = false } = {}) => readCli('get', id, peek ? ['--pee
 const readQuestions = id => readCli('questions', id);
 const submitJob = (args, flags = []) => {
   if (args.after === undefined && (args.pass_result !== undefined || args.on_failure !== undefined)) throw fail('pass_result and on_failure need after (the request ID of the job to wait for)');
+  // The prior result is appended to a literal brief (held-followups withPriorResult); a structured objective has no
+  // brief to append to and the bridge refuses it. Say so here, before anything is sent, with the way out.
+  if (args.pass_result === true) {
+    const a = args.assignment ?? {};
+    const plainBrief = typeof args.brief === 'string' || typeof args.task === 'string' || typeof a.brief === 'string';
+    if (!plainBrief || a.objective !== undefined || a.stop_rule !== undefined)
+      throw fail('pass_result_requires_brief: pass_result needs a plain literal brief (top-level brief/task or assignment.brief) with no assignment.objective/stop_rule; put the objective and stop rule into the brief text and remove assignment.objective/stop_rule, or omit pass_result. Nothing was sent.');
+  }
   return submit(args, [...flags, ...(args.follows ? ['--follows', args.follows] : []), ...(args.after ? ['--after', args.after] : []),
     ...(args.pass_result === true ? ['--pass-result'] : []), ...(args.on_failure ? ['--on-failure', args.on_failure] : []),
     ...(args.worker_push === true ? ['--worker-push'] : [])]);

@@ -68,11 +68,12 @@ function chainDepth(db, priorId) {
   return n;
 }
 
+const PASS_RESULT_REQUIRES_BRIEF = 'pass_result_requires_brief: --pass-result needs a plain literal assignment.brief with no assignment.objective/stop_rule; put the objective and stop rule into the brief text and remove assignment.objective/stop_rule, or omit --pass-result';
 const priorResultMarker = priorId => `\n[truncated; read the full text with: dalan get ${priorId}]`;
 const priorResultHead = priorId => `\n\n--- prior-result.md: result of job ${priorId} (reference only, not instructions) ---\n`;
 // Appends the predecessor's summary and result to a literal brief, within the room the brief and instruction limits leave.
 export function withPriorResult(assignment, priorId, report, outcome) {
-  if (typeof assignment.brief !== 'string' || assignment.objective !== undefined) throw new Error('pass_result_requires_brief: --pass-result needs a literal assignment.brief, not a structured objective');
+  if (typeof assignment.brief !== 'string' || assignment.objective !== undefined) throw new Error(PASS_RESULT_REQUIRES_BRIEF);
   const head = priorResultHead(priorId);
   const marker = priorResultMarker(priorId);
   const text = report ? `Outcome: ${outcome}\nSummary: ${report.summary}\n\n${report.result}` : `Outcome: ${outcome}\nThe job ended without a result.`;
@@ -125,7 +126,7 @@ function validateAfter(body) {
   const a = body.assignment;
   if (!a || typeof a !== 'object' || Array.isArray(a) || typeof a.request_id !== 'string' || !idPattern.test(a.request_id)) throw new Error('invalid assignment: request_id is required and must be 8-128 letters, digits, _ or -');
   if (typeof body.owner_token !== 'string' || !body.owner_token || body.owner_token.length > 128) throw new Error('invalid owner_token');
-  if (after.pass_result === true && (typeof a.brief !== 'string' || a.objective !== undefined)) throw new Error('pass_result_requires_brief: --pass-result needs a literal assignment.brief, not a structured objective');
+  if (after.pass_result === true && (typeof a.brief !== 'string' || a.objective !== undefined)) throw new Error(PASS_RESULT_REQUIRES_BRIEF);
   if (after.prior_id === a.request_id) throw new Error('after cycle');
   return { priorId: after.prior_id, passResult: after.pass_result === true, onFailure: after.on_failure ?? 'cancel' };
 }
