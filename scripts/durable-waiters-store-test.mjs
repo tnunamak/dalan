@@ -20,7 +20,10 @@ try {
   const payload={schema_version:1,request_id:'native-waiters',brief:'Offline waiter regression',
     inputs:[],execution_scope:'read-only',expected_output:'fixture'};
   const owner='fixture-owner',subject='fixture-subject',job=payload.request_id;
-  store.submit(payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,'dot','worker');
+  // Select a real result consumer; the Store's current admission contract requires one.
+  const submitArgs=[payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,'dot','worker'];
+  submitArgs[28]='owner-digest'; // consumer, after w2Horizon
+  store.submit(...submitArgs);
   const claim=store.claim(job,'fixture',subject,10,null,'dot','waiter-acquisition',10000);
   const schema=store.db.prepare('PRAGMA user_version').get().user_version;
   store.transaction(()=>migrateDurableWaiters(store.db));
@@ -116,6 +119,7 @@ try {
 } finally {store?.db.close();rmSync(dir,{recursive:true,force:true});}
 
 // Two simultaneous owner waits share a terminal result, not an exclusive waiter slot.
+if (!process.argv.includes('--store-only')) {
 {
   const home=mkdtempSync(join(tmpdir(),'owner-wait-http-'));
   const env=fixtureEnv(home,{DOT_BRIDGE_PORT:'0',DOT_BRIDGE_BIND_HOST:'127.0.0.1',
@@ -290,3 +294,5 @@ try {
   }
 }
 await import('./protocol-delivery-driver-test.mjs');
+
+}
