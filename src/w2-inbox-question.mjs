@@ -37,6 +37,8 @@ export function migrateW2InboxPositions(db) {
       reason TEXT, first_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
       PRIMARY KEY(owner_ref,installation_ref,stream_ref,filter,scope_request,event_id));
     CREATE INDEX IF NOT EXISTS w2_inbox_dispositions_open ON w2_inbox_dispositions(owner_ref,installation_ref,stream_ref,filter,scope_request,disposition,seq);`);
+  if(!db.prepare("SELECT 1 FROM pragma_table_info('w2_inbox_positions') WHERE name='held_after_seq'").get())
+    db.exec('ALTER TABLE w2_inbox_positions ADD COLUMN held_after_seq INTEGER NOT NULL DEFAULT 0 CHECK(held_after_seq>=0)');
   // No detached position can acquire an assignment binding on upgrade.
   if(!db.prepare("SELECT 1 FROM pragma_table_info('w2_inbox_positions') WHERE name='request_id'").get())
     db.exec('ALTER TABLE w2_inbox_positions ADD COLUMN request_id TEXT REFERENCES w2_return_binding(request_id) ON DELETE CASCADE');
@@ -50,7 +52,7 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
   // With `recheck` the stream keeps a disposition ledger: a held event no longer stops the page, and comes back at the
   // top of later pages until it settles. Without it, a held event still ends the page (nothing could bring it back).
   const ledger=typeof recheck==='function';
-  const lookup=db.prepare('SELECT after_seq,last_witness FROM w2_inbox_positions WHERE owner_ref=? AND installation_ref=? AND stream_ref=? AND filter=? AND request_id IS ?');
+  const lookup=db.prepare('SELECT after_seq,last_witness,held_after_seq FROM w2_inbox_positions WHERE owner_ref=? AND installation_ref=? AND stream_ref=? AND filter=? AND request_id IS ?');
   function binding(scope) {
     const fields=[scope?.owner,scope?.installation,scope?.stream,scope?.filter??'*',scope?.requestId??null];
     if(!fields.slice(0,3).every(key)||!(fields[3]==='*'||key(fields[3]))||(fields[4]!==null&&typeof fields[4]!=='string')||authorize(scope)!==true)
@@ -87,11 +89,17 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
     const offered=all.slice(0,heldAt<0?limit:heldAt);
     // Held entries from earlier pages come back first, re-checked now; those that settled show once as normal items.
     const back=[], standing=[];
-    let moreHeld=false, parkedCount=0;
+    let moreHeld=false, parkedCount=0, heldAfter=row?.held_after_seq??0;
     if(ledger) {
-      const kept=db.prepare(`SELECT seq,event_id,request_id FROM w2_inbox_dispositions WHERE ${where} AND disposition='held' ORDER BY seq LIMIT ?`)
-        .all(...ledgerKey(fields),limit+1);
+      const heldPage=(op,bound,n)=>db.prepare(`SELECT seq,event_id,request_id FROM w2_inbox_dispositions WHERE ${where}
+        AND disposition='held' AND seq ${op} ? ORDER BY seq LIMIT ?`).all(...ledgerKey(fields),bound,n);
+      // A permanently held head cannot monopolize a small read. Only ACK
+      // advances this separate bounded inspection cursor; ordinary replay order
+      // and the sender's action ledger are untouched.
+      const kept=heldPage('>',heldAfter,limit+1);
+      if(kept.length<=limit&&heldAfter>0) kept.push(...heldPage('<=',heldAfter,limit+1-kept.length));
       moreHeld=kept.length>limit;
+      heldAfter=kept.slice(0,limit).at(-1)?.seq??0;
       for(const h of kept.slice(0,limit)) {
         const r=recheck(scope,{sequence:h.seq,eventId:h.event_id,requestId:h.request_id??undefined});
         if(!r||r.sequence!==h.seq||r.eventId!==h.event_id)throw new Error('w2_inbox_bad_source');
@@ -115,10 +123,14 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
     const mark=r=>[r.sequence,r.kind,r.eventId,r.visible!==false,...(r.gap?[r.gap]:[]),...(r.held?['held',r.held]:[])];
     const witness=createHash('sha256').update(JSON.stringify([fields,start,limit,rows.map(mark),
       ...(held?[['held',held.sequence,held.eventId,held.held]]:[]),
-      ...(ledger?[back.map(mark),standing.map(p=>[p.sequence,p.eventId,p.reason]),parkedCount>standing.length]:[])])).digest('hex');
+      ...(ledger?[back.map(mark),standing.map(p=>[p.sequence,p.eventId,p.reason]),parkedCount,heldAfter]:[])])).digest('hex');
     // An event the owner feed cannot project is passed over, never delivered; the page says why.
     // A typed gap is never skipped silently either: it is listed beside the events with its own reason.
-    const gaps=[...all2.filter(r=>r.gap).map(({sequence,eventId,gap,requestId})=>({sequence,eventId,reason:gap,...(requestId?{requestId}:{})})),...standing];
+    const newlyParked=all2.filter(r=>r.gap).map(({sequence,eventId,gap,requestId})=>({sequence,eventId,reason:gap,...(requestId?{requestId}:{})}));
+    const parkedTotal=parkedCount+newlyParked.length;
+    // Project only a bounded list, but keep all pending disposition writes
+    // in the ACK, including every gap omitted from the visible page.
+    const gaps=[...standing,...newlyParked].sort((a,b)=>a.sequence-b.sequence).slice(0,PARKED_LIST_LIMIT);
     // One line per job: a job can hold several events.
     const heldList=[...new Map(all2.filter(r=>r.held).map(r=>[r.requestId+'\0'+r.held,{request_id:r.requestId,reason:r.held}])).values()];
     const writes=ledger?all2.filter(r=>!(back.includes(r)&&r.held)).map(r=>({...project(r),disposition:dispositionOf(fields,r)})).map(w=>({sequence:w.sequence,eventId:w.eventId,requestId:w.requestId,disposition:w.disposition[0],reason:w.disposition[1]})):[];
@@ -127,9 +139,9 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
       skipped:all2.filter(r=>r.visible===false&&!r.gap&&!r.held).map(({sequence})=>({sequence,reason:'w2_inbox_unprojectable_event'})),
       events:shown.map(project),
       ...(gaps.length?{gaps}:{}),
-      ...(ledger?{parked_total:parkedCount,...(parkedCount>standing.length?{parked_truncated:true}:{})}:{}),
+      ...(ledger?{parked_total:parkedTotal,...(parkedTotal>gaps.length?{parked_truncated:true}:{})}:{}),
       ...(held?{held:[{request_id:held.requestId,reason:held.held}]}:heldList.length?{held:heldList}:{})};
-    return {page,writes};
+    return {page,writes,heldAfter};
   }
   const view=(scope,fields,row,limit)=>scan(scope,fields,row,limit).page;
   // Idempotent and forward-only: a repeated write is a no-op and a backwards edge is ignored.
@@ -170,11 +182,11 @@ export function createW2InboxPositions({db,authorize,readRows,recheck=null,now=D
       // position on a first empty ack: the legacy key still aliases request scopes.
       if(row||current.page.through!==current.page.position) {
         const changed=db.prepare(`
-        INSERT INTO w2_inbox_positions(owner_ref,installation_ref,stream_ref,filter,request_id,after_seq,last_witness) VALUES(?,?,?,?,?,?,?)
+        INSERT INTO w2_inbox_positions(owner_ref,installation_ref,stream_ref,filter,request_id,after_seq,last_witness,held_after_seq) VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(owner_ref,installation_ref,stream_ref,filter) DO UPDATE
-          SET after_seq=excluded.after_seq,last_witness=excluded.last_witness
+          SET after_seq=excluded.after_seq,last_witness=excluded.last_witness,held_after_seq=excluded.held_after_seq
         WHERE w2_inbox_positions.request_id IS excluded.request_id
-        `).run(...fields,current.page.through,acknowledgementWitness(current.page));
+        `).run(...fields,current.page.through,acknowledgementWitness(current.page),current.heldAfter);
         if(changed.changes!==1)throw new Error('w2_inbox_position_changed');
       }
       return {position:current.page.through,replayed:false};

@@ -86,6 +86,10 @@ export function migrateW2Effects(db) {
       generation INTEGER NOT NULL CHECK(generation>=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
       max_unit_cost INTEGER NOT NULL CHECK(max_unit_cost>=0), created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
       UNIQUE(owner_ref,kind,route));
+    CREATE TABLE IF NOT EXISTS w2_approved_attention_routes(
+      owner_ref TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose IN ('alert','worker_note')),
+      binding_id TEXT NOT NULL REFERENCES w2_bindings(binding_id), generation INTEGER NOT NULL,
+      PRIMARY KEY(owner_ref,purpose));
     CREATE TABLE IF NOT EXISTS w2_effects(
       effect_key TEXT PRIMARY KEY, owner_ref TEXT NOT NULL, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
       event_id TEXT NOT NULL, action_kind TEXT NOT NULL CHECK(action_kind IN ('continue','attention')),
@@ -292,6 +296,22 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     return bindingFor(owner,kind,route);
   }
 
+  // Only bindOwnerAttention calls this after applying the separately
+  // approved current owner configuration; a bare enabled binding is not
+  // proof that its route was selected for any earlier alert.
+  function selectAttentionRoute(owner,purpose,binding) {
+    requireTransaction(db);
+    db.prepare('DELETE FROM w2_approved_attention_routes WHERE owner_ref=? AND purpose=?').run(owner,purpose);
+    if(binding?.enabled===1&&binding.owner_ref===owner&&binding.kind==='attention')
+      db.prepare('INSERT INTO w2_approved_attention_routes VALUES(?,?,?,?)').run(owner,purpose,binding.binding_id,binding.generation);
+  }
+  function approvedAttentionMove(written,binding) {
+    if(!binding||binding.enabled!==1)return false;
+    const prior=db.prepare('SELECT route FROM w2_bindings WHERE binding_id=? AND owner_ref=?').get(written.binding_id,written.owner_ref);
+    const purpose=prior?.route.startsWith('t3-notes:')?'worker_note':'alert';
+    return !!db.prepare(`SELECT 1 FROM w2_approved_attention_routes WHERE owner_ref=? AND purpose=?
+      AND binding_id=? AND generation=?`).get(written.owner_ref,purpose,binding.binding_id,binding.generation);
+  }
   /** The caps of v3:360/362, counted from the ledger. A typed reason, or null when there is room. */
   function capRefusal({owner,kind,binding,rootRef,now,cost=0}) {
     const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
@@ -354,8 +374,13 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       .get(owner,requestId,eventId,kind);
     // v3:475: a retired occurrence keeps its dedup row and is never fresh again, on any route, revision or digest.
     if(written?.state==='retired') return {state:'refused',reason:'occurrence_retired',replayed:false};
-    if(written&&written.binding_id!==binding?.binding_id&&!(kind==='attention'&&written.state==='rejected_before_accept'))
+    const moving=written&&written.binding_id!==binding?.binding_id;
+    if(moving&&!(kind==='attention'&&written.state==='rejected_before_accept'&&approvedAttentionMove(written,binding)))
       return {state:'refused',reason:'occurrence_route_switch_refused',replayed:false};
+    // Backfilled legacy non-sends had no permit window; an actual prepared
+    // attempt never gets a new window just because its route changed.
+    if(kind==='attention'&&written?.state==='rejected_before_accept'&&written.expires_ms>written.ready_ms&&now>=written.expires_ms)
+      return {state:'refused',reason:'retry_window_expired',replayed:false};
     const existing=db.prepare('SELECT * FROM w2_effects WHERE owner_ref=? AND request_id=? AND revision=? AND event_id=? AND action_kind=?')
       .get(owner,requestId,revision,eventId,kind);
     if(existing) {
@@ -397,9 +422,10 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     if(!binding||binding.enabled!==1) return {state:'inbox_only',reason:'inbox_only:no_binding',replayed:false};
     const limits=W2_LIMITS[kind];
     const rootRef=requestId===''?`condition:${eventId}`:rootOf(requestId);
-    const readyRaw=kind==='continue'?readyOf(requestId,eventId):now;
+    const anchored=kind==='attention'&&written?.state==='rejected_before_accept'&&written.expires_ms>written.ready_ms;
+    const readyRaw=kind==='continue'?readyOf(requestId,eventId):anchored?written.ready_ms:now;
     const ready=NAT(readyRaw)?readyRaw:null;
-    const expires=(ready??now)+(kind==='continue'?limits.windowMs:ATTENTION_WINDOW_MS); // anchored on durable readiness: a retry never renews it
+    const expires=anchored?written.expires_ms:(ready??now)+(kind==='continue'?limits.windowMs:ATTENTION_WINDOW_MS); // anchored on durable readiness: a retry never renews it
     const write=(state,reason)=>{
       const key=effectKeyOf(owner,requestId,revision,eventId,kind,binding.generation);
       const fence=fenced&&state==='reserved'?randomBytes(16).toString('hex'):null;
@@ -436,6 +462,8 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       // v3:404: only the holder of the fence starts, and only under the binding generation it was reserved under.
       if(typeof fence!=='string') return 'fence_required';
       if(fence!==current.fence_token) return 'fence_mismatch';
+    }
+    if(current.fence_token||current.action_kind==='attention') {
       const bound=db.prepare('SELECT enabled,generation FROM w2_bindings WHERE binding_id=?').get(current.binding_id);
       if(!bound||bound.enabled!==1||bound.generation!==current.generation) return 'epoch_fenced';
     }
@@ -583,5 +611,5 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       attention:{effects:charged.notices}}};
   }
 
-  return {bind,reserve,markSending,startSending,sendRefusal,retry,transition,startRead,status,jobAccounting,retireExpired,get:row};
+  return {bind,selectAttentionRoute,reserve,markSending,startSending,sendRefusal,retry,transition,startRead,status,jobAccounting,retireExpired,get:row};
 }

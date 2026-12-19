@@ -20,6 +20,11 @@ export const streamRef=generation=>createHash('sha256').update(`w2-owner-inbox-v
 /** Effect states parked on the inbox page (v3 sets no list): refused before the host accepted, held for a stated reason, or
  *  accepted-unknown. Each stays in the effects ledger; the inbox only shows it, with its durable reason. */
 export const OWNER_INBOX_PARKED_EFFECT_STATES=Object.freeze(['held','rejected_before_accept','uncertain']);
+// The earlier refusal is retained as audit, but a newer revision settles
+// what the owner needs to recover. Use the same predicate in status counts.
+export const PARKED_EFFECT_IS_LATEST=`NOT EXISTS(SELECT 1 FROM w2_effects newer
+  WHERE newer.owner_ref=e.owner_ref AND newer.request_id=e.request_id AND newer.event_id=e.event_id
+    AND newer.action_kind=e.action_kind AND newer.revision>e.revision)`;
 const INBOX_KINDS=['completed','cancelled','blocked','question_open','result_expiring'];
 
 /** How a scanned event maps to a stored disposition (the ledger written in the acknowledging transaction). */
@@ -37,6 +42,15 @@ function classify(store,row) {
   const kind=continuingKindOf(row,id);
   if(!INBOX_KINDS.includes(kind)) return {...base,kind:'unknown',visible:false,gap:'malformed_event'};
   if(!store.hasAssignment(id)&&!store.pullQueue.row(id)) return {...base,kind,visible:false,gap:'job_expired'};
+  // A current result cannot resurrect a previous question from the same
+  // job. Keep that sequence as a suppressed historical fact, not an action.
+  if(kind==='question_open') {
+    const questionId=row.reason?.slice('question:ask:'.length);
+    if(!store.w2QuestionCurrent(id,questionId,row.epoch,row.claim_id)) return {...base,kind,visible:false};
+  }
+  if(kind==='cancelled'&&store.w2CancellationActor(id)==='owner')return {...base,kind,visible:false};
+  if(['completed','blocked','result_expiring'].includes(kind)&&store.newerRevision(id))
+    return {...base,kind,visible:false};
   // The owner's check is still open: the result is not terminal. Hold the event: it is recorded as held and listed.
   if(store.verificationSettling(id)) return {...base,kind,visible:false,held:OWNER_INBOX_HELD};
   let item;
@@ -74,7 +88,7 @@ const soleActiveInstallation=db=>{
 export function ownerInboxStream(store,caller={}) {
   const {installation,generation}=inboxScopeFor({db:store.db,installationId:caller.installationId??null});
   const scope={owner:OWNER_INBOX_OWNER,installation,stream:streamRef(generation),filter:'*'};
-  const sql=`SELECT seq,request_id,kind,reason FROM continuing_events
+  const sql=`SELECT seq,request_id,kind,reason,claim_id,epoch FROM continuing_events
       WHERE seq>? AND (kind IN ('completed','cancelled','blocked','result_expiring') OR reason GLOB 'question:ask:*') ORDER BY seq LIMIT ?`;
   const positions=createW2InboxPositions({db:store.db,authorize:bound=>bound.owner===scope.owner&&bound.installation===scope.installation&&bound.stream===scope.stream&&bound.filter===scope.filter,now:()=>store.nowMs(),
     // A held event comes back through its stored sequence: classify it again against the current state of its job.
@@ -91,17 +105,16 @@ export function ownerInboxStream(store,caller={}) {
   const parkedEffects=limit=>{
     const marks=OWNER_INBOX_PARKED_EFFECT_STATES.map(()=>'?').join(',');
     const args=[W2_OWNER,...OWNER_INBOX_PARKED_EFFECT_STATES];
-    const total=store.db.prepare(`SELECT count(*) AS n FROM w2_effects WHERE owner_ref=? AND state IN (${marks})`).get(...args).n;
-    const rows=store.db.prepare(`SELECT effect_key,request_id,event_id,action_kind,state,reason,reserved_ms FROM w2_effects
-      WHERE owner_ref=? AND state IN (${marks}) ORDER BY reserved_ms,rowid LIMIT ?`).all(...args,limit);
+    const total=store.db.prepare(`SELECT count(*) AS n FROM w2_effects e WHERE e.owner_ref=? AND e.state IN (${marks}) AND ${PARKED_EFFECT_IS_LATEST}`).get(...args).n;
+    const rows=store.db.prepare(`SELECT effect_key,request_id,event_id,action_kind,state,reason,reserved_ms FROM w2_effects e
+      WHERE e.owner_ref=? AND e.state IN (${marks}) AND ${PARKED_EFFECT_IS_LATEST} ORDER BY reserved_ms,e.rowid LIMIT ?`).all(...args,limit);
     return {list:rows.map(r=>({effectKey:r.effect_key,...(r.request_id?{requestId:r.request_id}:{}),eventId:r.event_id,kind:r.action_kind,state:r.state,reason:r.reason??'unrecorded',since:r.reserved_ms})),total,more:total>rows.length};
   };
   return {
     scope:{installation,generation},
     read:({limit=OWNER_INBOX_PAGE_LIMIT}={})=>{
       const page=positions.read(scope,{limit});
-      const standing=(page.gaps??[]).filter(gap=>gap.standing).length;
-      const parked=parkedEffects(PARKED_LIST_LIMIT-standing);
+      const parked=parkedEffects(PARKED_LIST_LIMIT-(page.gaps??[]).length);
       return {...page,installation,scope_generation:generation,parked_total:(page.parked_total??0)+parked.total,
         ...(parked.list.length?{parked_effects:parked.list}:{}),
         ...(parked.more?{parked_truncated:true,parked_effects_truncated:true}:{})};

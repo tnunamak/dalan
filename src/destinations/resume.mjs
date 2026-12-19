@@ -214,7 +214,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     if(questionRefusal) return answer('suppressed',questionRefusal);
     if(muted(row)) { store.quietDelivery(item.id,muted(row));notify(item.request_id);return answer('pending',muted(row)); }
     if(store.paused()) return answer('pending','bridge paused before send');
-    if(row.status==='cancelled'||!recoverPrompt(item,row)) return answer('suppressed','request resolved or notification unavailable');
+    if(row.status==='cancelled'||store.w2OccurrenceCurrent?.(item.request_id,item.id)===false||!recoverPrompt(item,row)) return answer('suppressed','request resolved or notification unavailable');
     if(!started?.attempt_id||!store.deliveryAttemptIsCurrent?.(item.id,started.attempt_id))
       return answer('pending','delivery attempt changed before send');
     return null;
@@ -251,6 +251,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     if(!effects||typeof store.transaction!=='function') return {ok:false,reason:'inbox_only:ledger_unavailable'};
     const route=`resume:${resumeRouteOf(row)}`, revision=Number(row.revision);
     const run=()=>{
+      if(store.w2OccurrenceCurrent?.(item.request_id,item.id)===false)return {state:'refused',reason:'occurrence_no_longer_current'};
       // v3:434: a continuation only for an explicitly enabled exact requester binding. A session's binding is derived only by a
       // job submitted after the latest `dalan wake on`: a disabled one is never re-enabled, and a missing one is never created,
       // by an older job (or one with no submit time). Every other result stays in the inbox.
@@ -314,7 +315,8 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         let startBytes=null;
         const authorize=()=>{
           const now=store.get(item.request_id);
-          if(now?.status==='cancelled') return {qualified:false,reason:'withdrawn'};
+          if(now?.status==='cancelled'||store.w2OccurrenceCurrent?.(item.request_id,item.id)===false)
+            return {qualified:false,reason:'withdrawn'};
           if(muted(now)||store.paused()) return {qualified:false,reason:'muted'};
           return {qualified:true};
         };

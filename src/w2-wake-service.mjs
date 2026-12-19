@@ -377,6 +377,8 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
           const current=qualification(checked,fresh,false,jobWorker);
           if(!current.ok) return {state:'refused',reason:'inbox_only:route_unqualified',detail:current.detail};
         }
+        if(store.w2OccurrenceCurrent?.(requestId,eventId)===false)
+          return {state:'refused',reason:'inbox_only:occurrence_no_longer_current'};
         return claim(ctx);
       }});
   }
@@ -409,6 +411,8 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
         const qualified=qualification(checked,inst,false,null);
         if(!qualified.ok) return {state:'refused',reason:'inbox_only:route_unqualified',detail:qualified.detail};
       }
+      if(store.w2OccurrenceCurrent?.(requestId,eventId)===false)
+        return {state:'refused',reason:'inbox_only:occurrence_no_longer_current'};
       const jobWorker=targetWorkerOf(requestId)??'';
       const qualified=qualification(route,inst,false,jobWorker);
       if(!qualified.ok) return {state:'refused',reason:'inbox_only:route_unqualified',detail:qualified.detail};
