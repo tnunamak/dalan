@@ -72,13 +72,42 @@ export function assertManagedServicePin(receipt) {
 }
 const ownerRecord=data=>path.join(data,'service-owner-binding');
 export const readStoredServiceOwner=(data,options)=>readPrivate(ownerRecord(data),128,options);
-function readPrivate(file, max, {repair=true}={}) {
+// A create-only writer can die after linking the canonical name but before
+// dropping its temp name. Normal private readers still reject extra links.
+function interruptedPublishSibling(file, opened) {
+  if (!opened.isFile() || opened.uid !== BigInt(process.getuid()) ||
+      opened.nlink !== 2n || (opened.mode & 0o7777n) !== 0o600n) return null;
+  const dir=path.dirname(file), prefix=path.basename(file)+'.';
+  const same=stat=>stat?.isFile() && stat.dev===opened.dev && stat.ino===opened.ino &&
+    stat.uid===opened.uid && stat.mode===opened.mode && stat.nlink===2n;
+  const info=name=>fs.lstatSync(name,{bigint:true,throwIfNoEntry:false});
+  if (!same(info(file))) return null;
+  const candidates=fs.readdirSync(dir).filter(name=>name.startsWith(prefix) &&
+    /^\d+\.[a-f0-9]{12}\.tmp$/.test(name.slice(prefix.length)))
+    .map(name=>path.join(dir,name)).filter(name=>same(info(name)));
+  return candidates.length===1 && same(info(file)) && same(info(candidates[0])) ? candidates[0] : null;
+}
+
+function readPrivate(file, max, {repair=true,interrupted=null}={}) {
   let fd;
   try { fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK); }
   catch(error) { if(error.code==='ENOENT')return null; throw mismatch(); }
   try {
     const st=fs.fstatSync(fd);
-    if(!st.isFile() || st.uid!==process.getuid() || st.nlink!==1 || st.size>max)throw mismatch();
+    if(!st.isFile() || st.uid!==process.getuid() || st.size>max)throw mismatch();
+    if(st.nlink!==1) {
+      const sibling=interrupted && interruptedPublishSibling(file,fs.fstatSync(fd,{bigint:true}));
+      if(!sibling)throw mismatch();
+      if(interrupted==='repair') {
+        const dir=fs.openSync(path.dirname(file),fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);
+        try {
+          if(interruptedPublishSibling(file,fs.fstatSync(fd,{bigint:true}))!==sibling)throw mismatch();
+          fs.unlinkSync(sibling);
+          fs.fsyncSync(dir);
+          if(fs.fstatSync(fd).nlink!==1)throw mismatch();
+        } finally { fs.closeSync(dir); }
+      }
+    }
     if(repair&&(st.mode&0o7777)!==0o600)fs.fchmodSync(fd,0o600);
     const bytes=Buffer.alloc(max+1);
     let size=0;
@@ -110,10 +139,10 @@ function legacyStartupOwnerProof(home,config,selectedData,receipt) {
     const scope=serviceHomeDirectoryDigest(home,config);
     if(!scope||receipt.home!==home||!matchesStoredServiceHome(receipt,scope))throw unpinned();
     const data=managedServiceDataPath(home,selectedData,receipt);
-    const key=readServiceOperatorKey(config,{repair:false});
+    const key=readPrivate(path.join(config,'operator.key'),256,{repair:false,interrupted:'observe'});
     // An updater from before pins rewrites the receipt from its own copy after the new release has started, dropping the pin that start
     // recorded but not the stored owner. A stored owner equal to the one this key and home prove is that lost pin; any other refuses.
-    const stored=readStoredServiceOwner(data,{repair:false});
+    const stored=readStoredServiceOwner(data,{repair:false,interrupted:'observe'});
     const owner=verifyManagedServiceOwner(home,config,key,receipt);
     if(stored!==null&&stored!==owner)throw unpinned();
     return {data,scope,owner};
@@ -144,6 +173,22 @@ export function pinManagedServiceOwnerOnStart(home,config,selectedData,expected)
   if(JSON.stringify(confirmed)!==JSON.stringify(next))throw mismatch();
   return confirmed;
 }
+// Only managed serving startup calls this, after re-inspection under
+// the existing home-owner lock. Inspection can recognize the pair but not remove it.
+export function repairInterruptedManagedOwnerPublish(home,config,data,receipt) {
+  const canonical=managedServiceDataPath(home,data,receipt);
+  const keyFile=path.join(config,'operator.key');
+  const observe={repair:false,interrupted:'observe'};
+  const key=readPrivate(keyFile,256,observe);
+  if(!key || !/^[a-f0-9]{64}$/.test(key))throw mismatch();
+  const owner=verifyManagedServiceOwner(home,config,key,receipt);
+  const stored=readStoredServiceOwner(canonical,observe);
+  if(stored!==null&&stored!==owner)throw mismatch();
+  const repair={repair:false,interrupted:'repair'};
+  readPrivate(keyFile,256,repair);
+  readStoredServiceOwner(canonical,repair);
+}
+
 export function readServiceOperatorKey(config,{create=false,repair=true}={}) {
   const file=path.join(config,'operator.key');
   if(create&&readPrivate(file,256,{repair})===null) {
