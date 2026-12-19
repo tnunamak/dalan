@@ -17,6 +17,7 @@ import { writeAtomic } from './as-files.mjs';
 import { prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
 import { readServiceOperatorKey, readStoredServiceOwner, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { requireUpgradeCustody } from './service-recovery-custody.mjs';
+import { planConfigMigrations, applyConfigMigrations } from './config-migrations.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { wakeShimPreflight } from './w2-wake-shim-preflight.mjs';
 import { compareRetainedEffects, historyState, issuerGeneration, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
@@ -683,7 +684,7 @@ function outOfTime(leftMs, neededMs, after) {
   return Object.assign(new Error(detail), { updateOutcome: 'update_deadline_reached', cutoverOutcome: 'update_deadline_reached', detail });
 }
 // Typed outcomes of an update that stopped before switching. They do not mark the release as failed.
-const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached', 'invalid_settlement_capacity', 'upgrade_custody_unverified', 'upgrade_inputs_unverified', 'update_incompatible']);
+const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached', 'invalid_settlement_capacity', 'upgrade_custody_unverified', 'upgrade_inputs_unverified', 'update_incompatible', 'config_migration_refused']);
 async function probeLive(probe, home, receipt) {
   try { return await probe(home, receipt, { timeout: LIVE_PROBE_TIMEOUT_MS }); }
   catch (error) {
@@ -763,6 +764,11 @@ export async function updateService({ home, check = false, yes = false, retry = 
       phase = 'check_release';
       const r = await latest(receipt); const forward = releaseVersion(r, current);
       checked = { outcome: forward ? 'update_available' : 'up_to_date', current_version: current, latest_version: r.version };
+      // The dry run of the config migrations this update would run: what each would change, read from the files now.
+      if (forward) {
+        try { checked.config_migrations = planConfigMigrations({ home, fromVersion: current, toVersion: r.version }); }
+        catch (error) { if (error.code !== 'config_migration_refused') throw error; checked.config_migrations = { refused: error.message }; }
+      }
       return checked;
     } catch (error) {
       checked = failedUpdate(error, phase);
@@ -863,6 +869,11 @@ export async function updateService({ home, check = false, yes = false, retry = 
     let rehearsal;
     try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node, minimumSeconds: rehearsalTimeoutSeconds, remainingMs: () => deadline - now() }) ?? undefined; }
     catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
+    // Every config migration is planned before anything stops: a file it refuses ends the update with nothing changed.
+    phase = 'config_migrations';
+    let configPlan;
+    try { configPlan = planConfigMigrations({ home, fromVersion: oldVersion, toVersion: r.version }); }
+    catch (error) { if (error.code === 'config_migration_refused') { error.updateOutcome = 'config_migration_refused'; error.detail = error.message; } throw error; }
     // Generate from the authenticated candidate before the service stops; enrollment pointers still have not moved.
     phase = 'requester_plugins';
     const requesterPlugins = await prepareRequesterPlugins({ home, candidate, version: r.version });
@@ -911,6 +922,9 @@ export async function updateService({ home, check = false, yes = false, retry = 
       const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, now() - snapshotStarted);
       if (deadline - now() < afterSnapshot) throw outOfTime(deadline - now(), afterSnapshot, `Release ${oldVersion} is started again; nothing was switched.`);
       tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
+      // The old service has stopped and the saved copy holds the files as they were, so a rollback puts them back too.
+      let configMigrations = [];
+      if (configPlan.length) { phase = 'config_migrations'; configMigrations = applyConfigMigrations({ home, fromVersion: oldVersion, toVersion: r.version, now: now() }); phase = 'switch'; }
       atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), JSON.stringify({ version: r.version, catalogs: tested.catalogs }));
       select(home, candidate);
       // The selection and rollback plan are durable. Repoint before the one candidate restart; a rollback restores them
@@ -947,7 +961,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       }
       tx.phase = 'committed';
       const { migrated: _migrated, ...publicRehearsal } = rehearsal ?? {};
-      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: publicRehearsal } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}), ...(wakeShim && !['match','not_installed','no_release_shim'].includes(wakeShim.status) ? { wake_shim_preflight: wakeShim } : {}) };
+      result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: publicRehearsal } : {}), ...(configMigrations.length ? { config_migrations: configMigrations } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}), ...(wakeShim && !['match','not_installed','no_release_shim'].includes(wakeShim.status) ? { wake_shim_preflight: wakeShim } : {}) };
       const cleanupWarnings = [];
       clearFailedReleaseMarker(home, cleanupWarnings);
       try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
@@ -1054,14 +1068,14 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
-  'live_service_unresponsive', 'update_deadline_reached', 'invalid_settlement_capacity', 'upgrade_custody_unverified', 'upgrade_inputs_unverified', 'update_incompatible', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
+  'live_service_unresponsive', 'update_deadline_reached', 'invalid_settlement_capacity', 'upgrade_custody_unverified', 'upgrade_inputs_unverified', 'update_incompatible', 'config_migration_refused', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
-  'cleanup_warning', 'error', 'phase', 'message', 'compatibility_reason', 'migration_rehearsal', 'backup_retention', 'drain', 'carried_uncertain', 'rollback_receipt', 'kept', 'timestamp',
+  'cleanup_warning', 'error', 'phase', 'message', 'compatibility_reason', 'migration_rehearsal', 'config_migrations', 'backup_retention', 'drain', 'carried_uncertain', 'rollback_receipt', 'kept', 'timestamp',
 ];
 
 export function serviceStatus({ home }) {
