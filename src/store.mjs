@@ -1,4 +1,5 @@
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
+import {normalizeReleaseEndContext,matchReleaseEndContext,summarizeReleaseFill} from './release-end-context.mjs';
 import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
 import { migratePickupEvidence } from './pickup-evidence.mjs';
@@ -1643,6 +1644,11 @@ export class Store {
         request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
         claim_id TEXT NOT NULL, epoch INTEGER NOT NULL, subject TEXT NOT NULL, worker TEXT NOT NULL,
         connection_key TEXT NOT NULL, PRIMARY KEY(request_id,claim_id,epoch));`);
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('voluntary_release_receipts') WHERE name='end_context_json'").get())
+        this.db.exec('ALTER TABLE voluntary_release_receipts ADD COLUMN end_context_json TEXT');
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('voluntary_release_receipts') WHERE name='work_observation_json'").get())
+        this.db.exec('ALTER TABLE voluntary_release_receipts ADD COLUMN work_observation_json TEXT');
+      this.db.exec("CREATE INDEX IF NOT EXISTS release_fill_batch_window ON settlement_envelopes(admitted_at) WHERE kind='batch_slot' AND due_source='admission'");
       // One row per expired epoch that had no stop proof. An open row (resolved_at NULL) holds the claim and its lane.
       this.db.exec(`CREATE TABLE IF NOT EXISTS stop_unproved_holds(
         request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -4790,11 +4796,16 @@ export class Store {
     const questionDeclined=a.status==='claimed'&&claimRow?.state==='active'&&!this.leaseExpired(claimRow)&&
       !!this.db.prepare(`SELECT 1 FROM continuing_question_declines d JOIN job_questions q USING (request_id,question_id)
         WHERE q.request_id=? AND q.claim_id=? AND q.epoch=? LIMIT 1`).get(id,claimRow.claim_id,claimRow.epoch);
-    const events=this.db.prepare(`SELECT request_id,claim_id,epoch,worker,type,at,outcome,source,actor,reason
-      FROM lifecycle_events WHERE request_id=? ORDER BY id`).all(id);
+    const events=this.db.prepare(`SELECT e.request_id,e.claim_id,e.epoch,e.worker,e.type,e.at,e.outcome,e.source,e.actor,e.reason,
+        r.end_context_json,r.work_observation_json
+      FROM lifecycle_events e LEFT JOIN voluntary_release_receipts r
+        ON e.type='detach' AND e.reason='worker_released' AND r.request_id=e.request_id AND r.claim_id=e.claim_id AND r.epoch=e.epoch
+      WHERE e.request_id=? ORDER BY e.id`).all(id);
     const timingSummary=summarizeWorkTiming(collectWorkTiming(events),id,a.status);
     const timing={...timingSummary,start_receipt:startReceipt(timingSummary.first_substantive_at)};
-    const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
+    const lifecycle_events=events.map(({type,at,actor,reason,end_context_json,work_observation_json})=>({type,at,actor,reason,
+      ...(end_context_json?{end_context:JSON.parse(end_context_json),end_context_source:'worker_reported',
+        ...(work_observation_json?{work_observation:JSON.parse(work_observation_json)}:{})}:{}),
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
     return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
@@ -6888,22 +6899,70 @@ export class Store {
     return {request_id:id,status:'queued',abandoned:{claim_id:old.claim_id,epoch:old.epoch,claimant:old.claimant,subject:old.subject,abandoned_at:at,reason,actor}};
   }
 
+  releaseWorkObservation(claim) {
+    const deadline=this.db.prepare('SELECT observable,started_at FROM start_deadlines WHERE request_id=? AND claim_id=? AND worker=?')
+      .get(claim.request_id,claim.claim_id,claim.worker);
+    const sequence=this.db.prepare(`SELECT 1 FROM lifecycle_events WHERE request_id=? AND claim_id=? AND epoch=?
+      AND worker=? AND source='live' AND type='work_started' LIMIT 1`).get(claim.request_id,claim.claim_id,claim.epoch,claim.worker);
+    const qualified=!!(claim.last_successful_work_at||deadline?.started_at);
+    const classification=qualified?'after_observed_work':deadline?.observable===1&&!sequence?'before_observed_work':'unknown';
+    return {classification,source:claim.last_successful_work_at?'successful_scoped_work':deadline?.started_at?'qualified_start_deadline':
+      deadline?.observable===1?'instrumented_workspace':'incomplete_telemetry',
+      ...(!!sequence!==qualified?{sequence_disagreement:sequence?'start_event_without_qualified_observation':'qualified_observation_without_start_event'}:{})};
+  }
+  // A read-only owner diagnostic, not an allocator, lease, or stop receipt. The grant and returned cohorts have separate
+  // time anchors; a return can belong to a grant outside this window. A positive result is never inferred from a start.
+  releaseFillEvidence(at=this.stamp()) {
+    const start=iso(Date.parse(at)-24*3600000);
+    const retainedLimit=5000;
+    const grants=this.db.prepare(`WITH chosen AS MATERIALIZED (
+        SELECT request_id, claim_id, epoch, worker, min(at) AS granted_at
+        FROM lifecycle_events e WHERE type='claimed' AND source='live' AND claim_id IS NOT NULL AND epoch IS NOT NULL
+          AND at>=? AND at<=? AND NOT EXISTS (SELECT 1 FROM lifecycle_events earlier
+            WHERE earlier.request_id=e.request_id AND earlier.claim_id=e.claim_id AND earlier.epoch=e.epoch
+              AND earlier.worker=e.worker AND earlier.type='claimed' AND earlier.source='live' AND earlier.at<?)
+          GROUP BY request_id,claim_id,epoch,worker ORDER BY granted_at,request_id,epoch LIMIT ?
+      ) SELECT g.*,
+        c.last_successful_work_at, s.started_at,
+        r.work_observation_json,
+        EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=g.request_id AND w.claim_id=g.claim_id
+          AND (w.kind IS NULL OR w.kind='check')) AS attested,
+        EXISTS(SELECT 1 FROM reports x WHERE x.request_id=g.request_id AND x.claim_id=g.claim_id AND x.late=0) AS settled
+      FROM chosen g
+      LEFT JOIN claims c ON c.request_id=g.request_id AND c.claim_id=g.claim_id AND c.epoch=g.epoch AND c.worker=g.worker
+      LEFT JOIN start_deadlines s ON s.request_id=g.request_id AND s.claim_id=g.claim_id AND s.worker=g.worker
+      LEFT JOIN voluntary_release_receipts r ON r.request_id=g.request_id AND r.claim_id=g.claim_id AND r.epoch=g.epoch AND r.worker=g.worker`)
+      .all(start,at,start,retainedLimit+1);
+    const returns=this.db.prepare(`WITH chosen AS MATERIALIZED (
+        SELECT request_id,claim_id,epoch,worker,min(at) AS returned_at
+        FROM lifecycle_events WHERE type='detach' AND source='live' AND reason='worker_released' AND at>=? AND at<=?
+          GROUP BY request_id,claim_id,epoch,worker ORDER BY returned_at,request_id,epoch LIMIT ?
+      ) SELECT g.*,r.end_context_json,r.work_observation_json FROM chosen g
+      LEFT JOIN voluntary_release_receipts r ON r.request_id=g.request_id AND r.claim_id=g.claim_id AND r.epoch=g.epoch AND r.worker=g.worker`)
+      .all(start,at,retainedLimit+1);
+    const slots=this.db.prepare(`SELECT count(*) n FROM settlement_envelopes WHERE kind='batch_slot' AND due_source='admission'
+      AND admitted_at>=? AND admitted_at<=?`).get(start,at).n;
+    return summarizeReleaseFill(grants.slice(0,retainedLimit),returns.slice(0,retainedLimit),{
+      start,at,slots,complete:grants.length<=retainedLimit&&returns.length<=retainedLimit});
+  }
   // Worker release is affirmative, authenticated and epoch-bound. A
   // progress message, safety refusal, or idle budget observation is not a release.
-  releaseWorkerClaim(id,claimId,epoch,note,{subject='local-principal',worker='dot',connectionId=null}={}) {
+  releaseWorkerClaim(id,claimId,epoch,note,{subject='local-principal',worker='dot',connectionId=null,endContext=undefined}={}) {
+    const disposition=normalizeReleaseEndContext(endContext);
     if(!Number.isSafeInteger(epoch)||epoch<1) throw new Error('invalid claim epoch');
     if(note!==undefined&&typeof note!=='string') throw new Error('release note must be text');
     const continuity=note===undefined?undefined:Store.clipBytes(redactOutput(note),4096);
     const actor='worker:'+subject;
     const connectionKey=createHash('sha256').update(JSON.stringify([id,claimId,epoch,connectionId])).digest('hex');
     return this.transaction(()=>{
-      const prior=this.db.prepare(`SELECT subject,worker,connection_key FROM voluntary_release_receipts
+      const prior=this.db.prepare(`SELECT subject,worker,connection_key,end_context_json FROM voluntary_release_receipts
         WHERE request_id=? AND claim_id=? AND epoch=?`).get(id,claimId,epoch);
       if(prior) {
         if(prior.subject!==subject||prior.worker!==worker||prior.connection_key!==connectionKey)
           throw new Error('invalid release receipt authority');
         this.assertLiveConnection(id,worker,connectionId);
-        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true};
+        matchReleaseEndContext(prior.end_context_json,disposition);
+        return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true,...(disposition?{end_context:disposition}:{})};
       }
       // A pre-upgrade release can only replay while its own abandoned claim
       // still proves the original connection. Do not infer it from a successor.
@@ -6914,6 +6973,7 @@ export class Store {
         .get(id,claimId,epoch,subject,worker,actor);
       if(legacy) {
         this.assertMutationConnection(id,legacy,connectionId);
+        matchReleaseEndContext(null,disposition);
         return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:true};
       }
       const claim=this.assertClaim(id,claimId,subject,worker,{release:true});
@@ -6924,9 +6984,11 @@ export class Store {
         throw new Error('release requires the confined check to be stopped first');
       if(continuity?.trim()) this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
         .run(id,continuity,this.stamp(),worker);
+      const workObservation=disposition===null?null:this.releaseWorkObservation(claim);
       this.abandonInTransaction(id,{actor,reason:'worker_released'});
-      this.db.prepare('INSERT INTO voluntary_release_receipts(request_id,claim_id,epoch,subject,worker,connection_key) VALUES(?,?,?,?,?,?)')
-        .run(id,claimId,epoch,subject,worker,connectionKey);
+      this.db.prepare('INSERT INTO voluntary_release_receipts(request_id,claim_id,epoch,subject,worker,connection_key,end_context_json,work_observation_json) VALUES(?,?,?,?,?,?,?,?)')
+        .run(id,claimId,epoch,subject,worker,connectionKey,disposition===null?null:JSON.stringify(disposition),
+          workObservation===null?null:JSON.stringify(workObservation));
       if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(continuity??''))
         this.enqueueProgressBlocker(id,claimId,claim,continuity,null);
       // An authenticated voluntary release ends the grant now. Keep the
@@ -6934,7 +6996,7 @@ export class Store {
       this.db.prepare(`UPDATE claims SET lease_deadline_at=?,lease_boot_id=?,lease_deadline_monotonic_ms=?
         WHERE request_id=? AND claim_id=? AND epoch=? AND state='abandoned'`)
         .run(this.stamp(),this.leaseBootId??null,this.leaseBootId?Math.floor(this.monotonicNow()):null,id,claimId,epoch);
-      return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:false};
+      return {request_id:id,claim_id:claimId,epoch,released:true,duplicate:false,...(disposition?{end_context:disposition}:{})};
     });
   }
   // Result hints for list_pending and claim. Free lanes are bounded by both the lane capacity and the claim cap, so the
@@ -8869,7 +8931,7 @@ export class Store {
       return [worker,{...dispatchState(evidence.free_lanes,queuedByWorker.get(worker)),free_lanes_for_callers:evidence.free_lanes_for_callers,...(evidence.worker_max_claims===undefined?{}:{worker_max_claims:evidence.worker_max_claims})}];
     }));
     const released=this.db.prepare("SELECT id,id notice_id,request_id,message_id,subscription_id,attempt_id,attempt_started_at,terminal_at,terminal_reason FROM notifications WHERE state='uncertain_terminal' ORDER BY terminal_at DESC LIMIT 20").all();
-    return {lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
+    return {release_fill:this.releaseFillEvidence(iso(statusNow)),lease_recovery:this.leaseRecoveryStatus(stopsByWorker),...(legacyScope==='dot'?{ordinary_dot_rewake:this.ordinaryRewakeStatus()}:{}),held_wakes:this.db.prepare("SELECT count(*) n FROM notifications WHERE held_kind IS NOT NULL AND state IN ('pending','quiet')").get().n,dispatch,dispatch_obligations:this.dispatchObligations(),liveness_scope:legacyScope,counts,counts_scope:'global',by_worker,priority_counts,priority_counts_scope:'global',skipped_by_worker:(skipped=>({count:skipped.length,request_ids:skipped.slice(0,20).map(x=>x.request_id)}))(this.skippedByDot()),claim_denied:{count:denied.length,request_ids:denied.map(d=>d.request_id).slice(0,20),capacity_hold_until:this.capacityHoldUntil()},stranded_legacy:this.strandedLegacyStatus(),subscriptions_active:active.length,last_verified:sub?.verified_at||null,oldest_pending:oldest,last_claim:lastClaim,last_claim_at:lastClaim,subscription,queued_without_active_subscription:dotQueuedWithoutSubscription,oldest_queue_age_ms:oldest?this.nowMs()-Date.parse(oldest):null,uncertain_deliveries:uncertain,uncertain_terminal_deliveries:released,queued_expired:queuedExpired,queued_expired_requeued:queuedExpiredRequeued,paused:!!pause.paused_at,pause_reason:pause.reason,...(({items,...rest})=>rest)(this.liveness(limits,capacity)),worker_break:this.breakState(),throttle,budget,settlement:this.settlement.status(),use_states:(read=>({...read.value,computed_at:read.computed_at}))(this.cachedStatusRead('use_states',at=>useStateCounts(this.db,at))),...this.allocatorStatus(),route_widths:this.routeWidths(),w1:w1Status(),...statusEvidence(this)};
   }
   // Minutes in the last 24 hours when a reserved lane sat free with no caller job waiting for this worker.
   // A reserved lane is free exactly when the worker holds fewer live claims than its caller capacity: filler

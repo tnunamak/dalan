@@ -824,6 +824,11 @@ function withheldFromOtherConnection(response,withheld) {
   return {...kept,report:null,result_withheld:'This result was made under an earlier connection for this worker. A new pairing does not open it; the owner can read it with dalan get.'};
 }
 function publicWorkerGet(response) {
+  // Typed hand-back dispositions are owner-visible evidence. Workers receive the unchanged lifecycle reason;
+  // release replay returns this metadata only to the exact original authenticated holder.
+  if(response.lifecycle_events?.some(event=>event.end_context)) response={...response,lifecycle_events:response.lifecycle_events.map(
+    ({end_context,end_context_source,work_observation,...event})=>event)};
+
   if(response.destination_approval) {
     const {actor,...approval}=response.destination_approval;
     response={...response,destination_approval:approval};
@@ -931,7 +936,7 @@ const tools = [
   { name:'get',description:'Read assignment, available_checks, cancellation, progress, report and delivery facts.',inputSchema:schema({request_id:string},['request_id']) },
   { name:'ack_message',description:'Acknowledge a lightweight message after reading it; no claim or finish is needed.',inputSchema:schema({message_id:string},['message_id']) },
   { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool},['request_id','claim_id','note']) },
-  ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[{name:'release',description:"Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",inputSchema:schema({request_id:string,claim_id:string,epoch:{type:'integer',minimum:1},note:{type:'string',maxLength:4096}},['request_id','claim_id','epoch'])}]),
+  ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[{name:'release',description:"Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",inputSchema:schema({request_id:string,claim_id:string,epoch:{type:'integer',minimum:1},note:{type:'string',maxLength:4096},end_context:{type:'object',additionalProperties:false,required:['end_kind','detail'],properties:{end_kind:{type:'string',enum:['handed_back','tool_unavailable']},detail:{type:'string',enum:['run_ending','no_worker_started','refused','checkpoint_partial','unspecified','workspace_unavailable','required_tool_missing']}}}},['request_id','claim_id','epoch'])}]),
   // v3:392: the explicit checkpoint is offered directly wherever release is, so a worker whose run ends can leave one.
   ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[checkpointDefinition]),
   ...questionDefinitions,
@@ -2462,7 +2467,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'release': {
       if(strictJob) throw new Error('release is not available for revisioned protocol jobs');
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
-      const receipt=store.releaseWorkerClaim(requestId,claimId,a.epoch,a.note,{subject,worker,connectionId});
+      const receipt=store.releaseWorkerClaim(requestId,claimId,a.epoch,a.note,{subject,worker,connectionId,endContext:a.end_context});
       if(!receipt.duplicate&&/^\s*(?:BLOCKED:|QUESTION:)/im.test(Store.clipBytes(a.note??'',NOTE_MAX)))
         notifyAttachedWaiter(requestId);
       return receipt;
