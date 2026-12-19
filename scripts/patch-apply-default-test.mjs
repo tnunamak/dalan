@@ -533,7 +533,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     'path', 'materializeRepo', 'spawnSync', 'process', 'publisherGhEnv', 'publisherGitEnv', 'publisherRemote', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
     'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef', 'ghLoginCount', 'refusedBeforeWrite',
-    'readPublicationTarget', 'judgeTarget', 'grantError', 'publisherCommitIdentity', 'w4DisclosureGate', 'publisherExecutable', 'publisherProcessEnv',
+    'readPublicationTarget', 'judgeTarget', 'grantError', 'publisherCommitIdentity', 'w4DisclosureGate', 'publisherExecutable', 'publisherProcessEnv', 'publicationDispatchCapability', 'publicationDispatchCut',
     source.slice(marker, end).replaceAll('export function', 'function') + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
@@ -571,6 +571,8 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code, outcome: 'refused_before_write', refusal: code, patch_available: true }),
     publisherCommitIdentity, (_got,{inputRepo,destinations})=>destinations.every(repo=>repo===inputRepo)?
       {label:'exact inert fixture class'}:{refusal:'w4_class_missing'}, (value,fallback)=>value??fallback, ()=>({}),
+    // An inert enforced-provider fixture: the dispatch cut runs the claim and current-state reads, then permits the effect.
+    ()=>null, async({checkClaim,readCurrent})=>{ await checkClaim(); readCurrent(); return null; },
   );
   const run = () => producer({
     got:{report:{delegated_result:{candidate:{git_tree:tree,base_sha:base}}}},

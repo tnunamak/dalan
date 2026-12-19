@@ -15,7 +15,7 @@ import { writableScope, patchEditedFiles } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
 import { PUBLICATION_LOG, recordPublication } from './forge-verification.mjs';
 import { hasDraftDispatchEvidence, publicationOperationId } from './publication-operations.mjs';
-import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
+import { readPublicationTarget, judgeTarget, publicationDispatchCapability, publicationDispatchCut } from './publication-target.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
 import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, bindingMismatch, buildPublicationBinding, grantRevision, publicationBase, publicationEffectChange, publicationEffectRefusals, sameRevision, plainBranchName as validPrBase } from './publication-binding.mjs';
@@ -134,6 +134,7 @@ const reasonHelp = {
   check_receipt_absent: ['no passed owner host check is recorded for this result, so nothing was pushed', id => 'turn on owner checks for the repository with dalan checks enable OWNER/REPO, then submit the work again; or apply it yourself with dalan apply ' + id + ' --dir DIR'],
   check_failed: ['the owner host checks of this result failed, so nothing was pushed', id => 'read the failure with dalan get ' + id + ', then apply and fix it yourself with dalan apply ' + id + ' --dir DIR'],
   draft_route_unfenced: ['no publication route is qualified for draft pull requests yet, so a request that needs a draft is refused before any write', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
+  publication_dispatch_unenforced: ['this transport cannot enforce the exact destination and outgoing data at dispatch', id => 'keep the patch and review it in an authorized checkout with dalan apply '+id],
   publication_audience_unenforced: ['the provider cannot enforce this repository’s audience at dispatch; nothing was pushed', id => 'keep the patch and review it in an authorized checkout with dalan apply '+id],
   verified_candidate_tree_mismatch: ['the isolated tree does not match what the owner checked', id => 'get the exact candidate checked again before publishing '+id],
   verified_candidate_parent_mismatch: ['the isolated commit parent does not match what the owner checked', id => 'get the exact candidate checked again before publishing '+id],
@@ -758,6 +759,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     }
     target??=read;
     latestTarget=read;
+    return read;
   };
   // Require a real checkout, including when it is a linked worktree.
   gitCmd(dir,['rev-parse','--show-toplevel'],'verify checkout');
@@ -1138,15 +1140,43 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     assertW4([...(intent?[intent.binding?.repo_name_at_reserve]:[]),refFields[2]+'/'+refFields[3],refFields[4]+'/'+refFields[5]]);
     checkTarget('push');
     requireCurrentScan();
+    // Git push and gh pr create are named routes with no conditional repository/owner/audience
+    // and outgoing-data enforcement. They cannot acquire an effect claim on this build. Enrolling
+    // a future provider requires replacing those writes with that provider's conditional transport.
+    const provider=null;
+    const dispatchTuple=(stage,seen=target)=>({stage,repo_id:seen.repo_id,owner_id:seen.owner_id,visibility:seen.visibility,
+      ref,base_ref:'refs/heads/'+targetBase,tree:preparedTree,commit:preparedHead,parent:baseSha,closure:closure_sha256,
+      scope:intent?.binding?.outgoing?.scope_sha256,scan_rules:intent?.binding?.scan?.rules_version,
+      scan_epoch:String(artifactSecretRuleEpoch()),route:qualification?.receipt_id,
+      draft_body:stage==='draft'?createHash('sha256').update(JSON.stringify([title,description])).digest('hex'):null});
+    const refuseDispatch=(problem,stage)=>{
+      if(!problem) return;
+      if(stage==='draft') throw Object.assign(
+        publicationError('authority','materialize: '+problem.code+': '+problem.detail+'; no draft pull request was opened'),
+        {local_code:problem.code});
+      throw grantError(problem.code,problem.detail+'; nothing pushed');
+    };
+    const checkDispatch=async(stage,expected,claim)=>{
+      const phase=stage==='draft'?'pr':'push';
+      const problem=await publicationDispatchCut({expected,provider,checkClaim:()=>ledger?recheckClaim(stage,claim):undefined,
+        readCurrent:()=>{
+          const seen=checkTarget(phase);
+          recheckOutgoing();
+          if(stage==='draft') scanPublicationText(Buffer.from(description),budget);
+          return dispatchTuple(stage,seen);
+        }});
+      refuseDispatch(problem,stage);
+    };
     // Expect absence at the server, even if another publisher races this push.
     const headOf=out=>{ const [h,r,...more]=String(out).split(/\s+/); return r===ref&&more.length===0&&/^[a-f0-9]{40}$/.test(h)?h:null; };
     if (!tip) {
       // The record is reserved, and answered positively, before the first byte leaves. A lost or refused reply sends nothing.
       if(recordPrepared) await recordPrepared({operation,repo,branch,head:preparedHead,base:targetBase});
+      const expected=dispatchTuple('branch');
+      refuseDispatch(publicationDispatchCapability(expected,provider),'branch');
       const claim=ledger?await reserveWrite('branch'):null;
       if(ledger&&ownerNarrowing) await evidence('observe',{kind:'owner_consent',consent:'branch_only',declared:'draft',published:'branch',note:ownerNarrowing});
-      recheckOutgoing();
-      if(ledger) await recheckClaim('branch',claim);
+      await checkDispatch('branch',expected,claim);
       branchState = 'push_unconfirmed';
       try { gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,preparedHead+':'+ref],'create scoped remote branch',undefined,true); }
       catch(error) {
@@ -1225,10 +1255,10 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         const draftProblem=latestTarget?judgeTarget(latestTarget,{baseline:target,principal:publisher.attestation.principal,requireExistingBranch:true})
           :{code:'namespace_unavailable',detail:'the dalan/ branch was not read before reserving a draft'};
         if(draftProblem) throw Object.assign(publicationError('authority','materialize: '+draftProblem.code+': '+draftProblem.detail+'; no draft pull request was reserved/opened'),{local_code:draftProblem.code});
+        const expected=dispatchTuple('draft');
+        refuseDispatch(publicationDispatchCapability(expected,provider),'draft');
         const claim=ledger?await reserveWrite('draft'):null;
-        recheckOutgoing();
-        scanPublicationText(Buffer.from(description),budget);
-        if(ledger) await recheckClaim('draft',claim);
+        await checkDispatch('draft',expected,claim);
         let createStarted = false;
         try {
           pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
