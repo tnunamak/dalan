@@ -8,7 +8,7 @@ import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispat
 import { readRequesterPickup } from './requester-pickup.mjs';
 import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
-import {blockedReportReason,checkBlockedReportReason,checkFinishResult,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
+import {blockedReportReason,checkBlockedReportReason,checkFinishResult,invalidFinishOutcome,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
 import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema,starvationSampleMs} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
@@ -175,6 +175,7 @@ const staleQuestion=()=>Object.assign(new Error('This question is no longer open
 // it ran under before the idle phase existed. The claim's acquisition_id carries the prefix, so the Store needs no extra column.
 export const HANDOFF_ACQUISITION_PREFIX='handoff-', HANDOFF_WORK_LEASE_MS=600000, HANDOFF_START_MS=90000;
 export const PROVIDER_REFUSAL='refused_by_provider';
+const FINISH_OUTCOMES=new Set(['completed','blocked','failed',PROVIDER_REFUSAL]);
 
 // Text recognition is for the terminal report, not a source of routing or capability authority.
 function reportedRefusalKind(summary,result) {
@@ -8098,6 +8099,12 @@ export class Store {
   finish(id,claimId,outcome,summary,result,subject='local-principal',evidence=null,worker='dot',ctx=null,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
     // Never let a finish under a revoked worker enter withdrawal, check, or late-output handling.
     this.assertWorkerFinishNotRevoked(id,claimId,subject,worker,connectionId);
+    // Unsupported outcomes may recover only an exact, already-accepted ordinary receipt.
+    // Do not apply a withdrawal or capture evidence on that readback path.
+    if(!FINISH_OUTCOMES.has(outcome)) {
+      if(typeof outcome!=='string'||this.isProtocolJob(id))throw invalidFinishOutcome();
+      return this.transaction(()=>this.finishOnce(id,claimId,outcome,summary,result,subject,null,worker,null,connectionId,replayArtifactIds));
+    }
     // The same deadline that closes keep also closes result authority, even before the sweep runs.
     this.applyFacadeWithdrawal(id);
     const protocol=this.isProtocolJob(id)&&this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='cancelled';
@@ -8223,6 +8230,11 @@ export class Store {
   }
   finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
     this.assertWorkerFinishNotRevoked(id,claimId,subject,worker,connectionId);
+    const invalidOutcome=!FINISH_OUTCOMES.has(outcome);
+    // A fresh claim check can revive a lease or record a hold. An unsupported
+    // outcome cannot reach it; only an already-accepted receipt is eligible.
+    if(invalidOutcome&&(typeof outcome!=='string'||!this.db.prepare('SELECT 1 FROM reports WHERE request_id=? AND claim_id=?').get(id,claimId)))
+      throw invalidFinishOutcome();
     const claim=this.assertFinishConnection(id,claimId,subject,worker,connectionId);
     // A bound job finishes only through the bridge-built envelope below. Nothing wires
     // localAttachmentResults in production yet, so bound jobs are refused here until it is wired.
@@ -8237,9 +8249,12 @@ export class Store {
       const stored=replay===undefined?finishReplayIdentity({outcome:old.outcome,summary:old.summary,result:old.result,attachmentSet}):
         replay?.version===1?finishReplayIdentity({outcome:replay.outcome??old.outcome,summary:old.summary,result:old.result,attachmentSet:replay.attachment_set}):null;
       const submitted=finishReplayIdentity({outcome:replay===undefined?outcome:submittedOutcome,summary:replay===undefined?summary:submittedSummary,result,attachmentSet});
-      if(submitted===null||stored!==submitted) throw new Error(JSON.stringify({error:'already_accepted',
-        message:'This request already has a different accepted outcome, result or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
-        request_id:id,receipt_id:old.receipt_id}));
+      if(submitted===null||stored!==submitted) {
+        if(invalidOutcome)throw invalidFinishOutcome();
+        throw new Error(JSON.stringify({error:'already_accepted',
+          message:'This request already has a different accepted outcome, result or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
+          request_id:id,receipt_id:old.receipt_id}));
+      }
       const completionWarning=old.workspace_evidence?JSON.parse(old.workspace_evidence)?.implementation_completion_warning:null; return {...(completionWarning?{completion_warning:completionWarning}:{}),receipt_id:old.receipt_id,request_id:id,duplicate:true,late:!!old.late,...Store.resultAuthority(!!old.late)};
     }
     checkFinishResult(result,summary,{allowExplicitEmpty:outcome!=='completed'});
