@@ -1055,6 +1055,8 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
           let narrowing=false;
           // A different commit on this base is neither adopted nor linked. Preserve the immutable-intent refusal first.
           if(!newOperation&&(!sameBase||exact)) {
+            // The destination gate comes first: an earlier op that names another repository is never read for its effect, bound or not.
+            gateEarlier(from);
             const change=publicationEffectChange(from.binding?.effect?.selected,selectedEffect);
             const code=change==='unbound'?'publication_effect_unbound':change==='widening'?'publication_effect_widening':
               change==='narrowing'&&!ownerNarrowing?'publication_effect_requires_owner_link':null;
