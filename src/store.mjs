@@ -66,7 +66,7 @@ import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
 import {CLARIFICATION_LIMIT,MODEL_ANSWER_ORIGIN,assertModelAnswer,migrateW2ClarifyAuthority,modelClarificationOptedIn,recordModelAnswer,setModelClarificationOptIn} from './w2-clarify-authority.mjs';
-import {createW2Effects,migrateW2Effects,recordJobChain,walkChain,W2_OWNER} from './w2-effects.mjs';
+import {createW2Effects,migrateW2Effects,migrateLegacyT3Readback,legacyT3Readback,recordJobChain,walkChain,W2_OWNER} from './w2-effects.mjs';
 import {assertSameConsumer,consumerRequiredError,shownDecision,UNNAMED_LEGACY} from './consumer.mjs';
 import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
@@ -1752,6 +1752,7 @@ export class Store {
         event_id TEXT NOT NULL, report_receipt_id TEXT NOT NULL,
         thread_id TEXT NOT NULL, environment_id TEXT NOT NULL, acknowledged_at TEXT NOT NULL
       );`);
+      migrateLegacyT3Readback(this.db);
       this.db.exec(`CREATE TABLE IF NOT EXISTS ordinary_rewake_capacity(
         worker TEXT NOT NULL,subject TEXT NOT NULL,connection_id TEXT NOT NULL,
         observed_at INTEGER NOT NULL,free_lanes INTEGER NOT NULL,
@@ -2778,6 +2779,26 @@ export class Store {
       this.owner(id,ownerToken,{w2Readback:true});
       return readW2Archive(this.db,id,reference,{at:this.nowMs(),now:()=>this.nowMs()});
     });
+  }
+
+  // Internal exact delivery scope, not a general-purpose reader and not an HTTP surface.
+  // Resolve the original sealed owner return; no alternate path or artifact ID can substitute.
+  w2WakeArtifactRead(item,started,expected,reference) {
+    return this.inTransaction(()=>{
+      const id=item?.request_id;
+      const n=this.db.prepare(`SELECT request_id,kind,body FROM notifications WHERE id=? AND state='sending' AND attempt_id=?`)
+        .get(item?.id,started?.attempt_id??null);
+      if(n?.request_id!==id||n.kind!=='t3'||n.body!==null||this.paused()||jobDeletion(this.db,id))return null;
+      const row=this.get(id);
+      if(row.status!=='finished'||row.authority_revoked||row.cancellation_requested||row.revised_by||row.t3_muted||
+        row.report?.result_authority===false||row.report?.late===true||
+        !['delivery_mode','target_worker','thread_id','environment_id','parent_generation'].every(key=>row[key]===expected[key]))return null;
+      return readW2Archive(this.db,id,reference,{at:this.nowMs(),now:()=>this.nowMs()});
+    });
+  }
+  w2LegacyThreadEvidence(item,started,row) {
+    if(!this.deliveryAttemptIsCurrent(item.id,started?.attempt_id??null))return null;
+    return legacyT3Readback(this.db,item.id,row);
   }
 
   // These are internal Store seams only. A future transport must authenticate the installation and harness,

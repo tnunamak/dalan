@@ -3,6 +3,7 @@ import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
 import { readEnv } from '../env.mjs';
 import * as t3 from '../t3.mjs';
 import { loadMainThreadIds } from '../limits.mjs';
+import {proveW2WakeArchive} from '../w2-artifact-retention.mjs';
 
 export function quietReason(row, mainThreadIds=loadMainThreadIds) {
   if(row.t3_muted) return 'assignment delivery muted';
@@ -135,7 +136,14 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
         else {
           const body=deliveryBody(item);
           if(moot(item)) return {state:'suppressed',reason:'request resolved',sendStarted};
-          const message=messageFor(item,row,body);
+          const legacy=store.w2LegacyThreadEvidence?.(item,started,row);
+          if(legacy==='accepted')return {state:'delivered',reason:'recovered from exact legacy T3 receipt',sendStarted};
+          if(legacy==='unknown') {
+            const original=messageFor(item,row,body);
+            const prior=ackLedger?.key(item.id,original,`t3\0${row.target_worker}\0${row.thread_id}\0${row.environment_id}`);
+            if(prior&&ackLedger.has(prior))return {state:'delivered',reason:'recovered from durable T3 acceptance acknowledgment',sendStarted};
+            return {state:'uncertain',reason:'legacy T3 send unconfirmed; original readback only',sendStarted};
+          }
           if(readEnv('DALAN_T3_DRY_RUN',env)==='1') { state='delivered'; log({kind:'t3_dry_run',event_id:item.id,state}); }
           else {
             const target=await inspectThread(row.thread_id,row.environment_id);
@@ -149,6 +157,12 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
             else if(heldReason(target,current)) { holdItem(item,heldReason(target,current)); state='pending'; }
             else if(target.state!=='active') ({state,reason}=lifecycleOutcome(target,started.attempts+1,authRetryMax()));
             else {
+              const archive=proveW2WakeArchive(store,row,item,started);
+              if(!archive.ok)return {state:'suppressed',reason:archive.reason,sendStarted};
+              const wakeMessage=(work,proof)=>proof.reference
+                ?`${t3.marker(item.id)} Result ready for request ${item.request_id}. Read the authorized result separately: ${JSON.stringify(proof.reference)}.`
+                :messageFor(item,work,body);
+              const message=wakeMessage(row,archive);
               const latest=await inspectThread(row.thread_id,row.environment_id);
               const final=store.get(item.request_id);
               const finalQuestionRefusal=questionDeliveryRefusal(store,item);
@@ -163,7 +177,9 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
               else if(heldReason(latest,final)) { holdItem(item,heldReason(latest,final)); state='pending'; }
               else if(latest.state!=='active') ({state,reason}=lifecycleOutcome(latest,started.attempts+1,authRetryMax()));
               else {
-                const finalMessage=messageFor(item,final,body);
+                const proved=proveW2WakeArchive(store,final,item,started,archive.reference);
+                if(!proved.ok)return {state:'suppressed',reason:proved.reason,sendStarted};
+                const finalMessage=wakeMessage(final,proved);
                 if(finalMessage!==message) { state='pending'; reason='T3 delivery body changed before send'; }
                 else {
                 const ack=ackLedger?.key(item.id,finalMessage,`t3\0${final.target_worker}\0${final.thread_id}\0${final.environment_id}`);
