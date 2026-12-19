@@ -1068,7 +1068,7 @@ test('W2 archive bytes require the retained directory descriptors before reading
   f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();f.record();});
   f.db.prepare('UPDATE artifacts SET path=? WHERE id=?').run(leaf,artifact.artifact_id);
   const pinned={receiptId:receipt,artifactId:artifact.artifact_id,size:artifact.size,sha256:artifact.sha256};
-  let linked=true,anchorsAvailable=true,reads=0,openCalls=0;
+  let linked=true,anchorsAvailable=true,twoLinks=false,reads=0,openCalls=0;
   const live=new Set(),opens=[];
   const paths=new Map([['/',11],['/proc/self/fd/11/fixture-retention',12],
     ['/proc/self/fd/12/artifacts',13],['/proc/self/fd/13/'+artifact.artifact_id,14],[leaf,14]]);
@@ -1089,7 +1089,7 @@ test('W2 archive bytes require the retained directory descriptors before reading
   t.mock.method(fs,'fstatSync',fd=>{
     assert.ok(live.has(fd));
     return {isDirectory:()=>fd<14&&!(fd===13&&linked),isSymbolicLink:()=>fd===13&&linked,
-      isFile:()=>fd===14,size:body.length};
+      isFile:()=>fd===14,nlink:fd===14&&twoLinks?2:1,size:body.length};
   });
   t.mock.method(fs,'readSync',(fd,out,offset,length,position)=>{
     assert.ok(live.has(fd));assert.equal(fd,14);reads++;
@@ -1109,6 +1109,12 @@ test('W2 archive bytes require the retained directory descriptors before reading
   assert.equal(opens.includes(leaf),false,'the stored absolute path was never used to open the file');
   assert.equal(reads,1);
   assert.equal(live.size,0);
+
+  twoLinks=true;
+  assert.equal(read(),null,'a report file with a second hard link is refused before any byte read');
+  assert.equal(reads,1);
+  assert.equal(live.size,0);
+  twoLinks=false;
 
   anchorsAvailable=false;
   assert.equal(read(),null,'no absolute fallback when the descriptor facility is unavailable');
@@ -1140,7 +1146,7 @@ test('exact W2 archive refuses an unsupported platform before any byte open and 
   const exact={receiptId:receipt,artifactId:artifact.artifact_id,size:artifact.size,sha256:artifact.sha256};
   const code='w2_archive_platform_unsupported';
   const load=(ref=exact)=>journal.readW2Archive(f.db,job,ref,{at:now,
-    reader:row=>readAnchoredOwnerArchive(row,{platform:'darwin'})});
+    reader:row=>readAnchoredOwnerArchive(row,{platform:'win32'})});
   assert.equal(load({...exact,receiptId:'different-fixture-receipt'}),null);
   assert.equal(load({...exact,artifactId:'art_different_fixture'}),null);
   assert.throws(()=>load(),{code});
@@ -1186,4 +1192,62 @@ test('exact W2 archive refuses an unsupported platform before any byte open and 
   },{request_id:job,kind:'t3'},{}),{ok:false,reason:'inbox_only:'+code});
   assert.equal(open.mock.callCount(),0);
   assert.equal(read.mock.callCount(),0);
+});
+
+test('macOS archive reads prove the opened file and refuse links, swaps and second hard links',async t=>{
+  const fs=(await import('node:fs')).default;
+  const os=(await import('node:os')).default;
+  const path=(await import('node:path')).default;
+  const {readAnchoredOwnerArchive}=await import('../src/w2-artifact-retention.mjs');
+  const base=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'w2-darwin-read-')));
+  t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+  const root=path.join(base,'workspace'), prior=process.env.DALAN_WORKSPACE_ROOT;
+  process.env.DALAN_WORKSPACE_ROOT=root;
+  t.after(()=>{if(prior===undefined)delete process.env.DALAN_WORKSPACE_ROOT;else process.env.DALAN_WORKSPACE_ROOT=prior;});
+  const id=artifact.artifact_id, folder=path.join(root,'artifacts'), leaf=path.join(folder,id);
+  const row={id,path:leaf,size:body.length};
+  const reset=()=>{
+    fs.rmSync(root,{recursive:true,force:true});fs.rmSync(path.join(base,'elsewhere'),{recursive:true,force:true});
+    fs.mkdirSync(folder,{recursive:true});fs.writeFileSync(leaf,body);
+  };
+  const darwin=(options={})=>{
+    try {return readAnchoredOwnerArchive(row,{platform:'darwin',...options});}
+    catch {return null;}
+  };
+
+  reset();
+  assert.deepEqual(darwin(),body,'a normal macOS read returns the exact bytes from the opened descriptor');
+
+  reset();
+  const outside=path.join(base,'elsewhere');
+  fs.renameSync(folder,outside);fs.symlinkSync(outside,folder);
+  assert.equal(darwin(),null,'an ancestor swapped to a link before the open is refused');
+
+  reset();
+  fs.rmSync(leaf);fs.writeFileSync(path.join(base,'target'),body);fs.symlinkSync(path.join(base,'target'),leaf);
+  assert.equal(darwin(),null,'a leaf that is a link is refused');
+
+  reset();
+  fs.linkSync(leaf,path.join(base,'second-link'));
+  assert.equal(darwin(),null,'a file that already has a second hard link is refused');
+  fs.rmSync(path.join(base,'second-link'));
+
+  reset();
+  assert.equal(darwin({afterOpen:()=>fs.linkSync(leaf,path.join(base,'planted-link'))}),null,
+    'a hard link planted during the check is caught by the final link count');
+  fs.rmSync(path.join(base,'planted-link'));
+
+  reset();
+  assert.equal(darwin({afterOpen:()=>{fs.renameSync(leaf,path.join(base,'moved'));fs.writeFileSync(leaf,body);}}),null,
+    'a leaf swapped after the open leaves a different inode at the confined path and is refused');
+
+  reset();
+  assert.equal(darwin({afterOpen:()=>{
+    fs.renameSync(folder,path.join(base,'elsewhere'));fs.symlinkSync(path.join(base,'elsewhere'),folder);
+  }}),null,'an ancestor swapped to a link during the check is refused');
+
+  reset();
+  assert.deepEqual(darwin(),body,'the same tree reads again once nothing has changed');
+  assert.throws(()=>readAnchoredOwnerArchive(row,{platform:'win32'}),{code:'w2_archive_platform_unsupported'},
+    'a platform with neither reader keeps the typed refusal');
 });
