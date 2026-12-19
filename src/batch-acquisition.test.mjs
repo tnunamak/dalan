@@ -152,8 +152,10 @@ test('batch unstarted cap is transactional and a duplicate cannot consume anothe
 test('an empty batch replays its original zero-grant receipt with capacity now available',async t=>{
   const {store,open}=fixture(t,['batch_zero_fixture']);
   const empty=await store.claimBatch({...options,available:0},impossible);
+  // With live W1 a receipt also names the route width it was planned under (row r091-v3-w1-route-width); without W1 it has no such field.
   assert.deepEqual(empty,{claims:[],retry:false,acquisition_receipt:{
     acquisition_id:options.acquisitionId,slots:[noGrant(0,'capacity_unavailable'),noGrant(1,'capacity_unavailable')],
+    ...(w1Live()?{route_width:{source:'fixture',width:8}}:{}),
   }});
   const reopened=open();
   assert.deepEqual(await reopened.claimBatch(options,impossible),{...empty,retry:true});
@@ -848,7 +850,9 @@ test('RevokedBatchConnectionDoesNotOpenAnotherPreparation',async t=>{
   live=true;
   const replay=await store.claimBatch(batch,grant);
   assert.deepEqual(replay.claims.map(g=>g.claim_id),[issued.claim_id]);
-  assert.deepEqual(replay.acquisition_receipt.slots[1],noGrant(1,'interrupted',ids[1]));
+  // A connection revoked mid-batch: with live W1 the planned route reservation names the refusal of every slot still pending
+  // (row r091-v3-w1-route-width, also asserted in scripts/w1-route-reservation.test.mjs); without W1 the slot is only interrupted.
+  assert.deepEqual(replay.acquisition_receipt.slots[1],noGrant(1,w1Live()?'connection_not_live':'interrupted',ids[1]));
 });
 
 test('PausedBatchDoesNotPrepareLaterFreshSlotsButReplaysHeldReceipt',async t=>{
