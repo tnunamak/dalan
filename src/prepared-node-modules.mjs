@@ -96,13 +96,16 @@ export function classifyNpmDependencies(manifest, lock) {
 export function unsupportedDependencies(manifest, lock) {
   return classifyNpmDependencies(manifest,lock).reason ?? null;
 }
-function inputs(source) {
+function inputs(source,{allowLockOnly=false}={}) {
   const root = path.resolve(source);
   if (fs.realpathSync(root) !== root || !fs.lstatSync(root).isDirectory()) throw failure('dependencies_invalid', 'source directory must be canonical');
   const lock = readRegular(path.join(root, 'package-lock.json'), true);
   if (!lock) return null;
-  const manifest = readRegular(path.join(root, 'package.json'));
+  const manifest = readRegular(path.join(root, 'package.json'),allowLockOnly);
   const classified = classifyNpmDependencies(manifest,lock);
+  // Discovery must not warm npm without a manifest. A malformed lock is
+  // still refused by the same classifier even when the manifest is absent.
+  if (classified.kind === 'lock_only') return null;
   if (classified.kind !== 'npm') throw failure('dependencies_unsupported',classified.reason ?? INVALID_JSON);
   const identity = { lock_sha256: hash(lock), manifest_sha256: hash(manifest), runtime: runtime() };
   // Workspace manifests and local tarballs are read without following symlinks, and their hashes join the identity.
@@ -249,7 +252,7 @@ export function npmCliPath({ execPath = process.execPath, env = process.env } = 
     'npm JavaScript entry point not found for the selected Node; use a Node installation with npm-cli.js');
 }
 export function resolvePreparedNodeModules(sourceDir, options = {}) {
-  const input = inputs(sourceDir);
+  const input = inputs(sourceDir,{allowLockOnly:true});
   return input ? lookup(input, preparedNodeStore(options)) : null;
 }
 export function prepareNodeModules(sourceDir, options = {}) {

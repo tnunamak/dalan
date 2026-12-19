@@ -221,6 +221,20 @@ test('warm npm and Go trees still require complete pinned inputs',async t=>{
     await assert.rejects(()=>check(repo,sha),{code:'dependencies_unsupported',message:new RegExp(reason)});
     assert.deepEqual([metadata(repo,sha,repo),metadata(repo,sha,null)],[reason,reason]);
   });
+  await t.test('host npm discovery skips valid lock-only but still rejects malformed lock-only',()=>{
+    const installations=installs;
+    assert.equal(resolvePreparedNodeModules(lockOnly),null);
+    assert.throws(()=>prepareNodeModules(lockOnly),{code:'dependencies_invalid'});
+    const malformed=path.join(root,'npm-malformed-without-manifest');
+    write(malformed,'package-lock.json','{"lockfileVersion":3,"packages":[]}');
+    assert.throws(()=>resolvePreparedNodeModules(malformed),{code:'dependencies_unsupported',
+      message:/only npm lockfiles of version 2 or 3 with a packages object are supported/});
+    const badManifest=path.join(root,'npm-bad-manifest');
+    write(badManifest,'package-lock.json','{"lockfileVersion":3,"packages":{"":{}}}');
+    write(badManifest,'package.json','null');
+    assert.throws(()=>resolvePreparedNodeModules(badManifest),{code:'dependencies_unsupported'});
+    assert.equal(installs,installations,'host discovery and explicit refusal must not install');
+  });
   await t.test('an absent root manifest on both sides is not an edit or an install',async()=>{
     assert.equal(await check(lockOnly,lockOnlySha),'none');
     write(lockOnly,'package.json','{}');
