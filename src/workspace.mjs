@@ -1095,7 +1095,7 @@ export class Workspace {
     if(claim&&this.store.handoffAwaitingStart(claim)) {
       this.store.assertClaim(requestId,claimId,subject,worker);
       this.store.assertMutationConnection(requestId,claim,connectionId);
-      const current=this.store.get(requestId);
+      const current=this.store.assignmentMetadata(requestId);
       if(current.status==='claimed'&&!current.cancelled_at&&!this.activeChecks.has(requestId)&&
          this.handoffMutationAdmitted(requestId,claimId,current,operation)) {
         this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
@@ -1137,7 +1137,7 @@ export class Workspace {
   }
   context(requestId,claimId,subject,write=false,worker='dot',allowOutputs=false) {
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
-    const a=this.store.get(requestId),claim=this.store.assertClaim(requestId,claimId,subject,worker);
+    const a=this.store.assignmentMetadata(requestId),claim=this.store.assertClaim(requestId,claimId,subject,worker);
     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
     if(write&&a.assignment.execution_scope!=='implementation'&&!(allowOutputs&&outputsOf(a.assignment).size)) throw coded('read_only_assignment',`${requestId} is read-only (execution_scope ${a.assignment.execution_scope}); apply_patch is not allowed for it. This affects only this action on ${requestId}; reads and checks still work.`);
     const input=assignmentInput(a.assignment);
@@ -1331,10 +1331,10 @@ export class Workspace {
         check_run_id:check.id,artifact_id:artifact.artifact_id}};
   }
 
-  apply(requestId,claimId,subject,patch,worker='dot',connectionId=undefined) { this.context(requestId,claimId,subject,true,worker,true);if(this.store.get(requestId).review) throw new Error(JSON.stringify({error:'review_mode_read_only',message:'apply_patch is disabled for review submissions; read files, run_check, and report findings with finish.'}));const {dir,input,a}=this.ensure(requestId,claimId,subject,false,worker);
+  apply(requestId,claimId,subject,patch,worker='dot',connectionId=undefined) { this.context(requestId,claimId,subject,true,worker,true);if(this.store.assignmentMetadata(requestId).review) throw new Error(JSON.stringify({error:'review_mode_read_only',message:'apply_patch is disabled for review submissions; read files, run_check, and report findings with finish.'}));const {dir,input,a}=this.ensure(requestId,claimId,subject,false,worker);
     assertAssignedPatchPaths(requestId,dir,a.assignment,patch);
     const applied=this.store.transaction(()=>{
-      const current=this.store.get(requestId);
+      const current=this.store.assignmentMetadata(requestId);
       const claim=this.store.assertClaim(requestId,claimId,subject,worker);
       if(connectionId!==undefined)this.store.assertMutationConnection(requestId,claim,connectionId);
       if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
@@ -1675,7 +1675,7 @@ export class Workspace {
     const grant=this.store.db.prepare('SELECT subject,worker,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
     if(!grant) throw new Error('invalid claim');
     this.store.assertClaim(requestId,claimId,grant.subject,grant.worker);
-    const current=this.store.get(requestId);
+    const current=this.store.assignmentMetadata(requestId);
     if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
     return this.writeArtifactInTransaction(requestId,claimId,kind,bytes,id,onRollback);
   }
@@ -2020,7 +2020,7 @@ export class Workspace {
     const finishFacts={preparation:null,environment:null,host_invoked:false};
     const work=(async()=>{ let scratch=null,hostInvoked=false; try {
       const assertCurrentAuthority=()=>{
-        const assignment=this.store.get(requestId),currentClaim=this.store.assertClaim(requestId,claimId,subject,worker);
+        const assignment=this.store.assignmentMetadata(requestId),currentClaim=this.store.assertClaim(requestId,claimId,subject,worker);
         if(assignment.status!=='claimed'||assignment.cancelled_at||currentClaim.epoch!==claim.epoch) throw closedWorkspace(assignment,requestId,claimId,claim.epoch,currentClaim.epoch);
       };
       // Observe the host candidate once. The execution copy is private and
@@ -2036,7 +2036,7 @@ export class Workspace {
       // One service reservation and one cumulative envelope cover preparation,
       // install and check. Mutations stay in the private tmpfs execution copy.
       assertCurrentAuthority();
-      const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
+      const launchRefusal=hostCheckRefusal(this.store.assignmentMetadata(requestId).assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,this.store.assignmentMetadata(requestId).assignment));
       if(launchRefusal) throw new Error(launchRefusal);
       const preparationStarted=Date.now();
       let environment={state:'none',toolchain:null,preparedEnv:null};
@@ -2184,7 +2184,7 @@ export class Workspace {
   // {adopted:false,reason,detail}; every attempt leaves a progress note.
   adoptUploadedPatch(requestId,claimId,subject,worker='dot',artifactIds=[],attachments=null) {
     if(!artifactIds?.length) return null;
-    const a=this.store.get(requestId);
+    const a=this.store.assignmentMetadata(requestId);
     if(a.status!=='claimed'||a.review||a.assignment.execution_scope!=='implementation'||a.assignment.paged_read_scope===true) return null;
     const {dir,input}=this.ensure(requestId,claimId,subject,false,worker);
     if(this.diff(dir,input.base_sha).paths.length) return null;
@@ -2246,7 +2246,7 @@ export class Workspace {
     return unknownTestScope??(ids.includes(CHECK_BEFORE_FINISH)||invalidOwnerChecks.has(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null);
   }
   async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed',deferPending=false}={}) {
-    const a=this.store.get(requestId);
+    const a=this.store.assignmentMetadata(requestId);
     if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
     // A blocked report is checked only when the worker left a change in the workspace; it never creates one.
     if(outcome!=='completed'&&!this.store.db.prepare('SELECT 1 FROM workspaces WHERE request_id=?').get(requestId)) return null;
@@ -2375,7 +2375,7 @@ export class Workspace {
     const observed=ownerCheck?{...result,evidence:{...result.evidence,owner_check:ownerCheck}}:result;
     const saved=redactOutput(withCheckCoverage({...observed,outcome:checkRunOutcome(observed)},output.toString('utf8')));
     this.store.transaction(()=>{
-      const grant=this.store.db.prepare('SELECT subject,worker,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
+      const grant=this.store.db.prepare('SELECT subject,worker,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.assignmentMetadata(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
       this.store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,diff_sha256,phase,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(saved.id,saved.request_id,saved.claim_id,saved.check_id,saved.exit_code,Number(saved.timed_out),saved.output_artifact_id,saved.output_sha256,saved.duration_ms,new Date().toISOString(),checkedDiff,saved.phase,JSON.stringify(saved.evidence));
       const [type,reason]=saved.blocker?['check_failed',`check_id=${saved.check_id};check_run_id=${saved.id};blocker=${saved.blocker}${saved.check_summary?';'+saved.check_summary:''}`]:checkOutcome(saved,saved);
@@ -2510,9 +2510,9 @@ export class Workspace {
   async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted,singleAttempt=false}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
-    const refusal=hostCheckRefusal(this.store.get(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
+    const refusal=hostCheckRefusal(this.store.assignmentMetadata(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.assignmentMetadata(requestId).assignment));
     if(refusal) throw new Error(refusal);
-    if(isNamedCheck(checkId)&&Array.isArray(this.store.get(requestId).assignment.checks)&&this.store.get(requestId).assignment.checks.length>0) {
+    if(isNamedCheck(checkId)&&Array.isArray(this.store.assignmentMetadata(requestId).assignment.checks)&&this.store.assignmentMetadata(requestId).assignment.checks.length>0) {
       const missing=missingNamedTarget(dir,expectedSpec);
       if(missing) throw new Error(`check_test_path_missing: ${missing}`);
     }
@@ -2529,7 +2529,7 @@ export class Workspace {
     budgets.wall_ms=Math.min(budgets.wall_ms,spec.timeout_ms??budgets.wall_ms);
     budgets.output_bytes=Math.min(budgets.output_bytes,spec.output_bytes??budgets.output_bytes);
     if(spec.first_party_build) {
-      const fresh=hostCheckAuthorization(repo,checkId,expectedSpec,this.store.get(requestId).assignment);
+      const fresh=hostCheckAuthorization(repo,checkId,expectedSpec,this.store.assignmentMetadata(requestId).assignment);
       if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
         throw new Error('first_party_build_authority_changed');
     }
@@ -2544,7 +2544,7 @@ export class Workspace {
   diffScope(request,dir) { return request.assignment.execution_scope==='implementation'&&!request.review?scopeOf(request.assignment,trackedAtHead(dir)):null; }
   result(requestId,claimId,subject,worker='dot') {
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
-    const a=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);
+    const a=this.store.assignmentMetadata(requestId);this.store.assertClaim(requestId,claimId,subject,worker);
     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
     if(a.assignment.paged_read_scope===true) throw new Error('paged read scope only supports listing and reading files');
     const artifacts=this.store.db.prepare("SELECT COALESCE(client_artifact_id,id) id,size,sha256 FROM artifacts WHERE request_id=? AND claim_id=? AND kind='upload' AND sealed=1").all(requestId,claimId);
@@ -2605,7 +2605,7 @@ export class Workspace {
         const notRun=reason=>({state:'not_run',reason,...facts});
         if(!stillOpen()) return notRun('verification_no_longer_open');
         if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
-        const job=this.store.get(requestId);
+        const job=this.store.assignmentMetadata(requestId);
         const admissionRefusal=verificationLaunchRefusal(frozen,check_id,job.execution);
         if(admissionRefusal) return notRun(admissionRefusal);
         const assignment=job.assignment;
@@ -2893,7 +2893,7 @@ export class Workspace {
     if(this.activeChecks.has(requestId)&&!whileCheckRuns)throw new Error('check still running');
     const row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
     if(!row)return null;
-    const result=this.result(requestId,claimId,subject,worker),request=this.store.get(requestId);
+    const result=this.result(requestId,claimId,subject,worker),request=this.store.assignmentMetadata(requestId);
     const diff=this.diff(row.path,result.base_sha,this.diffFilter(request.assignment),this.diffScope(request,row.path));
     const replay=this.store.db.prepare('SELECT * FROM checked_patch_reapplications WHERE request_id=? AND claim_id=?').get(requestId,claimId);
     const match=replay&&replay.base_sha===result.base_sha&&replay.base_sha===row.base_sha&&
@@ -2915,7 +2915,7 @@ export class Workspace {
     if(!this.store.db.isTransaction) throw new Error('chunk requires a caller-owned transaction');
     if(onMutation!==null&&typeof onMutation!=='function') throw new Error('invalid native upload callback');
     if(!this.store.mayAct(worker,requestId)) throw new Error('assignment not found');
-    const a=this.store.get(requestId);const liveClaim=this.store.assertClaim(requestId,claimId,subject,worker);
+    const a=this.store.assignmentMetadata(requestId);const liveClaim=this.store.assertClaim(requestId,claimId,subject,worker);
     if(a.status!=='claimed'||a.cancelled_at) throw closedWorkspace(a,requestId,claimId);
     if(a.assignment.paged_read_scope===true) throw new Error('paged read scope does not support artifacts');
     if(typeof id!=='string'||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(id)) throw new Error('invalid artifact_id: must match art_ followed by 8 to 128 letters, digits, _ or -');
@@ -2924,7 +2924,7 @@ export class Workspace {
     if(!/^([A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)) throw new Error('invalid data_base64: must be standard padded base64 (A-Z a-z 0-9 + /) without line breaks or white space');
     const bytes=Buffer.from(base64,'base64');
     if(bytes.length>65536) throw new Error('chunk too large');
-    const current=this.store.get(requestId);this.store.assertClaim(requestId,claimId,subject,worker);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
+    const current=this.store.assignmentMetadata(requestId);this.store.assertClaim(requestId,claimId,subject,worker);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,requestId,claimId);
     let row=this.store.db.prepare("SELECT * FROM artifacts WHERE request_id=? AND COALESCE(client_artifact_id,id)=? AND kind='upload'").get(requestId,id);
     const previous=row?{...row}:null;
     const publishMutation=(duplicate,verifiedBytes)=>{

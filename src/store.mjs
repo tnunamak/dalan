@@ -5072,6 +5072,55 @@ export class Store {
       meaning:'This run went quiet and the bridge has no proof it stopped: it may still act outside this bridge (see fence_refused). The job stays with it and is not offered to another run.',
       remedy:'The job is freed when the run comes back or releases it, when stop proof for it is recorded, or when the old epoch is fenced with no outside effect (for example, after the write tools in fence_refused are revoked, but only when the epoch was never exposed to those tools; an exposed epoch stays held after revocation, and that release is not stop proof). Retiring this charge ends the job and frees only its lane; it does not prove the old run stopped. Inspect the held charge with dalan retire list (the retirement policy is off by default; see dalan retire policy show). A plain dalan abandon does not retire it (it is refused as generation_required); retire with dalan retire decide REVIEW_ID --generation N. Then submit a new job for any further work. Cancelling the job ends it but does not free this lane, because the run may still be working.'}}:{};
   }
+  // Authorization stays with the caller's existing owner/claim checks. Workspace
+  // and finish need assignment state, not the activity/report projections.
+  assignmentMetadata(id) {
+    const a=this.db.prepare('SELECT request_id,payload,status,cancelled_at,cancelled_reason,execution,review,target_worker FROM assignments WHERE request_id=?').get(id);
+    if(!a) {
+      const work=this.pullQueue.row(id);
+      if(work)return this.pullQueue.project(work);
+      throw new Error('assignment not found');
+    }
+    this.assertProtocolAvailable(id);
+    const {payload,review,...fields}=a;
+    return {...fields,cancelled_reason:a.cancelled_reason??null,assignment:JSON.parse(payload),review:!!review};
+  }
+  progressPage(id,before=null) {
+    const limit=32,maxNoteBytes=16384;
+    const invalid=()=>Object.assign(new Error('Invalid progress history cursor.'),{code:'invalid_progress_cursor'});
+    if(before!==null&&(typeof before!=='string'||!/^[1-9][0-9]{0,18}$/.test(before)||
+      !this.db.prepare('SELECT 1 FROM progress WHERE request_id=? AND id=?').get(id,before)))throw invalid();
+    // Select the latest bounded slice by indexed row id. Preserve the prior
+    // chronological order within each page and the prior acknowledgment shape.
+    const rows=this.db.prepare(`SELECT CAST(p.id AS TEXT) AS cursor,
+      substr(CAST(p.note AS BLOB),1,?) note_bytes,p.created_at,p.worker,m.message_id
+      FROM progress p LEFT JOIN work_messages m ON m.progress_id=p.id
+      WHERE p.request_id=? ${before===null?'':'AND p.id<?'} ORDER BY p.id DESC LIMIT ?`)
+      .all(maxNoteBytes+1,id,...(before===null?[]:[before]),limit+1);
+    const more=rows.length>limit;
+    if(more)rows.pop();
+    const next_before=more?rows.at(-1).cursor:null;
+    let truncated_count=0;
+    const progress=rows.reverse().map(({note_bytes,created_at,worker,message_id})=>{
+      const truncated=note_bytes.length>maxNoteBytes;
+      let end=note_bytes.length;
+      if(truncated) {
+        truncated_count++;
+        end=maxNoteBytes;
+        while(end>0&&(note_bytes[end]&0xC0)===0x80)end--;
+      }
+      const event={note:Buffer.from(note_bytes.buffer,note_bytes.byteOffset,end).toString('utf8'),created_at,...(truncated?{note_truncated:true}:{})};
+      return message_id===null?event:{...event,kind:'ack_message',message_id,acknowledged_by_worker:worker};
+    });
+    const total_count=this.db.prepare('SELECT count(*) n FROM progress WHERE request_id=?').get(id).n;
+    return {progress,progress_history:{total_count,returned_count:progress.length,truncated_count,has_more:more,next_before}};
+  }
+  ownerProgressHistory(id,token,before=null) {
+    this.owner(id,token);
+    const a=this.assignmentMetadata(id);
+    if(this.requesterResultStatus(id,a.status)==='checking')return {request_id:id,status:'checking'};
+    return {request_id:id,...this.progressPage(id,before)};
+  }
   get(id) {
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) { const work=this.pullQueue.row(id);if(work)return this.pullQueue.project(work);throw new Error('assignment not found'); }
     this.assertProtocolAvailable(id);
@@ -5101,10 +5150,7 @@ export class Store {
     }
     const lateRow=this.db.prepare('SELECT summary,truncated,full_sha256,created_at FROM late_evidence WHERE request_id=? ORDER BY created_at LIMIT 1').get(id);
     const late_evidence=lateRow?{...lateRow,truncated:!!lateRow.truncated}:null;
-    const progress=this.db.prepare(`SELECT p.note,p.created_at,p.worker,m.message_id
-      FROM progress p LEFT JOIN work_messages m ON m.progress_id=p.id
-      WHERE p.request_id=? ORDER BY p.id`).all(id).map(({worker,message_id,...event})=>
-        message_id===null?event:{...event,kind:'ack_message',message_id,acknowledged_by_worker:worker});
+    const history=this.progressPage(id);
     // rel91: a notice terminalized before its reason was kind-specific carries the generic text; show its own kind's text.
     const delivery=this.db.prepare('SELECT id,kind,state,attempts,last_error,argv,attempt_started_at,attempt_id,last_reconciled_at,uncertain_reason,terminal_at,terminal_reason FROM notifications WHERE request_id=? ORDER BY created_at').all(id).map(n=>({...n,argv:n.argv?JSON.parse(n.argv):null,
       last_error:noticeReasonForKind(n.kind,n.last_error),uncertain_reason:noticeReasonForKind(n.kind,n.uncertain_reason),terminal_reason:noticeReasonForKind(n.kind,n.terminal_reason)}));
@@ -5137,7 +5183,7 @@ export class Store {
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),...(report?{outcome_stages:outcomeStages(this.db,{id,report,consumer:a.consumer,delivery:resultDelivery,deliveryTerminalReason:terminalNotice?.terminal_reason,digest:this.exactResultDigest(id)})}:{}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),publication_source:this.publicationSource(id,a),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,...history,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),...(report?{outcome_stages:outcomeStages(this.db,{id,report,consumer:a.consumer,delivery:resultDelivery,deliveryTerminalReason:terminalNotice?.terminal_reason,digest:this.exactResultDigest(id)})}:{}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),publication_source:this.publicationSource(id,a),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -8988,14 +9034,16 @@ export class Store {
     if(report?.receipt_id) try { verified=readDelegatedResult(this.db,report.receipt_id)?.verification; }
     catch { /* Unreadable evidence must not manufacture a label or break the inbox listing. */ }
     const cancelActor=a.status==='cancelled'?this.w2CancellationActor(id):null;
-    const blockers=this.db.prepare('SELECT note,created_at FROM progress WHERE request_id=? ORDER BY id').all(id).filter(p=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(p.note));
     const lastAnswer=one('SELECT max(at) at FROM owner_notes WHERE request_id=?',id)?.at??null;
     // A structured question is no longer open just because its progress
     // text is newer than a free-form owner note. Preserve free-form blockers.
     const structured=this.db.prepare('SELECT question_id,epoch,text FROM job_questions WHERE request_id=?').all(id);
     const structuredNotes=new Set(structured.map(q=>'QUESTION: '+q.text));
     const openNotes=new Set(structured.filter(q=>this.w2QuestionCurrent(id,q.question_id,q.epoch)).map(q=>'QUESTION: '+q.text));
-    const lastBlocker=blockers.filter(p=>!structuredNotes.has(p.note)||openNotes.has(p.note)).at(-1)??null;
+    let lastBlocker=null;
+    if(!pending)for(const p of this.db.prepare('SELECT note,created_at FROM progress WHERE request_id=? ORDER BY id DESC').iterate(id)) {
+      if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(p.note)&&(!structuredNotes.has(p.note)||openNotes.has(p.note))) {lastBlocker=p;break;}
+    }
     const requesterPickup=a.status==='finished'?this.requesterPickup(id):null;
     return {
       target_worker:a.target_worker,brief:String(JSON.parse(a.payload).brief??''),created_at:a.created_at,
@@ -9036,7 +9084,7 @@ export class Store {
   }
   // Owner action for `dalan inbox --mark-read`: the same read marker as get, without fetching the result. True when it was unread.
   markInboxRead(id,via) { return this.transaction(() => {
-    const status=this.requesterResultStatus(id,this.get(id).status), v=this.ownerInbox(id);
+    const status=this.requesterResultStatus(id,this.assignmentMetadata(id).status), v=this.ownerInbox(id);
     const unread=status==='finished'?!v.consumed:status==='cancelled'?!v.read:false;
     // Marking read moves the inbox marker only. It fetches no result, so it is not a consumption receipt.
     this.consumeOnce(id,via); return unread;

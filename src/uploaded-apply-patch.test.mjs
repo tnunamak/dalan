@@ -100,7 +100,7 @@ const adoptFixture=async(uploads,{applies=true}={})=>{
   }
   const self={
     store:{
-      get:()=>({status:'claimed',assignment:{execution_scope:'implementation'}}),
+      assignmentMetadata:()=>({status:'claimed',assignment:{execution_scope:'implementation'}}),
       stamp:()=>'2001-02-03T04:05:06.000Z',
       db:{prepare:sql=>({get:id=>rows.get(id),run:(...args)=>{assert.match(sql,/INSERT INTO progress/);progress.push(args);}})},
     },
