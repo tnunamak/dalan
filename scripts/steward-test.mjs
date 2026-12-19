@@ -2056,3 +2056,45 @@ test('frozen branch completion accepts only the exact intent and explicit branch
   assert.equal(recovered.counts.published,1);
   assert.ok(recovered.actions.some(action=>action.result==='recovered exact published branch receipt'));
 });
+
+test('frozen legacy checkpoint with null binding recovers an exact published receipt',async ()=>{
+  const {w,receipt,head}=await retainedPublication('job-retained-legacy-binding');
+  receipt.binding=null;
+  const result=await w.pass();
+  assert.equal(result.counts.published,1);
+  assert.equal(w.record.isPushed(REPO,1,head),true);
+});
+
+test('frozen exact observed receipt with null terminal completes locally',async ()=>{
+  const {w}=await retainedPublication('job-retained-observed-nonterminal',{terminal:null});
+  const result=await w.pass();
+  assert.equal(result.counts.published,1);
+  assert.equal(w.record.get('publish:job-retained-observed-nonterminal').state,'done');
+});
+
+test('frozen checkpoint without a publish row settles terminal on a non-published receipt',async ()=>{
+  const id='job-retained-no-publish-row';
+  const {w}=await retainedPublication(id,{terminal:'refused_before_write',stage:'reserved_branch'});
+  w.record.forget('publish:'+id);
+  const result=await w.pass();
+  assert.equal(result.counts.needs_owner,1);
+  assert.equal(w.record.get('publish:'+id).state,'terminal');
+  const again=await w.pass();
+  assert.equal(again.counts.needs_owner,0);
+});
+
+test('pre-existing exact branch and draft with no ledger operation settles from the verified result',async ()=>{
+  const id='job-preexisting-exact-branch', w=world({repos:{[REPO]:repoEntry()}}), job=w.addJob(finishedJob(id));
+  const head=sha(id), base=job.assignment.inputs[0].base_sha;
+  const fields=['acme','github.com','acme','widget','acme','widget','refs/heads/main',base,id,1,head];
+  const named=encodePublicationRef(fields), branch=named.ref.slice('refs/heads/'.length);
+  w.materializeImpl=async ({recordPrepared})=>{
+    recordPrepared({operation:id+'~1',repo:REPO,branch,head,base:'main',base_oid:base,generation:1,intent_sha256:named.sha256,selected_effect:'draft'});
+    return {pr_url:'https://github.com/'+REPO+'/pull/7',verified_head_sha:head,branch};
+  };
+  w.ops.readPublicationReceipt=async ()=>null;
+  const result=await w.pass();
+  assert.equal(result.counts.published,1);
+  assert.equal(w.record.get('publish:'+id).state,'done');
+  assert.equal(w.record.isPushed(REPO,7,head),true);
+});

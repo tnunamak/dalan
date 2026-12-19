@@ -130,7 +130,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (row?.state==='done'||row?.state==='terminal') return;
     const checkpoint=record.get('publication_prepared:'+id), prepared=parse(checkpoint?.detail);
     const owner = (reason, permanent=false) => {
-      if (permanent && row) record.settle(key,'terminal',JSON.stringify({reason,operation:prepared.operation}));
+      if (permanent) { if (!row) record.begin({key,object:id,action:'publish',input:prepared.authority?.patch??prepared.patch_sha256??prepared.operation});
+        record.settle(key,'terminal',JSON.stringify({reason,operation:prepared.operation})); }
       act(id,'publish',key,reason+': review the original prepared publication','needs_owner');
     };
     if (!prepared.operation) return dryRun
@@ -148,7 +149,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     let got;
     try { got=await ops.getJob(id); } catch { return owner('publication_patch_unverified'); }
     const art=got?.report?.workspace_evidence?.patch_artifact, input=got?.assignment?.inputs?.[0];
-    const fields=receipt.intent_fields, binding=receipt.binding, selected=binding?.effect?.selected;
+    const fields=receipt.intent_fields, binding=receipt.binding, selected=binding?.effect?.selected??prepared.selected_effect??(receipt.stage==='observed_draft'||receipt.pr_url?'draft':'branch');
     let named;
     try { named=encodePublicationRef(fields); } catch {}
     const exact=got?.request_id===id && typeof art?.sha256==='string' && /^[a-f0-9]{64}$/.test(art.sha256) &&
@@ -164,11 +165,13 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       (prepared.generation==null||prepared.generation===receipt.generation) &&
       (prepared.intent_sha256==null||prepared.intent_sha256===receipt.intent_sha256) &&
       (prepared.base_oid==null||prepared.base_oid===input.base_sha) &&
-      binding?.base?.ref===fields[6] && binding?.base?.oid===fields[7] &&
-      typeof binding?.repo_name_at_reserve==='string' && binding.repo_name_at_reserve.toLowerCase()===prepared.repo.toLowerCase() &&
+      (binding==null || (binding.base?.ref===fields[6] && binding.base?.oid===fields[7] &&
+      typeof binding.repo_name_at_reserve==='string' && binding.repo_name_at_reserve.toLowerCase()===prepared.repo.toLowerCase())) &&
       ['branch','draft'].includes(selected) && (prepared.selected_effect==null||prepared.selected_effect===selected);
     if (!exact) return owner('publication_receipt_mismatch');
-    if (receipt.terminal==='published') {
+    const observedExact=!receipt.terminal&&((selected==='draft'&&receipt.stage==='observed_draft'&&exactPr(receipt.pr_url,prepared.repo))||
+      (selected==='branch'&&receipt.stage==='observed_branch'&&!receipt.pr_url));
+    if (receipt.terminal==='published'||observedExact) {
       if (selected==='draft' && receipt.stage==='observed_draft' && exactPr(receipt.pr_url,prepared.repo)) {
         const pr=pullNumber(receipt.pr_url);
         record.addPushed(prepared.repo,pr,prepared.head);
@@ -183,7 +186,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         if (!row) record.begin({key,object:id,action:'publish',input:art.sha256});
         record.settle(key,'done',JSON.stringify({url:null,pr:null,repo:prepared.repo,branch:prepared.branch,head:prepared.head,base:prepared.base}));
         act(id,'publish',key,'recovered exact published branch receipt','published');
-      } else return owner(selected==='draft'?'original_draft_not_confirmed':'publication_receipt_mismatch',true);
+      } else if (receipt.terminal==='published') return owner(selected==='draft'?'original_draft_not_confirmed':'publication_receipt_mismatch',true);
       return;
     }
     if (receipt.terminal || receipt.stage==='dispatch_uncertain' && Number.isFinite(receipt.reconcile_deadline_ms) &&
@@ -240,7 +243,15 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       settleRetry(key, 'error', { message: first(error.message) });
       throw error;
     }
-    if (record.get(preparedKey)) return recoverPrepared(id);
+    const frozen=record.get(preparedKey);
+    if (frozen) {
+      const prepared=parse(frozen.detail);
+      const verified=result?.verified_head_sha===prepared.head && result?.branch===prepared.branch &&
+        ((result.pr_url&&exactPr(result.pr_url,entry.name))||(result.published&&!result.pr_url));
+      if (!verified) return recoverPrepared(id);
+      // Exact branch/draft already existed with no ledger operation: materialize verified it, so settle from that result
+      // instead of waiting forever for a receipt that will never be reserved.
+    }
     if (result?.pr_url) {
       const pr = pullNumber(result.pr_url);
       if (pr && result.verified_head_sha) record.addPushed(entry.name, pr, result.verified_head_sha);
