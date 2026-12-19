@@ -70,3 +70,33 @@ test('prepared shell commands track mounted npm even without a direct npm comman
     cacheDir: path.join(dir, 'inert-cache'), read: () => Buffer.from('fixture')
   }), { code: 'setup_toolchain_unverified' });
 });
+
+test('cleanly absent optional npm has its own identity; required or broken npm is refused', t => {
+  const { dir,nodePath,npm }=fixture(t);
+  const setup=normalizeSetup({argv:['python3','-m','venv','prepared'],inputs:['requirements.txt']});
+  const options={nodePath,preparedSetup:true};
+  const resolve=commands=>resolveToolchain(commands,options);
+  const cache=(spec,toolchain)=>resolvePreparedEnv(dir,spec,toolchain,{
+    cacheDir:path.join(dir,'inert-cache'),read:()=>Buffer.from('fixture')
+  });
+  const npmRow=toolchain=>toolchain.identity.find(row=>row.name==='npm');
+  const parked=npm+'-parked';
+  fs.renameSync(npm,parked);
+  const absent=resolve(['python3']);
+  assert.deepEqual(absent.unverified,[]);
+  assert.equal(npmRow(absent)?.guest_npm,'absent');
+  assert.equal(cache(setup,absent),null);
+  for(const name of ['npm','npx','/budget/bin/npm','/budget/bin/npx']){
+    const required=normalizeSetup({argv:[name,'--version'],inputs:['requirements.txt']});
+    assert.throws(()=>cache(required,resolve([name])),{code:'setup_toolchain_unverified'});
+  }
+  fs.symlinkSync('missing-tree',npm);
+  assert.throws(()=>cache(setup,resolve(['python3'])),{code:'setup_toolchain_unverified'});
+  fs.unlinkSync(npm);
+  fs.renameSync(parked,npm);
+  const installed=resolve(['python3']);
+  assert.equal(npmRow(installed)?.guest_node,npmRow(absent)?.guest_node);
+  assert.notEqual(npmRow(installed)?.guest_npm,'absent');
+  fs.unlinkSync(path.join(npm,'bin','npx-cli.js'));
+  assert.throws(()=>cache(setup,resolve(['python3'])),{code:'setup_toolchain_unverified'});
+});
