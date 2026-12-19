@@ -165,7 +165,7 @@ await row('assignment delivery tuple backfills legacy rows, survives reopen, and
     }
     store.settlement.drain(); // anchor the clock so the reopened store keeps admitting
     store.db.exec('PRAGMA user_version=72');
-    store.db.close();
+    store.settlement.drain();store.db.close();
     store=new Store(file);
     assert.deepEqual(deliveryTuple(store,'req_old_none'),wantTuple('none',null));
     assert.deepEqual(deliveryTuple(store,'req_old_t3'),wantTuple('t3','legacy:thread'));
@@ -191,7 +191,7 @@ await row('assignment delivery tuple backfills legacy rows, survives reopen, and
     assert.deepEqual(deliveryTuple(store,'req_bare_ok'),wantTuple('t3','fixture:bare'));
     // A rewound marker must never retry ALTER on existing columns.
     store.db.exec('PRAGMA user_version=72');
-    store.db.close();
+    store.settlement.drain();store.db.close();
     store=new Store(file);
     assert.deepEqual(deliveryTuple(store,'req_old_t3'),wantTuple('t3','legacy:thread'));
     assert.deepEqual(deliveryTuple(store,'req_tuple_peer'),wantTuple('peer','abc','2'));
@@ -220,7 +220,7 @@ await row('legacy delivery tuple migration does not change retry identity or rou
       legacy.run('req_legacy_'+id,'{}','fixture','','','queued',new Date().toISOString(),mode);
     for(const field of ['delivery_adapter','delivery_address','delivery_adapter_version'])
       store.db.exec('ALTER TABLE assignments DROP COLUMN '+field);
-    store.db.exec('PRAGMA user_version=72');store.db.close();
+    store.db.exec('PRAGMA user_version=72');store.settlement.drain();store.db.close();
 
     store=new Store(file);
     assert.equal(store.submit(retryPayload,parsed,'fixture-env','fixture-owner').duplicate,true);
@@ -241,7 +241,7 @@ await row('legacy delivery tuple migration does not change retry identity or rou
       await assert.rejects(routes.for(saved),{code:'INVALID_DELIVERY_MODE'});
     }
     const before=sample.map(([id])=>deliveryTuple(store,'req_legacy_'+id));
-    store.db.close();store=new Store(file);
+    store.settlement.drain();store.db.close();store=new Store(file);
     assert.deepEqual(sample.map(([id])=>deliveryTuple(store,'req_legacy_'+id)),before);
   } finally {
     if(store?.db.isOpen)store.db.close();

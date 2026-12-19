@@ -30,7 +30,7 @@ const enroll=(id,{start={bootId:BOOT,cgroup:CGROUP},stop='survivor'}={})=>{
 const files=()=>fs.readdirSync(receiptDir).filter(n=>n.endsWith('.json')).sort();
 const bytesOf=kind=>fs.readFileSync(path.join(receiptDir,files().find(n=>n.endsWith('.'+kind+'.json'))));
 // Reopen the store: the previous process is gone, only durable receipts remain.
-const restart=(deps)=>{store.db.close();store=new Store(db,{now:()=>now,limits:{leaseMs:1000}});return new Workspace(store,true,{stopReverify:deps});};
+const restart=(deps)=>{store.settlement.drain();store.db.close();store=new Store(db,{now:()=>now,limits:{leaseMs:1000}});return new Workspace(store,true,{stopReverify:deps});};
 const claimsAgain=id=>{now+=1;return store.claim(id,'second','subject',10).epoch;};
 const refused=id=>assert.throws(()=>store.claim(id,'second','subject',10),/claim_effects_unverified/,id);
 try {

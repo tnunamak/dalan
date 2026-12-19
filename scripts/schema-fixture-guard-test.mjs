@@ -78,7 +78,7 @@ try {
   const beforeFixture = store.db.prepare('SELECT claim_id,lease_ms,lease_deadline_at FROM claims WHERE request_id=?').get(assignment.request_id);
   dropEmptyPost54FixtureState(store.db);
   store.db.exec('PRAGMA user_version=55');
-  store.db.close();
+  store.settlement.drain();store.db.close();
   store = new Store(file);
   assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,90);
   assert.deepEqual({...store.db.prepare('SELECT claim_id,lease_ms,lease_deadline_at FROM claims WHERE request_id=?').get(assignment.request_id)}, {...beforeFixture, lease_deadline_at: new Date(Date.parse(store.db.prepare('SELECT last_claim_activity_at FROM claims WHERE request_id=?').get(assignment.request_id).last_claim_activity_at) + beforeFixture.lease_ms).toISOString()});

@@ -487,7 +487,7 @@ test('a lost send acknowledgement remains uncertain across an outbox restart', a
   await assert.rejects(handler().run(key));
   assert.equal(posts, 1);
   store.db.exec('DROP TRIGGER interrupted_ack');
-  store.db.close();
+  store.settlement.drain();store.db.close();
   store = new Store(dbPath);
   try {
     await handler().flushDue();

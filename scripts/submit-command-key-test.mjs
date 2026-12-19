@@ -44,7 +44,7 @@ if(process.argv[2]==='--race-child') {
     // Original decision survives later job transitions and a process-independent reopen.
     const claim=s.claim(p.request_id,'holder');
     s.finish(p.request_id,claim.claim_id,'completed','done','result');
-    s.db.close(); s=new Store(file);
+    s.settlement.drain();s.db.close(); s=new Store(file);
     assert.equal(s.get(p.request_id).status,'finished');
     assert.deepEqual(submit(s,p,'private-fixture-key'),{...first,duplicate:true});
     const command=s.db.prepare('SELECT * FROM owner_submit_commands WHERE request_id=?').get(p.request_id);
@@ -129,7 +129,7 @@ if(process.argv[2]==='--race-child') {
       const result=s.finish(first.request_id,grabbed.claim_id,'completed','original summary','the original contents','fixture subject');
       const child=continuing(later,'later',{owner:childOwner,credential:rootOwner});
       assert.equal(child.subagent_id,handle);
-      s.db.close();
+      s.settlement.drain();s.db.close();
       s=new Store(file);
       const history=s.subagentHistory(handle,rootOwner);
       assert.deepEqual(history.work.map(({request_id})=>request_id),[first.request_id,later.request_id]);

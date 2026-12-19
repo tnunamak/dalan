@@ -34,7 +34,7 @@ try {
   const corrupt=enroll('req_corrupt');writeHostStart(corrupt);
   const startFile=fs.readdirSync(receiptDir).find(name=>{const value=JSON.parse(fs.readFileSync(path.join(receiptDir,name)));return value.checkRunId===corrupt.checkRunId;});
   fs.writeFileSync(path.join(receiptDir,startFile),'{broken');
-  store.db.close();
+  store.settlement.drain();store.db.close();
   store=new Store(db,{now:()=>now,limits:{leaseMs:1000}});
   const recovered=new Workspace(store); // genuine connection restart, no old promise Map
   now+=1000;

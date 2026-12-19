@@ -901,7 +901,7 @@ registerCase(34, async () => fixture(async f => {
     try {
       store.submit(...waitingArgs('old_row', false));
       store.db.exec('ALTER TABLE assignments DROP COLUMN caller_waiting; PRAGMA user_version=73;');
-      store.db.close(); store = new Store(file);
+      store.settlement.drain();store.db.close(); store = new Store(file);
       assert.equal(store.db.prepare('SELECT caller_waiting FROM assignments').get().caller_waiting, null);
       assert.equal(store.status().by_worker.dot.queued_waiting, 0);
       assert.equal(store.submit(...waitingArgs('migrated_waiting')).duplicate, false);

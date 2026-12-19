@@ -94,7 +94,7 @@ try {
     const freshId=`req_${randomUUID()}`;
     const freshAssignment={...assignment,request_id:freshId,inputs:[{github_repo:'example-owner/fixture',base_sha:git('rev-parse','HEAD')}]};
     const freshStore=new Store(dbPath);
-    try{freshStore.submit(freshAssignment,'thread','environment','prepared-http-owner',false,null,'normal',null,freshAssignment,null,null,'host');}finally{freshStore.db.close();}
+    try{freshStore.submit(freshAssignment,'thread','environment','prepared-http-owner',false,null,'normal',null,freshAssignment,null,null,'host');}finally{freshStore.settlement.drain();freshStore.db.close();}
     const freshClaim=await call('claim',{request_id:freshId,claimant:'dot'});
     assert(freshClaim.claim_id,JSON.stringify(freshClaim));
     // The lockfile is the pinned base's and nothing is prepared yet: the bridge prepares it on demand instead of failing
@@ -118,7 +118,7 @@ try {
     const wsId=`req_${randomUUID()}`;
     const wsAssignment={...assignment,request_id:wsId,inputs:[{github_repo:'example-owner/fixture',base_sha:git('rev-parse','HEAD')}]};
     const wsStore=new Store(dbPath);
-    try{wsStore.submit(wsAssignment,'thread','environment','unsupported-http-owner',false,null,'normal',null,wsAssignment,null,null,'host');}finally{wsStore.db.close();}
+    try{wsStore.submit(wsAssignment,'thread','environment','unsupported-http-owner',false,null,'normal',null,wsAssignment,null,null,'host');}finally{wsStore.settlement.drain();wsStore.db.close();}
     const wsClaim=await call('claim',{request_id:wsId,claimant:'dot'});
     assert(wsClaim.claim_id,JSON.stringify(wsClaim));
     assert.deepEqual(wsClaim.available_checks,[],'a workspace lockfile offers no runnable check');

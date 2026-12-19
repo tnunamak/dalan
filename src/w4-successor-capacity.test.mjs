@@ -19,7 +19,7 @@ function fixture(t,capacity=3) {
     report:store.db.prepare('SELECT * FROM reports WHERE request_id=?').get(prior),
     envelope:store.db.prepare("SELECT * FROM settlement_envelopes WHERE request_id=? AND kind='job'").get(prior)});
   return {get store(){return store;},submit,predecessor,
-    reopen(){store.db.close();store=new Store(file,{settlement:{capacity}});}};
+    reopen(){store.settlement.drain();store.db.close();store=new Store(file,{settlement:{capacity}});}};
 }
 function refusal(fn) {
   let error;

@@ -35,7 +35,7 @@ if(process.argv[2]==='--decide-child') {
   const root=fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP??os.tmpdir(),'rv-'));
   const file=path.join(root,'bridge.db');
   let s=new Store(file);
-  const restart=()=>{ s.db.close(); s=new Store(file); };
+  const restart=()=>{ s.settlement.drain();s.db.close(); s=new Store(file); };
   // Compare durable rows in a stable order, including tables keyed without rowid.
   const rowsOf=id=>JSON.stringify(s.db.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name").all().flatMap(({name,sql})=>{
     const columns=s.db.prepare('SELECT name,pk FROM pragma_table_info(?)').all(name);

@@ -164,14 +164,14 @@ for (const version of [42, 43]) {
   assert.throws(() => s.db.exec("UPDATE decisions SET note='changed'"), /append-only/);
   assert.throws(() => s.db.exec('DELETE FROM decisions'), /append-only/);
   const before = projectionRows(s.db);
-  s.db.close();
+  s.settlement.drain();s.db.close();
   s = new Store(file, {now: () => migrationNow});
   assert.deepEqual(projectionRows(s.db), before, 'reopen does not duplicate');
   assert.ok(retainLifecycle(s).rolled_up > 0, 'real guarded retention removes old synthetic source rows');
   assert.equal(s.db.prepare('SELECT count(*) n FROM lifecycle_events').get().n, 0);
   assert.deepEqual(projectionRows(s.db), before, 'decisions survive source retention');
   assert.equal(s.latestDecision('history').at, laterIdAt);
-  s.db.close();
+  s.settlement.drain();s.db.close();
   s = new Store(file, {now: () => migrationNow});
   assert.deepEqual(projectionRows(s.db), before);
   s.db.close();
@@ -185,7 +185,7 @@ assert.deepEqual(projectionRows(migrated.db), [
 assert.equal(migrated.latestDecision('explicit').decision, 'useful_negative');
 const once = projectionRows(migrated.db);
 dropEmptyPost54FixtureState(migrated.db);
-migrated.db.exec('PRAGMA user_version=43'); migrated.db.close();
+migrated.db.exec('PRAGMA user_version=43'); migrated.settlement.drain();migrated.db.close();
 migrated = new Store(explicitFile, {now: () => migrationNow});
 assert.deepEqual(projectionRows(migrated.db), once, 'replaying migration does not append duplicate projections');
 migrated.db.close();

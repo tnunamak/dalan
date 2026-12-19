@@ -380,7 +380,7 @@ try {
     const c=s.claim('m1','dot','local-principal',6);
     s.subscribe('sub_m','http://127.0.0.1/hook',key,new Date(now+480*HOUR).toISOString());
     preWorkerFixture(s);
-    s.db.exec('ALTER TABLE notifications DROP COLUMN covers; PRAGMA user_version=22;');s.db.close();
+    s.db.exec('ALTER TABLE notifications DROP COLUMN covers; PRAGMA user_version=22;');s.settlement.drain();s.db.close();
     s=new Store(file,{now:()=>now,limits});
     assert(s.db.prepare('PRAGMA user_version').get().user_version===90,'migration version');
     assert(s.db.prepare("SELECT count(*) n FROM notifications WHERE covers IS NOT NULL").get().n===0,'old rows got covers');
@@ -399,7 +399,7 @@ try {
     const c=s.claim('n1','dot','local-principal',6);s.note('n1','a note');s.tell('a message');s.cancel('n2');
     preWorkerFixture(s);
     s.db.exec(`DROP INDEX notifications_request_state;DROP INDEX notifications_wake_gate;DROP INDEX notifications_wake_time;DROP INDEX notifications_wake_latest;
-      ALTER TABLE notifications DROP COLUMN wake_kind;PRAGMA user_version=23;`);s.db.close();
+      ALTER TABLE notifications DROP COLUMN wake_kind;PRAGMA user_version=23;`);s.settlement.drain();s.db.close();
     s=new Store(file,{now:()=>now,limits});
     assert(s.db.prepare('PRAGMA user_version').get().user_version===90,'migration 24 version');
     const kinds=s.db.prepare("SELECT kind,request_id,wake_kind FROM notifications ORDER BY rowid").all().map(r=>`${r.kind}:${r.request_id}:${r.wake_kind}`).join(',');

@@ -232,7 +232,7 @@ test('the held-follow-up table is added to an older database on open', () => {
     const file = path.join(home, 'bridge.db');
     let store = new Store(file);
     store.db.exec('DROP TABLE held_followups; PRAGMA user_version=82;');
-    store.db.close();
+    store.settlement.drain();store.db.close();
     store = new Store(file);
     assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,90);
     assert.equal(store.db.prepare('SELECT count(*) AS n FROM held_followups').get().n, 0);

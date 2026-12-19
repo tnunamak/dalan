@@ -46,7 +46,7 @@ test('256 KiB exact selection and inert filename references preserve authorized 
     const db=join(root,'bridge.sqlite');
     const first=new Store(db);
     first.submit(validated,{mode:'none'},null,'synthetic owner',false);
-    first.db.close();
+    first.settlement.drain();first.db.close();
     const restarted=new Store(db);
     try{
       const grant=restarted.claim(validated.request_id,'worker-fixture','fixture subject',2);

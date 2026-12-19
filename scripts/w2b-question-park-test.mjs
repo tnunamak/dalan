@@ -328,7 +328,7 @@ test('reopened successor refuses changed answer bytes without spending or exposi
     ask(store,id,first,'q1'); store.releaseWorkerClaim(id,first.claim_id,first.epoch);
     answer(store,id,'q1','exact fixture answer');
     const expected=park(store,id).answer_digest;
-    store.db.close(); store=new Store(file);
+    store.settlement.drain();store.db.close(); store=new Store(file);
     store.db.prepare('UPDATE question_parks SET answer_digest=? WHERE request_id=? AND question_id=?').run('changed fixture bytes',id,'q1');
     assert.equal(code(refusal(()=>claim(store,id,'run-b'))),'parked_answer_unverified');
     assert.equal(store.db.prepare('SELECT MAX(epoch) epoch FROM claims WHERE request_id=?').get(id).epoch,first.epoch);

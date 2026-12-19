@@ -115,7 +115,7 @@ try {
   const submit=(execution,extra={})=>{
     const id=`req_${randomUUID()}`,assignment={schema_version:1,request_id:id,brief:'fixture',inputs:[{github_repo:'example-owner/fixture',base_sha:base}],expected_output:'report',execution_scope:'implementation',...extra};
     const store=new Store(dbPath);
-    try{store.submit(assignment,'thread','environment','auto-check-owner',false,null,'normal',null,assignment,null,null,execution);}finally{store.db.close();}
+    try{store.submit(assignment,'thread','environment','auto-check-owner',false,null,'normal',null,assignment,null,null,execution);}finally{store.settlement.drain();store.db.close();}
     return id;
   };
   const rows=(sql,...args)=>{const db=new Store(dbPath);try{return db.db.prepare(sql).all(...args);}finally{db.db.close();}};

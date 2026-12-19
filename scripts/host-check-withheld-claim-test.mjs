@@ -92,7 +92,7 @@ try {
   const dbPath = path.join(home, '.local/share/dot-bridge/bridge.db');
   const submit = payload => {
     const store = new Store(dbPath);
-    try { store.submit(payload, 'thread', 'environment', 'http-owner', false, null, 'normal', null, payload, null, null, 'host'); } finally { store.db.close(); }
+    try { store.submit(payload, 'thread', 'environment', 'http-owner', false, null, 'normal', null, payload, null, null, 'host'); } finally { store.settlement.drain();store.db.close(); }
   };
   const open = (base, mutate = a => a) => {
     const request_id = `req_${randomUUID()}`;

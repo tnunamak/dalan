@@ -419,7 +419,7 @@ try {
       s.claim('claimed','fixture-worker');
       submit(s,'normal');
       s.db.exec('ALTER TABLE assignments DROP COLUMN reserve_hold; PRAGMA user_version=75');
-      s.db.close();
+      s.settlement.drain();s.db.close();
       s=new Store(file);
       assert.deepEqual(s.db.prepare('SELECT reserve_hold FROM assignments ORDER BY request_id').all().map(row=>row.reserve_hold),
         [0,0,1],'only queued waiting callers receive a migrated hold');

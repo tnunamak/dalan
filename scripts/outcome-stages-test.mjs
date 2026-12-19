@@ -118,7 +118,7 @@ test('strict result stages keep the finish-bound sealed patch after later artifa
   assert.throws(()=>s.integrated(id,null,{...use,resultDigest:later}),/outcome_receipt_mismatch/);
   s.integrated(id,null,use);
   s.db.prepare('DELETE FROM artifacts WHERE id=?').run('art_bound_fixture_1218');
-  s.db.close();
+  s.settlement.drain();s.db.close();
   s=new Store(file);
   assert.equal(read().result_digest,original);
   assert.equal(read().owner_fetched.value,true);

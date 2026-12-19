@@ -30,7 +30,7 @@ function fixture(t) {
   const path=join(dir,'isolated.sqlite');
   let store=new Store(path);
   t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
-  return {get store(){return store;}, reopen(){store.db.close();store=new Store(path);return store;}};
+  return {get store(){return store;}, reopen(){store.settlement.drain();store.db.close();store=new Store(path);return store;}};
 }
 function start(store,id) {
   const payload={schema_version:1,request_id:id,brief:'Record local structured receipt fixtures',

@@ -104,16 +104,16 @@ try {
       await checkTestAlerts(store,event=>logical.push(event));await checkTestAlerts(store,event=>logical.push(event));
       assert.equal(store.db.prepare('SELECT published_at FROM uncertain_delivery_alerts').get().published_at,null,'missing external publisher must not count as external acceptance');
       assert.equal(logical.filter(event=>event.message?.startsWith('uncertain_delivery:')).length,1,'one local logical alert episode while publisher is absent');
-      store.db.close();store=new Store(h.dbPath);
+      store.settlement.drain();store.db.close();store=new Store(h.dbPath);
       await writeFile(config,`NTFY_URL=http://127.0.0.1:${publisher.address().port}/alerts\n`,{mode:0o600});
       await assert.rejects(checkTestAlerts(store,()=>{}),/ntfy HTTP 503/,'the configured publisher never received this alert');
       const pending=store.db.prepare('SELECT * FROM uncertain_delivery_alerts').get();
       assert.equal(pending.published_at,null,'failed publisher was recorded as successful');
-      store.db.close();store=new Store(h.dbPath);
+      store.settlement.drain();store.db.close();store=new Store(h.dbPath);
       store.db.exec("CREATE TRIGGER fail_alert_mark BEFORE UPDATE OF published_at ON uncertain_delivery_alerts BEGIN SELECT RAISE(ABORT,'injected publication record failure'); END");
       await assert.rejects(checkTestAlerts(store,()=>{}),/injected publication record failure/);
       assert.equal(accepted.length,1,'publisher accepted before the local success-record failure');
-      store.db.close();store=new Store(h.dbPath);store.db.exec('DROP TRIGGER fail_alert_mark');
+      store.settlement.drain();store.db.close();store=new Store(h.dbPath);store.db.exec('DROP TRIGGER fail_alert_mark');
       await Promise.all([checkTestAlerts(store,()=>{}),checkTestAlerts(store,()=>{})]);
       assert.equal(accepted.length,2,'at-least-once retry after lost local success record');
       assert.equal(attempts.length,3,'one refused transport and two accepted attempts for one episode');
@@ -121,7 +121,7 @@ try {
       assert.ok(accepted.every(text=>text.includes(`notification ${pending.notification_id}`)),'every transport identifies the same notice');
       assert.equal(store.db.prepare('SELECT count(*) n FROM uncertain_delivery_alerts').get().n,1,'physical retries remain one durable logical episode');
       assert.ok(store.db.prepare('SELECT published_at FROM uncertain_delivery_alerts').get().published_at);
-      store.db.close();store=new Store(h.dbPath);
+      store.settlement.drain();store.db.close();store=new Store(h.dbPath);
       await checkTestAlerts(store,()=>{});
       assert.equal(accepted.length,2,'retries stop after success is recorded, including restart');
     } finally {

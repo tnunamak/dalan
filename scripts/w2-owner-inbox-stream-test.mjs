@@ -68,7 +68,7 @@ try {
   assert.equal(consumed(),before+1,'only the explicit markInboxRead consumed; read and acknowledge wrote no consumption');
 
   // The position is stored on the bridge: a new process on the same database continues from it.
-  store=new Store(file);
+  store.settlement.drain();store=new Store(file);
   assert.equal(store.readOwnerInboxPage().position,fresh.through);
   store.cancel('req_oi_queued','test'); // it has stood ahead of later claims in the service order
   finish('req_oi_h');

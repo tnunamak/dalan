@@ -120,7 +120,7 @@ try {
   fs.writeFileSync(policyPath,JSON.stringify(fixturePolicy));
   // Seed legacy larger text before startup; this checks policy upgrade retry/read.
   const legacy=assignment({brief:'é'.repeat(9000)});
-  const store=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));store.submit(legacy,{mode:'none'},null,'policy-test-owner');store.db.close();
+  const store=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));store.submit(legacy,{mode:'none'},null,'policy-test-owner');store.settlement.drain();store.db.close();
   fs.writeFileSync(path.join(home,'.config/dot-bridge/operator.key'),operatorFixture+'\n',{mode:0o600});
   service=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env,stdio:['ignore','pipe','pipe']});let ready=false,stderr='';service.stdout.on('data',b=>{if(String(b).includes('MCP listening'))ready=true;});service.stderr.on('data',b=>stderr+=b);
   for(let i=0;i<200&&!ready;i++) await sleep(25);assert(ready,stderr);

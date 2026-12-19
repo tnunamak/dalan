@@ -450,7 +450,7 @@ try {
     const c=s.claim('m1','dot','local-principal',6);
     preWorkerFixture(s);
     // The rewound fixture carries the break table under its original name.
-    s.db.exec('DROP TABLE break_notices; DROP TABLE dot_breaks; DROP TABLE worker_calls; PRAGMA user_version=24;');s.db.close();
+    s.db.exec('DROP TABLE break_notices; DROP TABLE dot_breaks; DROP TABLE worker_calls; PRAGMA user_version=24;');s.settlement.drain();s.db.close();
     s=new Store(file,{now:()=>now,limits});
     assert(s.db.prepare('PRAGMA user_version').get().user_version===90,'migration 25+26+27 version');
     assert(s.claims().length===1&&s.claims()[0].claim_id===c.claim_id&&s.claims()[0].epoch===1,'claim lost in migration 25');
@@ -470,7 +470,7 @@ try {
     preWorkerFixture(s);
     s.db.exec(`DROP TABLE worker_calls; CREATE TABLE worker_calls (subject TEXT NOT NULL, minute INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(subject,minute));
       CREATE INDEX worker_calls_minute ON worker_calls(minute); PRAGMA user_version=25;`);
-    s.db.prepare('INSERT INTO worker_calls VALUES(?,?,?)').run('dot',Math.floor((T-30*MIN)/60000),7);s.db.close();
+    s.db.prepare('INSERT INTO worker_calls VALUES(?,?,?)').run('dot',Math.floor((T-30*MIN)/60000),7);s.settlement.drain();s.db.close();
     s=new Store(file,{now:()=>now,limits});
     assert(s.db.prepare('PRAGMA user_version').get().user_version===90,'migration 26 version');
     const rows=s.db.prepare('SELECT subject,tool,count,bytes FROM worker_calls').all().map(r=>({...r}));

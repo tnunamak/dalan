@@ -19,7 +19,7 @@ test('old retained history is backfilled as history only; a filtered empty page 
   store.db.exec(`DROP TRIGGER continuing_events_follow_lifecycle; DROP TRIGGER continuing_events_prune_lifecycle;
     DROP TABLE continuing_events; DROP TABLE continuing_question_declines;
     DELETE FROM bridge_state WHERE key='continuing-events-backfill-v1';`);
-  store.db.close();
+  store.settlement.drain();store.db.close();
   store=new Store(file);
   try{
     assert.throws(()=>store.continuingEvents(job,'different owner'),/invalid owner capability/);

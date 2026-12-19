@@ -100,7 +100,7 @@ function acquisitionRegressions() {
       const first=new Store(db,{workers,now:()=>now,limits});
       submit(first,'req_unkeyed');
       const grant=first.claim('req_unkeyed','stable-worker','sub',6,null,'lark');
-      first.db.close();
+      first.settlement.drain();first.db.close();
       const restarted=new Store(db,{workers,now:()=>now,limits});
       try {
         const attempt=(claimant,subject,worker,id)=>restarted.claim('req_unkeyed',claimant,subject,6,null,worker,id);
@@ -140,7 +140,7 @@ function acquisitionRegressions() {
     const legacyClaim=migrating.claim('req_legacy','stable-worker','sub',6,null,'lark');
     dropEmptyPost54FixtureState(migrating.db);
     migrating.db.exec('DROP INDEX IF EXISTS claims_acquisition; ALTER TABLE claims DROP COLUMN acquisition_id; PRAGMA user_version=42;');
-    migrating.db.close();
+    migrating.settlement.drain();migrating.db.close();
     const migrated=new Store(migratingFile,{workers,now:()=>now});
     try {
       assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version,90);
@@ -166,6 +166,7 @@ async function mcpAcquisitions() {
   const freshId='req_00000000-0000-4000-8000-000000000002';
   store.submit(payload(freshId),{mode:'none'},'','owner');
   store.submit(payload('req_00000000-0000-4000-8000-000000000001'),{mode:'none'},'','owner');
+  store.settlement.drain();
   const child=spawn(process.execPath,['src/server.mjs'],{env:{...process.env,HOME:serverHome,NODE_ENV:'test',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',DOT_BRIDGE_RESUME_IDLE_MS:String(IDLE)},stdio:['ignore','pipe','pipe']});
   const exited=new Promise(resolve=>child.once('exit',resolve));
   let output='',port=null; child.stdout.on('data',chunk=>{ output+=String(chunk); port=portFromListeningBanner(output); });

@@ -14,7 +14,7 @@ function fixture(home) {
  const config=path.join(home,'.config/dot-bridge'),data=path.join(home,'.local/share/dot-bridge');fs.mkdirSync(config,{recursive:true,mode:0o700});fs.mkdirSync(data,{recursive:true});
  fs.writeFileSync(path.join(config,'env'),'BRIDGE_PATH_SECRET='+'1'.repeat(64)+'\n',{mode:0o600});fs.writeFileSync(path.join(config,'operator.key'),'2'.repeat(64)+'\n',{mode:0o600});
  fs.writeFileSync(path.join(config,'workers.json'),JSON.stringify({workers:{dot:{repos:[],connections:[{issuer:'https://fixture.invalid',subject:'fixture',client_id:'fixture'}]}}}),{mode:0o600});
- const store=new Store(path.join(data,'bridge.db'),{markProfileModeSeen:true});store.submit({schema_version:1,request_id:'req_mixed_roots',brief:'retained mixed-root job',inputs:[],scope_paths:[],expected_output:'text',execution_scope:'read-only'},{mode:'none'},null,'owner');store.db.close();
+ const store=new Store(path.join(data,'bridge.db'),{markProfileModeSeen:true});store.submit({schema_version:1,request_id:'req_mixed_roots',brief:'retained mixed-root job',inputs:[],scope_paths:[],expected_output:'text',execution_scope:'read-only'},{mode:'none'},null,'owner');store.settlement.drain();store.db.close();
  const ledger=new AckLedger(path.join(data,'delivery-acks.db'));ledger.record(ledger.key('event','body','binding'));ledger.close();
  return {config,data};
 }

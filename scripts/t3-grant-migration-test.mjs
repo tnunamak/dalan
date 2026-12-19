@@ -26,7 +26,7 @@ try {
   assert(store.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='parent_generation'").get());
   assert(store.db.prepare("SELECT 1 FROM pragma_table_info('job_questions') WHERE name='purpose'").get());
   const before=snapshot(store.db);
-  store.db.close();
+  store.settlement.drain();store.db.close();
   store=new Store(file);
   const after=snapshot(store.db);
   assert.equal(after.version,90,'schema 68 must advance through the current migrations to 90');
@@ -37,7 +37,7 @@ try {
   assert.deepEqual(withoutGrants(after.tables),withoutGrants(before.tables),'migration changed unrelated data');
   assert.deepEqual(after.schema.filter(s=>s.name!=='tool_grants'),before.schema.filter(s=>s.name!=='tool_grants'),'migration changed unrelated schema');
   assert.equal(store.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
-  store.db.close();
+  store.settlement.drain();store.db.close();
   store=new Store(file);
   assert.deepEqual(snapshot(store.db),after,'reopening schema 89 must change nothing');
   console.log(`MIGRATION: 68 -> ${after.version}; scope added; ${after.tables.tool_grants.length} existing grant preserved; reopen 90 unchanged`);
