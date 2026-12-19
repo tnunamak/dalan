@@ -982,7 +982,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
       select(home, candidate);
       // The selection and rollback plan are durable. Repoint before the one candidate restart; a rollback restores them
       // without touching unrelated harness settings. Do not move the final update commit before health verification.
-      switchRequesterPlugins(home, tx.requester_plugins);
+      const requesterRefreshWarnings = switchRequesterPlugins(home, tx.requester_plugins).map(({h,name,reason}) =>
+        `requester integration refresh skipped${h ? ': ' + h + '/' + name : ''} (${reason})`);
       if (unitFile) rewriteUnit(unitFile, current, home);
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       phase = 'health_check';
@@ -1004,7 +1005,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         catch { error.preserveCandidate = true; throw error; }
         if (journal.phase === 'committed' && sameHome(journal.home, home)) {
           tx.phase = 'committed';
-          const cleanupWarnings = ['committed journal is visible but its durability check failed and recovery data was preserved'];
+          const cleanupWarnings = ['committed journal is visible but its durability check failed and recovery data was preserved', ...requesterRefreshWarnings];
           clearFailedReleaseMarker(home, cleanupWarnings);
           result = { outcome: 'commit_uncertain', phase, previous_version: oldVersion, version: r.version, cleanup_warning: cleanupWarnings.join('; ') };
           return result;
@@ -1015,7 +1016,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       tx.phase = 'committed';
       const { migrated: _migrated, ...publicRehearsal } = rehearsal ?? {};
       result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: publicRehearsal } : {}), ...(configMigrations.length ? { config_migrations: configMigrations } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}), ...(wakeShim && !['match','not_installed','no_release_shim'].includes(wakeShim.status) ? { wake_shim_preflight: wakeShim } : {}) };
-      const cleanupWarnings = [];
+      const cleanupWarnings = [...requesterRefreshWarnings];
       clearFailedReleaseMarker(home, cleanupWarnings);
       try {
         if(fs.existsSync(backupDb)||backupMigration!==null) {
