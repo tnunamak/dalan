@@ -30,6 +30,29 @@ test('transport sessions distinguish verified issuer and available connection ge
   } finally {db.close();}
 });
 
+test('upgraded legacy transport sessions never acquire newly supplied identity', async () => {
+  const {migrateTransportSessions,issueTransportSession,observeTransportSession}=await import('./transport-sessions.mjs');
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE claims(request_id TEXT, transport_session_id TEXT);
+      CREATE TABLE transport_sessions(session_id TEXT PRIMARY KEY, worker TEXT NOT NULL, subject TEXT NOT NULL,
+        connection_id TEXT, issued_at TEXT NOT NULL, ended_at TEXT);
+      INSERT INTO transport_sessions VALUES('old-session','fixture','subject',NULL,'2026-01-01T00:00:00.000Z',NULL);
+      INSERT INTO claims VALUES('existing-assignment','old-session');`);
+    migrateTransportSessions(db);
+    migrateTransportSessions(db);
+    const legacy={worker:'fixture',subject:'subject'};
+    const current={...legacy,connection_id:'generation',issuer:'provider'};
+    assert.equal(observeTransportSession(db,'old-session',legacy)?.session_id,'old-session');
+    assert.equal(observeTransportSession(db,'old-session',{...legacy,issuer:'provider'}),null);
+    assert.equal(observeTransportSession(db,'old-session',{...legacy,connection_id:'generation'}),null);
+    assert.equal(observeTransportSession(db,'old-session',current),null);
+    const next=issueTransportSession(db,current,new Date('2026-01-01T00:00:00.001Z'));
+    assert.equal(observeTransportSession(db,next,current)?.session_id,next);
+    assert.equal(db.prepare('SELECT transport_session_id FROM claims WHERE request_id=?').get('existing-assignment').transport_session_id,'old-session');
+  } finally {db.close();}
+});
+
 function startWait(t,{seconds=1,signal}={}) {
   const child = new EventEmitter();
   child.stdin = new EventEmitter();

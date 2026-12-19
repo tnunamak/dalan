@@ -49,6 +49,8 @@ export function issueTransportSession(db,principal,now=new Date()) {
 
 // {session_id,ended_at} for an id this bridge issued to this principal; null for no header, an unknown id, or an id
 // issued to someone else. Callers serve null exactly like a request without the header.
+// Legacy rows are not retroactively attributed: when a principal supplies a field absent
+// from the old row, a fresh initialization is needed to restore transport attribution.
 export function observeTransportSession(db,header,principal) {
   if(typeof header!=='string'||!header) return null;
   const [worker,subject,connectionId,issuer]=binding(principal);
