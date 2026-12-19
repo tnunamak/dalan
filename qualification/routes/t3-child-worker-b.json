@@ -103,7 +103,7 @@
   "limits": [
     "Qualified by the 2026-12-18 live wave on 0.9.90 candidate facade on bridge 0.9.89 (commit 5576cb05) with Muse as the worker: submit, end turn, recover, clarification and restart recovery, each with a recorded red run. The ACP facade has no MCP tool catalog, so catalog_fingerprint pins the sha256 of bin/dot-acp-agent.mjs at that commit. Any edit to the facade changes the hash, so the qualification covers only the facade at that commit; a changed facade reads unqualified (src/caller-route-status.mjs) until a new live wave records it.",
     "A read whose brief only links a GitHub repository (github.com/owner/repo) is not pinned to that repository: the facade works on the requester's own checkout instead. Until reads are pinned from a link, a read of any other repository needs a first-line [dalan-read] owner/repo@FULL_SHA followed by the allowed paths.",
-    "The facade has one worker-specific branch: the second hosted worker's own decision-token prefix (src/acp-bridge.mjs:99-101#4df1731f4a2f, exercised by scripts/acp-review-test.mjs:1760#eed035200794). Every other capability inherits the probe bound to the first hosted worker; the live wave must show each one against the second hosted worker. Its build directive is refused (src/acp-bridge.mjs:436#b84abad3e6c8)."
+    "The facade has one worker-specific branch: the second hosted worker's own decision-token prefix (src/acp-bridge.mjs:99-101#4df1731f4a2f, exercised by scripts/acp-review-test.mjs:1768#eed035200794). Every other capability inherits the probe bound to the first hosted worker; the live wave must show each one against the second hosted worker. Its build directive is refused (src/acp-bridge.mjs:436#b84abad3e6c8)."
   ],
   "route": {
     "route_id": "t3-child-worker-b",
