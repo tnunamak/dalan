@@ -213,7 +213,7 @@ test('a policy-routed submit naming a session consumer with a client-sealed nati
   } finally { await bridge.stop(); }
 });
 
-test('a held --after job checked when held is not checked again when it is released', async () => {
+test('a held --after job checked when held is checked again when it is released, against the current return route', async () => {
   const bridge = await bridgeUp('http-held');
   try {
     bridge.setSteward(true);
@@ -227,9 +227,14 @@ test('a held --after job checked when held is not checked again when it is relea
     // A new held job is refused now (steward off), proving the check is live for new admissions.
     const refusedHeld = await bridge.call('/submit', 'POST', submitBody(job(), { consumer: 'steward', after: { prior_id: first.request_id, prior_token: 'owner-x' } }));
     assert.equal(refusedHeld.body.code, 'consumer_unreachable');
-    // The release replay carries follows for the held ID: it is not checked again.
+    // Row r091-b7-reachability-disposition: the release replay (follows for the held ID) is a new admission, so it is checked
+    // against the current return route; it is refused while the steward is off and released once the steward is back.
     const replay = await bridge.call('/submit', 'POST', submitBody(held, { consumer: 'steward', follows: { prior_id: first.request_id, prior_token: 'owner-x' } }));
-    assert.notEqual(replay.body?.code, 'consumer_unreachable', JSON.stringify(replay.body));
+    assert.equal(replay.body?.code, 'consumer_unreachable', JSON.stringify(replay.body));
+    bridge.setSteward(true);
+    const released = await bridge.call('/submit', 'POST', submitBody(held, { consumer: 'steward', follows: { prior_id: first.request_id, prior_token: 'owner-x' } }));
+    assert.notEqual(released.body?.code, 'consumer_unreachable', JSON.stringify(released.body));
+    bridge.setSteward(false);
     // The same replay for an ID that was never held is checked.
     const stranger = await bridge.call('/submit', 'POST', submitBody(job(), { consumer: 'steward', follows: { prior_id: first.request_id, prior_token: 'owner-x' } }));
     assert.equal(stranger.body.code, 'consumer_unreachable', JSON.stringify(stranger.body));
