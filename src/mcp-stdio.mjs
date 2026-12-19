@@ -36,7 +36,7 @@ import { callerWakeDecision, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BI
 import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-recovery.mjs';
 import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
-import { assertPortableRequesterMetadata, assertRequesterContextSelector, captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
+import { assertPortableRequesterMetadata, assertRequesterContextSelector, captureRequesterLocalContext, requesterAdvertisedContextLimit, requesterLocalContextSelection, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
 import { consumerCandidates, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
@@ -903,6 +903,12 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
         const refusal=workInstructionRefusal(name,rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
+        if(rawArgs.local_context_file!==undefined) {
+          try { requesterLocalContextSelection(rawArgs.local_context_file); }
+          catch(error) {
+            throw unavailable(error.code,'Select a relative Markdown or text file under the configured local root. No request was submitted.');
+          }
+        }
       }
       const offering=name==='dalan_work_offer'||name==='dalan_work_follow'||correcting;
       const portable=(assignment,args)=>{
