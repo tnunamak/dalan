@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { answerThroughJournal, journalPath, readJournal } from '../src/answer-journal.mjs';
 import test from 'node:test';
+import { withAnswerReceipt, ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
 
 // The ACP bin binds stdio on import. Exercise its exact question handler with
 // inert request and journal seams, without booting a bridge or eliciting a person.
@@ -14,11 +15,11 @@ function questionHandler(deps = {}) {
   const end = source.indexOf('\nasync function readRowOrThrow(', start);
   assert.ok(start >= 0 && end > start);
   const fixture = { epoch:1, claim_id:'fixture-claim', question_id: 'q', text: 'Fixture question', purpose: 'clarification' };
-  return new Function('path','P','call','readRowOrThrow','readJournal','journalPath','acp','answerThroughJournal','liveClaimQuestions',
+  return new Function('path','P','call','readRowOrThrow','readJournal','journalPath','acp','answerThroughJournal','liveClaimQuestions','ownerQuestionReadback',
     source.slice(start, end) + '\nreturn handleQuestions;')(
     deps.path ?? {join: () => 'fixture'}, {stateDir:deps.stateDir ?? 'fixture'}, deps.call ?? (async () => ({questions:[fixture]})),
     deps.readRow ?? (async () => ({status:'claimed',claim:{state:'active',epoch:1,claim_id:'fixture-claim',lease_expires_at:new Date(Date.now()+60000).toISOString()}})), deps.readJournal ?? (() => null), deps.journalPath ?? (() => 'fixture'),
-    {methods:{client:{elicitation:{create:'fixture'}}}}, answerThroughJournal, liveClaimQuestions,
+    {methods:{client:{elicitation:{create:'fixture'}}}}, answerThroughJournal, liveClaimQuestions, ownerQuestionReadback,
   );
 }
 
@@ -51,7 +52,7 @@ test('a prior unanswered question is ignored after regrant, and the fresh scalar
       stateDir, path, journalPath, readJournal, readRow: async () => row,
       call: async (route, id, event) => {
         assert.equal(id, rid);
-        if (route.startsWith('/questions?')) return {questions:[old,fresh]};
+        if (route.startsWith('/questions?')) return {request_id:rid,questions:[old,fresh]};
         assert.equal(route, '/answer');
         assert.equal(event.method, 'POST');
         assert.equal(event.payload.question_id, fresh.question_id);
@@ -61,7 +62,7 @@ test('a prior unanswered question is ignored after regrant, and the fresh scalar
         order.push('post');
         fresh.answer = event.payload.text;
         fresh.answered_at = '2026-01-01T00:00:00.000Z';
-        return {recorded:true};
+        return withAnswerReceipt({request_id:rid,question_id:event.payload.question_id,answered:true},event.payload);
       },
     });
     const client = {request: async (_method,request) => {
@@ -99,14 +100,14 @@ test('a human decision is announced against its durable work identity without as
       stateDir, path, journalPath, readJournal, readRow: async () => row,
       call: async (route, id, options) => {
         assert.equal(id,rid);
-        if (route.startsWith('/questions?')) return {questions:[human,scalar]};
+        if (route.startsWith('/questions?')) return {request_id:rid,questions:[human,scalar]};
         assert.equal(route,'/answer');
         assert.equal(options.payload.question_id,scalar.question_id);
         assert.equal(options.payload.expected_revision,9);
         calls.push(options.payload.text);
         scalar.answer = options.payload.text;
         scalar.answered_at = '2026-01-01T00:00:00.000Z';
-        return {recorded:true};
+        return withAnswerReceipt({request_id:rid,question_id:options.payload.question_id,answered:true},options.payload);
       },
     });
     const ctl = {pending:{rid}};
@@ -131,4 +132,31 @@ test('a human decision is announced against its durable work identity without as
   } finally {
     rmSync(stateDir,{recursive:true,force:true});
   }
+});
+
+test('a matching stale disposition redacts the saved answer without claiming it was recorded',async()=>{
+  const stateDir=mkdtempSync(path.join(tmpdir(),'dalan-stale-receipt-'));
+  try {
+    const rid='fixture-stale-answer', question={epoch:1,claim_id:'fixture-claim',question_id:'fixture-q',text:'Fixture question'};
+    const row={status:'claimed',protocol_revision:5,claim:{state:'active',epoch:1,claim_id:'fixture-claim',lease_expires_at:'2099-01-01T00:00:00.000Z'}};
+    let posts=0;
+    const notices=[];
+    const handle=questionHandler({stateDir,path,journalPath,readJournal,readRow:async()=>row,call:async(route,id,event)=>{
+      assert.equal(id,rid);
+      if(route.startsWith('/questions?'))return {request_id:rid,questions:[question]};
+      assert.equal(route,'/answer');
+      posts++;
+      return withAnswerReceipt({request_id:rid,question_id:question.question_id,disposition:'stale'},event.payload);
+    }});
+    const controller={pending:{rid}}, client={request:async()=>({action:'accept',content:{answer:'Synthetic fixture only'}})};
+    await handle({id:'fixture-session'},controller,async(_kind,text)=>notices.push(text),client,{});
+    await handle({id:'fixture-session'},controller,async(_kind,text)=>notices.push(text),client,{});
+    assert.equal(posts,1);
+    assert.equal(notices.length,1);
+    assert.match(notices[0],/Your answer was not recorded/);
+    assert.doesNotMatch(notices[0],/Answer recorded|unchanged/);
+    const disk=readJournal(journalPath(path.join(stateDir,'answers'),rid,question.question_id),rid,question.question_id);
+    assert.equal(disk.state,'stale');
+    assert.equal(disk.text,undefined);
+  } finally {rmSync(stateDir,{recursive:true,force:true});}
 });

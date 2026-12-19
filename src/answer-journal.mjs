@@ -15,9 +15,9 @@
 //       Send the saved envelope (deps.post). A lost reply or timeout re-sends the identical envelope, original key and
 //       original expected revision, never a refreshed one. command_conflict, revision_conflict, answer_conflict
 //       and ALREADY_ANSWERED are settled by reading the question back (deps.readQuestion): equal text is confirmed;
-//       anything else throws answer_conflict and the journal is left as it is. Retention or authority loss marks
+//       an ended question settles stale/digest-only, otherwise a different answer is a conflict. Retention or authority loss marks
 //       the journal "unknown" and throws answer_state_unknown; a later run with the same text resumes and re-sends
-//       the saved attempt.
+//       the saved attempt. An unmatched successful response parks that exact attempt for readback only.
 //   reconcile(job, questionId, deps)      -> {state, ...}   (never sends an answer)
 //       Settle a saved attempt by reading the server back (deps.readQuestion). state is one of:
 //       "none" (no journal) | "committed" | "stale" (grant ended; the answer was not applied) | "confirmed" (the server holds our text; the journal is now committed) |
@@ -36,12 +36,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { answerReceiptProof } from './answer-owner-receipt.mjs';
 import { withPrivateStateLock } from './private-state-transaction.mjs';
 
 const JOB_ID = /^[-\w]{8,128}$/;
 const QUESTION_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 export const MAX_ANSWER_BYTES = 4096;
-const STATES = new Set(['prepared', 'committed', 'stale', 'unknown']);
+const STATES = new Set(['prepared', 'committed', 'stale', 'unknown', 'receipt_unconfirmed']);
 const digestOnly = state => state === 'committed' || state === 'stale';
 const READBACK = /command_conflict|revision_conflict|answer_conflict|ALREADY_ANSWERED/;
 const STATE_LOST = /TOMBSTONE|invalid owner capability|unauthorized|no job ".*" in this bridge home|owner capability/i;
@@ -177,7 +178,7 @@ function setState(file, entry, state, io = fs) {
   const lock=path.join(path.dirname(file),`.state-${sha256(path.basename(file))}.lock`);
   return withPrivateStateLock(lock,()=>{
     const current=refreshEntry(file,entry,io);
-    const target=digestOnly(current.state)?current.state:state;
+    const target=digestOnly(current.state)||current.state==='receipt_unconfirmed'&&!digestOnly(state)?current.state:state;
     if(current.state===target&&(!digestOnly(target)||!Object.hasOwn(current,'text')))return target;
     const next={...current,state:target};
     if(digestOnly(target)) {
@@ -276,25 +277,47 @@ const terminalReply=(job,questionId,state)=>state==='committed'
   ? answered(job,questionId,{journal:'committed'})
   : {request_id:job,question_id:questionId,disposition:'stale'};
 
+const receiptMismatch=job=>new AnswerJournalError('answer_receipt_mismatch',
+  'The bridge did not confirm the exact original answer command. The saved attempt was kept for authenticated question readback, without another send.',
+  [`inspect with dalan questions ${job}`]);
+
+async function readUnconfirmed(prepared,readQuestion,io) {
+  const {job,questionId}=prepared;
+  if(typeof readQuestion!=='function')throw receiptMismatch(job);
+  const observed=await settle(prepared,readQuestion,undefined,io);
+  if(observed.state==='confirmed'||observed.state==='committed')return answered(job,questionId,{confirmed:true});
+  if(observed.state==='stale')return terminalReply(job,questionId,'stale');
+  throw receiptMismatch(job);
+}
+
 export async function send(prepared, { post, readQuestion, io = fs, attempts = 3, retryDelayMs = 200, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
   const { job, questionId, file, entry } = prepared;
   refreshEntry(file,entry,io);
   if(digestOnly(entry.state)) return terminalReply(job,questionId,entry.state);
+  if(entry.state==='receipt_unconfirmed')return readUnconfirmed(prepared,readQuestion,io);
   // The envelope is frozen here. A retry sends these exact fields: same key, same expected revision, same text.
   const envelope = { id: job, question_id: questionId, text: entry.text, command_key: entry.key, ...(entry.expected_revision === null ? {} : { expected_revision: entry.expected_revision }) };
+  const proof=answerReceiptProof(envelope);
   for (let attempt = 1; ; attempt++) {
     refreshEntry(file,entry,io);
     if(digestOnly(entry.state))return terminalReply(job,questionId,entry.state);
+    if(entry.state==='receipt_unconfirmed')return readUnconfirmed(prepared,readQuestion,io);
     try {
       const reply = await post(envelope);
-      if (reply?.disposition === 'stale') {
-        if(reply.request_id!==job||reply.question_id!==questionId)
-          throw new AnswerJournalError('answer_receipt_mismatch','The stale answer receipt did not match the original question. The saved attempt was kept.');
+      const stale=reply?.disposition==='stale'&&reply.answered!==true;
+      const committed=reply?.answered===true&&reply.disposition===undefined;
+      if(!proof||reply?.request_id!==job||reply?.question_id!==questionId||reply?.answer_receipt!==proof||!(stale||committed)) {
+        const state=await setState(file,entry,'receipt_unconfirmed',io);
+        if(digestOnly(state))return terminalReply(job,questionId,state);
+        throw receiptMismatch(job);
+      }
+      if(stale) {
         const state=await setState(file,entry,'stale',io);
-        return state==='stale'?reply:terminalReply(job,questionId,state);
+        return terminalReply(job,questionId,state);
       }
       const state=await setState(file,entry,'committed',io);
-      return state==='committed'?reply:terminalReply(job,questionId,state);
+      const {answer_receipt: _proof, ...confirmed}=reply;
+      return state==='committed'?confirmed:terminalReply(job,questionId,state);
     } catch (error) {
       const kind = classify(error);
       if (kind === 'transport' && attempt < attempts) { await sleep(retryDelayMs * attempt); continue; }
@@ -307,8 +330,10 @@ export async function send(prepared, { post, readQuestion, io = fs, attempts = 3
       if (kind !== 'readback') throw error;
       const settled = await settle(prepared, readQuestion, error, io);
       if (settled.state === 'confirmed'||settled.state==='committed') return answered(job, questionId, { confirmed: true });
-      const holder = settled.state === 'conflict' ? 'a different answer is already recorded for this question' : 'the server did not apply this answer and its state has moved on';
-      throw new AnswerJournalError('answer_conflict', `answer to ${questionId} on ${job} was refused (${error.message}): ${holder}. The saved attempt was left unchanged`, [`the saved attempt is in ${file}`]);
+      if(settled.state==='stale')return terminalReply(job,questionId,'stale');
+      const holder = settled.state === 'conflict' ? 'a different answer is already recorded for this question' : 'the saved answer is not confirmed';
+      throw new AnswerJournalError('answer_conflict', `Answer to ${questionId} on ${job} was not confirmed: ${holder}.`,
+        [`read the original question with dalan questions ${job}`]);
     }
   }
 }

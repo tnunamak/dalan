@@ -8,6 +8,7 @@ import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import { Readable, Writable } from 'node:stream';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
 import { answerThroughJournal, journalPath, readJournal } from '../src/answer-journal.mjs';
 import { createCancellationLocator } from '../src/acp-cancel-locator.mjs';
 import { randomUUID } from 'node:crypto';
@@ -1003,7 +1004,7 @@ async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false 
     }
     // An answer saved before a restart is sent again as saved; the parent is not asked a second time.
     const saved = readJournal(journalPath(receiptsDir, rid, q.question_id), rid, q.question_id);
-    let text = saved && saved.state !== 'committed' ? saved.text : null;
+    let text = saved && !['committed','stale'].includes(saved.state) ? saved.text : null;
     if (savedOnly && text === null) continue;
     if (text === null) {
       if (saved || ctl.askedQuestions?.has(q.question_id)) continue;
@@ -1054,12 +1055,15 @@ async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false 
       }
       text = accepted;
     }
-    await answerThroughJournal({receiptsDir, job:rid, questionId:q.question_id, text,
+    const answerReceipt=await answerThroughJournal({receiptsDir, job:rid, questionId:q.question_id, text,
       readRevision:async () => (await readRowOrThrow(rid)).protocol_revision ?? null,
       post:payload => call('/answer',rid,{method:'POST',payload}),
-      readQuestion:async () => (await call(`/questions?id=${encodeURIComponent(rid)}`,rid)).questions.find(item => item.question_id === q.question_id)});
+      readQuestion:async () => ownerQuestionReadback(await call(`/questions?id=${encodeURIComponent(rid)}`,rid),rid,q.question_id)});
     if (ctl.cancelled) return;
-    await say('agent_message_chunk', `Answer recorded for work ${rid}, question ${q.question_id}.\n\n`);
+    if(answerReceipt.disposition==='stale')
+      await say('agent_message_chunk', `Work ${rid}: question ${q.question_id} no longer accepts answers. Your answer was not recorded.\n\n`);
+    else if(answerReceipt.answered===true)
+      await say('agent_message_chunk', `Answer recorded for work ${rid}, question ${q.question_id}.\n\n`);
   }
   if (ctl.cancelled || savedOnly) return;
   if (!questions.length && notice.blocker_text && ctl.lastBlocker !== notice.blocker_text) {

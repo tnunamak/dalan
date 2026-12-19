@@ -111,6 +111,7 @@ import http from 'node:http';
 import {EventEmitter} from 'node:events';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
+import { withAnswerReceipt } from ${JSON.stringify(new URL('../src/answer-owner-receipt.mjs',import.meta.url).href)};
 http.request=(options,callback)=>{
   const req=new EventEmitter();
   req.setTimeout=()=>req;
@@ -136,7 +137,7 @@ http.request=(options,callback)=>{
       assert.equal(saved.text,body.text);
       assert.equal(saved.key,body.command_key);
       assert.equal(saved.expected_revision,body.expected_revision);
-      value={answered:true};
+      value=withAnswerReceipt({request_id:body.id,question_id:body.question_id,answered:true},body);
     }else throw new Error('unexpected fake bridge route '+options.method+' '+options.path);
     const res=new EventEmitter();res.statusCode=status;callback(res);
     res.emit('data',JSON.stringify(value));res.emit('end');

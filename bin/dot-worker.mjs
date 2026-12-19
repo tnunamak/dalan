@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { ownerQuestionReadback } from '../src/answer-owner-receipt.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
@@ -1448,7 +1449,7 @@ async function main() {
         post:envelope=>request('/answer','POST',process.env.DALAN_ANSWERED_BY==='model'
           ?{...envelope,answered_by:'model',authority:{request_id:id,question_id:questionId,epoch:listing.questions.find(q=>q.question_id===questionId).epoch,
             answer_digest:createHash('sha256').update(text).digest('hex')}}:envelope,owner(),ANSWER_TIMEOUT_MS),
-        readQuestion:async()=>(await request(questionPath,'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
+        readQuestion:async()=>ownerQuestionReadback(await request(questionPath,'GET',null,owner()),id,questionId)});
       break; }
     case 'decline': {
       const usage='usage: dalan decline ID QUESTION_ID [--json]', rest=args.filter(a=>a!=='--json');

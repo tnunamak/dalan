@@ -1,3 +1,4 @@
+import { withAnswerReceipt } from './answer-owner-receipt.mjs';
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
@@ -4204,12 +4205,14 @@ const adminServer=http.createServer(async(req,res)=>{
       const questionId=str(body.question_id,'question_id',128);
       // v3 W2.3: the requester tool marks a model's answer; an unmarked answer is the owner's own.
       if(body.answered_by!==undefined&&body.answered_by!=='model'&&body.answered_by!=='owner') throw new Error('answered_by must be model or owner');
-      const result=store.answerQuestion(requestId,questionId,str(body.text,'text',4096),
+      const answerText=str(body.text,'text',4096);
+      const result=store.answerQuestion(requestId,questionId,answerText,
         {key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability'],answerAuthority(req),
         body.answered_by==='model'?{answered_by:'model',authority:body.authority}:undefined);
       // A conflict is an already committed receipt, not a Store exception that would roll it back.
       const conflict=result.disposition==='conflict';
-      return json(res,conflict?409:200,{...result,...(conflict?{code:'answer_conflict',error:'answer_conflict: the same command key recorded a different answer'}:{}),
+      return json(res,conflict?409:200,{...withAnswerReceipt(result,{id:requestId,question_id:questionId,
+        text:answerText,command_key:body.command_key,expected_revision:body.expected_revision}),...(conflict?{code:'answer_conflict',error:'answer_conflict: the same command key recorded a different answer'}:{}),
         ...store.continuingAttribution(requestId)});
     }
     // v3 W2.3: the owner's opt-in for a model to answer ordinary clarifications. Default off; the operator key sets it.
