@@ -82,3 +82,53 @@ test('an earlier dalan disappearing during realpath does not hide the next execu
     assert.ok(resolve.mock.calls.some(call => call.arguments[0] === disappearing));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+// Exercise the exact local command closure and built-in call site with only
+// injected child creation. Running the full trial would start the bridge.
+function pairingApprovalSeam({parent, beforeCommand, create}) {
+  const source=fs.readFileSync(new URL('../src/try.mjs',import.meta.url),'utf8');
+  const from=source.indexOf('  const dalan = async'),to=source.indexOf('  // The trial owns',from);
+  const at=source.indexOf("    await dalan(['connect', 'approve', pairing.code,");
+  assert(from>=0&&to>from&&at>=0);
+  return Function('signal','beforeCommand','runWithHumanHandoff','path','repo','home','baseEnv','port','safeDiagnostic','execFile','WORKER','DEMO_REDIRECT',
+    source.slice(from,to)+'\nreturn {dalan, approve: async pairing=>{'+source.slice(at,source.indexOf('\n',at))+'}};'
+  )(parent,beforeCommand,create,path,'/fixture/repo','/fixture/home',{},8787,v=>v,()=>assert.fail('unrelated child'), 'fixture','fixture-redirect');
+}
+
+test('built-in approval receives the original shared pairing budget and does not retry an interrupted attempt',async()=>{
+  const parent=new AbortController(),pairing=new AbortController(),created=Promise.withResolvers();
+  const calls=[];
+  const fake=pairingApprovalSeam({parent:parent.signal,create(options){
+    calls.push(options);
+    created.resolve(options);
+    return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('fixture abort')), {once:true}));
+  }});
+  const pending=fake.approve({code:'fixture',signal:pairing.signal});
+  const child=await created.promise;
+  const observed=assert.rejects(pending,error=>error.request_certainty==='unconfirmed');
+  // Abort both for a bounded red run; only the pairing signal should be
+  // wired to this child, and the child must be attempted only once.
+  pairing.abort();parent.abort();
+  await observed;
+  assert.equal(child.signal,pairing.signal);
+  assert.equal(child.timeout,30_000);
+  assert.equal(calls.length,1);
+});
+
+test('built-in approval does not start after a command wait exhausts its pairing budget',async()=>{
+  const parent=new AbortController(),pairing=new AbortController();
+  let starts=0;
+  const fake=pairingApprovalSeam({parent:parent.signal,beforeCommand:()=>pairing.abort(new Error('fixture deadline')),create(){
+    starts++;return Promise.resolve('');
+  }});
+  await assert.rejects(fake.approve({code:'fixture',signal:pairing.signal}),/fixture deadline/);
+  assert.equal(starts,0);
+});
+
+test('an unrelated manual approval still uses only the original caller signal',async()=>{
+  const parent=new AbortController(); let seen;
+  const fake=pairingApprovalSeam({parent:parent.signal,create(options){seen=options;return Promise.resolve('ok');}});
+  assert.equal(await fake.dalan(['connect','approve','fixture']),'ok');
+  assert.equal(seen.signal,parent.signal);
+  assert.equal(seen.timeout,30_000);
+});

@@ -402,14 +402,22 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   };
   let demoRepo = { reason: 'not prepared' };
   let port = null;
-  const dalan = async args => { await beforeCommand?.(args); return runDalan(args); };
+  const dalan = async (args, { pairingSignal } = {}) => { await beforeCommand?.(args); return runDalan(args, pairingSignal); };
   // Approving is the one command a person must confirm. This process already asked them on its own terminal (or is
   // approving its own demo worker), so the child gets a one-use nonce handoff, never an environment switch.
-  const runDalan = args => {
+  const runDalan = (args, pairingSignal) => {
     const env = { ...baseEnv, DALAN_PORT: String(port) };
     const fail = error => new Error(`dalan ${args.slice(0, 2).join(' ')} failed: ${safeDiagnostic(String(error.message ?? error).trim(), 4000)}`);
-    if (args[0] === 'connect' && args[1] === 'approve')
-      return runWithHumanHandoff({ home, command: process.execPath, args: [path.join(repo, 'bin/dalan.mjs'), ...args], env, cwd: repo, timeout: 30_000, signal }).catch(error => { throw fail(error); });
+    if (args[0] === 'connect' && args[1] === 'approve') {
+      // The demo pairing signal already includes the caller and the deadline
+      // that started before discovery. Never start a child after that budget.
+      pairingSignal?.throwIfAborted();
+      return runWithHumanHandoff({ home, command: process.execPath, args: [path.join(repo, 'bin/dalan.mjs'), ...args], env, cwd: repo, timeout: 30_000, signal: pairingSignal ?? signal })
+        .catch(error => {
+          if (pairingSignal?.aborted) throw Object.assign(fail(new Error('pairing ended during approval; the original approval outcome is unconfirmed. Do not retry blindly.')), { request_certainty: 'unconfirmed' });
+          throw fail(error);
+        });
+    }
     return new Promise((resolve, reject) => execFile(process.execPath, [path.join(repo, 'bin/dalan.mjs'), ...args],
       { env, cwd: repo, timeout: 30_000, signal }, (error, stdout, stderr) =>
         error ? reject(fail(new Error((stderr || stdout || error.message).trim()))) : resolve(stdout)));
@@ -547,7 +555,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     // 1. The built-in demo worker: real pairing, a real MCP session, real job tools. Ctrl-C stops every step.
     const demoId = await submit();
     const pairing = await beginPairing(mcpUrl, { signal });
-    await dalan(['connect', 'approve', pairing.code, '--worker', WORKER, '--confirm-redirect', DEMO_REDIRECT, '--replace']);
+    await dalan(['connect', 'approve', pairing.code, '--worker', WORKER, '--confirm-redirect', DEMO_REDIRECT, '--replace'], { pairingSignal: pairing.signal });
     const token = await pairing.complete();
     await workJob(mcpUrl, token, demoId, { report: REPORT, signal: pairing.signal });
     const done = await job(demoId);
