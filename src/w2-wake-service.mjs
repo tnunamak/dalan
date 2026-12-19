@@ -344,6 +344,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     const b=binding(route);
     const generation=!b?1:b.enabled===1&&b.max_unit_cost===1?b.generation:b.generation+1;
     const expectedKey=effectKeyOf(W2_OWNER,requestId,revision,eventId,'continue',generation);
+    let admitted=null;
     return deliverContinuation({protectedWork:protectedWake(requestId)===true,store:{db,transaction:tx},effects,command:command(l.installation.isolation),installation:l.installation,
       expectedKey,generation,bodyDigest:sha(prompt),sessionId,stopGeneration,prompt,now:()=>store.nowMs(),wallNow:clock,talk,
       currentStopGeneration:()=>readStopGeneration(sessionId,transcript),
@@ -365,6 +366,18 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
           return observed.ok&&observed.certificate.certificate_id===certificates.get(checked);
         })};
       },
+      authorityAtAccept:()=>{
+        const fresh=installation(), policy=currentOwnerPolicy(db,W2_OWNER);
+        if(!admitted||!fresh||fresh.installationId!==l.installation.installationId||fresh.incarnation!==l.installation.incarnation||
+          installationHold(db,fresh.installationId))return {ok:false,reason:'route_unqualified'};
+        if(policy?.generation!==admitted.policy)return {ok:false,reason:'policy_changed'};
+        for(const [name,exact] of admitted.routes) {
+          const current=qualification(name,fresh,false,jobWorker,true);
+          if(!current.ok||current.certificate?.certificate_id!==exact||binding(name)?.generation!==admitted.bindings.get(name))
+            return {ok:false,reason:'route_unqualified'};
+        }
+        return {ok:true};
+      },
       // Read the owner's switches in the claim's own transaction, so `dalan wake off` cannot race past this start.
       claim:ctx=>{
         if(!switchOn) return {state:'refused',reason:`inbox_only:${AUTO_CONTINUATION_REFUSAL}`};
@@ -373,13 +386,17 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
         const fresh=installation();
         if(!fresh||fresh.installationId!==l.installation.installationId||fresh.incarnation!==l.installation.incarnation)
           return {state:'refused',reason:'inbox_only:route_unqualified',detail:'other_pairing'};
+        const proofs=new Map(),policy=currentOwnerPolicy(db,W2_OWNER);
         for(const checked of requiredRoutes) {
           const current=qualification(checked,fresh,false,jobWorker);
-          if(!current.ok) return {state:'refused',reason:'inbox_only:route_unqualified',detail:current.detail};
+          if(!current.ok||!current.certificate?.certificate_id) return {state:'refused',reason:'inbox_only:route_unqualified',detail:current.detail};
+          proofs.set(checked,current.certificate.certificate_id);
         }
         if(store.w2OccurrenceCurrent?.(requestId,eventId)===false)
           return {state:'refused',reason:'inbox_only:occurrence_no_longer_current'};
-        return claim(ctx);
+        const result=claim(ctx);
+        if(result?.state==='sending')admitted={routes:proofs,bindings:new Map([...proofs.keys()].map(r=>[r,binding(r)?.generation])),policy:policy?.generation};
+        return result;
       }});
   }
 

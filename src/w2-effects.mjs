@@ -391,9 +391,17 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
         // done with it). The next claim of the same caller, binding and digest swaps it for a fresh token, once; any later replay gets
         // none and cannot start.
         if(fenced&&existing.state==='reserved'&&existing.fence_token?.startsWith(RETRY_PENDING)&&existing.next_attempt_ms!==null) {
+          if(now<existing.next_attempt_ms)return {state:'refused',reason:'retry_backoff',replayed:false};
+          const exactHost=installationId===existing.installation_id&&incarnation===existing.incarnation&&sessionId===existing.session_id;
+          if(!exactHost||cost!==existing.cost)return {state:'refused',reason:'retry_attempt_binding_changed',replayed:false};
+          const stopped=existing.session_id===null?stopGeneration===null:DIGEST.test(String(stopGeneration));
+          if(!stopped)return {state:'refused',reason:'retry_stop_unverified',replayed:false};
+          const gated=gates?.check?.(db,{binding,installationId,incarnation,credential,wallNow:wallClock()});
+          if(gated)return {state:gated.state,reason:gated.reason,replayed:false};
           const fence=randomBytes(16).toString('hex');
-          db.prepare('UPDATE w2_effects SET fence_token=? WHERE effect_key=? AND fence_token=?').run(fence,existing.effect_key,existing.fence_token);
-          return {...view(existing,true),fence};
+          db.prepare('UPDATE w2_effects SET fence_token=?,stop_generation=? WHERE effect_key=? AND fence_token=?')
+            .run(fence,stopGeneration,existing.effect_key,existing.fence_token);
+          return {...view(row(existing.effect_key),true),fence};
         }
         return view(existing,true);
       }
