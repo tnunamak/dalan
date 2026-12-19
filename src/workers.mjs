@@ -281,14 +281,12 @@ export function canUseWorkerConnection(worker,connection,{requesterOnly,requeste
     !(requesterOnly&&(worker===requesterOnly.worker||connection===requesterOnly.connection));
 }
 export function resolveWorker(profile,principal,authority) {
-  if(principal.builtin) {
-    const name=principal.connection?.worker;
-    if(!canUseWorkerConnection(name,principal.connection_id,authority))
-      throw Object.assign(new Error('requester_only_connection'),{code:'requester_only_connection'});
-    if(typeof name!=='string'||!profile.workers.has(name)) throw Object.assign(new Error('unknown_connection'),{code:'unknown_connection'});
-    return name;
-  }
-  return profile.resolve(principal);
+  const name=principal.builtin?principal.connection?.worker:profile.resolve(principal);
+  if(!canUseWorkerConnection(name,principal.connection_id,authority))
+    throw Object.assign(new Error('requester_only_connection'),{code:'requester_only_connection'});
+  if(principal.builtin&&(typeof name!=='string'||!profile.workers.has(name)))
+    throw Object.assign(new Error('unknown_connection'),{code:'unknown_connection'});
+  return name;
 }
 export const visibleTargets=(profile,worker)=>profile.workers.has(worker)?[worker]:[];
 export const canSee=(profile,worker,target)=>profile.workers.has(worker)&&worker===target;
