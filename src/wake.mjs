@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { parseResumeAddress, resumeRouteOf, validResumeSession } from './destinations/index.mjs';
 
@@ -94,12 +94,31 @@ function transcriptAbsenceKnown(configDir,sessionId) {
     return true;
   } catch { return false; }
 }
+// The hook alone owns the original per-PID record. Readers can add observations
+// without replacing it; each derived record names the exact hook bytes it read.
 const recordFile=(dataDir,pid)=>path.join(sessionsDir(dataDir),`${pid}.json`);
+const derivedFile=(dataDir,pid)=>path.join(sessionsDir(dataDir),`${pid}.derived.json`);
+const validRecord=(record,pid)=>record?.harness==='claude'&&record.pid===pid&&claudeSession(record.session_id);
+function readHookSnapshot(dataDir,pid) {
+  let bytes;
+  try { bytes=fs.readFileSync(recordFile(dataDir,pid)); }
+  catch(error) { return {key:error.code==='ENOENT'?null:undefined,record:null}; }
+  try {
+    const record=JSON.parse(bytes);
+    return {key:createHash('sha256').update(bytes).digest('hex'),record:validRecord(record,pid)?record:null};
+  } catch { return {key:undefined,record:null}; }
+}
+function readRecordSnapshot(dataDir,pid) {
+  // Reading the hook second makes any already-committed replacement invalidate old derived data.
+  const derived=readJson(derivedFile(dataDir,pid)), hook=readHookSnapshot(dataDir,pid);
+  return {key:hook.key,authority:hook.record,record:hook.key!==undefined&&derived?.from===hook.key&&validRecord(derived.record,pid)
+    ?derived.record:hook.record};
+}
 export function readRecords(dataDir) {
   let names=[];
   try { names=fs.readdirSync(sessionsDir(dataDir)); } catch { return []; }
-  return names.filter(name=>/^\d+\.json$/.test(name)).map(name=>readJson(path.join(sessionsDir(dataDir),name)))
-    .filter(r=>r&&r.harness==='claude'&&claudeSession(r.session_id)&&Number.isSafeInteger(r.pid));
+  const pids=new Set(names.map(name=>/^(\d+)(?:\.derived)?\.json$/.exec(name)?.[1]).filter(Boolean).map(Number).filter(Number.isSafeInteger));
+  return [...pids].map(pid=>readRecordSnapshot(dataDir,pid).record).filter(Boolean);
 }
 function saveRecord(dataDir,record) { writePrivate(recordFile(dataDir,record.pid),JSON.stringify(record)+'\n'); return record; }
 
@@ -118,8 +137,8 @@ function hostName(pid) {
 /** A bridge record marks this process only when it was written for this incarnation of the pid: a record left by an
  *  exited Claude Code process must not class the process that reused its pid. */
 function bridgeRecordMatches(dataDir,pid) {
-  const record=readJson(recordFile(dataDir,pid));
-  return !!record&&record.harness==='claude'&&record.pid===pid&&claudeSession(record.session_id)
+  const {record}=readRecordSnapshot(dataDir,pid);
+  return !!record
     &&processRecordState(record.proc_start,processStart(pid))==='running';
 }
 /** Claude Code's own per-process session file, trusted only as far as it can be checked: a pid or process-start it
@@ -183,7 +202,7 @@ export function recordSession(dataDir,{pid,sessionId,transcriptPath=null,cwd=nul
 export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Date.now(),start=process.pid}) {
   const pid=claudeAncestor(dataDir,start,env);
   if(!pid) return null;
-  const saved=readJson(recordFile(dataDir,pid)), procStart=processStart(pid);
+  const {key,authority,record:saved}=readRecordSnapshot(dataDir,pid), procStart=processStart(pid);
   const fromEnv=claudeSession(env.CLAUDE_CODE_SESSION_ID);
   // R-32-P2: a record is tied to this incarnation of the pid only when the process start can be read and matches. With no
   // process table to read it from (no /proc, no ps), a record left by an exited Claude Code process on a reused pid looks
@@ -194,15 +213,24 @@ export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Da
     :fromEnv?env.CLAUDE_CODE_SESSION_ID:hook?.session_id;
   if(!sessionId) return null;
   const same=hook&&hook.session_id===sessionId?hook:null;
-  // A config folder named by CLAUDE_CONFIG_DIR, here or in the hook's record, wins. Otherwise it is the caller's ~/.claude, which
-  // also repairs a record written before the caller's HOME was kept.
-  const explicit=!!env.CLAUDE_CONFIG_DIR||same?.config_explicit===true;
-  const config=env.CLAUDE_CONFIG_DIR||(same?.config_explicit===true?same.config_dir:claudeHome(env));
+  // A matching hook owns fields it actually observed. A refresh can repair
+  // missing legacy fields and add transcript observations, not replace the
+  // hook's config, cwd or home with potentially inherited caller values.
+  const primary=authority?.source==='hook'&&authority.session_id===sessionId
+    &&processRecordState(authority.proc_start,procStart)==='running'?authority:null;
+  const hookConfig=typeof primary?.config_explicit==='boolean'?primary.config_dir:null;
+  const explicit=hookConfig?primary.config_explicit:!!env.CLAUDE_CONFIG_DIR||same?.config_explicit===true;
+  const config=hookConfig||env.CLAUDE_CONFIG_DIR||(same?.config_explicit===true?same.config_dir:claudeHome(env));
   const found=locateTranscript(config,sessionId);
-  return saveRecord(dataDir,{harness:'claude',session_id:sessionId,pid,proc_start:procStart,cwd:same?.cwd||cwd,
-    config_dir:config,config_explicit:explicit,home:callerHome(env),
-    transcript_path:found?.file??same?.transcript_path??null,transcript_seen:!!(found||same?.transcript_seen),
-    source:same?same.source:fromEnv?'env':'hook',written_at:now});
+  const derived={harness:'claude',session_id:sessionId,pid,proc_start:procStart,cwd:primary?.cwd||same?.cwd||cwd,
+    config_dir:config,config_explicit:explicit,home:primary?.home||callerHome(env),
+    transcript_path:primary?.transcript_path??found?.file??same?.transcript_path??null,transcript_seen:!!(found||primary?.transcript_seen||same?.transcript_seen),
+    source:same?same.source:fromEnv?'env':'hook',written_at:now};
+  if(key!==undefined) writePrivate(derivedFile(dataDir,pid),JSON.stringify({from:key,record:derived})+'\n');
+  const latest=readHookSnapshot(dataDir,pid);
+  if(latest.key===key) return derived;
+  // Do not return the stale projection if SessionStart committed during this refresh.
+  return latest.record&&processRecordState(latest.record.proc_start,procStart)==='running'?latest.record:null;
 }
 
 // The per-binding gate of automatic continuation (v3 Amendment 5 item 2, v3:60; falsifier v3:63). A binding's route may start a turn
