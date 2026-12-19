@@ -1,6 +1,7 @@
 // Trusted systemd main process. Configuration travels over a bounded pipe;
 // optional private receipts record positive launch/stop identity, never TTL-based release.
 import fs from 'node:fs';
+import { hostStorageEnvironment } from './child-env.mjs';
 import {writeHostStart,validateReceiptIdentity} from './host-budget-receipts.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -45,7 +46,7 @@ function start(config,line,maskPaths){
   // turn them into the desktop's misleading system-wide shortage notice.
   fs.writeFileSync(cgroup+'/memory.oom.group','1');
   if(limit('memory.oom.group')!=='1') throw new Error('whole-group OOM kill unavailable');
-  let guestLine=line,childEnv=process.env;
+  let guestLine=line;
   if(config.receipts!==undefined) {
     const {checkRunId,receiptDir}=config.receipts??{};
     validateReceiptIdentity(checkRunId,process.env.INVOCATION_ID);
@@ -56,11 +57,9 @@ function start(config,line,maskPaths){
     writeHostStart({receiptDir,checkRunId,invocationId:process.env.INVOCATION_ID,bootId:fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),cgroup:relative});
     const {receipts,...guestConfig}=config;
     guestLine=JSON.stringify(guestConfig);
-    const {INVOCATION_ID,...environment}=process.env;
-    childEnv=environment;
   }
   process.stdout.write(JSON.stringify({event:'pid',pid:process.pid})+'\n');
-  child=spawn('/usr/bin/python3',[fileURLToPath(new URL('./host-budget-storage.py',import.meta.url)),guestLine,cgroup],{stdio:['pipe','inherit','inherit','pipe'],env:childEnv});
+  child=spawn('/usr/bin/python3',[fileURLToPath(new URL('./host-budget-storage.py',import.meta.url)),guestLine,cgroup],{stdio:['pipe','inherit','inherit','pipe'],env:hostStorageEnvironment()});
   child.stdio[3].on('error',()=>{});
   child.stdio[3].end(JSON.stringify(maskPaths));
   // This observer stays outside the guest and also covers archive preparation,

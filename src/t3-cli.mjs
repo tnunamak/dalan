@@ -8,6 +8,7 @@
 // session from the matching `t3 auth session issue`, and the `t3 thread start` command. It never runs `t3code`, which on a
 // desktop install is the T3 app itself, and it never opens T3's databases.
 import { execFile } from 'node:child_process';
+import { t3HelperEnvironment } from './child-env.mjs';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -164,7 +165,7 @@ async function projects(s) {
 async function t3Json(command, args, input) {
   let stdout;
   try {
-    const pending = execFileAsync(command, args, { timeout: 60000, maxBuffer: 16 * 1024 * 1024 });
+    const pending = execFileAsync(command, args, { timeout: 60000, maxBuffer: 16 * 1024 * 1024, env: t3HelperEnvironment() });
     // A t3 that exits before reading stdin closes the pipe; its exit status, not EPIPE, is the error to report.
     pending.child.stdin.on('error', () => {});
     pending.child.stdin.end(input ?? '');

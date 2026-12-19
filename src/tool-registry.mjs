@@ -3,6 +3,7 @@
 // MCP surface). Policy lives here, not in the model-facing dispatch tool: default deny, class match, schema-checked
 // arguments, a closed set of handler kinds, redacted and capped results, and an audit log that never holds argument values.
 import { createHash, randomUUID } from 'node:crypto';
+import { t3HelperEnvironment } from './child-env.mjs';
 import { redactOutput, redactSecrets } from './redaction.mjs';
 import { preDispatchFailure } from './send-failure-codes.mjs';
 import { execFile } from 'node:child_process';
@@ -769,7 +770,7 @@ export function createT3PostCommand({ command = 't3-post', timeoutMs = POST_TIME
   checkTimeout(timeoutMs);
   return ({ threadId, label, text }) => new Promise((resolve, reject) => {
     const args = ['--as', senderName(label), '--kind', 'script', '--mode', 'queue', '--thread', threadId];
-    const child = execFile(command, args, { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 * 1024, windowsHide: true }, (error, _out, stderr) => {
+    const child = execFile(command, args, { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 * 1024, windowsHide: true, env: t3HelperEnvironment() }, (error, _out, stderr) => {
       if (!error) return resolve();
       const reason = error.killed ? 'timed out' : error.code === 'ENOENT' ? 't3-post not found on PATH' : `exit ${error.code}`;
       const detail = redactSecrets(String(stderr ?? '').trim().slice(0, 300)).text.slice(0, 300);

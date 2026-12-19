@@ -1,4 +1,5 @@
 import { defaultPath } from './paths.mjs';
+import { toolchainChildEnvironment } from './child-env.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -63,7 +64,7 @@ const searchDirs = env => [...new Set([...(readEnv('DALAN_TOOL_PATH', env) ?? ''
 function unwrap(name, file, cwd, env) {
   const base = path.basename(fs.realpathSync(file));
   if (base !== 'mise' && base !== 'rustup') return fs.realpathSync(file);
-  const run = spawnSync(file === fs.realpathSync(file) ? file : fs.realpathSync(file), ['which', name], { cwd, env: { ...env, PATH: searchDirs(env).join(':') }, encoding: 'utf8', timeout: 20000 });
+  const run = spawnSync(file === fs.realpathSync(file) ? file : fs.realpathSync(file), ['which', name], { cwd, env: { ...toolchainChildEnvironment(env), PATH: searchDirs(env).join(':') }, encoding: 'utf8', timeout: 20000 });
   const found = run.status === 0 ? run.stdout.trim().split('\n').pop() : '';
   return found && path.isAbsolute(found) && executable(found) ? fs.realpathSync(found) : null;
 }

@@ -5,6 +5,7 @@
 // it forwards the signal, waits for the command, and records wrapper_terminated so the bridge can tell a stop from a failure by the
 // manager's own result.
 import fs from 'node:fs';
+import { lentCommandEnvironment } from './child-env.mjs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
@@ -69,7 +70,7 @@ function main() {
   let child;
   try {
     const argv = hiddenArgv(launch.expect?.hide, launch.argv);
-    child = spawn(argv[0], argv.slice(1), { cwd: launch.cwd, stdio: ['ignore', log, log], env: process.env });
+    child = spawn(argv[0], argv.slice(1), { cwd: launch.cwd, stdio: ['ignore', log, log], env: lentCommandEnvironment(process.env,launch.command_env) });
   } catch (error) {
     fs.writeSync(log, `dalan: cannot start the command: ${error.message}\n`);
     writeExit({ code: 127, signal: null }); process.exit(127);

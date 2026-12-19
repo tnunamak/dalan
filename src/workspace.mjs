@@ -1,4 +1,5 @@
 import { FINISH_ATTACHMENT_LIMITS, FINISH_ATTACHMENT_COMMIT_FENCE, finishAttachmentUnavailable } from './finish-result.mjs';
+import { toolchainChildEnvironment } from './child-env.mjs';
 import { artifactReadyEvent } from './continuing-events.mjs';
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
@@ -257,7 +258,7 @@ function resolveBaseToolchain(dir,baseSha,commands,preparedSetup) {
       fs.mkdirSync(path.dirname(path.join(scratch,name)),{recursive:true,mode:0o700});
       fs.writeFileSync(path.join(scratch,name),bytes,{mode:0o600});
     }
-    return resolveToolchain(commands,{cwd:scratch,preparedSetup,env:{...process.env,MISE_TRUSTED_CONFIG_PATHS:scratch}});
+    return resolveToolchain(commands,{cwd:scratch,preparedSetup,env:{...toolchainChildEnvironment(),MISE_TRUSTED_CONFIG_PATHS:scratch}});
   } finally { fs.rmSync(scratch,{recursive:true,force:true}); }
 }
 const gitCrlfToLf=bytes=>Buffer.from(bytes.toString('latin1').replace(/\r\n/g,'\n'),'latin1');

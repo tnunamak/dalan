@@ -1,4 +1,5 @@
 import { readEnv } from './env.mjs';
+import { t3HelperEnvironment } from './child-env.mjs';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
@@ -56,7 +57,7 @@ export async function runtime(home) {
 
 export async function cliCommand(serverVersion) {
   const command = readEnv('DALAN_T3_COMMAND') || 't3';
-  const version = await execFileAsync(command, ['--version'], { timeout: 5000 }).catch(() => null);
+  const version = await execFileAsync(command, ['--version'], { timeout: 5000, env: t3HelperEnvironment() }).catch(() => null);
   if (!version || !version.stdout.includes(serverVersion)) throw new T3PreDispatchError('matching T3 auth command is unavailable');
   return command;
 }
@@ -68,7 +69,7 @@ export async function issueSession(command, baseDir) {
       'auth', 'session', 'issue', '--json', '--ttl', '2m', '--label', 'dot-bridge-result-delivery',
       '--subject', 'dot-bridge', '--base-dir', baseDir,
       '--scope', 'orchestration:read', '--scope', 'orchestration:operate',
-    ], { timeout: 15000, maxBuffer: 64 * 1024 }));
+    ], { timeout: 15000, maxBuffer: 64 * 1024, env: t3HelperEnvironment() }));
   } catch { throw new T3PreDispatchError('T3 auth session issue failed'); }
   let issued;
   try { issued = JSON.parse(stdout); } catch { throw new T3PreDispatchError('T3 auth returned invalid JSON'); }
@@ -77,7 +78,7 @@ export async function issueSession(command, baseDir) {
 }
 
 export async function revokeSession(command, baseDir, sessionId) {
-  await execFileAsync(command, ['auth', 'session', 'revoke', sessionId, '--base-dir', baseDir], { timeout: 10000 }).catch(() => {});
+  await execFileAsync(command, ['auth', 'session', 'revoke', sessionId, '--base-dir', baseDir], { timeout: 10000, env: t3HelperEnvironment() }).catch(() => {});
 }
 
 export async function authenticatedRequest(origin, token, pathname, method = 'GET') {

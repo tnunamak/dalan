@@ -352,7 +352,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     catch (error) { return fail('credential_isolation_unavailable', error); }
     const expect = { ...(isolation.home === 'hidden' || isolation.network === 'off'
       ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev } : {}), unset: maskedCredentials(env.env, managerEnv), ...(hide.length ? { hide } : {}) };
-    fs.writeFileSync(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: path.join(dir, 'src'), ...(expect ? { expect } : {}) }), { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: path.join(dir, 'src'), command_env: Object.keys(env.env ?? {}), ...(expect ? { expect } : {}) }), { mode: 0o600 });
     // Both exist before the unit starts, so a hidden-home run can bind each as its own writable mount (isolationProperties).
     for (const name of ['out.log', 'exit.json']) fs.closeSync(fs.openSync(path.join(dir, name), 'a', 0o600));
     const unit = systemd.unitName(id);
