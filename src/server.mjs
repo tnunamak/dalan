@@ -14,7 +14,7 @@ import { inspectOwnerOffer } from './owner-offer-inspection.mjs';
 import { isProblemCandidate, problemDocument, PROBLEM_CONTENT_TYPE } from './http-problems.mjs';
 import { resolveRequesterRoute, ROUTE_UNLABELLED } from './requester-route.mjs';
 import { publicationRequestOf } from './publication-operations.mjs';
-import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
+import { bindOwnerProblemResponse, ownerActionProblem, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
 import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
 import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-feed-cloud-events.mjs';
 import { ACCOUNT as builtinAccount } from './as.mjs';
@@ -3210,7 +3210,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
 const adminServer=http.createServer(async(req,res)=>{
   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
   const requestStartedAt=Date.now();
-  let rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false;
+  let rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false, ownerActionPath=null;
   try {
     const url=new URL(req.url,'http://localhost'), operation=ownerOperation(url.pathname,req.method);
     if(operation){
@@ -3221,6 +3221,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       url.pathname=operation.legacy;
     }
+    ownerActionPath=url.pathname;
     const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{};
     const continuesRecoveryIntent=!operation&&req.method==='POST'&&url.pathname==='/submit'
       ? acceptedRecoveryReplay.accept(req.headers['x-dalan-accepted-recovery-replay'],raw) : ()=>false;
@@ -4565,7 +4566,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(e.code===ASSIGNMENT_VERSION_REFUSAL&&e.refusal)return json(res,400,{...e.refusal,request_certainty:'declined'});
     if(e.code==='human_confirmation_required')return json(res,403,{code:e.code,error:e.message,request_certainty:'declined'});
-    if(['confirmation_required','confirmation_stale','confirmation_declined'].includes(e.code)&&e.confirmation!==undefined)return json(res,409,{code:e.code,error:e.message,confirmation:e.confirmation,request_certainty:'declined'});
+
     if(e.code===CONSUMER_REQUIRED||e.code===CONSUMER_UNREACHABLE||e.code==='invalid_consumer'||e.code===ACTION_REQUIRED||e.code==='invalid_action'||e.code==='action_changed'||e.code===CONSUMER_CHANGED)return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
     if(e.code==='deleted')return json(res,410,{code:'deleted',error:e.message,request_certainty:'not_sent'});
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
@@ -4578,7 +4579,15 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code==='subagent_offer_unresolved')return json(res,409,{code:e.code,error:e.message,unresolved_request_id:e.unresolved_request_id,remedies:e.remedies,request_certainty:'declined'});
     if(e.owner_access_unavailable===true) return json(res,400,publicOwnerDenial());
     if([ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH].includes(e.code))return json(res,400,{code:e.code,error:e.message});
-    if(e.code==='stale_question')return json(res,400,{code:'stale_question',error:e.message});
+    const ownerAction=req.method==='POST'&&ownerActionPath!==null?ownerActionProblem(e.code,{path:ownerActionPath}):null;
+    if(ownerAction) {
+      const advice=adviceFor(ownerAction.code);
+      return json(res,ownerAction.status,{code:ownerAction.code,error:ownerAction.detail,fix:[ownerAction.fix],
+        ...(advice?{requester_advice:[advice]}:{}),
+        // Existing authenticated confirmation previews remain available to legacy callers only.
+        ...(ownerAction.code.startsWith('confirmation_')&&e.confirmation!==undefined?{confirmation:e.confirmation}:{}),
+        request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
+    }
     if(!rejected&&typeof e.code==='string'&&e.code.startsWith('worker_push_'))return json(res,400,{code:e.code,error:e.message,request_certainty:'declined'});
 
     // A pin the worker mirror cannot materialize is the requester's input to fix: a typed refusal, not a bridge outage.

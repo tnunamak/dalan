@@ -1,4 +1,5 @@
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
+import { ownerActionProblem } from './owner-http-problems.mjs';
 import { secretContentRule } from './redaction.mjs';
 import { acceptabilityOf, withAcceptability } from './refusal-acceptability.mjs';
 
@@ -89,8 +90,9 @@ const facts = new Map(Object.entries({
   principal_unverified:['activation','The caller does not name one verified worker credential.','Connect the worker with its own credential (`dalan connect start --worker NAME`), then poll again.'],
   settlement_deadline:['activation','The job reached its settlement deadline before it finished.','Read its outcome with `dalan get ID`; submit a new job if the work is still needed.'],
   capacity_full:['activation','Every claim lane for this worker is in use.','Wait for a running job to finish, or raise worker_lane_capacity (or worker_max_claims for one worker) in limits.json.'],
+  stale_question:['activation','This question is no longer open for answers.','Read current questions and answer the active question, if one is open.'],
   confirmation_required:['admission','This job is outside the worker relationship\'s standing scope, so the owner must confirm the exact preview before it is admitted.','Show the preview to the owner. They confirm with `dalan approve ID --revision DIGEST`; then submit the same request again. No job exists until then.'],
-  confirmation_stale:['admission','The preview changed or expired before the owner confirmed it, so nothing was admitted.','Read the current preview, and have the owner confirm that revision with `dalan approve ID --revision DIGEST`.'],
+  confirmation_stale:['admission','The confirmation is no longer current.','Read the current preview, and have the owner confirm that revision with `dalan approve ID --revision DIGEST`.'],
   confirmation_declined:['admission','The owner declined this exact job, so no job was created.','Change the job, or ask the owner; the owner is not asked about this exact job a second time.'],
   relationship_not_found:['admission','No relationship with that ID exists.','Run `dalan relationships` to see the current ones; `dalan worker allow` or `dalan connect start --worker NAME` creates one.'],
   relationship_ended:['admission','The relationship for this worker has ended.','Run `dalan connect start --worker NAME` and approve the pairing to pair this worker again under a new relationship.'],
@@ -238,6 +240,16 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     const item=adviceFor('owner_access_unavailable');
     return {code:item.code,cause_code:item.code,request_certainty:mutationSent?'unconfirmed':'not_sent',
       error:item.cause,requester_advice:[item]};
+  }
+  if(error?.kind==='http'&&['stale_question','confirmation_required','confirmation_stale','confirmation_declined'].includes(error.code)
+      &&ownerActionProblem(error.code,{status:error.http_status})) {
+    const item=adviceFor(error.code);
+    if(error.request_certainty==='declined') return {code:item.code,cause_code:item.code,request_certainty:'declined',
+      error:item.cause,requester_advice:[item]};
+    if(mutationSent) {
+      const recover=adviceFor('owner_result_unconfirmed');
+      return {code:recover.code,cause_code:item.code,request_certainty:'unconfirmed',error:recover.cause,requester_advice:[recover]};
+    }
   }
   // A 400/422 carrying that exact refusal is a definite decline: no job was
   // created. A 409, 5xx or transport error proves no such thing and keeps

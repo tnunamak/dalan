@@ -28,8 +28,36 @@ const descriptions={
   'withdrawal-key-conflict':{status:409,title:'Withdrawal key conflict',detail:'This attempt made no change. Inspect the original withdrawal decision.'},
   'admission-deferred':{status:409,title:'Admission deferred',detail:'This attempt did not queue work. Follow any retry interval and check readiness before trying again.'},
 };
+// Closed response vocabulary. Route checks are used only at the trusted
+// server/client boundaries; arbitrary error text is never a typed refusal.
+const ownerActionRules=new Map([
+  ['stale_question',[400,['/answer','/continuing/decline'],'Question no longer open','This question is no longer open for answers.','Read current questions and answer the active question, if one is open.']],
+  ['confirmation_required',[409,['/submit','/confirmation'],'Owner confirmation required','The exact preview needs owner confirmation.','Read the preview and confirm its current revision.']],
+  ['confirmation_stale',[409,['/submit','/confirmation'],'Confirmation no longer current','The confirmation is no longer current.','Read the current preview before confirming its revision. If no preview remains, request a fresh one.']],
+  ['confirmation_declined',[409,['/submit','/confirmation'],'Confirmation declined','The owner declined the exact preview.','Review the original decision before changing the request.']],
+  ['delete_not_stored',[409,['/delete'],'Job not stored','Only a stored job can be deleted.','Read the held request or resolve the pending preview instead.']],
+  ['delete_not_terminal',[409,['/delete'],'Job not ready to delete','Only a terminal job can be deleted.','Wait for the job to end, or cancel it before deleting it.']],
+  ['waiter_expired',[410,['/protocol/wait'],'Waiter expired','This waiter registration has expired.','Read the job state before requesting a current waiter.']],
+  ['registration_conflict',[409,['/protocol/wait'],'Waiter registration conflict','The waiter registration conflicts with a previous registration.','Inspect the prior registration before changing it.']],
+  ['command_conflict',[409,['/protocol/wait'],'Waiter command conflict','The command key already names a different operation.','Inspect the original command receipt.']],
+  ['revision_conflict',[409,['/protocol/wait'],'Waiter revision conflict','The requested revision is no longer current.','Read the latest job revision before registering a waiter.']],
+]);
+export function ownerActionProblem(code,{path,status}={}) {
+  const rule=ownerActionRules.get(code);
+  if(!rule||status!==undefined&&status!==rule[0]) return null;
+  const legacy=ownerOperations[path]?.legacy??path;
+  if(path!==undefined&&!rule[1].includes(legacy)) return null;
+  return {code,status:rule[0],title:rule[2],detail:rule[3],fix:rule[4]};
+}
+
+export const ownerAccessConcealed=raw=>['owner_access_unavailable','unknown_request','owner_unattributable'].includes(raw?.code)||
+  typeof raw?.error==='string'&&/^(?:invalid owner capability|assignment not found|artifact not found|message not found|not found)$/i.test(raw.error);
 export function ownerProblem(status,raw={}){
-  const hidden=['owner_access_unavailable','unknown_request','owner_unattributable'].includes(raw.code)||typeof raw.error==='string'&&/^(?:invalid owner capability|assignment not found|artifact not found|message not found|not found)$/i.test(raw.error);
+  const hidden=ownerAccessConcealed(raw);
+  const typed=!hidden&&ownerActionProblem(raw.code,{status});
+  if(typed) return {type:'urn:dalan:owner-problem:'+typed.code.replaceAll('_','-'),code:typed.code,status:typed.status,
+    title:typed.title,detail:typed.detail,fix:typed.fix,
+    ...(['declined','unconfirmed'].includes(raw.request_certainty)?{request_certainty:raw.request_certainty}:{})};
   // Only the trusted metadata-timeout branch currently distinguishes definite
   // no-effect from uncertainty for the same 503. Never infer it from other
   // failures, status alone, caller text, or a missing/malformed certainty.
