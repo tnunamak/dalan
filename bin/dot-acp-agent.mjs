@@ -14,6 +14,7 @@ import * as acp from '@agentclientprotocol/sdk';
 import { sessionPath, readJsonPrivate, writeJsonPrivate } from '../integrations/t3/acp-kit/src/session-store.mjs';
 import { acquireLock, LockBusyError } from '../integrations/t3/acp-kit/src/lock.mjs';
 import { createRefuse, cancelBudgetMs, CANCEL_CLEANUP_MS } from '../integrations/t3/acp-kit/src/errors.mjs';
+import { retryableAdminMutationRefusal } from '../src/admin-http-client.mjs';
 import { detectPresentPatches } from '../src/patch-apply.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import {
@@ -32,7 +33,7 @@ const CANCEL_BUDGET_MS = cancelBudgetMs(process.env.DOT_ACP_CANCEL_BUDGET_MS); /
 const CANCEL_GRACE_MS = 2000; // T3 uses cancel followed by a prompt for steering.
 // Submit does server-side work that reads never do (it reads the pinned repository to scan the scope, checks pull request
 // state and, for builds, runs the check-readiness probes), so it gets its own deadline; every other call keeps the 5 s
-// DOT_ACP_HTTP_TIMEOUT_MS. A submit that times out is retried by request id, which the bridge treats as the same job.
+// DOT_ACP_HTTP_TIMEOUT_MS. An uncertain submit is reconciled by its saved request id, not sent again here.
 const SUBMIT_DEADLINE_MS = num('DOT_ACP_SUBMIT_DEADLINE_MS', 30_000);
 const SUBMIT_RETRIES = 2;
 const MAX_ATTEMPTS = 6;
@@ -443,8 +444,8 @@ async function acquire(s, parsed, ctl) {
       prepared.repositoryContext=withReadScope(prepared.repositoryContext,admitted.repository_scope?.scope_paths,admitted.repository_scope?.file_count);
     }
     catch (e) {
-      if (e.message === 'request_id conflict') {
-        if (e.http_status === 409 && !priorSubmitUncertain) definitiveConflictRid = rid;
+      if (e.kind === 'http' && e.http_status === 409 && e.message === 'request_id conflict') {
+        if (!priorSubmitUncertain) definitiveConflictRid = rid;
         if (priorSubmitUncertain || submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
         else submitRetries++;
         attempt--; continue;
@@ -470,9 +471,10 @@ async function acquire(s, parsed, ctl) {
         throw verdictRefusal(e);
       }
       // Only actual submit failures can make the stored intent uncertain.
-      if(e.request_certainty==='unconfirmed'||(transient(e)&&e.request_certainty!=='not_sent'))
+      const safeRetry=retryableAdminMutationRefusal(e);
+      if(e.request_certainty==='unconfirmed'||(transient(e)&&!safeRetry&&!['not_sent','declined'].includes(e.request_certainty)))
         priorSubmitUncertain=true;
-      if (transient(e) && submitRetries++ < SUBMIT_RETRIES) { attempt--; continue; }
+      if (safeRetry && submitRetries++ < SUBMIT_RETRIES) { attempt--; continue; }
       if(priorSubmitUncertain) throw unconfirmedSubmit();
       if (/^(?:worker|dot) queue is full/.test(e.message)) throw new Refusal(e.message);
       const size = e.http_status === 400 ? sizeRefusal(e.message, Buffer.byteLength(parsed.brief)) : null;
