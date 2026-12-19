@@ -1216,10 +1216,10 @@ function breakWaitReply(breakId,requestIds,note) {
   return {status:'worker_break',requester_advice:[adviceFor('worker_break')],break_id:breakId,report_summary:null,blocker_text:null,notice:maskText(note),
     request_ids:requestIds,artifact_ids:[],...store.breakForecast(breakId)};
 }
-function activeBreakWait(row) {
+function activeBreakWait(row,{includeQuestions=false}={}) {
   if(!row||!['queued','claimed'].includes(row.status)) return null;
   const active=store.holdingBreak(row.target_worker??'dot');
-  return active?{...breakWaitReply(active.id,[row.request_id],'The worker is on a usage break.'),request_id:row.request_id,...store.continuingAttribution(row.request_id)}:null;
+  return active?{...breakWaitReply(active.id,[row.request_id],'The worker is on a usage break.'),request_id:row.request_id,...(includeQuestions?store.ownerQuestionFields(row.request_id):{}),...store.continuingAttribution(row.request_id)}:null;
 }
 // Only the sealed report snapshot can identify the delivered diff. A job's
 // launch or post-run digest cannot stand in for the check phase's actual input.
@@ -1449,7 +1449,7 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
     if(left<=0) {
       detach();
       let workerBreak=null;
-      try { workerBreak=activeBreakWait(row); } catch { /* a failed break lookup still completes this wait */ }
+      try { workerBreak=activeBreakWait(row,{includeQuestions:true}); } catch { /* a failed break lookup still completes this wait */ }
       return json(res,200,workerBreak??{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId)});
     }
     timer=setTimeout(poll,Math.min(200,left));timer.unref?.();
@@ -1504,7 +1504,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
         return terminalWaitReply(res,requestId,consume);
       }
       blocker=queuedRepositoryBlocker(row);
-      const workerBreak=!blocker&&activeBreakWait(row);
+      const workerBreak=!blocker&&activeBreakWait(row,{includeQuestions:true});
       if(workerBreak) return json(res,200,workerBreak);
     } catch { /* the request may have expired while waiting */ }
     json(res,200,{...(blocker?{status:'blocker',report_summary:null,blocker_text:blocker.message,artifact_ids:[],queue_blocker:blocker}:{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]}),request_id:requestId,...store.ownerQuestionFields(requestId),...store.continuingAttribution(requestId)});

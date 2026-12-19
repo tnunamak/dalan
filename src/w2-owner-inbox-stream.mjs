@@ -39,6 +39,9 @@ function classify(store,row) {
   if(!store.hasAssignment(id)&&!store.pullQueue.row(id)) return {...base,kind,visible:false,gap:'job_expired'};
   // The owner's check is still open: the result is not terminal. Hold the event: it is recorded as held and listed.
   if(store.verificationSettling(id)) return {...base,kind,visible:false,held:OWNER_INBOX_HELD};
+  const askPrefix='question:ask:';
+  if (row.reason?.startsWith(askPrefix) &&
+    !store.waitingOnOwnerAnswer(id,row.reason.slice(askPrefix.length))) return {...base,kind,visible:false};
   if (row.reason?.startsWith('question:reminder:') &&
     !store.questionReminderCurrent(id,row.reason.slice('question:reminder:'.length))) return {...base,kind,visible:false};
   let item;

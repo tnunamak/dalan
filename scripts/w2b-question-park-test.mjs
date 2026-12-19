@@ -2,7 +2,7 @@
 // the answer makes it input_ready, a new epoch consumes the answer once, and every other end is typed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.mjs';
@@ -10,6 +10,7 @@ import { QUESTION_PARK_MAX_MS, clarificationsUsed, questionReminderInterval } fr
 import { inboxItem } from '../src/inbox.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
 import { ownerInboxStream } from '../src/w2-owner-inbox-stream.mjs';
+import { continuingEvent } from '../src/continuing-events.mjs';
 import { messageFor } from '../src/destinations/t3.mjs';
 
 const HOUR = 3_600_000;
@@ -387,4 +388,59 @@ test('the human-only headline is for the operator, not the owner agent', () => {
   const interval=questionReminderInterval();
   clock.t=2*interval;
   assert.equal(store.sweepQuestionReminders(interval),0);
+});
+test('review: answered original event should not be projected as another recovered question', () => {
+  const {store}=open(),job='review_mismatch';
+  submit(store,job); ask(store,job,claim(store,job),'q-a'); store.sweepStaleLeases(20);
+  store.db.prepare(`INSERT INTO job_questions(request_id,question_id,claim_id,epoch,worker,subject,text,asked_at,purpose)
+      SELECT request_id,'q-b',claim_id,epoch+1,worker,subject,'Other question',asked_at,purpose FROM job_questions WHERE request_id=? AND question_id='q-a'`).run(job);
+  store.db.prepare(`INSERT INTO question_parks(request_id,question_id,epoch,claim_id,purpose,respondent,parked_at,expires_ms,state)
+      SELECT request_id,'q-b',epoch+1,claim_id,purpose,respondent,parked_at,expires_ms,state FROM question_parks WHERE request_id=? AND question_id='q-a'`).run(job);
+  const laterGrant=store.db.prepare("SELECT claim_id,epoch FROM job_questions WHERE request_id=? AND question_id='q-b'").get(job);
+  continuingEvent(store.db,job,'question_open',store.stamp(),laterGrant,'question:ask:q-b');
+  const later=store.db.prepare("SELECT seq FROM continuing_events WHERE request_id=? AND reason='question:ask:q-b'").get(job);
+  const earlier=store.db.prepare("SELECT seq FROM continuing_events WHERE request_id=? AND reason='question:ask:q-a'").get(job);
+  assert.ok(earlier?.seq);
+  assert.ok(ownerInboxStream(store).read().events.some(e=>e.sequence===earlier.seq));
+  assert.ok(ownerInboxStream(store).read().events.some(e=>e.sequence===later.seq));
+  answer(store,job,'q-a','Continue');
+  assert.equal(store.ownerInbox(job).waiting_on_answer.question_id,'q-b');
+  assert.equal(ownerInboxStream(store).read().events.some(e=>e.sequence===earlier.seq),false,'the answered q-a ask must not remain visible solely because q-b is open');
+  assert.ok(ownerInboxStream(store).read().events.some(e=>e.sequence===later.seq),'q-b original ask remains visible');
+  store.db.close();
+});
+
+test('a still-open human-only original ask remains in the owner inbox', () => {
+  const {store}=open(),job='human-original-projection';
+  submit(store,job);ask(store,job,claim(store,job),'q-human','human_decision');
+  store.sweepStaleLeases(20);
+  const {seq}=store.db.prepare("SELECT seq FROM continuing_events WHERE request_id=? AND reason='question:ask:q-human'").get(job);
+  assert.ok(ownerInboxStream(store).read().events.some(row=>row.sequence===seq));
+  assert.equal(store.ownerQuestionFields(job).waiting_on_answer.human_only,true);
+  store.db.close();
+});
+
+test('worker-break deadline reads exact ordinary plural fields without delivering another notice', () => {
+  // Exercise the server's actual pure projection without importing the listener.
+  const source=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const body=source.match(/^function activeBreakWait\([\s\S]*?^}/m)?.[0];
+  assert.ok(body);
+  const {store}=open(),job='question-break-projection';
+  submit(store,job);ask(store,job,claim(store,job),'q-break');
+  store.sweepStaleLeases(20);
+  const project=new Function('store','breakWaitReply',body+'\nreturn activeBreakWait;')(
+    {holdingBreak:()=>({id:9}),ownerQuestionFields:id=>store.ownerQuestionFields(id),continuingAttribution:()=>({})},
+    (id,ids,notice)=>({status:'worker_break',break_id:id,request_ids:ids,notice}));
+  const row=store.get(job);
+  const ordinary=store.ownerQuestionFields(job);
+  const getNoticeCount=()=>store.db.prepare('SELECT count(*) AS n FROM notifications WHERE request_id=?').get(job).n;
+  const count=getNoticeCount();
+  const reply=project(row,{includeQuestions:true});
+  assert.equal(reply.status,'worker_break');
+  assert.deepEqual(reply.waiting_on_answer,ordinary.waiting_on_answer);
+  assert.deepEqual(reply.waiting_on_answers,ordinary.waiting_on_answers);
+  assert.equal(Object.hasOwn(project(row),'waiting_on_answers'),false,'non-deadline break projection is unchanged');
+  assert.equal(project({...row,status:'finished'},{includeQuestions:true}),null);
+  assert.equal(getNoticeCount(),count);
+  store.db.close();
 });
