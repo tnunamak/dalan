@@ -195,8 +195,10 @@ export function createReturningPoll(store, options = {}) {
       const idleMs = typeof store.resumeIdleMs === 'function' ? store.resumeIdleMs() : 0;
       if (idleMs <= 0) return { offered: [], findings: [], excess: 0 };
       const scope = scopeKey(worker,generation), start = [-1, 0, 0, ''];
+      const startCursor = scanState.get(scope)?.cursor ?? null;
+      const seekPosition = key => [key.has_due,key.due,key.settlement_seq,key.request_id];
       const keys = seek().all(worker, Number(generation.startsWith('connection:')), generation,
-        ...(scanState.get(scope)?.cursor ?? start), candidateCap);
+        ...(startCursor ?? start), candidateCap);
       const nowIso = new Date(now).toISOString(), cutoff = new Date(now-idleMs).toISOString();
       const picked = [], tuples = new Map();
       let processed = 0;
@@ -217,27 +219,31 @@ export function createReturningPoll(store, options = {}) {
         const count = tuples.get(tuple);
         if (count >= cfg.membersPerTuple || !eligible(c)) continue;
         tuples.set(tuple,count+1);
-        picked.push({ c, e });
+        picked.push({ c, e, index: processed - 1 });
       }
       // Continue after every visited key, including rejected entries. Newly inserted earlier keys are seen
       // on wrap. Do not keep materialized claims or claim authority in the cursor.
       const last = keys[processed-1];
       const hasMore = processed < keys.length || keys.length === candidateCap;
-      const cursor = hasMore && last ? [last.has_due,last.due,last.settlement_seq,last.request_id] : null;
+      let cursor = hasMore && last ? seekPosition(last) : null;
       const offered = [], findings = [], evaluated = [];
+      let firstOfferIndex = null;
       const hold = (c, code, reason) => findings.push({ request_id: c.request_id, claim_id: c.claim_id, code, reason });
-      for (const { c, e } of picked) {
+      for (const { c, e, index } of picked) {
         evaluated.push(c);
         if (relationshipChanged(e, worker)) hold(c, 'blocked_binding_changed', 'relationship_changed');
         else if (!e) hold(c, 'eligibility_unverified', 'deadline_unknown');
         else if (e.due_ms - now <= lead) hold(c, 'eligibility_unverified', 'insufficient_lead_time');
-        else offered.push(c);
+        else { firstOfferIndex ??= index; offered.push(c); }
       }
       // Lower bound only; never count the unvisited suffix. The owner projection only needs a nonzero
       // indication that this poll may have omitted otherwise eligible work.
       const excess = Math.max(0, keys.length - evaluated.length) + Number(hasMore && processed === keys.length);
       // A scan that ran past its budget cannot show its offers are still timely: offer nothing this poll.
       if (offered.length && elapsed() - started > cfg.scanBudgetMs) {
+        // Those offers never reached the worker. Resume immediately before the earliest
+        // suppressed key; the next bounded scan rechecks eligibility and authority from scratch.
+        cursor = firstOfferIndex === 0 ? startCursor : seekPosition(keys[firstOfferIndex - 1]);
         for (const c of offered.splice(0)) hold(c, 'eligibility_unverified', 'scan_over_budget');
       }
       const at = store.stamp();
