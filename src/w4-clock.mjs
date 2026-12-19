@@ -140,12 +140,14 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
   // Failed samples cannot date an incident. Record the last proved lower bound as its earliest
   // possible time, with no elapsed monitor. Never fabricate an incident/anchor on a new Store.
   let unreadablePending = false;
-  function persistUnreadable() {
+  function persistUnreadable({ retryOnRollback = true } = {}) {
     const row = get();
     if (!row) { unreadablePending = false; return; }
     if (db.isTransaction) {
       // A refused grant rolls back the caller's writes. Keep this observed clock fault independently.
-      store.afterRollback(() => { if (unreadablePending) store.inTransaction(persistUnreadable); });
+      if (retryOnRollback) store.afterRollback(() => {
+        if (unreadablePending) store.inTransaction(() => persistUnreadable({ retryOnRollback: false }));
+      });
       store.afterCommit(() => { unreadablePending = false; });
     }
     if (row.state !== 'unverified' || row.reason !== 'clock_sample_unreadable') {
