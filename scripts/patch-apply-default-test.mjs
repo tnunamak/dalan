@@ -156,7 +156,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'patchEditedFiles', 'materializePatch', 'publicationError',
     'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential', 'publisherAttestationProblem',
-    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'publicationBase', 'checkReceiptProblem', 'w4DisclosureGate',
+    'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'publicationBase', 'checkReceiptProblem', 'w4DisclosureGate', 'gitEnv', 'publisherProcessEnv',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
     () => gates ? (gates.policy ? { ...gates.policy, revision: { id: 'fixture-1', digest: 'fixture' } } : gates.policy) : ({}),
@@ -180,7 +180,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}), 'refused_before_write',
     () => { credentialReads++; return gates?.missingCredential ? null : { dir: '/fixture-publisher', covers: () => true }; },
     () => null,
-    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, publicationBase, checkReceiptProblem, w4DisclosureGate,
+    'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, publicationBase, checkReceiptProblem, w4DisclosureGate, ()=>({}), ()=>({}),
   );
   let checks = 0;
   const run = ({dryRun, approve, standingOnly} = {}) => materialize({
@@ -460,8 +460,8 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     }
     if (args.includes('ls-tree')) return row(Buffer.from('item.txt\0'));
     if (args.includes('rev-parse') && args.includes('--show-toplevel')) return row('/fixture/repo');
-    if (args.includes('remote') && args.includes('get-url')) return row('https://github.com/fixture/repo');
-    if (args.includes('remote')) return row('origin');
+    if(args.includes('--get-regexp')&&args.includes('--no-includes'))
+      return row('remote.origin.url\nhttps://github.com/fixture/repo\0');
     if (args[0] === 'cat-file' && args[1] === 'commit') {
       assert.deepEqual(args, ['cat-file', 'commit', head]);
       assert.equal(encoding, 'buffer');
@@ -532,7 +532,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     'path', 'materializeRepo', 'spawnSync', 'process', 'publisherGhEnv', 'publisherGitEnv', 'publisherRemote', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
     'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef', 'ghLoginCount', 'refusedBeforeWrite',
-    'readPublicationTarget', 'judgeTarget', 'grantError', 'publisherCommitIdentity', 'w4DisclosureGate',
+    'readPublicationTarget', 'judgeTarget', 'grantError', 'publisherCommitIdentity', 'w4DisclosureGate', 'publisherExecutable', 'publisherProcessEnv',
     source.slice(marker, end).replaceAll('export function', 'function') + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
@@ -568,9 +568,10 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     (error, refusal) => Object.assign(error, { outcome: 'refused_before_write', refusal, patch_available: true }),
     readPublicationTarget, judgeTarget,
     (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code, outcome: 'refused_before_write', refusal: code, patch_available: true }),
-    publisherCommitIdentity, w4DisclosureGate,
+    publisherCommitIdentity, w4DisclosureGate, (value,fallback)=>value??fallback, ()=>({}),
   );
   const run = () => producer({
+    got:{report:{delegated_result:{candidate:{git_tree:tree,base_sha:base}}}},
     publisher: { dir: '/fixture-publisher', covers: () => true, attestation: { principal: 'fixture' } }, dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
     commitDate: '1700000000 +0000', repo: 'fixture/repo', branch: 'dalan/fixture-request', baseAdvance: 'allow_same_ref', title, buildDescription: () => description, prBase: 'main', draft: true,
     introduction, budget: {
@@ -834,13 +835,16 @@ test('materialize reads the exact prepared blobs with local-only Git, but deleti
   const plain = preparedCommitProbe();
   assert.equal((await plain.run()).verified_head_sha, plain.head);
   const reads = plain.commands.filter(args => args.includes('--batch-check') || args.includes('--batch'));
-  assert.deepEqual(reads, [['cat-file', '--batch-check'], ['cat-file', '--batch'], ['cat-file', '--batch-check']]);
+  const metadata=['cat-file','--batch-check'], bytes=['cat-file','--batch'];
+  // First check changed blobs; then scan the complete closure while preparing
+  // and again at both branch and draft dispatch cuts.
+  assert.deepEqual(reads,[metadata,bytes,...Array.from({length:3},()=>[metadata,metadata,bytes]).flat()]);
   const remove = preparedCommitProbe({
     rawChanges: materializeRawChange({ newMode: '000000', newObject: '0'.repeat(40), status: 'D' }),
   });
   await remove.run();
-  // Only the W3-27 enumeration (commit and tree) is typed; no blob is read.
-  assert.deepEqual(remove.commands.filter(args => args.includes('--batch-check') || args.includes('--batch')), [['cat-file', '--batch-check']]);
+  // Prepare and both dispatch cuts type the commit/tree. No deleted blob leaves.
+  assert.deepEqual(remove.commands.filter(args => args.includes('--batch-check') || args.includes('--batch')),[metadata,metadata,metadata]);
 });
 
 test('materialize retains a sealed patch when its prepared bytes are a standard LFS pointer', async () => {

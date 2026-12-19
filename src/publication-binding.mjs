@@ -38,7 +38,7 @@ export const PUBLICATION_SCAN_RULES_VERSION = 'dalan-publication-text-scan-v1';
 // The immutable binding of one publication (v3:454, v3:471, W3-10, W3-29, W3-38), stored beside the ref identity in the ledger at
 // reserve. It is not part of the ref hash: the ref names an intent, the binding says what the intent was read against.
 // `target` is the first read of the publication target under the publisher login (src/publication-target.mjs).
-export function buildPublicationBinding({ repo, baseRef, baseOid, target, policyRevision, baseAdvance, qualification, publisher, outgoingDigest, scanEpoch }) {
+export function buildPublicationBinding({ repo, baseRef, baseOid, target, policyRevision, baseAdvance, qualification, publisher, outgoingDigest, scanEpoch, outgoing }) {
   const base = { repo_id: target.repo_id, owner_id: target.owner_id, ref: baseRef, oid: baseOid };
   return {
     schema: 'dalan.publication_binding.v1',
@@ -53,7 +53,7 @@ export function buildPublicationBinding({ repo, baseRef, baseOid, target, policy
     publisher: { principal: publisher.attestation.principal, credential_id: publisher.attestation.credential_id },
     audience: { visibility: target.visibility },
     ...(target.protection_sources ? { protection_sources: { ...target.protection_sources } } : {}),
-    outgoing: { head_digest: outgoingDigest },
+    outgoing: { head_digest: outgoingDigest, ...outgoing },
     scan: { rules_version: PUBLICATION_SCAN_RULES_VERSION, epoch: scanEpoch },
   };
 }
@@ -73,6 +73,7 @@ export function bindingMismatch(stored, fresh) {
     ['policy_revision', stored.policy_revision, fresh.policy_revision], ['base_advance', stored.base_advance, fresh.base_advance],
     ['publisher', stored.publisher?.principal?.toLowerCase(), fresh.publisher?.principal?.toLowerCase()],
     ['audience.visibility', stored.audience?.visibility, fresh.audience?.visibility],
+    ['outgoing', stored.outgoing, fresh.outgoing], ['scan', stored.scan, fresh.scan],
     ['qualification.state', stored.qualification?.state, fresh.qualification?.state],
     ['qualification.receipt_id', stored.qualification?.receipt_id, fresh.qualification?.receipt_id],
   ].filter(([, a, b]) => !same(a, b)).map(([name]) => name);

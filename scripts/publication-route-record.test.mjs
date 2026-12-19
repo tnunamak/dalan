@@ -24,7 +24,7 @@ const live = {receipt_id: 'l1', kind: 'live', issuer: 'owner', date: '2026-12-14
   publication: {branch_ref: 'refs/heads/dalan/v1/bridge_request_1', head_sha: 'a'.repeat(40)}};
 const route = (receipts, state) => ({route_id: 'github-create-once', forge: 'github.com', object_format: 'sha1', effects: ['branch_create_once', 'draft_pr'], namespace: 'refs/heads/dalan/v1/', state, receipts});
 const recordFile = (name, record) => { const file = path.join(root, name + '.json'); fs.writeFileSync(file, JSON.stringify(record)); return file; };
-let base, patch, n = 0;
+let base, patch, candidateTree, n = 0;
 
 before(() => {
   process.env.HOME = path.join(root, 'home'); fs.mkdirSync(process.env.HOME);
@@ -34,12 +34,14 @@ before(() => {
   sh(work, 'add', '.'); sh(work, 'commit', '-m', 'base'); sh(work, 'remote', 'add', 'origin', bare); sh(work, 'push', 'origin', 'main');
   base = sh(work, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(work, 'a.txt'), 'one\n2\nthree\n');
-  patch = Buffer.from(sh(work, 'diff') + '\n'); sh(work, 'checkout', '--', 'a.txt');
+  patch = Buffer.from(sh(work, 'diff') + '\n');
+  sh(work,'add','a.txt');candidateTree=sh(work,'write-tree');
+  sh(work,'reset','HEAD','--','a.txt');sh(work,'checkout','--','a.txt');
   sh(work, 'remote', 'set-url', 'origin', remote);
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
-    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
+    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(remote)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     if(a[0]==='auth') process.exit(0);
@@ -56,11 +58,12 @@ before(() => {
 });
 after(() => fs.rmSync(root, {recursive: true, force: true}));
 
+const exactChecks=value=>bindCheckReceipts(value,{tree:candidateTree});
 const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)) : [];
 const pushes = () => calls(/^\["git".*"push"/).length, ghCalls = () => calls(/^\["gh"/).length, drafts = () => calls(/^\["gh","pr","create"/).length;
 const publish = (file, { publication = 'draft', ...extra } = {}) => {
   const id = 'route_gate_' + (++n);
-  const row = bindCheckReceipts({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
+  const row = exactChecks({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
     report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication, pr_base: 'main'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});
@@ -141,7 +144,7 @@ const flipDuring = async (name, flipOnCall, change) => {
     receipt: () => fs.writeFileSync(file, JSON.stringify(route([amendment2], 'qualified_fenced'))),
   }[change];
   const id = 'route_flip_' + (++n);
-  const row = bindCheckReceipts({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
+  const row = exactChecks({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
     report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication: 'draft', pr_base: 'main'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});

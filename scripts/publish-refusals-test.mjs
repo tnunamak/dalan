@@ -93,7 +93,10 @@ try {
   fs.writeFileSync(path.join(work, 'a.txt'), 'one\ntwo\n');
   git(work, 'add', '.'); git(work, 'commit', '-m', 'base'); git(work, 'remote', 'add', 'origin', bare); git(work, 'push', 'origin', 'main');
   const base = git(work, 'rev-parse', 'HEAD');
-  const diffOf = change => { change(); git(work, 'add', '-A'); const d = git(work, 'diff', '--cached', '--binary') + '\n'; git(work, 'reset', '-q', '--hard', base); return Buffer.from(d); };
+  const candidateTrees=new Map();
+  const diffOf = change => { change(); git(work, 'add', '-A'); const d=Buffer.from(git(work,'diff','--cached','--binary')+'\n');
+    candidateTrees.set(createHash('sha256').update(d).digest('hex'),git(work,'write-tree'));
+    git(work,'reset','-q','--hard',base);return d; };
   const regular = diffOf(() => fs.writeFileSync(path.join(work, 'a.txt'), 'one\nTWO\n'));
   const symlink = diffOf(() => fs.symlinkSync('a.txt', path.join(work, 'link.txt')));
   // W3-21: a delta that declares attributes (filter, textconv, eol) changes how Git reads the very bytes Dalan scanned.
@@ -109,7 +112,7 @@ try {
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
     const e=process.env;fs.appendFileSync(${JSON.stringify(trace)}+'.env',JSON.stringify(['git',args,e.GH_CONFIG_DIR??null,e.GIT_CONFIG_GLOBAL??null,'GH_TOKEN' in e,'SSH_AUTH_SOCK' in e,e.GIT_SSH_COMMAND??null])+'\\n');
-    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});process.exit(r.status??1);`);
+    const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(remote)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     fs.appendFileSync(${JSON.stringify(trace)}+'.env',JSON.stringify(['gh',a,process.env.GH_CONFIG_DIR??null,null,'GH_TOKEN' in process.env,'SSH_AUTH_SOCK' in process.env,null])+'\\n');
@@ -120,7 +123,7 @@ try {
   fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
   const authority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
   const passed = { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] };
-  const makeRow = (id, patch, opts = {}) => bindCheckReceipts(makeRawRow(id, patch, opts));
+  const makeRow = (id, patch, opts = {}) => bindCheckReceipts(makeRawRow(id, patch, opts),{tree:candidateTrees.get(createHash('sha256').update(patch).digest('hex'))});
   const makeRawRow = (id, patch, { outcome = 'completed', verification = passed, base_sha = base, scope = ['a.txt', 'link.txt', 'sub'], publication = 'branch' } = {}) => ({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: scope, title: 'Change a', inputs: [{ github_repo: 'example-owner/example-repo', base_sha }] },
     report: { outcome, summary: 'Changed a.txt', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: { ...(publication === null ? {} : { requirements: { publication, pr_base: 'main' } }), verification },
@@ -441,8 +444,12 @@ try {
     const next = (name, body) => { fs.writeFileSync(path.join(disc, name), body); run('add', '-A'); run('commit', '-qm', name); return run('rev-parse', 'HEAD'); };
     const clean = next('fine.txt', 'plain text\n');
     const blob = run('rev-parse', clean + ':fine.txt');
-    assert.deepEqual(verifyDisclosedObjects(disc, { head: clean, parent, expectedBlobs: [blob], budget, env }), { objects: 3, extra_blobs: 0 }, 'commit, tree and the one expected blob');
-    assert.equal(verifyDisclosedObjects(disc, { head: clean, parent, expectedBlobs: [], budget, env }).extra_blobs, 1, 'a blob outside the list is found and scanned');
+    const closed=verifyDisclosedObjects(disc, { head: clean, parent, expectedBlobs: [blob], budget, env });
+    assert.deepEqual({objects:closed.objects,extra_blobs:closed.extra_blobs},{objects:3,extra_blobs:0},'commit, tree and expected blob');
+    assert.match(closed.closure_sha256,/^[a-f0-9]{64}$/);
+    const full=verifyDisclosedObjects(disc, { head: clean, parent, expectedBlobs: [], budget, env });
+    assert.equal(full.extra_blobs,1,'a blob outside the list is found and scanned');
+    assert.equal(full.closure_sha256,closed.closure_sha256,'scan reuse does not change the exact object closure');
     const leak = next('leak.txt', 'token ' + 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8' + '\n');
     assert.throws(() => verifyDisclosedObjects(disc, { head: leak, parent, expectedBlobs: [], budget, env }), error => error.publicationCode === 'content_unqualified', 'an unlisted secret blob is refused');
     const named = next('ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8', 'x\n');

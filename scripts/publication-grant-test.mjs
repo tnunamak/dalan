@@ -27,12 +27,14 @@ try {
   git(work, 'add', '.'); git(work, 'commit', '-m', 'base'); git(work, 'remote', 'add', 'origin', bare); git(work, 'push', 'origin', 'main');
   const base = git(work, 'rev-parse', 'HEAD');
   fs.writeFileSync(path.join(work, 'a.txt'), 'after\n');
-  const patch = Buffer.from(git(work, 'diff') + '\n'); git(work, 'checkout', '--', 'a.txt');
+  const patch = Buffer.from(git(work, 'diff') + '\n');
+  git(work,'add','a.txt');const candidateTree=git(work,'write-tree');
+  git(work,'reset','HEAD','--','a.txt');git(work,'checkout','--','a.txt');
   git(work, 'remote', 'set-url', 'origin', remote);
   process.env.DALAN_GIT = path.join(root, 'git-stub'); process.env.DALAN_GH = path.join(root, 'gh-stub');
   executable(process.env.DALAN_GIT, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const args=process.argv.slice(2);
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['git',...args])+'\\n');
-    if(fs.existsSync(${JSON.stringify(path.join(root,'private-failure'))}) && args.includes('--numstat')) {
+    if(fs.existsSync(${JSON.stringify(path.join(root,'private-failure'))}) && args.includes('--show-toplevel')) {
       console.error('synthetic local detail at /private/fixture/path');process.exit(43);
     }
     if(fs.existsSync(${JSON.stringify(path.join(root,'remove-denied'))}) && args.includes('worktree') && args.includes('remove')) {
@@ -44,7 +46,7 @@ try {
       spawnSync('git',['--git-dir',${JSON.stringify(bare)},'show-ref','--verify',args.at(-1)]).status===0) {
       setTimeout(()=>process.exit(88),30000);
     } else {
-      const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit'});
+      const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(remote)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});
       if(r.status===0 && args.includes('push') && fs.existsSync(${JSON.stringify(path.join(root,'lost-push-reply'))})) process.exit(45);
       process.exit(r.status??1);
     }`);
@@ -72,7 +74,8 @@ try {
   installFixturePublisher(installFile);
   fs.writeFileSync(installFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', draft: true, grant: ['org:example-owner'] }), { mode: 0o600 });
   const grantedAuthority = { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] };
-  const makeRow = (id, over = {}) => bindCheckReceipts({ request_id: id, status: 'finished', publication_authority: grantedAuthority,
+  const exactChecks=value=>bindCheckReceipts(value,{tree:candidateTree});
+  const makeRow = (id, over = {}) => exactChecks({ request_id: id, status: 'finished', publication_authority: grantedAuthority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: 'example-owner/example-repo', base_sha: base }] },
     report: { delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } }, ...over });
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).length : 0;

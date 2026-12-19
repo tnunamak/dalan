@@ -3,7 +3,7 @@
 // A protected branch is the comparison target, never the destination of a push, so only the namespace Dalan writes to is judged here.
 // Pure over one injected reader: `gh(args, label)` returns the trimmed text of a gh call made with the publisher login, or throws.
 
-export const TARGET_CODES = Object.freeze(['protected_namespace', 'namespace_unavailable', 'visibility_changed', 'publisher_identity_mismatch', 'repository_identity_changed']);
+export const TARGET_CODES = Object.freeze(['protected_namespace', 'namespace_unavailable', 'visibility_changed', 'publisher_identity_mismatch', 'repository_identity_changed', 'publication_audience_unenforced']);
 const VISIBILITIES = new Set(['public', 'private', 'internal']);
 
 // Three small reads. jq keeps each answer to one word, so a wrapped or odd reply is rejected rather than half read.
@@ -84,7 +84,7 @@ export function patternMatches(pattern, branch) {
 }
 
 // The first read is the baseline. A later read must match it. Returns null when the target is as it was and writable, else the cause.
-export function judgeTarget(read, { baseline = null, principal, requireExistingBranch = false }) {
+export function judgeTarget(read, { baseline = null, principal, requireExistingBranch = false, requireEnforceableAudience = false }) {
   if (read.problem) return read.problem;
   if (read.login.toLowerCase() !== String(principal).toLowerCase()) {
     return { code: 'publisher_identity_mismatch', detail: 'gh is signed in as ' + read.login + ', but the publisher attestation names ' + principal };
@@ -108,6 +108,9 @@ export function judgeTarget(read, { baseline = null, principal, requireExistingB
   }
   if (baseline && read.visibility !== baseline.visibility) {
     return { code: 'visibility_changed', detail: 'the repository was ' + baseline.visibility + ' when publication began and is ' + read.visibility + ' now' };
+  }
+  if(requireEnforceableAudience&&read.visibility!=='public') {
+    return {code:'publication_audience_unenforced',detail:'the publishing route cannot enforce a private audience at the time of sending'};
   }
   return null;
 }
