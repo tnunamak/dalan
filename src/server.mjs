@@ -81,7 +81,7 @@ import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
-import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES, uploadedPatchRefusal } from './workspace.mjs';
+import { Workspace, WORKSPACE_ARTIFACT_ROOT, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES, uploadedPatchRefusal } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerBuildRead, isExactOwnerArtifact } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
@@ -4498,7 +4498,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/delete'&&req.method==='POST') {
       const requestId=id(body.id);
-      const deleted=store.deleteJob(requestId,req.headers['x-owner-capability']);
+      const deleted=store.deleteJob(requestId,req.headers['x-owner-capability'],WORKSPACE_ARTIFACT_ROOT);
       // The delete transaction recorded the candidate directory (job_deleted_candidates). Complete that record now; a crash
       // before this line leaves it pending for startup and the next orphan sweep. A replay completes a record left pending.
       workspace?.completeDeletedCandidates({requestId});
@@ -4937,7 +4937,7 @@ sweepStale(); setInterval(sweepStale,3600000).unref();
 const sweepW2Notices=()=>{if(sealing())return;try{const n=store.sweepW2ExpiryNotices();if(n)log({kind:'w2_expiry_notices',count:n});}catch(error){log({kind:'w2_expiry_notices_error',reason:error.message});}};
 sweepW2Notices(); setInterval(sweepW2Notices,3600000).unref();
 // A crash between a delete's commit and its unlinks leaves tombstoned files; retry at start and hourly, inside the artifact directory only.
-const retryDeletedFiles=()=>{if(sealing())return;try{const r=store.retryDeletedFileUnlinks(path.join(workspaceRoot(home),'artifacts'));if(r.removed||r.refused.length||r.failed.length)log({kind:'deleted_file_retry',removed:r.removed,refused:r.refused.length,failed:r.failed.length});}catch(error){log({kind:'deleted_file_retry_error',reason:error.message});}};
+const retryDeletedFiles=()=>{if(sealing())return;try{const r=store.retryDeletedFileUnlinks(WORKSPACE_ARTIFACT_ROOT);if(r.removed||r.refused.length||r.failed.length)log({kind:'deleted_file_retry',removed:r.removed,refused:r.refused.length,failed:r.failed.length});}catch(error){log({kind:'deleted_file_retry_error',reason:error.message});}};
 retryDeletedFiles(); setInterval(retryDeletedFiles,3600000).unref();
 setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log,ownerNotices)).catch(e=>log({kind:'alert_error',reason:e.message}));},60000).unref();
 setInterval(()=>{
