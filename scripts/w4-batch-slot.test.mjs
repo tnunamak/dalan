@@ -303,3 +303,16 @@ test('a legacy batch slot without a job envelope is charged to the recorded rela
     assert.equal(store.settlement.weightedOccupancy('direct'),0);
   } finally {store.db.close();}
 });
+
+test('a batch claim of the one admitted job succeeds at settlement_capacity 3', async () => {
+  // Capacity 3 is exactly one weighted job (itself plus 2 reserved transitions), so the batch
+  // slot must not need a fourth unit: claiming the job in a batch of one succeeds whenever
+  // claiming it singly would.
+  const { store } = fixture(['only-batch'], { capacity: 3 });
+  try {
+    assert.equal(store.settlement.weightedOccupancy(), 3);
+    const result = await store.claimBatch(batch('only-at-capacity', 1), take(store));
+    assert.equal(result.claims.length, 1);
+    assert.deepEqual(slots(store).map(row => [row.request_id, row.state, row.outcome]), [['only-batch', 'settled', 'finished']]);
+  } finally { store.db.close(); }
+});

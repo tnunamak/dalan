@@ -204,14 +204,19 @@ export function createSettlement(store, options = {}) {
     return multi && cfg.capacity >= 2 * oneJob ? Math.max(oneJob, cfg.capacity - oneJob) : cfg.capacity;
   }
   // Capacity is charged for every open or isolated envelope of any kind (v3 W4.1 occupancy).
-  function charge(relationship, units = 1, tenantOnly = false) {
+  function charge(relationship, units = 1, alreadyCharged = false) {
+    // A batch slot for an already admitted job was charged at admission; the batch reservation
+    // checks the slots' aggregate tenant room, so this slot charges neither scope again. At
+    // capacity 3 (one job plus its 2 reserved transitions) it must not need a fourth unit:
+    // claiming that job in a batch of one succeeds whenever claiming it singly would.
+    if (alreadyCharged) return;
     const own = occupancy();
     if (own.weighted + units > cfg.capacity) {
       const held = own.isolated ?? 0;
       throw typed('settlement_capacity_full', `This bridge already holds ${own.weighted} of ${cfg.capacity} open obligations (including reserved blocked-transition room)${held ? `, ${held} of them held for repair after a settlement fault` : ''}.`,
         { subreason: held ? 'repair_held_capacity' : null, data: { code: 'settlement_capacity_full', subreason: held ? 'repair_held_capacity' : null } });
     }
-    if (tenantOnly || relationship === 'direct') return;
+    if (relationship === 'direct') return;
     const capR = relationshipCapacity();
     if (occupancy(relationship).weighted + units > capR) throw typed('settlement_capacity_full', `This worker relationship already holds ${capR} open obligations.`, { scope: 'relationship', data: { code: 'settlement_capacity_full', scope: 'relationship' } });
   }
@@ -446,8 +451,8 @@ export function createSettlement(store, options = {}) {
         // A clarification of an admitted job uses room reserved at admission; only excess obligations charge anew.
         const reservedUsed = job && (kind === 'clarification' || kind === 'effect_reconcile')
           ? db.prepare(`SELECT count(*) n FROM settlement_envelopes WHERE request_id=? AND kind IN ${RESERVED_TRANSITION_KINDS} AND state IN ('open','isolated')`).get(requestId).n : Infinity;
-        // An already-charged job can reserve its batch slot at the relationship ceiling.
-        // The extra slot still uses a real unit of tenant capacity.
+        // An already-charged job can reserve its batch slot at either ceiling; the batch
+        // reservation has already checked the slots' aggregate tenant room.
         if (reservedUsed >= RESERVED_TRANSITIONS_PER_JOB) charge(job?.relationship ?? relationship, 1, kind === 'batch_slot' && job?.state === 'open');
       }
       const e = insert({ kind, obligation_id: obligationId, request_id: requestId, owner_hash: job?.owner_hash ?? ownerHash,

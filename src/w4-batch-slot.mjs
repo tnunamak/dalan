@@ -29,19 +29,26 @@ export function reserveBatchSlotsInTransaction(store, digest, slots) {
   const pending = slots.filter(slot => slot.status === 'pending');
   if (!pending.length) return [];
   const db = store.db, cfg = store.settlement.config;
-  const own = store.settlement.weightedOccupancy();
-  if (own + pending.length > cfg.capacity) {
-    throw refuseFull(`This batch needs ${pending.length} settlement slots, and the bridge has ${Math.max(0, cfg.capacity - own)} of ${cfg.capacity} free. No slot was reserved.`, { scope: 'tenant' });
-  }
   const capR = store.settlement.relationshipCapacity(), wanted = new Map();
   const relationships = new Map();
+  let admitted = 0;
   for (const slot of pending) {
     const job = db.prepare("SELECT relationship,state FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(slot.request_id);
     const relationship = job?.relationship
       ?? db.prepare('SELECT relationship_id FROM assignments WHERE request_id=?').get(slot.request_id)?.relationship_id ?? 'direct';
     relationships.set(slot.slot, relationship);
+    if (job?.state === 'open') admitted++;
     // Existing open jobs already paid the relationship charge; legacy rows without one still pay.
     if (relationship !== 'direct' && job?.state !== 'open') wanted.set(relationship, (wanted.get(relationship) ?? 0) + 1);
+  }
+  // A batch of one already admitted job is a single claim by another route: its slot needs no
+  // room beyond what admission already charged (at capacity 3 the job's weighted occupancy is
+  // the whole capacity). A larger batch still needs one tenant unit per planned slot, so batch
+  // slots keep their existing tenant charge beyond the single-claim case.
+  const needed = pending.length === 1 && admitted === 1 ? 0 : pending.length;
+  const own = store.settlement.weightedOccupancy();
+  if (own + needed > cfg.capacity) {
+    throw refuseFull(`This batch needs ${pending.length} settlement slots, and the bridge has ${Math.max(0, cfg.capacity - own)} of ${cfg.capacity} free. No slot was reserved.`, { scope: 'tenant' });
   }
   for (const [relationship, count] of wanted) {
     const held = store.settlement.weightedOccupancy(relationship);
