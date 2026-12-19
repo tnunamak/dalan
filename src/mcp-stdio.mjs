@@ -399,7 +399,8 @@ const costProjection = cost => {
   const result = pick(cost, ['source', 'finished', 'reported', 'accepted_reported', 'other_model_reports']);
   for (const key of ['totals', 'per_accepted']) if (isRecord(cost[key])) result[key] = pick(cost[key], figures);
   if (isRecord(cost.coverage)) result.coverage = Object.fromEntries(figures.filter(key => isRecord(cost.coverage[key])).map(key =>
-    [key, pick(cost.coverage[key], ['reported', 'finished', 'accepted_reported', 'accepted_finished', 'outliers_excluded', 'state'])]));
+    [key, pick(cost.coverage[key], ['reported', 'finished', 'accepted_reported', 'accepted_finished', 'per_accepted_label',
+      'outliers_excluded', 'incomplete_excluded', 'accepted_outliers_excluded', 'accepted_incomplete_excluded', 'state'])]));
   if (isRecord(cost.models)) result.models = Object.fromEntries(Object.entries(cost.models)
     .filter(([,count]) => Number.isSafeInteger(count) && count > 0).slice(0,5));
   return result;

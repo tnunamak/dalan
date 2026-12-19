@@ -2247,6 +2247,8 @@ export class Store {
     const keys=['tokens','cost_usd','wall_ms'],sum={},n={},acceptedWith={},outliers={},modelCounts=new Map(),seen=new Set();
     // Conservative summary ceilings, not provider-meter validation. Raw telemetry stays in the originating result.
     const aggregateCeilings={tokens:250_000_000,cost_usd:1000,wall_ms:6*3600_000};
+    const figureLabels={tokens:'tokens',cost_usd:'cost (USD)',wall_ms:'wall time (ms)'};
+    const acceptedOutliers={tokens:0,cost_usd:0,wall_ms:0};
     for(const key of keys){sum[key]=0;n[key]=0;acceptedWith[key]=0;outliers[key]=0;}
     let acceptedFinished=0,finished=0,reported=0,accepted_reported=0;
     for(const row of rows) {
@@ -2260,7 +2262,10 @@ export class Store {
         cost_usd:usage.cost_usd,wall_ms:usage.wall_ms};
       for(const key of keys) {
         if(values[key]===null||(key==='tokens'&&(usage.input_tokens===null||usage.output_tokens===null))) continue;
-        if(values[key]>aggregateCeilings[key]) {outliers[key]++;continue;}
+        if(values[key]>aggregateCeilings[key]) {
+          outliers[key]++; if(row.accepted) acceptedOutliers[key]++;
+          continue;
+        }
         sum[key]+=values[key];n[key]++;
         if(row.accepted) acceptedWith[key]++;
       }
@@ -2272,7 +2277,10 @@ export class Store {
     const per_accepted=Object.fromEntries(keys.map(key=>[key,acceptedWith[key]?round(key,sum[key]/acceptedWith[key]):null]));
     const coverage=Object.fromEntries(keys.map(key=>[key,{
       reported:n[key], finished, accepted_reported:acceptedWith[key], accepted_finished:acceptedFinished,
-      ...(outliers[key]>0&&{outliers_excluded:outliers[key]}),
+      per_accepted_label:'Reported '+figureLabels[key]+' across eligible finished results per accepted result reporting that metric',
+      outliers_excluded:outliers[key], incomplete_excluded:finished-n[key]-outliers[key],
+      accepted_outliers_excluded:acceptedOutliers[key],
+      accepted_incomplete_excluded:acceptedFinished-acceptedWith[key]-acceptedOutliers[key],
       state:outliers[key]>0?'outliers_excluded':n[key]===0?'absent':n[key]===finished?'complete':'partial',
     }]));
     const ordered=[...modelCounts].sort(([a,an],[b,bn])=>bn-an||(a<b?-1:a>b?1:0));

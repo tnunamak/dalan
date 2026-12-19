@@ -81,7 +81,10 @@ test('the track record gives cost per accepted result from worker-reported usage
     assert.deepEqual(record.cost_per_accepted,{source:'worker_reported',finished:4,reported:3,accepted_reported:2,
       totals:{tokens:5000,cost_usd:2,wall_ms:180000},
       per_accepted:{tokens:5000,cost_usd:2,wall_ms:180000},
-      coverage:Object.fromEntries(['tokens','cost_usd','wall_ms'].map(key=>[key,{reported:2,finished:4,accepted_reported:1,accepted_finished:3,state:'partial'}])),
+      coverage:Object.fromEntries(Object.entries({tokens:'tokens',cost_usd:'cost (USD)',wall_ms:'wall time (ms)'}).map(([key,label])=>[key,{
+        per_accepted_label:'Reported '+label+' across eligible finished results per accepted result reporting that metric',
+        reported:2,finished:4,accepted_reported:1,accepted_finished:3,incomplete_excluded:2,
+        accepted_incomplete_excluded:2,outliers_excluded:0,accepted_outliers_excluded:0,state:'partial'}])),
       models:{'model-a':2,'model-b':1},other_model_reports:0});
     assert.deepEqual(projectAdmission({track_record:record}).track_record.cost_per_accepted,record.cost_per_accepted);
     const view=store.workerRunsFor('a1').worker_usage;
@@ -102,8 +105,13 @@ test('the track record gives cost per accepted result from worker-reported usage
       assert.equal(flagged.coverage[measure].outliers_excluded,1);
       assert.equal(flagged.coverage[measure].state,'outliers_excluded');
       assert.equal(flagged.coverage[measure].accepted_reported,1);
+      assert.equal(flagged.coverage[measure].accepted_finished,4);
+      assert.equal(flagged.coverage[measure].incomplete_excluded,8);
+      assert.equal(flagged.coverage[measure].accepted_incomplete_excluded,2);
+      assert.equal(flagged.coverage[measure].accepted_outliers_excluded,1);
     }
     assert.deepEqual(flagged.totals,{tokens:5000,cost_usd:2,wall_ms:180000});
+    assert.deepEqual(flagged.per_accepted,{tokens:5000,cost_usd:2,wall_ms:180000});
     assert.equal(store.workerRunsFor('reported-extreme-figure').worker_usage.cost_usd,5000);
   } finally {store.db.close();}
 });
