@@ -863,5 +863,7 @@
   "node --test src/worker-stall-nudge.test.mjs",
   "node --test scripts/executor-readiness-boundary.test.mjs",
   "node --test src/executor-readiness-store.test.mjs",
-  "node scripts/executor-readiness-e2e.mjs"
+  "node scripts/executor-readiness-e2e.mjs",
+  "node --test src/workspace-reclaim.test.mjs",
+  "node --test scripts/workspace-reclaim-wiring-test.mjs"
 ]

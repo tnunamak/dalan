@@ -1,4 +1,5 @@
 import { executorReadinessRefusal } from './executor-readiness-boundary.mjs';
+import { migrateWorkspaceReclaim } from './workspace-reclaim.mjs';
 import { migrateExecutorReadiness, recordExecutorReadiness, executorReadinessFacts, readinessConfig } from './executor-readiness-store.mjs';
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
@@ -629,6 +630,7 @@ export class Store {
     // Private embedding seam only; no worker payload can configure it.
     this.executorReadinessGate=options.executorReadinessGate??null;
     this.executorReadinessConfig=readinessConfig(this.executorReadinessGate);
+    this.workspaceReclaimGate=options.workspaceReclaimGate??null; // opt-in for exact directory reclaim; no route or timer calls it
     this.resumeIdleOption=options.resumeIdleMs;
     this.workers=options.workers??LEGACY_PROFILE;
     this.admitClaimCapabilities=options.admitClaimCapabilities??null;
@@ -1639,6 +1641,7 @@ export class Store {
       migrateInputAuthority(this.db);
       migrateReturningPoll(this.db);
       migrateExecutorReadiness(this.db); // additive table: an older binary ignores it
+      migrateWorkspaceReclaim(this.db);  // additive tables, same rule
       migrateObligationKinds(this.db);
       guardDelegatedDeliveryStates(this.db);
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built

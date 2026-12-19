@@ -36,6 +36,7 @@ import { readVerifiedHostStop, sealHostNotStarted } from './host-budget-receipts
 import { uploadedArtifactId, decodeUploadedPatch, UPLOADED_PATCH_MAX_BYTES } from './uploaded-apply-patch.mjs';
 import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
+import { WorkspaceReclaimer, registerWorkspaceDirectory } from './workspace-reclaim.mjs';
 import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
@@ -1132,6 +1133,11 @@ export class Workspace {
       this.store.db.prepare('INSERT INTO workspaces(request_id,claim_id,base_sha,path,created_at) VALUES(?,?,?,?,?)')
         .run(requestId,claimId,ctx.input.base_sha,dir,new Date().toISOString());
       row=this.store.db.prepare('SELECT * FROM workspaces WHERE request_id=?').get(requestId);
+      // Amendment 14: with the reclaim opt-in on, name this directory's generation so only this exact directory can ever be reclaimed.
+      if(this.store.workspaceReclaimGate?.enabled===true) {
+        const epoch=this.store.db.prepare('SELECT epoch FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId)?.epoch;
+        if(Number.isInteger(epoch)) registerWorkspaceDirectory(this.store.db,{worker,root:worktrees,name:requestId,requestId,claimId,epoch,now:this.store.nowMs()});
+      }
     }
     if(row.claim_id!==claimId||row.base_sha!==ctx.input.base_sha||row.path!==dir||git(['-C',dir,'rev-parse','HEAD']).trim()!==checkoutSha) throw new Error('workspace binding mismatch');
     withholdExcludedPaths(dir,ctx.a.assignment);
@@ -1371,6 +1377,11 @@ export class Workspace {
   // when there is nothing to do (no row, no mirror, an active check, or another caller already cleaning this
   // request). Idempotent: a row already gone is a no-op. A failure throws and the caller logs it and leaves the
   // row to the hourly sweep; a tampered path is an integrity error (cleanup_integrity) that aborts the sweep.
+  // Amendment 14 reclaim of one registered directory generation. Off unless the opt-in is on; nothing calls it on a timer or a route.
+  workspaceReclaimer() {
+    return new WorkspaceReclaimer(this.store,{enabled:this.store.workspaceReclaimGate?.enabled===true,root:worktrees,
+      inFlight:id=>this.activeChecks.has(id)||this.cleanupInFlight.has(id)||!!this.materializationInFlight?.has(id)||!!this.verificationInFlight?.has(id)});
+  }
   async removeTerminalWorkspace(requestId,{cacheOnly=false}={}) {
     if(this.activeChecks.has(requestId)) return null;
     // Only a terminal assignment loses its tree. A late or audit-only finish can be recorded while a replacement grant is live.

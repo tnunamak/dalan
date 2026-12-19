@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Store } from './store.mjs';
 import { LEGACY_PROFILE } from './workers.mjs';
 import { parseReadinessReport } from './executor-readiness-store.mjs';
+import { w1Live } from './w1-chooser.mjs';
 process.env.DOT_BRIDGE_RESUME_IDLE_MS = '0';
 
 const subject = 'local-principal', worker = 'dot', conn = 'conn-1';
@@ -208,7 +209,8 @@ test('last seat: an exact and a batch claim race for one released seat and exact
     assert.equal(f.store.db.prepare("SELECT count(*) n FROM claims WHERE request_id IN ('b','c')").get().n, 1);
     const exactWon = !!exactRun.ok;
     assert.equal(exactWon, seat()[0] === 'c');
-    if (order === 'exact-first') assert.equal(exactWon, true);
+    // With W1 live the chooser also refuses a claim of any job but the queue head, so the exact claim of 'c' loses at once; without it the first writer wins.
+    if (!w1Live() && order === 'exact-first') assert.equal(exactWon, true);
     if (order === 'batch-first') assert.equal(exactWon, false);
     assert.equal(batch.claims.length, exactWon ? 0 : 1);
     // Replay of either returns the same stable receipt and spends nothing.
@@ -218,7 +220,7 @@ test('last seat: an exact and a batch claim race for one released seat and exact
       const again = f.claim('c', 'acq-exact', { capacity: 1, claimant: 'exact' });
       assert.deepEqual([again.claim_id, again.epoch, again.duplicate], [exactRun.ok.claim_id, exactRun.ok.epoch, true]);
     } else {
-      assert.deepEqual(exactRun, { refused: 'capacity_full' });
+      assert.equal(exactRun.refused === 'capacity_full' || (w1Live() && exactRun.refused === 'allocation_order'), true, JSON.stringify(exactRun));
       assert.equal(batch.claims[0].request_id, 'b');
     }
     // The replay may only re-read the grant it already holds ('retry'); a fresh grant here would be refused by the guard anyway.
