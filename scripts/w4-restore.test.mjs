@@ -25,7 +25,7 @@ function home() {
 }
 const payload = id => ({ schema_version: 1, request_id: id, brief: `restore test ${id}`, inputs: [], expected_output: 'findings', execution_scope: 'read-only' });
 const submit = (s, id) => s.submit(payload(id), { mode: 'none' }, '', 'owner');
-const open = (file, options = {}) => new Store(file, { elapsedNow: () => 0, capacity: 6, ...options, settlement: { intervalMs: 0, ...options.settlement } });
+const open = (file, options = {}) => new Store(file, { elapsedNow: () => 0, bootId: 'restore-fixture', capacity: 6, ...options, settlement: { intervalMs: 0, ...options.settlement } });
 const backup = (h, name) => backupDatabase(h.file, { out: path.join(h.backups, name), witnessRoot: h.witnessRoot }).path;
 const restore = (h, copy) => restoreDatabase(h.file, copy, { supported: SUPPORTED_SCHEMA_VERSION, apply: true, witnessRoot: h.witnessRoot });
 const sha = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -109,6 +109,7 @@ test('with no readable live database nothing proves the copy is latest, so it is
 
 test('a permitted restore keeps the live sequence high-water and starts a new Store incarnation', () => {
   const h = home(), store = open(h.file);
+  store.settlement.drain();
   submit(store, 'job-a');
   const copy = backup(h, 'same.bak');
   const oldIncarnation = store.db.prepare('SELECT incarnation FROM settlement_service WHERE id=1').get().incarnation;
@@ -132,18 +133,26 @@ test('a permitted restore keeps the live sequence high-water and starts a new St
 });
 
 test('W4-24: deadlines that came due while stopped are settled oldest first before new work is admitted', () => {
-  const h = home(), first = open(h.file, { settlement: { horizonMs: 10 * MIN } });
+  const h = home(), c={ wall: Date.now(), mono: 1000 };
+  const clock = { now: () => c.wall, elapsedNow: () => c.mono, wallNow: () => c.wall };
+  const first = open(h.file, { ...clock, settlement: { horizonMs: 10 * MIN } });
+  first.settlement.drain();
+  const originalBoot = first.db.prepare('SELECT anchor_boot FROM settlement_clock WHERE id=1').get().anchor_boot;
   const ids = ['due-1', 'due-2', 'due-3', 'due-4', 'due-5'];
   for (const id of ids) submit(first, id);
   first.db.close();
   // Reopen 20 minutes later: every job is past its 10-minute deadline.
-  const later = Date.now() + 20 * MIN;
-  const store = open(h.file, { now: () => later, settlement: { horizonMs: 10 * MIN, budget: 2 } });
+  c.wall += 20 * MIN; c.mono += 20 * MIN;
+  const later = c.wall;
+  const store = open(h.file, { ...clock, settlement: { horizonMs: 10 * MIN, budget: 2, maxOldestDueAgeMs: 1_000_000 } });
+  assert.equal(store.db.prepare('SELECT anchor_boot FROM settlement_clock WHERE id=1').get().anchor_boot, originalBoot);
+  assert.equal(store.settlement.readClock().status,'verified','original boot and elapsed relation still match');
   const state = id => store.db.prepare("SELECT state, outcome FROM settlement_envelopes WHERE request_id=?").get(id);
   // M-465: intake is held from open, before the first drain arms anything.
   assert.equal(refusal(() => submit(store, 'fresh-0'))?.reason, 'recovery-backlog', 'held before first drain');
   assert.deepEqual(store.settlement.status().recovery, { backlog_at_open: 5, bound_ms: 62_000, remaining: 5, elapsed_ms: 0 });
-  assert.equal(store.settlement.drain().removed, 2);
+  const firstRound = store.settlement.drain();
+  assert.equal(firstRound.removed, 2, JSON.stringify(firstRound));
   assert.deepEqual(ids.map(id => state(id).state), ['settled', 'settled', 'open', 'open', 'open'], 'the oldest deadlines are served first');
   const held = refusal(() => submit(store, 'fresh-1'));
   assert.equal(held?.code, 'settlement_service_unverified');
@@ -165,6 +174,7 @@ test('W4-24: deadlines that came due while stopped are settled oldest first befo
 
 test('W4-24: a bridge that opens with nothing overdue admits at once', () => {
   const h = home(), store = open(h.file, { settlement: { horizonMs: 10 * MIN } });
+  store.settlement.drain();
   submit(store, 'early');
   store.db.close();
   const again = open(h.file, { settlement: { horizonMs: 10 * MIN } });

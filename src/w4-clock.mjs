@@ -20,6 +20,8 @@ export const W4_CLOCK_STEP_MS = CLOCK_TOLERANCE_MS;
 // Cumulative rate allowance. On Linux wall and monotonic time share NTP frequency slewing, so only steps and suspend move
 // them apart; 100 ppm also covers platforms whose monotonic clock is not slewed (macOS slews at most 500 ppm, briefly).
 export const W4_CLOCK_DRIFT_PPM = 100;
+// Do not present an indefinitely ageing estimate as a qualified interval.
+export const W4_CLOCK_MAX_GROWTH_MS = 60_000;
 // A broken relation is trusted again only after wall and elapsed time agree for this long (catches an NTP step that
 // lands seconds after boot or resume).
 export const W4_CLOCK_REQUALIFY_MS = 60_000;
@@ -41,7 +43,7 @@ const schema = `
 CREATE TABLE IF NOT EXISTS settlement_clock(
   id INTEGER PRIMARY KEY CHECK(id=1),
   state TEXT NOT NULL CHECK(state IN ('verified','draining','unverified')), reason TEXT, since TEXT,
-  anchor_boot TEXT, anchor_wall_ms INTEGER, anchor_mono_ms REAL, anchor_susp_ms REAL,
+  anchor_boot TEXT, anchor_wall_ms INTEGER, anchor_mono_ms REAL, anchor_susp_ms REAL, anchor_drift_ms REAL NOT NULL DEFAULT 0,
   high_water_ms INTEGER NOT NULL,
   steady_boot TEXT, steady_wall_ms INTEGER, steady_mono_ms REAL,
   restored_cutoff_ms INTEGER, incident_id TEXT
@@ -57,6 +59,7 @@ export function migrateSettlementClock(db) {
   db.exec(schema);
   // M-500: the suspend-inclusive anchor reading. NULL on rows written before it, or without the clock: the fallback rule.
   if (!db.prepare("SELECT 1 FROM pragma_table_info('settlement_clock') WHERE name='anchor_susp_ms'").get()) db.exec('ALTER TABLE settlement_clock ADD COLUMN anchor_susp_ms REAL');
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('settlement_clock') WHERE name='anchor_drift_ms'").get()) db.exec('ALTER TABLE settlement_clock ADD COLUMN anchor_drift_ms REAL NOT NULL DEFAULT 0');
   // M-066: a table written before the service kind keeps its rows; SQLite cannot widen a CHECK in place.
   const incidents = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='settlement_incidents'").get().sql;
   if (!incidents.includes("'service'")) {
@@ -75,26 +78,40 @@ export function migrateSettlementClock(db) {
 // Pure: the authority interval for one sample against the persisted relation. No writes.
 export function evaluateClock(row, s, k) {
   const env = dt => k.stepMs + Math.abs(dt) * k.driftPpm / 1e6;
-  const hw = row?.high_water_ms ?? -Infinity;
+  const validTime = n => Number.isFinite(n) && Math.abs(n) <= 8.64e15;
+  const hw = validTime(row?.high_water_ms) ? row.high_water_ms : -Infinity;
   const uncertain = reason => ({ status: 'unverified', reason, L: hw, U: Infinity });
-  if (!Number.isFinite(s.wall)) return uncertain('wall_unreadable');
+  if (!validTime(s.wall)) return uncertain('wall_unreadable');
+  if (row && !validTime(row.high_water_ms)) return uncertain('high_water_unreadable');
   if (k.witness && (!Number.isFinite(s.mono) || !s.boot)) return uncertain('elapsed_unreadable');
+  if (row?.reason === 'anchor_missing') return uncertain('anchor_missing');
+  let radius = k.uncertaintyMs;
   let center = s.wall; // initial reference; also the explicit legacy no-witness simulation.
   if (row) {
-    if (s.wall + k.uncertaintyMs < hw) return uncertain('wall_below_high_water');
+    // A tolerated wall sample can differ from the reference; its qualified hull is checked below.
+    if (s.wall + (k.witness ? k.uncertaintyMs + W4_CLOCK_MAX_GROWTH_MS : k.uncertaintyMs) < hw)
+      return uncertain('wall_below_high_water');
     if (k.witness) {
       if (!row.anchor_boot || row.anchor_boot !== s.boot) return uncertain('boot_changed');
-      if (!Number.isFinite(row.anchor_mono_ms) || !Number.isFinite(row.anchor_wall_ms)) return uncertain('elapsed_unreadable');
+      if (!Number.isFinite(row.anchor_mono_ms) || !validTime(row.anchor_wall_ms)) return uncertain('elapsed_unreadable');
       const dt = s.mono - row.anchor_mono_ms;
       center = Math.floor(row.anchor_wall_ms + dt);
       if (dt < 0) return uncertain('elapsed_rollback');
       const off = s.wall - center;
       if (off < -env(dt)) return uncertain('wall_behind_elapsed');
       if (off > env(dt)) return uncertain(stepOrSuspend(row, s, env));
-      if (center + k.uncertaintyMs < hw) return uncertain('elapsed_below_high_water');
+      const inherited = row.anchor_drift_ms ?? 0;
+      if (!Number.isFinite(inherited) || inherited < 0) return uncertain('elapsed_unreadable');
+      radius += inherited + dt * k.driftPpm / 1e6;
+      if (Math.max(radius - k.uncertaintyMs, Math.abs(off)) > W4_CLOCK_MAX_GROWTH_MS)
+        return uncertain('elapsed_uncertainty_exceeded');
+      if (Math.max(center + radius, s.wall + k.uncertaintyMs) < hw) return uncertain('elapsed_below_high_water');
     }
   }
-  return { status: 'verified', reason: null, L: Math.max(center - k.uncertaintyMs, hw), U: center + k.uncertaintyMs, center };
+  // Keep the elapsed reference as the centre, but include both reference drift and the tolerated wall envelope.
+  const L = Math.max(Math.min(center - radius, s.wall - k.uncertaintyMs), hw);
+  const U = Math.max(center + radius, s.wall + k.uncertaintyMs);
+  return { status: 'verified', reason: null, L, U, center };
 }
 
 // Wall time is ahead of the monotonic anchor. A suspend moves the suspend-inclusive clock with the wall clock; a step
@@ -175,19 +192,30 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
     const fits = steady.boot === s.boot && Number.isFinite(steady.mono) && s.mono >= steady.mono &&
       Math.abs((s.wall - steady.wall) - (s.mono - steady.mono)) <= 2 + (s.mono - steady.mono) * k.driftPpm / 1e6;
     if (!fits) steady = { boot: s.boot, wall: s.wall, mono: s.mono };
+    let reason = v.reason;
     if (v.reason === 'suspend_explained' && fits && s.mono - steady.mono >= W4_CLOCK_REQUALIFY_MS) {
-      const center=Math.floor(row.anchor_wall_ms+s.susp-row.anchor_susp_ms);
-      const L = Math.max(center - uncertaintyMs, hw);
-      if(center+uncertaintyMs<hw)return { status: 'unverified', reason: 'elapsed_below_high_water', L: hw, U: Infinity };
-      db.prepare(`UPDATE settlement_clock SET state='draining',reason=?,since=?,anchor_boot=?,anchor_wall_ms=?,anchor_mono_ms=?,anchor_susp_ms=?,
-        high_water_ms=?,steady_boot=NULL,steady_wall_ms=NULL,steady_mono_ms=NULL,restored_cutoff_ms=?,incident_id=? WHERE id=1`)
-        .run(v.reason, now, s.boot, center, s.mono, susp(s), L, L, incident);
-      return { status: 'draining', reason: 'overdue_draining', L, U: center + uncertaintyMs };
+      const ds = s.susp - row.anchor_susp_ms;
+      const center = Math.floor(row.anchor_wall_ms + ds);
+      const growth = row.anchor_drift_ms + ds * k.driftPpm / 1e6;
+      const radius = uncertaintyMs + growth;
+      const lower = Math.min(center - radius, s.wall - uncertaintyMs);
+      const upper = Math.max(center + radius, s.wall + uncertaintyMs);
+      if (Math.max(growth, Math.abs(s.wall - center)) > W4_CLOCK_MAX_GROWTH_MS) reason = 'elapsed_uncertainty_exceeded';
+      else if (upper < hw) reason = 'elapsed_below_high_water';
+      else {
+        const L = Math.max(lower, hw);
+        db.prepare(`UPDATE settlement_clock SET state='draining',reason=?,since=?,anchor_boot=?,anchor_wall_ms=?,anchor_mono_ms=?,anchor_susp_ms=?,anchor_drift_ms=?,
+          high_water_ms=?,steady_boot=NULL,steady_wall_ms=NULL,steady_mono_ms=NULL,restored_cutoff_ms=?,incident_id=? WHERE id=1`)
+          .run(v.reason, now, s.boot, center, s.mono, susp(s), growth, Math.floor(L), Math.floor(L), incident);
+        return { status: 'draining', reason: 'overdue_draining', L, U: upper };
+      }
+      // Persist the refusal and associate it with this incident, even if a steady sample was read.
+      db.prepare("UPDATE settlement_incidents SET detail=? WHERE incident_id=?").run(reason, incident);
     }
     db.prepare(`UPDATE settlement_clock SET state='unverified',reason=?,since=?,
       steady_boot=?,steady_wall_ms=?,steady_mono_ms=?,restored_cutoff_ms=NULL,incident_id=? WHERE id=1`)
-      .run(v.reason, row.state === 'unverified' ? row.since : now, steady.boot, steady.wall, steady.mono, incident);
-    return { status: 'unverified', reason: v.reason, L: row.high_water_ms, U: Infinity };
+      .run(reason, row.state === 'unverified' ? row.since : now, steady.boot, steady.wall, steady.mono, incident);
+    return { status: 'unverified', reason, L: v.L, U: Infinity };
   }
 
   // After the round's due index is read: rights reopen only once the overdue cohort is drained (v3 "original overdue work drained").
@@ -225,11 +253,14 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
       : r.kind === 'version' ? `settlement_version_unverified (${r.detail}): new intake and the deadline drain are paused`
         : r.kind === 'service' ? `settlement_service_unverified (${r.detail}): the bridge cannot show it is settling job deadlines, so it admits no new job or claim until a drain round is verified`
         : `settlement_fault (${r.detail}): one obligation is held for repair; its reservation and fences stay held`;
+    const remedy = r.kind === 'clock'
+      ? ' After verifying the host clock, the operator can run `dalan settlement attest-clock`; overdue work drains before new grants.'
+      : '';
     const ack = `Acknowledge with \`dalan settlement ack ${r.incident_id}\`.`;
-    if (r.stage === 'notice') return { title: 'Dalan attention', message: `${what}. Incident ${r.incident_id}. ${ack}`, key: `alert:settlement_incident:${r.incident_id}:notice` };
-    if (r.stage === 'reminder') return { title: 'Dalan attention', message: `Unacknowledged ${what}. Incident ${r.incident_id}, open ${Math.round(r.age_ms / 60_000)} min. ${ack}`, key: `alert:settlement_incident:${r.incident_id}:reminder` };
+    if (r.stage === 'notice') return { title: 'Dalan attention', message: `${what}. Incident ${r.incident_id}. ${ack}${remedy}`, key: `alert:settlement_incident:${r.incident_id}:notice` };
+    if (r.stage === 'reminder') return { title: 'Dalan attention', message: `Unacknowledged ${what}. Incident ${r.incident_id}, open ${Math.round(r.age_ms / 60_000)} min. ${ack}${remedy}`, key: `alert:settlement_incident:${r.incident_id}:reminder` };
     const when = r.monitor === 'verified' ? `unacknowledged for ${Math.round(r.age_ms / 60_000)} min` : `${r.monitor}: the bridge cannot measure how long it has been open`;
-    return { title: 'Dalan escalation', message: `Backup escalation: ${what}. Incident ${r.incident_id}, ${when}. ${ack}`, key: `alert:settlement_incident:${r.incident_id}:escalation` };
+    return { title: 'Dalan escalation', message: `Backup escalation: ${what}. Incident ${r.incident_id}, ${when}. ${ack}${remedy}`, key: `alert:settlement_incident:${r.incident_id}:escalation` };
   }
 
   function admissionTime(what) {
@@ -239,12 +270,24 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
   }
 
   return {
-    read, advanceInTransaction, afterRoundInTransaction, assertGrant, admissionTime, hasAnchor:()=>!!get(), openIncidentInTransaction,
+    read, advanceInTransaction, afterRoundInTransaction, assertGrant, admissionTime, admissionWall: admissionTime,
+    holdMissingAnchor(highWater) {
+      store.transaction(() => {
+        if (get()) return;
+        const id = openIncidentInTransaction('clock', 'anchor_missing');
+        db.prepare("INSERT INTO settlement_clock(id,state,reason,since,high_water_ms,incident_id) VALUES(1,'unverified','anchor_missing',?,?,?)")
+          .run(store.stamp(), highWater, id);
+      });
+    },
+    hasAnchor:()=>!!get(), openIncidentInTransaction,
     // Operator attestation: re-anchor at the current wall time. Refused below the high-water (no time reset).
     attest(by = 'operator') {
       return store.transaction(() => {
         const row = get(), s = sample();
-        if (!row || row.state === 'verified') return { status: row ? 'verified' : 'unarmed' };
+        if (!row || (row.state === 'verified' && evaluateClock(row, s, k).status === 'verified')) return { status: row ? 'verified' : 'unarmed' };
+        if (Math.abs(row.high_water_ms) > 8.64e15 || !Number.isFinite(row.high_water_ms)) {
+          refuseUnverified({ status:'unverified',reason:'high_water_unreadable' }, 'cannot re-anchor');
+        }
         if (!Number.isFinite(s.wall) || (elapsedWitness && (!Number.isFinite(s.mono) || !s.boot))) {
           refuseUnverified({ status:'unverified',reason:'elapsed_or_wall_unreadable' }, 'cannot re-anchor');
         }
@@ -252,7 +295,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
           throw Object.assign(new Error(refusalText('clock_unverified', `Wall time ${new Date(s.wall).toISOString()} is below the protected high-water ${new Date(row.high_water_ms).toISOString()}; the bridge never moves trusted time back. Correct the host clock first.`)), { code: 'clock_unverified' });
         }
         const L = Math.max(s.wall - uncertaintyMs, row.high_water_ms);
-        db.prepare(`UPDATE settlement_clock SET state='draining',reason=?,since=?,anchor_boot=?,anchor_wall_ms=?,anchor_mono_ms=?,anchor_susp_ms=?,high_water_ms=?,
+        db.prepare(`UPDATE settlement_clock SET state='draining',reason=?,since=?,anchor_boot=?,anchor_wall_ms=?,anchor_mono_ms=?,anchor_susp_ms=?,anchor_drift_ms=0,high_water_ms=?,
           steady_boot=NULL,steady_wall_ms=NULL,steady_mono_ms=NULL,restored_cutoff_ms=? WHERE id=1`)
           .run(`attested:${by}`, store.stamp(), s.boot, s.wall, s.mono, susp(s), L, L);
         return { status: 'draining', restored_cutoff: new Date(L).toISOString() };
@@ -338,14 +381,20 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
           ...(v.reason ? { reason: v.reason } : {}),
           lower: Number.isFinite(v.L) ? new Date(Math.floor(v.L)).toISOString() : null,
           upper: Number.isFinite(v.U) ? new Date(Math.ceil(v.U)).toISOString() : null,
-          high_water: row ? new Date(row.high_water_ms).toISOString() : null,
-          monitor: elapsedWitness && Number.isFinite(s.mono) ? 'verified' : 'clock_monitor_unverified',
-          authority_source: elapsedWitness ? (row ? 'same_boot_elapsed_anchor' : 'unarmed') : 'unwitnessed_library_clock',
+          high_water: row && Number.isFinite(new Date(row.high_water_ms).getTime()) ? new Date(row.high_water_ms).toISOString() : null,
+          monitor: elapsedWitness && !!s.boot && Number.isFinite(s.mono) &&
+            (!row || (s.boot === row.anchor_boot && Number.isFinite(row.anchor_mono_ms) && s.mono >= row.anchor_mono_ms))
+            ? 'verified' : 'clock_monitor_unverified',
+          authority_source: elapsedWitness
+            ? (row ? (v.status === 'unverified' ? 'elapsed_anchor_unverified' : 'same_boot_elapsed_anchor') : 'unarmed')
+            : 'unwitnessed_library_clock',
+          ...(v.status === 'unverified' && row ? { recovery_action: 'dalan settlement attest-clock' } : {}),
           // R-068: what protects the CURRENT anchor, not only whether the platform has the clock. The platform field says
           // the provider exists; step_witness is suspend_inclusive only when the anchor and this sample both carry a
-          // reading. An anchor written before the column, or without a reading, steps down to the fallback; an
+          // reading. An anchor written before the column, or without a reading, steps down to a hold requiring verified recovery, not automatic requalification; an
           // unreadable sample fails closed (suspend_clock_unreadable).
           step_witness_platform: suspendNow ? 'supported' : 'unavailable',
+          unexplained_gap_recovery: 'operator_attestation_after_host_verification',
           step_witness: !suspendNow || !row || !Number.isFinite(row.anchor_susp_ms) ? 'unavailable_fallback'
             : !Number.isFinite(s.susp) ? 'suspend_clock_unreadable' : 'suspend_inclusive',
           early_refusals: early.count, ...(early.last ? { last_early_refusal: early.last } : {}) },
