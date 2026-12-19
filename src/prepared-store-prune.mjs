@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { acquirePreparedRetention } from './prepared-retention-lock.mjs';
 import { failure, checkParents, checkDirectory, thawTree, preparedNodeStore } from './prepared-node-modules.mjs';
 
 // Keep-newest-N pruning for the prepared node_modules store (npm and pnpm entries share it) and, with `base`, the Go module store (same
@@ -76,6 +77,13 @@ export function pruneNodeStore(options = {}) {
   const result = { kept: [], renamed: [], deleted: [], skipped_young: [], failed: [] };
   if (!optionalStat(base)) return result;
   checkParents(base); checkDirectory(base, true);
+  const release = acquirePreparedRetention(base);
+  if (!release) return {...result,reason:'prepared_store_retention_busy'};
+  try { return pruneNodeStoreLocked(base, result, keep, now); }
+  finally { release(); }
+}
+
+function pruneNodeStoreLocked(base, result, keep, now) {
   if(bridgeOwnsPreparedRoot(base))return {...result,held_managed:true,reason:'bridge_prepared_store_requires_managed_prune'};
   // Published entries: <lock hash>/<key>/metadata.json; its mtime is the last use (publication time until a check resolves the entry).
   const entries = [];

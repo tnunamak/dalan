@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { acquirePreparedRetention } from './prepared-retention-lock.mjs';
 import { checkDirectory, checkParents, readRegular, thawTree } from './prepared-node-modules.mjs';
 
 const HEX=/^[a-f0-9]{64}$/;
@@ -72,6 +73,16 @@ export function rememberBridgePreparation(treePath, repo, {allowInitialize=true}
   if(typeof repo!=='string'||!REPO.test(repo)) return null;
   const item=entryParts(treePath);
   if(!item) return null;
+  const release = acquirePreparedRetention(item.base);
+  if (!release) return null;
+  try {
+    // A prune could have won immediately before we acquired the lock.
+    if (!fs.lstatSync(item.entry,{throwIfNoEntry:false})?.isDirectory()) return null;
+    return rememberPreparedLocked(item,repo,allowInitialize);
+  } finally { release(); }
+}
+
+function rememberPreparedLocked(item,repo,allowInitialize) {
   writeAttributionOnce(item.base,'.bridge-prepared-store',{version:1});
   let known=attribution(item.entry);
   const sidecarPath=path.join(item.entry,sidecar);
