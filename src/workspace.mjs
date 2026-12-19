@@ -2172,14 +2172,13 @@ export class Workspace {
   // same scope-checked path as apply_patch, so the bridge's checks and the
   // stored patch see the worker's change. Returns null when adoption does not
   // apply (no uploads, not an implementation claim, or the workspace already
-  // has a change), {adopted:true,artifact_id} when applied, else
+  // has a change and names no decoded patch), {adopted:true,artifact_id} when applied, else
   // {adopted:false,reason,detail}; every attempt leaves a progress note.
   adoptUploadedPatch(requestId,claimId,subject,worker='dot',artifactIds=[],attachments=null) {
     if(!artifactIds?.length) return null;
     const a=this.store.get(requestId);
     if(a.status!=='claimed'||a.review||a.assignment.execution_scope!=='implementation'||a.assignment.paged_read_scope===true) return null;
     const {dir,input}=this.ensure(requestId,claimId,subject,false,worker);
-    if(this.diff(dir,input.base_sha).paths.length) return null;
     const named=[...new Set(artifactIds)],candidates=[];
     for(const id of named) {
       const row=this.store.db.prepare("SELECT * FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=? AND claim_id=? AND kind='upload' AND sealed=1").get(id,requestId,claimId);
@@ -2196,6 +2195,14 @@ export class Workspace {
       }
       const decoded=decodeUploadedPatch(bytes);
       if(decoded.patch) candidates.push({id,text:decoded.text});
+    }
+    // The reported workspace diff and a named sealed upload are independent
+    // evidence. Without proving they describe the same tree, do not let a dirty
+    // workspace silently win and reserve a check on the other change.
+    const current=this.diff(dir,input.base_sha);
+    if(current.paths.length||current.omissions?.length) {
+      if(candidates.length) throw patchEvidenceMismatch('the workspace already has changes and finish names a sealed patch; retry with only the intended workspace change or provide one patch from a clean workspace');
+      return null;
     }
     const note=text=>this.store.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)')
       .run(requestId,text,this.store.stamp(),worker);

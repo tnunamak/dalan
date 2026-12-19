@@ -2771,7 +2771,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             if(attachments) workspace.verifyFinishAttachments(attachments,{bytes:false});
             try { adoption=workspace.adoptUploadedPatch(requestId,claimId,subject,worker,a.artifact_ids??[],attachments); }
             catch(error) {
-              if(error.code==='finish_attachment_unavailable') throw error;
+              if(error.code==='finish_attachment_unavailable'||error.code==='patch_artifact_mismatch') throw error;
               adoptionError=error; log({kind:'upload_adopt_failed',request_id:requestId,reason:safeDiagnostic(error?.message,200)});
             }
             // A completed report must not name an uploaded diff the bridge could not apply: checks would run on the base, and owner
