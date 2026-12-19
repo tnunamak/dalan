@@ -2530,11 +2530,15 @@ export class Workspace {
           if(preLaunch.refusal||!matchesFrozenDefinition(frozen,check_id,preLaunch.spec))
             return notRun('verification_definition_changed');
           let hosted;
+          // Keep launch/stop knowledge independent of whether this candidate or policy still qualifies.
+          facts.host_stop='unverified';
           try {
             hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[],
               toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{
               repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled});
           } catch(error) {return typedRefusal(error);}
+          if(hosted.notStarted===true||hosted.check_busy===true||hosted.error==='check_busy') delete facts.host_stop;
+          else if(hosted.stop?.verified===true) facts.host_stop='verified';
           const checkPhase=hosted.phases?.find(item=>item.name==='check');
           if(!hosted.notStarted&&hosted.check_busy!==true) keepOutput(checkPhase?'check':'not_started',checkPhase?.bytes??hosted.bytes,Math.min(spec.output_bytes??budgets.output_bytes,hosted.budgets?.output_bytes??budgets.output_bytes));
           if(!spec.setup&&(hosted.dependencies||hosted.go_modules)) facts.dependencies=VERIFICATION_DEPENDENCIES.base_lockfile;

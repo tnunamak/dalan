@@ -126,6 +126,7 @@ const REFUSED_REASONS=new Set(['permission_withdrawn','verification_permission_c
 const INDETERMINATE_REASONS=new Set(['host_stop_unverified','candidate_changed','candidate_digest_unavailable',
   'host_execution_input_mismatch','candidate_identity_not_recorded']);
 export function verificationObligationState(verification,{terminal=false}={}) {
+  if(verification.host_stop==='unverified') return 'indeterminate';
   if(verification.state==='passed') return 'done';
   if(verification.state==='failed') return 'failed';
   const reasons=[verification.reason,...(verification.checks??[]),...(verification.acceptance??[])]

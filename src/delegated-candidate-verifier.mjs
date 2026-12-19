@@ -21,6 +21,7 @@ function withRunFacts(check, receipt, seal) {
     toolchain: receipt.toolchain,
     candidate: { tree_digest: seal.tree_digest, patch_sha256: seal.patch_sha256, base_sha: seal.base_sha },
     output_sha256: receipt.output_sha256,
+    ...(receipt.host_stop ? {host_stop:receipt.host_stop} : {}),
     started_at: receipt.started_at, finished_at: receipt.finished_at
   };
 }
@@ -171,7 +172,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     const finished_at = new Date().toISOString();
     const end = await readDigest();
     treeProblem = compare(end);
-    const observedExit = output?.state === 'exited' && Number.isSafeInteger(output.exit_code) &&
+    const observedExit = output?.host_stop !== 'unverified' && output?.state === 'exited' && Number.isSafeInteger(output.exit_code) &&
       output.exit_code >= 0 && output.exit_code <= 255 ? output.exit_code : null;
     const attest = output?.execution_input_sha256===candidate.execution_input_sha256;
     const exit=attest?observedExit:null;
@@ -186,7 +187,8 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     // unavailable host) is the check's reason, not a generic bridge_check_not_run.
     const runnerReason = exit === null && output?.state === 'not_run' &&
       typeof output.reason === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(output.reason) ? output.reason : null;
-    if (runnerLost || runnerReason === 'host_stop_unverified') stopUncertainty = 'host_stop_unverified';
+    const unverifiedStop = runnerLost || runnerReason === 'host_stop_unverified' || output?.host_stop === 'unverified';
+    if (unverifiedStop) stopUncertainty = 'host_stop_unverified';
     const reason = treeProblem ?? attestationReason ?? (exit === null ? runnerReason ?? (runnerLost ? 'host_stop_unverified' : 'bridge_check_not_run') : noTests ? 'no_tests_ran' : exit === 0 ? null : 'bridge_check_failed');
     const state = treeProblem || exit === null || noTests ? 'not_run' : exit === 0 ? 'passed' : 'failed';
     receipts.push({
@@ -203,6 +205,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       started_at, finished_at,
       // A saved output artifact's digest replaces the raw one: it names bytes the owner can read.
       ...receiptFacts(output),
+      ...(unverifiedStop ? {host_stop:'unverified'} : output?.host_stop==='verified' ? {host_stop:'verified'} : {}),
       state, reason
     });
   }
@@ -225,6 +228,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     verification: {
       ...verification,
       ...(treeProblem ? {state: 'not_run', reason: treeProblem} : {}),
+      ...(stopUncertainty ? {state:'not_run',reason:treeProblem??stopUncertainty,host_stop:'unverified'} : {}),
       checks: ownerChecks.map(row),
       acceptance: mandatory.map(row)
     },

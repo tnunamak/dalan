@@ -70,7 +70,7 @@ function forgeApi(route, { gh, timeoutMs }) {
 // Two reads by commit SHA with the requester's own gh.
 export function readForgeChecks({ repo, headSha, gh = process.env.DALAN_GH || 'gh', timeoutMs = 10000 }) {
   const api = route => forgeApi(route, { gh, timeoutMs });
-  return { checkRuns: api(`repos/${repo}/commits/${headSha}/check-runs?filter=latest&per_page=100`), status: api(`repos/${repo}/commits/${headSha}/status?per_page=100`) };
+  return { checkRuns: api(`repos/${repo}/commits/${headSha}/check-runs?filter=all&per_page=100`), status: api(`repos/${repo}/commits/${headSha}/status?per_page=100`) };
 }
 
 // Where the published branch is now (v3:480: a link is today's observation, not the published candidate). Returns the head SHA.
@@ -95,22 +95,42 @@ export function headObservation(publication, readHead, now = Date.now()) {
 }
 
 const PASSED = new Set(['success']), SKIPPED = new Set(['neutral', 'skipped', 'stale']);
+const forgeId = n => Number.isSafeInteger(n) && n > 0 ? n : null;
+function checkRetryKey(run) {
+  const app=forgeId(run.app?.id), suite=forgeId(run.check_suite?.id);
+  const opaque=run.external_id;
+  // App-scoped external identity is the forge's correlation witness; display labels alone are not.
+  if(app!==null&&suite!==null&&typeof opaque==='string'&&opaque.length>0&&opaque.length<=512)
+    return JSON.stringify(['check_run',app,suite,opaque,run.name]);
+  return null;
+}
+function statusRetryKey(row) {
+  const actor=forgeId(row?.creator?.id);
+  return actor!==null&&typeof row?.context==='string'&&row.context.length>0
+    ? JSON.stringify(['status',actor,row.context]) : null;
+}
 // The forge's answer for one commit. Only entries that name this exact SHA count; everything else is ignored, never reused.
 export function forgeVerdict({ checkRuns, status }, { publication, now = Date.now() }) {
   const headSha = publication.head_sha;
   const runs = Array.isArray(checkRuns?.check_runs) ? checkRuns.check_runs.filter(run => run?.head_sha === headSha) : [];
   const statuses = status?.sha === headSha && Array.isArray(status.statuses) ? status.statuses : [];
   const checks = [
-    ...runs.map(run => ({ name: text(run.name), kind: 'check_run', conclusion: text(run.conclusion, 40), url: githubUrl(run.html_url),
+    ...runs.map(run => ({ retryKey:checkRetryKey(run), attemptId:forgeId(run.id), name: text(run.name), kind: 'check_run', conclusion: text(run.conclusion, 40), url: githubUrl(run.html_url),
       state: run.status !== 'completed' ? 'pending' : PASSED.has(run.conclusion) ? 'passed' : SKIPPED.has(run.conclusion) ? 'skipped' : 'failed' })),
-    ...statuses.map(row => ({ name: text(row?.context), kind: 'status', conclusion: text(row?.state, 40), url: githubUrl(row?.target_url),
+    ...statuses.map(row => ({ retryKey:statusRetryKey(row), attemptId:forgeId(row?.id), name: text(row?.context), kind: 'status', conclusion: text(row?.state, 40), url: githubUrl(row?.target_url),
       state: row?.state === 'success' ? 'passed' : row?.state === 'pending' ? 'pending' : 'failed' })),
   ];
   // Red then green for one check on this exact head is one flaky check with both attempts (r091 W5);
   // the witnessed failure still decides its state. Runs on other heads were filtered out above.
-  const grouped = [];
-  for (const check of checks) {
-    const prior = grouped.find(entry => entry.name === check.name && entry.kind === check.kind);
+  const grouped = [], byIdentity=new Map(), seen=new Set();
+  for (const {retryKey,attemptId,...check} of checks) {
+    if(attemptId!==null) {
+      const attemptKey=JSON.stringify([check.kind,attemptId]);
+      if(seen.has(attemptKey)) continue;
+      seen.add(attemptKey);
+    }
+    const prior = retryKey===null?null:byIdentity.get(retryKey);
+    if(!prior&&retryKey!==null) byIdentity.set(retryKey,check);
     if (!prior) { grouped.push(check); continue; }
     prior.attempts ??= [{ state: prior.state, conclusion: prior.conclusion, url: prior.url }];
     prior.attempts.push({ state: check.state, conclusion: check.conclusion, url: check.url });
@@ -158,6 +178,7 @@ const FIXES = {
   no_check_for_changed_paths: ['No owner check covers the changed files; add one for {repo} (dalan checks enable {repo} --check CHECK --argv JSON).', publish],
   check_not_allowlisted: ['The check is not allowed on the owner host; allow it with dalan checks enable {repo}.', publish],
   inputs_withheld: ['The worker\'s checkout lacked files withheld as sensitive, so its check could not test the change; the owner\'s check or the repository\'s CI checks the sealed result.', publish],
+  host_stop_unverified: ['The owner host could not confirm that the invoked check stopped. Do not retry on that host until its stop is verified; see dalan get {id} --json for the recorded attempt.'],
   host_busy: ['The owner host was busy, so the owner check did not run for this result. Resubmit, or publish for forge CI.', publish],
   companion_declaration_missing: ['The owner check for {repo} names a companion declaration that is not in the job\'s base commit, so no setup or command ran. Commit the declaration at the approved path, or update the check\'s companion entry in checks.json, then resubmit.', publish],
   companion_digest_mismatch: ['The companion declaration in the job\'s base commit differs from the digest the owner approved, so no setup or command ran. If the change is expected, approve the new digest in the check\'s companion entry for {repo} in checks.json, then resubmit.', publish],
@@ -171,7 +192,7 @@ const FIXES = {
   evidence_below_minimum: ['The check ran and did not fail, but the owner plan requires observed test cases and this version of Dalan cannot observe them yet. To accept this check, lower the minimum to attested exit in the verification_plan for {repo}.', publish],
   check_still_running: ['A host check was still running when the worker finished, so its result is not part of this report.', publish],
   ...Object.fromEntries(['host_execution_not_admitted', 'verification_install_unsupported', 'verification_definition_changed', 'host_execution_input_mismatch',
-    'host_immutable_snapshot_unavailable', 'host_stop_unverified', 'host_execution_unavailable', 'candidate_changed', 'required_checks_not_run',
+    'host_immutable_snapshot_unavailable', 'host_execution_unavailable', 'candidate_changed', 'required_checks_not_run',
     'bridge_check_missing', 'candidate_not_recorded', 'candidate_identity_not_recorded', 'verification_interrupted', 'verification_interrupted_unconfirmed',
     'verification_materialization_interrupted', 'verification_materialization_not_scheduled', 'verification_materialization_unavailable', 'verification_not_settled', 'verification_session_lost', 'verification_lease_expired_repeatedly',
     'owner_requirements_invalid', 'verifier_unavailable', 'candidate_digest_unavailable'].map(reason => [reason, hostCouldNotRun(reason)])),

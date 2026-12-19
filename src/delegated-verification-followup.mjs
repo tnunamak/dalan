@@ -64,6 +64,18 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
       if(check&&dependencies.has(check.check_id)) check.dependencies=dependencies.get(check.check_id);
 
     return store.transaction(()=>{
+      // A lost stop is evidence about the original invoked run, not a verdict about the current candidate.
+      // Persist only that adverse evidence on its original obligation, including when the candidate changed.
+      if(verification.host_stop==='unverified') {
+        const stoppedUnknown=receipts.filter(receipt=>receipt.host_stop==='unverified')
+          .map(({request_id,report_id,check_id,run_id,candidate_tree_digest,reason,host_stop})=>
+            ({request_id,report_id,check_id,run_id,candidate_tree_digest,state:'not_run',reason,host_stop}));
+        const leg={state:'not_run',reason:'host_stop_unverified',host_stop:'unverified'};
+        const settled=db.prepare(`UPDATE delegated_result_obligations SET state='indeterminate',receipt=?,updated_at=?
+          WHERE report_id=? AND request_id=? AND kind='verification' AND operation_id=? AND state='open'`)
+          .run(JSON.stringify({...leg,verification:leg,receipts:stoppedUnknown}),now(),reportId,requestId,operationId).changes;
+        return settled?{verification:leg,receipts:stoppedUnknown}:null;
+      }
       const exact=privateCandidate();
       if(!exact||exact.report_id!==reportId||exact.tree_digest!==candidate.tree_digest||
         exact.materialized_path!==candidate.materialized_path) return null;

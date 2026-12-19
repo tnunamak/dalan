@@ -144,11 +144,12 @@ test('every not_run reason has a specific fix that names the job and repository'
     const fix = notRunFix(reason, { id: 'job_9', repo: 'o/r' });
     assert.ok(fix.length && fix.every(line => typeof line === 'string' && line.length > 20), reason);
     assert.ok(!fix.some(line => /\{id\}|\{repo\}/.test(line)), reason + ' left a placeholder');
-    if (!['no_change_to_check', 'forge_ci_unreadable'].includes(reason)) assert.ok(fix.some(line => line.includes('dalan materialize job_9') || line.includes('dalan checks enable o/r')), reason);
+    if (!['no_change_to_check', 'forge_ci_unreadable', 'host_stop_unverified'].includes(reason)) assert.ok(fix.some(line => line.includes('dalan materialize job_9') || line.includes('dalan checks enable o/r')), reason);
   }
   // owner_plan_not_recorded, the commonest reason, names both ways to get a check.
   assert.deepEqual(notRunFix('owner_plan_not_recorded', { id: 'job_9', repo: 'o/r' }).map(l => l.match(/dalan (materialize|checks enable) [^\s,]+/)[0]),
     ['dalan materialize job_9', 'dalan checks enable o/r']);
+  assert.match(notRunFix("host_stop_unverified", { id: "job_9", repo: "o/r" }).join(" "), /Do not retry.*dalan get job_9/);
   // An unknown future reason still gets a fix.
   assert.match(notRunFix('something_new', { id: 'job_9' }).join(' '), /dalan materialize job_9/);
   // A job with no change says so instead of asking for checks.
@@ -167,7 +168,7 @@ test('readForgeChecks asks gh for the exact SHA and turns a gh failure into forg
   const got = readForgeChecks({ repo: REPO, headSha: NEW, gh });
   assert.equal(got.checkRuns.check_runs[0].name, 'ci');
   const routes = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line).at(-1));
-  assert.deepEqual(routes, [`repos/${REPO}/commits/${NEW}/check-runs?filter=latest&per_page=100`, `repos/${REPO}/commits/${NEW}/status?per_page=100`]);
+  assert.deepEqual(routes, [`repos/${REPO}/commits/${NEW}/check-runs?filter=all&per_page=100`, `repos/${REPO}/commits/${NEW}/status?per_page=100`]);
   process.env.GH_FAIL = '1';
   try { assert.throws(() => readForgeChecks({ repo: REPO, headSha: NEW, gh }), error => error.code === 'forge_ci_unreadable' && /HTTP 404/.test(error.message)); }
   finally { delete process.env.GH_FAIL; }
@@ -266,7 +267,9 @@ test('verification timeout and cancel are typed reasons with fixes', () => {
 // r091 W5: red then green on the exact published head is one flaky check with both attempts; a green run
 // on another head never rebinds it.
 test('forge red then green on the exact head is flaky with both attempts', () => {
-  const forge = forgeVerdict(forgeReply(NEW, [run(NEW, 'ci', 'failure'), run(NEW, 'ci', 'success'), run(OLD, 'ci', 'success')]),
+  const attempt = (head, conclusion, id) => ({...run(head, 'ci', conclusion), id,
+    app:{id:80}, check_suite:{id:90}, external_id:'job-ci'});
+  const forge = forgeVerdict(forgeReply(NEW, [attempt(NEW, 'failure', 1), attempt(NEW, 'success', 2), attempt(OLD, 'success', 3)]),
     { publication: publication(), now: NOW });
   assert.equal(forge.entry.state, 'failed');
   assert.equal(forge.entry.checks.length, 1);
@@ -279,4 +282,22 @@ test('forge red then green on the exact head is flaky with both attempts', () =>
   assert.equal(view.evidence[0].checks[0].flaky, true);
   assert.deepEqual(view.evidence[0].checks[0].attempts.map(attempt => attempt.state), ['failed', 'passed']);
   assert.match(verificationLines(view).join('\n'), /flaky/);
+});
+
+test('same display name keeps distinct forge check identities apart', () => {
+  const make = (id, app, suite, external_id, conclusion) => ({
+    ...run(NEW, 'CI', conclusion), id, app: { id: app }, check_suite: { id: suite }, external_id
+  });
+  const reply = forgeReply(NEW, [
+    make(11, 1, 10, 'job-1', 'failure'), make(12, 2, 20, 'job-1', 'success'),
+    make(13, 1, 30, 'job-1', 'success'), make(14, 1, 10, 'job-2', 'success'),
+    make(15, 1, 10, 'job-1', 'success'),
+    make(16, 1, 10, null, 'failure'), make(17, 1, 10, null, 'success'),
+  ], [
+    {context:'deploy',state:'failure',creator:{id:7}}, {context:'deploy',state:'success',creator:{id:8}},
+  ]);
+  const result = forgeVerdict(reply, { publication: publication(), now: NOW });
+  assert.equal(result.entry.state, 'failed');
+  assert.equal(result.entry.checks.length, 8);
+  assert.deepEqual(result.entry.checks.filter(c => c.flaky).map(c => c.attempts.map(a => a.state)), [['failed', 'passed']]);
 });
