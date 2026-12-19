@@ -25,14 +25,18 @@ export function rollbackStoreRefusal({before,live,proof,oldAbsent=false,liveClea
   return 'rollback_unverified';
 }
 
-// Ignore only this update's exact generated catalog, never an arbitrary
-// changed config leaf. Ordered entries use the already validated inventory.
-export function rollbackConfigEqual(before,live,catalogPath,expectedCatalog) {
+// Ignore only what this update itself writes: its exact generated catalog, and the install receipt the update rewrites at commit (a rollback
+// restores the saved receipt). Never an arbitrary changed config leaf. Ordered entries use the already validated inventory.
+export function rollbackConfigEqual(before,live,catalogPath,expectedCatalog,receiptPath=null) {
   if(!Array.isArray(before)||!Array.isArray(live))return false;
   if(JSON.stringify(before)===JSON.stringify(live))return true;
   if(!hex(expectedCatalog)||typeof catalogPath!=='string')return false;
   const current=live.find(entry=>entry.path===catalogPath);
-  if(current?.type!=='file'||current.mode!==0o600||current.sha256!==expectedCatalog)return false;
-  const other=entries=>entries.filter(entry=>entry.path!==catalogPath);
+  const catalogOk=current===undefined&&!before.some(entry=>entry.path===catalogPath)||
+    current?.type==='file'&&current.mode===0o600&&current.sha256===expectedCatalog;
+  const receipt=typeof receiptPath==='string'?live.find(entry=>entry.path===receiptPath):undefined;
+  if(receipt&&(receipt.type!=='file'||receipt.mode!==0o600))return false;
+  if(!catalogOk)return false;
+  const other=entries=>entries.filter(entry=>entry.path!==catalogPath&&entry.path!==receiptPath);
   return JSON.stringify(other(before))===JSON.stringify(other(live));
 }

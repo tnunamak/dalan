@@ -437,9 +437,13 @@ function refuseRollbackPastNewRows(home, tx) {
       savedClear=assertBridgeDatabaseOpen(saved,{managedHome:tx.snapshot,allowPristine:true})===false;
     if(!currentEntry&&tx.rollback_store_absent===true)
       liveClear=assertBridgeDatabaseOpen(live,{managedHome:home,allowPristine:true})===false;
-    const config=root=>snapshotInventory(root,{'.config':!!present(path.join(root,'.config'))},['.config']);
+    // A witness folder inside .config keeps its newer checkpoints through a rollback (restoreFiles parks it), so it is not owner configuration.
+    const witness=path.relative(home,path.resolve(witnessRootFor(home)));
+    const inWitness=entry=>!!witness&&!witness.startsWith('..')&&!path.isAbsolute(witness)&&(entry.path===witness||entry.path.startsWith(witness+path.sep));
+    const config=root=>snapshotInventory(root,{'.config':!!present(path.join(root,'.config'))},['.config']).filter(entry=>!inWitness(entry));
     const catalog=path.relative(home,defaultPath(home,'.config/dot-bridge','service-catalog.json'));
-    if(!rollbackConfigEqual(config(tx.snapshot),config(home),catalog,tx.rollback_catalog_sha256))
+    const installReceipt=path.relative(home,defaultPath(home,'.config/dot-bridge','service-install.json'));
+    if(!rollbackConfigEqual(config(tx.snapshot),config(home),catalog,tx.rollback_catalog_sha256,installReceipt))
       throw rollbackOwnerFactsHeld('rollback_past_new_commit','owner_configuration_changed');
   } catch(error) {
     if(error?.ownerFactsHeld)throw error;
