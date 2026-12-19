@@ -9,6 +9,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {AckLedger} from '../src/ack-ledger.mjs';
 import {DatabaseSync} from 'node:sqlite';
+import {inboxItem} from '../src/inbox.mjs';
 import {createT3Destination} from '../src/destinations/t3.mjs';
 import {T3PreDispatchError} from '../src/t3-transport.mjs';
 import {W2_LIMITS,continuationCaps,createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
@@ -38,7 +39,7 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   const wake=createW2Wake({store,clock:()=>w.now,talk:async()=>assert.fail('a T3 start never talks to the wake runner'),
     runnerFile:'/x',resumeCli:'/y',stateDir:'/z',autoContinuationEnabled,servingReleaseId:'fixture-release',bridgeUid:1000,
     observeRouteFingerprint:inst=>({release:'fixture-release',protocol:'fixture-v1',permission:`installation:${inst.installationId}`}),
-    routeDecide:()=>({qualified:true,reasons:[],receipt_refs:[{receipt_id:'fixture-r1',scenario:'submit',work_id:'req_fixture_1',attempt_id:'run_fixture_1',evidence_ref:'fixture-ref-1'}]})});
+    routeDecide:({paired_route})=>paired_route!=='chatgpt-dots'?{qualified:false,reasons:['no fixture receipts'],receipt_refs:[]}:{qualified:true,reasons:[],receipt_refs:[{receipt_id:'fixture-r1',scenario:'submit',work_id:'req_fixture_1',attempt_id:'run_fixture_1',evidence_ref:'fixture-ref-1'}]}});
   if(paired) {
     for(const part of W24_PARTS) recordW24Receipt(db,{part,evidenceRef:`fixture-w24-${part}`,now:T0});
     tx(()=>repairInstallation(db,{owner:'owner',harness:'claude',receiptPublicKeyPem:generateReceiptKeyPair().publicKeyPem,isolation:'isolated-account',osUid:996,now:T0}));
@@ -69,11 +70,11 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
     callT3:async(...args)=>{ if(t3.fail) { const error=t3.fail; t3.fail=null; throw error; } sends.push(args); return {}; }});
   let n=0;
   // A finished job on the T3 route, submitted now (after wake on), and its result notification.
-  const job=(kind='t3',{submittedAt=w.now}={})=>{
+  const job=(kind='t3',{submittedAt=w.now,worker='dot'}={})=>{
     const requestId=`req_t3gate_${String(++n).padStart(4,'0')}`;
-    db.prepare("INSERT INTO assignments VALUES(?, 'dot')").run(requestId);
+    db.prepare("INSERT INTO assignments VALUES(?, ?)").run(requestId,worker);
     rows.set(requestId,{request_id:requestId,status:kind==='blocker'?'claimed':'finished',delivery_mode:`t3:${THREAD}`,thread_id:THREAD,environment_id:ENV,
-      target_worker:'dot',revision:0,created_at:new Date(submittedAt).toISOString(),ready:w.now,
+      target_worker:worker,revision:0,created_at:new Date(submittedAt).toISOString(),ready:w.now,
       parent_generation:JSON.stringify(generation),report:{outcome:'completed',summary:'done'}});
     const item={id:`n_${requestId}`,request_id:requestId,kind,...(kind==='blocker'?{body:JSON.stringify({note:'Which branch?'})}:{})};
     return item;
@@ -92,6 +93,23 @@ test('an allowed T3 result proceeds once, under one charged effect on the thread
   assert.equal(e.state,'host_accepted'); assert.equal(e.cost,1);
   assert.equal(f.db.prepare('SELECT route FROM w2_bindings WHERE binding_id=?').get(e.binding_id).route,`t3:${THREAD}`);
   assert.equal(f.wake.status().ledger.continue.owner_24h.used,1);
+});
+
+test('an unqualified target worker leaves the T3 result in the inbox without reserving a wake', async t => {
+  const f=fixture(t);
+  // Both workers are mapped, but only dot has qualifying fixture evidence for this same concrete thread.
+  assert.equal((await f.send(f.job())).state,'delivered');
+  const item=f.job('t3',{worker:'muse'});
+  const out=await f.send(item);
+  assert.deepEqual(out,{state:'suppressed',reason:'inbox_only:route_unqualified',sendStarted:false});
+  assert.equal(f.sends.length,1,'only the qualified worker sent a fixture wake');
+  assert.equal(f.effect(item),undefined,'no reservation for the unread result');
+  const row=f.rows.get(item.request_id);
+  const inbox=inboxItem({request_id:row.request_id,status:row.status,inbox:{
+    target_worker:row.target_worker,brief:'fixture result',finished_at:row.created_at,outcome:row.report.outcome,
+    consumed:false,delivered_t3:out.state==='delivered',decision:null}});
+  assert.equal(inbox?.group,'finished_unread');
+  assert.deepEqual(inbox.next,[`dalan get ${item.request_id}`]);
 });
 
 test('with the release switch off, a T3 start is refused with auto_continuation_not_enabled and nothing is sent', async t => {
