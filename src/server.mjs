@@ -2440,7 +2440,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const pickup=batchClaimProfile?batchRoom(principal,a.free_slots,handed||handoff?.replay?1:0):null;
       const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
       const generation=pollGeneration(principal);
-      const assignments=store.listPending(worker,{pickupIds,generation});
+      const assignments=store.listPending(worker,{pickupIds,generation,workerPoll:true});
       const resumable=new Set(assignments.filter(item=>item.resume).map(item=>item.request_id));
       const policy_work=policyPage(worker);
       if(!departed) {
