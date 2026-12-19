@@ -303,3 +303,75 @@ test('dalan_submit forwards saved tool names as --use-tool flags and dalan_tools
   assert.equal(schema.maxItems,8);
   assert.equal(new RegExp(schema.items.pattern).test('Bad Name'),false);
 });
+
+test('materialize fake child yields only exact own-request receipts and closed fields',async t=>{
+  const original=childProcess.spawn, id='fixture-DIR-materialize', other='fixture_other', dir='/fixture/owner checkout';
+  const marker='fixture-unused-field';
+  const refusal={request_id:id,outcome:'refused_before_write',refusal:'check_failed',patch_available:true,
+    decision:{push:false,draft_pr:false,needs_approval:false,reason:'check_failed'}};
+  const head={request_id:id,verified_head_sha:'a'.repeat(40),branch:'dalan/fixture',decision:{push:true,unexpected:marker}};
+  let next;
+  t.after(()=>{childProcess.spawn=original;syncBuiltinESMExports();});
+  childProcess.spawn=(_file,args)=>{
+    assert.deepEqual(args.slice(1,5),['materialize',id,'--dir',dir]);
+    assert(!args.includes('--approve'));
+    const child=new EventEmitter();
+    child.stdout=new EventEmitter(); child.stderr=new EventEmitter();
+    child.stdin=Object.assign(new EventEmitter(),{end(){queueMicrotask(()=>{
+      if(next.stdout!==undefined) child.stdout.emit('data',JSON.stringify(next.stdout)+'\n');
+      if(next.stderr!==undefined) child.stderr.emit('data',JSON.stringify(next.stderr)+'\n');
+      child.emit('close',next.code,next.signal??null);
+    });}});
+    return child;
+  };
+  syncBuiltinESMExports();
+  const publish=async(response,dry_run=false)=>{
+    next=response;
+    return (await handleFrame({jsonrpc:'2.0',id:93,method:'tools/call',
+      params:{name:'dalan_publish',arguments:{request_id:id,dir,dry_run}}})).result;
+  };
+  for(const [response,dry] of [
+    [{code:1,stdout:{...refusal,request_id:other,receipt_id:marker}}],
+    [{code:1,stdout:{...refusal,verified_head_sha:marker}}],
+    [{code:1,stderr:{request_id:other,code:'other_error',error:marker}}],
+    [{code:0,stdout:{...head,request_id:other,receipt_id:marker}}],
+    [{code:0,stdout:{verified_head_sha:marker}}],
+    [{code:0,stdout:{...head,request_id:other}},true],
+    [{code:0,stdout:{request_id:id,verified_head_sha:{value:marker}}}],
+  ]) {
+    const result=await publish(response,dry);
+    assert.equal(result.isError,true);
+    const own=result.structuredContent;
+    assert.equal(own.code,'publication_result_unconfirmed');
+    assert.equal(own.request_id,id);
+    assert.equal(own.request_certainty,'unconfirmed');
+    assert.match(own.fix[0],new RegExp('dalan get '+id));
+    assert(!Object.hasOwn(own,'outcome'));
+    assert.doesNotMatch(JSON.stringify(result),new RegExp(marker+'|'+other));
+  }
+  const rejected=(await publish({code:1,stdout:{...refusal,unknown:marker}})).structuredContent;
+  assert.equal(rejected.code,'not_published');
+  assert.equal(rejected.outcome,'refused_before_write');
+  assert.equal(rejected.request_id,id);
+  assert.match(rejected.fix[0],new RegExp('dalan get '+id));
+  assert(rejected.fix[0].includes(dir));
+  assert(!JSON.stringify(rejected).includes(marker));
+  const exact=await publish({code:0,stdout:{...head,unknown:marker}});
+  assert.notEqual(exact.isError,true);
+  assert.equal(exact.structuredContent.verified_head_sha,head.verified_head_sha);
+  assert.equal(exact.structuredContent.branch,head.branch);
+  assert(!JSON.stringify(exact).includes(marker));
+  const draft=await publish({code:0,stdout:{request_id:id,pr_url:'https://github.com/fixture/repo/pull/7'}});
+  assert.equal(draft.structuredContent.pr_url,'https://github.com/fixture/repo/pull/7');
+  const preview=await publish({code:0,stdout:{...refusal,extra:marker}},true);
+  assert.notEqual(preview.isError,true);
+  assert.equal(preview.structuredContent.dry_run,true);
+  assert(!JSON.stringify(preview).includes(marker));
+  const approval=await publish({code:0,stdout:{request_id:id,decision:{push:false,needs_approval:true,extra:marker}}});
+  assert.equal(approval.structuredContent.code,'owner_approval_required');
+  assert.equal(approval.structuredContent.request_id,id);
+  assert(!JSON.stringify(approval).includes(marker));
+  const safeFailure=await publish({code:1,stderr:{code:'fixture_error',error:marker,details:{unknown:marker}}});
+  assert.equal(safeFailure.isError,true);
+  assert(!JSON.stringify(safeFailure).includes(marker));
+});

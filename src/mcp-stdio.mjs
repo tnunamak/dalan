@@ -690,45 +690,103 @@ const handlers = {
     const id = args.request_id, dryRun = args.dry_run !== false;
     // Never --approve: only a standing grant publishes from here.
     const run = await runCli(['materialize', id, '--dir', args.dir, ...(dryRun ? ['--dry-run'] : [])], { timeoutMs: 90_000 });
-    // The CLI writes the exact pre-write refusal receipt to stdout and now
-    // exits 1. This is an error reply, not a successful publication result.
-    if (!dryRun && run.code === 1 && !run.signal && !run.termination && !lastJsonLine(run.stderr ?? '')) {
-      const receipt = parseJson(run.stdout);
-      if (isRecord(receipt) && receipt.request_id === id && /^[-\w]{8,128}$/.test(id) &&
-          receipt.outcome === REFUSED_BEFORE_WRITE && receipt.patch_available === true &&
-          !receipt.pr_url && !receipt.verified_head_sha && !receipt.published &&
-          isRecord(receipt.decision) && receipt.decision.push === false && receipt.decision.draft_pr === false &&
-          receipt.decision.needs_approval === false && receipt.decision.reason === receipt.refusal &&
-          typeof receipt.refusal === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(receipt.refusal)) {
-        const help = publicationReasonHelp(receipt.refusal, shellWord(id), shellWord(args.dir));
-        const reason = help ? receipt.refusal : 'publication_refused';
-        return asResult({ isError: true, value: { code:'not_published', request_id:id, reason,
-          outcome:REFUSED_BEFORE_WRITE, refusal:reason, patch_available:true,
-          error:help ? 'Not published: ' + reason + '. ' + help : 'The publication was refused before writing.',
-          fix:[help || 'Read the original job with dalan get ' + shellWord(id) + ' and review its publication evidence.'] } });
-      }
+    const value = parseJson(run.stdout);
+    const stdoutBody = lastJsonLine(run.stdout ?? '');
+    const stderrBody = lastJsonLine(run.stderr ?? '');
+    const unknown = () => asResult({ isError: true, value: {
+      code:'publication_result_unconfirmed', request_id:id, request_certainty:'unconfirmed',
+      error:'The publication reply did not establish the outcome for this request.',
+      fix:['Read the original job with dalan get ' + shellWord(id) + ' and review its publication evidence before trying again.'],
+    } });
+    const wrongRequest = body => isRecord(body) && Object.hasOwn(body,'request_id') && body.request_id !== id;
+    if (wrongRequest(value) || wrongRequest(stdoutBody) || wrongRequest(stderrBody)) return unknown();
+    const exact = isRecord(value) && value.request_id === id && /^[-\w]{8,128}$/.test(id);
+    const decision = isRecord(value?.decision) ? value.decision : {};
+    // Replace the request placeholder only after publicationReasonHelp expands
+    // DIR so it cannot alter a request ID that itself contains the word DIR.
+    const helpFor = reason => publicationReasonHelp(reason,'\0',shellWord(args.dir)).replaceAll('\0',()=>shellWord(id));
+    const reasonCode = reason => typeof reason === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(reason);
+    const refusal = (rawReason, retainReceipt=false) => {
+      const help = reasonCode(rawReason) ? helpFor(rawReason) : '';
+      const reason = help ? rawReason : 'publication_refused';
+      return asResult({ isError:true, value:{ code:'not_published', request_id:id, reason,
+        ...(retainReceipt ? {outcome:REFUSED_BEFORE_WRITE,refusal:reason,patch_available:true} : {}),
+        error:help ? 'Not published: ' + reason + '. ' + help : 'The publication was refused.',
+        fix:[help || 'Read the original job with dalan get ' + shellWord(id) + ' and review its publication evidence.'],
+      } });
+    };
+
+    if (!dryRun && run.code === 1 && !run.signal && !run.termination && !stderrBody && exact &&
+        value.outcome === REFUSED_BEFORE_WRITE && value.patch_available === true &&
+        (value.pr_url == null || value.pr_url === '') && value.verified_head_sha == null &&
+        (value.published === undefined || value.published === false) &&
+        decision.push === false && decision.draft_pr === false && decision.needs_approval === false &&
+        decision.reason === value.refusal && reasonCode(value.refusal)) return refusal(value.refusal,true);
+
+    // Never forward arbitrary materialize child output as a requester receipt.
+    if (run.code !== 0 || run.signal || run.termination) {
+      if (!stdoutBody && !stderrBody && (run.termination==='exec_failed' || run.termination==='deadline'))
+        return asResult(cliError(run,'materialize',id));
+      return unknown();
     }
-    const value = run.code === 0 ? parseJson(run.stdout) : undefined;
-    if (value === undefined) return asResult(cliError(run, 'materialize', id));
-    const decision = value.decision ?? {};
-    if (dryRun) return asResult({ value: { ...value, dry_run: true, next: decision.push
-      ? (decision.draft_pr && value.publication !== 'branch'
+    if (!exact || stderrBody) return unknown();
+
+    const text = (v,limit) => typeof v==='string' && v.length>0 && v.length<=limit && !/[\x00-\x1f\x7f]/.test(v);
+    const sha = v => typeof v==='string' && /^[a-f0-9]{40}$/i.test(v);
+    const positiveInt = v => Number.isSafeInteger(v) && v>0;
+    const branch = text(value.branch,512) ? value.branch : text(decision.branch,512) ? decision.branch : null;
+    const pr = typeof value.pr_url==='string' && /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*$/.test(value.pr_url);
+    const repo = typeof value.repo==='string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value.repo);
+    const knownReason = reasonCode(decision.reason) && helpFor(decision.reason) ? decision.reason : undefined;
+    const knownDraftRefusal = reasonCode(value.draft_refused ?? decision.draft_refused) &&
+      helpFor(value.draft_refused ?? decision.draft_refused) ? value.draft_refused ?? decision.draft_refused : undefined;
+    const common = {request_id:id, ...(repo?{repo:value.repo}:{}), ...(branch?{branch}:{}),
+      ...(sha(value.base_sha)?{base_sha:value.base_sha}:{}),
+      ...(Array.isArray(value.files)?{files:value.files.slice(0,512).filter(file=>text(file,1024))}:{}),
+      ...(['patch_only','branch','draft'].includes(value.publication)?{publication:value.publication}:{}),
+      decision:{
+        ...(typeof decision.push==='boolean'?{push:decision.push}:{}),
+        ...(typeof decision.draft_pr==='boolean'?{draft_pr:decision.draft_pr}:{}),
+        ...(typeof decision.needs_approval==='boolean'?{needs_approval:decision.needs_approval}:{}),
+        ...(text(decision.branch,512)?{branch:decision.branch}:{}),
+        ...(knownReason?{reason:knownReason}:{}),
+        ...(knownDraftRefusal?{draft_refused:knownDraftRefusal}:{}),
+      },
+    };
+    const command = 'dalan materialize ' + shellWord(id) + ' --dir ' + shellWord(args.dir) + ' --approve';
+    if (dryRun) return asResult({ value:{ ...common, dry_run:true, next:decision.push===true
+      ? (decision.draft_pr===true && value.publication !== 'branch'
         ? 'Call dalan_publish again with dry_run false to open the draft pull request.'
-        : 'Call dalan_publish again with dry_run false to publish the branch' + ((value.branch ?? decision.branch) ? ' ' + (value.branch ?? decision.branch) : '') + '.')
-      : decision.needs_approval ? 'The owner approves each pull request: they run `dalan materialize ' + id + ' --dir ' + shellWord(args.dir) + ' --approve`.'
-      : publicationReasonHelp(decision.reason, id, shellWord(args.dir)) } });
-    // A branch-only publication has no PR: the CLI deletes `published` and keeps the
-    // verified head, so that (or a kept `published`) is success, not "Not published".
-    if (value.pr_url || value.verified_head_sha || value.published) return asResult({ value: { ...value,
-      ...((value.branch ?? decision.branch) ? { branch: value.branch ?? decision.branch } : {}),
-      ...('draft_refused' in value ? { draft_refused: value.draft_refused } : {}),
-      ...('stale' in value ? { stale: value.stale } : {}),
-      ...('owner_narrowing' in value ? { owner_narrowing: value.owner_narrowing } : {}) } });
-    const command = 'dalan materialize ' + id + ' --dir ' + shellWord(args.dir) + ' --approve';
-    if (decision.needs_approval) return asResult({ isError: true, value: { code: 'owner_approval_required', request_id: id,
-      error: 'The owner approves each pull request for ' + value.repo + '. Nothing was pushed.', fix: [command] } });
-    return asResult({ isError: true, value: { code: 'not_published', request_id: id, reason: decision.reason,
-      error: 'Not published: ' + decision.reason + '. ' + publicationReasonHelp(decision.reason, id, shellWord(args.dir)), fix: [publicationReasonHelp(decision.reason, id, shellWord(args.dir))].filter(Boolean) } });
+        : 'Call dalan_publish again with dry_run false to publish the branch.')
+      : decision.needs_approval===true ? 'The owner approves each pull request: they run `' + command + '`.'
+      : knownReason ? helpFor(knownReason) : 'Read the original job before trying to publish.' } });
+
+    if (pr || sha(value.verified_head_sha)) {
+      if(value.outcome===REFUSED_BEFORE_WRITE || decision.needs_approval===true) return unknown();
+      const moved=value.base_moved;
+      return asResult({value:{...common, ...(pr?{pr_url:value.pr_url}:{}),
+        ...(sha(value.verified_head_sha)?{verified_head_sha:value.verified_head_sha}:{}),
+        ...(positiveInt(value.generation)?{generation:value.generation}:{}),
+        ...(typeof value.operation==='string' && value.operation.startsWith(id+'~') && /^[1-9][0-9]*$/.test(value.operation.slice(id.length+1))
+          ?{operation:value.operation}:{}),
+        ...(typeof value.stale==='boolean'?{stale:value.stale}:{}),
+        ...(knownDraftRefusal?{draft_refused:knownDraftRefusal}:{}),
+        ...(value.owner_narrowing==='owner chose branch-only; the requester asked for a draft'?{owner_narrowing:value.owner_narrowing}:{}),
+        ...(['public','private','internal'].includes(value.visibility)?{visibility:value.visibility}:{}),
+        ...(text(value.target_base,512)?{target_base:value.target_base}:{}),
+        ...(isRecord(moved)&&sha(moved.original_base)&&sha(moved.observed_tip)&&text(moved.branch,512)&&
+          Number.isSafeInteger(moved.commits_behind)&&moved.commits_behind>=0?{base_moved:{
+            original_base:moved.original_base, observed_tip:moved.observed_tip, branch:moved.branch, commits_behind:moved.commits_behind,
+          }}:{}),
+      }});
+    }
+    if (value.pr_url != null || value.verified_head_sha != null || value.published) return unknown();
+    if (decision.needs_approval===true && decision.push===false) return asResult({ isError: true, value: {
+      code:'owner_approval_required', request_id:id,
+      error:'The owner approves each pull request. Nothing was pushed.', fix:[command],
+    } });
+    if (decision.push===false && knownReason) return refusal(knownReason);
+    return unknown();
   },
   async dalan_status() {
     const run = await runCli(['status']);
