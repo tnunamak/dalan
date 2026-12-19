@@ -115,7 +115,7 @@ if sys.argv[1] != '--inside':
             raise RuntimeError('mask manifest digest mismatch')
         config['maskPaths'] = mask_paths
     node = config['node']
-    npm = os.path.abspath(os.path.join(os.path.dirname(node), '../lib/node_modules/npm'))
+    npm = config['npmMount']
     read_fd, write_fd = os.pipe()
     config_fd=os.memfd_create('dot-host-config')
     guest_config = dict(config)
@@ -127,7 +127,7 @@ if sys.argv[1] != '--inside':
     if config.get('goModules'):
         guest_config['goModules'] = {key: value for key, value in config['goModules'].items() if key != 'treePath'}
     # The guest learns only that this is a setup run, never the owner's host paths.
-    for key in ('preparedEnv', 'toolchain', 'companion'):
+    for key in ('preparedEnv', 'toolchain', 'companion', 'npmMount'):
         guest_config.pop(key, None)
     if config.get('setupCache'):
         guest_config['setupCache'] = True
@@ -153,7 +153,7 @@ if sys.argv[1] != '--inside':
     if config.get('executionInputSha256'):
         digest_helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'host-budget-content-digest.py')
         command += ['--ro-bind', digest_helper, '/host-budget-content-digest.py']
-    if os.path.isdir(npm):
+    if npm is not None:
         command += ['--ro-bind', npm, '/runtime/npm']
     # Tools cache and bundle under node_modules (vite's config bundle goes to .vite-temp and aborts the run without it). Where a prepared tree
     # carries one of these empty mount points, a small tmpfs goes over it: the tree stays read-only, the writes vanish with the sandbox, and

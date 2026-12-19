@@ -1,6 +1,7 @@
 import { readEnv } from './env.mjs';
 import fs from 'node:fs';
 import {resolvePreparedNodeModules} from './prepared-node-modules.mjs';
+import {resolveGuestNpmMount} from './prepared-env.mjs';
 import {resolvePreparedGoModules} from './prepared-go-modules.mjs';
 import {resolvePreparedPnpm} from './prepared-pnpm.mjs';
 import path from 'node:path';
@@ -174,6 +175,9 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   const dependencies=setupCache!==null?null:resolvePreparedNodeModules(workingDir)??resolvePreparedPnpm(workingDir);
   const goModules=setupCache!==null?null:resolvePreparedGoModules(workingDir);
   const tools=normalizeToolchain(toolchain);
+  const npmMount=resolveGuestNpmMount(process.execPath);
+  if (toolchain && Object.hasOwn(toolchain, 'guestNpmMount') && toolchain.guestNpmMount!==npmMount)
+    throw new Error('setup_toolchain_unverified: npm mount changed after verification');
   if(preparedEnv!==null&&(typeof preparedEnv?.treePath!=='string'||!path.isAbsolute(preparedEnv.treePath))) throw new Error('invalid prepared environment');
   if(companionMount!==null&&(typeof companionMount?.hostPath!=='string'||!path.isAbsolute(companionMount.hostPath)||!/^\/companions\/[A-Za-z0-9._-]+$/.test(companionMount.sandboxPath))) throw new Error('invalid companion mount');
   const protectedPaths=['node_modules','package.json','package-lock.json','pnpm-lock.yaml','pnpm-workspace.yaml','go.mod','go.sum',...Object.keys(dependencies?.workspaces??{}).flatMap(name=>[`${name}/node_modules`,`${name}/package.json`]),...Object.keys(dependencies?.local_files??{})];
@@ -201,7 +205,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   // home or the publisher credential; otherwise nothing launches and the check is not run (v3 Amendment 3, item 3).
   const isolation=credentialIsolationRefusal([
     ...['/usr','/lib','/lib64','/etc/alternatives'].filter(name=>fs.existsSync(name)).map(name=>['system directory',name]),
-    ['checkout',workingDir],['runtime',process.execPath],['npm install',path.resolve(path.dirname(process.execPath),'../lib/node_modules/npm')],
+    ['checkout',workingDir],['runtime',process.execPath],...(npmMount===null?[]:[['npm install',npmMount]]),
     ...[service,fileURLToPath(new URL('./host-budget-storage.py',import.meta.url)),fileURLToPath(new URL('./host-budget-seccomp.py',import.meta.url)),
       fileURLToPath(new URL('./host-budget-content-digest.py',import.meta.url))].map(file=>['Dalan supervisor',file]),
     ...(dependencies?[dependencies.treePath,...dependencies.workspaceTrees.map(tree=>tree.treePath)]:[]).map(tree=>['prepared dependency tree',tree]),
@@ -213,7 +217,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   if(isolation) throw new Error(isolation);
   if(receipts) {
     assertHostReceiptIsolation(receipts.receiptDir,[workingDir,'/usr','/lib','/lib64','/etc/alternatives',process.execPath,
-      path.resolve(path.dirname(process.execPath),'../lib/node_modules/npm'),service,stopRecorder,
+      ...(npmMount===null?[]:[npmMount]),service,stopRecorder,
       cgroupReader,processSignaler,
       fileURLToPath(new URL('./host-budget-storage.py',import.meta.url)),fileURLToPath(new URL('./host-budget-seccomp.py',import.meta.url)),
       ...(executionInputSha256?[fileURLToPath(new URL('./host-budget-content-digest.py',import.meta.url))]:[]),
@@ -222,7 +226,7 @@ async function runHostBudgetAttempt({ dir, budgets, phases, firstPartyBuild, mas
   }
   const maskManifest = maskManifestPages(maskPaths);
   const config = { dir: workingDir, budgets, phases, maskPaths: [], maskManifest: maskManifest.manifest, sourceExemptions, dependencies, goModules, toolchain: tools,
-    ...(setupCache!==null?{setupCache:fs.realpathSync(setupCache),setupMaxBytes}:{}),...(preparedEnv?{preparedEnv:{treePath:fs.realpathSync(preparedEnv.treePath)}}:{}),...(companionMount?{companion:{hostPath:fs.realpathSync(companionMount.hostPath),sandboxPath:companionMount.sandboxPath}}:{}), ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, ...(receipts?{receipts}:{}),
+    ...(setupCache!==null?{setupCache:fs.realpathSync(setupCache),setupMaxBytes}:{}),...(preparedEnv?{preparedEnv:{treePath:fs.realpathSync(preparedEnv.treePath)}}:{}),...(companionMount?{companion:{hostPath:fs.realpathSync(companionMount.hostPath),sandboxPath:companionMount.sandboxPath}}:{}), ...(rebuild?{firstPartyOutputPaths:rebuild.output_paths}:{}), node: process.execPath, npmMount, ...(receipts?{receipts}:{}),
     ...(executionInputSha256?{executionInputSha256}:{}) };
   const serialized = JSON.stringify(config);
   if (Buffer.byteLength(serialized) > 65536) throw new Error('host budget configuration exceeds 64 KiB');

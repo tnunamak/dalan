@@ -104,19 +104,48 @@ export const fileIdentity = (name, real, now = Date.now()) => {
 let osRelease;
 const systemIdentity = () => osRelease ??= (() => { try { return hash(fs.readFileSync('/etc/os-release')); } catch { return null; } })();
 
-// Mirror the mount source in host-budget-storage.py, not npm from the host
-// PATH. Hash the distribution (including bundled dependencies), not just its
-// version or launchers. Use only bounded reads from this managed tree.
-const MAX_NPM_FILES = 20000, MAX_NPM_BYTES = 128 * 1024 ** 2;
-function mountedNpmIdentity(nodePath) {
-  // Only a cleanly missing mount is an identity. A present but malformed tree stays unverified.
-  let root = path.resolve(path.dirname(nodePath), '..');
-  for (const component of ['lib', 'node_modules', 'npm']) {
-    root = path.join(root, component);
+// Resolve the one npm mount used by both the cache identity and the host runner.
+export function resolveGuestNpmMount(nodePath) {
+  const install = fs.realpathSync(path.resolve(path.dirname(nodePath), '..'));
+  if (install === path.parse(install).root) throw changingTool();
+  const pending = ['lib', 'node_modules', 'npm'].map(part => ({ part, required: false }));
+  let dir = install, links = 0, components = 0;
+  while (pending.length) {
+    if (++components > 256) throw changingTool();
+    const { part, required } = pending.shift();
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (dir === install) throw changingTool();
+      dir = path.dirname(dir);
+      continue;
+    }
+    const next = path.join(dir, part);
     let stat;
-    try { stat = fs.lstatSync(root); }
-    catch (error) { if (error.code === 'ENOENT') return 'absent'; throw error; }
-    if (!stat.isDirectory()) throw changingTool();
+    try { stat = fs.lstatSync(next); }
+    catch (error) { if (!required && error.code === 'ENOENT') return null; throw error; }
+    if (stat.isDirectory()) { dir = next; continue; }
+    if (!stat.isSymbolicLink() || ++links > 32) throw changingTool();
+    let target = fs.readlinkSync(next);
+    if (path.isAbsolute(target)) {
+      if (target !== install && !target.startsWith(install + path.sep)) throw changingTool();
+      target = target.slice(install.length);
+      dir = install;
+    }
+    // Process raw components in order: normalizing away a link/.. can
+    // turn a different on-disk path into an apparently safe lexical path.
+    pending.unshift(...target.split(path.sep).map(part => ({ part, required: true })));
+  }
+  if (dir === install) throw changingTool();
+  return dir;
+}
+
+// Hash the mounted distribution, including dependencies, not npm from PATH.
+const MAX_NPM_FILES = 20000, MAX_NPM_BYTES = 128 * 1024 ** 2;
+function mountedNpmIdentity(root) {
+  if (root === null) return 'absent';
+  if (!fs.lstatSync(path.join(root, 'bin')).isDirectory()) throw changingTool();
+  for (const rel of ['package.json', 'bin/npm-cli.js', 'bin/npx-cli.js']) {
+    if (!fs.lstatSync(path.join(root, rel)).isFile()) throw changingTool();
   }
   const records = new Map(), stamps = new Map();
   let bytesLeft = MAX_NPM_BYTES;
@@ -258,7 +287,7 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
     }
     return null;
   };
-  let guestNode, guestNpm;
+  let guestNode, guestNpm, guestNpmMount;
   const unverified = [];
   for (const name of seenNames) {
     if (path.isAbsolute(name) && !selected.has(name)) continue; // sandbox-owned path, or already refused
@@ -270,7 +299,8 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
       } else {
         try {
           const node = guestNode ??= mountedNodeIdentity(nodePath);
-          const npm = guest === 'node' ? null : guestNpm ??= mountedNpmIdentity(nodePath);
+          if (guest !== 'node' && guestNpmMount === undefined) guestNpmMount = resolveGuestNpmMount(nodePath);
+          const npm = guest === 'node' ? null : guestNpm ??= mountedNpmIdentity(guestNpmMount);
           if (npm === 'absent' && requiresNpm) throw changingTool();
           identity.push({ name, guest_node: node.sha256, ...(npm ? { guest_npm: npm } : {}) });
         } catch { unverified.push(name); }
@@ -286,7 +316,7 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
     if (real === null) unsupported.push(name);
     else identity.push(fileIdentity(name,real));
   }
-  return { binds, pathDirs, identity, missing, unsupported, unverified };
+  return { binds, pathDirs, identity, missing, unsupported, unverified, ...(guestNpmMount === undefined ? {} : { guestNpmMount }) };
 }
 
 export function toolchainLayoutError(unsupported) {

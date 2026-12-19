@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 SUPERVISOR = Path(__file__).resolve().parent.parent / 'src/host-budget-storage.py'
 CONFIG = {
-    'node': '/fixture/runtime/bin/node', 'dir': '/fixture/tree',
+    'node': '/fixture/runtime/bin/node', 'npmMount': None, 'dir': '/fixture/tree',
     'dependencies': None, 'maskPaths': ['ignored'], 'sourceExemptions': [],
     'budgets': {'disk_write_bytes': 1024, 'cpu_ms': 1000, 'output_bytes': 1024},
     'phases': [{'name': 'check', 'argv': ['fixture-check']}],
@@ -112,6 +112,32 @@ class StorageSupervisorTest(unittest.TestCase):
                 leaked.append(descriptor)
                 os.close(descriptor)
         self.assertEqual(leaked, [])
+
+    def test_supervisor_uses_only_the_explicit_npm_mount(self):
+        mount = '/fixture/resolved-packages/npm'
+        for source in (mount, None):
+            config = dict(CONFIG, npmMount=source)
+            calls = []
+            write = os.write
+
+            def record_write(fd, data):
+                try:
+                    calls.append(json.loads(data))
+                except (TypeError, ValueError):
+                    pass
+                return write(fd, data)
+
+            with patch('os.write', record_write), patch('subprocess.Popen', side_effect=FileNotFoundError('fixture only')) as popen:
+                with self.assertRaises(FileNotFoundError):
+                    run([json.dumps(config), '/fixture/cgroup'])
+            command = popen.call_args.args[0]
+            if source is None:
+                self.assertNotIn('/runtime/npm', command)
+            else:
+                i = command.index('/runtime/npm')
+                self.assertEqual(command[i - 2:i], ['--ro-bind', source])
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn('npmMount', calls[0])
 
     def test_archive_error_does_not_copy_guest_paths_into_receipt(self):
         _, result = guest(archive_error=ValueError('invalid file fixture-private-path'))

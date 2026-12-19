@@ -2455,7 +2455,9 @@ export class Workspace {
     const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]],Boolean(setup));
     if(toolchain.missing.length) throw toolchainMissingError(toolchain.missing);
     if(toolchain.unsupported.length) throw toolchainLayoutError(toolchain.unsupported);
-    const bound=toolchain.binds.length||toolchain.pathDirs.length?{binds:toolchain.binds,pathDirs:toolchain.pathDirs}:null;
+    const npmMount=Object.hasOwn(toolchain,'guestNpmMount')?{guestNpmMount:toolchain.guestNpmMount}:{};
+    const bound=toolchain.binds.length||toolchain.pathDirs.length||Object.hasOwn(npmMount,'guestNpmMount')
+      ?{binds:toolchain.binds,pathDirs:toolchain.pathDirs,...npmMount}:null;
     if(!setup) return {state:'none',toolchain:bound,preparedEnv:null,...receipt(),...(companion?{companion,companionMount}:{})};
     for(const file of setup.inputs) {
       const compared=comparePinnedDependencyInput(dir,baseSha,file,{optional:true});
