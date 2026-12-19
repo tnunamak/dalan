@@ -362,8 +362,31 @@ function outputDirectoryHint(file,outputs) {
 function realRelative(dir,file,fallback) { try { const rel=path.relative(fs.realpathSync.native(dir),fs.realpathSync.native(file)); return rel&&!rel.startsWith('..')&&!path.isAbsolute(rel)?rel.split(path.sep).join('/'):fallback; } catch { return fallback; } }
 function requireScope(p,scope) { if(!inScope(p,scope)) throw new Error(`path outside scope_paths: ${p}${outputDirectoryHint(p,scope?.outputs??[])}`); }
 // Walk from `start` and stop at `max` files. Large repos used to throw 'file tree limit' on every call,
-// so the worker could not list anything; now it gets the first `max` files and truncated:true.
-export function guardedFiles(dir,start='',max=2000,scope=null,after='') { const out=[];let truncated=false,passed=!after; function walk(base,depth) { if(out.length>=max) { truncated=true; return; } if(depth>16) { truncated=true; return; } const entries=fs.readdirSync(path.join(dir,base),{withFileTypes:true}).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0); for(const ent of entries) { if(out.length>=max) { truncated=true; return; } if(ent.name.toLowerCase()==='.git') continue; const rel=base?`${base}/${ent.name}`:ent.name; if(ent.isSymbolicLink()) continue; if(ent.isDirectory()) { if(leadsToScope(rel,scope)) walk(rel,depth+1); } else if(ent.isFile()&&inScope(rel,scope)) { if(!passed) { if(rel===after) passed=true; } else out.push(rel); } } } if(start&&!fs.lstatSync(path.join(dir,start)).isDirectory()) return {files:inScope(start,scope)?[start]:[],truncated:false}; walk(start,0); if(!passed) throw new Error('cursor not found: list again from the start'); return {files:out,truncated}; }
+// A page can resume after a file; a depth cutoff instead requires a narrower starting directory.
+export function guardedFiles(dir,start='',max=2000,scope=null,after='') {
+  const out=[];
+  let pageLimited=false,depthLimited=false,passed=!after;
+  function walk(base,depth) {
+    if(depth>16) { depthLimited=true; return; }
+    const entries=fs.readdirSync(path.join(dir,base),{withFileTypes:true}).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+    for(const ent of entries) {
+      if(out.length>=max) { pageLimited=true; return; }
+      if(ent.name.toLowerCase()==='.git') continue;
+      const rel=base?`${base}/${ent.name}`:ent.name;
+      if(ent.isSymbolicLink()) continue;
+      if(ent.isDirectory()) { if(leadsToScope(rel,scope)) walk(rel,depth+1); }
+      else if(ent.isFile()&&inScope(rel,scope)) {
+        if(!passed) { if(rel===after) passed=true; }
+        else out.push(rel);
+      }
+    }
+  }
+  if(start&&!fs.lstatSync(path.join(dir,start)).isDirectory()) return {files:inScope(start,scope)?[start]:[],truncated:false};
+  walk(start,0);
+  if(!passed) throw new Error('cursor not found: list again from the start');
+  return {files:out,truncated:pageLimited||depthLimited,...(pageLimited&&out.length?{next_cursor:out.at(-1)}:{}),
+    ...(depthLimited?{depth_limited:true}:{})};
+}
 function patchPaths(patch) {
   const found=[];let current=null,inHeader=false,oldHeader=false,newHeader=false,hunkOld=0,hunkNew=0;
   for(const line of patch.split('\n')) {
@@ -1195,8 +1218,7 @@ export class Workspace {
       if(cursor) throw new Error('cursor not found: list again from the start');
       return {files:[],truncated:false,creatable};
     }
-    const listed=guardedFiles(dir,p,limit,scope,cursor);
-    const reply=listed.truncated?{files:listed.files,truncated:true,next_cursor:listed.files.at(-1)}:{files:listed.files,truncated:false};
+    const reply=guardedFiles(dir,p,limit,scope,cursor);
     if(creatable) reply.creatable=creatable;
     return reply;
   }

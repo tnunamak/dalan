@@ -265,16 +265,18 @@ export function recentSessionNoticeIds(db,{sinceMs,consumer,limit=RECENT_INBOX_I
   if(!Number.isFinite(sinceMs)) throw new Error('since must be a time in milliseconds');
   if(after!==null&&(!iso(after.at)||!shortId(after.id))) throw new Error('invalid startup inbox cursor');
   const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),RECENT_INBOX_ID_LIMIT);
-  // Offset is only for older clients. A cursor always takes precedence.
-  const skip=after===null&&Number.isFinite(offset)?Math.max(0,Math.trunc(offset)):0;
+  // A live unread set can shrink between reads. Refuse old OFFSET continuation
+  // rather than skipping a still-unread row. A supplied cursor takes precedence.
+  if(after===null&&Number.isFinite(offset)&&Math.trunc(offset)>0)
+    throw Object.assign(new Error('Restart scoped inbox paging from the first page using its cursor.'),{code:'inbox_pagination_restart_required'});
   const rows=db.prepare(`SELECT request_id,max(at) AS at FROM (
     SELECT a.request_id,r.created_at AS at FROM reports r JOIN assignments a ON a.request_id=r.request_id
       WHERE r.created_at>=?1 AND a.status='finished' AND a.consumer=?2
         AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed')
     UNION ALL SELECT request_id,cancelled_at AS at FROM assignments
       WHERE cancelled_at>=?1 AND status='cancelled' AND consumer=?2 AND owner_read_at IS NULL
-    ) GROUP BY request_id HAVING ?5 IS NULL OR (max(at),request_id)>(?5,?6)
-    ORDER BY at ASC,request_id ASC LIMIT ?3 OFFSET ?4`).all(since,consumer,cap+1,skip,after?.at??null,after?.id??null);
+    ) GROUP BY request_id HAVING ?4 IS NULL OR (max(at),request_id)>(?4,?5)
+    ORDER BY at ASC,request_id ASC LIMIT ?3`).all(since,consumer,cap+1,after?.at??null,after?.id??null);
   const more=rows.length>cap, last=rows[cap-1];
   return {consumer,ids:rows.slice(0,cap).map(row=>row.request_id),more,...(more?{next_cursor:{at:last.at,id:last.request_id}}:{})};
 }

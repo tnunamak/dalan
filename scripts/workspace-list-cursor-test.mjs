@@ -34,5 +34,13 @@ try {
   assert.throws(()=>Workspace.prototype.read.call(workspace,'fixture','claim','owner','.GIT'),/invalid project-relative path/);
   assert.throws(()=>list('','withheld/marker.txt'),/cursor not found/);
   assert.deepEqual(list('').files,all);
+  const deep='only-deep/'+Array.from({length:17},(_,i)=>'d'+i).join('/');
+  fs.mkdirSync(path.join(dir,deep),{recursive:true});
+  fs.writeFileSync(path.join(dir,deep,'leaf.txt'),'inert depth fixture');
+  assert.deepEqual(list('only-deep'),{files:[],truncated:true,depth_limited:true});
+  const nested=list('only-deep/d0/d1');
+  assert.deepEqual(nested,{files:[deep+'/leaf.txt'],truncated:false});
+  fs.writeFileSync(path.join(dir,'only-deep','shallow.txt'),'inert depth fixture');
+  assert.deepEqual(list('only-deep'),{files:['only-deep/shallow.txt'],truncated:true,depth_limited:true});
   console.log('PASS list_files pages through a 251-file directory with a cursor');
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }

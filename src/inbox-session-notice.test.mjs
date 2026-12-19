@@ -49,8 +49,8 @@ test('its own explicitly scoped finished job appears, and owner listing is uncha
 test('more finished jobs than the cap page oldest-first, so none starve behind newer ones',t=>{
   const db=fixture(t);
   // Three finished jobs, cap 2: the first page must be the two oldest (not the two newest, which would
-  // be re-fetched already-announced at every start while the oldest is never reached), and offset
-  // paging must reach the rest.
+  // be re-fetched already-announced at every start while the oldest is never reached), and a cursor
+  // must reach the rest without relying on the previous number of unread rows.
   const jobs=[['fixture-oldest-job',now-300000],['fixture-middle-job',now-200000],['fixture-newest-job',now-100000]];
   for(const [id,at] of jobs) {
     const iso=new Date(at).toISOString();
@@ -60,7 +60,10 @@ test('more finished jobs than the cap page oldest-first, so none starve behind n
   const first=recentOwnerRequestIds(db,{sinceMs,consumer,limit:2});
   assert.deepEqual(first.ids,['fixture-oldest-job','fixture-middle-job']);
   assert.equal(first.more,true);
-  const second=recentOwnerRequestIds(db,{sinceMs,consumer,limit:2,offset:first.ids.length});
+  assert.throws(()=>recentOwnerRequestIds(db,{sinceMs,consumer,limit:2,offset:first.ids.length}),
+    {code:'inbox_pagination_restart_required'});
+  db.prepare("INSERT INTO lifecycle_events VALUES('fixture-oldest-job','consumed')").run();
+  const second=recentOwnerRequestIds(db,{sinceMs,consumer,limit:2,after:first.next_cursor});
   assert.deepEqual(second.ids,['fixture-newest-job']);
   assert.equal(second.more,false);
 });
@@ -108,4 +111,33 @@ test('startup scans past a full page of announced jobs and does not read consume
   assert.deepEqual(cutoffs,[now-noticeWindowMs,now-noticeWindowMs]);
   assert.equal(walks,1);
   assert.deepEqual(requested,[own]);
+});
+
+test('legacy incomplete scoped pages ask for restart without requesting a live offset',async()=>{
+  const requests=[];
+  const result=await scanSessionInboxNotice({consumer,noticeDir:'/synthetic-notice',wallNow:()=>now,monotonicNow:()=>0,
+    readRecentWindow:(_cutoff,_deadline,scope,offset,after)=>{
+      requests.push([scope,offset,after]);
+      return offset===0?{ids:new Set([own]),receipts:[],more:true}:{ids:new Set(),receipts:[],more:false};
+    },
+    nativeInboxReceipts:()=>[],readPage:()=>assert.fail('no ownership evidence'),
+  });
+  assert.deepEqual(requests,[[consumer,0,null]]);
+  assert.equal(result.code,'inbox_pagination_restart_required');
+  assert.match(result.notice,/could not finish paging/);
+  assert.deepEqual(result.items,[]);
+});
+
+test('nonadvancing keyset cursor does not certify unread remainder',async()=>{
+  const requests=[], cursor={at:created,id:own};
+  const result=await scanSessionInboxNotice({consumer,noticeDir:'/synthetic-notice',wallNow:()=>now,monotonicNow:()=>0,
+    readRecentWindow:(_cutoff,_deadline,scope,offset,after)=>{
+      requests.push([scope,offset,after]);
+      return {ids:new Set([own]),receipts:[],more:true,next_cursor:cursor};
+    },
+    nativeInboxReceipts:()=>[],readPage:()=>assert.fail('no ownership evidence'),
+  });
+  assert.deepEqual(requests,[[consumer,0,null],[consumer,0,cursor]]);
+  assert.equal(result.code,'inbox_pagination_restart_required');
+  assert.deepEqual(result.items,[]);
 });

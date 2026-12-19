@@ -258,6 +258,8 @@ export function formatNotice(items,{shown=5}={}) {
 const INBOX_TIMEOUT_NOTICE='The inbox could not be read in time. Run `dalan inbox` to try again.';
 export async function scanSessionInboxNotice({consumer,noticeDir,readRecentWindow,nativeInboxReceipts,readPage,wallNow=Date.now,monotonicNow=()=>performance.now(),originMs=0,deadlineMs=INBOX_READ_HARD_CAP_MS}) {
   const timeoutNotice=()=>({notice:INBOX_TIMEOUT_NOTICE,items:[],error:'inbox read timed out'});
+  const restartRequired=()=>({notice:'The startup inbox could not finish paging. Run `dalan inbox` to see unread items.',
+    items:[],code:'inbox_pagination_restart_required',error:'no stable scoped inbox continuation'});
   if(!consumer) return {notice:null,items:[]};
   try {
     // A bridge that cannot attest this scope must not fall back to an owner-wide notice.
@@ -266,19 +268,14 @@ export async function scanSessionInboxNotice({consumer,noticeDir,readRecentWindo
     // one page are reached instead of the same first page being re-fetched at every start.
     const producer=consumer.slice(consumer.lastIndexOf(':')+1);
     const observedAt=wallNow(), cutoff=observedAt-noticeWindowMs;
-    let native, after=null, offset=0;
-    const seenPages=new Set();
+    let native, after=null;
     for(;;) {
-      const recent=await readRecentWindow(cutoff,deadlineMs,consumer,offset,after);
+      const recent=await readRecentWindow(cutoff,deadlineMs,consumer,0,after);
       if(recent?.timed_out||monotonicNow()>=deadlineMs) return timeoutNotice();
-      if(!recent||recent.ids.size===0) return {notice:null,items:[]};
+      if(!recent) return after?restartRequired():{notice:null,items:[]};
+      if(recent.code==='inbox_pagination_restart_required') return restartRequired();
+      if(recent.ids.size===0) return recent.more?restartRequired():{notice:null,items:[]};
       const next=recent.next_cursor;
-      const validNext=next&&typeof next.at==='string'&&typeof next.id==='string'&&recent.ids.has(next.id);
-      const pageKey=validNext?JSON.stringify([next.at,next.id]):[...recent.ids].join('\n');
-      // Old servers ignoring offsets, or any server repeating a cursor,
-      // cannot make the hook spin until timeout.
-      if(seenPages.has(pageKey)) return noticeAfterRead([],{nowMs:monotonicNow(),originMs});
-      seenPages.add(pageKey);
       const candidates=unannouncedNoticeIds(noticeDir,[...recent.ids]);
       const local=new Map(recent.receipts.map(r=>[r.id,r]));
       const owned=[];
@@ -300,9 +297,12 @@ export async function scanSessionInboxNotice({consumer,noticeDir,readRecentWindo
         if(items.length) fresh=claimNotices(noticeDir,items,{now:observedAt});
       }
       if(fresh.length||!recent.more) return noticeAfterRead(fresh,{nowMs:monotonicNow(),originMs});
-      if(validNext) after=next;
-      else if(after) return noticeAfterRead([],{nowMs:monotonicNow(),originMs}); // never mix cursor and offset mid-scan
-      offset+=recent.ids.size; // older scoped servers may still use offsets
+      // An OFFSET into changing unread membership is not a continuation proof.
+      // No cursor, or a cursor that cannot move forward, means unknown remainder.
+      if(!next||typeof next.at!=='string'||!Number.isFinite(Date.parse(next.at))||
+        typeof next.id!=='string'||!recent.ids.has(next.id)||
+        after&&(next.at<after.at||next.at===after.at&&next.id<=after.id)) return restartRequired();
+      after=next;
     }
   } catch(error) { return inboxNoticeOutcome({nowMs:monotonicNow(),originMs,ownedSize:1,error})==='timeout'?timeoutNotice():{notice:null,items:[],error:String(error?.message??error)}; }
 }

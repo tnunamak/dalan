@@ -4020,7 +4020,11 @@ const adminServer=http.createServer(async(req,res)=>{
       const consumer=url.searchParams.get('consumer');
       const afterAt=url.searchParams.get('after_at'), afterId=url.searchParams.get('after_id');
       const after=afterAt!==null||afterId!==null?{at:afterAt,id:afterId}:undefined;
-      return json(res,200,recentOwnerRequestIds(store.db,consumer===null?options:{...options,consumer,after}));
+      try { return json(res,200,recentOwnerRequestIds(store.db,consumer===null?options:{...options,consumer,after})); }
+      catch(error) {
+        if(error?.code==='inbox_pagination_restart_required') return json(res,409,{code:error.code,error:error.message});
+        throw error;
+      }
     }
     if(url.pathname==='/owner-inbox/ack'&&req.method==='POST') {
       adminOperator(req);
