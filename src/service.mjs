@@ -754,7 +754,7 @@ async function installServiceLocked(o, seams) {
   };
   if (!homeScope.hasReceipt) {
     writeServiceReceipt(receiptFile, `${JSON.stringify({ ...prepared, install_home_sha256: homeBinding, install_owner_sha256: ownerBinding, install_data_path: bindingData, install_plan_sha256: planDigest, repo, node, unit_dir: unitDir, auto_update: autoUpdate, platform, ...storageFields, route: o.route ?? saved?.routeName ?? null, ...(o.useGozar ? { gozar_home: routeHome, route_custody: custody } : {}), ...(allocated ? { route_handle: allocated } : {}) }, null, 2)}\n`, true);
-    provisionEmptyBridgeDatabase(path.join(bindingData,'bridge.db'));
+    provisionEmptyBridgeDatabase(path.join(bindingData,'bridge.db'),{managedHome:o.home});
     requireRecordedPlan = requireRecordedHome = requireRecordedOwner = true;
   }
   if (homeScope.hasReceipt && JSON.stringify(previous.workers) !== JSON.stringify(prepared.workers)) {

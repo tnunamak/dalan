@@ -711,6 +711,7 @@ export class Store {
     this.startedMs=this.nowMs();
     this.dbPath=databasePath(file);
     this.db=this.dbPath?openBridgeDatabase(this.dbPath,{
+      managedHome:options.managedHome,
       allowPristine:options.existingDatabaseOnly!==true&&!isDefaultHomeDatabase(file),
       beforeOpen:()=>refuseDefaultHomeMigration(file,options.allowDefaultHomeMigration===true),
     }):new DatabaseSync(file);

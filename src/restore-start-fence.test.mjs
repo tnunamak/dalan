@@ -188,3 +188,111 @@ test('first provision is separate from the existing Store open',t=>{
   assert.equal(openBridgeDatabase(file,{allowPristine:true,acquire,construct}),0);
   assert.equal(openBridgeDatabase(file,{acquire,construct}),0);
 });
+
+const managedAlias=t=>{
+  const root=makeRoot(t),home=path.join(root,'home'),external=path.join(root,'external-data'),
+    selected=path.join(home,'.local','share','dalan'),config=path.join(home,'.config','dalan');
+  fs.mkdirSync(path.dirname(selected),{recursive:true});
+  fs.mkdirSync(config,{recursive:true});
+  fs.mkdirSync(external,{mode:0o700});
+  fs.symlinkSync(external,selected,'dir');
+  const db=path.join(external,fileName);
+  return {root,home,external,selected,config,db};
+};
+
+test('verified managed alias uses the home namespace and refuses retained tree state before opening',t=>{
+  const f=managedAlias(t);
+  fs.writeFileSync(f.db,'inert current');
+  const acquire=name=>{assert.equal(name,path.join(f.home,'.bridge-restore-open.sqlite'));return ()=>{};};
+  assert.equal(openBridgeDatabase(f.db,{managedHome:f.home,acquire,construct:()=>42}),42);
+  for(const name of ['.local.restore-321','.config.previous-05ca929b-66d2-4da3-b442-91f9351ad414']) {
+    fs.mkdirSync(path.join(f.home,name));
+    assert.throws(()=>assertBridgeDatabaseOpen(f.db,{managedHome:f.home}),{code:'restore_recovery_required'});
+    assert.throws(()=>openBridgeDatabase(f.db,{managedHome:f.home,acquire:()=>assert.fail('known residue must refuse before lock'),construct:()=>assert.fail('never open')}),{code:'restore_recovery_required'});
+  }
+  assert.equal(fs.readFileSync(f.db,'utf8'),'inert current');
+});
+
+test('in-place restore refuses external managed alias before staging or checking a copy',async t=>{
+  const {restoreDatabase}=await import('./db-backup.mjs');
+  const f=managedAlias(t),source=path.join(f.root,'source.db');
+  fs.writeFileSync(source,'not a database: deliberately unreachable');
+  fs.writeFileSync(f.db,'inert current');
+  const before=fs.readdirSync(f.external);
+  for(const file of [f.db,path.join(f.selected,fileName)]) for(const apply of [false,true]) {
+    assert.throws(()=>restoreDatabase(file,source,{supported:1000,managedHome:f.home,apply,isRunning:()=>assert.fail('no service probe')}),{code:'restore_managed_data_uncovered'});
+    assert.deepEqual(fs.readdirSync(f.external),before);
+  }
+  assert.equal(fs.readFileSync(f.db,'utf8'),'inert current');
+});
+
+test('managed rollback refusal preserves journal, saved copy, selection and live alias bytes',async t=>{
+  const {recoverService}=await import('./service-update.mjs');
+  const f=managedAlias(t),snapshot=path.join(f.home,'update-backup','snapshot'),journal=path.join(f.home,'update-transaction.json');
+  fs.mkdirSync(snapshot,{recursive:true});
+  fs.writeFileSync(path.join(snapshot,'untouched'),'saved copy');
+  const current=path.join(f.home,'current');
+  fs.symlinkSync('retained-release',current);
+  const json=JSON.stringify({home:f.home,snapshot,phase:'switched',oldRepo:'prior-release',oldVersion:'1.0.0',
+    oldCatalogs:{},unitFile:null, oldReceipt:{home:f.home,unit:'inert-unit',schema_version:1,platform:'darwin',install_data_path:f.external}});
+  fs.writeFileSync(journal,json,{mode:0o600});
+  fs.writeFileSync(f.db,'inert current');
+  assert.throws(()=>recoverService({home:f.home}),{code:'restore_managed_data_uncovered'});
+  const automatic=recoverService({home:f.home,automatic:true});
+  assert.deepEqual([automatic.outcome,automatic.code],['held','restore_managed_data_uncovered']);
+  assert.equal(fs.readFileSync(journal,'utf8'),json);
+  assert.equal(fs.readFileSync(path.join(snapshot,'untouched'),'utf8'),'saved copy');
+  assert.equal(fs.readlinkSync(current),'retained-release');
+  assert.equal(fs.readlinkSync(f.selected),f.external);
+  assert.equal(fs.readFileSync(f.db,'utf8'),'inert current');
+  assert(!fs.readdirSync(f.home).some(name=>name.startsWith('update-backup.kept-')));
+});
+
+test('a healthy managed external alias still provisions, opens an existing Store and makes a database backup',async t=>{
+  const {backupDatabase,inspectDatabase}=await import('./db-backup.mjs');
+  const {inspectManagedServiceStartup,serviceHomeDirectoryDigest}=await import('./service-home-binding.mjs');
+  const f=managedAlias(t);
+  fs.writeFileSync(path.join(f.config,'service-install.json'),JSON.stringify({
+    schema_version:1,home:f.home,unit:'inert-managed-fixture',install_data_path:f.external,
+    install_home_sha256:serviceHomeDirectoryDigest(f.home,f.config),install_owner_sha256:'a'.repeat(64),
+  }),{mode:0o600});
+  const selected=inspectManagedServiceStartup(f.home,f.config,f.selected,{managedLaunch:true});
+  assert.equal(selected.data,f.external);
+  provisionEmptyBridgeDatabase(f.db,{managedHome:f.home});
+  const store=new Store(f.db,{managedHome:f.home,existingDatabaseOnly:true});
+  store.db.close();
+  const out=path.join(f.root,'synthetic-backup.bak');
+  const backup=backupDatabase(f.db,{managedHome:f.home,out,witnessRoot:path.join(f.root,'witness')});
+  assert.equal(backup.path,out);
+  assert.equal(inspectDatabase(out).encrypted,true);
+  assert.equal(fs.existsSync(path.join(f.external,'.bridge-restore-open.sqlite')),false);
+  assert.equal(fs.existsSync(path.join(f.home,'.bridge-restore-open.sqlite')),true);
+});
+
+test('a managed alias cannot disappear behind a clean canonical path if residue lands under the namespace lock',t=>{
+  const f=managedAlias(t);
+  fs.writeFileSync(f.db,'inert prior data');
+  let released=false;
+  assert.throws(()=>openBridgeDatabase(f.db,{managedHome:f.home,acquire:()=>{
+    fs.mkdirSync(path.join(f.home,'.config.restore-432'));
+    return ()=>{released=true;};
+  },construct:()=>assert.fail('locked preflight must refuse')}),{code:'restore_recovery_required'});
+  assert.equal(released,true);
+});
+
+test('an external link recorded in the saved tree is not a local snapshot of the data',async t=>{
+  const {recoverService}=await import('./service-update.mjs');
+  const root=makeRoot(t),home=path.join(root,'home'),live=path.join(home,'.local','share','dalan'),
+    snapshot=path.join(home,'update-backup','snapshot'),saved=path.join(snapshot,'.local','share','dalan'),
+    external=path.join(root,'saved-alias-target'),journal=path.join(home,'update-transaction.json');
+  for(const dir of [live,path.dirname(saved),external])fs.mkdirSync(dir,{recursive:true});
+  fs.symlinkSync(external,saved,'dir');
+  fs.writeFileSync(path.join(live,'bridge.db'),'live fixture');
+  fs.writeFileSync(path.join(external,'bridge.db'),'external fixture');
+  const tx={home,snapshot,phase:'switched',oldRepo:'prior-release',oldVersion:'1.0.0',
+    oldCatalogs:{},unitFile:null,oldReceipt:{home,unit:'fixture-unit',schema_version:1,platform:'darwin',install_data_path:live}};
+  fs.writeFileSync(journal,JSON.stringify(tx),{mode:0o600});
+  assert.throws(()=>recoverService({home}),{code:'restore_managed_data_uncovered'});
+  assert.equal(fs.readlinkSync(saved),external);
+  assert.deepEqual(JSON.parse(fs.readFileSync(journal,'utf8')),tx);
+});

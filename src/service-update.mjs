@@ -1,4 +1,4 @@
-import {activateRestoredTree,assertRestoreTreeClear,present,withRestoreTreeNamespace} from './restore-start-fence.mjs';
+import {assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,withRestoreTreeNamespace} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import { retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
 import path from 'node:path';
@@ -397,7 +397,23 @@ function savedHistoryState(saved, scratchRoot) {
     return historyState(path.join(scratch, 'bridge.db'));
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }
+const uncoveredDataCode='restore_managed_data_uncovered';
+function assertRollbackDataCovered(home,tx) {
+  const live=defaultPath(home,'.local/share/dot-bridge/bridge.db');
+  assertManagedRestoreCoverage(live,{managedHome:home});
+  // The recorded managed target and the copied selector must also be covered.
+  // A saved symlink describes a path, not a copy of its target.
+  const recorded=tx.oldReceipt?.install_data_path;
+  if(typeof recorded==='string'&&path.isAbsolute(recorded))
+    assertManagedRestoreCoverage(path.join(recorded,'bridge.db'),{managedHome:home});
+  if(!present(tx.snapshot)?.isDirectory())return; // snapshot validation retains responsibility for a missing or non-directory snapshot
+  const saved=path.join(tx.snapshot,path.relative(home,live));
+  assertManagedRestoreCoverage(saved,{managedHome:tx.snapshot});
+  const selectedSaved=defaultPath(tx.snapshot,'.local/share/dot-bridge/bridge.db');
+  if(selectedSaved!==saved)assertManagedRestoreCoverage(selectedSaved,{managedHome:tx.snapshot});
+}
 function refuseRollbackPastNewRows(home, tx) {
+  assertRollbackDataCovered(home,tx);
   const relative = path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db'));
   const live = path.join(home, relative), saved = path.join(tx.snapshot, relative);
   const cannotVerify = () => Object.assign(new Error('rollback_unverified: the live database could not be read. Its history is unknown, so the update was not rolled back.'), { code: 'rollback_unverified' });
@@ -580,16 +596,19 @@ export function recoverService({ home, automatic = false }) {
   const held = { outcome: 'held', message: 'Automatic update recovery is held; the journal was kept. Inspect service status, then run dalan service recover explicitly once the cause is corrected.' };
   try {
     const hasJournal = fs.existsSync(journalFile);
+    let candidate;
+    if(hasJournal)try { candidate=readJournal(home); } catch { /* preserve normal validation and automatic retry accounting */ }
+    if(candidate?.tx.phase==='switched')assertRollbackDataCovered(home,candidate.tx);
     if (automatic && hasJournal && !beginAutomaticRecovery(home)) return held;
     removeStaleSavedReads(home);
-    if (!hasJournal) return { outcome: 'nothing_pending' };
-    const journal = readJournal(home);
-    if (!journal) return { outcome: 'nothing_pending' };
+    if (!hasJournal) return { outcome:'nothing_pending' };
+    const journal=readJournal(home);
+    if (!journal) return { outcome:'nothing_pending' };
     const warning = restoreFromJournal(home, journal.tx);
     if (warning?.forward) return { outcome: 'rolled_forward', code: warning.forward.code, message: warning.forward.message, kept: warning.forward.kept };
     return { outcome: 'recovered', ...(warning ? { cleanup_warning: warning } : {}) };
   } catch (error) {
-    if (automatic && fs.existsSync(journalFile)) return held;
+    if (automatic && fs.existsSync(journalFile)) return error.code===uncoveredDataCode?{...held,code:error.code,message:error.message}:held;
     if (automatic && !fs.existsSync(journalFile)) return { outcome: 'nothing_pending', cleanup_warning: 'saved-read cleanup did not finish' };
     throw error;
   } finally { release(); }
@@ -619,6 +638,7 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     if (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs))) fail('interrupted update recovery could not verify old service');
     outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: false });
   } else {
+    assertRollbackDataCovered(home,tx);
     validateSnapshot(tx);
     let refusal = rollbackRefusal(home, tx), stopped = false;
     if (!refusal) {
@@ -767,8 +787,9 @@ function requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal
   return legacyOmission ? storedIssuer : newReading;
 }
 function failedUpdate(error, phase) {
-  const outcome = UPDATE_FAILURES.has(error.updateOutcome) || NOT_STARTED.has(error.updateOutcome) ? error.updateOutcome : 'failed';
-  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...((outcome === 'candidate_migration_failed' || KEPT_FORWARD.has(outcome) || NOT_STARTED.has(outcome)) && error.detail ? { message: error.detail } : {}), ...(KEPT_FORWARD.has(outcome) && error.kept ? { kept: error.kept } : {}), ...(outcome==='update_incompatible'?{compatibility_reason:error.reason}:{}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
+  const outcome = error.code===uncoveredDataCode?uncoveredDataCode:
+    UPDATE_FAILURES.has(error.updateOutcome) || NOT_STARTED.has(error.updateOutcome) ? error.updateOutcome : 'failed';
+  return { outcome, phase, error: `service update failed during ${phase.replaceAll('_', ' ')}`, ...((outcome === 'candidate_migration_failed' || KEPT_FORWARD.has(outcome) || outcome===uncoveredDataCode || NOT_STARTED.has(outcome)) && (error.detail||outcome===uncoveredDataCode) ? { message: error.detail??error.message } : {}), ...(KEPT_FORWARD.has(outcome) && error.kept ? { kept: error.kept } : {}), ...(outcome==='update_incompatible'?{compatibility_reason:error.reason}:{}), ...(error.drain ? { drain: error.drain } : {}), ...(error.carried_uncertain ? { carried_uncertain: error.carried_uncertain } : {}), ...(error.rollback_receipt ? { rollback_receipt: error.rollback_receipt } : {}) };
 }
 
 export async function updateService({ home, check = false, yes = false, retry = false, rehearsalTimeoutSeconds }, seams = {}) {
@@ -1048,6 +1069,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       let rollbackError, databaseRestored = false, readback, restoreNote;
       try {
         if (tx.phase === 'switched') {
+          assertRollbackDataCovered(home,tx);
           validateSnapshot(tx);
           const refusal = rollbackRefusal(home, tx);
           if (refusal) throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }, { control, restartIfDown: true }));
@@ -1087,6 +1109,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
       } catch (e) { rollbackError = e; }
       if (rollbackError) {
+        if(rollbackError.code===uncoveredDataCode)throw rollbackError; // keep active journal and both generations in place
         const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`);
         // A refused rollback that closed the update as a forward repair has its own outcome; the record keeps its words and the kept copy.
         if (KEPT_FORWARD.has(rollbackError.code) && rollbackError.kept) Object.assign(e, { updateOutcome: rollbackError.code, detail: rollbackError.message, kept: rollbackError.kept });
@@ -1118,7 +1141,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
 // Only outcomes persisted by updateService are accepted; recovery commands return their own ephemeral status.
 const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
-  'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
+  'updated', 'failed', 'rolled_back', 'rollback_failed', uncoveredDataCode, 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
   'live_service_unresponsive', 'update_deadline_reached', 'invalid_settlement_capacity', 'upgrade_custody_unverified', 'upgrade_inputs_unverified', 'update_incompatible', 'config_migration_refused', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
   'migration_health_window_exceeded',

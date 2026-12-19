@@ -1,4 +1,4 @@
-import {assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
+import {assertManagedRestoreTreeClear,assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
@@ -179,6 +179,7 @@ const assertReachable=(consumer,body,delivery,disposition)=>assertReachableWithD
   callerWaiting:body?.caller_waiting===true||body?.consumer_waits===true,
   subagentId:body?.subagent_id,stewardEnabled:(()=>{try{return stewardHealth({home}).enabled===true;}catch{return false;}})(),
   t3RouteQualified:reachabilityEnforcedFor(consumer,reachabilityEnforced())&&consumer?.startsWith('t3:')?t3RouteQualified():false});
+assertManagedRestoreTreeClear(home); // the managed home is not inferred from a resolved data alias
 const configDir = defaultPath(home,'.config/dot-bridge');
 const selectedDataDir = defaultPath(home,'.local/share/dot-bridge');
 const managedLaunch=path.resolve(process.argv[1]??'')===path.join(home,'current','src','server.mjs');
@@ -216,8 +217,8 @@ if(externalPublicBind && readEnv('DALAN_TRUST_PROXY')!=='1' && !testHttpAllowed)
 // An update in flight names the one release allowed to serve; refuse before any lock, database or socket is touched.
 try { checkUpdateFence({home,version:JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version}); }
 catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1); }
-if(!managedInstall&&readEnv('DALAN_INITIALIZE_STORE')==='1')provisionEmptyBridgeDatabase(bridgeDb);
-assertBridgeDatabaseOpen(bridgeDb);
+if(!managedInstall&&readEnv('DALAN_INITIALIZE_STORE')==='1')provisionEmptyBridgeDatabase(bridgeDb,{managedHome:home});
+assertBridgeDatabaseOpen(bridgeDb,{managedHome:home});
 const asOwner=builtinMode?acquireAsOwner(configDir):null;
 if(managedInstall)managedServiceDataPath(home,selectedDataDir,{...managedInstall,install_data_path:dataDir},{create:true});
 for (const dir of [configDir, dataDir, stateDir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -321,6 +322,7 @@ const sealing=()=>restartPhase==='sealing'||restartPhase==='sealed';
 const pinOffers=createPinOfferReadiness();
 const bridgeWitness=witnessRootFor(home,{adopt:true});
 const store = new Store(bridgeDb,{
+  managedHome:home,
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,admitPolicyWorker,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],

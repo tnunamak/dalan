@@ -34,6 +34,38 @@ function managedTreeHasResidue(dir,io) {
   return false;
 }
 
+// A verified managed caller still knows its home after its data alias has resolved.
+function managedHomeFor(file,managedHome) {
+  if(managedHome!=null)return path.resolve(managedHome);
+  const dir=path.dirname(path.resolve(file)), share=path.dirname(dir), local=path.dirname(share);
+  return path.basename(file)==='bridge.db'&&['dalan','dot-bridge'].includes(path.basename(dir))&&
+    path.basename(share)==='share'&&path.basename(local)==='.local'?path.dirname(local):null;
+}
+export function assertManagedRestoreTreeClear(home,io=fs) {
+  for(const item of ['.local','.config'])assertRestoreTreeClear(path.join(home,item),io);
+}
+const uncovered=()=>Object.assign(new Error(
+  'restore_managed_data_uncovered: The managed restore tree does not cover the selected data path. No restore was started. Keep the current data, saved copy, and any active update journal unchanged.'),{code:'restore_managed_data_uncovered'});
+function canonicalProspective(file,io) {
+  try { return io.realpathSync(file); }
+  catch(error) {
+    const parent=path.dirname(file);
+    if(error.code!=='ENOENT'||parent===file||present(file,io))throw error;
+    return path.join(canonicalProspective(parent,io),path.basename(file));
+  }
+}
+// Do not equate an external symlink target with data actually covered by a
+// copy or replacement of home/.local. The .local boundary itself stays lexical.
+export function assertManagedRestoreCoverage(file,{managedHome,io=fs}={}) {
+  const home=managedHomeFor(file,managedHome);
+  if(!home)return;
+  try {
+    const root=path.join(io.realpathSync(home),'.local');
+    const relative=path.relative(root,canonicalProspective(path.resolve(file),io));
+    if(!relative||relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative))throw uncovered();
+  } catch(error) {if(error.code==='restore_managed_data_uncovered')throw error;throw restoreRecoveryRequired(error);}
+}
+
 // Read-only observation: callers opening or replacing the Store recheck under the namespace lock.
 export function assertRestoreTreeClear(destination,io=fs) {
   try {
@@ -41,9 +73,11 @@ export function assertRestoreTreeClear(destination,io=fs) {
   } catch(error) {if(error.code==='restore_recovery_required')throw error;throw restoreRecoveryRequired(error);}
 }
 
-export function assertBridgeDatabaseOpen(file,{allowPristine=false,io=fs}={}) {
+export function assertBridgeDatabaseOpen(file,{allowPristine=false,managedHome,io=fs}={}) {
   const db=path.resolve(file), dir=path.dirname(db), base=path.basename(db);
   try {
+    const home=managedHomeFor(db,managedHome);
+    if(home)assertManagedRestoreTreeClear(home,io);
     const entry=present(db,io);
     const exists=!!entry;
     if(entry&&!(entry.isSymbolicLink()?io.statSync(db):entry).isFile())throw restoreRecoveryRequired();
@@ -58,7 +92,7 @@ export function assertBridgeDatabaseOpen(file,{allowPristine=false,io=fs}={}) {
       if(!exists&&([...tails.slice(1),'.secrets'].some(tail=>name===base+tail)||
         /^\.(?:(?:update-)?backup-|pre-v\d+-).*\.bak$/.test(name.slice(base.length))))throw restoreRecoveryRequired();
     }
-    if(managedTreeHasResidue(dir,io))throw restoreRecoveryRequired();
+    if(!home&&managedTreeHasResidue(dir,io))throw restoreRecoveryRequired();
     if(!exists&&!allowPristine)throw restoreRecoveryRequired();
     return exists;
   } catch(error) { if(error.code==='restore_recovery_required')throw error; throw restoreRecoveryRequired(error); }
@@ -66,9 +100,13 @@ export function assertBridgeDatabaseOpen(file,{allowPristine=false,io=fs}={}) {
 
 // Use a stable lock outside a managed .local/.config tree, so a rename
 // cannot make the next cooperating process lock a different inode.
-function databaseNamespace(file) {
+function databaseNamespace(file,managedHome) {
   let dir;
-  try { dir=fs.realpathSync(path.dirname(path.resolve(file))); }
+  try {
+    const home=managedHomeFor(file,managedHome);
+    if(home)return fs.realpathSync(home);
+    dir=fs.realpathSync(path.dirname(path.resolve(file)));
+  }
   catch(error) { throw restoreRecoveryRequired(error); }
   for(let ancestor=dir;ancestor!==path.dirname(ancestor);ancestor=path.dirname(ancestor))
     if(path.basename(ancestor)==='.local')return path.dirname(ancestor);
@@ -80,8 +118,8 @@ function withNamespace(root,operation,acquire=acquirePrivateLock) {
   catch(error) { throw restoreRecoveryRequired(error); }
   try { return operation(); } finally { release(); }
 }
-export function withBridgeDatabaseNamespace(file,operation,{acquire}={}) {
-  return withNamespace(databaseNamespace(file),operation,acquire);
+export function withBridgeDatabaseNamespace(file,operation,{acquire,managedHome}={}) {
+  return withNamespace(databaseNamespace(file,managedHome),operation,acquire);
 }
 export function withRestoreTreeNamespace(destination,operation,{acquire}={}) {
   return withNamespace(fs.realpathSync(path.dirname(destination)),operation,acquire);
@@ -96,25 +134,25 @@ export function openExistingBridgeDatabase(file,construct=url=>new DatabaseSync(
   catch(error) { if(error.errcode===14)throw restoreRecoveryRequired(error); throw error; }
 }
 
-export function openBridgeDatabase(file,{allowPristine=false,beforeOpen=()=>{},acquire,construct}={}) {
-  assertBridgeDatabaseOpen(file,{allowPristine}); // refuse known residue before touching even the lock
+export function openBridgeDatabase(file,{allowPristine=false,beforeOpen=()=>{},acquire,construct,managedHome}={}) {
+  assertBridgeDatabaseOpen(file,{allowPristine,managedHome}); // refuse known residue before touching even the lock
   return withBridgeDatabaseNamespace(file,()=>{
-    const exists=assertBridgeDatabaseOpen(file,{allowPristine});
+    const exists=assertBridgeDatabaseOpen(file,{allowPristine,managedHome});
     beforeOpen();
     if(!exists)publishCompletion(file,fs); // explicit standalone Store provisioning, not a SQLite open fallback
     return openExistingBridgeDatabase(file,construct);
-  },{acquire});
+  },{acquire,managedHome});
 }
 
 // Only explicit initialization paths call this. It never overwrites an
 // existing file, and even explicit initialization cannot ignore restore state.
-export function provisionEmptyBridgeDatabase(file) {
-  if(assertBridgeDatabaseOpen(file,{allowPristine:true}))return;
+export function provisionEmptyBridgeDatabase(file,{managedHome}={}) {
+  if(assertBridgeDatabaseOpen(file,{allowPristine:true,managedHome}))return;
   const dir=path.dirname(file);
   fs.mkdirSync(dir,{recursive:true,mode:0o700});
   withBridgeDatabaseNamespace(file,()=>{
-    if(!assertBridgeDatabaseOpen(file,{allowPristine:true}))publishCompletion(file,fs);
-  });
+    if(!assertBridgeDatabaseOpen(file,{allowPristine:true,managedHome}))publishCompletion(file,fs);
+  },{managedHome});
 }
 
 function syncPath(file,io,{directory=false}={}) {
