@@ -486,3 +486,15 @@ test('scope revoked between authenticated reservation and fake host acceptance s
   assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_acceptances').get().n,0);
   assert.equal(runner.calls.ownerTurns,0);
 });
+
+test('an unavailable consent recheck fails closed at fake host acceptance',async t=>{
+  const w=world(t);
+  const runner=fakeRunner(w);
+  let calls=0;
+  const out=await deliver(w,runner,{authorizeStart:()=>{calls++;throw new Error('synthetic authority unavailable');}});
+  assert.equal(calls,1,'the host boundary must recheck consent');
+  assert.equal(out.state,'held');
+  assert.equal(w.row(w.keyFor('req1')).reason,'preaccept_rejected:binding_changed');
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_acceptances').get().n,0);
+  assert.equal(runner.calls.ownerTurns,0);
+});
