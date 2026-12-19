@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { CONTINUATION_UNAVAILABLE, claudeAncestor, continuationUnavailableReason, inspectClaudeSession, recordSession } from './wake.mjs';
 import { W2_LIMITS } from './w2-effects.mjs';
 import { AUTO_CONTINUATION_REFUSAL } from './w2-auto-continuation.mjs';
+import {guardStockHarnessLaunch} from './harness-account-launch.mjs';
 
 /** `bridge` is the bridge's `/w2/wake/status`: whether automatic continuation is live there, and why not. The owner's switch is
  *  read only from it (v3:463: one Store owns current authorization), so status cannot disagree with the bridge. The caps are the
@@ -124,6 +125,7 @@ export const userRecordWith=(file,from,marker)=>markerWatcher(file,from,marker)(
  *  Anything else prints nothing and exits non-zero: the bridge records the send as uncertain. */
 export async function resumeRun([harness,sessionId,effectId,prompt],{dataDir,env=process.env,timeoutMs=Math.min(Number(env.DALAN_RESUME_RUN_TIMEOUT_MS)||22000,25000),pollMs=100}) {
   if(harness!=='claude'||!sessionId||!effectId||!prompt) throw new Error('usage: dalan resume-run claude SESSION_ID EFFECT_ID PROMPT');
+  guardStockHarnessLaunch({dataDir,effectId,harness});
   const target=inspectClaudeSession({dataDir,sessionId});
   if(target.nativeFollower!==false) throw new Error('only sessions started at a Claude terminal can be woken; the result stays in the inbox');
   if(target.state!=='active') throw new Error(`session is ${target.state}`);
@@ -137,6 +139,7 @@ export async function resumeRun([harness,sessionId,effectId,prompt],{dataDir,env
   const from=fs.statSync(file).size, marker=wakeMarker(effectId);
   let failed=null, exited=false;
   const sawMarker=markerWatcher(file,from,marker);
+  guardStockHarnessLaunch({dataDir,effectId,harness});
   const child=spawn('claude',[`--resume=${sessionId}`,'-p',`${prompt}\n${marker}`],{detached:true,stdio:'ignore',
     cwd:cwd&&fs.existsSync(cwd)?cwd:undefined,env:childEnv});
   child.once('error',error=>{ failed=error; });

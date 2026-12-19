@@ -4,6 +4,7 @@ import { publicOwnerCheckReceipt } from './check-companions.mjs';
 import {checkFinishResult,finishAttachmentUnavailable,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {pendingRequesterGet,requesterWaitDisposition} from './requester-result-view.mjs';
 import { createOwnerWaitResponses } from './owner-wait-response.mjs';
+import {guardStockHarnessLaunch} from './harness-account-launch.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
 import {deletedArtifactJob,deletedError} from './job-delete.mjs';
@@ -1429,6 +1430,7 @@ setInterval(()=>{
 const resumeRunner=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
 const w2Wake=createW2Wake({store,
   inspectSession:async sessionId=>inspectClaudeSession({dataDir,sessionId}),
+  checkHarnessAccount:args=>guardStockHarnessLaunch({dataDir,...args}),
   runnerFile:fileURLToPath(new URL('./w2-wake-runner.mjs',import.meta.url)),resumeCli:resumeRunner,
   stateDir:path.join(dataDir,'w2-installation'),resumeConfigs:()=>recordedClaudeConfigs(readRecords(dataDir)),
   // The worker release id the server hands to workers (metadata.release_id), read when a check runs: workerRelease is built further down.
