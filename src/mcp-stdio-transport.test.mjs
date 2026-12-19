@@ -12,6 +12,32 @@ import {test} from 'node:test';
 import {TOOLS,cliError,handleFrame} from './mcp-stdio.mjs';
 import {adminRequestContext,requesterTransportFields} from './requester-advice.mjs';
 
+test('advertised continuing-work instructions match the supported alternatives',async()=>{
+  const list=await handleFrame({jsonrpc:'2.0',id:1,method:'tools/list'});
+  const schema=name=>list.result.tools.find(tool=>tool.name===name).inputSchema;
+  // Evaluate only the standard object-key and string constraints used in these branches.
+  const admits=(shape,value)=>{
+    if(shape.required?.some(k=>!Object.hasOwn(value,k)))return false;
+    if(shape.properties&&Object.entries(shape.properties).some(([k,s])=>Object.hasOwn(value,k)&&!admits(s,value[k])))return false;
+    if(shape.not&&admits(shape.not,value))return false;
+    if(shape.anyOf&&!shape.anyOf.some(choice=>admits(choice,value)))return false;
+    if(shape.type==='string'&&typeof value!=='string')return false;
+    if(shape.pattern&&!(new RegExp(shape.pattern).test(value)))return false;
+    return true;
+  };
+  const common={request_id:'fixture-instruction-shape',schema_version:1,inputs:[],expected_output:'one',execution_scope:'read-only'};
+  const offer=schema('dalan_work_offer');
+  for(const extra of [{},{brief:'   '},{objective:'one'},{stop_rule:'done'},{brief:'one',objective:'incomplete'}])
+    assert.equal(admits(offer,{assignment:{...common,...extra}}),false,JSON.stringify(extra));
+  for(const extra of [{brief:'one'},{objective:'one',stop_rule:'done'},{objective:'one',stop_rule:'done',brief:'supplement'}])
+    assert.equal(admits(offer,{assignment:{...common,...extra}}),true,JSON.stringify(extra));
+  assert.equal(admits(offer,{assignment:common,task:'top-level fixture'}),true);
+  assert.equal(admits(offer,{assignment:common,task:'  '}),false);
+  assert.equal(admits(offer,{assignment:{...common,brief:'nested'},task:'conflict'}),false);
+  const correction={assignment:common,subagent_id:'sg_fixture_shape',prior_request_id:'fixture-earlier'};
+  assert.equal(admits(schema('dalan_work_correct'),{...correction,task:'not supported here'}),false);
+});
+
 function startWait(t,{seconds=1,signal}={}) {
   const child = new EventEmitter();
   child.stdin = new EventEmitter();

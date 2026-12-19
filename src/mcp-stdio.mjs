@@ -217,10 +217,27 @@ const localSelectionProps = {
   local_context_file:{type:'string',description:'One relative Markdown or text file in the local operator-configured requester context root.'},
   require_local_context:{type:'boolean',description:'Refuse without creating a job if no local_context_file is provided.'},
 };
+const instructionKeys=['brief','objective','stop_rule'];
+const structuredInstructionKeys=instructionKeys.slice(1);
+const nonblankInstruction=Object.freeze({type:'string',pattern:'\\S'});
+const hasNonblankInstruction=value=>typeof value==='string'&&new RegExp(nonblankInstruction.pattern).test(value);
+const noneOfFields=keys=>({not:{anyOf:keys.map(key=>({required:[key]}))}});
+const assignmentInstructionShape={anyOf:[
+  {required:['brief'],properties:{brief:nonblankInstruction},...noneOfFields(structuredInstructionKeys)},
+  {required:structuredInstructionKeys,properties:{objective:nonblankInstruction,stop_rule:nonblankInstruction}},
+]};
 function workTool(name,title,description,properties,required,readOnlyHint=false,destructiveHint=false) {
+  const shape=properties.assignment===continuingAssignment
+    ? Object.hasOwn(properties,'task')
+      ? {anyOf:[
+          {required:['task'],properties:{task:nonblankInstruction,assignment:noneOfFields(instructionKeys)}},
+          {not:{required:['task']},properties:{assignment:assignmentInstructionShape}},
+        ]}
+      : {anyOf:[{not:{required:['task']},properties:{assignment:assignmentInstructionShape}}]}
+    : {};
   return {name,title,description,inputSchema:{type:'object',additionalProperties:false,properties:{
     ...properties,contract_version:{type:'integer',default:WORK_CONTRACT_VERSION,description:'Optional continuing work contract pin; distinct from the assignment schema.'}
-  },required},
+  },required,...shape},
     annotations:{title,readOnlyHint,destructiveHint,idempotentHint:true,openWorldHint:false}};
 }
 const continuingAssignment = {
@@ -438,7 +455,7 @@ const forecastAnswer = value => Object.fromEntries(['verdict', 'reasons', 'admis
 
 function taskInstructionFields(args) {
   if (args?.task === undefined) return [];
-  return ['brief', 'objective', 'stop_rule'].filter(field => args.assignment?.[field] !== undefined);
+  return instructionKeys.filter(field => args.assignment?.[field] !== undefined);
 }
 
 function workInstructionRefusal(name,args) {
@@ -953,8 +970,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           const { code, error, fix, ...detail } = assignmentVersionRefusal(a.schema_version);
           throw unavailable(code, `${error}. ${fix} No request was submitted.`, detail);
         }
-        const nonblank=v=>typeof v==='string'&&v.trim().length>0;
-        const structured=a.objective!==undefined||a.stop_rule!==undefined;
+        const nonblank=hasNonblankInstruction;
+        const structured=structuredInstructionKeys.some(key=>a[key]!==undefined);
         const invalid=[
           a.schema_version===undefined&&`schema_version (must be one of ${SUPPORTED_ASSIGNMENT_VERSIONS.join(', ')})`,
           !Array.isArray(a.inputs)&&'inputs (use [] when no repo is selected)',
