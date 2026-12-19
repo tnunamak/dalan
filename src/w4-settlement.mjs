@@ -31,7 +31,10 @@ export const SETTLEMENT_KINDS = Object.freeze(['job', 'clarification', 'proposal
 // M-514 (v3:327): each admitted job reserves room for its possible blocked transitions (one clarification and one
 // uncertain-effect reconcile) against the same capacity bound, so admission is refused instead of a later transition.
 export const RESERVED_TRANSITIONS_PER_JOB = 2;
-const RESERVED_TRANSITION_KINDS = "('clarification','effect_reconcile')";
+// A batch slot for an admitted job also counts against that job's reserved room (below), so opening
+// it leaves weighted occupancy unchanged instead of pushing it past capacity or into another
+// relationship's reserve. A slot with no admitted job envelope consumes no job's room and counts whole.
+const RESERVED_TRANSITION_KINDS = "('clarification','effect_reconcile','batch_slot')";
 // Typed ends named by v3 W4 (lines 224, 237) plus the normal job ends.
 export const SETTLEMENT_OUTCOMES = Object.freeze(['completed', 'failed', 'blocked', 'finished', 'cancelled', 'expired',
   'capacity_timeout', 'budget_exhausted', 'no_eligible_executor', 'execution_unknown', 'effect_uncertain_terminal',
@@ -204,12 +207,7 @@ export function createSettlement(store, options = {}) {
     return multi && cfg.capacity >= 2 * oneJob ? Math.max(oneJob, cfg.capacity - oneJob) : cfg.capacity;
   }
   // Capacity is charged for every open or isolated envelope of any kind (v3 W4.1 occupancy).
-  function charge(relationship, units = 1, alreadyCharged = false) {
-    // A batch slot for an already admitted job was charged at admission; the batch reservation
-    // checks the slots' aggregate tenant room, so this slot charges neither scope again. At
-    // capacity 3 (one job plus its 2 reserved transitions) it must not need a fourth unit:
-    // claiming that job in a batch of one succeeds whenever claiming it singly would.
-    if (alreadyCharged) return;
+  function charge(relationship, units = 1) {
     const own = occupancy();
     if (own.weighted + units > cfg.capacity) {
       const held = own.isolated ?? 0;
@@ -448,12 +446,14 @@ export function createSettlement(store, options = {}) {
         due = Math.min(dueMs, job?.due_ms ?? Infinity);
         // v3 W4.1: once d is proved reached, no new row enters ahead of the target.
         if (deadlineGate(due, 'admits no new obligation until it is')) throw typed('deadline_unverified', `The ${kind} ${obligationId} would be due before the bridge can record it.`);
-        // A clarification of an admitted job uses room reserved at admission; only excess obligations charge anew.
-        const reservedUsed = job && (kind === 'clarification' || kind === 'effect_reconcile')
+        // A clarification, reconcile or batch slot of an admitted job uses room reserved at
+        // admission (weighted occupancy counts it against the job's envelope); only excess
+        // obligations charge anew, so concurrent batch slots for one job are bounded by the
+        // reserved room plus whatever capacity actually remains. At capacity 3 (one job plus
+        // its 2 reserved transitions) the slot needs no fourth unit.
+        const reservedUsed = job && (kind === 'clarification' || kind === 'effect_reconcile' || (kind === 'batch_slot' && (job.state === 'open' || job.state === 'isolated')))
           ? db.prepare(`SELECT count(*) n FROM settlement_envelopes WHERE request_id=? AND kind IN ${RESERVED_TRANSITION_KINDS} AND state IN ('open','isolated')`).get(requestId).n : Infinity;
-        // An already-charged job can reserve its batch slot at either ceiling; the batch
-        // reservation has already checked the slots' aggregate tenant room.
-        if (reservedUsed >= RESERVED_TRANSITIONS_PER_JOB) charge(job?.relationship ?? relationship, 1, kind === 'batch_slot' && job?.state === 'open');
+        if (reservedUsed >= RESERVED_TRANSITIONS_PER_JOB) charge(job?.relationship ?? relationship, 1);
       }
       const e = insert({ kind, obligation_id: obligationId, request_id: requestId, owner_hash: job?.owner_hash ?? ownerHash,
         relationship: job?.relationship ?? relationship, due_ms: due }, backfill ? 'backfill' : 'admission');

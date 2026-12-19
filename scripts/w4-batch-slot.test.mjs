@@ -311,8 +311,28 @@ test('a batch claim of the one admitted job succeeds at settlement_capacity 3', 
   const { store } = fixture(['only-batch'], { capacity: 3 });
   try {
     assert.equal(store.settlement.weightedOccupancy(), 3);
-    const result = await store.claimBatch(batch('only-at-capacity', 1), take(store));
+    let during;
+    const result = await store.claimBatch(batch('only-at-capacity', 1), (id, acquisitionId, mode) => {
+      during = { weighted: store.settlement.weightedOccupancy(), open: slots(store).filter(slot => slot.state === 'open').length };
+      return take(store)(id, acquisitionId, mode);
+    });
+    assert.equal(during.open, 1, 'the slot is open while the grant is prepared');
+    assert.ok(during.weighted <= 3, `the open slot counts against the job's existing envelope, not on top of it (weighted ${during.weighted} of 3)`);
     assert.equal(result.claims.length, 1);
     assert.deepEqual(slots(store).map(row => [row.request_id, row.state, row.outcome]), [['only-batch', 'settled', 'finished']]);
+  } finally { store.db.close(); }
+});
+
+test('concurrent batch slots for one admitted job stay within its envelope at capacity 3', () => {
+  const { store } = fixture(['only-concurrent'], { capacity: 3 });
+  try {
+    for (const digest of ['concurrent-a', 'concurrent-b']) {
+      store.transaction(() => reserveBatchSlotsInTransaction(store, digest, [{ slot: 0, request_id: 'only-concurrent', status: 'pending' }]));
+      assert.ok(store.settlement.weightedOccupancy() <= 3, 'each open slot counts against the job envelope');
+    }
+    assert.throws(
+      () => store.transaction(() => reserveBatchSlotsInTransaction(store, 'concurrent-c', [{ slot: 0, request_id: 'only-concurrent', status: 'pending' }])),
+      error => error.code === 'settlement_capacity_full');
+    assert.ok(store.settlement.weightedOccupancy() <= 3);
   } finally { store.db.close(); }
 });
