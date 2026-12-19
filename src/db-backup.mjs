@@ -179,11 +179,15 @@ function takeFence(dbFile, waitMs, managedHome) {
     live.exec('BEGIN IMMEDIATE');
   } catch(error) {
     try {live?.close();} catch { /* no live handle to hold */ }
-    try {storage?.release();} catch { /* preserve the original refusal */ }
-    if(['restore_recovery_required','restore_managed_data_uncovered'].includes(error?.code))throw error;
     // SQLite extended result codes preserve the primary code in the low byte.
     // Neither a text diagnostic nor an unknown error proves a writer fence.
     const primary=Number.isInteger(error?.errcode)&&error.errcode>=0&&error.errcode<=0x7fffffff?error.errcode&0xff:null;
+    // A file SQLite reports as corrupt (11) or not a database (26) has no writer to fence out. The restore check then refuses it as
+    // `live_state_unreadable`, so the copy is archive-only; the storage lock stays held until release.
+    if((primary===11||primary===26)&&storage&&!['restore_recovery_required','restore_managed_data_uncovered'].includes(error?.code))
+      return { release() { storage.release(); } };
+    try {storage?.release();} catch { /* preserve the original refusal */ }
+    if(['restore_recovery_required','restore_managed_data_uncovered'].includes(error?.code))throw error;
     if(primary===5||primary===6)
       throw fail('restore_fence_busy',`restore_fence_busy: another process is writing to ${dbFile}, so nothing was changed. Stop the Dalan service and any other program using this home, then run this command again.`);
     throw fail('restore_fence_unavailable','restore_fence_unavailable: Dalan could not acquire the SQLite writer fence. The current Store was not replaced. Have the owner verify the current Store and staged copy.');
