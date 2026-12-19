@@ -105,3 +105,17 @@ test('a long single-line job brief keeps its hyphenated prose and still masks a 
     assert.ok(!result.includes(body), `${sink.name} must still mask the standalone armor body`);
   }
 });
+
+test('every output sink still protects synthetic key bodies behind recognized line forms', () => {
+  const start=['BE','GIN'].join(''), stop=['E','ND'].join(''), label=['PRIVATE','KEY'].join(' ');
+  const body=Buffer.from(['inert','fixture','bytes'].join(' ')).toString('base64');
+  const ascii='-'.repeat(5), unicode=String.fromCodePoint(0x2014).repeat(5);
+  for(const [left,right,newline,closing] of [
+    [ascii,ascii,'\n',true],[unicode,unicode,'\n',true],[ascii,ascii,String.fromCharCode(92)+'n',true],
+    ['','','\n',true],['','','\n',false],
+  ]) {
+    const input=[`${left}${start} ${label}${right}`,body,...(closing?[`${left}${stop} ${label}${right}`]:[])].join(newline);
+    for(const sink of [redactOutput,maskText,redactLogEntry,redactSinkText])
+      assert.ok(!sink(input).includes(body),`${sink.name} must mask the synthetic body`);
+  }
+});

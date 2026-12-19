@@ -386,13 +386,25 @@ export function* pemBodyRanges(text) {
     const run=/^(.*?[\s"'`:,([{])??([A-Za-z0-9+/=]+)([\s"'`,)\]}]*(?:["'`]\s*:\s*[\w.+-]*[\s"'`,)\]}]*)?)$/s.exec(m[0]);
     if(!run) return {start:m.index,end:m.index+m[0].length,text:m[0].trim()};
     const start=m.index+(run[1]?.length??0);
-    return {start,end:start+run[2].length,text:run[2]};
+    return {start,end:start+run[2].length,text:run[2],raw:m[0].trim()};
   });
   const b64=line=>line&&/^[A-Za-z0-9+/]+={0,2}$/.test(line.text)&&!/^[a-f0-9]+$/i.test(line.text);
   const full=line=>b64(line)&&(line.text.length===64||line.text.length===76);
   const footer=line=>line&&/^-*\s*END\b[^\r\n]*KEY/i.test(line.text);
   const covered=new Set();
   const emit=(from,to)=>{for(let i=from;i<=to;i++) covered.add(i);};
+  // A bare canonical key banner is not an open dashed block. Mask the
+  // adjoining base64 body through the same shared output path.
+  const bareBanner=line=>line&&/^(?:BEGIN|END)[ \t]+(?:(?:RSA|DSA|EC|OPENSSH|ENCRYPTED|PGP|ED25519)[ \t]+)?PRIVATE[ \t]+KEY$/i.test(line.raw??line.text);
+  const bareBody=(line,min)=>line&&line.text.length>=min&&/^[A-Za-z0-9+/]{4,}={0,2}$/.test(line.text);
+  for(let i=0;i+1<lines.length;i++) {
+    if(!bareBanner(lines[i])||!bareBody(lines[i+1],16)) continue;
+    let end=i+1;
+    while(bareBody(lines[end+1],4)) end++;
+    emit(i+1,end);
+    i=end;
+  }
+
   for(let i=0;i<lines.length;) {
     if(!full(lines[i])) {i++;continue;}
     let j=i;
