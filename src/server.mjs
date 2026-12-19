@@ -399,6 +399,7 @@ store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimi
 const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
   statusRead:(key,compute)=>store.cachedStatusRead(key,compute),
   available:()=>ownerT3?.t3Available()===true,ledger:notifyLedger,sanitize:sanitizeAlertFields,
+  paused:()=>store.paused(),
   // callT3 resolves only on the thread command's own ok:true reply (it throws on a non-zero exit or ok:false), so a resolved
   // send is the thread service's acceptance of the message; its data has no state field of its own.
   send:async({threadId,message,mode})=>({accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)})});
