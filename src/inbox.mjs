@@ -134,15 +134,22 @@ export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrenc
   const pages=[];
   for(let i=0;i===0||i<receipts.length;i+=500) pages.push(receipts.slice(i,i+500));
   // originMs is on the performance.now() clock; 0 is the start of this process.
-  let deadline=(originMs??performance.now())+hardCapMs, firstAnswered=false, closed=false, timer, settle;
+  let deadline=(originMs??performance.now())+hardCapMs, firstAnswered=false, closed=false, timer, settle, deadlineEnded=false;
   const results=new Array(pages.length), abort=new AbortController(), ended=new Promise(resolve=>{settle=resolve;});
-  const arm=()=>{ clearTimeout(timer); timer=setTimeout(settle,Math.max(0,deadline-performance.now())); };
+  const arm=()=>{
+    clearTimeout(timer);
+    timer=setTimeout(()=>{
+      // Timer granularity must not turn a nearly exhausted read into a silent error.
+      if(performance.now()<deadline) { arm(); return; }
+      deadlineEnded=true; settle();
+    },Math.max(0,Math.ceil(deadline-performance.now())));
+  };
   arm();
   let cursor=0;
   Promise.all(Array.from({length:Math.min(concurrency,pages.length)},async()=>{
     while(!closed&&cursor<pages.length) {
-      const time=Math.floor(deadline-performance.now());
-      if(time<=0) return;
+      const time=Math.ceil(deadline-performance.now());
+      if(time<=0) { deadlineEnded=true; return; }
       const index=cursor++, page=pages[index];
       try {
         const result=await readPage(page.map(x=>({id:x.id,capability:x.token})),time,abort.signal);
@@ -173,7 +180,7 @@ export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrenc
   if (resolvedPages > 0) return {states,...partial};
   if (pages.every((_, index) => results[index]?.error?.http_status === 404)) return {legacy:true,states:[]};
   const error = results.find(part => part?.error && part.error.http_status !== 404)?.error
-    ?? Object.assign(new Error(`inbox read timed out: no page answered within ${hardCapMs} ms`),{code:'ETIMEDOUT'});
+    ?? Object.assign(new Error(`inbox read timed out: no page answered within ${hardCapMs} ms`),{code:'ETIMEDOUT',...(deadlineEnded?{[Symbol.for('dalan.admin_timed_out')]:true}:{})});
   return {states,...partial,error};
 }
 
