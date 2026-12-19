@@ -263,19 +263,28 @@ test('OpenAPI declares the fixed no-attempt type and a closed non-identifying ce
   assert.equal(def.additionalProperties,false);
 });
 
-test('SQLite contention preserves unknown and unconfirmed on the versioned wire',()=>{
+test('SQLite contention fits the closed versioned wire while preserving unconfirmed',()=>{
   const body={code:'store_busy',observation:'unknown',request_certainty:'unconfirmed',error:'internal fixture detail'};
   const calls=[];
   const res={writeHead:(...args)=>calls.push(args),end:data=>calls.push(JSON.parse(data))};
   bindOwnerProblemResponse(res);
   assert.equal(tryWriteOwnerProblem(res,503,body),true);
   assert.equal(calls[0][0],503);
-  assert.equal(calls[1].code,'store_busy');
-  assert.equal(calls[1].observation,'unknown');
-  assert.equal(calls[1].request_certainty,'unconfirmed');
-  assert.doesNotMatch(JSON.stringify(calls[1]),/internal fixture detail/);
+  const problem=calls[1], schema=api.components.schemas.Problem;
+  assert.equal(schema.additionalProperties,false);
+  assert.ok(Object.keys(problem).every(key=>Object.hasOwn(schema.properties,key)),
+    'versioned storage contention must fit the published closed Problem schema');
+  assert.equal(problem.type,'urn:dalan:owner-problem:owner-store-unavailable');
+  assert.equal(problem.request_certainty,'unconfirmed');
+  assert.match(problem.detail,/Reconcile the original request before retrying/);
+  assert.doesNotMatch(JSON.stringify(problem),/internal fixture detail/);
   assert.equal(ownerProblem(503,{...body,request_certainty:'declined'}).request_certainty,undefined);
-  assert.equal(ownerProblem(503,{...body,observation:'absent'}).observation,undefined);
+  assert.equal(ownerProblem(503,{...body,observation:'absent'}).request_certainty,undefined);
+  // Unversioned callers still use the typed raw response; the V1 mapper
+  // neither handles that response nor modifies its certainty/observation.
+  assert.equal(tryWriteOwnerProblem({},503,body),false);
+  assert.equal(body.code,'store_busy');
+  assert.equal(body.observation,'unknown');
 });
 
 test('SQLite contention matches trusted primary and extended result codes, not prose',async()=>{

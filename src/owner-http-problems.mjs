@@ -45,7 +45,6 @@ export function ownerProblem(status,raw={}){
   return {type:'urn:dalan:owner-problem:'+key,...descriptions[key],
     ...(key==='owner-work-not-attempted'?{request_certainty:'declined'}:{}),
     ...(key==='owner-store-unavailable'&&(storageBusy||metadataTimeout&&raw.request_certainty==='unconfirmed')?{request_certainty:'unconfirmed'}:{}),
-    ...(key==='owner-store-unavailable'&&storageBusy?{code:'store_busy',observation:'unknown'}:{}),
     ...(Number.isSafeInteger(retry)&&retry>=60&&retry<=3600?{retry_after_seconds:retry}:{})};
 }
 export function tryWriteOwnerProblem(res,status,value){
