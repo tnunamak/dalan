@@ -7,6 +7,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { test } from 'node:test';
+import { until, childOutput } from '../src/test-support/until.mjs';
 import { unitFiles } from '../src/service.mjs';
 
 const PROXYD = '/usr/lib/systemd/systemd-socket-proxyd';
@@ -34,8 +35,18 @@ async function callDuringRestart(ports, wrapped, callers=1) {
   const text = files[Object.keys(files).find(file => file.endsWith('-target.service'))];
   const pre = section(text, 'ExecStartPre')[0] ?? ':';
   const shell = wrapped ? `${pre.replace(/^\/usr\/bin\/timeout \d+ /, '')}; exec ${PROXYD} 127.0.0.1:${bridgePort}` : `exec ${PROXYD} 127.0.0.1:${bridgePort}`;
-  const activate = spawn(ACTIVATE[0], ['-l', `127.0.0.1:${listen}`, '/bin/bash', '-c', shell], { stdio: 'ignore' });
-  await new Promise(resolve => setTimeout(resolve, 300));
+  const activate = spawn(ACTIVATE[0], ['-l', `127.0.0.1:${listen}`, '/bin/bash', '-c', shell], { stdio: ['ignore', 'ignore', 'pipe'] });
+  // Call only once activate has bound the listening socket, which it reports on stderr ("Listening on 127.0.0.1:PORT as 3.").
+  // A fixed sleep raced that bind on a loaded runner and the call got ECONNREFUSED; the guard below only stops a hang.
+  let banner = '';
+  activate.stderr.setEncoding('utf8').on('data', part => { banner += part; });
+  try {
+    await until(() => {
+      if (banner.includes('Listening on')) return true;
+      if (activate.exitCode !== null || activate.signalCode !== null) throw new Error(`systemd-socket-activate exited before listening: ${banner}`);
+      return false;
+    }, childOutput(activate), { timeoutMs: 60000, label: 'systemd-socket-activate to listen' });
+  } catch (error) { activate.kill(); throw error; }
   const calls = Array.from({length:callers},()=>new Promise(resolve => {
     const request = http.get({ host: '127.0.0.1', port: listen, path: '/', timeout: 15000 }, response => { response.resume(); resolve(response.statusCode); });
     request.on('error', error => resolve(error.code ?? error.message));

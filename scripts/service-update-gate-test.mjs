@@ -88,9 +88,13 @@ let child, stderr = '';
 try {
   child = spawn(process.execPath, [path.join(repo, 'src/server.mjs')], { cwd: repo, env: { PATH: process.env.PATH, HOME: home, NODE_ENV: 'production', DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'stable' }, stdio: ['ignore', 'ignore', 'pipe'] });
   child.stderr.on('data', d => { stderr = (stderr + d).slice(-2000); });
+  // Poll until the admin socket answers. The guard is generous because a loaded runner can take far longer than 10 s to start
+  // the server; a server that exits fails at once instead of waiting out the guard.
   let check;
-  for (let i = 0; i < 200 && !check; i++) {
+  const startBy = Date.now() + 120000;
+  while (!check) {
     if (child.exitCode !== null) throw new Error(`server exited: ${stderr}`);
+    if (Date.now() > startBy) break;
     try { const r = await admin('GET', '/service-check'); if (r.status === 200) check = JSON.parse(r.text); } catch { /* not listening yet */ }
     if (!check) await new Promise(resolve => setTimeout(resolve, 50));
   }
