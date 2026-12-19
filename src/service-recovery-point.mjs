@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { backupDatabase, listCopies, restoreDatabase } from './db-backup.mjs';
-import { historyState, homeIdOf, latestWitness } from './restore-witness.mjs';
+import { historyState, homeIdOf, latestWitness, backupCheckpointPresence } from './restore-witness.mjs';
 import { readOwnerKey, readSealedHeader, snapshotKey } from './upgrade-snapshot.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { stampOf } from './pre-migration-backup.mjs';
@@ -169,6 +169,12 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       }
       return finalProof;
     };
+    const discardUnreferenced=file=>{
+      const observed=backupCheckpointPresence(witnessRoot,homeIdOf(dbFile),path.basename(file));
+      if(observed!=='absent')throw operatorError(`The exact staged backup ${file} was kept; its checkpoint is present or cannot be ruled out. Reconcile the witness before discarding or replacing it.`);
+      fs.unlinkSync(file);
+      syncDirectory(staged);
+    };
     const checkCandidate=file=>{
       let proof;
       try { proof=certify(file); }
@@ -176,9 +182,8 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         if(!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new'].includes(error.code)) throw error;
       }
       if(proof)return publish(file,proof);
-      // Only a never-published, unqualified file in this check's private stage is removed.
-      fs.unlinkSync(file);
-      syncDirectory(staged);
+      // A failed verification is not evidence that the witness did not link.
+      discardUnreferenced(file);
       return null;
     };
     const names=fs.readdirSync(staged).sort();
@@ -195,9 +200,9 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     for(const name of names){
       const file=path.join(staged,name);
       if(stagedProof){
-        // A qualifying candidate already published; remaining staged copies
-        // the service wrote are stale duplicates of the private stage.
-        fs.unlinkSync(file); syncDirectory(staged); continue;
+        // A qualified candidate does not confer permission to discard a
+        // different candidate whose checkpoint remains unknown.
+        discardUnreferenced(file); continue;
       }
       stagedProof=checkCandidate(file);
     }

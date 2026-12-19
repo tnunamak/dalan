@@ -2,6 +2,7 @@
 // unit. The bridge keeps no process handle: it writes intent first, launches, and later reconciles from kept evidence
 // (exit.json from the wrapper, the manager's Result, the owner's cancel record). A run survives a bridge restart and ends by
 // itself (RuntimeMaxSec is enforced by the manager). Recovery never relaunches.
+import {observeLentRunBytes,settleLentRetention} from './lent-retention-outcome.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -517,21 +518,21 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   }
 
   // ---- retention ---------------------------------------------------------------------------------------------------------
-  const dirBytes = dir => { let n = 0; const walk = d => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.isFile()) n += fs.statSync(p).size; } }; try { walk(dir); } catch { /* gone */ } return n; };
-  function purge({ force = false } = {}) {
-    const t = now(), purged = [];
-    const terminal = db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL ORDER BY ended_at").all();
-    let total = terminal.reduce((n, r) => n + dirBytes(r.dir), 0);
-    for (const r of terminal) {
-      const size = dirBytes(r.dir);
-      if (force || t - Date.parse(r.ended_at) > RETENTION.logMs || size > RETENTION.perRunBytes || total > RETENTION.totalBytes) {
-        for (const name of fs.existsSync(r.dir) ? fs.readdirSync(r.dir) : []) if (name !== 'manifest.json') fs.rmSync(path.join(r.dir, name), { recursive: true, force: true });
-        db.prepare('UPDATE lent_runs SET purged_at=? WHERE id=?').run(iso(t), r.id);
-        total -= size; purged.push(r.id);
-      }
-    }
-    for (const r of db.prepare("SELECT id,dir FROM lent_runs WHERE ended_at IS NOT NULL AND ended_at < ?").all(iso(t - RETENTION.rowMs))) { fs.rmSync(r.dir, { recursive: true, force: true }); db.prepare('DELETE FROM lent_runs WHERE id=?').run(r.id); }
-    return purged;
+  function purge({force=false,detailed=false}={}) {
+    const t=now();
+    const terminal=db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL ORDER BY ended_at").all();
+    const aged=db.prepare("SELECT id,dir FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND ended_at IS NOT NULL AND ended_at<?").all(iso(t-RETENTION.rowMs));
+    const list=dir=>{try{return fs.readdirSync(dir);}catch(error){if(error.code==='ENOENT')return [];throw error;}};
+    const result=settleLentRetention({terminal,aged,force,now:t,limits:RETENTION,observe:r=>observeLentRunBytes(r.dir),
+      purgeOutputs:r=>{
+        for(const name of list(r.dir))if(name!=='manifest.json')fs.rmSync(path.join(r.dir,name),{recursive:true,force:true});
+        db.prepare('UPDATE lent_runs SET purged_at=? WHERE id=?').run(iso(t),r.id);
+      },dropRow:r=>{
+        fs.rmSync(r.dir,{recursive:true,force:true});
+        db.prepare('DELETE FROM lent_runs WHERE id=?').run(r.id);
+      }});
+    for(const item of result.deferred)log({kind:'lent_retention_deferred',run_id:item.id,code:item.code});
+    return detailed?result:result.purged;
   }
 
   let timer = null;

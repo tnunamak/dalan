@@ -3161,11 +3161,21 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       const exchange=await workerListen({rpc,headers:req.headers,principal,signal:listenerGone.signal,stillAuthorized});
       return await writeWorkerListen(res,exchange,listenerGone.signal);
     }
+    const meterCall=outcome.state.tool?outcome.state.call_id:null;
+    if(meterCall) {
+      if(sealing())return json(res,503,quiesceProblem());
+      try {store.beginResponseBytes(meterCall,principal.subject,outcome.state.tool,principal.worker);}
+      catch {
+        log({kind:'response_meter_intent_unavailable',call_id:meterCall});
+        return json(res,503,rpcError(rpc.id,-32003,'Response accounting is unavailable; no tool was dispatched.',
+          {code:'response_meter_unavailable',request_certainty:'declined'}));
+      }
+    }
     const stream=readEnv('DALAN_TRIAL_SSE')==='1'&&acceptsMcpEventStream(req.headers.accept);
     // Finish handoff must stop at disconnect. The SDK handles stream framing;
     // Dalan retains authorization, dispatch, receipt accounting and abort fencing.
     const clientGone=new AbortController();res.once('close',()=>clientGone.abort());if(res.destroyed)clientGone.abort();
-    let terminal;
+    let terminal,serializedBytes=null;
     const tracksClaim=rpc.method==='tools/call'&&rpc.params?.name==='claim';
     if(tracksClaim)outcome.state.claim_boundary='sdk_before_dispatch';
     const claimArgs=rpc.params?.arguments??{};
@@ -3202,9 +3212,14 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       }
       if(tracksClaim&&terminal?.result)outcome.state.claim_boundary='response_serialized';
       recordMcpResponse(res,terminal,bytes);
+      serializedBytes=bytes;
     }});
-    // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
-    if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
+    // The already-committed intent remains incomplete if serialization or
+    // accounting failed. Never turn a written result into an error/retry.
+    if(meterCall&&serializedBytes!==null&&!clientGone.signal.aborted) {
+      try {store.finishResponseBytes(meterCall,serializedBytes);}
+      catch {log({kind:'response_meter_incomplete',call_id:meterCall});}
+    }
   } catch(e) { const errorType=e.message==='body too large'?'body_too_large':req.aborted?'request_aborted':'request_error';if(outcome)outcome.state.error_type=errorType;log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType}); if(!res.headersSent&&!res.destroyed) json(res,400,rpcError(null,-32700,publicErrorText(e,'request'))); }
 });
 const adminServer=http.createServer(async(req,res)=>{

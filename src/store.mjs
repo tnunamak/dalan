@@ -1637,6 +1637,14 @@ export class Store {
       // sealed pre-upgrade copy and witness checkpoint first.
       migrateDeletedCandidateCleanup(this.db); // Includes the additive path index for existing schema 90.
       if(version<90) this.db.exec('PRAGMA user_version=90;');
+      // Additive response ledger. An intent commits before the tool dispatch;
+      // byte aggregation and recording the exact receipt commit together.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS worker_response_meters (
+        call_id TEXT PRIMARY KEY,worker TEXT NOT NULL,subject TEXT NOT NULL,tool TEXT NOT NULL,
+        minute INTEGER NOT NULL, bytes INTEGER CHECK(bytes IS NULL OR bytes>=0)
+      );
+      CREATE INDEX IF NOT EXISTS worker_response_meters_incomplete ON worker_response_meters(worker,minute) WHERE bytes IS NULL;
+      CREATE INDEX IF NOT EXISTS worker_response_meters_minute ON worker_response_meters(minute);`);
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
@@ -3669,12 +3677,41 @@ export class Store {
     if(!['push','manual'].includes(this.db.prepare('SELECT evidenced_mode m FROM worker_modes WHERE worker=?').get(worker)?.m))
       refreshWorkerMode(this.db,worker,this.nowMs());
   }
-  // Bytes of the serialized MCP response to one tool call, added once the response is written (the minute it was written).
-  recordResponseBytes(subject,tool,bytes,worker='dot') {
-    if(!Number.isInteger(bytes)||bytes<0) throw new Error('invalid response bytes');
-    this.db.prepare('INSERT INTO worker_calls(worker,subject,minute,tool,count,bytes) VALUES(?,?,?,?,0,?) ON CONFLICT(worker,subject,minute,tool) DO UPDATE SET bytes=COALESCE(bytes,0)+excluded.bytes').run(worker,subject,Math.floor(this.nowMs()/60000),tool,bytes);
+  // Legacy direct accounting used for historical fixtures and administrative imports.
+  recordResponseBytes(subject,tool,bytes,worker='dot',minute=Math.floor(this.nowMs()/60000)) {
+    if(!Number.isSafeInteger(bytes)||bytes<0)throw new Error('invalid response bytes');
+    this.db.prepare('INSERT INTO worker_calls(worker,subject,minute,tool,count,bytes) VALUES(?,?,?,?,0,?) ON CONFLICT(worker,subject,minute,tool) DO UPDATE SET bytes=COALESCE(bytes,0)+excluded.bytes').run(worker,subject,minute,tool,bytes);
   }
-  pruneWorkerCalls() { return this.db.prepare("DELETE FROM worker_calls WHERE minute<?").run(Math.floor((this.nowMs()-48*HOUR)/60000)).changes; }
+  beginResponseBytes(callId,subject,tool,worker='dot') {
+    if(typeof callId!=='string'||!/^[A-Za-z0-9_-]{8,128}$/.test(callId))throw new Error('invalid response meter id');
+    return this.inTransaction(()=>{
+      const old=this.db.prepare('SELECT worker,subject,tool FROM worker_response_meters WHERE call_id=?').get(callId);
+      if(old) {
+        if(old.worker!==worker||old.subject!==subject||old.tool!==tool)throw new Error('response meter binding conflict');
+        return;
+      }
+      this.db.prepare('INSERT INTO worker_response_meters(call_id,worker,subject,tool,minute) VALUES(?,?,?,?,?)')
+        .run(callId,worker,subject,tool,Math.floor(this.nowMs()/60000));
+    });
+  }
+  finishResponseBytes(callId,bytes) {
+    if(!Number.isSafeInteger(bytes)||bytes<0)throw new Error('invalid response bytes');
+    return this.inTransaction(()=>{
+      const old=this.db.prepare('SELECT * FROM worker_response_meters WHERE call_id=?').get(callId);
+      if(!old)throw new Error('response meter intent missing');
+      if(old.bytes!==null) {
+        if(old.bytes!==bytes)throw new Error('response meter bytes conflict');
+        return;
+      }
+      this.recordResponseBytes(old.subject,old.tool,bytes,old.worker,old.minute);
+      this.db.prepare('UPDATE worker_response_meters SET bytes=? WHERE call_id=?').run(bytes,callId);
+    });
+  }
+  pruneWorkerCalls() {return this.inTransaction(()=>{
+    const before=Math.floor((this.nowMs()-48*HOUR)/60000);
+    this.db.prepare('DELETE FROM worker_response_meters WHERE minute<?').run(before);
+    return this.db.prepare('DELETE FROM worker_calls WHERE minute<?').run(before).changes;
+  });}
   // Rolling-hour usage and the throttle verdicts. Claims are new claim epochs (lifecycle 'claimed', not 'resume').
   // Effective byte limits: the configured value, lowered by anything learned from a break ledger.
   byteLimits(limits=this.limits) {
@@ -3691,11 +3728,13 @@ export class Store {
     const claims=this.db.prepare("SELECT count(*) n FROM lifecycle_events WHERE worker='dot' AND type='claimed' AND at>? AND COALESCE(reason,'')<>'resume'").get(iso(now-HOUR)).n;
     const minute=Math.floor(now/60000), {calls,bytes}=this.db.prepare("SELECT COALESCE(sum(count),0) calls,COALESCE(sum(bytes),0) bytes FROM worker_calls WHERE worker='dot' AND minute>?").get(minute-60);
     const {bytesDay,callsDay}=this.db.prepare("SELECT COALESCE(sum(bytes),0) bytesDay,COALESCE(sum(count),0) callsDay FROM worker_calls WHERE worker='dot' AND minute>?").get(minute-1440);
+    const incomplete=this.db.prepare("SELECT count(*) n FROM worker_response_meters WHERE worker='dot' AND bytes IS NULL AND minute>?");
+    const response_bytes_incomplete={hour:incomplete.get(minute-60).n,day:incomplete.get(minute-1440).n};
     const queued=this.db.prepare(`SELECT count(*) n FROM assignments WHERE status='queued' AND ${live(now)}`).get().n;
     // Estimates, not gates: the bridge holds work only on evidence (an owner-confirmed break, or a pause). Configured and
     // learned limits estimate usage; over_estimate names the limits reached for status and the usage_over_estimate alert.
     const overEstimate=[...(claims>=maxClaims?['claims_per_hour']:[]),...(calls>=maxCalls?['tool_calls_per_hour']:[]),...(callsDay>=maxCallsDay?['tool_calls_per_24h']:[]),...(bytes>=bl.hour?['response_bytes_per_hour']:[]),...(bytesDay>=bl.day?['response_bytes_per_24h']:[])];
-    return {claims_last_hour:claims,tool_calls_last_hour:calls,tool_calls_last_24h:callsDay,response_bytes_last_hour:bytes,response_bytes_last_24h:bytesDay,queued,max_claims_per_hour:maxClaims,max_tool_calls_per_hour:maxCalls,max_tool_calls_per_24h:maxCallsDay,configured_tool_calls:bl.configuredCalls,configured_claims_per_hour:bl.configuredClaims,
+    return {claims_last_hour:claims,tool_calls_last_hour:calls,tool_calls_last_24h:callsDay,response_bytes_last_hour:bytes,response_bytes_last_24h:bytesDay,response_bytes_incomplete,queued,max_claims_per_hour:maxClaims,max_tool_calls_per_hour:maxCalls,max_tool_calls_per_24h:maxCallsDay,configured_tool_calls:bl.configuredCalls,configured_claims_per_hour:bl.configuredClaims,
       max_response_bytes_per_hour:bl.hour,max_response_bytes_per_24h:bl.day,configured_response_bytes:bl.configured,
       learned_response_bytes:Object.fromEntries(Object.entries(bl.learned).filter(([k])=>k.startsWith('response_bytes')).map(([k,r])=>[k,{value:r.value,break_id:r.break_id}])),
       learned_tool_calls:Object.fromEntries(Object.entries(bl.learned).filter(([k])=>k.startsWith('tool_calls')).map(([k,r])=>[k,{value:r.value,break_id:r.break_id}])),
@@ -3730,11 +3769,12 @@ export class Store {
       const from=iso(sinceMs-ms), to=iso(sinceMs), fromMinute=Math.floor((sinceMs-ms)/60000);
       const count=(type,extra='')=>this.db.prepare(`SELECT count(*) n FROM lifecycle_events WHERE worker='dot' AND type=? AND at>=? AND at<? ${extra}`).get(type,from,to).n;
       const calls=first===null||first>=toMinute?null:this.db.prepare("SELECT COALESCE(sum(count),0) n FROM worker_calls WHERE worker='dot' AND minute>=? AND minute<?").get(fromMinute,toMinute).n;
+      const incomplete=this.db.prepare("SELECT count(*) n FROM worker_response_meters WHERE worker='dot' AND bytes IS NULL AND minute>=? AND minute<?").get(fromMinute,toMinute).n;
       const byTool=firstBytes===null||firstBytes>=toMinute?null:Object.fromEntries(this.db.prepare("SELECT tool,sum(bytes) bytes FROM worker_calls WHERE worker='dot' AND bytes>0 AND minute>=? AND minute<? GROUP BY tool ORDER BY sum(bytes) DESC,tool").all(fromMinute,toMinute).map(r=>[r.tool,r.bytes]));
       const peak=name==='24h'?(()=>{const t=this.db.prepare("SELECT at FROM lifecycle_events WHERE worker='dot' AND type='claimed' AND at>=? AND at<? AND COALESCE(reason,'')<>'resume' ORDER BY at").all(from,to).map(r=>Date.parse(r.at));let best=0,j=0;for(let i=0;i<t.length;i++){while(t[i]-t[j]>=HOUR)j++;best=Math.max(best,i-j+1);}return best;})():undefined;
       return [name,{claims:count('claimed',"AND COALESCE(reason,'')<>'resume'"),...(peak!==undefined?{peak_claims_per_hour:peak}:{}),finishes:count('completed'),tool_calls:calls,...(calls!==null&&first>fromMinute?{tool_calls_partial:true}:{}),
         checks_over_60s:this.db.prepare("SELECT count(*) n FROM check_runs r WHERE EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.claim_id=r.claim_id AND e.worker='dot') AND duration_ms>60000 AND created_at>=? AND created_at<?").get(from,to).n,
-        response_bytes:byTool&&Object.values(byTool).reduce((n,b)=>n+b,0),...(byTool?{response_bytes_by_tool:byTool}:{}),...(byTool&&firstBytes>fromMinute?{response_bytes_partial:true}:{})}];
+        response_bytes:byTool&&Object.values(byTool).reduce((n,b)=>n+b,0),...(byTool?{response_bytes_by_tool:byTool}:{}),...((incomplete||byTool&&firstBytes>fromMinute)?{response_bytes_partial:true}:{}),...(incomplete?{response_bytes_incomplete:incomplete}:{})}];
     }));
   }
   // Operator backfill from the request log for a break whose snapshot predates byte accounting (or to add the log's view).

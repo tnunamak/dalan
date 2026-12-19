@@ -13,6 +13,7 @@
 //   decision, a deletion tombstone, an effect or publication record, an owner receipt or a report's text committed after the copy is seen (Amendment 2
 //   item 5, Amendment 11 item 3). checkRestore compares the live database with the copy over it whatever the checkpoint's version.
 // Neither covers as.sqlite (grants and revocations of the built-in authorization server) or files outside bridge.db; the docs say so.
+import {witnessWriteOutcome} from './witness-write-outcome.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -106,7 +107,7 @@ const NOT_FACTS = new Set([
   'schema_migrations', 'subscription_storage_meta', 'tool_registry_meta', // schema and storage bookkeeping
   'settlement_service', 'settlement_clock', // the Store incarnation and clock anchors; a restore carries the live ones (w4-restore.mjs)
   'w1_service_counter', 'w1_scan', 'alert_cursors', 'w2_inbox_positions', // counters and read cursors
-  'worker_calls', 'worker_activity', 'worker_modes', 'worker_sessions', 'transport_sessions', 'worker_starvation_intervals', // observed worker calls and connections
+  'worker_calls', 'worker_response_meters', 'worker_activity', 'worker_modes', 'worker_sessions', 'transport_sessions', 'worker_starvation_intervals', // observed worker calls and connections
   'ordinary_rewake_capacity', 'w2_owner_presence', 'learned_limits', 'lifecycle_daily', // observed capacity and presence, learned limits, daily counts
 ]);
 const refuse = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
@@ -294,14 +295,15 @@ function writeHead(dir, key, record, checkpointText) {
 const repairHint = 'A fresh `dalan backup` while the live database is healthy writes a new checkpoint chained from the newest valid one; in the disaster case use `--archive`.';
 
 // Write the next checkpoint for the home. `state` is `historyState` of the copy that was just made. Throws `witness_unavailable` when the
-// folder cannot be used; the caller must then discard the copy, because a copy without a checkpoint could never be restored.
+// folder cannot be used before a link, or witness_checkpoint_unconfirmed when its exact copy must be kept for reconciliation.
 export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy }) {
   const dir = path.join(witnessRoot, homeId), temps = [];
-  try {
+  let names,key,file,temp;
+  return witnessWriteOutcome({where:dir,root:witnessRoot,prepare:()=>{
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     // Enumerate before creating a key, repairing the head or writing any checkpoint.
-    const names = listNames(dir);
-    const key = witnessKey(dir, true);
+    names = listNames(dir);
+    key = witnessKey(dir, true);
     if (!key) throw new Error('the witness key is damaged or not mode 0600');
     const last = names.length ? readRecord(dir, names.at(-1), key) : null;
     if (names.length && !last) throw new Error(`the newest checkpoint ${names.at(-1)} does not verify`);
@@ -317,22 +319,23 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
     const record = { v: 1, head_required: true, home_id: homeId, witness_generation: Math.max(lastGeneration, headGeneration) + 1, prev: last ? sha(last.text) : null, at: new Date().toISOString(), kind,
       schema: state.schema, issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest, digest_version: state.digest_version, fact_digest: state.fact_digest, copy,
       ...(headGeneration > lastGeneration ? { lost_through: headGeneration } : {}) };
-    const file = path.join(dir, nameOf(record.witness_generation)), temp = `${file}.tmp-${process.pid}`;
+    file=path.join(dir,nameOf(record.witness_generation));
+    temp=`${file}.tmp-${process.pid}`;
     temps.push(temp);
     fs.writeFileSync(temp, JSON.stringify({ ...record, mac: sign(key, record) }), { flag: 'wx', mode: 0o600 });
     const fd = fs.openSync(temp, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    // link, not rename: a second writer that picked the same generation fails here instead of replacing the first one's checkpoint.
-    fs.linkSync(temp, file);
-    fs.unlinkSync(temp);
-    const dirFd = fs.openSync(dir, 'r'); try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
-    writeHead(dir, key, record, fs.readFileSync(file, 'utf8'));
-    // Prune only generations from the successful pre-write enumeration.
-    for (const old of names.slice(0, Math.max(0,names.length+1-KEEP))) fs.unlinkSync(path.join(dir, old));
     return record;
-  } catch (error) {
-    for (const leftover of temps) fs.rmSync(leftover, { force: true });
-    throw refuse('witness_unavailable', `could not record the witness checkpoint in ${dir}: ${error.message}. Make ${witnessRoot} writable (set DALAN_WITNESS_DIR to move it), then try again.`);
-  }
+  },link:()=>fs.linkSync(temp,file),secure:record=>{
+    fs.unlinkSync(temp);
+    const dirFd=fs.openSync(dir,'r');try{fs.fsyncSync(dirFd);}finally{fs.closeSync(dirFd);}
+    writeHead(dir,key,record,fs.readFileSync(file,'utf8'));
+  },prune:()=>{
+    for(const old of names.slice(0,Math.max(0,names.length+1-KEEP)))fs.unlinkSync(path.join(dir,old));
+  },cleanup:()=>{
+    const failures=[];
+    for(const leftover of temps)try{fs.rmSync(leftover,{force:true});}catch(error){failures.push(error);}
+    if(failures.length)throw new AggregateError(failures);
+  }});
 }
 
 // The newest checkpoint, after checking its signature and its link to the one before it.
@@ -390,6 +393,26 @@ export function witnessedBackupCopies(witnessRoot,homeId) {
       copies.set(row.copy,row);
   }
   return copies;
+}
+
+// Reconcile a possibly-linked exact basename before managed staging discards
+// it. An incomplete/unreadable checkpoint inventory is not proof of absence.
+export function backupCheckpointPresence(witnessRoot,homeId,copy) {
+  const dir=path.join(witnessRoot,homeId);
+  try {
+    const names=listNames(dir,{allowMissing:true});
+    if(names.length===0)return fs.lstatSync(path.join(dir,HEAD),{throwIfNoEntry:false})?'unknown':'absent';
+    latestWitness(witnessRoot,homeId);
+    const key=witnessKey(dir,false);
+    if(!key)return 'unknown';
+    let found=false;
+    for(const name of names) {
+      const row=readRecord(dir,name,key)?.record;
+      if(!row||row.home_id!==homeId)return 'unknown';
+      if(row.copy===copy)found=true;
+    }
+    return found?'present':'absent';
+  } catch {return 'unknown';}
 }
 
 // The freshness monitor measures the last witnessed backup, not the last

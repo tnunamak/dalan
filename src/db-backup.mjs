@@ -2,6 +2,7 @@
 // A copy is made with VACUUM INTO, so it is complete and consistent while the bridge runs, and a witness checkpoint of its state is recorded outside
 // the home (restore-witness.mjs). A restore stages the copy, checks it, and only then moves the current database aside under a kept name and swaps
 // the copy in, while a fence keeps every other writer out of the Store; nothing here deletes a database.
+import {witnessCopyFailure} from './witness-write-outcome.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -89,11 +90,12 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
   } finally {
     if (scratchMade) discardScratch(scratch);
   }
-  // A copy with no checkpoint could never be restored, so a checkpoint that cannot be recorded removes the copy.
+  // An uncertain link can already name the exact copy; keep it for reconciliation.
   let witness;
-  try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile, { adopt: true }), homeIdOf(dbFile), { kind: 'backup', state, issuer, copy: path.basename(dest) }); }
-  catch (error) { try { fs.unlinkSync(dest); } catch { /* ignore */ } throw fail(error.code ?? 'backup_failed', `${error.message} The copy at ${dest} was removed.`); }
-  return { path: dest, size: fs.statSync(dest).size, schema: info.schema, encrypted: true, witness_generation: witness.witness_generation };
+  try { witness=writeWitness(witnessRoot??defaultWitnessRoot(dbFile,{adopt:true}),homeIdOf(dbFile),{kind:'backup',state,issuer,copy:path.basename(dest)}); }
+  catch(error) {throw witnessCopyFailure(error,dest,()=>fs.unlinkSync(dest));}
+  return {path:dest,size:fs.statSync(dest).size,schema:info.schema,encrypted:true,witness_generation:witness.witness_generation,
+    ...(witness.witness_prune_pending?{witness_prune_pending:true}:{})};
 }
 
 // Pre-upgrade copies and manual backups beside the database (and in `extraDirs`), newest first.

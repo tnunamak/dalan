@@ -327,7 +327,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
     tail: (id, args) => follow(ownRun(undefined, id), args, { owner: true }),
     files: (id, args) => files(ownRun(undefined, id), args, { owner: true }),
     cancel: async id => view(await lent.cancel(id)),
-    purge: () => ({ purged: lent.purge({ force: true }) }),
+    purge: () => lent.purge({force:true,detailed:true}),
   };
 
   // What a job's result carries about the runs it started: terminal runs from the immutable manifest, live ones as in_flight.
