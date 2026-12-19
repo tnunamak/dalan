@@ -1592,6 +1592,59 @@ test('a closed pull request counts as landed only when merging it into the base 
   assert.equal(baseTipOrNull({ clone, remote: 'origin', base: 'gone' }), null);
 });
 
+test('Steward preview leaves the owner Git database byte-for-byte unchanged', async t => {
+  const snapshot = dir => {
+    const root = path.join(dir, '.git'), files = fs.readdirSync(root, {recursive:true}).sort();
+    return files.map(name => {
+      const file = path.join(root,name);
+      return [name, fs.statSync(file).isDirectory() ? 'directory' : createHash('sha256').update(fs.readFileSync(file)).digest('hex')];
+    });
+  };
+  function prepared() {
+    const {bare,clone} = repoFixture('readonly-preview');
+    const other = scratch('readonly-preview-other');
+    const cloned=spawnSync('git', ['clone','-q',bare,other], {encoding:'utf8'});
+    assert.equal(cloned.status,0,cloned.stderr);
+    git(other,'config','user.name','Fixture');
+    git(other,'config','user.email','fixture@example.test');
+    const original=git(other,'rev-parse','HEAD');
+    fs.writeFileSync(path.join(other,'base-only.txt'),'change on main\n');
+    git(other,'add','-A');git(other,'commit','-qm','ahead of the owner');
+    const base=git(other,'rev-parse','HEAD');
+    git(other,'push','-q','origin','HEAD:refs/heads/main');
+    git(other,'checkout','-qb','reviewed',original);
+    fs.writeFileSync(path.join(other,'head-only.txt'),'independent reviewed change\n');
+    git(other,'add','-A');git(other,'commit','-qm','reviewed');
+    const head=git(other,'rev-parse','HEAD');
+    git(other,'push','-q','origin','HEAD:refs/pull/17/head');
+    return {clone,base,head};
+  }
+  await t.test('lookup of a base not in the owner repo does not import objects',()=>{
+    const {clone,base}=prepared(), before=snapshot(clone);
+    assert.equal(baseTipOrNull({clone,remote:'origin',base:'main'}),base);
+    assert.deepEqual(snapshot(clone),before);
+  });
+  const oldTmp=process.env.TMPDIR, cache=scratch('readonly-preview-temp');
+  process.env.TMPDIR=cache;
+  t.after(()=>{if(oldTmp===undefined)delete process.env.TMPDIR;else process.env.TMPDIR=oldTmp;});
+  await t.test('both exact commits can be fetched privately when absent from the owner repo',()=>{
+    const {clone,base,head}=prepared(), before=snapshot(clone);
+    assert.equal(changesOnBase({clone,remote:'origin',baseTip:base,number:17,headSha:head}),false);
+    assert.deepEqual(snapshot(clone),before);
+    assert.deepEqual(fs.readdirSync(cache),[],'the combined fetch leaves no temporary evidence store');
+  });
+  for(const hasHead of [false,true]) await t.test(hasHead?'merge computation leaves no new owner tree':'fetching missing head stays private',()=>{
+    const {clone,base,head}=prepared();
+    git(clone,'fetch','-q','--no-write-fetch-head','origin','main');
+    if(hasHead)git(clone,'fetch','-q','--no-write-fetch-head','origin','refs/pull/17/head');
+    const before=snapshot(clone);
+    assert.equal(changesOnBase({clone,remote:'origin',baseTip:base,number:17,headSha:head}),false);
+    assert.equal(changesOnBase({clone,remote:'origin',baseTip:base,number:18,headSha:'f'.repeat(40)}),null);
+    assert.deepEqual(snapshot(clone),before);
+    assert.deepEqual(fs.readdirSync(cache),[],'every temporary evidence store is removed');
+  });
+});
+
 // ---------------------------------------------------------------- materialize into a named base branch
 
 // mainHasShip: the remote's main fast-forwards to the ship commit, so a job made on it is on the default branch too.

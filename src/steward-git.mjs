@@ -121,36 +121,63 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 }
 
-// The commit a branch of the remote points at now, fetched into the clone. The clone's FETCH_HEAD is the owner's, so it is left alone.
+// The commit a branch points at now. Looking up a tip never imports it into the owner's clone.
 export function fetchBranchTip({ clone, remote, branch }) {
-  const env = { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' };
+  const env = { ...gitEnv(ghEnv()), GIT_TERMINAL_PROMPT: '0' };
   const tip = remoteTip(clone, remote, `refs/heads/${branch}`, env);
   if (!tip) throw new Error(`steward: the branch ${branch} is not on the remote`);
-  const has = run(clone, ['cat-file', '-e', `${tip}^{commit}`], { env: gitEnv(), label: 'look for the commit' }).status === 0;
-  if (!has) must(clone, ['fetch', '--no-tags', '--no-write-fetch-head', remote, tip], { env, label: 'fetch a branch' });
   return tip;
 }
 
-// The tip of a base branch, fetched into the clone (a read: ls-remote and fetch), or null when it cannot be read.
 export function baseTipOrNull({ clone, remote, base }) {
   try { return fetchBranchTip({ clone, remote, branch: base }); } catch { return null; }
 }
 
-// Whether the base tip already holds everything a closed pull request changed: merging its head into the base tip would leave the
-// base tree as it is. That is true however the changes arrived (a squash, or folded into another pull request). null when git
-// cannot tell, for example when the head commit can no longer be fetched.
-// A pull request's head is fetched from refs/pull/<number>/head; a branch with no pull request (`branch`) from refs/heads/<branch>. Reads only.
+function evidenceFetchUrl(clone, remote, env) {
+  const url = must(clone, ['remote', 'get-url', '--', remote], { env, label: 'read the fetch URL' });
+  if (!url || /[\r\n\0]/.test(url)) throw new Error('steward: invalid fetch URL');
+  if (/^\w+:\/\//.test(url)) {
+    const parsed = new URL(url);
+    // Do not put a configured password/token in the subprocess arguments.
+    if (parsed.password || (['http:', 'https:'].includes(parsed.protocol) && parsed.username))
+      throw new Error('steward: embedded fetch credentials are unsupported in preview');
+    return url;
+  }
+  // A local path is relative to the owner's clone, not the temporary repo.
+  return url.includes(':') ? url : path.resolve(clone, url);
+}
+
+// Whether merging this exact head into the base would leave its tree unchanged (including squashed changes).
+// Git's fetch and merge-tree write objects even when they don't move a ref; the proof uses private scratch.
 export function changesOnBase({ clone, remote, baseTip, number = null, branch = null, headSha }) {
   if (!sha40.test(String(headSha)) || !sha40.test(String(baseTip)) || (branch ? !branchName.test(branch) : !Number.isInteger(number) || number < 1)) return null;
+  let temp;
   try {
-    const has = () => run(clone, ['cat-file', '-e', `${headSha}^{commit}`], { env: gitEnv(), label: 'look for the commit' }).status === 0;
-    if (!has()) {
-      run(clone, ['fetch', '--no-tags', '--no-write-fetch-head', remote, branch ? `refs/heads/${branch}` : `refs/pull/${number}/head`], { env: { ...ghEnv(), GIT_TERMINAL_PROMPT: '0' }, label: 'fetch a closed pull request' });
-      if (!has()) return null;
-    }
-    const merged = run(clone, ['merge-tree', '--write-tree', '--no-messages', baseTip, headSha], { env: gitEnv(), label: 'try the merge' });
+    const local = { ...gitEnv(), GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0' };
+    const network = { ...gitEnv(ghEnv()), GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0' };
+    const common = must(clone, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { env: local, label: 'locate existing Git objects' });
+    if (!path.isAbsolute(common) || /[\r\n\0]/.test(common)) return null;
+    temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'dalan-steward-preview-'));
+    must(temp, ['init', '--bare', '--quiet', '--template=', '--object-format=sha1'], { env: local, label: 'prepare private Git evidence' });
+    // Git reads existing objects through the alternate; the new repository's
+    // primary object store, including any trial merge, is private and disposable.
+    fs.writeFileSync(path.join(temp, 'objects/info/alternates'), path.join(common, 'objects') + '\n', { mode: 0o600, flag: 'wx' });
+    const has = sha => run(temp, ['cat-file', '-e', `${sha}^{commit}`], { env: local, label: 'look for a pinned commit' }).status === 0;
+    let fetchUrl;
+    const ensure = (sha, ref) => {
+      if (has(sha)) return true;
+      fetchUrl ??= evidenceFetchUrl(clone, remote, local);
+      must(temp, ['-c', 'protocol.ext.allow=never', 'fetch', '--no-tags', '--no-write-fetch-head',
+        '--no-recurse-submodules', '--', fetchUrl, ref], { env: network, label: 'fetch into private Git evidence' });
+      return has(sha);
+    };
+    if (!ensure(baseTip, baseTip) || !ensure(headSha, branch ? `refs/heads/${branch}` : `refs/pull/${number}/head`)) return null;
+    const merged = run(temp, ['merge-tree', '--write-tree', '--no-messages', baseTip, headSha], { env: local, label: 'try the merge' });
+    const tree = String(merged.stdout).split('\n')[0].trim();
+    if (merged.error || !sha40.test(tree)) return null;
     if (merged.status === 1) return false;
-    if (merged.error || merged.status !== 0) return null;
-    return String(merged.stdout).split('\n')[0].trim() === must(clone, ['rev-parse', `${baseTip}^{tree}`], { env: gitEnv(), label: 'read the base tree' });
+    if (merged.status !== 0) return null;
+    return tree === must(temp, ['rev-parse', `${baseTip}^{tree}`], { env: local, label: 'read the base tree' });
   } catch { return null; }
+  finally { if (temp) fs.rmSync(temp, { recursive: true, force: true }); }
 }
