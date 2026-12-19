@@ -96,7 +96,7 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
   const deliver=(requestId='req1',eventId='n1',kind='resume')=>{ finished(requestId,eventId);
     const prompt=`Dalan result for request ${requestId}.`;
     return wake.deliver({harness:'claude',sessionId:SESSION,prompt,effectId:JSON.stringify([requestId,eventId]),kind,route,revision:0,
-      claim:claimFor(requestId,eventId,prompt)}); };
+      claim:claimFor(requestId,eventId,prompt),authorizeStart:()=>true}); };
   return {db,wake,runner,w,deliver,transcript,store,dir,finished,qualify};
 }
 

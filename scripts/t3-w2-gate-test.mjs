@@ -330,17 +330,18 @@ test('R-157 a watch or break notice is refused with the owner switch off and sen
   }
 });
 
-// R-163: a human-only question is attention for the human, not a model clarification, so `dalan wake on` alone lets it reach the thread.
-test('R-163 a human-only question reaches the thread with wake on and no clarification switch; an ordinary question does not', async t => {
-  const f=fixture(t,{clarify:false});
-  const human=f.job('blocker');
-  human.body=JSON.stringify({note:'Approve the deploy?',purpose:'human_decision'});
-  const out=await f.send(human);
-  assert.deepEqual([out.state,f.sends.length],['delivered',1],JSON.stringify(out));
-  const ordinary=await f.send(f.job('blocker'));
-  assert.deepEqual([ordinary.state,ordinary.reason,f.sends.length],['suppressed','inbox_only:clarify_off',1]);
+test('human-only questions stay in the inbox even with the clarification budget enabled', async t => {
+  const f=fixture(t,{clarify:true});
+  for(const purpose of ['human_decision','authentication','tool_permission']) {
+    const human=f.job('blocker');
+    human.body=JSON.stringify({note:'Inert owner decision',purpose});
+    const out=await f.send(human);
+    assert.deepEqual([out.state,out.reason,f.sends.length],['suppressed','inbox_only:human_question',0]);
+    assert.equal(f.effect(human),undefined);
+  }
+  assert.equal((await f.send(f.job('blocker'))).state,'delivered','ordinary opt-in clarification remains allowed');
+  assert.equal(f.sends.length,1);
 });
-
 // R-156 (v3:64): no paired installation refuses a T3 start even with the owner's switch on: fail closed, nothing is sent.
 test('R-156 a T3 start with no paired installation is refused with installation_missing and nothing is sent', async t => {
   const f=fixture(t,{paired:false});

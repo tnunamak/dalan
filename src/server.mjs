@@ -2377,6 +2377,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     if(name==='finish')store.assertWorkerFinishNotRevoked(a.request_id,a.claim_id,subject,worker,connectionId);
     store.assertWorkerConnection(a.request_id,a.claim_id,subject,worker,connectionId);
   };
+  const workspaceScopeFence=requestId=>{
+    if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId))
+      throw new Error(refusalText('capability_not_enabled','The current worker profile does not grant workspace access for this job.'));
+  };
   const commandContext=(operation,args)=>{
     if(!strictJob) return undefined;
     if(typeof a.command_key!=='string'||!a.command_key.length||a.command_key.length>512) throw new Error('command_key required for protocol job');
@@ -2565,9 +2569,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'ask_question': {
       const requestId=id(a.request_id),question=str(a.question_id,'question_id',128),text=str(a.text,'text',4096),purpose=questionPurpose(a.purpose),receipt=store.askQuestion(requestId,id(a.claim_id,'claim_id'),question,text,subject,worker,commandContext('ask_question',{question,text,...(purpose==='clarification'?{}:{purpose})}),connectionId,purpose);
       notifyAttachedWaiter(requestId);
-      // A human-only question reaches the owner's attention channel, not only the requester's inbox; only the operator key answers it.
-      if(purpose!=='clarification'&&receipt?.duplicate===false)
-        void trackRestartEffect(()=>ownerNotices.alert('Dalan question for you',`Job ${requestId} has a ${purpose.replace(/_/g,' ')} question that only you can answer: ${text.slice(0,300)}. Answer it with the operator key: dalan answer ${requestId} ${question} "..."`,`human-question:${requestId}:${question}`,{requestId}));
+      // Human-only input stays in the authorized inbox. Owner-thread alerts also
+      // start model turns, so they must not carry this question as a second route.
       // v3 W2.3 / V2-85: the worker is told the limit and what remains, counted exactly as the refusal counts.
       const advertised=receipt&&typeof receipt==='object'?store.advertisedQuestionLimit(requestId):null;
       return advertised?{...receipt,question_limit:advertised}:receipt;
@@ -2578,6 +2581,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const finishClaim=store.assertFinishClaim(requestId,claimId,subject,worker,{finishing:true});
         // A replaced or revoked connection learns connection_not_live before any question or artifact error. Read-only; expired and foreign claims return early.
         workspaceFence();
+        const finishFence=()=>store.assertFinishConnection(requestId,claimId,subject,worker,connectionId,{finishing:true});
+        finishFence();
         const findExisting=()=>store.db.prepare("SELECT json_extract(workspace_evidence,'$.worker_pin_checks') pins FROM reports WHERE request_id=?").get(requestId);
         const existing=findExisting();
         // Reject no-output envelopes before withdrawal, checks, artifact capture or other mutations.
@@ -2624,7 +2629,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           if(workerWorkspaceEnabled) await workspace.makeRoom(requestId);
           // Recheck after the last await. The evidence capture below runs inside the finish transaction, after finishOnce's own
           // connection check, so a patch artifact is never committed for a holder that lost the connection.
-          workspaceFence();
+          finishFence();
+          if(workerWorkspaceEnabled) workspaceScopeFence(requestId);
           // A held native epoch past its deadline only reports: no check runs and no uploaded patch is applied, since either
           // would act under a grant that ended at the deadline (v3:195). The finish transaction still snapshots the worktree.
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(a.outcome==='completed'||a.outcome==='blocked')&&!store.heldNativeEpoch(requestId,claimId)) {
@@ -2640,10 +2646,12 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             // apply would later write that upload unchecked (v3:163 P7). A blocked report is stored; the progress note says why.
             const notAdopted=uploadedPatchRefusal(a.outcome,adoption,adoptionError);
             if(notAdopted) throw new Error(notAdopted);
-            workspaceFence();
+            finishFence();
+            workspaceScopeFence(requestId);
             // The wait for a check is bounded for every job. Host readiness never holds intake (v3 W5.3 item 2).
             const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true});
-            workspaceFence();
+            finishFence();
+            workspaceScopeFence(requestId);
             if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
               store.assertFinishClaim(requestId,claimId,subject,worker,{finishing:true});
               // A busy host or a check still running is not a failed worker: store the report now, once.
@@ -2725,8 +2733,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         return finishReply({...receipt,...repaired.marks,...(recorded?.state?{verification_state:recorded.state,
           ...(recorded.reason?{verification_reason:recorded.reason}:{})}:{})},{principal,requestId,claimId,outcome:a.outcome,signal});
       }
-    case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
-    case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
+    case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();workspaceScopeFence(a.request_id);return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
+    case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();workspaceScopeFence(a.request_id);return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
     case 'apply_patch': {
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
       await workspace.prepareMutation(requestId,claimId,subject,worker,connectionId,{patch:a.patch});

@@ -1,3 +1,4 @@
+import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
@@ -209,6 +210,8 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
   const answer=(state,reason='',sendStarted=false)=>({state,reason,sendStarted});
   function hold(item,reason) { store.holdDelivery(item.id,reason);notify(item.request_id);return answer('pending',reason); }
   function localFence(item,row,started) {
+    const questionRefusal=questionDeliveryRefusal(store,item);
+    if(questionRefusal) return answer('suppressed',questionRefusal);
     if(muted(row)) { store.quietDelivery(item.id,muted(row));notify(item.request_id);return answer('pending',muted(row)); }
     if(store.paused()) return answer('pending','bridge paused before send');
     if(row.status==='cancelled'||!recoverPrompt(item,row)) return answer('suppressed','request resolved or notification unavailable');
@@ -292,7 +295,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         if(ledger.has(attempt)) return hasVerifiedResumeStart(item,row,prompt)?answer('delivered','recovered from exact signed resume receipt'):uncertain(false);
         const initial=await inspect(row); if(!initial.ok) return hold(item,initial.reason);
         const latest=await inspect(row);
-        const current=store.get(item.request_id);
+        const current={...store.get(item.request_id)};
         if(!sameRow(row,current)) return hold(item,'resume binding changed before send');
         const finalStop=localFence(item,current,started); if(finalStop) return finalStop;
         if(recoverPrompt(item,current)!==prompt) return hold(item,'resume notification changed before send');
@@ -322,8 +325,18 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           if(text===null) throw new Error('reference missing');
           return Buffer.from(text);
         };
+        // Recheck after asynchronous runner authentication and again at host acceptance.
+        const currentScope=()=>{
+          const live=store.get(item.request_id);
+          if(!sameRow(current,live)||live.revision!==current.revision||recoverPrompt(item,live)!==prompt)
+            return {reason:'inbox_only:binding_changed'};
+          const fence=localFence(item,live,started);
+          return fence?{reason:typedReason(fence.reason)}:{live};
+        };
         const claim=(ctx=null)=>{
-          const claimed=reserveWake(current,item,prompt,ctx);
+          const {live,reason}=currentScope();
+          if(!live) return {state:'refused',reason};
+          const claimed=reserveWake(live,item,prompt,ctx);
           if(claimed.uncertain) return {state:'uncertain'};
           if(!claimed.ok) return {state:'refused',reason:claimed.reason};
           const read=store.w2Effects.startRead({effectKey:claimed.effectKey,...wake,authorize,loadBytes});
@@ -335,8 +348,8 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           startBytes=read.bytes.toString('utf8');
           // v3:404: only the claimant that reserved the occurrence holds its fence. One that merely replays it, or whose binding
           // changed, is refused with a typed reason; the effect and the inbox result are left as they were.
-          const started=store.w2Effects.startSending(claimed.effectKey,{fence:claimed.fence});
-          if(!started.ok) return {state:'refused',reason:typedReason(started.reason)};
+          const sending=store.w2Effects.startSending(claimed.effectKey,{fence:claimed.fence});
+          if(!sending.ok) return {state:'refused',reason:typedReason(sending.reason)};
           // Fence the non-idempotent side effect. A crash anywhere after writing the marker can lose a wake, but it must not
           // wake a session a second time blindly.
           ledger.record(attempt);
@@ -356,7 +369,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         // A runner that calls `claim` itself needs the bytes on its command line before that call (the host receipt protocol), so it
         // gets them up front and `claim` still refuses the start. Every other runner gets only what the start read returned.
         const result=await runner({harness:latest.saved.harness,sessionId:latest.saved.session_id,prompt:runnerClaims?prompt:startBytes,effectId:effectFor(item),
-          kind:item.kind,route:`resume:${resumeRouteOf(current)}`,revision:Number(current.revision)||0,claim});
+          kind:item.kind,route:`resume:${resumeRouteOf(current)}`,revision:Number(current.revision)||0,claim,authorizeStart:()=>!!currentScope().live});
         if(!sendStarted) return result?.state==='uncertain'?uncertain(false):result?.state==='pending'?answer('pending',typedReason(result?.reason)):answer('suppressed',typedReason(result?.reason));
         // No refund for an ambiguous acceptance (v3:360). A runner with host receipts settled the effect from its signed
         // receipt; these interim edges are only for a runner without one.

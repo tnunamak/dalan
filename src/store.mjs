@@ -5253,9 +5253,9 @@ export class Store {
   assertAnswerAuthority(id,questionId,authority) {
     if(authority!==undefined&&!ANSWER_AUTHORITIES.includes(authority)) throw new Error(`invalid answer authority: use ${ANSWER_AUTHORITIES.join(' or ')}`);
     const purpose=this.questionPurpose(id,questionId);
-    if(purpose==='clarification'&&authority!=='operator'&&this.modelAnswer) this.assertModelAnswerAllowed(id,questionId);
-    if(purpose===null||purpose==='clarification'||authority==='operator') return;
-    throw questionError('FORBIDDEN',`question ${questionId} on ${id} has purpose ${purpose}, reserved for a human; answering it needs the operator key, not the owner capability alone`);
+    if(purpose==='clarification'&&this.modelAnswer) this.assertModelAnswerAllowed(id,questionId);
+    if(purpose===null||purpose==='clarification'||authority==='operator'&&!this.modelAnswer) return;
+    throw questionError('FORBIDDEN',`question ${questionId} on ${id} has purpose ${purpose}, reserved for a human; ${this.modelAnswer?'a model cannot answer it':'answering it needs the operator key, not the owner capability alone'}`);
   }
   // v3 W2.3: a model answer to an ordinary clarification needs the owner's opt-in, a budget and exact authority. The requester tool
   // marks its answer `answered_by:'model'` with that authority; an owner or operator answer carries no marker. The gate runs in
@@ -5267,8 +5267,8 @@ export class Store {
     if(!question) return;
     assertModelAnswer(this.db,{requestId:id,question,rootId:this.clarificationChain(id).root,digest:this.modelAnswer.digest,authority:this.modelAnswer.authority});
   }
-  recordModelAnswerEffect(id,question,authority) {
-    if(!this.modelAnswer||authority==='operator'||(question.purpose??'clarification')!=='clarification') return;
+  recordModelAnswerEffect(id,question) {
+    if(!this.modelAnswer||(question.purpose??'clarification')!=='clarification') return;
     recordModelAnswer(this.db,{requestId:id,questionId:question.question_id,rootId:this.clarificationChain(id).root,epoch:question.epoch,digest:this.modelAnswer.digest});
   }
   answerQuestion(id,questionId,text,ctx=null,ownerToken=null,authority=undefined,model=undefined) {
@@ -5351,7 +5351,7 @@ export class Store {
       if(park.state!=='parked'||this.nowMs()>=park.expires_ms) throw staleQuestion();
       const result=answerParkedInTransaction(this,park,text,hash(text));
       this.notifyQuestionDecision(id,questionId,{worker:question.worker,epoch:park.epoch},false);
-      this.recordModelAnswerEffect(id,question,authority);
+      this.recordModelAnswerEffect(id,question);
       // The answered job is ready again. If it already waits in the queue (the fence freed its asking run), wake the workers.
       if(assignment.status==='queued') for(const sub of this.activeSubscriptions()) this.queueEvent(id,sub,true);
       return result;
@@ -5363,7 +5363,7 @@ export class Store {
     this.db.prepare('UPDATE job_questions SET answer=?,answered_at=?,answer_digest=? WHERE request_id=? AND question_id=?').run(text,this.stamp(),answerDigest,id,questionId);
     this.lifecycle(id,'waiting','owner',`question:answer:${questionId}`,claim);
     this.notifyQuestionDecision(id,questionId,claim,false);
-    this.recordModelAnswerEffect(id,question,authority);
+    this.recordModelAnswerEffect(id,question);
     return {request_id:id,question_id:questionId,answered:true,answer_digest:answerDigest};
   }
   notifyQuestionDecision(id,questionId,claim,declined) {
@@ -7912,6 +7912,11 @@ export class Store {
     this.assertProtocolAvailable(id);
     return claim;
   }
+  assertFinishConnection(id,claimId,subject,worker,connectionId,options={}) {
+    const claim=this.assertFinishClaim(id,claimId,subject,worker,options);
+    this.assertMutationConnection(id,claim,connectionId);
+    return claim;
+  }
   recordPatchAttempt(id,claimId,attempt,reason,subject,worker,connectionId=null) {
     if(attempt!=='applied'&&attempt!=='rejected')throw new TypeError('invalid patch attempt outcome');
     return this.transaction(()=>{
@@ -7952,8 +7957,7 @@ export class Store {
   }
   finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
     this.assertWorkerFinishNotRevoked(id,claimId,subject,worker,connectionId);
-    const claim=this.assertFinishClaim(id,claimId,subject,worker);
-    this.assertMutationConnection(id,claim,connectionId);
+    const claim=this.assertFinishConnection(id,claimId,subject,worker,connectionId);
     // A bound job finishes only through the bridge-built envelope below. Nothing wires
     // localAttachmentResults in production yet, so bound jobs are refused here until it is wired.
     if(!this.localAttachmentResults)assertOrdinaryLocalAttachmentBoundary(this.db,id);

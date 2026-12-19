@@ -25,7 +25,7 @@ function effectLedger(gates={check:()=>null}) {
   const transaction=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
   return {db,w2Effects,transaction};
 }
-function fixture({config={fixture:command},result={state:'delivered'},target,question,ledger=true,loseAck=false,effects=effectLedger()}={}) {
+function fixture({config={fixture:command},result={state:'delivered'},target,question,runnerOverride,runnerClaims=false,ledger=true,loseAck=false,effects=effectLedger()}={}) {
   const calls=[], held=new Map(), quieted=[], retired=[], released=[], entries=new Set();
   const row={request_id:terminal.request_id,status:'finished',delivery_mode:'resume:fixture:session-100',thread_id:null,
     created_at:new Date(offeredAt+1).toISOString(),
@@ -50,7 +50,8 @@ function fixture({config={fixture:command},result={state:'delivered'},target,que
   }:null;
   const deps={store,ackLedger,resumeBridgeHome:home,resumeCommands:config,now:()=>offeredAt,
     inspectResumeSession:async()=>target?target(++reads,active()):active(),
-    runResume:async args=>{calls.push(args);if(result instanceof Error)throw result;return result;},
+    runnerClaims,
+    runResume:async args=>{calls.push(args);if(runnerOverride)return runnerOverride(args,row);if(result instanceof Error)throw result;return result;},
   };
   const current=async()=>createDestinations(deps).for(parseDelivery(route));
   return {current,calls,row,held,quieted,retired,released,entries,
@@ -268,4 +269,29 @@ test('a wake acknowledged under the earlier prompt text reconciles as confirmed 
   assert.equal((await dest.reconcile(f.item,f.row)).state,'confirmed');
   f.entries.clear();
   assert.equal((await dest.reconcile(f.item,f.row)).state,'ambiguous');
+});
+
+test('a human-only question never invokes a model resume',async()=>{
+  const f=fixture({question:{note:'Inert owner decision',purpose:'human_decision'}});
+  f.row.status='claimed';
+  const dest=await f.current();
+  const status=await dest.send(f.item,{started});
+  assert.equal(status.reason,'inbox_only:human_question');
+  assert.equal(f.calls.length,0);
+});
+
+test('resume never takes a claim after the requester route changes during the fake runner handshake',async()=>{
+  let startedAfterMove=0;
+  const f=fixture({runnerClaims:true,runnerOverride:async({claim},row)=>{
+    await Promise.resolve();
+    row.parent_generation=JSON.stringify({...JSON.parse(row.parent_generation),offered_at:offeredAt+1});
+    const out=claim();
+    if(out.state==='sending') startedAfterMove++;
+    return {state:'held',reason:out.reason};
+  }});
+  const dest=await f.current();
+  const out=await dest.send(f.item,{started});
+  assert.equal(startedAfterMove,0);
+  assert.match(out.reason,/binding_changed/);
+  assert.equal(f.row.report.summary,'Test result.');
 });
