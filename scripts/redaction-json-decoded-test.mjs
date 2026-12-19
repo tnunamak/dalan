@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {redactSinkText,redactLogEntry,maskText,registerSecret} from '../src/redaction.mjs';
+import {redactSinkText,redactLogEntry,maskText,redactOutput,registerSecret} from '../src/redaction.mjs';
 import {prepareOwnerReportArtifact,ownerReportArtifactBytes,ownerReportFormat} from '../src/owner-report-artifact.mjs';
 
 import {ownerReportProjection,encodeRequesterResult} from '../src/owner-report-return.mjs';
@@ -91,4 +91,17 @@ test('JSON text masks numeric and short credential values but preserves usage an
   assert.deepEqual(JSON.parse(maskText(JSON.stringify(input))),{
     ...input,otp:masked,access_token:masked,session_token:masked,
   });
+});
+
+test('a long single-line job brief keeps its hyphenated prose and still masks a separate armor block', () => {
+  const left=['run','end'].join('-'), right=['idempotency','key'].join('-');
+  const prose=`After the ${left} requeue, keep the original request. ${'The worker should continue with the existing job. '.repeat(268)} Then use the same ${right} to retry.`;
+  const dashes='-'.repeat(5), label=['PRIVATE','KEY'].join(' ');
+  const body=Buffer.from('Synthetic armor fixture with no key material or credential.').toString('base64');
+  const marked=`${prose}\n${dashes}BEGIN ${label}${dashes}\n${body}\n${dashes}END ${label}${dashes}\n`;
+  for (const sink of [redactOutput,maskText,redactLogEntry,redactSinkText]) {
+    assert.ok(sink(prose)===prose, `${sink.name} must preserve the full brief`);
+    const result=sink(marked);
+    assert.ok(!result.includes(body), `${sink.name} must still mask the standalone armor body`);
+  }
 });

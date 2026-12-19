@@ -431,7 +431,15 @@ function* markerMaskRanges(input,markers,legacy) {
     } else {
       const range=opens.get(key)?.pop();
       if(range) range.end=marker.end;
-      else bucket.wholeEnd=Math.max(bucket.wholeEnd,endLine.end);
+      else {
+        // The broad parity scanner can find a short, word-glued footer in ordinary prose.
+        // A prose suffix alone is not evidence for blanking its whole line. Do not change
+        // paired markers, canonical key labels, or the independent body-aware scanners.
+        const proseFooter=legacy&&marker.left<5&&/\w/.test(input[marker.start-1]??'')&&
+          marker.end-marker.start>128&&marker.end<=startLine.end&&
+          !/^(?:(?:RSA|DSA|EC|OPENSSH|ENCRYPTED|PGP|ED25519|SSH2(?:[ _-]+ENCRYPTED)?)[ _-]+)?PRIVATE[ _-]+KEY(?:[ _-]+BLOCK)?$/.test(marker.name);
+        if(!proseFooter) bucket.wholeEnd=Math.max(bucket.wholeEnd,endLine.end);
+      }
     }
   }
   for(const bucket of lines) {
