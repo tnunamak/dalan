@@ -89,7 +89,7 @@ const inside=(root,file)=>{ const rel=path.relative(root,file); return rel!==''&
 export function unlinkTombstonedFiles(db,{root=null,rm=fs.rmSync,sync=syncDir,ids=null}={}) {
   const rows=db.prepare('SELECT artifact_id,path FROM job_deleted_artifacts WHERE path IS NOT NULL').all().filter(r=>!ids||ids.includes(r.artifact_id));
   const realRoot=root?(()=>{ try { return fs.realpathSync(root); } catch { return path.resolve(root); } })():null;
-  const result={removed:0,failed:[],refused:[]}, dirs=new Set(), done=[];
+  const result={removed:0,failed:[],refused:[]}, dirs=new Map();
   for(const row of rows) {
     const file=path.resolve(row.path);
     if(root) {
@@ -97,11 +97,21 @@ export function unlinkTombstonedFiles(db,{root=null,rm=fs.rmSync,sync=syncDir,id
       if(!inside(path.resolve(root),file)||parent!==null&&!inside(realRoot,path.join(parent,path.basename(file)))) { result.refused.push(row.path); continue; }
     }
     try { rm(file,{force:true}); } catch(error) { result.failed.push({path:row.path,code:error.code??null}); continue; }
-    dirs.add(path.dirname(file)); done.push(row.artifact_id); result.removed++;
+    const dir=path.dirname(file);
+    if(!dirs.has(dir))dirs.set(dir,[]);
+    dirs.get(dir).push(row);
   }
-  for(const dir of dirs) try { sync(dir); } catch(error) { if(error.code!=='ENOENT')result.failed.push({path:dir,code:error.code??null}); }
-  const clear=db.prepare('UPDATE job_deleted_artifacts SET path=NULL WHERE artifact_id=?');
-  for(const id of done)clear.run(id);
+  const clear=db.prepare('UPDATE job_deleted_artifacts SET path=NULL WHERE artifact_id=? AND path=?');
+  for(const [dir,rows] of dirs) {
+    try { sync(dir); }
+    catch(error) {
+      // An unlink in the current namespace is not proof it survives a crash.
+      // Keep every affected path queued, including a parent that disappeared.
+      for(const row of rows)result.failed.push({path:row.path,code:error.code??null});
+      continue;
+    }
+    for(const row of rows)result.removed+=clear.run(row.artifact_id,row.path).changes;
+  }
   return result;
 }
 
