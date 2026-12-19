@@ -4,7 +4,7 @@
 // arguments, a closed set of handler kinds, redacted and capped results, and an audit log that never holds argument values.
 import { createHash, randomUUID } from 'node:crypto';
 import { redactOutput, redactSecrets } from './redaction.mjs';
-import { preDispatchFailure } from './t3.mjs';
+import { preDispatchFailure } from './send-failure-codes.mjs';
 import { execFile } from 'node:child_process';
 import { compileSchema, validateValue, SchemaError } from './schema-subset.mjs';
 
