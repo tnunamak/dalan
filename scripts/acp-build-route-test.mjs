@@ -248,3 +248,22 @@ test('untracked work and a detached checkout never create an implicit native bui
   } finally {run(own.work,'checkout','-q','main');}
   assert.deepEqual(calls,[['acme/target',undefined]]);
 });
+
+test('build repository refusals happen before an exact commit resolver runs', async () => {
+  const { calls, resolveCommit } = resolver();
+  const options = { resolveCommit, allowedRepos: ['acme/excluded', 'acme/target'] };
+  await assert.rejects(prepare(undefined, '[dot-build]\nRepository github.com/acme/excluded', options), refused('repo_not_allowed'));
+  await assert.rejects(prepare(undefined, '[dot-build]\nFix https://github.com/acme/excluded/pull/42', options), refused('repo_not_allowed'));
+  await assert.rejects(prepare(undefined, `[dot-build]\nUse acme/target@${'d'.repeat(40)} or acme/target@${'e'.repeat(40)}`, options), refused('ambiguous_repo'));
+  assert.deepEqual(calls, []);
+});
+
+test('an implicit build rejects a checkout with untracked local inputs', async () => {
+  const { calls, resolveCommit } = resolver();
+  const file=join(own.work,'fixture-untracked.txt');
+  fs.writeFileSync(file,'inert local text');
+  try {
+    await assert.rejects(prepare(own.work,'[dot-build]\nAdd a test.',{resolveCommit}),refused('build_input_unpublished'));
+    assert.deepEqual(calls,[]);
+  } finally { fs.unlinkSync(file); }
+});

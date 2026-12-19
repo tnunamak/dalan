@@ -22,7 +22,8 @@ import { bridgeSuffixContext, isLiteralScopePath, submissionLimits, withheldRepo
 import { readablePath } from './path-syntax.mjs';
 import { readOrCreateSecret, ownerToken } from './owner-capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity, delegatedRole } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
-import { resolveGithubCommit } from './requester-defaults.mjs';
+import { resolveRepositoryPin } from './requester-defaults.mjs';
+import { buildRepositoryPolicy } from './requester-repo-policy.mjs';
 import { validPrBase } from './publication-binding.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 export { adminRequest, adminRequestThroughRestart, BridgeError, transient } from './admin-http-client.mjs';
@@ -265,10 +266,11 @@ export function mentionedRepos(text) {
   }
   return [...found.values()];
 }
-// Read-only prompts still take their first explicit pin. Build selection
-// considers every candidate before looking anything up.
-const explicitRepoLink=/(?<![A-Za-z0-9_.\/:@\\-])(?:https:\/\/github\.com\/([A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*)\/pull\/([1-9]\d*)|([A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*)@([0-9a-f]{40}|[0-9a-f]{7,39}))(?![A-Za-z0-9_\/@\\-]|\.[A-Za-z0-9])/gi;
-function explicitRepoInputs(match, allowedRepos) {
+const repoRevisionMentions = text => [...text.matchAll(/(?<![A-Za-z0-9_.\/:@\\-])(?:https:\/\/github\.com\/([A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*)\/pull\/([1-9]\d*)|([A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*)@([0-9a-f]{40}|[0-9a-f]{7,39}))(?![A-Za-z0-9_\/@\\-]|\.[A-Za-z0-9])/ig)];
+// Parse an explicit repository mention without granting access or performing network I/O.
+export function namedRepoInputs(text, allowedRepos = []) {
+  if (typeof text !== 'string') return null;
+  const match = repoRevisionMentions(text)[0];
   if (!match) return null;
   const [, pullRepo, pullNumber, shaRepo, revision] = match;
   const repo = pullRepo ?? shaRepo;
@@ -281,9 +283,6 @@ function explicitRepoInputs(match, allowedRepos) {
   if (revision.length !== 40) return { refused: 'short_sha' };
   const sha = revision.toLowerCase();
   return { inputs: [{ github_repo: githubRepo, base_sha: sha, head_sha: sha }] };
-}
-export function namedRepoInputs(text, allowedRepos = []) {
-  return typeof text==='string'?explicitRepoInputs(text.matchAll(explicitRepoLink).next().value,allowedRepos):null;
 }
 
 export async function repoInputs(cwd, { repoOf = githubRepoOf } = {}) {
@@ -460,9 +459,16 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   const explicitRead = explicitReadIntent(request.brief);
   // Without an explicit list, a named repository is allowed when a build of it would be: its owner is in the configured owner
   // list and no exclusion rule covers it (the same rules as buildIneligible, so a review reads what a build may read).
-  const named = build&&!textOnly?null:namedRepoInputs(explicitRead ? `${explicitRead.repo}@${explicitRead.sha}` : request.brief, options?.allowedRepos ?? (repo => buildIneligible(repo, [], env) === null ? repo : null));
   const hint = 'File it as a backlog row instead, or name owner/repo@FULL_SHA';
   const refuseNamed = (code, reason) => new Refusal(`${reason}. ${hint}`, 'admission_refused', {code, refused: code});
+  const candidates = build ? repoRevisionMentions(request.brief) : [];
+  const exactChoices = new Set(candidates.map(([,pr,n,repo,sha]) => pr ? `${pr.toLowerCase()}#${n}` : `${repo.toLowerCase()}@${sha.toLowerCase()}`));
+  if (exactChoices.size > 1) throw refuseNamed('ambiguous_repo', 'The brief names more than one exact repository revision');
+  const allowedBuildRepo = repo => buildIneligible(repo, [], env) === null &&
+    (options?.allowedRepos === undefined || String(allowedName(options.allowedRepos, repo)).toLowerCase() === repo.toLowerCase());
+  const allowedNamed = build ? repo => allowedBuildRepo(repo) ? repo : null :
+    options?.allowedRepos ?? (repo => buildIneligible(repo, [], env) === null ? repo : null);
+  const named = namedRepoInputs(explicitRead ? `${explicitRead.repo}@${explicitRead.sha}` : request.brief, allowedNamed);
   if (named?.refused) {
     const reason = named.refused === 'short_sha' ? 'The named revision is abbreviated' : 'The named repository is outside the configured allowlist';
     throw refuseNamed(named.refused, reason);
@@ -473,13 +479,13 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
   if (named?.inputs && !build) {
     context = named;
   } else if (build && !textOnly) {
-    ({ context, selected } = await buildRepository(cwd, request.brief, options, env, refuseNamed));
+    ({ context, selected } = await buildRepository(cwd, request.brief, named, options, allowedBuildRepo, refuseNamed));
   } else {
     context = textOnly ? { inputs: [], note: TEXT_ONLY_NOTE } : await repoInputs(cwd, options);
   }
   if (!build && !cwd && !context.inputs.length && !context.note) context = { ...context, note: TEXT_ONLY_NOTE };
   // A build patch applies to one published commit: no packed local diff, no text-only fallback and no read-only downgrade.
-  if (build && (!context.inputs.length || context.packBase || context.note)) {
+  if (build && (!context.inputs.length || context.packBase || context.note || context.untracked)) {
     if (textOnly) throw new Refusal(BUILD_NEEDS_PUSHED, 'admission_refused', { code: 'build_needs_repository', refused: 'build_needs_repository' });
     const { message, code } = await buildCheckoutRefusal(cwd, options);
     throw new Refusal(message, 'admission_refused', { code, refused: code });
@@ -492,7 +498,7 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
     target = await sessionBranch(cwd, context.inputs[0], options);
     if (target) context = { ...context, inputs: [{ ...context.inputs[0], base_ref: target }] };
     const policy = buildRepositoryPolicy(context.inputs[0].github_repo, env);
-    if (policy.reason) throw new Refusal(policy.reason);
+    if (policy.reason) throw refuseNamed('repo_not_allowed', policy.reason);
     denyPathTerms = policy.terms;
     const [marker,...body]=brief.split('\n');
     // A name term never withholds a tracked file; admission applies the terms to paths that are not tracked at the pinned base.
@@ -535,58 +541,45 @@ async function prepareUnexplained({ cwd, ...request }, options, env) {
 //    clean with HEAD on origin (the caller refuses unpublished work). A pin of that repository must be that HEAD.
 // 2. Otherwise it must name exactly one repository: the pin, the pull request head or the default branch, resolved now.
 // Resolution reads only the public commit name; the bridge still checks the pin, scope and worker grant.
-async function buildRepository(cwd, brief, options, env, refuseNamed) {
-  const resolve = options?.resolveCommit ?? resolveGithubCommit;
-  const allowed = options?.allowedRepos ?? (repo => buildIneligible(repo, [], env) === null ? repo : null);
+async function buildRepository(cwd, brief, named, options, allowedBuildRepo, refuseNamed) {
   const pinned = async (repo, ref, label) => {
     let sha;
-    try { sha = await resolve(repo, ref); }
-    catch { throw refuseNamed('base_unresolved', `Could not resolve ${label} of ${repo} to a pushed commit`); }
-    if (typeof sha!=='string'||!/^[a-f0-9]{40}$/i.test(sha))
-      throw refuseNamed('base_unresolved', `Could not resolve ${label} of ${repo} to a full pushed commit`);
-    sha=sha.toLowerCase();
+    try { sha = await resolveRepositoryPin(repo, ref, {resolve:options?.resolveCommit, allowRepository:allowedBuildRepo}); }
+    catch (error) { throw refuseNamed(error.code === 'repo_not_allowed' ? error.code : 'base_unresolved', `Could not resolve ${label} of ${repo} to an allowed pushed commit`); }
     return { context: { inputs: [{ github_repo: repo, base_sha: sha, head_sha: sha }] }, selected: label };
   };
-  const explicit = [...brief.matchAll(explicitRepoLink)];
-  const repoOfMatch = match => match[1]??match[3];
-  const repos = new Map([...explicit.map(repoOfMatch),...mentionedRepos(brief)].map(repo=>[repo.toLowerCase(),repo]));
+  const namedRepo = named?.inputs?.[0]?.github_repo ?? named?.repo;
+  const repos = new Map([...(namedRepo ? [namedRepo] : []), ...mentionedRepos(brief)].map(repo => [repo.toLowerCase(), repo]));
   const origin = cwd && fs.existsSync(cwd) ? await git(cwd, ['remote', 'get-url', 'origin']) : null;
   const own = origin?.ok ? (options?.repoOf ?? githubRepoOf)(origin.out)?.toLowerCase() : null;
-  const useLocal=!repos.size||Boolean(own&&repos.has(own));
-  if (!useLocal&&repos.size>1)
-    throw refuseNamed('ambiguous_repo', `The brief names ${repos.size} repositories (${[...repos.values()].slice(0,4).join(', ')}) and none is the current checkout`);
-  const repo=useLocal?own:repos.keys().next().value;
-  const exact=new Map(explicit.filter(m=>repoOfMatch(m).toLowerCase()===repo)
-    .map(m=>[m[1]?`pull:${m[2]}`:`sha:${m[4].toLowerCase()}`,m]));
-  if(exact.size>1)throw refuseNamed('ambiguous_repo','The chosen repository has conflicting pinned revisions or pull requests');
-  const named=explicitRepoInputs(exact.values().next().value,allowed);
-  if(named?.refused){
-    const reason=named.refused==='short_sha'?'The named revision is abbreviated':
-      named.refused==='repo_not_allowed'?'The named repository is outside the configured allowlist':'The pull request head cannot be resolved';
-    throw refuseNamed(named.refused,reason);
-  }
-  if (useLocal) {
-    if (named?.needs_head) throw refuseNamed('unresolved_repo', 'The pull request head is not pinned');
+  if (!repos.size || (own && repos.has(own))) {
+    if (own && !allowedBuildRepo(own)) throw refuseNamed('repo_not_allowed', `The repository ${own} is outside the configured allowlist`);
     const local = await repoInputs(cwd, options);
+    if (named?.needs_head && named.repo.toLowerCase() === own) throw refuseNamed('unresolved_repo', 'The pull request head is not pinned');
     if (local.untracked) throw new Refusal('This checkout has untracked work.'+UNPUBLISHED_NOTE,'admission_refused',
       {code:'build_input_unpublished',refused:'build_input_unpublished'});
-    if (named?.inputs && local.inputs[0]&&!local.packBase&&!local.note&&local.inputs[0].head_sha!==named.inputs[0].head_sha)
-      throw refuseNamed('unresolved_repo', 'The named build revision is not the eligible local checkout');
-    if (local.inputs.length&&!local.packBase&&!local.note) {
-      const branch = await git(cwd,['symbolic-ref','--quiet','HEAD']);
-      if (!branch.ok||!branch.out.startsWith('refs/heads/'))
-        throw new Refusal('The local checkout has a detached HEAD. Select a pushed branch before delegating.','admission_refused',
-          {code:'build_needs_repository',refused:'build_needs_repository'});
-      if(named?.inputs)return {context:named,selected:'pinned'};
+    if (named?.inputs && namedRepo.toLowerCase() === own) {
+      const actual = local.inputs[0];
+      if (!actual || local.packBase || local.note || actual.head_sha !== named.inputs[0].head_sha)
+        throw refuseNamed('unresolved_repo', 'The named build revision is not the eligible local checkout');
     }
+    if (local.inputs.length && !local.packBase && !local.note) {
+      const branch = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD']);
+      if (!branch.ok || !branch.out.startsWith('refs/heads/'))
+        throw new Refusal('The local checkout has a detached HEAD. Select a pushed branch before delegating.', 'admission_refused',
+          {code: 'build_needs_repository', refused: 'build_needs_repository'});
+    }
+    if (named?.inputs && namedRepo.toLowerCase() === own) return { context: named, selected: 'pinned' };
     return { context: local, selected: null };
   }
+  if (repos.size > 1)
+    throw refuseNamed('ambiguous_repo', `The brief names ${repos.size} repositories (${[...repos.values()].slice(0, 4).join(', ')}) and none is the current checkout`);
   if (named?.inputs) return { context: named, selected: 'pinned' };
   if (named?.needs_head) return pinned(named.repo, `#${named.pr}`, `the head of pull request #${named.pr}`);
   const [mentioned] = repos.values();
-  const approved=allowedName(allowed,mentioned);
-  if (!approved) throw refuseNamed('repo_not_allowed', `The named repository ${mentioned} is outside the configured allowlist`);
-  return pinned(approved, undefined, 'the default branch');
+  const repo = allowedBuildRepo(mentioned) ? mentioned : null;
+  if (!repo) throw refuseNamed('repo_not_allowed', `The named repository ${mentioned} is outside the configured allowlist`);
+  return pinned(repo, undefined, 'the default branch');
 }
 
 // ---------------------------------------------------------------- build tasks
@@ -605,7 +598,7 @@ async function buildCheckoutRefusal(cwd, options) {
   const missing = { message: BUILD_NEEDS_PUSHED, code: 'build_needs_repository' };
   const unpublished = message => ({ message: message + UNPUBLISHED_NOTE, code: 'build_input_unpublished' });
   if (!cwd || !fs.existsSync(cwd) || !(await git(cwd, ['rev-parse', '--is-inside-work-tree'])).ok) return missing;
-  const status = await git(cwd, ['status', '--porcelain', '--untracked-files=no']);
+  const status = await git(cwd, ['status', '--porcelain']);
   if (!status.ok) return missing;
   if (status.out) return unpublished('a [dot-build] task needs a clean checkout; commit your changes first, then delegate again.');
   const origin = await git(cwd, ['remote', 'get-url', 'origin']);
@@ -623,38 +616,6 @@ async function buildCheckoutRefusal(cwd, options) {
 // Who may receive a build comes from the operator's owner allowlist because a parent can send a [dot-build] task without
 // the delegation gate's offer. The repo exclusion config and credential path terms add further restrictions.
 // The current and legacy environment variable names are supported; a missing owner list refuses every build.
-const glob = pattern => new RegExp(`^${pattern.toLowerCase().replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
-function configuredOwners(value) {
-  if (typeof value !== 'string' || !value.trim()) return null;
-  const owners = value.split(',').map(owner => owner.trim().toLowerCase());
-  if (owners.some(owner => !/^[a-z0-9_.-]+$/.test(owner))) return null;
-  return owners;
-}
-function buildRepositoryPolicy(repo, env) {
-  const owners = configuredOwners(env.DALAN_ACP_BUILD_OWNERS || env.DOT_ACP_BUILD_OWNERS);
-  if (!owners) return {reason:'[dot-build] refused: DALAN_ACP_BUILD_OWNERS or DOT_ACP_BUILD_OWNERS must list authorized repository owners'};
-  const name = String(repo || '').toLowerCase();
-  if (!owners.includes(name.split('/')[0])) return {reason:`[dot-build] refused: ${repo} is outside the configured owner allowlist`};
-  let cfg;
-  try { cfg = JSON.parse(fs.readFileSync(env.DALAN_ACP_REPO_CONFIG || env.DOT_ACP_REPO_CONFIG || defaultPath(os.homedir(),'.config/dot-bridge/producer.json'), 'utf8')); }
-  catch { return {reason:'[dot-build] refused: the repo exclusion config is unreadable'}; }
-  const exclude = cfg?.repo_selection?.exclude, terms = cfg?.deny_path_terms;
-  const malformed = {reason:'[dot-build] refused: the repo exclusion config is malformed'};
-  const validTerms = value => Array.isArray(value) && value.every(x => typeof x === 'string' && x);
-  if (!validTerms(exclude) || !validTerms(terms)) return malformed;
-  const byRepo = new Map();
-  if (Object.hasOwn(cfg, 'deny_path_terms_by_repo')) {
-    const configured = cfg.deny_path_terms_by_repo;
-    if (configured === null || typeof configured !== 'object' || Array.isArray(configured)) return malformed;
-    for (const [key, value] of Object.entries(configured)) {
-      const normalized = key.toLowerCase();
-      if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(normalized) || !validTerms(value) || byRepo.has(normalized)) return malformed;
-      byRepo.set(normalized, value);
-    }
-  }
-  if (exclude.some(g => glob(g).test(name))) return {reason:`[dot-build] refused: ${repo} is excluded by the repo exclusion config`};
-  return {terms: byRepo.get(name) ?? terms};
-}
 // Whether a repository may be built. Credential path terms never refuse a build: they cannot tell a tracked file from a new one
 // here, and admission applies them only to paths that are not tracked at the pinned base. `files` is kept for callers.
 export function buildIneligible(repo, files, env = process.env) {
