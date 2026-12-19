@@ -240,13 +240,18 @@ export function hostChecksStep({ platform = process.platform, home = os.homedir(
   }
   const toolPath = trustedToolPath(env.PATH ?? '');
   const wanted = `[Service]\nEnvironment=DALAN_HOST_CHECKS=1\n${toolPath ? `Environment=DALAN_TOOL_PATH=${toolPath}\n` : ''}`;
-  if (fs.existsSync(dropIn) && fs.readFileSync(dropIn, 'utf8') === wanted) return { state: 'on', message: 'host checks are on for the installed service', wrote: null, restart: null };
-  fs.mkdirSync(path.dirname(dropIn), { recursive: true, mode: 0o755 });
-  const { backup } = backupThenWrite(dropIn, wanted);
-  const command = `systemctl --user daemon-reload && systemctl --user restart ${unit}.service`;
+  const alreadyConfigured=fs.existsSync(dropIn)&&fs.readFileSync(dropIn,'utf8')===wanted;
+  let backup;
+  if(!alreadyConfigured) {
+    fs.mkdirSync(path.dirname(dropIn),{recursive:true,mode:0o755});
+    ({backup}=backupThenWrite(dropIn,wanted));
+  }
+  const command=`systemctl --user daemon-reload && systemctl --user restart ${unit}.service`;
   let restarted = false;
   if (restart) restarted = run('systemctl', ['--user', 'daemon-reload']).status === 0 && run('systemctl', ['--user', 'restart', `${unit}.service`]).status === 0;
-  return { state: 'enabled', wrote: dropIn, backup, tool_path: toolPath, restarted, message: `turned host checks on for the service (${dropIn})`, restart: restarted ? null : command };
+  const detail=restarted?'restart requested successfully; serving capability not verified':restart?'restart was not confirmed':'serving capability has not been verified';
+  return {state:alreadyConfigured?'on':'enabled',wrote:alreadyConfigured?null:dropIn,...(!alreadyConfigured?{backup}:{}),tool_path:toolPath,
+    restarted,serving_verified:false,message:`host checks are configured in ${dropIn}; ${detail}`,restart:restarted?null:command};
 }
 
 // ---- list -----------------------------------------------------------------------------------------------------------
