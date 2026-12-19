@@ -755,7 +755,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   }
   function purge({ force = false } = {}) {
     const t = now(), purged = [];
-    const terminal = db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL ORDER BY ended_at").all();
+    // Wrapper timestamps are presentation data. Rows without a bridge clock sort last.
+    const terminal = db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL ORDER BY manifest_evidence_ms IS NULL, manifest_evidence_ms, rowid").all();
     const measured = [];
     for (const original of terminal) {
       let r;
@@ -770,16 +771,21 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       if (r.manifest_pending !== null) continue;
       if (force || (Number.isSafeInteger(r.manifest_evidence_ms) && t - r.manifest_evidence_ms > RETENTION.logMs) || size > RETENTION.perRunBytes || total > RETENTION.totalBytes) {
         try { cleanRun(r, false); } catch { continue; }
-        db.prepare('UPDATE lent_runs SET purged_at=? WHERE id=?').run(iso(t), r.id);
-        total -= size; purged.push(r.id);
+        // Physical cleanup succeeded even if its receipt cannot be recorded.
+        total -= size;
+        try {
+          if (db.prepare('UPDATE lent_runs SET purged_at=? WHERE id=?').run(iso(t), r.id).changes)
+            purged.push(r.id);
+        } catch { log({ kind:'lent_purge_mark_failed', run_id:r.id }); }
       }
     }
-    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_dir_generation,manifest_sha256 FROM lent_runs WHERE manifest_pending IS NULL AND ended_at IS NOT NULL AND COALESCE(manifest_evidence_ms, unixepoch(ended_at)*1000) < ?").all(t - RETENTION.rowMs)) {
+    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_dir_generation,manifest_sha256 FROM lent_runs WHERE manifest_pending IS NULL AND ended_at IS NOT NULL AND COALESCE(manifest_evidence_ms, unixepoch(ended_at)*1000) < ? ORDER BY rowid").all(t - RETENTION.rowMs)) {
       try {
         // A legacy row without bound directory identity cannot authorize deletion at today's path.
         if (hasDirectoryIdentity(r)) cleanRun(r, true);
       } catch { /* A missing or replaced directory is not ours to purge. */ }
-      db.prepare('DELETE FROM lent_runs WHERE id=?').run(r.id);
+      try { db.prepare('DELETE FROM lent_runs WHERE id=?').run(r.id); }
+      catch { log({ kind:'lent_purge_delete_failed', run_id:r.id }); }
     }
     return purged;
   }

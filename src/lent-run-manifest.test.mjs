@@ -587,3 +587,69 @@ for (const branch of ['succeeded','failed','cancelled','timed_out','lost']) {
     assert.equal(f.tools.owner.get(id).manifest_status,'available');
   });
 }
+
+test('purge continues after an individual row refuses the purged receipt', async t => {
+  const f = fixture(t), blocked = f.start('mark-blocked');
+  await f.lent.cancel(blocked);
+  f.time(1);
+  const healthy = f.start('mark-healthy');
+  await f.lent.cancel(healthy);
+  f.db.exec(`CREATE TRIGGER fixture_mark_refusal BEFORE UPDATE OF purged_at ON lent_runs
+    WHEN OLD.id='${blocked}' BEGIN SELECT RAISE(ABORT, 'fixture mark refused'); END;`);
+  assert.deepEqual(f.lent.purge({ force: true }), [healthy]);
+  assert.equal(f.lent.row(blocked).purged_at, null);
+  assert.ok(f.lent.row(healthy).purged_at);
+  assert.ok(f.logs.some(log => log.kind === 'lent_purge_mark_failed' && log.run_id === blocked));
+  f.db.exec('DROP TRIGGER fixture_mark_refusal');
+  assert.deepEqual(f.lent.purge({ force: true }), [blocked], 'an unrecorded purge remains retryable');
+});
+
+test('purge continues after an individual expired row refuses deletion', async t => {
+  const f = fixture(t), blocked = f.start('delete-blocked');
+  await f.lent.cancel(blocked);
+  f.time(1);
+  const healthy = f.start('delete-healthy');
+  await f.lent.cancel(healthy);
+  f.db.exec(`CREATE TRIGGER fixture_delete_refusal BEFORE DELETE ON lent_runs
+    WHEN OLD.id='${blocked}' BEGIN SELECT RAISE(ABORT, 'fixture delete refused'); END;`);
+  f.time(RETENTION.rowMs + 1);
+  f.lent.purge();
+  assert.ok(f.lent.row(blocked));
+  assert.equal(f.lent.row(healthy), undefined);
+  assert.ok(f.logs.some(log => log.kind === 'lent_purge_delete_failed' && log.run_id === blocked));
+  f.db.exec('DROP TRIGGER fixture_delete_refusal');
+  f.lent.purge();
+  assert.equal(f.lent.row(blocked), undefined);
+});
+
+test('size pressure ranks by bridge evidence, not wrapper time or a legacy clock', async t => {
+  const f = fixture(t);
+  const start = async key => {
+    const id = f.start(key);
+    fs.writeFileSync(path.join(f.lent.runDir(id), 'out.log'), 'x'.repeat(4096));
+    await f.lent.cancel(id);
+    f.time(1);
+    return id;
+  };
+  const older = await start('evidence-older');
+  const newer = await start('evidence-newer');
+  const legacy = await start('evidence-legacy');
+  const pending = await start('evidence-pending');
+  const backdate = f.db.prepare('UPDATE lent_runs SET ended_at=? WHERE id=?');
+  backdate.run(new Date(f.now() - 60_000).toISOString(), newer);
+  backdate.run(new Date(f.now() - 120_000).toISOString(), legacy);
+  f.db.prepare('UPDATE lent_runs SET manifest_evidence_ms=NULL WHERE id=?').run(legacy);
+  f.db.prepare("UPDATE lent_runs SET manifest_pending='fixture pending', manifest_sha256=NULL WHERE id=?").run(pending);
+  const measure = dir => fs.readdirSync(dir, { withFileTypes: true }).reduce((sum, entry) => {
+    const p = path.join(dir, entry.name);
+    return sum + (entry.isDirectory() ? measure(p) : fs.statSync(p).size);
+  }, 0);
+  const before = [older, newer, legacy, pending].reduce((sum, id) => sum + measure(f.lent.runDir(id)), 0);
+  const sparse = path.join(f.lent.runDir(pending), 'out', 'sparse');
+  fs.closeSync(fs.openSync(sparse, 'w'));
+  fs.truncateSync(sparse, RETENTION.totalBytes - before + 1);
+  assert.deepEqual(f.lent.purge(), [older]);
+  assert.ok(f.lent.row(older).purged_at);
+  assert.equal(f.lent.row(newer).purged_at, null);
+  assert.equal(f.lent.row(legacy).purged_at, null);
+});
