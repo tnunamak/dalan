@@ -60,14 +60,22 @@ async function withSession(fn, expectedEnvironment) {
 
 const get = (s, pathname) => authenticatedRequest(s.origin, s.token, pathname);
 
-async function dispatch(s, command) {
-  const issued = await authenticatedRequest(s.origin, s.token, '/api/auth/websocket-ticket', 'POST');
+export async function dispatch(s, command, {expectedEnvironment,readRuntime=runtime,request=authenticatedRequest,invoke=rpcRequest}={}) {
+  const issued = await request(s.origin, s.token, '/api/auth/websocket-ticket', 'POST');
   if (typeof issued?.ticket !== 'string' || !issued.ticket) throw new T3CliError('T3_TICKET', 'T3 did not issue a WebSocket ticket');
   const url = new URL('/ws', s.origin);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.searchParams.set('wsTicket', issued.ticket);
   url.searchParams.set('orchestrationProtocol', '2');
-  return rpcRequest(url, 'orchestration.dispatchCommand', { commandId: `dalan:${randomUUID()}`, ...command });
+  if(expectedEnvironment!==undefined) {
+    const fresh=await readRuntime(s.baseDir);
+    assertT3Environment(fresh?.environmentId,expectedEnvironment);
+    if(fresh.origin!==s.origin||fresh.serverVersion!==s.serverVersion||fresh.baseDir!==s.baseDir)
+      throw new T3CliError('T3_AUDIENCE_CHANGED','T3 effect refused: the approved session target is not current');
+  }
+  // No await between the final local environment observation and handing
+  // the command to transport; this is not an atomic remote compare-and-send.
+  return invoke(url, 'orchestration.dispatchCommand', { commandId: `dalan:${randomUUID()}`, ...command });
 }
 
 // The server's bounded thread view: the thread record, its recent runs and recent messages. A missing thread is null.
@@ -277,7 +285,7 @@ export async function run(argv, stdin = readStdin) {
       const receipt = await dispatch(s, {
         type: 'message.dispatch', commandId, threadId: flags.thread, messageId, text, attachments: [], createdBy: 'user', creationSource: 'web',
         dispatchMode: dispatchModeFor(projection, flags['if-busy']), ...(selection ? { modelSelection: selection } : {}),
-      });
+      },{expectedEnvironment:flags['expected-environment']});
       releaseRecord?.();
       return { thread: { id: flags.thread }, message: { messageId }, receipt, runtime: { environmentId: s.environmentId } };
     },flags['expected-environment']);

@@ -31,6 +31,7 @@ import { buildInbox, formatInbox, parseWhen, decideWords, readInboxPages, claimN
 import { decideDrained, drainedExitCodes, terminal } from '../src/drained.mjs';
 import { takeSlot, releaseSlot } from '../src/drained-slot.mjs';
 import { liveWaiter } from '../src/drained-owner.mjs';
+import { parseToolGrantFlags } from '../src/tool-grant-cli.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
 import { recentJobCliOptions, recentReceiptProofs, recentJobTargetText } from '../src/recent-requester-jobs.mjs';
 import { localAttachmentCommand } from '../src/local-attachment-cli.mjs';
@@ -1379,20 +1380,13 @@ async function main() {
     }
     case 'tool': {
       const rest=args.filter(a=>a!=='--json'),[action,name,workerArg,...extra]=rest;
-      const usage='usage: dalan tool add --file PATH | remove NAME | list | grant NAME WORKER [--for DURATION] [--scope-file PATH] | revoke NAME WORKER | save --file PATH | saved | unsave NAME [--json]';
+      const usage='usage: dalan tool add --file PATH | remove NAME | list | grant NAME WORKER [--for DURATION] [--scope-file PATH] | revoke NAME WORKER | save --file PATH | saved | unsave NAME [--json]\nT3 send approval: dalan tool grant t3_thread_send WORKER --for DURATION --scope-file PATH (both flags required).';
       const headers={'x-operator-key':operator()};
       if(action==='list'&&rest.length===1) result=await request('/tools','GET',null,headers);
       else if(action==='add'&&name==='--file'&&workerArg&&!extra.length) result=await request('/tools/add','POST',{spec:JSON.parse(fs.readFileSync(workerArg,'utf8'))},headers);
       else if(action==='remove'&&name&&workerArg===undefined) result=await request('/tools/remove','POST',{name},headers);
       else if(action==='grant'&&name&&workerArg) {
-        const grant={name,worker:workerArg};
-        for(let i=0;i<extra.length;i+=2) {
-          const [flag,value]=extra.slice(i,i+2);
-          if(!value||value.startsWith('--')) throw new Error(usage);
-          if(flag==='--for'&&grant.for===undefined) grant.for=value;
-          else if(flag==='--scope-file'&&grant.scope===undefined) grant.scope=JSON.parse(fs.readFileSync(value,'utf8'));
-          else throw new Error(usage);
-        }
+        const grant=parseToolGrantFlags(name,workerArg,extra,usage);
         result=await request('/tools/grant','POST',grant,headers);
       }
       else if(action==='revoke'&&name&&workerArg&&!extra.length) result=await request('/tools/revoke','POST',{name,worker:workerArg},headers);

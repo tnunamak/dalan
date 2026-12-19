@@ -96,3 +96,114 @@ test('the shipped adapter carries the exact audience to the environment gate bef
   await invoke(environment);
   assert.equal(sent,1);
 });
+
+test('a proved pre-send refusal permits only fresh exact approval and clears its sole exposure',async t=>{
+  const {store,dispatch,approve}=fixture(t);
+  const read=()=>store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(request);
+  const refused={code:'t3_send_not_attempted'};
+  approve();
+  await assert.rejects(()=>dispatch(args,()=>{throw Object.assign(new Error('fixture: no send'),{t3ErrorCode:'THREAD_SETTLED'});}),refused);
+  assert.equal(store.exposureMark(read()),null);
+  let calls=0;
+  const sentinel=()=>++calls;
+  await assert.rejects(()=>dispatch(args,sentinel),refused);
+  approve({...scope,arguments:{...args,message:'changed fixture'}});
+  await assert.rejects(()=>dispatch({...args,message:'changed fixture'},sentinel),refused);
+  approve();
+  assert.equal(await dispatch(args,sentinel),1);
+  await assert.rejects(()=>dispatch(args,sentinel),{code:'already_dispatched'});
+});
+
+test('a pre-send code with uncertain adapter cleanup never retries after renewal',async t=>{
+  const {dispatch,approve}=fixture(t);
+  approve();
+  await assert.rejects(()=>dispatch(args,()=>{throw Object.assign(new Error('fixture: uncertain'),{t3ErrorCode:'T3_PRE_DISPATCH',cleanupUnconfirmed:true});}),{code:'outcome_uncertain'});
+  approve();
+  await assert.rejects(()=>dispatch(args,()=>assert.fail('must not redispatch')),{code:'outcome_uncertain'});
+});
+
+test('standing send preserves a different disclosed tool kind as mixed',async t=>{
+  const {store,dispatch,approve}=fixture(t);
+  const read=()=>store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(request);
+  store.db.prepare('UPDATE claims SET effect_exposed_at=?,effect_exposed_basis=? WHERE request_id=?')
+    .run(store.stamp(),JSON.stringify({edge:'prior',tools:[tool],kinds:{[tool]:'command'}}),request);
+  approve();
+  await dispatch();
+  assert.equal(store.exposureMark(read()).basis.kinds[tool],'mixed');
+});
+
+test('registry migration removes old built-in write rows on the same Store, even for initialized workers',t=>{
+  const {store,approve}=fixture(t);
+  for(const name of [tool,'t3_thread_create','t3_thread_set'])
+    store.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at) VALUES (?,?,?)').run(name,'dot',store.stamp());
+  approve();
+  // A private grant remains; use another first-class worker key to represent a row not rewritten by approval.
+  store.db.prepare('INSERT INTO tool_grants(tool,worker,granted_at) VALUES (?,?,?)').run(tool,'muse',store.stamp());
+  createToolRegistry({store}).initializeT3Grants([tool,'t3_thread_set','t3_thread_read'],['dot']);
+  createToolRegistry({store});
+  const rows=store.db.prepare('SELECT tool,worker FROM tool_grants ORDER BY worker,tool').all().map(r=>[r.tool,r.worker]);
+  assert.deepEqual(rows,[[tool,'@dot'],['t3_thread_read','dot']]);
+  assert.equal(store.db.prepare("SELECT count(*) AS n FROM tool_registry_log WHERE outcome='legacy_t3_write_removed'").get().n,3);
+});
+
+test('standing approval reports replacement',t=>{
+  const {approve}=fixture(t);
+  approve();
+  assert.equal(approve({...scope,arguments:{...args,message:'other fixture'}}).replaced_active_approval,true);
+});
+
+test('standing approval cannot move to revised material',async t=>{
+  const {store,dispatch,approve}=fixture(t);
+  approve();
+  store.db.prepare("UPDATE assignments SET revision='new fixture material' WHERE request_id=?").run(request);
+  await assert.rejects(()=>dispatch(),denied);
+});
+
+test('standing approval cannot move to a later epoch',async t=>{
+  const {store,dispatch,approve}=fixture(t);
+  approve();
+  store.db.prepare("UPDATE claims SET claim_id='fixture-next-claim',epoch=epoch+1 WHERE request_id=?").run(request);
+  await assert.rejects(()=>dispatch(),denied);
+});
+
+test('the final send gate checks fresh environment after the ticket and before the inert transport',async()=>{
+  const {dispatch}=await import('../src/t3-cli.mjs');
+  const session={baseDir:'/unused-fixture',origin:'http://127.0.0.1:1',serverVersion:'fixture',environmentId:environment,token:'fixture-sentinel'};
+  const command={type:'message.dispatch',threadId:thread};
+  const calls=[];
+  const input=observed=>({expectedEnvironment:environment,
+    request:async()=>{calls.push('ticket');return {ticket:'fixture-ticket'};},
+    readRuntime:async()=>{calls.push('observe');return {...session,environmentId:observed};},
+    invoke:()=>{calls.push('sentinel');return 'fixture-only';}});
+  await assert.rejects(()=>dispatch(session,command,input('changed')),{code:'T3_AUDIENCE_CHANGED'});
+  assert.deepEqual(calls,['ticket','observe']);
+  assert.equal(await dispatch(session,command,input(environment)),'fixture-only');
+  assert.deepEqual(calls,['ticket','observe','ticket','observe','sentinel']);
+});
+
+test('a proved pre-send failure cannot subtract a concurrent standing exposure',async t=>{
+  const {store,dispatch,approve}=fixture(t);
+  const deferred=Promise.withResolvers();
+  approve();
+  const prior=assert.rejects(()=>dispatch(args,()=>deferred.promise),{code:'t3_send_not_attempted'});
+  const next={...args,idempotency_key:'fixture-other-operation'};
+  approve({...scope,arguments:next});
+  await dispatch(next,()=>({fixture:'no external effect'}));
+  deferred.reject(Object.assign(new Error('fixture: no send'),{code:'T3_PRE_DISPATCH'}));
+  await prior;
+  const claim=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(request);
+  assert.match(store.fenceRefusal(claim),/^exposed_unproven:/);
+});
+
+test('tool grant CLI dry parser requires both send flags and reads the selected scope only',async()=>{
+  const {parseToolGrantFlags}=await import('../src/tool-grant-cli.mjs');
+  const files=[];
+  const read=file=>{files.push(file);return JSON.stringify(scope);};
+  const usage='both flags required';
+  assert.throws(()=>parseToolGrantFlags(tool,'dot',['--for','10m'],usage,read),/both flags required/);
+  assert.throws(()=>parseToolGrantFlags(tool,'dot',['--scope-file','fixture.json'],usage,read),/both flags required/);
+  files.length=0;
+  assert.deepEqual(parseToolGrantFlags(tool,'dot',['--scope-file','fixture.json','--for','10m'],usage,read),{name:tool,worker:'dot',scope,for:'10m'});
+  assert.deepEqual(files,['fixture.json']);
+  assert.deepEqual(parseToolGrantFlags('t3_thread_read','dot',[],usage,read),{name:'t3_thread_read',worker:'dot'});
+});
