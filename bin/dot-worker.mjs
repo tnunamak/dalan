@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from '../src/restore-start-fence.mjs';
+import {assertBridgeDatabaseOpen,openBridgeDatabase,provisionEmptyBridgeDatabase} from '../src/restore-start-fence.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
@@ -159,15 +159,12 @@ async function workerAddRemove({action,name,file,root,request,operator}) {
   const dbFile=path.join(root,'bridge.db');
   let revoked=false,fenced=[],held=[],fenceStatus='unconfirmed';
   if(action==='add') {
-    const haveDb=assertBridgeDatabaseOpen(dbFile);
-    if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
-    if(haveDb) {
-      const db=new DatabaseSync(dbFile);
-      try {
-        db.exec('PRAGMA busy_timeout=5000');
-        if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
-      } finally { db.close(); }
-    }
+    const db=openBridgeDatabase(dbFile);
+    try {
+      if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
+      db.exec('PRAGMA busy_timeout=5000');
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
+    } finally { db.close(); }
   } else {
     // Removing a worker never waits for its claimed jobs: revoking authority does not depend on settling the work (v3 W6.1).
     removeWorker(file,name);
@@ -927,8 +924,8 @@ async function main() {
       if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json]');
       // Enroll first: a database failure must not leave newly granted repository authority without a relationship.
       const workerDb=path.join(root,'bridge.db');
-      if(action==='allow'&&assertBridgeDatabaseOpen(workerDb)) {
-        const db=new DatabaseSync(workerDb);
+      if(action==='allow') {
+        const db=openBridgeDatabase(workerDb);
         try {
           db.exec('PRAGMA busy_timeout=5000');
           if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);

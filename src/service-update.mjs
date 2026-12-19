@@ -1,4 +1,4 @@
-import {activateRestoredTree,assertRestoreTreeClear,present} from './restore-start-fence.mjs';
+import {activateRestoredTree,assertRestoreTreeClear,present,withRestoreTreeNamespace} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import { retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
 import path from 'node:path';
@@ -148,6 +148,10 @@ function copyTree(src, dst) {
   } else { fs.copyFileSync(src, dst); fs.chmodSync(dst, st.mode & 0o777); }
 }
 export function replaceTree(src, dst, { copy = copyTree } = {}) {
+  assertRestoreTreeClear(dst);
+  return withRestoreTreeNamespace(dst,()=>replaceTreeUnderNamespace(src,dst,copy));
+}
+function replaceTreeUnderNamespace(src,dst,copy) {
   assertRestoreTreeClear(dst);
   if (!present(src)) {
     fs.rmSync(dst, { recursive: true, force: true });

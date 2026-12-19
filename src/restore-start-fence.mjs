@@ -1,5 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+import {pathToFileURL} from 'node:url';
+import {acquirePrivateLock} from './service-update-lock.mjs';
 
 const tails=['','-wal','-shm','-journal'];
 const completionPath=aside=>path.join(path.dirname(aside),'.restore-complete-'+path.basename(aside));
@@ -31,7 +34,7 @@ function managedTreeHasResidue(dir,io) {
   return false;
 }
 
-// Read-only preflight. It does not serialize with restore, or fence an already-open writer.
+// Read-only observation: callers opening or replacing the Store recheck under the namespace lock.
 export function assertRestoreTreeClear(destination,io=fs) {
   try {
     if(entries(path.dirname(destination),io).some(name=>isTreeResidue(name,path.basename(destination))))throw restoreRecoveryRequired();
@@ -61,14 +64,57 @@ export function assertBridgeDatabaseOpen(file,{allowPristine=false,io=fs}={}) {
   } catch(error) { if(error.code==='restore_recovery_required')throw error; throw restoreRecoveryRequired(error); }
 }
 
+// Use a stable lock outside a managed .local/.config tree, so a rename
+// cannot make the next cooperating process lock a different inode.
+function databaseNamespace(file) {
+  let dir;
+  try { dir=fs.realpathSync(path.dirname(path.resolve(file))); }
+  catch(error) { throw restoreRecoveryRequired(error); }
+  for(let ancestor=dir;ancestor!==path.dirname(ancestor);ancestor=path.dirname(ancestor))
+    if(path.basename(ancestor)==='.local')return path.dirname(ancestor);
+  return dir;
+}
+function withNamespace(root,operation,acquire=acquirePrivateLock) {
+  let release;
+  try { release=acquire(path.join(root,'.bridge-restore-open.sqlite'),'Store open or restore already in progress'); }
+  catch(error) { throw restoreRecoveryRequired(error); }
+  try { return operation(); } finally { release(); }
+}
+export function withBridgeDatabaseNamespace(file,operation,{acquire}={}) {
+  return withNamespace(databaseNamespace(file),operation,acquire);
+}
+export function withRestoreTreeNamespace(destination,operation,{acquire}={}) {
+  return withNamespace(fs.realpathSync(path.dirname(destination)),operation,acquire);
+}
+
+// SQLite URI mode=rw permits writes but never creates a missing database.
+// Do not let the input path supply SQLite query options.
+export function openExistingBridgeDatabase(file,construct=url=>new DatabaseSync(url)) {
+  const url=pathToFileURL(path.resolve(file));
+  url.searchParams.set('mode','rw');
+  try { return construct(url); }
+  catch(error) { if(error.errcode===14)throw restoreRecoveryRequired(error); throw error; }
+}
+
+export function openBridgeDatabase(file,{allowPristine=false,beforeOpen=()=>{},acquire,construct}={}) {
+  assertBridgeDatabaseOpen(file,{allowPristine}); // refuse known residue before touching even the lock
+  return withBridgeDatabaseNamespace(file,()=>{
+    const exists=assertBridgeDatabaseOpen(file,{allowPristine});
+    beforeOpen();
+    if(!exists)publishCompletion(file,fs); // explicit standalone Store provisioning, not a SQLite open fallback
+    return openExistingBridgeDatabase(file,construct);
+  },{acquire});
+}
+
 // Only explicit initialization paths call this. It never overwrites an
 // existing file, and even explicit initialization cannot ignore restore state.
 export function provisionEmptyBridgeDatabase(file) {
   if(assertBridgeDatabaseOpen(file,{allowPristine:true}))return;
   const dir=path.dirname(file);
   fs.mkdirSync(dir,{recursive:true,mode:0o700});
-  if(assertBridgeDatabaseOpen(file,{allowPristine:true}))return;
-  publishCompletion(file,fs);
+  withBridgeDatabaseNamespace(file,()=>{
+    if(!assertBridgeDatabaseOpen(file,{allowPristine:true}))publishCompletion(file,fs);
+  });
 }
 
 function syncPath(file,io,{directory=false}={}) {

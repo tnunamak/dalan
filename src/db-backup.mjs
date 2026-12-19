@@ -2,7 +2,7 @@
 // A copy is made with VACUUM INTO, so it is complete and consistent while the bridge runs, and a witness checkpoint of its state is recorded outside
 // the home (restore-witness.mjs). A restore stages the copy, checks it, and only then moves the current database aside under a kept name and swaps
 // the copy in, while a fence keeps every other writer out of the Store; nothing here deletes a database.
-import {activateStagedDatabase,assertBridgeDatabaseOpen,present,restoreRecoveryRequired} from './restore-start-fence.mjs';
+import {activateStagedDatabase,assertBridgeDatabaseOpen,openBridgeDatabase,openExistingBridgeDatabase,present,restoreRecoveryRequired,withBridgeDatabaseNamespace} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -49,8 +49,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
   if (!out) for (let n = 1; fs.existsSync(dest); n++) dest = path.join(dir, `${base}.${prefix}-${stamp}-${n}.bak`);
   if (fs.existsSync(dest)) throw fail('backup_exists', `${dest} already exists; choose another --out so an earlier backup is not overwritten`);
   if (!fs.statSync(path.dirname(dest), { throwIfNoEntry: false })?.isDirectory()) throw fail('backup_failed', `the folder ${path.dirname(dest)} does not exist; create it first`);
-  assertBridgeDatabaseOpen(dbFile);
-  const source = new DatabaseSync(dbFile);
+  const source = openBridgeDatabase(dbFile);
   try { source.exec('PRAGMA busy_timeout=30000'); }
   catch (error) { source.close(); throw error; }
   // A read-only archive is not a database to back up: its copy would carry no history a restore could trust, and a checkpoint of it would mislead.
@@ -171,7 +170,7 @@ function takeFence(dbFile, waitMs) {
   let live = null;
   try {
     if(!present(dbFile)?.isFile())throw restoreRecoveryRequired();
-    live=new DatabaseSync(dbFile);
+    live=withBridgeDatabaseNamespace(dbFile,()=>openExistingBridgeDatabase(dbFile));
     live.exec(`PRAGMA busy_timeout=${waitMs}`);
     live.exec('BEGIN IMMEDIATE');
   } catch(error) {
@@ -304,7 +303,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
       for(let n=1;['','-wal','-shm','-journal'].some(tail=>present(aside+tail))||present(path.join(dir,'.restore-complete-'+path.basename(aside)));n++)
         aside=path.join(dir,`${base}.replaced-${stamp}-${n}`);
       keepStage=true;
-      activateStagedDatabase({db:dbFile,aside,staged:stage.staged});
+      withBridgeDatabaseNamespace(dbFile,()=>activateStagedDatabase({db:dbFile,aside,staged:stage.staged}));
       keepStage=false;
       plan.applied=true;
       plan.moved_aside=aside;

@@ -27,7 +27,7 @@ test('Store preserves a staged restore and blocks even with canonical present',t
   assert.equal(fs.readFileSync(path.join(stage,fileName),'utf8'),'inert staged Store');
 });
 
-import {activateRestoredTree,activateStagedDatabase,assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
+import {activateRestoredTree,activateStagedDatabase,assertBridgeDatabaseOpen,openBridgeDatabase,provisionEmptyBridgeDatabase,withBridgeDatabaseNamespace,withRestoreTreeNamespace} from './restore-start-fence.mjs';
 const err=code=>Object.assign(new Error(code),{code});
 function syntheticFs(names, {fault=-1,landed=false,syncFault=null}={}) {
   const nodes=new Map(names), renames=[], syncs=[];
@@ -118,4 +118,73 @@ test('only explicit first provisioning opens an empty canonical slot',t=>{
   const homeDb=path.join(os.homedir(),'.local','share','dalan','bridge.db');
   assert.throws(()=>new Store(homeDb,{allowDefaultHomeMigration:true}),{code:'restore_recovery_required'});
   assert(!fs.existsSync(homeDb));
+});
+
+test('existing Store open uses the restore namespace and rechecks before constructing',t=>{
+  const root=makeRoot(t), file=path.join(root,'bridge.db');
+  fs.writeFileSync(file,'synthetic prior data');
+  const names=[];
+  assert.throws(()=>openBridgeDatabase(file,{
+    acquire:lock=>{
+      names.push(lock);
+      fs.renameSync(file,file+'.replaced-20261219T150000Z');
+      return ()=>names.push('released');
+    },
+    construct:()=>names.push('unexpected constructor'),
+  }),{code:'restore_recovery_required'});
+  assert.deepEqual(names,[path.join(root,'.bridge-restore-open.sqlite'),'released']);
+  assert(!fs.existsSync(file));
+});
+
+test('existing open uses rw URI without creation if the last file name vanishes',async t=>{
+  const root=makeRoot(t), file=path.join(root,'placeholder # ?.db');
+  fs.writeFileSync(file,'synthetic prior data');
+  const {DatabaseSync}=await import('node:sqlite');
+  assert.throws(()=>openBridgeDatabase(file,{
+    acquire:()=>()=>{},
+    construct:url=>{
+      assert.equal(url.searchParams?.get('mode'),'rw');
+      fs.unlinkSync(file);
+      return new DatabaseSync(url);
+    },
+  }),{code:'restore_recovery_required'});
+  assert(!fs.existsSync(file));
+});
+
+test('managed tree and database use one stable outside namespace lock',t=>{
+  const root=makeRoot(t);
+  const dir=path.join(root,'.local','share','dot-bridge'), file=path.join(dir,'bridge.db');
+  fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(file,'synthetic prior data');
+  const names=[], acquire=file=>{names.push(file);return ()=>names.push('released');};
+  assert.equal(openBridgeDatabase(file,{acquire,construct:()=>42}),42);
+  withRestoreTreeNamespace(path.join(root,'.local'),()=>names.push('tree'),{acquire});
+  withRestoreTreeNamespace(path.join(root,'.config'),()=>names.push('tree'),{acquire});
+  const expected=path.join(root,'.bridge-restore-open.sqlite');
+  assert.deepEqual(names,[expected,'released',expected,'tree','released',expected,'tree','released']);
+});
+
+test('database activation shares the boundary and a held namespace refuses before constructor',t=>{
+  const root=makeRoot(t),file=path.join(root,'bridge.db');
+  fs.writeFileSync(file,'inert prior data');
+  let held=false, opened=false;
+  const acquire=()=>{
+    if(held)throw new Error('namespace held in fixture');
+    held=true;return ()=>{held=false;};
+  };
+  withBridgeDatabaseNamespace(file,()=>{
+    assert.throws(()=>openBridgeDatabase(file,{acquire,construct:()=>{opened=true;}}),{code:'restore_recovery_required'});
+    assert.equal(opened,false);
+  },{acquire});
+  assert.equal(openBridgeDatabase(file,{acquire,construct:()=>42}),42);
+});
+
+test('first provision is separate from the existing Store open',t=>{
+  const root=makeRoot(t),file=path.join(root,'bridge.db');
+  const acquire=()=>()=>{};
+  const construct=url=>{assert.equal(url.searchParams.get('mode'),'rw');return fs.statSync(file).size;};
+  assert.throws(()=>openBridgeDatabase(file,{acquire,construct}),{code:'restore_recovery_required'});
+  assert.equal(fs.existsSync(file),false);
+  assert.equal(openBridgeDatabase(file,{allowPristine:true,acquire,construct}),0);
+  assert.equal(openBridgeDatabase(file,{acquire,construct}),0);
 });
