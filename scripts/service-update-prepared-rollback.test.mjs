@@ -11,13 +11,13 @@ test('forward retention retry keeps the exact journal inode linked to its fallba
   const oldReceipt={repo:'/fixture/previous',version:'1.0.0'};
   const newReceipt={repo:candidate,version:'1.0.1',release_integrity:'fixture-integrity'};
   const row=value=>({type:'file',...configWriterPostimage(JSON.stringify(value))});
-  for(const mode of ['first adoption','exact resume','unconfirmed resume']) {
-    const first=mode==='first adoption', exact=mode==='exact resume';
+  for(const mode of ['first adoption','exact resume','contradictory updater resume','owner-edited resume']) {
+    const first=mode==='first adoption', exact=mode==='exact resume', contradiction=mode==='contradictory updater resume';
     const tx={candidate,snapshot,candidate_integrity:'fixture-integrity',config_postimages:{}};
     const current=first?oldReceipt:exact?newReceipt:{...newReceipt,repo:'/fixture/other'};
-    if(!first)tx.config_postimages[rel]=row(exact?newReceipt:current);
+    if(!first)tx.config_postimages[rel]=row(contradiction?current:newReceipt);
     const writes=[];
-    const notice=adoptCandidate(home,tx,{
+    const attempt=()=>adoptCandidate(home,tx,{
       io:{readFileSync:()=>JSON.stringify({version:'1.0.1'}), lstatSync:()=>({nlink:first?1:2})},
       leaf:(root,file)=>file!==rel?undefined:root===path.join(snapshot,'.config')?(first?row(oldReceipt):undefined):row(current),
       receiptFor:()=>({file:path.join(home,'.config',rel),value:{...current}}),
@@ -26,9 +26,13 @@ test('forward retention retry keeps the exact journal inode linked to its fallba
       writeAtomic:()=>writes.push('receipt'),
       exists:()=>first,
     });
+    if(contradiction)assert.throws(attempt,error=>error.code==='restore_recovery_required'&&/disagree/.test(error.message),mode);
+    else {
+      const notice=attempt();
+      if(first||exact)assert.equal(notice,'',mode);
+      else assert.match(notice,/did not confirm updating service-install.json/,mode);
+    }
     assert.deepEqual(writes,first?['manifest','journal','receipt']:[],mode);
-    if(first||exact)assert.equal(notice,'',mode);
-    else assert.match(notice,/did not confirm updating service-install.json/,mode);
   }
 });
 

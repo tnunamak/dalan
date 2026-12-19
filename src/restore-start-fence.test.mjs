@@ -6,7 +6,7 @@ import {test} from 'node:test';
 import {Store} from './store.mjs';
 const fileName='bridge.db';
 const makeRoot=t=>{
-  const root=fs.mkdtempSync(path.join(os.tmpdir(),'restore-fence-'));
+  const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'restore-fence-')));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
   return root;
 };
@@ -27,7 +27,7 @@ test('Store preserves a staged restore and blocks even with canonical present',t
   assert.equal(fs.readFileSync(path.join(stage,fileName),'utf8'),'inert staged Store');
 });
 
-import {activateRestoredTree,activateStagedDatabase,assertBridgeDatabaseOpen,openBridgeDatabase,provisionEmptyBridgeDatabase,withBridgeDatabaseNamespace,withRestoreTreeNamespace} from './restore-start-fence.mjs';
+import {activateRestoredTree,activateStagedDatabase,assertBridgeDatabaseOpen,openBridgeDatabase,provisionEmptyBridgeDatabase,restoreRecoveryRequired,withBridgeDatabaseNamespace,withRestoreTreeNamespace} from './restore-start-fence.mjs';
 const err=code=>Object.assign(new Error(code),{code});
 function syntheticFs(names, {fault=-1,landed=false,syncFault=null}={}) {
   const nodes=new Map(names), renames=[], syncs=[];
@@ -530,4 +530,66 @@ test('forward custody fences the candidate and treats missing forward release as
   assert.throws(()=>check({home:'/fixture',version:'old'}),/update_fence_mismatch/);
   journal={phase:'forward_retaining'};
   assert.throws(()=>check({home:'/fixture',version:'old'}),/update_fence_unreadable/);
+});
+
+test('a linked, updater-owned contradictory receipt keeps the active locator',()=>{
+  const home='/fixture',receipt='dot-bridge/service-install.json',candidate='/fixture-release';
+  const expected={type:'file',bytes:1,mode:0o600,sha256:'fixture-a'};
+  const tx={candidate,phase:'forward_retaining',snapshot:home+'/update-backup/snapshot',fence_release:'next',
+    config_postimages:{[receipt]:expected}};
+  let current=expected,archives=0;
+  const finish=updateSourceSeam('./service-update.mjs','export function adoptCandidate','\n// Put the old',
+    'finishForwardRetention',{
+      path,fs:{realpathSync:()=>candidate,readFileSync:()=>'{"version":"next"}',lstatSync:()=>({nlink:2})},
+      verifiedConfigLeaf:(root,rel)=>root===home+'/.config'&&rel===receipt?current:null,
+      readReceipt:()=>({file:home+'/.config/'+receipt,value:{repo:'/different-release',version:'previous'}}),
+      matchesConfigPostimage:(a,b)=>!!a&&!!b&&a.bytes===b.bytes&&a.mode===b.mode&&a.sha256===b.sha256,
+      canonical:JSON.stringify,recordManifest:()=>assert.fail('no manifest writes'),recordConfigPostimage:()=>assert.fail('no journal writes'),
+      atomic:()=>assert.fail('no receipt writes'),present:()=>false,restoreRecoveryRequired,
+      archiveQualifiedUpdateFallback:()=>{archives++;return '/fixture/kept';}
+    });
+  const refusal={message:'Rollback refused.'};
+  assert.throws(()=>finish(home,tx,refusal),error=>error.code==='restore_recovery_required'&&/disagree/.test(error.message));
+  assert.equal(archives,0);
+  assert.equal(refusal.message,'Rollback refused.');
+  current={...expected,sha256:'fixture-owner-edit'};
+  const forward=finish(home,tx,{message:'Rollback refused.'});
+  assert.match(forward.message,/did not confirm updating service-install\.json/);
+  assert.match(forward.message,/pending update was closed/);
+  assert.equal(archives,1);
+});
+
+test('rollback cleanup retires only the exact confirmed journal and syncs its directory',async()=>{
+  const {retainUpdateFallback}=await import('./restore-start-fence.mjs');
+  for(const fault of [false,true]) {
+    const f=updateIo({explicitKept:true}), fallback=f.K+'/changed-config.replaced';
+    f.nodes.set(fallback,{kind:'dir',ino:123});
+    const tx={phase:'switched',rollback_retention:{aside:'.config.previous-inert',identity:['1','123'],selective:null}};
+    const notices=[];
+    const io={...f.io,constants:fs.constants,fsyncSync(name){
+      f.io.fsyncSync(name);
+      if(fault&&name===f.H&&!f.nodes.has(f.journal))throw err('EIO');
+    }};
+    const restoreRecoveryRequiredFixture=cause=>Object.assign(new Error('held',{cause}),{code:'restore_recovery_required'});
+    const deps={
+      fs:io,path,canonical:JSON.stringify,rollbackConfigIdentity:name=>{const s=io.lstatSync(name);return [String(s.dev),String(s.ino)];},
+      present:name=>f.nodes.has(name),rollbackRetentionHold:cause=>restoreRecoveryRequiredFixture(cause),
+      archiveQualifiedUpdateFallback:(_home,_tx,retainExtra,{retireJournal}={})=>retainUpdateFallback(f.H,
+        {io,retainExtra,retireJournal,name:()=>path.basename(f.K),verify:root=>assert.ok(f.nodes.has(root+'/snapshot/data'))})
+    };
+    const finish=updateSourceSeam('./service-update.mjs','function finishRollbackConfigRetention','\nexport function adoptCandidate',
+      'finishRollbackConfigRetention',deps);
+    const recover=updateSourceSeam('./service-update.mjs','function restoreFromJournal','\n// Run at service start','restoreFromJournal',{
+      finishRollbackConfigRetention:finish,discardJournal:()=>io.unlinkSync(f.journal),console:{error:message=>notices.push(message)}
+    });
+    if(fault)assert.throws(()=>recover(f.H,tx),error=>error.code==='restore_recovery_required'&&error.cause?.code===cleanupUnconfirmed);
+    else assert.equal(recover(f.H,tx),null);
+    const unlink=f.steps.indexOf('unlink:'+f.journal);
+    assert.ok(unlink>=0);
+    assert.equal(f.steps[unlink+1],'sync:'+f.H);
+    assert(f.nodes.has(f.J));
+    assert(f.nodes.has(fallback));
+    assert.equal(notices.length,fault?0:1);
+    if(!fault)assert.match(notices[0],/were kept/);
+  }
 });

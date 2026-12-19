@@ -576,7 +576,7 @@ function copyChangedConfigFile(source,dst,mode) {
 
 function rollbackRetentionHold(cause) {
   const error=restoreRecoveryRequired(cause);
-  error.message='restore_recovery_required: Rollback configuration retention is not confirmed. Leave the active update journal and all displaced and fallback copies unchanged; retry service recovery after correcting the storage problem.';
+  error.message='restore_recovery_required: Rollback configuration retention is not confirmed. Leave any remaining update journal and all displaced and fallback copies unchanged; retry service recovery after correcting the storage problem.';
   return error;
 }
 function rollbackConfigIdentity(file) {
@@ -614,7 +614,8 @@ function finishRollbackConfigRetention(home,tx,initial=null) {
   let noticePath;
   const outputDigest=output=>rollbackConfigDigest(configInventory(output).filter(row=>row.type!=='directory'));
   try {
-    const kept=archiveQualifiedUpdateFallback(home,tx,({kept,syncTree,syncDirectory})=>{
+    const retain=({kept,syncTree,syncDirectory},retiring=false)=>{
+      if(retiring&&present(aside))throw rollbackRetentionHold();
       const output=path.join(kept,'changed-config'), fallback=path.join(kept,'changed-config.replaced');
       const exact=file=>canonical(rollbackConfigIdentity(file))===canonical(identity);
       if(present(fallback)) {
@@ -643,7 +644,8 @@ function finishRollbackConfigRetention(home,tx,initial=null) {
       fs.renameSync(aside,fallback);
       syncTree(fallback);syncDirectory(kept);syncDirectory(home);
       noticePath=fallback;
-    },{retireJournal:false});
+    };
+    const kept=archiveQualifiedUpdateFallback(home,tx,retain,{retireJournal:false});
     if(present(aside)) {
       if(!initial||canonical(rollbackConfigIdentity(aside))!==canonical(identity)||
           canonical(initial.displaced)!==canonical(configInventory(aside,excluded)))throw rollbackRetentionHold();
@@ -659,7 +661,20 @@ function finishRollbackConfigRetention(home,tx,initial=null) {
     // A crash before retirement can re-prove the same archived material.
     const dir=fs.openSync(home,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
     try {fs.fsyncSync(dir);}finally{fs.closeSync(dir);}
-    return `Configuration files changed during the update were kept in ${noticePath}; compare them with the restored files.`;
+    const verifiedNoticePath=noticePath;
+    return {
+      notice: `Configuration files changed during the update were kept in ${verifiedNoticePath}; compare them with the restored files.`,
+      retire() {
+        // Re-prove the existing archive and exact journal link before
+        // unlinking; the helper only reports success after syncing home.
+        try { archiveQualifiedUpdateFallback(home,tx,context=>{
+          if(context.kept!==kept)throw rollbackRetentionHold();
+          retain(context,true);
+          if(noticePath!==verifiedNoticePath)throw rollbackRetentionHold();
+        }); }
+        catch(error) {throw rollbackRetentionHold(error);}
+      },
+    };
   } catch(error) {throw rollbackRetentionHold(error);}
 }
 
@@ -673,20 +688,25 @@ export function adoptCandidate(home, tx, {
   const root=path.join(home,'.config');
   const saved=path.join(tx.snapshot,'.config');
   const unchanged=[];
+  let contradictoryLinkedReceipt=false;
   try {
     const before=leaf(saved,receipt), current=leaf(root,receipt);
-    if(!matchesConfigPostimage(current,tx.config_postimages?.[receipt])&&!matchesConfigPostimage(current,before))
+    const updaterOwned=matchesConfigPostimage(current,tx.config_postimages?.[receipt]);
+    if(!updaterOwned&&!matchesConfigPostimage(current,before))
       throw new Error('receipt not an observed updater or pre-update revision');
     const {file,value}=receiptFor(home);
     const version=JSON.parse(io.readFileSync(path.join(tx.candidate,'package.json'),'utf8')).version;
-    const alreadyAdopted=matchesConfigPostimage(current,tx.config_postimages?.[receipt])&&
+    const alreadyAdopted=updaterOwned&&
       value.repo===tx.candidate&&value.version===version&&
       canonical(value.release_integrity)===canonical(tx.candidate_integrity||undefined);
     if(!alreadyAdopted) {
       // A retained backup is joined to this journal by inode, not by JSON.
       // Once retention has linked the journal, never replace that locator.
       const journal=io.lstatSync(path.join(home,'update-transaction.json'));
-      if(journal.nlink!==1||!exists(path.dirname(tx.snapshot)))throw new Error('receipt adoption is not confirmed before fallback retention');
+      if(journal.nlink!==1||!exists(path.dirname(tx.snapshot))) {
+        contradictoryLinkedReceipt=updaterOwned;
+        throw new Error('receipt adoption is not confirmed before fallback retention');
+      }
       value.repo=tx.candidate;
       value.version=version;
       if(tx.candidate_integrity)value.release_integrity=tx.candidate_integrity;else delete value.release_integrity;
@@ -696,7 +716,14 @@ export function adoptCandidate(home, tx, {
       if(canonical(leaf(root,receipt))!==canonical(current))throw new Error('receipt changed during adoption');
       writeAtomic(file,text);
     }
-  } catch { unchanged.push('service-install.json'); }
+  } catch(error) {
+    if(contradictoryLinkedReceipt) {
+      const hold=restoreRecoveryRequired(error);
+      hold.message='restore_recovery_required: The retained update journal and the recorded updater receipt disagree about the selected release. Leave both unchanged for recovery.';
+      throw hold;
+    }
+    unchanged.push('service-install.json');
+  }
   try {
     const current=leaf(root,catalog);
     if(current) {
@@ -790,9 +817,9 @@ function archiveQualifiedUpdateFallback(home,tx,retainExtra,options={}) {
 
 function restoreFromJournal(home, tx) {
   if(tx.rollback_retention) {
-    const notice=finishRollbackConfigRetention(home,tx);
-    discardJournal(home,tx);
-    console.error(notice);
+    const retention=finishRollbackConfigRetention(home,tx);
+    retention.retire();
+    console.error(retention.notice);
     return null;
   }
   if(tx.phase==='forward_retaining') {
@@ -813,8 +840,8 @@ function restoreFromJournal(home, tx) {
     validateSnapshot(tx);
     const refusal = rollbackRefusal(home, tx);
     if (refusal) return { forward: keepForward(home, tx, refusal, 'The service starts on the release selected now.') };
-    const notice=restoreFiles(home, tx);
-    if(notice)console.error(notice);
+    const retention=restoreFiles(home,tx);
+    if(retention){retention.retire();console.error(retention.notice);return null;}
   }
   discardJournal(home, tx);
 }
@@ -880,12 +907,12 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
   }
   const { tx } = journal, oldReceipt = tx.oldReceipt;
   if(tx.rollback_retention) {
-    const notice=finishRollbackConfigRetention(home,tx);
+    const retention=finishRollbackConfigRetention(home,tx);
     await control(oldReceipt,'daemon-reload');await control(oldReceipt,'restart');
     const live=await probeReady(probe,home,{...oldReceipt,repo:tx.oldRepo},healthTimeoutMs);
     if (tx.oldCatalogs && (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
     outcome.receipt=rollbackReceipt({home,repo:tx.oldRepo,receipt:oldReceipt,live,databaseRestored:true});
-    discardJournal(home,tx);return notice;
+    retention.retire();return retention.notice;
   }
   if(tx.phase==='forward_retaining')return restoreFromJournal(home,tx).forward.message;
   if (tx.phase === 'committed') return restoreFromJournal(home, tx);
@@ -913,8 +940,8 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     }
     // The old release is about to serve again: the fence must name it before it starts.
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, fence_release: tx.oldVersion }));
-    let configNotice;
-    try { configNotice=restoreFiles(home, tx); }
+    let configRetention;
+    try { configRetention=restoreFiles(home, tx); }
     catch (error) {
       outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: null, restoreNote: `restoring the saved copy failed part way (${String(error.message).slice(0, 200)}); the state of the database is unknown` });
       throw error;
@@ -923,7 +950,7 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
     if (tx.oldCatalogs && (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
     outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: true });
-    if(configNotice){discardJournal(home,tx);return configNotice;}
+    if(configRetention){configRetention.retire();return configRetention.notice;}
   }
   discardJournal(home, tx);
 }
@@ -1339,7 +1366,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         uncertain.updateOutcome = 'commit_uncertain';
         throw uncertain;
       }
-      let rollbackError, databaseRestored = false, readback, restoreNote, configNotice;
+      let configRetention, rollbackError, databaseRestored = false, readback, restoreNote, configNotice;
       try {
         if (tx.phase === 'switched') {
           assertRollbackDataCovered(home,tx);
@@ -1360,7 +1387,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         if (tx.phase === 'switched') { tx.fence_release = oldVersion; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); }
         if (tx.phase === 'switched') {
           databaseRestored = null; // a restore that throws part way leaves the database in an unknown state, never "not restored"
-          try { configNotice=restoreFiles(home, tx); }
+          try { configRetention=restoreFiles(home, tx); }
           catch (restoreError) {
             // The live database became unreadable or newer after the refusal checks above: restoreFiles refuses before
             // touching anything, so this is the same forward repair as a refusal there, not a failed rollback. The fence
@@ -1381,7 +1408,8 @@ export async function updateService({ home, check = false, yes = false, retry = 
         const restored = await probeReady(probe, home, { ...receipt, repo: oldRepo }, healthTimeoutMs);
         readback = restored;
         if (restored.version !== oldVersion || !legacy && !catalogsEqual(base, restored, workers)) fail('old service health verification failed');
-        fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); fs.rmSync(txDir, { recursive: true, force: true });
+        if(configRetention){configRetention.retire();configNotice=configRetention.notice;}
+        else discardJournal(home,tx);
       } catch (e) { rollbackError = e; }
       if (rollbackError) {
         if([uncoveredDataCode,'restore_recovery_required',UPDATE_CLEANUP_UNCONFIRMED].includes(rollbackError.code)) {
