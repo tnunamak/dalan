@@ -228,3 +228,62 @@ test('restore-check warns when the archive schema differs from this install', ()
   assert.match(older.stderr, /archive is from an older Dalan.*upgraded.*pre-upgrade copy/);
   fs.rmSync(dir, { recursive: true });
 });
+
+const jwksConfig={OAUTH_ISSUER:'https://issuer.example',OAUTH_AUDIENCE:'https://bridge.example',
+  OAUTH_ALLOWED_SUBJECTS:'synthetic-subject',OAUTH_JWKS_URI:'https://issuer.example/jwks'};
+const signedFixture=async()=>{
+  const {generateKeyPairSync,sign}=await import('node:crypto');
+  const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048});
+  const now=Date.parse('2026-01-01T00:00:00Z');
+  const jwk={...publicKey.export({format:'jwk'}),kid:'test-signing',use:'sig'};
+  const encode=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
+  const make=kid=>{
+    const input=encode({alg:'RS256',kid})+'.'+encode({iss:jwksConfig.OAUTH_ISSUER,aud:jwksConfig.OAUTH_AUDIENCE,
+      exp:Math.floor(now/1000)+3600,sub:'synthetic-subject',scope:'dalan.read'});
+    return 'Bearer '+input+'.'+sign('RSA-SHA256',Buffer.from(input),privateKey).toString('base64url');
+  };
+  return {jwk,make,now};
+};
+test('JWKS decoded byte limit cancels a headerless synthetic response and does not replace good live keys',async()=>{
+  const {createBearerVerifier}=await import('./auth.mjs');
+  const {jwk,make,now}=await signedFixture();
+  let requests=0,pulls=0,cancelled=false;
+  const verify=createBearerVerifier({now:()=>now,fetch:async()=>{
+    if(requests++===0)return new Response(JSON.stringify({keys:[jwk]}));
+    const chunk=new Uint8Array(4096).fill(32);
+    const stream=new ReadableStream({
+      pull(controller){if(++pulls>100)controller.close();else controller.enqueue(chunk);},
+      cancel(){cancelled=true;},
+    });
+    return new Response(stream);
+  }});
+  assert.equal((await verify(make(jwk.kid),jwksConfig)).subject,'synthetic-subject');
+  const trace={};
+  await assert.rejects(verify(make('unseen'),jwksConfig,trace),{code:'jwks_limit_exceeded'});
+  assert.equal(trace.jwks_outcome,'limit_exceeded');
+  assert.equal(cancelled,true);
+  assert.ok(pulls<100,'decoder did not drain the rejected stream');
+  assert.equal((await verify(make(jwk.kid),jwksConfig)).subject,'synthetic-subject');
+  assert.equal(requests,2);
+});
+test('JWKS key-count and shape refusals are typed, retain current keys and do not extend expired keys',async()=>{
+  const {createBearerVerifier}=await import('./auth.mjs');
+  const {jwk,make,now}=await signedFixture();
+  for(const [keys,code] of [
+    [Array.from({length:65},()=>jwk),'jwks_limit_exceeded'],
+    [[jwk,null],'jwks_invalid_response'],
+    [[{...jwk,n:7}],'jwks_invalid_response'],
+  ]){
+    let requests=0,time=now;
+    const verify=createBearerVerifier({now:()=>time,fetch:async()=>{
+      return new Response(JSON.stringify({keys:requests++===0?[jwk]:keys}));
+    }});
+    await verify(make(jwk.kid),jwksConfig);
+    await assert.rejects(verify(make('unseen'),jwksConfig),{code});
+    await verify(make(jwk.kid),jwksConfig);
+    assert.equal(requests,2);
+    time+=300001;
+    await assert.rejects(verify(make(jwk.kid),jwksConfig),{code});
+    assert.equal(requests,3,'expired keys remain unavailable rather than extending a failed refresh');
+  }
+});
