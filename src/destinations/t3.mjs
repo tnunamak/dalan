@@ -95,8 +95,10 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
   const moot=item=>item.kind==='break'&&store.breakNoticeMoot(item);
   function repairAcceptance(item,row,message,key) {
     const effectKey=ackLedger?.exactEffect?.(key);
-    if(!effectKey||!STARTS_TURN.includes(item.kind)||!w2Wake?.settleAcknowledgedThread) return {ok:true};
-    try { return w2Wake.settleAcknowledgedThread({effectKey,requestId:row.request_id,eventId:item.id,threadId:row.thread_id,
+    if(row.request_id!==item.request_id||!STARTS_TURN.includes(item.kind)||!w2Wake?.settleAcknowledgedThread) return {ok:true};
+    const legacy=!effectKey&&ackLedger?.hasExactLegacyAck?.(key);
+    if(!effectKey&&!legacy) return {ok:true};
+    try { return w2Wake.settleAcknowledgedThread({effectKey,legacy,requestId:row.request_id,eventId:item.id,threadId:row.thread_id,
       revision:Number.isSafeInteger(row.revision)&&row.revision>=0?row.revision:0,bodyDigest:createHash('sha256').update(message).digest('hex')}); }
     catch { return {ok:false}; }
   }

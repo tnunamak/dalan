@@ -213,6 +213,10 @@ export function reconcileAfterRestart(db,effects) { // no time parameter: the tr
     effects.transition(key,'sending','uncertain','uncertain:bridge_restarted');
   const sending=db.prepare(`SELECT effect_key FROM w2_effects WHERE state='sending' AND action_kind='continue' AND ${runnerRoute}`).all();
   for(const {effect_key:key} of sending) effects.transition(key,'sending','rejected_before_accept','rejected_before_accept:bridge_restarted');
+  for(const {effect_key:key} of db.prepare(`SELECT effect_key FROM w2_effects WHERE action_kind='continue'
+    AND state='host_accepted' AND NOT EXISTS(SELECT 1 FROM w2_bindings b
+      WHERE b.binding_id=w2_effects.binding_id AND b.enabled=1 AND b.generation=w2_effects.generation)`).all())
+    holdReadback(effects,key,'receipt_binding_changed');
   return db.prepare(`SELECT effect_key FROM w2_effects WHERE action_kind='continue' AND ${runnerRoute}
     AND EXISTS(SELECT 1 FROM w2_bindings b WHERE b.binding_id=w2_effects.binding_id AND b.enabled=1 AND b.generation=w2_effects.generation)
     AND (state='host_accepted' OR (state='uncertain' AND expiry_noted_ms IS NULL AND EXISTS(SELECT 1 FROM w2_host_acceptances a
@@ -446,10 +450,17 @@ export async function deliverContinuation({store,effects,command,installation,ex
 
 /** v3:373 query(effect_key, generation, body_digest): ask the installation, read-only, what it observed, and settle a missing
  *  receipt from its signed answer. No answer, or not_observed after an acceptance, leaves the effect uncertain: never resent. */
+function holdReadback(effects,key,reason) {
+  return effects.transition(key,'host_accepted','uncertain',`uncertain:readback_${reason}`);
+}
+
 export async function readBack({store,effects,command,row,queryId,talk=talkToRunner,now,wallNow}) {
   if(typeof now!=='function'||typeof wallNow!=='function')throw new TypeError('w2_clocks_required');
   const binding=bindingRow(store.db,row.binding_id);
-  if(!binding||binding.enabled!==1||binding.generation!==row.generation) return {ok:false,reason:'receipt_binding_changed'};
+  if(!binding||binding.enabled!==1||binding.generation!==row.generation) {
+    store.transaction(()=>holdReadback(effects,row.effect_key,'receipt_binding_changed'));
+    return {ok:false,reason:'receipt_binding_changed'};
+  }
   const {final}=await talk(command,['query','--effect-key',row.effect_key,'--generation',String(row.generation),
     '--body-digest',row.body_digest,'--query-id',queryId],()=>null,{timeoutMs:30000});
   return store.transaction(()=>{
@@ -459,7 +470,7 @@ export async function readBack({store,effects,command,row,queryId,talk=talkToRun
     const answer=exact?recordReceipt(store.db,effects,final,{now:now(),wallNow:wallNow(),source:'query',queryId}):
       {ok:false,reason:payload?'receipt_effect_mismatch':'no_answer'};
     if(!answer.ok&&effectRow(store.db,row.effect_key)?.state==='host_accepted')
-      effects.transition(row.effect_key,'host_accepted','uncertain',`uncertain:readback_${answer.reason}`);
+      holdReadback(effects,row.effect_key,answer.reason);
     return answer;
   });
 }
