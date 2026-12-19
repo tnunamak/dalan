@@ -11,6 +11,7 @@ import {AckLedger} from '../src/ack-ledger.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {inboxItem} from '../src/inbox.mjs';
 import {createT3Destination} from '../src/destinations/t3.mjs';
+import * as transport from '../src/t3-transport.mjs';
 import {T3PreDispatchError} from '../src/t3-transport.mjs';
 import {W2_LIMITS,continuationCaps,createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {migrateW2HostReceipt,reconcileAfterRestart} from '../src/w2-host-receipt.mjs';
@@ -52,7 +53,7 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   });
   w.now+=1000;
   const sends=[], quieted=[];
-  const t3={fail:null,failSettle:0};
+  const t3={fail:null,failSettle:0,cut:null,paused:false,current:true};
   const acks=new Map();
   const ackDir=realAck?mkdtempSync(join(tmpdir(),'readback-t3-ack-')):null;
   const ackFile=ackDir&&join(ackDir,'ack.db');
@@ -64,11 +65,18 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   }:{key:(...a)=>JSON.stringify(a),has:k=>acks.has(k),exactEffect:k=>acks.get(k),record:(k,_at,effectKey)=>acks.set(k,effectKey)};
   // `failSettle` makes the next N W2 settle writes throw, as a transient Store failure after T3 took the command.
   const gate=withWake?{...wake,settleThread:(...a)=>{ if(t3.failSettle>0) { t3.failSettle--; throw new Error('fixture: transient W2 write failure'); } return wake.settleThread(...a); }}:null;
-  const destStore={get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,breakNoticeMoot:()=>false,
+  const destStore={get:id=>rows.get(id),paused:()=>t3.paused,deliveryAttemptIsCurrent:()=>t3.current,breakNoticeMoot:()=>false,
     quietDelivery:(id,reason)=>quieted.push([id,reason]),holdDelivery:()=>assert.fail('not held')};
   const destination=createT3Destination({store:destStore,ackLedger,...(withWake?{w2Wake:gate}:{}),mainThreadIds:()=>[],quiet:()=>null,env:{},
     inspectThread:async()=>({state:'active',generation}),
-    callT3:async(...args)=>{ if(t3.fail) { const error=t3.fail; t3.fail=null; throw error; } sends.push(args); return {}; }});
+    callT3:async(...args)=>{ if(t3.fail) { const error=t3.fail; t3.fail=null; throw error; }
+      if(t3.cut) {
+        await Promise.resolve();
+        const cut=t3.cut;t3.cut=null;cut();
+        const check=args[2]?.resultDelivery?.transportOptions?.beforeSend;
+        if(check)transport.assertT3BeforeFrame(check);
+      }
+      sends.push(args); return {}; }});
   let n=0;
   // A finished job on the T3 route, submitted now (after wake on), and its result notification.
   const job=(kind='t3',{submittedAt=w.now,worker='dot'}={})=>{
@@ -373,4 +381,46 @@ test('R-156 a T3 start with no paired installation is refused with installation_
   const out=await f.send(f.job());
   assert.deepEqual([out.state,out.reason,out.sendStarted],['suppressed','inbox_only:installation_missing',false],JSON.stringify(out));
   assert.equal(f.sends.length,0); assert.equal(f.db.prepare('SELECT count(*) n FROM w2_effects').get().n,0);
+});
+
+for(const [label,mutate,expected] of [
+  ['operator paused after admission',f=>{f.t3.paused=true;},'pending'],
+  ['attempt changed after admission',f=>{f.t3.current=false;},'pending'],
+  ['revision changed after admission',(f,item)=>{f.rows.get(item.request_id).revision++;},'pending'],
+  ['report body changed after admission',(f,item)=>{f.rows.get(item.request_id).report.summary='updated fixture';},'pending'],
+  ['binding changed after admission',(f,item)=>{f.rows.get(item.request_id).environment_id='other-fixture';},'suppressed'],
+]) test('transport fence keeps the result when '+label,async t=>{
+  const f=fixture(t),item=f.job();
+  f.t3.cut=()=>mutate(f,item);
+  const result=await f.send(item);
+  assert.equal(result.state,expected);
+  assert.equal(result.sendStarted,false);
+  assert.equal(f.sends.length,0);
+  assert.notEqual(f.effect(item).state,'host_accepted');
+});
+
+test('transport fence requires affirmative local frame proof and qualified settlement',async t=>{
+  const f=fixture(t),item=f.job();
+  f.t3.cut=()=>{f.t3.paused=true;f.t3.failSettle=1;};
+  assert.equal((await f.send(item)).state,'uncertain');
+  assert.equal(f.sends.length,0);
+  const other=fixture(t),job=other.job();
+  other.t3.fail=Object.assign(new Error('synthetic diagnostic'),{code:'T3_DISPATCH_FENCE_REFUSED'});
+  assert.equal((await other.send(job)).state,'uncertain');
+  assert.equal(other.effect(job).state,'uncertain');
+});
+
+test('transport fence checks again at fake socket open without handing off a frame',async t=>{
+  const original=globalThis.WebSocket;
+  const frames=[];
+  class FixtureSocket extends EventTarget {
+    constructor(){super(); queueMicrotask(()=>this.dispatchEvent(new Event('open')));}
+    send(frame){frames.push(frame);this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({_tag:'Exit',requestId:'1',exit:{_tag:'Success',value:{}}})}));}
+    close(){this.dispatchEvent(new Event('close'));}
+  }
+  globalThis.WebSocket=FixtureSocket;
+  t.after(()=>{globalThis.WebSocket=original;});
+  await assert.rejects(transport.rpcRequest('ws://fixture.invalid/','fixture',{}, {beforeSend:()=>false}),
+    error=>error instanceof transport.T3DispatchFenceRefused);
+  assert.deepEqual(frames,[]);
 });

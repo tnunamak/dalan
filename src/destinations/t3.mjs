@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
 import { readEnv } from '../env.mjs';
 import * as t3 from '../t3.mjs';
+import {T3DispatchFenceRefused} from '../t3-transport.mjs';
 import { loadMainThreadIds } from '../limits.mjs';
 import {proveW2WakeArchive} from '../w2-artifact-retention.mjs';
 
@@ -209,7 +210,33 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                 sendStarted=true;
                 const settle=(outcome,options)=>{ try { return claimed?w2Wake.settleThread(claimed.effectKey,outcome,options):{ok:true,retry:true}; } catch { return {ok:false,reason:'inbox_only:ledger_unavailable'}; } };
                 // Only results and worker questions use the transport with stable command/message IDs.
-                const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id}:undefined;
+                let frameRefusal=null;
+                const beforeSend=()=>{
+                  const reject=(state,reason,retry=false)=>{
+                    frameRefusal={state,reason,retry};return false;
+                  };
+                  try {
+                    const current=store.get(item.request_id);
+                    const question=questionDeliveryRefusal(store,item);
+                    if(question)return reject('suppressed',question);
+                    if(!sameParent(row,current))return reject('suppressed','inbox_only:parent_binding_changed');
+                    if(resolvedBeforeSend(current,item)||moot(item))return reject('suppressed','request resolved before transport send');
+                    if(store.deliveryAttemptIsCurrent&&!store.deliveryAttemptIsCurrent(item.id,started.attempt_id))
+                      return reject('pending','delivery attempt changed before transport send');
+                    if(store.paused())return reject('pending','bridge paused before transport send',true);
+                    if(quiet(current))return reject('pending','delivery quieted before transport send',true);
+                    if(row.revision!==current.revision)return reject('pending',staleRevision,true);
+                    const proof=proveW2WakeArchive(store,current,item,started,proved.reference);
+                    if(!proof.ok)return reject('suppressed',proof.reason);
+                    if(wakeMessage(current,proof)!==finalMessage)
+                      return reject('pending','T3 delivery body changed before transport send',true);
+                    return true;
+                  } catch {
+                    return reject('pending','delivery authority unavailable before transport send',true);
+                  }
+                };
+                const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,
+                  jobId:final.request_id,effectId:item.id,transportOptions:{beforeSend}}:undefined;
                 try {
                     await callT3(t3.sendArgs(final.thread_id),finalMessage,resultDelivery?{resultDelivery}:undefined);
                     // The acknowledgment is durable first: T3 has the turn, so a W2 write that fails now is repaired on replay, never resent.
@@ -220,6 +247,13 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                     else { state='uncertain'; reason='T3 send unconfirmed'; }
                 }
                 catch(error) {
+                  if(resultDelivery&&frameRefusal&&error instanceof T3DispatchFenceRefused&&t3.preDispatchFailure(error)) {
+                    const settled=settle('rejected',{retry:frameRefusal.retry});
+                    if(settled.ok!==true||(frameRefusal.retry&&settled.retry!==true))
+                      return {state:'uncertain',reason:'T3 pre-frame refusal settlement unconfirmed',sendStarted:false};
+                    return {state:frameRefusal.state,reason:frameRefusal.reason,sendStarted:false,
+                      ...(frameRefusal.retry&&Number.isSafeInteger(settled.retryInMs)&&settled.retryInMs>0?{retryInMs:settled.retryInMs}:{})};
+                  }
                   const attempt=started.attempts+1;
                   // A typed refusal before dispatch sent nothing: the ledger records it as rejected before accept, and a retry
                   // is allowed only while both this destination's bound and the ledger's (attempts, backoff, window) allow it.
