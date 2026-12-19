@@ -1,5 +1,6 @@
 [
   "node --test scripts/test-shard-plan-test.mjs",
+  "node --test scripts/service-setup-journal-test.mjs",
   "node --test scripts/full-snapshot-oracle-test.mjs",
   "node scripts/relationship-lifecycle-e2e.mjs",
   "node scripts/phase-trace-test.mjs",

@@ -13,11 +13,13 @@ import { contractDiscovery } from '../src/contract-versions.mjs';
 import { resolveHelp } from '../src/cli-help.mjs';
 // These local-only modes must not hand off to an installed program.
 const localReadiness = process.argv[2] === 'doctor' && process.argv.slice(3).includes('--readiness');
+const localFirstJobPreview = process.argv[2] === 'service' && process.argv[3] === 'setup'
+  && process.argv.slice(4).includes('--plan');
 const localUnitPreparation = process.argv[2] === 'service' && process.argv[3] === 'install'
   && process.argv.slice(4).includes('--write-units-only');
 // Follow the version the service runs, so the CLI and the service never drift. Then find the recorded home without DALAN_HOME.
 let followed;
-try { followed = localReadiness || localUnitPreparation ? null : followTarget({ ownBin: fileURLToPath(import.meta.url), argv: process.argv.slice(2) }); }
+try { followed = localReadiness || localUnitPreparation || localFirstJobPreview ? null : followTarget({ ownBin: fileURLToPath(import.meta.url), argv: process.argv.slice(2) }); }
 catch (error) {
   if (error?.code !== 'DALAN_CURRENT_UNAVAILABLE') throw error;
   process.stderr.write(`dalan: ${error.message}\n`);
@@ -80,6 +82,9 @@ if (help) {
   }
 } else if (process.argv[2] === 'setup') {
   await (await import('../src/setup.mjs')).main(process.argv.slice(3));
+} else if (localFirstJobPreview) {
+  try { (await import('../src/service-setup-preview.mjs')).firstJobPreviewMain(process.argv.slice(4)); }
+  catch (error) { process.stderr.write('dalan: service setup: '+error.message+'\n'); process.exitCode=1; }
 } else if (process.argv[2] === 'service') {
   try { await (await import('../src/service.mjs')).serviceMain(process.argv.slice(3)); }
   catch (error) {
