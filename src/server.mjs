@@ -1,3 +1,4 @@
+import { publicToolRequirements } from './native-tool-proof.mjs';
 import {checkFinishResult,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
@@ -1541,7 +1542,7 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
 function batchRoom(principal,freeSlots,handoffSlots) {
   const {worker,subject}=principal;
-  const {free_lanes,ready,ready_queued,available,gap_wait_ms,unstarted_claim_limited}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const {free_lanes,ready,ready_queued,available,gap_wait_ms,unstarted_claim_limited}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,pollGeneration(principal));
   const offer=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
   // W1-03 (Amendment 6): one poll reserves at most the route's width, so the advice never asks for more than a batch grants.
   const next=Math.min(offer.next,store.reservationWidth(worker)), evidence=offer.evidence;
@@ -1979,7 +1980,8 @@ function assertRepoAllowed(worker,assignment) {
   }
 }
 function admitWorkerAdapter(worker,execution,required) {
-  const capabilities=execution==='host'?required?.filter(name=>ADAPTER_CAPABILITY_NAMES.includes(name)):required;
+  const ordinary=publicToolRequirements(required).length?required.filter(name=>!publicToolRequirements([name]).length):required;
+  const capabilities=execution==='host'?ordinary?.filter(name=>ADAPTER_CAPABILITY_NAMES.includes(name)):ordinary;
   const adapter=workers.workers.get(worker)?.adapter;
   const registryQuestions=adapter==='registry-questions-v1'&&capabilities?.includes('identified_questions')
     &&toolRegistry.hasWorkerTools(worker,questionDefinitions,{kind:'worker_question'});
@@ -2344,7 +2346,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(Object.hasOwn(a,'next')) {
         const claimant=str(a.claimant,'claimant',128);
         const lanes=()=>store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
-        const {available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+        const {available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,pollGeneration(principal));
         const {claims,retry,acquisition_receipt}=await store.claimBatch({next:a.next,available,worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms,heartbeatMs:a.heartbeat_ms,runTimeoutMs:a.run_timeout_ms},
           (request_id,acquisition_id,mode,cap)=>signal?.aborted?null:tool('claim',{request_id,claimant,acquisition_id,...(a.lease_ms===undefined?{}:{lease_ms:a.lease_ms}),...(a.heartbeat_ms===undefined?{}:{heartbeat_ms:a.heartbeat_ms,run_timeout_ms:a.run_timeout_ms})},principal,undefined,signal,mode,null,null,cap));
         return {claims,...(retry?{retry:true}:{}),...(acquisition_receipt?{acquisition_receipt}:{}),free_lanes:lanes()};
@@ -2409,7 +2411,12 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const requestId=id(a.request_id);
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
       const row=store.get(requestId);
-      if(row.status==='queued') store.requireRepositoryReady(row.assignment,worker);
+      if(row.status==='queued'){
+        if(publicToolRequirements(row.required_capabilities).length&&!store.nativeToolVisible({
+          target_worker:row.target_worker,required_capabilities:JSON.stringify(row.required_capabilities),
+        },worker,pollGeneration(principal)))throw new Error('assignment not found');
+        store.requireRepositoryReady(row.assignment,worker);
+      }
       store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
       // The stable get takes no claim_id: the holder's own active grant is the one recovery is projected for.
       const recoveryClaim=a.claim_id??store.db.prepare("SELECT claim_id FROM claims WHERE request_id=? AND state='active'").get(requestId)?.claim_id;
@@ -2746,6 +2753,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
         if(e.code==='bridge_quiescing') return quiesceRpcRefusal();
         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
+        if(e.code==='required_tool_unavailable')error.structuredContent={code:e.code};
         if(e.code==='settlement_capacity_full')error.structuredContent={code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})};
         if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
         return p.name==='claim'?withClaimErrorAdvice(error,p.arguments??{},principal):error;
@@ -3216,6 +3224,17 @@ const adminServer=http.createServer(async(req,res)=>{
       // header, or an owner token derived from the home secret. Anyone else asks as the requester of its own job.
       const workerPushWanted=parseWorkerPushAsk(body.worker_push);
       const homeOwnerPresented=resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)})!==ROUTE_UNLABELLED||store.homeOwnerSubmitting(body.assignment.request_id,owner,body.subagent_id);
+      const requiredTools=publicToolRequirements(requiredCapabilities);
+      if(requiredTools.length&&!retry){
+        if(!operatorPresented&&!homeOwnerPresented)throw ownerAccessError('public tool requirements need the bridge owner');
+        if(body.worker===undefined||continuingSelection||body.subagent_id!==undefined||body.tools!==undefined||body.tool_names!==undefined||
+           Object.hasOwn(payload,'protocol')||payload.execution_scope!=='read-only'||jobExecution==='host'||workerPushWanted||
+           supersedes!==null||revises!==null||follows!==null)
+          throw new Error('public tool requirements need pinned ordinary read-only work without host execution or attachments');
+        // Before lookup, attachment preparation, or state writes. Submit repeats
+        // inside its transaction; a preview reads only independent proof.
+        store.nativeToolAdmission.assert(submitFreshExplicitTarget(workers,body.worker),requiredTools);
+      }
       const workerPushAsk=checkWorkerPushAsk({wanted:workerPushWanted,asker:workerPushAsker(operatorPresented,homeOwnerPresented),
         stored:retry?store.workerPushAsk(body.assignment.request_id):null,assignment:body.assignment,existing:retry});
       const requesterScope=url.pathname==='/submit'&&!retry&&!operatorPresented&&!Object.hasOwn(payload,'protocol')&&supersedes===null&&revises===null&&follows===null;
@@ -3330,7 +3349,10 @@ const adminServer=http.createServer(async(req,res)=>{
       // A matching retry still validates the current destination below; this does not accept stale environment evidence.
       store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon,returnRequest);
       const assignedWorker=storedTarget??target??'dot';
-      const assertWorkerAdapter=()=>admitWorkerAdapter(assignedWorker,jobExecution,requiredCapabilities);
+      const assertWorkerAdapter=()=>{
+        store.nativeToolAdmission.assert(assignedWorker,requiredCapabilities);
+        admitWorkerAdapter(assignedWorker,jobExecution,requiredCapabilities);
+      };
       let order=null;
       if(isNew) {
         // checkRetry has already verified the prior owner's capability and the active worker.
@@ -3342,7 +3364,7 @@ const adminServer=http.createServer(async(req,res)=>{
           admitExecution:(p,r)=>{
             assertWorkerAdapter();
             // No usable executor, or a required capability the backend does not declare verified: never degraded to a run without it.
-            if(r.jobExecution==='host'&&(p.execution_scope==='implementation'||r.requiredCapabilities)) admitHostExecution(r.requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)));
+            if(r.jobExecution==='host'&&(p.execution_scope==='implementation'||r.requiredCapabilities)) admitHostExecution(r.requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)&&!publicToolRequirements([name]).length));
           },
           validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
             privateOwnerProse,
@@ -3538,6 +3560,10 @@ const adminServer=http.createServer(async(req,res)=>{
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorPeek);
+      if(got.status==='queued'&&publicToolRequirements(got.required_capabilities).length){
+        got.required_tool_status=store.nativeToolStatus(got.target_worker,got.required_capabilities);
+        if(got.required_tool_status.some(tool=>tool.state!=='verified_until'))got.required_tool_reason='required_tool_unavailable';
+      }
       got.status=requesterStatus(got.status,requestId);
       if(!operatorPeek) {
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
@@ -4166,6 +4192,12 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.destinationMetadataTimeout===true) {
       if(rejected) log({kind:'submit_rejected',...rejected,status:503,reason:e.code,attempt_latency_ms:Date.now()-requestStartedAt});
       return json(res,503,{code:e.code,error:e.message,request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
+    }
+    if(e.code==='required_tool_unavailable'){
+      return dryRequested
+        ? json(res,200,{dry_run:true,stored:false,verdict:'reject',code:e.code,required_tools:e.required_tools,reasons:e.reasons})
+        : json(res,400,{code:e.code,error:e.message,required_tools:e.required_tools,fix:e.fix,verdict:'reject',
+          reasons:e.reasons,request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
     }
     if(e.code===ASSIGNMENT_VERSION_REFUSAL&&e.refusal)return json(res,400,{...e.refusal,request_certainty:'declined'});
     if(['confirmation_required','confirmation_stale','confirmation_declined'].includes(e.code)&&e.confirmation!==undefined)return json(res,409,{code:e.code,error:e.message,confirmation:e.confirmation,request_certainty:'declined'});

@@ -1,3 +1,4 @@
+import { PUBLIC_TOOL_REQUIREMENTS } from './native-tool-proof.mjs';
 import { defaultPath } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import fs from 'node:fs';
@@ -149,7 +150,7 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
     // example push to GitHub). Absent means undeclared: its expired jobs stay held instead of being released by the fence.
     if(config.unmediated_effects!==undefined&&typeof config.unmediated_effects!=='boolean') fail(`${name}.unmediated_effects must be boolean`);
     const caps=config.capabilities??[];
-    if(!Array.isArray(caps)||caps.some(c=>c!=='t3')) fail('capabilities may only contain t3');
+    if(!Array.isArray(caps)||caps.some(c=>c!=='t3'&&!PUBLIC_TOOL_REQUIREMENTS.includes(c))) fail('capabilities may only contain t3, web_search, or web_fetch');
     workers.set(name,{connections,...(config.publish!==undefined?{publish:config.publish}:{}),workerSelfPush:config.worker_push===true,capabilities:new Set(caps),...(config.adapter!==undefined?{adapter:config.adapter}:{}),...(config.workspaceAllowed!==undefined?{workspaceAllowed:config.workspaceAllowed}:{}),...(config.auto_implementation===true?{autoImplementation:true}:{}),...(config.guidance?{guidance:config.guidance}:{}),...(finishHandoff?{finishHandoff}:{}),...(pendingWait?{pendingWait}:{}),...(config.max_concurrent!==undefined?{maxConcurrent:config.max_concurrent}:{}),...(config.unmediated_effects!==undefined?{unmediatedEffects:config.unmediated_effects}:{}),...repoSettings,
       ...(Object.hasOwn(config,'destination')?{destination:parseDestinationDeclaration(config.destination)}:{})});
   }

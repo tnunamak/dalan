@@ -1,3 +1,4 @@
+import { PUBLIC_TOOL_REQUIREMENTS } from './native-tool-proof.mjs';
 import { readEnv } from './env.mjs';
 import fs from 'node:fs';
 import { hostCheckRefusal } from './host-execution-policy.mjs';
@@ -23,7 +24,7 @@ export const CAPABILITY_NAMES = Object.freeze([
 export const CAPABILITY_STATES = Object.freeze(['verified', 'unsupported', 'unknown']);
 
 export const ADAPTER_CAPABILITY_NAMES = Object.freeze(['identified_questions']);
-const REQUIRED_CAPABILITY_NAMES = Object.freeze([...CAPABILITY_NAMES, ...ADAPTER_CAPABILITY_NAMES]);
+const REQUIRED_CAPABILITY_NAMES = Object.freeze([...CAPABILITY_NAMES, ...ADAPTER_CAPABILITY_NAMES, ...PUBLIC_TOOL_REQUIREMENTS]);
 
 export function parseRequiredCapabilities(value) {
   if (value === undefined || value === null) return null;

@@ -1,3 +1,4 @@
+import { createNativeToolAdmission, publicToolRequirements } from './native-tool-proof.mjs';
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
@@ -73,7 +74,7 @@ import { migrateW5Admission, recordW5AdmissionInTransaction, w5AdmissionContribu
 import {createInputs,migrateInputs} from './w4-inputs.mjs';
 import {defaultInputRepoObject} from './input-repo-default.mjs';
 import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.mjs';
-import {createReturningPoll,migrateReturningPoll,claimGeneration,grantedCredentialGeneration} from './w4-returning-poll.mjs';
+import {createReturningPoll,migrateReturningPoll,claimGeneration,commitGeneration,grantedCredentialGeneration} from './w4-returning-poll.mjs';
 import {backfillObligationKindsInTransaction,migrateObligationKinds,noticeReasonForKind,openNoticeReconcile,terminalizeUncertainNotice,wireObligationKinds} from './w4-obligation-kinds.mjs';
 import {admitWholeRoute,admitInputKinds} from './w4-route.mjs';
 import {finishProtocol,ProtocolFinishTurnBack} from './protocol-finish.mjs';
@@ -627,6 +628,9 @@ export class Store {
     this.resumeIdleOption=options.resumeIdleMs;
     this.workers=options.workers??LEGACY_PROFILE;
     this.admitClaimCapabilities=options.admitClaimCapabilities??null;
+    this.nativeToolAdmission=options.nativeToolAdmission??createNativeToolAdmission({
+      declaredFor:worker=>this.workers.workers.get(worker)?.capabilities??[],
+    });
     // W1-08: the policy work admission check list and get use (server admitPolicyWorker); a takeover of a pull child needs it to read the queued orders it must wait behind.
     this.policyAdmit=options.admitPolicyWorker??null;
     this.destinationProfile=options.destinationProfile??null;
@@ -2814,6 +2818,13 @@ export class Store {
       if(was&&action!=null&&(was.action??null)!==action) throw Object.assign(new Error('action_changed: this request ID was admitted with a different action; send a new request ID for changed intent'),{code:'action_changed'});
       return subagent?{...retry,subagent_id:subagent.id}:retry;
     }
+    // Native public retrieval never opens a second routing policy. Apply the
+    // same fresh proof to the pinned execution inside the admission transaction.
+    if(publicToolRequirements(requiredCapabilities).length){
+      if(!targetWorker||protocol||inheritedOwnerHash||subagentOptions?.id!==undefined||payload.execution_scope!=='read-only'||
+         (execution??defaultExecution)==='host')throw new Error('public tool requirements need pinned ordinary read-only work without host execution');
+      this.nativeToolAdmission.assert(targetWorker,requiredCapabilities);
+    }
     // W1-19 (Amendment 5, v3 lines 35 and 178) + R-13 backstop: from the legacy cutover a new job must name its consumer.
     // Any NEW row whose final consumer would be null or unnamed-legacy is refused here, whoever the caller is: a pull child
     // (inheritedOwnerHash) must carry its order's consumer, with no exemption, so no path creates a row no claim can grant.
@@ -3292,7 +3303,7 @@ export class Store {
   }
   isReleaseProbeId(id) {
     if(typeof id!=='string'||!/^release_probe_[a-f0-9]{44}$/.test(id))return false;
-    return isReleaseProbeRow(this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?').get(id));
+    return isReleaseProbeRow(this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery,required_capabilities FROM assignments WHERE request_id=?').get(id));
   }
   queueEvent(id, sub, force=false, title=null, wakeKind='submit', names=id) {
     if(this.isReleaseProbeId(id)||names!==id&&this.isReleaseProbeId(names))return null;
@@ -5606,7 +5617,7 @@ export class Store {
   hasWakeFor(worker) {
     if(this.hasQueuedFor([worker]))return true;
     const blocked=this.destinationBlockRecheck();
-    const assignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
+    const assignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery,required_capabilities FROM assignments WHERE request_id=?');
     return this.idleClaims(worker).some(c=>{
       const row=assignment.get(c.request_id);
       return !isReleaseProbeRow(row)&&!blocked(c.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker)&&this.w1MayRotate(c,worker);
@@ -5646,7 +5657,7 @@ export class Store {
       // costly repository check runs once per row for the whole batch, not again at each grant.
       // W1-03 (Amendment 6): this poll's reservation is at most the route's width; an unqualified route gets one seat.
       const width=this.reservationWidth(worker);
-      const eligible=available>0?this.w1WithPlanMemo(planMemo,()=>this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available),width))).map(item=>item.request_id)
+      const eligible=available>0?this.w1WithPlanMemo(planMemo,()=>this.ordinaryBatchReady(worker,Math.min(next,Math.floor(available),width),commitGeneration(subject,connectionId))).map(item=>item.request_id)
         .filter(rid=>!this.allocatorHoldFor(worker,worker,this.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(rid)?.execution??'none','batch')):[];
       // Advice may predate a competing claim. Do not prepare work for a slot
       // the current allowance already rules out; the grant guard still rechecks after preflight.
@@ -5871,14 +5882,16 @@ export class Store {
       } catch { return true; }
     };
   }
-  ordinaryBatchReady(worker,limit=50) {
+  ordinaryBatchReady(worker,limit=50,generation=undefined) {
     if(!Number.isInteger(limit)||limit<0||limit>50)throw new Error('invalid batch ready limit');
-    return limit===0?[]:this.listPending(worker,{batch:true,batchReadyLimit:limit});
+    return limit===0?[]:this.listPending(worker,{batch:true,batchReadyLimit:limit,generation});
   }
   // Shared by the pending listing and the W1 claim gate so both judge one selectable set.
   w1WithPlanMemo(memo,run) { this.w1PlanMemo=memo; try { return run(); } finally { this.w1PlanMemo=null; } }
   // pendingVisible through an optional per-batch memo keyed by request ID.
-  w1Visible(a,worker,batch,memo=this.w1PlanMemo) {
+  w1Visible(a,worker,batch,memo=this.w1PlanMemo,generation=undefined) {
+    // Proof can expire during a memoized plan. Never cache its eligibility.
+    if(!this.nativeToolVisible(a,worker,generation))return false;
     if(!memo)return this.pendingVisible(a,worker,batch);
     if(!memo.has(a.request_id))memo.set(a.request_id,this.pendingVisible(a,worker,batch));
     return memo.get(a.request_id);
@@ -5927,6 +5940,19 @@ export class Store {
     const {sql,params}=this.strandedLegacySql();
     this.db.prepare(`DELETE FROM bridge_state WHERE key LIKE 'legacy_stranded_alert_retry:%'
       AND substr(key,length('legacy_stranded_alert_retry:')+1) NOT IN (SELECT request_id FROM (${sql}))`).run(...params);
+  }
+  nativeToolStatus(worker,required,connection=undefined) {
+    return this.nativeToolAdmission.status(worker,required,connection);
+  }
+  nativeToolVisible(a,worker,generation=undefined) {
+    if(!a?.required_capabilities)return true;
+    try {
+      const required=JSON.parse(a.required_capabilities);
+      if(!publicToolRequirements(required).length)return true;
+      if(a.target_worker!==worker||generation===null||generation===false)return false;
+      this.nativeToolAdmission.assert(worker,required,generation);
+      return true;
+    } catch {return false;}
   }
   pendingVisible(a,worker,batch) {
     return !isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
@@ -6298,7 +6324,7 @@ export class Store {
     // W1-19: after the legacy cutover a queued legacy job gets no fresh grant in either W1 mode, so it is not offered either
     // (with the switch off nothing else filtered it: it was listed, then refused with legacy_admission_closed on every poll).
     const legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
-    const visible=a=>!(legacyClosed&&w1IsLegacyRow(a))&&this.w1Visible(a,worker,batch);
+    const visible=a=>!(legacyClosed&&w1IsLegacyRow(a))&&this.w1Visible(a,worker,batch,this.w1PlanMemo,generation);
     const classify=a=>({...a,blocked:this.pendingBlocked(a,blocked)});
     const display=a=>({kind:'assignment',request_id:a.request_id,title:JSON.parse(a.payload).brief.slice(0,160),created_at:a.created_at,...(a.blocked?{blocked:true,...(a.attachment_unqualified?{block_reason:'attachment_recipient_unavailable'}:a.stale_pr?{block_reason:'pr_head_mismatch'}:{})}:triageFields(JSON.parse(a.payload),a))});
     // W1.1: within each fairness domain the listing follows the chooser's service order, so the
@@ -6344,8 +6370,8 @@ export class Store {
     if(batch) return offer(false,{batch:true});
     if(assignmentsOnly) return offer(false);
     const messages=(withMessages?this.listMessages(worker):[]).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
-    const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
-    const resumes=this.returningPoll.scan(this.idleClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
+    const resumeAssignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery,required_capabilities FROM assignments WHERE request_id=?');
+    const resumes=this.returningPoll.scan(this.idleClaims(worker),{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&this.nativeToolVisible(resumeAssignment.get(c.request_id),worker,claimGeneration(c))&&
       !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
         blocked(c.request_id)?{blocked:true}:{}),
@@ -6604,6 +6630,8 @@ export class Store {
       if(batchMode!=='retry') {this.touchHeldClaim(id,old.claim_id,subject,worker);this.markNotesSeen(id,subject,worker);}
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationClaimFields(id)};
     }
+    const required=a.required_capabilities?JSON.parse(a.required_capabilities):null;
+    this.nativeToolAdmission.assert(worker,required,commitGeneration(subject,connectionId));
     if(takeover&&this.leaseExpired(old)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until));
     // W4: every new grant (claim, finish refill, policy acquire, handoff launch) checks drain health and this job's envelope.
     this.settlement.assertClaimableInTransaction(id);
@@ -6611,7 +6639,10 @@ export class Store {
     runCap??=this.acquireWorkerRunCap(worker,subject,acquisitionId);
     this.requireOpenWorkerRunCap(runCap);
     // Exact retries return above. Re-evaluate the required capabilities before granting a new epoch.
-    if(a.required_capabilities) this.admitClaimCapabilities?.(worker,a.execution,JSON.parse(a.required_capabilities));
+    if(required) {
+      const publicTools=publicToolRequirements(required);
+      this.admitClaimCapabilities?.(worker,a.execution,publicTools.length?required.filter(name=>!publicTools.includes(name)):required);
+    }
     this.assertAllocatorGrant(worker,a.execution,handoffStartMs===null?'claim':'handoff');
     if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
     if(takeover&&this.leaseExpired(old)) this.assertStopProvedForTakeover(old);
@@ -6952,8 +6983,8 @@ export class Store {
         this.freeLanes(subject,worker,laneCapacity,claimCapacity,reserved.request_id)>0) return reserved.request_id;
     return null;
   }
-  batchClaimRoom(subject,worker,laneCapacity,claimCapacity) {
-    const ready=this.ordinaryBatchReady(worker);
+  batchClaimRoom(subject,worker,laneCapacity,claimCapacity,generation=undefined) {
+    const ready=this.ordinaryBatchReady(worker,50,generation);
     const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
     const reservedId=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
     const laneCredit=free_lanes+Number(!!reservedId);
