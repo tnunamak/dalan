@@ -80,6 +80,9 @@ export function buildDoctorLayers(facts) {
   if(supplying&&setup.restore_witness!=='verified')
     home.push(finding('restore_witness','unknown','restore_witness_not_verified',
       `have the owner verify an exact backup and independent witness before any in-place restore; use ${cli} restore FILE without --yes for a separate plan`));
+  if(supplying&&setup.independent_receipt!=='verified')
+    home.push(finding('independent_receipt','unknown','independent_receipt_not_verified',
+      'have an independent checker verify the installed setup and record its receipt; diagnostics alone do not establish it'));
   const scope = [];
   if (hostReady === false) scope.push(finding('host_executor_not_ready', 'blocked', hostReason ?? 'host_executor_not_ready', hostRemedy));
   const w2 = Array.isArray(workers) ? workers.filter(row => row.last_activity_age_ms !== null && row.last_activity_age_ms > workerIdleMs)
@@ -114,10 +117,10 @@ export function buildDoctorLayers(facts) {
   const first_blocking=layers.find(entry=>entry.status==='blocked')?.name??null;
   const setup_readiness={
     managed_readiness:setup?.managed_readiness==='verified'&&releaseMatches&&!first_blocking&&setup.artifact==='verified'&&
-      setup.worker_mcp==='confirmed'&&setup.requester_mcp==='confirmed'&&setup.origin==='verified'&&['qualified_push','qualified_pull_only'].includes(setup.wake)?'verified':'unqualified',
+      setup.worker_mcp==='confirmed'&&setup.requester_mcp==='confirmed'&&setup.origin==='verified'&&setup.restore_witness==='verified'&&setup.independent_receipt==='verified'&&['qualified_push','qualified_pull_only'].includes(setup.wake)?'verified':'unqualified',
     artifact_pin:artifactPin,
     serving_release:typeof snapshot?.serving_release==='string'&&snapshot.serving_release.length<=64&&/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(snapshot.serving_release)?snapshot.serving_release:null,
-    worker_mcp:identityOf(setup?.worker_mcp),requester_mcp:identityOf(setup?.requester_mcp),worker_observations:observedPulls,
+    worker_mcp:identityOf(setup?.worker_mcp),requester_mcp:identityOf(setup?.requester_mcp),wake:['qualified_push','qualified_pull_only'].includes(setup?.wake)?setup.wake:'not_qualified',restore_witness:setup?.restore_witness==='verified'?'verified':'not_verified',independent_receipt:setup?.independent_receipt==='verified'?'verified':'not_verified',worker_observations:observedPulls,
   };
   return { layers, first_blocking, setup_readiness };
 }

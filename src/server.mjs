@@ -2966,7 +2966,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const setup=evaluateInstallReadiness({now:capturedAt,worker:{serverObserved:firstMcp.some(row=>row.mcp==='server_observed')}});
       return json(res,200,{schema_version:1,captured_at_ms:capturedAt,
         serving_schema:servingSchema,serving_release:packageVersion,
-        setup_readiness:{...setup,first_worker_observations:firstMcp,restore_witness:'not_verified'},
+        setup_readiness:{...setup,first_worker_observations:firstMcp},
         owner_attention:{channel:alert.channel,state:alert.state,reason:alert.reason},
         workers:workersSeen,resource_origin:origin,port_bound:typeof publicServer.address()?.port==='number',
         update_restore_marker:pendingRestore,update_restore_marker_mode_ok:markerModeOk,clock,expired_grants:expiredGrants});
