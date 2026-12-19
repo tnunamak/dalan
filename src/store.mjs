@@ -739,6 +739,10 @@ export class Store {
           request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
           claim_id TEXT NOT NULL, applied INTEGER NOT NULL DEFAULT 0, rejected INTEGER NOT NULL DEFAULT 0,
           last_rejection TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(request_id,claim_id));
+        CREATE TABLE IF NOT EXISTS checked_patch_reapplications (
+          request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+          claim_id TEXT NOT NULL, base_sha TEXT NOT NULL, diff_sha256 TEXT NOT NULL, check_run_id TEXT NOT NULL,
+          artifact_id TEXT NOT NULL, PRIMARY KEY(request_id,claim_id));
         CREATE TABLE IF NOT EXISTS progress (id INTEGER PRIMARY KEY, request_id TEXT NOT NULL REFERENCES assignments(request_id), note TEXT NOT NULL, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS reports (request_id TEXT PRIMARY KEY REFERENCES assignments(request_id), claim_id TEXT NOT NULL, outcome TEXT NOT NULL, summary TEXT NOT NULL, result TEXT NOT NULL, receipt_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, late INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS subscriptions (id TEXT PRIMARY KEY, principal TEXT NOT NULL, url TEXT NOT NULL, args TEXT NOT NULL, secret TEXT NOT NULL, expires_at TEXT NOT NULL, verified_at TEXT NOT NULL);
@@ -8013,6 +8017,18 @@ export class Store {
         this.assertMutationConnection(id,current,connectionId);
         if(JSON.stringify(this.finishAttachmentAuthority(id,claimId))!==original) throw finishAttachmentUnavailable();
       }
+    }
+    // Completion here files the already-tested bytes; it is not adoption,
+    // independent verification, or acceptance. Failed worker reports stay failed.
+    const replay=evidence?.checked_patch_reapplication;
+    if(captureEvidence&&submittedOutcome==='completed'&&outcome==='failed'&&replay?.state==='verified_patch_reapplication_rejected'&&
+      replay.base_sha===evidence.base_sha&&replay.diff_sha256===evidence.diff_sha256&&
+      evidence.patch_artifact?.artifact_id===replay.artifact_id&&evidence.patch_artifact?.sha256===replay.diff_sha256&&
+      this.db.prepare(`SELECT 1 FROM checked_patch_reapplications WHERE request_id=? AND claim_id=? AND
+        base_sha=? AND diff_sha256=? AND check_run_id=? AND artifact_id=?`)
+        .get(id,claimId,replay.base_sha,replay.diff_sha256,replay.check_run_id,replay.artifact_id)) {
+      outcome=submittedOutcome;summary=submittedSummary;
+      checkFinishResult(result,summary,{allowExplicitEmpty:false});
     }
     const preparedMaterialization=evidence?.[FINISH_MATERIALIZATION];
     if(preparedMaterialization) {
