@@ -11,7 +11,9 @@ const OFFER_ALERT_INTERVAL_MS=30*60_000;
 const HANDOFF_BACKOFF_MS=5*60_000;
 const iso=ms=>new Date(ms).toISOString();
 const gap=(from,to)=>from==null||to==null?null:Math.round(to-from);
-export function createPhaseTrace({log:write,now=Date.now,max=5000,telemetry=null}) {
+const wakeKey=(id,worker)=>JSON.stringify([id,worker]);
+const label=value=>typeof value==='string'&&value.length>0;
+export function createPhaseTrace({log:write,now=Date.now,max=5000,telemetry=null,subscriptionStillVerified=()=>true}) {
   // Telemetry only: a failing log write (full disk, missing directory) must never change a tool result or a wake delivery.
   const log=entry=>{try{write(entry);}catch{}};
   const trace=(event,...fields)=>{try{telemetry?.[event]?.(...fields);}catch{}};
@@ -81,18 +83,36 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000,telemetry=null
       for(const id of requestIds) if(!listed.has(id)) remember(listed,id,at);
     },
     // One wake webhook attempt. `attemptAt` is when the send began; `ackMs` is how long the receiver took to answer (null on a transport error).
-    wake({item,worker,attemptAt,ackMs,status,state}) {
+    wake({item,worker,attemptAt,ackMs,status,state,pickup}) {
       const created=Date.parse(item.created_at);
       trace('delivery',{requestId:item.request_id,eventId:item.id,attemptAt,endAt:now(),outcome:state==='delivered'?'delivered':'failed'});
       log({kind:'wake_delivery',event_id:item.id,request_id:item.request_id??null,worker,wake_kind:item.wake_kind??null,state,http_status:status??null,
         enqueued_at:item.created_at,attempt_at:iso(attemptAt),queued_to_attempt_ms:gap(created,attemptAt),ack_ms:ackMs==null?null:Math.round(ackMs)});
-      if(item.request_id&&state==='delivered'&&!woke.has(item.request_id)) remember(woke,item.request_id,{attemptAt,ackAt:ackMs==null?null:attemptAt+ackMs});
+      if(item.request_id&&state==='delivered') {
+        const key=wakeKey(item.request_id,worker);
+        if(!woke.has(key)||pickup!==undefined) remember(woke,key,{attemptAt,ackAt:ackMs==null?null:attemptAt+ackMs,
+          eventId:item.id,pickup});
+      }
     },
     // A new claim was granted. `createdAt` is the assignment's submit time.
-    claimed({requestId,worker,subject,claimId,handoff,createdAt}) {
+    claimed({requestId,worker,subject,claimId,handoff,createdAt,pickup}) {
       // A handoff claim has no wake and no listing of its own: whatever an earlier failed or lapsed attempt left behind is not its timing.
-      const at=now(),seen=handoff?null:listed.get(requestId)??null,wake=handoff?null:woke.get(requestId)??null,created=Date.parse(createdAt);
-      listed.delete(requestId);woke.delete(requestId);
+      const at=now(),seen=handoff?null:listed.get(requestId)??null,key=wakeKey(requestId,worker);
+      const candidate=handoff?null:woke.get(key)??null, opened=candidate?.pickup,created=Date.parse(createdAt);
+      // Scope-bearing telemetry joins the same worker, serving release and current verified connection.
+      // An ACK plus a subsequent claim is correlation, not proof the event caused pickup.
+      let pushReceipt=null;
+      if(candidate&&opened&&pickup&&label(candidate.eventId)&&label(opened.subscriptionId)&&label(opened.connectionId)&&
+        label(opened.releaseId)&&opened.connectionId===pickup.connectionId&&opened.releaseId===pickup.releaseId&&
+        Number.isFinite(candidate.ackAt)&&candidate.ackAt<=at&&candidate.attemptAt>=created) {
+        try {
+          if(subscriptionStillVerified(opened,worker))pushReceipt={event_id:candidate.eventId,subscription_id:opened.subscriptionId,
+            release_id:opened.releaseId,state:'matching_transport_ack_not_pickup_proof'};
+        }catch {/* lack of current proof leaves the join unknown */}
+      }
+      // Unscoped historical/unit telemetry may keep its descriptive timing; production explicitly supplies scope or null.
+      const wake=(pushReceipt||pickup===undefined&&opened===undefined)?candidate:null;
+      listed.delete(requestId);woke.delete(key);
       const offer=offers.get(worker);
       if(offer?.subject===subject&&offer.readyIds.includes(requestId)) {
         offer.granted++;
@@ -105,7 +125,7 @@ export function createPhaseTrace({log:write,now=Date.now,max=5000,telemetry=null
       remember(fresh,requestId,{claimId,subject,worker,at,handoff});
       remember(active,requestId,{claimId,subject,claimedAt:at,last:at,calls:0});
       log({kind:'claim_phase',request_id:requestId,worker,claim_id:claimId,handoff,created_at:createdAt,
-        wake_attempt_at:wake?iso(wake.attemptAt):null,first_listed_at:seen==null?null:iso(seen),claimed_at:iso(at),
+        push_receipt:pushReceipt,wake_attempt_at:wake?iso(wake.attemptAt):null,first_listed_at:seen==null?null:iso(seen),claimed_at:iso(at),
         submit_to_wake_ms:gap(created,wake?.attemptAt),wake_ack_ms:wake&&wake.ackAt!=null?Math.round(wake.ackAt-wake.attemptAt):null,
         wake_to_listed_ms:wakeToListed,listed_to_claim_ms:gap(seen,at),submit_to_claim_ms:gap(created,at)});
     },
