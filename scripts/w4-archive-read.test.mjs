@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { listTar, readTar, readerSha256, archiveReaderQualified, loadArchiveReaderQualification, boundedArchiveRead,
+import { listTar, readTar, normalizedEntryName, readerSha256, archiveReaderQualified, loadArchiveReaderQualification, boundedArchiveRead,
   BOUNDED_ARCHIVE_READ, ARCHIVE_READER_QUALIFICATION_FILE, ARCHIVE_LIMITS } from '../src/w4-archive-read.mjs';
 import { Store } from '../src/store.mjs';
 
@@ -95,7 +95,20 @@ test('ArgumentsAreBounded', () => {
   assert.equal(readTar(good(), { entry: 'b.bin', offset: -1 }).refused, 'arguments_out_of_bounds');
   const w = readTar(good(), { entry: 'b.bin', offset: 65_536, max_bytes: 65_536 });
   assert.deepEqual([w.offset, w.bytes.length, w.eof], [65_536, 70_000 - 65_536, true]);
-  assert.equal(readTar(good(), { entry: '../b.bin' }).refused, 'entry_not_found');
+  assert.equal(readTar(good(), { entry: '../b.bin' }).refused, 'arguments_out_of_bounds');
+  assert.equal(readTar(good(), { entry: 'absent.txt' }).refused, 'entry_not_found');
+});
+
+test('UTF-8 names and member selections keep exact Unicode spelling', () => {
+  const name = 'caf\u00e9-\u6c34.txt';
+  const bytes = tar(member(name, Buffer.from('fixture'), '0', { enc: 'utf8' }));
+  assert.deepEqual(listTar(bytes).entries.map(item => item.name), [name]);
+  assert.equal(readTar(bytes, { entry: name }).bytes.toString('utf8'), 'fixture');
+  for (const entry of ['\uFEFFcafe.txt', 'docs/\uFEFFcafe.txt', 'cafe\u0301-\u6c34.txt']) {
+    assert.equal(normalizedEntryName(entry), null);
+    // No archive bytes are parsed for an invalid member selector.
+    assert.equal(readTar(Buffer.alloc(0), { entry }).refused, 'arguments_out_of_bounds');
+  }
 });
 
 test('MissingOrStaleQualificationRefuses', () => {
