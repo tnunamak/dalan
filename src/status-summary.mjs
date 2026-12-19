@@ -19,14 +19,21 @@ export function age(ms) {
 
 const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 
+const recoveryHeld = status => status?.recovery_point?.code === 'recovery_point_unverified' ||
+  ['held', 'checking'].includes(status?.recovery_point?.state);
+const observedAt = (value, now) => {
+  const at = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(now) && Number.isFinite(at) && at <= now ? at : NaN;
+};
+
 const countOf = (counts, status) => (counts ?? []).find(c => c.status === status)?.count ?? 0;
 
 // The status document cannot tell which client made a worker's last call (after `dalan try` it is the demo worker), so
 // the line reports when the worker last called, not whether "your" worker is connected.
 function workerLine(name, w, { now, oldestMs }) {
-  const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
+  const last = observedAt(w.last_call_at, now);
   const push=w.event_subscription;
-  const pickup=push?.state==='signal_poll' ? 'signal poll' : (w.subscriptions_active ?? 0) > 0 ? 'subscribed' : null;
+  const pickup=push?.state==='signal_poll' ? 'signal poll configured' : (w.subscriptions_active ?? 0) > 0 ? 'subscription configured' : null;
   const connection = [pickup, Number.isFinite(last) ? `last call ${age(now - last)} ago` : 'no calls yet'].filter(Boolean).join(', ');
   const queued = countOf(w.counts, 'queued'), claimed = countOf(w.counts, 'claimed'), finished = countOf(w.counts, 'finished');
   const others = (w.counts ?? []).filter(c => !['queued', 'claimed', 'finished'].includes(c.status) && c.count > 0).map(c => `${c.count} ${String(c.status).replaceAll('_', ' ')}`);
@@ -100,7 +107,10 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   const paused = status?.paused === true;
   const lines = [`Bridge: ${paused ? 'running, paused' : 'running'}${url ? ` on ${url}` : ''} (${trial ? 'trial home' : 'home'} ${home})${paused && status.pause_reason ? `. Pause reason: ${status.pause_reason}` : ''}`,
     ...(workers.length ? workers.map(w => w.text) : ['Workers: none yet'])];
-  if(status?.recovery_point?.code==='recovery_point_unverified') lines.push(terminalSafeLine(status.recovery_point.message));
+  if(recoveryHeld(status)) {
+    lines.push('New work: held while recovery is verified.');
+    if (typeof status.recovery_point.message === 'string') lines.push(terminalSafeLine(status.recovery_point.message));
+  }
   if(status?.w1 && !status.w1.enforced) lines.push(terminalSafeLine(status.w1.notice ?? 'W1 order and caps are not enforced'));
   if(status?.worker_destinations_state==='unavailable') lines.push('Worker destination declarations: unavailable');
   for (const [name, fields] of Object.entries(status?.worker_destinations ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
@@ -141,7 +151,8 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   if (held > 0) lines.push(`${held} held wake${held === 1 ? '' : 's'}: the parent thread stopped, so the wake waits until it runs again (see: ${cli} inbox --all)`);
   if (status?.trust) lines.push(...trustLines(status.trust));
   const total = workers.reduce((n, w) => n + w.total, 0) || (status?.counts ?? []).reduce((n, c) => n + c.count, 0);
-  const next = paused ? `resume handing out jobs: ${cli} resume`
+  const next = recoveryHeld(status) ? `wait for recovery verification; inspect: ${cli} status --json`
+    : paused ? `resume handing out jobs: ${cli} resume`
     : workers.some(w => w.queued) ? `send your worker the queued job (to connect a worker first, see ${CONNECT_URL}); list your jobs: ${cli} inbox --all`
       : total ? `see what needs you: ${cli} inbox --all`
         : `queue a job: ${cli} submit --help`;
@@ -159,17 +170,24 @@ const CONNECTED_WITHIN_MS = 10 * 60_000;
 export function statusVerdict(status, { now = Date.now(), cli = 'dalan' } = {}) {
   const byWorker = Object.entries(status?.by_worker ?? {}).sort(([a], [b]) => a.localeCompare(b));
   const connected = byWorker.filter(([, w]) => {
-    const last = w.last_call_at ? Date.parse(w.last_call_at) : NaN;
+    const last = observedAt(w.last_call_at, now);
     return (w.subscriptions_active ?? 0) > 0 || w.event_subscription?.state === 'signal_poll' || (Number.isFinite(last) && now - last <= CONNECTED_WITHIN_MS);
   }).map(([name]) => name);
   const paused = status?.paused === true;
-  const healthy = !paused && connected.length > 0;
-  const summary = paused ? `Not healthy: the bridge is paused, so no job is handed to a worker${status.pause_reason ? ` (${status.pause_reason})` : ''}.`
-    : !byWorker.length ? 'Not healthy: the bridge is running, but no worker is set up, so a job you queue will wait.'
-      : !connected.length ? `Not healthy: the bridge is running, but no worker is connected (${byWorker.map(([name]) => name).join(', ')} has not called in the last 10 minutes), so a job you queue will wait.`
-        : `Healthy: the bridge is running and ${connected.join(', ')} ${connected.length === 1 ? 'is' : 'are'} connected.`;
-  const next = paused ? `resume handing out jobs: ${cli} resume`
+  const held = recoveryHeld(status);
+  const pickup = byWorker.filter(([, w]) => w.event_subscription?.pickup_qualification === 'verified').map(([name]) => name);
+  const configured = byWorker.filter(([, w]) => (w.subscriptions_active ?? 0) > 0 || w.event_subscription?.state === 'signal_poll').map(([name]) => name);
+  const healthy = !held && !paused && pickup.length > 0;
+  const summary = held ? 'The bridge is responding, but new work is held while recovery is verified.'
+    : paused ? 'The bridge is responding, but handing out work is paused.'
+    : !byWorker.length ? 'The bridge is responding, but no worker is configured.'
+    : pickup.length ? 'The bridge is responding and worker pickup has been verified.'
+    : 'The bridge is responding, but worker pickup is not verified.';
+  const next = held ? `wait for recovery verification; inspect: ${cli} status --json`
+    : paused ? `resume handing out jobs: ${cli} resume`
     : healthy ? 'submit a job with dalan_submit, then dalan_wait'
-      : `connect a worker, then submit again (${CONNECT_URL})`;
-  return { summary, healthy, workers_connected: connected, next };
+    : !connected.length ? `connect a worker and verify pickup (${CONNECT_URL})`
+    : 'check worker pickup before relying on unattended work';
+  return { summary, healthy, bridge_responding: true, admission: held ? 'held_recovery' : paused ? 'paused' : 'not_held',
+    workers_connected: connected, pickup_configured: configured, pickup_verified: pickup, next };
 }

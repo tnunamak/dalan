@@ -332,3 +332,37 @@ test('a reinstall that finds the steward on writes its units again and enables t
     assert.equal(JSON.parse(fs.readFileSync(receiptFile)).steward, true);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
+
+test('steward reports an unreadable receipt as unknown without claiming disabled', () => {
+  const readFile = () => { throw Object.assign(new Error('fixture I/O failure'), {code:'EIO'}); };
+  assert.deepEqual(stewardStatus({ readFile }), {
+    enabled:null,last_pass_at:null,age_seconds:null,ok:null,errors:[],
+    state:'unknown',code:'steward_receipt_unreadable',
+  });
+  assert.equal(stewardStatus({ readFile:()=>'{'}).enabled,null);
+  assert.equal(stewardStatus({ readFile:()=>JSON.stringify({steward:false}) }).enabled,false);
+});
+
+test('a future steward pass is not healthy evidence', () => {
+  const nowMs=Date.parse('2026-12-18T10:00:00.000Z');
+  const readFile=file=>file.endsWith('service-install.json')?'{"steward":true}':
+    JSON.stringify({finished_at:new Date(nowMs+1000).toISOString(),ok:true});
+  assert.equal(stewardHealth({nowMs,readFile}).stale,true);
+  assert.equal(stewardStatus({nowMs,readFile}).last_pass_at,null);
+});
+
+test('status distinguishes configured pickup from proof and never recommends submitting during a recovery hold', async () => {
+  const { statusVerdict, formatStatusSummary } = await import('../src/status-summary.mjs');
+  const now=Date.parse('2026-12-18T10:00:00.000Z');
+  const w={subscriptions_active:1,event_subscription:{state:'live_verified',pickup_qualification:'not_observed'}};
+  const configured=statusVerdict({by_worker:{dot:w}},{now});
+  assert.equal(configured.healthy,false);
+  assert.deepEqual(configured.pickup_configured,['dot']);
+  assert.deepEqual(configured.pickup_verified,[]);
+  const future=statusVerdict({by_worker:{dot:{last_call_at:new Date(now+1000).toISOString()}}},{now});
+  assert.deepEqual(future.workers_connected,[]);
+  const status={by_worker:{dot:w},recovery_point:{state:'held'}};
+  assert.equal(statusVerdict(status,{now}).admission,'held_recovery');
+  assert.doesNotMatch(statusVerdict(status,{now}).next,/submit/);
+  assert.doesNotMatch(formatStatusSummary(status,{home:'/fixture/bridge',now}).split('\n').find(line=>line.startsWith('Next:')),/submit/);
+});

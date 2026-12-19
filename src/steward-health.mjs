@@ -6,13 +6,12 @@ import { defaultPath } from './paths.mjs';
 // A pass runs every five minutes. The period is fixed here and never read from the file the pass writes.
 const PERIOD_SECONDS = 300;
 const STALE_PERIODS = 3;
-const FUTURE_SKEW_MS = 60_000;
 const MAX_ERRORS = 5;
 const MAX_TEXT = 300;
 
-function readJson(file) {
+function readJson(file, readFile) {
   try {
-    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const value = JSON.parse(readFile(file, 'utf8'));
     return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
   } catch { return null; }
 }
@@ -27,6 +26,7 @@ function cleanErrors(list) {
   });
 }
 
+const unreadableReceipt = () => ({ ...DISABLED, enabled: null, state: 'unknown', code: 'steward_receipt_unreadable', errors: [], refused: [] });
 const DISABLED = { enabled: false, last_pass_at: null, age_seconds: null, ok: null, errors: [], refused: [], timer: null, stale: false, failing: false };
 // Jobs the last pass ended because their owner checks are absent or failed. Only a short request id and a known reason are kept.
 const cleanRefused = list => (Array.isArray(list) ? list : [])
@@ -36,15 +36,22 @@ const cleanRefused = list => (Array.isArray(list) ? list : [])
 // What the bridge knows about the steward schedule: is it on, and did its last pass finish recently and cleanly.
 // Two small file reads. The bridge is a separate process from the pass, so it can notice when the pass stops.
 // This never throws: a broken read must not stop the other alerts or the status document.
-export function stewardHealth({ home = os.homedir(), nowMs = Date.now() } = {}) {
+export function stewardHealth({ home = os.homedir(), nowMs = Date.now(), readFile = fs.readFileSync } = {}) {
   try {
-    const receipt = readJson(defaultPath(home, '.config/dot-bridge', 'service-install.json'));
-    if (receipt?.steward !== true) return { ...DISABLED, errors: [], refused: [] };
+    let receipt;
+    try { receipt = JSON.parse(readFile(defaultPath(home, '.config/dot-bridge', 'service-install.json'), 'utf8')); }
+    catch (error) {
+      if (error?.code === 'ENOENT') return { ...DISABLED, errors: [], refused: [] };
+      return unreadableReceipt();
+    }
+    if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt) ||
+        (Object.hasOwn(receipt, 'steward') && typeof receipt.steward !== 'boolean')) return unreadableReceipt();
+    if (receipt.steward !== true) return { ...DISABLED, errors: [], refused: [] };
     const timer = typeof receipt.unit === 'string' ? `${receipt.unit}-steward.timer` : 'the steward timer';
-    const pass = readJson(path.join(defaultPath(home, '.local/share/dot-bridge'), 'steward', 'last-pass.json'));
+    const pass = readJson(path.join(defaultPath(home, '.local/share/dot-bridge'), 'steward', 'last-pass.json'), readFile);
     const finished = Date.parse(pass?.finished_at);
-    // A time far in the future cannot be a real pass.
-    const valid = Number.isFinite(finished) && finished <= nowMs + FUTURE_SKEW_MS;
+    // A pass cannot have finished after the reference clock.
+    const valid = Number.isFinite(finished) && finished <= nowMs;
     const lastPassAt = valid ? new Date(finished).toISOString() : null;
     const ageSeconds = valid ? Math.max(0, Math.round((nowMs - finished) / 1000)) : null;
     return {
@@ -54,12 +61,12 @@ export function stewardHealth({ home = os.homedir(), nowMs = Date.now() } = {}) 
       failing: valid && pass.ok !== true,
     };
   } catch (error) {
-    return { ...DISABLED, errors: [], refused: [], error: String(error?.message ?? error).slice(0, MAX_TEXT) };
+    return unreadableReceipt();
   }
 }
 
 // The public shape for `dalan status --json`.
 export function stewardStatus(options) {
-  const { enabled, last_pass_at, age_seconds, ok, errors, error } = stewardHealth(options);
-  return { enabled, last_pass_at, age_seconds, ok, errors, ...(error ? { error } : {}) };
+  const { enabled, last_pass_at, age_seconds, ok, errors, state, code } = stewardHealth(options);
+  return { enabled, last_pass_at, age_seconds, ok, errors, ...(code ? { state, code } : {}) };
 }

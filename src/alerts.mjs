@@ -334,7 +334,7 @@ async function checkAlertsNow(store,log,ownerAttention) {
   // Estimated limits are metrics: reaching one pages once and holds nothing.
   const over=store.overEstimate(limits);
   const denied=status.claim_denied??{count:0,request_ids:[]};
-  let steward;try {steward=stewardHealth({nowMs:store.nowMs()});} catch {steward={enabled:false,errors:[],refused:[]};}
+  let steward;try {steward=stewardHealth({nowMs:store.nowMs()});} catch {steward={enabled:null,errors:[],refused:[]};}
   const stewardFix=`Check systemctl --user status ${steward.timer} and run dalan steward status.`;
   const firstError=steward.errors[0];
   const conditions={
@@ -347,12 +347,13 @@ async function checkAlertsNow(store,log,ownerAttention) {
     pause_suspected:{active:classes.pause_suspected>0&&queued>0,message:()=>`pause_suspected: no worker tool call for ${minutes(live.worker_silence_ms??live.oldest_unclaimed_event_2xx_age_ms??0)} min while ${queued} assignments are queued (${slots}). Pause cause unconfirmed.`},
     stale_claims:{active:live.stale_claims.count>0,message:()=>`stale_claims: ${live.stale_claims.count} claimed assignments idle up to ${minutes(live.stale_claims.max_idle_ms)} min (${slots}). Their leases have expired, so another claimant may take them over; the bridge does not abandon them by itself. Inspect with dalan claims.`},
     unclaimed_queued:{active:(live.unclaimed_after_reannounce?.count??0)>0,message:()=>`unclaimed_queued: ${live.unclaimed_after_reannounce.count} queued assignments outlived the ${minutes(limits.rewakeWindowMs)} min re-wake window without a claim (oldest queued ${minutes(live.unclaimed_after_reannounce.oldest_age_ms??0)} min, ${slots}). They are re-woken at most every ${minutes(limits.rewakeStaleMs??1200000)} min; the bridge does not cancel or park them. Inspect with dalan status --json.`},
-    steward_stale:{active:steward.enabled&&steward.stale,message:()=>`steward_stale: the steward schedule is on but ${steward.last_pass_at?`its last pass finished ${minutes((steward.age_seconds??0)*1000)} min ago`:'no pass has finished yet'}, so finished patches are not being published and failing pull requests are not being repaired. ${stewardFix}`},
-    steward_failing:{active:steward.enabled&&steward.failing,message:()=>`steward_failing: the last steward pass finished with an error${firstError?`: ${redactNote(firstError.object?`${firstError.object}: ${firstError.message}`:firstError.message??'unknown').slice(0,200)}`:''}. ${stewardFix}`},
+    steward_stale:{active:steward.enabled===null?null:steward.enabled&&steward.stale,message:()=>`steward_stale: the steward schedule is on but ${steward.last_pass_at?`its last pass finished ${minutes((steward.age_seconds??0)*1000)} min ago`:'no pass has finished yet'}, so finished patches are not being published and failing pull requests are not being repaired. ${stewardFix}`},
+    steward_failing:{active:steward.enabled===null?null:steward.enabled&&steward.failing,message:()=>`steward_failing: the last steward pass finished with an error${firstError?`: ${redactNote(firstError.object?`${firstError.object}: ${firstError.message}`:firstError.message??'unknown').slice(0,200)}`:''}. ${stewardFix}`},
     transport_failing:{active:classes.transport_failing>0,message:()=>`transport_failing: ${classes.transport_failing} queued assignments never had an event accepted (oldest unclaimed age ${minutes(live.oldest_queue_age_ms??0)} min).`}
   };
   Object.assign(conditions,workerPushMissingConditions(store,status));
   for(const [name,{active,message}] of Object.entries(conditions)) {
+    if(active===null) continue; // Unknown evidence must not resolve an existing alert episode.
     const old=store.db.prepare('SELECT active,started_at,attention_sent_at FROM alert_episodes WHERE condition=?').get(name);
     const now=store.stamp();
     if(active) {
