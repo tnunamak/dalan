@@ -202,6 +202,7 @@ function unitFiles(o, { home, repo = REPO, node = nodePath(process.execPath), pr
   const base = {
     [`${name}.service`]: [
       '[Unit]', 'Description=Dalan worker bridge', 'After=network-online.target', '', '[Service]',
+      'TimeoutStartSec=20min',
       `WorkingDirectory=${repo}`, `ExecStart=${node} ${path.join(repo, 'src/server.mjs')}`,
       ...(recover === 'legacy-pre' ? [systemdRecoveryCondition(node, repo, home).replace('ExecCondition=', 'ExecStartPre=')]
         : recover ? [systemdRecoveryCondition(node, repo, home)] : []),

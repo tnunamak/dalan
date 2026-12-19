@@ -103,22 +103,51 @@ export function readManagedInstallReceipt(config,data=null,options) {
     return receipt;
   } catch { throw mismatch(); }
 }
-// Shared read-only startup preflight. The server creates state and takes its lock only after this returns.
+// Shared read-only startup preflight. A provable legacy receipt is observed
+// here, but enrollment belongs to the serving process under its home lock.
+function legacyStartupOwnerProof(home,config,selectedData,receipt) {
+  try {
+    const scope=serviceHomeDirectoryDigest(home,config);
+    if(!scope||receipt.home!==home||!matchesStoredServiceHome(receipt,scope))throw unpinned();
+    const data=managedServiceDataPath(home,selectedData,receipt);
+    if(readStoredServiceOwner(data,{repair:false})!==null)throw unpinned();
+    const key=readServiceOperatorKey(config,{repair:false});
+    const owner=verifyManagedServiceOwner(home,config,key,receipt);
+    return {data,scope,owner};
+  } catch {throw unpinned();}
+}
 export function inspectManagedServiceStartup(home, config, selectedData, {managedLaunch=false}={}) {
   const receipt=readManagedInstallReceipt(config,selectedData,{repair:false,managedLaunch});
   if(!receipt)return {receipt:null,data:selectedData};
+  if(!Object.hasOwn(receipt,'install_owner_sha256')) {
+    const {data}=legacyStartupOwnerProof(home,config,selectedData,receipt);
+    return {receipt,data,owner_pin_pending:true,owner_pin_message:'Owner pin will be recorded at start.'};
+  }
   assertManagedServicePin(receipt);
   const scope=serviceHomeDirectoryDigest(home,config);
   if(!scope||receipt.home!==home||!matchesStoredServiceHome(receipt,scope))throw mismatch();
   return {receipt,data:managedServiceDataPath(home,selectedData,receipt)};
 }
-export function readServiceOperatorKey(config,{create=false}={}) {
+
+// Only the serving process calls this while holding its exact home-owner
+// lock. A committed pin with no stored owner is already a supported retry.
+export function pinManagedServiceOwnerOnStart(home,config,selectedData,expected) {
+  const receipt=readManagedInstallReceipt(config,selectedData,{repair:false,managedLaunch:true});
+  if(JSON.stringify(receipt)!==JSON.stringify(expected)||Object.hasOwn(receipt,'install_owner_sha256'))throw mismatch();
+  const {data,scope,owner}=legacyStartupOwnerProof(home,config,selectedData,receipt);
+  const next={...receipt,install_home_sha256:receipt.install_home_sha256??scope,install_owner_sha256:owner};
+  writeAtomic(path.join(config,'service-install.json'),JSON.stringify(next,null,2)+'\n');
+  const confirmed=readManagedInstallReceipt(config,data,{repair:false,managedLaunch:true});
+  if(JSON.stringify(confirmed)!==JSON.stringify(next))throw mismatch();
+  return confirmed;
+}
+export function readServiceOperatorKey(config,{create=false,repair=true}={}) {
   const file=path.join(config,'operator.key');
-  if(create&&readPrivate(file,256)===null) {
-    try { writeAtomic(file,randomBytes(32).toString('hex')+'\n',{createOnly:true}); }
-    catch(error) { if(error.code!=='EEXIST')throw error; }
+  if(create&&readPrivate(file,256,{repair})===null) {
+    try {writeAtomic(file,randomBytes(32).toString('hex')+'\n',{createOnly:true});}
+    catch(error) {if(error.code!=='EEXIST')throw error;}
   }
-  const key=readPrivate(file,256);
+  const key=readPrivate(file,256,{repair});
   if(!key||!/^[a-f0-9]{64}$/.test(key))throw mismatch();
   return key;
 }
