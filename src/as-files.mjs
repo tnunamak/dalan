@@ -43,7 +43,8 @@ export function writeAtomic(file, text, {createOnly=false,mode=0o600}={}) {
   const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const fd = fs.openSync(temp, 'wx', mode);
   try {
-    if (mode !== 0o600) fs.fchmodSync(fd, mode);
+    // open applies the caller's umask; restore the requested mode before publication.
+    fs.fchmodSync(fd, mode);
     fs.writeFileSync(fd, text);
     fs.fsyncSync(fd);
   } catch (error) {
