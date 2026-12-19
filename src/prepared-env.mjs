@@ -104,7 +104,72 @@ export const fileIdentity = (name, real, now = Date.now()) => {
 let osRelease;
 const systemIdentity = () => osRelease ??= (() => { try { return hash(fs.readFileSync('/etc/os-release')); } catch { return null; } })();
 
-export function resolveToolchain(commands, { cwd = process.cwd(), env = process.env } = {}) {
+// Mirror the mount source in host-budget-storage.py, not npm from the host
+// PATH. Hash the distribution (including bundled dependencies), not just its
+// version or launchers. Use only bounded reads from this managed tree.
+const MAX_NPM_FILES = 20000, MAX_NPM_BYTES = 128 * 1024 ** 2;
+function mountedNpmIdentity(nodePath) {
+  const root = path.resolve(path.dirname(nodePath), '../lib/node_modules/npm');
+  const records = new Map(), stamps = new Map();
+  let bytesLeft = MAX_NPM_BYTES;
+  const visit = rel => {
+    if (records.size >= MAX_NPM_FILES || rel.split('/').length > 64) throw changingTool();
+    const file = path.join(root, rel), st = fs.lstatSync(file);
+    const stamp = toolStamp(st), mode = st.mode & 0o7777;
+    stamps.set(rel, stamp);
+    if (st.isDirectory()) {
+      records.set(rel, ['dir', mode]);
+      const entries = fs.opendirSync(file);
+      try {
+        for (let ent; (ent = entries.readSync());) visit(rel ? rel + '/' + ent.name : ent.name);
+      } finally { entries.closeSync(); }
+    } else if (rel && st.isSymbolicLink()) {
+      const target = fs.readlinkSync(file);
+      if (path.isAbsolute(target)) throw changingTool();
+      records.set(rel, ['link', path.posix.normalize(path.posix.join(path.posix.dirname(rel), target)), target]);
+    } else if (rel && st.isFile()) {
+      if (st.size > bytesLeft) throw changingTool();
+      bytesLeft -= st.size;
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        if (toolStamp(fs.fstatSync(fd)) !== stamp) throw changingTool();
+        const bytes = Buffer.allocUnsafe(st.size);
+        for (let at = 0; at < bytes.length;) {
+          const n = fs.readSync(fd, bytes, at, bytes.length - at, null);
+          if (!n) throw changingTool();
+          at += n;
+        }
+        if (toolStamp(fs.fstatSync(fd)) !== stamp) throw changingTool();
+        records.set(rel, ['file', mode, hash(bytes)]);
+      } finally { fs.closeSync(fd); }
+    } else throw changingTool();
+  };
+  visit('');
+  for (const [rel, record] of records) {
+    // Never follow npm links on the host. Only accept targets observed in the
+    // mounted tree; absolute, escaping, chained and dangling links are unproven.
+    if (record[0] === 'link' && !['file', 'dir'].includes(records.get(record[1])?.[0])) throw changingTool();
+    if (toolStamp(fs.lstatSync(path.join(root, rel))) !== stamps.get(rel)) throw changingTool();
+  }
+  for (const rel of ['package.json', 'bin/npm-cli.js', 'bin/npx-cli.js']) {
+    if (records.get(rel)?.[0] !== 'file') throw changingTool();
+  }
+  return hash(JSON.stringify([...records.keys()].sort().map(rel => [rel, records.get(rel)])));
+}
+
+const GUEST_ALIASES = new Map([
+  ['/runtime/node', 'node'], ['/budget/bin/npm', 'npm'], ['/budget/bin/npx', 'npx'],
+]);
+const guestCommand = name => GUEST_PROVIDED.has(name) ? name : GUEST_ALIASES.get(name);
+function mountedNodeIdentity(nodePath) {
+  const st = fs.statSync(nodePath);
+  if (!st.isFile() || st.size > 256 * 1024 ** 2) throw changingTool();
+  const identity = fileIdentity('node', nodePath);
+  if (!identity.sha256) throw changingTool();
+  return identity;
+}
+
+export function resolveToolchain(commands, { cwd = process.cwd(), env = process.env, nodePath = process.execPath, preparedSetup = false } = {}) {
   const binds = [], pathDirs = [], identity = [], missing = [], unsupported = [];
   const seenRoots = new Set(), seenNames = new Set(), selected = new Map();
   const requested = commands.flatMap(name => {
@@ -116,6 +181,7 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
     if (typeof name !== 'string' || !name || seenNames.has(name)) continue;
     seenNames.add(name);
     let real = null;
+    if (guestCommand(name)) { selected.set(name,null); continue; }
     if (path.isAbsolute(name)) {
       if (SANDBOX_OWN.some(prefix => name.startsWith(prefix))) continue;
       if (visibleInSandbox(name)&&executable(name)) {
@@ -125,7 +191,6 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
       if (!real) { missing.push(name); continue; }
     } else {
       if (name.includes('/')) continue; // ./gradlew and friends come from the repository itself
-      if (GUEST_PROVIDED.has(name)) { selected.set(name,null); continue; }
       const sandboxDirectories = [...pathDirs, ...SANDBOX_PATH];
       const system = sandboxDirectories.map(dir => path.join(dir, name)).find(executable);
       if (system) {
@@ -183,11 +248,22 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
     }
     return null;
   };
+  let guestNode, guestNpm;
+  const unverified = [];
   for (const name of seenNames) {
     if (path.isAbsolute(name) && !selected.has(name)) continue; // sandbox-owned path, or already refused
     if (!path.isAbsolute(name) && name.includes('/')) continue;
-    if (!path.isAbsolute(name) && GUEST_PROVIDED.has(name)) {
-      identity.push({ name, guest: process.version });
+    const guest = guestCommand(name);
+    if (guest) {
+      if (!preparedSetup || guest === 'systemctl') {
+        identity.push({ name, guest: process.version });
+      } else {
+        try {
+          const node = guestNode ??= mountedNodeIdentity(nodePath);
+          const npm = guest === 'node' ? null : guestNpm ??= mountedNpmIdentity(nodePath);
+          identity.push({ name, guest_node: node.sha256, ...(npm ? { guest_npm: npm } : {}) });
+        } catch { unverified.push(name); }
+      }
       continue;
     }
     // Keep existing typed discovery refusals; do not bless a command that
@@ -199,7 +275,7 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
     if (real === null) unsupported.push(name);
     else identity.push(fileIdentity(name,real));
   }
-  return { binds, pathDirs, identity, missing, unsupported };
+  return { binds, pathDirs, identity, missing, unsupported, unverified };
 }
 
 export function toolchainLayoutError(unsupported) {
@@ -215,6 +291,8 @@ export function toolchainMissingError(missing) {
 // never reuse (mount) that copy. `read(name)` returns the base commit's bytes, or null only when the path is absent; a read
 // failure throws setup_input_unverified rather than publishing under the absent key. The default reads the files in dir.
 function inputs(dir, setup, toolchain, { repo = null, read, masks = [] } = {}) {
+  if (toolchain.unverified?.length)
+    throw failure('setup_toolchain_unverified', `could not verify the mounted toolchain for ${toolchain.unverified.join(', ')}; no environment was prepared or reused`);
   const root = path.resolve(dir);
   read ??= name => readRegular(path.join(root, name), true);
   const files = {};

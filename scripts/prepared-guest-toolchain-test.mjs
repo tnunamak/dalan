@@ -1,0 +1,52 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { test } from 'node:test';
+import { normalizeSetup, resolvePreparedEnv, resolveToolchain } from '../src/prepared-env.mjs';
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-guest-toolchain-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const nodePath = path.join(dir, 'bin', 'node');
+  const npm = path.join(dir, 'lib', 'node_modules', 'npm');
+  const dep = path.join(npm, 'node_modules', 'sample', 'index.js');
+  for (const dir of [path.dirname(nodePath), path.join(npm, 'bin'), path.dirname(dep)]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(nodePath, 'node build A', { mode: 0o755 });
+  fs.writeFileSync(path.join(npm, 'package.json'), '{"name":"npm","version":"1.0.0"}');
+  fs.writeFileSync(path.join(npm, 'bin', 'npm-cli.js'), 'npm launcher');
+  fs.writeFileSync(path.join(npm, 'bin', 'npx-cli.js'), 'npx launcher');
+  fs.writeFileSync(dep, 'implementation A');
+  return { dir, nodePath, npm, dep };
+}
+
+test('guest npm and npx cache identity changes on dependency edits with exactly the same Node and launchers', t => {
+  const { nodePath, dep } = fixture(t);
+  const resolve = () => resolveToolchain(['node', 'npm', 'npx'], { nodePath, preparedSetup: true }).identity;
+  const time = new Date('2024-01-01T00:00:00Z');
+  fs.utimesSync(dep, time, time);
+  const first = resolve();
+  assert.deepEqual(resolve(), first);
+  fs.writeFileSync(dep, 'implementation B');
+  fs.utimesSync(dep, time, time);
+  const second = resolve();
+  assert.deepEqual(second[0], first[0]);
+  assert.notDeepEqual(second[1], first[1]);
+  assert.notDeepEqual(second[2], first[2]);
+  fs.writeFileSync(nodePath, 'node build B');
+  const third = resolve();
+  for (let i = 0; i < 3; ++i) assert.notDeepEqual(third[i], second[i]);
+});
+
+test('incomplete mounted npm evidence prevents a prepared environment lookup', t => {
+  const { dir, nodePath, npm } = fixture(t);
+  const setup = normalizeSetup({ argv: ['npm', 'ci'], inputs: ['package-lock.json'] });
+  const resolve = () => resolvePreparedEnv(dir, setup, resolveToolchain(setup.argv, { nodePath, preparedSetup: true }),
+    { cacheDir: path.join(dir, 'inert-cache'), read: () => Buffer.from('fixture') });
+  assert.equal(resolve(), null);
+  const cli = path.join(npm, 'bin', 'npm-cli.js');
+  fs.unlinkSync(cli);
+  assert.throws(resolve, { code: 'setup_toolchain_unverified' });
+  fs.symlinkSync('../../../bin/node', cli);
+  assert.throws(resolve, { code: 'setup_toolchain_unverified' });
+});

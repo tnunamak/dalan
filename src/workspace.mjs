@@ -245,7 +245,7 @@ function baseBlob(dir,baseSha,name) {
 // Version managers (mise, rustup) read tool config from the directory they run in, and mise can run code from a trusted config.
 // Resolve in a private directory that holds only the base commit's tool config files, so a job's edits cannot pick or run the tool.
 const TOOL_CONFIG_FILES=['.tool-versions','mise.toml','.mise.toml','.config/mise.toml','mise.local.toml','rust-toolchain','rust-toolchain.toml','.python-version','.node-version','.nvmrc','.go-version','.java-version','.ruby-version'];
-function resolveBaseToolchain(dir,baseSha,commands) {
+function resolveBaseToolchain(dir,baseSha,commands,preparedSetup) {
   const scratch=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'dalan-toolcfg-'));
   try {
     for(const name of TOOL_CONFIG_FILES) {
@@ -254,7 +254,7 @@ function resolveBaseToolchain(dir,baseSha,commands) {
       fs.mkdirSync(path.dirname(path.join(scratch,name)),{recursive:true,mode:0o700});
       fs.writeFileSync(path.join(scratch,name),bytes,{mode:0o600});
     }
-    return resolveToolchain(commands,{cwd:scratch,env:{...process.env,MISE_TRUSTED_CONFIG_PATHS:scratch}});
+    return resolveToolchain(commands,{cwd:scratch,preparedSetup,env:{...process.env,MISE_TRUSTED_CONFIG_PATHS:scratch}});
   } finally { fs.rmSync(scratch,{recursive:true,force:true}); }
 }
 const gitCrlfToLf=bytes=>Buffer.from(bytes.toString('latin1').replace(/\r\n/g,'\n'),'latin1');
@@ -2342,7 +2342,7 @@ export class Workspace {
     const companion=verified?companionReceipt(verified.receipt,ownerSpec,options.planDigest):null;
     const companionMount=verified?prepareCompanionFile({bytes:verified.bytes,digest:verified.receipt.digest,name:verified.receipt.path,cacheDir:options.companionCacheDir}):null;
     const setup=normalizeSetup(ownerSpec?.setup);
-    const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]]);
+    const toolchain=resolveBaseToolchain(dir,baseSha,[...(setup?[setup.argv[0]]:[]),...(spec.install_argv?[spec.install_argv[0]]:[]),spec.argv[0]],Boolean(setup));
     if(toolchain.missing.length) throw toolchainMissingError(toolchain.missing);
     if(toolchain.unsupported.length) throw toolchainLayoutError(toolchain.unsupported);
     const bound=toolchain.binds.length||toolchain.pathDirs.length?{binds:toolchain.binds,pathDirs:toolchain.pathDirs}:null;
