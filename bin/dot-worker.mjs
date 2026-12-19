@@ -156,7 +156,7 @@ function supportStatus(status, { unavailable = false, now = Date.now() } = {}) {
 // restart command that makes it take effect; `remove` also revokes the worker's connect client when the service answers.
 async function workerAddRemove({action,name,file,root,request,operator}) {
   const dbFile=path.join(root,'bridge.db'),haveDb=fs.existsSync(dbFile);
-  let revoked=false,fenced=[],held=[];
+  let revoked=false,fenced=[],held=[],fenceStatus='unconfirmed';
   if(action==='add') {
     if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
     if(haveDb) {
@@ -171,7 +171,13 @@ async function workerAddRemove({action,name,file,root,request,operator}) {
     removeWorker(file,name);
     // Queued jobs for the removed worker settle worker_authority_revoked and its claimed jobs are fenced with the same reason;
     // no running service means the next start does both. A fence is not proof the worker stopped.
-    try { ({fenced=[],held=[]}=await request('/worker/removed','POST',{worker:name},{'x-operator-key':operator()})); } catch { /* no running service */ }
+    try {
+      const receipt=await request('/worker/removed','POST',{worker:name},{'x-operator-key':operator()});
+      if(receipt?.worker===name&&receipt.fence_status==='recorded'&&Array.isArray(receipt.fenced)&&Array.isArray(receipt.held)) {
+        ({fenced,held}=receipt);
+        fenceStatus='recorded';
+      }
+    } catch { /* No authenticated receipt: removal of the roster entry does not prove durable fences. */ }
     // The service still knows the name until it restarts, so it can revoke; no service or no connection is not an error.
     try { await request('/connect/revoke','POST',{worker:name},{'x-operator-key':operator()}); revoked=true; } catch { /* no running service, or no active connection */ }
   }
@@ -179,8 +185,9 @@ async function workerAddRemove({action,name,file,root,request,operator}) {
   const restart=serviceRestartCommand(home);
   const next=restart?`Restart the service so it takes effect: ${restart}`:`Restart your Dalan service so it takes effect (no installed service was found for ${home}).`;
   const fence=action==='remove'&&(fenced.length||held.length)?`${fenced.length?`\nFenced ${fenced.length} claimed job${fenced.length===1?'':'s'} (${fenced.join(', ')}): the worker can no longer report on ${fenced.length===1?'it':'them'}. Withdrawing the worker's authority is not proof that its work stopped.`:''}${held.length?`\n${held.length} job${held.length===1?'':'s'} could not be settled yet and stay${held.length===1?'s':''} as ${held.length===1?'it was':'they were'} (${held.map(h=>h.request_id).join(', ')}); a service restart retries ${held.length===1?'it':'them'}.`:''}`:'';
-  const text=`${action==='add'?`added worker ${name} (no repositories granted; use dalan worker allow ${name} OWNER/REPO)`:`removed worker ${name}${revoked?' and revoked its connection':''}`}${fence}\n${next}${action==='add'?`\nThen: dalan connect start --worker ${name}`:''}`;
-  return {worker:name,action,...(action==='remove'?{connection_revoked:revoked,fenced_jobs:fenced,held_jobs:held}:{}),restart_command:restart,text};
+  const unconfirmed=action==='remove'&&fenceStatus==='unconfirmed'?'\nDurable job fencing was not confirmed. Keep this worker out of the roster until the service has reconciled its old grants. This does not prove any run stopped.':'';
+  const text=`${action==='add'?`added worker ${name} (no repositories granted; use dalan worker allow ${name} OWNER/REPO)`:`removed worker ${name}${revoked?' and revoked its connection':''}`}${fence}${unconfirmed}\n${next}${action==='add'?`\nThen: dalan connect start --worker ${name}`:''}`;
+  return {worker:name,action,...(action==='remove'?{connection_revoked:revoked,fence_status:fenceStatus,fenced_jobs:fenced,held_jobs:held}:{}),restart_command:restart,text};
 }
 
 function workerSetup() {

@@ -2710,10 +2710,24 @@ export class Store {
     return record?{return_record:record}:{};
   }
 
+  workerEnrollmentState(worker) {
+    if(typeof this.workerEnrollmentLive!=='function')return 'enrolled'; // Offline Store callers retain their existing checks.
+    try {
+      const observed=this.workerEnrollmentLive(worker);
+      return observed===true?'enrolled':observed===false?'revoked':'unknown';
+    } catch {return 'unknown';}
+  }
+  assertWorkerEnrollment(worker) {
+    const state=this.workerEnrollmentState(worker);
+    if(state==='enrolled')return;
+    const code=state==='revoked'?'worker_authority_revoked':'worker_authority_unconfirmed';
+    const message=state==='revoked'?refusalText(code):'Current worker enrollment could not be verified. No new work or effect was authorized.';
+    throw Object.assign(new Error(message),{code});
+  }
+
   // identity: the assignment as the submitter sent it, when the stored payload differs (scope narrowing); a retry then still matches.
   relationshipForSubmission(worker,relationshipId=null) {
-    if(this.workerEnrollmentLive?.(worker??'dot')===false)
-      throw Object.assign(new Error(refusalText('worker_authority_revoked')),{code:'worker_authority_revoked'});
+    this.assertWorkerEnrollment(worker??'dot');
     // The latest relationship is the last one inserted (rowid), never the newest wall-clock stamp: a clock that stepped back must not
     // make a re-paired worker's new relationship sort older than the ended one.
     const relationship=this.db.prepare('SELECT * FROM relationships WHERE counterpart_ref=? ORDER BY rowid DESC LIMIT 1').get(worker??'dot');
@@ -4061,6 +4075,7 @@ export class Store {
   // It writes nothing, so a refusal leaves the worktree, the workspace rows and the activity counters as they were.
   assertWorkerConnection(id,claimId,subject,worker='dot',connectionId=null) {
     if(!this.mayAct(worker,id))throw new Error('invalid claim');
+    this.assertWorkerEnrollment(worker);
     const c=this.liveHeldClaim(id,claimId,subject,worker);
     if(c)this.assertMutationConnection(id,c,connectionId);
   }
@@ -4204,7 +4219,8 @@ export class Store {
     if(!this.lentRunHoldingClaim?.(claim)||this.handoffAwaitingStart(claim)||this.isProtocolJob(claim.request_id))return false;
     // W1-46: the owner abandoned this epoch, so its grant has ended even while its lent command still runs (the host observer proves its stop).
     if(this.stopUnprovedHold(claim.request_id,claim.claim_id)?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`))return false;
-    try { this.assertMutationConnection(claim.request_id,claim,claim.connection_id); }
+    // Losing effect authority is not evidence that a supervised run stopped.
+    try { this.assertGrantConnectionLiveness(claim.request_id,claim,claim.connection_id); }
     catch { return false; }
     return true;
   }
@@ -7072,7 +7088,8 @@ export class Store {
     leaseMs=this.cappedClaimLeaseMs(leaseMs,worker);
     if(runTimeoutMs!==null&&(!Number.isSafeInteger(runTimeoutMs)||runTimeoutMs<1||runTimeoutMs>this.limits.leaseMs)) throw new Error('invalid run_timeout_ms');
     if(acquisitionId!==null&&(typeof acquisitionId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(acquisitionId))) throw new Error('invalid acquisition_id: use 1-128 letters, digits, underscores or hyphens');
-    if(!this.mayAct(worker,id)||this.workerEnrollmentLive?.(worker)===false) throw new Error('assignment not found');
+    if(!this.mayAct(worker,id)) throw new Error('assignment not found');
+    this.assertWorkerEnrollment(worker);
     if(this.db.prepare("SELECT 1 FROM facade_withdrawals WHERE request_id=? AND EXISTS (SELECT 1 FROM assignments WHERE request_id=? AND status='queued')").get(id,id))
       throw new Error('assignment withdrawal pending');
     if (this.paused()&&batchMode!=='retry') throw new Error(pausedClaimMessage);
@@ -7789,6 +7806,10 @@ export class Store {
   }
   // Commit-time authority only: never re-admit the grant against destination/repository policy.
   assertMutationConnection(id,claim,connectionId=null) {
+    this.assertGrantConnectionLiveness(id,claim,connectionId);
+    this.assertWorkerEnrollment(claim.worker);
+  }
+  assertGrantConnectionLiveness(id,claim,connectionId=null) {
     if(connectionId==null&&claim.connection_id==null&&typeof this.connectionIsLive!=='function')return;
     const refuse=()=>destinationError({error:'connection_not_live',request_id:id,
       message:'Claim mutation refused: the granting connection is not live or does not match.'});
@@ -8142,12 +8163,17 @@ export class Store {
     return {outcome:'failed',summary:`every apply_patch was rejected; last: ${attempts.last_rejection||'patch refused'}\n${summary}`};
   }
   assertWorkerFinishNotRevoked(id,claimId,subject,worker,connectionId=null) {
-    if(!this.db.prepare('SELECT 1 FROM worker_authority_fences WHERE request_id=?').get(id))return;
+    const fenced=!!this.db.prepare('SELECT 1 FROM worker_authority_fences WHERE request_id=?').get(id);
+    if(!fenced&&this.workerEnrollmentState(worker)==='enrolled')return;
     const c=this.db.prepare('SELECT subject,worker,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
     if(c?.subject===subject&&c.worker===worker&&(c.connection_id??null)===connectionId) {
       let live=false;
       try {live=connectionId===null?typeof this.connectionIsLive!=='function':this.connectionIsLive?.(connectionId)===true;} catch {}
-      if(live)throw Object.assign(new Error('worker_authority_revoked: this worker no longer has authority to finish this claim.'),{code:'worker_authority_revoked'});
+      if(live) {
+        if(fenced)throw Object.assign(new Error('worker_authority_revoked: this worker no longer has authority to finish this claim.'),{code:'worker_authority_revoked'});
+        this.assertWorkerEnrollment(worker);
+        return;
+      }
     }
     throw new Error('invalid claim');
   }
@@ -8816,6 +8842,7 @@ export class Store {
     if (stale) { this.db.prepare("UPDATE notifications SET state='suppressed',last_error=? WHERE id=?").run(`re-wake not sent: ${stale}`,id); return null; }
     if(row.kind==='event') {
       const sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(row.subscription_id);
+      if(sub&&this.workerEnrollmentState(sub.worker)!=='enrolled')return null;
       if(!this.subscriptionActive(sub)||!this.mayAct(sub.worker,row.request_id??row.message_id)) {this.db.prepare("UPDATE notifications SET state='suppressed',last_error='worker cannot see event' WHERE id=?").run(id);return null;}
     }
     const attemptId=`attempt_${randomUUID()}`;

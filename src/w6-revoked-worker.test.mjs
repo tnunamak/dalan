@@ -104,3 +104,93 @@ test('old requester readback and unsent return stop, while current W2 owner and 
   assert.deepEqual(JSON.parse(JSON.stringify(refused)),publicOwnerDenial());
   assert.doesNotMatch(JSON.stringify(refused),/original requester result|fixture-before-revoke/);
 });
+
+test('live roster removal refuses old claim effects before any durable settlement',t=>{
+  const f=fixture(t,{connected:true});
+  f.submit(held);
+  const grant=f.claim(held);
+  let enrollment=false;
+  f.store.workerEnrollmentLive=()=>enrollment;
+  const assertNoEffect=code=>{
+    assert.throws(()=>f.finish(held,grant,'late-private'),{code});
+    assert.throws(()=>f.store.assertWorkerConnection(held,grant.claim_id,subject,worker,connection),{code});
+    const claim=f.store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(held);
+    assert.throws(()=>f.store.assertMutationConnection(held,claim,connection),{code});
+    assert.equal(claim.state,'active');
+    f.store.lentRunHoldingClaim=()=>true;
+    assert.equal(f.store.hasWorkingLentClaim(claim),true,'missing effect authority is not stop evidence for a still-connected run');
+    assert.equal(f.store.get(held).report,null);
+    assert.equal(f.store.get(held).compute_stopped,false);
+    assert.equal(f.store.db.prepare('SELECT count(*) n FROM worker_authority_fences').get().n,0);
+    assert.equal(f.store.db.prepare('SELECT count(*) n FROM late_evidence').get().n,0);
+  };
+  assertNoEffect('worker_authority_revoked');
+  assert.throws(()=>f.finish(held,grant,'late-private','foreign'),/^Error: invalid claim$/);
+  enrollment=null;
+  assertNoEffect('worker_authority_unconfirmed');
+  f.store.workerEnrollmentLive=()=>{throw new Error('private inaccessible roster');};
+  assertNoEffect('worker_authority_unconfirmed');
+  assert.throws(()=>f.finish(held,grant,'late-private'),error=>!error.message.includes('private inaccessible'));
+  f.store.workerEnrollmentLive=()=>true;
+  assert.equal(typeof f.finish(held,grant,'current retained worker').receipt_id,'string');
+});
+
+test('a mediated tool write paused before dispatch rechecks worker enrollment',async t=>{
+  const {createToolRegistry}=await import('./tool-registry.mjs');
+  const f=fixture(t);
+  let enrolled=true,calls=0;
+  f.store.workerEnrollmentLive=()=>enrolled;
+  const ready=Promise.withResolvers(),unpause=Promise.withResolvers();
+  const registry=createToolRegistry({store:f.store,handlers:{echo:{run:()=>{calls++;return {fixture:'not a real effect'};}}},
+    hooks:{afterIdempotencyLookup:()=>{ready.resolve();return unpause.promise;}}});
+  registry.register({name:'fixture_write',description:'Inert write sentinel',class:'write',
+    inputSchema:{type:'object',properties:{}},handler:{kind:'echo'}});
+  registry.grant('fixture_write',worker);
+  const call=registry.callTool({worker,tool:'fixture_write',class:'write',args:{},
+    schema_hash:registry.listTools(worker).tools[0].schema_hash,idempotency_key:'fixture-raced'});
+  const refused=assert.rejects(call,{code:'worker_authority_revoked'});
+  await ready.promise;
+  enrolled=false;
+  unpause.resolve();
+  await refused;
+  assert.equal(calls,0);
+  assert.equal(f.store.db.prepare('SELECT count(*) n FROM tool_idempotency').get().n,0);
+});
+
+test('worker remove CLI distinguishes a durable fence receipt from a failed or mismatched response',async()=>{
+  const source=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const fn=source.slice(source.indexOf('async function workerAddRemove('),source.indexOf('function workerSetup()'));
+  // Replace only the unrelated presentation import; all actions and paths below are inert.
+  const run=runInNewContext(fn.replace("await import('../src/service.mjs')","fixtureService")+'\nworkerAddRemove',
+    {path:{join:()=>'/unused'},fs:{existsSync:()=>false},home:'/fixture',removeWorker:()=>{},
+      fixtureService:{serviceRestartCommand:()=>null}});
+  const input=reply=>({action:'remove',name:worker,file:'/unused',root:'/unused',operator:()=>null,
+    request:async url=>{if(url==='/worker/removed'){if(reply instanceof Error)throw reply;return reply;}throw new Error('fixture no connection');}});
+  for(const reply of [new Error('not observed'),{worker:'unrelated',fence_status:'recorded',fenced:[],held:[]},{worker,fenced:[],held:[]}]) {
+    const result=await run(input(reply));
+    assert.equal(result.fence_status,'unconfirmed');
+    assert.match(result.text,/Keep this worker out of the roster/);
+    assert.match(result.text,/does not prove any run stopped/);
+  }
+  assert.equal((await run(input({worker,fence_status:'recorded',fenced:[],held:[]}))).fence_status,'recorded');
+});
+
+test('an unsent registered post stays pending while roster revocation or uncertainty blocks dispatch',async t=>{
+  const {createToolRegistry,createT3PostHandler}=await import('./tool-registry.mjs');
+  const f=fixture(t);
+  let enrolled=false,calls=0;
+  f.store.workerEnrollmentLive=()=>enrolled;
+  const handler=createT3PostHandler({store:f.store,post:()=>{calls++;}});
+  const registry=createToolRegistry({store:f.store,handlers:{t3_post:handler}});
+  registry.register({name:'fixture_post',description:'Inert deferred post',class:'write',handler:{kind:'t3_post',thread_id:'fixture'},
+    inputSchema:{type:'object',properties:{kind:{type:'string'},text:{type:'string'}},required:['kind','text']}});
+  registry.grant('fixture_post',worker);
+  f.store.db.prepare('INSERT INTO tool_outbox(tool,worker,kind,text,created_at,thread_id) VALUES(?,?,?,?,?,?)')
+    .run('fixture_post',worker,'question','private fixture body',f.store.stamp(),'fixture');
+  assert.equal(await handler.flushDue(),0);
+  enrolled=null;
+  assert.equal(await handler.flushDue(),0);
+  assert.equal(calls,0);
+  const row=f.store.db.prepare('SELECT sent_at,uncertain_at FROM tool_outbox').get();
+  assert.equal(row.sent_at,null); assert.equal(row.uncertain_at,null);
+});

@@ -708,7 +708,13 @@ store.retireUnknownSubscriptions();
 // Config and auth validation above must finish before Store opens or migrates the database.
 store.capacity=claimCapacity; store.limits=redeliveryLimits;
 store.bindW1StartupConfig({requesterAllowance:startupRequesterAllowance});
-store.workerEnrollmentLive=worker=>repoPolicyFor(null).workers.has(worker);
+// Enrollment is not repository policy; a repo edit does not cancel a live
+// claim. Read the current roster without the repo audit, and do not silently
+// fall back to the legacy profile if the named roster disappears.
+store.workerEnrollmentLive=worker=>{
+  const current=loadWorkers(workersFile,{builtin:builtinMode});
+  return !legacyProfile&&current.legacy?null:current.workers.has(worker);
+};
 store.afterCommitFailed=error=>{ try { log({kind:'after_commit_failed',reason:String(error?.message??error).slice(0,200)}); } catch { /* the log itself failed; nothing else to do */ } };
 const a2aRouteFile=readEnv('DALAN_A2A_WORKER_CONFIG');
 let a2aOwnerWorker=null;
@@ -2265,6 +2271,7 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
   // A running call counts as claim activity for the silence limit (a long patch, clone or finish makes no other call meanwhile).
   let inFlightClaim=null;
   try {
+    store.assertWorkerEnrollment(principal.worker);
     if(typeof a?.request_id==='string'&&typeof a?.claim_id==='string'&&store.hasAssignment(a.request_id)&&
       store.beginCall(a.request_id,a.claim_id,principal.subject,principal.worker)) inFlightClaim=a.claim_id;
     if(name==='claim'&&typeof a?.request_id==='string'&&store.hasAssignment(a.request_id)&&store.mayAct(principal.worker,a.request_id)&&
@@ -2367,6 +2374,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const control=await import('./t3-control.mjs');
         const t3=await import('./t3.mjs');
         const authorize=()=>{
+          store.assertWorkerEnrollment(principal.worker);
           const threads=toolRegistry.t3Threads(name,principal);
           if(name!=='t3_thread_list' && !threads.has(a.threadId)) {
             blockedByThreadGrant=true;
@@ -2395,7 +2403,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
           // revocation afterward cannot turn a successful effect into a denied receipt.
           if(t3ReadTools.has(name)) authorize();
         }
-      } else result=await ownerNotices.notify(principal.worker,str(a.text,'text',1000),notificationKey);
+      } else {
+        store.assertWorkerEnrollment(principal.worker);
+        result=await ownerNotices.notify(principal.worker,str(a.text,'text',1000),notificationKey);
+      }
       t3Audit.appendT3Audit(store.db,audit,principal.subject,'success',result);
       if(result && typeof result==='object' && Object.hasOwn(result,'_audit_ids')) { const {_audit_ids,...publicResult}=result; return publicResult; }
       return result;
@@ -2473,7 +2484,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       store.markWorkerExposure(worker,name);
       // The registry owns policy: grants, class match, argument validation, rate limits and audit.
       try { return (await toolRegistry.callTool({worker,tool:a.tool,class:name==='call_tool_read'?'read':'write',args:a.arguments,schema_hash:a.schema_hash,idempotency_key:a.idempotency_key,context:principal})).result; }
-      catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
+      catch(e) { if(e instanceof RegistryError&&!['worker_authority_revoked','worker_authority_unconfirmed'].includes(e.code)) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
     }
     case 'list_pending': {
       const generation=requirePollGeneration(pollGeneration(principal));
@@ -2951,7 +2962,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         }
         const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
         if(e.code==='bridge_quiescing') return quiesceRpcRefusal();
-        if(e.code==='worker_authority_revoked')error.structuredContent={code:e.code};
+        if(['worker_authority_revoked','worker_authority_unconfirmed'].includes(e.code))error.structuredContent={code:e.code};
         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
         if(e.code==='settlement_capacity_full')error.structuredContent={code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})};
         if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};
@@ -4233,7 +4244,7 @@ const adminServer=http.createServer(async(req,res)=>{
         try { await ownerNotices.alert('Worker removed; '+outcome.held.length+' job(s) still pending',`${body.worker} is removed. These jobs could not be settled yet; a service restart retries them, or cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,`worker_removed_held:${body.worker}:${outcome.held.map(h=>h.request_id).join(',')}`); }
         catch(error) { log({kind:'worker_authority_revoked_alert_failed',error:String(error?.message??error).slice(0,200)}); }
       }
-      return json(res,200,{worker:body.worker,...outcome});
+      return json(res,200,{worker:body.worker,fence_status:'recorded',...outcome});
     }
     if(url.pathname.startsWith('/connect/')) {
       adminOperator(req);
