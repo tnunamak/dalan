@@ -8,8 +8,12 @@ import { fileURLToPath } from 'node:url';
 
 // Tests commonly spawn Git in disposable repositories. An inherited repository
 // override beats their working directory, and a global write must stay disposable.
-for (const key of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_COMMON_DIR','GIT_PREFIX'])
+for (const key of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_COMMON_DIR','GIT_PREFIX',
+  'GIT_CONFIG_COUNT','GIT_CONFIG_PARAMETERS'])
   delete process.env[key];
+// Numbered config pairs (GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n) carry caller config too.
+for (const key of Object.keys(process.env))
+  if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key)) delete process.env[key];
 const gitRoot = mkdtempSync(join(tmpdir(), 'dalan-fixture-git-'));
 const gitConfig = join(gitRoot, 'config');
 writeFileSync(gitConfig, '', {mode:0o600});
