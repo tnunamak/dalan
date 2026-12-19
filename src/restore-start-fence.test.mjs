@@ -152,6 +152,65 @@ test('existing open uses rw URI without creation if the last file name vanishes'
   assert(!fs.existsSync(file));
 });
 
+test('failed namespace release closes an opened handle once and keeps the release error',t=>{
+  const root=makeRoot(t),file=path.join(root,fileName);
+  fs.writeFileSync(file,'inert existing Store');
+  const releaseError=new Error('fixture release failure'),closeError=new Error('fixture close failure');
+  const events=[];
+  assert.throws(()=>openBridgeDatabase(file,{
+    acquire:()=>()=>{events.push('release');throw releaseError;},
+    construct:()=>{events.push('open');return {close(){events.push('close');throw closeError;}};},
+  }),error=>error===releaseError);
+  assert.deepEqual(events,['open','release','close']);
+});
+
+test('failed construction keeps its original error even if namespace release also fails',t=>{
+  const root=makeRoot(t),file=path.join(root,fileName);
+  fs.writeFileSync(file,'inert existing Store');
+  const openError=new Error('fixture construction failure');
+  const events=[];
+  assert.throws(()=>openBridgeDatabase(file,{
+    acquire:()=>()=>{events.push('release');throw new Error('fixture release failure');},
+    construct:()=>{events.push('open');throw openError;},
+  }),error=>error===openError);
+  assert.deepEqual(events,['open','release']);
+});
+
+test('success transfers handle ownership to the caller after namespace release',t=>{
+  const root=makeRoot(t),file=path.join(root,fileName);
+  fs.writeFileSync(file,'inert existing Store');
+  const events=[], handle={close(){events.push('close');}};
+  assert.equal(openBridgeDatabase(file,{
+    acquire:()=>()=>events.push('release'),
+    construct:()=>{events.push('open');return handle;},
+  }),handle);
+  assert.deepEqual(events,['open','release']);
+  handle.close();
+  assert.deepEqual(events,['open','release','close']);
+});
+
+test('Store closes its handle if post-initialization fails, without masking the failure',()=>{
+  const primary=new Error('fixture post-initialization failure');
+  let closeCount=0,close;
+  class FailingStore extends Store {
+    retireUnknownSubscriptions() {
+      close=this.db.close.bind(this.db);
+      this.db.close=()=>{
+        closeCount++;
+        close();
+        throw new Error('fixture close failure');
+      };
+      throw primary;
+    }
+  }
+  try {
+    assert.throws(()=>new FailingStore(':memory:'),error=>error===primary);
+    assert.equal(closeCount,1);
+  } finally {
+    if(!closeCount)close?.();
+  }
+});
+
 test('managed tree and database use one stable outside namespace lock',t=>{
   const root=makeRoot(t);
   const dir=path.join(root,'.local','share','dot-bridge'), file=path.join(dir,'bridge.db');
