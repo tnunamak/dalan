@@ -132,7 +132,7 @@ test('warm npm and Go trees still require complete pinned inputs',async t=>{
   write(goNoSum,'go.mod','module example.invalid/absent-sum\n\ngo 1.24.0\n');
   const lockOnly=path.join(root,'npm-lock-only');
   write(lockOnly,'package-lock.json','{"name":"lock-only","lockfileVersion":3,"packages":{"":{}}}');
-  const invalidLocks=['{broken','{"lockfileVersion":3}','{"lockfileVersion":1,"packages":{}}'].map((body,i)=>{
+  const invalidLocks=['{broken','{"lockfileVersion":3}','{"lockfileVersion":1,"packages":{}}','{"lockfileVersion":3,"packages":[]}'].map((body,i)=>{
     const repo=path.join(root,'npm-invalid-'+i);
     write(repo,'package.json','{"name":"invalid-lock","private":true}');
     write(repo,'package-lock.json',body);
@@ -203,6 +203,23 @@ test('warm npm and Go trees still require complete pinned inputs',async t=>{
   await t.test('a pinned unusable lock is distinct from missing pin evidence',async()=>{
     for(const {repo,sha} of invalidLocks) await assert.rejects(()=>check(repo,sha),{code:'dependencies_unsupported'});
     await assert.rejects(()=>check(invalidLocks[0].repo,'0'.repeat(40)),{code:'setup_input_unverified'});
+  });
+  const metadata=(repo,sha,dir)=>{
+    const host={mirrorFor:()=>repo};
+    const verdict=Workspace.prototype.dependenciesUnsupported.call(host,
+      {execution_scope:'read-only',inputs:[{github_repo:'fixture/pin',base_sha:sha}]},dir);
+    if(dir===null) assert.ok(host.unsupportedMemo?.has('fixture/pin@'+sha),'verified pinned metadata lookup ran');
+    return verdict;
+  };
+  await t.test('valid lock-only is compatible in the metadata path and checks without warming npm',async()=>{
+    assert.equal(await check(lockOnly,lockOnlySha),'none');
+    assert.deepEqual([metadata(lockOnly,lockOnlySha,lockOnly),metadata(lockOnly,lockOnlySha,null)],[null,null]);
+  });
+  await t.test('packages arrays are rejected identically in metadata and preparation',async()=>{
+    const {repo,sha}=invalidLocks[3];
+    const reason='only npm lockfiles of version 2 or 3 with a packages object are supported';
+    await assert.rejects(()=>check(repo,sha),{code:'dependencies_unsupported',message:new RegExp(reason)});
+    assert.deepEqual([metadata(repo,sha,repo),metadata(repo,sha,null)],[reason,reason]);
   });
   await t.test('an absent root manifest on both sides is not an edit or an install',async()=>{
     assert.equal(await check(lockOnly,lockOnlySha),'none');

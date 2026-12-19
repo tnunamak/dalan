@@ -53,10 +53,11 @@ const tarballPath = spec => { const match = LOCAL_TARBALL.exec(String(spec)); re
 const tarballSpec = spec => LOCAL_TARBALL.test(String(spec)) && !String(spec).slice(5).startsWith('/') && !/(^|\/)node_modules(\/|$)/.test(String(spec));
 const workspaceKeys = data => Object.keys(data.packages).filter(name => name && !name.startsWith('node_modules/') && !name.includes('/node_modules/'));
 function unsupportedReason(pkg, data) {
-  if (![2, 3].includes(data.lockfileVersion) || !data.packages || typeof data.packages !== 'object') return 'only npm lockfiles of version 2 or 3 are supported';
+  if (![2, 3].includes(data.lockfileVersion) || !data.packages || typeof data.packages !== 'object' || Array.isArray(data.packages))
+    return 'only npm lockfiles of version 2 or 3 with a packages object are supported';
   const workspaces = new Set(workspaceKeys(data));
-  if (workspaces.size && !pkg.workspaces) return 'the lock lists workspaces the manifest does not declare';
-  if (pkg.workspaces && !workspaces.size) return 'only root npm lockfiles with their workspaces are supported';
+  if (pkg && workspaces.size && !pkg.workspaces) return 'the lock lists workspaces the manifest does not declare';
+  if (pkg?.workspaces && !workspaces.size) return 'only root npm lockfiles with their workspaces are supported';
   for (const name of workspaces) if (!safeRelative(name)) return 'a workspace path is unsupported';
   const local = 'local or link dependencies are unsupported';
   for (const [name, entry] of Object.entries(data.packages)) {
@@ -69,21 +70,31 @@ function unsupportedReason(pkg, data) {
   }
   return null;
 }
-// The repository-relative files that must match the owner's pinned base for a lock to be prepared from it: each workspace's package.json and each local tarball.
-export function localInputFiles(lock) {
-  const data = JSON.parse(lock);
+// These repository-relative files must agree with the pin even if a cache entry exists.
+const localFilesOf = data => {
   const tarballs = Object.values(data.packages ?? {}).map(entry => tarballPath(entry?.resolved)).filter(Boolean);
   return [...new Set([...workspaceKeys(data).map(name => `${name}/package.json`), ...tarballs])].sort();
-}
+};
+export function localInputFiles(lock) { return localFilesOf(JSON.parse(lock)); }
 const INVALID_JSON = 'manifest or lock is not valid JSON';
-export function unsupportedDependencies(manifest, lock) {
-  if (!lock) return null;
+
+// Null represents absent evidence supplied by the caller, not JSON null.
+// A supported lock without a root manifest can describe a compatible checkout,
+// but it never identifies a reusable or installable npm tree.
+export function classifyNpmDependencies(manifest, lock) {
+  if (lock == null) return {kind:'none'};
+  const lockOnly = manifest == null;
   let pkg, data;
-  try { pkg = JSON.parse(manifest); data = JSON.parse(lock); }
-  catch { return INVALID_JSON; }
-  if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg) || !data || typeof data !== 'object' || Array.isArray(data))
-    return INVALID_JSON;
-  return unsupportedReason(pkg, data);
+  try { pkg = lockOnly ? null : JSON.parse(manifest); data = JSON.parse(lock); }
+  catch { return {kind:'unsupported',reason:INVALID_JSON}; }
+  const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  if ((!lockOnly && !object(pkg)) || !object(data)) return {kind:'unsupported',reason:INVALID_JSON};
+  const reason = unsupportedReason(pkg,data);
+  return reason ? {kind:'unsupported',reason}
+    : {kind:lockOnly?'lock_only':'npm',localFiles:localFilesOf(data),workspaces:workspaceKeys(data).sort()};
+}
+export function unsupportedDependencies(manifest, lock) {
+  return classifyNpmDependencies(manifest,lock).reason ?? null;
 }
 function inputs(source) {
   const root = path.resolve(source);
@@ -91,16 +102,12 @@ function inputs(source) {
   const lock = readRegular(path.join(root, 'package-lock.json'), true);
   if (!lock) return null;
   const manifest = readRegular(path.join(root, 'package.json'));
-  let pkg, data;
-  // The same reason and code as unsupportedDependencies, which claim and get report for the same bytes.
-  try { pkg = JSON.parse(manifest); data = JSON.parse(lock); } catch { throw failure('dependencies_unsupported', INVALID_JSON); }
-  if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg) || !data || typeof data !== 'object' || Array.isArray(data)) throw failure('dependencies_unsupported', INVALID_JSON);
-  const unsupported = unsupportedReason(pkg, data);
-  if (unsupported) throw failure('dependencies_unsupported', unsupported);
+  const classified = classifyNpmDependencies(manifest,lock);
+  if (classified.kind !== 'npm') throw failure('dependencies_unsupported',classified.reason ?? INVALID_JSON);
   const identity = { lock_sha256: hash(lock), manifest_sha256: hash(manifest), runtime: runtime() };
   // Workspace manifests and local tarballs are read without following symlinks, and their hashes join the identity.
-  const files = new Map(), workspaces = workspaceKeys(data).sort();
-  for (const name of localInputFiles(lock)) {
+  const files = new Map(), {workspaces,localFiles}=classified;
+  for (const name of localFiles) {
     const dir = path.dirname(path.join(root, name));
     // A missing workspace directory is an invalid input like a missing manifest, not an untyped crash.
     let real;

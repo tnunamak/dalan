@@ -18,7 +18,7 @@ import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead, readScopeNarrowed } from './host-execution-policy.mjs';
 import { OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT } from './delegated-result-fields.mjs';
-import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, localInputFiles, preparedNodeStore } from './prepared-node-modules.mjs';
+import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, classifyNpmDependencies, preparedNodeStore } from './prepared-node-modules.mjs';
 import { sweepStoreTombstones } from './prepared-store-prune.mjs';
 import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported, preparedGoStore } from './prepared-go-modules.mjs';
@@ -2342,20 +2342,13 @@ export class Workspace {
         const code='setup_input_unverified';
         throw Object.assign(new Error(`${code}: could not verify npm inputs against the pinned base commit`),{code});
       }
-      let unsupported, files;
-      try {
-        const data=JSON.parse(lock);
-        if(![2,3].includes(data?.lockfileVersion) || !data.packages || typeof data.packages!=='object' || Array.isArray(data.packages))
-          unsupported='only npm lockfiles of version 2 or 3 with a packages object are supported';
-        else if(manifest) unsupported=unsupportedDependencies(manifest,lock);
-        if(!unsupported) files=localInputFiles(lock);
-      } catch { unsupported='manifest or lock is not valid JSON'; }
-      if(unsupported) {
+      const classified=classifyNpmDependencies(manifest,lock);
+      if(classified.kind==='unsupported') {
         const code='dependencies_unsupported';
-        throw Object.assign(new Error(`${code}: ${unsupported}`),{code});
+        throw Object.assign(new Error(`${code}: ${classified.reason}`),{code});
       }
-      unchangedFromBase(files,undefined,true);
-      if(unprepared(resolvePreparedNodeModules)) await prepare(prepareNodeModulesInChild);
+      unchangedFromBase(classified.localFiles,undefined,true);
+      if(classified.kind==='npm' && unprepared(resolvePreparedNodeModules)) await prepare(prepareNodeModulesInChild);
     }
     // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
     const pnpmInputs=()=>{try{return pnpmInputFiles(fs.readFileSync(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
