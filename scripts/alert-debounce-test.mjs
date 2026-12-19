@@ -14,6 +14,7 @@ async function fixture(run) {
   const alertsFile=path.join(root,'alerts.env'),dbFile=path.join(root,'bridge.db');
   process.env.DOT_BRIDGE_ALERTS_FILE=alertsFile;
   let now=origin,store,skipped=0,pause=0,mode='ok';
+  let stale={count:0,max_idle_ms:0},denied={count:0,request_ids:[]};
   const attempts=[],accepted=[],logged=[],closedBodies=[];
   const response=status=>new Response(new ReadableStream({
     cancel() {
@@ -37,13 +38,14 @@ async function fixture(run) {
       skipped_by_worker:{count:skipped,request_ids:skipped?['fixture-job']:[]},
       claimed_outer_count:0,max_claimed_outer_assignments:2,
       subscription:{expires_at:null,auth_failures:0},subscriptions_active:1,
-      stale_claims:{count:0,max_idle_ms:0},unclaimed_after_reannounce:{count:0,oldest_age_ms:0},worker_silence_ms:0});
+      stale_claims:stale,claim_denied:denied,unclaimed_after_reannounce:{count:0,oldest_age_ms:0},worker_silence_ms:0});
     store.overEstimate=()=>[];
     store.denialNotes=()=>({matches:[]});store.ackDenialNotes=()=>{};
   }
   const h={
     get store(){return store;},get now(){return now;},set now(value){now=value;},
     advance:ms=>{now+=ms;},skip:value=>{skipped=value;},pause:value=>{pause=value;},
+    stale:value=>{stale=value;},denied:value=>{denied=value;},
     publisher:value=>{mode=value;},configure,attempts,accepted,logged,closedBodies,
     removeConfig:()=>rm(alertsFile,{force:true}),
     // Drive the alert loop with the test publisher. Owner-thread routing and its receipts are tested separately.
@@ -282,6 +284,31 @@ await test('inferred breaks also require a sustained queued-work interval',()=>f
   h.advance(25*MIN);await h.tick();await h.tick();
   assert.equal(h.count('attention','worker_break:'),1);
   h.store.clearBreak();await h.tick();assert.equal(h.count('recovered','worker_break resolved:'),1);
+}));
+
+await test('stale claim notice reports observed inactivity without inferring lease or takeover state',()=>fixture(async h=>{
+  h.stale({count:1,max_idle_ms:20*MIN});
+  await h.tick();
+  h.advance(31*MIN);
+  await h.tick();
+  assert.equal(h.count('attention','stale_claims:'),1);
+  const notice=h.accepted.find(n=>n.body.startsWith('stale_claims:')).body;
+  assert.match(notice,/no progress or job-specific tool activity observed for up to 20 min/i);
+  assert.doesNotMatch(notice,/leases have expired|take them over|does not abandon/i);
+}));
+
+for(const hold of [false,true]) await test(`claim denial notice attributes the report and separates any active hold: ${hold}`,()=>fixture(async h=>{
+  const until=new Date(h.now+45*MIN).toISOString();
+  h.denied({count:1,request_ids:['fixture-denied'],...(hold?{capacity_hold_until:until}:{})});
+  await h.tick();
+  h.advance(31*MIN);
+  await h.tick();
+  assert.equal(h.count('attention','claim_denied:'),1);
+  const notice=h.accepted.find(n=>n.body.startsWith('claim_denied:')).body;
+  assert.match(notice,/worker reported a claim denial.*fixture-denied/i);
+  assert.doesNotMatch(notice,/reviewer|will not retry|no longer re-wakes|capacity overrun/i);
+  assert.equal(notice.includes('A bridge re-wake hold is active'),hold);
+  if(hold) assert.ok(notice.includes(until));
 }));
 
 await test('pause suspicion requires queued work for the whole delay',()=>fixture(async h=>{
