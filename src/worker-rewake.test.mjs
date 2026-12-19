@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {Store} from './store.mjs';
+import {historyState,writeWitness,checkRestore} from './restore-witness.mjs';
 import {workerWakeBodyRefusal} from './webhook-events.mjs';
 import {parseWorkers} from './workers.mjs';
 
@@ -385,4 +386,32 @@ for(const readyHead of [false,true])test('proved due scan survives reopen and ke
     open();
   }
   assert.fail('the tail must be examined despite reopen and head traffic');
+});
+
+for(const legacyCursor of [false,true])test('notice discovery alone leaves an earlier v4 witness valid: '+legacyCursor,t=>{
+  const dir=mkdtempSync(join(tmpdir(),'notice-discovery-witness-')),file=join(dir,'fixture.db');
+  let store=new Store(file);
+  t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
+  const add=store.db.prepare(`INSERT INTO notifications(id,kind,state,next_at,created_at)
+    VALUES(?,'blocker','pending',0,'2020-01-01')`);
+  for(let i=0;i<65;i++)add.run('held-'+String(i).padStart(3,'0'));
+  const oldKey='notification_due_tail_v1';
+  const oldCursor=JSON.stringify({after:[0,'2020-01-01','held-018'],through:[0,'2020-01-01','held-064']});
+  // A deployed v4 database may already contain this covered row. Keep it
+  // untouched; do not change how any retained witness digests that row.
+  if(legacyCursor)store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(oldKey,oldCursor);
+  const witnessRoot=join(dir,'witness'),homeId='f'.repeat(16),issuer=null;
+  if(store.db.prepare("SELECT 1 FROM pragma_table_info('alert_cursors') WHERE name='page_state'").get())
+    store.db.exec('ALTER TABLE alert_cursors DROP COLUMN page_state');
+  const candidate=historyState(file);
+  writeWitness(witnessRoot,homeId,{kind:'backup',state:candidate,issuer,copy:'inert-copy'});
+  store.db.close();
+  store=new Store(file);
+  store.workerWakeSourceReady=()=>false;
+  assert.deepEqual(store.due(),[]);
+  assert.doesNotThrow(()=>checkRestore({witnessRoot,homeId,candidate,issuer,live:historyState(file)}));
+  assert.equal(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(oldKey)?.value,legacyCursor?oldCursor:undefined);
+  store.db.prepare("INSERT INTO bridge_state(key,value) VALUES('fixture_accepted_fact','changed')").run();
+  assert.throws(()=>checkRestore({witnessRoot,homeId,candidate,issuer,live:historyState(file)}),
+    {reason:'rollback_past_new_commit'});
 });

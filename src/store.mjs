@@ -1648,6 +1648,9 @@ export class Store {
       // The lifecycle type list grows without a schema step of its own (work_started joined after 72). A table built
       // before a type was added rejects every write of it, so widen it on every open; a current table is left as it is.
       addControlColumns(this.db);
+      // These continuation keys are discovery bookkeeping, not restore facts.
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('alert_cursors') WHERE name='page_state'").get())
+        this.db.exec('ALTER TABLE alert_cursors ADD COLUMN page_state TEXT');
       setupContinuingEvents(this.db);
       this.db.exec(`CREATE TABLE IF NOT EXISTS voluntary_release_receipts(
         request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
@@ -8568,17 +8571,19 @@ export class Store {
       if(this.workerWakeSourceReady(row,blocked)) ready.push(row);
     };
     const scanKey='notification_due_tail_v1';
-    const saved=this.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(scanKey);
+    // Do not change the legacy bridge_state row: a retained v4 checkpoint
+    // can already cover it. Start the new bookkeeping cursor independently.
+    const saved=this.db.prepare('SELECT page_state FROM alert_cursors WHERE name=?').get(scanKey);
     const persist=scan=>{
-      if(scan) this.db.prepare(`INSERT INTO bridge_state(key,value) VALUES(?,?)
-        ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(scanKey,JSON.stringify(scan));
-      else if(saved) this.db.prepare('DELETE FROM bridge_state WHERE key=?').run(scanKey);
+      if(scan) this.db.prepare(`INSERT INTO alert_cursors(name,value,page_state) VALUES(?,0,?)
+        ON CONFLICT(name) DO UPDATE SET page_state=excluded.page_state`).run(scanKey,JSON.stringify(scan));
+      else if(saved) this.db.prepare('DELETE FROM alert_cursors WHERE name=?').run(scanKey);
     };
     const validKey=value=>Array.isArray(value)&&value.length===3&&Number.isSafeInteger(value[0])&&
       typeof value[1]==='string'&&typeof value[2]==='string';
     let scan;
     try {
-      const value=JSON.parse(saved?.value??'null');
+      const value=JSON.parse(saved?.page_state??'null');
       if(validKey(value?.after)&&validKey(value?.through)&&compare(value.after,value.through)<0)scan=value;
     } catch { /* An unreadable cursor is not evidence; start a fresh pass. */ }
     const oldest=page(oldestSize);
