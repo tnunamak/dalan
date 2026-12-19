@@ -933,7 +933,7 @@ function publicWorkerGet(response) {
   return Object.hasOwn(response,'assignment')?{...redacted,assignment}:redacted;
 }
 function crashAt(point, requestId) { return readEnv('DALAN_CRASH_AT')===point && (!readEnv('DALAN_CRASH_REQUEST_ID') || readEnv('DALAN_CRASH_REQUEST_ID')===requestId); }
-const T3_READ_TOOLS_OFF={off:true,message:'T3 thread tools are off; the needed context is inlined in your assignment.'};
+const T3_READ_TOOLS_OFF={off:true,message:'T3 thread reads and waits are off; the needed context is inlined in your assignment.'};
 // The final boundary for every HTTP response: error text and error data pass the redactor whatever path built them.
 function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(res,status,value))return; if (value && typeof value === 'object' && !Array.isArray(value)) for (const key of ['error', 'reason', 'check_metadata_error']) if (value[key] !== undefined) value = { ...value, [key]: redactOutput(value[key]) };
   const problem = !eventStream && isProblemCandidate(status,value); if(problem) value = problemDocument(status,value);
@@ -2421,7 +2421,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     t3Audit.appendT3Audit(store.db,audit,principal.subject,'started');
     let blockedByThreadGrant=false;
     try {
-      if((name==='t3_thread_list'||name==='t3_thread_read')&&t3ReadToolsOff()) {
+      if(t3ReadTools.has(name)&&t3ReadToolsOff()) {
         t3Audit.appendT3Audit(store.db,audit,principal.subject,'blocked: t3_read_tools=off');
         log({kind:'t3_read_tool_blocked',tool:name,subject:principal.subject,call_id:audit.call_id});
         return T3_READ_TOOLS_OFF;

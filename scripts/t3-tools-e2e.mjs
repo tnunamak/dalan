@@ -155,21 +155,21 @@ try {
   const rows=Object.fromEntries(db.prepare('SELECT tool,sum(count) count,sum(bytes) bytes FROM worker_calls GROUP BY tool').all().map(r=>[r.tool,r]));db.close();
   for(const [tool,bytes] of Object.entries(sent)) assert(rows[tool]?.bytes===bytes,`${tool} bytes ${rows[tool]?.bytes} != received ${bytes}`);
   assert(rows.t3_thread_list.count===2&&rows.t3_thread_read.count===4&&rows.t3_thread_send.count===3,'per-tool counts: '+JSON.stringify(rows));
-  // t3_read_tools=off: list and read answer with a short stub, never run t3code, and are audited and logged as blocked.
+  // t3_read_tools=off: list, read and content-bearing wait answer with a short stub, never run t3code, and are audited and logged as blocked.
   const limits=join(home,'.config','dot-bridge','limits.json');
   await writeFile(limits,JSON.stringify({t3_read_tools:'off'}),{mode:0o600});
   const invocations=async()=>(await readFile(join(home,'t3-invocations'),'utf8')).split('\n').filter(Boolean).length;
   const ranBefore=await invocations();
-  for(const [tool,args] of [['t3_thread_list',{status:'all'}],['t3_thread_read',{threadId:'thread_fake'}]]) {
+  for(const [tool,args] of [['t3_thread_list',{status:'all'}],['t3_thread_read',{threadId:'thread_fake'}],['t3_thread_wait',{threadId:'thread_fake',detail:'messages'}]]) {
     const response=await rpc(secret,tool,args);
     assert(response.result.content[0].text.length<=130,`${tool} stub is ${response.result.content[0].text.length} bytes`);
-    assert(toolResult(response).message==='T3 thread tools are off; the needed context is inlined in your assignment.',`${tool} stub text`);
+    assert(toolResult(response).message==='T3 thread reads and waits are off; the needed context is inlined in your assignment.',`${tool} stub text`);
   }
   assert(await invocations()===ranBefore,'t3code ran while t3_read_tools=off');
   const blocked=JSON.parse((await run([process.execPath,'bin/dot-worker.mjs','audit','--json'])).stdout).entries.filter(row=>row.result_status==='blocked: t3_read_tools=off');
-  assert(JSON.stringify(blocked.map(row=>row.tool).sort())==='["t3_thread_list","t3_thread_read"]','blocked audit rows: '+JSON.stringify(blocked));
+  assert(JSON.stringify(blocked.map(row=>row.tool).sort())==='["t3_thread_list","t3_thread_read","t3_thread_wait"]','blocked audit rows: '+JSON.stringify(blocked));
   const blockedLog=[...readLines(join(home,'.local/state/dot-bridge/requests.jsonl'))].filter(line=>line.includes('"t3_read_tool_blocked"'));
-  assert(blockedLog.length===2,'blocked log lines: '+blockedLog.length);
+  assert(blockedLog.length===3,'blocked log lines: '+blockedLog.length);
   // The switch is reread per call: on again without a restart.
   await writeFile(limits,JSON.stringify({t3_read_tools:'on'}),{mode:0o600});
   assert(toolResult(await rpc(secret,'t3_thread_list',{status:'all'})).total===2,'list after t3_read_tools=on');
