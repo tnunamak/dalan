@@ -826,7 +826,7 @@ async function installServiceLocked(o, seams) {
   installed.install_phase = 'completed';
   delete installed.enrollment_pending;
   writeServiceReceipt(receiptFile, `${JSON.stringify(installed, null, 2)}\n`);
-  // The connector is ready. Leftover staging files from an interrupted install are best-effort cleanup.
+  // Local setup is recorded; serving artifact and both MCP roles have not been verified. Leftover staging files from an interrupted install are best-effort cleanup.
   try {
     for (const name of fs.readdirSync(configDir)) {
       if (!/^service-install\.json\.[0-9a-f]{16}\.tmp$/.test(name)) continue;
@@ -838,7 +838,7 @@ async function installServiceLocked(o, seams) {
   }
   return { schema_version: 1, origin: routeReply.published, home: o.home, unit: mac ? labels.service : `${name}.service`, already_installed: homeScope.hasReceipt && !needsEnrollmentRestart, units: Object.keys(files), port: o.port,
     workers: profile.workers, public_url: `${o.origin}/<secret>/mcp`, resource_url_file: homeFiles.resourceFile,
-    target: o.target.value, started: true, route: o.useGozar ? routeReply : null, route_checked: o.useGozar, auto_update: autoUpdate,
+    target: o.target.value, started: true, managed_readiness: 'unqualified', worker_mcp: 'not_checked', requester_mcp: 'not_checked', route: o.useGozar ? routeReply : null, route_checked: o.useGozar, auto_update: autoUpdate,
     ...(warnings.length ? { warnings } : {}) };
 }
 
@@ -1122,6 +1122,7 @@ export async function serviceMain(argv, seams = {}) {
   if (o.json) (seams.out ?? console.log)(JSON.stringify(result));
   else {
     const out = seams.out ?? console.log;
+    if(result.started)out('Local setup recorded. Managed readiness is unqualified; the serving artifact and both MCP roles still need verification. Run dalan doctor.');
     out(`Service: ${result.unit} (${result.started ? (result.already_installed ? 'already installed, running' : 'running') : 'files written'})`);
     out(`Home: ${result.home}`);
     if (o.writeUnitsOnly) {

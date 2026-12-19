@@ -87,7 +87,7 @@ test('plain doctor reads a bounded operator snapshot; rejects stale versioned st
   try {
     const live=await runAsync(f.env);
     assert.equal(live.code,0,live.stderr);
-    assert.deepEqual(received,[['GET','/doctor/snapshot',operator],['GET','/service-check',operator]],'two read-only GETs: the snapshot, then the schema from the service check');
+    assert.deepEqual(received,[['GET','/doctor/snapshot',operator]],'plain doctor reads only the authenticated snapshot');
     const report=JSON.parse(live.stdout);
     assert.equal(report.snapshot_schema_version,1);
     assert.equal(getLayer(report,'home_platform_service').status,'observed');
@@ -371,15 +371,15 @@ test('W6b-33: store_unsupported names unsupported storage and a newer schema; un
   const none=rows({});
   assert.deepEqual(none.map(r=>[r.status,r.reason,r.actor]),[['unknown','store_not_observed','owner']]);
   assert.ok(none[0].remedy);
-  // End to end: the CLI reads the schema from /service-check and never opens the database.
-  await withSnapshot(t,req=>({body:req.url==='/service-check'?{schema_version:99999}:goodSnapshot()}),async f=>{
+  // End to end: the CLI reads the serving schema from the authenticated snapshot and never opens the database.
+  await withSnapshot(t,()=>({body:goodSnapshot({serving_schema:99999})}),async f=>{
     const out=await runAsync(f.env);
     assert.equal(out.code,0,out.stderr);
     const row=JSON.parse(out.stdout).layers[0].findings.find(entry=>entry.id==='store_unsupported');
     assert.deepEqual([row.status,row.reason],['blocked','schema_newer_than_release']);
     assert.equal(fs.existsSync(f.opened),false,'doctor must never open a SQLite file');
   });
-  await withSnapshot(t,req=>req.url==='/service-check'?{status:500,body:{error:'x'}}:{body:goodSnapshot()},async f=>{
+  await withSnapshot(t,()=>({body:goodSnapshot()}),async f=>{
     const row=JSON.parse((await runAsync(f.env)).stdout).layers[0].findings.find(entry=>entry.id==='store_unsupported');
     assert.equal(row.status==='ok',false);
     assert.equal(fs.existsSync(f.opened),false);
@@ -431,7 +431,9 @@ test('M-070/M-096/M-252/M-327: clock, expired grants, a wrong-mode restore marke
   const text=formatDoctorLayers(run({clock:{status:'unverified',reason:'x'},expired_grants:['fixture']},{homeStorage:{fstype:'unknown',sync_markers:[],supported:'unknown'}}));
   for(const remedy of [clock.remedy,tokens[0].remedy]) assert.ok(text.includes(`    fix (owner): ${remedy}`),`missing fix line for ${remedy}`);
   assert.ok(text.some(line=>/^ {4}fix \(owner\): .*(Linux|by hand)/.test(line)),'an unknown finding also prints its fix');
-  assert.equal(formatDoctorLayers(healthy).some(line=>line.includes('fix (')),false,'ok findings print no fix');
+  assert.deepEqual(formatDoctorLayers(healthy).filter(line=>line.includes('fix (')),
+    healthy.layers.flatMap(layer=>layer.findings).filter(f=>f.status!=='ok'&&f.remedy).map(f=>`    fix (${f.actor}): ${f.remedy}`),
+    'only independently missing or blocked facts get a fix');
 });
 
 // M-290: the newer-schema refusal must not recommend an in-place restore the witness check would refuse.

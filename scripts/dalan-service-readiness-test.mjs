@@ -108,7 +108,7 @@ const json = (home, selected = home) => {
 const LOCAL_STORAGE = { fstype: 'local', sync_markers: [], supported: true };
 const report = (installation, reason, home_storage = LOCAL_STORAGE) => ({
   schema_version: 1, installation, reason, runtime: 'not-checked', managed_readiness: 'unqualified', home_storage,
-  ...(installation === 'unknown' ? {} : { managed_entries: 'unrecorded' }),
+  ...(installation === 'unknown' ? {} : { managed_entries: 'unrecorded', artifact_pin:null, worker_mcp:'not_checked', requester_mcp:'not_checked' }),
 });
 
 
