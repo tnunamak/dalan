@@ -12,20 +12,17 @@ function fixture(t, { toolClass = 'write', registryOptions = {}, run } = {}) {
   const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'registry-boundaries-'));
   const dbPath = path.join(root, 'bridge.db');
   const stores = [];
-  const make = () => {
-    const store = new Store(dbPath);
-    stores.push(store);
-    return createToolRegistry({ store, handlers: { echo: { run } }, ...registryOptions });
-  };
+  const reopenStore = () => { const store=new Store(dbPath); stores.push(store); return store; };
+  const make = () => createToolRegistry({ store:reopenStore(), handlers: { echo: { run } }, ...registryOptions });
   t.after(() => {
-    for (const store of stores) store.db.close();
+    for (const store of stores) if(store.db.isOpen) store.db.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
   const registry = make();
   registry.register({ name: 'example', description: 'fixture tool', class: toolClass, inputSchema: { type: 'object', properties: {} }, handler: { kind: 'echo' } });
   registry.grant('example', 'dot');
   const request = { worker: 'dot', tool: 'example', class: toolClass, args: {}, schema_hash: registry.listTools('dot').tools[0].schema_hash, idempotency_key: 'fixture-key' };
-  return { registry, request, make, store: stores[0] };
+  return { registry, request, make, reopenStore, store: stores[0] };
 }
 
 test('an expired unresolved write preserves its reservation and refuses a second effect', async t => {
@@ -147,4 +144,74 @@ test('registry MCP projections never distinguish private missing and unavailable
   assert.equal(unknown.structuredContent, undefined);
   assert.doesNotMatch(JSON.stringify(unknown), /private path|unregistered|file_not_found/);
   assert.deepEqual(mcpError(new RegistryError('unrecognized_private_fixture', 'fixture private message')), unknown);
+});
+
+test('registry returns revocation only for the exact authorized archive identity, without reading bytes', async t => {
+  const { createRegistryArchiveRead }=registryModule;
+  const f=fixture(t,{toolClass:'read',run:()=>{}});
+  const db=f.store.db;
+  // A read-side fake keeps the scope and answer data small; no file or archive reader is touched.
+  let active=true, qualified=true, checked=0, generation=1, moveDuringCheck=false;
+  const privateText='fixture path and private revoked alias';
+  const scoped=()=>{ if(!active) throw new RegistryError('assignment_refused',privateText); return ['fixture-work','fixture-claim',generation,'fixture-subject',null]; };
+  const archive=createRegistryArchiveRead({db,authorize:scoped,qualified:()=>qualified,
+    checkInputs:()=>{checked++;if(moveDuringCheck)generation++;throw new RegistryError('input_scope_revoked',privateText);},read:()=>assert.fail('archive bytes must not be read')});
+  db.prepare(`INSERT INTO job_inputs(request_id,alias,kind,owner_hash,artifact_id,producer_kind,generation,projection,sha256,size,media_type,confinement,admitted_at)
+    VALUES('fixture-work','revoked','artifact_file','owner','artifact','upload',2,'p','digest',1,'application/x-tar','fixture','2026-01-01')`).run();
+  db.prepare(`INSERT INTO job_input_bindings(request_id,alias,kind,input_id,store_id,owner_hash,scope,issuer,generation,audience,projection,immutable_mode,sha256,size,due_ms,hold_until_ms,binding_sha256,bound_at,disposition,disposition_stage,disposition_at)
+    VALUES('fixture-work','revoked','artifact_file','artifact','bridge-artifacts/v1','owner','s','i',2,'audience','p','fixed','digest',1,1,2,'binding','2026-01-01','input_scope_revoked','revoke','2026-01-02')`).run();
+  const registry=createToolRegistry({store:f.store,handlers:{bounded_archive_read:archive}});
+  registry.register({name:'read_archive_fixture',description:'fixture',class:'read',inputSchema:{type:'object',properties:{alias:{type:'string'},request_id:{type:'string'}}},
+    handler:{kind:'bounded_archive_read'}});
+  registry.grant('read_archive_fixture','dot');
+  const request={tool:'read_archive_fixture',worker:'dot',class:'read',args:{request_id:'fixture-work',alias:'revoked'}};
+  const targeted=await registryFailure(()=>registry.callTool(request));
+  assert.deepEqual(targeted.structuredContent,{code:'input_scope_revoked'});
+  assert.doesNotMatch(JSON.stringify(targeted),/fixture-work|private|artifact/);
+  assert.equal(checked,1);
+  const other=await registryFailure(()=>registry.callTool({...request,args:{request_id:'fixture-work',alias:'missing'}}));
+  const guessed=mcpError(new RegistryError('input_scope_revoked',privateText));
+  active=false;
+  const unavailable=await registryFailure(()=>registry.callTool(request));
+  active=true; qualified=false;
+  const unqualified=await registryFailure(()=>registry.callTool(request));
+  assert.deepEqual(other,unavailable);
+  assert.deepEqual(unqualified,unavailable);
+  assert.deepEqual(guessed,unavailable);
+  qualified=true; moveDuringCheck=true;
+  assert.deepEqual(await registryFailure(()=>registry.callTool(request)),unavailable);
+});
+
+test('the local T3 outbox proves uncertainty, retains the same key, and cannot resend on reopen', async t => {
+  const { createT3PostHandler }=registryModule;
+  const f=fixture(t,{run:()=>{}});
+  let posts=0, now=Date.parse('2026-11-05T00:00:00Z'), store=f.store;
+  const make=()=>{
+    const t3=createT3PostHandler({store,now:()=>now,post:async()=>{posts++;throw new Error('private fake transport stderr');}});
+    return {t3,registry:createToolRegistry({store,now:()=>now,handlers:{t3_post:t3,echo:{run:()=>({delivery_uncertain:true,note:'fixture only'})}}})};
+  };
+  let {t3,registry}=make();
+  registry.register({name:'owner_message',description:'fixture post',class:'write',inputSchema:{type:'object',
+    properties:{kind:{type:'string'},text:{type:'string'}},required:['kind','text']},handler:{kind:'t3_post',thread_id:'inert-thread'}});
+  registry.grant('owner_message','dot');
+  const request={tool:'owner_message',worker:'dot',class:'write',args:{kind:'question',text:'fixture text'},idempotency_key:'fixed-test-key',
+    schema_hash:registry.listTools('dot').tools.find(x=>x.name==='owner_message').schema_hash};
+  const first=await registryFailure(()=>registry.callTool(request));
+  assert.deepEqual(first.structuredContent,{code:'outcome_uncertain'});
+  assert.match(first.content[0].text,/check its destination/);
+  assert.doesNotMatch(first.content[0].text,/stderr|fixture text|inert-thread/);
+  now+=LIMITS.idempotencyTtlMs+1;
+  store.db.close(); store=f.reopenStore();
+  ({t3,registry}=make());
+  const repeated=await registryFailure(()=>registry.callTool(request));
+  assert.deepEqual(repeated,first);
+  await t3.flushDue();
+  assert.equal(posts,1);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM tool_outbox WHERE uncertain_at IS NOT NULL").get().n,1);
+  assert.equal((await registry.callTool({...f.request,schema_hash:registry.listTools('dot').tools.find(x=>x.name==='example').schema_hash})).result.delivery_uncertain,true,'untrusted lookalike is not promoted to a typed error');
+  const orphanKey='outbox-only-key';
+  await assert.rejects(()=>t3.run({tool:request.tool,worker:request.worker,args:request.args,config:{thread_id:'inert-thread'},idempotencyKey:orphanKey}));
+  const fromOutbox=await registryFailure(()=>registry.callTool({...request,idempotency_key:orphanKey}));
+  assert.deepEqual(fromOutbox,first,'an exact durable outbox row is enough even before a registry receipt exists');
+  assert.equal(posts,2,'one fake attempt for each exact occurrence');
 });

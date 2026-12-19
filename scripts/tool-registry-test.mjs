@@ -938,7 +938,7 @@ test('timer retries of a failing post stay inside the hourly and daily budget', 
 test('a post that may have been delivered is marked uncertain, surfaced and not retried by the timer', async () => {
   let attempts = 0;
   const { time, send, t3, registry, store } = leadFixture({ post: async () => { attempts++; throw Object.assign(new Error('timed out'), { exitCode: 1 }); } });
-  assert.equal((await lastCode(send('w1', { kind: 'question', text: 'maybe' }))).code, 'handler_failed');
+  assert.equal((await lastCode(send('w1', { kind: 'question', text: 'maybe' }))).code, 'outcome_uncertain');
   for (let minute = 1; minute <= 120; minute++) { time.ms += 60_000; await t3.flushDue(); }
   assert.equal(attempts, 1);
   assert.equal(t3.hasHeld(), false);

@@ -45,7 +45,7 @@ import { checkUpdateFence } from './update-fence.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
 import { pollGeneration, requirePollGeneration, hintGeneration, grantCredential } from './w4-returning-poll.mjs';
-import { boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
+import { archiveReaderQualified, boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, wakeRouteDecision, RETURN_BINDING_NOT_RESUMABLE, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
@@ -140,7 +140,7 @@ import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
-import { createToolRegistry, createT3PostHandler, RegistryError, registryMcpErrorResult } from './tool-registry.mjs';
+import { createRegistryArchiveRead, createToolRegistry, createT3PostHandler, RegistryError, registryMcpErrorResult } from './tool-registry.mjs';
 import { assertReachableWithDisposition, selectReachabilityDisposition } from './reachability-disposition.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion, workContractDiscovery } from './contract-versions.mjs';
 import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
@@ -541,23 +541,15 @@ const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),savedCurrent:
   // the bytes the job's manifest names by alias, under the caller's live current claim, after the input authority
   // recheck; it takes no path and runs no command. Unqualified or unknown scope refuses; nothing falls back.
   bounded_archive_read:{
-    effectClass:'read',
-    requireCurrentRead:true,
+    ...createRegistryArchiveRead({
+      db:store.db,authorize:archiveReadClaim,qualified:archiveReaderQualified,
+      // A revoked, regranted or changed input still stops the read, as it stops a start.
+      checkInputs:args=>store.transaction(()=>store.inputAuthority.assertUsableInTransaction(id(args.request_id),'read')),
+      read:(args,context)=>boundedArchiveRead({store,request_id:id(args.request_id),alias:args.alias,entry:args.entry,offset:args.offset,max_bytes:args.max_bytes,
+        scopeHolds:()=>{ try { archiveReadClaim(args,context); return true; } catch { return false; } }}),
+    }),
     validateConfig(_config,{name}) {
       if(name!==archiveReadRegistration.name) throw new RegistryError('invalid_tool','unknown archive read tool');
-    },
-    authorizeReplay({args,context}) { return archiveReadClaim(args,context); },
-    run({args,context}) {
-      const requestId=id(args.request_id);
-      try {
-        // A revoked, regranted or changed input stops the read with its typed block, as it stops a start.
-        store.transaction(()=>store.inputAuthority.assertUsableInTransaction(requestId,'read'));
-        return boundedArchiveRead({store,request_id:requestId,alias:args.alias,entry:args.entry,offset:args.offset,max_bytes:args.max_bytes,
-          scopeHolds:()=>{ try { archiveReadClaim(args,context); return true; } catch { return false; } }});
-      } catch(error) {
-        if(ARCHIVE_READ_CODES.has(error?.code)) throw new RegistryError(error.code,error.message);
-        throw assignmentRegistryRefusal(error);
-      }
     },
   },
   scoped_input_artifact:{
@@ -1173,7 +1165,6 @@ const archiveReadRegistration={
     entry:{type:'string',minLength:1,maxLength:ARCHIVE_LIMITS.maxNameBytes},offset:{type:'integer',minimum:0},
     max_bytes:{type:'integer',minimum:1,maximum:ARCHIVE_LIMITS.maxReadBytes}},['request_id','claim_id','alias']),
 };
-const ARCHIVE_READ_CODES=new Set(['bounded_archive_read_unqualified','bounded_archive_read_scope_unknown','input_unverified','input_scope_revoked','input_bytes_unavailable','invalid_arguments']);
 // The live current claim of the caller on this job: the same checks as every other claim-scoped registry read.
 function archiveReadClaim(args,{worker,subject,builtin,connection_id}) {
   const connection=builtin?(connection_id??''):null;
