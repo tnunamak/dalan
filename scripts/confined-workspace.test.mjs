@@ -90,3 +90,56 @@ test('sealed reread checks bounded metadata before touching file bytes', {skip:p
   try {assert.equal(f.ws.artifact(row.id,row.request_id).bytes.toString(),text);}
   finally {fs.readFileSync=read;}
 });
+
+test('pre-tool descriptor qualification rejects missing or unowned proc-fd observations',async()=>{
+  const {confinedDescriptorCapability,confinedWorkspaceTools}=await import('../src/confined-descriptor.mjs');
+  const tools=[{name:'get'},{name:'read_file'},{name:'artifact_chunk'}];
+  const workspaceNames=new Set(['read_file','artifact_chunk']);
+  const fake=(mode)=>{
+    const closed=[];
+    const stat=(ino=4n)=>({isDirectory:()=>true,dev:2n,ino});
+    return {closed,io:{
+      openSync(name) {
+        if(name==='/')return 10;
+        assert.equal(name,'/proc/self/fd/10');
+        if(mode==='unavailable')throw Error('synthetic probe denied');
+        return 11;
+      },
+      fstatSync(fd){return stat(fd===11&&mode==='mismatch'?5n:4n);},
+      closeSync:fd=>closed.push(fd),
+    }};
+  };
+  const noIo={openSync:()=>assert.fail('unsupported platform must not touch the filesystem')};
+  assert.deepEqual(confinedDescriptorCapability({platform:'darwin',io:noIo}),{available:false,reason:'confined_host_unsupported'});
+  const unknown=fake('unavailable');
+  const result=confinedDescriptorCapability({platform:'linux',io:unknown.io});
+  assert.deepEqual(result,{available:false,reason:'confined_proc_fd_unavailable'});
+  assert.deepEqual(unknown.closed,[10]);
+  const mismatched=fake('mismatch');
+  assert.equal(confinedDescriptorCapability({platform:'linux',io:mismatched.io}).available,false);
+  assert.deepEqual(mismatched.closed,[11,10]);
+  const good=fake('matched'),qualified=confinedDescriptorCapability({platform:'linux',io:good.io});
+  assert.deepEqual(qualified,{available:true});
+  assert.deepEqual(good.closed,[11,10]);
+  assert.deepEqual(confinedWorkspaceTools(tools,workspaceNames,result),[{name:'get'}]);
+  assert.deepEqual(confinedWorkspaceTools(tools,workspaceNames,qualified),tools);
+});
+
+test('unqualified local attachment status preserves receipt metadata but not byte availability',async()=>{
+  const {createLocalAttachmentRoute}=await import('../src/local-attachment-route.mjs');
+  const db={prepare:sql=>({get:work=>{
+    assert.equal(work,'fixture-attachment');
+    if(sql.includes('FROM assignments'))return {request_id:work,target_worker:'dot'};
+    if(sql.includes('FROM local_attachment_bindings'))return {identity:'saved-binding',binding:JSON.stringify({expires_at:999,recipient:{},manifest_sha256:'saved-manifest'})};
+    assert.fail('unqualified metadata looked up bytes');
+  }})};
+  const route=createLocalAttachmentRoute({store:{db},workerWorkspaceAllowed:()=>true,now:()=>100,retentionMs:500,
+    descriptorCapability:()=>({available:false,reason:'confined_proc_fd_unavailable'})});
+  assert.deepEqual(route.qualifiesClaim('fixture-attachment',{worker:'dot'}),{qualified:false,code:'attachment_host_unqualified'});
+  const status=route.status('fixture-attachment');
+  assert.equal(status.binding_sha256,'saved-binding');
+  assert.equal(status.bytes_available,false);
+  assert.equal(status.bytes_unavailable_reason,'attachment_host_unqualified');
+  assert.equal(Object.hasOwn(status,'bytes'),false);
+  assert.throws(()=>route.validateSubmission({}),{code:'attachment_host_unqualified'});
+});

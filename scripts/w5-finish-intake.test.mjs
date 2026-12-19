@@ -1445,3 +1445,25 @@ test('a nominal owner plan without its exact E5 receipt is not established, not 
       [{...receipt,state:'failed',exit_code:1}],[receipt,{...receipt,state:'failed',exit_code:1}]])
     assert.equal(buildTestSummary(jobWith(receipts)),'Tests: owner verification not established (check_receipt_absent).');
 });
+
+test('SealGcPowerCut: nonfinal full-suffix recovery syncs the exact held file before extending the committed prefix',t=>{
+  const f=uploadStorage(t);
+  assert.equal(f.upload(0,'part',false).offset,4);
+  f.cut('append bytes');
+  assert.throws(()=>f.upload(4,'-tail',false),/synthetic upload cut: append bytes/);
+  assert.equal(f.row().size,4);
+  assert.equal(f.body(),'part-tail');
+  assert.equal(f.openCount(),0);
+  const fresh=f.reopen(), resumed=Object.create(f.workspace);
+  resumed.store=fresh;
+  f.requireDescriptor();
+  f.cut('sealed bytes');
+  assert.throws(()=>f.upload(4,'-tail',false,undefined,{workspace:resumed}),/synthetic upload cut: sealed bytes/);
+  const state=()=>fresh.db.prepare('SELECT size,sealed,prefix_sha256 FROM artifacts JOIN workspace_upload_stage_files ON artifact_id=id WHERE client_artifact_id=?').get('art_fixture_durable_upload');
+  assert.deepEqual({...state()},{size:4,sealed:0,prefix_sha256:textHash('part')});
+  assert.equal(f.openCount(),0);
+  f.cut(null);
+  assert.equal(f.upload(4,'-tail',false,undefined,{workspace:resumed}).offset,9);
+  assert.deepEqual({...state()},{size:9,sealed:0,prefix_sha256:textHash('part-tail')});
+  assert.equal(f.openCount(),0);
+});

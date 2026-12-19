@@ -9,6 +9,32 @@ export function descriptorPath(fd,name='') {
   if(name&&(!/^[^/\\\0]+$/.test(name)||name==='.'||name==='..'))refuse('unsafe path component');
   return name?`/proc/self/fd/${fd}/${name}`:`/proc/self/fd/${fd}`;
 }
+// A platform string alone does not say whether this process can use its
+// descriptor namespace (for example, a restricted or missing proc mount).
+export function confinedDescriptorCapability({platform=process.platform,io=fs}={}) {
+  if(platform!=='linux'||!O_NOFOLLOW||!O_DIRECTORY)
+    return {available:false,reason:'confined_host_unsupported'};
+  let root,view,available=false;
+  try {
+    root=io.openSync('/',O_RDONLY|O_DIRECTORY|flags);
+    // The proc descriptor is a link by design. Do not use it for workspace IO
+    // unless it resolves to the exact directory still held by the descriptor.
+    view=io.openSync(descriptorPath(root),O_RDONLY|O_DIRECTORY);
+    const original=io.fstatSync(root,{bigint:true}), observed=io.fstatSync(view,{bigint:true});
+    available=original.isDirectory()&&observed.isDirectory()&&typeof original.dev==='bigint'&&typeof original.ino==='bigint'&&
+      observed.dev===original.dev&&observed.ino===original.ino;
+  } catch { /* A failed observation does not qualify this host. */ }
+  finally {
+    for(const fd of [view,root])if(fd!==undefined) {
+      try {io.closeSync(fd);} catch {available=false;}
+    }
+  }
+  return available?{available:true}:{available:false,reason:'confined_proc_fd_unavailable'};
+}
+
+export const confinedWorkspaceTools=(tools,workspaceNames,capability)=>capability.available===true
+  ?tools:tools.filter(tool=>!workspaceNames.has(tool.name));
+
 export function openAnchoredDirectory(directory) {
   if(process.platform!=='linux'||!O_NOFOLLOW||!O_DIRECTORY)refuse('this host cannot open a confined workspace directory');
   let fd=fs.openSync('/',O_RDONLY|O_DIRECTORY|flags);

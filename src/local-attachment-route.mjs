@@ -1,4 +1,4 @@
-import {readSealedArtifact} from './confined-descriptor.mjs';
+import {confinedDescriptorCapability,readSealedArtifact} from './confined-descriptor.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -77,12 +77,14 @@ export function lintLocalAttachmentPatch(patch,{scope=['.'],policyPaths}) {
 
 const capabilities=new WeakSet();
 
-export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed,now,retentionMs,verifyOwnerResult,artifactsDir}) {
+export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed,now,retentionMs,verifyOwnerResult,artifactsDir,descriptorCapability=confinedDescriptorCapability}) {
   if(!store?.db||typeof workerWorkspaceAllowed!=='function'||!Number.isSafeInteger(retentionMs)||retentionMs<1)fail('attachment_adapters_required');
   const db=store.db;
   const clock=now??(()=>store.nowMs());
   const profile=()=>typeof workers==='function'?workers():workers??(typeof store.destinationProfile==='function'?store.destinationProfile():store.workers);
   const artifactRoot=artifactsDir??path.join(workspaceRoot(),'artifacts');
+  const available=()=>{try {return descriptorCapability()?.available===true;} catch {return false;}};
+  const requireHost=()=>{if(!available())fail('attachment_host_unqualified');};
   const ownerCapability=work=>{const c=Object.freeze({owner:true,work});capabilities.add(c);return c;};
   const assignment=work=>db.prepare('SELECT request_id,status,cancelled_at,target_worker FROM assignments WHERE request_id=?').get(work);
   const binding=work=>{const r=db.prepare('SELECT * FROM local_attachment_bindings WHERE work=?').get(work);return r?{row:r,binding:JSON.parse(r.binding)}:null;};
@@ -99,9 +101,11 @@ export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed
     const a=assignment(work);
     if(!c||!a||c.epoch!==epoch||c.worker!==a.target_worker||!store.liveHeldClaim(work,claim_id,c.subject,c.worker)||
        workerWorkspaceAllowed(c.worker,work)!==true)fail('attachment_recipient_unavailable');
+    requireHost();
     return recipientFor(profile(),c.worker);
   }
   const findSealedArtifact=({work,artifact_id,mode})=>{
+    requireHost();
     const r=db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND kind=? AND sealed=1').get(artifact_id,work,LOCAL_ATTACHMENT_KIND);
     if(!r)return null;
     const expires_at=Date.parse(r.retention_until??'');
@@ -133,6 +137,7 @@ export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed
   }
   // Checks that need no Store write: digests, size, lint and the assignment's input shape. Returns the patch bytes.
   function validateSubmission({assignment:payload,manifest,manifest_sha256,patch_base64,approval,execution,policyPaths}) {
+    requireHost();
     if(!manifest||typeof manifest!=='object'||Array.isArray(manifest)||manifest.version!==1)fail('attachment_manifest_invalid');
     if(!digest(manifest_sha256)||sha(canonicalJson(manifest))!==manifest_sha256)fail('attachment_manifest_mismatch');
     if(!approval||typeof approval!=='object'||approval.manifest_sha256!==manifest_sha256)fail('attachment_manifest_mismatch');
@@ -160,6 +165,7 @@ export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed
   // Inside the caller's Store transaction, right after the job row is written: stage, record the manifest, seal.
   function sealSubmitted({work,manifest,manifest_sha256,patch,approval}) {
     if(!db.isTransaction)fail('transaction_required');
+    requireHost();
     const recipient=registeredDestination(work);
     if(!approval?.recipient||!sameRecipient(recipient,approval.recipient))fail('attachment_audience_mismatch');
     const existing=binding(work);
@@ -194,7 +200,7 @@ export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed
         const c=db.prepare('SELECT subject,worker FROM claims WHERE request_id=? AND claim_id=?').get(work,claim_id);
         if(!c||(subject!==undefined&&c.subject!==subject)||(worker!==undefined&&c.worker!==worker))fail('attachment_claim_mismatch');
         let recipient;
-        try { recipient=authenticatedDestination({work,claim_id,epoch}); } catch { fail('attachment_claim_mismatch'); }
+        try { recipient=authenticatedDestination({work,claim_id,epoch}); } catch(error) { if(coded(error)==='attachment_host_unqualified')throw error; fail('attachment_claim_mismatch'); }
         return authority.read({work,claim_id,epoch,recipient});
       });
     } catch(error) { if(coded(error))recordRefusal(work,error.code);throw error; }
@@ -206,7 +212,7 @@ export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed
         const c=db.prepare('SELECT subject,worker FROM claims WHERE request_id=? AND claim_id=?').get(work,claim_id);
         if(!c||(subject!==undefined&&c.subject!==subject)||(worker!==undefined&&c.worker!==worker))fail('attachment_claim_mismatch');
         let recipient;
-        try { recipient=authenticatedDestination({work,claim_id,epoch}); } catch { fail('attachment_claim_mismatch'); }
+        try { recipient=authenticatedDestination({work,claim_id,epoch}); } catch(error) { if(coded(error)==='attachment_host_unqualified')throw error; fail('attachment_claim_mismatch'); }
         authority.assertLiveWorker({work,claim_id,epoch,recipient});
       });
     } catch(error) { if(coded(error))recordRefusal(work,error.code);throw error; }
@@ -214,7 +220,7 @@ export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed
   function revoke(work) { return store.inTransaction(()=>authority.revoke({work,capability:ownerCapability(work)})); }
   function status(work) {
     const {bytes,...meta}=authority.reopen({work,capability:ownerCapability(work),includeBytes:false});
-    return meta;
+    return available()?meta:{...meta,bytes_available:false,bytes_unavailable_reason:'attachment_host_unqualified'};
   }
   // A bound job is offered and claimable only for the worker whose registered destination equals the binding
   // recipient on this route, while the binding is live. Returns {qualified} plus the typed refusal code.
@@ -223,6 +229,7 @@ export function createLocalAttachmentRoute({store,workers,workerWorkspaceAllowed
     try {
       const a=assignment(work);
       if(!a||a.target_worker!==worker||workerWorkspaceAllowed(worker,work)!==true)fail('attachment_recipient_unavailable');
+      requireHost();
       const recipient=recipientFor(profile(),worker);
       try { authority.admit({work,recipient}); }
       catch(error) { if(error.code==='attachment_audience_mismatch')fail('attachment_recipient_unavailable');throw error; }

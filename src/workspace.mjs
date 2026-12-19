@@ -3065,6 +3065,10 @@ export class Workspace {
       if(offset!==row.size||partial>bytes.length||!readExactAt(fd,partial,offset).equals(bytes.subarray(0,partial)))
         throw new Error('interrupted upload differs; operator repair required');
       if(partial<bytes.length)append(offset,partial);
+      // A complete matching suffix may be left by a write whose fsync failed.
+      // A nonfinal acknowledgment must not advance the committed prefix until
+      // that same, already bound descriptor has proved its durability.
+      else if(!final)fs.fsyncSync(fd);
       this.store.db.prepare('UPDATE artifacts SET size=? WHERE id=?').run(row.size+bytes.length,row.id);
     } else if(offset<row.size) {
       if(offset+bytes.length>row.size||!readExactAt(fd,bytes.length,offset).equals(bytes))throw new Error('conflicting chunk retry');
