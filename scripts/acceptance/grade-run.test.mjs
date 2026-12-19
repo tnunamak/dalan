@@ -97,9 +97,13 @@ function realRequestRead(t,{readAt=null,childAt=base+700000,missed=false}={}) {
     VALUES('effect','owner','job',1,'delivery','continue','binding',1,'fixture','job','native',?,?,1,
     'host_accepted',${base+3000},${base+20000},${base+4000},${base+4500})`).run(inst.installationId,inst.incarnation);
   const now=base+5000;
+  // The effect was accepted by the host before its receipt; the receipt must name that acceptance.
+  const acceptanceSeq=db.prepare('INSERT INTO w2_host_acceptances(effect_key,installation_id,incarnation,accepted_ms) VALUES(?,?,?,?)')
+    .run('effect',inst.installationId,inst.incarnation,base+3500).lastInsertRowid;
   const effects=createW2Effects({db,clock:()=>now,wallClock:()=>now,rootOf:id=>id,readyOf:()=>base});
   const receipt=signed(keys,inst.kid,{v:1,installation_id:inst.installationId,incarnation:inst.incarnation,kid:inst.kid,
-    effect_key:'effect',generation:1,body_digest:'fixture',stage:'turn_started',observed_at_ms:now,receipt_id:'receipt_fixture'});
+    effect_key:'effect',generation:1,body_digest:'fixture',stage:'turn_started',observed_at_ms:now,receipt_id:'receipt_fixture',
+    session_id:null,acceptance_seq:Number(acceptanceSeq),execution:{kind:'host_run',run_id:'run_fixture_001'}});
   assert.equal(store.transaction(()=>recordReceipt(db,effects,receipt,{now,wallNow:now})).state,'turn_started');
   const deadline=now+RESUME_FETCH_WINDOW_MS;
   if(missed) assert.equal(store.transaction(()=>sweepResumeFetch(db,{now:deadline})),1);

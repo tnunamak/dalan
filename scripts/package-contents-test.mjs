@@ -28,6 +28,23 @@ test('package checks prefer npm alongside the running Node and keep the existing
 
 const repo = path.resolve(import.meta.dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
+
+// `npm pack --json` prints an array of package entries under npm 11 and an object of package entries under npm 12.
+// Read either shape, and refuse anything that is not a list of complete entries instead of guessing at a file list.
+function isPackEntry(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+    && typeof value.name === 'string' && typeof value.version === 'string' && typeof value.filename === 'string'
+    && Array.isArray(value.files) && value.files.every(file => file && typeof file === 'object' && typeof file.path === 'string');
+}
+function packEntries(output) {
+  const parsed = JSON.parse(output);
+  let entries = [];
+  if (Array.isArray(parsed)) entries = parsed;
+  else if (parsed && typeof parsed === 'object') entries = isPackEntry(parsed) ? [parsed] : Object.values(parsed);
+  assert.ok(entries.length > 0 && entries.every(isPackEntry), 'npm pack --json printed package entries with file lists');
+  return entries;
+}
+
 // Hermetic: the pack list must not depend on the caller's npm configuration or reach the network. Run npm with an
 // explicit minimal environment (empty user/global config, scratch cache and HOME), a dead registry and --offline, so a
 // release cut on an offline machine or inside an agent session sees the same list as CI.
@@ -43,11 +60,33 @@ const packEnv = {
   npm_config_update_notifier: 'false',
 };
 const packArgs = ['pack', '--dry-run', '--json', '--ignore-scripts', '--offline', '--no-audit', '--no-fund'];
-const packList = () => JSON.parse(execFileSync('npm', packArgs, { cwd: repo, env: packEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
-const packed = packList();
-const entry = Array.isArray(packed) ? packed[0] : Object.values(packed)[0];
+const packList = () => packEntries(execFileSync('npm', packArgs, { cwd: repo, env: packEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+const packedEntries = packList();
+assert.equal(packedEntries.length, 1, 'packing the checkout yields one package');
+const [entry] = packedEntries;
+assert.equal(entry.name, pkg.name, 'the pack list is for this package');
+assert.equal(entry.version, pkg.version, 'the pack list is for this version');
 const dependencies = entry.files.filter(file => file.path.startsWith('node_modules/')).map(file => file.path);
 const candidate = pkg.dependencies['@tnunamak/gozar'].startsWith('file:vendor/');
+
+test('the pack list reader accepts the npm 11 array and npm 12 object shapes and nothing else', () => {
+  const one = { id: 'x@1.0.0', name: 'x', version: '1.0.0', filename: 'x-1.0.0.tgz', integrity: 'sha512-a', files: [{ path: 'a.mjs', size: 1, mode: 420 }, { path: 'package.json', size: 2, mode: 420 }] };
+  const two = { ...one, id: 'y@2.0.0', name: 'y', version: '2.0.0', filename: 'y-2.0.0.tgz', files: [{ path: 'b.mjs', size: 1, mode: 420 }] };
+  assert.deepEqual(packEntries(JSON.stringify([one])), [one], 'npm 11 array, one package');
+  assert.deepEqual(packEntries(JSON.stringify([one, two])), [one, two], 'npm 11 array, several packages');
+  assert.deepEqual(packEntries(JSON.stringify({ 'x@1.0.0': one })), [one], 'npm 12 object, one package');
+  assert.deepEqual(packEntries(JSON.stringify({ 'x@1.0.0': one, 'y@2.0.0': two })), [one, two], 'npm 12 object, several packages');
+  assert.deepEqual(packEntries(JSON.stringify(one)), [one], 'a bare entry object');
+  for (const bad of [
+    '[]', '{}', 'null', '"x"', '42',
+    JSON.stringify({ x: { name: 'x' } }),
+    JSON.stringify([{ ...one, files: 'a.mjs' }]),
+    JSON.stringify([{ ...one, files: [{ size: 1 }] }]),
+    JSON.stringify({ 'x@1.0.0': one, extra: 'nope' }),
+    JSON.stringify([one, null]),
+  ]) assert.throws(() => packEntries(bad), undefined, `rejects ${bad}`);
+});
+
 test('the temporary candidate is the only bundled dependency', () => {
   if (candidate) {
     assert.ok(dependencies.includes('node_modules/@tnunamak/gozar/package.json'));
@@ -64,8 +103,7 @@ test('hermetic: the npm pack list needs no network and ignores the caller npm en
   const saved = process.env.npm_config_registry;
   try {
     process.env.npm_config_registry = 'http://127.0.0.1:9/poisoned-by-caller/';
-    const again = packList();
-    const againEntry = Array.isArray(again) ? again[0] : Object.values(again)[0];
+    const [againEntry] = packList();
     assert.deepEqual(againEntry.files.map(f => f.path).sort(), entry.files.map(f => f.path).sort(),
       'the same pack list with the network unreachable and a poisoned caller registry');
   } finally {
@@ -460,7 +498,7 @@ test('an offline packed install returns a first job with the built-in worker and
     fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
     const staged = [...inputs.entries()].map(([id, directory], index) =>
       directory === repo ? directory : stageDependency(directory, path.join(staging, String(index)), moduleRoot));
-    const artifacts = new Map(JSON.parse(npm(['pack', '--json', '--pack-destination', archives, ...staged]))
+    const artifacts = new Map(packEntries(npm(['pack', '--json', '--pack-destination', archives, ...staged]))
       .map(item => [item.name + '@' + item.version, item]));
     const packedLock = id => {
       const item = artifacts.get(id);
