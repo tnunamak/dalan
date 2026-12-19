@@ -1,0 +1,931 @@
+✔ a failed automatic pre-start recovery leaves a held journal and does not run again (3.468195ms)
+✔ recovery cleans only recognizable private saved-read scratch under the update lock (1.901976ms)
+✔ a sealed database backup cannot borrow a different configuration or changed retained body (2225.107594ms)
+✔ requested revocation cannot create a missing authorization store (1.380946ms)
+✔ managed update does not treat a successful dry migration as full encrypted custody (1610.664309ms)
+✔ deprovision preflight cannot discard a home without its verified owner-local readback material (1604.347927ms)
+✔ managed uninstall checks recovery before contacting the manager or a route (1567.355114ms)
+✔ authenticated generated assets repoint only enrolled Dalan marketplaces and rollback only those pointers (195.80561ms)
+✔ status distinguishes installed cache from offered version and keeps one previous managed release (319.66469ms)
+✔ an unrelated or unconfigured marketplace is never enrolled or rewritten (1.458657ms)
+✔ an invalid update journal makes `service recover` exit nonzero, so the unit does not serve (156.468807ms)
+✔ a journal that fails validation makes `service recover` exit nonzero (159.390712ms)
+✔ launchd handoff skips the server and exits cleanly on a held journal, but starts it when safe (520.170829ms)
+✔ update fence: only the release the journal names may start (1.526329ms)
+✔ update fence fails closed on a journal that is present but unreadable (1.345875ms)
+✖ server start refuses a release the update journal does not name, before opening anything (70.241487ms)
+✔ the journal names the release allowed to serve at each phase (358.493694ms)
+✔ G4 service switch repoints requester bundles before its existing restart and restores them on rollback (512.954302ms)
+✔ a rollback moves the fence back to the old release before the old release restarts (390.777873ms)
+✔ cutoverMismatch treats a missing or wrong-typed field as a mismatch wherever a promise exists (0.240745ms)
+✔ a post-switch issuer_generation mismatch rolls back with candidate_issuer_mismatch (371.902916ms)
+✔ a post-switch enable_workspace mismatch rolls back with candidate_workspace_mismatch (392.470564ms)
+✖ a candidate reporting the wrong schema after the switch rolls back with candidate_schema_mismatch (43.259887ms)
+✖ a candidate reporting no schema version at all after the switch rolls back with candidate_schema_mismatch (42.247428ms)
+✖ a candidate reporting a schema version of the wrong type after the switch rolls back with candidate_schema_mismatch (41.996654ms)
+✖ the post-switch health window covers the measured migration (45.485119ms)
+✖ the post-switch health window without a measured migration keeps the base window (39.327423ms)
+✔ switchHealthWindow adds the factor times a valid measured migration only (0.178754ms)
+✔ the pre-update probes wait LIVE_PROBE_TIMEOUT_MS for the running service (335.939597ms)
+✔ a running service that does not answer in time stops the update as live_service_unresponsive, with nothing stopped and the release not marked failed (86.429733ms)
+✔ the candidate migrates a private copy; the copy is deleted and the live database is untouched (2039.456335ms)
+✔ an older-schema database with its storage key present migrates on the copy to the current schema; the live file and update-backup/ are left as they were (2347.352893ms)
+✔ an update removes rehearsal copies a crash left behind, and keeps the saved copy (40.984634ms)
+✔ a candidate that cannot open the copy fails the rehearsal and the copy is deleted (1739.667612ms)
+✔ the rehearsal child runs with its home inside the rehearsal folder, never the owner home (1818.270331ms)
+✔ a live database that needs an upgrade but has lost its storage key fails the rehearsal with owner_key_required, before any switch (1563.880755ms)
+✔ a failed rehearsal refuses the update with candidate_migration_failed and switches nothing (1712.605889ms)
+✖ a successful rehearsal is recorded, and a schema that differs from it rolls back (37.543479ms)
+✔ the update result records the drain reply and what stays uncertain across the cutover (302.965109ms)
+✔ the carried uncertain count is read after the old service stops and before the switch (315.059447ms)
+✔ old uncertain rows do not block an update, and a bridge that cannot report them still updates (305.869563ms)
+✔ carriedUncertain counts uncertain notifications read-only (1024.840703ms)
+✔ the drain script prints one DRAIN_RESULT line for the updater (0.313266ms)
+✔ a rolled-back result carries the serving, artifact, executable and store groups read back after the restart (175.216727ms)
+✔ a rollback that restart-failed before the switch reports the database as not restored (60.854338ms)
+✔ a rollback whose restore fails part way reports the database as unknown, never as not restored (156.432933ms)
+✔ recovery after a crash records a rollback receipt in the next result (753.786176ms)
+file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-gate-test.mjs:93
+    if (child.exitCode !== null) throw new Error(`server exited: ${stderr}`);
+                                       ^
+
+Error: server exited: node:internal/modules/esm/resolve:989
+    throw error;
+    ^
+
+Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@modelcontextprotocol/server' imported from /home/tnunamak/code/dalan/.worktrees/fw0991/src/mcp-worker-listen.mjs
+    at Object.getPackageJSONURL (node:internal/modules/package_json_reader:378:9)
+    at packageResolve (node:internal/modules/esm/resolve:751:25)
+    at moduleResolve (node:internal/modules/esm/resolve:840:18)
+    at defaultResolve (node:internal/modules/esm/resolve:973:11)
+    at #cachedDefaultResolve (node:internal/modules/esm/loader:756:20)
+    at #resolveAndMaybeBlockOnLoaderThread (node:internal/modules/esm/loader:776:38)
+    at ModuleLoader.resolveSync (node:internal/modules/esm/loader:814:56)
+    at ModuleLoader.getOrCreateModuleJob (node:internal/modules/esm/loader:655:27)
+    at ModuleJobSync.syncLink (node:internal/modules/esm/module_job:328:33)
+    at ModuleJobSync.link (node:internal/modules/esm/module_job:626:17) {
+  code: 'ERR_MODULE_NOT_FOUND'
+}
+
+Node.js v26.14.0
+
+    at file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-gate-test.mjs:93:40
+
+Node.js v26.14.0
+✖ scripts/service-update-gate-test.mjs (269.172837ms)
+✖ isolated two-worker bridge stages, switches with consent, and restores data on restart failure (596.173846ms)
+✔ a prepared update abort preserves the unit edit and original selection (131.026857ms)
+✔ a large copy gets a longer rehearsal and a validated option may raise, not lower, its budget (0.619672ms)
+✔ a killed child names the elapsed limit, copy size and retry command, not child source (294.816041ms)
+✔ a failing child keeps the first stderr error and an empty stderr never dumps source (493.278481ms)
+✔ the updater option is documented and rejects misuse without touching a service (22.638578ms)
+✔ the actual updater deadline caps a raised child budget and tells the operator why (259.508304ms)
+✔ the private child script receives the scratch copy and returns the schema verdict (274.762451ms)
+✖ a failed update with nothing committed since the snapshot rolls back as before (696.274857ms)
+✖ a rollback keeps a witness folder inside .local as it is now, so checkpoints written since the snapshot survive (675.803429ms)
+✖ a rollback keeps a witness folder inside .config as it is now, so checkpoints written since the snapshot survive (670.802435ms)
+✖ a rollback is refused when the witness folder is the .local root itself (672.629768ms)
+✖ a rollback is refused when the witness folder is the .config root itself (653.16309ms)
+✖ a rollback is refused when the witness folder is a link to the .local root (644.73457ms)
+✖ a rollback does not replace data that holds a new job made after the snapshot (576.069812ms)
+✖ a rollback does not replace data that holds an edit to an existing job in place made after the snapshot (659.875745ms)
+✖ a rollback does not replace data that holds a cancel made after the snapshot (680.507004ms)
+✖ a rollback does not replace data that holds a new result receipt made after the snapshot (634.202828ms)
+✖ a rollback is refused when the saved copy of the database was changed after it was sealed (595.162801ms)
+✖ a rollback is refused as rollback_unverified when the live database cannot be read, and the record keeps the kept copy (637.703233ms)
+✔ recovery at service start takes the same decision as the live rollback (677.165529ms)
+✔ the home layout a refused rollback leaves is one a reinstall accepts, and look-alikes are not (0.144993ms)
+✖ a claim taken while the service drains is seen: the rollback restarts the candidate instead of stranding both releases (654.091613ms)
+✖ the refusal says the service is running only when it answers (622.427673ms)
+✖ the refusal says plainly that the service is not answering when the candidate crashed (760.669004ms)
+✖ after a refused rollback the install record names the release that is selected, so the next update works (576.326512ms)
+✔ recovery at service start moves the install record to the selected release too (619.763271ms)
+✖ a candidate that crashed before the check is started again, and a refusal that cannot restart it says so (572.032501ms)
+✖ an owner decision committed after the snapshot refuses the rollback when the rehearsal reported its effect (M-506) (636.305564ms)
+✖ a migration that rewrites an existing column value, with no new owner facts, still rolls back (M-506) (684.33538ms)
+✖ a migration that rewrites one table still refuses a rollback over a new owner fact in another (M-506) (665.076405ms)
+✖ a row the old service committed after the rehearsal copy and before it stopped does not refuse the rollback (M-506) (631.104083ms)
+✖ with no rehearsal report the version-1 decision stands and never blocks a rollback (M-506) (532.553272ms)
+✔ a saved copy with a live -wal and -shm is rolled back, and reading it leaves the sealed snapshot untouched (1263.413267ms)
+service_update_probe_cleanup_failed: Candidate probe did not confirm child shutdown; temporary files were retained. Stop the remaining probe before removing its temporary files.
+file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update-runtime.mjs:20
+const fail = message => { throw new Error(message); };
+                                ^
+
+Error: candidate did not reject the mismatched service catalog pin
+    at fail (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update-runtime.mjs:20:33)
+    at requireCatalogGuard (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update-runtime.mjs:368:85)
+    at async probeCandidate (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update-runtime.mjs:408:11)
+    at async file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-runtime-test.mjs:314:17
+
+Node.js v26.14.0
+✖ scripts/service-update-runtime-test.mjs (3641.067795ms)
+✔ legacy issuer omission uses the stable configured generation without accepting a changed candidate (2459.347889ms)
+✔ legacy issuer omissions do not excuse an observed mismatch or unverified persisted config (1011.545251ms)
+✔ legacy issuer omission does not permit changed config during rehearsal (155.707231ms)
+✔ the updater seals a modern bridge before stopping it and copying state (626.135308ms)
+✔ a failed restart drain keeps the running service and its selection (571.150089ms)
+✔ durable update errors and cleanup warnings omit helper diagnostics (369.185561ms)
+✔ a noncooperative candidate health probe cannot postpone rollback (388.80059ms)
+✔ a visible but non-durable commit has its own outcome (308.966033ms)
+✔ a staged catalog change prunes versions through the pruneVersions seam (39.417384ms)
+✔ an update with too little time left stops before it seals, stops or switches anything (42.259618ms)
+✔ a snapshot that eats the time left goes back to the old release instead of switching (119.194861ms)
+✔ a pending update whose updater died is handed to recovery, and a live one is not (4.141009ms)
+✔ a recovery that already failed for this journal is not handed over again, so a persistent refusal is a held bridge and not a restart loop (28.906706ms)
+✔ by default the server exits with an error so its service manager restarts it through recovery (46.07345ms)
+✔ service status and readiness report a pending update and kept copies with the remedy (4.346632ms)
+✔ a receipt that records its home through a link is read as that home (1.396686ms)
+✔ an unsealed 0.9.89 snapshot is preserved for explicit owner recovery (3.72129ms)
+✔ a switched journal without its complete saved copy stays held instead of restarting into a refusal (0.935058ms)
+✔ health window is capped at 270s and probe attempts may exceed 1s (M-205, M-235) (318.33598ms)
+✔ rewriteUnit preserves ExecStart arguments after server.mjs (M-275) (312.784535ms)
+✔ a refusal first seen by restoreFiles closes as forward repair, not rollback_failed (379.396202ms)
+✔ RestoreResurrectsSettledRow: a copy taken while an obligation was open cannot replace a Store that has settled it (2089.440931ms)
+✔ RollbackPastNewCommit: a copy older than an accepted job is refused and the job stays (2010.896801ms)
+✔ a copy taken before later protocol events cannot replace the Store, so no event number is issued twice (2226.263572ms)
+✔ with no readable live database nothing proves the copy is latest, so it is restore_unverified (3876.248465ms)
+✔ a permitted restore keeps the live sequence high-water and starts a new Store incarnation (2338.495854ms)
+✔ W4-24: deadlines that came due while stopped are settled oldest first before new work is admitted (1925.156134ms)
+✔ W4-24: a bridge that opens with nothing overdue admits at once (1667.316102ms)
+✔ M-465: bound includes clock uncertainty S and requalify time; no missed_by during requalify (0.48151ms)
+✔ the installed restore verifies the oldest matching scheduled copy before draining original deadlines in order (1202.367594ms)
+✔ the installed restore refuses the oldest scheduled copy after accepted history advances, but permits a marked read-only archive (1817.348227ms)
+✔ W4 restored authority preserves the original deadline and boot witness before opening intake (1170.066369ms)
+✔ F32/R30: readable retained effect evidence outside the older shape is not comparable (148.830018ms)
+✔ F32/R30: comparable retained evidence observes an effect without converting uncertainty into a stop (111.120847ms)
+ℹ tests 117
+ℹ suites 0
+ℹ pass 85
+ℹ fail 32
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 20730.478031
+
+✖ failing tests:
+
+test at scripts/service-update-cutover.test.mjs:80:1
+✖ server start refuses a release the update journal does not name, before opening anything (70.241487ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /update_fence_mismatch: an update expects release 0\.0\.1-other; this is /. Input:
+  
+  'node:internal/modules/esm/resolve:989\n' +
+    '    throw error;\n' +
+    '    ^\n' +
+    '\n' +
+    "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@modelcontextprotocol/server' imported from /home/tnunamak/code/dalan/.worktrees/fw0991/src/mcp-worker-listen.mjs\n" +
+    '    at Object.getPackageJSONURL (node:internal/modules/package_json_reader:378:9)\n' +
+    '    at packageResolve (node:internal/modules/esm/resolve:751:25)\n' +
+    '    at moduleResolve (node:internal/modules/esm/resolve:840:18)\n' +
+    '    at defaultResolve (node:internal/modules/esm/resolve:973:11)\n' +
+    '    at #cachedDefaultResolve (node:internal/modules/esm/loader:756:20)\n' +
+    '    at #resolveAndMaybeBlockOnLoaderThread (node:internal/modules/esm/loader:776:38)\n' +
+    '    at ModuleLoader.resolveSync (node:internal/modules/esm/loader:814:56)\n' +
+    '    at ModuleLoader.getOrCreateModuleJob (node:internal/modules/esm/loader:655:27)\n' +
+    '    at ModuleJobSync.syncLink (node:internal/modules/esm/module_job:328:33)\n' +
+    '    at ModuleJobSync.link (node:internal/modules/esm/module_job:626:17) {\n' +
+    "  code: 'ERR_MODULE_NOT_FOUND'\n" +
+    '}\n' +
+    '\n' +
+    'Node.js v26.14.0\n'
+  
+      at TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-cutover.test.mjs:85:10)
+      at Test.runInAsyncScope (node:internal/test_runner/test:897:14)
+      at Test.run (node:internal/test_runner/test:1447:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1019:18)
+      at Test.postRun (node:internal/test_runner/test:1587:19)
+      at Test.run (node:internal/test_runner/test:1512:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: "node:internal/modules/esm/resolve:989\n    throw error;\n    ^\n\nError [ERR_MODULE_NOT_FOUND]: Cannot find package '@modelcontextprotocol/server' imported from /home/tnunamak/code/dalan/.worktrees/fw0991/src/mcp-worker-listen.mjs\n    at Object.getPackageJSONURL (node:internal/modules/package_json_reader:378:9)\n    at packageResolve (node:internal/modules/esm/resolve:751:25)\n    at moduleResolve (node:internal/modules/esm/resolve:840:18)\n    at defaultResolve (node:internal/modules/esm/resolve:973:11)\n    at #cachedDefaultResolve (node:internal/modules/esm/loader:756:20)\n    at #resolveAndMaybeBlockOnLoaderThread (node:internal/modules/esm/loader:776:38)\n    at ModuleLoader.resolveSync (node:internal/modules/esm/loader:814:56)\n    at ModuleLoader.getOrCreateModuleJob (node:internal/modules/esm/loader:655:27)\n    at ModuleJobSync.syncLink (node:internal/modules/esm/module_job:328:33)\n    at ModuleJobSync.link (node:internal/modules/esm/module_job:626:17) {\n  code: 'ERR_MODULE_NOT_FOUND'\n}\n\nNode.js v26.14.0\n",
+    expected: /update_fence_mismatch: an update expects release 0\.0\.1-other; this is /,
+    operator: 'match',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-cutover.test.mjs:217:3
+✖ a candidate reporting the wrong schema after the switch rolls back with candidate_schema_mismatch (43.259887ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'upgrade_inputs_unverified'
+  - 'candidate_schema_mismatch'
+  
+      at TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-cutover.test.mjs:226:12)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'upgrade_inputs_unverified',
+    expected: 'candidate_schema_mismatch',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-cutover.test.mjs:217:3
+✖ a candidate reporting no schema version at all after the switch rolls back with candidate_schema_mismatch (42.247428ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'upgrade_inputs_unverified'
+  - 'candidate_schema_mismatch'
+  
+      at TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-cutover.test.mjs:226:12)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'upgrade_inputs_unverified',
+    expected: 'candidate_schema_mismatch',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-cutover.test.mjs:217:3
+✖ a candidate reporting a schema version of the wrong type after the switch rolls back with candidate_schema_mismatch (41.996654ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'upgrade_inputs_unverified'
+  - 'candidate_schema_mismatch'
+  
+      at TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-cutover.test.mjs:226:12)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'upgrade_inputs_unverified',
+    expected: 'candidate_schema_mismatch',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-cutover.test.mjs:235:3
+✖ the post-switch health window covers the measured migration (45.485119ms)
+  Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+      at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+      at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+      at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:18:30)
+      at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+      at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-cutover.test.mjs:247:46)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    code: 'upgrade_inputs_unverified',
+    updateOutcome: 'upgrade_inputs_unverified',
+    detail: 'The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  }
+
+test at scripts/service-update-cutover.test.mjs:235:3
+✖ the post-switch health window without a measured migration keeps the base window (39.327423ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /service health check timed out after 150ms/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-cutover.test.mjs:248:10)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:18:30)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-cutover.test.mjs:248:10)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /service health check timed out after 150ms/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-cutover.test.mjs:404:1
+✖ a successful rehearsal is recorded, and a schema that differs from it rolls back (37.543479ms)
+  Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+      at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+      at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+      at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:18:30)
+      at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+      at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-cutover.test.mjs:410:16)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    code: 'upgrade_inputs_unverified',
+    updateOutcome: 'upgrade_inputs_unverified',
+    detail: 'The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  }
+
+test at scripts/service-update-gate-test.mjs:1:1
+✖ scripts/service-update-gate-test.mjs (269.172837ms)
+  'test failed'
+
+test at scripts/service-update-journey-test.mjs:21:1
+✖ isolated two-worker bridge stages, switches with consent, and restores data on restart failure (596.173846ms)
+  Error: fixture bridge failed: node:internal/modules/esm/resolve:989
+      throw error;
+      ^
+  
+  Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@modelcontextprotocol/server' imported from /home/tnunamak/code/dalan/.worktrees/fw0991/src/mcp-worker-listen.mjs
+      at Object.getPackageJSONURL (node:internal/modules/package_json_reader:378:9)
+      at packageResolve (node:internal/modules/esm/resolve:751:25)
+      at moduleResolve (node:internal/modules/esm/resolve:840:18)
+      at defaultResolve (node:internal/modules/esm/resolve:973:11)
+      at #cachedDefaultResolve (node:internal/modules/esm/loader:756:20)
+      at #resolveAndMaybeBlockOnLoaderThread (node:internal/modules/esm/loader:776:38)
+      at ModuleLoader.resolveSync (node:internal/modules/esm/loader:814:56)
+      at ModuleLoader.getOrCreateModuleJob (node:internal/modules/esm/loader:655:27)
+      at ModuleJobSync.syncLink (node:internal/modules/esm/module_job:328:33)
+      at ModuleJobSync.link (node:internal/modules/esm/module_job:626:17) {
+    code: 'ERR_MODULE_NOT_FOUND'
+  }
+  
+  Node.js v26.14.0
+  
+      at start (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-journey-test.mjs:72:42)
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-journey-test.mjs:102:5)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3)
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:96:1
+✖ a failed update with nothing committed since the snapshot rolls back as before (696.274857ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /candidate restart failed/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:98:3)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:98:3)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3),
+    expected: /candidate restart failed/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:106:3
+✖ a rollback keeps a witness folder inside .local as it is now, so checkpoints written since the snapshot survive (675.803429ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /candidate restart failed/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:115:7)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:115:7)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /candidate restart failed/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:106:3
+✖ a rollback keeps a witness folder inside .config as it is now, so checkpoints written since the snapshot survive (670.802435ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /candidate restart failed/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:115:7)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:115:7)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /candidate restart failed/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:126:3
+✖ a rollback is refused when the witness folder is the .local root itself (672.629768ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_witness_is_replaced_root/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:131:7)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:131:7)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback_witness_is_replaced_root/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:126:3
+✖ a rollback is refused when the witness folder is the .config root itself (653.16309ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_witness_is_replaced_root/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:131:7)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:131:7)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback_witness_is_replaced_root/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:138:1
+✖ a rollback is refused when the witness folder is a link to the .local root (644.73457ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_witness_is_replaced_root/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:145:5)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:145:5)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback_witness_is_replaced_root/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:157:3
+✖ a rollback does not replace data that holds a new job made after the snapshot (576.069812ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_past_new_commit: the update could not be undone/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:159:5)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:159:5)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback_past_new_commit: the update could not be undone/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:157:3
+✖ a rollback does not replace data that holds an edit to an existing job in place made after the snapshot (659.875745ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_past_new_commit: the update could not be undone/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:159:5)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:159:5)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback_past_new_commit: the update could not be undone/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:157:3
+✖ a rollback does not replace data that holds a cancel made after the snapshot (680.507004ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_past_new_commit: the update could not be undone/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:159:5)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:159:5)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback_past_new_commit: the update could not be undone/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:157:3
+✖ a rollback does not replace data that holds a new result receipt made after the snapshot (634.202828ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_past_new_commit: the update could not be undone/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:159:5)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:159:5)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback_past_new_commit: the update could not be undone/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:168:1
+✖ a rollback is refused when the saved copy of the database was changed after it was sealed (595.162801ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback failed: transaction snapshot integrity check failed; refusing to restore service state/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:173:3)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:173:3)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback failed: transaction snapshot integrity check failed; refusing to restore service state/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:178:1
+✖ a rollback is refused as rollback_unverified when the live database cannot be read, and the record keeps the kept copy (637.703233ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_unverified: the live database could not be read/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:180:3)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:180:3)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback_unverified: the live database could not be read/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:223:1
+✖ a claim taken while the service drains is seen: the rollback restarts the candidate instead of stranding both releases (654.091613ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_past_new_commit: the update could not be undone/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:225:3)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:225:3)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback_past_new_commit: the update could not be undone/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:241:3
+✖ the refusal says the service is running only when it answers (622.427673ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_past_new_commit/. Input:
+  
+  'The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:245:12)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.',
+    expected: /rollback_past_new_commit/,
+    operator: 'match',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:241:3
+✖ the refusal says plainly that the service is not answering when the candidate crashed (760.669004ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_past_new_commit/. Input:
+  
+  'The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:245:12)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.',
+    expected: /rollback_past_new_commit/,
+    operator: 'match',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:252:1
+✖ after a refused rollback the install record names the release that is selected, so the next update works (576.326512ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_past_new_commit/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:254:3)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:254:3)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback_past_new_commit/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:291:1
+✖ a candidate that crashed before the check is started again, and a refusal that cannot restart it says so (572.032501ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /not answering/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:293:3)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:293:3)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /not answering/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:317:1
+✖ an owner decision committed after the snapshot refuses the rollback when the rehearsal reported its effect (M-506) (636.305564ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_past_new_commit: the update could not be undone/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:319:3)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:26:123)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:319:3)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback_past_new_commit: the update could not be undone/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:326:1
+✖ a migration that rewrites an existing column value, with no new owner facts, still rolls back (M-506) (684.33538ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /candidate restart failed/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:329:3)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:26:123)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:329:3)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /candidate restart failed/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:335:1
+✖ a migration that rewrites one table still refuses a rollback over a new owner fact in another (M-506) (665.076405ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /rollback_past_new_commit/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:338:3)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:26:123)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:338:3)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /rollback_past_new_commit/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:343:1
+✖ a row the old service committed after the rehearsal copy and before it stopped does not refuse the rollback (M-506) (631.104083ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /candidate restart failed/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:345:3)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:26:123)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:345:3)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /candidate restart failed/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-rollback-newer-rows-test.mjs:351:1
+✖ with no rehearsal report the version-1 decision stands and never blocks a rollback (M-506) (532.553272ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /candidate restart failed/. Input:
+  
+  'Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.'
+  
+      at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:353:3)
+      at async Test.run (node:internal/test_runner/test:1454:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: Error: The managed Store schema or matching rehearsal could not be verified. No service switch was started. Recheck the existing Store and exact candidate.
+        at refuse (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:10:44)
+        at inputsUnknown (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:13:25)
+        at requireUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-recovery-custody.mjs:21:43)
+        at verifyUpgradeCustody (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:922:20)
+        at updateService (file:///home/tnunamak/code/dalan/.worktrees/fw0991/src/service-update.mjs:925:26)
+        at async waitForActual (node:assert:615:5)
+        at async strict.rejects (node:assert:738:25)
+        at async TestContext.<anonymous> (file:///home/tnunamak/code/dalan/.worktrees/fw0991/scripts/service-update-rollback-newer-rows-test.mjs:353:3)
+        at async Test.run (node:internal/test_runner/test:1454:7)
+        at async Test.processPendingSubtests (node:internal/test_runner/test:1019:7),
+    expected: /candidate restart failed/,
+    operator: 'rejects',
+    diff: 'simple'
+  }
+
+test at scripts/service-update-runtime-test.mjs:1:1
+✖ scripts/service-update-runtime-test.mjs (3641.067795ms)
+  'test failed'

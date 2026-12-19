@@ -9,10 +9,15 @@ import {backupDatabase,listCopies} from './db-backup.mjs';
 import {dbBackupCommand} from './db-backup-cli.mjs';
 import {backupBeforeMigration} from './pre-migration-backup.mjs';
 import {snapshotKey} from './upgrade-snapshot.mjs';
-import {backupKeep,makeManagedBackup,managedUpdatePreCopies,retainVerifiedUpdateBackup} from './db-backup-retention.mjs';
+import {backupKeep,makeManagedBackup,retainVerifiedUpdateBackup} from './db-backup-retention.mjs';
+import {archiveCommittedUpdateFallback} from './service-update.mjs';
+import {pendingBackupMigration} from './service-update-gate.mjs';
+import {historyState,issuerGeneration,homeIdOf,writeWitness} from "./restore-witness.mjs";
 
 const commit={phase:'committed',healthVerified:true,restartVerified:true};
 const oldTime=Date.UTC(2024,4,5,12,0,0);
+const schema=SUPPORTED_SCHEMA_VERSION;
+const migration=(id,changes=true)=>({update_id:id.repeat(32),schema_from:changes?schema-1:schema,schema_to:schema});
 function fixture(t) {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-owned-copies-'));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
@@ -20,20 +25,22 @@ function fixture(t) {
   const store=new Store(file);
   const key=fs.readFileSync(path.join(file+'.secrets','storage.key'));
   store.db.close();
-  const pre=now=>{
+  const pre=(now,plan)=>{
     const db=new DatabaseSync(file);
-    try{return backupBeforeMigration(db,file,SUPPORTED_SCHEMA_VERSION,{now,key:snapshotKey(key),witnessRoot,managedUpdate:true});}
-    finally{db.close();}
+    try {
+      db.exec('PRAGMA user_version='+plan.schema_from);
+      return backupBeforeMigration(db,file,plan.schema_from,{now,key:snapshotKey(key),witnessRoot,managedUpdate:true,updateBackupId:plan.update_id});
+    } finally {db.exec('PRAGMA user_version='+schema);db.close();}
   };
   return {root,file,witnessRoot,pre};
 }
 test('a verified second update keeps its witnessed post-copy and new pre-copy, leaving unknown lookalikes alone',t=>{
   const f=fixture(t),{root,file,witnessRoot,pre}=f;
-  const original=managedUpdatePreCopies(file),firstPre=pre(oldTime);
-  const first=retainVerifiedUpdateBackup(file,{commit,earlierPre:original,witnessRoot});
+  const original=migration('a'),firstPre=pre(oldTime,original);
+  const first=retainVerifiedUpdateBackup(file,{commit,migration:original,witnessRoot});
   assert.equal(first.kept.length,2);
   assert.ok(first.kept.includes(firstPre));
-  const boundary=managedUpdatePreCopies(file),nextPre=pre(oldTime+1000);
+  const boundary=migration('b'),nextPre=pre(oldTime+1000,boundary);
   const fake=path.join(root,'bridge.db.update-backup-20200101T000000Z.bak');
   const arbitrary=path.join(root,'bridge.db.notes.bak');
   const symlink=path.join(root,'bridge.db.update-pre-v88-20200101T000000Z.bak');
@@ -44,7 +51,7 @@ test('a verified second update keeps its witnessed post-copy and new pre-copy, l
   fs.linkSync(arbitrary,hardlink);
   const legacy=backupDatabase(file,{out:path.join(root,'bridge.db.backup-20200101T000003Z.bak'),witnessRoot}).path;
   const bytes=first.kept.reduce((sum,name)=>sum+fs.statSync(name).size,0);
-  const second=retainVerifiedUpdateBackup(file,{commit,earlierPre:boundary,witnessRoot});
+  const second=retainVerifiedUpdateBackup(file,{commit,migration:boundary,witnessRoot});
   assert.equal(second.kept.length,2);
   assert.ok(second.kept.includes(nextPre));
   assert.equal(second.bytes_freed,bytes);
@@ -55,16 +62,16 @@ test('a verified second update keeps its witnessed post-copy and new pre-copy, l
 
 test('an unverified, failed or incomplete update performs no backup write or deletion',t=>{
   const {root,file,pre,witnessRoot}=fixture(t);
-  const earlierPre=managedUpdatePreCopies(file);
-  pre(oldTime);
+  const plan=migration('a');
+  pre(oldTime,plan);
   const before=fs.readdirSync(root).sort();
   for(const state of [{phase:'switched',healthVerified:false,restartVerified:true},
     {phase:'commit_uncertain',healthVerified:true,restartVerified:true},
     {phase:'committed',healthVerified:true,restartVerified:false}]){
-    assert.equal(retainVerifiedUpdateBackup(file,{commit:state,earlierPre,witnessRoot}),null);
+    assert.equal(retainVerifiedUpdateBackup(file,{commit:state,migration:plan,witnessRoot}),null);
     assert.deepEqual(fs.readdirSync(root).sort(),before);
   }
-  assert.throws(()=>retainVerifiedUpdateBackup(file,{commit,earlierPre:null,witnessRoot}),/boundary/);
+  assert.throws(()=>retainVerifiedUpdateBackup(file,{commit,migration:null,witnessRoot}),{code:'update_pre_backup_unverified'});
   assert.deepEqual(fs.readdirSync(root).sort(),before);
 });
 
@@ -85,12 +92,12 @@ test('manual backup rotates default witnessed paths only, newest two by default 
 
 test('a verified update with no writable replacement copy leaves prior managed copies alone',t=>{
   const {root,file,pre,witnessRoot}=fixture(t);
-  const earlierPre=managedUpdatePreCopies(file);
-  pre(oldTime);
-  const first=retainVerifiedUpdateBackup(file,{commit,earlierPre,witnessRoot});
-  const other=managedUpdatePreCopies(file);
+  const plan=migration('a');
+  pre(oldTime,plan);
+  const first=retainVerifiedUpdateBackup(file,{commit,migration:plan,witnessRoot});
+  const other=migration('b',false);
   fs.renameSync(path.join(file+'.secrets','storage.key'),path.join(root,'fixture-unavailable-key'));
-  assert.throws(()=>retainVerifiedUpdateBackup(file,{commit,earlierPre:other,witnessRoot}),/owner_key_required/);
+  assert.throws(()=>retainVerifiedUpdateBackup(file,{commit,migration:other,witnessRoot}),/owner_key_required/);
   for(const persisted of first.kept)assert.ok(fs.existsSync(persisted));
 });
 
@@ -103,4 +110,45 @@ test('the public manual command rotates a newly written standard backup',t=>{
   assert.ok(!fs.existsSync(a.path),'the first written backup must no longer exist');
   assert.ok(fs.existsSync(b.path));assert.ok(fs.existsSync(c.path));
   assert.equal(c.backup_retention.bytes_freed,a.size);
+});
+
+test('a migrating update without its own witnessed pre-copy cannot retire the last verified pair',t=>{
+  const {file,pre,witnessRoot}=fixture(t);
+  const firstPlan=migration('a'), own=pre(oldTime,firstPlan);
+  const first=retainVerifiedUpdateBackup(file,{commit,witnessRoot,migration:firstPlan});
+  const unrelatedPlan=migration('c'), unrelated=pre(oldTime+1000,unrelatedPlan);
+  const existingPost=backupDatabase(file,{witnessRoot,managedUpdate:true}).path;
+  assert.throws(()=>retainVerifiedUpdateBackup(file,{commit,witnessRoot,migration:migration('b')}),
+    {code:'update_pre_backup_unverified'});
+  assert.ok([...first.kept,own,unrelated,existingPost].every(name=>fs.existsSync(name)));
+  const noMigration=retainVerifiedUpdateBackup(file,{commit,witnessRoot,migration:migration('d',false)});
+  assert.equal(noMigration.kept.length,1,'an explicit unchanged schema is not a missing migration');
+  assert.ok(noMigration.deleted.some(row=>row.path===own));
+});
+
+test('the committed transaction fallback moves aside without restoring or overwriting it',t=>{
+  const {root}=fixture(t);
+  const active=path.join(root,'update-backup'), snapshot=path.join(active,'snapshot');
+  fs.mkdirSync(snapshot,{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(snapshot,'inert-fallback'),'saved data');
+  const file=path.join(root,'update-transaction.json'), plan=migration('a');
+  fs.writeFileSync(file,JSON.stringify({home:root,phase:'switched',backup_migration:plan}),{mode:0o600});
+  assert.deepEqual(pendingBackupMigration(root),plan);
+  fs.writeFileSync(file,JSON.stringify({home:root,phase:'committed',backup_migration:plan}));
+  assert.equal(pendingBackupMigration(root),null);
+  const kept=archiveCommittedUpdateFallback(root);
+  assert.ok(!fs.existsSync(file),'active journal was retired only after the archive existed');
+  fs.mkdirSync(active,{mode:0o700}); // A future updater can create its own directory.
+  assert.equal(fs.readFileSync(path.join(kept,'update-backup','snapshot','inert-fallback'),'utf8'),'saved data');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(kept,'update-transaction.json'))).phase,'committed');
+});
+
+test('an aged-out backup checkpoint leaves the candidate untouched and reports its missing provenance',t=>{
+  const {file,witnessRoot}=fixture(t);
+  const old=makeManagedBackup(file,{witnessRoot,keep:1000});
+  const state=historyState(file), issuer=issuerGeneration(null), home=homeIdOf(file);
+  for(let i=0;i<200;i++)writeWitness(witnessRoot,home,{kind:'backup',state,issuer,copy:'owned-fixture-archive-'+i});
+  const fresh=makeManagedBackup(file,{witnessRoot,keep:1});
+  assert.ok(fs.existsSync(old.path));
+  assert.ok(fresh.backup_retention.refusals.some(row=>row.code==='managed_backup_provenance_unavailable'&&row.path===old.path));
 });

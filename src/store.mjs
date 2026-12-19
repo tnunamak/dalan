@@ -734,8 +734,9 @@ export class Store {
       try { storageKey = storage.key ?? storage.loadKey(current >= 52 || hasStorage); }
       catch (error) { if (upgrading) throw ownerKeyRequired(`${error.message}, so the database was not upgraded.`); throw error; }
       if (upgrading) {
-        const { configDir, witnessDir, managedUpdate } = options.upgradeSnapshot ?? {};
-        backupBeforeMigration(this.db,filename,current,{key:snapshotKey(storageKey),witnessRoot:witnessDir,configRoot:configDir,managedUpdate});
+        const { configDir, witnessDir, managedUpdate, backupMigration } = options.upgradeSnapshot ?? {};
+        backupBeforeMigration(this.db,filename,current,{key:snapshotKey(storageKey),witnessRoot:witnessDir,configRoot:configDir,managedUpdate,
+          updateBackupId:backupMigration?.schema_from===current&&backupMigration.schema_to>current?backupMigration.update_id:null});
       }
       this.subscriptionCodec = new SubscriptionCodec(storageKey);
       this.db.exec(`PRAGMA secure_delete=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; PRAGMA busy_timeout=5000;
