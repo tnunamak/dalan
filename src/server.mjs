@@ -12,7 +12,7 @@ import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-fe
 import { ACCOUNT as builtinAccount } from './as.mjs';
 import { createWorkerInstructionRelease, releaseMetadataKey, builtinReleaseTargets, compatibleReleaseReply } from './worker-release-instructions.mjs';
 import { createA2aOwnerWorker, loadA2aOwnerConfig } from './a2a-owner-worker.mjs';
-import { createA2aRequester, assertA2aRequesterConfig, permitsA2aRequester, loadRequesterOnlyConnections } from './a2a-requester.mjs';
+import { createA2aRequester, configureA2aRequester, permitsA2aRequester, requesterOwnerCredentials } from './a2a-requester.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
@@ -2707,22 +2707,32 @@ const requesterSettings=Object.fromEntries(Object.entries({
   worker:'WORKER',connection:'CONNECTION',target:'TARGET',origin:'ORIGIN',
   subject:'SUBJECT',clientId:'CLIENT_ID',expiresAt:'APPROVED_UNTIL',
 }).map(([key,setting])=>[key,readEnv('DALAN_A2A_REQUESTER_'+setting)]));
-let a2aRequester=null,requesterOnly=null;
-if(Object.values(requesterSettings).some(Boolean)){
-  requesterOnly=assertA2aRequesterConfig({...requesterSettings,builtin:!!as,installedOrigin:as?.publicUrl.origin,
-    issuer:as?.issuer,workers,now:store.nowMs(),allowExpired:true});
-  const requesterSecret=readOwnerSecret(store.ownerSecretFile);
-  if(!requesterSecret)throw Error('A2A requester requires its protected local owner receipt secret');
-  const approval=requesterOnly;
-  a2aRequester=createA2aRequester({db:store.db,endpoint:new URL('/a2a',approval.origin).href,worker:approval.target,
-    authorize:p=>permitsA2aRequester(approval,p,{now:store.nowMs(),connectionIsLive:id=>as.store.connectionIsLive(id)}),
-    credential:context=>createHmac('sha256',requesterSecret).update('dalan:a2a-requester-owner:v2\0')
-      .update(JSON.stringify([approval.origin,approval.issuer,approval.subject,approval.clientId,approval.worker,
-        approval.connection,approval.target,approval.expiresAt,context])).digest('hex'),
-    admin:(route,options)=>adminRequest(socket,route,options),redact:redactSinkText});
+const requesterRoute=configureA2aRequester({db:store.db,settings:requesterSettings,
+  config:{builtin:!!as,installedOrigin:as?.publicUrl.origin,issuer:as?.issuer,expectedSubject:builtinAccount,workers,now:store.nowMs()},
+  build:approval=>{
+    const requesterSecret=readOwnerSecret(store.ownerSecretFile);
+    if(!requesterSecret)throw Error('requester owner receipt secret unavailable');
+    const credentials=requesterOwnerCredentials({profile:approval,secret:requesterSecret,legacySecret:operatorKey,
+      ownsTask:(row,token)=>{
+        const bound=store.db.prepare(`SELECT 1 FROM assignments a JOIN continuing_subagent_jobs j USING(request_id)
+          WHERE a.request_id=? AND a.target_worker=? AND j.subagent_id=?`).get(row.task_id,approval.target,row.context_id);
+        if(!bound)return false;
+        try {store.owner(row.task_id,token);return true;}catch{return false;}
+      },
+      ownsContext:(context,token)=>{
+        try {return store.subagentOwner(context,token).target_worker===approval.target;}catch{return false;}
+      },
+    });
+    return createA2aRequester({db:store.db,endpoint:new URL('/a2a',approval.origin).href,worker:approval.target,
+      authorize:(p,operation)=>permitsA2aRequester(approval,p,{operation,now:store.nowMs(),connectionIsLive:id=>as.store.connectionIsLive(id)}),
+      ...credentials,admin:(route,options)=>adminRequest(socket,route,options),redact:redactSinkText});
+  },
+});
+const {requester:a2aRequester,requesterOnly,requesterConnections}=requesterRoute;
+if(requesterRoute.code&&requesterRoute.code!=='a2a_requester_not_configured'){
+  log({kind:'a2a_requester_startup',state:requesterRoute.state,code:requesterRoute.code});
+  console.error('dalan: A2A requester '+requesterRoute.state+' ('+requesterRoute.code+')');
 }
-
-const requesterConnections=loadRequesterOnlyConnections(store.db,requesterOnly);
 const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)=>{
   const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
   try {
@@ -2737,7 +2747,8 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     if(!as && req.url==='/.well-known/oauth-protected-resource' && oauthMetadata && req.method==='GET') return json(res,200,protectedResource(oauthMetadata));
     // RFC 9728 / MCP auth: clients first try metadata suffixed with the MCP path, whose resource is the exact MCP URL.
     if(req.url===`/.well-known/oauth-protected-resource${publicPath}` && oauthMetadata && req.method==='GET') { if(as)res.setHeader('Cache-Control','no-store'); log({kind:'mcp_inbound',status:200,route:'resource_metadata',http_method:req.method,auth_header_present:false,ua:uaToken(req)}); return json(res,200,protectedResource(oauthMetadata,new URL(publicPath,oauthMetadata.OAUTH_AUDIENCE).href)); }
-    if(a2aRequester&&(req.url==='/a2a'||req.url==='/a2a/agent-card')){
+    if((req.url==='/a2a'||req.url==='/a2a/agent-card')&&requesterRoute.code!=='a2a_requester_not_configured'){
+      if(!a2aRequester)return json(res,503,{error:requesterRoute.code});
       let principal;
       try{principal=await as.verifyBearer(req.headers.authorization,{});}
       catch{return res.writeHead(401,{'WWW-Authenticate':'Bearer'}).end();}

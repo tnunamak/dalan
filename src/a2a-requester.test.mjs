@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
+import {createHmac} from 'node:crypto';
+import * as requesterAuthority from './a2a-requester.mjs';
 import {resolveWorker,canUseWorkerConnection} from './workers.mjs';
 import {Store} from './store.mjs';
 import {issueTransportSession,observeTransportSession} from './transport-sessions.mjs';
@@ -223,4 +225,128 @@ test('request and perform remain separate across exact credential, stale epoch a
     assert.throws(()=>store.assertClaim(assignment.request_id,old.claim_id,'local-principal','dot',{revive:false}),/invalid claim/);
     assert.deepEqual(store.db.prepare('SELECT claim_id,epoch,connection_id FROM claims WHERE request_id=?').get(assignment.request_id),before);
   }finally{db.close();store.db.close();}
+});
+
+
+const time0=Date.parse('2026-12-18T10:00:00.000Z'), fixtureOrigin='https://fixture.invalid';
+const fixturePrincipal={builtin:true,subject:'owner',issuer:fixtureOrigin+'/fixture-path/oauth',
+  client_id:'fixture-client',connection_id:'fixture-connection',worker:'requester',connection:{worker:'requester'},
+  scopes:new Set(['dalan.read','dalan.work'])};
+const fixtureSettings={worker:'requester',connection:fixturePrincipal.connection_id,
+  target:'performer',subject:fixturePrincipal.subject,origin:fixtureOrigin,clientId:fixturePrincipal.client_id,
+  expiresAt:new Date(time0+60_000).toISOString()};
+const fixtureConfig={builtin:true,installedOrigin:fixtureOrigin,issuer:fixturePrincipal.issuer,expectedSubject:'owner',
+  workers:{workers:new Map([['requester',{}],['performer',{}],['other',{}]])},now:time0};
+
+test('expired requester approval stops writes, not exact same-principal receipt lookup',()=>{
+  const profile=assertA2aRequesterConfig({...fixtureConfig,...fixtureSettings});
+  const opts={now:profile.deadline,connectionIsLive:id=>id===profile.connection};
+  assert.equal(permitsA2aRequester(profile,fixturePrincipal,{...opts,operation:'read'}),true);
+  assert.equal(permitsA2aRequester(profile,fixturePrincipal,{...opts,operation:'submit'}),false);
+  assert.equal(permitsA2aRequester(profile,fixturePrincipal,{...opts,operation:'cancel'}),false);
+  assert.equal(permitsA2aRequester(profile,{...fixturePrincipal,subject:'another-owner'},{...opts,operation:'read'}),false);
+  assert.equal(permitsA2aRequester(profile,fixturePrincipal,{...opts,operation:'read',connectionIsLive:()=>false}),false);
+});
+
+test('legacy and renewed requester tasks retain original bytes and receipt without broad alternate access',async()=>{
+  const db=new DatabaseSync(':memory:'),jobs=new Map(),contexts=new Map(),offers=[],calls=[];
+  const secret='inert-home-secret', oldSecret='inert-operator-secret';
+  let now=time0;
+  const oldToken=context=>createHmac('sha256',oldSecret).update('a2a-requester-owner:'+context).digest('hex');
+  const complete=(id,value)=>Object.assign(jobs.get(id),{status:'finished',report:{outcome:'completed',result:value,receipt_id:id+'-fixture-receipt'}});
+  const admin=async(route,{token,payload,subagentOwner})=>{
+    calls.push(route);
+    if(route==='/submit'){
+      const task=payload.assignment.request_id,context=payload.subagent_id,prior=payload.follows;
+      if(prior){
+        assert.equal(subagentOwner,contexts.get(context).token);
+        assert.equal(prior.prior_token,jobs.get(prior.prior_id).token);
+      }else if(!contexts.has(context))contexts.set(context,{token,target:payload.worker});
+      assert.equal(jobs.has(task),false,'the exact committed submission must not be repeated');
+      offers.push({task,token});
+      const row={status:'queued',request_id:task,subagent_id:context,token,target:payload.worker};
+      jobs.set(task,row);return row;
+    }
+    if(!route.startsWith('/get?'))throw Error('no mutations allowed in this fixture');
+    const id=new URL(route,fixtureOrigin).searchParams.get('id'),row=jobs.get(id);
+    if(!row||row.token!==token)throw Error('fixture owner mismatch');
+    return row;
+  };
+  try{
+    const old=createA2aRequester({db,endpoint,worker:'performer',credential:oldToken,admin,authorize:p=>p===fixturePrincipal});
+    const submitted=(await old.dispatch(send('pre-upgrade','Original 0.9.90 work'),fixturePrincipal)).result;
+    complete(submitted.id,'original exact receipt bytes\r\n');
+    const make=(expiresAt,target='performer')=>{
+      const profile=assertA2aRequesterConfig({...fixtureConfig,...fixtureSettings,expiresAt,target,now,allowExpired:true});
+      const creds=requesterAuthority.requesterOwnerCredentials({profile,secret,legacySecret:oldSecret,
+        ownsTask:(row,token)=>{const job=jobs.get(row.task_id);return job?.token===token&&job.target===target&&job.subagent_id===row.context_id;},
+        ownsContext:(context,token)=>{const binding=contexts.get(context);return binding?.token===token&&binding.target===target;}});
+      const api=createA2aRequester({db,endpoint,worker:target,...creds,admin,authorize:(p,operation)=>permitsA2aRequester(
+        profile,p,{now,operation,connectionIsLive:id=>id===profile.connection})});
+      return {api,creds};
+    };
+    let {api,creds}=make(fixtureSettings.expiresAt);
+    const read=id=>e('tasks/get',{id});
+    const found=(await api.dispatch(read(submitted.id),fixturePrincipal)).result;
+    assert.equal(found.artifacts[0].parts[0].text,'original exact receipt bytes\r\n');
+    assert.equal(found.metadata.receipt_id,submitted.id+'-fixture-receipt');
+    const {id:follow}= (await api.dispatch(send('new-follow','New approved continuation',submitted.contextId),fixturePrincipal)).result;
+    assert.notEqual(offers[1].token,offers[0].token);
+    assert.equal(offers[1].token,creds.credential(submitted.contextId));
+    complete(follow,'new stable receipt');
+    const stable=creds.credential(submitted.contextId);
+    now=time0+60_000;
+    assert.equal((await api.dispatch(read(follow),fixturePrincipal)).result.metadata.receipt_id,follow+'-fixture-receipt');
+    assert.equal((await api.dispatch(send('pre-upgrade','Original 0.9.90 work'),fixturePrincipal)).result.id,submitted.id);
+    assert.ok((await api.dispatch(send('expired-new','No approval'),fixturePrincipal)).error);
+    assert.ok((await api.dispatch(e('tasks/cancel',{id:follow}),fixturePrincipal)).error);
+    await assert.rejects(api.dispatch(read(follow),{...fixturePrincipal,subject:'other-owner'}));
+    assert.equal(offers.length,2);
+    assert.ok(calls.every(x=>x==='/submit'||x.startsWith('/get?')));
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM inbound_a2a_tasks').get().n,2);
+    ({api,creds}=make(new Date(now+90_000).toISOString()));
+    assert.equal(creds.credential(submitted.contextId),stable);
+    assert.equal((await api.dispatch(e('GetTask',{id:follow}),fixturePrincipal,'1.0')).result.metadata.receipt_id,follow+'-fixture-receipt');
+    assert.ok((await api.dispatch(read(submitted.id),fixturePrincipal)).result);
+    assert.ok((await make(new Date(now+90_000).toISOString(),'other').api.dispatch(read(submitted.id),fixturePrincipal)).error);
+    assert.equal(offers.length,2);
+  }finally{db.close();}
+});
+
+test('optional requester config reports typed disablement and keeps validated requester-only role on failed startup',()=>{
+  const db=new DatabaseSync(':memory:');
+  let builds=0;
+  const boot=(settings,build=()=>{builds++;return {}})=>requesterAuthority.configureA2aRequester({db,settings,config:fixtureConfig,build});
+  try{
+    assert.equal(boot({expiresAt:fixtureSettings.expiresAt}).code,'a2a_requester_config_incomplete');
+    assert.equal(boot({...fixtureSettings,subject:'wrong'}).code,'a2a_requester_config_invalid');
+    assert.equal(boot({...fixtureSettings,expiresAt:new Date(time0+3*86400000).toISOString()}).code,'a2a_requester_config_invalid');
+    assert.equal(builds,0);
+    const failed=boot(fixtureSettings,()=>{throw Error('inert missing secret')});
+    assert.equal(failed.requester,null);
+    assert.equal(failed.code,'a2a_requester_startup_unavailable');
+    const reloaded=boot({});
+    assert.equal(reloaded.requester,null);
+    assert(reloaded.requesterConnections.has(fixtureSettings.connection));
+    const external={connection_id:fixtureSettings.connection,builtin:false};
+    assert.throws(()=>resolveWorker({...fixtureConfig.workers,resolve:()=> 'performer'},external,reloaded),{code:'requester_only_connection'});
+    assert.equal(resolveWorker({...fixtureConfig.workers,resolve:()=> 'performer'},{...external,connection_id:'distinct'},reloaded),'performer');
+    const expired=boot({...fixtureSettings,expiresAt:new Date(time0).toISOString()});
+    assert.equal(expired.state,'recovery_only');
+    assert.equal(expired.code,'a2a_requester_approval_expired');
+    assert.equal(builds,1);
+  }finally{db.close();}
+});
+
+
+test('offline requester gate checks the installed issuer path and the subject the AS actually emits',async()=>{
+  const {builtinIssuer,ACCOUNT}=await import('./as.mjs');
+  const issuer=builtinIssuer(fixtureOrigin,fixtureOrigin+'/fixture-path/mcp');
+  assert.equal(issuer,fixturePrincipal.issuer);
+  const profile=assertA2aRequesterConfig({...fixtureConfig,...fixtureSettings,issuer});
+  const connection={client_id:fixturePrincipal.client_id,connection_id:fixturePrincipal.connection_id,scopes:'dalan.read dalan.work'};
+  const installed={issuer,account:ACCOUNT,worker:'requester',connection,now:time0};
+  requesterAuthority.assertInstalledA2aRequester(profile,installed);
+  for(const bad of [{issuer:fixtureOrigin},{account:'wrong-owner'},{connection:{...connection,scopes:'dalan.read'}},{connection:{...connection,client_id:'different'}}])
+    assert.throws(()=>requesterAuthority.assertInstalledA2aRequester(profile,{...installed,...bad}),/do not match/);
 });

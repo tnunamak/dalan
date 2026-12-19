@@ -17,6 +17,13 @@ import { refusalText } from './requester-advice.mjs';
 // oidc-provider library. This file holds only configuration, the owner-approval policy around it, and the lookup that turns a
 // bearer token into an approved connection. It implements no OAuth protocol cryptography.
 export const SCOPES = ADVERTISED_SCOPES;
+// The offline requester check uses the same exact issuer as the server;
+// it is the installed resource's path, not merely the public origin.
+export function builtinIssuer(publicUrl,resourceUrl) {
+  const resource=new URL(resourceUrl);
+  if(!/^\/[^/]+\/mcp$/.test(resource.pathname)||resource.search||resource.hash)throw new Error('as: resource needs a secret path prefix and /mcp');
+  return new URL(publicUrl).origin+resource.pathname.slice(0,-4)+'/oauth';
+}
 export const ACCOUNT = 'owner';
 const ACCESS_TOKEN_TTL = 3600;
 // The token rotated away one step ago, presented this soon after, is a concurrent holder of the connection, not a replay
@@ -61,9 +68,8 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
   const store = new AsStore(files.db, { now, limits: config.limits });
   const publicUrl = new URL(config.public_url);
   const resourceUrl = new URL(resource);
-  if (!/^\/[^/]+\/mcp$/.test(resourceUrl.pathname) || resourceUrl.search || resourceUrl.hash) throw new Error('as: resource needs a secret path prefix and /mcp');
-  const PREFIX = `${resourceUrl.pathname.slice(0, -4)}/oauth`;
-  const issuer = `${publicUrl.origin}${PREFIX}`;
+  const issuer = builtinIssuer(publicUrl,resourceUrl);
+  const PREFIX = new URL(issuer).pathname;
   const secure = publicUrl.protocol === 'https:';
   if (!secure && !allowHttp && !loopback) throw new Error('as: an http public_url needs the explicit test flag');
   let patterns = config.patterns;
