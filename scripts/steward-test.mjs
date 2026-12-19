@@ -2047,6 +2047,7 @@ test('invalid owner-state success frames stop all actions and preserve the cohor
     ['missing array', {}], ['null array', {states:null}],
     ['unsolicited row', {states:[{request_id:'fixture-owned-other',status:'finished'}]}],
     ['malformed row', {states:[{request_id:'fixture-cohort',status:null}]}],
+    ['unknown status', {states:[{request_id:'fixture-cohort',status:'future_status'}]}],
   ]) await t.test(name,async()=>{
     const w=world({repos:{[REPO]:repoEntry({repair:repair()})}});
     w.addJob(finishedJob('fixture-cohort'));
@@ -2078,4 +2079,18 @@ test('a malformed later owner-state batch does not commit earlier observation ca
   assert.deepEqual(observed,[]);
   assert.deepEqual(await ownerStatuses(async()=>({states:[]}),items.slice(0,1),{onOmitted:id=>observed.push(id)}),[]);
   assert.deepEqual(observed,['fixture-0'],'a valid completed omission stays non-authorizing');
+});
+
+test('known owner-state statuses still read exactly alongside a per-item error', async () => {
+  const statuses = ['queued', 'claimed', 'checking', 'finished', 'cancelled', 'acquired'];
+  const items = [...statuses, 'unreadable'].map(id => ({ id, capability: 'fixture' }));
+  const errors = [];
+  const states = [
+    ...statuses.map(status => ({ request_id: status, status })),
+    { request_id: 'unreadable', error: 'temporarily_unavailable' },
+  ];
+  assert.deepEqual(await ownerStatuses(async () => ({ states }), items, {
+    onItemError: (id, error) => errors.push([id, error]),
+  }), statuses.map(status => ({ id: status, status })));
+  assert.deepEqual(errors, [['unreadable', 'temporarily_unavailable']]);
 });

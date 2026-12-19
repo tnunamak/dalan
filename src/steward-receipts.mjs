@@ -39,6 +39,8 @@ export function scanOwnerReceipts(directory, { sinceMs, settled = new Set() }) {
 export const OWNER_STATE_INVALID_RESPONSE = 'owner_state_invalid_response';
 const invalidOwnerStateResponse = () => Object.assign(
   new Error('The bridge returned invalid owner-state data; no steward action was taken.'), { code: OWNER_STATE_INVALID_RESPONSE });
+// Assignment states, plus the owner projection for pending verification and acquired work orders.
+const ownerStateStatuses = new Set(['queued', 'claimed', 'checking', 'finished', 'cancelled', 'acquired']);
 const nonemptyString = value => typeof value === 'string' && value.length > 0;
 
 export async function ownerStatuses(request, items, { onUnreadable = () => {}, onItemError = () => {}, onOmitted = () => {} } = {}) {
@@ -52,7 +54,7 @@ export async function ownerStatuses(request, items, { onUnreadable = () => {}, o
         if (!state || !missing.delete(state.request_id)) throw invalidOwnerStateResponse();
         const isError = nonemptyString(state.error), hasStatus = nonemptyString(state.status);
         if (isError === hasStatus || (isError && state.status !== undefined) ||
-            (hasStatus && state.error !== undefined)) throw invalidOwnerStateResponse();
+            (hasStatus && (state.error !== undefined || !ownerStateStatuses.has(state.status)))) throw invalidOwnerStateResponse();
         if (isError) observations.push(() => onItemError(state.request_id, state.error, state.classification));
         else out.push({ id: state.request_id, status: state.status });
       }
