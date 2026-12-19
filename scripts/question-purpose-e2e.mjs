@@ -3,6 +3,7 @@
 // A question can be marked purpose human_decision, authentication or tool_permission. Then no model can answer it: /answer needs the operator key
 // (the owner capability alone is refused), and the wake sent to the parent carries no answer instruction.
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -18,15 +19,16 @@ const adapter=new DotBridgeAdapter({serverEnv:{DOT_BRIDGE_CATALOG_PROFILE:'proto
 const ok=r=>{assert.equal(r.error,undefined,JSON.stringify(r));assert.ok(r.value);return r.value;};
 const refused=(r,re)=>assert.match(r.error??'',re,JSON.stringify(r));
 // adapter.admin() sends only the owner capability; this sender also takes the operator key.
-const answer=(body,{owner,operator})=>new Promise((resolve,reject)=>{
+const post=(pathName,body,{owner,operator}={})=>new Promise((resolve,reject)=>{
   const text=JSON.stringify(body);
-  const req=http.request({socketPath:adapter.socket,method:'POST',path:'/answer',headers:{'content-type':'application/json','content-length':Buffer.byteLength(text),
+  const req=http.request({socketPath:adapter.socket,method:'POST',path:pathName,headers:{'content-type':'application/json','content-length':Buffer.byteLength(text),
     ...(owner?{'x-owner-capability':owner}:{}),...(operator?{'x-operator-key':operator}:{})}},res=>{
     let out='';res.setEncoding('utf8');res.on('data',c=>out+=c);
     res.on('end',()=>{let j;try{j=JSON.parse(out);}catch{j={raw:out};}resolve(res.statusCode>=400?{error:j.error??out,errorCode:j.code}:{value:j});});
   });
   req.on('error',reject);req.end(text);
 });
+const answer=(body,auth)=>post('/answer',body,auth);
 const MODEL_ANSWER_VERB=/\b(answer|answers|answered|answering|reply|replies|respond|responds)\b|dalan (answer|note)/i;
 const snapshot=id=>JSON.stringify(['job_questions','notifications','lifecycle_events','progress','protocol_events','claim_command_receipts'].map(table=>{
   const column=table==='claim_command_receipts'?'job':'request_id';
@@ -194,5 +196,29 @@ try {
   // and the original answer is still there for the authorized epoch.
   refused(await adapter.mcp('W1','consume_answer',{request_id:r.id,claim_id:r.grant.claim_id,question_id:'R1',command_key:'consume-R1-old-epoch',expected_revision:r.revision(),epoch:0}),/./);
   assert.equal(ok(await r.consume('R1')).answer,'signed');
-  console.log('PASS purpose enum in the catalog; human_decision, authentication and tool_permission refused for the owner capability alone, accepted with the operator key, wake text has no answer verb; clarification unchanged (protocol and plain jobs, restart)');
+
+  // ---- exact /answer route boundary: the route, not the body, decides authority ----
+  // The Store-level W2b-20 case injects operator authority directly; this case proves the HTTP mapping itself:
+  // authority comes from the x-operator-key header, a body cannot declare itself the owner, and a model-marked
+  // answer carrying exact authority stays inert on a human question even with the operator key and opt-in on.
+  const b=await protocolJob('route-boundary');
+  ok(await b.ask('B1','Which fixture credential?',{args:{purpose:'authentication'}}));
+  assert.equal(ok(await post('/clarification-optin',{enabled:true},{operator:operatorKey})).model_may_answer_clarifications,true);
+  const epoch=adapter.q1('SELECT epoch FROM job_questions WHERE request_id=? AND question_id=?',b.id,'B1').epoch;
+  const exactAuthority=text=>({request_id:b.id,question_id:'B1',epoch,answer_digest:createHash('sha256').update(text).digest('hex')});
+  const boundaryBefore=snapshot(b.id);
+  // A body that declares answered_by:'owner' with exact authority, but no operator key, is still owner authority only.
+  refused(await answer({id:b.id,question_id:'B1',text:'Synthetic spoofed answer',command_key:'route-spoof',expected_revision:b.revision(),
+    answered_by:'owner',authority:exactAuthority('Synthetic spoofed answer')},{owner:b.token}),/FORBIDDEN/);
+  assert.equal(snapshot(b.id),boundaryBefore,'a self-declared owner answer changed state');
+  // A model-marked answer with exact authority is refused even though the operator key is presented and opt-in is on;
+  // the refusal is inert and does not consume the command key.
+  refused(await answer({id:b.id,question_id:'B1',text:'Synthetic model answer',command_key:'route-boundary',expected_revision:b.revision(),
+    answered_by:'model',authority:exactAuthority('Synthetic model answer')},{owner:b.token,operator:operatorKey}),/FORBIDDEN.*reserved for a human/);
+  assert.equal(snapshot(b.id),boundaryBefore,'a model-marked route answer changed state');
+  // The same command key, unmarked, with the operator key is the operator's own answer and is accepted once.
+  assert.equal(ok(await answer({id:b.id,question_id:'B1',text:'Synthetic operator answer',command_key:'route-boundary',expected_revision:b.revision()},
+    {owner:b.token,operator:operatorKey})).answered,true);
+  assert.equal(ok(await b.consume('B1')).answer,'Synthetic operator answer');
+  console.log('PASS purpose enum in the catalog; human_decision, authentication and tool_permission refused for the owner capability alone, accepted with the operator key, wake text has no answer verb; clarification unchanged (protocol and plain jobs, restart); exact /answer route boundary: body-declared owner and model-marked exact-authority answers inert, unmarked operator answer accepted');
 } finally {await adapter.close();}
