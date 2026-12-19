@@ -1472,7 +1472,17 @@ async function main() {
       break;
     }
     case 'untell': { const worker=option('--worker'),rest=args.filter((a,i)=>a!=='--worker'&&args[i-1]!=='--worker'&&a!=='--json');if(rest.length!==1||rest[0].startsWith('-')) throw new Error('untell requires message ID (optional --worker NAME, --json)');result=await request('/untell','POST',{message_id:rest[0],...(worker?{worker}:{})});break; }
-    case 'audit': { const since=option('--since'); result=await request('/audit'+(since?'?since='+encodeURIComponent(since):''),'GET',null,{'x-operator-key':operator()}); break; }
+    case 'audit': {
+      const query=new URLSearchParams();
+      for(const name of ['since','before','limit']) {
+        const value=option('--'+name);
+        if(value!==undefined&&value!==null&&!value.startsWith('--'))query.set(name,value);
+        else if(args.includes('--'+name))throw new Error('audit --'+name+' requires a value');
+      }
+      result=await request('/audit'+(query.size?'?'+query.toString():''),'GET',null,{'x-operator-key':operator()});
+      if(!json&&typeof result.next_cursor==='string')endNote='More audit history: dalan audit --before '+shellQuote(result.next_cursor);
+      break;
+    }
     case 'pause': { const reason=option('--reason'); if(!reason) throw new Error('pause requires --reason'); result=await request('/pause','POST',{reason},{'x-operator-key':operator()}); break; }
     case 'break': {
       const selection={}, seen=new Set();

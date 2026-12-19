@@ -27,12 +27,64 @@ function readLog(file) {
   } catch { return []; }
 }
 
+const AUDIT_READ_CHUNK=64*1024;
+const MAX_AUDIT_RECORD=256*1024;
+
+// Deduplication needs only the newest exact matching record. Scan one frozen
+// file extent backwards, never materialize the full audit or infer absence
+// when inspection failed. Older exact entries remain eligible.
+function publicationRecorded(file,matches) {
+  const unavailable=()=>Object.assign(new Error('Publication audit custody could not be checked; no audit record was appended.'),{code:'publication_audit_unconfirmed'});
+  let fd;
+  try {
+    const named=fs.lstatSync(file);
+    if(!named.isFile()||named.isSymbolicLink())throw unavailable();
+    fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    const original=fs.fstatSync(fd);
+    if(!original.isFile()||original.dev!==named.dev||original.ino!==named.ino)throw unavailable();
+    const exact=bytes=>{
+      if(bytes.length>MAX_AUDIT_RECORD)throw unavailable();
+      if(!bytes.length)return false;
+      let row;
+      try {row=JSON.parse(bytes.toString('utf8'));} catch {return false;}
+      return matches(row);
+    };
+    let pos=original.size,partial=Buffer.alloc(0),terminated=true;
+    while(pos>0) {
+      const size=Math.min(AUDIT_READ_CHUNK,pos),chunk=Buffer.allocUnsafe(size);
+      pos-=size;
+      for(let filled=0;filled<size;) {
+        const n=fs.readSync(fd,chunk,filled,size-filled,pos+filled);
+        if(n<=0)throw unavailable();
+        filled+=n;
+      }
+      if(pos+size===original.size)terminated=chunk[size-1]===10;
+      const bytes=partial.length?Buffer.concat([chunk,partial]):chunk;
+      let end=bytes.length;
+      for(let i=end-1;i>=0;i--)if(bytes[i]===10) {
+        if(exact(bytes.subarray(i+1,end)))return true;
+        end=i;
+      }
+      if(end>MAX_AUDIT_RECORD)throw unavailable();
+      partial=bytes.subarray(0,end);
+    }
+    if(exact(partial))return true;
+    const after=fs.fstatSync(fd),atName=fs.lstatSync(file);
+    if(!terminated||after.size!==original.size||after.mtimeMs!==original.mtimeMs||after.ctimeMs!==original.ctimeMs||
+        atName.ino!==original.ino||atName.dev!==original.dev)throw unavailable();
+    return false;
+  } catch(error) {
+    if(fd===undefined&&error.code==='ENOENT')return false;
+    throw unavailable();
+  } finally {if(fd!==undefined)fs.closeSync(fd);}
+}
+
 // One line per confirmed draft: the binding from job and sealed patch to the head SHA Dalan verified on the forge.
 // A publication on a base that moved also records where the base was, where it was at publication and how far behind (v3:479 receipt);
 // the head is still the original verified commit. archive_only marks it stale.
 export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha, generation, visibility, base_moved, stale }, now = new Date()) {
   const log = path.join(path.dirname(grantFile), PUBLICATION_LOG);
-  if (readLog(log).some(row => row?.request_id === request_id && row.pr_url === pr_url && row.head_sha === head_sha)) return;
+  if (publicationRecorded(log,row=>row?.request_id===request_id&&row.pr_url===pr_url&&row.head_sha===head_sha)) return;
   fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha, ...(Number.isSafeInteger(generation) ? { generation } : {}), ...(['public', 'private', 'internal'].includes(visibility) ? { visibility } : {}), ...(base_moved ? { base_moved, ...(stale === true ? { stale: true } : {}) } : {}) }) + '\n', { mode: 0o600 });
 }
 

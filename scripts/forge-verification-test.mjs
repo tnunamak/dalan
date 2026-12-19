@@ -303,3 +303,36 @@ test('same display name keeps distinct forge check identities apart', () => {
   assert.equal(result.entry.checks.length, 8);
   assert.deepEqual(result.entry.checks.filter(c => c.flaky).map(c => c.attempts.map(a => a.state)), [['failed', 'passed']]);
 });
+
+test('publication dedup reads recent exact records in one bounded block and older matches without bulk allocation',()=>{
+  const source=fs.readFileSync(new URL('../src/forge-verification.mjs',import.meta.url),'utf8');
+  const a=source.indexOf('function readLog('),b=source.indexOf('// M-140:',a);
+  const body=source.slice(a,b).replace(/^export /m,'');
+  const draft={request_id:'fixture-job',repo:'example/repo',patch_sha256:'fixture',branch:'fixture',
+    pr_url:'https://example.invalid/pull/1',head_sha:'fixture-head'};
+  const exact=JSON.stringify(draft)+'\n';
+  const other=JSON.stringify({...draft,request_id:'fixture-other',padding:'x'.repeat(1000)})+'\n';
+  for(const [raw,newest] of [[other.repeat(1400)+exact,true],[exact+other.repeat(1400),false]]) {
+    const data=Buffer.from(raw),stats={size:data.length,dev:1,ino:2,mtimeMs:1,ctimeMs:1,
+      isFile:()=>true,isSymbolicLink:()=>false};
+    const reads=[],appends=[];
+    const io={constants:fs.constants,lstatSync:()=>stats,fstatSync:()=>stats,openSync:()=>3,closeSync(){},
+      readSync(_fd,out,offset,size,start){reads.push(size);return data.copy(out,offset,start,start+size);},
+      readFileSync(){reads.push(data.length);return data.toString('utf8');},appendFileSync(...args){appends.push(args);}};
+    const record=Function('fs','path','PUBLICATION_LOG',body+'\nreturn recordPublication;')(io,path,'audit.jsonl');
+    record('/fixture/grant.json',draft);
+    assert.deepEqual(appends,[],'exact receipt dedup remains true for both recent and old entries');
+    assert(reads.every(size=>size<=64*1024));
+    if(newest)assert.equal(reads.length,1);
+  }
+});
+
+test('publication audit unavailability is not treated as proof an exact receipt is absent',()=>{
+  const source=fs.readFileSync(new URL('../src/forge-verification.mjs',import.meta.url),'utf8');
+  const a=source.indexOf('function readLog('),b=source.indexOf('// M-140:',a);
+  const calls=[];
+  const io={lstatSync(){throw Object.assign(new Error('fixture unreadable'),{code:'EIO'});},appendFileSync(){calls.push('appended');}};
+  const record=Function('fs','path','PUBLICATION_LOG',source.slice(a,b).replace(/^export /m,'')+'\nreturn recordPublication;')(io,path,'audit.jsonl');
+  assert.throws(()=>record('/fixture/grant.json',{request_id:'fixture'}),{code:'publication_audit_unconfirmed'});
+  assert.deepEqual(calls,[]);
+});

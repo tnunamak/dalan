@@ -192,7 +192,7 @@ export const COMMANDS = [
     detail: ['Ends an open clarification without an answer. A running worker sees the decline and can report what it has; a job parked on the question ends blocked as question_declined.', 'Example: dalan decline REQUEST_ID QUESTION_ID'] },
   { name: 'tell', summary: 'Send a worker-inbox message, optionally linked to open work', usage: 'dalan tell [--worker NAME] [--work ID] TEXT [--json]' },
   { name: 'untell', summary: 'Withdraw a message', usage: 'dalan untell MESSAGE_ID [--worker NAME] [--json]' },
-  { name: 'audit', summary: 'Show the audit trail', usage: 'dalan audit [--since RFC3339]' },
+  { name: 'audit', summary: 'Show one page of the audit trail', usage: 'dalan audit [--since RFC3339] [--before CURSOR] [--limit N] [--json]' },
   { name: 'claims', summary: 'List active worker claims', usage: 'dalan claims [--json]' },
   { name: 'pool', summary: 'Show or set a worker pool\'s seat cap K', usage: 'dalan pool show [--json] | dalan pool set-cap WORKER K|live --generation N [--json] | dalan pool set-width WORKER N|default --evidence TEXT --generation N [--json] | dalan pool set-start WORKER MS|default --evidence TEXT --generation N [--json]',
     detail: ['K counts every charged seat of the worker across principals and connections, including held claims and claims whose host work is not proved stopped.', 'By default K is the worker\'s job limit from limits.json (worker_max_claims, otherwise the lane and claim caps); set-cap WORKER live returns to it.', 'A lower K refuses new claims while over the cap; it releases nothing.', 'Each write names the generation that dalan pool show printed; a stale generation is refused.', '',

@@ -113,8 +113,45 @@ export function appendT3Audit(db, entry, subject, resultStatus, result) {
       entry.args_summary, entry.text_sha256, entry.text_preview, resultStatus, JSON.stringify(safeIds(ids)), entry.worker??'dot');
 }
 
-export function listT3Audit(db, since) {
-  if (since && (!Number.isFinite(Date.parse(since)) || !/^\d{4}-\d\d-\d\dT/.test(since))) throw new Error('invalid audit since');
-  return db.prepare(`SELECT * FROM t3_audit WHERE at >= ? ORDER BY id DESC`).all(since ? new Date(since).toISOString() : '0000')
-    .map(row => ({...row, args_summary: JSON.parse(row.args_summary), t3_ids: JSON.parse(row.t3_ids)}));
+const MAX_T3_AUDIT_PAGE=200;
+const MAX_T3_AUDIT_SCAN=512;
+
+function auditCutoff(since) {
+  if(!since)return null;
+  if(!/^\d{4}-\d\d-\d\dT/.test(since)||!Number.isFinite(Date.parse(since)))throw new Error('invalid audit since');
+  return new Date(since).toISOString();
 }
+
+export function readT3AuditPage(db,{since,before,limit}={}) {
+  let cutoff=auditCutoff(since),beforeId=null;
+  if(before!==null&&before!==undefined) {
+    const match=/^([1-9][0-9]{0,15}):(-|(?:[0-9]{4}|[+-][0-9]{6})-[0-9]{2}-[0-9]{2}T[0-9:.]+Z)$/.exec(before);
+    if(!match||!Number.isSafeInteger(Number(match[1])))throw new Error('invalid audit cursor');
+    beforeId=Number(match[1]);
+    const retained=match[2]==='-'?null:match[2];
+    if(retained!==null&&(!Number.isFinite(Date.parse(retained))||new Date(retained).toISOString()!==retained))throw new Error('invalid audit cursor');
+    if(cutoff!==null&&cutoff!==retained)throw new Error('audit cursor uses a different since filter');
+    cutoff=retained;
+  }
+  const pageSize=limit===undefined||limit===null?100:/^[1-9][0-9]{0,2}$/.test(String(limit))?Number(limit):0;
+  if(pageSize<1||pageSize>MAX_T3_AUDIT_PAGE)throw new Error('invalid audit limit (1 to 200)');
+  // Keep the existing newest-ID order. A sparse date filter must also bound
+  // rows examined, not just rows returned. Even an empty page can continue.
+  const window=beforeId===null
+    ? db.prepare('SELECT * FROM t3_audit ORDER BY id DESC LIMIT ?').iterate(MAX_T3_AUDIT_SCAN+1)
+    : db.prepare('SELECT * FROM t3_audit WHERE id < ? ORDER BY id DESC LIMIT ?').iterate(beforeId,MAX_T3_AUDIT_SCAN+1);
+  const entries=[];
+  let scanned=0,last=null,next_cursor=null;
+  for(const row of window) {
+    if(scanned>=MAX_T3_AUDIT_SCAN||entries.length>=pageSize) {
+      next_cursor=`${last}:${cutoff??'-'}`;
+      break;
+    }
+    scanned++;last=row.id;
+    if(cutoff!==null&&row.at<cutoff)continue;
+    entries.push({...row,args_summary:JSON.parse(row.args_summary),t3_ids:JSON.parse(row.t3_ids)});
+  }
+  return {entries,next_cursor};
+}
+// Existing in-process consumers that only need recent entries keep the array shape.
+export function listT3Audit(db,since) {return readT3AuditPage(db,{since}).entries;}

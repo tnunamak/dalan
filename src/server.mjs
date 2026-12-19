@@ -4366,7 +4366,12 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/allow-callback'&&req.method==='POST') return json(res,200,ops.allowCallback({pattern:body.pattern}));
       return json(res,404,{error:'not found'});
     }
-    if(url.pathname==='/audit') { adminOperator(req); return json(res,200,{entries:(await loadT3Audit()).listT3Audit(store.db,url.searchParams.get('since'))}); }
+    if(url.pathname==='/audit') {
+      adminOperator(req);
+      const {readT3AuditPage}=await loadT3Audit();
+      return json(res,200,readT3AuditPage(store.db,{since:url.searchParams.get('since'),
+        before:url.searchParams.get('before'),limit:url.searchParams.get('limit')}));
+    }
     if(url.pathname==='/notify-pending'&&req.method==='GET') {
       adminOperator(req);
       return json(res,200,{notifications:notifyLedger.pending()});
