@@ -2012,7 +2012,12 @@ export class Workspace {
         const started=this.store.db.prepare("UPDATE check_jobs SET diff_sha256=?,status='running',started_at=?,stop_verified=NULL,stop_evidence=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='queued'").run(diffSha,new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null}),checkRunId,requestId,claimId,checkId);
         if(!started.changes) throw new Error('queued check is no longer pending');
       } else this.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?)').run(checkRunId,requestId,claimId,checkId,diffSha,'running',new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null}));
-      this.store.lifecycle(requestId,'check_started',`worker:${subject}`,`check_id=${checkId};check_run_id=${checkRunId}`,{claim_id:claimId});
+      // Host invocation follows this transaction. Tag only a real admission,
+      // not a preflight reservation; this keeps the existing lifecycle schema.
+      const attemptScope=initiatedByFinish?'automatic-check:'+finishDiff:'manual-check';
+      if(initiatedByFinish&&!this.automaticCheckMayStart(requestId,claimId,finishDiff,checkRunId))
+        throw new Error('automatic check already admitted for this diff');
+      this.store.lifecycle(requestId,'check_started',`worker:${subject}`,`check_id=${checkId};check_run_id=${checkRunId}`,{claim_id:claimId},{scope:attemptScope});
     });
     // From here every mutation (apply_patch, a second check) is refused until the check ends, so the digest below is of the tree the command starts on.
     this.activeChecks.add(requestId);this.activeCheckSelections.set(requestId,JSON.stringify(testFiles??null));
@@ -2245,6 +2250,22 @@ export class Workspace {
     // Unusable selection metadata cannot justify substituting the default for a changed test.
     return unknownTestScope??(ids.includes(CHECK_BEFORE_FINISH)||invalidOwnerChecks.has(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null);
   }
+  automaticCheckMayStart(requestId,claimId,diffSha,newRunId=null) {
+    const latest=this.store.db.prepare(`SELECT e.id,j.status,j.error FROM lifecycle_events e
+      LEFT JOIN check_jobs j ON j.request_id=e.request_id AND j.claim_id=e.claim_id AND j.diff_sha256=?
+        AND e.reason='check_id='||j.check_id||';check_run_id='||j.id
+      WHERE e.request_id=? AND e.claim_id=? AND e.scope=? AND e.type='check_started' ORDER BY e.id DESC LIMIT 1`)
+      .get(diffSha,requestId,claimId,'automatic-check:'+diffSha);
+    if(latest)return latest.status==='busy'&&latest.error==='check_busy';
+    // Old receipts didn't identify the automatic admission. On an exact
+    // legacy non-busy run, prefer a skip over potentially repeating owner work.
+    // New manual runs carry their own scope and are not automatic attempts.
+    return !this.store.db.prepare(`SELECT 1 FROM check_jobs j WHERE j.request_id=? AND j.claim_id=?
+      AND j.diff_sha256=? AND j.status!='busy' AND j.id IS NOT ? AND NOT EXISTS(SELECT 1 FROM lifecycle_events e
+        WHERE e.request_id=j.request_id AND e.claim_id=j.claim_id AND e.type='check_started'
+          AND e.scope='manual-check' AND e.reason='check_id='||j.check_id||';check_run_id='||j.id) LIMIT 1`)
+      .get(requestId,claimId,diffSha,newRunId);
+  }
   async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed',deferPending=false}={}) {
     const a=this.store.assignmentMetadata(requestId);
     if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
@@ -2294,18 +2315,19 @@ export class Workspace {
       const invalidOwnerChecks=new Map();
       const checkId=this.finishCheckChoice(input.github_repo,dir,diff.paths,invalidOwnerChecks);
       if(!checkId) return skipped('no_default_check');
-      // A busy host never started the command. Reuse the automatic attempt only
-      // when its exact run (not any earlier manual or stale busy row) proves that.
-      const attempt=`${requestId}:${claimId}:${diff.sha256}`;
-      const recordedBusy=id=>id&&this.store.db.prepare("SELECT 1 FROM check_jobs WHERE id=? AND request_id=? AND claim_id=? AND diff_sha256=? AND status='busy' AND error='check_busy'").get(id,requestId,claimId,diff.sha256);
+      const attempt=JSON.stringify([requestId,claimId,diffSha]), attemptScope='automatic-check:'+diffSha;
       const prior=this.autoChecked.get(attempt);
-      if(prior?.inFlight) return {checks_pending:true,...(prior.checkRunId?{check_run_id:prior.checkRunId}:{})};
-      if(prior&&!recordedBusy(prior.checkRunId)) return skipped('auto_check_already_attempted');
-      const observed={inFlight:true,checkRunId:null};
+      if(prior) return {checks_pending:true,...(prior.checkRunId?{check_run_id:prior.checkRunId}:{})};
+      if(!this.automaticCheckMayStart(requestId,claimId,diffSha))return skipped('auto_check_already_attempted');
+      const recordedBusy=id=>id&&this.store.db.prepare(`SELECT 1 FROM check_jobs j WHERE j.id=?
+        AND j.request_id=? AND j.claim_id=? AND j.diff_sha256=? AND j.status='busy' AND j.error='check_busy'
+        AND EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=j.request_id AND e.claim_id=j.claim_id
+          AND e.scope=? AND e.type='check_started' AND e.reason='check_id='||j.check_id||';check_run_id='||j.id)`)
+        .get(id,requestId,claimId,diffSha,attemptScope);
+      const observed={checkRunId:null};
       this.autoChecked.set(attempt,observed);
       const unusable=result=>result?.status==='capability_not_available'||result?.skipped;
       const deferBusy=()=>{
-        this.autoChecked.delete(attempt);
         const reply={checks_pending:true,reason:'check_busy',retryable:true,
           ...(observed.checkRunId?{check_run_id:observed.checkRunId}:{})};
         if(observed.checkRunId) busyFinishAttempts.set(reply,{
@@ -2315,7 +2337,7 @@ export class Workspace {
       };
       const busyAfter=async result=>{
         observed.checkRunId=result?.check_run_id??null;
-        if(result?.status==='busy') return deferBusy();
+        if(result?.status==='busy'&&recordedBusy(observed.checkRunId)) return deferBusy();
         await settle();
         // A bounded reply may have returned "running" even though its own row
         // reached busy before this finish could take a snapshot.
@@ -2337,7 +2359,7 @@ export class Workspace {
         }
         if(unusable(started)) return skipped(`${ran}: ${started.reason??'refused'}`);
         return {check_id:ran,started:started?.check_run_id??null};
-      } finally { observed.inFlight=false; }
+      } finally { this.autoChecked.delete(attempt); }
     } catch(error) {
       if(error instanceof FinishCheckPending) {
         if(!deferPending) throw error;
