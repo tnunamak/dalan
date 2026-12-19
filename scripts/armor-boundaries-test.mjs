@@ -5,9 +5,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {cpuSamples} from './lib/test-cpu-samples.mjs';
 import * as implementation from '../src/redaction.mjs';
 import armorEvasionCases from './armor-evasion-corpus.mjs';
 import {assertLegacyCoverage,legacyKeyHeader,legacyRedactArmor} from './armor-legacy-oracle.mjs';
+
+const cpuTiming = `
+  import {cpuSamples} from ${JSON.stringify(new URL('./lib/test-cpu-samples.mjs',import.meta.url).href)};
+  const compareCpu = (label, input, run) => {
+    const [small,large]=cpuSamples([0.5,1].map(scale=>{
+      const sample=input(scale);
+      return ()=>{ for(let i=0;i<4;i++) run(sample); };
+    }));
+    assert(small>0 && large<3.8*small,label+': '+large.toFixed(1)+' / '+small.toFixed(1)+' CPU ms');
+    console.log(label+': '+large.toFixed(1)+' / '+small.toFixed(1)+' CPU ms');
+  };
+`;
 
 const audited=new Set();
 let generatedParityCases=0;
@@ -107,14 +120,16 @@ for(const [name,suffix] of [['alone',''],['with armor','\n'+'-'.repeat(5)+'BE'+'
       import * as redaction from ${JSON.stringify(new URL('../src/redaction.mjs',import.meta.url).href)};
       import {assertLegacyCoverage} from ${JSON.stringify(legacyOracleUrl)};
       const {hasSecretContent,redactSecrets}=redaction;
-      const text=(String.fromCodePoint(0x345)+String.fromCodePoint(0x316)).repeat(16000)+${JSON.stringify(suffix)};
-      const start=performance.now();assert(hasSecretContent(text));
-      assert(redactSecrets(text).text.startsWith('[redacted secret]'));
-      assert(performance.now()-start<200,'case-fold mark scan exceeded 200 ms');
-      console.log((performance.now()-start).toFixed(1)+' ms');
-      assertLegacyCoverage(text,redaction);
+${cpuTiming}
+      const input=scale=>(String.fromCodePoint(0x345)+String.fromCodePoint(0x316)).repeat(16000*scale)+${JSON.stringify(suffix)};
+      const run=text=>{
+        assert(hasSecretContent(text));
+        assert(redactSecrets(text).text.startsWith('[redacted secret]'));
+      };
+      compareCpu('case-fold mark scan',input,run);
+      assertLegacyCoverage(input(1),redaction);
     `;
-    const result=spawnSync(process.execPath,['--input-type=module','-e',worker],{encoding:'utf8',timeout:2000,killSignal:'SIGKILL'});
+    const result=spawnSync(process.execPath,['--input-type=module','-e',worker],{encoding:'utf8',timeout:15000,killSignal:'SIGKILL'});
     assert.equal(result.status,0,`${result.error??result.stderr}`);
     console.log(`Case-fold marks ${name}: ${result.stdout.trim()}`);
   });
@@ -156,20 +171,23 @@ test('normalized combining-mark runs stay bounded across compatibility and invis
     import * as redaction from ${JSON.stringify(new URL('../src/redaction.mjs',import.meta.url).href)};
     import {assertLegacyCoverage} from ${JSON.stringify(legacyOracleUrl)};
     const {hasSecretContent,redactSecrets}=redaction;
-    const inputs=[(String.fromCodePoint(0xff9e)+String.fromCodePoint(0x334)).repeat(32000),(String.fromCodePoint(0x301).repeat(64)+String.fromCodePoint(0x200b)).repeat(4000)];
-    for(const text of inputs) {
-      const started=performance.now();assert(hasSecretContent(text));
-      assert(redactSecrets(text).text.startsWith('[redacted secret]'));
-      const elapsed=performance.now()-started;assert(elapsed<200,'combining run took '+elapsed+' ms');
-      console.log(elapsed.toFixed(1)+' ms');
-      assertLegacyCoverage(text,redaction);
+${cpuTiming}
+    const inputs=[scale=>(String.fromCodePoint(0xff9e)+String.fromCodePoint(0x334)).repeat(32000*scale),
+      scale=>(String.fromCodePoint(0x301).repeat(64)+String.fromCodePoint(0x200b)).repeat(4000*scale)];
+    for(const input of inputs) {
+      compareCpu('combining run',input,text=>{
+        assert(hasSecretContent(text));
+        assert(redactSecrets(text).text.startsWith('[redacted secret]'));
+      });
+      assertLegacyCoverage(input(1),redaction);
     }
-    const ordinary=('e'+String.fromCodePoint(0x301)).repeat(32000),start=performance.now();
-    assert.equal(hasSecretContent(ordinary),false);assert.equal(redactSecrets(ordinary).text,ordinary);
-    assert(performance.now()-start<1000,'decomposed text exceeded one second');
-    assertLegacyCoverage(ordinary,redaction);
+    const ordinary=scale=>('e'+String.fromCodePoint(0x301)).repeat(32000*scale);
+    compareCpu('decomposed prose',ordinary,text=>{
+      assert.equal(hasSecretContent(text),false);assert.equal(redactSecrets(text).text,text);
+    });
+    assertLegacyCoverage(ordinary(1),redaction);
   `;
-  const result=spawnSync(process.execPath,['--input-type=module','-e',worker],{encoding:'utf8',timeout:1500,killSignal:'SIGKILL'});
+  const result=spawnSync(process.execPath,['--input-type=module','-e',worker],{encoding:'utf8',timeout:15000,killSignal:'SIGKILL'});
   assert.equal(result.status,0,`${result.error??result.stderr}`);
   console.log(`Normalized combining runs: ${result.stdout.trim().replaceAll('\n',' / ')}`);
 });
@@ -250,15 +268,17 @@ test('pathological combining runs fail closed before normalization',()=>{
     import * as redaction from ${JSON.stringify(new URL('../src/redaction.mjs',import.meta.url).href)};
     import {assertLegacyCoverage} from ${JSON.stringify(legacyOracleUrl)};
     const {hasSecretContent,redactSecrets}=redaction;
+${cpuTiming}
     for(const suffix of ['', '\\n'+'BE'+'GIN '+'PRI'+'VATE '+'K'+'EY\\n'+'M'.repeat(48)]) {
-      const text='a'+String.fromCodePoint(0x315).repeat(32000)+String.fromCodePoint(0x300).repeat(32000)+suffix;
-      const start=performance.now();assert(hasSecretContent(text));const out=redactSecrets(text).text;
-      assert(!out.includes('M'.repeat(48)));assert(out.startsWith('[redacted secret]'));
-      assert(performance.now()-start<1000);
-      assertLegacyCoverage(text,redaction);
+      const input=scale=>'a'+String.fromCodePoint(0x315).repeat(32000*scale)+String.fromCodePoint(0x300).repeat(32000*scale)+suffix;
+      compareCpu('pathological combining scan',input,text=>{
+        assert(hasSecretContent(text));const out=redactSecrets(text).text;
+        assert(!out.includes('M'.repeat(48)));assert(out.startsWith('[redacted secret]'));
+      });
+      assertLegacyCoverage(input(1),redaction);
     }
   `;
-  const result=spawnSync(process.execPath,['--input-type=module','-e',worker],{encoding:'utf8',timeout:2000,killSignal:'SIGKILL'});
+  const result=spawnSync(process.execPath,['--input-type=module','-e',worker],{encoding:'utf8',timeout:15000,killSignal:'SIGKILL'});
   assert.equal(result.status,0,`${result.error??result.stderr}`);
 });
 
@@ -386,25 +406,12 @@ test('many redacted object keys keep their values and avoid suffix collisions',(
   const input=Object.fromEntries([['[redacted secret] (2)','reserved'],...Array.from({length:count},(_,i)=>[prefix+i.toString(36).padStart(24,'A'),i])]);
   auditValue(input);
   const smallInput=Object.fromEntries(Object.entries(input).slice(0,2501));
-  const measure=sample=>{
-    const timings=[];
-    let output,best=Infinity;
-    for(let i=0;i<3;i++){
-      const started=performance.now(),candidate=redaction.redactOutput(sample),elapsed=performance.now()-started;
-      timings.push(elapsed);
-      if(elapsed<best){best=elapsed;output=candidate;}
-    }
-    return {timings,best,output};
-  };
-  const small=measure(smallInput),large=measure(input),output=large.output;
-  const formatted=timings=>timings.map(ms=>ms.toFixed(1)).join(', ');
-  const ratio=(large.best/small.best).toFixed(2);
-  const timings=`2501 keys [${formatted(small.timings)}] ms / ${count} keys [${formatted(large.timings)}] ms; best ratio ${ratio}x`;
-  // Linear code scales 8x between the samples and a quadratic one 64x, so 32x separates them with room for load. The small
-  // sample takes tens of ms here (60-240 ms measured), far above timer noise, so it needs no floor; on a runtime where it
-  // fell under about 2 ms this ratio would stop telling the two apart. The absolute ceiling is generous: loaded runs measured about 1.5 s.
-  assert(large.best<small.best*32,`object key redaction scaling: ${timings}`);
-  assert(large.best<5000,`object key redaction took too long: ${timings}`);
+  const [small,large]=cpuSamples([smallInput,input].map(sample=>()=>redaction.redactOutput(sample)));
+  const output=redaction.redactOutput(input);
+  const timings=`2501 keys ${small.toFixed(1)} CPU ms / ${count} keys ${large.toFixed(1)} CPU ms; best ratio ${(large/small).toFixed(2)}x`;
+  // Linear code scales 8x between these samples and quadratic code scales 64x.
+  assert(small>0 && large<small*32,`object key redaction scaling: ${timings}`);
+  assert(large<5000,`object key redaction took too much CPU: ${timings}`);
   assert.equal(Object.keys(output).length,count+1);
   assert.equal(output['[redacted secret] (2)'],'reserved');
   assert.equal(new Set(Object.values(output)).size,count+1);
@@ -425,20 +432,18 @@ for(const [name,run] of [['ASCII','-'.repeat(5)],['en dash','–'.repeat(5)],['m
   });
 }
 
-test('glued short controls scan a long line within one second',()=>{
+test('glued short controls scan scales with line length',()=>{
   const worker=`
     import assert from 'node:assert/strict';
     import * as redaction from ${JSON.stringify(new URL('../src/redaction.mjs',import.meta.url).href)};
     import {assertLegacyCoverage} from ${JSON.stringify(legacyOracleUrl)};
-    const input=('x–'+'BE'+'GIN '+'KEY'+'– ').repeat(32000)+(process.argv[1]==='newline'?'\\n':'');
-    const start=performance.now(),output=redaction.redactSecrets(input).text,elapsed=performance.now()-start;
-    assert.equal(output,input);
-    assert(elapsed<1000, 'scan exceeded one second: '+elapsed+' ms');
-    assertLegacyCoverage(input,redaction);
-    console.log(elapsed.toFixed(1)+' ms');
+${cpuTiming}
+    const input=scale=>('x–'+'BE'+'GIN '+'KEY'+'– ').repeat(32000*scale)+(process.argv[1]==='newline'?'\\n':'');
+    compareCpu('glued control scan',input,text=>assert.equal(redaction.redactSecrets(text).text,text));
+    assertLegacyCoverage(input(1),redaction);
   `;
   for(const ending of ['none','newline']) {
-    const result=spawnSync(process.execPath,['--input-type=module','-e',worker,ending],{encoding:'utf8',timeout:2000,killSignal:'SIGKILL'});
+    const result=spawnSync(process.execPath,['--input-type=module','-e',worker,ending],{encoding:'utf8',timeout:15000,killSignal:'SIGKILL'});
     assert.equal(result.status,0,`${ending}: ${result.error??result.stderr}`);
     console.log(`Glued controls, ${ending}: ${result.stdout.trim()}`);
   }

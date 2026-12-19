@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Per-claimant claim capacity: each subject counts only its own active claims; status keeps the global count.
 import assert from 'node:assert/strict';
+import { cpuSamples } from './lib/test-cpu-samples.mjs';
 import fs, { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -53,11 +54,11 @@ const oldIdleMinutes=(start,now,cap,claims,waits)=>{
 
   const claims=Array.from({length:20000},(_,i)=>[i*1000,i*1000+45000]);
   const waits=Array.from({length:400},(_,i)=>[i*50000,i*50000+10000]);
-  const started=performance.now();
-  countReserveIdleMinutes(0,24*60*MIN,8,claims,waits);
-  const elapsed=performance.now()-started;
-  assert.ok(elapsed<300,`20,000 intervals took ${elapsed.toFixed(1)} ms, expected under 300 ms`);
-  pass(`20,000 claim intervals sweep in ${elapsed.toFixed(1)} ms`);
+  const run=()=>countReserveIdleMinutes(0,24*60*MIN,8,claims,waits);
+  assert.equal(run(),oldIdleMinutes(0,24*60*MIN,8,claims,waits));
+  const [elapsed]=cpuSamples([run]);
+  assert.ok(elapsed<300,`20,000 intervals took ${elapsed.toFixed(1)} CPU ms, expected under 300 CPU ms`);
+  pass(`20,000 claim intervals sweep in ${elapsed.toFixed(1)} CPU ms`);
 }
 
 try {
