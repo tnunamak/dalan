@@ -86,12 +86,16 @@ const resultIdFields=[['threadIds','threadId'],['projectIds','projectId'],['runI
 // Preserve the compact list's full 50-thread view. Bound both work and output
 // for larger provider results; ignore nested values instead of recursing.
 const RESULT_IDS_PER_FIELD=64, RESULT_ID_MAX_BYTES=1024;
+// Enough for all four current 64-entry groups of 512-byte plain IDs, plus JSON.
+const STORED_RESULT_IDS_MAX_BYTES=144*1024;
+const canonicalIdFingerprint=/^sha256:[0-9a-f]{64}$/;
 const own=(value,key)=>value&&Object.hasOwn(value,key)?value[key]:undefined;
 const idRecord=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
-function resultIds(result) {
+function resultIds(result,{stored=false}={}) {
   const audit=own(result,'_audit_ids'), legacy=own(result,'t3_ids');
-  const grouped=idRecord(audit)?audit:idRecord(legacy)?legacy:null;
+  const grouped=stored?result:idRecord(audit)?audit:idRecord(legacy)?legacy:null;
   const projected={};
+  if(stored&&!idRecord(grouped)) return projected;
   for(const [group,single] of resultIdFields) {
     const items=grouped?own(grouped,group):[own(result,single)];
     if(!Array.isArray(items)) continue;
@@ -99,7 +103,7 @@ function resultIds(result) {
     for(let i=0;i<Math.min(items.length,RESULT_IDS_PER_FIELD);i++) {
       const item=own(items,i);
       if(typeof item!=='string'||!item||item.length>RESULT_ID_MAX_BYTES||Buffer.byteLength(item)>RESULT_ID_MAX_BYTES) continue;
-      ids.push(plainId(item)?item:`sha256:${sha256(item)}`);
+      ids.push((stored&&canonicalIdFingerprint.test(item))||plainId(item)?item:`sha256:${sha256(item)}`);
     }
     if(ids.length) projected[group]=ids;
   }
@@ -114,6 +118,14 @@ export function appendT3Audit(db, entry, subject, resultStatus, result) {
 
 export function listT3Audit(db, since) {
   if (since && (!Number.isFinite(Date.parse(since)) || !/^\d{4}-\d\d-\d\dT/.test(since))) throw new Error('invalid audit since');
-  return db.prepare(`SELECT * FROM t3_audit WHERE at >= ? ORDER BY id DESC`).all(since ? new Date(since).toISOString() : '0000')
-    .map(row => ({...row, args_summary: JSON.parse(row.args_summary), t3_ids: JSON.parse(row.t3_ids)}));
+  // Older writers kept arbitrary result shapes. Bound the stored JSON before
+  // materializing it, then reapply the current shape without changing history.
+  return db.prepare(`SELECT id,at,call_id,subject,tool,args_summary,text_sha256,text_preview,result_status,
+    CASE WHEN length(CAST(t3_ids AS BLOB))<=? THEN t3_ids ELSE '{}' END AS t3_ids,worker,budget_version
+    FROM t3_audit WHERE at >= ? ORDER BY id DESC`).all(STORED_RESULT_IDS_MAX_BYTES,since ? new Date(since).toISOString() : '0000')
+    .map(row => {
+      let ids;
+      try { ids=JSON.parse(row.t3_ids); } catch { ids=null; }
+      return {...row,args_summary:JSON.parse(row.args_summary),t3_ids:resultIds(ids,{stored:true})};
+    });
 }

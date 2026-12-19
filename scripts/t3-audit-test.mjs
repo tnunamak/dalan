@@ -59,3 +59,28 @@ const unusuallyLong='thread-'+'.'.repeat(1024);
 assert.deepEqual(readIds({t3_ids:{threadIds:[unusuallyLong,'thread 1']}}),
   {threadIds:['sha256:'+createHash('sha256').update('thread 1').digest('hex')]});
 console.log('PASS closed T3 result ID fields retain normal audit consumers without traversing nested values');
+
+const addHistoricalIds=db.prepare(`INSERT INTO t3_audit
+  (at,call_id,subject,tool,args_summary,result_status,t3_ids,worker,budget_version)
+  VALUES('2040-01-01T00:00:00.000Z',?,'fixture-subject','t3_thread_list','{"status":"all"}','success',?,'dot',0)`);
+const fingerprint='sha256:'+createHash('sha256').update('historical fixture input').digest('hex');
+const historical=JSON.stringify({threadIds:list.slice(0,50),projectIds:['project-1'],
+  runIds:[fingerprint,'old fixture run',{nested:'synthetic result'}],messageIds:[['not-a-flat-id']],
+  notes:{fixture:['synthetic metadata']},arbitraryId:['unrecognized-1']});
+addHistoricalIds.run('history',historical);
+const legacyRow=()=>listT3Audit(db,'2039-01-01T00:00:00.000Z').find(row=>row.call_id==='history');
+const historyView=legacyRow();
+assert.deepEqual(historyView.t3_ids,{threadIds:list.slice(0,50),projectIds:['project-1'],
+  runIds:[fingerprint,'sha256:'+createHash('sha256').update('old fixture run').digest('hex')]});
+assert.deepEqual(historyView.args_summary,{status:'all'});
+assert.equal(historyView.budget_version,0);
+assert.equal(legacyRow().t3_ids.runIds[0],fingerprint,'reading again does not rehash the canonical fingerprint');
+addHistoricalIds.run('malformed','{');
+addHistoricalIds.run('oversized',JSON.stringify({threadIds:['thread-1'],padding:'.'.repeat(145*1024)}));
+addHistoricalIds.run('array-limited',JSON.stringify({threadIds:list}));
+const recent=new Map(listT3Audit(db,'2039-01-01T00:00:00.000Z').map(row=>[row.call_id,row.t3_ids]));
+assert.deepEqual(recent.get('malformed'),{});
+assert.deepEqual(recent.get('oversized'),{});
+assert.deepEqual(recent.get('array-limited'),{threadIds:list.slice(0,64)});
+assert.equal(db.prepare("SELECT t3_ids FROM t3_audit WHERE call_id='history'").get().t3_ids,historical);
+console.log('PASS historical T3 result IDs are bounded and reprojected without changing the append-only row');
