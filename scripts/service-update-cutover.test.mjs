@@ -8,7 +8,43 @@ import { fileURLToPath } from 'node:url';
 import { servicePlist } from '../src/service-launchd.mjs';
 import { checkUpdateFence } from '../src/update-fence.mjs';
 import { updateService } from '../src/service-update.mjs';
+import { createStartupStage } from '../src/startup-stage.mjs';
 import './requester-plugin-refresh-test.mjs';
+
+test('scoped startup stage waits for update outcome and failed recovery never qualifies readiness',async()=>{
+  let open=false,attempts=0,finish;
+  const stage=createStartupStage({canStart:()=>open,run:()=>{
+    attempts++;
+    if(attempts===1)throw Error('fixture manager unobserved');
+    return new Promise(resolve=>{finish=resolve;});
+  }});
+  assert.equal(await stage.attempt(),false);
+  assert.equal(attempts,0);
+  assert.equal(stage.status(),'pending');
+  open=true;
+  assert.equal(await stage.attempt(),false);
+  assert.equal(stage.ready(),false);
+  const checking=stage.attempt();
+  assert.equal(stage.attempt(),checking);
+  await Promise.resolve();
+  assert.equal(attempts,2);
+  assert.equal(stage.ready(),false);
+  finish();assert.equal(await checking,true);
+  assert.equal(stage.ready(),true);
+});
+test('operational startup writes run under the candidate update gate',()=>{
+  const source=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('function startOperationalState()');
+  const end=source.indexOf('function startBackground()',start);
+  const gate=source.indexOf('const startWhenWindowCloses=');
+  assert.ok(start>=0&&end>start&&gate>end);
+  for(const effect of ['backfillOrdinaryRetention(store)','bindOwnerAttention(store.db','settleRevokedWorkerJobsReport({keep:']) {
+    const at=source.indexOf(effect);
+    assert.ok(at>=start&&at<end,`${effect} must not run during schema startup`);
+  }
+  assert.match(source.slice(end,end+90),/startOperationalState\(\)/);
+  assert.match(source.slice(gate,gate+200),/if\(updateWindowOpen\(\)\).*else startBackground\(\)/);
+});
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const scratch = () => fs.realpathSync(fs.mkdtempSync(path.join(process.env.HOME, '.tmp', 'dalan-cutover-')));

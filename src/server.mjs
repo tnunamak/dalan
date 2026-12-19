@@ -98,6 +98,7 @@ import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './
 import { callerRoutes } from './caller-route-status.mjs';
 import { AckLedger, observeDeliveryAcceptance } from './ack-ledger.mjs';
 import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
+import { createStartupStage } from './startup-stage.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
@@ -360,16 +361,6 @@ const metricsThread=createMetricsThread({file:path.join(dataDir,'bridge.db'),clo
 }});
 const workerIdle=batchClaimProfile?createWorkerIdleReporter(store):null;
 const workerIdleSourceKey=workerIdle?randomBytes(32):null;
-// An offline worker allow can precede the database. Reconcile named profiles at startup;
-// legacy installations retain their pre-relationship behavior until explicitly enrolled.
-if(!legacyProfile) for(const worker of workers.workers.keys()) ensureWorkerRelationship(store.db,worker);
-// A queued job for a removed worker settles at boot. A job that cannot settle stays queued and is reported, never a boot failure.
-// The request log is created further down, so this block only records the outcome; it is logged once `log` exists.
-let bootRevokedSettled=[], bootRevokedFenced=[], bootRevokedHeld=[];
-if(!legacyProfile) {
-  try { ({settled:bootRevokedSettled,fenced:bootRevokedFenced,held:bootRevokedHeld}=store.settleRevokedWorkerJobsReport({keep:[...workers.workers.keys()]})); }
-  catch(error) { bootRevokedHeld=[{request_id:null,worker:null,error:String(error?.message??error).slice(0,300)}]; }
-}
 const ackLedger=new AckLedger(path.join(dataDir,'delivery-acks.db'));
 const callbackEnvironment=()=>readEnv('DALAN_ENVIRONMENT_ID')??os.hostname();
 const workerCallbackEvidence=createWorkerCallbackEvidence({store,ackLedger,environment:callbackEnvironment});
@@ -399,25 +390,15 @@ const requesterRouteOf=requestId=>readEnv('DALAN_TEST_REQUESTER_ROUTE')||callerR
 successorGate.announce([...workers.workers].filter(([,w])=>w.finishHandoff).map(([name])=>name));
 // The finish handoff setting, only when the worker's route is qualified for the finished job's caller route (A-23).
 const successorSetting=(worker,requestId)=>successorGate.offered(worker,requesterRouteOf(requestId))?workers.workers.get(worker)?.finishHandoff:undefined;
-{ const declared=backfillOrdinaryRetention(store); if(declared)log({kind:'ordinary_retention_backfill',declared}); }
 // Load the thread transport only when an owner thread is configured, so a bridge without one never loads it.
 const ownerT3=redeliveryLimits.ownerThreadId?await import('./t3.mjs'):null;
 // Configuring owner_thread_id is the owner's opt-in to attention on that route; with none configured every attention binding is disabled.
-store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId));
 const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerThreadId,log,stamp:store.stamp,effects:store.w2Effects,transact:fn=>store.inTransaction(fn),
   statusRead:(key,compute)=>store.cachedStatusRead(key,compute),
   available:()=>ownerT3?.t3Available()===true,ledger:notifyLedger,sanitize:sanitizeAlertFields,
   // callT3 resolves only on the thread command's own ok:true reply (it throws on a non-zero exit or ok:false), so a resolved
   // send is the thread service's acceptance of the message; its data has no state field of its own.
   send:async({threadId,message,mode})=>({accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)})});
-if(bootRevokedSettled.length) log({kind:'worker_authority_revoked',count:bootRevokedSettled.length,request_ids:bootRevokedSettled.slice(0,20)});
-if(bootRevokedFenced.length) log({kind:'worker_authority_revoked_fenced',count:bootRevokedFenced.length,request_ids:bootRevokedFenced.slice(0,20)});
-for(const item of bootRevokedHeld) log({kind:'worker_authority_revoked_held',...item});
-if(bootRevokedHeld.length) {
-  const lines=bootRevokedHeld.map(h=>`${h.request_id??'(scan)'}${h.worker?` (worker ${h.worker})`:''}${h.status?` [${h.status}]`:''}: ${h.error}`);
-  void ownerNotices.alert('Dalan attention',`${bootRevokedHeld.length} job(s) for a removed worker could not be settled at startup and stay as they were. A queued one cannot be claimed; a claimed one is still the removed worker's. Cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,
-    `worker_authority_revoked_held:${bootRevokedHeld.map(h=>h.request_id??'scan').join(',')}`).catch(error=>log({kind:'worker_authority_revoked_alert_failed',error:String(error?.message??error).slice(0,200)}));
-}
 const guardArtifactDownload = createArtifactDownloadGuard({log});
 // Hosted claim credentials currently attest claim identity, not an independently
 // registered attachment recipient route/address. Do not fall back to a published
@@ -541,7 +522,12 @@ function revokeAttached(name) {
   if(attached) toolRegistry.remove(name);
   return attached?[name]:[];
 }
-const lentTools=createLentTools({store,lent:lentRuns,environments:lentEnvironments,source:lentSource,claimSource:lentClaimSource,now:()=>Date.now()});
+const lentRecovery=createStartupStage({
+  canStart:()=>!sealing()&&!updateWindowOpen(),
+  run:()=>trackRestartEffect(()=>lentRuns.recover()),
+  onFailure:()=>log({kind:'lent_recover_failed',reason:'manager_reconciliation_unconfirmed'}),
+});
+const lentTools=createLentTools({store,lent:lentRuns,environments:lentEnvironments,source:lentSource,claimSource:lentClaimSource,now:()=>Date.now(),recoveryReady:lentRecovery.ready});
 const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),savedCurrent:savedTools.current,handlers:{
   ...lentTools.handlers,
   t3_post:t3PostHandler,
@@ -4062,6 +4048,7 @@ const adminServer=http.createServer(async(req,res)=>{
     // The owner's own view of lent runs (dalan run ...): the same run a worker follows, outside any worker path.
     if(url.pathname==='/runs'||url.pathname.startsWith('/runs/')) {
       adminOperator(req);
+      if(!lentRecovery.ready()) return json(res,503,{code:'lent_recovery_pending',error:'Earlier lent runs are still being reconciled.'});
       const q=url.searchParams, num=name=>q.get(name)===null?undefined:Number(q.get(name));
       try {
         const action=url.pathname.slice(5);
@@ -4104,7 +4091,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...storeStatus,recovery_point:recoveryPoint.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],w2Wake}),worker_pull_offers:ownerOfferStatus(),worker_callback_runs:workerCallbackEvidence(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),requester_plugins:requesterPluginStatus(home,packageVersion),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...storeStatus,recovery_point:recoveryPoint.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,...workContractDiscovery(),supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,lent_run_recovery:{state:lentRecovery.status()},steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -4882,14 +4869,44 @@ if(!Number.isInteger(loopbackProbeMs)||loopbackProbeMs<0||(loopbackProbeMs>0&&lo
 let loopbackProbe=null;
 // Every background writer starts only when no update window is open, so a candidate restarted inside the window changes no state
 // the rollback snapshot would discard. Outside a window this runs at once, in the same order as before.
+function startOperationalState() {
+  // Run only after the update window closes, before operational background writers.
+  { const declared=backfillOrdinaryRetention(store); if(declared)log({kind:'ordinary_retention_backfill',declared}); }
+  store.transaction(()=>bindOwnerAttention(store.db,store.w2Effects,redeliveryLimits.ownerThreadId));
+  // An offline worker allow can precede the database. Reconcile named profiles at startup;
+  // legacy installations retain their pre-relationship behavior until explicitly enrolled.
+  if(!legacyProfile) for(const worker of workers.workers.keys()) ensureWorkerRelationship(store.db,worker);
+  // A queued job for a removed worker settles at boot. A job that cannot settle stays queued and is reported, never a boot failure.
+  let bootRevokedSettled=[], bootRevokedFenced=[], bootRevokedHeld=[];
+  if(!legacyProfile) {
+    try { ({settled:bootRevokedSettled,fenced:bootRevokedFenced,held:bootRevokedHeld}=store.settleRevokedWorkerJobsReport({keep:[...workers.workers.keys()]})); }
+    catch(error) { bootRevokedHeld=[{request_id:null,worker:null,error:String(error?.message??error).slice(0,300)}]; }
+  }
+
+  if(bootRevokedSettled.length) log({kind:'worker_authority_revoked',count:bootRevokedSettled.length,request_ids:bootRevokedSettled.slice(0,20)});
+  if(bootRevokedFenced.length) log({kind:'worker_authority_revoked_fenced',count:bootRevokedFenced.length,request_ids:bootRevokedFenced.slice(0,20)});
+  for(const item of bootRevokedHeld) log({kind:'worker_authority_revoked_held',...item});
+  if(bootRevokedHeld.length) {
+    const lines=bootRevokedHeld.map(h=>`${h.request_id??'(scan)'}${h.worker?` (worker ${h.worker})`:''}${h.status?` [${h.status}]`:''}: ${h.error}`);
+    void trackRestartEffect(()=>ownerNotices.alert('Dalan attention',`${bootRevokedHeld.length} job(s) for a removed worker could not be settled at startup and stay as they were. A queued one cannot be claimed; a claimed one is still the removed worker's. Cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,
+      `worker_authority_revoked_held:${bootRevokedHeld.map(h=>h.request_id??'scan').join(',')}`)).catch(error=>log({kind:'worker_authority_revoked_alert_failed',error:String(error?.message??error).slice(0,200)}));
+  }
+}
 function startBackground() {
+  startOperationalState();
   if (verifyService && as && readEnv('DALAN_TRIAL_SSE') !== '1') void publicListening.then(() => watchServicePublication({
     home, configDir, origin: new URL(as.publicUrl).origin, secret, canWrite: () => !sealing()&&!updateWindowOpen(),
   }));
   store.recoverSends();
   // Runs lent to workers survive this process: adopt the live ones and settle the rest from kept evidence.
   try { lentTools.dropOrphans(toolRegistry,id=>store.hasAssignment(id)); } catch(error) { log({kind:'lent_orphan_sweep_failed',error:String(error?.message).slice(0,200)}); }
-  void lentRuns.recover().then(()=>lentRuns.startTimer()).catch(error=>log({kind:'lent_recover_failed',error:String(error?.message).slice(0,200)}));
+  const reconcileLentStartup=()=>{
+    void lentRecovery.attempt().then(ready=>{
+      if(ready)lentRuns.startTimer();
+      else setTimeout(reconcileLentStartup,30_000).unref();
+    }).catch(()=>setTimeout(reconcileLentStartup,30_000).unref());
+  };
+  reconcileLentStartup();
   // A boot is a reopen: a restart during quiesce ends it with no off call, and time the process was down was not claimable time.
   // Ordinary restarts retain earned eligibility; explicit pause and quiesce own the resets.
   // Off with DALAN_LOOPBACK_PROBE_MS=0. It asks the bridge's own listener a question every 30 s (default) and logs a slow or failed answer.

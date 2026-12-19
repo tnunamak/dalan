@@ -133,7 +133,7 @@ export function noteAttachedClaimTools(store,response,{worker,subject,connection
     response.claim_id?'attached_tools_grant':'attached_tools_get',names);
 }
 
-export function createLentTools({ store, lent, environments, source, claimSource, now = () => Date.now(), log = () => {} }) {
+export function createLentTools({ store, lent, environments, source, claimSource, now = () => Date.now(), log = () => {}, recoveryReady = () => true }) {
   const db = store.db;
   // Fail closed: if the environment cannot be read, its secrets cannot be masked, so nothing is returned.
   // A run's output is masked with the environment version it ran under. After that environment's secrets rotate, a worker read is refused
@@ -453,6 +453,9 @@ export function createLentTools({ store, lent, environments, source, claimSource
     } catch (error) { throw asRegistryError(error); }
   }
 
+  const requireRecovery = () => {
+    if(!recoveryReady())throw new RegistryError('lent_recovery_pending','Earlier lent runs are still being reconciled; retry with the same key.');
+  };
   const handlers = {
     snapshot_read: createLentSnapshotHandler({ store }),
     command: {
@@ -465,9 +468,10 @@ export function createLentTools({ store, lent, environments, source, claimSource
         return { request_id: scope.request_id, expires_at: scope.expires_at };
       },
       authorizeGrant(scope, _args, worker) { try { return store.mayAct(worker, scope.request_id); } catch { return false; } },
-      run: runCommand,
+      run: args=>{requireRecovery();return runCommand(args);},
     },
     lent_follow: { effectClass: 'read', timeoutMs: 14_000, configKeys: [], run: async ({ worker, args }) => {
+      requireRecovery();
       try { return args.run_id === undefined ? list(worker) : await follow(ownRun(worker, args.run_id), args); } catch (error) { throw asRegistryError(error); } } },
     lent_files: { effectClass: 'read', configKeys: [], run: async ({ worker, args }) => {
       try { return args.run_id === undefined ? list(worker) : files(ownRun(worker, args.run_id), args); } catch (error) { throw asRegistryError(error); } } },

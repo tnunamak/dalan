@@ -436,7 +436,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   const exitRecordTampered = dir => {
     try { const stat = fs.lstatSync(path.join(dir, 'exit.json')); return !stat.isFile() || stat.size > 0; } catch { return false; }
   };
-  async function reconcile(id) {
+  async function reconcile(id,{startup=false}={}) {
     const r = row(id);
     if (!r || TERMINAL.has(r.state) || r.state === 'queued') return r;
     if (r.state === 'preparing' || launching.has(id)) return r; // owned by this process's launch(); recover() requeues it after a restart
@@ -446,6 +446,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (r.unit && shown === null) {
       if (recordedRaw) db.prepare('UPDATE lent_runs SET claim_live_seen_ms=NULL WHERE id=?').run(id);
       else recordClaimWork(row(id));
+      if(startup)throw new Error('lent-run manager observation unavailable');
       return row(id);
     }
     const loaded = shown && shown.LoadState !== 'not-found';
@@ -488,10 +489,12 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (loaded && !activeNow && r.unit) await systemd.resetFailed(r.unit);
     return row(id);
   }
-  async function reconcileAll() {
+  async function reconcileAll({startup=false}={}) {
+    let unconfirmed=false;
     for (const r of db.prepare(`SELECT id FROM lent_runs WHERE state IN ('starting','working','stopping')`).all()) {
-      try { await reconcile(r.id); } catch (error) { log({ kind: 'lent_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
+      try { await reconcile(r.id,{startup}); } catch (error) { unconfirmed=true; log({ kind: 'lent_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
     }
+    if(startup&&unconfirmed)throw new Error('lent-run startup custody is not fully observed');
     await advance();
   }
   // After a restart a `preparing` row never launched (intent is written at `starting`), so it goes back to the queue. Its
@@ -499,7 +502,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   async function recover() {
     for (const r of db.prepare("SELECT id FROM lent_runs WHERE state='preparing'").all()) finish(r.id, 'failed', { cause: 'restarted_before_launch', ended_at: iso(now()) });
     for (const r of db.prepare("SELECT id FROM lent_runs WHERE state='queued'").all()) if (!pending.has(r.id)) finish(r.id, 'failed', { cause: 'restarted_before_launch', ended_at: iso(now()) });
-    await reconcileAll();
+    await reconcileAll({startup:true});
   }
 
   // ---- cancel ------------------------------------------------------------------------------------------------------------
