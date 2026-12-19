@@ -82,6 +82,22 @@ export function migratePublicationBinding(db) {
 
 const isOid = value => typeof value === 'string' && sha40.test(value);
 
+// A reservation proves authorization to attempt a send, not that a send
+// happened. In particular, an expired unspent reservation is an uncertainty
+// fence, not positive dispatch evidence.
+export function hasDraftDispatchEvidence(op, observations = op?.observations) {
+  if (op?.stage === 'dispatched_draft') return true;
+  if (op?.stage !== 'observed_draft' && !(op?.stage === 'dispatch_uncertain' && op.uncertain_stage === 'draft')) return false;
+  return Array.isArray(observations) && observations.some(row => row.stage === 'draft' && (
+    (row.kind === 'draft_dispatch_sent' && row.data?.epoch === op.epoch)
+    || (row.kind === 'draft' && row.data?.dispatch_proved === true && row.data?.epoch === op.epoch)
+    // These older receipts already distinguish a real send from mere expiry.
+    || (row.kind === 'dispatch_uncertain' && (row.data?.reason === 'no_positive_reply' ||
+      (row.data?.reason === 'reconcile_deadline' && row.data?.was === 'dispatched_draft')))
+  ));
+}
+
+
 export function createPublicationOperations({ db, clock, transaction, writeRefusal = null }) {
   const get = opId => db.prepare('SELECT * FROM publication_operations WHERE op_id=?').get(opId);
   const byRef = ref => db.prepare('SELECT * FROM publication_operations WHERE branch_ref=?').get(ref);
@@ -356,6 +372,7 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
       if (!['sent', 'unknown'].includes(input.outcome)) return refuse('outcome_invalid');
       const was = op.claim_stage;
       if (input.outcome === 'sent') {
+        if (was === 'draft') appendObservation(op, 'draft_dispatch_sent', was, { epoch: op.epoch });
         db.prepare("UPDATE publication_operations SET stage=?,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL WHERE op_id=?").run('dispatched_' + was, op.op_id);
       } else {
         db.prepare("UPDATE publication_operations SET stage='dispatch_uncertain',uncertain_stage=?,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL WHERE op_id=?").run(was, op.op_id);
@@ -392,12 +409,12 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
       }
       if (kind === 'draft') {
         const exact = input.exact === true && typeof input.pr_url === 'string' && /^https:\/\/github\.com\/[^\s]{1,400}$/.test(input.pr_url);
-        const attributable = (RANK[op.stage] ?? 0) >= 4 || (op.stage === 'dispatch_uncertain' && op.uncertain_stage === 'draft');
+        const attributable = hasDraftDispatchEvidence(view(op)) && (!op.pr_url || !exact || input.pr_url === op.pr_url);
         const late = op.terminal === 'publication_indeterminate' && exact && attributable && op.uncertain_stage === 'draft';
         // attributable and epoch say whether this read-back came under the current draft claim; accept_observed takes no other (v3:609).
-        const revision = appendObservation(op, 'draft', 'draft', { pr_url: exact ? input.pr_url : null, exact, state: text(input.state, 32), attributable, epoch: op.epoch }, { notice: late });
+        const revision = appendObservation(op, 'draft', 'draft', { pr_url: exact ? input.pr_url : null, exact, state: text(input.state, 32), attributable, dispatch_proved: attributable, epoch: op.epoch }, { notice: late });
         if (exact && attributable) {
-          const promote = !op.terminal && (['reserved_draft', 'dispatched_draft'].includes(op.stage) || (op.stage === 'dispatch_uncertain' && op.uncertain_stage === 'draft'));
+          const promote = !op.terminal && (op.stage === 'dispatched_draft' || (op.stage === 'dispatch_uncertain' && op.uncertain_stage === 'draft'));
           if (promote) db.prepare("UPDATE publication_operations SET stage='observed_draft',uncertain_stage=NULL,claim_id=NULL,claim_stage=NULL,claim_expires_ms=NULL,pr_url=? WHERE op_id=?").run(input.pr_url, op.op_id);
         }
         // A pull request at this ref with another head or base contradicts the intent: the lineage ends and nothing is sent again (W3-43).
@@ -453,7 +470,7 @@ export function createPublicationOperations({ db, clock, transaction, writeRefus
         // A row recorded before attributable and epoch existed carries neither, and row.stage is 'draft' for every draft observation
         // (observe records it unconditionally), so nothing in such a row shows it was recorded under a draft claim rather than before
         // one was granted. It therefore cannot be accepted; a fresh exact read-back under the current claim records both fields.
-        const underClaim = data => data.attributable === true && data.epoch === op.epoch;
+        const underClaim = data => hasDraftDispatchEvidence(op, seen) && data.attributable === true && data.epoch === op.epoch;
         const match = stage === 'branch' ? seen.find(row => row.kind === 'branch_head' && row.data.exact === true)
           : seen.find(row => row.kind === 'draft' && row.stage === 'draft' && row.data.exact === true && underClaim(row.data));
         if (!match) return refuse('observation_does_not_match', { op: view(op) });

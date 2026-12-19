@@ -49,7 +49,7 @@ try {
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(remote)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH,`const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(forgeTrace)},JSON.stringify(a)+'\\n');
-    if(a[0]==='auth') process.exit(0);
+    if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(a[0]==='repo') console.log('main');
     else if(fs.existsSync(${JSON.stringify(fail)})) process.exit(17);
     else if(a[1]==='create') {

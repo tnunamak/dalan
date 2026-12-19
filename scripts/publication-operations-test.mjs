@@ -11,7 +11,7 @@ import test from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
-import { materialize, newOperationNote, publicationFailureText as publicationFailure, publicationReasonHelp } from '../src/patch-apply.mjs';
+import { ghLoginCount, materialize, newOperationNote, publicationFailureText as publicationFailure, publicationReasonHelp } from '../src/patch-apply.mjs';
 import { bindingMismatch } from '../src/publication-binding.mjs';
 import { Store } from '../src/store.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
@@ -52,7 +52,7 @@ function fixture(root) {
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(REMOTE)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
-    if(a[0]==='auth') process.exit(0);
+    if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(a[0]==='repo') console.log('main');
     else if(a[1]==='create') console.log('https://github.com/${REPO}/pull/'+(1+fs.readFileSync(${JSON.stringify(trace)},'utf8').split('\\n').filter(l=>l.startsWith('["gh","pr","create"')).length));
     else if(a[0]==='api') {
@@ -1363,4 +1363,36 @@ test('R-205 --new-operation is never silently ignored: any outcome that started 
 test('R-006 a removed base-fetch option is refused, never silently ignored', async () => {
   for (const option of [{ fetchBase: false }, { fetchBase: true }, { quietFetch: true }])
     await assert.rejects(fixtureMaterialize({ id: 'job_1', got: { request_id: 'job_1' }, ...option }), /fetchBase and quietFetch are no longer options/, JSON.stringify(option));
+});
+
+test('draft authentication evidence is exactly one positively parsed login', () => {
+  assert.equal(ghLoginCount(''), 0);
+  assert.equal(ghLoginCount('github.com\n  ✓ Logged in to github.com account (keyring)'), 0);
+  assert.equal(ghLoginCount('github.com\n  ✓ Logged in to github.com account fixture-owner (keyring)\n  - Active account: true'), 1);
+  assert.equal(ghLoginCount('Logged in to github.com as fixture-owner\nLogged in to github.com account fixture-second (keyring)'), 2);
+  assert.equal(ghLoginCount('Logged in to github.com account fixture-owner\nLogged in to github.com account ???'), 0);
+});
+
+test('draft reservation alone cannot establish original dispatch evidence', () => {
+  const root = tmp('r091-draft-evidence-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
+  const store = openStore(root, clock), P = store.publication;
+  try {
+    const cases = ['unspent', 'expired', 'sent', 'unknown'];
+    for (const state of cases) {
+      const id = 'fixture_draft_evidence_' + state;
+      const op = branchSeen(store, id);
+      const reserved = P.reserve({ stage: 'draft', ...intent(id) });
+      assert.equal(reserved.ok, true);
+      if (state === 'expired') clock.t += PUBLICATION_CLAIM_MS;
+      if (state === 'sent' || state === 'unknown') assert.equal(P.settle({ op_id: op.op_id, claim: reserved.claim, outcome: state }).ok, true);
+      const observed = P.observe({ op_id: op.op_id, kind: 'draft', exact: true, pr_url: PR(9), state: 'open' }).op;
+      const attributable = state === 'sent' || state === 'unknown';
+      assert.equal(observed.observations.at(-1).data.attributable, attributable, state);
+      assert.equal(observed.stage === 'observed_draft', attributable, state);
+      assert.equal(observed.pr_url, attributable ? PR(9) : null, state);
+      if (state === 'expired') {
+        assert.equal(P.resolve({ op_id: op.op_id, action: 'accept_observed', reason: 'fixture exact readback' }).code, 'observation_does_not_match');
+      }
+    }
+  } finally { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });

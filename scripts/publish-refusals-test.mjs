@@ -117,7 +117,7 @@ try {
   executable(process.env.DALAN_GH, `const fs=require('node:fs');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     fs.appendFileSync(${JSON.stringify(trace)}+'.env',JSON.stringify(['gh',a,process.env.GH_CONFIG_DIR??null,null,'GH_TOKEN' in process.env,'SSH_AUTH_SOCK' in process.env,null])+'\\n');
-    if(a[0]==='auth') process.exit(0);
+    if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); };
     if(a[0]==='repo') console.log('main'); else process.exit(1);`);
   const grantFile = path.join(process.env.HOME, 'materialize.json');
   installFixturePublisher(grantFile);

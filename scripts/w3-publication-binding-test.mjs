@@ -61,6 +61,7 @@ function fixture(root) {
     ${ghTargetStub()}
     if(a[0]==='auth') {
       const target=JSON.parse(fs.readFileSync(${JSON.stringify(targetFile)},'utf8'));
+      if(target.blankLogin) process.exit(0);
       console.log('Logged in to github.com account '+target.user);
       if(target.secondLogin) console.log('Logged in to github.com account fixture-secondary');
       process.exit(0);
@@ -347,4 +348,14 @@ withFixture('a reserved ref previously published by the fixture is not attribute
     assert.equal(refus.local_code, 'draft_route_unfenced');
     assert.deepEqual(empty.publication.forRequest(row.request_id),[]);
   } finally { empty.db.close(); }
+});
+
+withFixture('draft stops when successful auth status has no account after branch dispatch', async f => {
+  const row = f.makeRow('fixture_blank_login_r091');
+  await assert.rejects(f.publish(row, {ledger:f.ledger, steps:[
+    () => {}, () => f.setTarget({ user:'fixture', blankLogin:true }),
+  ]}), error => error.local_code === 'draft_route_unfenced');
+  assert.equal(f.pushes(), 1);
+  assert.equal(f.creates(), 0);
+  assert.equal(f.store.publication.forRequest(row.request_id)[0].stage, 'observed_branch');
 });

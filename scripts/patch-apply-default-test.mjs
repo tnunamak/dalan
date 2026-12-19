@@ -444,7 +444,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
   const legacyRef = 'refs/heads/dalan/fixture-request';
   const ref = encodePublicationRef(['fixture', 'github.com', 'fixture', 'repo', 'fixture', 'repo', 'refs/heads/main', base, 'fixture-request', 1, head]).ref;
   const seal = createHash('sha256').update(body).digest('hex');
-  const row = stdout => ({ status: 0, stdout, stderr: '' });
+  const row = stdout => ({ status: 0, pid: 4242, stdout, stderr: '' });
   let postCheck = false, remoteHead = priorTip === 'exact' ? head : priorTip;
   let remoteReads = 0, disclosed = [];
   const forgeCommands = [];
@@ -539,7 +539,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     path, /^[a-z]+\/[a-z]+$/u,
     (program, args) => {
       if (program === 'fixture-git') return gitReply(args);
-      if (args[0] === 'auth') return row('');
+      if (args[0] === 'auth') return row('Logged in to github.com account fixture');
       // The publication target reads (publisher login, visibility, branch rules, who opened the pull request) are not draft commands.
       if (args[0] === 'api') {
         const jq = args[args.indexOf('--jq') + 1];
@@ -554,7 +554,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
       forgeCommands.push(args);
       if (args.includes('view')) return row('main');
       if (args.includes('create')) {
-        if (loseDraftReply) return { status: 1, stdout: '', stderr: '' };
+        if (loseDraftReply) return { status: 1, pid: 4242, stdout: '', stderr: '' };
         return row('https://github.com/fixture/repo/pull/1');
       }
       if (args.includes('list')) return row(listedDraft ? 'https://github.com/fixture/repo/pull/1' : '');
