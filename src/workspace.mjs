@@ -1450,8 +1450,8 @@ export class Workspace {
   }
   // Called before a tool call that may create a workspace: if the disk is below the floor, free space first instead of waiting for the hourly sweep.
   async makeRoom(requestId) {
-    const minFree=minFreeBytes();
     if(this.store.db.prepare('SELECT 1 FROM workspaces WHERE request_id=?').get(requestId)) return;
+    const minFree=minFreeBytes();
     if(await this.freeBytes()>=minFree) return;
     await this.cleanupExpired();
   }

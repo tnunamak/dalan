@@ -38,10 +38,14 @@ test('an invalid disk floor cannot enter pressure maintenance and doctor does no
   const selector=workspace.match(/^const minFreeBytes=.*$/m)?.[0];assert(selector);
   const room=fragment(workspace,'  async makeRoom(', '  // One terminal row');
   let freeChecks=0, cleanup=0;
-  const run=value=>vm.runInNewContext(`${selector}\n({${room}}).makeRoom.call(fake,'fixture')`,{
-    ...disk,readEnv:()=>value,fake:{store:{db:{prepare:()=>({get:()=>undefined})}},
+  const run=(value,existing=false)=>vm.runInNewContext(`${selector}\n({${room}}).makeRoom.call(fake,'fixture')`,{
+    ...disk,readEnv:()=>value,fake:{store:{db:{prepare:()=>({get:()=>existing ? {present:1} : undefined})}},
       freeBytes:async()=>{freeChecks++;return 10;},cleanupExpired:async()=>{cleanup++;}},
   });
+  // Existing workspace readers pass through makeRoom but need no disk-pressure decision.
+  // An invalid floor does not block those reads or trigger storage inspection or cleanup.
+  await run('Infinity',true);
+  assert.equal(freeChecks,0);assert.equal(cleanup,0);
   for(const bad of ['Infinity','NaN','-1','0.1','',' 1 ','9007199254740993']) {
     await assert.rejects(run(bad),{code:'invalid_disk_floor'});
   }
