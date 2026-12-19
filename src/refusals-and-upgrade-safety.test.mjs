@@ -287,3 +287,84 @@ test('JWKS key-count and shape refusals are typed, retain current keys and do no
     assert.equal(requests,3,'expired keys remain unavailable rather than extending a failed refresh');
   }
 });
+
+test('unusable eligible JWK structures never replace the last verified JWKS cache',async()=>{
+  const {createBearerVerifier}=await import('./auth.mjs');
+  const {jwk,make,now}=await signedFixture();
+  for(const replacement of [
+    {...jwk,kid:'replacement',n:'A'},
+    {...jwk,kid:'replacement',e:'AA'},
+  ]) {
+    let requests=0,clock=now;
+    const verify=createBearerVerifier({now:()=>clock,fetch:async()=>new Response(JSON.stringify({
+      keys:requests++===0?[jwk]:[replacement],
+    }))});
+    await verify(make(jwk.kid),jwksConfig);
+    await assert.rejects(verify(make(replacement.kid),jwksConfig),{code:'jwks_invalid_response'});
+    assert.equal((await verify(make(jwk.kid),jwksConfig)).subject,'synthetic-subject');
+    assert.equal(requests,2);
+    clock=now+300001;
+    await assert.rejects(verify(make(jwk.kid),jwksConfig),{code:'jwks_invalid_response'});
+  }
+});
+
+test('a valid empty JWKS rotates away the previous set rather than falling back',async()=>{
+  const {createBearerVerifier}=await import('./auth.mjs');
+  const {jwk,make,now}=await signedFixture();
+  let requests=0;
+  const verify=createBearerVerifier({now:()=>now,fetch:async()=>new Response(JSON.stringify({keys:requests++===0?[jwk]:[]}))});
+  await verify(make(jwk.kid),jwksConfig);
+  await assert.rejects(verify(make('new-kid'),jwksConfig),/signing key unavailable/);
+  await assert.rejects(verify(make(jwk.kid),jwksConfig),/signing key unavailable/);
+  assert.equal(requests,2);
+});
+
+test('JWKS deadline cancels a standard Response body even if injected fetch does not wire abort',async()=>{
+  const {createBearerVerifier}=await import('./auth.mjs');
+  const {jwk,make,now}=await signedFixture();
+  let controller,cancelled=false,transportSignal;
+  const verify=createBearerVerifier({timeoutMs:25,now:()=>now,fetch:async(_uri,{signal})=>{
+    transportSignal=signal;
+    return new Response(new ReadableStream({
+      start(ctl){controller=ctl;},cancel(){cancelled=true;},
+    }));
+  }});
+  const trace={};
+  // Ref the test watchdog so the default unref'ed AbortSignal timer can run.
+  let watchdog;
+  const task=verify(make(jwk.kid),jwksConfig,trace);
+  try {
+    const winner=await Promise.race([task.then(()=> 'unexpected success',()=> 'rejected'),
+      new Promise(resolve=>{watchdog=setTimeout(()=>resolve('capture still waiting'),250);})]);
+    assert.equal(winner,'rejected');
+    assert.equal(transportSignal.aborted,true);
+    assert.equal(trace.jwks_outcome,'timeout');
+    assert.equal(cancelled,true);
+  } finally {
+    clearTimeout(watchdog);
+    if(!cancelled)controller.close();
+    await task.catch(()=>{});
+  }
+});
+
+test('a staged public key import failure preserves the current cache',async t=>{
+  const {createBearerVerifier}=await import('./auth.mjs');
+  const {default:crypto}=await import('node:crypto');
+  const {syncBuiltinESMExports}=await import('node:module');
+  const {jwk,make,now}=await signedFixture();
+  let requests=0;
+  const verify=createBearerVerifier({now:()=>now,fetch:async()=>new Response(JSON.stringify({keys:
+    requests++===0?[jwk]:[{...jwk,kid:'fixture-unimportable'}]}))});
+  await verify(make(jwk.kid),jwksConfig);
+  const native=crypto.createPublicKey;
+  const seam=t.mock.method(crypto,'createPublicKey',options=>{
+    if(options?.key?.kid==='fixture-unimportable')throw new Error('inert fixture import failure');
+    return native(options);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(verify(make('fixture-unimportable'),jwksConfig),{code:'jwks_invalid_response'});
+    assert.equal((await verify(make(jwk.kid),jwksConfig)).subject,'synthetic-subject');
+    assert.equal(requests,2);
+  } finally {seam.mock.restore();syncBuiltinESMExports();}
+});

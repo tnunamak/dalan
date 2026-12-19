@@ -51,13 +51,26 @@ const jwksLimit=()=>Object.assign(new Error('JWKS unavailable'),{code:'jwks_limi
 const jwksInvalid=()=>Object.assign(new Error('JWKS unavailable'),{code:'jwks_invalid_response'});
 const jsonObject=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
 const tinyString=(value,max)=>typeof value==='string'&&value.length>0&&value.length<=max;
+function canonicalPositiveInteger(value,max) {
+  if(!tinyString(value,max)||!/^[A-Za-z0-9_-]+$/.test(value))return false;
+  const bytes=Buffer.from(value,'base64url');
+  return bytes.length>0&&bytes[0]!==0&&bytes.toString('base64url')===value;
+}
 
-async function boundedJwksKeys(response) {
+async function boundedJwksKeys(response,signal) {
   const stream=response.body;
   if(!stream||typeof stream.getReader!=='function')throw jwksInvalid();
   const reader=stream.getReader();
-  let complete=false;
+  let complete=false,cancelled=false;
+  const cancel=()=>{
+    if(complete||cancelled)return;
+    cancelled=true;
+    try {void reader.cancel(signal.aborted?signal.reason:undefined).catch(()=>{});}
+    catch { /* A broken reader must not replace the original refusal. */ }
+  };
+  signal.addEventListener('abort',cancel,{once:true});
   try {
+    signal.throwIfAborted();
     const declared=response.headers?.get?.('content-length');
     if(typeof declared==='string'&&/^\d+$/.test(declared)&&Number(declared)>JWKS_MAX_BYTES)throw jwksLimit();
     // One bounded backing buffer avoids per-chunk allocations even for tiny chunks.
@@ -65,6 +78,7 @@ async function boundedJwksKeys(response) {
     let bytes=0;
     for(;;) {
       const {value,done}=await reader.read();
+      signal.throwIfAborted();
       if(done){complete=true;break;}
       if(!(value instanceof Uint8Array))throw jwksInvalid();
       if(value.byteLength>JWKS_MAX_BYTES-bytes)throw jwksLimit();
@@ -87,14 +101,26 @@ async function boundedJwksKeys(response) {
       // The verifier only considers RSA signing keys with a key ID; other standard key types need
       // not be interpreted or retained. Strip extension fields before the cryptographic library.
       if(value.kty!=='RSA'||value.use==='enc'||value.kid===undefined)continue;
-      if(!tinyString(value.n,8192)||!tinyString(value.e,256)||
-        !/^[A-Za-z0-9_-]+$/.test(value.n)||!/^[A-Za-z0-9_-]+$/.test(value.e))throw jwksInvalid();
-      keys.push({kty:'RSA',kid:value.kid,n:value.n,e:value.e,...(value.use===undefined?{}:{use:value.use}),
-        ...(value.alg===undefined?{}:{alg:value.alg}),...(value.key_ops===undefined?{}:{key_ops:value.key_ops})});
+      if(!canonicalPositiveInteger(value.n,8192)||!canonicalPositiveInteger(value.e,256))throw jwksInvalid();
+      // Stage every eligible public key with the existing parser before
+      // replacing the cache or changing its deadline. A partial set is not a
+      // successful refresh. A valid empty set still retires the previous keys.
+      let key;
+      try {
+        key=createPublicKey({
+          key:{kty:'RSA',kid:value.kid,n:value.n,e:value.e,...(value.use===undefined?{}:{use:value.use}),
+            ...(value.alg===undefined?{}:{alg:value.alg}),...(value.key_ops===undefined?{}:{key_ops:value.key_ops})},
+          format:'jwk',
+        });
+      }
+      catch {throw jwksInvalid();}
+      if(key.asymmetricKeyType!=='rsa')throw jwksInvalid();
+      keys.push({kid:value.kid,key});
     }
     return keys;
   } finally {
-    if(!complete)void reader.cancel().catch(()=>{});
+    signal.removeEventListener('abort',cancel);
+    cancel();
     reader.releaseLock();
   }
 }
@@ -107,7 +133,7 @@ export function createBearerVerifier({fetch:fetchJwks=globalThis.fetch,now=Date.
   }
   const entries=new Map();
   const elapsed=start=>Math.max(0,Math.round(performance.now()-start));
-  const signingKey=(keys,kid)=>keys?.find(k=>k&&k.kid===kid&&k.kty==='RSA'&&k.use!=='enc');
+  const signingKey=(keys,kid)=>keys?.find(k=>k.kid===kid)?.key;
 
   async function refresh(uri,entry) {
     if(entry.pending) return entry.pending;
@@ -121,7 +147,8 @@ export function createBearerVerifier({fetch:fetchJwks=globalThis.fetch,now=Date.
           void response.body?.cancel().catch(()=>{});
           return {outcome:'http_error',status};
         }
-        const keys=await boundedJwksKeys(response);
+        const keys=await boundedJwksKeys(response,signal);
+        signal.throwIfAborted();
         entry.keys=keys;
         entry.expiresAt=now()+cacheTtlMs;
         return {outcome:'fetched',status,keys:entry.keys};
@@ -196,14 +223,14 @@ export function createBearerVerifier({fetch:fetchJwks=globalThis.fetch,now=Date.
       if(!meta||!claims||typeof meta!=='object'||typeof claims!=='object') throw new Error('invalid bearer token');
       reason='unsupported_signature';
       if(meta.alg!=='RS256'||typeof meta.kid!=='string') throw new Error('unsupported bearer signature');
-      let jwk;
-      try {jwk=await getKey(config.OAUTH_JWKS_URI,meta.kid,trace);} catch(error) {
+      let publicKey;
+      try {publicKey=await getKey(config.OAUTH_JWKS_URI,meta.kid,trace);} catch(error) {
         reason=error.message==='signing key unavailable'?'signing_key_unavailable':'jwks_unavailable';
         throw error;
       }
       reason='invalid_signature';
       let valid;
-      try {valid=verify('RSA-SHA256',Buffer.from(parts[0]+'.'+parts[1]),createPublicKey({key:jwk,format:'jwk'}),decode(parts[2]));} catch {throw new Error('invalid bearer signature');}
+      try {valid=verify('RSA-SHA256',Buffer.from(parts[0]+'.'+parts[1]),publicKey,decode(parts[2]));} catch {throw new Error('invalid bearer signature');}
       if(!valid) throw new Error('invalid bearer signature');
       // One class per refusal, so a log line says why a client was turned away. Never the token or its claims.
       const seconds=Math.floor(now()/1000),aud=claims.aud;
