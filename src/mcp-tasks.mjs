@@ -158,10 +158,9 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
       }
       const requestId = requestIdFor(params.taskId);
       if (method === 'tasks/get') {
-        // Polling is a peek. Only the existing owner result read may record receipt/acceptance policy;
-        // neither that server-side read nor preparing the response proves host acceptance or a new turn.
-        let row = matchedRead(await readJob(requestId,{peek:true}),requestId);
-        if(readableTerminal(row))row=matchedRead(await readJob(requestId),requestId);
+        // A native task response may be lost, even when a terminal report was ready.
+        // Only an explicit owner result read records receipt or applies acceptance policy.
+        const row = matchedRead(await readJob(requestId,{peek:true}),requestId);
         if(row.status==='checking'||row.w2_return?.state==='verification_pending')
           return {...complete,...describeJob({...row,status:'checking',report:null},params.taskId),
             statusMessage:`Work ${requestId}: result checks are still settling. No result was returned.`};
@@ -179,7 +178,7 @@ export function createTaskRoute({ submit, readJob, readQuestions, answer, declin
             `Work ${requestId}: no report was available on this task read. Recover the original ID with dalan_result or dalan get in the same bridge home.`};
           // Put the report ahead of the assignment and progress history so the tool cap preserves its opening.
           const { request_id, status, target_worker, report, ...history } = row;
-          // The same owner-exact read as dalan_result (v3:405, v3:407); capped() keeps its over-frame pointer.
+          // Keep the owner-exact result framing (v3:405, v3:407), including capped()'s over-frame pointer.
           return { ...task, result: { ...complete, ...asResult({ value: { request_id, status, target_worker, report, ...history, native_return:nativeReturn }, allowOwnerExact: true }) } };
         }
         if (task.status === 'cancelled' || !questions.length) return task;
