@@ -85,3 +85,35 @@ test('T3 read routes through the injected transport',async()=>{
   await runT3Tool('t3_thread_read',{threadId:'thread-1'},{},{callT3:async args=>{sent=args;return {};}});
   assert.ok(sent.includes('thread-1'));
 });
+
+test('ordinary T3 cleanup preserves an accepted command or the original failure; stable dispatch remains strict', async () => {
+  const {readFileSync}=await import('node:fs');
+  const {withT3SessionCleanup,t3CleanupOutcome}=await import('./t3-transport.mjs');
+  const fragment=(file,first,last)=>{
+    const source=readFileSync(new URL(file,import.meta.url),'utf8');
+    const a=source.indexOf(first),b=source.indexOf(last,a);
+    assert(a>=0&&b>a);
+    return source.slice(a,b);
+  };
+  const rawFixture='synthetic cleanup detail to omit';
+  let cleanupCalls=0, commandCalls=0;
+  const revoke=new Function('execFileAsync',fragment('./t3-transport.mjs','export async function revokeSession','export async function authenticatedRequest')
+    .replace('export async','async')+'\nreturn revokeSession;')(async()=>{cleanupCalls++;throw new Error(rawFixture);});
+  const session=new Function('runtime','t3Home','assertT3Environment','cliCommand','issueSession','revokeSession',
+    fragment('./t3-cli.mjs','async function withSession','const get =')+'\nreturn withSession;')(
+    async()=>({environmentId:'fixture-env',serverVersion:'fixture',baseDir:'/fixture'}),()=>'/fixture-home',
+    (received,expected)=>assert.equal(received,expected),async()=>'/fixture-command',
+    async()=>({sessionId:'fixture-session',token:'fixture-value'}),revoke);
+  for(const value of [{message:{messageId:'fixture-message'},receipt:{commandId:'fixture-command-id'}},
+    {thread:{id:'fixture-thread'}},{threads:[{id:'fixture-thread'}]}]) {
+    assert.equal(await session(()=>{commandCalls++;return value;},'fixture-env'),value);
+  }
+  const original=new Error('fixture operation result unknown');
+  await assert.rejects(session(()=>{commandCalls++;throw original;},'fixture-env'),error=>error===original);
+  assert.equal(commandCalls,4,'never retry an operation as part of cleanup');
+  const strict=()=>revoke('/fixture-command','/fixture','fixture-session',{strict:true});
+  await assert.rejects(withT3SessionCleanup(()=>({accepted:true}),strict),error=>
+    t3CleanupOutcome(error)==='accepted'&&error.code==='T3_CREDENTIAL_REVOCATION_UNCONFIRMED'&&!error.message.includes(rawFixture));
+  assert.equal(cleanupCalls,5);
+  assert.match(readFileSync(new URL('./t3-transport.mjs',import.meta.url),'utf8'),/session\.sessionId,\{strict:true\}\)/);
+});

@@ -76,9 +76,9 @@ export async function issueSession(command, baseDir) {
   return issued;
 }
 
-export async function revokeSession(command, baseDir, sessionId) {
+export async function revokeSession(command, baseDir, sessionId, {strict=true}={}) {
   await execFileAsync(command, ['auth', 'session', 'revoke', sessionId, '--base-dir', baseDir], { timeout: 10000 }).catch(() => {
-    throw Object.assign(new Error('T3 credential revocation unconfirmed'),{code:'T3_CREDENTIAL_REVOCATION_UNCONFIRMED'});
+    if(strict) throw Object.assign(new Error('T3 credential revocation unconfirmed'),{code:'T3_CREDENTIAL_REVOCATION_UNCONFIRMED'});
   });
 }
 
@@ -197,5 +197,5 @@ export async function dispatchT3Result(threadId, environmentId, jobId, effectId,
   return withT3SessionCleanup(async()=>{
     options.onSession?.(session.sessionId);
     return dispatchWithSession(target.origin, session.token, threadId, message, ids, options);
-  },()=>revokeSession(command,target.baseDir,session.sessionId));
+  },()=>revokeSession(command,target.baseDir,session.sessionId,{strict:true}));
 }

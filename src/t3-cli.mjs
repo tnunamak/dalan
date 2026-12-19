@@ -56,7 +56,9 @@ async function withSession(fn, expectedEnvironment) {
   const command = await cliCommand(target.serverVersion);
   const session = await issueSession(command, target.baseDir);
   try { return await fn({ ...target, command, token: session.token }); }
-  finally { await revokeSession(command, target.baseDir, session.sessionId); }
+  // The ordinary CLI has no separate cleanup receipt: keep its existing
+  // outcome intact. Only the stable result transport handles strict cleanup.
+  finally { await revokeSession(command, target.baseDir, session.sessionId,{strict:false}); }
 }
 
 const get = (s, pathname) => authenticatedRequest(s.origin, s.token, pathname);
