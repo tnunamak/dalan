@@ -142,3 +142,46 @@ test('a live structured question outlasts the progress page but a resolved ask i
   store.db.prepare("UPDATE job_questions SET answered_at='2026-12-19T02:00:00.000Z' WHERE request_id=? AND question_id=?").run(id,question);
   assert.deepEqual(store.currentOwnerAsks(id),[]);
 });
+
+test('expired exact-owner history refuses without fencing; maintenance still writes the tombstone',async t=>{
+  const {store,add}=fixture(t), id='fixture_native_history';
+  const {expireDueProtocolRetention}=await import('./protocol-retention.mjs');
+  let now=Date.parse('2026-12-19T00:00:00.000Z');
+  store.nowMs=()=>now;
+  const retain_until_ms=now+1000;
+  store.submit({schema_version:1,request_id:id,brief:'Inert native progress.',inputs:[],
+    expected_output:'Result',execution_scope:'read-only',
+    protocol:{profile:'job-v0',source:'fixture',scope:'read-only',policy:'fixture',destination:'owner',retain_until_ms}},
+  {mode:'none'},null,'native-owner');
+  add('bounded fixture note',id);
+  assert.equal(store.ownerProgressHistory(id,'native-owner').progress.length,1);
+  now=retain_until_ms;
+  const tombstones=()=>store.db.prepare('SELECT count(*) n FROM job_retention_tombstones WHERE job=?').get(id).n;
+  assert.throws(()=>store.ownerProgressHistory(id,'wrong','bad'),e=>e.owner_access_unavailable===true);
+  assert.equal(tombstones(),0);
+  for(let i=0;i<2;i++)assert.throws(()=>store.ownerProgressHistory(id,'native-owner','bad'),{code:'TOMBSTONE'});
+  assert.equal(tombstones(),0);
+  assert.deepEqual(expireDueProtocolRetention(store).expired,[id]);
+  assert.equal(tombstones(),1);
+  assert.throws(()=>store.ownerProgressHistory(id,'native-owner'),{code:'TOMBSTONE'});
+});
+
+test('ACP marks legacy gaps and per-note clipping without absorbing exact progress identity',async ()=>{
+  const {acknowledgeAcpProgress,formatAcpProgress,mayOmitAcpProgress,planAcpProgress}=await import('./acp-progress-cursor.mjs');
+  const id='fixture_progress', pending={rid:id,progress_row_id:'10'};
+  const note={note:'partial',note_truncated:true};
+  const legacy={request_id:id,progress:[note],progress_history:{has_more:true}};
+  assert.equal(mayOmitAcpProgress(pending,legacy),true);
+  assert.equal(mayOmitAcpProgress(pending,{...legacy,request_id:'foreign'}),false);
+  assert.equal(mayOmitAcpProgress(pending,{...legacy,progress_history:{has_more:false}}),false);
+  assert.equal(mayOmitAcpProgress(pending,{...legacy,progress_history:{has_more:true,row_ids:['10']}}),false);
+  const [item]=planAcpProgress(pending,legacy);
+  assert.equal(formatAcpProgress(item),'partial\n[Progress note clipped.]\n\n');
+  assert.equal(item.digest,planAcpProgress({rid:id},{...legacy,progress:[{note:'partial'}]})[0].digest);
+  acknowledgeAcpProgress(pending,item);
+  assert.equal(pending.progress_row_id,'10');
+  assert.deepEqual(planAcpProgress(pending,legacy),[]);
+  const exact={...legacy,progress:[{note:'identical'},{note:'identical'}],progress_history:{row_ids:['11','12'],has_more:false}};
+  assert.deepEqual(planAcpProgress(pending,exact).map(x=>x.id),['11','12']);
+  assert.match(formatAcpProgress(planAcpProgress({rid:id},{request_id:id,progress:[{note:'🙂'.repeat(20000)}]})[0]),/\[Progress note clipped\.\]/);
+});

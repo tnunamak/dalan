@@ -2408,7 +2408,7 @@ export class Store {
     return !!this.db.prepare(`SELECT 1 FROM assignments a JOIN relationships r USING(relationship_id)
       WHERE a.request_id=? AND r.ended_at IS NOT NULL`).get(id);
   }
-  owner(id, token, {deleted=false,w2Readback=false}={}) {
+  owner(id, token, {deleted=false,w2Readback=false,readOnly=false}={}) {
     const row = this.db.prepare('SELECT owner_hash FROM assignments WHERE request_id=?').get(id)??this.pullQueue.ownerRow(id)??heldOwnerRow(this.db,id);
     if (!row) throw ownerAccessError('assignment not found');
     if (!row.owner_hash) throw ownerAccessError('legacy request requires operator adoption');
@@ -2419,7 +2419,7 @@ export class Store {
       if(!w2Readback||got.equals(expected)||!this.homeOwnerPresented(id,token)||
         this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status!=='finished')
         throw ownerAccessError('assignment not found');
-      if(!deleted)this.assertProtocolAvailable(id);
+      if(!deleted)this.assertProtocolAvailable(id,{readOnly});
       return;
     }
     if (got.length !== expected.length || !timingSafeEqual(got, expected)) {
@@ -2433,7 +2433,7 @@ export class Store {
         throw error;
       }
     }
-    if(!deleted)this.assertProtocolAvailable(id);
+    if(!deleted)this.assertProtocolAvailable(id,{readOnly});
   }
   ackLegacyResult(id,ownerToken,{eventId,receiptId,threadId,environmentId}) {
     return this.transaction(()=>{
@@ -3202,9 +3202,9 @@ export class Store {
     return out;
   }); }
   isProtocolJob(id) { return !!this.db.prepare('SELECT 1 FROM protocol_jobs WHERE request_id=?').get(id); }
-  assertProtocolAvailable(id) {
+  assertProtocolAvailable(id,options) {
     if(jobDeletion(this.db,id))throw deletedError(id);
-    return checkProtocolAvailable(this,id);
+    return checkProtocolAvailable(this,id,options);
   }
   // v3 Amendment 5 item 2 (W2a-61): the owner deletes a finished or cancelled job. Bytes go at once, whatever the retention.
   // Owner revocation must call removeJobBytesInTransaction/unlinkJobBytes (src/job-delete.mjs) too: one place takes the bytes.
@@ -5074,14 +5074,14 @@ export class Store {
   }
   // Authorization stays with the caller's existing owner/claim checks. Workspace
   // and finish need assignment state, not the activity/report projections.
-  assignmentMetadata(id) {
+  assignmentMetadata(id,{readOnly=false}={}) {
     const a=this.db.prepare('SELECT request_id,payload,status,cancelled_at,cancelled_reason,execution,review,target_worker FROM assignments WHERE request_id=?').get(id);
     if(!a) {
       const work=this.pullQueue.row(id);
       if(work)return this.pullQueue.project(work);
       throw new Error('assignment not found');
     }
-    this.assertProtocolAvailable(id);
+    this.assertProtocolAvailable(id,{readOnly});
     const {payload,review,...fields}=a;
     return {...fields,cancelled_reason:a.cancelled_reason??null,assignment:JSON.parse(payload),review:!!review};
   }
@@ -5117,8 +5117,9 @@ export class Store {
       ...(ownerIds?{row_ids:rows.map(row=>row.cursor)}:{})}};
   }
   ownerProgressHistory(id,token,before=null) {
-    this.owner(id,token);
-    const a=this.assignmentMetadata(id);
+    // Authenticate before the read-only retention fence, even on expired jobs.
+    this.owner(id,token,{readOnly:true});
+    const a=this.assignmentMetadata(id,{readOnly:true});
     // This history route only observes persisted state. Settlement is a
     // maintenance operation, not a side effect of opening a progress page.
     if(a.status==='finished'&&verificationOpen(this.db,id))return {request_id:id,status:'checking'};

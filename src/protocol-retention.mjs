@@ -38,10 +38,10 @@ export function expireProtocolRetentionInTransaction(store,id) {
   const b=binding(store,id);
   return b?component(store,b).expire(b):{deleted:false};
 }
-export function assertProtocolAvailable(store,id) {
+export function assertProtocolAvailable(store,id,{readOnly=false}={}) {
   const b=binding(store,id);
   if(!b)return true;
-  if(store.nowMs()>=b.retainUntil) {
+  if(!readOnly&&store.nowMs()>=b.retainUntil) {
     // With an outer transaction, its later throw rolls the tombstone back.
     // The immutable policy nevertheless fences access on every invocation.
     if(store.db.isTransaction)expireProtocolRetentionInTransaction(store,id);

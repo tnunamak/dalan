@@ -15,7 +15,8 @@ function rowView(row, id) {
   const note=boundedText(row.note);
   const exact=[note,typeof row.created_at==='string'?row.created_at.slice(0,128):null,
     typeof row.kind==='string'?row.kind.slice(0,32):null,typeof row.message_id==='string'?row.message_id.slice(0,128):null];
-  return {note,id,digest:createHash('sha256').update(JSON.stringify(exact)).digest('hex')};
+  return {note,id,digest:createHash('sha256').update(JSON.stringify(exact)).digest('hex'),
+    clipped:row.note_truncated===true||note!==row.note};
 }
 const remembered=pending=>Array.isArray(pending.progress_fallback)?pending.progress_fallback.slice(-cap)
   .filter(digest=>typeof digest==='string'&&/^[0-9a-f]{64}$/.test(digest)):[];
@@ -33,8 +34,16 @@ function ownerWindow(pending,row) {
 // older than its first row. Announce the limit rather than claiming full relay.
 export function mayOmitAcpProgress(pending,row) {
   const window=ownerWindow(pending,row);
-  return !!window?.ids?.length&&row.progress_history.has_more===true&&
+  if(!window||row.progress_history?.has_more!==true)return false;
+  // A legacy window can say it is incomplete, but it cannot locate our
+  // high-water. Keep the warning and identity tracking separate.
+  if(window.ids===undefined)return true;
+  return window.ids.length>0&&
     (!rowId(pending.progress_row_id)||compare(pending.progress_row_id,window.ids[0])<0);
+}
+
+export function formatAcpProgress(item) {
+  return item.note+(item.clipped?'\n[Progress note clipped.]':'')+'\n\n';
 }
 
 // The owner response must belong to the pending job. Decimal row ids preserve

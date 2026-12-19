@@ -5,7 +5,7 @@
 import { isRequesterResultChecking } from '../src/requester-result-view.mjs';
 import { safeRequesterAdvice, requesterErrorFields, nativeSelectionDisposition } from '../src/requester-advice.mjs';
 import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
-import { acknowledgeAcpProgress, mayOmitAcpProgress, planAcpProgress } from '../src/acp-progress-cursor.mjs';
+import { acknowledgeAcpProgress, formatAcpProgress, mayOmitAcpProgress, planAcpProgress } from '../src/acp-progress-cursor.mjs';
 import { Readable, Writable } from 'node:stream';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -972,7 +972,7 @@ async function relayProgress(s, ctl, say, row) {
   }
   for (const item of planAcpProgress(pending,row)) {
     if (!currentTurn(s, ctl) || ctl.cancelled || ctl.pending !== pending) return;
-    if (!await say('agent_message_chunk', `${item.note}\n\n`)) return;
+    if (!await say('agent_message_chunk', formatAcpProgress(item))) return;
     if (!currentTurn(s, ctl) || ctl.pending !== pending) return;
     acknowledgeAcpProgress(pending,item);
     publishPending(s, ctl);
