@@ -447,7 +447,12 @@ function pinnedSourceReply(row,principal,connectionId,{claim_id:claimId,input_of
 // DALAN_TELEMETRY_FILE (absolute path) turns on a bounded local span file; unset, spans go to whatever tracer provider the host registered (none by default).
 const bridgeTelemetry=createBridgeTelemetry((()=>{try{return process.env.DALAN_TELEMETRY_FILE?{tracer:createFileTracer({file:process.env.DALAN_TELEMETRY_FILE})}:{};}catch(error){console.error('telemetry file sink off: '+error.message);return {};}})());
 const traceBridge=(event,...args)=>{try{bridgeTelemetry[event](...args);}catch{}};
-const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry});
+const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry,subscriptionStillVerified:({subscriptionId,connectionId,verifiedAt},worker)=>{
+  const sub=store.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(subscriptionId);
+  if(sub?.worker!==worker||typeof verifiedAt!=='string'||sub.verified_at!==verifiedAt||!store.admissionSubscriptionReady(sub))return false;
+  const current=store.subscriptionConnection(sub);
+  return current?.builtin===true&&current.connection_id===connectionId;
+}});
 logShutdownSignals(log);
 // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
 // The job owns repository, pin and path policy. A grant pins those stored values without copying them.
@@ -2280,7 +2285,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const lanes=()=>store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
         const {available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
         const {claims,retry,acquisition_receipt}=await store.claimBatch({next:a.next,available,worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms,heartbeatMs:a.heartbeat_ms,runTimeoutMs:a.run_timeout_ms},
-          (request_id,acquisition_id,mode,cap)=>signal?.aborted?null:tool('claim',{request_id,claimant,acquisition_id,...(a.lease_ms===undefined?{}:{lease_ms:a.lease_ms}),...(a.heartbeat_ms===undefined?{}:{heartbeat_ms:a.heartbeat_ms,run_timeout_ms:a.run_timeout_ms})},principal,undefined,signal,mode,null,null,cap));
+          (request_id,acquisition_id,mode,cap)=>signal?.aborted?null:tool('claim',{request_id,claimant,acquisition_id,...(a.lease_ms===undefined?{}:{lease_ms:a.lease_ms}),...(a.heartbeat_ms===undefined?{}:{heartbeat_ms:a.heartbeat_ms,run_timeout_ms:a.run_timeout_ms})},principal,notifyMeta,signal,mode,null,null,cap));
         return {claims,...(retry?{retry:true}:{}),...(acquisition_receipt?{acquisition_receipt}:{}),free_lanes:lanes()};
       }
       const requestId=id(a.request_id),claimant=str(a.claimant,'claimant',128);
@@ -2326,7 +2331,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,idleLease,ctx,principal.builtin?(principal.connection_id??''):null,batchMode,a.run_timeout_ms,handoffStartMs,runCap);
         mark('prepare_reply');
         const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
-        if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
+        if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),
+          pickup:principal.builtin&&principal.connection_id&&workerRelease.matchesCurrent(principal,notifyMeta?.[releaseMetadataKey])?
+            {releaseId:workerRelease.metadata.release_id,connectionId:principal.connection_id}:null,createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
         const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
         const recovery=store.workerRecovery(requestId,claimed.claim_id,subject,worker,principal.builtin?(principal.connection_id??''):null);
         return withAvailableChecks({...claimed,...(recovery?.checkpoint||recovery?.predecessor?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
@@ -2633,7 +2640,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
     case 'ping': return {};
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
-    case 'tools/list': return {ttlMs:0,cacheScope:'private',tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
+    case 'tools/list': return {ttlMs:0,cacheScope:'private',...(!principal.local?{_meta:{[releaseMetadataKey]:workerRelease.metadata}}:{}),tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
     case 'tools/call': {
       if(sealing()) {
         const result=quiesceRpcRefusal();
@@ -2648,14 +2655,14 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
           const result={content:[{type:'text',text:JSON.stringify(incompatible)}],structuredContent:incompatible,isError:true};
           return p.name==='claim'?withClaimErrorAdvice(result,p.arguments??{},principal):result;
         }
-        const result=batchCapacityReply(p.name,await tool(p.name,args,principal,notifyTools.has(p.name)?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots);
+        const result=batchCapacityReply(p.name,await tool(p.name,args,principal,(notifyTools.has(p.name)||p.name==='claim')?p._meta:undefined,signal),principal,callId,onOffer,p.arguments?.free_slots);
         if(p.name==='claim') claimsReturned=Array.isArray(result?.claims)?result.claims.length:typeof result?.claim_id==='string'?1:0;
-        if(!sealing()&&compatibleReleaseReply(result,signal?.aborted)&&!incompatible){
+        if(!sealing()&&compatibleReleaseReply(result,signal?.aborted)){
           const work=['read_file','apply_patch','run_check'].includes(p.name)&&typeof p.arguments?.claim_id==='string'&&
             typeof p.arguments?.request_id==='string'&&result?.isError!==true&&result?.error==null&&result?.ok!==false;
-          workerRelease.observed(principal,claimed,{worked:work});
+          if(!incompatible)workerRelease.observed(principal,claimed,{worked:work});
           if(['list_pending','claim','get'].includes(p.name)){
-            const instructions=workerRelease.pending(principal);
+            const instructions=workerRelease.pending(principal,{tool:p.name});
             if(instructions&&onReleaseSent){
               onReleaseSent(()=>workerRelease.sent(principal));
               return {content:[{type:'text',text:JSON.stringify(redactOutput({...result,worker_release:instructions}))}],isError:false};
@@ -4240,8 +4247,21 @@ async function drain() {
               let response;
               try { response=await sendWebhook(sub.url,store.subscriptionSecret(sub),item.id,sub.id,item.body); }
               catch(error) { phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs:null,status:null,state:'failed'}); throw error; }
-              phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs:performance.now()-sentMono,status:response.status,state:response.status>=200&&response.status<300?'delivered':'failed'});
-              if(response.status>=200&&response.status<300) { positiveAckObserved=true; ackLedger.record(ack); ackDurablyRecorded=true; }
+              const ackMs=performance.now()-sentMono;
+              let pickup=null;
+              if(response.status>=200&&response.status<300) {
+                positiveAckObserved=true; ackLedger.record(ack); ackDurablyRecorded=true;
+                // No exact proof without the original verified subscription and built-in connection.
+                try {
+                  if(sub.verified_at&&store.admissionSubscriptionReady(sub)){
+                    const principal=store.subscriptionConnection(sub);
+                    if(principal?.builtin===true&&principal.connection_id)pickup={subscriptionId:sub.id,
+                      connectionId:principal.connection_id,releaseId:workerRelease.metadata.release_id,verifiedAt:sub.verified_at};
+                  }
+                }catch {}
+              }
+              phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs,status:response.status,pickup,
+                state:response.status>=200&&response.status<300?'delivered':'failed'});
               store.eventResult(sub.id,response.status);
               state=response.status>=200&&response.status<300?'delivered':response.status===410||response.status===413?'suppressed':'failed';
               reason=state==='delivered'?'':`HTTP ${response.status}`;

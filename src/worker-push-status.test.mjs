@@ -31,12 +31,14 @@ test('per-worker push statuses exclude blocked/claimed work and remain observati
     const by=store.status().by_worker;
     assert.equal(by.ready.event_subscription.state,'live_verified');
     assert.equal(by.ready.queued_without_active_subscription,false);
+    assert.equal(by.ready.event_subscription.pickup_qualification,'not_observed');
     assert.equal(by.expired.event_subscription.state,'expired');
     assert.equal(by.expired.event_subscription.last_expired_at,at(now-1000));
     assert.equal(by.expired.event_subscription.alert,'queued_without_previously_verified_push');
     assert.equal(by.revoked.event_subscription.state,'revoked');
     assert.equal(by.poller.event_subscription.state,'polling_observed_push_unverified');
     assert.ok(by.poller.event_subscription.last_poll_at);
+    assert.equal(by.poller.event_subscription.pickup_qualification,'not_observed');
     assert.equal(by.poller.event_subscription.alert,'queued_without_known_live_push');
     assert.equal(by.quiet.event_subscription.eligible_queued,0);
     assert.equal(by.quiet.event_subscription.alert,null);
@@ -192,4 +194,32 @@ test('public polling evidence ignores a future timestamp even on the non-signal 
   const live=signalStatus({liveCount:1,lastPoll:at(fakeClock+1)});
   assert.equal(live.state,'live_verified');
   assert.equal(live.last_poll_at,null);
+});
+
+test('wake correlation does not join a different worker, release, or connection; matching time is not push proof',async()=>{
+  const {createPhaseTrace}=await import('./phase-trace.mjs');
+  const createdAt=at(1000),event={id:'fixture-delivery',request_id:'fixture_job',created_at:createdAt};
+  const a={releaseId:'fixture-release-1',connectionId:'fixture-connection-a',subscriptionId:'fixture-subscription'};
+  const now=()=>2600;
+  function run(wakeWorker,claimWorker,wakeScope,claimScope,handoff=false,subscriptionStillVerified=()=>true){
+    const logs=[];
+    const trace=createPhaseTrace({log:x=>logs.push(x),now,subscriptionStillVerified});
+    trace.wake({item:event,worker:wakeWorker,attemptAt:2000,ackMs:15,status:200,state:'delivered',pickup:wakeScope});
+    trace.claimed({requestId:event.request_id,worker:claimWorker,subject:'fixture subject',claimId:'fixture-claim',
+      handoff,createdAt,pickup:claimScope});
+    return logs.at(-1);
+  }
+  for(const row of [
+    run('muse','dot',a,a),run('dot','dot',a,{...a,releaseId:'fixture-release-2'}),
+    run('dot','dot',a,{...a,connectionId:'fixture-connection-b'}),
+    run('dot','dot',a,undefined),run('dot','dot',a,a,true),run('dot','dot',a,a,false,()=>false),
+  ]){
+    assert.equal(row.wake_attempt_at,null);
+    assert.equal(row.wake_ack_ms,null);
+    assert.equal(row.push_receipt,null);
+  }
+  assert.deepEqual(run('dot','dot',a,a).push_receipt,{
+    event_id:event.id,subscription_id:a.subscriptionId,release_id:a.releaseId,
+    state:'matching_transport_ack_not_pickup_proof',
+  });
 });

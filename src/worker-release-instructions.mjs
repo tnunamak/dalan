@@ -75,15 +75,15 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
     typeof principal.worker==='string'&&principal.subject.length>0&&principal.worker.length>0;
   const key=p=>sha(JSON.stringify([p.issuer??null,p.subject,p.client_id??null,p.connection_id??null]));
   const metadata={version,release_id,instructions_sha256,schema_sha256,event_id};
-  const pending=principal=>{
+  const pending=(principal,{tool}={})=>{
     if(!verified(principal))return null;
-    // One delivery per principal+release: a worker that cannot echo the stamp
-    // in _meta can never acknowledge it, so re-issuing on every list_pending/
-    // claim/get reply turns each read into an unacknowledged recheck order.
+    const snapshot=()=>({...metadata,instructions,delivery:'included_in_response_not_acknowledged'});
+    // Claim/get are the durable reference. A queue poll only receives the one-time
+    // notice; a worker that cannot echo the stamp should not see a refresh prompt on every poll.
+    if(tool==='claim'||tool==='get')return snapshot();
     const receipt=db.prepare(`SELECT sent_at,acknowledged_at FROM worker_instruction_receipts
       WHERE release_id=? AND worker=? AND principal_key=?`).get(release_id,principal.worker,key(principal));
-    return receipt?.sent_at||receipt?.acknowledged_at?null:
-      {...metadata,instructions,delivery:'included_in_response_not_acknowledged'};
+    return receipt?.sent_at||receipt?.acknowledged_at?null:snapshot();
   };
   function sent(principal){
     if(!verified(principal))return false;
@@ -92,9 +92,10 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
       .run(release_id,principal.worker,key(principal),at());
     return true;
   }
+  const matchesCurrent=(principal,claimed)=>verified(principal)&&claimed?.release_id===release_id&&
+    claimed.instructions_sha256===instructions_sha256&&claimed.schema_sha256===schema_sha256;
   function observed(principal,claimed,{worked=false}={}){
-    if(!verified(principal)||!claimed||claimed.release_id!==release_id||
-      claimed.instructions_sha256!==instructions_sha256||claimed.schema_sha256!==schema_sha256)return false;
+    if(!matchesCurrent(principal,claimed))return false;
     const observedAt=at();
     return db.prepare(`UPDATE worker_instruction_receipts SET
       acknowledged_at=COALESCE(acknowledged_at,?), work_observed_at=COALESCE(work_observed_at,?)
@@ -146,5 +147,5 @@ export function createWorkerInstructionRelease(db,{version,activation=null,tools
     return {...metadata,activation_bound:qualifiedActivation,workers:statusWorkers,
       canary_pass:qualifiedActivation&&statusWorkers.length>0&&statusWorkers.every(w=>w.identity_binding==='current'&&w.acknowledged_at!==null)};
   }
-  return {metadata,pending,sent,observed,refusal,replayCatalogEvent,status};
+  return {metadata,pending,sent,observed,matchesCurrent,refusal,replayCatalogEvent,status};
 }
