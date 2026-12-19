@@ -56,7 +56,7 @@ import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorker
 import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
-import { parseWorkerRuns, parseWorkerSession, parseWorkerUsage } from './worker-runs.mjs';
+import { parseFinishUsage, parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
 import { Store, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
@@ -817,7 +817,7 @@ function withoutOwnerEvidence(response) {
 }
 // What a connection other than the one that made a result sees of that job: its state, never the work itself (report, run
 // output, progress notes, late evidence, check output, artifacts, PR preflights). v3 W6.1: no role change opens that read.
-const WORKER_MADE_FIELDS=['progress','late_evidence','worker_runs','worker_published','artifacts','checks','pr_preflights'];
+const WORKER_MADE_FIELDS=['progress','late_evidence','worker_runs','worker_usage','worker_run_limit','worker_published','artifacts','checks','pr_preflights'];
 function withheldFromOtherConnection(response,withheld) {
   if(!withheld) return response;
   const kept=Object.fromEntries(Object.entries(response).filter(([key])=>!WORKER_MADE_FIELDS.includes(key)));
@@ -2488,11 +2488,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         // Reject no-output envelopes before withdrawal, checks, artifact capture or other mutations.
         // Historical exact repeats still take the stored-result comparator in Store.finish.
         if(!existing) checkFinishResult(a.result,a.summary,{allowExplicitEmpty:finishAllowsEmpty(a.outcome)});
+        const workerUsage=parseFinishUsage(a.usage,existing,redactOutput);
         store.applyFacadeWithdrawal(requestId);
         const request=existing?null:store.get(requestId);
         let captureEvidence=null,workerWorkspaceEnabled=false,pendingIntake=null;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
-        const workerUsage=parseWorkerUsage(a.usage,redactOutput);
         const hasWorkerPin=workerRuns.runs.some(run=>run.source_pin);
         const pinsOf=report=>report?JSON.parse(report.pins??'[]'):undefined;
         const priorPins=pinsOf(existing);

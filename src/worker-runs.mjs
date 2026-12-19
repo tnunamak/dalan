@@ -66,6 +66,12 @@ export function parseWorkerUsage(usage, redact = value => value) {
   return parsed;
 }
 
+// Usage is ancillary evidence. Once the authenticated finish has a stored result, replay
+// checks that result in Store; a second copy of usage neither replaces it nor revalidates it.
+export function parseFinishUsage(usage, existingReport, redact) {
+  return existingReport ? null : parseWorkerUsage(usage, redact);
+}
+
 // Requester views reuse stored, redacted evidence. Keep the raw bounded record in get --json;
 // display only a small inert preview so a worker tail cannot create new report headings.
 const RUN_PREVIEW_BYTES = 512;

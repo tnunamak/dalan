@@ -59,7 +59,7 @@ test('revoking an OAuth client connection stops every result read it had, re-pai
   const claim = await bridge.tool(client.access, 'claim', { request_id: id, claimant: 'lark', acquisition_id: 'b38', lease_ms: 60000 });
   assert.equal(claim.error, false, claim.text);
   const claimId = JSON.parse(claim.text).claim_id;
-  const fin = await bridge.tool(client.access, 'finish', { request_id: id, claim_id: claimId, outcome: 'completed', summary: 'done', result: 'committed result' });
+  const fin = await bridge.tool(client.access, 'finish', { request_id: id, claim_id: claimId, outcome: 'completed', summary: 'done', result: 'committed result', usage: {model:'fictional model',cost_usd:1.25}, run_limit:'fictional limit' });
   assert.equal(fin.error, false, fin.text);
 
   // (1) before the revoke, each read the connection has succeeds and shows the result.
@@ -67,6 +67,8 @@ test('revoking an OAuth client connection stops every result read it had, re-pai
   const before = await bridge.tool(client.access, 'get', reads.get);
   assert.equal(before.status, 200); assert.equal(before.error, false, before.text);
   assert.match(before.text, /committed result/, 'the connected client reads the result before the revoke');
+  assert.equal(JSON.parse(before.text).worker_usage.cost_usd,1.25);
+  assert.equal(JSON.parse(before.text).worker_run_limit,'fictional limit');
 
   // (2) the owner revokes that connection.
   const revoked = bridge.cli(['connect', 'revoke', 'lark']);
@@ -90,12 +92,13 @@ test('revoking an OAuth client connection stops every result read it had, re-pai
   assert.match(fresh.text, /result_withheld/, 'the new connection is told why the result is not shown');
   const shown = JSON.parse(fresh.text);
   assert.equal(shown.report, null);
-  for (const key of ['progress', 'late_evidence', 'worker_runs', 'artifacts', 'checks', 'pr_preflights']) assert.equal(shown[key], undefined, `${key} of the earlier connection's work is shown`);
+  for (const key of ['progress', 'late_evidence', 'worker_runs', 'worker_usage', 'worker_run_limit', 'artifacts', 'checks', 'pr_preflights']) assert.equal(shown[key], undefined, `${key} of the earlier connection's work is shown`);
 
   // (4) the owner path is unchanged.
   const owner = await admin(bridge, 'GET', `/get?id=${id}&peek=1`, undefined, cap);
   assert.equal(owner.status, 200, owner.text);
   assert.equal(owner.json.report.result, 'committed result');
+  assert.equal(owner.json.worker_usage.cost_usd,1.25);
   assert.equal(bridge.sql('SELECT result FROM reports WHERE request_id=?', id)[0].result, 'committed result');
 });
 

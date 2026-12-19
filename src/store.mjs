@@ -2244,12 +2244,14 @@ export class Store {
   costPerAccepted(rows) {
     const read=this.db.prepare(`SELECT u.model,u.input_tokens,u.output_tokens,u.cost_usd,u.wall_ms FROM worker_usage u
       JOIN reports r ON r.request_id=u.request_id AND r.claim_id=u.claim_id WHERE u.request_id=?`);
-    const keys=['tokens','cost_usd','wall_ms'],sum={},n={},acceptedWith={},models={},seen=new Set();
-    for(const key of keys){sum[key]=0;n[key]=0;acceptedWith[key]=0;}
-    let finished=0,reported=0,accepted_reported=0;
+    const keys=['tokens','cost_usd','wall_ms'],sum={},n={},acceptedWith={},outliers={},modelCounts=new Map(),seen=new Set();
+    // Conservative summary ceilings, not provider-meter validation. Raw telemetry stays in the originating result.
+    const aggregateCeilings={tokens:250_000_000,cost_usd:1000,wall_ms:6*3600_000};
+    for(const key of keys){sum[key]=0;n[key]=0;acceptedWith[key]=0;outliers[key]=0;}
+    let acceptedFinished=0,finished=0,reported=0,accepted_reported=0;
     for(const row of rows) {
       if(row.status!=='finished'||seen.has(row.request_id)) continue;
-      seen.add(row.request_id);finished++;
+      seen.add(row.request_id);finished++; if(row.accepted) acceptedFinished++;
       const usage=read.get(row.request_id);
       if(!usage) continue;
       reported++;
@@ -2257,17 +2259,26 @@ export class Store {
       const values={tokens:usage.input_tokens===null&&usage.output_tokens===null?null:(usage.input_tokens??0)+(usage.output_tokens??0),
         cost_usd:usage.cost_usd,wall_ms:usage.wall_ms};
       for(const key of keys) {
-        if(values[key]===null) continue;
+        if(values[key]===null||(key==='tokens'&&(usage.input_tokens===null||usage.output_tokens===null))) continue;
+        if(values[key]>aggregateCeilings[key]) {outliers[key]++;continue;}
         sum[key]+=values[key];n[key]++;
         if(row.accepted) acceptedWith[key]++;
       }
-      if(usage.model) models[usage.model]=(models[usage.model]??0)+1;
+      if(usage.model) modelCounts.set(usage.model,(modelCounts.get(usage.model)??0)+1);
     }
     if(!reported) return null;
     const round=(key,value)=>key==='cost_usd'?Math.round(value*1e6)/1e6:Math.round(value);
     const totals=Object.fromEntries(keys.map(key=>[key,n[key]?round(key,sum[key]):null]));
     const per_accepted=Object.fromEntries(keys.map(key=>[key,acceptedWith[key]?round(key,sum[key]/acceptedWith[key]):null]));
-    return {source:'worker_reported',finished,reported,accepted_reported,totals,per_accepted,models};
+    const coverage=Object.fromEntries(keys.map(key=>[key,{
+      reported:n[key], finished, accepted_reported:acceptedWith[key], accepted_finished:acceptedFinished,
+      ...(outliers[key]>0&&{outliers_excluded:outliers[key]}),
+      state:outliers[key]>0?'outliers_excluded':n[key]===0?'absent':n[key]===finished?'complete':'partial',
+    }]));
+    const ordered=[...modelCounts].sort(([a,an],[b,bn])=>bn-an||(a<b?-1:a>b?1:0));
+    const models=Object.fromEntries(ordered.slice(0,5));
+    const other_model_reports=ordered.slice(5).reduce((sum,[,count])=>sum+count,0);
+    return {source:'worker_reported',finished,reported,accepted_reported,totals,per_accepted,coverage,models,other_model_reports};
   }
   // One authoritative finished report per request. Exists checks avoid multiplying a job by retries, runs, or duplicate events.
   couldNotCheckRecord(worker,kind,days=7) {

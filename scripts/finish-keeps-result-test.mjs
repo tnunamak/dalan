@@ -87,6 +87,32 @@ async function main() {
   assert(late.isError && /finished or cancelled.*list_pending/is.test(late.text), `terminal progress text: ${late.text}`);
   console.log('PASS finish without summary keeps the result');
 
+  const usageJob=await newClaim('worker usage is validated before first finish and read only once');
+  const otherUsageJob=await newClaim('unrelated usage claim');
+  const usageBody={request_id:usageJob.requestId,claim_id:usageJob.claimId,outcome:'completed',result:'A fictional result'};
+  const invalidUsage=await call('finish',{...usageBody,usage:{model:'two\nlines'}});
+  assert(invalidUsage.isError || invalidUsage.data?.status==='refused', 'invalid usage must refuse first finish');
+  assert.equal((await stored(usageJob.requestId)).report,null);
+  assert.equal((await stored(usageJob.requestId)).worker_usage,undefined);
+  const foreignUsage=await call('finish',{...usageBody,claim_id:otherUsageJob.claimId,usage:{cost_usd:5}});
+  assert(foreignUsage.isError || foreignUsage.data?.status==='refused', 'another claim cannot store telemetry');
+  assert.equal((await stored(otherUsageJob.requestId)).worker_usage,undefined);
+  const usageReceipt=await call('finish',{...usageBody,usage:{model:'fixture',cost_usd:1.25}});
+  assert.equal(usageReceipt.isError,false,usageReceipt.text);
+  const ownerView=await stored(usageJob.requestId);
+  assert.equal(ownerView.worker_usage?.cost_usd,1.25);
+  for(const usage of [{model:'two\nlines'},{cost_usd:9}]){
+    const replay=await call('finish',{...usageBody,usage});
+    assert.equal(replay.isError,false,replay.text);
+    assert.equal(replay.data.receipt_id,usageReceipt.data.receipt_id);
+    assert.equal(replay.data.duplicate,true);
+  }
+  assert.equal((await stored(usageJob.requestId)).worker_usage?.cost_usd,1.25);
+  assert.equal((await stored(job.requestId)).worker_usage,undefined,'older finish sends no usage');
+  const cleanup=await call('finish',{request_id:otherUsageJob.requestId,claim_id:otherUsageJob.claimId,outcome:'completed',result:'Another fictional result'});
+  assert.equal(cleanup.isError,false,cleanup.text);
+  console.log('PASS MCP finish usage, rejection, foreign claim and replay');
+
   // 2. Empty and blank summary behave the same.
   for (const blank of ['', '   ']) {
     job = await newClaim(`blank summary ${blank.length}`);

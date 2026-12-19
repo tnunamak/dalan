@@ -394,6 +394,16 @@ const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory
 
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 const claimDurationProjection = value => pick(value, ['source', 'n', 'min_samples', 'p50_ms']);
+const costProjection = cost => {
+  const figures = ['tokens', 'cost_usd', 'wall_ms'];
+  const result = pick(cost, ['source', 'finished', 'reported', 'accepted_reported', 'other_model_reports']);
+  for (const key of ['totals', 'per_accepted']) if (isRecord(cost[key])) result[key] = pick(cost[key], figures);
+  if (isRecord(cost.coverage)) result.coverage = Object.fromEntries(figures.filter(key => isRecord(cost.coverage[key])).map(key =>
+    [key, pick(cost.coverage[key], ['reported', 'finished', 'accepted_reported', 'accepted_finished', 'outliers_excluded', 'state'])]));
+  if (isRecord(cost.models)) result.models = Object.fromEntries(Object.entries(cost.models)
+    .filter(([,count]) => Number.isSafeInteger(count) && count > 0).slice(0,5));
+  return result;
+};
 const sessionLengthProjection = value => pick(value, ['source', 'n', 'min_samples', 'window_days', 'p50_ms']);
 const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window_days', 'n', 'accepted', 'accepted_by_actor_kind', 'decisions_by_actor_kind', 'check_passed']),
   ...(record.claim_to_report ? { claim_to_report: claimDurationProjection(record.claim_to_report) } : {}),
@@ -404,8 +414,7 @@ const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window
     evidence:pick(record.could_not_check.evidence,['bridge_verified','worker_attested']),
   } } : {}),
   ...(record.session_length ? { session_length: sessionLengthProjection(record.session_length) } : {}),
-  ...(isRecord(record.cost_per_accepted) ? { cost_per_accepted: pick(record.cost_per_accepted,
-    ['source', 'finished', 'reported', 'accepted_reported', 'totals', 'per_accepted', 'models']) } : {}),
+  ...(isRecord(record.cost_per_accepted) ? { cost_per_accepted: costProjection(record.cost_per_accepted) } : {}),
   ...(isRecord(record.unable_to_run_reasons) ? { unable_to_run_reasons: pick(record.unable_to_run_reasons, failureTypes) } : {}),
   ...(record.outcomes ? { outcomes: pick(record.outcomes, ['landed', 'check_passed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']) } : {}) });
 export function projectAdmission(admission) {
