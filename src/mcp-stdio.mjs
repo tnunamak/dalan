@@ -879,11 +879,17 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     let mutationSent=false;
     let pendingOffer=null, pendingWithdraw=null;
     const correcting=name==='dalan_work_correct';
+    const submitsAssignment=name==='dalan_work_offer'||name==='dalan_work_follow'||correcting;
     let args=rawArgs, filled=[];
     try {
+      // Refuse the raw format before consumer or repository completion, context capture, or credential access.
+      if(submitsAssignment&&isRecord(rawArgs?.assignment)&&!isSupportedAssignmentVersion(rawArgs.assignment.schema_version)) {
+        const refusal=assignmentVersionRefusal(rawArgs.assignment.schema_version);
+        return asResult({isError:true,value:{...refusal,request_certainty:'not_sent',selected_worker:null}});
+      }
       try { rawArgs=args=withResolvedConsumer(rawArgs,name==='dalan_work_recover'?{otherSession:'keep'}:undefined); }
       catch(e) { throw unavailable(e.code??'invalid_consumer',e.message,{fix:e.fix}); }
-      if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
+      if(submitsAssignment) {
         const refusal=workInstructionRefusal(name,rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
       }
@@ -897,24 +903,18 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const refusal=workOfferRepositoryRefusal(rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
       }
-      if(rawArgs.assignment!==undefined&&(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting)) {
+      if(rawArgs.assignment!==undefined&&submitsAssignment) {
         try { ({args,filled}=await complete(rawArgs)); }
         catch(e) { throw unavailable(e?.code==='invalid_repo'||e?.code==='invalid_base'||e?.code==='base_unresolved'?e.code:'request_incomplete',String(e?.message??e).slice(0,300)+' No request was submitted.'); }
       }
       let a=args.assignment===undefined?null:normalizedAssignment(args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
-      if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting){
+      if(submitsAssignment){
         if(!a)throw unavailable('invalid_work_assignment','Supply the complete authorized assignment.');
-        // A missing version is listed with the other missing fields below; a wrong one gets the typed refusal.
-        if(a.schema_version!==undefined&&!isSupportedAssignmentVersion(a.schema_version)) {
-          const { code, error, fix, ...detail } = assignmentVersionRefusal(a.schema_version);
-          throw unavailable(code, `${error}. ${fix} No request was submitted.`, detail);
-        }
         const nonblank=v=>typeof v==='string'&&v.trim().length>0;
         const structured=a.objective!==undefined||a.stop_rule!==undefined;
         const invalid=[
-          a.schema_version===undefined&&`schema_version (must be one of ${SUPPORTED_ASSIGNMENT_VERSIONS.join(', ')})`,
           !Array.isArray(a.inputs)&&'inputs (use [] when no repo is selected)',
           typeof a.expected_output!=='string'&&'expected_output (a string)',
           !workExecutionScopes.includes(a.execution_scope)&&'execution_scope (choose read-only or implementation explicitly)',
