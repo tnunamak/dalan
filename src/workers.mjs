@@ -227,7 +227,20 @@ export function destinationDisclosure(profile,worker,execution,assignment={},{re
   const identity={schema_version:1,worker,execution,connections_digest,declaration:parseDestinationDeclaration(declaration)};
   const revision='sha256:'+createHash('sha256').update(JSON.stringify(identity)).digest('hex');
   const repositories=(assignment.inputs??[]).filter(input=>input?.github_repo!==undefined).map(input=>input.github_repo);
-  return {...identity,revision,
+  // Advisory only, deliberately outside identity/revision: warn the owner when
+  // the declared data flow does not cover what this job sends, without
+  // invalidating existing approvals or blocking older workers.
+  const jobCategories=['assignment',...(repositories.length?['repository']:[])];
+  const declared=identity.declaration;
+  const data_flow_warnings=[
+    ...(declared.data_categories===null
+      ?['data_categories undeclared: cannot confirm this worker may receive '+jobCategories.join(', ')+' data']
+      :jobCategories.filter(c=>!declared.data_categories.includes(c))
+        .map(c=>'data category not declared for this worker: '+c)),
+    ...['provider','retention','training'].filter(f=>declared[f]==null)
+      .map(f=>f+' undeclared for this worker'),
+  ];
+  return {...identity,revision,data_flow_warnings,
     assurance:{worker:'checked',execution:'checked',...Object.fromEntries(destinationFields.map(field=>[field,identity.declaration[field]==null?'unknown':'declared']))},
     policy:{assurance:'checked',allowed:repositories.every(repo=>profile.allowsRepo(worker,repo)||repoConfirmed(repo)),repositories}};
 }
