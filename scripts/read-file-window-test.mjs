@@ -22,20 +22,33 @@ try {
  const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
  const dispatch=new AsyncFunction('name','a','principal','worker','store','workspace','sweepExpired','id','phaseTrace','workspaceEnabled','workerWorkspaceAllowed','catalogProfile','refusalText',
    source.slice(begin,end)+'\nswitch(name){'+cases+'}');
- for(const verb of ['list_files','read_file']) for(const scenario of ['denied','admitted','changed']) {
-   let held=scenario!=='denied',swept=0,room=0,reads=0;
+ const workspaceSource=fs.readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
+ const roomStart=workspaceSource.indexOf('  async makeRoom(');
+ const roomEnd=workspaceSource.indexOf('\n  // One terminal',roomStart);
+ assert(roomStart>=0 && roomEnd>roomStart,'maintenance admission present');
+ const makeRoom=Function('minFreeBytes', workspaceSource.slice(roomStart,roomEnd).replace('  async makeRoom(','async function makeRoom(')+'\nreturn makeRoom;')(()=>100);
+ for(const verb of ['list_files','read_file']) for(const scenario of ['denied','admitted','changed-before-cleanup','changed-after-cleanup','changed-without-pressure']) {
+   let held=scenario!=='denied',swept=0,room=0,cleanup=0,reads=0;
    const ensure=()=>{if(!held)throw new Error('fixture claim unavailable');};
    const store={isProtocolJob:()=>false,hasAssignment:()=>true,touchClaim:()=>false,
      assertClaim(_id,_claim,_subject,_worker,options){assert(options.revive===false,'read guard cannot revive');ensure();return {};},
      assertWorkerConnection:ensure,assertMutationConnection:ensure};
-   const workspace={async makeRoom(){room++;if(scenario==='changed')held=false;},
-     list(){reads++;},read(){reads++;}};
+   const workspace={store:{db:{prepare(){return {get(){return undefined;}};}}},
+     async freeBytes(){
+       room++;await Promise.resolve();
+       if(scenario==='changed-before-cleanup'||scenario==='changed-without-pressure')held=false;
+       return scenario==='changed-without-pressure'?150:10;
+     },
+     async cleanupExpired(){cleanup++;if(scenario==='changed-after-cleanup')held=false;},
+     makeRoom,list(){reads++;},read(){reads++;}};
    let refused=false;
    try{await dispatch(verb,{request_id:'fixture-job',claim_id:'fixture-claim'},{subject:'fixture-owner'},'fixture-worker',store,workspace,
      ()=>swept++,value=>value,{action(){}},true,()=>true,'fixture',(_code,message)=>message);}
    catch(error){assert(error.message==='fixture claim unavailable',error.stack);refused=true;}
-   const expected=scenario==='denied'?[true,0,0,0]:scenario==='changed'?[true,1,1,0]:[false,1,1,1];
-   assert(JSON.stringify([refused,swept,room,reads])===JSON.stringify(expected),verb+' '+scenario+' did not maintain authority and effect order');
+   const expected=scenario==='denied'?[true,0,0,0,0]
+     :scenario==='changed-after-cleanup'?[true,1,1,1,0]
+     :scenario.startsWith('changed')?[true,1,1,0,0]:[false,1,1,1,1];
+   assert(JSON.stringify([refused,swept,room,cleanup,reads])===JSON.stringify(expected),verb+' '+scenario+' did not maintain authority and effect order');
  }
 }
  const repo=path.join(home,'repo');fs.mkdirSync(repo);run('git',['init','-q'],repo);run('git',['config','user.email','test@example.com'],repo);run('git',['config','user.name','Test'],repo);

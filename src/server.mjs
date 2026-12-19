@@ -2902,8 +2902,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         return finishReply({...receipt,...repaired.marks,...(recorded?.state?{verification_state:recorded.state,
           ...(recorded.reason?{verification_reason:recorded.reason}:{})}:{})},{principal,requestId,claimId,outcome:a.outcome,signal});
       }
-    case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceReadFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
-    case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceReadFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
+    case 'list_files': await workspace.makeRoom(id(a.request_id),workspaceReadFence);workspaceReadFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
+    case 'read_file': await workspace.makeRoom(id(a.request_id),workspaceReadFence);workspaceReadFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
     case 'apply_patch': {
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
       await workspace.prepareMutation(requestId,claimId,subject,worker,connectionId,{patch:a.patch});

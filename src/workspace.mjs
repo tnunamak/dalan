@@ -1448,9 +1448,11 @@ export class Workspace {
     return removed;
   }
   // Called before a tool call that may create a workspace: if the disk is below the floor, free space first instead of waiting for the hourly sweep.
-  async makeRoom(requestId) {
+  async makeRoom(requestId,beforeCleanup) {
     if(this.store.db.prepare('SELECT 1 FROM workspaces WHERE request_id=?').get(requestId)) return;
     if(await this.freeBytes()>=minFreeBytes()) return;
+    // The authority that triggered maintenance may have ended while checking disk space.
+    beforeCleanup?.();
     await this.cleanupExpired();
   }
   // One terminal row's leftovers, removed the same way for the sweep and the finish path: the dependency cache,
