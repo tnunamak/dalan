@@ -533,7 +533,7 @@ export class AsStore {
     if(this.managedOwner===null)return null;
     const refused=()=>Object.assign(new Error('New managed pairing requires verified private invitation delivery to the exact worker operator.'),{code:'private_invitation_unverified'});
     const window=this.window(), now=this.now();
-    if(!window||window.worker!==row.worker||!window.generation||!(now>=window.opened_at&&now<row.expires_at)
+    if(!window||window.worker!==row.worker||!window.generation||!(now>=window.opened_at&&now<window.expires_at&&now<row.expires_at)
         ||typeof this.privateInviteRecipient!=='function'||typeof this.verifyPrivateDelivery!=='function')throw refused();
     const recipient=this.privateInviteRecipient(row.worker);
     if(typeof recipient!=='string'||!recipient)throw refused();
@@ -550,16 +550,24 @@ export class AsStore {
   releasePairing(code) { this.db.prepare("UPDATE pairings SET state='pending',private_invite_receipt=NULL WHERE code=? AND state='approving'").run(code); }
   // One transaction: the pairing becomes approved, the connection row appears, and (with replace) the old connection ends.
   commitApproval({ code, worker, grantId, snapshot, replace, plan }) {
-    return this.tx(() => {
+    const outcome=this.tx(() => {
       const now = this.now();
       const reserved = this.db.prepare("SELECT * FROM pairings WHERE code=? AND state='approving'").get(code);
       if (!reserved) throw new Error('pairing is no longer being approved');
       if (!Number.isFinite(reserved.expires_at) || reserved.expires_at <= now) throw new Error('pairing approval expired');
       this.#assertPlan(reserved, plan);
-      const privateUse=this.#privateInvite(reserved);
-      if(privateUse&&(privateUse.receipt!==reserved.private_invite_receipt||worker!==reserved.worker||snapshot.uid!==reserved.uid||snapshot.client_id!==reserved.client_id
-        ||snapshot.redirect_uri!==reserved.redirect_uri||snapshot.scopes!==reserved.scopes||snapshot.resource!==this.#resource(reserved).resource))
-        throw Object.assign(new Error('The private invitation pairing changed.'),{code:'private_invitation_unverified'});
+      let privateUse;
+      try {
+        privateUse=this.#privateInvite(reserved);
+        if(privateUse&&(privateUse.receipt!==reserved.private_invite_receipt||worker!==reserved.worker||snapshot.uid!==reserved.uid||snapshot.client_id!==reserved.client_id
+          ||snapshot.redirect_uri!==reserved.redirect_uri||snapshot.scopes!==reserved.scopes||snapshot.resource!==this.#resource(reserved).resource))
+          throw Object.assign(new Error('The private invitation pairing changed.'),{code:'private_invitation_unverified'});
+      } catch(error) {
+        if(error.code!=='private_invitation_unverified')throw error;
+        // Commit the terminal refusal together with clearing the reservation; no invite or connection is written.
+        this.db.prepare("UPDATE pairings SET state='failed',private_invite_receipt=NULL WHERE code=? AND state='approving'").run(code);
+        return {privateRefusal:error};
+      }
       // Removal and approval serialize here, so a delayed approval cannot recreate a connection after client removal.
       if (!this.db.prepare("SELECT 1 FROM oidc WHERE model='Client' AND id=?").get(snapshot.client_id)) throw new Error('client was removed');
       let replaced = null;
@@ -578,6 +586,8 @@ export class AsStore {
       if(privateUse)this.db.prepare('INSERT INTO w6_private_invite_uses VALUES(?,?,?)').run(privateUse.invite,privateUse.receipt,now);
       return { connection_id: connectionId, replaced };
     });
+    if(outcome.privateRefusal)throw outcome.privateRefusal;
+    return outcome;
   }
   // The browser completes an approved pairing exactly once.
   finishPairing(uid) {
