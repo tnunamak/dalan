@@ -194,6 +194,13 @@ export function createSettlement(store, options = {}) {
     // Only an admission seals the stored record: a backfilled or claim-time envelope never saw the original, and
     // sealing whatever is stored now could seal damage.
     payload_digest: dueSource === 'admission' && assignment.payload !== undefined ? digestOf(assignment.payload) : null }, dueSource);
+  // Use the same ceiling for ordinary and atomic batch admissions. A cap
+  // reduction limits new work only; existing obligations don't move.
+  function relationshipCapacity() {
+    if (cfg.relationshipCapacity !== undefined) return Math.min(cfg.relationshipCapacity, cfg.capacity);
+    const multi = db.prepare('SELECT 1 FROM relationships WHERE ended_at IS NULL LIMIT 1 OFFSET 1').get();
+    return multi ? Math.max(0, cfg.capacity - (1 + RESERVED_TRANSITIONS_PER_JOB)) : cfg.capacity;
+  }
   // Capacity is charged for every open or isolated envelope of any kind (v3 W4.1 occupancy).
   function charge(relationship, units = 1) {
     const own = occupancy();
@@ -202,7 +209,7 @@ export function createSettlement(store, options = {}) {
       throw typed('settlement_capacity_full', `This bridge already holds ${own.weighted} of ${cfg.capacity} open obligations (including reserved blocked-transition room)${held ? `, ${held} of them held for repair after a settlement fault` : ''}.`,
         { subreason: held ? 'repair_held_capacity' : null, data: { code: 'settlement_capacity_full', subreason: held ? 'repair_held_capacity' : null } });
     }
-    const capR = Math.min(cfg.relationshipCapacity ?? cfg.capacity, cfg.capacity);
+    const capR = relationshipCapacity();
     if (occupancy(relationship).weighted + units > capR) throw typed('settlement_capacity_full', `This worker relationship already holds ${capR} open obligations.`, { scope: 'relationship', data: { code: 'settlement_capacity_full', scope: 'relationship' } });
   }
 
@@ -691,6 +698,7 @@ export function createSettlement(store, options = {}) {
     },
     // Weighted occupancy (open envelopes plus unused reserved transition room) for callers that must pre-check a multi-slot reservation.
     weightedOccupancy: relationship => occupancy(relationship ?? null).weighted,
+    relationshipCapacity,
     status() {
       const own = occupancy();
       const m = meta();

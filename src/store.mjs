@@ -514,8 +514,11 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
     throw new Error(`invalid settlement_capacity: ${settlementCapacity} is below the minimum of ${minSettlementCapacity}. Each job holds 1 slot for itself and ${RESERVED_TRANSITIONS_PER_JOB} reserved for its blocked transitions, so a smaller capacity would refuse every submit as settlement_capacity_full.`);
   const settlementRelationshipCapacity=value.settlement_relationship_capacity;
   if(settlementRelationshipCapacity!==undefined&&(!Number.isSafeInteger(settlementRelationshipCapacity)||
-    settlementRelationshipCapacity<minSettlementCapacity||settlementRelationshipCapacity>=(settlementCapacity??SETTLEMENT_DEFAULTS.capacity)))
-    throw new Error('invalid settlement_relationship_capacity: must admit one job and reserve capacity below the tenant ceiling');
+    settlementRelationshipCapacity<minSettlementCapacity||
+    settlementRelationshipCapacity>(settlementCapacity??SETTLEMENT_DEFAULTS.capacity)-minSettlementCapacity)) {
+    const code='invalid_settlement_relationship_capacity';
+    throw Object.assign(new Error(`${code}: must admit one job and leave ${minSettlementCapacity} weighted units for another relationship`),{code});
+  }
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
   return {...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementRelationshipCapacity===undefined?{}:{settlementRelationshipCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};

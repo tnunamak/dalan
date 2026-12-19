@@ -33,7 +33,7 @@ export function reserveBatchSlotsInTransaction(store, digest, slots) {
   if (own + pending.length > cfg.capacity) {
     throw refuseFull(`This batch needs ${pending.length} settlement slots, and the bridge has ${Math.max(0, cfg.capacity - own)} of ${cfg.capacity} free. No slot was reserved.`, { scope: 'tenant' });
   }
-  const capR = Math.min(cfg.relationshipCapacity ?? cfg.capacity, cfg.capacity), wanted = new Map();
+  const capR = store.settlement.relationshipCapacity(), wanted = new Map();
   const relationships = new Map();
   for (const slot of pending) {
     const relationship = db.prepare("SELECT relationship FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(slot.request_id)?.relationship

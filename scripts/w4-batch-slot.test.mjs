@@ -8,7 +8,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { Store, loadRedeliveryLimits } from '../src/store.mjs';
 import { RESERVED_TRANSITIONS_PER_JOB } from '../src/w4-settlement.mjs';
-import { BATCH_SLOT_DECISION_MS, decideDueBatchSlot } from '../src/w4-batch-slot.mjs';
+import { BATCH_SLOT_DECISION_MS, decideDueBatchSlot, reserveBatchSlotsInTransaction } from '../src/w4-batch-slot.mjs';
 
 const subject = 'local-principal', worker = 'dot', claimant = 'batch-fixture';
 const start = Date.parse('2026-11-27T00:00:00Z');
@@ -21,7 +21,11 @@ function fixture(ids, settlement = {}) {
   const store = open();
   // v3 W1-03: an unqualified route starts one job per poll. These tests are about multi-job batches, so the owner records width 3.
   store.setRouteWidth(worker, 3, { evidence: 'fixture: the batch slot tests start up to 3 jobs from one poll', expectedGeneration: 0, actor: 'operator' });
-  for (const request_id of ids) store.submit({ schema_version: 1, request_id, brief: 'Batch slot fixture.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
+  for (const request_id of ids) {
+    const args = [{ schema_version: 1, request_id, brief: 'Batch slot fixture.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner'];
+    args[28] = 'owner-digest';
+    store.submit(...args);
+  }
   return { store, open, clock };
 }
 const batch = (acquisitionId, next = 3) => ({ next, available: next, worker, subject, claimant, connectionId: null, acquisitionId, leaseMs: 60_000 });
@@ -173,12 +177,7 @@ test('owner limits reserve room for a second relationship across ordinary and ba
     const relation=store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,'[]',?,'service_native','new_work','none',?)");
     relation.run('relation_a','dot',new Date(start).toISOString());
     relation.run('relation_b','bee',new Date(start).toISOString());
-    const admit=(id,relationship)=>{
-      const args=[{schema_version:1,request_id:id,brief:'Relationship capacity fixture.',inputs:[],expected_output:'Result',execution_scope:'read-only'},{mode:'none'},null,'owner'];
-      args[10]=relationship==='relation_a'?'dot':'bee';
-      args[20]=relationship;
-      return store.submit(...args);
-    };
+    const admit=(id,relationship)=>admitRelationship(store,id,relationship);
     for(const id of ['rela01','rela02','rela03']) admit(id,'relation_a');
     const refused=e=>e.code==='settlement_capacity_full'&&e.scope==='relationship';
     assert.throws(()=>admit('rela04','relation_a'),refused);
@@ -189,6 +188,62 @@ test('owner limits reserve room for a second relationship across ordinary and ba
     assert.deepEqual(claims(store),[]);
     admit('relb01','relation_b');
     assert.equal(store.hasAssignment('relb01'),true);
-    assert.throws(()=>load(20),/settlement_relationship_capacity/);
+    for (const cap of [18, 19, 20]) assert.throws(()=>load(cap),{code:'invalid_settlement_relationship_capacity'});
+    assert.equal(load(17).settlementRelationshipCapacity,17);
+    const boundary = new Store(path.join(root,'boundary.db'),{now:()=>start,limits:load(17)});
+    try {
+      for (const r of store.db.prepare('SELECT * FROM relationships').all()) {
+        boundary.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,'[]',?,'service_native','new_work','none',?)")
+          .run(r.relationship_id,r.counterpart_ref,r.created_at);
+      }
+      for (let i=0;i<5;i++) admitRelationship(boundary,'near'+i,'relation_a');
+      assert.throws(()=>admitRelationship(boundary,'excess','relation_a'),refused);
+      admitRelationship(boundary,'other','relation_b');
+    } finally {boundary.db.close();}
   } finally { store.db.close(); }
+});
+
+function admitRelationship(store,id,relationship) {
+  const args=[{schema_version:1,request_id:id,brief:'Relationship capacity fixture.',inputs:[],expected_output:'Result',execution_scope:'read-only'},{mode:'none'},null,'owner'];
+  args[10]=relationship==='relation_a'?'dot':'bee';
+  args[20]=relationship;
+  args[28]='owner-digest';
+  return store.submit(...args);
+}
+
+test('default leaves one weighted job for a second enrolled relationship without cutting existing work',()=>{
+  for(const multi of [false,true]){
+    const store=new Store(path.join(root,`default-${multi}.db`),{now:()=>start,settlement:{capacity:12}});
+    try {
+      const relation=store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,'[]',?,'service_native','new_work','none',?)");
+      relation.run('relation_a','dot',new Date(start).toISOString());
+      if(multi) relation.run('relation_b','bee',new Date(start).toISOString());
+      for(let i=0;i<3;i++) admitRelationship(store,'defaulta'+i,'relation_a');
+      if(multi){
+        assert.throws(()=>admitRelationship(store,'defaulta3','relation_a'),e=>e.code==='settlement_capacity_full'&&e.scope==='relationship');
+        assert.equal(store.hasAssignment('defaulta3'),false);
+        admitRelationship(store,'defaultb','relation_b');
+        assert.equal(store.settlement.weightedOccupancy('relation_b'),3);
+      } else {
+        admitRelationship(store,'defaulta3','relation_a');
+        relation.run('relation_b','bee',new Date(start).toISOString());
+        assert.equal(store.settlement.weightedOccupancy('relation_a'),12,'enrollment does not retire existing work');
+        assert.throws(()=>admitRelationship(store,'defaultb','relation_b'),{code:'settlement_capacity_full'});
+      }
+    } finally {store.db.close();}
+  }
+});
+
+test('a legacy batch slot without a job envelope is charged to the recorded relationship',()=>{
+  const store=new Store(path.join(root,'legacy-slot.db'),{now:()=>start});
+  try {
+    store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('relation_a','[]','dot','service_native','new_work','none',?)").run(new Date(start).toISOString());
+    admitRelationship(store,'legacy-a','relation_a');
+    store.db.prepare("DELETE FROM settlement_envelopes WHERE kind='job' AND request_id='legacy-a'").run();
+    const [row]=store.transaction(()=>reserveBatchSlotsInTransaction(store,'legacy-fixture',
+      [{slot:0,request_id:'legacy-a',status:'pending'}]));
+    assert.equal(row.relationship,'relation_a');
+    assert.equal(store.settlement.weightedOccupancy('relation_a'),1);
+    assert.equal(store.settlement.weightedOccupancy('direct'),0);
+  } finally {store.db.close();}
 });
