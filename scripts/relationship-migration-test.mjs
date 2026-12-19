@@ -24,6 +24,9 @@ try {
 
   // Schema 69 includes C3 grant scopes. C2 only adds this nullable assignment reference
   // and the relationships table, so removing those two additions reconstructs its predecessor.
+  // The bridge that wrote the predecessor kept its clock anchor; a reopened database with open work and no anchor is held, which
+  // would be a clock write by the open, not by the migration.
+  store.settlement.drain();
   store.db.exec('ALTER TABLE assignments DROP COLUMN relationship_id; DROP TABLE relationships; PRAGMA user_version=69;');
   const predecessor=snapshot(store.db);
   const assignmentColumns=store.db.prepare("PRAGMA table_info('assignments')").all();
