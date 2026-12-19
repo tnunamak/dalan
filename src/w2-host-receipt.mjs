@@ -273,17 +273,17 @@ export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',qu
 /** v3:358 "a pending reservation whose start never reached the host is released". Run at bridge start: no runner survives the
  *  bridge's stdio, so a `sending` row can no longer be accepted. Also return current host-accepted rows whose exact
  *  observer reply was lost, including an unexpired uncertain row with its acceptance still recorded. */
-export function reconcileAfterRestart(db,effects) { // no time parameter: the transitions stamp from the effects clock
+export function reconcileAfterRestart(db,effects,{skipT3=false}={}) { // no time parameter: the transitions stamp from the effects clock
   requireTransaction(db);
   // A T3 thread start (route t3:<thread>) never goes through the runner. Its `sending` call may have reached T3 before the
   // restart, so it is unknown, never a release; and no runner can read it back.
   const runnerRoute="binding_id NOT IN (SELECT binding_id FROM w2_bindings WHERE route GLOB 't3:*')";
-  for(const {effect_key:key} of db.prepare(`SELECT effect_key FROM w2_effects WHERE state='sending' AND action_kind='continue' AND NOT (${runnerRoute})`).all())
+  if(!skipT3) for(const {effect_key:key} of db.prepare(`SELECT effect_key FROM w2_effects WHERE state='sending' AND action_kind='continue' AND NOT (${runnerRoute})`).all())
     effects.transition(key,'sending','uncertain','uncertain:bridge_restarted');
   const sending=db.prepare(`SELECT effect_key FROM w2_effects WHERE state='sending' AND action_kind='continue' AND ${runnerRoute}`).all();
   for(const {effect_key:key} of sending) effects.transition(key,'sending','rejected_before_accept','rejected_before_accept:bridge_restarted');
   for(const {effect_key:key} of db.prepare(`SELECT effect_key FROM w2_effects WHERE action_kind='continue'
-    AND state='host_accepted' AND NOT EXISTS(SELECT 1 FROM w2_bindings b
+    AND state='host_accepted' ${skipT3?`AND ${runnerRoute}`:''} AND NOT EXISTS(SELECT 1 FROM w2_bindings b
       WHERE b.binding_id=w2_effects.binding_id AND b.enabled=1 AND b.generation=w2_effects.generation)`).all())
     holdReadback(effects,key,'receipt_binding_changed');
   return db.prepare(`SELECT effect_key FROM w2_effects WHERE action_kind='continue' AND ${runnerRoute}

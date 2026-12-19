@@ -2219,11 +2219,16 @@ async function submitPolicy(body,req,dryRun) {
   if(oldOptions&&Object.hasOwn(oldOptions,'relationships')) options.relationships=oldOptions.relationships;
   const policyReceipt=result=>{
     const preparation=checkPreparation({payload:identity,execution});
-    const qualification=dryRun&&!result.duplicate?{
+    const unchecked=['bridge_open','recovery_point_open','destination_approval','repository_readiness'];
+    const qualification=!dryRun?{}:result.duplicate?{
       verdict:'defer',
-      preview:{status:'conditional',unchecked:['bridge_open','recovery_point_open','destination_approval','repository_readiness']},
+      preview:{status:'prior_receipt',unchecked},
+      reasons:[{code:'prior_receipt_only',field:'routing',message:'This preview returned an earlier receipt, not a check of current admission.',fix:'Read the original request status; no new submission was attempted.'}],
+    }:{
+      verdict:'defer',
+      preview:{status:'conditional',unchecked},
       reasons:[{code:'admission_checks_deferred',field:'routing',message:'This preview did not verify the bridge or recovery gate, destination approval, or repository readiness.',fix:'Submit to check those gates before any work can be admitted.'}],
-    }:{};
+    };
     return {...result,...qualification,execution,...(preparation?{check_preparation:preparation}:{})};
   };
   if(old)return policyReceipt(store.pullQueue.submit(JSON.parse(old.payload),identity,options,routing,approvals,owner,{dryRun}));

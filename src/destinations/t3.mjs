@@ -101,13 +101,13 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
   };
   // A usage-break notice is moot once the break ended or none of its requests is still queued.
   const moot=item=>item.kind==='break'&&store.breakNoticeMoot(item);
-  function repairAcceptance(item,row,message,key) {
+  function repairAcceptance(item,row,message,key,{requireExact=false}={}) {
     const effectKey=ackLedger?.exactEffect?.(key);
     if(row.request_id!==item.request_id||!STARTS_TURN.includes(item.kind)||!w2Wake?.settleAcknowledgedThread) return {ok:true};
     const legacy=!effectKey&&ackLedger?.hasExactLegacyAck?.(key);
     if(!effectKey&&!legacy) return {ok:true};
     try { return w2Wake.settleAcknowledgedThread({effectKey,legacy,requestId:row.request_id,eventId:item.id,threadId:row.thread_id,
-      revision:Number.isSafeInteger(row.revision)&&row.revision>=0?row.revision:0,bodyDigest:createHash('sha256').update(message).digest('hex')}); }
+      revision:Number.isSafeInteger(row.revision)&&row.revision>=0?row.revision:0,bodyDigest:createHash('sha256').update(message).digest('hex'),...(requireExact?{requireExact:true}:{})}); }
     catch { return {ok:false}; }
   }
   return {
@@ -317,8 +317,11 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
       }
       const key=ackLedger.key(item.id,message,`t3\0${row.target_worker}\0${row.thread_id}\0${row.environment_id}`);
       if(!ackLedger.has(key)) return {state:'ambiguous',reason:'no durable acceptance acknowledgment; bounded transcript lookup unsupported'};
-      return repairAcceptance(item,current,message,key).ok?{state:'confirmed'}:
-        {state:'ambiguous',reason:'T3 accepted; W2 receipt repair pending'};
+      const fixture=t3DeliveryDryRun(env);
+      const receipt=repairAcceptance(item,current,message,key,{requireExact:fixture});
+      if(fixture) return receipt.confirmed===true?{state:'confirmed'}:
+        {state:'ambiguous',reason:'no exact local T3 acknowledgment with matching W2 receipt'};
+      return receipt.ok?{state:'confirmed'}:{state:'ambiguous',reason:'T3 accepted; W2 receipt repair pending'};
     },
   };
 }

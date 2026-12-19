@@ -19,6 +19,7 @@ import {W24_PARTS} from '../src/w2-route-qualification.mjs';
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {CLARIFY_ROUTE,MASTER_ROUTE,createW2Wake,sessionFingerprint} from '../src/w2-wake-service.mjs';
 import {wakeCommand,wakeStatus} from '../src/wake-cli.mjs';
+import '../src/dry-run-truth.test.mjs';
 
 const T0=Date.UTC(2026,11,15,3,0,0); // 21:00 in Chicago
 const THREAD='thread-0001', ENV='env-1';
@@ -82,7 +83,7 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   };
   const send=(item,attempts=0)=>destination.send(item,{started:{attempt_id:'a1',attempts}});
   const effect=item=>db.prepare('SELECT * FROM w2_effects WHERE event_id=?').get(item.id);
-  return {db,w,wake,effects,destination,sends,quieted,t3,job,send,effect,tx,rows,reopenAck};
+  return {db,w,wake,effects,destination,sends,quieted,t3,job,send,effect,tx,rows,reopenAck,ackLedger};
 }
 
 test('an allowed T3 result proceeds once, under one charged effect on the thread binding', async t => {
@@ -373,4 +374,34 @@ test('R-156 a T3 start with no paired installation is refused with installation_
   const out=await f.send(f.job());
   assert.deepEqual([out.state,out.reason,out.sendStarted],['suppressed','inbox_only:installation_missing',false],JSON.stringify(out));
   assert.equal(f.sends.length,0); assert.equal(f.db.prepare('SELECT count(*) n FROM w2_effects').get().n,0);
+});
+
+test('fixture readback requires exact local ACK and current W2 evidence without sending',async t=>{
+  for(const legacyAck of [false,true]) {
+    const f=fixture(t,{realAck:true,legacyAck}), item=f.job(), row=f.rows.get(item.request_id);
+    f.t3.failSettle=1;
+    assert.equal((await f.send(item)).state,'pending'); // fake acceptance before a fixture restart
+    const effect=f.effect(item);
+    f.tx(()=>reconcileAfterRestart(f.db,f.effects,{skipT3:true}));
+    assert.equal(f.effect(item).state,'sending');
+    const noTransport=()=>assert.fail('fixture readback must be local only');
+    const local=createT3Destination({env:{DALAN_T3_DRY_RUN:'1'},store:{get:()=>row},
+      ackLedger:f.ackLedger,w2Wake:f.wake,callT3:noTransport,reconcileMarker:noTransport});
+    const probe=()=>local.reconcilePositiveAck(item,row);
+    row.revision++;
+    assert.notEqual((await probe()).state,'confirmed');
+    row.revision--;
+    row.report.summary='Changed fixture body';
+    assert.notEqual((await probe()).state,'confirmed');
+    row.report.summary='done';
+    assert.equal(f.effect(item).state,'sending');
+    assert.equal((await probe()).state,'confirmed');
+    assert.equal(f.effect(item).state,'host_accepted');
+    assert.equal((await probe()).state,'confirmed');
+    f.db.prepare('UPDATE w2_bindings SET generation=generation+1 WHERE binding_id=?').run(effect.binding_id);
+    f.tx(()=>reconcileAfterRestart(f.db,f.effects,{skipT3:true}));
+    assert.equal(f.effect(item).state,'host_accepted','no stale-binding write during fixture startup');
+    assert.notEqual((await probe()).state,'confirmed');
+    assert.equal(f.sends.length,1,'only the original fake acceptance called the sink');
+  }
 });

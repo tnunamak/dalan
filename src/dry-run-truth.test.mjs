@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import vm from 'node:vm';
+import {reconcileAfterRestart} from './w2-host-receipt.mjs';
+import {formatVerdict} from './work-order.mjs';
 import {Store} from './store.mjs';
 import {createT3Destination} from './destinations/t3.mjs';
 
@@ -22,7 +24,7 @@ test('an exact locally kept W2 ACK can still reconcile, with no remote observati
   let repaired=0;
   const destination=createT3Destination({env:fixtureEnv,store:{get:()=>row},reconcileMarker:noProbe,
     ackLedger:{key:()=> 'exact',has:key=>key==='exact',exactEffect:()=> 'same-effect'},
-    w2Wake:{settleAcknowledgedThread: details=>{assert.equal(details.eventId,item.id);repaired++;return {ok:true};}}});
+    w2Wake:{settleAcknowledgedThread: details=>{assert.equal(details.eventId,item.id);repaired++;return {ok:true,confirmed:true};}}});
   assert.equal((await destination.reconcile(item,row)).state,'confirmed');
   assert.equal(repaired,1);
 });
@@ -80,4 +82,44 @@ test('materialize CLI JSON keeps plan-only flags and strips result branch for un
   };
   assert.deepEqual(run(true),{published:false,dry_run:true,decision:{reason:'inert'}});
   assert.deepEqual(run(false),{decision:{reason:'inert'}});
+});
+
+test('fixture ACK needs exact local proof and a matching eligible W2 row; live coarse readback is unchanged',async()=>{
+  const run=(env,exactEffect,settled)=>createT3Destination({env,store:{get:()=>row},callT3:noProbe,reconcileMarker:noProbe,
+    ackLedger:{key:()=> 'lookup',has:()=>true,exactEffect:()=>exactEffect,hasExactLegacyAck:()=>false},
+    w2Wake:{settleAcknowledgedThread:()=>settled}}).reconcile(item,row);
+  assert.notEqual((await run(fixtureEnv,null,{ok:true})).state,'confirmed');
+  assert.notEqual((await run(fixtureEnv,'effect',{ok:true,repaired:false})).state,'confirmed');
+  assert.equal((await run(fixtureEnv,'effect',{ok:true,confirmed:true})).state,'confirmed');
+  assert.equal((await run({},null,{ok:true})).state,'confirmed');
+});
+
+test('restart leaves fixture T3 sending and stale acceptance untouched, but handles runner evidence',()=>{
+  const run=skipT3=>{
+    const transitions=[];
+    const db={isTransaction:true,prepare:sql=>({all:()=>{
+      if(sql.includes("state='sending'")) return [{effect_key:sql.includes('AND NOT (')?'t3-sending':'runner-sending'}];
+      if(sql.includes('AND NOT EXISTS')) return sql.includes("route GLOB 't3:*'")?[{effect_key:'runner-stale'}]:[{effect_key:'runner-stale'},{effect_key:'t3-stale'}];
+      return [{effect_key:'runner-readback'}];
+    }})};
+    const pending=reconcileAfterRestart(db,{transition:(...args)=>transitions.push(args)},{skipT3});
+    assert.deepEqual(pending,['runner-readback']);
+    return transitions.map(t=>t[0]);
+  };
+  assert.deepEqual(run(true),['runner-sending','runner-stale']);
+  assert.deepEqual(run(false),['t3-sending','runner-sending','runner-stale','t3-stale']);
+});
+
+test('duplicate routed preview reports prior receipt with plain and JSON reasons',()=>{
+  const projection=fragment('./server.mjs','const policyReceipt=result=>{','  if(old)return policyReceipt');
+  const input={duplicate:true,dry_run:true,stored:false,verdict:'admissible'};
+  const run=dryRun=>JSON.parse(vm.runInNewContext(projection+'\nJSON.stringify(policyReceipt(result))',
+    {dryRun,result:input,identity:{},execution:'worker',checkPreparation:()=>null}));
+  const receipt=run(true);
+  assert.equal(receipt.verdict,'defer');
+  assert.equal(receipt.preview.status,'prior_receipt');
+  assert.equal(receipt.stored,false);
+  assert.match(formatVerdict(receipt),/earlier receipt/);
+  assert.equal(receipt.reasons[0].code,'prior_receipt_only');
+  assert.deepEqual(run(false),{...input,execution:'worker'});
 });
