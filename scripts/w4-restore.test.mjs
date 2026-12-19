@@ -5,6 +5,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -19,9 +21,21 @@ const MIN = 60_000;
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
 const root = fs.mkdtempSync(path.join(scratch, 'w4-restore-'));
-// Keep the CLI fixture's Unix socket path short even when CI gives a long TMPDIR.
-const cliRoot = fs.mkdtempSync('/tmp/w4-cli-');
-test.after(() => { for (const dir of [root, cliRoot]) fs.rmSync(dir, { recursive: true, force: true }); });
+// Keep the CLI fixture's Unix socket path short even when CI gives a long TMPDIR, but only
+// create that directory when a CLI fixture actually runs: importing this file must not fail
+// (or leave a directory) on a host without a usable POSIX temp directory. Prefer the short
+// POSIX path, then the platform temp directory, then the scratch root above.
+let cliRoot = null;
+function cliFixtureRoot() {
+  if (cliRoot) return cliRoot;
+  const candidates = [...new Set([...(process.platform === 'win32' ? [] : ['/tmp']), os.tmpdir(), scratch])];
+  let lastError;
+  for (const candidate of candidates) {
+    try { return cliRoot = fs.mkdtempSync(path.join(candidate, 'w4-cli-')); } catch (error) { lastError = error; }
+  }
+  throw lastError;
+}
+test.after(() => { for (const dir of [root, cliRoot]) if (dir) fs.rmSync(dir, { recursive: true, force: true }); });
 let n = 0;
 function home() {
   const dir = path.join(root, `h${++n}`), data = path.join(dir, 'data');
@@ -30,7 +44,11 @@ function home() {
 }
 const payload = id => ({ schema_version: 1, request_id: id, brief: `restore test ${id}`, inputs: [], expected_output: 'findings', execution_scope: 'read-only' });
 const submit = (s, id) => s.submit(payload(id), { mode: 'none' }, '', 'owner');
-const open = (file, options = {}) => new Store(file, { elapsedNow: () => 0, bootId: 'restore-fixture', capacity: 6, ...options, settlement: { intervalMs: 0, ...options.settlement } });
+// Pin one boot and a monotonic source that moves with the fixture wall clock, so a reopen
+// (including after a restore) is the same boot the clock anchor was written under, never a
+// boot_changed freeze the drain would have to requalify or attest its way out of.
+const FIXTURE_BOOT = 'w4-restore-fixture-boot';
+const open = (file, options = {}) => new Store(file, { bootId: FIXTURE_BOOT, elapsedNow: () => (options.now ? options.now() : Date.now()), capacity: 6, ...options, settlement: { intervalMs: 0, maxOldestDueAgeMs: 1_000_000, ...options.settlement } });
 const backup = (h, name) => backupDatabase(h.file, { out: path.join(h.backups, name), witnessRoot: h.witnessRoot }).path;
 const restore = (h, copy) => restoreDatabase(h.file, copy, { supported: SUPPORTED_SCHEMA_VERSION, apply: true, witnessRoot: h.witnessRoot });
 const sha = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -206,7 +224,7 @@ test('M-465: bound includes clock uncertainty S and requalify time; no missed_by
 // Run the distributed entrypoint with only synthetic data/config/witness paths;
 // no server listens on this home's private administrative socket.
 function scheduledHome() {
-  const outer = path.join(cliRoot, `scheduled-${++n}`), bridge = path.join(outer, 'bridge');
+  const outer = path.join(cliFixtureRoot(), `scheduled-${++n}`), bridge = path.join(outer, 'bridge');
   const data = path.join(bridge, '.local/share/dalan'), configRoot = path.join(bridge, '.config/dalan');
   const witnessRoot = path.join(outer, 'witness'), file = path.join(data, 'bridge.db');
   for (const dir of [data, configRoot]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -243,7 +261,7 @@ syncBuiltinESMExports();\n`, { mode: 0o600 });
     assert.equal(r.status, 0, r.stderr || r.stdout);
     return JSON.parse(r.stdout);
   };
-  return { outer, data, file, cli, json, witnessRoot,
+  return { outer, data, file, socket, cli, json, witnessRoot,
     checkpoint: now => backupDatabase(file, { now, witnessRoot, configRoot }),
     latest: () => latestWitness(witnessRoot, homeIdOf(file)),
   };
@@ -253,11 +271,21 @@ test('the installed restore verifies the oldest matching scheduled copy before d
   const h = scheduledHome(), t = Date.UTC(2026, 0, 15, 12);
   const ids = Object.fromEntries(['next', 'middle', 'old-a', 'old-b', 'future'].map(key => [key, `scheduled-${n}-${key}`]));
   // Deadline order intentionally differs from sequence order; two deadlines tie.
-  const first = open(h.file, { now: () => t, elapsedNow: () => t, settlement: { horizonMs: 20 * MIN } });
-  try { submit(first, ids.middle); first.settlement.drain(); } finally { first.db.close(); }
-  const earlier = open(h.file, { now: () => t + MIN, elapsedNow: () => t + MIN, settlement: { horizonMs: 10 * MIN } });
+  const first = open(h.file, { now: () => t, settlement: { horizonMs: 20 * MIN } });
+  try {
+    submit(first, ids.middle);
+    // A row already settled before either copy: the restore and the drain after it must
+    // neither resurrect it to open nor replay its settlement.
+    first.transaction(() => first.settlement.reserveObligationInTransaction({ kind: 'proposal', obligationId: 'settled-before-copy', dueMs: t + 5 * MIN }));
+    assert.equal(first.transaction(() => first.settlement.settleObligationInTransaction('proposal', 'settled-before-copy', 'completed')), true);
+    first.settlement.drain(); // anchor the clock so a reopen is the same boot and relation, not a missing anchor
+  } finally { first.db.close(); }
+  const settledRow = () => read(h.file, "SELECT seq, state, outcome FROM settlement_envelopes WHERE kind='proposal' AND obligation_id='settled-before-copy'");
+  const settledBefore = settledRow();
+  assert.deepEqual([settledBefore.state, settledBefore.outcome], ['settled', 'completed']);
+  const earlier = open(h.file, { now: () => t + MIN, settlement: { horizonMs: 10 * MIN } });
   try { submit(earlier, ids['old-a']); submit(earlier, ids['old-b']); earlier.settlement.drain(); } finally { earlier.db.close(); }
-  const future = open(h.file, { now: () => t + 2 * MIN, elapsedNow: () => t + 2 * MIN, settlement: { horizonMs: 90 * MIN } });
+  const future = open(h.file, { now: () => t + 2 * MIN, settlement: { horizonMs: 90 * MIN } });
   try { submit(future, ids.future); future.settlement.drain(); } finally { future.db.close(); }
 
   // Neither scheduled snapshot creates accepted work. The newer signature
@@ -267,6 +295,8 @@ test('the installed restore verifies the oldest matching scheduled copy before d
   assert.deepEqual(h.json('restore', '--list').copies.map(c => c.path), [newest.path, oldest.path]);
   const prior = sha(h.file), oldIncarnation = read(h.file, 'SELECT incarnation FROM settlement_service WHERE id=1').incarnation;
   const lastSeq = read(h.file, 'SELECT max(seq) AS n FROM settlement_envelopes').n;
+  const witnessed = h.latest();
+  assert.equal(witnessed.witness_generation, newest.witness_generation);
   const plan = h.json('restore', oldest.path);
   assert.equal(plan.applied, false);
   assert.equal(plan.witness.ok, true);
@@ -284,6 +314,10 @@ test('the installed restore verifies the oldest matching scheduled copy before d
   const incarnation = read(h.file, 'SELECT incarnation FROM settlement_service WHERE id=1').incarnation;
   assert.equal(incarnation, restored.carried.incarnation);
   assert.notEqual(incarnation, oldIncarnation);
+  // The restore must not rewrite or regress the witness it was qualified against, and the
+  // row settled before the copy stays settled with its original outcome and sequence.
+  assert.deepEqual(h.latest(), witnessed, 'latest witness generation and content unchanged by the restore');
+  assert.deepEqual(settledRow(), settledBefore, 'settled row not resurrected by the restore');
 
   const store = open(h.file, { now: () => t + 25 * MIN, elapsedNow: () => t + 25 * MIN, settlement: { budget: 1, horizonMs: 90 * MIN } });
   try {
@@ -298,6 +332,13 @@ test('the installed restore verifies the oldest matching scheduled copy before d
       assert.equal(state(ordered[i]).outcome, 'capacity_timeout');
       assert.equal(state(ids.future).state, 'open');
     }
+    assert.deepEqual(settledRow(), settledBefore, 'settled row not replayed by the post-restore drain');
+    // The drain ran under the pinned boot/monotonic source, with no boot_changed freeze:
+    // the persisted anchor names that boot and its monotonic reading tracks the wall clock.
+    const anchor = store.db.prepare('SELECT anchor_boot, anchor_wall_ms, anchor_mono_ms FROM settlement_clock WHERE id=1').get();
+    assert.equal(anchor.anchor_boot, FIXTURE_BOOT);
+    assert.equal(anchor.anchor_wall_ms - anchor.anchor_mono_ms, 0, 'monotonic source tracks the fixture wall clock');
+    assert.equal(store.settlement.status().clock.state, 'verified');
     submit(store, ids.next);
     const after = store.db.prepare('SELECT seq, incarnation FROM settlement_envelopes WHERE request_id=?').get(ids.next);
     assert.ok(after.seq > lastSeq);
@@ -412,4 +453,27 @@ test('F32/R30: comparable retained evidence observes an effect without convertin
   assert.deepEqual(compareRetainedEffects(candidate,current),{code:'rollback_past_new_commit',tables:['outbound_a2a_operations']});
   assert.equal(read(old,'SELECT status FROM outbound_a2a_operations').status,'uncertain');
   assert.equal(read(h.file,'SELECT status FROM outbound_a2a_operations').status,'bound');
+});
+
+test('the installed restore refuses while a bridge is listening on the admin socket, leaving the live database and witness unchanged', async () => {
+  const h = scheduledHome(), t = Date.UTC(2026, 0, 17, 12), id = `live-writer-${n}`;
+  const store = open(h.file, { now: () => t, settlement: { horizonMs: 10 * MIN } });
+  try { submit(store, id); } finally { store.db.close(); }
+  const copy = h.checkpoint(t + MIN), witnessed = h.latest(), prior = sha(h.file);
+  // An old writer / live bridge still holding this home: something listens on its admin
+  // socket. The proof above is stopped-service only unless this fence refuses the swap.
+  const server = net.createServer(socket => socket.destroy());
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(h.socket, resolve); });
+  try {
+    const rejected = h.cli('restore', copy.path, '--yes');
+    assert.notEqual(rejected.status, 0, rejected.stdout);
+    assert.match(rejected.stderr || rejected.stdout, /the Dalan service for this home is running, and it must be stopped before its database is replaced/);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(h.socket, { force: true });
+  }
+  assert.equal(sha(h.file), prior, 'the live database is untouched');
+  assert.deepEqual(h.latest(), witnessed, 'the witness is unchanged');
+  assert.ok(read(h.file, 'SELECT 1 AS kept FROM assignments WHERE request_id=?', id));
+  assert.ok(!fs.readdirSync(h.data).some(entry => entry.startsWith('bridge.db.replaced-')), 'nothing was moved aside');
 });
