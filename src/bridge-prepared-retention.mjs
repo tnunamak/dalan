@@ -72,6 +72,7 @@ export function rememberBridgePreparation(treePath, repo, {allowInitialize=true}
   if(typeof repo!=='string'||!REPO.test(repo)) return null;
   const item=entryParts(treePath);
   if(!item) return null;
+  writeAttributionOnce(item.base,'.bridge-prepared-store',{version:1});
   let known=attribution(item.entry);
   const sidecarPath=path.join(item.entry,sidecar);
   if(!known) {

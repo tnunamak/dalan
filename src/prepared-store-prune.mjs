@@ -48,6 +48,27 @@ export function sweepStoreTombstones(base, { now = Date.now(), mayDelete = () =>
   return result;
 }
 
+const bridgeMarker='.bridge-prepared-store';
+const bridgeReceipt='.bridge-repositories.json';
+const cacheKey=/^[a-f0-9]{64}$/;
+function bridgeRootMarked(base) {return !!optionalStat(path.join(base,bridgeMarker));}
+function bridgeOwnsPreparedRoot(base) {
+  if(bridgeRootMarked(base))return true;
+  // Preserve pre-marker installations as well. Attribution can be incomplete;
+  // its mere presence is enough to defer to the bridge's pin-aware cleanup.
+  for(const lock of list(base)) {
+    const dir=path.join(base,lock);
+    if(!optionalStat(dir)?.isDirectory())continue;
+    if(/^\.(?:pruned|bridge-pruned|replaced)-/.test(lock)&&optionalStat(path.join(dir,bridgeReceipt)))return true;
+    if(!cacheKey.test(lock))continue;
+    for(const name of list(dir)) {
+      const entry=path.join(dir,name);
+      if(cacheKey.test(name)&&optionalStat(entry)?.isDirectory()&&optionalStat(path.join(entry,bridgeReceipt)))return true;
+    }
+  }
+  return false;
+}
+
 export function pruneNodeStore(options = {}) {
   const keep = options.keep ?? 4, now = options.now ?? Date.now();
   if (!Number.isInteger(keep) || keep < 1) throw failure('dependencies_invalid', 'keep must be a positive integer');
@@ -55,6 +76,7 @@ export function pruneNodeStore(options = {}) {
   const result = { kept: [], renamed: [], deleted: [], skipped_young: [], failed: [] };
   if (!optionalStat(base)) return result;
   checkParents(base); checkDirectory(base, true);
+  if(bridgeOwnsPreparedRoot(base))return {...result,held_managed:true,reason:'bridge_prepared_store_requires_managed_prune'};
   // Published entries: <lock hash>/<key>/metadata.json; its mtime is the last use (publication time until a check resolves the entry).
   const entries = [];
   for (const lockName of list(base).filter(name => !name.startsWith('.'))) {
@@ -68,6 +90,7 @@ export function pruneNodeStore(options = {}) {
   entries.forEach((item, index) => {
     if (index < keep) return result.kept.push(item.entry);
     if (now - item.published < DAY) return result.skipped_young.push(item.entry);
+    if(bridgeRootMarked(base))return result.kept.push(item.entry);
     try { fs.renameSync(item.entry, path.join(base, `.pruned-${randomUUID()}`)); result.renamed.push(item.entry); } catch { result.kept.push(item.entry); }
   });
   // An empty lock directory may belong to a preparation that is still fetching (it creates the directory first and publishes last), so
@@ -97,7 +120,7 @@ export function pruneNodeStore(options = {}) {
     catch (error) { restore(); throw error; }
     if (stageAfterRemoval) restore();
   }
-  const swept = sweepStoreTombstones(base, { now });
+  const swept = sweepStoreTombstones(base, { now, mayDelete:()=>!bridgeRootMarked(base) });
   result.deleted.push(...swept.deleted);
   result.failed = swept.failed;
   return result;

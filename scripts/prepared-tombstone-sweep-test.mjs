@@ -25,6 +25,26 @@ const { preparedGoStore } = await import('../src/prepared-go-modules.mjs');
 const { bridgePreparedRetentionOptions, pruneBridgePreparedStore, rememberBridgePreparation } = await import('../src/bridge-prepared-retention.mjs');
 
 const H = 3600e3;
+
+test('standalone prune does not rename entries from an attributed bridge store',async()=>{
+  const {pruneNodeStore}=await import('../src/prepared-store-prune.mjs');
+  const base=fs.mkdtempSync(path.join(root,'standalone-must-hold-'));
+  const seed=(char,age)=>{
+    const tree=path.join(base,char.repeat(64),'c'.repeat(64),'node_modules');
+    fs.mkdirSync(tree,{recursive:true,mode:0o700});
+    const meta=path.join(path.dirname(tree),'metadata.json');
+    fs.writeFileSync(meta,'{}\n',{mode:0o400});
+    const time=(Date.now()-age*H)/1000;fs.utimesSync(meta,time,time);
+    return tree;
+  };
+  const pinned=seed('a',48);
+  seed('b',2);
+  assert.ok(rememberBridgePreparation(pinned,'local/fixture'));
+  const result=pruneNodeStore({base,keep:1});
+  assert.equal(result.held_managed,true);
+  assert.equal(fs.existsSync(pinned),true);
+  assert.deepEqual(result.renamed,[]);
+});
 const dalan = path.join(home, '.dalan');
 fs.mkdirSync(dalan, { mode: 0o700 });
 for (const base of [preparedNodeStore({}), preparedGoStore({})]) {
