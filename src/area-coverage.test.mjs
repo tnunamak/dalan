@@ -76,7 +76,7 @@ for(const [label,caseKind,expected] of [
     const candidate={request_id:'fixture-job',report_id:'fixture-report',base_sha:sealedBase,git_tree:sealedTree,
       execution_input_sha256:'8'.repeat(64),patch_sha256:'9'.repeat(64),tree_digest:'7'.repeat(64),materialized_path:'/fixture/never-accessed'};
     if(caseKind)candidate.changed_path_receipt={request_id:candidate.request_id,report_id:label==='wrong report'?'not-this-report':candidate.report_id,
-      base:sealedBase,tree:sealedTree,patch_sha256:candidate.patch_sha256,tree_digest:candidate.tree_digest,complete:true,changes:[regular(...caseKind)]};
+      base:sealedBase,tree:sealedTree,patch_sha256:candidate.patch_sha256,tree_digest:candidate.tree_digest,complete:true,planRevision:plan.revision,changes:[regular(...caseKind)]};
     const calls=[];
     const run=async({check_id})=>{
       calls.push(check_id);
@@ -104,4 +104,43 @@ test('raw candidate list recognizes only exact regular-file changes; no path-pre
   assert.equal(parseMaterializedChangeList(raw.subarray(0,-1)),null);
   assert.equal(parseMaterializedChangeList(Buffer.from(rec(':100644 100644 '+old+' '+next+' R100','rename'))),null);
   assert.equal(parseMaterializedChangeList(Buffer.concat([raw,raw])),null);
+});
+
+test('coverage refuses stale plan receipts and unknown binary evidence at the composed selector',async()=>{
+  const {prioritizeMaterializedAreas}=await import('./area-coverage.mjs');
+  const frozen={areaCoverage:plan,plan:{checks:plan.fullChecks},acceptance:['acceptance']};
+  const required=[...plan.fullChecks,'acceptance'];
+  const candidate={request_id:'job',report_id:'report',base_sha:sealedBase,git_tree:sealedTree,tree_digest:'7'.repeat(64),patch_sha256:'9'.repeat(64)};
+  const change={...receipt(regular('src/core/file')),request_id:candidate.request_id,report_id:candidate.report_id,tree_digest:candidate.tree_digest,patch_sha256:candidate.patch_sha256};
+  assert.equal(prioritizeMaterializedAreas(frozen,{...candidate,changed_path_receipt:change},required).mode,'areas');
+  for(const changed_path_receipt of [{...change,planRevision:'stale'},{...change,planRevision:undefined},
+      {...change,changes:[regular('src/core/file','binary_or_unknown')]}]){
+    const result=prioritizeMaterializedAreas(frozen,{...candidate,changed_path_receipt},required);
+    assert.equal(result.mode,'full');
+    assert.deepEqual(result.order,required);
+  }
+});
+
+test('coverage Git is opt-in and exact old/new binary or unknown bytes fail closed',async()=>{
+  const {captureMaterializedChanges}=await import('./delegated-materialized-candidate.mjs');
+  const old='1'.repeat(40), next='2'.repeat(40), seen=[];
+  const list=Buffer.from(':100644 100644 '+old+' '+next+' M\0src/file\0');
+  const record=(sha,bytes)=>Buffer.concat([Buffer.from(sha+' blob '+bytes.length+'\n'),bytes,Buffer.from('\n')]);
+  let previous=Buffer.from('before\n'), current=Buffer.from('after\n'), truncate=false;
+  const run=(bin,args,options)=>{
+    assert.equal(bin,'git');
+    assert.ok(args.includes('protocol.allow=never'));
+    assert.ok(options.timeout<=1500);
+    if(args.includes('diff-tree')){seen.push('raw');return {status:0,stdout:list};}
+    assert.ok(args.includes('cat-file'));seen.push('blobs');
+    assert.equal(options.input,old+'\n'+next+'\n');
+    const all=Buffer.concat([record(old,previous),record(next,current)]);
+    return {status:0,stdout:truncate?all.subarray(0,all.length-1):all};
+  };
+  const route=revision=>captureMaterializedChanges('/not-used',sealedBase,sealedTree,revision,run);
+  assert.equal(route(undefined),null);assert.equal(route('invalid/revision'),null);assert.deepEqual(seen,[]);
+  assert.deepEqual(route('revision1'),[regular('src/file')]);assert.deepEqual(seen,['raw','blobs']);
+  current=Buffer.from([0x61,0x00]);assert.equal(route('revision1'),null);
+  current=Buffer.from('after');previous=Buffer.from([0xff]);assert.equal(route('revision1'),null);
+  previous=Buffer.from('before');truncate=true;assert.equal(route('revision1'),null);
 });

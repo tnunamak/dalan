@@ -277,7 +277,7 @@ function materializationFixture(t,{links=false}={}) {
 
 test('the sealed patch materializes on its pinned base independently of subsequent worker edits',t=>{
   const {root,workerWorkspace,request,expectedTree}=materializationFixture(t);
-  const {candidate,reason}=materializeDelegatedCandidate(request);
+  const {candidate,reason}=materializeDelegatedCandidate({...request,areaCoverageRevision:'fixture-revision'});
   assert.equal(reason,null);
   assert.equal(candidate.git_tree,expectedTree);
   assert.equal(readFileSync(join(candidate.materialized_path,'example.txt'),'utf8'),'after\n');
@@ -285,7 +285,7 @@ test('the sealed patch materializes on its pinned base independently of subseque
   assert.equal(candidate.patch_sha256,request.patch_sha256);
   assert.deepEqual(candidate.changed_path_receipt,{request_id:request.request_id,report_id:request.report_id,
     base:request.base_sha,tree:expectedTree,tree_digest:candidate.tree_digest,patch_sha256:request.patch_sha256,
-    complete:true,changes:[{path:'example.txt',kind:'modified_regular'}]});
+    complete:true,planRevision:'fixture-revision',changes:[{path:'example.txt',kind:'modified_regular'}]});
   assert.ok(candidate.materialized_path.startsWith(root+'/candidate-'));
   writeFileSync(join(workerWorkspace,'example.txt'),'worker finished earlier\n');
   assert.deepEqual(recheckDelegatedCandidate(root,candidate),{ok:true,tree_digest:candidate.tree_digest});

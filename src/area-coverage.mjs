@@ -92,7 +92,7 @@ export function prioritizeMaterializedAreas(frozen,candidate,required) {
   if(!Array.isArray(frozen?.plan?.checks)||!Array.isArray(map.fullChecks)||
     JSON.stringify(map.fullChecks)!==JSON.stringify(frozen.plan.checks))return full('invalid_plan');
   const chosen=selectAreaCoverage({plan:map,sealedBase:candidate.base_sha,sealedTree:candidate.git_tree,
-    receipt:{...receipt,planRevision:map.revision},acceptance:frozen.acceptance});
+    receipt,acceptance:frozen.acceptance});
   if(chosen.mode!=='areas')return full(chosen.reason);
   if(chosen.checks.some(id=>!required.includes(id)))return full('invalid_plan');
   return {mode:'areas',reason:null,prioritized_checks:chosen.checks,

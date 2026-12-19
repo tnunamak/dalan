@@ -148,7 +148,7 @@ function remove(root,dir) {
  */
 // The raw NUL form cannot confuse a newline, quote or path delimiter for a
 // second record. No rename inference: the deletion side forces full fallback.
-export function parseMaterializedChangeList(raw) {
+export function parseMaterializedChangeList(raw,regularOids) {
   if(!Buffer.isBuffer(raw)||raw.length===0||raw.length>1024*1024||raw.at(-1)!==0)return null;
   const text=raw.toString('utf8');
   if(!Buffer.from(text).equals(raw))return null;
@@ -164,23 +164,52 @@ export function parseMaterializedChangeList(raw) {
     const kind=status==='A'&&oldMode==='000000'&&oldOid===zero&&regular.test(newMode)&&newOid!==zero?'added_regular'
       :status==='M'&&oldMode===newMode&&regular.test(newMode)&&oldOid!==zero&&newOid!==zero&&oldOid!==newOid?'modified_regular'
       :'unsupported';
+    if(kind!=='unsupported'&&regularOids) {
+      if(oldOid!==zero) regularOids.add(oldOid);
+      regularOids.add(newOid);
+    }
     changes.push({kind,path});
   }
   return changes;
 }
 
-function captureMaterializedChanges(directory,base,tree) {
+// Exact, bounded Git blob bytes are positive text evidence. Mode bits and
+// diff attributes can label binary blobs as regular/text, so neither suffices.
+export function materializedBlobsAreText(raw, oids) {
+  if(!Buffer.isBuffer(raw)) return false;
+  let at=0;
+  for(const oid of oids) {
+    const end=raw.indexOf(10,at);
+    if(end<0 || end-at>80) return false;
+    const header=raw.subarray(at,end).toString('ascii').split(' ');
+    if(header.length!==3||header[0]!==oid||header[1]!=='blob'||!/^\d{1,7}$/.test(header[2])) return false;
+    const size=Number(header[2]), next=end+1+size;
+    if(next>=raw.length||raw[next]!==10) return false;
+    const bytes=raw.subarray(end+1,next), decoded=bytes.toString('utf8');
+    if(!Buffer.from(decoded).equals(bytes)||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(decoded)) return false;
+    at=next+1;
+  }
+  return at===raw.length;
+}
+
+export function captureMaterializedChanges(directory,base,tree,planRevision,run=spawnSync) {
+  if(typeof planRevision!=='string'||!/^[-A-Za-z0-9_.:]{1,128}$/.test(planRevision)) return null;
   try {
-    const result=spawnSync('git',['-c','protocol.allow=never','-c','core.autocrlf=false',
-      'diff-tree','--raw','--no-renames','--no-commit-id','--no-abbrev','-r','-z',base,tree,'--'], {
-      cwd:directory,timeout:30000,maxBuffer:1024*1024,
-      env:gitEnv({PATH:process.env.PATH??'/usr/bin:/bin',GIT_TERMINAL_PROMPT:'0'})});
-    return result.status===0&&!result.error?parseMaterializedChangeList(result.stdout):null;
+    const options={cwd:directory,timeout:1500,maxBuffer:1024*1024,
+      env:gitEnv({PATH:process.env.PATH??'/usr/bin:/bin',GIT_TERMINAL_PROMPT:'0'})};
+    const git=(args,extra)=>run('git',['-c','protocol.allow=never','-c','core.autocrlf=false',...args],{...options,...extra});
+    const result=git(['diff-tree','--raw','--no-renames','--no-commit-id','--no-abbrev','-r','-z',base,tree,'--']);
+    const oids=new Set();
+    const changes=result.status===0&&!result.error?parseMaterializedChangeList(result.stdout,oids):null;
+    if(!changes || changes.some(change=>change.kind==='unsupported')) return changes;
+    const blobs=git(['cat-file','--batch'],{input:[...oids].join('\n')+'\n'});
+    // Missing, binary, malformed or oversized proof all keep full routing.
+    return blobs.status===0&&!blobs.error&&materializedBlobsAreText(blobs.stdout,oids)?changes:null;
   } catch { return null; }
 }
 
 export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, request_id,
-  report_id, base_sha, patch_sha256, patch, directory_name, created_at=new Date().toISOString() }) {
+  report_id, base_sha, patch_sha256, patch, directory_name, areaCoverageRevision, created_at=new Date().toISOString() }) {
   if(!label(request_id)||!label(report_id)||!sha1(base_sha)||!sha256(patch_sha256)||
     !Buffer.isBuffer(patch)||patch.length===0||patch.length>SEALED_PATCH_MAX_BYTES||
     createHash('sha256').update(patch).digest('hex')!==patch_sha256)
@@ -215,12 +244,12 @@ export function materializeDelegatedCandidate({ root, mirror, workerWorkspace, r
       return fail('patch_does_not_apply');
     const git_tree=runGit(directory,['write-tree']);
     if(!sha1(git_tree)) return fail('candidate_tree_unavailable');
-    const changes=captureMaterializedChanges(directory,base_sha,git_tree);
+    const changes=captureMaterializedChanges(directory,base_sha,git_tree,areaCoverageRevision);
     const executionInput={};
     const tree_digest=digestTree(directory,base_sha,git_tree,executionInput);
     return {candidate:Object.freeze({request_id,report_id,base_sha,patch_sha256,tree_digest,git_tree,
       execution_input_sha256:executionInput.sha256,materialized_path:directory,created_at,
-      ...(changes?{changed_path_receipt:{request_id,report_id,base:base_sha,tree:git_tree,tree_digest,patch_sha256,complete:true,changes}}:{})}),reason:null};
+      ...(changes?{changed_path_receipt:{request_id,report_id,base:base_sha,tree:git_tree,tree_digest,patch_sha256,complete:true,planRevision:areaCoverageRevision,changes}}:{})}),reason:null};
   } catch {
     return fail('candidate_materialization_failed');
   }

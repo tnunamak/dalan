@@ -2596,8 +2596,12 @@ export class Workspace {
         stored.row.origin_claim_id!==row.claim_id||stored.row.origin_epoch!==row.epoch||
         stored.row.sha256!==sealedPatch.sha256||stored.bytes.length!==sealedPatch.size) return null;
       fs.mkdirSync(materializedCandidates,{recursive:true,mode:0o700});
+      let areaCoverageRevision;
+      try { areaCoverageRevision=readFrozenRequirements(this.store.db,requestId)?.areaCoverage?.revision; }
+      catch { /* Unavailable optional area evidence never blocks materialization. */ }
       const result=await run({root:materializedCandidates,mirror,workerWorkspace:row.path,directory_name:name,
-        request_id:requestId,report_id:reportId,base_sha:baseSha,patch_sha256:sealedPatch.sha256,patch:stored.bytes});
+        request_id:requestId,report_id:reportId,base_sha:baseSha,patch_sha256:sealedPatch.sha256,patch:stored.bytes,
+        ...(areaCoverageRevision?{areaCoverageRevision}:{})});
       const binding=bindFinishMaterialization({request_id:requestId,report_id:reportId,claim_id:row.claim_id,epoch:row.epoch,
         base_sha:baseSha,patch_sha256:sealedPatch.sha256,...result},
         {requestId,claimId:row.claim_id,epoch:row.epoch,sealedPatch,baseSha});
