@@ -226,6 +226,13 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
   if(['unknown_request','owner_unattributable'].includes(error?.code)&&typeof error?.message==='string') {
     return {code:error.code,cause_code:error.code,request_certainty:'not_sent',error:error.message.slice(0,400)};
   }
+  if(error?.kind==='transport'&&error.request_certainty==='not_sent') {
+    return requesterTransportFields({action,mutation:mutationSent},{mayHaveReachedBridge:false});
+  }
+  if(error?.kind==='http'&&error.http_status===503&&error.code==='bridge_quiescing'&&error.request_certainty==='declined') {
+    return {code:error.code,cause_code:error.code,request_certainty:'declined',
+      error:'The bridge declined this request while preparing to restart. Retry once it reopens.'};
+  }
   if(error?.kind==='http'&&error.http_status===503&&error.code==='recovery_point_unverified'&&error.request_certainty==='declined') {
     return {code:error.code,cause_code:error.code,request_certainty:'declined',
       error:'New work is on hold until a backup is verified. Run `dalan backup` for this service home; Dalan will check it again.'};
