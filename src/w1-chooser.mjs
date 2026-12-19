@@ -77,8 +77,8 @@ export const W1_DISCOVERY_SLICES_PER_CALL = 16;
 export const W1_UNQUALIFIED_RESERVATION_WIDTH = 1;
 // A qualified route's width (an integer of at least 1), or the unqualified width. This helper only validates a
 // width it is handed; it is not a second width source. Store.reservationWidth owns the choice: a fixture's
-// w1QualifiedReservationWidth option wins when set, otherwise the owner's recorded route width
-// (w1-route-width.mjs routeWidth, set through the owner configuration) decides, otherwise width 1.
+// w1QualifiedReservationWidth option wins only in fixtures. The recorded owner
+// ceiling (w1-route-width.mjs) is not proof of a connection's installation.
 export function w1ReservationWidth(worker, qualified = null) {
   const width = typeof qualified === 'number' ? qualified : qualified?.[worker];
   return Number.isSafeInteger(width) && width >= 1 ? width : W1_UNQUALIFIED_RESERVATION_WIDTH;

@@ -6991,10 +6991,10 @@ export class Store {
       // M-398: every open stop_unproved hold stays charged, even once the fence would release the epoch.
       .filter(claim=>!this.leaseExpired(claim)||!this.expiredEpochReleasable(claim)||!!this.stopUnprovedHold(claim.request_id,claim.claim_id));
   }
-  // W1-03: a worker-wide owner record is not a reservation for every caller.
-  // Extra seats bind to the live, authenticated connection generation. If
-  // the transport actually identified an executor session, bind that too.
-  // Modern stateless calls never invent an executor session.
+  // W1-03: the worker-wide owner record is a ceiling only. This release has
+  // no authoritative join from the authenticated connection to its exact
+  // enrolled worker route and serving installation qualification. Never use
+  // liveness, a transport session or another route's evidence as that join.
   routeReservation(worker,subject,connectionId) {
     if(!w1Live())return {width:Infinity,source:'disabled'};
     if(this.w1QualifiedReservationWidth!==null) return {width:w1ReservationWidth(worker,this.w1QualifiedReservationWidth),source:'fixture'};
@@ -7006,7 +7006,7 @@ export class Store {
     try { this.assertLiveConnection(null,worker,connectionId); }
     catch { return {width:1,generation,source:'unqualified_connection'}; }
     const binding=createHash('sha256').update(JSON.stringify([worker,subject,connectionId,transport,grantedCredentialGeneration(connectionId)])).digest('hex');
-    return {width,generation,source,binding,transport_observed:transport!==null};
+    return {width:1,generation,source:width>1?'unqualified_installation':source,binding,transport_observed:transport!==null};
   }
   routeReservationView(ticket) {
     return {width:ticket.width,source:ticket.source,...(ticket.generation===undefined?{}:{generation:ticket.generation}),...(ticket.binding?{binding:'live_connection',transport_session:ticket.transport_observed?'observed':'unknown'}:{})};
