@@ -58,29 +58,36 @@ function fixtureWaitCost(source, file) {
     else if ((stmt?.type === 'FunctionDeclaration' || stmt?.type === 'ClassDeclaration') && stmt.id) out.add(stmt.id.name);
     return out;
   };
+  // A var hoists to its nearest function or class static block, so the walk
+  // stops at both: a var inside a nested static block binds only there.
+  const hoistsVar = (root, name) => {
+    const stack = [root];
+    while (stack.length) {
+      const n = stack.pop();
+      if (!n?.type || (n !== root && (/Function/.test(n.type) || n.type === 'StaticBlock'))) continue;
+      if (n.type === 'VariableDeclaration' && n.kind === 'var' && declarationNames(n).has(name)) return true;
+      for (const value of Object.values(n)) {
+        if (Array.isArray(value)) {
+          for (const child of value) if (child?.type) stack.push(child);
+        } else if (value?.type) stack.push(value);
+      }
+    }
+    return false;
+  };
   function scopeBinds(scope, name) {
     if (/Function/.test(scope.type)) {
       if (scope.type === 'FunctionExpression' && scope.id?.name === name) return true;
       if (scope.params.some(param => patternNames(param).has(name))) return true;
-      const stack = [scope.body];
-      while (stack.length) {
-        const n = stack.pop();
-        if (!n?.type || (n !== scope.body && /Function/.test(n.type))) continue;
-        if (n.type === 'VariableDeclaration' && n.kind === 'var' && declarationNames(n).has(name)) return true;
-        for (const value of Object.values(n)) {
-          if (Array.isArray(value)) {
-            for (const child of value) if (child?.type) stack.push(child);
-          } else if (value?.type) stack.push(value);
-        }
-      }
-      return false;
+      return hoistsVar(scope.body, name);
     }
     if (scope.type === 'CatchClause') return patternNames(scope.param).has(name);
     if (['ForStatement','ForInStatement','ForOfStatement'].includes(scope.type)) {
       const decl = scope.init ?? scope.left;
       return decl?.type === 'VariableDeclaration' && declarationNames(decl).has(name);
     }
-    if (scope.type === 'BlockStatement' || scope.type === 'Program' || scope.type === 'StaticBlock')
+    if (scope.type === 'StaticBlock')
+      return (scope.body ?? []).some(stmt => declarationNames(stmt).has(name)) || hoistsVar(scope, name);
+    if (scope.type === 'BlockStatement' || scope.type === 'Program')
       return (scope.body ?? []).some(stmt => declarationNames(stmt).has(name));
     if (scope.type === 'SwitchStatement')
       return scope.cases.some(c => c.consequent.some(stmt => declarationNames(stmt).has(name)));

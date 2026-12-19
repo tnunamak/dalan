@@ -244,6 +244,31 @@ test('fixture wait lint sees a var hoisted from an if block in an unrelated func
   assert.match(checkFixturePerformance({[file]: source}, {}).join(''), /1 calls, 90 ms/);
 });
 
+test('fixture wait lint treats a class static block as its own var scope', () => {
+  const file = 'scripts/timer-resolver-static-block-test.mjs';
+  // A var nested in a block inside a static block hoists to that static
+  // block, so this resolve() is shadowed and the timer is still a wait.
+  const shadowed = `
+    await new Promise(resolve => {
+      setTimeout(resolve, 90);
+      class Unrelated { static { if (ready) { var resolve; } resolve(); } }
+    });
+  `;
+  assert.match(checkFixturePerformance({[file]: shadowed}, {}).join(''), /1 calls, 90 ms/);
+  // That same var does not bind in the enclosing function, so this
+  // resolve() is a second exit and the timer is only a guard.
+  const enclosing = `
+    await new Promise(resolve => {
+      setTimeout(resolve, 90);
+      function unrelated() {
+        class Unrelated { static { var resolve; } }
+        resolve();
+      }
+    });
+  `;
+  assert.deepEqual(checkFixturePerformance({[file]: enclosing}, {}), []);
+});
+
 test('each optimized fixture rejects a regression to its former setup', () => {
   const cases = [
     ['dalan-try-test', "const again = startTry(['--home', home])", "const again = startTry(['--home', otherHome])", /one persisted trial home/],
