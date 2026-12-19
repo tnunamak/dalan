@@ -3290,7 +3290,7 @@ export class Store {
     const named=this.namedWakeSubscription(sub)&&this.ordinaryRewake(sub,id);
     const eligible=this.rewakeCandidates(sub.id);
     if(eligible.length>1&&eligible[0].request_id!==id&&eligible.some(x=>x.request_id===id))
-      return this.queueEvent(id,sub,false,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,this.limits.laneCapacity??6)),'submit',named?id:eligible[0].request_id);
+      return this.queueEvent(id,sub,false,this.queueHeadTitle(eligible,this.subscriptionFreeLanes(sub,this.limits.laneCapacity??6,undefined,named?id:eligible[0].request_id)),'submit',named?id:eligible[0].request_id);
     return this.queueEvent(id,sub);
   }
   isReleaseProbeId(id) {
