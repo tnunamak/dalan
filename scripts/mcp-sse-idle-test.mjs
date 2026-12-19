@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { terminate } from './lib/status-server.mjs';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { listenFixtureLoopback, portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
@@ -20,7 +21,6 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
 fs.mkdirSync(tempRoot, { recursive: true });
 const root = fs.mkdtempSync(path.join(tempRoot, 'dalan-mcp-sse-'));
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 let service = null, proxy = null;
 const captured = [];
@@ -33,31 +33,42 @@ function launch(args, env, cwd = repo) {
   return { child, output: () => output, errors: () => errors };
 }
 
-async function waitForReady(instance, label) {
-  for (let i = 0; i < 300; i++) {
-    if (portFromListeningBanner(instance.output())) return;
-    if (instance.child.exitCode !== null) throw new Error(`${label} exited before listening: ${instance.errors()}`);
-    await sleep(25);
-  }
-  throw new Error(`${label} did not listen: ${instance.errors()}`);
+function waitForReady(instance, label) {
+  return new Promise((resolve, reject) => {
+    const {child, output, errors} = instance;
+    const cleanup = () => {
+      clearTimeout(deadline);
+      child.stdout.off('data', listening);
+      child.off('exit', exited);
+      child.off('error', failed);
+    };
+    const listening = () => {
+      if (portFromListeningBanner(output())) { cleanup(); resolve(); }
+    };
+    const failed = error => { cleanup(); reject(error); };
+    const exited = () => failed(new Error(`${label} exited before listening: ${errors()}`));
+    const deadline = setTimeout(() => failed(new Error(`${label} did not listen: ${errors()}`)), 30_000);
+    child.stdout.on('data', listening);
+    child.once('exit', exited);
+    child.once('error', failed);
+    if (child.exitCode !== null || child.signalCode !== null) exited();
+    else listening();
+  });
 }
 
 async function stop(instance) {
-  if (!instance || instance.child.exitCode !== null || instance.child.signalCode !== null) return;
-  instance.child.kill('SIGTERM');
-  for (let i = 0; i < 200 && instance.child.exitCode === null && instance.child.signalCode === null; i++) await sleep(25);
-  if (instance.child.exitCode === null && instance.child.signalCode === null) {
-    instance.child.kill('SIGKILL');
-    for (let i = 0; i < 200 && instance.child.exitCode === null && instance.child.signalCode === null; i++) await sleep(25);
-  }
+  if (instance) await terminate(instance.child);
 }
 
-function request({ port, pathname, headers, body }) {
+function request({ port, pathname, headers, body, onData }) {
   return new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: pathname, headers }, res => {
-      const chunks = [], arrivals = [];
-      res.on('data', chunk => { chunks.push(chunk); arrivals.push(performance.now()); });
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString(), arrivals }));
+      const chunks = [];
+      res.on('data', chunk => {
+        chunks.push(chunk);
+        try { onData?.(chunk); } catch (error) { res.destroy(error); }
+      });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString() }));
       res.on('aborted', () => reject(new Error('response was cut off')));
       res.on('error', reject);
     });
@@ -81,11 +92,13 @@ async function main() {
   const fakeResponse = new FakeResponse();
   beginMcpEventStream(fakeResponse, { setIntervalFn: (fn, ms) => { assert.equal(ms, 20_000); registeredInterval = { fn, ms, handle: interval }; return interval; }, clearIntervalFn: handle => { assert.equal(handle, interval); intervalClears++; } });
   assert.equal(fakeResponse.frames[0], ': keepalive\n\n');
+  for (let i = 0; i < 7; i++) registeredInterval.fn();
+  assert.deepEqual(fakeResponse.frames, Array(8).fill(': keepalive\n\n'), 'seven scheduled ticks write seven more comments');
   fakeResponse.emit('close');
   assert.equal(intervalClears, 1, 'disconnect clears the heartbeat timer');
   assert.equal(registeredInterval.ms, 20_000, 'production heartbeat period is 20 seconds');
   registeredInterval.fn();
-  assert.equal(fakeResponse.frames.length, 1, 'a disconnected response receives no later heartbeat');
+  assert.equal(fakeResponse.frames.length, 8, 'a disconnected response receives no later heartbeat');
   const closeDuringStart = new FakeResponse(); let leakedIntervals = 0;
   closeDuringStart.write = function(frame) { this.frames.push(frame); this.destroyed = true; this.emit('close'); return false; };
   beginMcpEventStream(closeDuringStart, { setIntervalFn: () => { leakedIntervals++; return interval; }, clearIntervalFn: () => {} });
@@ -108,21 +121,30 @@ async function main() {
 
   const delayBin = path.join(root, 'bin'); fs.mkdirSync(delayBin, { recursive: true });
   const fakeT3 = path.join(delayBin, 't3code');
+  const release = path.join(delayBin, 'heartbeats-observed');
   fs.writeFileSync(fakeT3, `#!/usr/bin/env node
-await new Promise(resolve => setTimeout(resolve, 150000));
+import { existsSync, watch } from 'node:fs';
+import { dirname } from 'node:path';
+const release = ${JSON.stringify(release)};
+await new Promise((resolve, reject) => {
+  const watcher = watch(dirname(release), check);
+  const deadline = setTimeout(() => { watcher.close(); reject(new Error('heartbeat barrier not reached')); }, 30_000);
+  function check() {
+    if (existsSync(release)) { clearTimeout(deadline); watcher.close(); resolve(); }
+  }
+  check();
+});
 process.stdout.write(JSON.stringify({ok:true,data:{thread:{id:'thread_delayed',status:'active',latestRun:{runId:'run_delayed'}},args:process.argv.slice(2)}}));
 `, { mode: 0o755 });
 
-  // A 1:10 scale keeps the production timing ratios while allowing host scheduling jitter.
+  // Preserve the heartbeat/idle-policy ratio. The fake tool waits for observed frames, not elapsed host time.
   const scale = 0.1;
   const preload = path.join(root, 'scaled-timers.mjs');
   fs.writeFileSync(preload, `
-const realTimeout = globalThis.setTimeout;
-globalThis.setTimeout = (fn, ms, ...args) => realTimeout(fn, ms === 150000 ? ${150000 * scale} : ms, ...args);
 const realInterval = globalThis.setInterval;
 globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${20000 * scale} : ms, ...args);
 `);
-  const nodeOptions = `--import=${pathToFileURL(preload).href}`;
+  const nodeOptions = [process.env.NODE_OPTIONS, `--import=${pathToFileURL(preload).href}`].filter(Boolean).join(' ');
 
   // An authenticated trial endpoint must refuse a negotiated SSE request before it writes any stream bytes.
   const authHome = path.join(root, 'auth-home'); fs.mkdirSync(authHome, { recursive: true });
@@ -149,7 +171,7 @@ globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${
   assert.equal(denied.text, '');
   await stop(service); service = null;
 
-  // Scale only the server heartbeat and fake read-only delay. The proxy cuts a stream after 120 scaled seconds.
+  // Scale only the server heartbeat. The proxy cuts a stream after 120 scaled seconds.
   const home = path.join(root, 'trial-home'); fs.mkdirSync(home, { recursive: true });
   const env = { ...process.env, HOME: home, PATH: `${delayBin}${path.delimiter}${process.env.PATH}`, NODE_ENV: 'test', NODE_OPTIONS: nodeOptions,
     DALAN_DEV_ALLOW_UNAUTHENTICATED: '1', DALAN_ENABLE_T3_TOOLS: '1', DALAN_LEGACY_PROFILE: '1', DALAN_T3CODE_BIN: fakeT3, T3CODE_HOME: path.join(home, '.t3-unused'),
@@ -274,7 +296,18 @@ globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${
   await listenFixtureLoopback(proxy);
   const proxyPort = proxy.address().port;
   const rpcId = 'slow-read-1';
-  const delayedResult = await request({ port: proxyPort, pathname: `/${secret}/mcp`, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+  const REQUIRED_COMMENTS = 8; // initial comment and seven periodic beats
+  let pending = '', comments = 0;
+  const onData = chunk => {
+    pending += chunk.toString();
+    let newline;
+    while ((newline = pending.indexOf('\n')) >= 0) {
+      const line = pending.slice(0, newline).replace(/\r$/, '');
+      pending = pending.slice(newline + 1);
+      if (line === ': keepalive' && ++comments === REQUIRED_COMMENTS) fs.writeFileSync(release, '');
+    }
+  };
+  const delayedResult = await request({ onData, port: proxyPort, pathname: `/${secret}/mcp`, headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
     body: JSON.stringify({ jsonrpc: '2.0', id: rpcId, method: 'tools/call', params: { name: 't3_thread_wait', arguments: { threadId: 'thread_delayed' } } }) }).then(response => ({ response }), error => ({ error }));
   assert.ok(delayedResult.response, `idle proxy cut before the delayed result (${proxyState.idleCuts} idle cuts): ${delayedResult.error?.code ?? 'no response'}`);
   assert.equal(proxyState.idleCuts, 0, 'heartbeats keep the simulated relay alive');
@@ -291,15 +324,21 @@ globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${
   const reply = JSON.parse(frames[0]);
   assert.equal(reply.id, rpcId);
   assert.equal(reply.result.resultType, 'complete');
-  assert.equal(reply.result.isError, false, 'delayed tool returned an MCP success');
+  const toolError = reply.result.isError ? reply.result.content?.find(entry => entry.type === 'text')?.text ?? '' : '';
+  // A prompt refusal is not a heartbeat failure. Report the failure class without echoing arbitrary tool output.
+  const failureClass = [
+    [/thread not in this worker.s grant/i, 'fixture thread grant refused'],
+    [/tool unavailable|route.*unqualified/i, 'fixture tool or route unavailable'],
+    [/EACCES|EPERM|ENOENT|ENOEXEC|T3 CLI must be/i, 'fixture executable unavailable'],
+    [/heartbeat barrier not reached|timeout/i, 'fixture timeout'],
+    [/cleanup could not be confirmed/i, 'fixture process stop unconfirmed'],
+  ].find(([pattern]) => pattern.test(toolError))?.[1] ?? 'unclassified fixture error';
+  assert.equal(reply.result.isError, false, `delayed tool returned an MCP success (${failureClass})`);
   const toolReply = JSON.parse(reply.result.content[0].text);
   assert.equal(toolReply.thread.id, 'thread_delayed');
   const waitAt = toolReply.args.indexOf('--timeout');
   assert.ok(waitAt >= 0 && toolReply.args[waitAt + 1] === '65', 'omitted t3_thread_wait timeout defaults to a 90-second budget with a 65-second inner wait (25 s reserved for setup and the partial read, M-264)');
-  assert.ok(delayed.text.includes(': keepalive'), 'the response has no heartbeat comments');
-  const gaps = delayed.arrivals.slice(1).map((at, i) => at - delayed.arrivals[i]);
-  assert.ok(gaps.length >= 4, `expected heartbeats during the delayed read, saw ${gaps.length} byte chunks`);
-  assert.ok(Math.max(...gaps) <= 25000 * scale, `stream byte gap exceeded 25 scaled seconds: ${Math.max(...gaps).toFixed(1)} ms`);
+  assert.ok(comments >= REQUIRED_COMMENTS, `expected ${REQUIRED_COMMENTS} complete heartbeat comments; received ${comments}`);
 
   // Unnegotiated requests still receive ordinary application/json.
   const plain = await request({ port, pathname: `/${secret}/mcp`, headers: { 'content-type': 'application/json', accept: 'application/json' },
@@ -308,7 +347,7 @@ globalThis.setInterval = (fn, ms, ...args) => realInterval(fn, ms === 20000 ? ${
   assert.equal(JSON.parse(plain.text).id, 'json-1');
   console.log('PASS authenticated SSE requests wait until bearer verification');
   console.log('PASS five Connection: close SSE initialize / notification rounds through fake relay and real gate');
-  console.log('PASS 150-second delayed read-only call survives the 120-second scaled idle proxy with one final event');
+  console.log('PASS a read-only call stays open across seven heartbeat ticks and the scaled 120-second idle proxy with one final event');
   console.log('PASS SSE parser ignores comments, joins multiline data, and disconnect clears heartbeat timer');
   console.log('PASS unnegotiated client still receives JSON');
 }
