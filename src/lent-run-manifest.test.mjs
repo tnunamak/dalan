@@ -8,11 +8,11 @@ import { createLentRuns, RETENTION } from './lent-run.mjs';
 import { createLentTools } from './lent-tools.mjs';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
-function fixture(t) {
+function fixture(t, { recordLentRunClaimWork } = {}) {
   const area = fs.mkdtempSync(path.join(import.meta.dirname, '../.lent-manifest-test-'));
   const dbfile = path.join(area, 'fixture.db'), root = path.join(area, 'runs');
   let db, lent, tools, time = 1_800_000_000_000;
-  const supervisorCalls = [];
+  const supervisorCalls = [], logs = [];
   const systemd = new Proxy({}, { get: (_target, method) => () => {
     supervisorCalls.push(method); throw new Error('no supervisor work in this fixture');
   } });
@@ -20,8 +20,8 @@ function fixture(t) {
   const source = { record: value => value };
   const open = () => {
     db = new DatabaseSync(dbfile);
-    const store = { db };
-    lent = createLentRuns({ store, root, environments, source, systemd, now: () => time });
+    const store = { db, recordLentRunClaimWork };
+    lent = createLentRuns({ store, root, environments, source, systemd, now: () => time, log: row => logs.push(row) });
     tools = createLentTools({ store, lent, environments, source, now: () => time });
   };
   open();
@@ -33,8 +33,8 @@ function fixture(t) {
     assert.deepEqual(supervisorCalls, []);
   });
   return {
-    get db() { return db; }, get lent() { return lent; }, get tools() { return tools; }, area,
-    time: ms => { time += ms; },
+    get db() { return db; }, get lent() { return lent; }, get tools() { return tools; }, area, logs,
+    time: ms => { time += ms; }, now: () => time,
     reopen: async () => {
       await new Promise(setImmediate);
       await lent.advance();
@@ -246,6 +246,7 @@ test('a transient capture failure is retried, cleans the checkout, and expires i
   assert.equal(f.lent.row(id).state, 'cancelled');
   assert.equal(f.lent.row(id).manifest_pending, '', 'transient failure keeps a retry marker');
   assert.equal(f.tools.owner.get(id).manifest_status, 'pending');
+  f.time(30_000);
   await f.lent.reconcileAll();
   assert.equal(f.tools.owner.get(id).manifest_status, 'available');
   assert.equal(fs.existsSync(path.join(dir, 'src')), false, 'checkout removed once capture succeeds');
@@ -284,3 +285,169 @@ test('a preparing cancellation survives restart', async t => {
   assert.equal(f.lent.row(id).cause, 'cancelled_before_launch');
   assert.equal(f.tools.owner.get(id).manifest_status, 'available');
 });
+
+test('a legacy row cannot bind to or remove a replacement checkout', async t => {
+  const f = fixture(t), id = f.start('legacy-replacement'), dir = f.lent.runDir(id);
+  f.db.prepare('UPDATE lent_runs SET manifest_dir_identity=NULL WHERE id=?').run(id);
+  fs.renameSync(dir, path.join(f.area, 'held-original'));
+  const sentinel = path.join(dir, 'src', 'keep');
+  fs.mkdirSync(path.dirname(sentinel), { recursive: true });
+  fs.writeFileSync(sentinel, 'replacement');
+  const row = await f.lent.cancel(id);
+  assert.ok(fs.existsSync(sentinel), 'terminal cleanup must never touch an unproved replacement');
+  assert.equal(row.manifest_dir_identity, null);
+  assert.equal(row.manifest_sha256, null);
+  assert.equal(row.manifest_pending, null);
+  f.lent.purge({ force: true });
+  f.time(RETENTION.rowMs + 1);
+  f.lent.purge({ force: true });
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'replacement');
+});
+
+function captureOpenFault(t, hit, code = 'EMFILE') {
+  const open = fs.openSync;
+  let n = 0;
+  const restore = () => { fs.openSync = open; };
+  fs.openSync = (file, ...args) => {
+    if (typeof file === 'string' && hit(file)) {
+      n++;
+      throw Object.assign(new Error('injected capture open failure'), { code });
+    }
+    return open(file, ...args);
+  };
+  t.after(restore);
+  return { restore, hits: () => n };
+}
+
+for (const leaf of ['out', 'out.log', 'report']) {
+  test('transient open of ' + leaf + ' never silently drops manifest output', async t => {
+    const f = fixture(t), id = f.start(), dir = f.lent.runDir(id);
+    fs.writeFileSync(path.join(dir, 'out', 'report'), 'report');
+    fs.writeFileSync(path.join(dir, 'out.log'), 'log');
+    fs.mkdirSync(path.join(dir, 'src'));
+    const fault = captureOpenFault(t, file => file.startsWith('/proc/self/fd/') && file.endsWith('/' + leaf));
+    try { await f.lent.cancel(id); } finally { fault.restore(); }
+    assert.equal(fault.hits(), 1);
+    assert.equal(f.lent.row(id).manifest_pending, '', 'a transient output error must not publish partial evidence');
+    assert.equal(fs.existsSync(path.join(dir, 'src')), false, 'capture-only failure does not keep checkout');
+    await f.lent.reconcileAll();
+    assert.equal(f.lent.row(id).manifest_pending, '', 'first retry has a delay');
+    f.time(60_000);
+    await f.lent.reconcileAll();
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.out_log_sha256, hash('log'));
+    assert.equal(manifest.files[0].sha256, hash('report'));
+  });
+}
+
+test('non-transient output error cannot leave a retry marker or publish', async t => {
+  const f = fixture(t), id = f.start(), dir = f.lent.runDir(id);
+  fs.writeFileSync(path.join(dir, 'out.log'), 'log');
+  const fault = captureOpenFault(t, file => file.startsWith('/proc/self/fd/') && file.endsWith('/out.log'), 'EPERM');
+  try { await f.lent.cancel(id); } finally { fault.restore(); }
+  assert.equal(fault.hits(), 1);
+  assert.equal(f.tools.owner.get(id).manifest_status, 'unavailable');
+});
+
+for (const replacement of [false, true]) {
+  test('retry settles unavailable when run directory is ' + (replacement ? 'replaced' : 'gone'), async t => {
+    const f = fixture(t), id = f.start(), dir = f.lent.runDir(id);
+    const fault = captureOpenFault(t, file => file.startsWith('/proc/self/fd/') && file.endsWith('/' + id));
+    try { await f.lent.cancel(id); } finally { fault.restore(); }
+    const initial = f.lent.row(id).manifest_dir_identity;
+    assert.equal(f.lent.row(id).manifest_pending, '');
+    fs.renameSync(dir, path.join(f.area, 'held-original'));
+    const sentinel = path.join(dir, 'src', 'keep');
+    if (replacement) {
+      fs.mkdirSync(path.dirname(sentinel), { recursive: true });
+      fs.writeFileSync(sentinel, 'replacement');
+    }
+    f.time(60_000);
+    await f.lent.reconcileAll();
+    assert.equal(f.tools.owner.get(id).manifest_status, 'unavailable');
+    assert.equal(f.lent.row(id).manifest_dir_identity, initial);
+    if (replacement) assert.equal(fs.readFileSync(sentinel, 'utf8'), 'replacement');
+  });
+}
+
+test('capture expiry reconciles a proven checkout even without purge, and isolates a bad row', async t => {
+  const f = fixture(t), first = f.start('expiry-bad'), second = f.start('expiry-good');
+  const ids = [first, second], dirs = ids.map(f.lent.runDir);
+  for (const dir of dirs) fs.mkdirSync(path.join(dir, 'src'));
+  const fault = captureOpenFault(t, file => file.startsWith('/proc/self/fd/') && ids.some(id => file.endsWith('/' + id)));
+  for (const id of ids) f.db.prepare("UPDATE lent_runs SET state='preparing' WHERE id=?").run(id);
+  try { await f.lent.reconcileAll(); } finally { fault.restore(); }
+  assert.equal(f.lent.row(first).cause, 'not_started');
+  assert.equal(f.lent.row(second).cause, 'not_started');
+  assert.equal(f.lent.row(second).manifest_pending, '');
+  f.db.exec("CREATE TRIGGER fixture_failed_manifest_row BEFORE UPDATE OF manifest_pending ON lent_runs WHEN OLD.id='" + first + "' AND NEW.manifest_pending IS NULL BEGIN SELECT RAISE(ABORT,'fixture manifest cut'); END;");
+  f.time(RETENTION.manifestRetryMs + 1);
+  await f.lent.reconcileAll();
+  assert.equal(f.lent.row(first).manifest_pending, '');
+  assert.equal(f.lent.row(second).manifest_pending, null);
+  assert.equal(fs.existsSync(path.join(dirs[1], 'src')), false);
+  assert.equal(f.lent.row(second).purged_at, null);
+});
+
+test('capture retries respect backoff and settle at the attempt cap', async t => {
+  const f = fixture(t), id = f.start();
+  const fault = captureOpenFault(t, file => file.startsWith('/proc/self/fd/') && file.endsWith('/' + id));
+  try {
+    await f.lent.cancel(id);
+    const initial = fault.hits();
+    for (let i = 0; i < 8; i++) await f.lent.reconcileAll();
+    assert.equal(fault.hits(), initial, 'reconcile does not recapture before the next retry time');
+    for (let i = 0; i < 12 && f.lent.row(id).manifest_pending === ''; i++) {
+      f.time(15 * 60_000);
+      await f.lent.reconcileAll();
+    }
+    assert.equal(f.tools.owner.get(id).manifest_status, 'unavailable');
+  } finally { fault.restore(); }
+});
+
+test('an old wrapper end does not consume the capture retry window', async t => {
+  const f = fixture(t), id = f.start(), dir = f.lent.runDir(id);
+  f.db.prepare("UPDATE lent_runs SET state='working' WHERE id=?").run(id);
+  const ended = new Date(f.now() - RETENTION.manifestRetryMs - 1000).toISOString();
+  fs.writeFileSync(path.join(dir, 'exit.json'), JSON.stringify({ code: 0, ended_at: ended }));
+  const fault = captureOpenFault(t, file => file.startsWith('/proc/self/fd/') && file.endsWith('/out'));
+  try { await f.lent.reconcileAll(); } finally { fault.restore(); }
+  assert.equal(f.lent.row(id).ended_at, ended);
+  assert.equal(f.lent.row(id).manifest_pending, '');
+  f.time(60_000);
+  await f.lent.reconcileAll();
+  assert.equal(f.tools.owner.get(id).manifest_status, 'available');
+});
+
+test('uncaptured bytes count toward retention but are not purged until settled', async t => {
+  const f = fixture(t), available = f.start('available');
+  await f.lent.cancel(available);
+  const id = f.start('held-capture'), dir = f.lent.runDir(id), sparse = path.join(dir, 'out', 'sparse');
+  fs.closeSync(fs.openSync(sparse, 'w'));
+  fs.truncateSync(sparse, RETENTION.totalBytes);
+  const fault = captureOpenFault(t, file => file.startsWith('/proc/self/fd/') && file.endsWith('/out'));
+  try { await f.lent.cancel(id); } finally { fault.restore(); }
+  assert.equal(f.lent.row(id).manifest_pending, '');
+  assert.deepEqual(f.lent.purge(), [available]);
+  assert.ok(fs.existsSync(sparse));
+});
+
+for (const column of ['claim_output_bytes', 'claim_live_seen_ms']) {
+  test('terminal result survives a refused ' + column + ' update', async t => {
+    const calls = [];
+    const f = fixture(t, { recordLentRunClaimWork: (...args) => { calls.push(args); return true; } });
+    const id = f.start(), dir = f.lent.runDir(id);
+    f.db.prepare("UPDATE lent_runs SET state='working',claim_id=?,claim_epoch=1,claim_wall_until_ms=? WHERE id=?")
+      .run('fixture-claim', f.now() + 5000, id);
+    fs.writeFileSync(path.join(dir, 'out.log'), 'fixture bytes');
+    fs.writeFileSync(path.join(dir, 'exit.json'), JSON.stringify({ code: 0 }));
+    f.db.exec('CREATE TRIGGER fixture_no_activity BEFORE UPDATE OF ' + column +
+      " ON lent_runs BEGIN SELECT RAISE(ABORT,'fixture refusal'); END;");
+    await f.lent.reconcileAll();
+    assert.equal(f.lent.row(id).state, 'succeeded');
+    assert.equal(f.tools.owner.get(id).manifest_status, 'available');
+    assert.ok(f.logs.some(row => row.kind === 'lent_claim_activity_refused'));
+    assert.equal(calls.length, column === 'claim_output_bytes' ? 0 : 1);
+    assert.equal(f.lent.row(id).claim_live_seen_ms, null);
+  });
+}

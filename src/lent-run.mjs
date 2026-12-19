@@ -15,6 +15,11 @@ export const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out'
 const ACTIVE = ['preparing', 'starting', 'working', 'stopping'];
 export const CAPS = Object.freeze({ perWorker: 3, perBridge: 6, queueDepth: 8 });
 export const RETENTION = Object.freeze({ logMs: 3 * 86_400_000, rowMs: 30 * 86_400_000, manifestRetryMs: 7 * 86_400_000, perRunBytes: 256 * 1024 ** 2, totalBytes: 5 * 1024 ** 3 });
+const CAPTURE_RETRY_BASE_MS = 30_000;
+const CAPTURE_RETRY_MAX_MS = 15 * 60_000;
+const CAPTURE_RETRY_LIMIT = 10;
+const ABSENT_OUTPUT = new Set(['ENOENT', 'ENOTDIR', 'ELOOP']);
+const TRANSIENT_CAPTURE = new Set(['EACCES', 'EAGAIN', 'EBUSY', 'EINTR', 'EIO', 'EMFILE', 'ENFILE', 'ENOMEM', 'ESTALE', 'ETIMEDOUT']);
 const WRAPPER = fileURLToPath(new URL('./lent-wrapper.mjs', import.meta.url));
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const canonical = value => {
@@ -123,9 +128,12 @@ const hashFd = (fd, size) => {
 };
 // Size and SHA-256 (up to `cap` bytes) of the regular file at `file`: undefined when it does not exist, null when it is a link or
 // anything else. One descriptor serves the check and the read.
-export function regularDigest(file, cap = RETENTION.perRunBytes) {
+export function regularDigest(file, cap = RETENTION.perRunBytes, { strict = false } = {}) {
   let fd;
-  try { fd = openNoFollow(file); } catch (error) { return error.code === 'ENOENT' ? undefined : null; }
+  try { fd = openNoFollow(file); } catch (error) {
+    if (strict && !ABSENT_OUTPUT.has(error.code)) throw error;
+    return error.code === 'ENOENT' ? undefined : null;
+  }
   try {
     const stat = fs.fstatSync(fd);
     return stat.isFile() ? { bytes: stat.size, sha256: stat.size <= cap ? hashFd(fd, stat.size) : null } : null;
@@ -133,18 +141,19 @@ export function regularDigest(file, cap = RETENTION.perRunBytes) {
 }
 // The regular files under a run's out/, sorted, at most `max`, each with its size and SHA-256 up to `hashCap` bytes. A linked out/
 // lists nothing; a link, FIFO or device inside it is left out.
-export function listOutFiles(runDir, { max, hashCap, runFd }) {
+export function listOutFiles(runDir, { max, hashCap, runFd, strict = false }) {
   const files = [];
+  const absent = error => { if (strict && !ABSENT_OUTPUT.has(error.code)) throw error; };
   let root;
-  try { root = runFd === undefined ? openOutDir(runDir) : openAt(runFd, 'out', { directory: true }); } catch { return files; }
+  try { root = runFd === undefined ? openOutDir(runDir) : openAt(runFd, 'out', { directory: true }); } catch (error) { absent(error); return files; }
   const walk = (dirFd, rel) => {
     let entries;
-    try { entries = fs.readdirSync(`/proc/self/fd/${dirFd}`, { withFileTypes: true }); } catch { return; }
+    try { entries = fs.readdirSync(`/proc/self/fd/${dirFd}`, { withFileTypes: true }); } catch (error) { absent(error); return; }
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (files.length >= max) return;
       if (!entry.isDirectory() && !entry.isFile()) continue;
       let fd;
-      try { fd = openAt(dirFd, entry.name, { directory: entry.isDirectory() }); } catch { continue; }
+      try { fd = openAt(dirFd, entry.name, { directory: entry.isDirectory() }); } catch (error) { absent(error); continue; }
       try {
         const stat = fs.fstatSync(fd), p = rel ? path.join(rel, entry.name) : entry.name;
         if (stat.isDirectory()) walk(fd, p);
@@ -209,7 +218,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     CREATE INDEX IF NOT EXISTS lent_runs_state ON lent_runs(state);
     CREATE INDEX IF NOT EXISTS lent_runs_request ON lent_runs(request_id);`);
   // Existing runs retain their receipts and can still be followed. Do not guess which epoch started one.
-  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0'], ['claim_live_seen_ms', 'INTEGER'], ['isolation', 'TEXT'], ['manifest_pending', 'TEXT'], ['manifest_dir_identity', 'TEXT']]) {
+  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0'], ['claim_live_seen_ms', 'INTEGER'], ['isolation', 'TEXT'], ['manifest_pending', 'TEXT'], ['manifest_dir_identity', 'TEXT'], ['manifest_retry_started_ms', 'INTEGER'], ['manifest_retry_next_ms', 'INTEGER'], ['manifest_retry_attempts', 'INTEGER NOT NULL DEFAULT 0']]) {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('lent_runs') WHERE name=?").get(name)) db.exec(`ALTER TABLE lent_runs ADD COLUMN ${name} ${type}`);
   }
   const row = id => db.prepare('SELECT * FROM lent_runs WHERE id=?').get(id);
@@ -255,6 +264,11 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
         return use(fd, identity, rootFd);
       } finally { fs.closeSync(fd); }
     } finally { fs.closeSync(rootFd); }
+  }
+  const hasDirectoryIdentity = r => typeof r?.manifest_dir_identity === 'string' && /^\d+:\d+$/.test(r.manifest_dir_identity);
+  function withBoundRunDirectory(r, use) {
+    if (!hasDirectoryIdentity(r)) throw new Error('run directory has no recorded identity');
+    return withRunDirectory(r, use);
   }
   const openRunManifest = r => withRunDirectory(r, fd => openAt(fd, 'manifest.json'));
   const setState = (id, state, fields = {}) => {
@@ -391,10 +405,10 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (!r || !TERMINAL.has(r.state) || !r.manifest_pending || r.manifest_sha256 !== null) return;
     const text = r.manifest_pending;
     try {
-      withRunDirectory(r, fd => {
+      withBoundRunDirectory(r, fd => {
         const file = heldPath(fd, 'manifest.json'), digest = sha256(text);
         // Existing matching bytes can be the result of a cut after rename. Keep those bytes, not a fresh capture.
-        if (regularDigest(file, Buffer.byteLength(text))?.sha256 !== digest) {
+        if (regularDigest(file, Buffer.byteLength(text), { strict: true })?.sha256 !== digest) {
           const temporary = heldPath(fd, `.manifest-${randomBytes(8).toString('hex')}.tmp`);
           let ownedTemporary = false;
           try {
@@ -423,45 +437,49 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       });
     } catch (error) { log({ kind: 'lent_manifest_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
   }
-  // A capture failure is permanent only when the directory is proven gone or no longer ours; anything else (EMFILE, an
-  // unreadable folder, a busy filesystem) may clear, so it keeps an empty manifest_pending retry marker instead of
-  // being recorded as unavailable forever. reconcileAll retries the capture until RETENTION.manifestRetryMs.
-  const PERMANENT_CAPTURE = new Set(['ENOENT', 'ENOTDIR', 'ELOOP']);
-  const permanentCapture = error => PERMANENT_CAPTURE.has(error?.code)
-    || /was replaced|does not match its row/.test(String(error?.message ?? ''));
   function captureManifest(done, state) {
-    return withRunDirectory(done, (fd, identity) => {
+    return withBoundRunDirectory(done, (fd, identity) => {
       // Capture once. Replay never inspects mutable logs or output.
-      const output = regularDigest(heldPath(fd, 'out.log'));
+      const output = regularDigest(heldPath(fd, 'out.log'), RETENTION.perRunBytes, { strict: true });
       const manifest = { run_id: done.id, worker: done.worker, request_id: done.request_id, tool: done.tool, args_digest: done.args_digest, argv_digest: sha256(done.argv),
         environment: done.env_name, environment_version: done.env_version, isolation: done.isolation ? JSON.parse(done.isolation) : { ...DEFAULT_ISOLATION }, sources: JSON.parse(done.sources), state, cause: done.cause, exit_code: done.exit_code, signal: done.signal,
         started_at: done.started_at, ended_at: done.ended_at, captured_at: iso(now()),
         out_log_bytes: output?.bytes ?? 0, out_log_sha256: output === undefined ? sha256('') : output?.sha256 ?? null,
-        files: listOutFiles(null, { runFd: fd, max: 500, hashCap: RETENTION.perRunBytes }) };
+        files: listOutFiles(null, { runFd: fd, max: 500, hashCap: RETENTION.perRunBytes, strict: true }) };
       return { text: JSON.stringify(manifest, null, 1), identity };
     });
   }
-  const cleanCheckout = r => { try { withRunDirectory(r, fd => fs.rmSync(heldPath(fd, 'src'), { recursive: true, force: true })); } catch { /* best effort; retention cleans a proven directory later */ } };
-  // Retry a transiently failed capture. Success freezes the manifest for publication; a now-proven gone/replaced
-  // directory, or the retry bound expiring, settles the row as unavailable. Either way a proven directory's
-  // checkout is removed, and the row stays in retention accounting while the marker stands.
+  const cleanCheckout = r => {
+    try { withBoundRunDirectory(r, fd => fs.rmSync(heldPath(fd, 'src'), { recursive: true, force: true })); }
+    catch { /* best effort; never clean an unproven or replaced directory */ }
+  };
+  const retryableCapture = error => TRANSIENT_CAPTURE.has(error?.code);
+  const captureDelay = attempts => Math.min(CAPTURE_RETRY_MAX_MS, CAPTURE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
+  // Both time and attempt expiry settle through this path. A legacy marker
+  // without a persisted retry clock starts a fresh (bounded) clock once.
+  function settleCapture(r) {
+    const settled = db.prepare("UPDATE lent_runs SET manifest_pending=NULL WHERE id=? AND manifest_pending='' AND manifest_sha256 IS NULL").run(r.id);
+    if (settled.changes) cleanCheckout(r);
+    return row(r.id);
+  }
   function retryCapture(r) {
-    if (r.manifest_pending !== '' || r.manifest_sha256 !== null) return r;
-    if (now() - Date.parse(r.ended_at) >= RETENTION.manifestRetryMs) {
-      db.prepare("UPDATE lent_runs SET manifest_pending=NULL WHERE id=? AND manifest_pending='' AND manifest_sha256 IS NULL").run(r.id);
-      cleanCheckout(r);
-      return row(r.id);
-    }
+    if (!r || r.manifest_pending !== '' || r.manifest_sha256 !== null) return r;
+    if (!hasDirectoryIdentity(r)) return settleCapture(r);
+    const t = now(), started = r.manifest_retry_started_ms ?? t;
+    if (t - started >= RETENTION.manifestRetryMs || r.manifest_retry_attempts >= CAPTURE_RETRY_LIMIT) return settleCapture(r);
+    if (t < (r.manifest_retry_next_ms ?? t)) return r;
     let frozen;
     try { frozen = captureManifest(r, r.state); }
     catch (error) {
-      if (!permanentCapture(error)) return r;
-      db.prepare("UPDATE lent_runs SET manifest_pending=NULL WHERE id=? AND manifest_pending='' AND manifest_sha256 IS NULL").run(r.id);
+      const attempts = r.manifest_retry_attempts + 1;
+      if (!retryableCapture(error) || attempts >= CAPTURE_RETRY_LIMIT) return settleCapture(r);
+      db.prepare("UPDATE lent_runs SET manifest_retry_started_ms=?, manifest_retry_next_ms=?, manifest_retry_attempts=? WHERE id=? AND manifest_pending='' AND manifest_sha256 IS NULL")
+        .run(started, t + captureDelay(attempts), attempts, r.id);
       return row(r.id);
     }
-    db.prepare("UPDATE lent_runs SET manifest_pending=?, manifest_dir_identity=? WHERE id=? AND manifest_pending='' AND manifest_sha256 IS NULL")
-      .run(frozen.text, frozen.identity, r.id);
-    cleanCheckout({ ...r, manifest_dir_identity: frozen.identity });
+    const written = db.prepare("UPDATE lent_runs SET manifest_pending=? WHERE id=? AND manifest_pending='' AND manifest_sha256 IS NULL AND manifest_dir_identity=?")
+      .run(frozen.text, r.id, r.manifest_dir_identity);
+    if (written.changes) cleanCheckout(r);
     return row(r.id);
   }
   function finish(id, state, fields) {
@@ -471,22 +489,23 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     let frozen = null, retry = false;
     try { frozen = captureManifest(done, state); }
     catch (error) {
-      retry = !permanentCapture(error);
+      retry = retryableCapture(error);
       log({ kind: 'lent_manifest_capture_unavailable', run_id: id, retry });
     }
     // A proven terminal state must not depend on file availability. A failed
     // SQL commit is different: it may be retried, and was not terminal.
     const keys = Object.keys(fields);
-    const written = db.prepare(`UPDATE lent_runs SET state=?,manifest_pending=?,manifest_dir_identity=?${keys.map(k => `,${k}=?`).join('')}
+    const retryStarted = retry ? now() : null;
+    const written = db.prepare(`UPDATE lent_runs SET state=?,manifest_pending=?,manifest_retry_started_ms=?,manifest_retry_next_ms=?,manifest_retry_attempts=?${keys.map(k => `,${k}=?`).join('')}
       WHERE id=? AND state=? AND manifest_pending IS NULL AND manifest_sha256 IS NULL`)
-      .run(state, frozen?.text ?? (retry ? '' : null), frozen?.identity ?? current.manifest_dir_identity, ...keys.map(k => fields[k]), id, current.state);
+      .run(state, frozen?.text ?? (retry ? '' : null), retryStarted, retry ? retryStarted + captureDelay(1) : null, retry ? 1 : 0,
+        ...keys.map(k => fields[k]), id, current.state);
     if (!written.changes) return;
     // Post-commit bookkeeping must not mask the committed terminal state or block publication/advance.
     try { recordClaimWork(current, { managerActive: !!fields.ended_at && state !== 'lost' }); }
     catch (error) { log({ kind: 'lent_claim_activity_refused', run_id: id, reason: error.code ?? 'claim_not_current' }); }
-    // The checkout is not evidence. Rebind to the captured (or previously bound) directory, never to a
-    // replacement that appeared after the terminal write; a transient capture failure still cleans it.
-    if (frozen || retry) cleanCheckout({ ...current, manifest_dir_identity: frozen?.identity ?? current.manifest_dir_identity });
+    // A capture cannot supply a new identity. Recheck the original recorded identity before cleanup.
+    cleanCheckout(current);
     publishManifest(row(id));
     advance().catch(() => {});
   }
@@ -581,7 +600,10 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     }
   }
   async function reconcileAll(restarted = false) {
-    for (const r of db.prepare('SELECT * FROM lent_runs WHERE manifest_pending IS NOT NULL AND manifest_sha256 IS NULL').all()) publishManifest(retryCapture(expireManifest(r, now())));
+    for (const r of db.prepare('SELECT * FROM lent_runs WHERE manifest_pending IS NOT NULL AND manifest_sha256 IS NULL').all()) {
+      try { publishManifest(retryCapture(expireManifest(r, now()))); }
+      catch (error) { log({ kind: 'lent_manifest_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
+    }
     reconcileUnstarted(restarted);
     for (const r of db.prepare(`SELECT id FROM lent_runs WHERE state IN ('starting','working','stopping')`).all()) {
       try { await reconcile(r.id); } catch (error) { log({ kind: 'lent_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
@@ -626,7 +648,12 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     return bytes;
   };
   function expireManifest(r, t) {
-    if (r.manifest_pending !== null && r.manifest_sha256 === null && t - Date.parse(r.ended_at) >= RETENTION.manifestRetryMs) {
+    if (r.manifest_pending === '' && r.manifest_sha256 === null) {
+      if (!hasDirectoryIdentity(r) || (r.manifest_retry_started_ms !== null && t - r.manifest_retry_started_ms >= RETENTION.manifestRetryMs))
+        return settleCapture(r);
+      return r;
+    }
+    if (r.manifest_pending !== null && r.manifest_sha256 === null && t - (r.manifest_retry_started_ms ?? Date.parse(r.ended_at)) >= RETENTION.manifestRetryMs) {
       // An abandoned publication has no committed digest. Never promote a file
       // or publish different bytes; the owner read already says unavailable.
       db.prepare(`UPDATE lent_runs SET manifest_pending=NULL
@@ -636,7 +663,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     return r;
   }
   function cleanRun(r, removeDirectory) {
-    return withRunDirectory(r, (fd, identity, rootFd) => {
+    return withBoundRunDirectory(r, (fd, identity, rootFd) => {
       const dir = `/proc/self/fd/${fd}`;
       for (const name of fs.readdirSync(dir)) {
         if (removeDirectory || r.manifest_sha256 === null || name !== 'manifest.json')
@@ -669,11 +696,10 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
         total -= size; purged.push(r.id);
       }
     }
-    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_sha256 FROM lent_runs WHERE ended_at IS NOT NULL AND ended_at < ?").all(iso(t - RETENTION.rowMs))) {
+    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_sha256 FROM lent_runs WHERE manifest_pending IS NULL AND ended_at IS NOT NULL AND ended_at < ?").all(iso(t - RETENTION.rowMs))) {
       try {
-        // A legacy row without a bound directory or published evidence cannot
-        // authorize deletion of today's contents at that name.
-        if (r.manifest_dir_identity !== null || r.manifest_sha256 !== null) cleanRun(r, true);
+        // A legacy row without bound directory identity cannot authorize deletion at today's path.
+        if (hasDirectoryIdentity(r)) cleanRun(r, true);
       } catch { /* A missing or replaced directory is not ours to purge. */ }
       db.prepare('DELETE FROM lent_runs WHERE id=?').run(r.id);
     }
