@@ -82,40 +82,34 @@ export function admitT3Audit(db,worker,subject,{now=Date.now(),env=process.env}=
 // Result ids come from a remote service: keep plain id-shaped values readable, hash anything else.
 // An unbroken 24+ character alphanumeric run is the shape of an opaque credential, so it is hashed too.
 const plainId=value=>typeof value==='string'&&value.length<=512&&/^[A-Za-z0-9._:%-]+$/.test(value)&&!/[0-9a-f]{32,}/i.test(value)&&!/[A-Za-z0-9]{24,}/.test(value)&&!/^whsec_/i.test(value)&&redactSecrets(value).redacted===0;
-const safeIds=value=>Array.isArray(value)?value.map(safeIds)
-  :typeof value==='string'?(plainId(value)?value:`sha256:${sha256(value)}`)
-  :value&&typeof value==='object'?safeKeys(value)
-  :value;
-
-// Keys come from the same remote service and get the same check. A hashed key that meets an existing name gets a
-// numbered suffix, so no entry is lost.
-function safeKeys(value) {
-  const out={};
-  for(const [key,item] of Object.entries(value)) {
-    const base=plainId(key)?key:`sha256:${sha256(key)}`;
-    let name=base,n=2;
-    while(Object.hasOwn(out,name)) name=`${base} (${n++})`;
-    out[name]=safeIds(item);
+const resultIdFields=[['threadIds','threadId'],['projectIds','projectId'],['runIds','runId'],['messageIds','messageId']];
+// Preserve the compact list's full 50-thread view. Bound both work and output
+// for larger provider results; ignore nested values instead of recursing.
+const RESULT_IDS_PER_FIELD=64, RESULT_ID_MAX_BYTES=1024;
+const own=(value,key)=>value&&Object.hasOwn(value,key)?value[key]:undefined;
+const idRecord=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+function resultIds(result) {
+  const audit=own(result,'_audit_ids'), legacy=own(result,'t3_ids');
+  const grouped=idRecord(audit)?audit:idRecord(legacy)?legacy:null;
+  const projected={};
+  for(const [group,single] of resultIdFields) {
+    const items=grouped?own(grouped,group):[own(result,single)];
+    if(!Array.isArray(items)) continue;
+    const ids=[];
+    for(let i=0;i<Math.min(items.length,RESULT_IDS_PER_FIELD);i++) {
+      const item=own(items,i);
+      if(typeof item!=='string'||!item||item.length>RESULT_ID_MAX_BYTES||Buffer.byteLength(item)>RESULT_ID_MAX_BYTES) continue;
+      ids.push(plainId(item)?item:`sha256:${sha256(item)}`);
+    }
+    if(ids.length) projected[group]=ids;
   }
-  return out;
+  return projected;
 }
 
 export function appendT3Audit(db, entry, subject, resultStatus, result) {
-  const ids = result?._audit_ids && typeof result._audit_ids === 'object'
-    ? result._audit_ids
-    : result?.t3_ids && typeof result.t3_ids === 'object'
-      ? result.t3_ids
-      : result && typeof result === 'object'
-        ? Object.fromEntries([
-          ['threadIds', result.threadId ? [result.threadId] : []],
-          ['projectIds', result.projectId ? [result.projectId] : []],
-          ['runIds', result.runId ? [result.runId] : []],
-          ['messageIds', result.messageId ? [result.messageId] : []],
-        ].filter(([, items]) => items.length))
-        : {};
   db.prepare(`INSERT INTO t3_audit(at,call_id,subject,tool,args_summary,text_sha256,text_preview,result_status,t3_ids,worker,budget_version)
     VALUES(?,?,?,?,?,?,?,?,?,?,1)`).run(new Date().toISOString(), entry.call_id, subject, entry.tool,
-      entry.args_summary, entry.text_sha256, entry.text_preview, resultStatus, JSON.stringify(safeIds(ids)), entry.worker??'dot');
+      entry.args_summary, entry.text_sha256, entry.text_preview, resultStatus, JSON.stringify(resultIds(result)), entry.worker??'dot');
 }
 
 export function listT3Audit(db, since) {
