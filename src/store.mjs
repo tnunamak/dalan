@@ -66,7 +66,7 @@ import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
 import {migrateW2OwnerPolicy} from './w2-owner-policy.mjs';
 import {migrateW2Installation} from './w2-installation.mjs';
 import {CLARIFICATION_LIMIT,MODEL_ANSWER_ORIGIN,assertModelAnswer,migrateW2ClarifyAuthority,modelClarificationOptedIn,recordModelAnswer,setModelClarificationOptIn} from './w2-clarify-authority.mjs';
-import {createW2Effects,migrateW2Effects,recordJobChain,walkChain} from './w2-effects.mjs';
+import {createW2Effects,migrateW2Effects,recordJobChain,walkChain,W2_OWNER} from './w2-effects.mjs';
 import {assertSameConsumer,consumerRequiredError,shownDecision,UNNAMED_LEGACY} from './consumer.mjs';
 import {migrateW2HostReceipt,markContinuationUsed} from './w2-host-receipt.mjs';
 import {migrateConsumption,consumptionOf,recordReceipt,settleConsumedWaitNotices,unreceiptedResults,unreceiptedByReader,unreadStatus} from './consumption.mjs';
@@ -8679,6 +8679,15 @@ export class Store {
       ...liveness,
       ...(requesterPickup?{requester_pickup:requesterPickup}:{}),
     };
+  }
+  // Combines typed facts already recorded; a missing ledger is not evidence of zero spend or never held.
+  ownerWakeAccounting(id) {
+    const ledger=this.w2Effects.jobAccounting(W2_OWNER,id);
+    const wake=this.db.prepare("SELECT reason,at FROM lifecycle_events WHERE request_id=? AND type='wake_held' AND reason IS NOT NULL ORDER BY at DESC,id DESC LIMIT 1").get(id);
+    const time=Date.parse(wake?.at), last=ledger?.last_held??null;
+    const latest=Number.isSafeInteger(time)&&(!last||time>last.recorded_at_ms)
+      ?{kind:'wake',state:'held',reason:wake.reason,recorded_at_ms:time}:last;
+    return {last_held:latest,charged_cap:ledger?.charged_cap??null};
   }
   // The oldest wake still held for this request, with the typed reason its wake_held event recorded. Reads only.
   heldWake(id) {

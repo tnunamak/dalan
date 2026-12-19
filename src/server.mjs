@@ -3749,6 +3749,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!operatorPeek) {
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
         if(recovery) got.w2_return=recovery;
+        got.wake_accounting=store.ownerWakeAccounting(requestId);
       }
       if(offerFingerprint!==null)got.offer_identity_verified=true;
       if(lazySettle&&(lazySettle.ended?.length||lazySettle.settlement==='unknown'))got.settlement_read={settlement:lazySettle.settlement,...(lazySettle.outcome?{outcome:lazySettle.outcome}:{}),...(lazySettle.reason?{reason:lazySettle.reason}:{})};

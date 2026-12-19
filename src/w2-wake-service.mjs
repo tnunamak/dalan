@@ -112,8 +112,9 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       const record=Object.hasOwn(WAKE_ROUTE_RECORDS,name)?WAKE_ROUTE_RECORDS[name]:null;
       if(!record) return {ok:false,reason:'route_unqualified',detail:'no_route_record'};
       // One certificate per wake route and worker: the pairing is the record's, so a worker never borrows another's.
-      const input={route:`${route}@${name}`,installation:inst,paired_route:record.paired_route,serving_release_id:releaseId(),fingerprint,now};
-      if(!describe) return observeOnly?routeQualification(db,input):qualifyRoute(db,{...input,decide:routeDecide});
+      const input={route:`${route}@${name}`,record_route_id:record.route_id,installation:inst,paired_route:record.paired_route,
+        serving_release_id:releaseId(),fingerprint,now};
+      if(!describe) return readOnly?routeQualification(db,input):qualifyRoute(db,{...input,decide:routeDecide});
       const status=describeRouteQualification(db,input);
       return status.ok?status:{...status,decision:(({qualified,reasons})=>({qualified,reasons}))(decideRoute({route_id:record.route_id,paired_route:record.paired_route,serving_release_id:releaseId()},routeDecide))};
     };

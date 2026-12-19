@@ -9,6 +9,8 @@ import {ALLOWED_TRANSITIONS,DAY_MS,HOST_RECEIPT_LIVE,displayStage,W2_LIMITS,crea
 import {ISOLATION,authMessage,authenticateInstallation,generateReceiptKeyPair,migrateW2Installation,pairInstallation,depairInstallation} from '../src/w2-installation.mjs';
 import {migrateW2ReturnJournal} from '../src/w2-return-journal.mjs';
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
+import {Store} from '../src/store.mjs';
+import {formatGetSummary} from '../src/get-summary.mjs';
 
 const T0=Date.UTC(2034,0,1,12,0,0), MIN=60000;
 const digest=text=>createHash('sha256').update(text).digest('hex');
@@ -429,4 +431,51 @@ test('a route starts at most ROUTE_RETRIES_PER_WINDOW retries in the window, eve
   assert.equal(effects.get(keys[3]).next_attempt_ms,null);
   assert.equal(effects.markSending(keys[3],{fence:fences[3]}),false,'a held row never starts');
   assert.equal(db.prepare('SELECT count(*) n FROM w2_attempts WHERE n>=2').get().n,3);
+});
+
+test('owner wake accounting reads only the exact job ledger and does not refund unknown acceptance', t => {
+  const {effects,tx,reserve,state}=ledger(t);
+  const debit=reserve({requestId:'job-fixture',eventId:'event-a',cost:2});
+  assert.equal(effects.markSending(debit.effectKey),true);
+  effects.transition(debit.effectKey,'sending','uncertain','lost_reply');
+  assert.equal(reserve({requestId:'job-fixture',eventId:'event-a',cost:2}).replayed,true);
+  state.now++;
+  reserve({requestId:'job-fixture',eventId:'event-b',cost:11});
+  state.now++;
+  reserve({requestId:'job-fixture',eventId:'event-c',cost:11});
+  tx(()=>effects.reserve({owner:'o',requestId:'another-job',eventId:'other',kind:'continue',route:'resume:claude:s1',
+    caller:'receiver',bodyDigest:digest('b'),cost:11}));
+  assert.deepEqual(effects.jobAccounting('o','job-fixture'),{
+    last_held:{kind:'continue',state:'held',reason:'inbox_only:cost_unbounded',recorded_at_ms:state.now},
+    charged_cap:{continue:{effects:1,reserved_cost_units:2},attention:{effects:0}},
+  });
+  assert.equal(effects.jobAccounting('another-owner','job-fixture'),null);
+  assert.equal(effects.jobAccounting('o','nonexistent-job'),null);
+});
+
+test('a recorded zero charge is distinct from missing accounting; only definite negative releases the observed charge', t => {
+  const {effects,reserve}=ledger(t);
+  const debit=reserve({requestId:'job-fixture',eventId:'event-a'});
+  assert.equal(effects.markSending(debit.effectKey),true);
+  effects.transition(debit.effectKey,'sending','rejected_before_accept','definite_refusal');
+  assert.deepEqual(effects.jobAccounting('o','job-fixture'),{
+    last_held:null,charged_cap:{continue:{effects:0,reserved_cost_units:0},attention:{effects:0}},
+  });
+});
+
+
+test('the owner job projection shows a durable wake hold with no invented charge', t => {
+  const dir=mkdtempSync(join(tmpdir(),'job-wake-accounting-'));
+  const store=new Store(join(dir,'state.db'));
+  t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
+  const id='fixture-owner-wake', other='fixture-unrelated-job';
+  for(const request_id of [id,other]) store.submit({schema_version:1,request_id,brief:'inert',inputs:[],
+    execution_scope:'read-only'}, {mode:'none'}, null, 'fake-owner', false);
+  store.lifecycle(id,'wake_held','system','parent_stopped',null,{scope:'wake:inert',outcome:'unknown'});
+  const at=Date.parse(store.db.prepare("SELECT at FROM lifecycle_events WHERE request_id=? AND type='wake_held'").get(id).at);
+  const result=store.ownerWakeAccounting(id);
+  assert.deepEqual(result,{last_held:{kind:'wake',state:'held',reason:'parent_stopped',recorded_at_ms:at},charged_cap:null});
+  assert.deepEqual(store.ownerWakeAccounting(other),{last_held:null,charged_cap:null});
+  assert.match(formatGetSummary({wake_accounting:result},{id,cli:'dalan'}),/Last wake hold: parent_stopped/);
+  assert.doesNotMatch(formatGetSummary({wake_accounting:result},{id,cli:'dalan'}),/Wake cap charges/);
 });

@@ -136,7 +136,7 @@ export function decideRoute(input,decide=loadedDecision) {
   try { const result=decide(input); return result&&typeof result==='object'?result:DECISION_UNAVAILABLE; } catch { return DECISION_UNAVAILABLE; }
 }
 const refsDigest=refs=>createHash('sha256').update(JSON.stringify(refs.map(r=>[r.receipt_id,r.scenario,r.work_id,r.attempt_id,r.evidence_ref]).sort())).digest('hex');
-const validRefs=refs=>Array.isArray(refs)&&refs.length>0&&refs.every(r=>r&&typeof r==='object'&&text(r.receipt_id)&&text(r.scenario)&&text(r.work_id)&&text(r.attempt_id)&&text(r.evidence_ref));
+const validRefs=refs=>Array.isArray(refs)&&refs.length>0&&refs.every(r=>r&&typeof r==='object'&&text(r.receipt_id)&&text(r.scenario)&&text(r.work_id)&&(text(r.attempt_id)||(r.scenario==='submit'&&r.attempt_id===null))&&text(r.evidence_ref));
 const releasePart=release=>typeof release==='string'?release.split('/')[0]:'';
 
 const addPairedRoute=db=>{
@@ -172,10 +172,10 @@ export function certifyRoute(db,{route,installation,paired_route,serving_release
 }
 
 /** A valid unexpired matching certificate answers at once. Otherwise one decision is read and a certificate is issued only if it passes. */
-export function qualifyRoute(db,{route,installation,paired_route,serving_release_id,fingerprint,now,timeSource='settlement.clock',decide}={}) {
+export function qualifyRoute(db,{route,record_route_id=route,installation,paired_route,serving_release_id,fingerprint,now,timeSource='settlement.clock',decide}={}) {
   const first=routeQualification(db,{route,installation,paired_route,fingerprint,now});
   if(first.ok||!text(paired_route)||!pairing(installation)||!verifiedTime(now)) return first;
-  const decision=decideRoute({route_id:route,paired_route,serving_release_id},decide);
+  const decision=decideRoute({route_id:record_route_id,paired_route,serving_release_id},decide);
   if(decision.qualified!==true) return {...refuse(first.detail==='no_certificate'?'no_certificate':first.detail),decision:{qualified:false,reasons:decision.reasons??[]}};
   // A decision cannot see the harness permission, the protocol or the clock: it only passes again on the same receipts. Those receipts
   // were seen under the fingerprint and time the certificate holds, so they cannot re-issue it after a drift or after 30 days. A
