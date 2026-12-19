@@ -190,6 +190,15 @@ class Bridge {
     return Buffer.concat([cipher.update(Buffer.from(data, 'base64url')), cipher.final()]).toString('utf8');
   }
   sql(query, ...args) { const db = new DatabaseSync(path.join(this.config, 'as.sqlite')); db.exec('PRAGMA busy_timeout=5000'); try { return /^\s*select/i.test(query) ? db.prepare(query).all(...args) : db.prepare(query).run(...args); } finally { db.close(); } }
+  // The operator's remedy once the fixture swaps the clock under open work: attest the host clock, then wait until the bridge's
+  // drain has verified it, as `dalan settlement attest-clock` does on a real host.
+  // Drain rounds are spaced by the bridge's own elapsed time, so a fixture that froze that time passes `advance` to move it.
+  async attestClock(advance = () => {}) {
+    const r = this.cli(['settlement', 'attest-clock', '--json']); assert.equal(r.code, 0, r.stderr + r.stdout);
+    advance();
+    for (let i = 0; i < 300; i++) { if (this.bridgeDb("SELECT state FROM settlement_clock")[0]?.state === 'verified') return; await sleep(100); }
+    assert.fail('the attested clock was not verified: ' + JSON.stringify(this.bridgeDb('SELECT * FROM settlement_clock')));
+  }
   bridgeDb(query, ...args) { const db = new DatabaseSync(path.join(this.home, '.local/share/dot-bridge/bridge.db')); db.exec('PRAGMA busy_timeout=5000'); try { return /^\s*select/i.test(query) ? db.prepare(query).all(...args) : db.prepare(query).run(...args); } finally { db.close(); } }
   async rpc(bearer, method, params = {}, publicHost = null) {
     const request = publicHost ? fetchForPublicHost(publicHost) : fetch;
@@ -627,6 +636,7 @@ try {
     clock(issuedAt);
     try {
       assert.equal(await main.start(), true, main.stderr);
+      await main.attestClock(() => clock(issuedAt + 6000));
       const before = await keysOf(main); assert.equal(before.length, 1);
       const old = await vendor.connect('lark', { scope: 'openid dot-bridge.read dot-bridge.work' });
       const claims = JSON.parse(Buffer.from(old.tokens.id_token.split('.')[1], 'base64url'));
@@ -693,8 +703,11 @@ try {
       if (clockTable) {
         main.bridgeDb('DROP TRIGGER IF EXISTS w1_witness_settlement_clock_delete');
         main.bridgeDb('DELETE FROM settlement_clock');
+        // The drain cutoff is the clock row's high-water seed when the bridge finds open work and no anchor; forget it too.
+        main.bridgeDb('UPDATE settlement_service SET cutoff_ms=0');
       }
       assert.equal(await main.start(), true, main.stderr);
+      if (clockTable) await main.attestClock();
       if (clockTable) assert.equal(main.bridgeDb("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='w1_witness_settlement_clock_delete'").length, 1, 'the bridge did not restore the settlement clock delete guard');
     }
   });
