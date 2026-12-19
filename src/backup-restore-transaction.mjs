@@ -65,20 +65,70 @@ function write(adapter,fence,check,row,phase){
   return next;
 }
 
+function applyFenced(adapter,fence,check,{instance,transaction,stores}){
+  const row=validate({version:1,instance,transaction,stores,phase:'pending'});
+  if(adapter.readJournal(fence)!==null||
+     (typeof adapter.readStartupRetirement==='function'&&adapter.readStartupRetirement(fence)!==null))
+    fail('restore_transaction_exists','recover the existing install transaction first');
+  finalState(adapter,fence,check,row,'old');
+  write(adapter,fence,check,row,'pending');
+  for(const e of row.stores){
+    if(e.old!==null)move(adapter,fence,check,e,'active','escrow',e.old);
+    move(adapter,fence,check,e,'staged','active',e.next);
+  }
+  finalState(adapter,fence,check,row,'new');
+  return write(adapter,fence,check,row,'committed');
+}
+
 export function applyStagedCompleteRestore(adapter,{instance,transaction,stores}){
+  return fenced(adapter,instance,(fence,check)=>applyFenced(adapter,fence,check,{instance,transaction,stores}));
+}
+
+const digest=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
+const needServiceStorage=adapter=>{
+  if(['readStartupRetirement','retireJournalDurably','reserveStoppedWriter','reserveStoppedUpdate',
+      'readVerifiedStaging','readStagedMember'].some(fn=>typeof adapter?.[fn]!=='function'))
+    fail('restore_fence_unverified','exact service storage, retirement and writer/update fencing are required');
+};
+
+// Internal service integration boundary, not a command or an installed adapter.
+// Only the service-owned backend may open the authenticated archive and issue
+// the verified staging receipt. A caller supplies no paths, identities or seals.
+export function applyStoppedServiceRestore(adapter,instance,transaction){
+  needServiceStorage(adapter);
   return fenced(adapter,instance,(fence,check)=>{
-    const row=validate({version:1,instance,transaction,stores,phase:'pending'});
-    if(adapter.readJournal(fence)!==null||
-       (typeof adapter.readStartupRetirement==='function'&&adapter.readStartupRetirement(fence)!==null))
-      fail('restore_transaction_exists','recover the existing install transaction first');
-    finalState(adapter,fence,check,row,'old');
-    write(adapter,fence,check,row,'pending');
-    for(const e of row.stores){
-      if(e.old!==null)move(adapter,fence,check,e,'active','escrow',e.old);
-      move(adapter,fence,check,e,'staged','active',e.next);
-    }
-    finalState(adapter,fence,check,row,'new');
-    return write(adapter,fence,check,row,'committed');
+    if(!key(transaction))fail('restore_staging_unverified','restore transaction identity is missing');
+    const r=adapter.readVerifiedStaging(fence,instance,transaction);
+    if(r?.version!==1||r.verified!==true||r.instance!==instance||r.transaction!==transaction||
+       !digest(r.archive_sha256)||!Array.isArray(r.members)||r.members.length!==BACKUP_STORES.length)
+      fail('restore_staging_unverified','no verified exact five-store archive staging receipt');
+    const stores=BACKUP_STORES.map((name,i)=>{
+      check();
+      const member=r.members[i], actual=adapter.readStagedMember(fence,name);
+      const local=adapter.inspect(fence,name);
+      if(member?.name!==name||!key(member.identity)||!digest(member.sha256)||
+         actual?.instance!==instance||actual.transaction!==transaction||actual.name!==name||
+         actual.identity!==member.identity||actual.sha256!==member.sha256||local?.staged!==member.identity)
+        fail('restore_staging_unverified','unverified staged store: '+name);
+      return {name,old:local.active,next:member.identity};
+    });
+    return applyFenced(adapter,fence,check,{instance,transaction,stores});
+  });
+}
+
+// Update and startup reserve different exclusive roles under the SAME
+// installed-instance lock. Update does not recover, retire or erase an
+// outstanding restore; recovery/startup must resolve it first.
+export function reserveUpdateAfterCompleteRestore(adapter,instance){
+  needServiceStorage(adapter);
+  return fenced(adapter,instance,(fence,check)=>{
+    if(adapter.readJournal(fence)!==null||adapter.readStartupRetirement(fence)!==null)
+      fail('restore_transaction_exists','resolve the restore before reserving a service update');
+    check();
+    const r=adapter.reserveStoppedUpdate(fence,instance);
+    if(r?.instance!==instance||r.role!=='update'||r.exclusive!==true||!key(r.reservation))
+      fail('restore_fence_unverified','exact service-update reservation was not verified');
+    return {instance,reservation:r.reservation,role:'update'};
   });
 }
 

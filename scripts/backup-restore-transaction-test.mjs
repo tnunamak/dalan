@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
 import {BACKUP_STORES} from '../src/backup-complete-payload.mjs';
-import {applyStagedCompleteRestore,recoverCompleteRestoreBeforeStartup,reserveWriterAfterCompleteRestore} from '../src/backup-restore-transaction.mjs';
+import {applyStagedCompleteRestore,recoverCompleteRestoreBeforeStartup,reserveWriterAfterCompleteRestore,applyStoppedServiceRestore,reserveUpdateAfterCompleteRestore} from '../src/backup-restore-transaction.mjs';
 
 const instance='fixture-instance';
 const plan={instance,transaction:'fixture-txn',stores:BACKUP_STORES.map((name,i)=>({name,old:i===2?null:'old-'+i,next:'new-'+i}))};
@@ -208,4 +213,142 @@ test('a restart after a lost retirement reply must re-read old obligation and al
   assert.equal(reserveWriterAfterCompleteRestore(f.api,instance).recovery,'committed');
   assert.equal(f.retired().phase,'committed','audit receipt survives the writer reservation');
   f.expectNew();
+});
+
+// File-backed sandbox only: SQLite rows stand in for all five storage objects.
+// The persistent mutex and atomic CAS here do not qualify real filesystem trees.
+const sha=value=>createHash('sha256').update(value).digest('hex');
+function disposableService(t) {
+  const dir=mkdtempSync(join(tmpdir(),'restore-service-store-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const id='fixture-service', txn='fixture-staged', storage=join(dir,'stores.sqlite'), mutex=join(dir,'fence.sqlite');
+  const lockInit=new DatabaseSync(mutex); lockInit.exec('CREATE TABLE fence(id TEXT PRIMARY KEY)'); lockInit.close();
+  const dbInit=new DatabaseSync(storage); dbInit.exec(`
+    PRAGMA synchronous=FULL;
+    CREATE TABLE metadata(k TEXT PRIMARY KEY,v TEXT NOT NULL);
+    CREATE TABLE objects(name TEXT,slot TEXT,identity TEXT,bytes TEXT, PRIMARY KEY(name,slot),UNIQUE(identity));
+    CREATE TABLE audit(txn TEXT PRIMARY KEY,record TEXT NOT NULL);
+  `);
+  const members=BACKUP_STORES.map(name=>{
+    const bytes='new:'+name, identity='stage-'+name;
+    dbInit.prepare('INSERT INTO objects VALUES(?,?,?,?)').run(name,'active','original-'+name,'old:'+name);
+    dbInit.prepare('INSERT INTO objects VALUES(?,?,?,?)').run(name,'staged',identity,bytes);
+    return {name,identity,sha256:sha(bytes)};
+  });
+  const receipt={version:1,instance:id,transaction:txn,verified:true,archive_sha256:sha(JSON.stringify(members)),members};
+  dbInit.prepare('INSERT INTO metadata VALUES(?,?)').run('staging',JSON.stringify(receipt));
+  dbInit.prepare('INSERT INTO metadata VALUES(?,?)').run('installation',JSON.stringify(id)); dbInit.close();
+
+  function open() {
+    const db=new DatabaseSync(storage); db.exec('PRAGMA synchronous=FULL; PRAGMA busy_timeout=0');
+    const get=k=>{const r=db.prepare('SELECT v FROM metadata WHERE k=?').get(k);return r?JSON.parse(r.v):null;};
+    const put=(k,v)=>{if(v===null)db.prepare('DELETE FROM metadata WHERE k=?').run(k);
+      else db.prepare('INSERT OR REPLACE INTO metadata VALUES(?,?)').run(k,JSON.stringify(v));};
+    const tx=fn=>{db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result;}
+      catch(error){db.exec('ROLLBACK');throw error;}};
+    let held=null,moves=0,afterMove=()=>{};
+    const under=token=>{assert.equal(token,held);assert.ok(token);};
+    const reserve=(token,instance,role,expected=null)=>tx(()=>{
+      under(token);
+      assert.equal(get('installation'),instance); assert.equal(get('role'),null);
+      assert.equal(get('journal'),null); assert.equal(get('retirement')?.transaction??null,expected);
+      const proof={instance,role,exclusive:true,reservation:'reserved-'+role};
+      put('role',proof); put('retirement',null); return proof;
+    });
+    const adapter={
+      withStartupLock(instance,body){
+        const lock=new DatabaseSync(mutex); lock.exec('PRAGMA busy_timeout=0');
+        try{lock.exec('BEGIN EXCLUSIVE');}catch(error){lock.close();throw Object.assign(new Error('fixture service busy'),{code:'fixture_service_busy',cause:error});}
+        held={instance};
+        try{return body(held);}finally{held=null;try{lock.exec('ROLLBACK');}finally{lock.close();}}
+      },
+      checkStopped(token,instance){under(token);return {instance:get('installation'),stopped:get('role')===null,
+        exclusive:true,startupBound:token.instance===instance};},
+      inspect(token,name){under(token);return Object.assign({active:null,staged:null,escrow:null},
+        Object.fromEntries(db.prepare('SELECT slot,identity FROM objects WHERE name=?').all(name).map(row=>[row.slot,row.identity])));},
+      readVerifiedStaging(token){under(token);return get('staging');},
+      readStagedMember(token,name){under(token); const stage=db.prepare("SELECT identity,bytes FROM objects WHERE name=? AND slot='staged'").get(name);
+        return stage?{instance:id,transaction:txn,name,identity:stage.identity,sha256:sha(stage.bytes)}:null;},
+      readJournal(token){under(token);return get('journal');},
+      readStartupRetirement(token){under(token);return get('retirement');},
+      writeJournalDurably(token,row){under(token);return tx(()=>{
+        const prior=get('journal');
+        assert.equal(prior?.phase??null,row.phase==='pending'?null:'pending');
+        if(prior)assert.deepEqual({...prior,phase:row.phase},row);
+        put('journal',row);
+      });},
+      renameDurably(token,name,from,to,expected){under(token);tx(()=>{
+        const changed=db.prepare('UPDATE objects SET slot=? WHERE name=? AND slot=? AND identity=?').run(to,name,from,expected);
+        assert.equal(changed.changes,1);
+      });afterMove(++moves);},
+      retireJournalDurably(token,row){under(token);tx(()=>{
+        assert.deepEqual(get('journal'),row); assert.equal(get('retirement'),null);
+        db.prepare('INSERT INTO audit VALUES(?,?)').run(row.transaction,JSON.stringify(row));
+        put('retirement',row);put('journal',null);
+      });},
+      reserveStoppedWriter:(token,instance,txn)=>reserve(token,instance,'writer',txn),
+      reserveStoppedUpdate:(token,instance)=>reserve(token,instance,'update'),
+    };
+    return {adapter,db,get,close:()=>db.close(),afterMove:fn=>{afterMove=fn;},
+      readWriter:()=>get('role')?.role==='writer'&&!get('journal')&&!get('retirement')
+        ?BACKUP_STORES.map(name=>db.prepare("SELECT bytes FROM objects WHERE name=? AND slot='active'").get(name)?.bytes):null};
+  }
+  return {open,id,txn};
+}
+
+test('service storage: partial staged capture and wrong stopped installation write nothing',t=>{
+  const f=disposableService(t), s=f.open(); t.after(s.close);
+  assert.throws(()=>applyStoppedServiceRestore({},f.id,f.txn),{code:'restore_fence_unverified'});
+  assert.throws(()=>applyStoppedServiceRestore(s.adapter,'other-install',f.txn),{code:'restore_fence_unverified'});
+  s.db.prepare("UPDATE objects SET bytes='corrupt' WHERE name='artifacts' AND slot='staged'").run();
+  assert.throws(()=>applyStoppedServiceRestore(s.adapter,f.id,f.txn),{code:'restore_staging_unverified'});
+  assert.equal(s.get('journal'),null);
+  assert.equal(s.db.prepare("SELECT count(*) n FROM objects WHERE slot='active' AND bytes LIKE 'old:%'").get().n,5);
+  assert.equal(s.readWriter(),null);
+});
+
+test('service storage: a lost move reply stays invisible and recovery atomically exposes the complete old set',t=>{
+  const f=disposableService(t);
+  const s=f.open();
+  s.afterMove(n=>{
+    const other=f.open();
+    try{
+      assert.equal(other.readWriter(),null);
+      assert.throws(()=>reserveUpdateAfterCompleteRestore(other.adapter,f.id),{code:'fixture_service_busy'});
+      assert.throws(()=>reserveWriterAfterCompleteRestore(other.adapter,f.id),{code:'fixture_service_busy'});
+    } finally {other.close();}
+    if(n===4)throw new Error('fixture lost move reply');
+  });
+  assert.throws(()=>applyStoppedServiceRestore(s.adapter,f.id,f.txn),/fixture lost move reply/);
+  s.close();
+  const reboot=f.open();t.after(reboot.close);
+  assert.equal(reboot.get('journal').phase,'pending');
+  assert.equal(reboot.readWriter(),null);
+  assert.throws(()=>reserveUpdateAfterCompleteRestore(reboot.adapter,f.id),{code:'restore_transaction_exists'});
+  assert.equal(reserveWriterAfterCompleteRestore(reboot.adapter,f.id).recovery,'rolled_back');
+  assert.deepEqual(reboot.readWriter(),BACKUP_STORES.map(name=>'old:'+name));
+  assert.equal(reboot.get('retirement'),null);
+  assert.equal(JSON.parse(reboot.db.prepare('SELECT record FROM audit WHERE txn=?').get(f.txn).record).phase,'rolled_back');
+});
+
+test('service storage: committed set and writer/update exclusion survive reopening all fixture connections',t=>{
+  const f=disposableService(t);
+  const s=f.open();
+  assert.equal(applyStoppedServiceRestore(s.adapter,f.id,f.txn).phase,'committed'); s.close();
+  const reboot=f.open();
+  assert.equal(reboot.readWriter(),null);
+  assert.throws(()=>reserveUpdateAfterCompleteRestore(reboot.adapter,f.id),{code:'restore_transaction_exists'});
+  assert.equal(reserveWriterAfterCompleteRestore(reboot.adapter,f.id).recovery,'committed'); reboot.close();
+  const next=f.open(); t.after(next.close);
+  assert.deepEqual(next.readWriter(),BACKUP_STORES.map(name=>'new:'+name));
+  assert.equal(JSON.parse(next.db.prepare('SELECT record FROM audit WHERE txn=?').get(f.txn).record).phase,'committed');
+  assert.throws(()=>reserveUpdateAfterCompleteRestore(next.adapter,f.id),{code:'restore_fence_unverified'});
+  assert.throws(()=>applyStoppedServiceRestore(next.adapter,f.id,f.txn),{code:'restore_fence_unverified'});
+
+  const other=disposableService(t), updater=other.open();
+  assert.equal(reserveUpdateAfterCompleteRestore(updater.adapter,other.id).role,'update'); updater.close();
+  const blocked=other.open();t.after(blocked.close);
+  assert.equal(blocked.readWriter(),null);
+  assert.throws(()=>reserveWriterAfterCompleteRestore(blocked.adapter,other.id),{code:'restore_fence_unverified'});
+  assert.throws(()=>applyStoppedServiceRestore(blocked.adapter,other.id,other.txn),{code:'restore_fence_unverified'});
 });
