@@ -148,6 +148,41 @@ test('a start re-records a pin that an older updater dropped from the receipt, b
   assert.equal(fs.readFileSync(file,'utf8'),text);
 });
 
+test('serving repairs only the exact interrupted owner and key publish pair',t=>{
+  const {home}=fixture(t),a=home('interrupted-publish');
+  const file=path.join(a.config,'service-install.json'), key=path.join(a.config,'operator.key');
+  const ownerFile=path.join(a.data,'service-owner-binding');
+  fs.writeFileSync(key,keyA+'\n',{mode:0o600});
+  const old={schema_version:1,home:a.home,unit:'fixture'};
+  fs.writeFileSync(file,JSON.stringify(old),{mode:0o600});
+  const inspect=()=>binding.inspectManagedServiceStartup(a.home,a.config,a.data,{managedLaunch:true});
+  const pinned=binding.pinManagedServiceOwnerOnStart(a.home,a.config,a.data,inspect().receipt);
+  const owner=binding.bindManagedServiceOwner(a.home,a.config,a.data,keyA,pinned);
+  fs.writeFileSync(file,JSON.stringify(old));
+  const keyTemp=key+'.123.abcdef012345.tmp',ownerTemp=ownerFile+'.456.fedcba543210.tmp';
+  fs.linkSync(key,keyTemp);fs.linkSync(ownerFile,ownerTemp);
+  const before=fs.readFileSync(file,'utf8');
+  assert.equal(inspect().owner_pin_pending,true);
+  assert.equal(fs.readFileSync(file,'utf8'),before);
+  assert.equal(fs.statSync(key).nlink,2);
+  assert.equal(fs.statSync(ownerFile).nlink,2);
+  const repair=()=>binding.repairInterruptedManagedOwnerPublish(a.home,a.config,a.data,inspect().receipt);
+  repair();
+  assert.equal(fs.existsSync(keyTemp),false);
+  assert.equal(fs.existsSync(ownerTemp),false);
+  assert.equal(binding.readServiceOperatorKey(a.config),keyA);
+  assert.equal(binding.readStoredServiceOwner(a.data),owner);
+  assert.equal(binding.pinManagedServiceOwnerOnStart(a.home,a.config,a.data,inspect().receipt).install_owner_sha256,owner);
+  fs.writeFileSync(file,JSON.stringify(old));
+  for (const foreign of [ownerFile+'.different',path.join(a.config,path.basename(ownerTemp))]) {
+    fs.linkSync(ownerFile,foreign);
+    assert.throws(repair,{code:'service_owner_pin_required'});
+    assert.equal(fs.existsSync(foreign),true);
+    assert.equal(fs.statSync(ownerFile).nlink,2);
+    fs.unlinkSync(foreign);
+  }
+});
+
 test('legacy startup cannot establish new ownership if the old home proof is absent or differs',t=>{
   const {home}=fixture(t),a=home('startup-refuse'),other=home('startup-other');
   const file=path.join(a.config,'service-install.json'),key=path.join(a.config,'operator.key');
