@@ -53,7 +53,7 @@ import { sweepAnswerJournalRetention } from './answer-journal-retention.mjs';
 import os from 'node:os';
 import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { parseDeclaredMode, declareWorkerMode, refreshWorkerMode, readOnlyWorkerMode } from './worker-mode.mjs';
-import { loadWorkers, workerDestinationDeclarations, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
+import { loadWorkers, workerDestinationDeclarations, workerDestinationWarnings, destinationSubmissionWarnings, loadEffectiveOwnerWorkers, hasInstalledDatabase, legacyMarkerPath, seedWorkerRepos, resolveWorker, hasCapability, assertTarget, submitTarget, submitFreshExplicitTarget, ensureWorkerRelationship, startWorkerRelationshipAfterApproval } from './workers.mjs'; import { SELFCHECK_REDIRECT } from './try-selfcheck.mjs';
 import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
@@ -267,7 +267,9 @@ function ownerWorkerDestinations() {
     const profile=loadWorkers(workersFile,{builtin:builtinMode});
     if(!legacyProfile&&profile.legacy) return {worker_destinations_state:'unavailable'};
     // Declarations come from the owner's worker config; the bridge never checks them, so every consumer gets the label.
-    return {worker_destinations:workerDestinationDeclarations(profile),worker_destinations_state:'declared_not_verified'};
+    const warnings=workerDestinationWarnings(profile);
+    return {worker_destinations:workerDestinationDeclarations(profile),worker_destinations_state:'declared_not_verified',
+      ...(Object.keys(warnings).length?{worker_data_flow_warnings:warnings}:{})};
   } catch { return {worker_destinations_state:'unavailable'}; }
 }
 // Owner-only log line: keep nested causes, but bound the size and never run a custom inspect hook from a loaded error.
@@ -2063,7 +2065,12 @@ async function submitPolicy(body,req,dryRun) {
     }
     return store.pullQueue.submit(payload,identity,options,routing,approvals,owner,{dryRun});
   });
-  if(dryRun)return {...result,destination_disclosures:disclosures,excluded_workers:excludedWorkers};
+  if(dryRun) {
+    const submission_warnings=Object.entries(disclosures).flatMap(([worker,disclosure])=>
+      destinationSubmissionWarnings(disclosure).map(warning=>worker+': '+warning));
+    return {...result,destination_disclosures:disclosures,excluded_workers:excludedWorkers,
+      ...(submission_warnings.length?{submission_warnings}: {})};
+  }
   log({kind:'policy_work_submitted',request_id:identity.request_id,work_order_id:result.work_order_id});
   return {...result,execution,excluded_workers:excludedWorkers};
 }
@@ -3383,7 +3390,8 @@ const adminServer=http.createServer(async(req,res)=>{
           !store.hasAssignment(payload.request_id))
         store.verificationRequirements(payload,jobExecution,{warn:false});
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
-      const submissionWarnings=[...(order?.warnings??[]),...implementationSubmissionWarnings(payload)];
+      const submissionWarnings=[...(order?.warnings??[]),...implementationSubmissionWarnings(payload),
+        ...(dryRun?destinationSubmissionWarnings(disclosure):[])];
       if(dryRun) {
         log({kind:'submit_dry_run',request_id:submitted.request_id,task_kind:meta.task_kind??null,source:meta.source??null,verdict:order?.verdict??'admissible',reason_codes:(order?.reasons??[]).map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
         const scope=!order||order.verdict==='admissible'?repositoryReadScope(existingRequest?.assignment??payload):{};

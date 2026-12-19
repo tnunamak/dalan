@@ -177,6 +177,19 @@ export function parseWorkers(value,{builtin=false,builtinConnectionIds}={}) {
 }
 
 const destinationFields=['operator','provider','data_categories','retention','training','terms','region'];
+// Both documented legacy spellings and the short spellings are understood.
+// Map only for coverage; never rewrite the recorded approval declaration.
+export const DESTINATION_DATA_CATEGORIES=Object.freeze({
+  assignment:'assignment',assignments:'assignment',repository:'repository',result:'result',results:'result',
+});
+const missingDestinationDeclaration='No destination declaration: provider, data categories, retention and training are unverified.';
+export function destinationSubmissionWarnings(disclosure) {
+  return disclosure==null?[missingDestinationDeclaration]:[...disclosure.data_flow_warnings??[]];
+}
+export function workerDestinationWarnings(profile) {
+  return Object.fromEntries([...profile.workers].filter(([,config])=>config.destination===undefined)
+    .map(([worker])=>[worker,destinationSubmissionWarnings(null)]));
+}
 function parseDestinationDeclaration(value) {
   object(value,destinationFields);
   const result={};
@@ -185,6 +198,9 @@ function parseDestinationDeclaration(value) {
     if(field==='data_categories') {
       if(entry!==null&&(!Array.isArray(entry)||entry.length>32||entry.some(x=>typeof x!=='string'||!x.trim()||x.length>256)))
         fail('destination.data_categories must be null or at most 32 nonempty strings');
+      if(entry?.some(category=>!Object.hasOwn(DESTINATION_DATA_CATEGORIES,category)))
+        throw Object.assign(new Error('workers: unknown destination data category; allowed values: '+Object.keys(DESTINATION_DATA_CATEGORIES).join(', ')),
+          {code:'unknown_destination_data_category'});
       result[field]=entry===null?null:[...new Set(entry)].sort();
     } else {
       if(entry!==null&&(typeof entry!=='string'||!entry.trim()||entry.length>2048))
@@ -232,10 +248,11 @@ export function destinationDisclosure(profile,worker,execution,assignment={},{re
   // invalidating existing approvals or blocking older workers.
   const jobCategories=['assignment',...(repositories.length?['repository']:[])];
   const declared=identity.declaration;
+  const canonicalCategories=new Set(declared.data_categories?.map(category=>DESTINATION_DATA_CATEGORIES[category]));
   const data_flow_warnings=[
     ...(declared.data_categories===null
       ?['data_categories undeclared: cannot confirm this worker may receive '+jobCategories.join(', ')+' data']
-      :jobCategories.filter(c=>!declared.data_categories.includes(c))
+      :jobCategories.filter(c=>!canonicalCategories.has(c))
         .map(c=>'data category not declared for this worker: '+c)),
     ...['provider','retention','training'].filter(f=>declared[f]==null)
       .map(f=>f+' undeclared for this worker'),
