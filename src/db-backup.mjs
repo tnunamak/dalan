@@ -199,11 +199,22 @@ function stageCopy(file, dbFile) {
 
 const liveState = dbFile => { try { return historyState(dbFile); } catch { return null; } };
 
+function checkStagedConfig(stage, dbFile, configRoot, timeout) {
+  try {
+    const keyFile = `${path.join(fs.realpathSync(path.dirname(dbFile)),path.basename(dbFile))}.secrets/storage.key`;
+    if (fs.existsSync(keyFile)) { fs.mkdirSync(`${stage.staged}.secrets`, { mode: 0o700 }); fs.copyFileSync(keyFile, path.join(`${stage.staged}.secrets`, 'storage.key')); fs.chmodSync(path.join(`${stage.staged}.secrets`, 'storage.key'), 0o600); }
+    const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', stage.stageDir, configRoot], { encoding: 'utf8', timeout });
+    const output = (check.status === 0 ? check.stdout : check.stderr || check.stdout)?.trim() ?? '';
+    if (check.status !== 0) throw fail('restore_check_failed', `restore_check_failed: restore-check FAILED on the copy: ${output}\nNothing was changed; the current database is still in place. Fix what the check names (a missing or wrong key, a damaged authorization store), or try another copy.`);
+    return output;
+  } finally { fs.rmSync(`${stage.staged}.secrets`, { recursive: true, force: true }); }
+}
+
 // `dalan restore FILE`: check it and describe the plan; with `apply`, put it in place and keep the database it replaces.
 // A copy is restored only when it matches the newest witness checkpoint and the covered live history (see restore-witness.mjs);
 // otherwise it is `restore_unverified` and archive-only, and `archive` writes it read-only to a folder outside the home. Every check runs against a staged copy before
 // anything is moved. `isRunning`, `stopHelp` and `startHelp` come from the caller, which knows how this home is served.
-export function restoreDatabase(dbFile, source, { supported, apply = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now() } = {}) {
+export function restoreDatabase(dbFile, source, { supported, apply = false, verifyStaged = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now() } = {}) {
   const file = path.resolve(source);
   if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw fail('restore_no_file', `${file} is not a file; run \`dalan restore --list\` to see the copies`);
   if (fs.existsSync(dbFile) && fs.realpathSync(file) === fs.realpathSync(dbFile)) throw fail('restore_is_live', 'that file is the live database; choose a backup copy');
@@ -248,7 +259,11 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
     };
     const verdict = live => { try { assertConfig(); const witness = checkRestore({ witnessRoot: root, homeId, candidate, issuer, live: overCopy(live) }); return { ok: true, generation: witness.witness_generation, at: witness.at }; } catch (error) { if (!error.code) throw error; return { ok: false, code: error.code, message: error.message, error }; } };
     if (!apply) {
-      const seen = verdict(fs.existsSync(dbFile) ? liveState(dbFile) : null);
+      let seen = verdict(fs.existsSync(dbFile) ? liveState(dbFile) : null);
+      if(verifyStaged&&seen.ok&&configRoot) {
+        try { checkStagedConfig(stage,dbFile,configRoot,30_000); seen=verdict(liveState(dbFile)); }
+        catch(error) { seen={ok:false,code:error.code??'restore_check_failed',message:error.message}; }
+      }
       plan.witness = { ok: seen.ok, ...(seen.ok ? { generation: seen.generation, at: seen.at } : { code: seen.code, message: seen.message }) };
       return plan;
     }
@@ -266,12 +281,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
       try { plan.carried = carryLiveHighWater(stage.staged, dbFile); }
       catch (error) { throw fail('restore_failed', `could not carry the live database's sequence high-water into the copy: ${error.message}. Nothing was changed.`); }
       if (configRoot) {
-        // Verify the staged copy against the owner's live (stopped-service) config root with the read-only restore check, before the current database moves.
-        const keyFile = `${path.join(fs.realpathSync(dir), base)}.secrets/storage.key`;
-        if (fs.existsSync(keyFile)) { fs.mkdirSync(`${stage.staged}.secrets`, { mode: 0o700 }); fs.copyFileSync(keyFile, path.join(`${stage.staged}.secrets`, 'storage.key')); fs.chmodSync(path.join(`${stage.staged}.secrets`, 'storage.key'), 0o600); }
-        const check = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('./restore-check.mjs', import.meta.url)), '--live-config', stage.stageDir, configRoot], { encoding: 'utf8' });
-        const output = (check.status === 0 ? check.stdout : check.stderr || check.stdout).trim();
-        if (check.status !== 0) throw fail('restore_check_failed', `restore_check_failed: restore-check FAILED on the copy: ${output}\nNothing was changed; the current database is still in place. Fix what the check names (a missing or wrong key, a damaged authorization store), or try another copy.`);
+        const output = checkStagedConfig(stage, dbFile, configRoot);
         // Embed the check report with this restore's qualification, not the standalone check's
         // archive-only label: the witness verdict above is what qualifies the restored home.
         let reportOutput = output;
@@ -280,7 +290,6 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
           if (report && typeof report === 'object') { report.restore_qualification = plan.restore_qualification; reportOutput = JSON.stringify(report); }
         } catch { /* a non-JSON check output is embedded verbatim */ }
         plan.restore_check = { ok: true, output: reportOutput };
-        fs.rmSync(`${stage.staged}.secrets`, { recursive: true, force: true });
       }
       assertConfig();
       let aside = path.join(dir, `${base}.replaced-${stamp}`);

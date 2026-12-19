@@ -1,7 +1,7 @@
 import {createHash,createHmac} from 'node:crypto';
 import {transient} from './admin-http-client.mjs';
 import {TaskState} from '@a2a-js/sdk';
-import {TaskNotFoundError,TaskNotCancelableError,UnsupportedOperationError,RequestMalformedError} from '@a2a-js/sdk/errors';
+import {A2AError,TaskNotFoundError,TaskNotCancelableError,UnsupportedOperationError,RequestMalformedError} from '@a2a-js/sdk/errors';
 import {JsonRpcTransportHandler,ServerCallContext} from '@a2a-js/sdk/server';
 import {LegacyJsonRpcTransportHandler} from '@a2a-js/sdk/compat/v0_3/server';
 const hash=text=>createHash('sha256').update(text).digest('hex');
@@ -95,7 +95,7 @@ export function configureA2aRequester({db,settings,config,build}) {
   }catch{return disabled('a2a_requester_startup_unavailable');}
 }
 
-export function createA2aRequester({db,endpoint,worker,authorize,credential,existingCredential,contextCredential,admin,redact=x=>x}) {
+export function createA2aRequester({db,endpoint,worker,authorize,credential,existingCredential,contextCredential,admin,redact=x=>x,recoveryRefusal=()=>null}) {
   const uri=new URL(endpoint);
   if(uri.protocol!=='https:'||uri.username||uri.password||uri.search||uri.hash)throw Error('A2A requester endpoint must be canonical HTTPS');
   const cardFields={name:'Dalan',description:'Offer scoped text work and retrieve its original durable result.',version:'1',
@@ -235,6 +235,10 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,exis
           if(latest?.task_id!==prior.task_id)throw unsupported();
           if(!allowed(actor(ctx),'submit'))throw new TaskNotFoundError();
         }
+        const refusal=recoveryRefusal();
+        if(refusal)throw new A2AError({message:refusal.error,metadata:{
+          code:refusal.code,retry_after_seconds:String(refusal.retry_after_seconds),request_certainty:'declined',
+        }});
         if(!requested)db.prepare('INSERT OR IGNORE INTO inbound_a2a_contexts VALUES(?,?)').run(contextId,key);
         db.prepare('INSERT OR IGNORE INTO inbound_a2a_tasks(task_id,context_id,principal_key,op_key,intent_hash,prior_task) VALUES(?,?,?,?,?,?)')
           .run(taskId,contextId,key,op,digest,prior?.task_id??null);
