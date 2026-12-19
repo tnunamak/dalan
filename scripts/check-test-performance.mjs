@@ -68,8 +68,9 @@ function fixtureWaitCost(source, file) {
         if (!n?.type || (n !== scope.body && /Function/.test(n.type))) continue;
         if (n.type === 'VariableDeclaration' && n.kind === 'var' && declarationNames(n).has(name)) return true;
         for (const value of Object.values(n)) {
-          if (Array.isArray(value)) for (const child of value) if (child?.type) stack.push(child);
-          else if (value?.type) stack.push(value);
+          if (Array.isArray(value)) {
+            for (const child of value) if (child?.type) stack.push(child);
+          } else if (value?.type) stack.push(value);
         }
       }
       return false;
