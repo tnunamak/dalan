@@ -5,6 +5,22 @@ import path from 'node:path';
 import test from 'node:test';
 import { updateService } from '../src/service-update.mjs';
 
+test('the durable update receipt sanitizes nested lower-layer error text before it is written',async()=>{
+  const {registerSecret,redactOutput}=await import('../src/redaction.mjs');
+  const marker='ordinary private fixture phrase';
+  registerSecret(marker);
+  const source=fs.readFileSync(new URL('../src/service-update.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('function recordResult('),end=source.indexOf('\n// A pre-update probe',start);
+  assert.ok(start>=0&&end>start);
+  const writes=[];
+  const persist=new Function('atomic','readResultStamp','redactOutput',source.slice(start,end)+'\nreturn recordResult;')(
+    (_f,text)=>writes.push(text),()=>null,redactOutput);
+  assert.equal(persist('/inert-receipt',{outcome:'failed',error:marker,rollback_receipt:{note:marker}},1),true);
+  assert.equal(writes.length,1);
+  assert(!writes[0].includes(marker));
+  assert.equal(JSON.parse(writes[0]).outcome,'failed');
+});
+
 test('a prepared update abort preserves the unit edit and original selection', async t => {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-prepared-rollback-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));

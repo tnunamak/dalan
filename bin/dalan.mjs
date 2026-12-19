@@ -102,7 +102,8 @@ if (help) {
   catch (error) {
     const { explainRouteError } = await import('../src/gozar-routes.mjs');
     const { fix } = explainRouteError(error);
-    process.stderr.write(`dalan: service: ${error.message}\n${fix ? `Next: ${fix}\n` : ''}`);
+    const {safeDiagnostic}=await import('../src/diagnostic.mjs');
+    process.stderr.write(`dalan: service: ${safeDiagnostic(error.message,1000)}\n${fix ? `Next: ${safeDiagnostic(fix,1000)}\n` : ''}`);
     process.exitCode = automaticRecovery ? RECOVERY_FAILED_EXIT : 1;
   }
 } else if (process.argv[2] === 'try') {

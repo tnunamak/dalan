@@ -15,6 +15,8 @@ import { pendingUpdate, keptUpdates, updaterRunning, beginAutomaticRecovery, aut
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
+import { safeDiagnostic } from './diagnostic.mjs';
+import { redactOutput } from './redaction.mjs';
 import { prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
 import { requireUpgradeCustody } from './service-recovery-custody.mjs';
 import { planConfigMigrations, applyConfigMigrations } from './config-migrations.mjs';
@@ -735,7 +737,7 @@ function recordResult(file, result, startedAtMs) {
       const existing = readResultStamp(file);
       if (existing !== null && existing >= startedAtMs) return false;
     }
-    atomic(file, JSON.stringify({ ...result, started_at_ms: startedAtMs, timestamp: new Date().toISOString() }));
+    atomic(file, JSON.stringify({ ...redactOutput(result), started_at_ms: startedAtMs, timestamp: new Date().toISOString() }));
     return true;
   }
   catch {
@@ -968,7 +970,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
     phase = 'rehearse_migration';
     let rehearsal;
     try { rehearsal = await rehearseMigration({ home, candidate, node: receipt.node, minimumSeconds: rehearsalTimeoutSeconds, remainingMs: () => deadline - now() }) ?? undefined; }
-    catch (error) { throw Object.assign(new Error(error.message), { updateOutcome: 'candidate_migration_failed', detail: String(error.message).slice(0, 700) }); }
+    catch (error) { throw Object.assign(new Error(safeDiagnostic(error.message,700)), { updateOutcome: 'candidate_migration_failed', detail: safeDiagnostic(error.message,700) }); }
     // Every config migration is planned before anything stops: a file it refuses ends the update with nothing changed.
     phase = 'config_migrations';
     let configPlan;
@@ -1167,7 +1169,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
           rollbackError.rollback_receipt=rollbackReceipt({home,repo:oldRepo,receipt,live:readback,databaseRestored,drain,restoreNote});
           throw rollbackError;
         }
-        const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`);
+        const e = new Error(`update failed: ${safeDiagnostic(error.message,700)}; rollback failed: ${safeDiagnostic(rollbackError.message,700)}`);
         // A refused rollback that closed the update as a forward repair has its own outcome; the record keeps its words and the kept copy.
         if (KEPT_FORWARD.has(rollbackError.code) && rollbackError.kept) Object.assign(e, { updateOutcome: rollbackError.code, detail: rollbackError.message, kept: rollbackError.kept });
         else e.updateOutcome = 'rollback_failed';
