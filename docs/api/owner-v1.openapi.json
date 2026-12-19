@@ -10,7 +10,7 @@
     "/owner/v1/status": {
       "get": {
         "operationId": "ownerStatus",
-        "description": "Advisory bridge status, no new authority.",
+        "description": "Advisory bridge status, no new authority. The owner_attention.budget counters cover the rolling 24-hour reservation window: accepted_alerts_24h means host acceptance, not that a person saw the notice; cap_suppressed_24h counts occurrences whose newest revision is still cap-suppressed. The budget bindings distinguish bridge alerts from worker notes without exposing destinations.",
         "responses": {"200": {"$ref":"#/components/responses/OwnerJson"}, "default":{"$ref":"#/components/responses/OwnerProblem"}}
       }
     },

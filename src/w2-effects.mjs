@@ -538,17 +538,24 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
     return {state:'ready',bytes:Buffer.from(bytes)};
   }
 
-  /** dalan-design.md "Attention": what the owner was actually interrupted by, beside the caps. Over the same rolling 24 h as the caps:
-   *  `interrupts_24h` counts alerts the owner's channel accepted (host_accepted, turn_started, used); an alert whose send is unconfirmed
-   *  (uncertain) is not counted as an interrupt. `cap_suppressed_24h` counts alerts an attention cap held back, so a cap that bites
-   *  is visible. Review minutes are not measured here. */
+  /** Measure the cap's rolling reservation window. Host acceptance is not evidence that a person saw a notice.
+   * A superseded suppression remains in the receipt history but no longer counts as cap-held. */
   function attentionMeasured(owner,since) {
-    const n=(where,...args)=>db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind='attention' AND reserved_ms>? AND ${where}`)
-      .get(owner,since,...args).n;
-    return {
-      interrupts_24h:n("state IN ('host_accepted','turn_started','used')"),
-      cap_suppressed_24h:n("state='suppressed' AND reason LIKE ?",'suppressed:attention_cap%'),
-    };
+    const byBinding=new Map();
+    const total={accepted_alerts_24h:0,cap_suppressed_24h:0};
+    for(const {binding_id,...counts} of db.prepare(`SELECT e.binding_id,
+      count(*) FILTER (WHERE e.state IN ('host_accepted','turn_started','used')) AS accepted_alerts_24h,
+      count(*) FILTER (WHERE e.state='suppressed' AND e.reason GLOB 'suppressed:attention_cap*'
+        AND NOT EXISTS (SELECT 1 FROM w2_effects newer WHERE newer.owner_ref=e.owner_ref
+          AND newer.request_id=e.request_id AND newer.event_id=e.event_id
+          AND newer.action_kind=e.action_kind AND newer.revision>e.revision)) AS cap_suppressed_24h
+      FROM w2_effects e WHERE e.owner_ref=? AND e.action_kind='attention' AND e.reserved_ms>?
+      GROUP BY e.binding_id`).all(owner,since)) {
+      byBinding.set(binding_id,counts);
+      total.accepted_alerts_24h+=counts.accepted_alerts_24h;
+      total.cap_suppressed_24h+=counts.cap_suppressed_24h;
+    }
+    return {total,byBinding};
   }
 
   /** For `dalan status`: counters used and remaining per kind, and the last 20 dispositions (v3:360 "exact distinct reason"). */
@@ -559,12 +566,14 @@ export function createW2Effects({db,clock,wallClock,rootOf,readyOf,gates=w2Gates
       const limits=kind==='continue'?continuationCaps(db,owner):W2_LIMITS[kind];
       const used=db.prepare(`SELECT count(*) n FROM w2_effects WHERE owner_ref=? AND action_kind=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).get(owner,kind,since).n;
       const ownerLimit=limits.owner24h, bindingLimit=limits.binding24h;
+      const measured=kind==='attention'?attentionMeasured(owner,since):null;
       const bindings=db.prepare('SELECT * FROM w2_bindings WHERE owner_ref=? AND kind=? ORDER BY route').all(owner,kind).map(b=>{
         const n=db.prepare(`SELECT count(*) n FROM w2_effects WHERE binding_id=? AND state IN (${COUNTING_SQL}) AND reserved_ms>?`).get(b.binding_id,since).n;
-        return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,bindingLimit-n)};
+        return {route:b.route,enabled:b.enabled===1,generation:b.generation,max_unit_cost:b.max_unit_cost,used_24h:n,remaining_24h:Math.max(0,bindingLimit-n),
+          ...(measured?(measured.byBinding.get(b.binding_id)??{accepted_alerts_24h:0,cap_suppressed_24h:0}):{})};
       });
       out[kind]={owner_24h:{used,limit:ownerLimit,remaining:Math.max(0,ownerLimit-used)},binding_limit_24h:bindingLimit,
-        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h,...attentionMeasured(owner,since)}),bindings};
+        ...(kind==='continue'?{chain_limit:limits.chain,window_minutes:W2_LIMITS.continue.windowMs/60000,caps_source:limits.source}:{chain_limit_24h:limits.chain24h,...measured.total}),bindings};
     }
     out.recent=db.prepare(`SELECT e.request_id,e.event_id,e.action_kind kind,e.state,e.reason,e.updated_ms,b.route FROM w2_effects e
       JOIN w2_bindings b ON b.binding_id=e.binding_id WHERE e.owner_ref=? ORDER BY e.updated_ms DESC,e.rowid DESC LIMIT 20`).all(owner)

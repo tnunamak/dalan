@@ -119,9 +119,15 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
   const suppressed=items.filter(item=>item.state==='suppressed').map(({condition,reason,at})=>({condition,reason,at}));
   // Counters only: the owner thread id and route stay out of status.
   const raw=effects?.status?.(ATTENTION_OWNER,Date.now())?.attention;
+  const bindingKind=route=>route.startsWith('t3-notes:')?'worker_notes':route.startsWith('t3:')?'bridge_alerts':
+    route===LEGACY_ATTENTION_ROUTE?'legacy':'other';
   const budget=raw?{owner_24h:raw.owner_24h,binding_limit_24h:raw.binding_limit_24h,chain_limit_24h:raw.chain_limit_24h,
-    interrupts_24h:raw.interrupts_24h??null,cap_suppressed_24h:raw.cap_suppressed_24h??null,
-    bindings:raw.bindings.map(({route,...rest})=>({binding:digest(route).slice(0,12),...rest}))}:null;
+    // Older effects producers used 'interrupts' for the same host-acceptance evidence.
+    accepted_alerts_24h:raw.accepted_alerts_24h??raw.interrupts_24h??null,cap_suppressed_24h:raw.cap_suppressed_24h??null,
+    bindings:raw.bindings.map(({route,accepted_alerts_24h,cap_suppressed_24h,...rest})=>({
+      binding:digest(route).slice(0,12),kind:bindingKind(route),...rest,
+      accepted_alerts_24h:accepted_alerts_24h??null,cap_suppressed_24h:cap_suppressed_24h??null,
+    }))}:null;
   const channel=threadId?'t3':'none';
   return {channel,state:!threadId||!available?'unresolved':statusItem?.state??'ready',
     reason:!threadId?'no_owner_thread':!available?'t3_unavailable':statusItem?.reason??null,
