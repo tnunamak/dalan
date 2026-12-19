@@ -6,7 +6,8 @@
 // transaction and compares the ledger revision, so a grant, an expiry fence, a report check and a terminal
 // outcome each see and change one exact ledger state. Expiry here only records that the grant is no longer
 // authoritative: it proves no stop and frees no lane (Store holds the lane through stop_unproved_holds).
-import {openAttemptLedger,assertCurrentAttemptGrant,fenceAttemptExpiry,settleAttemptLedger} from './same-job-attempt-core.mjs';
+import {openAttemptLedger,assertCurrentAttemptGrant,fenceAttemptExpiry,settleAttemptLedger,moveAttemptInTransaction} from './same-job-attempt-core.mjs';
+import {canSee} from './workers.mjs';
 import {hasLocalAttachment} from './local-attachment-result.mjs';
 
 const fail=(code,message=code)=>Object.assign(new Error(message),{code});
@@ -16,8 +17,23 @@ export function migrateSameJobAttempts(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS same_job_attempt_ledgers(
     job TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
     revision INTEGER NOT NULL CHECK(revision>=1),
-    body TEXT NOT NULL)`);
+    body TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS same_job_attempt_gate(job TEXT PRIMARY KEY,worker TEXT NOT NULL);`);
+  // A hand-over changes a job's target worker and then its claim row's worker. Schema 35 made both columns immutable. The two
+  // triggers are replaced by ones that still refuse every change, except to the worker named by a gate row this module writes inside
+  // its own transaction and deletes before it ends. Writing the same value is not a change. Re-running this is a no-op.
+  for(const [table,column] of [['assignments','target_worker'],['claims','worker']]) {
+    const name=`${table}_${column}_immutable`;
+    const trigger=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").get(name);
+    if(!trigger||trigger.sql.includes('same_job_attempt_gate')) continue;
+    db.exec(`DROP TRIGGER ${name};
+      CREATE TRIGGER ${name} BEFORE UPDATE OF ${column} ON ${table}
+      WHEN NEW.${column} IS NOT OLD.${column} AND NOT EXISTS (SELECT 1 FROM same_job_attempt_gate g WHERE g.job=NEW.request_id AND g.worker=NEW.${column})
+      BEGIN SELECT RAISE(ABORT,'${table}.${column} is immutable'); END;`);
+  }
 }
+export const openWorkerGate=(store,job,worker)=>{ need(store.db); store.db.prepare('INSERT OR REPLACE INTO same_job_attempt_gate(job,worker) VALUES(?,?)').run(job,worker); };
+export const closeWorkerGate=(store,job)=>{ store.db.prepare('DELETE FROM same_job_attempt_gate WHERE job=?').run(job); };
 
 // limits.json "same_job_attempts": {"enabled":true,"cap":3,"workers":["other-worker"]}. Absent or enabled:false means off.
 // cap counts every attempt, the first included. workers lists the other workers a job may be handed to.
@@ -88,7 +104,9 @@ export function recordGrant(store,id,{claim_id,epoch,worker}) {
   const deadline=Number.MAX_SAFE_INTEGER;
   const ledger=openAttemptLedger({enabled:true,job:id,revision:1,deadline,cap:setting.cap,
     routes:names.map(n=>routeFor(a,payload,n)),firstRoute:first,publicReadOnly:true,ownerConsent:true,
-    externalActions:false,attachments:false,pinned,handOver:policy.opt_out!==true&&pinned===undefined});
+    externalActions:false,attachments:false,pinned,
+    // A native protocol job has fixed grant deadlines and a relationship-bound job names its counterpart: both stay visible but never move.
+    handOver:policy.opt_out!==true&&pinned===undefined&&!store.isProtocolJob(id)&&a.relationship_id==null});
   ledger.attempts[0]={...ledger.attempts[0],stage:'claimed',disclosed:true,grant};
   insertLedger(db,ledger);
   store.lifecycle(id,'attempt_opened','system',`attempt 1 worker=${worker} cap=${setting.cap}`,{claim_id,epoch,worker});
@@ -165,4 +183,72 @@ export function attemptsView(db,id) {
     ...(a.endReason==='tool_unavailable'?{tool:a.endTool}:{})}));
   return {cap:ledger.cap,hand_over:ledger.handOver===true,...(ledger.pinned===undefined?{}:{pinned:ledger.pinned}),
     ...(ledger.terminal?{closed:true}:{}),...(ledger.outcome?{outcome:ledger.outcome,verified_workers:ledger.verifiedWorkers}:{}),list};
+}
+
+// A later grant of a job whose current attempt is bound to `worker` may take the job's abandoned claim row from the worker of the
+// attempt before it. Anything else keeps the Store's rule that a claim never changes workers.
+export function mayTakeOver(store,id,old,worker) {
+  if(!attemptsEnabled(store)||old.state!=='abandoned') return false;
+  const held=readRow(store.db,id);
+  const cur=held?.ledger.attempts.at(-1);
+  return !!cur&&!held.ledger.terminal&&held.ledger.attempts.length>1&&cur.stage==='queued'&&cur.route.worker===worker;
+}
+
+// The route would pass the grant checks a claim by this worker meets now: it is a worker the bridge knows, the approved
+// destination (if any) is the one it would disclose to, its pinned source is ready and it admits the job's tools. Read live in the
+// writer's transaction, so the observation cannot be older than the move it supports.
+function routeReady(store,a,payload,worker) {
+  try {
+    if(!canSee(store.workers,worker,worker)) return false;
+    const approval=store.destinationApproval(a.request_id);
+    const current=store.destinationSnapshot(worker,a.execution,payload,{required:!!approval});
+    if(!store.destinationClaimable(approval,current)) return false;
+    store.requireRepositoryReady(payload,worker);
+    if(a.required_capabilities) store.admitClaimCapabilities?.(worker,a.execution,JSON.parse(a.required_capabilities));
+    return true;
+  } catch { return false; }
+}
+
+// The one move primitive. The Store has just requeued an abandoned claim in this transaction. If the ledger allows a hand-over
+// and an untried approved worker is ready, the attempt ends with its typed reason and a new attempt opens for that worker at the
+// queue tail, with the job's target worker changed in the same transaction. The old attempt must have an accepted release basis:
+// stop proof, or a fence the Store qualifies as having no outside effect. Expiry or a quiet run alone never moves a job.
+// Returns {from,to} when it moved; null otherwise (the job stays queued for the same worker, as before).
+export function handOverAfterRelease(store,old,{endType}) {
+  if(!attemptsEnabled(store)) return null;
+  const db=store.db; need(db);
+  const id=old.request_id, held=readRow(db,id);
+  if(!held||held.ledger.terminal||held.ledger.handOver!==true) return null;
+  const {ledger}=held, cur=ledger.attempts.at(-1);
+  if(cur.grant?.claim!==old.claim_id||cur.grant.epoch!==old.epoch||cur.route.worker!==old.worker) return null;
+  const stopProved=!!db.prepare("SELECT 1 FROM stop_unproved_holds WHERE request_id=? AND claim_id=? AND resolution='stop_proved'").get(id,old.claim_id);
+  const basis=stopProved?'verified_stop':store.fenceReleases(old)?'qualified_no_outside_effect':null;
+  if(basis===null) return null;
+  const a=db.prepare("SELECT * FROM assignments WHERE request_id=? AND status='queued'").get(id);
+  if(!a) return null;
+  const payload=JSON.parse(a.payload), now=store.nowMs(), generation=`boot:${store.leaseBootId??store.startedMs}`;
+  for(const route of ledger.routes) {
+    if(ledger.attempts.some(x=>x.route.worker===route.worker)||!routeReady(store,a,payload,route.worker)) continue;
+    try {
+      moveAttemptInTransaction(db,{job:id,expectedRevision:held.revision,readFacts:()=>({now,consent:true,route,available:true,generation,
+        observation:{generation,ready:true,checkedAt:now,validThrough:now,route},
+        retirement:{job:id,number:cur.number,kind:'accepted_release',basis,grant:cur.grant},reason:{type:endType}})});
+    } catch(error) {
+      // The cap is spent or the core refused the move: the job stays with its worker, exactly as without hand-over.
+      if(error.code==='attempt_route_not_approved'||error.code==='attempt_release_unproved') return null;
+      throw error;
+    }
+    const at=store.stamp();
+    openWorkerGate(store,id,route.worker);
+    const {changes}=db.prepare(`UPDATE assignments SET target_worker=?,reserve_hold=0,listed_count=0,last_listed_at=NULL,skipped_at=NULL,
+      passed_over=0,eligible_since=NULL WHERE request_id=? AND status='queued' AND target_worker=?`).run(route.worker,id,old.worker);
+    closeWorkerGate(store,id);
+    if(changes!==1) throw fail('attempt_revision_changed');
+    db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id);
+    store.deadlines.closePickup(id,'re_placed',at);
+    store.lifecycle(id,'attempt_ended','system',`attempt ${cur.number}: ${endType}`,old);
+    store.lifecycle(id,'queued','system',`handed_over to ${route.worker}`,null);
+    return {from:old.worker,to:route.worker};
+  }
+  return null;
 }

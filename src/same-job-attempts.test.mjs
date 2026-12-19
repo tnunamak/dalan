@@ -8,6 +8,7 @@ import {Store,loadRedeliveryLimits} from './store.mjs';
 import {lifecycleTypes} from './lifecycle.mjs';
 import {recordGrant} from './same-job-attempts.mjs';
 import {formatGetSummary} from './get-summary.mjs';
+import {parseWorkers} from './workers.mjs';
 
 const worker='dot', subject='local-principal', silence=540_000;
 const start=Date.parse('2026-12-12T22:00:00Z');
@@ -165,7 +166,9 @@ test('upgrade: a copy of the current schema without attempts or the new event ty
   seed.store.db.close();
   // The previous release: no ledger table, and a lifecycle table whose CHECK lists none of the attempt types.
   const raw=new DatabaseSync(file);
-  raw.exec('DROP TABLE same_job_attempt_ledgers');
+  raw.exec('DROP TABLE same_job_attempt_ledgers; DROP TABLE same_job_attempt_gate;');
+  for(const [table,column] of [['assignments','target_worker'],['claims','worker']])
+    raw.exec(`DROP TRIGGER ${table}_${column}_immutable; CREATE TRIGGER ${table}_${column}_immutable BEFORE UPDATE OF ${column} ON ${table} BEGIN SELECT RAISE(ABORT,'${table}.${column} is immutable'); END;`);
   const oldTypes=lifecycleTypes.filter(type=>!type.startsWith('attempt_'));
   const sql=raw.prepare("SELECT sql FROM sqlite_master WHERE name='lifecycle_events'").get().sql;
   const attached=raw.prepare("SELECT sql FROM sqlite_master WHERE tbl_name='lifecycle_events' AND type IN ('index','trigger') AND sql IS NOT NULL").all().map(r=>r.sql);
@@ -183,7 +186,93 @@ test('upgrade: a copy of the current schema without attempts or the new event ty
   assert.ok(lifecycleTypes.every(type=>f.store.db.prepare("SELECT sql FROM sqlite_master WHERE name='lifecycle_events'").get().sql.includes(`'${type}'`)));
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM same_job_attempt_ledgers").get().n,0,'a job from before the upgrade has no ledger');
   assert.throws(()=>f.store.db.exec("UPDATE lifecycle_events SET reason='x'"),/append-only/,'the append-only triggers came back');
+  // The two immutability triggers were replaced by gated ones: still immutable to anyone else, same value allowed.
+  for(const [table,column] of [['assignments','target_worker'],['claims','worker']])
+    assert.match(f.store.db.prepare("SELECT sql FROM sqlite_master WHERE name=?").get(`${table}_${column}_immutable`).sql,/same_job_attempt_gate/);
+  assert.throws(()=>f.store.db.exec("UPDATE assignments SET target_worker='muse' WHERE request_id='job_old'"),/target_worker is immutable/);
+  assert.throws(()=>f.store.db.exec("UPDATE claims SET worker='muse' WHERE request_id='job_old'"),/worker is immutable/);
+  f.store.db.exec("UPDATE assignments SET target_worker=target_worker WHERE request_id='job_old'");
   f.submit('job_new'); f.claim('job_new');
   assert.equal(f.store.get('job_new').attempts.list.length,1);
   assert.equal('attempts' in f.store.get('job_old'),false,'the old job keeps its legacy read');
+});
+
+// Two named workers, each with a live built-in connection, so a job can be handed from dot to muse.
+const conn={dot:'conn-dot',muse:'conn-muse'};
+function pair(t,{attempts={enabled:true,cap:3,workers:['muse']},second=true}={}) {
+  let now=start;
+  const workers=parseWorkers({workers:{dot:{unmediated_effects:false},...(second?{muse:{unmediated_effects:false}}:{})}},
+    {builtin:true,builtinConnectionIds:()=>Object.values(conn)});
+  const store=new Store(':memory:',{capacity:8,now:()=>now,elapsedNow:()=>now,bootId:'fixture-boot',workers,destinationProfile:()=>workers,
+    connectionIsLive:id=>Object.values(conn).includes(id)});
+  store.limits.workerClaimSilenceMs={dot:silence,muse:silence};
+  if(attempts) store.limits.sameJobAttempts=attempts;
+  for(const w of second?['dot','muse']:['dot'])
+    store.subscribe(`sub-${w}`,`https://inert-${w}.invalid/hook`,'synthetic-fixture-key',new Date(now+86_400_000).toISOString(),subject,w,
+      {builtin:true,issuer:'fixture',connection_id:conn[w],connection:{worker:w}});
+  t.after(()=>{try{store.db.close();}catch{}});
+  const submit=(id,extra={})=>{
+    const a={schema_version:1,request_id:id,brief:'A fixture job.',inputs:[],expected_output:'Result',execution_scope:'read-only',...extra};
+    store.submit(a,{mode:'none'},null,'owner',false,null,'normal',null,a,null,'dot','worker','worker');
+  };
+  const claim=(w,id,acq)=>store.claim(id,`runner-${w}`,subject,8,null,w,acq,3_600_000,null,conn[w]);
+  const listed=w=>store.listPending(w).map(x=>x.request_id);
+  return {store,submit,claim,listed,tick(ms){now+=ms;}};
+}
+
+test('a run that went quiet and was released hands the job to the next approved worker, in one transaction, with every attempt visible',t=>{
+  const f=pair(t);
+  f.submit('job_h'); const first=f.claim('dot','job_h','acq-1');
+  f.tick(silence+60_000);
+  assert.deepEqual(f.store.sweepStaleLeases(),['job_h']);
+  const job=f.store.get('job_h');
+  assert.equal(job.target_worker,'muse');
+  assert.equal(job.status,'queued');
+  assert.deepEqual(job.attempts.list,[
+    {number:1,worker:'dot',stage:'ended',expired:true,expiry_signal:'claim_work_silence',epoch:1,end_reason:'worker_dark'},
+    {number:2,worker:'muse',stage:'queued'}]);
+  assert.deepEqual(f.listed('muse'),['job_h']);
+  assert.deepEqual(f.listed('dot'),[]);
+  const types=f.store.db.prepare("SELECT type,reason FROM lifecycle_events WHERE request_id='job_h' AND type IN ('attempt_ended','queued') ORDER BY id").all().map(x=>[x.type,x.reason]);
+  assert.deepEqual(types.slice(-2),[['attempt_ended','attempt 1: worker_dark'],['queued','handed_over to muse']].map(x=>x));
+  // The old worker cannot claim it again or report on it; the new worker's claim is a new epoch of attempt 2.
+  assert.throws(()=>f.claim('dot','job_h','acq-1b'),/not found|invalid claim|claimed/);
+  refusal(()=>f.store.finish('job_h',first.claim_id,'completed','Old','Old result',subject,null,'dot'),'stale_attempt_authority');
+  const second=f.claim('muse','job_h','acq-2');
+  assert.equal(second.epoch,2);
+  assert.equal(f.store.db.prepare("SELECT worker FROM claims WHERE request_id='job_h'").get().worker,'muse');
+  assert.deepEqual(f.store.get('job_h').attempts.list.map(a=>[a.number,a.worker,a.stage,a.end_reason??null]),[[1,'dot','ended','worker_dark'],[2,'muse','claimed',null]]);
+  const done=f.store.finish('job_h',second.claim_id,'completed','Done','Result',subject,null,'muse',null,null,conn.muse);
+  assert.equal(done.duplicate,false);
+  assert.equal(f.store.get('job_h').attempts.closed,true);
+});
+
+test('an authenticated release hands the job back; the cap, an opt-out, a pin, a missing worker and a held run each stop a hand-over',t=>{
+  const f=pair(t);
+  f.submit('job_b'); const c=f.claim('dot','job_b','acq-b');
+  f.store.releaseWorkerClaim('job_b',c.claim_id,c.epoch,'cannot run this here',{subject,worker:'dot',connectionId:conn.dot});
+  assert.deepEqual(f.store.get('job_b').attempts.list.map(a=>[a.number,a.worker,a.stage,a.end_reason??null]),[[1,'dot','ended','handed_back'],[2,'muse','queued',null]]);
+  assert.equal(f.store.get('job_b').target_worker,'muse');
+  // The second worker's run also goes quiet: no untried approved worker is left, so the job stays queued for muse.
+  f.claim('muse','job_b','acq-b2'); f.tick(silence+60_000);
+  assert.deepEqual(f.store.sweepStaleLeases(),['job_b']);
+  assert.equal(f.store.get('job_b').target_worker,'muse');
+  assert.deepEqual(f.store.get('job_b').attempts.list.map(a=>[a.number,a.stage]),[[1,'ended'],[2,'held']]);
+  // Cap of one attempt: nothing to open.
+  const capped=pair(t,{attempts:{enabled:true,cap:1,workers:['muse']}});
+  capped.submit('job_cap'); capped.claim('dot','job_cap','a'); capped.tick(silence+60_000);
+  assert.deepEqual(capped.store.sweepStaleLeases(),['job_cap']);
+  assert.deepEqual([capped.store.get('job_cap').target_worker,capped.store.get('job_cap').attempts.list.length],['dot',1]);
+  // Opt-out, a pin, and a worker the bridge does not know.
+  for(const [id,extra,second] of [['job_out',{attempts:{opt_out:true}},true],['job_pin',{attempts:{pin:'dot'}},true],['job_none',{},false]]) {
+    const g=pair(t,{second}); g.submit(id,extra); g.claim('dot',id,'a'); g.tick(silence+60_000);
+    assert.deepEqual(g.store.sweepStaleLeases(),[id]);
+    assert.equal(g.store.get(id).target_worker,'dot',id);
+    assert.equal(g.store.get(id).attempts.list.length,1,id);
+  }
+  // A run that expires with no release basis stays held with its worker: expiry alone moves nothing.
+  const held=pair(t); held.store.workerUnmediatedEffects=()=>undefined;
+  held.submit('job_held'); held.claim('dot','job_held','a'); held.tick(silence+60_000);
+  assert.deepEqual(held.store.sweepStaleLeases(),[]);
+  assert.deepEqual([held.store.get('job_held').target_worker,held.store.get('job_held').status,held.store.get('job_held').attempts.list.length],['dot','claimed',1]);
 });
