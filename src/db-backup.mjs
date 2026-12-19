@@ -13,7 +13,7 @@ import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGenerat
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
 import { carryLiveHighWater } from './w4-restore.mjs';
-import { RECOVERY_CONFIG_MANIFEST_VERSION, recoveryConfigGeneration, verifyRecoveryArtifacts } from './service-recovery-custody.mjs';
+import { RECOVERY_CONFIG_MANIFEST_VERSION, legacyRecoveryConfigGeneration, recoveryConfigGeneration, verifyRecoveryArtifacts } from './service-recovery-custody.mjs';
 
 const MANUAL_SUFFIX = /\.(?:update-)?backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 const SIDECARS = ['-wal', '-shm', '-journal'];
@@ -185,15 +185,16 @@ function takeFence(dbFile, waitMs) {
 function stageCopy(file, dbFile) {
   const dir = path.dirname(dbFile), stageDir = fs.mkdtempSync(path.join(dir, '.restore-stage-')), staged = path.join(stageDir, 'bridge.db');
   const discard = () => fs.rmSync(stageDir, { recursive: true, force: true });
+  let header = null;
   try {
-    if (isSealed(file)) openSealed(file, snapshotKey(readOwnerKey(dbFile)), staged);
+    if (isSealed(file)) header = openSealed(file, snapshotKey(readOwnerKey(dbFile)), staged);
     else { fs.copyFileSync(file, staged, fs.constants.COPYFILE_EXCL); fs.chmodSync(staged, 0o600); }
   } catch (error) {
     discard();
     if (error.code) throw error;
     throw fail('restore_copy_failed', `could not copy ${file} into ${dir}: ${error.message}; nothing was changed`);
   }
-  return { stageDir, staged, discard };
+  return { stageDir, staged, discard, header };
 }
 
 const liveState = dbFile => { try { return historyState(dbFile); } catch { return null; } };
@@ -215,7 +216,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
     if (found.archive) throw archiveRefusal();
     if (!found.has_jobs_table || found.schema < 1) throw fail('restore_not_bridge', `${file} is a SQLite database but not a Dalan bridge database; nothing was changed`);
     if (found.schema > supported) throw fail('restore_too_new', `${file} is schema ${found.schema}, newer than this Dalan supports (${supported}); nothing was changed. Install the Dalan version that created it, or pick an older copy: dalan restore --list`);
-    const candidate = historyState(stage.staged), header = readSealedHeader(file)?.header;
+    const candidate = historyState(stage.staged), { header } = stage;
     if (header && header.history_digest !== candidate.history_digest) throw fail('restore_unreadable', `${file} does not hold the history its header records; nothing was changed. Try an older copy: dalan restore --list`);
     const backup = { path: file, schema: found.schema, size: fs.statSync(file).size, encrypted: !!header, jobs: candidate.high_water.assignments, newest: candidate.high_water.newest_created_at };
     if (archive) return archiveCopy(stage, backup, path.resolve(archive), dir, now);
@@ -225,6 +226,19 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
     // The live database's covered tables are read over the copy's shape, so an upgrade's new tables and columns are not a difference (restore-witness.mjs).
     const overCopy = live => { if (!live) return null; try { const facts = historyState(dbFile, { shape: candidate.fact_shape }); return { ...live, fact_digest: facts.fact_digest, fact_tables: facts.fact_tables, retained_effects: facts.retained_effects }; } catch { return null; } };
     const assertConfig=()=>{
+      if(header?.config_manifest_version===2) {
+        const archiveOnly=reason=>fail('restore_config_unverified',`This v2 backup ${reason}. The current Store was not changed. This copy is archive-only. Take a fresh backup of the current Store and configuration.`);
+        if(!header.config_generation)throw archiveOnly('did not record a complete flat configuration');
+        if(!configRoot)throw archiveOnly('cannot be checked without the current owner configuration');
+        if(header.issuer_generation!==issuerGeneration(configRoot))throw archiveOnly('no longer matches the saved owner issuer');
+        let generation;
+        try { generation=legacyRecoveryConfigGeneration(configRoot,snapshotKey(readOwnerKey(dbFile))); }
+        catch { throw archiveOnly('cannot be verified against the current owner configuration'); }
+        if(generation===null)throw archiveOnly('cannot cover the current configuration because it is missing or not a supported flat layout');
+        if(generation!==header.config_generation)throw archiveOnly('no longer matches the saved owner configuration');
+        verifyRecoveryArtifacts(stage.staged,dbFile);
+        return;
+      }
       if(!configRoot)return;
       if(header?.config_manifest_version!==RECOVERY_CONFIG_MANIFEST_VERSION||!header.config_generation
         ||header.issuer_generation!==issuerGeneration(configRoot)

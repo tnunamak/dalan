@@ -100,6 +100,50 @@ export function recoveryConfigGeneration(config, key) {
   } catch { throw unreadable(); }
 }
 
+// Historical v2 binds file bytes, names, sizes and permission bits, not the
+// v3 manifest's entry records. Keep that exact framing and stat comparison for
+// existing backups only; new backups must never fall back to this format.
+const sameLegacyStat=(a,b)=>a?.dev===b?.dev&&a?.ino===b?.ino&&a?.ctimeNs===b?.ctimeNs
+  &&a?.mtimeNs===b?.mtimeNs&&a?.mode===b?.mode&&a?.uid===b?.uid&&a?.size===b?.size;
+
+export function legacyRecoveryConfigGeneration(config, key) {
+  if(!config)return null;
+  const unreadable=()=>refuse('restore_config_unverified','The exact owner configuration generation could not be verified. Use a verified backup or open the copy as an isolated archive.');
+  const owner=BigInt(process.getuid()), stat=p=>fs.lstatSync(p,{bigint:true,throwIfNoEntry:false});
+  const hash=createHmac('sha256',key).update('dalan-recovery-config-v2\0');
+  try {
+    const root=stat(config);
+    if(!root)return null;
+    if(!root.isDirectory()||root.uid!==owner)throw unreadable();
+    hash.update(String(root.mode&0o777n)+'\0');
+    const entries=fs.readdirSync(config,{encoding:'buffer'}), seen=[];
+    const names=entries.map(entry=>entry.toString('utf8'));
+    if(entries.some((entry,i)=>!Buffer.from(names[i],'utf8').equals(entry)))return null;
+    names.sort();
+    // Reject the entire unsupported layout before opening any entry.
+    for(const name of names) {
+      const file=path.join(config,name), expected=stat(file);
+      if(!expected)throw unreadable();
+      if(!expected.isFile()||expected.uid!==owner)return null;
+      seen.push([name,file,expected]);
+    }
+    const buf=Buffer.alloc(65536);
+    for(const [name,file,expected] of seen) {
+      const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NONBLOCK|fs.constants.O_NOFOLLOW);
+      try {
+        const before=fs.fstatSync(fd,{bigint:true});
+        if(!sameLegacyStat(before,expected))throw unreadable();
+        hash.update(JSON.stringify([name,String(before.size),String(before.mode&0o777n)])+'\0');
+        let count=0n;
+        for(let n;(n=fs.readSync(fd,buf))>0;) { hash.update(buf.subarray(0,n)); count+=BigInt(n); }
+        if(count!==before.size||!sameLegacyStat(before,fs.fstatSync(fd,{bigint:true})))throw unreadable();
+      } finally { fs.closeSync(fd); }
+    }
+    if(seen.some(([,file,before])=>!sameLegacyStat(before,stat(file)))||!sameLegacyStat(root,stat(config)))throw unreadable();
+    return hash.digest('hex');
+  } catch { throw unreadable(); }
+}
+
 // The home can be moved aside only if it keeps the owner-local readback material. No
 // missing database or key may be silently created during uninstall or requested revocation.
 export function requireRecoveryReadback(data,config) {
