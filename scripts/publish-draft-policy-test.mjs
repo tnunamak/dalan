@@ -45,8 +45,12 @@ try {
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(remote)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(remote)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
-    if(a[0]==='auth') { if(fs.existsSync(${JSON.stringify(path.join(root,'two-logins'))})) console.error('  ✓ Logged in to github.com account one (keyring)\\n  ✓ Logged in to github.com account two (keyring)'); process.exit(0); }
+    if(a[0]==='auth') { if(fs.existsSync(${JSON.stringify(path.join(root,'two-logins'))})) console.error('  ✓ Logged in to github.com account one (keyring)\\n  ✓ Logged in to github.com account two (keyring)'); else console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(a[0]==='repo') console.log('main');
+    else if(a[0]==='pr'&&a[1]==='list') {
+      const head=a[a.indexOf('--head')+1], made=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x)).filter(x=>x[0]==='gh'&&x[1]==='pr'&&x[2]==='create'&&x[x.indexOf('--head')+1]===head);
+      for(const _ of made) console.log('https://github.com/example-owner/example-repo/pull/1');
+    }
     else if(a[1]==='create') console.log('https://github.com/example-owner/example-repo/pull/'+(1+fs.readFileSync(${JSON.stringify(trace)},'utf8').split('\\n').filter(l=>l.startsWith('["gh","pr","create"')).length));
     else if(a[0]==='api') {
       const created=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x)).filter(x=>x[0]==='gh'&&x[2]==='create').at(-1);
