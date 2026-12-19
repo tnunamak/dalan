@@ -99,13 +99,15 @@ export function qualifyRecipientFixture(binding,observation,previous){
   if(binding?.approved!==true || !text(binding.effectKey) || !text(binding.recipient)||
     !tick(binding.generation)||!text(binding.validatedAddress)||!text(binding.host))return refused;
   if(binding.automatic!==true)return {status:'inbox-only'};
-  if(observation?.independentlyObserved!==true||observation.redirected===true||
+  if(observation?.independentlyObserved!==true||observation.redirected!==false||observation.proxied!==false||
     observation.effectKey!==binding.effectKey||observation.recipient!==binding.recipient||
     observation.generation!==binding.generation||observation.connectedAddress!==binding.validatedAddress||
     observation.tlsHost!==binding.host||observation.host!==binding.host)return refused;
+  const exact={effectKey:binding.effectKey,recipient:binding.recipient,generation:binding.generation,
+    validatedAddress:binding.validatedAddress,host:binding.host};
   if(previous){
-    return previous.effectKey===binding.effectKey&&previous.recipient===binding.recipient&&
-      previous.status==='fixture-effect-uncertain' ? structuredClone(previous) : refused;
+    return Object.keys(exact).every(k=>previous[k]===exact[k])&&previous.status==='fixture-effect-uncertain'
+      ? structuredClone(previous) : refused;
   }
-  return {status:'fixture-receipt-eligible',effectKey:binding.effectKey,recipient:binding.recipient};
+  return {status:'fixture-receipt-eligible',...exact};
 }

@@ -150,11 +150,12 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
   };
   const row = bindCheckReceipts(rawRow);
   const events = [], commitDates = [];
+  let credentialReads=0;
   const selected = { ...row, ...initial };
   const materialize = new Function(
     'readMaterializeGrant', 'materializeDecision', 'publicationBudget', 'MAX_MATERIALIZE_PATCH_BYTES',
     'fs', 'os', 'path', 'createHash', 'listPatchFiles', 'writableScope', 'patchEditedFiles', 'materializePatch', 'publicationError',
-    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential',
+    'publicationVerificationLine', 'recordPublication', 'PUBLICATION_LOG', 'draftRouteQualified', 'publicationRouteQualified', 'REFUSED_BEFORE_WRITE', 'readPublisherCredential', 'publisherAttestationProblem',
     'LEGACY_BASE_ADVANCE', 'sameRevision', 'publicationRouteReceipt', 'validPrBase', 'publicationBase', 'checkReceiptProblem', 'w4DisclosureGate',
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
@@ -177,7 +178,8 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     },
     (publicationCode, message) => Object.assign(new Error(message), { publicationCode }),
     publicationVerificationLine, () => {}, 'materialize-audit.jsonl', () => true, () => ({qualified: true, fenced: true}), 'refused_before_write',
-    () => ({ dir: '/fixture-publisher', covers: () => true }),
+    () => { credentialReads++; return gates?.missingCredential ? null : { dir: '/fixture-publisher', covers: () => true }; },
+    () => null,
     'refuse', (a, b) => a?.digest === b?.digest, () => ({ state: 'qualified', receipt_id: null }), () => true, publicationBase, checkReceiptProblem, w4DisclosureGate,
   );
   let checks = 0;
@@ -190,8 +192,23 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
       return current;
     },
   });
-  return { run, events, row, commitDates };
+  return { run, events, row, commitDates, credentialReads:()=>credentialReads };
 }
+
+test('only an approved publication accesses dedicated publisher custody',async()=>{
+  const authority={relationship_id:'relationship-fixture',publish_grant:['repo:fixture/repo']};
+  const policy={policy_revision:'fixture-1',mode:'per_pr',draft:true,grant:['repo:fixture/repo']};
+  for(const options of [{dryRun:true},{},{standingOnly:true}]){
+    const probe=materializeFenceProbe([],{publication_authority:authority},{policy});
+    const result=await probe.run(options);
+    assert.equal(result.published,false);
+    assert.equal(probe.credentialReads(),0);
+  }
+  const missing=materializeFenceProbe([],{publication_authority:authority},{policy,missingCredential:true});
+  assert.equal((await missing.run({approve:true})).reason,'publisher_credential_missing');
+  assert.equal(missing.credentialReads(),1);
+  assert.equal(missing.events.some(e=>e.startsWith('existing-writer')),false);
+});
 
 test('a publication preview never writes, and a per-job approval cannot replace either grant', async () => {
   const covering = { relationship_id: 'relationship-fixture', publish_grant: ['repo:fixture/repo'] };

@@ -67,22 +67,31 @@ export function publisherAttestationProblem(grantFile) {
   return null;
 }
 
+// A staged local commit needs the attested identity, not a GitHub login.
+export function readPublisherIdentity(grantFile) {
+  if (typeof grantFile !== 'string' || !path.isAbsolute(grantFile)) return null;
+  try {
+    const file=publisherAttestationFile(grantFile), stat=fs.lstatSync(file);
+    if(!stat.isFile()||!ownerOnly(stat,0o600)||stat.size>16*1024) return null;
+    const attestation=JSON.parse(fs.readFileSync(file,'utf8'));
+    if(attestationProblem(attestation)) return null;
+    const covered=new Set(attestation.repositories.map(repo=>repo.toLowerCase()));
+    return {attestation,covers:repo=>typeof repo==='string'&&covered.has(repo.toLowerCase())};
+  } catch { return null; }
+}
+
 // Returns {dir, attestation, covers(repo)}, or null when the credential is not installed in single custody: the folder must be a
 // real owner-only directory (0700) holding an owner-only hosts.yml (0600) that itself holds the token (gh can otherwise keep it in the
 // system keyring, outside the folder that lent commands cannot read), and the attestation must be valid. Null never falls back.
 export function readPublisherCredential(grantFile) {
-  if (typeof grantFile !== 'string' || !path.isAbsolute(grantFile)) return null;
+  const identity=readPublisherIdentity(grantFile);
+  if(!identity) return null;
   const dir = publisherCredentialDir(grantFile);
   try {
     const folder = fs.lstatSync(dir), hosts = fs.lstatSync(path.join(dir, 'hosts.yml'));
     if (!folder.isDirectory() || !ownerOnly(folder, 0o700) || !hosts.isFile() || !ownerOnly(hosts, 0o600) || hosts.size > 64 * 1024) return null;
     if (!/^\s+oauth_token:[ \t]*\S/m.test(fs.readFileSync(path.join(dir, 'hosts.yml'), 'utf8'))) return null;
-    const file = publisherAttestationFile(grantFile), stat = fs.lstatSync(file);
-    if (!stat.isFile() || !ownerOnly(stat, 0o600) || stat.size > 16 * 1024) return null;
-    const attestation = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (attestationProblem(attestation)) return null;
-    const covered = new Set(attestation.repositories.map(repo => repo.toLowerCase()));
-    return { dir, attestation, covers: repo => typeof repo === 'string' && covered.has(repo.toLowerCase()) };
+    return {dir,...identity};
   } catch { return null; }
 }
 
