@@ -1013,3 +1013,34 @@ test('update reports an enrolled requester marketplace skipped after the owner e
   assert.equal(serviceStatus({home:f.home}).last_result.cleanup_warning,r.cleanup_warning);
   assert.equal(fs.readFileSync(config,'utf8'),edited);
 });
+
+test('service CLI exits nonzero for typed update refusal and uncertainty but preserves its JSON',()=>{
+  const cli=new URL('../bin/dalan.mjs',import.meta.url).href;
+  const service=new URL('../src/service.mjs',import.meta.url).href;
+  const follow=new URL('../src/follow-current.mjs',import.meta.url).href;
+  const cases=[
+    [['update','--json'],{outcome:'commit_uncertain',cleanup_warning:'fixture incomplete durability'},1],
+    [['update','--json'],{outcome:'managed_entry_drift',message:'fixture drift'},1],
+    [['update','--json'],{outcome:'skipped_failed_release',failed_version:'0.7.0'},1],
+    [['update','--json'],{outcome:'connector_refresh_required',connector_refresh_required:true},0],
+    [['update','--check','--json'],{outcome:'update_available'},0],
+    [['update','--check','--json'],{outcome:'up_to_date'},0],
+    [['update','--json'],{outcome:'updated'},0],
+    [['status','--json'],{version:'0.6.0',last_result:{outcome:'commit_uncertain'}},0],
+  ];
+  for(const [args,result,status] of cases) {
+    // Run the production CLI entrypoint with no installed-service handover
+    // and a synthetic service command result. No service is read or started.
+    const synthetic='export function serviceMain(){const result='+JSON.stringify(result)+';console.log(JSON.stringify(result));return result;}';
+    const child="import {registerHooks} from 'node:module';"+
+      "registerHooks({resolve(specifier,context,next){const resolved=next(specifier,context);"+
+      "if(resolved.url==="+JSON.stringify(service)+")return {shortCircuit:true,url:"+JSON.stringify('data:text/javascript,'+encodeURIComponent(synthetic))+"};"+
+      "if(resolved.url==="+JSON.stringify(follow)+")return {shortCircuit:true,url:"+JSON.stringify('data:text/javascript,'+encodeURIComponent('export const followTarget=()=>null;export const handOver=()=>{};'))+"};"+
+      "return resolved;}});process.argv=[process.execPath,'dalan','service',..."+JSON.stringify(args)+"];"+
+      "await import("+JSON.stringify(cli)+");";
+    const run=spawnSync(process.execPath,['--input-type=module','-e',child],{encoding:'utf8',timeout:10000});
+    assert.equal(run.status,status,JSON.stringify({args,result,stderr:run.stderr,error:run.error?.message}));
+    assert.equal(run.stderr,'');
+    assert.deepEqual(JSON.parse(run.stdout),result);
+  }
+});

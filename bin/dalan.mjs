@@ -98,6 +98,10 @@ if (help) {
   try {
     const result = await (await import('../src/service.mjs')).serviceMain(process.argv.slice(3));
     if (automaticRecovery && result?.outcome === 'held') process.exitCode = RECOVERY_HELD_EXIT;
+    // A completed command can still report that no update was safely completed.
+    // Expected availability checks and staged connector refresh keep status 0.
+    else if (process.argv[3] === 'update' &&
+        ['commit_uncertain', 'managed_entry_drift', 'skipped_failed_release'].includes(result?.outcome)) process.exitCode = 1;
   }
   catch (error) {
     const { explainRouteError } = await import('../src/gozar-routes.mjs');
