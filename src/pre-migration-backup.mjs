@@ -88,6 +88,10 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     try { const result = check.prepare('PRAGMA integrity_check').get().integrity_check; if (result !== 'ok') throw new Error(`the copy failed integrity_check (${result})`); } finally { check.close(); }
     if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw new Error('owner configuration changed during the snapshot');
     sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), backup_scope: 'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
+    // The sealed inode is synced by sealFile. Publish its name durably before
+    // any witness can refer to it or older snapshots can become prune-eligible.
+    const destDir = fs.openSync(dir, 'r');
+    try { fs.fsyncSync(destDir); } finally { fs.closeSync(destDir); }
     writeWitness(witnessRoot ?? defaultWitnessRoot(filename, { adopt: true }), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
   } catch (error) {
     if (error.code!=='EEXIST') try { fs.unlinkSync(dest); } catch { /* nothing was created */ }

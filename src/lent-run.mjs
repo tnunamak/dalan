@@ -399,12 +399,20 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       // Written beside and renamed into place: whatever the command left at manifest.json (a file, a link) is replaced, never kept.
       // Readers check the file against manifest_sha256, so a manifest the bridge did not write is never served.
       const file = path.join(done.dir, 'manifest.json'), tmp = `${file}.${randomBytes(8).toString('hex')}.tmp`;
-      fs.writeFileSync(tmp, text, { mode: 0o400, flag: 'wx' });
+      const fd = fs.openSync(tmp, 'wx', 0o400);
+      try {
+        try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      } catch (error) {
+        fs.rmSync(tmp, { force: true });
+        throw error;
+      }
       try { fs.renameSync(tmp, file); } catch (error) {
         // A rename cannot replace a non-empty directory the command planted at manifest.json: remove the planted entry (rm -rf
         // never follows a link) and place the manifest once more.
         try { fs.rmSync(file, { recursive: true, force: true }); fs.renameSync(tmp, file); } catch { fs.rmSync(tmp, { force: true }); throw error; }
       }
+      const manifestDir = fs.openSync(done.dir, 'r');
+      try { fs.fsyncSync(manifestDir); } finally { fs.closeSync(manifestDir); }
       db.prepare('UPDATE lent_runs SET manifest_sha256=? WHERE id=?').run(sha256(text), id);
     } catch (error) { log({ kind: 'lent_manifest_failed', run_id: id, error: String(error.message).slice(0, 200) }); }
     // The checkout is not evidence; the manifest records what it measured.

@@ -68,20 +68,44 @@ function usableWitnessParent(parent, root) {
 function hasUnadoptedCheckpoints(old, root) {
   try { return fs.readdirSync(old).some(id => /^[0-9a-f]{16}$/.test(id) && !fs.existsSync(path.join(root, id))); } catch { return false; }
 }
-// Checkpoints that an earlier Dalan wrote inside the home move to the default folder the first time it is used, so an existing backup stays restorable.
-// A home whose subfolder already exists there keeps that one; a move that fails leaves the old folder in place (its copies are then archive-only).
+// Adopt old checkpoints atomically on the same filesystem. Never retire the
+// cross-device original without a durable, verified replacement.
 function adoptInHomeCheckpoints(home, root) {
   const old = path.join(home, IN_HOME);
+  const sync = dir => {
+    const fd = fs.openSync(dir, 'r');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  };
   let ids;
-  try { ids = fs.readdirSync(old); } catch { return; }
-  for (const id of ids) {
-    const from = path.join(old, id), to = path.join(root, id);
-    try {
-      if (!/^[0-9a-f]{16}$/.test(id) || fs.existsSync(to) || !fs.lstatSync(from).isDirectory()) continue;
+  try { ids = fs.readdirSync(old); }
+  catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw refuse('witness_unavailable', 'could not read the legacy witness folder; no adoption was attempted.');
+  }
+  try {
+    if (fs.existsSync(root)) {
+      // A previous rename might be visible even though its flush failed.
+      // Re-establish namespace durability before accepting the new root.
+      sync(path.dirname(root)); sync(root); sync(old);
+    }
+    for (const id of ids) {
+      if (!/^[0-9a-f]{16}$/.test(id)) continue;
+      const from = path.join(old, id), to = path.join(root, id);
+      if (fs.existsSync(to) || !fs.lstatSync(from).isDirectory()) continue;
       fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+      sync(path.dirname(root));
       try { fs.renameSync(from, to); }
-      catch (error) { if (error.code !== 'EXDEV') throw error; fs.cpSync(from, to, { recursive: true, errorOnExist: true, force: false, preserveTimestamps: true }); fs.rmSync(from, { recursive: true }); }
-    } catch { /* left in place */ }
+      catch (error) {
+        if (error.code === 'EXDEV') {
+          throw refuse('witness_unavailable', 'legacy witness adoption crosses filesystems; the original was retained. Configure the original witness root or use a verified offline custody migration.');
+        }
+        throw error;
+      }
+      sync(root); sync(old);
+    }
+  } catch (error) {
+    if (error.code === 'witness_unavailable') throw error;
+    throw refuse('witness_unavailable', 'could not confirm durable legacy witness adoption; no witness folder was deleted.');
   }
 }
 // True when `root` is `home` or inside it: a witness there shares the home's custody (v3 line 797).

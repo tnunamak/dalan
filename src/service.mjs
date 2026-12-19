@@ -398,6 +398,8 @@ function writeServiceReceipt(file, text, create = false) {
     } else {
       fs.renameSync(temp, file);
     }
+    const receiptDir = fs.openSync(path.dirname(file), 'r');
+    try { fs.fsyncSync(receiptDir); } finally { fs.closeSync(receiptDir); }
   } finally {
     fs.rmSync(temp, { force: true });
   }
