@@ -29,6 +29,10 @@ test('T3 dry-run uses only a scoped scratch database and no legacy CLI', t=>{
   assert.equal(ok.status,0,ok.stderr);
   const result=JSON.parse(ok.stdout);
   assert.equal(result.mode,'dry-run');
+  assert.equal(result.status,'supplied_snapshot_matches_unverified');
+  assert.equal(result.runtimeBindingVerified,false);
+  assert.equal(result.dispatched,false);
+  assert.equal(Object.hasOwn(result,'wouldDispatchTwiceWithDeferStart'),false);
   assert.equal(result.scratchThreadId,'fixture-scratch');
   assert.equal(result.authIssued,false);
   assert.equal(result.acceptanceProved,false);
@@ -37,4 +41,16 @@ test('T3 dry-run uses only a scoped scratch database and no legacy CLI', t=>{
   assert.equal(preview().status,1,'refuse an existing unrelated message');
   db.exec("DELETE FROM orchestration_v2_projection_messages; UPDATE orchestration_v2_projection_threads SET project_id='other-fixture'");
   assert.equal(preview().status,1,'refuse a scratch thread from another project');
+});
+
+test('T3 live proof refuses before inspecting any supplied runtime target', () => {
+  const script=fileURLToPath(new URL('./t3-result-live-proof.mjs',import.meta.url));
+  // No target or executable is supplied: this fixture cannot start or contact a runtime.
+  const refused=spawnSync(process.execPath,[script,'--execute','--resume'],{encoding:'utf8'});
+  assert.equal(refused.status,2,refused.stderr);
+  assert.deepEqual(JSON.parse(refused.stderr.trim().split('\n').find(line=>line.startsWith('{')) ?? '{}'),{
+    status:'refused',code:'trusted_runtime_binding_unavailable',phase:'preflight',
+    dispatched:false,authIssued:false,acceptanceProved:false,
+  });
+  assert.equal(refused.stdout,'');
 });
