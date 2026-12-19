@@ -37,17 +37,19 @@ test('a claimed job is fenced: the worker finish after the end is refused and no
   const out = store.endRelationship('rel_ended');
   assert.deepEqual([out.cancelled, out.fenced], [0, 1]);
   assert.deepEqual({ ...row(store, 'job_c') }, { status: 'cancelled', cancelled_reason: 'requester_authority_revoked' });
+  assert.notEqual(store.sandboxStop('job_c',true).compute_stopped,true,'a relationship fence is not verified compute stop');
   assert.throws(() => store.finish('job_c', grant.claim_id, 'completed', 'Done.', 'Late result.'), /assignment_cancelled.*requester_authority_revoked/);
   assert.equal(store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get('job_c').n, 0);
 });
 
-test('a finished result stays readable by the owner after the end', t => {
+test('a finished result remains durable, but the revoked bearer cannot read it', t => {
   const { store, submit } = fixture(t);
   submit('job_f', 'rel_ended');
   const grant = store.claim('job_f', 'native run');
   store.finish('job_f', grant.claim_id, 'completed', 'Kept summary.', 'Kept result.');
   const out = store.endRelationship('rel_ended');
   assert.deepEqual([out.cancelled, out.fenced], [0, 0]);
+  assert.throws(() => store.owner('job_f',OWNER),{message:'assignment not found',owner_access_unavailable:true});
   const view = store.get('job_f');
   assert.equal(view.status, 'finished');
   assert.equal(view.report.result, 'Kept result.');
@@ -87,4 +89,20 @@ test('revocation never depends on settling work: a job that cannot be stopped no
   store.db.prepare("UPDATE notifications SET state='delivered' WHERE id='n_uncertain'").run();
   const again = store.endRelationship('rel_ended');
   assert.deepEqual([again.cancelled, again.fenced, again.held.length], [0, 1, 0], 'ending again settles the job once its delivery is reconciled');
+});
+
+
+test('an exact submit can replay before revocation but not with the old owner capability afterward',t=>{
+  const {store}=fixture(t);
+  const id='fixture_end_exact_retry';
+  const a={schema_version:1,request_id:id,brief:'Fixture work.',inputs:[],expected_output:'One result',execution_scope:'read-only'};
+  const retry=()=>store.submit(a,{mode:'none'},null,OWNER);
+  assert.equal(retry().duplicate,false);
+  assert.equal(retry().duplicate,true);
+  store.endRelationship('rel_ended');
+  const snap=()=>store.db.prepare('SELECT status,cancelled_reason,owner_hash FROM assignments WHERE request_id=?').get(id);
+  const before=snap();
+  assert.equal(before.cancelled_reason,'requester_authority_revoked');
+  assert.throws(retry,{message:'assignment not found',owner_access_unavailable:true});
+  assert.deepEqual(snap(),before,'a refused replay cannot mutate the existing assignment');
 });

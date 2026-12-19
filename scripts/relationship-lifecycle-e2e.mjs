@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
+import { publicOwnerDenial } from '../src/requester-advice.mjs';
 import { openWitnessedDb } from '../src/test-support/witnessed-db.mjs';
 
 const a=new DotBridgeAdapter();
@@ -62,6 +63,9 @@ try {
   assert.match((await a.mcp('W1','finish',{request_id:expiredRequest,claim_id:expiredClaim.claim_id,outcome:'completed',summary:'expired authority',result:'must be refused'})).error,/lease_expired/);
   assert.equal(a.q('SELECT count(*) n FROM reports WHERE request_id=?',expiredRequest)[0].n,0,'expired authority must not insert a report');
 
+  const beforeEndRetry=await submitReply(running,cap);
+  assert.equal(beforeEndRetry.status,200);
+  assert.equal(beforeEndRetry.body.duplicate,true,'the same retry succeeds while the owner is current');
   const ended=cli('relationships','end','rel_fixture');
   assert.deepEqual(ended.held,[],'nothing is held');assert.equal(ended.cancelled,1,'the queued job is cancelled');assert.equal(ended.fenced,2,'both claimed jobs are fenced');
   const afterEnd=receipts();
@@ -73,16 +77,20 @@ try {
   assert.equal(definite.body.request_certainty,'declined','a refusal with no stored job is definite');
   const preview=await a.admin('POST','/submit-preview',{assignment:payload(a.requestId('rel_preview')),delivery:'none',owner_token:a.ownerToken('rel_preview')});
   assert.notEqual(preview.value?.verdict,'admissible');assert.match(JSON.stringify(preview),/relationship_ended/);
-  assert.equal((await submit(running,cap)).value.duplicate,true);
+  const endedRetry=await submitReply(running,cap);
+  assert.equal(endedRetry.status,400);
+  assert.deepEqual(endedRetry.body,publicOwnerDenial(),'the old owner capability cannot replay the receipt after revocation');
   assert.equal(receipts(),afterEnd);
   await a.control({op:'restart'});
   assert.match((await submit(a.requestId('rel_restart'),a.ownerToken('rel_restart'))).error,/relationship_ended/);
   assert.equal(receipts(),afterEnd);
   assert(cli('relationships','list').relationships.some(r=>r.relationship_id==='rel_fixture'&&r.ended_at));
-  assert.deepEqual(retainedGrants().map(g=>g.enforcer),['owner_capability','tool_registry'],'ending revokes the job claim lease, not the owner key or the independent tool grant');
-  const peek=(await a.admin('GET',`/get?id=${running}&peek=1`,undefined,cap)).value;
-  assert.equal(peek?.status,'cancelled');assert.equal(peek.cancelled_reason,'requester_authority_revoked');
-  assert.notEqual(peek.compute_stopped,true,'ending is not proof of a physical stop');
+  assert.deepEqual(retainedGrants().map(g=>g.enforcer),['owner_capability','tool_registry'],'ending fences the job claim lease; retained ownership evidence is not bearer access, and the independent tool grant is unchanged');
+  const peek=await a.admin('GET',`/get?id=${running}&peek=1`,undefined,cap);
+  assert.equal(peek.value,undefined,'the ended requester sees no job or stop evidence');
+  assert.equal(peek.error,publicOwnerDenial().error);
+  assert.deepEqual({...a.q('SELECT status,cancelled_reason FROM assignments WHERE request_id=?',running)[0]},
+    {status:'cancelled',cancelled_reason:'requester_authority_revoked'},'trusted storage still records revocation');
   const grants=cli('grants');assert(grants.relationships.some(r=>r.relationship_id==='rel_fixture'&&r.ended_at));
   assert(!grants.grants.some(g=>g.enforcer==='claim_lease'&&g.request_id===running),'a fenced job holds no claim lease');
   assert(grants.grants.some(g=>g.enforcer==='tool_registry'&&g.tool==='fixture'&&g.expires_at===null));
