@@ -131,6 +131,56 @@ test('the head-SHA binding holds: a new push reads only the new SHA, and another
   assert.match(broken.reasons[1].fix[0], /gh auth status/);
 });
 
+test('reporting distinguishes incomplete publication audit from absence and still tries authoritative readback', async () => {
+  const source = fs.readFileSync(new URL('../src/forge-verification.mjs', import.meta.url), 'utf8');
+  const pick = (start, end) => source.slice(source.indexOf(start), source.indexOf(end)).replaceAll('export ', '');
+  const code = pick('function readLog(', '// One read of the forge') +
+    pick('export function readJobVerification(job', 'function readPublicationPull(') +
+    pick('function answerJob(', '// The terminal lines');
+  let mode = 'partial', recoveries = 0, forgeReads = 0;
+  const fakeFs = {
+    lstatSync() {
+      if (mode === 'missing') throw Object.assign(new Error('missing fixture'), { code: 'ENOENT' });
+      return { isFile: () => true, isSymbolicLink: () => false };
+    },
+    readFileSync() {
+      if (mode === 'unreadable') throw Object.assign(new Error('read fixture'), { code: 'EIO' });
+      const older = JSON.stringify(publication(OLD)) + '\n';
+      if (mode === 'partial') return older + JSON.stringify(publication(NEW)).slice(0, -2);
+      if (mode === 'complete') return older + 'ordinary malformed line\n';
+      return '';
+    },
+  };
+  const fixture = Function('fs', 'path', 'PUBLICATION_LOG', 'repoPattern', 'sha40', 'sha256', 'prNumber',
+    'jobRepo', 'jobPatchSha256', 'readPublicationPull', 'recoveryReceipt', 'verificationEvidence',
+    'forgeVerdict', 'headObservation', code + '\nreturn { readJobVerification, readJobVerificationWithRecovery };')(
+    fakeFs, path, 'fixture-log', /^[^/]+\/[^/]+$/, /^[a-f0-9]{40}$/, /^[a-f0-9]{64}$/, () => 7,
+    () => REPO, () => PATCH, () => assert.fail('no live pull read'),
+    async (_job, _repo, _patch, operation) => operation?.receipt ?? null, verificationEvidence,
+    () => ({}), () => null);
+  let operation = null;
+  const options = { grantFile: '/fixture/grant', readOperation: async () => { recoveries += 1; return operation; },
+    read: ({ headSha }) => { forgeReads += 1; return headSha; },
+    readHead: () => assert.fail('no live head read') };
+  const reasons = view => view.reasons.map(r => r.reason);
+  assert.ok(reasons(fixture.readJobVerification(job(), options)).includes('publication_audit_incomplete'));
+  const uncertain = await fixture.readJobVerificationWithRecovery(job(), options);
+  assert.ok(reasons(uncertain).includes('publication_audit_incomplete'));
+  assert.ok(!reasons(uncertain).includes('not_published'));
+  assert.deepEqual([recoveries, forgeReads], [1, 0]);
+
+  mode = 'unreadable';
+  operation = { receipt: { ...publication(NEW), prState: 'open_draft' } };
+  const recovered = await fixture.readJobVerificationWithRecovery(job(), options);
+  assert.equal(recovered.publication_pr.state, 'open_draft');
+  assert.deepEqual([recoveries, forgeReads], [2, 1]);
+  mode = 'missing';
+  assert.ok(reasons(fixture.readJobVerification(job(), options)).includes('not_published'));
+  mode = 'complete';
+  await fixture.readJobVerificationWithRecovery(job(), options);
+  assert.deepEqual([recoveries, forgeReads], [2, 2]);
+});
+
 test('every not_run reason has a specific fix that names the job and repository', () => {
   const known = [...VERIFICATION_NOT_RUN_REASONS, ...typedReasons,
     // src/delegated-result-fields.mjs plan and candidate reasons; src/workspace.mjs and src/server.mjs settle reasons.

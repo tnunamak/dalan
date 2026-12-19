@@ -40,12 +40,34 @@ export function recordPublication(grantFile, { request_id, repo, patch_sha256, b
 // repeats the generation the ledger gave.
 
 // The newest record for this job and, when known, this exact repository and sealed patch. A record for another patch is not this result.
-export function readPublication(grantFile, requestId, { repo = null, patchSha256 = null } = {}) {
+function matchingPublication(rows, requestId, { repo = null, patchSha256 = null } = {}) {
   const valid = row => row?.request_id === requestId && typeof row.repo === 'string' && repoPattern.test(row.repo) &&
     sha40.test(row.head_sha ?? '') && sha256.test(row.patch_sha256 ?? '') &&
     prNumber(row.pr_url, row.repo) !== null &&
     (!repo || row.repo.toLowerCase() === repo.toLowerCase()) && (!patchSha256 || row.patch_sha256 === patchSha256);
-  return readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)).filter(valid).at(-1) ?? null;
+  return rows.filter(valid).at(-1) ?? null;
+}
+
+export function readPublication(grantFile, requestId, options) {
+  return matchingPublication(readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)), requestId, options);
+}
+
+// Reporting requires a completed snapshot. Publication writers and dedup continue using readLog.
+function reportPublication(grantFile, requestId, options) {
+  if (!grantFile) return { state: 'absent' };
+  const file = path.join(path.dirname(grantFile), PUBLICATION_LOG);
+  let entry;
+  try { entry = fs.lstatSync(file); }
+  catch (error) { return { state: error?.code === 'ENOENT' ? 'absent' : 'incomplete' }; }
+  if (!entry.isFile() || entry.isSymbolicLink()) return { state: 'incomplete' };
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    if (text && !text.endsWith('\n')) return { state: 'incomplete' };
+    // As before, a complete malformed line is not a publication record.
+    const rows = text.split('\n').flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
+    const publication = matchingPublication(rows, requestId, options);
+    return publication ? { state: 'found', publication } : { state: 'absent' };
+  } catch { return { state: 'incomplete' }; }
 }
 
 // The job a branch was published for. A branch Dalan named after the job (dalan/<id>) says so itself; a content-addressed one
@@ -204,6 +226,7 @@ const FIXES = {
   ...Object.fromEntries(['candidate_materialization_failed', 'sealed_patch_unavailable', 'sealed_patch_invalid', 'candidate_root_not_private', 'candidate_checkout_unavailable',
     'candidate_base_unavailable', 'candidate_tree_unavailable'].map(reason => [reason, ['Dalan could not build the changed tree from the sealed patch (' + reason + '), so the owner check did not run for this result; this is not a test failure. Read the report with dalan get {id}.', publish]])),
   not_published: [publish],
+  publication_audit_incomplete: ['Publication evidence is incomplete. Check the local publication audit, then run dalan get {id} again. Do not infer that publication failed.'],
   forge_ci_none: ['The repository\'s CI ran no check on the published commit; add a workflow that runs on pull_request, or use owner host checks.', hostPlan],
   forge_ci_not_observed: ['This view did not query forge CI. Run dalan get {id} from the home with the publication receipt to check the exact head.'],
   forge_ci_unreadable: ['Dalan could not read the forge\'s checks; check gh auth status --hostname github.com, then dalan get {id}.'],
@@ -328,25 +351,29 @@ export function verificationSummary(view) {
 
 /** CLI entry: bind to the local publication record, read the forge for that SHA, and answer. Never throws. */
 export function readJobVerification(job, options = {}) {
-  try { return answerJob(job, options); }
+  return answerJobSafely(job, options);
+}
+
+function answerJobSafely(job, options, audit) {
+  try { return answerJob(job, options, audit); }
   catch { return null; } // A malformed record must not cost the requester the result it is reading.
 }
-// On an audit miss only, read the owner's latest operation, then prove the exact current
+// On an audit miss or incomplete audit, read the owner's latest operation, then prove the exact current
 // PR. This path never appends the audit, reserves a publication, or sends to the forge.
 export async function readJobVerificationWithRecovery(job, options={}) {
   const {grantFile,readOperation,readPull=readPublicationPull}=options;
   const repo=jobRepo(job), patch=jobPatchSha256(job);
-  if(job?.status!=='finished'||!grantFile||!repo||!patch||!readOperation||
-     readPublication(grantFile,job.request_id,{repo,patchSha256:patch})) return readJobVerification(job,options);
-  if(job.revised_by||job.cancellation_requested||job.authority_revoked||
+  if(job?.status!=='finished'||job.report?.delegated_result?.verification?.reason==='verification_pending'||!grantFile||!repo||!patch||!readOperation) return readJobVerification(job,options);
+  const audit=reportPublication(grantFile,job.request_id,{repo,patchSha256:patch});
+  if(audit.state==='found'||job.revised_by||job.cancellation_requested||job.authority_revoked||
      job.report?.outcome!=='completed'||job.report?.late===true||job.report?.result_authority===false)
-    return readJobVerification(job,options);
+    return answerJobSafely(job,options,audit);
   try {
     const op=await readOperation(job.request_id);
     const receipt=await recoveryReceipt(job,repo,patch,op,readPull);
-    if(receipt) return answerJob(job,{...options,recovered:receipt});
+    if(receipt) return answerJobSafely(job,{...options,recovered:receipt},audit);
   } catch { /* No exact readback. Leave the ordinary result available. */ }
-  return readJobVerification(job,options);
+  return answerJobSafely(job,options,audit);
 }
 
 function readPublicationPull({repo,number,gh=process.env.DALAN_GH||'gh',timeoutMs=2500}) {
@@ -386,13 +413,16 @@ async function recoveryReceipt(job,repo,patch,op,readPull) {
     ...(typeof pr.created_at==='string'&&Number.isFinite(Date.parse(pr.created_at))?{at:pr.created_at}:{})};
 }
 
-function answerJob(job, { grantFile, read = readForgeChecks, readHead = readPublishedHead, now = Date.now(), recovered = null }) {
+function answerJob(job, { grantFile, read = readForgeChecks, readHead = readPublishedHead, now = Date.now(), recovered = null }, priorAudit) {
   if (job?.status==='checking'||job?.report?.delegated_result?.verification?.reason==='verification_pending') return requesterVerification(job);
   if (job?.status !== 'finished') return null;
   const patch = jobPatchSha256(job), repo = jobRepo(job);
   if (!patch) return verificationEvidence(job, { repo });
-  const publication = recovered ?? (grantFile ? readPublication(grantFile, job.request_id, { repo, patchSha256: patch }) : null);
-  if (!publication) return verificationEvidence(job, { forge: { reason: 'not_published' }, repo });
+  const audit = recovered ? null : priorAudit ?? reportPublication(grantFile, job.request_id, { repo, patchSha256: patch });
+  const publication = recovered ?? audit.publication;
+  if (!publication) return verificationEvidence(job, { forge: {
+    reason: audit.state === 'incomplete' ? 'publication_audit_incomplete' : 'not_published',
+  }, repo });
   let forge;
   try { forge = forgeVerdict(read({ repo: publication.repo, headSha: publication.head_sha }), { publication, now }); }
   catch (error) { forge = { reason: 'forge_ci_unreadable', detail: redactSinkText(String(error?.message ?? error)).slice(0, 400), head_sha: publication.head_sha, pr_url: publication.pr_url }; }
