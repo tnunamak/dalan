@@ -413,3 +413,32 @@ test('a legacy switched config crossing holds an unknown owner edit before repla
   assert.equal(fs.realpathSync(path.join(f.home,'current')),candidate);
   assert.equal(JSON.parse(fs.readFileSync(journal,'utf8')).fence_release,'0.9.91');
 });
+
+test('legacy recovery records the inferred config target and old release in the same fence write',async()=>{
+  for(const managedPreStart of [false,true]) {
+    const f=crossingFixture(), txDir=path.join(f.home,'update-backup'), snapshot=path.join(txDir,'snapshot');
+    const config=path.join(f.home,'.config'), journal=path.join(f.home,'update-transaction.json');
+    // A legacy journal with no separately recorded target must keep the
+    // candidate version from its fence even as it transfers that fence.
+    fs.mkdirSync(snapshot,{recursive:true,mode:0o700});fs.chmodSync(txDir,0o700);
+    fs.cpSync(config,path.join(snapshot,'.config'),{recursive:true});
+    fs.writeFileSync(path.join(snapshot,'.snapshot-complete.json'),JSON.stringify(snapshotMarker(snapshot,{'.config':true,'.local':false})));
+    fs.writeFileSync(journal,JSON.stringify({home:f.home,oldRepo:f.repo,snapshot,unitFile:f.unit,
+      oldVersion:'0.9.90',oldReceipt:f.receipt(),oldCatalogs:{},phase:'switched',fence_release:'0.9.93'}),{mode:0o600});
+    const fsRename=fs.renameSync, current=path.join(f.home,'current'), recorded=[];
+    fs.renameSync=(from,to)=>{
+      if(to===current)throw new Error('fixture stopped before selecting old release');
+      const result=fsRename(from,to);
+      if(to===journal)recorded.push(JSON.parse(fs.readFileSync(journal,'utf8')));
+      return result;
+    };
+    try {
+      if(managedPreStart)assert.throws(()=>recoverService({home:f.home}),/fixture stopped/);
+      else await assert.rejects(updateService({home:f.home},f.seams),/fixture stopped/);
+    } finally {fs.renameSync=fsRename;}
+    assert.deepEqual(recorded.map(({fence_release,config_migration_target})=>[fence_release,config_migration_target]),[['0.9.90','0.9.93']]);
+    assert.equal(JSON.parse(fs.readFileSync(journal,'utf8')).fence_release,'0.9.90');
+    assert.equal(fs.readFileSync(path.join(f.config,'limits.json'),'utf8'),JSON.stringify(legacyLimits));
+    assert.deepEqual(f.events,managedPreStart?[]:['stop']);
+  }
+});

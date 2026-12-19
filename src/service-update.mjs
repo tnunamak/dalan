@@ -584,13 +584,16 @@ function assertRollbackConfig(home,tx) {
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
 function restoreFiles(home, tx) {
   validateSnapshot(tx);
+  // Infer a legacy config target from the prior candidate/fence before switching
+  // the fence. Persist both decisions together, before selecting the old release.
   const target=assertRollbackConfig(home,tx);
-  if(!tx.config_migration_target&&stableConfigVersion(target)&&
-      planConfigMigrations({home:tx.snapshot,fromVersion:tx.oldVersion,toVersion:target}).length) {
-    tx.config_migration_target=target;
-    atomic(path.join(home,'update-transaction.json'),JSON.stringify(tx));
-  }
+  const inferred=!tx.config_migration_target&&stableConfigVersion(target)&&
+    planConfigMigrations({home:tx.snapshot,fromVersion:tx.oldVersion,toVersion:target}).length;
   refuseRollbackPastNewRows(home, tx);
+  refuseWitnessAtReplacedRoot(home);
+  const rollback={...tx,fence_release:tx.oldVersion,...(inferred?{config_migration_target:target}:{})};
+  atomic(path.join(home,'update-transaction.json'),JSON.stringify(rollback));
+  Object.assign(tx,rollback);
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
   select(home, tx.oldRepo);
@@ -731,8 +734,6 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
       outcome.receipt.refusal = { code: forward.code, message: forward.message, kept: forward.kept };
       return forward.message;
     }
-    // The old release is about to serve again: the fence must name it before it starts.
-    atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, fence_release: tx.oldVersion }));
     try { restoreFiles(home, tx); }
     catch (error) {
       outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: null, restoreNote: `restoring the saved copy failed part way (${String(error.message).slice(0, 200)}); the state of the database is unknown` });
@@ -1160,8 +1161,6 @@ export async function updateService({ home, check = false, yes = false, retry = 
             throw keepForward(home, tx, refusal, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }));
           }
         }
-        // The old release is about to serve again: the fence must name it before it starts.
-        if (tx.phase === 'switched') { tx.fence_release = oldVersion; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); }
         if (tx.phase === 'switched') {
           databaseRestored = null; // a restore that throws part way leaves the database in an unknown state, never "not restored"
           try { restoreFiles(home, tx); }
