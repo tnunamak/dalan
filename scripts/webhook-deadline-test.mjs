@@ -3,6 +3,7 @@
 // bytes (V02). The 10 s socket-inactivity timeout never fires for a receiver that sends one byte every 2 s, so
 // one such subscriber used to hold the serialized delivery drain and starve every other subscriber.
 import http from 'node:http';
+import { EventEmitter } from 'node:events';
 import dns from 'node:dns/promises';
 import strictAssert from 'node:assert/strict';
 import https from 'node:https';
@@ -16,6 +17,50 @@ const assert=(x,m)=>{if(!x)throw new Error(m);};
 const secret='whsec_'+Buffer.alloc(32,7).toString('base64');
 const listen=server=>new Promise(resolve=>server.listen(0,'127.0.0.1',()=>resolve(server.address().port)));
 const sockets=new Set(),track=server=>{server.on('connection',s=>{sockets.add(s);s.on('close',()=>sockets.delete(s));});return server;};
+
+async function verifyMethodRefusalDoesNotUseEventBody() {
+  const source=readFileSync(new URL('../src/webhooks.mjs',import.meta.url),'utf8');
+  const code=source.slice(source.indexOf('export const WEBHOOK_DEADLINE_MS')).replace(/^export /gm,'');
+  function fake(options={}) {
+    let deadline,request,answer,closed=0;
+    const response=new EventEmitter();
+    const transport={
+      Agent:class {destroy(){closed++;}},
+      request(_url,_options,callback){
+        request=new EventEmitter();
+        request.end=()=>{answer=()=>callback(response);};
+        request.destroy=error=>request.emit('error',error);
+        return request;
+      },
+    };
+    const send=Function('http','https','destination','signature','setTimeout','clearTimeout','unqualifiedTls',
+      code+'\nreturn sendWebhook;')(transport,transport,
+        async()=>({url:new URL('https://fixture.invalid/'),hostname:'fixture.invalid'}),
+        ()=> 'fixture-signature',fn=>{deadline=fn;return 1;},()=>{deadline=null;},new Set());
+    const result=send('fixture','fixture','fixture','fixture','{}',options)
+      .then(value=>({value}),error=>({error:error.message}));
+    const started=()=>new Promise(resolve=>setImmediate(resolve));
+    return {result,async headers(status){await started();response.statusCode=status;answer();},
+      async preHeaderError(){await started();request.emit('error',new Error('fixture pre-header failure'));},
+      expire:()=>deadline?.(),closed:()=>closed,response};
+  }
+  const event=fake({eventDelivery:true});
+  await event.headers(405);
+  event.expire();
+  strictAssert.deepEqual(await event.result,{value:{status:405,body:''}});
+  strictAssert.equal(event.closed(),1);
+  const verification=fake();
+  await verification.headers(200);
+  strictAssert.equal(verification.closed(),0);
+  verification.response.emit('data',Buffer.from('{"challenge":"fixture"}'));
+  verification.response.emit('end');
+  strictAssert.deepEqual(await verification.result,{value:{status:200,body:'{"challenge":"fixture"}'}});
+  const unknown=fake({eventDelivery:true});
+  await unknown.preHeaderError();
+  strictAssert.deepEqual(await unknown.result,{error:'fixture pre-header failure'});
+}
+await verifyMethodRefusalDoesNotUseEventBody();
+
 const trickle=track(http.createServer((req,res)=>{req.resume();res.writeHead(200,{'content-type':'text/plain'});const t=setInterval(()=>res.write('x'),100);res.on('close',()=>clearInterval(t));}));
 const idempotencyKeys=[];
 const normal=track(http.createServer((req,res)=>{idempotencyKeys.push(req.headers['idempotency-key']);req.resume();res.writeHead(200,{'content-type':'application/json'});res.end('{"ok":true}');}));

@@ -82,7 +82,7 @@ export function signature(secret, id, timestamp, body) {
 // The deadline bounds the whole request, response body included, because delivery drains subscribers one at a time.
 export const WEBHOOK_DEADLINE_MS = 15000;
 
-export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs = WEBHOOK_DEADLINE_MS, testOnlyCa } = {}) {
+export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs = WEBHOOK_DEADLINE_MS, testOnlyCa, eventDelivery = false } = {}) {
   // The deadline also covers the DNS lookup, whose hostname the subscriber controls.
   const started = Date.now();
   let lookupTimer;
@@ -121,8 +121,9 @@ export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs 
         cb(null, dest.address, family);
       },
     }, res => {
-      // Node's request does not follow redirects. Settle these from the original headers.
-      if (res.statusCode >= 300 && res.statusCode < 400) {
+      // Never follow redirects. For normal events, a vetted 405 is already
+      // definitive; its unused body must not turn it into a transport retry.
+      if ((res.statusCode >= 300 && res.statusCode < 400) || (eventDelivery && res.statusCode === 405)) {
         resolve({ status: res.statusCode, body: '' });
         return;
       }

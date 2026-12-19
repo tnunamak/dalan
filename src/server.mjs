@@ -4745,7 +4745,7 @@ async function drain() {
             else {
               const sentAt=Date.now(),sentMono=performance.now();
               let response;
-              try { response=await sendWebhook(sub.url,store.subscriptionSecret(sub),item.id,sub.id,item.body); }
+              try { response=await sendWebhook(sub.url,store.subscriptionSecret(sub),item.id,sub.id,item.body,{eventDelivery:true}); }
               catch(error) { phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs:null,status:null,state:'failed'}); throw error; }
               const ackMs=performance.now()-sentMono;
               let pickup=null;
