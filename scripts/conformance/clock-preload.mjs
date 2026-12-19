@@ -6,6 +6,9 @@
 //     and reads an ack counter file, so "advance" never expires anything implicitly and "expire" is a separate,
 //     explicit scheduler tick.
 import fs from 'node:fs';
+import { fixtureRuntimeEnabled } from '../../src/env.mjs';
+
+if(!fixtureRuntimeEnabled())throw new Error('clock-preload requires the test fixture runtime');
 
 const clockFile = process.env.CONFORMANCE_CLOCK_FILE;
 const ackFile = process.env.CONFORMANCE_TICK_ACK_FILE;
@@ -19,6 +22,7 @@ class FakeDate extends RealDate {
   static now() { return fakeNow(); }
 }
 globalThis.Date = FakeDate;
+Object.defineProperty(globalThis,Symbol.for('dalan.fixture.clock'),{value:fakeNow});
 
 const realSetInterval = globalThis.setInterval;
 const drains = [];

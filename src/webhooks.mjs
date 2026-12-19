@@ -1,4 +1,4 @@
-import { readEnv } from './env.mjs';
+import { readFixtureEnv } from './env.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import dns from 'node:dns/promises';
@@ -7,7 +7,7 @@ import tls from 'node:tls';
 import { createHmac } from 'node:crypto';
 
 function publicIp(ip) {
-  if (readEnv('DALAN_ALLOW_PRIVATE_WEBHOOKS') === '1') return true;
+  if (readFixtureEnv('DALAN_ALLOW_PRIVATE_WEBHOOKS') === '1') return true;
   if (net.isIP(ip) === 4) {
     const x = ip.split('.').map(Number);
     return !(x[0] === 0 || x[0] === 10 || x[0] === 127 || x[0] >= 224 ||
@@ -44,7 +44,7 @@ export const webhookFailureState = error => error?.code === WEBHOOK_TRANSPORT_UN
 async function destination(raw) {
   let url;
   try { url = new URL(raw); } catch { throw unsupported('invalid callback URL'); }
-  if (url.protocol !== 'https:' && !(readEnv('DALAN_ALLOW_PRIVATE_WEBHOOKS') === '1' && url.protocol === 'http:')) throw unsupported('HTTPS required');
+  if (url.protocol !== 'https:' && !(readFixtureEnv('DALAN_ALLOW_PRIVATE_WEBHOOKS') === '1' && url.protocol === 'http:')) throw unsupported('HTTPS required');
   if (url.username || url.password) throw unsupported('URL credentials forbidden');
   const hostname = url.hostname.replace(/^\[|\]$/g, '');
   const literalFamily = net.isIP(hostname);

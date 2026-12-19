@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
-import { readEnv } from '../env.mjs';
+import { fixtureRuntimeEnabled, readEnv } from '../env.mjs';
 import * as t3 from '../t3.mjs';
 import { loadMainThreadIds } from '../limits.mjs';
 import {proveW2WakeArchive} from '../w2-artifact-retention.mjs';
@@ -149,7 +149,10 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
             if(prior&&ackLedger.has(prior))return {state:'delivered',reason:'recovered from durable T3 acceptance acknowledgment',sendStarted};
             return {state:'uncertain',reason:'legacy T3 send unconfirmed; original readback only',sendStarted};
           }
-          if(readEnv('DALAN_T3_DRY_RUN',env)==='1') { state='delivered'; log({kind:'t3_dry_run',event_id:item.id,state}); }
+          if(readEnv('DALAN_T3_DRY_RUN',env)==='1') {
+            if(!fixtureRuntimeEnabled(env))return {state:'suppressed',reason:'T3 dry-run is fixture-only; no send was attempted',sendStarted};
+            state='delivered'; log({kind:'t3_dry_run',event_id:item.id,state});
+          }
           else {
             const target=await inspectThread(row.thread_id,row.environment_id);
             const current=store.get(item.request_id);

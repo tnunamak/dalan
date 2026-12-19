@@ -19,7 +19,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID, createHash, createHmac } from 'node:crypto';
 import { readServiceReadiness } from '../src/service-readiness.mjs';
-import { buildDoctorLayers, formatDoctorLayers, DOCTOR_DISK_FLOOR_BYTES } from '../src/doctor-layers.mjs';
+import { buildDoctorLayers, formatDoctorLayers } from '../src/doctor-layers.mjs';
+import { workspaceDiskFloor } from '../src/disk-floor.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
 import { currentSession, defaultReturnBinding, wakeRouteDecision, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_WAITING } from '../src/wake.mjs';
 import { newSessionNotice } from '../src/work-recovery.mjs';
@@ -2039,7 +2040,7 @@ async function main() {
       let supportedSchema=null;
       try { supportedSchema=(await import('../src/store.mjs')).SUPPORTED_SCHEMA_VERSION; } catch { /* Not observed. */ }
       const installObservation=homeSelected?readServiceReadiness(home):null;
-      const envFloor=readEnv('DALAN_MIN_FREE_BYTES'), diskFloor=envFloor!=null&&Number.isSafeInteger(Number(envFloor))?Number(envFloor):DOCTOR_DISK_FLOOR_BYTES;
+      const diskFloor=workspaceDiskFloor();
       const {layers,first_blocking:firstBlocking,setup_readiness:setupReadiness}=buildDoctorLayers({homeSelected,running,snapshot,snapshotReason,diskFree,diskFloor,resourceOrigin,
         hostReady:readiness.ready,hostReason:readiness.reason,workers:workersObserved,platform:process.platform,
         serviceInstall:installObservation?.reason??null,artifactPin:installObservation?.artifact_pin??null,homeStorage,homeStorageReason,serviceSchema,supportedSchema,cli,homeArg:shellQuote(home),
