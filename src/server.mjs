@@ -135,7 +135,7 @@ import { createRequestLog } from './request-log.mjs';
 import { createLoopbackProbe } from './loopback-probe.mjs';
 import { logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
-import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
+import { acquireAsOwner, loadAsConfig, loadKeys, writeAtomic } from './as-files.mjs';
 import { inspectManagedServiceStartup, bindManagedServiceOwner, managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey } from './service-home-binding.mjs';
 import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
@@ -231,7 +231,13 @@ const homeOwnerLock=(()=>{
 })();
 process.on('exit',()=>{try{homeOwnerLock();}catch{}});
 const envPath = path.join(configDir, 'env');
-if (!fs.existsSync(envPath)) fs.writeFileSync(envPath, `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`, { mode: 0o600, flag: 'wx' });
+if (!fs.lstatSync(envPath,{throwIfNoEntry:false})) {
+  try { writeAtomic(envPath,`BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`,{createOnly:true,mode:0o600}); }
+  catch(error) { if(error.code!=='EEXIST')throw error; }
+}
+const pathSecretInfo=fs.lstatSync(envPath);
+if(!pathSecretInfo.isFile()||pathSecretInfo.isSymbolicLink()||pathSecretInfo.uid!==process.getuid())
+  throw new Error('invalid private bridge environment file');
 fs.chmodSync(envPath, 0o600);
 const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(envPath, 'utf8'))?.[1];
 if (!secret || !/^[a-f0-9]{64}$/.test(secret)) throw new Error('invalid BRIDGE_PATH_SECRET');
@@ -245,9 +251,7 @@ if(managedInstall) {
   operatorKey=readServiceOperatorKey(configDir);
   managedOwner=bindManagedServiceOwner(home,configDir,selectedDataDir,operatorKey,{...current,install_data_path:dataDir});
 } else {
-  if (!fs.existsSync(operatorFile)) fs.writeFileSync(operatorFile,randomBytes(32).toString('hex')+'\n',{mode:0o600,flag:'wx'});
-  fs.chmodSync(operatorFile,0o600);
-  operatorKey=fs.readFileSync(operatorFile,'utf8').trim();
+  operatorKey=readServiceOperatorKey(configDir,{create:true});
 }
 // The path secret and operator key are credentials this process holds: every sink masks them by value.
 registerSecret(secret);registerSecret(operatorKey);

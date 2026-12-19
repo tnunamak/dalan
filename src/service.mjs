@@ -365,14 +365,11 @@ function checkHomeScope(home, configDir, o, workers) {
 
 function writePrivate(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  try { fs.writeFileSync(file, text, { mode: 0o600, flag: 'wx' }); }
-  catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    const info = fs.lstatSync(file);
-    if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o777) !== 0o600 || fs.readFileSync(file, 'utf8') !== text) {
-      fail(`${file} already exists with different or unsafe contents; refusing to replace it`);
-    }
-  }
+  try { writeAtomic(file,text,{createOnly:true,mode:0o600}); }
+  catch(error) { if(error.code!=='EEXIST')throw error; }
+  const info=fs.lstatSync(file);
+  if(!info.isFile()||info.isSymbolicLink()||(info.mode&0o777)!==0o600||fs.readFileSync(file,'utf8')!==text)
+    fail(`${file} could not be verified as the expected private metadata; refusing to replace it`);
 }
 
 // The strict receipt reader requires exactly 0600. Set it on the staged inode

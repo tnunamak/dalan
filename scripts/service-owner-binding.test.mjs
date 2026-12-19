@@ -19,6 +19,42 @@ function fixture(t) {
   };
   return {root,home};
 }
+
+test('unmanaged startup uses the same strict operator file reader without opening a service',()=>{
+  const source=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const boundary=source.indexOf('managedOwner=bindManagedServiceOwner(');
+  const a=source.indexOf('} else {',boundary)+'} else {'.length;
+  const b=source.indexOf('\n}\n// The path secret',a);
+  assert.ok(boundary>=0&&b>a);
+  const refused=Error('fixture persisted key could not be verified');
+  const fixtureFs={existsSync:()=>true,chmodSync:()=>{},readFileSync:()=> 'incomplete fixture'};
+  const validate=(dir,options)=>{
+    assert.equal(dir,'/fixture-config');
+    assert.deepEqual(options,{create:true});
+    throw refused;
+  };
+  const start=new Function('fs','operatorFile','configDir','readServiceOperatorKey',
+    'let operatorKey;'+source.slice(a,b)+'\nreturn operatorKey;');
+  assert.throws(()=>start(fixtureFs,'/fixture-config/operator.key','/fixture-config',validate),error=>error===refused);
+});
+
+test('initial setup metadata uses the durable create-only writer and preserves existing bytes',()=>{
+  const source=fs.readFileSync(new URL('../src/service.mjs',import.meta.url),'utf8');
+  const a=source.indexOf('function writePrivate('),b=source.indexOf('\n// The strict receipt reader',a);
+  assert.ok(a>=0&&b>a);
+  let called=0;
+  const fixtureFs={mkdirSync(){},writeFileSync(){assert.fail('no direct write to the final name');},
+    lstatSync:()=>({isFile:()=>true,isSymbolicLink:()=>false,mode:0o600}),readFileSync:()=> 'fixture bytes'};
+  const writeAtomic=(file,value,opts)=>{
+    called++;assert.equal(file,'/fixture/config');assert.equal(value,'fixture bytes');
+    assert.deepEqual(opts,{createOnly:true,mode:0o600});throw Object.assign(Error('already present'),{code:'EEXIST'});
+  };
+  const write=new Function('fs','path','writeAtomic','fail',source.slice(a,b)+'\nreturn writePrivate;')(
+    fixtureFs,path,writeAtomic,message=>{throw Error(message);});
+  write('/fixture/config','fixture bytes');
+  assert.equal(called,1);
+});
+
 test('managed home stays pinned to its original operator, not the operating system user',t=>{
   const {home}=fixture(t),a=home('a'),b=home('b');
   const receipt=pinned(a,keyA);
