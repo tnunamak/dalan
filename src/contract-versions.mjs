@@ -7,6 +7,7 @@ export const DALAN_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json
 // The continuing work operations (offer, inspect/recover, answer, correct, follow-up, withdraw, fetch result, record use) share
 // one receipt contract and one version. A receipt carries it so a client can tell which contract produced it.
 export const WORK_CONTRACT_VERSION = 1;
+export const FORGE_OBSERVATION_CONTRACT_VERSION = 1;
 export const ASSIGNMENT_VERSION_REFUSAL = 'assignment_version_unsupported';
 
 export const isSupportedAssignmentVersion = version => SUPPORTED_ASSIGNMENT_VERSIONS.includes(version);

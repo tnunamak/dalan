@@ -1047,7 +1047,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     }
     branch=named.ref.slice('refs/heads/'.length);
     ref=named.ref;
-    if(ledger) { intent={request_id:id,repo,fields:refFields,binding:null,...(link?{link}:{})}; operation=publicationOperationId(id,refFields[9]); }
+    if(ledger) { intent={request_id:id,repo,fields:refFields,binding:null,...(ledger.sealedPatchBinding===true?{sealed_patch_sha256:sha256}:{}),...(link?{link}:{})}; operation=publicationOperationId(id,refFields[9]); }
     // One read answers two questions: is there already a branch for exactly this commit, and did an earlier version already open dalan/<id>
     // for this job? A branch of the old name is never given a second pull request.
     const legacyRef='refs/heads/'+legacyBranch;
@@ -1194,7 +1194,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         throw publicationError('identity','draft identity or state changed; publication not verified');
       }
       draftReadback = 'exact_open_draft';
-      if(ledger) await evidence('observe',{kind:'draft',exact:true,pr_url,state:'open'});
+      if(ledger) await evidence('observe',{kind:'draft',exact:true,pr_url,state:'open',head:headSha});
       }
     } catch(error) {
       throw Object.assign(new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message,

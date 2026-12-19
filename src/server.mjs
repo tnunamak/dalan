@@ -3789,6 +3789,25 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     // The publication ledger (v3 W3): the owner's own capability, one short Store transaction per call. A caller sends to the forge only
     // after a positive reply from /publication/reserve.
+    // Opt-in on the owner Unix socket only; do not advertise a worker tool
+    // or change existing owner/worker result projections.
+    if(url.pathname==='/publication/forge-evidence'&&['GET','POST'].includes(req.method)) {
+      res.setHeader('Cache-Control','no-store');
+      if(readEnv('DALAN_ENABLE_FORGE_OBSERVATION_RECORD')!=='1')
+        return json(res,404,{error:'forge_observation_route_unavailable',code:'forge_observation_route_unavailable'});
+      const requestId=id(req.method==='GET'?url.searchParams.get('id'):body.id);
+      const capability=req.headers['x-owner-capability'];
+      try {
+        return json(res,200,req.method==='GET'?store.publication.ownerForgeEvidence(requestId,capability)
+          :store.publication.recordOwnerForgeObservation(requestId,capability,body.observation));
+      } catch(error) {
+        if(typeof error?.code==='string'&&/^forge_observation_[a-z_]+$/.test(error.code))
+          return json(res,409,{error:error.code,code:error.code,...(error.supported_versions?{
+            supported_versions:error.supported_versions,sent_version:error.sent_version,fix:error.fix,
+          }:{})});
+        throw error;
+      }
+    }
     if(url.pathname==='/publication/show'&&req.method==='GET') {
       const opId=str(url.searchParams.get('op'),'op',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op');
       adminOwner(req,requestId); const op=store.publication.show(opId);
@@ -3797,7 +3816,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/publication/reserve'&&req.method==='POST') {
       const requestId=id(body.id); adminOwner(req,requestId);
-      return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields,binding:body.binding,link:body.link}));
+      return json(res,200,store.publication.reserve({request_id:requestId,stage:body.stage,repo:body.repo,fields:body.fields,binding:body.binding,link:body.link,sealed_patch_sha256:body.sealed_patch_sha256}));
     }
     if(['/publication/check','/publication/settle','/publication/observe','/publication/complete','/publication/resolve','/publication/peek'].includes(url.pathname)&&req.method==='POST') {
       const opId=str(body.op_id,'op_id',160), requestId=publicationRequestOf(opId); if(!requestId) throw new Error('invalid op_id');

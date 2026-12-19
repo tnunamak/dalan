@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ghEnv } from './gh-env.mjs';
+import { FORGE_OBSERVATION_CONTRACT_VERSION } from './contract-versions.mjs';
 import { redactSinkText } from './redaction.mjs';
 
 // Same file and line format as the materialize audit log of PR #945, so both write one record.
@@ -14,7 +15,7 @@ export const PUBLICATION_LOG = 'materialize-audit.jsonl';
 export const FORGE_START_GRACE_MS = 10 * 60 * 1000;
 const repoPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, sha40 = /^[a-f0-9]{40}$/, sha256 = /^[a-f0-9]{64}$/;
 const text = (value, max = 200) => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, max) : null;
-const prNumber = (url, repo) => { const prefix = 'https://github.com/' + repo.toLowerCase() + '/pull/', tail = String(url).toLowerCase().startsWith(prefix) ? String(url).slice(prefix.length) : '';
+export const prNumber = (url, repo) => { const prefix = 'https://github.com/' + repo.toLowerCase() + '/pull/', tail = String(url).toLowerCase().startsWith(prefix) ? String(url).slice(prefix.length) : '';
   return /^[1-9]\d{0,9}$/.test(tail) ? Number(tail) : null; };
 const githubUrl = value => typeof value === 'string' && /^https:\/\/github\.com\/[^\s]{1,400}$/.test(value) ? value : null;
 
@@ -223,11 +224,40 @@ function workerEntry(job) {
 export const jobRepo = job => { const repo = job?.assignment?.inputs?.[0]?.github_repo; return typeof repo === 'string' && repoPattern.test(repo) ? repo : null; };
 export const jobPatchSha256 = job => { const sha = job?.report?.workspace_evidence?.patch_artifact?.sha256; return sha256.test(sha ?? '') ? sha : null; };
 
+// Convert the exact forge verdict, not a caller-supplied assurance label.
+export function observationFromVerdict(publication,verdict,now=Date.now()) {
+  const observed=verdict?.entry??verdict;
+  if(!observed||observed.head_sha!==publication.head_sha||observed.pr_url!==publication.pr_url)
+    return null;
+  const state=verdict.entry?.state??(verdict.reason==='forge_ci_none'?'none':verdict.reason==='forge_ci_unreadable'?'unreadable':null);
+  if(!['passed','failed','pending','none','unreadable'].includes(state))return null;
+  const checks=verdict.entry?.checks??[];
+  // Bounded storage must never truncate a pass into existence. If a full
+  // set exceeds the recording contract, do not emit a partial observation.
+  if(!Array.isArray(checks)||checks.length>100)return null;
+  return {contract_version:FORGE_OBSERVATION_CONTRACT_VERSION,request_id:publication.request_id,
+    patch_sha256:publication.patch_sha256,repo:publication.repo,head_sha:publication.head_sha,pr_url:publication.pr_url,
+    state,checks,reason:verdict.reason??(state==='pending'?'forge_ci_pending':null),
+    observed_at:observed.observed_at??new Date(now).toISOString()};
+}
+
+// Only pass an observation projected from the Store after binding it to the
+// server's current owner publication. Never use a report payload as this input.
+export function storedForgeEntry(row,job) {
+  if(!row||job?.status!=='finished'||row.patch_sha256!==jobPatchSha256(job)||
+     row.repo!==jobRepo(job)||!sha40.test(row.head_sha??'')||prNumber(row.pr_url,row.repo)===null)return null;
+  const base={head_sha:row.head_sha,pr_url:row.pr_url,repo:row.repo,observed_at:row.observed_at,recorded_at:row.recorded_at};
+  if(['passed','failed','pending'].includes(row.state))return {entry:{label:'forge_ci',state:row.state,
+    by:`${row.repo} CI on ${row.head_sha.slice(0,12)} (${row.pr_url})`,...base,checks:row.checks}};
+  return {reason:row.reason,...base};
+}
+
 const pickForge = forge => Object.fromEntries(['detail', 'head_sha', 'pr_url'].filter(key => forge[key]).map(key => [key, forge[key]]));
 /** The answer for one finished job. forge is the result of forgeVerdict, or {reason} when no forge read applies. */
-export function verificationEvidence(job, { forge = null, repo = jobRepo(job), publication = null } = {}) {
+export function verificationEvidence(job, { forge = null, repo = jobRepo(job), publication = null, recordedForge = null } = {}) {
   const id = job?.request_id ?? 'ID';
   const verification = job?.report?.delegated_result?.verification ?? null;
+  forge ??= storedForgeEntry(recordedForge,job);
   // The published head is always the verified candidate (a moved base is never rebased), so the bridge's verdict is this head's.
   const evidence = [bridgeEntry(verification), forge?.entry ?? null, workerEntry(job)].filter(Boolean);
   const decisive = evidence.find(entry => entry.label === 'bridge_verified')

@@ -230,7 +230,7 @@ import { fileURLToPath } from 'node:url';
 import { assertLinkedReplacementAllowed } from './linked-replacement.mjs';
 import { DEFAULT_WORKER_SILENCE_MS } from './worker-silence.mjs';
 import { currentTransportSession, migrateTransportSessions } from './transport-sessions.mjs';
-import { createPublicationOperations, migratePublicationBinding, migratePublicationOperations } from './publication-operations.mjs';
+import { createPublicationOperations, migratePublicationBinding, migratePublicationOperations, readPublicationSealedPatch } from './publication-operations.mjs';
 // v3 Amendment 3 item 4: every route receives a terminal result with its verification leg settled or
 // typed not run. A result's delivery waits while its same-leg verification obligation is still open.
 const RESULT_SETTLED="NOT EXISTS(SELECT 1 FROM delegated_result_obligations d JOIN delegated_result_obligations v ON v.report_id=d.report_id AND v.kind='verification' AND v.state='open' WHERE d.kind='delivery' AND d.operation_id=notifications.id)";
@@ -784,7 +784,7 @@ export class Store {
   }
   // The W3 publication ledger: every call is one short transaction under the Store clock.
   get publication() {
-    return this.publicationLedger??=createPublicationOperations({db:this.db,clock:()=>this.nowMs(),transaction:fn=>this.inTransaction(fn)});
+    return this.publicationLedger??=createPublicationOperations({db:this.db,clock:()=>this.nowMs(),transaction:fn=>this.inTransaction(fn),readSealedPatch:id=>readPublicationSealedPatch(this.db,id),verifyOwner:(id,capability)=>this.owner(id,capability)});
   }
   // The one W2 action ledger (v3:347). The root of a chain and the readiness of an event are read here, never taken from a caller.
   get w2Effects() {
