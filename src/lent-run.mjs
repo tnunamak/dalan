@@ -340,25 +340,37 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (row(id).cancel_requested_at) return cancelled();
     // The claim is judged again at the launch boundary, after every await that prepared the checkouts.
     if (held?.stillCurrent && !held.stillCurrent()) return fail('source_changed', new Error('the claim changed while the checkouts were prepared'));
-    // What was actually measured (repository, commit, tree, patch digest) goes into the record the manifest copies.
-    db.prepare('UPDATE lent_runs SET sources=? WHERE id=?').run(JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(row(id).sources)).map(([name, frozen]) => [name, { ...frozen, measured: measured[name] ?? null }]))), id);
-    const argv = plan.argv.map(item => typeof item === 'string' ? item : item.checkout ? path.join(dir, 'src', item.checkout) : item.out ? path.join(dir, 'out') : '');
-    // The wrapper refuses to run the command if the requested isolation did not take effect inside the unit (fail closed):
-    // a user service manager without user-namespace rights logs "proceeding without" and runs the unit unconfined.
-    const isolation = { ...DEFAULT_ISOLATION, ...(env.isolation ?? {}) };
-    // The publisher credential folders that exist here are covered whatever the isolation (v3:571): the command never reads them.
-    let hide;
-    try { hide = inspectPublisherCredentialDirs(publisherCredentialDirs()); }
-    catch (error) { return fail('credential_isolation_unavailable', error); }
-    const expect = { ...(isolation.home === 'hidden' || isolation.network === 'off'
-      ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev } : {}), unset: maskedCredentials(env.env, managerEnv), ...(hide.length ? { hide } : {}) };
-    fs.writeFileSync(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: path.join(dir, 'src'), ...(expect ? { expect } : {}) }), { mode: 0o600 });
-    // Both exist before the unit starts, so a hidden-home run can bind each as its own writable mount (isolationProperties).
-    for (const name of ['out.log', 'exit.json']) fs.closeSync(fs.openSync(path.join(dir, name), 'a', 0o600));
-    const unit = systemd.unitName(id);
+    let expect, unit;
+    try {
+      // What was actually measured (repository, commit, tree, patch digest) goes into the record the manifest copies.
+      db.prepare('UPDATE lent_runs SET sources=? WHERE id=?').run(JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(row(id).sources)).map(([name, frozen]) => [name, { ...frozen, measured: measured[name] ?? null }]))), id);
+      const argv = plan.argv.map(item => typeof item === 'string' ? item : item.checkout ? path.join(dir, 'src', item.checkout) : item.out ? path.join(dir, 'out') : '');
+      // The wrapper refuses to run the command if the requested isolation did not take effect inside the unit (fail closed):
+      // a user service manager without user-namespace rights logs "proceeding without" and runs the unit unconfined.
+      const isolation = { ...DEFAULT_ISOLATION, ...(env.isolation ?? {}) };
+      // The publisher credential folders that exist here are covered whatever the isolation (v3:571): the command never reads them.
+      const hide = inspectPublisherCredentialDirs(publisherCredentialDirs());
+      expect = { ...(isolation.home === 'hidden' || isolation.network === 'off'
+        ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev } : {}), unset: maskedCredentials(env.env, managerEnv), ...(hide.length ? { hide } : {}) };
+      fs.writeFileSync(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: path.join(dir, 'src'), ...(expect ? { expect } : {}) }), { mode: 0o600 });
+      // Both exist before the unit starts, so a hidden-home run can bind each as its own writable mount (isolationProperties).
+      for (const name of ['out.log', 'exit.json']) fs.closeSync(fs.openSync(path.join(dir, name), 'a', 0o600));
+      unit = systemd.unitName(id);
+    } catch (error) {
+      // No durable launch intent has been attempted. Settle only this
+      // still-owned preparation, never a row that may have reached the host.
+      const current = row(id);
+      if (current?.state !== 'preparing' || current.unit) throw error;
+      return current.cancel_requested_at ? cancelled() :
+        fail(error.code === 'credential_isolation_unavailable' ? error.code : 'launch_failed', error);
+    }
     // Intent first, guarded: only a run that is still preparing and not cancelled may take the launch.
     // Persist a conservative bound at launch intent, not at restart/reconciliation.
-    if (db.prepare("UPDATE lent_runs SET state='starting', unit=?, env_version=?, claim_wall_until_ms=? WHERE id=? AND state='preparing' AND cancel_requested_at IS NULL").run(unit, env.version, now() + r.wall_ms, id).changes !== 1) return cancelled();
+    if (db.prepare("UPDATE lent_runs SET state='starting', unit=?, env_version=?, claim_wall_until_ms=? WHERE id=? AND state='preparing' AND cancel_requested_at IS NULL").run(unit, env.version, now() + r.wall_ms, id).changes !== 1) {
+      const current = row(id);
+      if (current?.state === 'preparing' && !current.unit && current.cancel_requested_at) return cancelled();
+      return; // The row changed independently; its observed state owns recovery.
+    }
     const limits = env.limits;
     const properties = ['Type=exec', `RuntimeMaxSec=${Math.ceil(r.wall_ms / 1000)}`, `MemoryMax=${limits.memory_bytes}`, `TasksMax=${limits.tasks}`, `CPUWeight=${limits.cpu_weight}`,
       `Nice=${limits.nice}`, 'KillMode=control-group', 'TimeoutStopSec=10s', 'UMask=0077', 'OOMPolicy=continue',

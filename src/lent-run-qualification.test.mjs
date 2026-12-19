@@ -9,6 +9,7 @@ import { setImmediate } from 'node:timers/promises';
 import { createLentRuns } from './lent-run.mjs';
 import { createLentTools } from './lent-tools.mjs';
 import { createLentEnvironments } from './lent-env.mjs';
+import { publisherCredentialDirs } from './publisher-credential.mjs';
 import { assertUnverifiedReviewTarget, checkSuppliedLentResume, checkSuppliedLentResumeArgs } from '../scripts/qualify-lent-resume.mjs';
 
 const worker = 'fixture-installed', requestId = 'req_lent_original_fixture', tool = 'fixture_harmless';
@@ -171,4 +172,56 @@ test('offline CLI rejects malformed options or missing assertion before either e
   assert.equal(checked.state,'caller_assertions_consistent_unverified');
   assert.equal(checked.owner_consent,'unverified');
   assert.equal(checked.authorizes_run,false);
+});
+
+test('pre-intent metadata refusal closes preparation but an uncertain host launch stays held', async t => {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'lent-metadata-'));
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>{db.close();fs.rmSync(root,{recursive:true,force:true});});
+  // No actual credential directories, host manager or subprocess are accessed.
+  const credentialDirs=new Set(publisherCredentialDirs());
+  const stat=fs.statSync,write=fs.writeFileSync;
+  t.mock.method(fs,'statSync',(name,...args)=>{
+    if(credentialDirs.has(name))throw Object.assign(new Error('fixture directory absent'),{code:'ENOENT'});
+    return stat(name,...args);
+  });
+  let target,mode,failed=0,launched=0;
+  t.mock.method(fs,'writeFileSync',(name,...args)=>{
+    if(name===target&&mode!=='host-unknown'){
+      failed++;
+      if(mode==='cancel')db.prepare("UPDATE lent_runs SET cancel_requested_at='2026-01-01T00:00:00.000Z' WHERE dir=?")
+        .run(path.dirname(name));
+      throw Object.assign(new Error('injected metadata write refusal'),{code:'EIO'});
+    }
+    return write(name,...args);
+  });
+  const errors=[];
+  const lent=createLentRuns({
+    store:{db},root,environments:createLentEnvironments({file:path.join(root,'fixture-env.json')}),
+    source:{record:value=>value},
+    systemd:{unitName:id=>'fixture-'+id,environmentNames:async()=>[],
+      launch:async()=>{launched++;throw new Error('fixture launch state unknown');},
+      show:async()=>null,stop:async()=>assert.fail('fixture never stops a host')},
+    log:entry=>errors.push(entry)
+  });
+  const run=async (which)=>{
+    mode=which;
+    const {run_id}=lent.start({worker,requestId,tool,schemaHash:'fixture-schema',key:which,argsDigest:'fixture',envName:'default',
+      argv:['not-a-real-executable'],wallMs:2000,resources:['same-fixture-resource']});
+    target=path.join(lent.runDir(run_id),'launch.json');
+    await lent.advance();await setImmediate();await setImmediate();
+    return lent.row(run_id);
+  };
+  const rejected=await run('fail');
+  assert.deepEqual([rejected.state,rejected.cause,rejected.unit],['failed','launch_failed',null]);
+  assert.equal(launched,0);
+  const cancelled=await run('cancel');
+  assert.deepEqual([cancelled.state,cancelled.cause,cancelled.unit],['cancelled','cancelled_before_launch',null]);
+  assert.equal(failed,2);
+  assert.equal(launched,0);
+  const uncertain=await run('host-unknown');
+  assert.equal(launched,1);
+  assert.equal(uncertain.state,'starting');
+  assert.ok(uncertain.unit);
+  assert.ok(errors.some(entry=>entry.kind==='lent_launch_uncertain'));
 });
