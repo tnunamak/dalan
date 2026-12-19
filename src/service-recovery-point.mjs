@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { backupDatabase, listCopies, restoreDatabase } from './db-backup.mjs';
-import { historyState, homeIdOf, latestWitness, backupCheckpointPresence } from './restore-witness.mjs';
+import { historyState, homeIdOf, latestWitness } from './restore-witness.mjs';
 import { readOwnerKey, readSealedHeader, snapshotKey } from './upgrade-snapshot.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { stampOf } from './pre-migration-backup.mjs';
@@ -169,12 +169,8 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       }
       return finalProof;
     };
-    const discardUnreferenced=file=>{
-      const observed=backupCheckpointPresence(witnessRoot,homeIdOf(dbFile),path.basename(file));
-      if(observed!=='absent')throw operatorError(`The exact staged backup ${file} was kept; its checkpoint is present or cannot be ruled out. Reconcile the witness before discarding or replacing it.`);
-      fs.unlinkSync(file);
-      syncDirectory(staged);
-    };
+    const retainedStage=file=>operatorError(
+      `The exact staged backup ${file} was retained because its witness ownership cannot be ruled out. Reconcile the retained copy and witness before discarding or replacing it.`);
     const checkCandidate=file=>{
       let proof;
       try { proof=certify(file); }
@@ -183,40 +179,33 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       }
       if(proof)return publish(file,proof);
       // A failed verification is not evidence that the witness did not link.
-      discardUnreferenced(file);
       return null;
     };
     const names=fs.readdirSync(staged).sort();
     // The managed writer stages at most one candidate, but a killed or raced
-    // check can leave more. Entries the service itself wrote are checked and
-    // cleared below; anything else is named, never deleted, so the operator
+    // check can leave more. Only a qualified candidate is published.
+    // Anything else is named, never deleted, so the operator
     // can remove it instead of facing a generic hold forever.
     for(const name of names){
       const file=path.join(staged,name), stat=fs.lstatSync(file);
       if(!name.startsWith(`${path.basename(dbFile)}.backup-`)||!name.endsWith('.bak')||!stat.isFile()||stat.isSymbolicLink())
         throw operatorError(`The private recovery staging folder holds an entry Dalan did not write: ${file}. Remove that entry, then let the recovery check run again.`);
     }
-    let stagedProof=null;
     for(const name of names){
-      const file=path.join(staged,name);
-      if(stagedProof){
-        // A qualified candidate does not confer permission to discard a
-        // different candidate whose checkpoint remains unknown.
-        discardUnreferenced(file); continue;
-      }
-      stagedProof=checkCandidate(file);
+      const proof=checkCandidate(path.join(staged,name));
+      if(proof)return proof; // Other staged copies remain untouched.
     }
-    if(stagedProof)return stagedProof;
     for(const copy of listCopies(dbFile,supported)) {
       if(!copy.openable||!copy.encrypted)continue;
       try { const proof=certify(copy.path); if(proof)return proof; } catch { /* leave all retained copies untouched */ }
     }
+    if(names.length)throw retainedStage(path.join(staged,names[0]));
     const name=`${path.basename(dbFile)}.backup-${stampOf(Date.now())}.bak`;
     const out=path.join(staged,name);
     const copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch});
     if(copy.path!==out)throw new Error(RECOVERY_POINT_REQUIRED);
     const proof=checkCandidate(out);
-    if(!proof)throw new Error(RECOVERY_POINT_REQUIRED);
+    if(!proof)throw retainedStage(out);
     return proof;
   } finally {
     try { if(fs.lstatSync(scratch,{throwIfNoEntry:false})?.isDirectory()) fs.rmSync(scratch,{recursive:true,force:true}); }

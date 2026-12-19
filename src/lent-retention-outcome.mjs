@@ -15,18 +15,38 @@ export function observeLentRunBytes(dir,io=fs) {
       else if(seen.isFile())bytes+=seen.size;
     }
   };
-  walk(dir);
+  try {walk(dir);}
+  catch(error) {
+    throw Object.assign(new Error('Lent run inventory is incomplete.',{cause:error}),{
+      code:error?.code,known_bytes_lower_bound:bytes,
+    });
+  }
   return bytes;
 }
 
 export function settleLentRetention({terminal,aged,force,now,limits,observe,purgeOutputs,dropRow}) {
   const purged=[],deferred=new Map(),sizes=new Map();
   const hold=(row,code)=>deferred.set(row.id,{id:row.id,state:'retained',code});
-  let knownBytes=0;
-  for(const row of terminal) {
-    try {const bytes=observe(row);sizes.set(row.id,bytes);knownBytes+=bytes;}
-    catch {hold(row,'lent_retention_inventory_unavailable');}
-  }
+  let knownBytes=0,known_bytes_lower_bound=0;
+  const addLowerBound=bytes=>{
+    if(Number.isSafeInteger(bytes)&&bytes>=0)
+      known_bytes_lower_bound=Math.min(Number.MAX_SAFE_INTEGER,known_bytes_lower_bound+bytes);
+  };
+  const inventory=row=>{
+    if(sizes.has(row.id)||deferred.has(row.id))return;
+    try {
+      const bytes=observe(row);
+      if(!Number.isSafeInteger(bytes)||bytes<0)throw new Error('invalid lent byte observation');
+      sizes.set(row.id,bytes);
+      addLowerBound(bytes);
+    } catch(error) {
+      addLowerBound(error?.known_bytes_lower_bound);
+      hold(row,'lent_retention_inventory_unavailable');
+    }
+  };
+  // Observe the complete scope, including already-output-purged rows, before cleanup.
+  for(const row of terminal) {inventory(row);knownBytes+=sizes.get(row.id)??0;}
+  for(const row of aged) inventory(row);
   const inventory_complete=deferred.size===0;
   for(const row of terminal) {
     if(deferred.has(row.id))continue;
@@ -37,10 +57,8 @@ export function settleLentRetention({terminal,aged,force,now,limits,observe,purg
   }
   for(const row of aged) {
     if(deferred.has(row.id))continue;
-    try {if(!sizes.has(row.id))observe(row);}
-    catch {hold(row,'lent_retention_inventory_unavailable');continue;}
     try {dropRow(row);}
     catch {hold(row,'lent_retention_row_cleanup_unconfirmed');}
   }
-  return {purged,deferred:[...deferred.values()],inventory_complete};
+  return {purged,deferred:[...deferred.values()],inventory_complete,known_bytes_lower_bound};
 }

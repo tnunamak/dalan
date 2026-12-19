@@ -78,7 +78,7 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
   let dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}${tag}.bak`);
   for (let n = 1; fs.lstatSync(dest,{throwIfNoEntry:false}); n++) dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}-${n}${tag}.bak`);
   const scratch = path.join(dir, `.${base}.sealing-${process.pid}-${now}`);
-  let witnessing=false;
+  let witnessing=false,witness;
   try {
     const config_generation=recoveryConfigGeneration(configRoot,key);
     // SQLite accepts an empty target file, so the copy never exists with wider permissions than 0600.
@@ -91,7 +91,7 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw new Error('owner configuration changed during the snapshot');
     sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), backup_scope: 'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
     witnessing=true;
-    writeWitness(witnessRoot ?? defaultWitnessRoot(filename, { adopt: true }), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
+    witness=writeWitness(witnessRoot ?? defaultWitnessRoot(filename, { adopt: true }), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
   } catch (error) {
     if(witnessing) {
       const failure=witnessCopyFailure(error,dest,()=>fs.unlinkSync(dest));
@@ -104,6 +104,9 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
   } finally {
     discardScratch(scratch);
   }
+  if(witness.witness_prune_pending)process.emitWarning(
+    `The pre-migration checkpoint (generation ${witness.witness_generation}) was recorded; older checkpoint cleanup is pending.`,
+    {code:'witness_prune_pending'});
   if(managedUpdate) return dest; // The verified updater, not diagnosis/startup, owns retention for this family.
   const copies = fs.readdirSync(dir).filter(name => name.startsWith(`${base}.pre-v`)).map(name => ({ name, m: PRE_UPGRADE_SUFFIX.exec(name.slice(base.length)) }))
     .filter(entry => entry.m).sort((a, b) => b.m[2].localeCompare(a.m[2]) || Number(b.m[3] ?? 0) - Number(a.m[3] ?? 0));

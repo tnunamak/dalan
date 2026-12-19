@@ -65,7 +65,7 @@ test('unknown lent inventory is retained and independent rows continue',()=>{
     purgeOutputs:row=>{if(row.id==='purge-fault')throw synthetic('EIO');acted.push('outputs:'+row.id);},
     dropRow:row=>acted.push('row:'+row.id)});
   assert.deepEqual(acted,['outputs:healthy','row:healthy']);
-  assert.deepEqual(got,{purged:['healthy'],inventory_complete:false,deferred:[
+  assert.deepEqual(got,{purged:['healthy'],inventory_complete:false,known_bytes_lower_bound:2,deferred:[
     {id:'inventory-fault',state:'retained',code:'lent_retention_inventory_unavailable'},
     {id:'purge-fault',state:'retained',code:'lent_retention_output_cleanup_unconfirmed'}]});
 });
@@ -117,4 +117,63 @@ test('managed stage can distinguish proven no recorded checkpoint from unreadabl
   assert.equal(backupCheckpointPresence(dir,'fixture-home','fixture.bak'),'unknown');
   fs.writeFileSync(path.join(witness,'checkpoint-0000000001.json'),'inert corrupt record');
   assert.equal(backupCheckpointPresence(dir,'fixture-home','fixture.bak'),'unknown');
+});
+
+test('aged-only inventory errors mark the complete pass incomplete and retain observed byte lower bounds',()=>{
+  const rows=[{id:'healthy'},{id:'aged-only'}];
+  const purged=[];
+  const observed=settleLentRetention({terminal:rows.slice(0,1),aged:rows.slice(1),force:true,now:0,
+    limits:{logMs:1,rowMs:2,perRunBytes:10,totalBytes:20},observe:row=>row.id==='healthy'?7:observeLentRunBytes('/fake/run',{
+      lstatSync(file) {
+        if(file.endsWith('missing.log'))throw synthetic('EIO');
+        return file==='/fake/run'?{isDirectory:()=>true}:{isDirectory:()=>false,isFile:()=>true,size:4};
+      },
+      readdirSync:()=>['present.log','missing.log'],
+    }),
+    purgeOutputs:row=>purged.push(row.id),dropRow:()=>assert.fail('uncertain row must be retained')});
+  assert.deepEqual(purged,['healthy']);
+  assert.equal(observed.inventory_complete,false);
+  assert.equal(observed.known_bytes_lower_bound,11);
+  assert.equal(observed.deferred[0].code,'lent_retention_inventory_unavailable');
+});
+
+import {verifyServiceRecoveryPoint} from './service-recovery-point.mjs';
+test('unqualified managed stage is kept even when witness inventory looks empty',t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'no-stage-removal-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const dbFile=path.join(root,'bridge.db'),witnessRoot=path.join(root,'witness');
+  const stage=path.join(root,'.service-recovery-work','candidate');
+  fs.mkdirSync(stage,{recursive:true,mode:0o700});
+  const file=path.join(stage,'bridge.db.backup-20261219T120000Z.bak');
+  fs.writeFileSync(file,'synthetic unresolved bytes');
+  assert.throws(()=>verifyServiceRecoveryPoint({dbFile,witnessRoot,supported:90},{
+    backup:()=>assert.fail('must not start another backup'),preview:()=>assert.fail('not an archive'),
+  }),/retained.*witness/i);
+  assert.equal(fs.readFileSync(file,'utf8'),'synthetic unresolved bytes');
+  assert.equal(fs.existsSync(dbFile),false);
+});
+
+test('pre-migration backup keeps committed prune warning nonfatal and typed',()=>{
+  const text=fs.readFileSync(new URL('./pre-migration-backup.mjs',import.meta.url),'utf8');
+  const source=text.slice(text.indexOf('export function backupBeforeMigration')).replace(/^export /,'');
+  const notifications=[];
+  let seals=0;
+  const harness={
+    path, stampOf:()=> '20261219T120000Z', PRE_UPGRADE_SUFFIX:/^$/, KEEP:3,
+    backupEnvironment:()=>{}, RECOVERY_CONFIG_MANIFEST_VERSION:3,
+    fs:{lstatSync:()=>undefined,closeSync:()=>{},openSync:()=>0,readdirSync:()=>[],unlinkSync:()=>assert.fail('committed copy retained')},
+    DatabaseSync:class {prepare(){return {get:()=>({integrity_check:'ok'})};}close(){}},
+    ownerKeyRequired:msg=>new Error(msg),recoveryConfigGeneration:()=> 'fixture-generation',
+    historyState:()=>({}),defaultWitnessRoot:()=>'/fake/witness',homeIdOf:()=> 'fixture-home',
+    issuerGeneration:()=> 'fixture-issuer',sealFile:()=>seals++,
+    writeWitness:()=>({witness_generation:7,witness_prune_pending:true}),discardScratch:()=>{},
+    process:{pid:1,emitWarning:(message,{code})=>notifications.push({message,code})},
+  };
+  const run=new Function(...Object.keys(harness),source+'; return backupBeforeMigration;')(...Object.values(harness));
+  const db={prepare:()=>({run:()=>{}})};
+  const result=run(db,'/fake/bridge.db',40,{now:1000,key:{},managedUpdate:true});
+  assert.match(result,/pre-v40/);
+  assert.equal(seals,1);
+  assert.deepEqual(notifications,[{code:'witness_prune_pending',
+    message:'The pre-migration checkpoint (generation 7) was recorded; older checkpoint cleanup is pending.'}]);
 });
