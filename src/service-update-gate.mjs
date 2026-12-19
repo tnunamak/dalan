@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { acquireUpdateLock } from './service-update-lock.mjs';
-import { COMMITTED_RETENTION_PHASE, isCommittedUpdatePhase } from './update-fence.mjs';
+import { COMMITTED_RETENTION_PHASE, isCommittedUpdatePhase, committedRetentionJournalHasProofShape } from './update-fence.mjs';
 
 const JOURNAL = 'update-transaction.json';
 const ATTEMPT = 'recovery-attempt';
@@ -35,7 +35,7 @@ export function updateWindowOpen(home = os.homedir(), { onAbandoned = exitForRec
   if (journal === null || typeof journal !== 'object' || Array.isArray(journal) || !Object.hasOwn(journal, 'phase')) return true;
   const held = automaticRecoveryHeld(home, text);
   const committed = isCommittedUpdatePhase(journal.phase) && (journal.phase !== COMMITTED_RETENTION_PHASE ||
-    typeof journal.fence_release === 'string' && !!journal.fence_release);
+    committedRetentionJournalHasProofShape(journal));
   const open = held || journal.phase !== 'prepared' && !committed;
   if (!held && (journal.phase === 'prepared' || journal.phase === 'switched') && recoverable(home, journal)) handOnIfAbandoned(home, onAbandoned, now);
   return open;

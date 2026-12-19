@@ -1,6 +1,6 @@
 import {assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,retainUpdateFallback,restoreRecoveryRequired,UPDATE_CLEANUP_UNCONFIRMED,withRestoreTreeNamespace} from './restore-start-fence.mjs';
 import fs from 'node:fs';
-import { COMMITTED_RETENTION_PHASE, isCommittedUpdatePhase } from './update-fence.mjs';
+import { COMMITTED_RETENTION_PHASE, isCommittedUpdatePhase, committedRetentionJournalHasProofShape } from './update-fence.mjs';
 import { retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
 import path from 'node:path';
 import os from 'node:os';
@@ -359,8 +359,7 @@ function readJournal(home) {
   if (path.resolve(realHome(path.dirname(tx.snapshot)), path.basename(tx.snapshot)) !== path.join(home, 'update-backup', 'snapshot')) fail('update transaction snapshot path is invalid');
   if(tx.phase==='forward_retaining'&&(!KEPT_FORWARD.has(tx.forward_refusal)||typeof tx.candidate!=='string'||
       typeof tx.fence_release!=='string'||!tx.fence_release))throw restoreRecoveryRequired();
-  if(tx.phase===COMMITTED_RETENTION_PHASE&&(typeof tx.fence_release!=='string'||!tx.fence_release||
-      !Object.hasOwn(tx,'backup_migration')))throw restoreRecoveryRequired();
+  if(tx.phase===COMMITTED_RETENTION_PHASE&&!committedRetentionJournalHasProofShape(tx))throw restoreRecoveryRequired();
   return { file, tx };
 }
 // Going back to the saved state must not drop jobs, claims, results or other owner facts committed since the snapshot (docs/design/target-architecture-v3.md,
