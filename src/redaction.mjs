@@ -421,6 +421,10 @@ export function* pemBodyRanges(text) {
   for(const i of [...covered].sort((a,b)=>a-b)) yield {start:lines[i].start,end:lines[i].end};
 }
 
+// A small, conservative prose recognizer for the legacy unmatched-footer
+// fallback only. Other scanners and matches still apply to the whole input.
+const plainProseSentence=/^[A-Z]?[a-z]{1,24}(?:[- ][a-z]{1,24}|[.!?] [A-Z][a-z]{0,23})*[.!?]$/;
+
 // Each scanner produces ordered ranges. Keep their matching state independent:
 // main's scanner closes by label and width; the newer scanner also tracks style.
 function* markerMaskRanges(input,markers,legacy) {
@@ -447,9 +451,13 @@ function* markerMaskRanges(input,markers,legacy) {
         // The broad parity scanner can find a short, word-glued footer in ordinary prose.
         // A prose suffix alone is not evidence for blanking its whole line. Do not change
         // paired markers, canonical key labels, or the independent body-aware scanners.
-        const proseFooter=legacy&&marker.left<5&&/\w/.test(input[marker.start-1]??'')&&
-          marker.end-marker.start>128&&marker.end<=startLine.end&&
+        const proseCandidate=legacy&&marker.left<5&&/\w/.test(input[marker.start-1]??'')&&marker.end<=startLine.end&&
           !/^(?:(?:RSA|DSA|EC|OPENSSH|ENCRYPTED|PGP|ED25519|SSH2(?:[ _-]+ENCRYPTED)?)[ _-]+)?PRIVATE[ _-]+KEY(?:[ _-]+BLOCK)?$/.test(marker.name);
+        // A missing delimiter at the end of an ordinary sentence is not a
+        // footer. Restrict this to a single line verified as ordinary words;
+        // the canonical, paired and independent body-aware paths are unchanged.
+        const proseFooter=proseCandidate&&(marker.end-marker.start>128||marker.right===0&&
+          (bucket.proseSentence??=plainProseSentence.test(input.slice(startLine.start,startLine.end).trim())));
         if(!proseFooter) bucket.wholeEnd=Math.max(bucket.wholeEnd,endLine.end);
       }
     }

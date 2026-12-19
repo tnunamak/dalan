@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {generateKeyPairSync} from 'node:crypto';
 import {redactSinkText,redactLogEntry,maskText,redactOutput,registerSecret} from '../src/redaction.mjs';
 import {prepareOwnerReportArtifact,ownerReportArtifactBytes,ownerReportFormat} from '../src/owner-report-artifact.mjs';
 
@@ -118,4 +119,32 @@ test('every output sink still protects synthetic key bodies behind recognized li
     for(const sink of [redactOutput,maskText,redactLogEntry,redactSinkText])
       assert.ok(!sink(input).includes(body),`${sink.name} must mask the synthetic body`);
   }
+});
+
+test('all four sinks mask a locally generated disposable key in supported encodings',()=>{
+  const key=generateKeyPairSync('ed25519').privateKey.export({type:'pkcs8',format:'pem'});
+  const [banner,...remainder]=key.trim().split('\n');
+  const body=remainder.slice(0,-1), footer=remainder.at(-1);
+  assert.ok(body.length>0);
+  for(const [name,input] of [
+    ['canonical',key],
+    ['Unicode line punctuation',key.replace(/-/g,'—')],
+    ['JSON string',JSON.stringify(key)],
+    ['dashless',key.replace(/-/g,'')],
+    ['dashless without footer',[banner.replace(/-/g,''),...body].join('\n')],
+    ['canonical mixed with prose',`A test report follows.\n${key}End of report.`],
+  ]) {
+    for(const sink of [redactOutput,maskText,redactLogEntry,redactSinkText]) {
+      const out=sink(input);
+      assert.ok(body.every(line=>!out.includes(line)),`${sink.name}: masks generated private key bytes in ${name}`);
+      assert.ok(out.includes('[redacted secret]'),`${sink.name}: reports a mask in ${name}`);
+    }
+  }
+  assert.ok(footer,'key export supplies its own footer');
+});
+
+test('ordinary English about testing and private certificate storage stays readable',()=>{
+  const prose='Neither run proves end-to-end success. Track durable private certificate storage and material.';
+  for(const sink of [redactOutput,maskText,redactLogEntry,redactSinkText])
+    assert.equal(sink(prose),prose,`${sink.name}: prose is not a key banner`);
 });
