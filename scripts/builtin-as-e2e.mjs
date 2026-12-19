@@ -43,6 +43,8 @@ globalThis.Date = class extends RealDate {
 };`);
 const failures = [], results = [];
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// The one condition poll of this file: true as soon as the condition holds, false after the attempts.
+async function pollEvery50(condition, attempts) { for (let i = 0; i < attempts; i++) { if (condition()) return true; await sleep(50); } return condition(); }
 const only = process.env.AS_E2E_ONLY ? new Set(process.env.AS_E2E_ONLY.split(',')) : null; // developer aid: run a few checks
 async function check(id, name, fn) {
   if (only && !only.has(id)) return;
@@ -143,7 +145,7 @@ class Bridge {
     child.stdout.on('data', b => { if (/MCP listening on (?:127\.0\.0\.1|0\.0\.0\.0):\d+/.test(String(b))) ready = true; });
     child.stderr.on('data', b => { this.stderr += b; });
     child.once('exit', code => { this.exited = code; });
-    for (let i = 0; i < 300 && !ready && this.exited === null; i++) await sleep(50);
+    await pollEvery50(() => ready || this.exited !== null, 300);
     if (!ready) {
       if (!this.startedOnce && !gate && attempts > 1 && /EADDRINUSE/.test(this.stderr)) {
         await this.stop();
@@ -196,7 +198,7 @@ class Bridge {
   async attestClock(advance = () => {}) {
     const r = this.cli(['settlement', 'attest-clock', '--json']); assert.equal(r.code, 0, r.stderr + r.stdout);
     advance();
-    for (let i = 0; i < 300; i++) { if (this.bridgeDb("SELECT state FROM settlement_clock")[0]?.state === 'verified') return; await sleep(100); }
+    if (await pollEvery50(() => this.bridgeDb("SELECT state FROM settlement_clock")[0]?.state === 'verified', 600)) return;
     assert.fail('the attested clock was not verified: ' + JSON.stringify(this.bridgeDb('SELECT * FROM settlement_clock')));
   }
   bridgeDb(query, ...args) { const db = new DatabaseSync(path.join(this.home, '.local/share/dot-bridge/bridge.db')); db.exec('PRAGMA busy_timeout=5000'); try { return /^\s*select/i.test(query) ? db.prepare(query).all(...args) : db.prepare(query).run(...args); } finally { db.close(); } }

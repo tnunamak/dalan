@@ -250,16 +250,12 @@ try {
   try {
     advanced.db.prepare("UPDATE assignments SET priority='background' WHERE request_id=?").run(target);
     // After the attestation the bridge still ends the overdue seeded jobs before it admits new work (row fxl-v3-w4-clock-source).
-    const intakeDeadline=Date.now()+15000;
     for(const id of ['admission_later_ahead_one','admission_later_ahead_two']) {
       const work=payload(id);
-      for(;;) {
-        try { advanced.submit(work,{mode:'none'},'',`fixture-${id}`,false,null,'normal',null,work); break; }
-        catch(error) {
-          if(error.code!=='clock_unverified'||Date.now()>intakeDeadline) throw error;
-          await pause(50);
-        }
-      }
+      await until(()=>{
+        try { advanced.submit(work,{mode:'none'},'',`fixture-${id}`,false,null,'normal',null,work); return true; }
+        catch(error) { if(error.code!=='clock_unverified') throw error; return false; }
+      },'intake reopens once the overdue seeded jobs have ended',()=>id);
     }
   } finally { advanced.db.close(); }
 
