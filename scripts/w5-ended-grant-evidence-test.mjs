@@ -29,16 +29,16 @@ test('a worker reading a job after its grant ended sees its own receipt but no o
   assert.equal(read.report?.receipt_id,receipt.receipt_id);
   assert.equal(read.report?.summary,'Fixture complete');
   assert.equal(read.owner_evidence,'not_visible_after_grant_ended');
-  for(const key of ['decision','consumption','action','use_states','result_delivery','delivery'])
+  for(const key of ['decision','consumption','action','use_states','outcome_stages','result_delivery','delivery'])
     assert.equal(read[key],undefined,key);
   assert.equal(read.report.delegated_result,undefined);
   assert.equal(read.report.check_evidence_scope,undefined);
 });
 
-test('OWNER_EVIDENCE_FIELDS is v3 Amendment 3\'s exact 8-field list',()=>{
+test('OWNER_EVIDENCE_FIELDS is v3 Amendment 3\'s exact 9-field list',()=>{
   const source=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
   const match=source.match(/const OWNER_EVIDENCE_FIELDS=\[([^\]]*)\];/);
   assert.ok(match,'OWNER_EVIDENCE_FIELDS constant present');
   const fields=[...match[1].matchAll(/'([^']+)'/g)].map(m=>m[1]);
-  assert.deepEqual(fields,['decision','consumption','action','use_states','result_delivery','delivery','report.delegated_result','check_evidence_scope']);
+  assert.deepEqual(fields,['decision','consumption','action','use_states','outcome_stages','result_delivery','delivery','report.delegated_result','check_evidence_scope']);
 });
