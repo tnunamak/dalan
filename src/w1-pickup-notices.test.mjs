@@ -10,7 +10,7 @@ import { checkAlerts } from './alerts.mjs';
 import { openUnsentEpisodes } from './pickup-digest.mjs';
 import { Store } from './store.mjs';
 import { AckLedger } from './ack-ledger.mjs';
-import { createWorkerCallbackEvidence, webhookAckBinding } from './worker-callback-evidence.mjs';
+import { createWorkerCallbackEvidence, RECENT_CALLBACKS_SQL, webhookAckBinding } from './worker-callback-evidence.mjs';
 
 const origin=Date.parse('2026-12-14T08:00:00Z'), S=1000, BOUND=3_600_000;
 function fixture(t) {
@@ -380,4 +380,15 @@ test('callback evidence bounds its retained callback sample and labels truncatio
   assert.equal(result.callback_monitor.inspected,12);
   assert.equal(result.accepted_not_observed,12);
   assert.equal(result.admitted_and_started,null);
+});
+
+test('callback evidence read uses the wake-time index range without sorting retained history', t=>{
+  const f=callbackFixture(t);
+  f.add('fixture-plan');
+  const plan=f.store.db.prepare('EXPLAIN QUERY PLAN '+RECENT_CALLBACKS_SQL)
+    .all(callbackSub.id,f.at(),13).map(row=>row.detail);
+  assert(plan.some(detail=>/^SEARCH notifications USING INDEX notifications_wake_time \(subscription_id=\? AND state=\? AND <expr>>=?\?\)/.test(detail)),
+    'callback read must range-scan notifications_wake_time: '+JSON.stringify(plan));
+  assert(!plan.some(detail=>/USE TEMP B-TREE/.test(detail)),
+    'callback read must not sort retained history: '+JSON.stringify(plan));
 });
