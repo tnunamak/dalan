@@ -7,7 +7,7 @@ import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { probeCandidate } from '../src/service-update-runtime.mjs';
-import { updateService, serviceStatus, recoverService, snapshotMarker, replaceTree, LIVE_PROBE_TIMEOUT_MS, switchHealthWindow, MAX_SWITCH_HEALTH_WINDOW_MS, HEALTH_PROBE_ATTEMPT_TIMEOUT_MS } from '../src/service-update.mjs';
+import { updateService, serviceStatus, recoverService, snapshotMarker, configPostimage, configDrift, forwardConfigEligibility, replaceTree, LIVE_PROBE_TIMEOUT_MS, switchHealthWindow, MAX_SWITCH_HEALTH_WINDOW_MS, HEALTH_PROBE_ATTEMPT_TIMEOUT_MS } from '../src/service-update.mjs';
 import * as updateModule from '../src/service-update.mjs';
 import { updateWindowOpen } from '../src/service-update-gate.mjs';
 import { readServiceReadiness, formatServiceReadiness } from '../src/service-readiness.mjs';
@@ -129,7 +129,7 @@ function interruptedSwitch(f, { config = 'present', receiptCommitted = false } =
   // The updater makes this folder private, and automatic recovery refuses a backup folder that is not.
   fs.mkdirSync(snapshot, { recursive: true, mode: 0o700 }); fs.chmodSync(txDir, 0o700); fs.cpSync(path.join(f.home, '.config'), path.join(snapshot, '.config'), { recursive: true });
   fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': false })));
-  if (receiptCommitted) fs.writeFileSync(receiptFile, JSON.stringify({ ...oldReceipt, repo: candidate, version: '0.7.0' }), { mode: 0o600 });
+  const candidateReceipt=receiptCommitted?JSON.stringify({ ...oldReceipt, repo: candidate, version: '0.7.0' }):null;
   if (config === 'missing') fs.rmSync(path.join(f.home, '.config'), { recursive: true, force: true });
   if (config === 'partial') {
     fs.rmSync(path.join(f.home, '.config'), { recursive: true, force: true });
@@ -137,7 +137,8 @@ function interruptedSwitch(f, { config = 'present', receiptCommitted = false } =
     fs.writeFileSync(path.join(f.home, '.config', 'partial'), 'interrupted restore');
   }
   fs.unlinkSync(path.join(f.home, 'current')); fs.symlinkSync(path.relative(f.home, candidate), path.join(f.home, 'current'));
-  fs.writeFileSync(path.join(f.home, 'update-transaction.json'), JSON.stringify({ home: f.home, oldRepo: f.repo, candidate, snapshot, unitFile: path.join(f.home, 'units', 'dalan-unit.service'), oldUnit: `WorkingDirectory=${f.repo}\nExecStart=${process.execPath} ${f.repo}/src/server.mjs\n`, oldCatalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] }, oldVersion: '0.6.0', oldReceipt, phase: 'switched' }), { mode: 0o600 });
+  fs.writeFileSync(path.join(f.home, 'update-transaction.json'), JSON.stringify({ home: f.home, oldRepo: f.repo, candidate, snapshot, unitFile: path.join(f.home, 'units', 'dalan-unit.service'), oldUnit: `WorkingDirectory=${f.repo}\nExecStart=${process.execPath} ${f.repo}/src/server.mjs\n`, oldCatalogs: { codex: [{ name: 'ping', inputSchema: { type: 'object' } }] }, oldVersion: '0.6.0', oldReceipt, phase: 'switched', ...(candidateReceipt&&{config_postimages:{[path.relative(f.home,receiptFile)]:configPostimage(candidateReceipt,fs.statSync(receiptFile).mode&0o777)}}) }), { mode: 0o600 });
+  if(candidateReceipt)fs.writeFileSync(receiptFile,candidateReceipt,{mode:0o600});
   return { candidate, oldReceipt };
 }
 
@@ -336,10 +337,15 @@ try {
   {
     // Updater killed after the pin was written: a plain service start must recover with no control seam.
     const pin = home => path.join(home, '.config', 'dot-bridge', 'service-catalog.json');
-    const killed = () => {
+    const killed = (ownerEdit = false) => {
       const f = fixture(); const { candidate } = interruptedSwitch(f);
-      fs.writeFileSync(pin(f.home), JSON.stringify({ version: '0.7.0', catalogs: {} }));
-      fs.writeFileSync(path.join(f.home, '.config', 'dot-bridge', 'junk'), 'candidate state');
+      const file=pin(f.home), catalog=JSON.stringify({ version:'0.7.0', catalogs:{} });
+      const journal=path.join(f.home,'update-transaction.json');
+      const pending=JSON.parse(fs.readFileSync(journal,'utf8'));
+      pending.config_postimages={[path.relative(f.home,file)]:configPostimage(catalog)};
+      fs.writeFileSync(journal,JSON.stringify(pending),{mode:0o600});
+      fs.writeFileSync(file,catalog,{mode:0o600});
+      if(ownerEdit)fs.writeFileSync(path.join(f.home,'.config','dot-bridge','junk'),'owner state',{mode:0o600});
       return { f, candidate };
     };
     const assertRecovered = f => {
@@ -349,7 +355,13 @@ try {
       assert.equal(fs.existsSync(path.join(f.home, 'update-backup')), false);
       assert.ok(fs.existsSync(path.join(f.home, '.config', 'dot-bridge', 'workers.json')));
     };
-    { const { f } = killed(); assert.deepEqual(recoverService({ home: f.home }), { outcome: 'recovered' }); assertRecovered(f); assert.deepEqual(f.events, []);
+    { const { f, candidate } = killed(true);
+      const outcome=recoverService({home:f.home});
+      assert.equal(outcome.outcome,'rolled_forward');
+      assert.equal(fs.readFileSync(path.join(f.home,'.config','dot-bridge','junk'),'utf8'),'owner state');
+      assert.equal(fs.realpathSync(path.join(f.home,'current')),candidate);
+      assert.ok(fs.existsSync(path.join(outcome.kept,'update-backup','snapshot')));
+      assert.deepEqual(f.events,[]);
       assert.deepEqual(recoverService({ home: f.home }), { outcome: 'nothing_pending' }); }
     { const { f, candidate } = killed(), lock = acquireUpdateLock(f.home);
       try { assert.deepEqual(recoverService({ home: f.home }), { outcome: 'update_running' }); } finally { lock(); }
@@ -371,6 +383,14 @@ try {
     const { candidate, oldReceipt } = interruptedSwitch(f, { config: configState });
     const controlReceipts = [];
     const seams = { ...f.seams, latestRelease: async () => ({ ...release, version: '0.6.0' }), controlService: async (r, action) => { controlReceipts.push(r); f.events.push(action); } };
+    if(configState==='partial') {
+      const outcome=recoverService({home:f.home});
+      assert.equal(outcome.outcome,'rolled_forward');
+      assert.equal(fs.readFileSync(path.join(f.home,'.config','partial'),'utf8'),'interrupted restore');
+      assert.equal(fs.realpathSync(path.join(f.home,'current')),candidate);
+      assert.ok(fs.existsSync(path.join(outcome.kept,'update-backup','snapshot')));
+      continue;
+    }
     await updateService({ home: f.home }, seams);
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo));
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, '.config', 'dot-bridge', 'service-install.json'), 'utf8')).home, f.home);
@@ -1012,4 +1032,21 @@ test('update reports an enrolled requester marketplace skipped after the owner e
   assert.match(r.cleanup_warning,/requester integration refresh skipped: codex\/dalan-local \(registration_changed\)/);
   assert.equal(serviceStatus({home:f.home}).last_result.cleanup_warning,r.cleanup_warning);
   assert.equal(fs.readFileSync(config,'utf8'),edited);
+});
+
+test('rollback compares owner input with the saved bytes or the exact recorded writer postimage',()=>{
+  const rel=name=>path.join('.config','dot-bridge',name);
+  const row=(path,text)=>({path,type:'file',...configPostimage(text)});
+  const receipt=rel('service-install.json'), catalog=rel('service-catalog.json'), migration=rel('limits.json'), owner=rel('owner.txt');
+  const saved=[row(receipt,'before'),row(migration,'old limits')];
+  const post={[receipt]:configPostimage('updater receipt'),[catalog]:configPostimage('updater catalog'),[migration]:configPostimage('normalized limits')};
+  const updated=[row(receipt,'updater receipt'),row(catalog,'updater catalog'),row(migration,'normalized limits')];
+  assert.equal(configDrift(saved,updated,post),false,'unchanged updater receipt/catalog/migration may be rolled back');
+  assert.equal(configDrift(saved,updated.filter(x=>x.path!==migration),post),false,'a missing prior file may be restored');
+  assert.equal(configDrift(saved,[...updated,row(owner,'owner text')],post),true,'new owner file refuses rollback');
+  const revision=[updated[0],row(catalog,'owner catalog'),updated[2]];
+  assert.equal(configDrift(saved,revision,post),true,'changed owner catalog refuses rollback');
+  assert.deepEqual(forwardConfigEligibility(saved,revision,post),{receipt:true,catalog:false},'forward adoption leaves changed catalog');
+  assert.deepEqual(forwardConfigEligibility(saved,updated),{receipt:false,catalog:false},'legacy journal does not authorize different receipt or catalog bytes');
+  assert.deepEqual(forwardConfigEligibility(saved,[saved[0],updated[1]],post),{receipt:true,catalog:true},'exact pre-update receipt can be moved forward');
 });

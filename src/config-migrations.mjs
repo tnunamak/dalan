@@ -154,11 +154,13 @@ function backupName(file, id, now) {
   return `${file}.pre-${id}-${stamp}.bak`;
 }
 // The backup is created next to the file and never replaces an earlier one, so a second update cannot overwrite the original.
-function writeBackup(file, id, text, now) {
+function writeBackup(file, id, text, now, beforeWrite, cancelWrite) {
   for (let n = 0; ; n++) {
     const target = n ? `${backupName(file, id, now)}.${n}` : backupName(file, id, now);
+    if(fs.lstatSync(target,{throwIfNoEntry:false})) {if(n>=99)throw new Error('config migration backup pathname unavailable');continue;}
+    beforeWrite(target,text,0o600);
     try { writeAtomic(target, text, { createOnly: true, mode: 0o600 }); return target; }
-    catch (error) { if (error.code !== 'EEXIST' || n >= 99) throw error; }
+    catch (error) { if (error.code !== 'EEXIST')throw error;cancelWrite(target);if(n>=99)throw error; }
   }
 }
 function readBack(file, expected) {
@@ -169,20 +171,25 @@ function readBack(file, expected) {
 
 /** Runs each migration between two releases. Every file is planned before any is written, so a refusal changes nothing. If a
  * write or its readback fails, every file this call wrote is put back from its backup before the error is thrown. */
-export function applyConfigMigrations({ home, fromVersion, toVersion, migrations = CONFIG_MIGRATIONS, now = Date.now() }) {
+export function applyConfigMigrations({ home, fromVersion, toVersion, migrations = CONFIG_MIGRATIONS, now = Date.now(), beforeWrite=()=>{}, cancelWrite=()=>{} }) {
   const planned = migrationsBetween(fromVersion, toVersion, migrations).map(m => planOne(home, m));
   const written = [], report = [];
   try {
     for (const entry of planned) {
       if (entry.status !== 'planned') { report.push(publicEntry(entry)); continue; }
-      const backup = writeBackup(entry.file, entry.id, entry.current.text, now);
-      written.push({ file: entry.file, text: entry.current.text });
-      writeAtomic(entry.file, `${JSON.stringify(entry.next, null, 2)}\n`, { mode: 0o600 });
+      const backup = writeBackup(entry.file, entry.id, entry.current.text, now, beforeWrite, cancelWrite);
+      const rendered=`${JSON.stringify(entry.next, null, 2)}\n`;
+      beforeWrite(entry.file,rendered,0o600);
+      written.push({ file: entry.file, text: entry.current.text, rendered });
+      writeAtomic(entry.file, rendered, { mode: 0o600 });
       readBack(entry.file, entry.next);
       report.push({ ...publicEntry(entry), status: 'applied', backup });
     }
   } catch (error) {
-    for (const { file, text } of written.reverse()) { try { writeAtomic(file, text, { mode: 0o600 }); } catch { /* the backup beside it stays */ } }
+    for (const { file, text, rendered } of written.reverse()) {
+      try { if(readOwnerFile(file)?.text===rendered)writeAtomic(file,text,{mode:0o600}); }
+      catch { /* Keep the backup and let the normal update guard reconcile. */ }
+    }
     throw Object.assign(new Error(`config migration failed and the files it changed were put back: ${String(error.message).slice(0, 300)}`), { code: error.code ?? 'config_migration_failed' });
   }
   return report;

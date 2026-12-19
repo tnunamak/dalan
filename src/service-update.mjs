@@ -147,13 +147,14 @@ function copyTree(src, dst) {
     fs.chmodSync(dst, st.mode & 0o777);
   } else { fs.copyFileSync(src, dst); fs.chmodSync(dst, st.mode & 0o777); }
 }
-export function replaceTree(src, dst, { copy = copyTree } = {}) {
+export function replaceTree(src, dst, { copy = copyTree, beforeActivation=()=>{} } = {}) {
   assertRestoreTreeClear(dst);
-  return withRestoreTreeNamespace(dst,()=>replaceTreeUnderNamespace(src,dst,copy));
+  return withRestoreTreeNamespace(dst,()=>replaceTreeUnderNamespace(src,dst,copy,beforeActivation));
 }
-function replaceTreeUnderNamespace(src,dst,copy) {
+function replaceTreeUnderNamespace(src,dst,copy,beforeActivation) {
   assertRestoreTreeClear(dst);
   if (!present(src)) {
+    beforeActivation();
     const aside=dst+'.previous-'+randomUUID();
     if(activateRestoredTree({destination:dst,aside,staging:null}))fs.rmSync(aside,{recursive:true,force:true});
     return;
@@ -161,6 +162,7 @@ function replaceTreeUnderNamespace(src,dst,copy) {
   const staging = dst + '.restore-' + process.pid;
   try {
     copy(src, staging);
+    beforeActivation();
   } catch (error) {
     fs.rmSync(staging, { recursive: true, force: true });
     throw error;
@@ -169,9 +171,10 @@ function replaceTreeUnderNamespace(src,dst,copy) {
   if(activateRestoredTree({destination:dst,aside,staging}))fs.rmSync(aside,{recursive:true,force:true});
 }
 const SNAPSHOT_ROOTS = ['.config', '.local'];
-function snapshotInventory(root, roots) {
+function snapshotInventory(root, roots, {rootNames=SNAPSHOT_ROOTS,excluded=null}={}) {
   const entries = [], buffer = Buffer.alloc(128 * 1024);
   const visit = rel => {
+    if(rel===excluded)return;
     const file = path.join(root, rel), stat = fs.lstatSync(file), mode = stat.mode & 0o777;
     if (stat.isSymbolicLink()) { entries.push({ path: rel, type: 'link', target: fs.readlinkSync(file) }); return; }
     if (stat.isDirectory()) {
@@ -195,7 +198,7 @@ function snapshotInventory(root, roots) {
       entries.push({ path: rel, type: 'file', mode, bytes, sha256: hash.digest('hex') });
     } finally { fs.closeSync(fd); }
   };
-  for (const item of SNAPSHOT_ROOTS) {
+  for (const item of rootNames) {
     const info = fs.lstatSync(path.join(root, item), { throwIfNoEntry: false });
     if (!!info !== roots[item] || (info && !info.isDirectory())) fail(`transaction snapshot root is missing or invalid: ${item}`);
     if (info) visit(item);
@@ -259,7 +262,7 @@ function adoptInstall(receipt, home) {
   if (!repo || !exec || !path.isAbsolute(exec[2]) || path.resolve(exec[2]) !== path.join(repo, 'src/server.mjs') || !path.isAbsolute(exec[1])) fail(`service unit does not contain a supported Dalan command: ${file}`);
   return { ...receipt, repo: receipt.repo ?? repo, node: receipt.node ?? exec[1], unit_dir: receipt.unit_dir ?? path.dirname(file) };
 }
-function rewriteUnit(file, current, home) {
+function rewriteUnit(file, current, home, beforeWrite=()=>{}) {
   if (!fs.existsSync(file)) fail(`service unit is missing: ${file}`);
   const st = fs.lstatSync(file);
   if (!st.isFile() || st.isSymbolicLink()) fail(`service unit must be a regular file: ${file}`);
@@ -275,7 +278,9 @@ function rewriteUnit(file, current, home) {
   const i = lines.findIndex(l => /^ExecStart=/.test(l));
   const execLine = lines[i].slice('ExecStart='.length), nodeBin = execLine.slice(0, execLine.indexOf(' '));
   lines.splice(i + 1, 0, systemdRecoveryCondition(nodeBin, current, home));
-  atomic(file, lines.join('\n')); fs.chmodSync(file, st.mode & 0o777); return before;
+  const rendered=lines.join('\n'), mode=st.mode&0o777;
+  beforeWrite(file,rendered,mode);
+  writeAtomic(file,rendered,{mode}); return before;
 }
 // At commit the unit was just rewritten: refresh its fingerprint and start a new operation. A legacy receipt gets its manifest now,
 // from the unit this update wrote plus any auto-update unit that is exactly what this release would generate.
@@ -484,8 +489,62 @@ function refuseWitnessAtReplacedRoot(home, witness = witnessRootFor(home)) {
 // drained, when no writer is left, so a claim taken during the drain is seen. Only the second answer is final: if it refuses, the service is started
 // again as it was, the fence is left naming the release that was running, and the pending update is closed as a forward repair: the journal and the
 // saved copy move to update-backup.kept-<time> (never deleted), so no later start or update retries the rollback.
+function configRelative(home, file) {
+  const rel=path.relative(home,file);
+  return rel.startsWith('.config'+path.sep) ? rel : null;
+}
+export function configPostimage(text, mode=0o600) {
+  return { bytes:Buffer.byteLength(text), sha256:createHash('sha256').update(text).digest('hex'), mode };
+}
+function attestConfigWrite(home,tx,file,text,mode=0o600) {
+  const rel=configRelative(home,file);
+  if(!rel)return;
+  tx.config_postimages={...tx.config_postimages,[rel]:configPostimage(text,mode)};
+  atomic(path.join(home,'update-transaction.json'),JSON.stringify(tx));
+}
+function clearConfigAttestation(home,tx,file) {
+  const rel=configRelative(home,file);
+  if(!rel||!Object.hasOwn(tx.config_postimages??{},rel))return;
+  delete tx.config_postimages[rel];
+  atomic(path.join(home,'update-transaction.json'),JSON.stringify(tx));
+}
+function configRows(root,excluded=null) {
+  const one=path.join(root,'.config');
+  return snapshotInventory(root,{'.config':!!present(one)},{rootNames:['.config'],excluded});
+}
+function samePostimage(entry,post) {
+  return entry?.type==='file'&&!!post&&entry.mode===post.mode&&entry.bytes===post.bytes&&entry.sha256===post.sha256;
+}
+export function configDrift(saved, live, postimages={}) {
+  const before=new Map(saved.map(entry=>[entry.path,entry]));
+  for(const row of live) {
+    const old=before.get(row.path);
+    if(old&&canonical(old)===canonical(row))continue;
+    if(Object.hasOwn(postimages,row.path)&&samePostimage(row,postimages[row.path]))continue;
+    return true;
+  }
+  return false; // A missing saved file may be restored; no newer bytes are being replaced.
+}
+function checkRollbackConfig(home,tx,witness=witnessRootFor(home)) {
+  const unavailable=()=>Object.assign(new Error('rollback_unverified: the live configuration could not be verified or contains a newer owner revision. The update was not rolled back.'),{code:'rollback_unverified'});
+  const excluded=configRelative(home,canonicalPath(witness));
+  let drift;
+  try { drift=configDrift(configRows(tx.snapshot,excluded),configRows(home,excluded),tx.config_postimages); }
+  catch { throw unavailable(); }
+  if(drift)throw unavailable();
+}
+export function forwardConfigEligibility(saved,live,postimages={}) {
+  const catalog=path.join('.config','dot-bridge','service-catalog.json');
+  const receipt=path.join('.config','dot-bridge','service-install.json');
+  const before=new Map(saved.map(x=>[x.path,x]));
+  const now=new Map(live.map(x=>[x.path,x]));
+  const eligible=(key,allowSaved)=>Object.hasOwn(postimages,key)&&samePostimage(now.get(key),postimages[key])||
+    allowSaved&&samePostimage(now.get(key),before.get(key));
+  return { receipt:eligible(receipt,true), catalog:eligible(catalog,false) };
+}
+
 function rollbackRefusal(home, tx) {
-  try { refuseRollbackPastNewRows(home, tx); refuseWitnessAtReplacedRoot(home); return null; } catch (error) { if (['rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root'].includes(error.code)) return error; throw error; }
+  try { refuseRollbackPastNewRows(home, tx); refuseWitnessAtReplacedRoot(home); checkRollbackConfig(home,tx); return null; } catch (error) { if (['rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root'].includes(error.code)) return error; throw error; }
 }
 // What is true now, read from the service itself: it answers its health probe or it does not. `running` is the receipt of the release that should be
 // answering (the candidate, since a refused rollback leaves it selected). With `restartIfDown`, a service that does not answer is started once before the
@@ -500,17 +559,29 @@ async function serviceStateSentence(probe, home, running, { control, restartIfDo
 // release to match `receipt.repo`, and the unit file the switch rewrote must match the recorded managed entries. The live service-catalog.json names the
 // candidate too and is removed. Returns a sentence when the receipt could not be moved forward; the refusal stands either way.
 function adoptCandidate(home, tx) {
-  try {
-    if (!tx.candidate) return '';
-    const { file, value } = readReceipt(home);
-    const version = JSON.parse(fs.readFileSync(path.join(tx.candidate, 'package.json'), 'utf8')).version;
-    value.repo = tx.candidate; value.version = version;
-    if (tx.candidate_integrity) value.release_integrity = tx.candidate_integrity; else delete value.release_integrity;
-    recordManifest(value, tx.unitFile, home);
-    atomic(file, JSON.stringify(value));
-    fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
-    return '';
-  } catch (error) { return ` The install record could not be moved to the release selected now (${String(error.message).slice(0, 200)}); run \`dalan service install\` again before the next update.`; }
+  if(!tx.candidate)return '';
+  const left=[];
+  const receiptFile=path.join(defaultPath(home,'.config/dot-bridge'),'service-install.json');
+  const catalog=path.join(defaultPath(home,'.config/dot-bridge'),'service-catalog.json');
+  let eligible;
+  try { eligible=forwardConfigEligibility(configRows(tx.snapshot),configRows(home),tx.config_postimages); }
+  catch { eligible={receipt:false,catalog:false}; }
+  if(eligible.receipt) {
+    try {
+      const { file, value } = readReceipt(home);
+      const version = JSON.parse(fs.readFileSync(path.join(tx.candidate, 'package.json'), 'utf8')).version;
+      value.repo = tx.candidate; value.version = version;
+      if (tx.candidate_integrity) value.release_integrity = tx.candidate_integrity; else delete value.release_integrity;
+      recordManifest(value, tx.unitFile, home);
+      const text=JSON.stringify(value);
+      attestConfigWrite(home,tx,file,text);
+      atomic(file,text);
+    } catch { left.push('service-install.json'); }
+  } else left.push(path.basename(receiptFile));
+  if(eligible.catalog) {
+    try { fs.rmSync(catalog,{force:true}); } catch { left.push('service-catalog.json'); }
+  } else if(present(catalog)) left.push('service-catalog.json');
+  return left.length ? ` Dalan left ${left.join(' and ')} unchanged or could not confirm the write. Run \`dalan service install\` again before the next update.` : '';
 }
 function keepForward(home,tx,refusal,state='') {
   const active=readJournal(home);
@@ -548,17 +619,21 @@ function restoreFiles(home, tx) {
   for(const item of ['.config','.local'])assertRestoreTreeClear(path.join(home,item));
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
+  checkRollbackConfig(home,tx,witness);
   select(home, tx.oldRepo);
   try { switchRequesterPlugins(home, tx.requester_plugins, { rollback: true }); }
   catch { console.error('dalan: could not restore requester marketplace pointers; check dalan status'); }
-  if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
+  if (tx.unitFile && tx.oldUnit != null && !configRelative(home,tx.unitFile)) atomic(tx.unitFile, tx.oldUnit);
   // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
   // own home, puts them inside `.local` or `.config`, putting back the saved `.config` or `.local` would delete every checkpoint written since the snapshot: the tail deletion the
   // witness exists to detect. That folder is parked beside the snapshot and put back as it is now; a run that stopped while it was parked finds it there.
   // Either replaced root can hold the witness (`witnessRootFor` accepts any explicit path), compared by real path so a link cannot hide it.
   const leftover = fs.existsSync(parked), witnessReal = canonicalPath(witness), keep = ['.config', '.local'].some(item => witnessInsideHome(witnessReal, canonicalPath(path.join(home, item)))) && (leftover || fs.existsSync(witness));
   if (keep && !leftover) fs.renameSync(witness, parked);
-  try { for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item)); }
+  try {
+    replaceTree(path.join(tx.snapshot,'.config'),path.join(home,'.config'),{beforeActivation:()=>checkRollbackConfig(home,tx,witness)});
+    replaceTree(path.join(tx.snapshot,'.local'),path.join(home,'.local'));
+  }
   finally {
     if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); }
   }
@@ -1035,14 +1110,17 @@ export async function updateService({ home, check = false, yes = false, retry = 
       tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
       // The old service has stopped and the saved copy holds the files as they were, so a rollback puts them back too.
       let configMigrations = [];
-      if (configPlan.length) { phase = 'config_migrations'; configMigrations = applyConfigMigrations({ home, fromVersion: oldVersion, toVersion: r.version, now: now() }); phase = 'switch'; }
-      atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), JSON.stringify({ version: r.version, catalogs: tested.catalogs }));
+      if (configPlan.length) { phase = 'config_migrations'; configMigrations = applyConfigMigrations({ home, fromVersion: oldVersion, toVersion: r.version, now: now(), beforeWrite:(file,text,mode)=>attestConfigWrite(home,tx,file,text,mode), cancelWrite:file=>clearConfigAttestation(home,tx,file) }); phase = 'switch'; }
+      const catalogFile=defaultPath(home, '.config/dot-bridge', 'service-catalog.json');
+      const catalogText=JSON.stringify({ version: r.version, catalogs: tested.catalogs });
+      attestConfigWrite(home,tx,catalogFile,catalogText);
+      atomic(catalogFile,catalogText);
       select(home, candidate);
       // The selection and rollback plan are durable. Repoint before the one candidate restart; a rollback restores them
       // without touching unrelated harness settings. Do not move the final update commit before health verification.
       const requesterRefreshWarnings = switchRequesterPlugins(home, tx.requester_plugins).map(({h,name,reason}) =>
         `requester integration refresh skipped${h ? ': ' + h + '/' + name : ''} (${reason})`);
-      if (unitFile) rewriteUnit(unitFile, current, home);
+      if (unitFile) rewriteUnit(unitFile, current, home, (file,text,mode)=>attestConfigWrite(home,tx,file,text,mode));
       await control(receipt, 'daemon-reload'); await control(receipt, 'restart');
       phase = 'health_check';
       const live = await probeReady(probe, home, { ...receipt, repo: candidate }, healthWindow);
@@ -1053,8 +1131,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
       receipt.repo = candidate; receipt.version = r.version; receipt.release_integrity = r.dist.integrity;
       recordManifest(receipt, unitFile, home);
       receipt.storage_observation = storageObservationRecord(storage); // storage_class is the owner's declaration; only install writes it
-      atomic(receiptFile, JSON.stringify(receipt));
-      fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
+      const receiptText=JSON.stringify(receipt);
+      if(!forwardConfigEligibility(configRows(tx.snapshot),configRows(home),tx.config_postimages).receipt)
+        throw Object.assign(new Error('rollback_unverified: the install receipt changed during update; it was not overwritten'),{code:'rollback_unverified'});
+      attestConfigWrite(home,tx,receiptFile,receiptText);
+      atomic(receiptFile,receiptText);
+      if(forwardConfigEligibility([],configRows(home),tx.config_postimages).catalog)fs.rmSync(catalogFile,{force:true});
       const committedTx = { ...tx, phase: 'committed' };
       try { atomic(path.join(home, 'update-transaction.json'), JSON.stringify(committedTx)); }
       catch (error) {
