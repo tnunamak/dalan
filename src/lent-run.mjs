@@ -129,7 +129,12 @@ export const openOutDir = runDir => openNoFollow(path.join(fs.realpathSync(runDi
 // SHA-256 of the first `size` bytes of an open file.
 const hashFd = (fd, size, io=fs) => {
   const hash = createHash('sha256'), buffer = Buffer.alloc(Math.max(1, Math.min(1 << 20, size)));
-  for (let at = 0, n; at < size && (n = io.readSync(fd, buffer, 0, Math.min(buffer.length, size - at), at)) > 0; at += n) hash.update(buffer.subarray(0, n));
+  for (let at = 0; at < size;) {
+    const n = io.readSync(fd, buffer, 0, Math.min(buffer.length, size - at), at);
+    if (n === 0) return null; // EOF before the observed size: there is no complete digest.
+    hash.update(buffer.subarray(0, n));
+    at += n;
+  }
   return hash.digest('hex');
 };
 // Size and SHA-256 (up to `cap` bytes) of the regular file at `file`: undefined when it does not exist, null when it is a link or
@@ -139,7 +144,10 @@ export function regularDigest(file, cap = RETENTION.perRunBytes) {
   try { fd = openNoFollow(file); } catch (error) { return error.code === 'ENOENT' ? undefined : null; }
   try {
     const stat = fs.fstatSync(fd);
-    return stat.isFile() ? { bytes: stat.size, sha256: stat.size <= cap ? hashFd(fd, stat.size) : null } : null;
+    if (!stat.isFile()) return null;
+    if (stat.size > cap) return { bytes: stat.size, sha256: null };
+    const sha256 = hashFd(fd, stat.size);
+    return sha256 === null ? null : { bytes: stat.size, sha256 };
   } finally { fs.closeSync(fd); }
 }
 // An observed missing output root has no files. Unknown reads cannot attest
@@ -166,7 +174,11 @@ export function listOutFiles(runDir, {
       try {
         const stat = io.fstatSync(fd), p = rel ? path.join(rel, entry.name) : entry.name;
         if (stat.isDirectory()) walk(fd, p);
-        else if (stat.isFile()) files.push({ path: p, bytes: stat.size, sha256: stat.size <= hashCap ? hashFd(fd, stat.size, io) : null });
+        else if (stat.isFile()) {
+          const sha256 = stat.size <= hashCap ? hashFd(fd, stat.size, io) : null;
+          if (stat.size <= hashCap && sha256 === null) throw unavailableFileInventory(true);
+          files.push({ path: p, bytes: stat.size, sha256 });
+        }
       } finally { io.closeSync(fd); }
     }
   };

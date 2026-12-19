@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import * as lent from '../src/lent-run.mjs';
 import { createLentTools } from '../src/lent-tools.mjs';
@@ -77,6 +78,50 @@ test('Linux entry observation failures do not publish a partial inventory',()=>{
     assert.deepEqual(out,{files_unavailable:{...unavailable,retryable:true}});
     assert.deepEqual(closed,failure==='open'?[8,7]:[8,9,7]);
   }
+});
+
+test('premature EOF withholds the inventory; complete fragmented reads still count exact bytes',()=>{
+  for (const complete of [false,true]) {
+    const closed=[],reads=[];
+    const args={platform:'linux',max:5,hashCap:2,openRoot:()=>7,openEntry:(_dir,name)=>name==='a'?8:name==='b'?9:10,io:{
+      readdirSync:()=>['a','b','c'].map(name=>({name,isDirectory:()=>false,isFile:()=>true})),
+      fstatSync:id=>({isDirectory:()=>false,isFile:()=>true,size:id===8?0:id===9?2:3}),
+      readSync:(fd,buffer,offset,length,position)=>{
+        assert.equal(fd,9);
+        reads.push([position,length]);
+        if (position===1 && !complete) return 0;
+        buffer[offset]=position+97; // plain fixture text: "ab"
+        return 1;
+      },
+      closeSync:id=>closed.push(id),
+    }};
+    const out=lent.retainedLentFileInventory('/synthetic-run',args);
+    assert.deepEqual(reads,[[0,2],[1,1]]);
+    if (complete) {
+      assert.deepEqual(out.files.map(({path,bytes})=>[path,bytes]),[['a',0],['b',2],['c',3]]);
+      assert.equal(out.files[1].sha256,createHash('sha256').update('ab').digest('hex'));
+      assert.equal(out.files[2].sha256,null,'out-of-cap files do not attempt a content read');
+      assert.deepEqual(closed,[8,9,10,7]);
+    } else {
+      assert.deepEqual(out,{files_unavailable:{...unavailable,retryable:true}});
+      assert.deepEqual(closed,[8,9,7]);
+    }
+  }
+});
+
+test('regular log reads report an incomplete observation as unreadable',t=>{
+  const summary={isFile:()=>true,size:2};
+  const closed=[];
+  t.mock.method(fs,'openSync',()=>9);
+  t.mock.method(fs,'fstatSync',()=>summary);
+  t.mock.method(fs,'readSync',(_fd,buffer,offset,_length,position)=>{
+    if (position===1) return 0;
+    buffer[offset]=97;
+    return 1;
+  });
+  t.mock.method(fs,'closeSync',fd=>closed.push(fd));
+  assert.equal(lent.regularDigest('/synthetic-log'),null);
+  assert.deepEqual(closed,[9]);
 });
 
 test('an unqualified W4 storage alias remains typed unverified and leaves the exact receipt unchanged',t=>{
