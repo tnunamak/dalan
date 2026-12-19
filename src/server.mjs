@@ -47,14 +47,13 @@ import { acquirePrivateLock } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
 import { pollGeneration, requirePollGeneration, hintGeneration, grantCredential } from './w4-returning-poll.mjs';
 import { boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
-import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createWakeGate, inspectClaudeSession, readRecords, returnRouteIsQuiet, wakeRouteDecision, RETURN_BINDING_NOT_RESUMABLE, RETURN_BINDING_REASONS, returnBindingReceipt } from './wake.mjs';
 import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
 import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
 import { createW2Wake } from './w2-wake-service.mjs';
-import { createBuiltinHttpServer } from './builtin-http.mjs';
+import { bodyReceiveRefusal, createBuiltinHttpServer, createHttpBodyReader, createReceiveHttpServer } from './builtin-http.mjs';
 import { createProtocolOwnerWaiters, materializeProtocolWaiters } from './protocol-owner-waiters.mjs';
 import {createProtocolServices} from './protocol-services.mjs';
 import {requesterCancelReason} from './protocol-owner-mutations.mjs';
@@ -940,16 +939,7 @@ function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(
   const body = JSON.stringify(value), bytes = Buffer.byteLength(body);
   if(eventStream) { eventStream.finish(body,streamBytes=>recordMcpResponse(res,value,streamBytes)); return; }
   recordMcpResponse(res,value,bytes); res.writeHead(status, { 'content-type': problem ? PROBLEM_CONTENT_TYPE : 'application/json', 'content-length': bytes }); res.end(body); }
-async function readBodyBytes(req, outcome) {
-  const chunks = []; let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > 1024 * 1024) { if(outcome)outcome.error_type='body_too_large';throw new Error('body too large'); }
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
-}
-const readBody = async (req, outcome) => (await readBodyBytes(req,outcome)).toString('utf8');
+const readPublicBody=createHttpBodyReader(),readAdminBody=createHttpBodyReader();
 function rpcError(id, code, message, data) { return { jsonrpc: '2.0', id, error: { code, message, ...(data ? { data } : {}) } }; }
 function str(value, name, max = 65536) { if (typeof value !== 'string' || !value || Buffer.byteLength(value) > max) throw new Error(`invalid ${name}`); return value; }
 function id(value,name='request_id') { const s=str(value,name,128); if(!/^[-\w]{8,128}$/.test(s)) throw new Error(`invalid ${name}`); return s; }
@@ -3082,7 +3072,7 @@ if(requesterRoute.code&&requesterRoute.code!=='a2a_requester_not_configured'){
   log({kind:'a2a_requester_startup',state:requesterRoute.state,code:requesterRoute.code});
   console.error('dalan: A2A requester '+requesterRoute.state+' ('+requesterRoute.code+')');
 }
-const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)=>{
+const publicServer=(as?createBuiltinHttpServer:createReceiveHttpServer)(async(req,res)=>{
   const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
   try {
     // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
@@ -3108,7 +3098,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       if(version!==undefined&&!['0.3','0.3.0','1.0'].includes(version))return res.writeHead(400).end();
       if(req.method==='GET'&&req.url==='/a2a/agent-card')return json(res,200,a2aRequester.card(version));
       if(req.method==='POST'&&req.url==='/a2a'){
-        const raw=await readBody(req);
+        const raw=(await readPublicBody(req)).toString('utf8');
         let message;
         try{message=JSON.parse(raw);}catch{return json(res,400,rpcError(null,-32700,'Parse error'));}
         if(['message/stream','tasks/resubscribe','SendStreamingMessage','SubscribeToTask'].includes(message?.method))
@@ -3130,7 +3120,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     }
     outcome.state.worker=principal.worker;
     outcome.state.phase='body';
-    const bytes=await readBodyBytes(req,outcome.state);
+    const bytes=await readPublicBody(req);
     // MCP 2025-11-25 Session Management: a client ends its session with DELETE. Only a session this bridge issued to this
     // principal can end; claims granted on it keep their state. Without the header DELETE stays unsupported, as before.
     if(req.method==='DELETE'&&ISSUE_TRANSPORT_SESSIONS&&req.headers['mcp-session-id']) {
@@ -3227,9 +3217,17 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     }});
     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
-  } catch(e) { const errorType=e.message==='body too large'?'body_too_large':req.aborted?'request_aborted':'request_error';if(outcome)outcome.state.error_type=errorType;log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType}); if(!res.headersSent&&!res.destroyed) json(res,400,rpcError(null,-32700,publicErrorText(e,'request'))); }
+  } catch(e) {
+    const refusal=bodyReceiveRefusal(e),errorType=refusal?.code??(req.aborted?'request_aborted':'request_error');
+    if(outcome)outcome.state.error_type=errorType;
+    log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType});
+    if(!res.headersSent&&!res.destroyed) {
+      if(refusal)res.setHeader('Connection','close');
+      return json(res,refusal?.status??400,refusal?rpcError(null,-32600,refusal.message,{reason:refusal.code}):rpcError(null,-32700,publicErrorText(e,'request')));
+    }
+  }
 });
-const adminServer=http.createServer(async(req,res)=>{
+const adminServer=createReceiveHttpServer(async(req,res)=>{
   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
   const requestStartedAt=Date.now();
   let rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false;
@@ -3243,7 +3241,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       url.pathname=operation.legacy;
     }
-    const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{};
+    const raw=req.method==='POST'?(await readAdminBody(req)).toString('utf8'):'',body=raw?JSON.parse(raw):{};
     const continuesRecoveryIntent=!operation&&req.method==='POST'&&url.pathname==='/submit'
       ? acceptedRecoveryReplay.accept(req.headers['x-dalan-accepted-recovery-replay'],raw) : ()=>false;
 
@@ -4586,6 +4584,12 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     json(res,404,{error:'not found'});
   } catch(e) {
+    const refusal=bodyReceiveRefusal(e);
+    if(refusal) {
+      if(res.headersSent||res.destroyed)return;
+      res.setHeader('Connection','close');
+      return json(res,refusal.status,{code:refusal.code,error:refusal.message,request_certainty:'declined'});
+    }
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
     if(e.code===RECOVERY_POINT_REQUIRED)return json(res,503,recoveryPoint.problem());
     if(e.destinationMetadataTimeout===true) {

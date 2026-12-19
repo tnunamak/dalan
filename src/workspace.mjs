@@ -42,6 +42,30 @@ import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
 import { completeDeletedCandidates as completeCandidateRecords } from './job-delete.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
+
+// The caller has already bound this sealed row to the authorized request.
+// This check bounds the read; it does not infer parent-directory confinement.
+function readBoundedSealedArtifact(row,io=fs) {
+  const corrupt=()=>new Error('artifact integrity failure');
+  if(!Number.isSafeInteger(row.size)||row.size<0||row.size>SEALED_PATCH_MAX_BYTES)throw corrupt();
+  if(io.constants.O_NOFOLLOW===undefined||io.constants.O_NONBLOCK===undefined)throw corrupt();
+  const fd=io.openSync(row.path,io.constants.O_RDONLY|io.constants.O_NOFOLLOW|io.constants.O_NONBLOCK);
+  try {
+    const initial=io.fstatSync(fd,{bigint:true});
+    if(!initial.isFile()||initial.size!==BigInt(row.size))throw corrupt();
+    const bytes=Buffer.alloc(row.size);
+    let offset=0;
+    while(offset<bytes.length) {
+      const count=io.readSync(fd,bytes,offset,bytes.length-offset,offset);
+      if(count===0)throw corrupt();
+      offset+=count;
+    }
+    const final=io.fstatSync(fd,{bigint:true});
+    if(!final.isFile()||['dev','ino','size','mtimeNs','ctimeNs'].some(key=>initial[key]!==final[key])||
+      sha(bytes)!==row.sha256)throw corrupt();
+    return bytes;
+  } finally {io.closeSync(fd);}
+}
 const root=workspaceRoot();
 // How long the bridge keeps a workspace artifact. Also the longest a local attachment may stay readable.
 export const ARTIFACT_RETENTION_MS=14*86400000;
@@ -3025,5 +3049,5 @@ export class Workspace {
     }
     return {artifact_id:id,offset:size,sealed:final,sha256:final?expected:null};
   }
-  artifact(id,requestId) { this.store.assertProtocolAvailable(requestId);const row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND sealed=1').get(id,requestId);if(!row) throw new Error('artifact not found');const bytes=fs.readFileSync(row.path);if(bytes.length!==row.size||sha(bytes)!==row.sha256) throw new Error('artifact integrity failure');return {row,bytes}; }
+  artifact(id,requestId) { this.store.assertProtocolAvailable(requestId);const row=this.store.db.prepare('SELECT * FROM artifacts WHERE id=? AND request_id=? AND sealed=1').get(id,requestId);if(!row) throw new Error('artifact not found');const bytes=readBoundedSealedArtifact(row);return {row,bytes}; }
 }

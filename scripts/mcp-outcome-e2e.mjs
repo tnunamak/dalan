@@ -252,7 +252,7 @@ try {
   const tooLarge = outcomes().at(-1);
   assert.equal(tooLarge.error_type, 'body_too_large');
   assert(['finished', 'closed'].includes(tooLarge.completion));
-  if (largeResponse) assert.equal(largeResponse.status, 400);
+  if (largeResponse) assert.equal(largeResponse.status, 413);
   // A request that matches no route is logged with its method and a path shape that never carries a long segment.
   const probe = await fetch(`${origin}/A1${'z'.repeat(46)}/mcp?private-path=1`, { method: 'GET', headers: { authorization: 'Bearer private-probe-token', 'user-agent': 'python-httpx/0.27 private-ua-detail' } });
   assert.equal(probe.status, 404);
