@@ -16,7 +16,7 @@ import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
 import { requireUpgradeCustody } from './service-recovery-custody.mjs';
-import { planConfigMigrations, applyConfigMigrations } from './config-migrations.mjs';
+import { planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages } from './config-migrations.mjs';
 import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, rebindRestoredServiceHome, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { wakeShimPreflight } from './w2-wake-shim-preflight.mjs';
@@ -505,6 +505,7 @@ function keepForward(home, tx, refusal, state = '') {
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
 function restoreFiles(home, tx) {
   validateSnapshot(tx);
+  if(tx.config_migration_target) assertConfigRollbackImages({home,snapshot:tx.snapshot,fromVersion:tx.oldVersion,toVersion:tx.config_migration_target});
   refuseRollbackPastNewRows(home, tx);
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
@@ -972,10 +973,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
       // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.
       const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, now() - snapshotStarted);
       if (deadline - now() < afterSnapshot) throw outOfTime(deadline - now(), afterSnapshot, `Release ${oldVersion} is started again; nothing was switched.`);
-      tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
+      tx.phase = 'switched'; tx.fence_release = r.version;
+      if(configPlan.length) tx.config_migration_target = r.version;
+      atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
       // The old service has stopped and the saved copy holds the files as they were, so a rollback puts them back too.
       let configMigrations = [];
-      if (configPlan.length) { phase = 'config_migrations'; configMigrations = applyConfigMigrations({ home, fromVersion: oldVersion, toVersion: r.version, now: now() }); phase = 'switch'; }
+      if (configPlan.length) { phase = 'config_migrations'; configMigrations = applyConfigMigrations({ home, fromVersion: oldVersion, toVersion: r.version, now: now(), updateLockHeld:true, expectedHome:tx.snapshot }); phase = 'switch'; }
       atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), JSON.stringify({ version: r.version, catalogs: tested.catalogs }));
       select(home, candidate);
       // The selection and rollback plan are durable. Repoint before the one candidate restart; a rollback restores them

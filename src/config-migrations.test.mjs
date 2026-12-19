@@ -3,10 +3,11 @@ import { after, test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CONFIG_MIGRATIONS, migrationsBetween, planConfigMigrations, applyConfigMigrations, compareVersions } from './config-migrations.mjs';
+import { CONFIG_MIGRATIONS, migrationsBetween, planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages, compareVersions } from './config-migrations.mjs';
 import { attestationProblem } from './publisher-credential.mjs';
 import { Store, loadRedeliveryLimits } from './store.mjs';
 import { updateService } from './service-update.mjs';
+import { acquireUpdateLock } from './service-update-lock.mjs';
 import { updateFixture } from './test-support/service-update-fixture.mjs';
 
 // The real path: the update checks the candidate's path against its real path, and a temp folder can sit behind a link.
@@ -235,4 +236,54 @@ test('future migration planners cannot remove a key or replace an explicit scala
     assert.throws(()=>run(candidate),/would change an owner-set value/);
   assert.deepEqual(h.read('limits.json'),value);
   assert.equal(h.list().length,1);
+});
+
+test('a stale config plan refuses without overwriting the newer owner file',()=>{
+  const h=home({'limits.json':legacyLimits});
+  const original=CONFIG_MIGRATIONS[1], newer={...legacyLimits,max_claimed_outer_assignments:11};
+  const migration={...original,plan(value){
+    fs.writeFileSync(h.file('limits.json'),JSON.stringify(newer));
+    return original.plan(value);
+  }};
+  assert.throws(()=>applyConfigMigrations({home:h.dir,fromVersion:'0.9.90',toVersion:'0.9.91',migrations:[migration]}),
+    {code:'config_migration_stale'});
+  assert.deepEqual(h.read('limits.json'),newer);
+});
+
+test('rollback keeps a newer file instead of restoring over a changed post-image',()=>{
+  const h=home({'publisher.json':legacyPublisher,'limits.json':legacyLimits});
+  const newer={...legacyPublisher,generation:7}, rename=fs.renameSync;
+  fs.renameSync=(from,to)=>{
+    if(to===h.file('limits.json')) {
+      fs.writeFileSync(h.file('publisher.json'),JSON.stringify(newer));
+      throw Object.assign(new Error('fixture second write failed'),{code:'EIO'});
+    }
+    return rename(from,to);
+  };
+  try {
+    assert.throws(()=>applyConfigMigrations({home:h.dir,fromVersion:'0.9.90',toVersion:'0.9.91'}),{code:'config_migration_stale'});
+  } finally { fs.renameSync=rename; }
+  assert.deepEqual(h.read('publisher.json'),newer);
+  assert.deepEqual(h.read('limits.json'),legacyLimits);
+});
+
+test('service snapshot rollback accepts only saved or migration config images',()=>{
+  const live=home({'limits.json':legacyLimits}), saved=home({'limits.json':legacyLimits});
+  const options={home:live.dir,snapshot:saved.dir,fromVersion:'0.9.90',toVersion:'0.9.91'};
+  assert.doesNotThrow(()=>assertConfigRollbackImages(options));
+  applyConfigMigrations({...options,expectedHome:saved.dir});
+  assert.doesNotThrow(()=>assertConfigRollbackImages(options));
+  fs.writeFileSync(live.file('limits.json'),JSON.stringify({...legacyLimits,max_claimed_outer_assignments:12}));
+  assert.throws(()=>assertConfigRollbackImages(options),{code:'config_migration_stale'});
+});
+
+test('standalone config migration shares the service update lock',()=>{
+  const h=home({'limits.json':legacyLimits}), release=acquireUpdateLock(h.dir);
+  const apply=()=>applyConfigMigrations({home:h.dir,fromVersion:'0.9.90',toVersion:'0.9.91'});
+  try {
+    assert.throws(apply,/another service update is already running/);
+    assert.throws(apply,/another service update is already running/,'a refused contender must not drop ownership');
+    assert.deepEqual(h.read('limits.json'),legacyLimits);
+  } finally { release(); }
+  assert.equal(apply().find(entry=>entry.id===LIM).status,'applied');
 });
