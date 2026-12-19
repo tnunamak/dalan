@@ -10,6 +10,8 @@ export function formatGetSummary(job, { id, cli }) {
   const report = job.report ?? null;
   const waiting = job.waiting_on_answers ?? (job.waiting_on_answer ? [job.waiting_on_answer] : []);
   const lines = [`Job ${id}: ${waiting[0]?.message ?? state}`, ...waiting.slice(1).map(q => `  ${q.message}`)];
+  if (['inbox_only:harness_not_supported','inbox_only:route_not_supported'].includes(job.owner_notice?.reason))
+    lines.push(`This route cannot wake you. Check the inbox with ${cli} inbox.`);
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
   if (job.timing?.first_substantive_at) lines.push(`Work started: ${job.timing.first_substantive_at}`);

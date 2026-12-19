@@ -31,7 +31,7 @@ export function inboxItem(state) {
   return {group:'held_wake',request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),status:state.status,...evidence,wake_held,updated_at:held.since,next:[`dalan get ${state.request_id}`]};
 }
 function ownerItem(state,v) {
-  const base={request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief)};
+  const base={request_id:state.request_id,worker:v.target_worker,title:firstLine(v.brief),...(v.owner_notice?{owner_notice:v.owner_notice}:{})};
   const failure=v.failure_type?{failure_type:v.failure_type,failure_type_source:v.failure_type_source}:{};
   const get=`dalan get ${state.request_id}`;
   // A known decision already cleared a noticed result; preserve that and the old never-notified unread accounting.

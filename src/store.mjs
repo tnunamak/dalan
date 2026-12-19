@@ -88,6 +88,7 @@ import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, 
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
 import { evaluateFrozenAdmission, freezePublication, requirePublicationTarget, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPlanUnavailable, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
+import {bridgeMayQueueOwnerWake,ownerNoticeRoute} from './owner-notice-route.mjs';
 
 function deliveryColumns(value) {
   // The old direct Store overload still accepts a bare T3 thread.
@@ -8163,7 +8164,17 @@ export class Store {
   verificationSettling(requestId) {
     return verificationOpen(this.db,requestId);
   }
-  deliveryKind(requestId, t3Kind) { return this.db.prepare('SELECT delivery FROM assignments WHERE request_id=?').get(requestId).delivery==='none'?'wait':t3Kind; }
+  ownerNoticeFields(requestId) {
+    const row=this.db.prepare(`SELECT a.delivery,b.mode FROM assignments a
+      LEFT JOIN w2_return_binding b USING(request_id) WHERE a.request_id=?`).get(requestId);
+    return row?{owner_notice:ownerNoticeRoute(row.delivery,row.mode)}:{};
+  }
+  // Results and question reminders share this routing decision and the same existing outbox.
+  // Wait rows stay available to an attached requester or an inbox poll and do not reach the wake dispatcher.
+  deliveryKind(requestId, t3Kind) {
+    const {owner_notice}=this.ownerNoticeFields(requestId);
+    return owner_notice&&bridgeMayQueueOwnerWake(owner_notice)?t3Kind:'wait';
+  }
   deliveryCursor(requestId) { return this.db.prepare('SELECT COALESCE(max(rowid),0) cursor FROM notifications WHERE request_id=?').get(requestId).cursor; }
   claimWaiterDelivery(requestId, cursor) { return this.transaction(() => {
     const row=this.db.prepare(`SELECT * FROM notifications WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending' AND (rowid>? OR kind='wait') AND ${RESULT_SETTLED} ORDER BY rowid LIMIT 1`).get(requestId,cursor);
@@ -8211,6 +8222,7 @@ export class Store {
       cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancelled_by_owner:cancelActor==='owner',read:a.owner_read_at!==null,
       ...this.failureFields(id),
       ...this.ownerQuestionFields(id,{includeEmpty:true}),
+      ...this.ownerNoticeFields(id),
       unanswered_blocker:lastBlocker&&(lastAnswer===null||lastBlocker.created_at>lastAnswer)?{text:lastBlocker.note,at:lastBlocker.created_at}:null,
       // A job with a newer revision keeps its result for reading; the bridge does not send it to the parent (v3 T6).
       superseded_by:this.newerRevision(id)?.request_id??null,

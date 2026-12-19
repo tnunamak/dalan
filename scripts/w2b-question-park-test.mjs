@@ -11,6 +11,7 @@ import { inboxItem } from '../src/inbox.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
 import { ownerInboxStream } from '../src/w2-owner-inbox-stream.mjs';
 import { messageFor } from '../src/destinations/t3.mjs';
+import {ownerNoticeRoute,bridgeMayQueueOwnerWake} from '../src/owner-notice-route.mjs';
 
 const HOUR = 3_600_000;
 const home = mkdtempSync(join(tmpdir(), 'dalan-w2b-park-'));
@@ -387,4 +388,57 @@ test('the human-only headline is for the operator, not the owner agent', () => {
   const interval=questionReminderInterval();
   clock.t=2*interval;
   assert.equal(store.sweepQuestionReminders(interval),0);
+});
+
+test('an unsupported harness keeps results and question reminders on the same existing inbox path', () => {
+  const {store,clock}=open(), result='fixture-unsupported-result', question='fixture-unsupported-question';
+  const route={mode:'resume',address:'codex:fixture-session'};
+  for(const id of [result,question]) store.submit(payload(id),route,'','owner');
+  const done=claim(store,result);
+  store.finish(result,done.claim_id,'completed','Fixture result','Done');
+  ask(store,question,claim(store,question),'q-inbox');
+  store.sweepStaleLeases(20);
+  const interval=questionReminderInterval();
+  clock.t=interval;
+  assert.equal(store.sweepQuestionReminders(interval),1);
+  const routed=store.db.prepare("SELECT kind FROM notifications WHERE request_id=? AND body IS NULL").all(result);
+  const reminders=()=>store.db.prepare("SELECT kind FROM notifications WHERE request_id=? AND json_extract(body,'$.question_reminder')=1").all(question);
+  assert.deepEqual(routed.map(row=>row.kind),['wait'],'a finished result never queues an unsupported push');
+  assert.deepEqual(reminders().map(row=>row.kind),['wait'],'an open question never queues an unsupported push');
+  assert.ok(!store.due().some(row=>[result,question].includes(row.request_id)),'no sender receives either notice');
+  const resultView=store.ownerInbox(result), questionView=store.ownerInbox(question);
+  const notice={version:1,route:'inbox',open_session:'inbox_only',reason:'inbox_only:harness_not_supported'};
+  assert.deepEqual(resultView.owner_notice,notice);
+  assert.deepEqual(questionView.owner_notice,resultView.owner_notice);
+  assert.equal(questionView.waiting_on_answer.question_id,'q-inbox');
+  assert.equal(resultView.outcome,'completed');
+  assert.deepEqual(inboxItem({request_id:question,status:'queued',inbox:questionView}).owner_notice,notice);
+  assert.match(formatGetSummary({...store.get(result),...resultView},{id:result,cli:'dalan'}),/Check the inbox with dalan inbox/);
+  clock.t=2*interval;
+  store.sweepQuestionReminders(interval);
+  assert.equal(reminders().length,1,'held notices do not stack after another reminder interval');
+  assert.equal(store.db.prepare("SELECT count(*) n FROM w2_effects WHERE request_id IN (?,?)").get(result,question).n,0,'no new wake or attention budget is spent');
+});
+
+
+test('bounded notice route policy never makes a native follower a second bridge wake',()=>{
+  const claude='resume:claude:00000000-0000-4000-8000-000000000001';
+  const t3='t3:fixture-thread';
+  const cases=[
+    [undefined,'inbox','inbox_only',false],['none','inbox','inbox_only',false],
+    [t3,'t3','qualified_bound_thread_only',true],['t3:','inbox','inbox_only',false],
+    [claude,'claude_resume','inbox_only',true],['resume:claude:wrong','inbox','inbox_only',false],
+    ...['codex','cursor','gemini','arbitrary'].map(harness=>[`resume:${harness}:fixture-session`,'inbox','inbox_only',false]),
+    ['webhook:fictional','inbox','inbox_only',false],
+  ];
+  for(const [delivery,route,open,queue] of cases) for(const mode of [null,'inbox_only','native_followed']) {
+    const selected=ownerNoticeRoute(delivery,mode);
+    const native=mode==='native_followed';
+    assert.equal(selected.version,1);
+    assert.equal(selected.route,native?'native_follower':route);
+    assert.equal(selected.open_session,native?'existing_follower_only':open);
+    assert.equal(bridgeMayQueueOwnerWake(selected),!native&&queue,'treating a native follower as a bridge wake is forbidden');
+    assert.ok(!JSON.stringify(selected).includes('fixture-'),'no destination identifiers in the owner notice policy');
+    assert.equal(Object.hasOwn(selected,'accepted'),false,'a route candidate cannot claim delivery');
+  }
 });
