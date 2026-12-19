@@ -12,9 +12,9 @@ const receipt = id => ({ id, token: 'cap-' + id });
 const many = n => Array.from({ length: n }, (_, i) => receipt('req_' + i));
 const stateFor = items => ({ states: items.map(i => ({ request_id: i.id, status: 'finished' })) });
 // Give readInboxPages one elapsed clock for both deadline math and timer scheduling.
-function virtualReader(t, delays) {
+function virtualReader(t, delays, start = 2000) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  let now = 2000, call = 0;
+  let now = start, call = 0;
   t.mock.method(performance, 'now', () => now);
   const seen = [], aborted = [];
   const read = (items, timeoutMs, signal) => {
@@ -123,6 +123,28 @@ test('when no page ever answers the read ends at the hard cap with an error', as
   assert.equal(value.error?.code, 'ETIMEDOUT', 'a silent bridge is an error, not an empty inbox');
   assert.deepEqual(seen, [{ page: 1, timeoutMs: CAP }]);
   assert.deepEqual(aborted, [1]);
+});
+
+test('silent owner-state page with a fractional millisecond left prints the timeout notice', async t => {
+  const start=INBOX_READ_HARD_CAP_MS-0.25;
+  const fixture=virtualReader(t,[null],start);
+  const id='fixture-silent-job', consumer='session:codex:inbox-window-fixture';
+  let notice;
+  const completion=inbox.scanSessionInboxNotice({
+    consumer,noticeDir:'/dev/null',originMs:1000,deadlineMs:INBOX_READ_HARD_CAP_MS,
+    readRecentWindow:async()=>({ids:new Set([id]),receipts:[receipt(id)],more:false}),
+    nativeInboxReceipts:()=>{throw new Error('fixture already has the exact local receipt');},
+    readPage:fixture.read,
+  }).then(result=>{notice=result;});
+  await new Promise(setImmediate);
+  assert.equal(notice,undefined,'the last fractional millisecond still belongs to the read');
+  assert.deepEqual(fixture.seen,[{page:1,timeoutMs:1}]);
+  await fixture.advance(1);
+  await completion;
+  assert.match(notice.notice,/inbox could not be read in time.*dalan inbox/i);
+  assert.deepEqual(notice.items,[]);
+  assert.equal(notice.error,'inbox read timed out');
+  assert.deepEqual(fixture.aborted,[1]);
 });
 
 test('the recovery caller short budget still ends quickly', async t => {
