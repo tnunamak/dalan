@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawn,spawnSync} from 'node:child_process';
 import {test} from 'node:test';
+import {skipCheck} from '../src/test-support/skipped-check.mjs';
 import {fileURLToPath} from 'node:url';
 
 const KEY1='eff_00000000000000a1',KEY2='eff_00000000000000a2',KEY9='eff_00000000000000a9',KEYR='eff_00000000000000ab';
@@ -73,21 +74,33 @@ if(process.env.FAKE_DELIVER==='0'){process.exit(1);}console.log(JSON.stringify({
 const decode=signed=>JSON.parse(Buffer.from(signed.payload_b64,'base64url').toString());
 const verifies=(pem,signed)=>verify(null,Buffer.from(signed.payload_b64,'base64url'),createPublicKey(pem),Buffer.from(signed.signature,'base64url'));
 
-test('runner imports only node: builtins and loads no other file',()=>{
+test('runner statically imports only node: builtins',()=>{
   const text=fs.readFileSync(RUNNER,'utf8');
   const specs=[...text.matchAll(/\bimport\s[^;]*?from\s*['"]([^'"]+)['"]/g)].map(m=>m[1]);
   assert.ok(specs.length>0);
   for(const s of specs) assert.match(s,/^node:/,`non-builtin import ${s}`);
   assert.equal(/\bimport\s*\(/.test(text),false); assert.equal(/\brequire\(/.test(text),false);
+});
+
+test('runner dynamically loads no other userland file',t=>{
   const probe=`const m=require('node:module');
 if(typeof m.registerHooks!=='function'){console.log('NOHOOKS');process.exit(0);}
 const urls=[];m.registerHooks({load(url,ctx,next){urls.push(url);return next(url,ctx);}});
 process.argv[2]='status';process.argv.length=3;
 process.on('exit',()=>{process.stderr.write('URLS '+JSON.stringify(urls)+'\\n');});
 import(${JSON.stringify('file://'+RUNNER)});`;
-  const r=spawnSync(process.execPath,['-e',probe,'status','--state-dir',path.join(TMP,'w2-runner-none')],{encoding:'utf8'});
-  if(r.stdout.includes('NOHOOKS')) { console.log('# diagnostic: module.registerHooks unavailable; static import check only'); return; }
-  const urls=JSON.parse(r.stderr.match(/URLS (.*)/)[1]).filter(u=>!u.startsWith('node:'));
+  const r=spawnSync(process.execPath,['-e',probe,'status','--state-dir',path.join(TMP,'w2-runner-none')],{encoding:'utf8',timeout:10_000});
+  assert.ifError(r.error);
+  assert.equal(r.status,0,r.stderr);
+  if(r.stdout.trim()==='NOHOOKS') {
+    const reason='module.registerHooks is unavailable on this Node runtime';
+    skipCheck('W2 runner dynamic load trace',reason);
+    t.skip(reason);
+    return;
+  }
+  const line=r.stderr.match(/^URLS (.*)$/m);
+  assert.ok(line,'the child must produce a runtime module-load receipt');
+  const urls=JSON.parse(line[1]).filter(u=>!u.startsWith('node:'));
   assert.deepEqual(urls,['file://'+RUNNER]);
 });
 
