@@ -191,8 +191,8 @@ const pass = message => console.log(`PASS ${message}`);
     for (let i=0;i<4;i++) await b.submit(`req_w1_width_queue_${i}`);
     const result = await b.finish(held);
     // With W1 live a finish grants a seat only to the exact verified bridge run (r091-v3-w1-exchange-scope). This local fixture
-    // presents no builtin transport run, so the finish grants none; the one-seat consumption of a verified run is pinned in
-    // src/w1-exchange-scope.test.mjs. What this fixture still pins: width 1 unrecorded, never more than one seat, nothing taken.
+    // presents no builtin transport run, so the finish grants none; the positive one-seat grant of a verified run with four queued jobs is pinned in
+    // src/w1-exchange-scope.test.mjs ('with many queued jobs and no recorded route width...'). What this fixture still pins: width 1 unrecorded, never more than one seat, nothing taken.
     assert.equal(result.handoff_claims?.length ?? (result.next_job?1:0), 0, JSON.stringify(result).slice(0,500));
     assert.deepEqual(result.route_width, { width: 1, source: 'default', generation: 0 });
     assert.equal(result.finish_exchange?.disposition, 'held');

@@ -48,6 +48,23 @@ test('a young exact installed acquisition consumes one released seat atomically'
   assert.equal(f.store.get('fixture-third').status,'queued');
 });
 
+test('with many queued jobs and no recorded route width, one finish from a verified run grants exactly one seat',t=>{
+  // The positive half of the finish-handoff M-086 case: the local bridge fixture cannot present a verified builtin run, so the
+  // one-seat grant is proven here, where one is presented (r091-v3-w1-exchange-scope).
+  const f=fixture(t),x=f.close({advance:10_000});
+  for(let i=0;i<4;i++) {
+    const payload={schema_version:1,request_id:'fixture-extra-'+i,brief:'Inert fixture',inputs:[],expected_output:'Result',execution_scope:'read-only'};
+    f.store.submit(...withConsumer(Store,[payload,{mode:'none'},null,'fixture-owner',false,null,'normal',null,payload,null,worker,'none'],'owner-digest'));
+  }
+  const queuedBefore=f.store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued'").get().n;
+  const first=f.claim(x);
+  assert.ok(first.claim_id,'the finish grants a seat');
+  assert.equal(f.store.w1Exchanges.get(x.key).disposition,'granted');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM claims WHERE request_id<>'fixture-finish'").get().n,1,'exactly one seat was granted');
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued'").get().n,queuedBefore-1,'every other queued job is untouched');
+  assert.throws(()=>f.claim(x,{id:'fixture-third'}),/exchange_closed/);
+});
+
 test('a live installation with another session cannot take the exact exchange',t=>{
   const f=fixture(t),x=f.close();
   const s=issueTransportSession(f.store.db,principal,new Date(f.store.nowMs()));
