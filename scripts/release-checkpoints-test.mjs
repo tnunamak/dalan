@@ -70,7 +70,11 @@ test('candidate snapshot cuts exact versions, notes and honest evidence without 
   const files=releaseFiles(input,read);
   assert.equal(JSON.parse(files.get('package.json')).version,input.version);
   assert.equal(JSON.parse(files.get('package-lock.json')).packages[''].version,input.version);
-  assert.match(files.get('CHANGELOG.md'),/^## Unreleased\n\n## 0\.9\.91\n\n- Updating/m);
+  // The cut moves the whole live Unreleased section under the new version heading and leaves nothing else changed, whatever its first entry is.
+  const changelog=read('CHANGELOG.md');
+  assert.match(changelog,/^## Unreleased\n\n- /m,'the checked-in changelog has unreleased entries to cut');
+  assert.equal(files.get('CHANGELOG.md'),changelog.replace('## Unreleased\n','## Unreleased\n\n## 0.9.91\n'));
+  assert.match(files.get('CHANGELOG.md'),/^## Unreleased\n\n## 0\.9\.91\n\n- /m);
   assert.match(files.get('docs/releases/0.9.91-evidence.md'),/dalan-release-candidate: a{40}/);
   assert.match(files.get('docs/client-release-evidence.md'),/Dalan package under review: `0\.9\.91`/);
   const crosswalk=JSON.parse(files.get('qualification/crosswalk/0.9.91.json'));
