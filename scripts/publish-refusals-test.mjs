@@ -226,14 +226,20 @@ try {
     // An adopted op whose binding repository cannot be read refuses; it is never dropped from the destinations.
     await adoptedRefusal('refuse_w4_binding_unreadable_1', op => { delete op.binding.repo_name_at_reserve; }, 'adopted binding repository unreadable');
     // A legacy adopted op (before the binding migration, binding null) is gated on its own repository: another
-    // repository refuses, and its own repository republishes.
+    // repository refuses by the destination gate, and its own repository is refused only for its unbound effect (an explicit new operation links it).
     await adoptedRefusal('refuse_w4_legacy_repo_1', op => { op.binding = null; op.repo = 'someone-else/example-repo'; }, 'legacy adopted op names another repository');
     {
       const id = 'refuse_w4_legacy_same_1', ledger = testLedger(), row = makeRow(id, regular);
       assert.equal((await publish(row, regular, { ledger, timeoutMs: 120000 })).published, true, 'legacy: seed publish');
-      const republished = await publish(row, regular, { ledger: mutatePeek(ledger, op => { op.binding = null; }), timeoutMs: 120000 });
-      assert.equal(republished.published, true, 'a same-repository republish that adopts its own legacy op is not refused');
-      assert.equal(republished.disclosure, 'exact W4 class verified');
+      // r091-b2-effect-narrow: a record that does not say what was selected is not continued; the owner's --new-operation is the way on.
+      const legacyLedger = mutatePeek(ledger, op => { op.binding = null; });
+      const writesBefore = writes();
+      await assert.rejects(publish(row, regular, { ledger: legacyLedger, timeoutMs: 120000 }),
+        error => { refusedShape(error, 'publication_effect_unbound', id); assert.match(error.message, /--new-operation/); return true; }, 'a legacy op of this repository is not continued');
+      assert.equal(writes(), writesBefore, 'legacy: zero writes on the refused continuation');
+      const linked = await publish(row, regular, { ledger: legacyLedger, timeoutMs: 120000, newOperation: true });
+      assert.equal(linked.published, true, 'an explicit new operation linked to its own repository\'s legacy op publishes');
+      assert.equal(linked.disclosure, 'exact W4 class verified');
     }
     // A stale resolved earlier op naming another repository is not adopted, and (M-140) no second, unlinked branch of the same job is
     // started beside it either: refused before any write, with --new-operation as the fix. That explicit link is gated like any other.
@@ -258,9 +264,11 @@ try {
       const id = 'refuse_w4_first_gate_1', row = makeRow(id, regular), before = writes();
       git(work, 'remote', 'add', 'elsewhere', remote);
       try {
-        const download = async () => { row.report.delegated_result.disclosure = { class: 'appeared_mid_publish' }; return regular; };
-        await assert.rejects(publish(row, regular, { download }),
-          error => { refusedShape(error, 'w4_class_missing', id); assert.match(error.message, /no W4 disclosure record.*nothing pushed/); return true; },
+        // The class is qualified at admission and gone when the patch arrives (r091-v3-w3-publication-source).
+        let downloaded = false;
+        const download = async () => { downloaded = true; return regular; };
+        await assert.rejects(publish(row, regular, { download, current: () => !downloaded }),
+          error => { refusedShape(error, 'w4_class_missing', id); assert.match(error.message, /no qualified W4 publication class.*nothing pushed/); return true; },
           'a record appearing before the first write is refused by the first destination gate');
       } finally { git(work, 'remote', 'remove', 'elsewhere'); }
       assert.equal(writes(), before, 'first gate: zero writes');
