@@ -124,7 +124,7 @@ import { createSavedTools } from './saved-tools.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
-import { retainLifecycle, controlScopeText, withCheckBusy, withCheckOutcome } from './lifecycle.mjs';
+import { retainLifecycle, controlScopeText, cancelReceiptScopeText, withCheckBusy, withCheckOutcome } from './lifecycle.mjs';
 import { createMetricsThread } from './metrics-thread.mjs';
 import { hasLocalAttachment } from './local-attachment-result.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
@@ -4492,9 +4492,10 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/cancel') {
       const requestId=id(body.id); cancelOwner(req,requestId);
-      // Read before the cancel: the scope text depends on whether a worker held the job.
-      const wasClaimed=store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(requestId)!==undefined;
-      const result=store.cancel(requestId,requesterCancelReason(body.reason),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed}),...store.continuingAttribution(requestId)});
+      const result=store.cancel(requestId,requesterCancelReason(body.reason),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']);
+      const waiter=waiters.get(requestId);
+      if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); }
+      return json(res,200,{...result,scope:cancelReceiptScopeText(`job:${requestId}`,result),...store.continuingAttribution(requestId)});
     }
     if(url.pathname==='/delete'&&req.method==='POST') {
       const requestId=id(body.id);

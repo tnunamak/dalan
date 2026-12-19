@@ -87,6 +87,15 @@ export function addControlColumns(db) {
   for(const a of attached) db.exec(a.sql);
 }
 
+// This is the original Store proof for an unstarted cancellation. Keep its
+// serialized text stable: current native command receipts already retain it.
+export const UNSTARTED_CANCEL_REPORT='Stopped: the job was still queued and no worker had started it, so nothing was running. It will not be picked up.';
+export function cancelReceiptScopeText(ref,receipt) {
+  // A replay may have no original stop report, or may be for a held worker.
+  // Current assignment status is never proof that earlier compute stopped.
+  return controlScopeText('withdraw_work',{ref,claimed:receipt?.stop_report!==UNSTARTED_CANCEL_REPORT});
+}
+
 // What a control verb controlled and what it left alone, as text for the owner. ref is the stored scope.
 export function controlScopeText(type,{ref,claimed=false}={}) {
   if(type==='withdraw_work') return {ref,controlled:'the job: its authority is withdrawn, so a result sent after this is kept as audit evidence and not accepted',

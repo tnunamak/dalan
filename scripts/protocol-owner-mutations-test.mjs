@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import * as lifecycle from '../src/lifecycle.mjs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
@@ -7,6 +8,32 @@ import {Store} from '../src/store.mjs';
 import {answerProtocolQuestion,cancelProtocolJob,requesterCancelReason,REQUESTER_CANCEL_REASON_MAX_BYTES} from '../src/protocol-owner-mutations.mjs';
 import {registerSecret} from '../src/redaction.mjs';
 import {TOOLS} from '../src/mcp-stdio.mjs';
+
+// Extract only the owner cancel projection; never start a bridge or call a
+// live cancel. The old pre-read would see a cancelled row on the exact replay.
+{
+  const source=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const at=source.indexOf("    if(url.pathname==='/cancel') {");
+  const end=source.indexOf("    if(url.pathname==='/delete'",at);
+  assert(at>=0&&end>at);
+  const route=new Function('url','body','id','cancelOwner','store','requesterCancelReason','req','waiters',
+    'answerRegisteredWaiter','json','res','controlScopeText','cancelReceiptScopeText',source.slice(at,end));
+  const body={id:'fixture',command_key:'fixture-key',expected_revision:7};
+  let claimed=true;
+  const receipt={request_id:'fixture',status:'cancelled',compute_stopped:false,stop_report:'worker stop not verified'};
+  const fake={db:{prepare:()=>({get:()=>claimed?{}:undefined})},cancel:()=>receipt,continuingAttribution:()=>({})};
+  const project=()=>route({pathname:'/cancel'},body,x=>x,()=>{},fake,()=>null,{headers:{}},new Map(),()=>{},
+    (_res,status,value)=>{assert.equal(status,200);return value;},{},lifecycle.controlScopeText,lifecycle.cancelReceiptScopeText);
+  const first=project();
+  assert.equal(first.compute_stopped,false);
+  assert.match(first.scope.not_controlled,/nothing here proves it stopped/);
+  claimed=false;
+  assert.deepEqual(project(),first,'the exact replay must not infer a stopped worker');
+  delete receipt.stop_report;
+  assert.match(project().scope.not_controlled,/nothing here proves it stopped/);
+  receipt.stop_report='Stopped: the job was still queued and no worker had started it, so nothing was running. It will not be picked up.';
+  assert.match(project().scope.not_controlled,/nothing was running/);
+}
 
 const longReason='The requester changed the scope, so this queued job is no longer needed for the current review.';
 assert.ok(Buffer.byteLength(longReason)>64);

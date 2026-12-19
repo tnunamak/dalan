@@ -29,7 +29,7 @@ import { withholdRequesterText, withoutRequesterLocalContext } from './requester
 import { statusEvidence } from './status-evidence.mjs';
 import {associateFinishPatch} from './finish-patch-association.mjs';
 import { assertPreflight, queuedPrReviewWithdrawalReason } from './pr-preflight.mjs';
-import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, controlTypes, testFailureEventSql } from './lifecycle.mjs';
+import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, controlTypes, testFailureEventSql, UNSTARTED_CANCEL_REPORT } from './lifecycle.mjs';
 import { objectiveSources, metaFields, normalizeMeta, toStoredSource, fromStoredSource, canonicalMetaValue, canonicalKindSql, canonicalKindLabel, storedObjectiveKey, storedTaskKind, verifyObjective } from './objectives.mjs';
 import { legacyFixLoopName } from './legacy-names.mjs';
 import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinationDifferences, destinationError, connectionsDigest } from './workers.mjs';
@@ -8549,7 +8549,7 @@ export class Store {
   // Plain words for what a cancel did and did not stop, from the state the job was in when it was cancelled.
   stopReport(id,was) {
     if(was==='cancelled') return 'Already cancelled earlier; this call changed nothing.';
-    if(was==='queued'&&!this.db.prepare('SELECT 1 FROM claims WHERE request_id=?').get(id)) return 'Stopped: the job was still queued and no worker had started it, so nothing was running. It will not be picked up.';
+    if(was==='queued'&&!this.db.prepare('SELECT 1 FROM claims WHERE request_id=?').get(id)) return UNSTARTED_CANCEL_REPORT;
     const box=this.sandboxStop(id,true).sandbox_stop;
     const bridge=box.reason==='verified'?`Bridge side: ${box.host_sandboxes} host sandbox check${box.host_sandboxes===1?'':'s'} stopped and verified.`
       :box.reason==='no_host_sandbox_ran'?'Bridge side: no host sandbox ran for this job, so there was nothing to stop here.'
