@@ -1,3 +1,4 @@
+import './webhook-uncertainty.test.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {Webhook} from 'standardwebhooks';

@@ -293,10 +293,11 @@ function writeHead(dir, key, record, checkpointText) {
 }
 const repairHint = 'A fresh `dalan backup` while the live database is healthy writes a new checkpoint chained from the newest valid one; in the disaster case use `--archive`.';
 
-// Write the next checkpoint for the home. `state` is `historyState` of the copy that was just made. Throws `witness_unavailable` when the
-// folder cannot be used; the caller must then discard the copy, because a copy without a checkpoint could never be restored.
+// Write the next checkpoint for the home. `state` is `historyState` of the copy that was just made.
+// Once link was attempted, an exception is not evidence that the checkpoint did not publish.
 export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy }) {
   const dir = path.join(witnessRoot, homeId), temps = [];
+  let checkpointLinkAttempted=false;
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     // Enumerate before creating a key, repairing the head or writing any checkpoint.
@@ -322,6 +323,7 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
     fs.writeFileSync(temp, JSON.stringify({ ...record, mac: sign(key, record) }), { flag: 'wx', mode: 0o600 });
     const fd = fs.openSync(temp, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     // link, not rename: a second writer that picked the same generation fails here instead of replacing the first one's checkpoint.
+    checkpointLinkAttempted=true;
     fs.linkSync(temp, file);
     fs.unlinkSync(temp);
     const dirFd = fs.openSync(dir, 'r'); try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
@@ -330,7 +332,9 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
     for (const old of names.slice(0, Math.max(0,names.length+1-KEEP))) fs.unlinkSync(path.join(dir, old));
     return record;
   } catch (error) {
-    for (const leftover of temps) fs.rmSync(leftover, { force: true });
+    for(const leftover of temps)try {fs.rmSync(leftover,{force:true});} catch { /* don't hide checkpoint custody */ }
+    if(checkpointLinkAttempted)throw refuse('witness_checkpoint_unconfirmed',
+      `Checkpoint publication in ${dir} was not confirmed. Keep the copy named ${copy}; verify the exact checkpoint and copy before relying on them.`);
     throw refuse('witness_unavailable', `could not record the witness checkpoint in ${dir}: ${error.message}. Make ${witnessRoot} writable (set DALAN_WITNESS_DIR to move it), then try again.`);
   }
 }

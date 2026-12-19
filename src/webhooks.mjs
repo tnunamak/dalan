@@ -38,8 +38,21 @@ export function httpsIpLiteral(raw) {
 }
 export const HTTPS_IP_LITERAL_REASON = 'unsupported: https IP literal cannot be name-bound; re-subscribe with a hostname';
 
-// The delivery state a failed send ends in: only an unqualified transport is terminal.
-export const webhookFailureState = error => error?.code === WEBHOOK_TRANSPORT_UNSUPPORTED ? 'suppressed' : 'failed';
+// Only the transport may mark an interruption as possibly dispatched.
+const acceptanceUnconfirmed = new WeakSet();
+export function webhookFailureState(error,{ordinary=false,positiveAckObserved=false,ackDurablyRecorded=false}={}) {
+  if(ackDurablyRecorded)return 'delivered';
+  if(positiveAckObserved||acceptanceUnconfirmed.has(error))return 'uncertain';
+  if(error?.code===WEBHOOK_TRANSPORT_UNSUPPORTED)return 'suppressed';
+  return ordinary?'uncertain':'failed';
+}
+
+// Ordinary wakes retain event-and-destination dedupe. A nonordinary event
+// with only a stable ID match must not claim acceptance or become a resend.
+export function observeWebhookAcceptance(ledger,key,{ordinary=false,reconciling=false}={}) {
+  if(ledger.has(key))return ordinary||ledger.acknowledgedAt(key)!=null?'accepted':'hold';
+  return reconciling?'hold':'send';
+}
 
 async function destination(raw) {
   let url;
@@ -86,7 +99,7 @@ export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs 
     'X-MCP-Subscription-Id': subId
   };
   return new Promise((resolve, reject) => {
-    let deadline;
+    let deadline, mayHaveDispatched=false;
     const secure = dest.url.protocol === 'https:';
     const lib = secure ? https : http;
     // Never inherit either global agent or its configured environment proxy.
@@ -97,6 +110,11 @@ export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs 
       settled=true; clearTimeout(deadline); fn(value); agent.destroy();
     };
     resolve = settle(resolve); reject = settle(reject);
+    const failTransport = error => {
+      if(mayHaveDispatched && error && typeof error==='object' && error.code!==WEBHOOK_TRANSPORT_UNSUPPORTED)
+        acceptanceUnconfirmed.add(error);
+      reject(error);
+    };
     const req = lib.request(dest.url, {
       method: 'POST', headers: { ...headers, host: dest.url.host }, timeout: 10000, agent,
       ...(secure && { servername: dest.hostname, rejectUnauthorized: true, ca: testOnlyCa,
@@ -109,6 +127,7 @@ export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs 
         cb(null, dest.address, family);
       },
     }, res => {
+      mayHaveDispatched=true;
       // Node's request does not follow redirects. Settle these from the original headers.
       if (res.statusCode >= 300 && res.statusCode < 400) {
         resolve({ status: res.statusCode, body: '' });
@@ -116,16 +135,24 @@ export async function sendWebhook(rawUrl, secret, id, subId, body, { deadlineMs 
       }
       const chunks = []; let size = 0;
       res.on('data', c => { size += c.length; if (size <= 8192) chunks.push(c); });
+      res.once('aborted', () => failTransport(new Error('callback response interrupted')));
+      res.once('error', failTransport);
       res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.once('socket', socket => {
+      // A TCP connect alone is not sufficient for HTTPS: don't promote
+      // certificate, DNS or other definite pre-write failures to unknown.
+      if(secure?socket.authorized===true:!socket.connecting&&!!socket.remoteAddress)mayHaveDispatched=true;
+      else socket.once(secure?'secureConnect':'connect', () => { mayHaveDispatched=true; });
     });
     req.on('timeout', () => req.destroy(new Error('timeout')));
     deadline = setTimeout(() => {
       const error = new Error('timeout');
-      reject(error);
+      failTransport(error);
       req.destroy(error);
     }, Math.max(0, deadlineMs - (Date.now() - started)));
-    req.on('error', error => reject(unqualifiedTls.has(error.code)
+    req.on('error', error => failTransport(unqualifiedTls.has(error.code)
       ? unsupported('callback TLS identity could not be verified') : error));
-    req.end(body);
+    try { req.end(body); } catch(error) { failTransport(error); }
   });
 }

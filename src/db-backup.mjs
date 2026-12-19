@@ -3,6 +3,7 @@
 // the home (restore-witness.mjs). A restore stages the copy, checks it, and only then moves the current database aside under a kept name and swaps
 // the copy in, while a fence keeps every other writer out of the Store; nothing here deletes a database.
 import {assertManagedRestoreCoverage,activateStagedDatabase,assertBridgeDatabaseOpen,openBridgeDatabase,openExistingBridgeDatabase,present,restoreRecoveryRequired,withBridgeDatabaseNamespace} from './restore-start-fence.mjs';
+import {checkpointBackupCopy} from './backup-custody.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -83,17 +84,15 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw fail('restore_config_unverified','Owner configuration changed during backup; no backup was published.');
     try { sealFile(scratch, dest, key, { kind: 'backup', ...(managedUpdate?{managed_update:true}:!out?{managed_manual:true}:{}), backup_scope:'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
     catch (error) {
-      // sealFile creates `dest` exclusively: EEXIST means another file (another backup made at the same moment) took the name, and it is not ours to remove.
-      if (error.code !== 'EEXIST') { try { fs.unlinkSync(dest); } catch { /* nothing was created */ } }
+      // Only sealFile knows whether it exclusively created the destination and
+      // owns its pre-checkpoint cleanup. Never unlink a destination by inference.
       throw fail('backup_failed', `could not write the encrypted copy to ${dest}: ${error.message}. Check that the folder is writable and has free space.`);
     }
   } finally {
     if (scratchMade) discardScratch(scratch);
   }
-  // A copy with no checkpoint could never be restored, so a checkpoint that cannot be recorded removes the copy.
-  let witness;
-  try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile, { adopt: true }), homeIdOf(dbFile), { kind: 'backup', state, issuer, copy: path.basename(dest) }); }
-  catch (error) { try { fs.unlinkSync(dest); } catch { /* ignore */ } throw fail(error.code ?? 'backup_failed', `${error.message} The copy at ${dest} was removed.`); }
+  const witness=checkpointBackupCopy(dest,()=>writeWitness(witnessRoot??defaultWitnessRoot(dbFile,{adopt:true}),
+    homeIdOf(dbFile),{kind:'backup',state,issuer,copy:path.basename(dest)}));
   return { path: dest, size: fs.statSync(dest).size, schema: info.schema, encrypted: true, witness_generation: witness.witness_generation };
 }
 

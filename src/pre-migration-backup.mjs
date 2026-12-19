@@ -1,4 +1,5 @@
 import { RECOVERY_CONFIG_MANIFEST_VERSION, recoveryConfigGeneration } from './service-recovery-custody.mjs';
+import {checkpointBackupCopy} from './backup-custody.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -88,9 +89,13 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     try { const result = check.prepare('PRAGMA integrity_check').get().integrity_check; if (result !== 'ok') throw new Error(`the copy failed integrity_check (${result})`); } finally { check.close(); }
     if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw new Error('owner configuration changed during the snapshot');
     sealFile(scratch, dest, key, { kind: 'pre-upgrade', ...(managedUpdate?{managed_update:true}:{}), backup_scope: 'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, schema: oldVersion, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
-    writeWitness(witnessRoot ?? defaultWitnessRoot(filename, { adopt: true }), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
+    checkpointBackupCopy(dest,()=>writeWitness(witnessRoot??defaultWitnessRoot(filename,{adopt:true}),
+      homeIdOf(filename),{kind:'pre-upgrade',state,issuer,copy:path.basename(dest)}));
   } catch (error) {
-    if (error.code!=='EEXIST') try { fs.unlinkSync(dest); } catch { /* nothing was created */ }
+    if(error.code==='backup_copy_reconciliation_required') {
+      error.message=`pre_upgrade_backup_failed: ${error.message} The database was not upgraded.`;
+      throw error;
+    }
     if (error.code === 'witness_unavailable' || error.code === 'owner_key_required') throw Object.assign(new Error(`pre_upgrade_backup_failed: ${error.message} The database was not upgraded.`), { code: error.code });
     throw new Error(`pre_upgrade_backup_failed: could not copy the database (schema ${oldVersion}) to ${dest} before upgrading it, so it was not upgraded: ${error.message}. Free disk space in ${dir} or make it writable, then start again.`);
   } finally {

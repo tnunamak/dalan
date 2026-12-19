@@ -72,7 +72,7 @@ import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
 import { Store, SUPPORTED_SCHEMA_VERSION, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
-import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
+import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, observeWebhookAcceptance, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
 import { workerWakeBodyRefusal } from './webhook-events.mjs';
 import { stewardHealth, stewardStatus } from './steward-health.mjs';
 import { baseAdvanceOf, loadStewardPolicy, prBaseOf } from './steward-policy.mjs';
@@ -96,7 +96,7 @@ import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirma
 import { parseDelivery } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
-import { AckLedger, observeDeliveryAcceptance } from './ack-ledger.mjs';
+import { AckLedger } from './ack-ledger.mjs';
 import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
@@ -135,7 +135,7 @@ import { createRequestLog } from './request-log.mjs';
 import { createLoopbackProbe } from './loopback-probe.mjs';
 import { logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
-import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
+import { acquireAsOwner, loadAsConfig, loadKeys, writeAtomic } from './as-files.mjs';
 import { inspectManagedServiceStartup, bindManagedServiceOwner, managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey } from './service-home-binding.mjs';
 import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
@@ -231,10 +231,57 @@ const homeOwnerLock=(()=>{
 })();
 process.on('exit',()=>{try{homeOwnerLock();}catch{}});
 const envPath = path.join(configDir, 'env');
-if (!fs.existsSync(envPath)) fs.writeFileSync(envPath, `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`, { mode: 0o600, flag: 'wx' });
-fs.chmodSync(envPath, 0o600);
-const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(envPath, 'utf8'))?.[1];
-if (!secret || !/^[a-f0-9]{64}$/.test(secret)) throw new Error('invalid BRIDGE_PATH_SECRET');
+function startupCredential(file, limit, generate, parse) {
+  const repair = () => Object.assign(new Error(`The startup file ${file} is invalid or unsafe; it was not replaced.`), {
+    code: 'startup_credential_repair_required',
+    fix: ['Check the file and restore its original valid contents and private permissions from a trusted copy before restarting. Do not generate a replacement for an installed credential.'],
+  });
+  const open = () => {
+    try { return fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
+    catch (error) { if (error.code === 'ENOENT') return null; throw repair(); }
+  };
+  let fd = open();
+  if (fd === null) {
+    // A process killed while writing can leave only a private temporary file,
+    // never a partially written final name. A competing installation wins.
+    try { writeAtomic(file, generate(), { createOnly: true }); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    fd = open();
+    if (fd === null) throw repair();
+  }
+  try {
+    const info = fs.fstatSync(fd);
+    if (!info.isFile() || info.uid !== process.getuid() || info.size > limit) throw repair();
+    const bytes = Buffer.alloc(limit + 1);
+    let size = 0;
+    while (size < bytes.length) {
+      const n = fs.readSync(fd, bytes, size, bytes.length - size, null);
+      if (n === 0) break;
+      size += n;
+    }
+    const value = size <= limit && parse(bytes.subarray(0, size).toString('utf8'));
+    const checked = fs.fstatSync(fd), named = fs.lstatSync(file);
+    if (!value || size !== info.size || checked.size !== size || checked.mtimeMs !== info.mtimeMs ||
+        checked.ctimeMs !== info.ctimeMs || named.dev !== info.dev || named.ino !== info.ino) throw repair();
+    // Preserve the existing mode repair for valid owned files, on the inode
+    // we just read. Never chmod an invalid file or a non-private shared inode.
+    if ((checked.mode & 0o7777) !== 0o600) {
+      if (checked.nlink !== 1) throw repair();
+      fs.fchmodSync(fd, 0o600);
+    }
+    fs.fsyncSync(fd);
+    // A completed link from a previous attempt may have been visible before
+    // its directory flush; confirm the retained name on restart as well.
+    const dir = fs.openSync(path.dirname(file), 'r');
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+    return value;
+  } finally { fs.closeSync(fd); }
+}
+const startupKey = text => /^[a-f0-9]{64}$/.test(text) ? text : null;
+const secret = startupCredential(envPath, 256 * 1024, () => `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`, text => {
+  const values = [...text.matchAll(/^BRIDGE_PATH_SECRET=(.*)$/gm)];
+  return values.length === 1 ? startupKey(values[0][1]) : null;
+});
 const operatorFile=path.join(configDir,'operator.key');
 let operatorKey,managedOwner=null;
 if(managedInstall) {
@@ -245,9 +292,8 @@ if(managedInstall) {
   operatorKey=readServiceOperatorKey(configDir);
   managedOwner=bindManagedServiceOwner(home,configDir,selectedDataDir,operatorKey,{...current,install_data_path:dataDir});
 } else {
-  if (!fs.existsSync(operatorFile)) fs.writeFileSync(operatorFile,randomBytes(32).toString('hex')+'\n',{mode:0o600,flag:'wx'});
-  fs.chmodSync(operatorFile,0o600);
-  operatorKey=fs.readFileSync(operatorFile,'utf8').trim();
+  operatorKey = startupCredential(operatorFile, 256, () => randomBytes(32).toString('hex') + '\n',
+    text => startupKey(text.trim()));
 }
 // The path secret and operator key are credentials this process holds: every sink masks them by value.
 registerSecret(secret);registerSecret(operatorKey);
@@ -4660,6 +4706,7 @@ async function reconcileRequest(requestId) {
     return [{id:item.id,state:outcome.state,reason:outcome.reason||null}];
   });
 }
+const ordinaryWebhookWake = (item,sub) => ['submit','rewake'].includes(item.wake_kind)&&store.ordinaryRewake(sub,item.request_id);
 async function reconcileTick() {
   return withReconcileLock(async()=>{
     const unknown=[];
@@ -4673,7 +4720,7 @@ async function reconcileTick() {
         if(sub&&store.subscriptionActive(sub)&&store.mayAct(sub.worker,item.request_id??item.message_id)) {
           const binding=webhookAckBinding(sub,callbackEnvironment());
           const key=ackLedger.key(item.id,item.body,binding);
-          if(observeDeliveryAcceptance(ackLedger,key,{reconciling:true})==='accepted') outcome={state:'confirmed',reason:'recovered from durable webhook acceptance acknowledgment'};
+          if(observeWebhookAcceptance(ackLedger,key,{ordinary:ordinaryWebhookWake(item,sub),reconciling:true})==='accepted') outcome={state:'confirmed',reason:'recovered from durable webhook acceptance acknowledgment'};
           else outcome={state:'ambiguous',reason:'no durable webhook acceptance acknowledgment'};
         } else outcome={state:'ambiguous',reason:'target webhook subscription is no longer active or authorized'};
       } else {
@@ -4741,12 +4788,17 @@ async function drain() {
             const binding=webhookAckBinding(sub,callbackEnvironment());
             const ack=ackLedger.key(item.id,item.body,binding);
             // An earlier ACK is not a new callback and must not clear callback failures.
-            if(observeDeliveryAcceptance(ackLedger,ack)==='accepted') { ackDurablyRecorded=true; state='delivered'; reason='recovered from durable webhook acceptance acknowledgment'; }
+            const prior=observeWebhookAcceptance(ackLedger,ack,{ordinary:ordinaryWebhookWake(item,sub)});
+            if(prior==='accepted') { ackDurablyRecorded=true; state='delivered'; reason='recovered from durable webhook acceptance acknowledgment'; }
+            else if(prior==='hold') { state='uncertain'; reason='no exact webhook acceptance acknowledgment for these bytes'; }
             else {
               const sentAt=Date.now(),sentMono=performance.now();
               let response;
               try { response=await sendWebhook(sub.url,store.subscriptionSecret(sub),item.id,sub.id,item.body); }
-              catch(error) { phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs:null,status:null,state:'failed'}); throw error; }
+              catch(error) {
+                try { phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs:null,status:null,state:webhookFailureState(error)}); }
+                finally { throw error; } // Keep transport certainty even if tracing fails.
+              }
               const ackMs=performance.now()-sentMono;
               let pickup=null;
               if(response.status>=200&&response.status<300) {
@@ -4773,8 +4825,8 @@ async function drain() {
         const unsupported=e.code===WEBHOOK_TRANSPORT_UNSUPPORTED;
         reason=unsupported?`unsupported: ${e.message}; inbox only`:e.message;
         const subscription=store.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(item.subscription_id);
-        const ordinary=['submit','rewake'].includes(item.wake_kind)&&store.ordinaryRewake(subscription,item.request_id);
-        state=ackDurablyRecorded?'delivered':webhookFailureState(e)==='suppressed'?'suppressed':positiveAckObserved||ordinary?'uncertain':'failed';
+        const ordinary=ordinaryWebhookWake(item,subscription);
+        state=webhookFailureState(e,{ordinary,positiveAckObserved,ackDurablyRecorded});
         log({kind:'delivery_error',event_id:item.id,reason});
       }
       store.finishAttempt(item.id,started.attempt_id,state,reason,{retryInMs});

@@ -9445,10 +9445,10 @@ export class Store {
   recoverSends() { return this.transaction(() => {
     const rows=this.db.prepare("SELECT id,kind,request_id,subscription_id,wake_kind FROM notifications WHERE state='sending'").all();
     for (const row of rows) {
-      const ordinary=row.kind==='event'&&['submit','rewake'].includes(row.wake_kind)&&this.ordinaryRewake(
-        this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(row.subscription_id),row.request_id);
-      this.db.prepare("UPDATE notifications SET state=?,uncertain_reason='interrupted send' WHERE id=?")
-        .run(row.kind==='event'&&!ordinary?'failed':'uncertain',row.id);
+      // Committed intent cannot prove where the process stopped. A stable
+      // webhook event ID is not a receipt from the intended receiver.
+      this.db.prepare("UPDATE notifications SET state='uncertain',uncertain_reason='interrupted send' WHERE id=?")
+        .run(row.id);
       openNoticeReconcile(this,row.id);
       if(row.request_id&&['t3','blocker','watch'].includes(row.kind)) this.lifecycle(row.request_id,'delivery_uncertain','system',`${row.kind}: interrupted send`);
     }

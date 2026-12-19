@@ -120,39 +120,22 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
     };
     const contentHash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
     const publish=(candidate,proof)=>{
-      const base=path.basename(candidate,'.bak');
-      let file=null;
-      // Repeated races must not accumulate copies: if identical bytes are
-      // already published beside the database (under any stamp), reuse that
-      // copy instead of linking another one.
-      const candidateStat=fs.lstatSync(candidate);
-      for(const name of fs.readdirSync(parent)){
-        if(!name.startsWith(`${path.basename(dbFile)}.backup-`)||!name.endsWith('.bak'))continue;
-        const existing=path.join(parent,name), stat=fs.lstatSync(existing);
-        if(stat.isFile()&&!stat.isSymbolicLink()&&stat.size===candidateStat.size
-          &&((stat.dev===candidateStat.dev&&stat.ino===candidateStat.ino)||contentHash(candidate)===contentHash(existing))){
-          file=existing; break;
-        }
+      // The checkpoint names this basename. Do not redirect it to an
+      // alternate suffix or remove the staged name based on a filename scan.
+      const file=path.join(parent,path.basename(candidate));
+      const stagedBefore=fs.lstatSync(candidate,{bigint:true});
+      const sameInode=(a,b)=>a.dev===b.dev&&a.ino===b.ino;
+      try {fs.linkSync(candidate,file);}
+      catch(error) {
+        if(error.code!=='EEXIST')throw operatorError(`Publication of ${file} was not confirmed. The staged copy ${candidate} was kept unchanged; verify exact custody before retrying.`);
+        const existing=fs.lstatSync(file,{bigint:true});
+        if(!existing.isFile()||existing.isSymbolicLink()||existing.size!==stagedBefore.size||
+            !sameInode(existing,stagedBefore)&&contentHash(file)!==contentHash(candidate))
+          throw operatorError(`The staged copy ${candidate} was kept; its exact publication name is occupied by a different copy. New work stays on hold until an independently qualifying recovery point is available.`);
       }
-      for(let n=0;!file&&n<128;n++){
-        const name=`${base}${n?`-${n}`:''}.bak`;
-        const next=path.join(parent,name);
-        try { fs.linkSync(candidate,next); file=next; break; }
-        catch(error){
-          if(error.code!=='EEXIST') throw error;
-          const a=fs.lstatSync(candidate),b=fs.lstatSync(next);
-          // A previous run already published this exact inode and was killed before unlinking the private name.
-          if(a.dev===b.dev&&a.ino===b.ino){file=next;break;}
-          // Repeated races must not accumulate copies: identical bytes already
-          // published under this name are reused instead of adding a -n copy.
-          if(b.isFile()&&!b.isSymbolicLink()&&a.size===b.size&&contentHash(candidate)===contentHash(next)){file=next;break;}
-        }
-      }
-      if(!file)throw new Error(RECOVERY_POINT_REQUIRED);
       syncDirectory(parent);
-      fs.unlinkSync(candidate);
-      syncDirectory(staged);
-      // Linking/unlinking changes the inode metadata. Recheck the published path rather than returning a proof for scratch.
+      const linked=fs.lstatSync(file,{bigint:true});
+      // Recheck the published name, rather than reusing proof for staging.
       let finalProof=null,recheckError=null;
       try { finalProof=certify(file); } catch(error) { recheckError=error; }
       if(!finalProof||finalProof.version!==proof.version){
@@ -167,48 +150,59 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
         } catch { /* the note explains the hold; failing to write it must not delete the copy */ }
         throw operatorError(`The backup ${file} was published and kept, but its post-publish recheck did not verify, so new work stays on hold until the next recovery check re-verifies it. ${reason}.`);
       }
+      // Only remove a redundant staged name after exact readback of its
+      // already durable same-inode published name. Keep a distinct inode.
+      if(sameInode(linked,stagedBefore)&&sameInode(linked,fs.lstatSync(file,{bigint:true}))&&
+          sameInode(linked,fs.lstatSync(candidate,{bigint:true}))) {
+        fs.unlinkSync(candidate);syncDirectory(staged);
+        // Dropping the redundant link changes inode metadata; the prior
+        // certificate cannot be the proof returned to the service gate.
+        let settled;
+        try {settled=certify(file);} catch { /* keep the durable published name */ }
+        if(!settled||settled.version!==proof.version)
+          throw operatorError(`The exact published copy ${file} was kept. Its post-cleanup readback is unconfirmed; new work remains on hold.`);
+        return settled;
+      }
       return finalProof;
     };
     const checkCandidate=file=>{
       let proof;
-      try { proof=certify(file); }
+      try {proof=certify(file);}
       catch(error) {
-        if(!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new'].includes(error.code)) throw error;
+        if(!['restore_corrupt','restore_unreadable','restore_not_bridge','restore_too_new'].includes(error.code))throw error;
       }
-      if(proof)return publish(file,proof);
-      // Only a never-published, unqualified file in this check's private stage is removed.
-      fs.unlinkSync(file);
-      syncDirectory(staged);
-      return null;
+      return proof?publish(file,proof):null;
     };
     const names=fs.readdirSync(staged).sort();
-    // The managed writer stages at most one candidate, but a killed or raced
-    // check can leave more. Entries the service itself wrote are checked and
-    // cleared below; anything else is named, never deleted, so the operator
-    // can remove it instead of facing a generic hold forever.
     for(const name of names){
-      const file=path.join(staged,name), stat=fs.lstatSync(file);
+      const file=path.join(staged,name),stat=fs.lstatSync(file);
       if(!name.startsWith(`${path.basename(dbFile)}.backup-`)||!name.endsWith('.bak')||!stat.isFile()||stat.isSymbolicLink())
-        throw operatorError(`The private recovery staging folder holds an entry Dalan did not write: ${file}. Remove that entry, then let the recovery check run again.`);
+        throw operatorError(`The private recovery staging folder holds an unqualified entry: ${file}. It was kept unchanged. Verify custody before changing it.`);
     }
-    let stagedProof=null;
-    for(const name of names){
-      const file=path.join(staged,name);
-      if(stagedProof){
-        // A qualifying candidate already published; remaining staged copies
-        // the service wrote are stale duplicates of the private stage.
-        fs.unlinkSync(file); syncDirectory(staged); continue;
-      }
-      stagedProof=checkCandidate(file);
+    let stagedHold=null;
+    for(const name of names) {
+      try {
+        const proof=checkCandidate(path.join(staged,name));
+        if(proof)return proof; // A verified copy says nothing about any sibling.
+      } catch(error) {stagedHold??=error;}
     }
-    if(stagedProof)return stagedProof;
     for(const copy of listCopies(dbFile,supported)) {
       if(!copy.openable||!copy.encrypted)continue;
-      try { const proof=certify(copy.path); if(proof)return proof; } catch { /* leave all retained copies untouched */ }
+      try {const proof=certify(copy.path);if(proof)return proof;} catch { /* leave all retained copies untouched */ }
     }
+    if(stagedHold?.operatorDetail)throw stagedHold;
+    if(names.length)throw operatorError(`The staged copy ${path.join(staged,names[0])} was kept unchanged. Provide an independently qualifying retained recovery point or confirm exact custody before retrying. New work remains on hold.`);
+    // The backup can checkpoint the staged name before it is published beside
+    // the Store. Persist the whole staging namespace before allowing that.
+    syncDirectory(staged);syncDirectory(root);syncDirectory(parent);
     const name=`${path.basename(dbFile)}.backup-${stampOf(Date.now())}.bak`;
     const out=path.join(staged,name);
-    const copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch});
+    let copy;
+    try {copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch});}
+    catch(error) {
+      if(error.code==='backup_copy_reconciliation_required')throw operatorError(error.message);
+      throw error;
+    }
     if(copy.path!==out)throw new Error(RECOVERY_POINT_REQUIRED);
     const proof=checkCandidate(out);
     if(!proof)throw new Error(RECOVERY_POINT_REQUIRED);
