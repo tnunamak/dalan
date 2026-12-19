@@ -148,6 +148,24 @@ test('a named wake for newer work still tells the worker to claim oldest first',
   assert.match(event.data.title,/claim oldest first via list_pending/);
 });
 
+test('queue-head title counts the lane set aside for the named queue head',t=>{
+  const f=fixture(t), fresh='fixture_legacy_newer_job';
+  f.advance(1);
+  f.submit(fresh);
+  // A legacy ownerless newer job is not ordinary, so its wake names the queue head,
+  // whose set-aside lane counts as free in the wake's free_lanes and must count in its title too.
+  f.store.db.prepare('UPDATE assignments SET owner_hash=NULL WHERE request_id=?').run(fresh);
+  f.store.db.prepare('DELETE FROM notifications WHERE request_id=?').run(fresh);
+  f.store.admissionReservation=worker=>worker==='dot'?{request_id:request,subscription_id:sub}:null;
+  const subRow=f.store.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(sub);
+  f.store.submitWake(fresh,subRow);
+  const event=JSON.parse(f.list(fresh).at(-1).body);
+  assert.equal(event.data.request_id,request);
+  assert.equal(event.data.free_lanes,8);
+  assert.match(event.data.title,/\(8 free lanes\)/);
+  assert.match(event.data.title,/claim oldest first via list_pending/);
+});
+
 test('eight distinct callbacks fill eight lanes for a worker that claims one job per callback',t=>{
   const f=fixture(t), ids=[request];
   for(let i=1;i<10;i++){
