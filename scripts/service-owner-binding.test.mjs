@@ -19,6 +19,28 @@ function fixture(t) {
   };
   return {root,home};
 }
+test('a failed workspace-off restart is reconciled on the next same-intent retry',async t=>{
+  const {setWorkspace}=await import('../src/service-workspace.mjs');
+  const {home}=fixture(t),a=home('workspace-retry');
+  const unitDir=path.join(a.home,'units');fs.mkdirSync(unitDir);
+  const unit=path.join(unitDir,'fixture.service'),receipt=path.join(a.config,'service-install.json');
+  fs.writeFileSync(unit,'[Service]\nEnvironment=DALAN_ENABLE_WORKSPACE=1\n');
+  fs.writeFileSync(receipt,JSON.stringify({home:a.home,unit_dir:unitDir,unit:'fixture',
+    node:process.execPath,platform:'linux',enable_workspace:true}),{mode:0o600});
+  let failRestart=true;const effects=[];
+  const control=async(_receipt,step)=>{
+    effects.push(step);if(step==='restart'&&failRestart)throw Error('fixture restart failed');
+  };
+  const change=()=>setWorkspace({home:a.home,enabled:false},{platform:'linux',control});
+  await assert.rejects(change(),/fixture restart failed/);
+  assert.equal(JSON.parse(fs.readFileSync(receipt,'utf8')).enable_workspace,false);
+  assert.match(fs.readFileSync(unit,'utf8'),/DALAN_ENABLE_WORKSPACE=0/);
+  failRestart=false;
+  assert.equal((await change()).changed,true,'retry must complete activation, not merely read the saved files');
+  assert.deepEqual(effects,['daemon-reload','restart','daemon-reload','restart']);
+  assert.equal((await change()).changed,false,'successful activation clears the retained retry state');
+});
+
 test('managed home stays pinned to its original operator, not the operating system user',t=>{
   const {home}=fixture(t),a=home('a'),b=home('b');
   const receipt=pinned(a,keyA);

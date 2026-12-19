@@ -38,7 +38,23 @@ export async function setWorkspace({ home, enabled }, seams = {}) {
     if (!pattern.test(before)) fail(`${unitFile} has no workspace setting; reinstall the service with the current release`);
     const after = before.replace(pattern, `$1${flag}${mac ? '$2' : ''}`);
     const unitChanged = after !== before;
-    if (!unitChanged && receipt.enable_workspace === enabled) return { home, workspace: enabled, changed: false };
+    const pendingFile=path.join(config,'workspace-restart-pending.json');
+    let pending;
+    const marker=fs.lstatSync(pendingFile,{throwIfNoEntry:false});
+    if(marker) {
+      if(!marker.isFile()||marker.isSymbolicLink()||(marker.mode&0o777)!==0o600)
+        fail('workspace restart record is not a private regular file');
+      pending=JSON.parse(fs.readFileSync(pendingFile,'utf8'));
+      if(pending?.version!==1||pending.home_scope!==observed||pending.unit!==receipt.unit||
+        pending.platform!==platform||typeof pending.enabled!=='boolean')
+        fail('workspace restart record does not match this service home');
+    }
+    const reconcile=!unitChanged&&receipt.enable_workspace===enabled&&!!pending;
+    if (!unitChanged && receipt.enable_workspace === enabled && !pending) return { home, workspace: enabled, changed: false };
+    // Keep the exact runtime obligation separate from the install receipt. A
+    // successful file write is not proof the manager applied the new setting.
+    if(!pending||pending.enabled!==enabled)
+      writeAtomic(pendingFile,JSON.stringify({version:1,home_scope:observed,unit:receipt.unit,platform,enabled})+'\n');
     // Grant first, so a service that starts with the tools never has a worker that is refused for lack of a profile flag.
     const workers = enabled ? setWorkspaceAllowed(path.join(config, 'workers.json')) : { workers: [] };
     if (unitChanged) {
@@ -51,6 +67,7 @@ export async function setWorkspace({ home, enabled }, seams = {}) {
     writeAtomic(receiptFile, `${JSON.stringify(next, null, 2)}\n`);
     await (seams.control ?? controlService)(next, 'daemon-reload', seams.controlOptions);
     await (seams.control ?? controlService)(next, 'restart', seams.controlOptions);
-    return { home, workspace: enabled, changed: true, workers_granted: workers.workers };
+    fs.unlinkSync(pendingFile);
+    return { home, workspace: enabled, changed: true, ...(reconcile?{reconciled_restart:true}:{}), workers_granted: workers.workers };
   } finally { release(); }
 }
