@@ -261,6 +261,21 @@ test('fails closed: a marked tool whose kind was never recorded, or whose kind c
   assert.equal(swapped.hold().resolved_at, null);
 });
 
+test('an old mark with no recorded kind stays indeterminate: the current registry kind is not borrowed, and re-marking does not fill it', async t => {
+  const f = await fixture(t);
+  f.store.markWorkerExposure(worker, 'call_tool_write');
+  // An older mark names the tool but recorded no kind; the tool is still registered as a command now.
+  f.store.db.prepare('UPDATE claims SET effect_exposed_basis=? WHERE request_id=?').run(JSON.stringify({ edge: 'call_tool_write', tools: ['run_fixture'] }), requestId);
+  assert.equal(f.store.registeredToolKind('run_fixture'), 'command', 'the current classification is a command');
+  assert.equal(f.store.markWorkerExposure(worker, 'call_tool_write'), 1, 're-marking records the unknown explicitly');
+  const claimRow = f.store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
+  assert.deepEqual(f.store.exposureMark(claimRow).basis.kinds, { run_fixture: 'unknown' }, 'the later kind does not retroactively fill the prior unknown');
+  assert.equal(f.store.markWorkerExposure(worker, 'call_tool_write'), 0, 'the unknown is sticky, not filled on a later pass');
+  f.expire(); await f.endRun(); f.tick(1_000);
+  assert.deepEqual(await f.observer.sweep(), [], 'no original evidence it was a command: the hold stays');
+  assert.equal(f.hold().resolved_at, null);
+});
+
 // Review M-005 (v3 lines 69-70, 223; Amendment 12 item 3): host evidence covers only the host command runs. The observer refuses
 // the same epochs the fence refuses for a reason it cannot see past: a job given worker push guidance, and a worker that has not
 // declared unmediated_effects. A worker that declares true is proved with the fence's residual, as recordFencedRecovery records it.

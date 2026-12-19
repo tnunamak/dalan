@@ -4415,13 +4415,17 @@ export class Store {
     return typeof kind==='string'?kind:null;
   }
   claimToolExposureUpdate(claim, tools) {
-    const had=this.exposureMark(claim),kinds={...(had?.basis.kinds??{})};
+    const had=this.exposureMark(claim),kinds={...(had?.basis.kinds??{})},prior=new Set(had?.basis.tools??[]);
     const union=[...new Set([...(had?.basis.tools??[]),...tools])].sort();
     let changed=false;
     for(const name of tools) {
+      // A tool already in the mark with no recorded kind was exposed with its kind unknown: that stays
+      // indeterminate ('unknown', sticky). The kind it has now is not evidence of the kind it had then,
+      // so it is never borrowed to fill the gap; only a tool joining the mark now records its live kind.
+      if(kinds[name]===undefined&&prior.has(name)) { kinds[name]='unknown'; changed=true; continue; }
       const live=this.registeredToolKind(name); if(live===null) continue;
       if(kinds[name]===undefined) { kinds[name]=live; changed=true; }
-      else if(kinds[name]!==live&&kinds[name]!=='mixed') { kinds[name]='mixed'; changed=true; }
+      else if(kinds[name]!=='unknown'&&kinds[name]!==live&&kinds[name]!=='mixed') { kinds[name]='mixed'; changed=true; }
     }
     return !tools.length||had&&union.length===had.basis.tools.length&&!changed?null:{claim,had,union,kinds};
   }

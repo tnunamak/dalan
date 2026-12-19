@@ -40,13 +40,15 @@ export function createHostLentStopObserver({ store, systemd, log = () => {}, run
   // W1-22: the tools the epoch was exposed to are the live ones plus the ones the Store marked when it disclosed them (a grant
   // revoked or expired since is still an authority the epoch used). A tool counts as a host command only on evidence: the kind the
   // mark recorded when it marked the tool and the kind it has in the registry now must both be 'command' for every one that exists.
-  // A tool removed since the mark is judged by the recorded kind alone; one with no recorded kind and no registry entry (an older mark,
-  // or an unreadable handler) has no kind, and keeps the hold. A recorded 'mixed' is never a command.
+  // A tool removed since the mark is judged by the recorded kind alone. A marked tool with no recorded kind (an older mark, or an
+  // unreadable handler) is indeterminate: the kind it has now is not evidence of the kind it had when it was exposed, so the current
+  // classification is never borrowed for it and it keeps the hold. A recorded 'mixed' or 'unknown' is never a command.
   const onlyHostCommands = claim => {
     const mark = store.exposureMark(claim);
     const tools = [...new Set([...store.outsideEffectTools(claim), ...(mark?.basis.tools ?? [])])];
     if (!tools.length) return false;
     return tools.every(name => {
+      if (mark?.basis.tools.includes(name) && mark.basis.kinds[name] === undefined) return false;
       const known = [mark?.basis.kinds[name], store.registeredToolKind(name)].filter(kind => kind !== undefined && kind !== null);
       return known.length > 0 && known.every(kind => kind === HOST_STOP_TOOL_KIND);
     });
