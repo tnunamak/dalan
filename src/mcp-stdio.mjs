@@ -1,3 +1,4 @@
+import {INVALID_SUBMIT_CONTROLS,SUBMIT_SCOPES,SUBMIT_EXECUTIONS,SUBMIT_PRIORITIES,SUBMIT_PUBLICATIONS,validateMcpSubmitControls} from './submit-controls.mjs';
 import {artifactProjectionRefusal,matchesArtifactProjection,requestsOnwardProjection,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
 import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitMaxFor,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
 import {PassThrough, Writable} from 'node:stream';
@@ -62,7 +63,7 @@ const inboxWorker = { type: 'string', minLength: 1, description: 'Optional worke
 const inboxText = { type: 'string', minLength: 1, description: 'Message text. The CLI does not accept a leading dash.' };
 const messageId = { ...requestId, description: 'The message_id returned by dalan_tell.' };
 
-const workExecutionScopes = ['read-only','implementation'];
+const workExecutionScopes = SUBMIT_SCOPES;
 // What a job left out gets, the same as `dalan submit --brief TEXT`. Every default is listed back in the reply's filled_in.
 const ASSIGNMENT_DEFAULTS = { schema_version: 1, inputs: [], expected_output: 'A plain-text answer.', execution_scope: 'read-only' };
 const submitProperties = {
@@ -73,9 +74,9 @@ const submitProperties = {
       required_acceptance_checks: { type: 'array', items: { type: 'string', maxLength: 128,
           pattern: '^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_./-]{1,128}$' }, examples: [['unit']],
         description: 'Optional JSON array of exact owner check IDs (1–128 ASCII letters, digits, underscore, dot, slash or hyphen; not reserved object-property names), never free text or commands. Ask the repository owner for verification_plan.acceptance_checks. Example ["unit"] only if that plan authorizes unit. Omit if you have no authorized IDs. Put free-text acceptance wishes in assignment.brief.' },
-      publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published. branch and draft need the repository owner check plan.' } } },
+      publication: { type: 'string', enum: SUBMIT_PUBLICATIONS, description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published. branch and draft need the repository owner check plan.' } } },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
-  priority_class: { type: 'string', enum: ['normal', 'background'], description: 'Queue priority (default normal).' },
+  priority_class: { type: 'string', enum: SUBMIT_PRIORITIES, description: 'Queue priority (default normal).' },
   consumer: { type: 'string', maxLength: 300, description: 'Who takes the result in. Leave it out to use the current agent session; pass it only for a real name (a t3 thread, steward, owner-digest or an existing session id), never a placeholder. Left out, it is the agent session from CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID, or for continuing work the subagent handle. A job with no consumer is refused.' },
   action: { type: 'string', minLength: 1, maxLength: 280, description: 'What the consumer will do with the result, one line (for example: merge into v3-all if tests pass, or read and answer the owner\'s question). Required on job format version 2; a job that says nothing about it is refused.' },
   requirements: { type: 'array', items: { type: 'string' }, description: 'Required supported backend or adapter capability names.' },
@@ -84,7 +85,7 @@ const submitProperties = {
   base_ref: { type: 'string', maxLength: 200, description: 'The target branch a published patch goes to, such as main, recorded with the job at submit (with repo and base). A job with publication branch or draft and no target branch is refused at submit, unless the owner set pr_base for the repository; the default branch is never used as a target.' },
   worker: { type: 'string', description: 'Name of the worker to queue for. Optional with a one-worker profile.' },
   return_to: { type: 'string', pattern: '^(none|resume:[a-z][a-z0-9-]{0,31}:(?!-)[A-Za-z0-9._:%-]{8,128})$', description: 'Where a finished result wakes a session, when the owner turned wake on (dalan wake on): none, or resume:claude:SESSION_ID. Leave out to use this Claude Code session.' },
-  execution: { type: 'string', enum: ['none', 'worker', 'host'], description: 'Omit to use the bridge policy. Only host requests owner-host checks, subject to authorization. Worker checks are worker-attested; none requests no execution.' }
+  execution: { type: 'string', enum: SUBMIT_EXECUTIONS, description: 'Omit to use the bridge policy. Only host requests owner-host checks, subject to authorization. Worker checks are worker-attested; none requests no execution.' }
 };
 
 // The three tools that queue a job also take the CLI's --brief shorthand: no assignment object is needed.
@@ -295,6 +296,7 @@ function validate(tool, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw fail('arguments must be an object');
   const { properties = {}, required = [] } = tool.inputSchema;
   for (const key of Object.keys(args)) if (!(key in properties)) throw fail(`unknown argument ${shown(key)} for ${tool.name}`);
+  if (properties.assignment&&properties.priority_class) validateMcpSubmitControls(args);
   for (const key of required) if (args[key] === undefined) throw fail(`missing required argument "${key}"`);
   for (const [key, value] of Object.entries(args)) {
     if(tool.name==='dalan_cancel'&&key==='reason') { validateRequesterCancelReason(value); continue; }
@@ -514,6 +516,7 @@ function withResolvedConsumer(args, options) {
 const noBindingReason = returnTo => returnTo === 'none' ? RETURN_BINDING_OPTED_OUT : RETURN_BINDING_NO_SESSION;
 
 async function submit(rawArgs, extraFlags = [], {forecast = false} = {}) {
+  if(forecast)validateMcpSubmitControls({...rawArgs,dry_run:true});
   try { rawArgs = withResolvedConsumer(rawArgs); }
   catch (e) { return { isError: true, value: { error: e.message, code: e.code, fix: e.fix, request_certainty: 'not_sent' } }; }
   let args = rawArgs, filled = [];
@@ -1232,6 +1235,8 @@ async function invokeTool(tool, rawArgs, call) {
   }
   catch (error) {
     if (error instanceof TaskError) throw error;
+    if (error?.code===INVALID_SUBMIT_CONTROLS) return asResult({isError:true,value:{code:error.code,error:error.message,
+      verdict:error.verdict,reasons:error.reasons,request_certainty:'not_sent'}});
     if (error?.code==='invalid_cancel_reason') return asResult({isError:true,value:{code:error.code,error:error.message,request_certainty:'not_sent'}});
     if (error instanceof SafeError) return asResult({ message: error.message });
     // Python MCP SDK pattern: the client gets the tool name and an error id; the redacted detail goes to the local log.

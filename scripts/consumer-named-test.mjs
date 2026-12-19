@@ -742,3 +742,111 @@ test('owner cancel surfaces use the same reason validator without reclassifying 
   assert.throws(()=>localCancelArguments(['fixture_job_1','--reason','one','--reason','two']),{code:'invalid_cancel_reason'});
   assert.equal(validateRequesterCancelReason(' - ordinary note'),' - ordinary note');
 });
+
+test('submit admission control validation is closed and does not guess at route intent', async()=>{
+  const {validateSubmitControls,validateMcpSubmitControls}=await import('../src/submit-controls.mjs');
+  for(const submit of [{review:'false'},{background:false},{allow_main:null},{defer_queued:0},{execution:'remote'},
+    {assignment:{execution_scope:'unknown'}},{assignment:{publication:false}},{consumer:123}]) {
+    assert.throws(()=>validateSubmitControls(submit),{code:'invalid_submit_controls'});
+  }
+  assert.throws(()=>validateSubmitControls({queue_anyway:true},{preview:true}),{code:'invalid_submit_controls'});
+  assert.throws(()=>validateSubmitControls({queue_anyway:true},{route:'policy'}),{code:'invalid_submit_controls'});
+  assert.throws(()=>validateMcpSubmitControls({priority_class:'bursty'}),{code:'invalid_submit_controls'});
+  assert.throws(()=>validateMcpSubmitControls({dry_run:true,queue_anyway:true}),{code:'invalid_submit_controls'});
+  assert.doesNotThrow(()=>validateSubmitControls({review:false,queue_anyway:false,execution:'none'}));
+  assert.doesNotThrow(()=>validateSubmitControls({}, {preview:true}));
+});
+
+test('submit CLI option-shaped data does not act as an admission flag',async()=>{
+  const {submitCliOptions}=await import('../src/submit-controls.mjs');
+  const p=submitCliOptions(['--objective-key','--background','--brief','fixture','--wait']);
+  assert.equal(p.value('--objective-key'),'--background');
+  assert.equal(p.has('--background'),false);
+  assert.equal(p.has('--wait'),true);
+  assert.deepEqual(p.values('--tool'),[]);
+});
+
+test('submit admission CLI and MCP entry validators use the same owned control refusal',async()=>{
+  const controls=await import('../src/submit-controls.mjs');
+  const source=file=>fs.readFileSync(path.join(repo,file),'utf8');
+  const between=(code,first,last)=>code.slice(code.indexOf(first),code.indexOf(last,code.indexOf(first)+first.length));
+  const cli=between(source('bin/dot-worker.mjs'),"      const preview=submitOptions.has('--dry-run');",'      // A dry run leaves this');
+  const checkCli=new Function('submitOptions','option','body','callerWaiting','validateSubmitControls',cli);
+  const runCli=(argv,body=job())=>{
+    const options=controls.submitCliOptions(argv);
+    return checkCli(options,options.value,body,options.has('--caller-waiting'),controls.validateSubmitControls);
+  };
+  assert.throws(()=>runCli(['--dry-run','--queue-anyway']),{code:controls.INVALID_SUBMIT_CONTROLS});
+  assert.throws(()=>runCli(['--publication','unavailable']),{code:controls.INVALID_SUBMIT_CONTROLS});
+  assert.doesNotThrow(()=>runCli(['--objective-key','--background','--caller-waiting']));
+  const mcp=between(source('src/mcp-stdio.mjs'),'function validate(tool, args)','// Run `dalan <args>');
+  const checkMcp=new Function('fail','validateMcpSubmitControls',mcp+'return validate;')(message=>new Error(message),controls.validateMcpSubmitControls);
+  const tool={name:'dalan_submit',inputSchema:{properties:{assignment:{type:'object'},priority_class:{type:'string'},
+    dry_run:{type:'boolean'},queue_anyway:{type:'boolean'},execution:{type:'string'}}}};
+  assert.throws(()=>checkMcp(tool,{assignment:{publication:'unavailable'}}),{code:controls.INVALID_SUBMIT_CONTROLS});
+  assert.throws(()=>checkMcp(tool,{assignment:{},dry_run:true,queue_anyway:true}),{code:controls.INVALID_SUBMIT_CONTROLS});
+  const valid={assignment:{},dry_run:false,queue_anyway:true,execution:'none'};
+  assert.deepEqual(checkMcp(tool,valid),valid);
+});
+
+test('submit admission HTTP ordinary, policy and preview branches enforce the shared controls',async()=>{
+  const controls=await import('../src/submit-controls.mjs');
+  const http=fs.readFileSync(path.join(repo,'src/server.mjs'),'utf8');
+  const policy=/^  validateSubmitControls\(body,\{preview:dryRun,route:'policy',legacyPolicyReplay:!!old\}\);/m.exec(http)?.[0];
+  const ordinary=/^      validateSubmitControls\(body,\{preview:dryRequested,checkWaiting:!retry\}\);/m.exec(http)?.[0];
+  assert.ok(policy&&ordinary);
+  const checkPolicy=new Function('body','dryRun','old','validateSubmitControls',policy);
+  const checkOrdinary=new Function('body','dryRequested','retry','validateSubmitControls',ordinary);
+  assert.throws(()=>checkPolicy({review:'true'},false,null,controls.validateSubmitControls),{code:controls.INVALID_SUBMIT_CONTROLS});
+  assert.throws(()=>checkOrdinary({review:'true'},false,false,controls.validateSubmitControls),{code:controls.INVALID_SUBMIT_CONTROLS});
+  assert.throws(()=>checkOrdinary({dry_run:true,queue_anyway:true},true,false,controls.validateSubmitControls),{code:controls.INVALID_SUBMIT_CONTROLS});
+  assert.doesNotThrow(()=>checkPolicy({background:false},false,{status:'queued'},controls.validateSubmitControls));
+  assert.match(http,/if\(old\)return policyReceipt\(store.pullQueue.submit/);
+  assert.match(http,/validateSubmitWaiting\(body,\{exactReplay:commandKey!==null&&exactRetry\?\.duplicate===true\}\)/);
+  const start=http.indexOf('    if(e.code===INVALID_SUBMIT_CONTROLS)');
+  const end=http.indexOf("    if(e.code==='unknown_request')",start);
+  const reply=new Function('e','INVALID_SUBMIT_CONTROLS','dryRequested','controlRequestId','json','res',http.slice(start,end));
+  let error;
+  try { controls.validateSubmitControls({background:'false'}); } catch(e) {error=e;}
+  assert.deepEqual(reply(error,controls.INVALID_SUBMIT_CONTROLS,true,'fixture_job_1',(_,status,value)=>({status,value}),null),
+    {status:200,value:{dry_run:true,stored:false,request_id:'fixture_job_1',code:error.code,verdict:'reject',reasons:error.reasons,warnings:[]}});
+});
+
+test('submit admission held routes reject fresh bad controls and only replay the exact retained legacy envelope',async t=>{
+  const {submitAfter}=await import('../src/held-followups.mjs');
+  const store=new Store(':memory:');t.after(()=>store.db.close());
+  const prior=job('fixture_prior_admission');
+  store.submit(prior,{mode:'none'},null,'owner');
+  const body={assignment:job('fixture_held_admission'),owner_token:'owner',after:{prior_id:prior.request_id,prior_token:'owner'}};
+  assert.throws(()=>submitAfter(store,{...body,review:'false'}),{code:'invalid_submit_controls'});
+  assert.equal(store.db.prepare('SELECT count(*) n FROM held_followups').get().n,0);
+  assert.equal(submitAfter(store,body).status,'held');
+  const stored={...body,follows:{prior_id:prior.request_id,prior_token:'owner'},review:'false'};
+  delete stored.after;
+  store.db.prepare('UPDATE held_followups SET submit_body=? WHERE request_id=?')
+    .run(store.subscriptionCodec.seal(JSON.stringify(stored),`held_followups:${body.assignment.request_id}:submit_body`),body.assignment.request_id);
+  assert.equal(submitAfter(store,{...body,review:'false'}).duplicate,true);
+  assert.throws(()=>submitAfter(store,{...body,review:'true'}),{code:'invalid_submit_controls'});
+  assert.throws(()=>submitAfter(store,{...body,review:'false',owner_token:'other'}),/another owner/);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM held_followups').get().n,1);
+});
+
+test('submit admission keyed waiting compatibility requires an exact authorized Store replay', async t=>{
+  const {validateSubmitWaiting}=await import('../src/submit-controls.mjs');
+  const store=new Store(':memory:'); t.after(()=>store.db.close());
+  const payload=job('fixture_keyed_admission'),delivery={mode:'none'}, key='fixture-command';
+  const wire=(owner='owner',command=key,assignment=payload)=>[
+    assignment,delivery,null,owner,false,'background',null,assignment,undefined,null,null,command,
+    null,null,null,null,true,
+  ];
+  store.submit(payload,delivery,null,'owner',false,null,'background',null,payload,null,undefined,null,'host',null,null,key,
+    null,null,null,null,null,null,null,true);
+  const exact=store.checkRetry(...wire());
+  assert.equal(exact.duplicate,true);
+  const legacy={background:true,caller_waiting:true};
+  assert.doesNotThrow(()=>validateSubmitWaiting(legacy,{exactReplay:exact.duplicate===true}));
+  assert.throws(()=>validateSubmitWaiting(legacy),{code:'invalid_submit_controls'});
+  assert.throws(()=>store.checkRetry(...wire('owner','other-key')),/another command/);
+  assert.throws(()=>store.checkRetry(...wire('owner',key,{...payload,brief:'Different retained job.'})),/KEY_CONFLICT/);
+  assert.throws(()=>store.checkRetry(...wire('other')),/owner/);
+});

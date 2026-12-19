@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {submitCliOptions,SUBMIT_OPTIONS,validateSubmitControls} from '../src/submit-controls.mjs';
 import {cancelJsonRequested,localCancelArguments} from '../src/protocol-owner-mutations.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
@@ -82,7 +83,9 @@ const jsonLine=text=>{ if(!text.startsWith('{')) return false; try { JSON.parse(
 console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?(jsonLine(part)?jsonTerminalSafe(part):terminalSafe(part)):part));
 
 let endNote=null;
-const args = process.argv.slice(2), command = args.shift(), json = command==='cancel'?cancelJsonRequested(args):args.includes('--json');
+const args = process.argv.slice(2), command = args.shift();
+const submitOptions=command==='submit'?submitCliOptions(args):null;
+const json=command==='cancel'?cancelJsonRequested(args):submitOptions?submitOptions.has('--json'):args.includes('--json');
 const supportMode=command==='status'&&args.includes('--support');
 const home=os.homedir(), root=defaultPath(home,'.local/share/dot-bridge'), socket=adminSocketPath(root), receipts=path.join(root,'receipts');
 const noticeDir=path.join(root,'inbox-noticed');
@@ -209,7 +212,7 @@ function missingProfileWarning(worker,policy) {
 function bridgeOrigin() {
   try { return new URL(JSON.parse(fs.readFileSync(defaultPath(home,'.config/dot-bridge/as.json'),'utf8')).public_url).origin; } catch { return null; }
 }
-function option(name) { const i = args.indexOf(name); return i < 0 ? null : args[i + 1]; }
+function option(name) { if(submitOptions)return submitOptions.value(name); const i = args.indexOf(name); return i < 0 ? null : args[i + 1]; }
 const shellQuote=value=>`'${String(value).replaceAll("'","'\\''")}'`;
 // first-job.json, a complete valid job, and the full submit walk-through live in the manual setup.
 const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-result'), JOB_EXAMPLE_URL=FIRST_JOB_URL;
@@ -217,9 +220,6 @@ const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-r
 // --json output keeps `dalan`, so scripts see the same text as before.
 const cli=json?'dalan':cliCommand(process.argv[1]);
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
-const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--consumer-waits','--native-tasks','--allow-main','--exclude-sensitive','--pass-result','--worker-push'];
-const SUBMIT_VALUES=['--publication','--base','--consumer','--action','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
-const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 // One line naming where a job's patch would be published (M-509): the branch selected at submit, or none. A branch or draft job with
 // none was admitted on the owner's enrolled pr_base for the repository, which publication reads itself.
 const targetBranchLine=(target,publication)=>typeof target==='string'?`Target branch: ${target}`:
@@ -937,7 +937,7 @@ async function main() {
       break;
     }
     case 'submit': {
-      refuseUnknownOptions('submit',{flags:SUBMIT_FLAGS,values:SUBMIT_VALUES});
+      if(submitOptions.unknown.length) throw new Error(`submit: unknown option ${JSON.stringify(submitOptions.unknown[0])}. See the options with: dalan submit --help`);
       let activeW2=null;
       const request=async(path,method,payload,headers,...rest)=>{
         const envelope=w2SubmitEnvelope(path,payload,activeW2);
@@ -945,14 +945,13 @@ async function main() {
         if(activeW2&&path==='/submit')assertW2SubmitReceipt(activeW2,reply);
         return reply;
       };
-      let callerWaiting = args.includes('--caller-waiting');
-      if (callerWaiting && args.includes('--background')) throw new Error('--caller-waiting cannot be combined with --background');
+      let callerWaiting = submitOptions.has('--caller-waiting');
       const thread = option('--thread'), requestedDelivery = option('--deliver'), file = option('--file');
       if (thread && requestedDelivery) throw new Error('submit accepts either --thread or --deliver, not both');
       let delivery = requestedDelivery ?? (thread ? `t3:${thread}` : null);
       if (delivery !== null && delivery !== 'none' && !/^t3:[A-Za-z0-9._:%-]{8,1024}$/.test(delivery) && !(delivery.startsWith('resume:')&&parseResumeAddress(delivery.slice(7)))) throw new Error('invalid delivery; expected none, t3:<thread-id> or resume:<harness>:<session-id>');
       const jobFix=(message,...fix)=>Object.assign(new Error(message),{fix});
-      const stdin=args.includes('--stdin'), briefGiven=args.includes('--brief'), briefText=option('--brief');
+      const stdin=submitOptions.has('--stdin'), briefGiven=submitOptions.has('--brief'), briefText=option('--brief');
       if (!file && !stdin && !briefGiven) throw jobFix('submit needs a job: pass --file PATH, --stdin or --brief TEXT', `for the first job: ${cli} submit --worker local --execution none --consumer owner-digest --file first-job.json`, `first-job.json is in ${FIRST_JOB_URL}`, `or for a text-only question: ${cli} submit --worker local --consumer owner-digest --brief "your question"`);
       if ([file,stdin,briefGiven].filter(Boolean).length>1) throw jobFix('submit reads one job: pass exactly one of --file PATH, --stdin and --brief TEXT, not several', 'run the same command again with only one of them');
       if (briefGiven&&(briefText===undefined||briefText===null||SUBMIT_OPTIONS.includes(briefText)||!briefText.trim())) throw jobFix('--brief needs the text of the job, and it is empty or missing', `pass the text after --brief, in quotes: ${cli} submit --brief "your question"`);
@@ -973,20 +972,28 @@ async function main() {
       catch(e) { throw jobFix(`${source} is not valid JSON: ${e.message}`, 'correct the JSON, then run the same dalan submit command again', `a valid example: ${JOB_EXAMPLE_URL}`); }
       if(!body||typeof body!=='object'||Array.isArray(body)) throw jobFix(`${source} is not a job: it must be a JSON object`, `a valid example: ${JOB_EXAMPLE_URL}`);
       if(typeof body.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.request_id)) throw jobFix('the job has no valid request_id: request_id is required and must be 8-128 letters, digits, _ or -', 'add "request_id": "req_" followed by a new UUID; make one with: node -e "console.log(require(\'node:crypto\').randomUUID())"');
+      const preview=submitOptions.has('--dry-run');
+      validateSubmitControls({assignment:submitOptions.has('--publication')?{...body,publication:option('--publication')??null}:body,caller_waiting:callerWaiting,
+        ...(submitOptions.has('--background')?{background:true}:{}),
+        ...(submitOptions.has('--execution')?{execution:option('--execution')??null}:{}),
+        ...(submitOptions.has('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}),
+        queue_anyway:submitOptions.has('--queue-anyway'),refuse_defer:submitOptions.has('--refuse-defer'),
+        consumer_waits:submitOptions.has('--wait')||submitOptions.has('--consumer-waits')},
+        {preview,route:submitOptions.has('--eligible')||submitOptions.has('--policy')?'policy':submitOptions.has('--after')?'held':'ordinary'});
       // A dry run leaves this to the bridge, which answers it with a typed verdict.
-      if(!Array.isArray(body.inputs)&&!args.includes('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
+      if(!Array.isArray(body.inputs)&&!submitOptions.has('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
       // --base BRANCH: the branch a published patch targets, sent as the repository input's base_ref so the bridge freezes it with the
       // job at admission (M-509, v3:577). It is the requester's explicit selection; nothing here reads the repository's default branch.
-      if(args.includes('--base')) {
+      if(submitOptions.has('--base')) {
         const target=option('--base');
         // A second --base would silently lose to the first, so a corrected value must not be appended (R-220).
-        if(args.filter(a=>a==='--base').length>1) throw jobFix('--base was given more than once, and a job has one target branch', `keep a single --base BRANCH, then run the same command again`);
+        if(submitOptions.values('--base').length>1) throw jobFix('--base was given more than once, and a job has one target branch', `keep a single --base BRANCH, then run the same command again`);
         if(!target||target.startsWith('--')||!plainBranchName(target)) throw jobFix('--base needs one branch name, such as main (a plain name: not HEAD, a refs/ path, or a name with an empty part or a part starting with a period)', `${cli} submit --file job.json --base main`);
         // The older {kind:'repo',repo,ref} entry is a repository input too: turn it into the pin it becomes, so --base can name its branch (R-218).
         if(Array.isArray(body.inputs)) body.inputs=body.inputs.map(input=>{ const alias=repositoryAlias(input); return alias?{github_repo:alias.github_repo,...(alias.ref!==undefined?{base_sha:alias.ref}:{})}:input; });
         const pinned=Array.isArray(body.inputs)?body.inputs.filter(input=>input?.github_repo!==undefined):[];
         // A dry run leaves the job's shape to the bridge, which answers with a typed verdict (R-222).
-        if(pinned.length!==1&&!args.includes('--dry-run')) throw jobFix('--base names the target branch of the job\'s repository, and this job has '+(pinned.length?'several':'no')+' repository input', briefGiven?'a --brief job has no repository input: use --file or --stdin with a job that has exactly one inputs entry with github_repo, or drop --base':'give the job exactly one inputs entry with github_repo, then run the same command again');
+        if(pinned.length!==1&&!submitOptions.has('--dry-run')) throw jobFix('--base names the target branch of the job\'s repository, and this job has '+(pinned.length?'several':'no')+' repository input', briefGiven?'a --brief job has no repository input: use --file or --stdin with a job that has exactly one inputs entry with github_repo, or drop --base':'give the job exactly one inputs entry with github_repo, then run the same command again');
         if(pinned.length===1) {
           if(pinned[0].base_ref!==undefined&&pinned[0].base_ref!==target) throw jobFix(`--base ${target} differs from the job's base_ref ${JSON.stringify(pinned[0].base_ref)}`, 'keep one of them, then run the same command again');
           pinned[0].base_ref=target;
@@ -1002,15 +1009,15 @@ async function main() {
         body.inputs=pinned.inputs;
         for(const line of pinned.filled) process.stderr.write(`dalan: pinned ${line}\n`);
       }
-      const id=body.request_id, review=args.includes('--review'), background=args.includes('--background'), worker=option('--worker');
-      if(args.includes('--worker')&&(!worker||worker.startsWith('--'))) throw new Error('--worker requires a name');
-      if(args.includes('--eligible')&&args.includes('--policy'))throw new Error('use either --eligible or --policy');
+      const id=body.request_id, review=submitOptions.has('--review'), background=submitOptions.has('--background'), worker=option('--worker');
+      if(submitOptions.has('--worker')&&(!worker||worker.startsWith('--'))) throw new Error('--worker requires a name');
+      if(submitOptions.has('--eligible')&&submitOptions.has('--policy'))throw new Error('use either --eligible or --policy');
       let routing=null,destinationRevisions={};
-      if(args.includes('--eligible')) {
+      if(submitOptions.has('--eligible')) {
         const list=option('--eligible');if(!list||list.startsWith('--'))throw new Error('--eligible requires a comma-separated worker list');
         routing={version:1,allowed_workers:list.split(','),fan_out:1,...(body.valid_until?{deadline_at:body.valid_until}:{})};
       }
-      if(args.includes('--policy')) {
+      if(submitOptions.has('--policy')) {
         const file=option('--policy');if(!file||file.startsWith('--'))throw new Error('--policy requires a JSON file');
         const value=JSON.parse(fs.readFileSync(file,'utf8'));
         if(value?.routing&&Object.keys(value).some(key=>!['routing','destination_revisions'].includes(key)))throw new Error('unsupported policy file field');
@@ -1019,35 +1026,35 @@ async function main() {
       if(routing&&worker)throw new Error('--worker cannot be combined with --eligible or --policy');
       // Execution capability (none|worker|host) and required backend capabilities travel beside the assignment, like --worker.
       const execution=option('--execution'), requireCaps=option('--require-capability');
-      if(args.includes('--execution')) parseExecution(execution);
-      if(args.includes('--require-capability')&&(!requireCaps||requireCaps.startsWith('--'))) throw new Error('--require-capability requires a comma-separated list');
+      if(submitOptions.has('--execution')) parseExecution(execution);
+      if(submitOptions.has('--require-capability')&&(!requireCaps||requireCaps.startsWith('--'))) throw new Error('--require-capability requires a comma-separated list');
       const requiredCapabilities=requireCaps?parseRequiredCapabilities(requireCaps.split(',')):null;
       if(review&&body.execution_scope===undefined) body.execution_scope='implementation';
       // What Dalan may do with the checked patch; the bridge freezes it with the owner check plan (v3:551).
-      if(args.includes('--publication')) {
+      if(submitOptions.has('--publication')) {
         if(Object.hasOwn(body,'publication')) throw new Error('--publication cannot be combined with an assignment that sets publication');
         if(!['patch_only','branch','draft'].includes(option('--publication'))) throw new Error('--publication must be patch_only, branch or draft');
         body.publication=option('--publication');
       }
-      for(const flag of ['--objective-key','--revision','--task-kind','--source']) if(args.includes(flag)&&(!option(flag)||option(flag).startsWith('--'))) throw new Error(`${flag} requires a value`);
+      for(const flag of ['--objective-key','--revision','--task-kind','--source']) if(submitOptions.has(flag)&&(!option(flag)||option(flag).startsWith('--'))) throw new Error(`${flag} requires a value`);
       // Objective identity travels beside the assignment, never inside it; a plain dalan submit is an agent's.
       const given=normalizeMeta({objective_key:option('--objective-key'),revision:option('--revision'),task_kind:option('--task-kind'),source:option('--source')});
       // --revises PRIOR_ID: this job corrects a job this home submitted. It cancels nothing; the prior job's result can no longer be accepted.
-      if(args.includes('--revises')&&(!option('--revises')||option('--revises').startsWith('--'))) throw new Error('--revises requires the request ID of the job this one corrects');
+      if(submitOptions.has('--revises')&&(!option('--revises')||option('--revises').startsWith('--'))) throw new Error('--revises requires the request ID of the job this one corrects');
       const revisesGiven=option('--revises')??null;
       if(revisesGiven&&routing) throw new Error('--revises needs one worker: it cannot be combined with --eligible or --policy');
       const followsGiven=option('--follows')??null;
-      if(args.includes('--follows')&&(!followsGiven||followsGiven.startsWith('--'))) throw new Error('--follows requires a finished predecessor request ID');
+      if(submitOptions.has('--follows')&&(!followsGiven||followsGiven.startsWith('--'))) throw new Error('--follows requires a finished predecessor request ID');
       if(followsGiven&&(routing||revisesGiven)) throw new Error('--follows cannot be combined with routing or --revises');
       // --after PRIOR_ID: hold this job until a job from this home ends, then submit it (--pass-result adds that job's result to the brief).
       const afterGiven=option('--after')??null;
-      if(args.includes('--after')&&(!afterGiven||afterGiven.startsWith('--'))) throw new Error('--after requires the request ID of the job to wait for');
-      if(!afterGiven&&(args.includes('--pass-result')||args.includes('--on-failure'))) throw new Error('--pass-result and --on-failure need --after PRIOR_ID');
-      if(args.includes('--on-failure')&&!['run','cancel'].includes(option('--on-failure'))) throw new Error('--on-failure must be run or cancel');
-      if(afterGiven&&(routing||revisesGiven||followsGiven||['--tool','--allow-main','--dry-run','--eligible','--policy'].some(flag=>args.includes(flag)))) throw new Error('--after cannot be combined with --follows, --revises, routing, --tool, --allow-main or --dry-run');
-      const dryRun=args.includes('--dry-run'), queueAnyway=args.includes('--queue-anyway'), refuseDefer=args.includes('--refuse-defer');
+      if(submitOptions.has('--after')&&(!afterGiven||afterGiven.startsWith('--'))) throw new Error('--after requires the request ID of the job to wait for');
+      if(!afterGiven&&(submitOptions.has('--pass-result')||submitOptions.has('--on-failure'))) throw new Error('--pass-result and --on-failure need --after PRIOR_ID');
+      if(submitOptions.has('--on-failure')&&!['run','cancel'].includes(option('--on-failure'))) throw new Error('--on-failure must be run or cancel');
+      if(afterGiven&&(routing||revisesGiven||followsGiven||['--tool','--allow-main','--dry-run','--eligible','--policy'].some(flag=>submitOptions.has(flag)))) throw new Error('--after cannot be combined with --follows, --revises, routing, --tool, --allow-main or --dry-run');
+      const dryRun=submitOptions.has('--dry-run'), queueAnyway=submitOptions.has('--queue-anyway'), refuseDefer=submitOptions.has('--refuse-defer');
       if(dryRun&&queueAnyway) throw new Error('--dry-run stores nothing; it cannot be combined with --queue-anyway');
-      if(dryRun&&args.includes('--wait')) throw new Error('--dry-run stores nothing; it cannot be combined with --wait');
+      if(dryRun&&submitOptions.has('--wait')) throw new Error('--dry-run stores nothing; it cannot be combined with --wait');
       // The consumer is named before anything is sent or saved. A dry run only previews, so it needs none.
       readerThread=thread??(delivery?.startsWith('t3:')?delivery.slice(3):null);
       const consumer=consumerNames()[0]??null;
@@ -1056,8 +1063,8 @@ async function main() {
       let bindingReason=null, keptReceipt=null, wakeIntent=null;
       try { keptReceipt=receipt(id); } catch {} // W2cont-R15: a dry-run retry previews the sealed disposition it would keep; reading writes nothing
       if(delivery===null) {
-        const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||keptReceipt?.caller_waiting===true||args.includes('--wait'),
-          w2Return:args.includes('--w2-retain-seconds')||args.includes('--w2-accept-shorter-seconds')});
+        const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||keptReceipt?.caller_waiting===true||submitOptions.has('--wait'),
+          w2Return:submitOptions.has('--w2-retain-seconds')||submitOptions.has('--w2-accept-shorter-seconds')});
         delivery=keptReceipt?.delivery??bound.route??'none';
         bindingReason=delivery==='none'?bound.reason??RETURN_BINDING_OPTED_OUT:null;
       } else if(delivery==='none') bindingReason=(callerWaiting||keptReceipt?.caller_waiting===true)?RETURN_BINDING_WAITING:RETURN_BINDING_OPTED_OUT; // M-257: a waiting caller (e.g. native Tasks) did not opt out
@@ -1076,7 +1083,7 @@ async function main() {
         wakeIntent=keptWake??null; delivery=keptReceipt.delivery; bindingReason=keptWake?.reason??(delivery==='none'?bindingReason:null);
       } else if((!keptReceipt||knownAdmitted===false||delivery!==keptReceipt.delivery)&&delivery.startsWith('resume:')) {
         if(!dryRun&&delivery.startsWith('resume:claude:')) try { currentSession({dataDir:root}); } catch {}
-        const decision=args.includes('--native-tasks')
+        const decision=submitOptions.has('--native-tasks')
           ?{route:'none',mode:'native_followed',reason:'native_follower_exclusive'}
           :wakeRouteDecision(delivery,{dataDir:root});
         if(decision.route==='none') {
@@ -1093,17 +1100,17 @@ async function main() {
         process.stderr.write(`warning: this job names no consumer, so nobody is expected to take its result; from Dalan ${W1_LEGACY_ADMISSION_CUTOVER_RELEASE} this submit will be refused. To fix it, ${CONSUMER_FIX}\n`);
       // What will be done with the result. Contract version 2 refuses a job that says nothing; the bridge checks it again.
       const action=admissionAction(option('--action'),[1,2].includes(body.schema_version)?body.schema_version:1);
-      if(args.includes('--defer-if-queued')&&!(Number.isSafeInteger(Number(option('--defer-if-queued')))&&Number(option('--defer-if-queued'))>=1)) throw new Error('--defer-if-queued requires a positive integer');
+      if(submitOptions.has('--defer-if-queued')&&!(Number.isSafeInteger(Number(option('--defer-if-queued')))&&Number(option('--defer-if-queued'))>=1)) throw new Error('--defer-if-queued requires a positive integer');
       for(const flag of ['--w2-retain-seconds','--w2-accept-shorter-seconds'])
-        if(args.filter(arg=>arg===flag).length>1)throw new Error('repeat W2 consent flags are not allowed');
+        if(submitOptions.values(flag).length>1)throw new Error('repeat W2 consent flags are not allowed');
       const requestedW2=parseW2SubmitConsent(id,{
-        minimum:args.includes('--w2-retain-seconds')?option('--w2-retain-seconds'):undefined,
-        shorter:args.includes('--w2-accept-shorter-seconds')?option('--w2-accept-shorter-seconds'):undefined,
+        minimum:submitOptions.has('--w2-retain-seconds')?option('--w2-retain-seconds'):undefined,
+        shorter:submitOptions.has('--w2-accept-shorter-seconds')?option('--w2-accept-shorter-seconds'):undefined,
       });
       function checkW2Cli(intent) {
         if(!intent)return;
         if(briefGiven)throw new Error('W2 opt-in requires --file or --stdin with a stable request_id for recovery');
-        if(routing||revisesGiven||followsGiven||['--wait','--tool','--use-tool','--allow-main','--allow-scope-prune','--fix-scope'].some(flag=>args.includes(flag)))
+        if(routing||revisesGiven||followsGiven||['--wait','--tool','--use-tool','--allow-main','--allow-scope-prune','--fix-scope'].some(flag=>submitOptions.has(flag)))
           throw new Error('W2 return requires ordinary read-only work without waiting, routing or scope changes');
         assertW2OrdinarySubmission({assignment:body,delivery,review,caller_waiting:callerWaiting});
       }
@@ -1131,7 +1138,7 @@ async function main() {
         }
       }
       const token=randomBytes(32).toString('hex');
-      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2,wakeIntent,args.includes('--worker-push'));
+      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2,wakeIntent,submitOptions.has('--worker-push'));
       let saved, previewHasReceipt=false;
       if(dryRun) {
         try {
@@ -1152,7 +1159,7 @@ async function main() {
       // Receipts written by earlier releases may carry the old spelling of a source; compare the normalized form.
       const savedMeta=()=>{ try { return normalizeMeta(saved.meta); } catch { return {}; } };
       const conflicts=()=>{ const savedDelivery=saved.delivery ?? (saved.thread ? `t3:${saved.thread}` : null);
-        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven||!dryRun&&args.includes('--worker-push')&&saved.worker_push!==true; };
+        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven||!dryRun&&submitOptions.has('--worker-push')&&saved.worker_push!==true; };
       const conflict=()=>Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
       // A refused submit stores no assignment, so its receipt guards nothing. Replace it instead of refusing a corrected retry.
       if(((dryRun&&previewHasReceipt)||(!dryRun&&activeW2))&&conflicts()) throw conflict();
@@ -1167,15 +1174,15 @@ async function main() {
       const revisesId=revisesGiven??saved.revises??null;
       const followsId=followsGiven??saved.follows??null;
       // The saved receipt keeps the push request, so a replay without the flag still sends it (R-199).
-      const workerPush=saved.worker_push===true||args.includes('--worker-push');
+      const workerPush=saved.worker_push===true||submitOptions.has('--worker-push');
       // --tool FILE (repeatable): command tools the worker may call for this job. Reading and parsing happen here; the bridge validates.
-      const toolFiles=args.flatMap((a,i)=>a==='--tool'?[args[i+1]]:[]);
-      if(args.includes('--tool')&&toolFiles.some(f=>!f||f.startsWith('--'))) throw new Error('--tool requires the path of a tool definition file');
+      const toolFiles=submitOptions.values('--tool');
+      if(submitOptions.has('--tool')&&toolFiles.some(f=>!f||f.startsWith('--'))) throw new Error('--tool requires the path of a tool definition file');
       const attachTools=toolFiles.map(f=>{ let text; try { text=fs.readFileSync(f,'utf8'); } catch(e) { throw jobFix(`cannot read the tool file ${JSON.stringify(f)}: ${e.code==='ENOENT'?'no such file':e.message}`,'check the path, then run the same dalan submit command again'); } try { return JSON.parse(text); } catch(e) { throw jobFix(`the tool file ${JSON.stringify(f)} is not valid JSON: ${e.message}`,'correct the JSON, then run the same dalan submit command again'); } });
-      const useTools=args.flatMap((a,i)=>a==='--use-tool'?[args[i+1]]:[]);
-      if(args.includes('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
+      const useTools=submitOptions.values('--use-tool');
+      if(submitOptions.has('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
       if((attachTools.length||useTools.length)&&!worker) throw jobFix(`${attachTools.length?'--tool':'--use-tool'} needs --worker NAME: attached tools belong to one worker`,'add --worker NAME (the worker that should run the job)');
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(args.includes('--wait')||args.includes('--consumer-waits')?{consumer_waits:true}:{}), ...(args.includes('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(workerPush?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(submitOptions.has('--wait')||submitOptions.has('--consumer-waits')?{consumer_waits:true}:{}), ...(submitOptions.has('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(submitOptions.has('--pass-result')?{pass_result:true}:{}),...(submitOptions.has('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(submitOptions.has('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(submitOptions.has('--allow-main')?{allow_main:true}:{}), ...(submitOptions.has('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(workerPush?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(submitOptions.has('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(submitOptions.has('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
       try {
         try { result=await send(); }
         catch(error) {
@@ -1189,7 +1196,7 @@ async function main() {
           }
           const was=body.scope_paths||[], added=error.suggested_scope_paths.filter(p=>!was.includes(p)), removed=was.filter(p=>!error.suggested_scope_paths.includes(p));
           const change=`${added.length?`added ${added.join(', ')}`:''}${added.length&&removed.length?'; ':''}${removed.length?`removed ${removed.join(', ')}`:''}`;
-          if(!args.includes('--allow-scope-prune')&&!args.includes('--fix-scope')) {
+          if(!submitOptions.has('--allow-scope-prune')&&!submitOptions.has('--fix-scope')) {
             error.fix=[...(added.length?[`add these to scope_paths: ${added.join(', ')} (the brief names them; or remove the mentions from the brief)`]:[]),
               ...(removed.length?[`remove these from scope_paths: ${removed.join(', ')} (not in the repository tree at the pinned revision; to have the job CREATE a new file, list it in output_paths instead)`]:[]),
               `corrected scope_paths: ${JSON.stringify(error.suggested_scope_paths)}`,
@@ -1219,15 +1226,15 @@ async function main() {
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).
-      if(args.includes('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
-      if(args.includes('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
+      if(submitOptions.has('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
+      if(submitOptions.has('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
       if(result?.status==='finished') { try { result.verification_evidence=await jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
       // Discovery labels are not capabilities. Report only the persisted, validated binding.
       const producer=typeof saved.producer==='string'&&producerPattern.test(saved.producer)?saved.producer:null;
       const binding=producer===null?'missing':producer!==producerId()?'different':'saved';
       const recovery={producer,get:`${cli} get ${id}${activeW2?' --w2-inbox':''}`,...(producer?{inbox:`${cli} inbox --producer ${producer}`}:{}),
-        binding,wake:args.includes('--wait')?'wait_returned':delivery==='none'?'not_registered_by_this_submit':'delivery_destination',
+        binding,wake:submitOptions.has('--wait')?'wait_returned':delivery==='none'?'not_registered_by_this_submit':'delivery_destination',
         ...(delivery==='none'&&w2ReturnStatement(result?.return_record)?{result_waits:w2ReturnStatement(result.return_record)}:{})};
       if(json) result={...result,recovery,route_qualification:routeQualification(parseDelivery(delivery).mode)};
       // Human mode: one plain next step on stderr, so stdout stays the JSON document. --json carries the full recovery record.

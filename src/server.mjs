@@ -1,3 +1,4 @@
+import {INVALID_SUBMIT_CONTROLS,validateSubmitControls,validateSubmitWaiting} from './submit-controls.mjs';
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
@@ -2188,7 +2189,6 @@ function admitPolicyWorker(worker,assignment,execution,approvedRevision) {
 const policyPage=(worker,cursor=null)=>store.pullQueue.list(worker,admitPolicyWorker,cursor);
 async function submitPolicy(body,req,dryRun) {
   if(req.method!=='POST')throw new Error('policy submit requires POST');
-  if(body.background!==undefined&&typeof body.background!=='boolean'||body.review!==undefined&&typeof body.review!=='boolean'||body.allow_main!==undefined&&typeof body.allow_main!=='boolean')throw new Error('invalid policy submit flags');
   if(body.worker!==undefined||body.relationship_id!==undefined||body.command_key!==undefined||body.supersedes!==undefined||body.revises!==undefined||body.follows!==undefined||body.caller_waiting!==undefined||body.required_capabilities!==undefined||body.max_queued!==undefined||body.defer_queued!==undefined||body.destination_revision!==undefined) throw new Error('routing v1 cannot combine single-target, relationship, command, supersede, revise or capacity options');
   if(!body.assignment||typeof body.assignment!=='object'||Array.isArray(body.assignment)||typeof body.assignment.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.assignment.request_id)||body.assignment.request_id.startsWith(PULL_PAGE_PREFIX)) throw new Error('invalid assignment request_id');
   if(!Array.isArray(body.assignment.inputs)) throw new Error('invalid assignment inputs');
@@ -2197,6 +2197,8 @@ async function submitPolicy(body,req,dryRun) {
   if(typeof body.assignment.brief!=='string'||!body.assignment.brief.trim()||typeof body.assignment.expected_output!=='string'||typeof body.assignment.execution_scope!=='string')throw new Error('invalid assignment: needs schema_version 1, brief, inputs, expected_output and execution_scope');
   const identity=renderAssignment(body.assignment),routing=routingPolicy(body.routing,identity),owner=str(body.owner_token,'owner_token',128);
   const old=store.pullQueue.row(identity.request_id),oldOptions=old?JSON.parse(old.options):null;
+  // Existing policy receipts still pass the owner + exact stored intent comparison below.
+  validateSubmitControls(body,{preview:dryRun,route:'policy',legacyPolicyReplay:!!old});
   // A retry that omits the consumer keeps the admitted one, so an exact retry returns its original receipt; a different consumer is changed intent.
   const consumer=old&&sentConsumer===undefined?null:admissionConsumer(sentConsumer,body.assignment.schema_version);
   if(old) assertSameConsumer(oldOptions?.consumer??null,consumer);
@@ -3210,7 +3212,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
 const adminServer=http.createServer(async(req,res)=>{
   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
   const requestStartedAt=Date.now();
-  let rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false;
+  let controlRequestId=null, rejected=null, dryRequested=false, admission=null, previewMayReportAdmission=false, mutationMayHaveCommitted=false, tracked=false;
   try {
     const url=new URL(req.url,'http://localhost'), operation=ownerOperation(url.pathname,req.method);
     if(operation){
@@ -3319,10 +3321,16 @@ const adminServer=http.createServer(async(req,res)=>{
         update_restore_marker:pendingRestore,update_restore_marker_mode_ok:markerModeOk,clock,expired_grants:expiredGrants});
     }
     dryRequested=url.pathname==='/submit-preview';
+    if(url.pathname==='/submit'||dryRequested) {
+      const requestId=body.assignment?.request_id;
+      // This is just response attribution; authority comes from the existing submit/owner fences.
+      controlRequestId=typeof requestId==='string'&&/^[-\w]{8,128}$/.test(requestId)?requestId:null;
+    }
     if(operation?.w2Consent===true)assertW2PrivateSubmission(body);
     else if(body.w2_return!==undefined&&(url.pathname==='/submit'||url.pathname==='/submit-preview'))assertW2OrdinarySubmission(body); // M-137: legacy path gets same ordinary gate
     log({kind:'admin_call',route:url.pathname,method:req.method});
-    if(url.pathname==='/submit'&&(url.searchParams.get('dry_run')==='1'||body.dry_run===true)) throw new Error('dry run requires POST /submit-preview; /submit always submits');
+    if(url.pathname==='/submit'&&url.searchParams.get('dry_run')==='1') throw new Error('dry run requires POST /submit-preview; /submit always submits');
+    if(url.pathname==='/submit'&&body.dry_run===true) validateSubmitControls(body);
     // v3 Amendment 12: a routed policy job and a held --after job have no requester of their own at this step; the field is refused, never dropped.
     if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.worker_push!==undefined&&(body.routing!==undefined||body.after!==undefined)) {
       parseWorkerPushAsk(body.worker_push);
@@ -3342,6 +3350,7 @@ const adminServer=http.createServer(async(req,res)=>{
     } else if(url.pathname==='/submit'&&body.follows===undefined&&typeof body.assignment?.request_id==='string'&&hasHeldFollowup(store.db,body.assignment.request_id)) {
       // A retry of a held submit by its plain ID: same owner, same answer. The release replay carries follows, so it passes through.
       store.owner(body.assignment.request_id,body.owner_token);
+      validateSubmitControls(body,{route:'held'}); // A read by ID is not proof of the original submit envelope.
       return json(res,200,{...heldView(store.db,body.assignment.request_id),duplicate:true});
     }
     if((url.pathname==='/submit'||url.pathname==='/submit-preview')&&body.routing!==undefined) {
@@ -3373,6 +3382,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.destination_revision!==undefined&&(typeof destinationRevision!=='string'||!/^sha256:[a-f0-9]{64}$/.test(destinationRevision)))throw new Error('invalid destination_revision');
       if(body.command_key!==undefined&&(typeof commandKey!=='string'||commandKey.length<1||commandKey.length>128)) throw new Error('invalid command_key: use a nonempty string of at most 128 characters');
       const retry=typeof body.assignment?.request_id==='string'&&store.hasAssignment(body.assignment.request_id);
+      validateSubmitControls(body,{preview:dryRequested,checkWaiting:!retry});
       let delivery=parseDelivery(body.delivery===undefined?'none':body.delivery);
       // W2cont-R8/P2-1/P2-4: a resume route stands only for a terminal session the bridge can inspect, for every harness.
       // Admission applies the same wakeRouteDecision the clients do and seals the same disposition and reason: a positively
@@ -3596,19 +3606,7 @@ const adminServer=http.createServer(async(req,res)=>{
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
       const admittedNonRepoNames=attachedReferenceNames(attachPrepared,payload.request_id);
-      if(body.max_queued!==undefined&&(!Number.isSafeInteger(body.max_queued)||body.max_queued<1)) throw new Error('invalid max_queued');
-      if(body.caller_waiting!==undefined&&typeof body.caller_waiting!=='boolean') throw new Error('invalid caller_waiting');
-      if(body.consumer_waits!==undefined&&typeof body.consumer_waits!=='boolean') throw new Error('invalid consumer_waits');
-      if(body.review!==undefined&&typeof body.review!=='boolean') throw new Error('invalid review');
-      if(body.background!==undefined&&body.background!==true) throw new Error('invalid background');
-      if(body.allow_main!==undefined&&typeof body.allow_main!=='boolean') throw new Error('invalid allow_main');
-      if(body.exclude_sensitive!==undefined&&typeof body.exclude_sensitive!=='boolean') throw new Error('invalid exclude_sensitive');
-
-      if(body.queue_anyway!==undefined&&typeof body.queue_anyway!=='boolean') throw new Error('invalid queue_anyway');
-      if(body.refuse_defer!==undefined&&typeof body.refuse_defer!=='boolean') throw new Error('invalid refuse_defer');
-      if(body.defer_queued!==undefined&&(!Number.isSafeInteger(body.defer_queued)||body.defer_queued<1)) throw new Error('invalid defer_queued');
       const dryRun=url.pathname==='/submit-preview';
-      if(body.dry_run!==undefined&&typeof body.dry_run!=='boolean') throw new Error('invalid dry_run');
       if(body.assignment&&Object.hasOwn(body.assignment,'scope_excluded')) throw new Error('assignment declares scope_excluded; only the bridge records what it dropped from a scope');
       if(body.assignment&&Object.hasOwn(body.assignment,'paged_read_scope')) throw new Error('only the bridge can record a paged read scope');
       const declaredSource=body.meta?.source??'agent';
@@ -3639,7 +3637,8 @@ const adminServer=http.createServer(async(req,res)=>{
       if(isNew&&dryRun) store.relationshipForSubmission(target,body.relationship_id??null);
       // Reject immutable retry conflicts using the persisted binding before any external destination inspection.
       // A matching retry still validates the current destination below; this does not accept stale environment evidence.
-      store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon,returnRequest);
+      const exactRetry=store.checkRetry(submitted,delivery,existingRequest?.environment_id,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon,returnRequest);
+      validateSubmitWaiting(body,{exactReplay:commandKey!==null&&exactRetry?.duplicate===true});
       const assignedWorker=storedTarget??target??'dot';
       const assertWorkerAdapter=()=>admitWorkerAdapter(assignedWorker,jobExecution,requiredCapabilities);
       let order=null;
@@ -4568,6 +4567,11 @@ const adminServer=http.createServer(async(req,res)=>{
     if(['confirmation_required','confirmation_stale','confirmation_declined'].includes(e.code)&&e.confirmation!==undefined)return json(res,409,{code:e.code,error:e.message,confirmation:e.confirmation,request_certainty:'declined'});
     if(e.code===CONSUMER_REQUIRED||e.code===CONSUMER_UNREACHABLE||e.code==='invalid_consumer'||e.code===ACTION_REQUIRED||e.code==='invalid_action'||e.code==='action_changed'||e.code===CONSUMER_CHANGED)return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
     if(e.code==='deleted')return json(res,410,{code:'deleted',error:e.message,request_certainty:'not_sent'});
+    if(e.code===INVALID_SUBMIT_CONTROLS) {
+      const fields={code:e.code,verdict:e.verdict,reasons:e.reasons};
+      if(dryRequested) return json(res,200,{dry_run:true,stored:false,request_id:controlRequestId,...fields,warnings:[]});
+      return json(res,400,{error:e.message,...fields,request_certainty:'declined'});
+    }
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.code===SUCCESSOR_CAPACITY_FULL&&rejected) {

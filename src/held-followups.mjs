@@ -1,3 +1,5 @@
+import {isDeepStrictEqual} from 'node:util';
+import {INVALID_SUBMIT_CONTROLS,validateSubmitControls} from './submit-controls.mjs';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { instructionBytes, submissionLimits } from './submission-policy.mjs';
 import { requesterLocalContextMarker } from './requester-local-context.mjs';
@@ -140,9 +142,19 @@ export function submitAfter(store, body, {admitNew=()=>{}}={}) {
   if (old) {
     const same = Buffer.from(old.owner_hash, 'hex'), got = Buffer.from(ownerHash, 'hex');
     if (old.prior_id !== priorId || same.length !== got.length || !timingSafeEqual(same, got)) throw new Error('request_id conflict: this ID already follows another job or belongs to another owner');
+    try { validateSubmitControls(body,{route:'held'}); }
+    catch(error) {
+      // Only a still-held, exactly retained legacy envelope may replay a control
+      // that current admission refuses. No new assignment or route is authorized.
+      if(error.code!==INVALID_SUBMIT_CONTROLS||old.state!=='held'||!!old.pass_result!==passResult||old.on_failure!==onFailure) throw error;
+      const stored = { ...body, follows:{prior_id:priorId,prior_token:body.after.prior_token} };
+      delete stored.after;
+      if(!isDeepStrictEqual(openBody(store,old),stored)) throw error;
+    }
     const a = old.state === 'released' ? db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id) : null;
     return { request_id: id, status: a?.status ?? (old.state === 'held' ? 'held' : 'cancelled'), after: priorId, duplicate: true, ...(old.state === 'cancelled' ? { cancelled_reason: old.reason } : {}) };
   }
+  validateSubmitControls(body,{route:'held'});
   admitNew(); // Exact retries return above; a held row is itself new admission.
   if (chainDepth(db, priorId) + 1 > MAX_CHAIN_DEPTH) throw new Error(`chain_too_deep: a chain holds at most ${MAX_CHAIN_DEPTH} jobs after the first`);
   const follows = { prior_id: priorId, prior_token: body.after.prior_token };
