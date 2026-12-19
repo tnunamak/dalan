@@ -229,7 +229,11 @@ test('an HTTP tool crash returns the tool name and an error id; the detail goes 
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-http-crash-'));
   const root=path.join(import.meta.dirname,'..');
   const requestId='req-crash-0001';
-  const stored='synthetic fixture detail: ordinary test diagnostic';
+  // Secret-shaped stored data, as a corrupt row would quote it: an unlabelled value no redaction rule can
+  // recognise (only the generic crash response keeps it from the client) plus a recognisable webhook secret
+  // (which must be masked even in the local request log).
+  const unlabelled='zQ8vT3pL6nR1xK4wJ7mB2cY5';
+  const stored=`${unlabelled} whsec_${OP24}`;
   const config=path.join(dir,'.config/dot-bridge');
   const data=path.join(dir,'.local/share/dot-bridge');
   const socket=adminSocketPath(data);
@@ -276,7 +280,8 @@ test('an HTTP tool crash returns the tool name and an error id; the detail goes 
     assert.equal(body.result?.isError,true,JSON.stringify(body));
     const id=text.match(/^Error executing tool list_pending \(error id ([0-9a-f]{8})/)?.[1];
     assert(id,`crash text is not generic: ${text}`);
-    assert(!JSON.stringify(body).includes(stored),'crash text leaks stored data to the client');
+    assert(!JSON.stringify(body).includes(unlabelled),'crash text leaks unlabelled stored data to the client');
+    assert(!JSON.stringify(body).includes(OP24),'crash text leaks a secret-shaped stored value to the client');
     const logFile=path.join(dir,'.local/state/dot-bridge/requests.jsonl');
     const entryFor=async id=>{
       // Read the active log and its retained generations, bounded even if the event was never written.
@@ -291,7 +296,9 @@ test('an HTTP tool crash returns the tool name and an error id; the detail goes 
     const logged=await entryFor(id);
     assert(logged,'the error id is not in the request log');
     assert.equal(logged.what,'tool list_pending');
-    assert.equal(logged.detail.split('\n')[0],`SyntaxError: ${stored}`,'the exact exception detail belongs in the correlated log entry');
+    assert(!JSON.stringify(logged).includes(OP24),'request log leaks a secret-shaped stored value');
+    assert.equal(logged.detail.split('\n')[0],`SyntaxError: ${unlabelled} [redacted secret]`,
+      'the correlated log entry keeps the diagnostic but masks the recognisable secret');
 
     const admin=await new Promise((resolve,reject)=>{
       const req=http.request({socketPath:socket,path:`/get?id=${requestId}`,method:'GET',
@@ -299,10 +306,13 @@ test('an HTTP tool crash returns the tool name and an error id; the detail goes 
         let data='';res.on('data',c=>{data+=c;});res.on('end',()=>resolve(data));});
       req.on('error',reject);req.end();
     });
-    assert(!admin.includes(stored.slice(0,10)),`admin error leaks stored data: ${admin}`);
+    assert(!admin.includes(unlabelled),`admin error leaks unlabelled stored data: ${admin}`);
+    assert(!admin.includes(OP24),`admin error leaks a secret-shaped stored value: ${admin}`);
     const adminId=admin.match(/error id ([0-9a-f]{8})/)?.[1];
     assert(adminId,`admin crash is not generic: ${admin}`);
-    assert.equal((await entryFor(adminId))?.detail.split('\n')[0],`SyntaxError: ${stored}`);
+    const adminLogged=await entryFor(adminId);
+    assert(!JSON.stringify(adminLogged).includes(OP24),'admin request log leaks a secret-shaped stored value');
+    assert.equal(adminLogged?.detail.split('\n')[0],`SyntaxError: ${unlabelled} [redacted secret]`);
   } finally {
     if(child) { child.kill('SIGTERM');await exit; }
     fs.rmSync(dir,{recursive:true,force:true});
