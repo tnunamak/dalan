@@ -49,6 +49,8 @@ try {
   store=new Store(jumpFile,jumpOptions);
   store.submit({...payload,request_id:'wall-clock-jump'},{mode:'none'},null,'owner');
   store.claim('wall-clock-jump','worker','subject',1,null,'dot',null,lease);
+  // A reopened bridge with open work holds an attested clock anchor, written by its drain, like a running service.
+  assert.equal(store.settlement.drain().status,'verified','the bridge proves its clock before the jump');
   wall+=30*24*60*60*1000;elapsed+=lease/2;
   store.db.close();store=null;
   store=new Store(jumpFile,jumpOptions);
@@ -60,6 +62,10 @@ try {
   elapsed+=1;
   assert.equal(store.leaseExpired(jumpClaim),true,'a backward wall-clock jump cannot extend an elapsed claim');
   wall+=graceMs;elapsed+=graceMs;
+  assert.equal(store.settlement.readClock().status,'unverified','a wall clock that left the elapsed relation is not trusted');
+  assert.deepEqual(store.sweepStaleLeases(),[],'an untrusted wall clock releases nothing, even for an elapsed claim');
+  wall=start+(elapsed-1000); // the host clock is corrected back onto the elapsed relation
+  assert.equal(store.settlement.readClock().status,'verified','a wall clock back on the elapsed relation is trusted again');
   assert.deepEqual(store.sweepStaleLeases(),['wall-clock-jump'],'the lease sweep uses the same monotonic deadline as claim authorization');
   store.db.close();store=null;
 
