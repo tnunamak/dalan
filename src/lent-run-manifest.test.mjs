@@ -804,3 +804,100 @@ for(const issue of ['nonempty hold','nonprivate hold','nonprivate parent','symli
     if(issue==='nonempty hold')assert.equal(fs.readFileSync(path.join(hold,'fixture-sentinel'),'utf8'),'untouched');
   });
 }
+
+for (const point of ['before marker move','after marker move','after run rmdir','after marker unlink','after hold rmdir','marker escrow fsync','removal parent fsync','sidecar parent fsync','before prepared commit','after prepared commit','before removed commit','after removed commit','before row delete','after row delete']) {
+  test('exact journal recovers at '+point,async t=>{
+    const f=fixture(t),id=f.start(),dir=f.lent.runDir(id),hold=path.join(path.dirname(dir),'.lent-cleanup-'+id);
+    const marker=path.join(dir,'.run-generation'), other=path.join(path.dirname(dir),'unrelated');
+    await f.lent.cancel(id); f.lent.purge({force:true}); f.time(RETENTION.rowMs+1);
+    fs.mkdirSync(other);fs.writeFileSync(path.join(other,'sentinel'),'untouched');
+    const ino=fs.statSync(marker,{bigint:true}).ino;
+    const originals=[], inject=(obj,name,fn)=>{
+      const old=obj[name]; originals.push(()=>{obj[name]=old;});
+      obj[name]=function(...args){return fn(old.bind(this),...args);};
+    };
+    let hits=0;
+    const trip=(when,op,...args)=>{
+      if(point===when){hits++;throw new Error('fixture cut');}
+      return op(...args);
+    };
+    if(point.includes('marker move')) inject(fs,'renameSync',(op,a,b)=>{
+      if(!a.endsWith('/'+'.run-generation'))return op(a,b);
+      if(point.startsWith('before'))return trip(point,op,a,b);
+      op(a,b);return trip(point,()=>{});
+    });
+    if(point.endsWith('rmdir')) inject(fs,'rmdirSync',(op,a,...args)=>{
+      op(a,...args);
+      if((point==='after run rmdir'&&a.endsWith('/'+id))||(point==='after hold rmdir'&&a.endsWith('/.lent-cleanup-'+id))) trip(point,()=>{});
+    });
+    if(point.endsWith('fsync')) inject(fs,'fsyncSync',(op,fd)=>{
+      const name=fs.readlinkSync('/proc/self/fd/'+fd);
+      const saved=fs.existsSync(path.join(hold,'.run-generation'));
+      if((point==='marker escrow fsync'&&name===hold&&saved&&fs.existsSync(dir))||
+        (point==='removal parent fsync'&&name===path.dirname(dir)&&saved&&!fs.existsSync(dir))||
+        (point==='sidecar parent fsync'&&name===path.dirname(dir)&&!fs.existsSync(hold)&&!fs.existsSync(dir)))return trip(point,op,fd);
+      return op(fd);
+    });
+    if(point==='after marker unlink')inject(fs,'unlinkSync',(op,a)=>{
+      op(a); if(a.endsWith('/.run-generation'))trip(point,()=>{});
+    });
+    if(point.endsWith('commit')||point.endsWith('row delete')) inject(f.db,'prepare',(op,sql)=>{
+      const stmt=op(sql);
+      const phase=/SET expiry_cleanup=/.test(sql)? 'phase' : /^DELETE FROM lent_runs/.test(sql)?'delete':null;
+      if(!phase)return stmt;
+      return {run:(...args)=>{
+        const label=phase==='phase'?JSON.parse(args[0]).phase+' commit':'row delete';
+        if(point==='before '+label)return trip(point,stmt.run.bind(stmt),...args);
+        const result=stmt.run(...args);
+        if(point==='after '+label)trip(point,()=>{});
+        return result;
+      }};
+    });
+    try {f.lent.purge();}finally{for(const restore of originals.reverse())restore();}
+    assert.equal(hits,1);
+    const copies=[marker,path.join(hold,'.run-generation')].filter(p=>fs.existsSync(p));
+    for(const p of copies)assert.equal(fs.statSync(p,{bigint:true}).ino,ino);
+    assert.ok(copies.length<=1);
+    await f.reopen();
+    f.lent.purge();f.lent.purge();
+    assert.equal(f.lent.row(id),undefined);
+    assert.equal(fs.existsSync(dir),false);
+    assert.equal(fs.existsSync(hold),false);
+    assert.equal(fs.readFileSync(path.join(other,'sentinel'),'utf8'),'untouched');
+  });
+}
+
+
+test('prepared custody mismatch holds; removed phase does not touch a reused pathname',async t=>{
+  const f=fixture(t), prepared=f.start('prepared');
+  await f.lent.cancel(prepared);
+  const removed=f.start('removed');
+  await f.lent.cancel(removed);
+  f.lent.purge({force:true}); f.time(RETENTION.rowMs+1);
+  const a=f.lent.runDir(prepared),b=f.lent.runDir(removed);
+  const hold=id=>path.join(path.dirname(a),'.lent-cleanup-'+id);
+  const rename=fs.renameSync,unlink=fs.unlinkSync;
+  fs.renameSync=(from,to)=>{
+    rename(from,to);
+    if(to.endsWith('/.run-generation')&&fs.realpathSync(path.dirname(to))===hold(prepared))throw new Error('fixture prepared cut');
+  };
+  fs.unlinkSync=(file)=>{
+    if(file.endsWith('/.run-generation')&&fs.realpathSync(path.dirname(file))===hold(removed))throw new Error('fixture removed cut');
+    return unlink(file);
+  };
+  try {f.lent.purge();}finally{fs.renameSync=rename;fs.unlinkSync=unlink;}
+  assert.equal(JSON.parse(f.lent.row(prepared).expiry_cleanup).phase,'prepared');
+  assert.equal(JSON.parse(f.lent.row(removed).expiry_cleanup).phase,'removed');
+  const escrow=path.join(hold(prepared),'.run-generation');
+  fs.renameSync(escrow,path.join(f.area,'preserved-marker'));
+  fs.copyFileSync(path.join(f.area,'preserved-marker'),escrow);fs.chmodSync(escrow,0o400);
+  fs.writeFileSync(path.join(a,'original-sentinel'),'untouched');
+  fs.mkdirSync(b);fs.writeFileSync(path.join(b,'new-sentinel'),'untouched');
+  await f.reopen(); f.lent.purge();
+  assert.equal(JSON.parse(f.lent.row(prepared).expiry_cleanup).phase,'prepared');
+  assert.ok(fs.existsSync(escrow));
+  assert.equal(fs.readFileSync(path.join(a,'original-sentinel'),'utf8'),'untouched');
+  assert.equal(fs.readFileSync(path.join(b,'new-sentinel'),'utf8'),'untouched');
+  assert.equal(f.lent.row(removed),undefined);
+  assert.equal(fs.existsSync(hold(removed)),false);
+});

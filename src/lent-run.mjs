@@ -219,7 +219,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     CREATE INDEX IF NOT EXISTS lent_runs_state ON lent_runs(state);
     CREATE INDEX IF NOT EXISTS lent_runs_request ON lent_runs(request_id);`);
   // Existing runs retain their receipts and can still be followed. Do not guess which epoch started one.
-  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0'], ['claim_live_seen_ms', 'INTEGER'], ['isolation', 'TEXT'], ['manifest_pending', 'TEXT'], ['manifest_dir_identity', 'TEXT'], ['manifest_dir_generation','TEXT'], ['manifest_evidence_ms','INTEGER'], ['manifest_retry_started_ms', 'INTEGER'], ['manifest_retry_next_ms', 'INTEGER'], ['manifest_retry_attempts', 'INTEGER NOT NULL DEFAULT 0']]) {
+  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0'], ['claim_live_seen_ms', 'INTEGER'], ['isolation', 'TEXT'], ['manifest_pending', 'TEXT'], ['manifest_dir_identity', 'TEXT'], ['manifest_dir_generation','TEXT'], ['manifest_evidence_ms','INTEGER'], ['manifest_retry_started_ms', 'INTEGER'], ['manifest_retry_next_ms', 'INTEGER'], ['manifest_retry_attempts', 'INTEGER NOT NULL DEFAULT 0'], ['expiry_cleanup', 'TEXT']]) {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('lent_runs') WHERE name=?").get(name)) db.exec(`ALTER TABLE lent_runs ADD COLUMN ${name} ${type}`);
   }
   const row = id => db.prepare('SELECT * FROM lent_runs WHERE id=?').get(id);
@@ -285,6 +285,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       const bytes = Buffer.alloc(64);
       if (fs.readSync(marker, bytes, 0, bytes.length, 0) !== bytes.length || bytes.toString('latin1') !== expected)
         throw new Error('run directory generation changed');
+      return directoryIdentity(marker);
     } finally { fs.closeSync(marker); }
   }
   function withBoundRunDirectory(r, use) {
@@ -752,46 +753,112 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       throw error;
     }
   }
+  const expiryHeld = () => new Error('run cleanup finalization held');
+  const privateDirectory = stat => process.getuid?.() !== undefined && stat.isDirectory() &&
+    stat.uid === BigInt(process.getuid()) && (stat.mode & 0o7777n) === 0o700n;
+  const entryStat = file => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  const statIdentity = stat => stat && `${stat.dev}:${stat.ino}`;
+  const only = (fd, name) => fs.readdirSync(`/proc/self/fd/${fd}`).every(item => item === name);
+  function persistExpiry(r, previous, next) {
+    // The Store opens its production SQLite connection with synchronous=FULL.
+    // Never move evidence under an outer (not yet durable) transaction.
+    if (db.isTransaction || db.prepare(`UPDATE lent_runs SET expiry_cleanup=? WHERE id=? AND state IN
+        ('succeeded','failed','cancelled','timed_out','lost') AND manifest_pending IS NULL AND expiry_cleanup IS ?`)
+        .run(JSON.stringify(next), r.id, previous).changes !== 1) throw expiryHeld();
+  }
   function finalizeExpiry(rootFd, linked, r, hold, holdPath) {
-    // Keep the exact marker, not reconstructed bytes, until rmdir succeeds.
+    const parent = fs.fstatSync(rootFd, { bigint: true });
+    if (!privateDirectory(parent) || !only(linked, GENERATION_MARKER)) throw expiryHeld();
+    const marker = requireGeneration(linked, r.manifest_dir_generation);
     fs.mkdirSync(holdPath, { mode: 0o700 });
     const holdFd = openAt(rootFd, hold, { directory: true });
-    let moved = false, removed = false;
     try {
-      fs.fsyncSync(rootFd);
-      fs.renameSync(heldPath(linked, GENERATION_MARKER), heldPath(holdFd, GENERATION_MARKER));
-      moved = true;
-      fs.fsyncSync(holdFd);
+      const sidecar = fs.fstatSync(holdFd, { bigint: true });
+      if (!privateDirectory(sidecar) || sidecar.dev !== parent.dev || !only(holdFd, null)) throw expiryHeld();
       fs.fsyncSync(linked);
-      const finalEntry = expiryEntry(rootFd, r.id);
-      if (finalEntry.disposition) throw new Error('run changed before final cleanup');
-      try {
-        if (directoryIdentity(finalEntry.fd) !== r.manifest_dir_identity) throw new Error('run changed before final cleanup');
-        fs.rmdirSync(heldPath(rootFd, r.id));
-        removed = true;
-      } finally { fs.closeSync(finalEntry.fd); }
+      fs.fsyncSync(holdFd);
       fs.fsyncSync(rootFd);
-      fs.unlinkSync(heldPath(holdFd, GENERATION_MARKER));
-      moved = false;
-    } catch (error) {
-      if (moved && !removed) {
-        // Restore the same marker through the original, held descriptor.
-        // Linking refuses to overwrite any entry at its old name.
-        fs.linkSync(heldPath(holdFd, GENERATION_MARKER), heldPath(linked, GENERATION_MARKER));
-        fs.fsyncSync(linked);
-        fs.unlinkSync(heldPath(holdFd, GENERATION_MARKER));
-        fs.fsyncSync(holdFd);
-        moved = false;
-      }
-      throw error;
-    } finally {
-      fs.closeSync(holdFd);
-      if (!moved) {
-        // A post-rename cut can leave a non-empty holding directory. Never
-        // remove it recursively, and do not authorize cleanup from it.
-        try { fs.rmdirSync(holdPath); fs.fsyncSync(rootFd); } catch { /* retain holding evidence */ }
-      }
+      persistExpiry(r, null, { phase:'prepared', parent:statIdentity(parent), hold:statIdentity(sidecar),
+        original:r.manifest_dir_identity, generation:r.manifest_dir_generation, marker });
+    } finally { fs.closeSync(holdFd); }
+    return resumeExpiry(rootFd, r, hold, holdPath, row(r.id).expiry_cleanup);
+  }
+  function resumeExpiry(rootFd, r, hold, holdPath, stored) {
+    const j = JSON.parse(stored);
+    const parent = fs.fstatSync(rootFd, { bigint: true });
+    if (!['prepared','removed'].includes(j?.phase) || !privateDirectory(parent) || statIdentity(parent) !== j.parent ||
+        j.original !== r.manifest_dir_identity || j.generation !== r.manifest_dir_generation ||
+        !/^\d+:\d+$/.test(j.marker) || !/^\d+:\d+$/.test(j.hold)) throw expiryHeld();
+    const ls = entryStat(holdPath);
+    if (!ls) {
+      if (j.phase !== 'removed') throw expiryHeld();
+      fs.fsyncSync(rootFd);
+      return 'removed';
     }
+    const holdFd = openAt(rootFd, hold, { directory: true });
+    try {
+      const assertHold = () => {
+        const stat = fs.fstatSync(holdFd, { bigint: true }), current = entryStat(holdPath);
+        if (!privateDirectory(stat) || stat.dev !== parent.dev || !current || !privateDirectory(current) ||
+            statIdentity(stat) !== j.hold || statIdentity(current) !== j.hold || !only(holdFd, GENERATION_MARKER)) throw expiryHeld();
+      };
+      const heldMarker = heldPath(holdFd, GENERATION_MARKER), original = heldPath(rootFd, r.id);
+      const verifyMarker = fd => {
+        if (requireGeneration(fd, j.generation) !== j.marker) throw expiryHeld();
+      };
+      assertHold();
+      if (j.phase === 'prepared') {
+        const entry = expiryEntry(rootFd, r.id);
+        if (entry.disposition === 'replaced') throw expiryHeld();
+        if (!entry.disposition) {
+          const linked = entry.fd, localMarker = heldPath(linked, GENERATION_MARKER);
+          try {
+            const assertOriginal = () => {
+              const current = entryStat(original);
+              if (!current?.isDirectory() || statIdentity(current) !== j.original ||
+                  directoryIdentity(linked) !== j.original || !only(linked, GENERATION_MARKER)) throw expiryHeld();
+            };
+            assertOriginal();
+            if (entryStat(localMarker)) {
+              verifyMarker(linked);
+              if (entryStat(heldMarker)) throw expiryHeld();
+              assertHold();
+              fs.renameSync(localMarker, heldMarker);
+            }
+            verifyMarker(holdFd);
+            fs.fsyncSync(holdFd);
+            fs.fsyncSync(linked);
+            assertOriginal(); assertHold();
+            try { fs.rmdirSync(original); }
+            catch (error) {
+              // An ordinary busy refusal can restore the exact marker. A crash
+              // after rmdir leaves it in escrow for recovery, not reconstruction.
+              if (error?.code === 'EBUSY' && entryStat(original) && !entryStat(localMarker)) {
+                assertOriginal(); assertHold(); verifyMarker(holdFd);
+                fs.renameSync(heldMarker, localMarker);
+                fs.fsyncSync(linked); fs.fsyncSync(holdFd);
+              }
+              throw error;
+            }
+          } finally { fs.closeSync(linked); }
+        }
+        assertHold(); verifyMarker(holdFd);
+        fs.fsyncSync(rootFd);
+        persistExpiry(r, stored, { ...j, phase:'removed' });
+      }
+      // Removal is durable before custody of the last marker is dropped.
+      // Never reopen or mutate the original pathname after that commitment.
+      assertHold();
+      if (entryStat(heldMarker)) {
+        verifyMarker(holdFd);
+        fs.unlinkSync(heldMarker);
+      }
+      fs.fsyncSync(holdFd);
+      assertHold();
+      fs.rmdirSync(holdPath);
+      fs.fsyncSync(rootFd);
+      return 'removed';
+    } finally { fs.closeSync(holdFd); }
   }
   function clearEmptyExpiryHold(rootFd, hold, holdPath, r) {
     // A pre-move failure may leave only the mkdir. Clearing that sidecar
@@ -828,7 +895,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     const rootFd = openNoFollow(root, { directory: true });
     const hold = `.lent-cleanup-${r.id}`, holdPath = heldPath(rootFd, hold);
     try {
-      // Interrupted marker movement must not rebind the original pathname.
+      if (r.expiry_cleanup !== null) return resumeExpiry(rootFd, r, hold, holdPath, r.expiry_cleanup);
+      // Legacy interrupted marker movement must not rebind the original pathname.
       if (fs.lstatSync(holdPath, { throwIfNoEntry: false })) clearEmptyExpiryHold(rootFd, hold, holdPath, r);
       const entry = expiryEntry(rootFd, r.id);
       if (entry.disposition) return entry.disposition;
@@ -852,7 +920,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   function purge({ force = false } = {}) {
     const t = now(), purged = [];
     // Wrapper timestamps are presentation data. Rows without a bridge clock sort last.
-    const terminal = db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL ORDER BY manifest_evidence_ms IS NULL, manifest_evidence_ms, rowid").all();
+    const terminal = db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL AND expiry_cleanup IS NULL ORDER BY manifest_evidence_ms IS NULL, manifest_evidence_ms, rowid").all();
     const measured = [];
     for (const original of terminal) {
       let r;
@@ -875,10 +943,11 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
         } catch { log({ kind:'lent_purge_mark_failed', run_id:r.id }); }
       }
     }
-    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_dir_generation,manifest_sha256 FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND manifest_pending IS NULL AND ended_at IS NOT NULL AND COALESCE(manifest_evidence_ms, unixepoch(ended_at)*1000) < ? ORDER BY rowid").all(t - RETENTION.rowMs)) {
+    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_dir_generation,manifest_sha256,expiry_cleanup FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND manifest_pending IS NULL AND ended_at IS NOT NULL AND COALESCE(manifest_evidence_ms, unixepoch(ended_at)*1000) < ? ORDER BY rowid").all(t - RETENTION.rowMs)) {
       try {
         // Legacy rows expire as metadata only. An exact bound row remains a
         // retry locator unless removed or its entry is proved absent/replaced.
+        if (r.expiry_cleanup !== null && !hasDirectoryIdentity(r)) throw expiryHeld();
         if (hasDirectoryIdentity(r)) removeExpiredRun(r);
       } catch {
         log({ kind:'lent_purge_cleanup_held', run_id:r.id });
