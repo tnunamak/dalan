@@ -23,19 +23,27 @@ function open(settlement = {}, file = join(home, `s${++n}.db`)) {
   const store = new Store(file, { elapsedNow: () => clock.t, capacity: 6, settlement: { intervalMs: 0, ...settlement } });
   return { store, clock, file };
 }
+// Reopen the same database as the same running host: the elapsed clock, the wall clock derived from it and the boot all
+// continue, as they do across a bridge restart. A fresh elapsed clock would be a rollback, which the bridge rightly refuses to trust.
+function reopen(prev, settlement = {}) {
+  const { store, clock, file } = prev, epoch = store.nowMs() - clock.t, bootId = store.leaseBootId;
+  const again = new Store(file, { elapsedNow: () => clock.t, now: () => epoch + clock.t, bootId, capacity: 6, settlement: { intervalMs: 0, ...settlement } });
+  return { store: again, clock, file };
+}
 const submit = (s, id) => s.submit(payload(id), { mode: 'none' }, '', 'owner');
 const claim = (s, id) => s.claim(id, 'dot', 'local-principal', 6);
 const envelope = (s, id) => s.db.prepare("SELECT * FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id);
 const refusal = fn => { try { fn(); } catch (error) { return error; } return null; };
 
 test('MigrationBackfillsOpenJobsOnly', () => {
-  const { store, file } = open();
+  const first = open(), { store } = first;
   submit(store, 'mig-done'); submit(store, 'mig-open');
   const c = claim(store, 'mig-done'); store.finish('mig-done', c.claim_id, 'completed', 'done', 'ok');
+  store.settlement.drain(); // the bridge that wrote this database kept its clock anchor, which the rewind below leaves in place
   // Rewind to a database from before W4: no settlement tables or triggers.
   store.db.exec('DROP TRIGGER settlement_terminal; DROP TRIGGER settlement_fence_insert; DROP TRIGGER settlement_fence_update; DROP TABLE settlement_envelopes; DROP TABLE settlement_faults; DROP TABLE settlement_service;');
   store.db.close();
-  const again = new Store(file, { capacity: 6 });
+  const { store: again } = reopen(first);
   assert.equal(envelope(again, 'mig-open').due_source, 'backfill');
   assert.equal(envelope(again, 'mig-open').state, 'open');
   assert.equal(envelope(again, 'mig-done'), undefined, 'a finished job is not an open obligation');
@@ -340,10 +348,10 @@ test('ReconcileClosesFaultIncidentAndAttestUnableOnlyAcknowledgesIt', () => {
 });
 
 test('IsolatedRowAndAttestationSurviveRestart', () => {
-  const { store, file } = repairHeldBridge();
+  const first = repairHeldBridge(), { store } = first;
   store.settlement.attestUnable('held', 'operator');
   store.db.close();
-  const { store: again } = open({ capacity: 9, horizonMs: 10 * MIN }, file);
+  const { store: again } = reopen(first, { capacity: 9, horizonMs: 10 * MIN });
   assert.deepEqual([envelope(again, 'held').state, envelope(again, 'held').outcome], ['isolated', 'settlement_fault'],
     'persistently unrecoverable cases stay visibly fault-isolated on restart');
   assert.equal(again.settlement.view('held').administrative_non_resolution, true, 'the attestation survives restart');
