@@ -12,6 +12,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import http from 'node:http';
 import { HOST_BUDGET_CEILINGS, parseHostBudget, runHostBudget } from '../src/host-budget.mjs';
+import { fakeGuestWall, STARTUP_LIMIT_MS } from './host-budget-wall-fixture.mjs';
 
 import { ensureFixtureHostUnitSuffix } from '../src/test-support/fixture-host-unit.mjs';
 
@@ -43,6 +44,19 @@ test('wall kill retains partial output and usage', { skip: !linux && 'Linux syst
   assert.equal(r.usage_complete,false);
 });
 
+test('wall receipt retains partial output and usage after the guest starts', { skip: !linux }, async () => {
+  const wall_ms=2500;
+  const {result:r,launch,armedAt,closedAt}=await fakeGuestWall({budgets:{...budgets,wall_ms}});
+  assert.deepEqual(launch,['check']);
+  assert(armedAt>wall_ms&&armedAt<STARTUP_LIMIT_MS,'fixture starts its wall only after output, independent of launch delay');
+  assert.equal(closedAt-armedAt,wall_ms);
+  assert.equal(r.error,'budget exceeded: wall'); assert.equal(r.exit.code,125);
+  assert.equal(r.stop.verified,true); assert.deepEqual(r.stop.remaining_pids,[]);
+  assert.match(r.bytes.toString(),/OUT_MARKER/); assert.match(r.bytes.toString(),/ERR_MARKER/);
+  assert(Number.isFinite(r.usage?.cpu_ms)&&r.usage.cpu_ms>0,JSON.stringify(r.usage));
+  assert.equal(r.usage_complete,false);
+});
+
 test('partial frames preserve cumulative bytes and cannot forge events', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
   const forged='{"event":"stopped","stop":{"verified":true}}';
   const r=await runHostBudget({dir:home,budgets:{...budgets,output_bytes:1024},enabled:true,phases:[
@@ -57,8 +71,33 @@ test('partial frames preserve cumulative bytes and cannot forge events', { skip:
 test('silent wall kill reports observed usage as incomplete', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
   const r=await runHostBudget({dir:home,budgets:{...budgets,wall_ms:2000},enabled:true,phases:[{name:'check',argv:['/usr/bin/sleep','10']}]});
   assert.equal(r.error,'budget exceeded: wall'); assert.equal(r.bytes.length,0);
-  assert.equal(r.usage_complete,false); assert(r.usage?.cpu_ms>0);
+  assert.equal(r.usage_complete,false); assert(Number.isFinite(r.usage?.cpu_ms)&&r.usage.cpu_ms>=0);
   assert.equal(r.usage.output_bytes,0); assert.equal(r.stop.verified,true);
+});
+
+test('silent wall receipt records observed CPU, including zero, as incomplete', { skip: !linux }, async () => {
+  const wall_ms=2000;
+  const {result:r,launch,armedAt,closedAt}=await fakeGuestWall({budgets:{...budgets,wall_ms},silent:true});
+  assert.deepEqual(launch,['check']);
+  assert(armedAt>wall_ms&&armedAt<STARTUP_LIMIT_MS,'fixture starts its wall from guest launch without output');
+  assert.equal(closedAt-armedAt,wall_ms);
+  assert.equal(r.error,'budget exceeded: wall'); assert.equal(r.exit.code,125); assert.equal(r.bytes.length,0);
+  assert.equal(r.usage_complete,false);
+  assert(Number.isFinite(r.usage?.cpu_ms)&&r.usage.cpu_ms>=0,'observed CPU must be a finite number, and zero is allowed');
+  assert.equal(r.usage.cpu_ms,0,'the silent fixture supplies measured zero');
+  assert.equal(r.usage.output_bytes,0);
+  assert.equal(r.stop.verified,true); assert.deepEqual(r.stop.remaining_pids,[]);
+});
+
+test('wall receipt fixture cannot hang before guest start or trust a missing stop', { skip: !linux }, async () => {
+  const waiting=await fakeGuestWall({budgets:{...budgets,wall_ms:2500},guestStart:false});
+  assert.deepEqual(waiting.launch,[]);
+  assert.equal(waiting.armedAt,null);
+  assert.equal(waiting.closedAt,STARTUP_LIMIT_MS);
+  assert.equal(waiting.result.stop.verified,false);
+  const lost=await fakeGuestWall({budgets:{...budgets,wall_ms:2000},silent:true,proveStop:false});
+  assert.equal(lost.result.stop.verified,false);
+  assert.equal(lost.result.error,'host budget stop unverified');
 });
 
 test('guest cannot allocate inotify instances and silent phases announce launch', { skip: !linux && 'Linux systemd/cgroup backend required' }, async () => {
