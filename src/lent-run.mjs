@@ -793,6 +793,35 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       }
     }
   }
+  function clearEmptyExpiryHold(rootFd, hold, holdPath, r) {
+    // A pre-move failure may leave only the mkdir. Clearing that sidecar
+    // does not grant authority from it: the original must still be bound.
+    const held = () => new Error('run cleanup finalization held');
+    const uid = process.getuid?.();
+    const privateDirectory = stat => uid !== undefined && stat.isDirectory() &&
+      stat.uid === BigInt(uid) && (stat.mode & 0o7777n) === 0o700n;
+    const parent = fs.fstatSync(rootFd, { bigint: true });
+    if (!privateDirectory(parent)) throw held();
+    const holdFd = openAt(rootFd, hold, { directory: true });
+    try {
+      const sidecar = fs.fstatSync(holdFd, { bigint: true });
+      if (!privateDirectory(sidecar) || sidecar.dev !== parent.dev) throw held();
+      const contents = fs.opendirSync(`/proc/self/fd/${holdFd}`, { bufferSize: 1 });
+      try { if (contents.readSync() !== null) throw held(); } finally { contents.closeSync(); }
+      const original = expiryEntry(rootFd, r.id);
+      if (original.disposition) throw held();
+      try {
+        if (directoryIdentity(original.fd) !== r.manifest_dir_identity) throw held();
+        requireGeneration(original.fd, r.manifest_dir_generation);
+        const linked = fs.lstatSync(holdPath, { bigint: true });
+        if (!privateDirectory(linked) || linked.dev !== sidecar.dev || linked.ino !== sidecar.ino) throw held();
+        // Nonrecursive: if emptiness changed, rmdir refuses. As with final
+        // run removal, the private parent is owned by the bridge actor.
+        fs.rmdirSync(holdPath);
+        fs.fsyncSync(rootFd);
+      } finally { fs.closeSync(original.fd); }
+    } finally { fs.closeSync(holdFd); }
+  }
   function removeExpiredRun(r) {
     if (!hasDirectoryIdentity(r) || !/^[a-f0-9]{16}$/.test(r.id) || r.dir !== runDir(r.id))
       throw new Error('run directory has no exact cleanup locator');
@@ -800,7 +829,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     const hold = `.lent-cleanup-${r.id}`, holdPath = heldPath(rootFd, hold);
     try {
       // Interrupted marker movement must not rebind the original pathname.
-      if (fs.lstatSync(holdPath, { throwIfNoEntry: false })) throw new Error('run cleanup finalization held');
+      if (fs.lstatSync(holdPath, { throwIfNoEntry: false })) clearEmptyExpiryHold(rootFd, hold, holdPath, r);
       const entry = expiryEntry(rootFd, r.id);
       if (entry.disposition) return entry.disposition;
       const { fd } = entry;

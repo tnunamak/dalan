@@ -744,3 +744,63 @@ test('an interrupted marker transition remains held across reopen without rebind
   assert.equal(fs.readFileSync(path.join(dir,'untouched'),'utf8'),'must remain held');
   assert.equal(fs.statSync(preserved,{bigint:true}).ino,exact.ino);
 });
+
+
+test('pre-move hold-open EBUSY recovers after reopen with the exact original marker and private empty hold',async t=>{
+  const f=fixture(t),id=f.start('hold-open-error'),dir=f.lent.runDir(id);
+  const hold=path.join(path.dirname(dir),'.lent-cleanup-'+id),marker=path.join(dir,'.run-generation');
+  await f.lent.cancel(id);
+  const expected=fs.statSync(marker,{bigint:true}).ino;
+  f.time(RETENTION.rowMs+1);
+  const open=fs.openSync;
+  let hit=0;
+  fs.openSync=(file,...args)=>{
+    if(typeof file==='string'&&file.startsWith('/proc/self/fd/')&&file.endsWith('/.lent-cleanup-'+id)){
+      hit++;throw Object.assign(Error('fixture hold open busy'),{code:'EBUSY'});
+    }
+    return open(file,...args);
+  };
+  try { f.lent.purge(); } finally { fs.openSync=open; }
+  assert.equal(hit,1);
+  assert.equal(fs.statSync(marker,{bigint:true}).ino,expected);
+  assert.equal(f.lent.row(id)?.dir,dir);
+  assert.deepEqual(fs.readdirSync(hold),[]);
+  await f.reopen();
+  f.lent.purge();
+  assert.equal(f.lent.row(id),undefined);
+  assert.equal(fs.existsSync(dir),false);
+  assert.equal(fs.existsSync(hold),false);
+});
+
+for(const issue of ['nonempty hold','nonprivate hold','nonprivate parent','symlink hold','missing marker','wrong marker']){
+  test('empty expiry hold recovery fails closed for '+issue,async t=>{
+    const f=fixture(t),id=f.start('unverified-hold'),dir=f.lent.runDir(id);
+    const root=path.dirname(dir),hold=path.join(root,'.lent-cleanup-'+id),marker=path.join(dir,'.run-generation');
+    await f.lent.cancel(id);
+    // Keep the short retention pass separate so this probes age cleanup only.
+    f.lent.purge({force:true});
+    fs.writeFileSync(path.join(dir,'untouched'),'fixture');
+    const elsewhere=path.join(f.area,'untouched-sidecar-target');
+    if(issue==='symlink hold'){
+      fs.mkdirSync(elsewhere,{mode:0o700});
+      fs.symlinkSync(elsewhere,hold,'dir');
+    } else {
+      fs.mkdirSync(hold,{mode:issue==='nonprivate hold'?0o755:0o700});
+      if(issue==='nonempty hold')fs.writeFileSync(path.join(hold,'fixture-sentinel'),'untouched');
+    }
+    if(issue==='nonprivate parent')fs.chmodSync(root,0o755);
+    if(issue==='missing marker')fs.unlinkSync(marker);
+    if(issue==='wrong marker'){
+      fs.unlinkSync(marker);
+      fs.writeFileSync(marker,'f'.repeat(64),{mode:0o400});
+    }
+    f.time(RETENTION.rowMs+1);
+    await f.reopen();
+    f.lent.purge();
+    assert.equal(f.lent.row(id)?.dir,dir);
+    assert.equal(fs.readFileSync(path.join(dir,'untouched'),'utf8'),'fixture');
+    assert.equal(fs.lstatSync(hold).isSymbolicLink(),issue==='symlink hold');
+    if(issue==='symlink hold')assert.deepEqual(fs.readdirSync(elsewhere),[]);
+    if(issue==='nonempty hold')assert.equal(fs.readFileSync(path.join(hold,'fixture-sentinel'),'utf8'),'untouched');
+  });
+}
