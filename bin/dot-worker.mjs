@@ -1657,7 +1657,9 @@ async function main() {
       // A refusal names its own reason (for example check_failed); a publication without a draft still names its branch.
       const newOperationNoEffect=newOperationNote(parsed.has('--new-operation'),result);
       const published=result.published, refused=!published&&result.reason&&result.reason!==result.decision.reason?result.reason:null;
-      delete result.published; if(!result.pr_url&&!published) delete result.branch; if(!refused) delete result.reason;
+      if(parsed.has('--dry-run')) { result.dry_run=true; result.published=false; }
+      else delete result.published;
+      if(!result.pr_url&&!published) delete result.branch; if(!refused) delete result.reason;
       if(newOperationNoEffect) result.new_operation=newOperationNoEffect;
       if(!json) {
         const reason=refused??result.decision.reason;

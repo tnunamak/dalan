@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { questionDeliveryRefusal } from '../question-delivery-scope.mjs';
-import { readEnv } from '../env.mjs';
+import { t3DeliveryDryRun } from '../env.mjs';
 import * as t3 from '../t3.mjs';
 import { loadMainThreadIds } from '../limits.mjs';
 import {proveW2WakeArchive} from '../w2-artifact-retention.mjs';
@@ -131,6 +131,10 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
     argv:(item,row)=>t3.sendArgs(row.thread_id,item.kind),
     // A quieted item reports 'pending', but finishAttempt is then a no-op: quietDelivery already moved it out of 'sending'.
     async send(item,{started}) {
+      if(t3DeliveryDryRun(env)) {
+        log({kind:'t3_dry_run',event_id:item.id,state:'preview'});
+        return {state:'preview',reason:'T3 fixture dry run; nothing sent',sendStarted:false};
+      }
       // retryInMs: when the W2 ledger scheduled the next try of a T3 start, the earliest it may run (drain waits at least that long).
       let state='failed',reason='',sendStarted=false,retryInMs;
       try {
@@ -149,8 +153,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
             if(prior&&ackLedger.has(prior))return {state:'delivered',reason:'recovered from durable T3 acceptance acknowledgment',sendStarted};
             return {state:'uncertain',reason:'legacy T3 send unconfirmed; original readback only',sendStarted};
           }
-          if(readEnv('DALAN_T3_DRY_RUN',env)==='1') { state='delivered'; log({kind:'t3_dry_run',event_id:item.id,state}); }
-          else {
+          {
             const target=await inspectThread(row.thread_id,row.environment_id);
             const current=store.get(item.request_id);
             const currentQuietReason=quiet(current);
@@ -261,6 +264,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
     // Each call looks at one page of held rows and the next call starts after it, wrapping to the oldest at the end. A fixed
     // oldest-first page would never reach the 21st wake while the first 20 parents stay held.
     async releaseHeld({limit=20}={}) {
+      if(t3DeliveryDryRun(env)) return [];
       const released=[], seen=new Map();
       let page=store.heldDeliveries(limit,heldCursor);
       if(page.length<limit&&heldCursor) page=page.concat(store.heldDeliveries(limit-page.length).filter(row=>!page.some(p=>p.id===row.id)));
@@ -295,6 +299,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
     async reconcile(item,row) {
       const local=await this.reconcilePositiveAck(item,row);
       if(local.state==='confirmed'||local.reason==='T3 accepted; W2 receipt repair pending') return local;
+      if(t3DeliveryDryRun(env)) return {state:'deferred',reason:'T3 fixture dry run; no remote observation'};
       try { return await reconcileMarker(row.thread_id,row.environment_id,item.id); }
       catch { return {state:'ambiguous',reason:'T3 reconciliation unavailable'}; }
     },

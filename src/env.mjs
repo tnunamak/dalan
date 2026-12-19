@@ -17,3 +17,6 @@ export function readEnv(name, env=process.env) {
   }
   return undefined;
 }
+
+// Fixture mode is not a delivery acknowledgment. Share the switch at selection and effect boundaries.
+export const t3DeliveryDryRun=(env=process.env)=>readEnv('DALAN_T3_DRY_RUN',env)==='1';

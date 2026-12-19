@@ -40,7 +40,7 @@ import { createWorkerCallbackEvidence, webhookAckBinding } from './worker-callba
 import { createBridgeTelemetry } from './bridge-telemetry.mjs';
 import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
-import { readEnv } from './env.mjs';
+import { readEnv, t3DeliveryDryRun } from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
@@ -2219,7 +2219,12 @@ async function submitPolicy(body,req,dryRun) {
   if(oldOptions&&Object.hasOwn(oldOptions,'relationships')) options.relationships=oldOptions.relationships;
   const policyReceipt=result=>{
     const preparation=checkPreparation({payload:identity,execution});
-    return {...result,execution,...(preparation?{check_preparation:preparation}:{})};
+    const qualification=dryRun&&!result.duplicate?{
+      verdict:'defer',
+      preview:{status:'conditional',unchecked:['bridge_open','recovery_point_open','destination_approval','repository_readiness']},
+      reasons:[{code:'admission_checks_deferred',field:'routing',message:'This preview did not verify the bridge or recovery gate, destination approval, or repository readiness.',fix:'Submit to check those gates before any work can be admitted.'}],
+    }:{};
+    return {...result,...qualification,execution,...(preparation?{check_preparation:preparation}:{})};
   };
   if(old)return policyReceipt(store.pullQueue.submit(JSON.parse(old.payload),identity,options,routing,approvals,owner,{dryRun}));
   let payload=identity,preflight=null;
@@ -4626,16 +4631,25 @@ async function reconcileRequest(requestId) {
     }
     const row=store.get(item.request_id),destination=await destinations.for(row.delivery_mode);
     const outcome=await destination.reconcile(item,row);
+    if(outcome.state==='deferred'||t3DeliveryDryRun()&&destination.name==='t3'&&outcome.state!=='confirmed')
+      return [{id:item.id,state:'deferred',reason:'T3 fixture dry run; no confirmed acknowledgment'}];
     store.reconciled(item.id,outcome.state==='confirmed'?'delivered':'uncertain',outcome.reason||'marker found',reconciliationFence(item,row));
     return [{id:item.id,state:outcome.state,reason:outcome.reason||null}];
   });
 }
+let fixtureT3AckCursor=null;
 async function reconcileTick() {
   return withReconcileLock(async()=>{
     const unknown=[];
     // These probes read only the local ACK ledger; no transcript/network lookup.
     // Check positive evidence for every candidate before applying its age policy.
-    for(const item of store.uncertainBatch()) {
+    const fixtureMode=t3DeliveryDryRun();
+    const live=store.uncertainBatch(undefined,25,{excludeFixtureT3:fixtureMode});
+    // Ambiguous fixture reads do not advance durable cadence. A separate in-memory cursor
+    // still gives later exact local ACKs a turn without starving webhook reconciliation.
+    const local=fixtureMode?store.fixtureT3AckBatch(fixtureT3AckCursor):[];
+    fixtureT3AckCursor=local.length===25?local.at(-1).id:null;
+    for(const item of [...live,...local]) {
       const row=item.request_id?store.get(item.request_id):null;
       let outcome={state:'ambiguous',reason:'bounded positive observation unsupported'};
       if(item.kind==='event') {
@@ -4649,6 +4663,7 @@ async function reconcileTick() {
       } else {
         const destination=row&&await destinations.for(row.delivery_mode);
         if(typeof destination?.reconcilePositiveAck==='function') outcome=await destination.reconcilePositiveAck(item,row);
+        if(t3DeliveryDryRun()&&destination?.name==='t3'&&outcome.state!=='confirmed') continue;
       }
       const changed=store.reconciled(item.id,outcome.state==='confirmed'?'delivered':'uncertain',outcome.reason||'positive acknowledgment found',reconciliationFence(item,row));
       if(changed&&outcome.state!=='confirmed') unknown.push(item.id);
@@ -4886,7 +4901,7 @@ setInterval(()=>void releaseFollowups(),500).unref();
 // A wake held because its parent was interrupted goes back to the queue once the parent runs again (see the T3 destination).
 let releasingHeld=false;
 const releaseHeldWakes=async()=>{
-  if(sealing()||releasingHeld||!store.heldDeliveries(1).length) return; releasingHeld=true;
+  if(t3DeliveryDryRun()||sealing()||releasingHeld||!store.heldDeliveries(1).length) return; releasingHeld=true;
   try { await trackRestartEffect(async()=>{const destination=await destinations.for('t3'); if((await destination.releaseHeld()).length) runDrain();}); }
   catch(error) { log({kind:'held_release_error',reason:String(error?.message??error).slice(0,300)}); }
   finally { releasingHeld=false; }

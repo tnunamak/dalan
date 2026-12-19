@@ -21,7 +21,7 @@ import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attempt
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,recordWorkCheckpointProjection,projectWorkRecovery,workContinuity} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,migrateW1PullOrders,orderTurnError,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import { defaultPath } from './paths.mjs';
-import { readEnv } from './env.mjs';
+import { readEnv, t3DeliveryDryRun } from './env.mjs';
 import { validateOwnerNote } from './submission-policy.mjs';
 import { artifactSecretRule, hasCredentialFieldText, hasSecretContent, redactOutput } from './redaction.mjs';
 import { withholdRequesterText, withoutRequesterLocalContext } from './requester-local-context.mjs';
@@ -241,6 +241,8 @@ import { assertCurrentTransportSession, currentTransportSession, migrateTranspor
 import { createPublicationOperations, migratePublicationBinding, migratePublicationOperations } from './publication-operations.mjs';
 // v3 Amendment 3 item 4: every route receives a terminal result with its verification leg settled or
 // typed not run. A result's delivery waits while its same-leg verification obligation is still open.
+// Webhook events are distinct even when they name an assignment whose owner destination is T3.
+const T3_OWNER_NOTICE="kind<>'event' AND EXISTS (SELECT 1 FROM assignments a WHERE a.request_id=notifications.request_id AND (a.delivery='t3' OR a.delivery GLOB 't3:?*'))";
 const RESULT_SETTLED="NOT EXISTS(SELECT 1 FROM delegated_result_obligations d JOIN delegated_result_obligations v ON v.report_id=d.report_id AND (v.kind='verification' AND v.state='open' OR v.kind='landing' AND v.state='unresolved') WHERE d.kind='delivery' AND d.operation_id=notifications.id)";
 
 function canonical(value) {
@@ -8849,6 +8851,7 @@ export class Store {
   startAttempt(id,argv) { return this.transaction(() => {
     const row=this.db.prepare('SELECT * FROM notifications WHERE id=?').get(id);
     if (!row || !['pending','failed'].includes(row.state) || this.paused()) return null;
+    if(t3DeliveryDryRun()&&this.db.prepare(`SELECT 1 FROM notifications WHERE id=? AND ${T3_OWNER_NOTICE}`).get(id)) return null;
     if(row.request_id&&row.kind!=='event'&&this.requesterRelationshipEnded(row.request_id)) {
       this.db.prepare("UPDATE notifications SET state='suppressed',last_error='requester_authority_revoked' WHERE id=?").run(id);
       return null;
@@ -9379,6 +9382,8 @@ export class Store {
   }); }
   // `retryInMs`: a destination's own earliest next try (the W2 ledger's backoff for a T3 start); the row waits at least that long.
   finishAttempt(id,attemptId,state,reason='',{retryInMs=0}={}) { return this.transaction(() => {
+    // A simulated adapter outcome is never a durable delivery state.
+    if(state==='preview') return;
     const row=this.db.prepare('SELECT kind,request_id,attempts,subscription_id,wake_kind,attempt_started_at FROM notifications WHERE id=?').get(id);
     const wait=Math.max(Math.min(60000,1000*2**Math.min(row.attempts,6)),Number.isSafeInteger(retryInMs)&&retryInMs>0?retryInMs:0);
     const changed=this.db.prepare('UPDATE notifications SET state=?,last_error=?,uncertain_reason=?,next_at=? WHERE id=? AND attempt_id=? AND state=\'sending\'').run(state,reason,state==='uncertain'?reason:null,Date.now()+wait,id,attemptId).changes;
@@ -9391,7 +9396,8 @@ export class Store {
     if(changed&&row.request_id&&['t3','blocker','watch'].includes(row.kind)&&(state==='delivered'||state==='uncertain')) this.lifecycle(row.request_id,state==='delivered'?'delivery_sent':'delivery_uncertain','system',row.kind);
   }); }
   recoverSends() { return this.transaction(() => {
-    const rows=this.db.prepare("SELECT id,kind,request_id,subscription_id,wake_kind FROM notifications WHERE state='sending'").all();
+    const liveOnly=t3DeliveryDryRun()?` AND NOT (${T3_OWNER_NOTICE})`: '';
+    const rows=this.db.prepare(`SELECT id,kind,request_id,subscription_id,wake_kind FROM notifications WHERE state='sending'${liveOnly}`).all();
     for (const row of rows) {
       const ordinary=row.kind==='event'&&['submit','rewake'].includes(row.wake_kind)&&this.ordinaryRewake(
         this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(row.subscription_id),row.request_id);
@@ -9400,7 +9406,7 @@ export class Store {
       openNoticeReconcile(this,row.id);
       if(row.request_id&&['t3','blocker','watch'].includes(row.kind)) this.lifecycle(row.request_id,'delivery_uncertain','system',`${row.kind}: interrupted send`);
     }
-    for(const row of this.db.prepare("SELECT * FROM notifications WHERE state='waiting'").all()) {
+    for(const row of this.db.prepare(`SELECT * FROM notifications WHERE state='waiting'${liveOnly}`).all()) {
       // Absence of a local waiter Map is not evidence that another process died.
       if(!waiterOwnerGone(row.attempt_id)) continue;
       if(!this.suppressStaleQuestion(row)) this.db.prepare("UPDATE notifications SET state='pending',next_at=0,last_error='waiter owner exited' WHERE id=? AND state='waiting'").run(row.id);
@@ -9422,16 +9428,25 @@ export class Store {
   due() {
     this.settleDelegatedLanding();
     const blocked=this.destinationBlockRecheck();
-    return this.db.prepare(`SELECT * FROM notifications WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=? AND ${RESULT_SETTLED} ORDER BY next_at,created_at,id`)
+    const liveOnly=t3DeliveryDryRun()?` AND NOT (${T3_OWNER_NOTICE})`: '';
+    return this.db.prepare(`SELECT * FROM notifications WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=? AND ${RESULT_SETTLED}${liveOnly} ORDER BY next_at,created_at,id`)
       .iterate(Date.now()).filter(row=>this.workerWakeSourceReady(row,blocked)).take(10).toArray();
   }
   uncertain(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND (? IS NULL OR request_id=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC").all(id??null,id??null); }
   uncertainOne(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND request_id=? ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC LIMIT 1").get(id)??null; }
   uncertainDue(now=this.nowMs()) { return this.uncertainBatch(now,1)[0]??null; }
-  uncertainBatch(now=this.nowMs(),limit=25) {
+  uncertainBatch(now=this.nowMs(),limit=25,{excludeFixtureT3=false}={}) {
     if(!Number.isFinite(now)||!Number.isInteger(now)||!Number.isFinite(new Date(now-60000).getTime())) return [];
     if(!Number.isInteger(limit)||limit<1||limit>25) throw new Error('invalid reconciliation batch limit');
-    return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','event') AND next_at<=? AND (last_reconciled_at IS NULL OR last_reconciled_at<=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC,id ASC LIMIT ?").all(now,iso(now-60000),limit);
+    const liveOnly=excludeFixtureT3?` AND NOT (${T3_OWNER_NOTICE})`: '';
+    return this.db.prepare(`SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','event') AND next_at<=? AND (last_reconciled_at IS NULL OR last_reconciled_at<=?)${liveOnly} ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC,id ASC LIMIT ?`).all(now,iso(now-60000),limit);
+  }
+  fixtureT3AckBatch(after=null,now=this.nowMs()) {
+    if(!Number.isFinite(now)||!Number.isInteger(now)||!Number.isFinite(new Date(now-60000).getTime())) return [];
+    return this.db.prepare(`SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal')
+      AND kind IN ('t3','watch','blocker','break') AND ${T3_OWNER_NOTICE}
+      AND next_at<=? AND (last_reconciled_at IS NULL OR last_reconciled_at<=?) AND (? IS NULL OR id>?)
+      ORDER BY id LIMIT 25`).all(now,iso(now-60000),after,after);
   }
   reconciled(id,state,reason,{attemptId,threadId,environmentId,targetWorker,attemptStartedAt,body,argv,assignmentStatus,deliveryMode,reportSnapshot}={}) { return this.transaction(() => {
     const row=this.db.prepare('SELECT n.*,a.thread_id,a.environment_id,a.target_worker FROM notifications n LEFT JOIN assignments a USING(request_id) WHERE n.id=?').get(id);
