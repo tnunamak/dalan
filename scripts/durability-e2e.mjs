@@ -214,7 +214,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   assert((await cli('get',ambiguous)).value.delivery.find(n=>n.kind==='t3').state==='uncertain','uncertain self-resend');
   log('T9 absent marker remains uncertain without resend');
 
-  // Pre-accept auth rejection ("invalid session credential") is retried with the same event ID; any other failure stays uncertain.
+  // The fake HTTP transport rejects authentication before dispatch with a typed 401; retries must keep the same event ID.
   const transcriptCount=async needle=>((await readFile(join(home,'transcript.jsonl'),'utf8')).split(needle).length-1);
   // The owner thread is one W2 binding, and v3 Amendment 5 lets a binding start at most ROUTE_RETRIES_PER_WINDOW (3) retries in
   // 15 minutes. Each retry scenario below stands for one in a fresh window: earlier attempts are aged past it before it starts.
@@ -225,7 +225,7 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   await waitFor(async()=>(await t3Row(retried)).state==='delivered','auth-rejection retries then delivers',30000);
   const retriedRow=await t3Row(retried);assert(retriedRow.attempts===3,'auth rejection attempt count '+retriedRow.attempts);
   assert(await transcriptCount(`[dot-bridge event ${retriedRow.id}]`)===1,'auth-rejected send delivered other than exactly once');
-  log('T9 invalid session credential retries and delivers exactly once');
+  log('T9 typed pre-dispatch authentication rejection retries and delivers exactly once');
   const midRetry=await finishWith('restart mid retry','auth-fail:2');
   await waitFor(async()=>{const r=await t3Row(midRetry);return r.state==='pending'&&r.attempts===1;},'first auth rejection recorded');
   await stop();await start();

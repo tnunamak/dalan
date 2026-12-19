@@ -208,9 +208,9 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                 else {
                 sendStarted=true;
                 const settle=(outcome,options)=>{ try { return claimed?w2Wake.settleThread(claimed.effectKey,outcome,options):{ok:true,retry:true}; } catch { return {ok:false,reason:'inbox_only:ledger_unavailable'}; } };
+                // Only results and worker questions use the transport with stable command/message IDs.
+                const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id}:undefined;
                 try {
-                    // Results and worker questions both send under IDs derived from the job and notification, so T3 replays a repeat.
-                    const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id}:undefined;
                     await callT3(t3.sendArgs(final.thread_id),finalMessage,resultDelivery?{resultDelivery}:undefined);
                     // The acknowledgment is durable first: T3 has the turn, so a W2 write that fails now is repaired on replay, never resent.
                     if(ack) ackLedger.record(ack,undefined,claimed?.effectKey??null);
@@ -223,7 +223,8 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                   const attempt=started.attempts+1;
                   // A typed refusal before dispatch sent nothing: the ledger records it as rejected before accept, and a retry
                   // is allowed only while both this destination's bound and the ledger's (attempts, backoff, window) allow it.
-                  const preAccept=t3.preAcceptAuthRejection(error), preDispatch=!preAccept&&t3.preDispatchFailure(error);
+                  const preAccept=resultDelivery&&t3.preAcceptAuthRejection(error);
+                  const preDispatch=resultDelivery&&!preAccept&&t3.preDispatchFailure(error);
                   if(preAccept||preDispatch) {
                     const again=settle('rejected',{retry:attempt<authRetryMax()});
                     // The next try waits for the ledger's backoff, so an early try does not spend one of this destination's attempts.

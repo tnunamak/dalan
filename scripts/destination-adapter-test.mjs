@@ -12,6 +12,7 @@ import { createDestinations, destinationName, registerDestination, validT3Thread
 import { parseDelivery } from '../src/delivery.mjs';
 import { Store } from '../src/store.mjs';
 import { sendArgs, marker, inspectThread, deliverT3, reconcileMarker, readArgs, createArgs, threadSendArgs, waitArgs, classifyThread, generationDrift } from '../src/t3.mjs';
+import { T3PreDispatchAuthError, T3PreDispatchError, resultDeliveryIds } from '../src/t3-transport.mjs';
 import { r4ThreadStates, r4Inspect } from './fixtures/t3-r4-thread-states.mjs';
 // The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
 const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
@@ -113,8 +114,8 @@ const items={
 const watchRow=(over={})=>baseRow({status:'claimed',watch:{state:'fired',notification_id:'evt_watch'},...over});
 
 // One scenario: rows[i] is what store.get returns on its i-th call (last repeats); inspect/quiet likewise per call.
-async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:{})],inspect=[{state:'active'},{state:'active'}],quiet=[null,null],paused=false,pauseOnSecondInspect=false,attemptCurrent=true,send=async()=>({}),attempts=0,dryRun=false,maxRetry=8,crash=false}) {
-  const seen={gets:0,order:[],inspects:[],quietCalls:0,quieted:[],held:[],notified:[],sends:[],sendOptions:[],logs:[],exits:[]};
+async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:{})],inspect=[{state:'active'},{state:'active'}],quiet=[null,null],paused=false,pauseOnSecondInspect=false,attemptCurrent=true,send=async()=>({}),attempts=0,dryRun=false,maxRetry=8,crash=false,ackLedger=null}) {
+  const seen={settled:[],claims:0,gets:0,order:[],inspects:[],quietCalls:0,quieted:[],held:[],notified:[],sends:[],sendOptions:[],logs:[],exits:[]};
   const pick=(list,i)=>list[Math.min(i,list.length-1)];
   const store={
     get(id) { assert.equal(id,rid); return pick(rows,seen.gets++); },
@@ -123,7 +124,10 @@ async function run({kind='t3',rows=[baseRow(kind==='blocker'?{status:'claimed'}:
     quietDelivery(id,reason) { seen.quieted.push([id,reason]); },
     holdDelivery(id,reason) { seen.held.push([id,reason]); },
   };
-  const destination=createT3Destination({ w2Wake: openT3Gate, store,
+  const destination=createT3Destination({ w2Wake:{
+    claimThread:(...args)=>{seen.claims++;return openT3Gate.claimThread(...args);},
+    settleThread:(_key,outcome,options)=>{seen.settled.push({outcome,options});return {ok:true};},
+  }, store,ackLedger,
     inspectThread:async(t,e)=>{ const step=pick(inspect,seen.inspects.length); seen.inspects.push([t,e]); seen.order.push('inspect'); if(pauseOnSecondInspect&&seen.inspects.length===2) seen.pauseRaised=true; if(step instanceof Error) throw step; return step; },
     callT3:async(argv,input,options)=>{ seen.sends.push([argv,input]); seen.sendOptions.push(options); seen.order.push('send'); return send(argv,input); },
     quiet:()=>{ seen.order.push('quiet'); return pick(quiet,seen.quietCalls++); },
@@ -494,7 +498,31 @@ await row('delivered + crash hook → exit(72); non-delivered + crash hook → n
   assert.deepEqual((await run({crash:true,inspect:[{state:'stopped'}]})).seen.exits,[]);
   assert.deepEqual((await run({crash:true,send:async()=>{ throw new Error('boom'); }})).seen.exits,[]);
 });
-const authError=()=>{ throw new Error('T3 command exit 1: Invalid session credential'); };
+const authError=()=>{ throw new T3PreDispatchAuthError('fixture refusal before dispatch'); };
+for(const [label,kind,error] of [
+  ['auth prose','t3',new Error('Invalid session credential')],
+  ['unverified child auth code','blocker',Object.assign(new Error('fixture child diagnostic'),{t3ErrorCode:'T3_PRE_DISPATCH_AUTH'})],
+  ['unconfirmed auth process stop','t3',Object.assign(new T3PreDispatchAuthError('fixture process stop unconfirmed'),{cleanupUnconfirmed:true})],
+  ['auth retry without stable identity','watch',new T3PreDispatchError('fixture before dispatch')],
+]) await row(label+' stays uncertain',async()=>{
+  const {result,seen}=await run({kind,...(kind==='watch'?{rows:[watchRow()]}:{}),send:async()=>{throw error;}});
+  assert.deepEqual(result,{state:'uncertain',reason:'T3 send unconfirmed',sendStarted:true});
+  assert.deepEqual(seen.settled,[{outcome:'unknown',options:undefined}]);
+  assert.equal(seen.sends.length,1);
+});
+await row('trusted pre-dispatch retries retain the exact attempt identity and existing ACK wins over any send',async()=>{
+  const first=await run({send:authError});
+  const second=await run({send:authError,attempts:1});
+  assert.deepEqual(first.seen.settled,[{outcome:'rejected',options:{retry:true}}]);
+  const ids=result=>result.seen.sendOptions.map(({resultDelivery:{jobId,effectId}})=>resultDeliveryIds(jobId,effectId));
+  assert.deepEqual(ids(first),ids(second));
+  assert.equal(ids(first).length,1);
+  assert.deepEqual(first.seen.sends,second.seen.sends);
+  const ack=await run({send:authError,ackLedger:{key:()=> 'fixture-ack',has:()=>true}});
+  assert.equal(ack.result.state,'delivered');
+  assert.equal(ack.seen.claims,0);
+  expectNoSend(ack.seen);
+});
 await row('pre-accept auth rejection below max → pending, will retry',async()=>{
   const {result}=await run({send:authError,attempts:0});
   assert.deepEqual(result,{state:'pending',reason:'pre-accept auth rejection (attempt 1/8), will retry',sendStarted:true});
