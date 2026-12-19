@@ -16,7 +16,7 @@ function disk(events,{cross=false,failOn}={}){
     events.push([op,value]);
     if(op===failOn?.[0]&&value===failOn[1])throw new Error('synthetic durability failure');
   };
-  return {constants:{O_WRONLY:1,O_NOFOLLOW:2}, openSync:file=>file,
+  return {constants:{O_WRONLY:1,O_NOFOLLOW:2,O_RDONLY:0}, openSync:file=>file,
     fsyncSync:file=>record('sync',file), closeSync(){}, mkdirSync(){},
     existsSync:()=>false, lstatSync:(file,options)=>options ? undefined : {isDirectory:()=>true},
     readdirSync:()=>['0123456789abcdef'], writeFileSync:(file)=>record('write',file),
@@ -78,9 +78,70 @@ test('service install receipt links or renames before syncing the receipt direct
   for(const create of [true,false]){
     const run=(log,options)=>load('service','function writeServiceReceipt','function prepareHome','writeServiceReceipt',{
       fs:disk(log,options),randomBytes:deterministic,
+      preparedInstallHold:()=>Object.assign(new Error('fixture typed hold'),{code:'service_install_receipt_unconfirmed'}),
     })(file,'fixture',create);
     const done=[];run(done);
     assert.deepEqual(done,[['write',file+'.tmp.tmp'],['sync',file+'.tmp.tmp'],[create?'link':'rename',file],['sync','/config'],['remove',file+'.tmp.tmp']]);
-    assert.throws(()=>run([],{failOn:['sync','/config']}),/synthetic durability failure/);
+    assert.throws(()=>run([],{failOn:['sync','/config']}),create ? {code:'service_install_receipt_unconfirmed'} : /synthetic durability failure/);
   }
+});
+
+test('retry holds a bound prepared receipt without independently verified Store',()=>{
+  const receipt={install_phase:'prepared',install_owner_sha256:'fixture'};
+  const build=assertBridgeDatabaseOpen=>load('service','function preparedInstallHold','function prepareHome','requirePreparedInstallStore',{
+    assertBridgeDatabaseOpen, process:{getuid:()=>7}, readStoredServiceOwner:()=>null,
+    fs:{...disk([]),constants:{O_RDONLY:0,O_NOFOLLOW:1,O_NONBLOCK:2},
+      fstatSync:()=>({isFile:()=>true,uid:7,nlink:1,mode:0o600,dev:1,ino:1,size:0}),
+      lstatSync:()=>({dev:1,ino:1})},
+  });
+  const verify=build((file,options)=>{
+    assert.equal(file,'/prepared/data/bridge.db');
+    assert.equal(options.managedHome,'/prepared');
+    return false;
+  });
+  assert.throws(()=>verify('/prepared','/prepared/data',receipt),{code:'service_install_receipt_unconfirmed'});
+  assert.throws(()=>build(()=>{throw new Error('synthetic Store hold');})('/prepared','/prepared/data',receipt),{code:'service_install_receipt_unconfirmed'});
+  assert.doesNotThrow(()=>build(()=>true)('/prepared','/prepared/data',receipt));
+  assert.doesNotThrow(()=>verify('/prepared','/prepared/data',{install_phase:'prepared'}),'older unbound receipts retain their original path');
+});
+
+test('first pre-upgrade witness flushes recursive parents before any publication',()=>{
+  const events=[], opts={kind:'pre-upgrade',state:{},copy:'fixture.bak',syncNamespace:true};
+  const run=failOn=>load('restore-witness','export function writeWitness','// The newest checkpoint','writeWitness',{
+    fs:{...disk(events,{failOn}), readdirSync:()=>[],readFileSync:()=> '{}',rmSync(){}}, process:{pid:4},
+    listNames:()=>[], witnessKey:()=> 'synthetic', readHead:()=>null, HEAD:'head.json',
+    nameOf:()=> 'generation', sign:()=> 'synthetic', writeHead:()=>events.push(['head','/sealed/w/h']),
+    refuse:(code,message)=>Object.assign(new Error(message),{code}), KEEP:200,
+  })('/sealed/w','h',opts);
+  assert.throws(()=>run(['sync','/sealed']),{code:'witness_unavailable',checkpointPublicationUnconfirmed:false});
+  assert.ok(!events.some(([op])=>op==='link'||op==='head'));
+  events.length=0;
+  run();
+  assert.deepEqual(events.slice(0,6),[['sync','/sealed/w/h'],['sync','/sealed/w'],['sync','/sealed'],['sync','/'],['sync','/sealed/w/h/witness.key'],['sync','/sealed/w/h']]);
+  // Stop after the generation link through a fault in head publication.
+  const uncertain=load('restore-witness','export function writeWitness','// The newest checkpoint','writeWitness',{
+    fs:{...disk(events),readFileSync:()=> '{}',rmSync(){}},process:{pid:4},listNames:()=>[],witnessKey:()=> 'synthetic',
+    readHead:()=>null,HEAD:'head.json',nameOf:()=> 'generation',sign:()=> 'synthetic',KEEP:200,
+    writeHead:()=>{throw new Error('synthetic head failure');},
+    refuse:(code,message)=>Object.assign(new Error(message),{code}),
+  });
+  assert.throws(()=>uncertain('/sealed/w','h',opts),{code:'witness_unavailable',checkpointPublicationUnconfirmed:true});
+});
+
+test('pre-upgrade backup retains a possibly witness-linked sealed copy without readiness or pruning',()=>{
+  const events=[];
+  const run=load('pre-migration-backup','export function backupBeforeMigration',null,'backupBeforeMigration',{
+    fs:{...disk(events),readdirSync:()=>assert.fail('no retention after uncertain witness')},process:{pid:42},
+    stampOf:()=> 'fixture',recoveryConfigGeneration:()=>1,historyState:()=>({}),issuerGeneration:()=>null,
+    DatabaseSync:class{prepare(){return {get:()=>({integrity_check:'ok'})};}close(){}},
+    sealFile:()=>events.push(['sealed']),homeIdOf:()=> 'fixture',RECOVERY_CONFIG_MANIFEST_VERSION:1,
+    writeWitness:(_root,_id,options)=>{
+      assert.equal(options.syncNamespace,true);
+      throw Object.assign(new Error('synthetic head failure'),{code:'witness_unavailable',checkpointPublicationUnconfirmed:true});
+    },discardScratch:()=>events.push(['discard_scratch']),
+  });
+  assert.throws(()=>run({prepare:()=>({run(){}})},'/store/db',90,{key:{},witnessRoot:'/witness',now:0}),
+    {code:'witness_unavailable',message:/copy was retained/});
+  assert.ok(!events.some(([op])=>op==='unlink'));
+  assert.ok(events.some(([op])=>op==='discard_scratch'));
 });

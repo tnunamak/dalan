@@ -92,9 +92,13 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     // any witness can refer to it or older snapshots can become prune-eligible.
     const destDir = fs.openSync(dir, 'r');
     try { fs.fsyncSync(destDir); } finally { fs.closeSync(destDir); }
-    writeWitness(witnessRoot ?? defaultWitnessRoot(filename, { adopt: true }), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
+    writeWitness(witnessRoot ?? defaultWitnessRoot(filename, { adopt: true }), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest), syncNamespace: true });
   } catch (error) {
-    if (error.code!=='EEXIST') try { fs.unlinkSync(dest); } catch { /* nothing was created */ }
+    if (error.code!=='EEXIST' && error.checkpointPublicationUnconfirmed!==true)
+      try { fs.unlinkSync(dest); } catch { /* nothing was created */ }
+    if (error.checkpointPublicationUnconfirmed===true) {
+      throw Object.assign(new Error('pre_upgrade_backup_failed: witness publication was not confirmed. The sealed copy was retained and the database was not upgraded.'), { code: 'witness_unavailable' });
+    }
     if (error.code === 'witness_unavailable' || error.code === 'owner_key_required') throw Object.assign(new Error(`pre_upgrade_backup_failed: ${error.message} The database was not upgraded.`), { code: error.code });
     throw new Error(`pre_upgrade_backup_failed: could not copy the database (schema ${oldVersion}) to ${dest} before upgrading it, so it was not upgraded: ${error.message}. Free disk space in ${dir} or make it writable, then start again.`);
   } finally {

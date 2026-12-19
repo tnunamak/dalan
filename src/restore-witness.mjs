@@ -318,15 +318,34 @@ function writeHead(dir, key, record, checkpointText) {
 const repairHint = 'A fresh `dalan backup` while the live database is healthy writes a new checkpoint chained from the newest valid one; in the disaster case use `--archive`.';
 
 // Write the next checkpoint for the home. `state` is `historyState` of the copy that was just made. Throws `witness_unavailable` when the
-// folder cannot be used; the caller must then discard the copy, because a copy without a checkpoint could never be restored.
-export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy }) {
+// folder cannot be used. Once publication is attempted, the error can name a copy that must be retained.
+export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy, syncNamespace = false }) {
   const dir = path.join(witnessRoot, homeId), temps = [];
+  let checkpointPublicationUnconfirmed = false;
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (syncNamespace) {
+      // Even an already-visible ancestor may come from an interrupted
+      // mkdir. Sync the full namespace, starting at the leaf, before
+      // admitting a pre-upgrade witness; do not guess which parent is durable.
+      for (let current = path.resolve(dir);;) {
+        const fd = fs.openSync(current, 'r');
+        try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        const parent = path.dirname(current);
+        if (parent === current) break;
+        current = parent;
+      }
+    }
     // Enumerate before creating a key, repairing the head or writing any checkpoint.
     const names = listNames(dir);
     const key = witnessKey(dir, true);
     if (!key) throw new Error('the witness key is damaged or not mode 0600');
+    if (syncNamespace) {
+      const keyFd = fs.openSync(path.join(dir, 'witness.key'), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      try { fs.fsyncSync(keyFd); } finally { fs.closeSync(keyFd); }
+      const dirFd = fs.openSync(dir, 'r');
+      try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    }
     const last = names.length ? readRecord(dir, names.at(-1), key) : null;
     if (names.length && !last) throw new Error(`the newest checkpoint ${names.at(-1)} does not verify`);
     if (last && last.record.home_id !== homeId) throw new Error(`the newest checkpoint ${names.at(-1)} belongs to another home`);
@@ -346,6 +365,7 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
     fs.writeFileSync(temp, JSON.stringify({ ...record, mac: sign(key, record) }), { flag: 'wx', mode: 0o600 });
     const fd = fs.openSync(temp, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     // link, not rename: a second writer that picked the same generation fails here instead of replacing the first one's checkpoint.
+    checkpointPublicationUnconfirmed = true;
     fs.linkSync(temp, file);
     fs.unlinkSync(temp);
     const dirFd = fs.openSync(dir, 'r'); try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
@@ -354,8 +374,8 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
     for (const old of names.slice(0, Math.max(0,names.length+1-KEEP))) fs.unlinkSync(path.join(dir, old));
     return record;
   } catch (error) {
-    for (const leftover of temps) fs.rmSync(leftover, { force: true });
-    throw refuse('witness_unavailable', `could not record the witness checkpoint in ${dir}: ${error.message}. Make ${witnessRoot} writable (set DALAN_WITNESS_DIR to move it), then try again.`);
+    for (const leftover of temps) try { fs.rmSync(leftover, { force: true }); } catch { /* Preserve the publication diagnostic. */ }
+    throw Object.assign(refuse('witness_unavailable', `could not record the witness checkpoint in ${dir}: ${error.message}. Make ${witnessRoot} writable (set DALAN_WITNESS_DIR to move it), then try again.`), { checkpointPublicationUnconfirmed });
   }
 }
 

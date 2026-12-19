@@ -1,4 +1,4 @@
-import {provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
+import {assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -341,6 +341,7 @@ function checkHomeScope(home, configDir, o, workers) {
     const data=managedServiceDataPath(home,defaultPath(home,'.local/share/dot-bridge'),existing);
     if (Object.hasOwn(existing,'install_owner_sha256')||readStoredServiceOwner(data)!==null)
       verifyManagedServiceOwner(home,configDir,readServiceOperatorKey(configDir),existing,data);
+    requirePreparedInstallStore(home, data, existing);
     if (!installPlanBindingMatches(existing)) fail('the service receipt no longer matches the inspected install plan; refusing to change it');
     const wanted = installReceipt(home, configDir, o, workers);
     for (const field of installPlanFields) {
@@ -377,6 +378,29 @@ function writePrivate(file, text) {
 
 // The strict receipt reader requires exactly 0600. Set it on the staged inode
 // before publishing, even when the inherited umask masks owner bits.
+function preparedInstallHold() {
+  return Object.assign(new Error('The prepared install receipt exists, but the initial Store is not independently verified. No new Store was provisioned.'), {
+    code: 'service_install_receipt_unconfirmed',
+    fix: ['Keep the receipt and service home unchanged. Have the owner verify the Store or repair the incomplete installation before retrying.'],
+  });
+}
+function requirePreparedInstallStore(home, data, receipt) {
+  // Older unbound receipts were not produced by the current two-step install.
+  if (receipt.install_phase !== 'prepared' || !Object.hasOwn(receipt, 'install_owner_sha256')) return;
+  const file = path.join(data, 'bridge.db');
+  try {
+    if (!assertBridgeDatabaseOpen(file, { allowPristine: true, managedHome: home })) throw preparedInstallHold();
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const info = fs.fstatSync(fd), named = fs.lstatSync(file);
+      if (!info.isFile() || info.uid !== process.getuid() || info.nlink !== 1 || (info.mode & 0o7777) !== 0o600 ||
+          info.dev !== named.dev || info.ino !== named.ino || (info.size !== 0 && readStoredServiceOwner(data,{repair:false}) === null)) throw preparedInstallHold();
+      fs.fsyncSync(fd);
+      const parent = fs.openSync(data, 'r');
+      try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+    } finally { fs.closeSync(fd); }
+  } catch { throw preparedInstallHold(); }
+}
 function writeServiceReceipt(file, text, create = false) {
   const temp = `${file}.${randomBytes(8).toString('hex')}.tmp`;
   const fd = fs.openSync(temp, 'wx', 0o600);
@@ -398,8 +422,13 @@ function writeServiceReceipt(file, text, create = false) {
     } else {
       fs.renameSync(temp, file);
     }
-    const receiptDir = fs.openSync(path.dirname(file), 'r');
-    try { fs.fsyncSync(receiptDir); } finally { fs.closeSync(receiptDir); }
+    try {
+      const receiptDir = fs.openSync(path.dirname(file), 'r');
+      try { fs.fsyncSync(receiptDir); } finally { fs.closeSync(receiptDir); }
+    } catch (error) {
+      if (create) throw preparedInstallHold();
+      throw error;
+    }
   } finally {
     fs.rmSync(temp, { force: true });
   }
