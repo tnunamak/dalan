@@ -607,6 +607,32 @@ test('a fix job is never sent without failure evidence', async () => {
   assert.equal(v.calls.submit.length, 1);
 });
 
+test('a temporary scope read is retried; a proven refusal is terminal for that head', async () => {
+  for(const retry of [true,false]){
+    const w=world({repos:{[REPO]:repoEntry({repair:repair()})}});
+    const id=retry?'job-scope-retry':'job-scope-terminal';
+    const head=await publishAndWatch(w,id,{checks:[check('unit')]});
+    await w.pass();
+    const fixId=jobId('fix',head);
+    w.finishFix(fixId,head);
+    let tries=0;
+    const build=w.ops.buildFix;
+    w.ops.buildFix=async args=>{
+      if(++tries===1)throw Object.assign(new Error('scope fixture'),{local_code:retry?'steward_fix_scope_retry':'steward_fix_scope_unverified'});
+      return build(args);
+    };
+    await w.pass();
+    const key=`apply:${fixId}`;
+    assert.equal(w.record.get(key).state,retry?'retry':'terminal');
+    await w.pass();
+    assert.equal(tries,1,'unchanged state does not spin or reopen');
+    w.advance(3600001);
+    await w.pass();
+    assert.equal(tries,retry?2:1);
+    assert.equal(JSON.parse(w.record.get(key).detail).reason,retry?'fix_ready':'steward_fix_scope_unverified');
+  }
+});
+
 test('a finished fix is built and kept for the owner, never pushed', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const head = await publishAndWatch(w, 'job-apply-1', { checks: [check('unit')] });
@@ -1537,6 +1563,39 @@ test('a sealed patch becomes a commit kept in the clone; nothing is written to t
   } finally { if (previous === undefined) delete process.env.DALAN_GIT; else process.env.DALAN_GIT = previous; }
 });
 
+test('steward fetches the original scope tree once from the approved remote when the clone is shallow', () => {
+  const {bare,clone}=repoFixture('scope-depth');
+  const original=git(clone,'rev-parse','HEAD');
+  fs.writeFileSync(path.join(clone,'b.txt'),'new branch edit\n');
+  git(clone,'add','.');
+  git(clone,'commit','-qm','tip');
+  const tip=git(clone,'rev-parse','HEAD'), branch='dalan/job-scope-depth';
+  git(clone,'push','-q','origin',`HEAD:refs/heads/${branch}`);
+  const bytes=patchOf(clone,()=>fs.writeFileSync(path.join(clone,'a.txt'),'one\nfixed\n'));
+  const shallow=scratch('scoped-shallow');
+  git(shallow,'clone','--quiet','--depth','1','--branch',branch,`file://${bare}`,'.');
+  assert.notEqual(spawnSync('git',['-C',shallow,'cat-file','-e',original]).status,0);
+  const input={clone:shallow,remote:'origin',repo:REPO,branch,expectedSha:tip,patchBytes:bytes,message:'Fix',
+    publisher:{attestation:{principal:'dalan-steward'},covers:()=>true}};
+  const originalAssignment={execution_scope:'implementation',scope_paths:['.'],inputs:[{github_repo:REPO,base_sha:original}],deny_path_terms:['a']};
+  const commands=path.join(scratch('scope-depth-log'),'commands');
+  const previous=process.env.DALAN_GIT;
+  process.env.DALAN_GIT=gitLog(commands);
+  try{
+    const ready=buildFixCommit({...input,originalAssignment});
+    assert.equal(ready.ready,true);
+    assert.equal(git(shallow,'show',`${ready.sha}:a.txt`),'one\nfixed');
+    const fetches=()=>fs.readFileSync(commands,'utf8').split('\n').flatMap(line=>line.match(/(?:^|\s)(fetch --no-tags --no-write-fetch-head .*)$/)?.slice(1)??[]);
+    assert.deepEqual(fetches(),[`fetch --no-tags --no-write-fetch-head origin ${original}`]);
+    const missing='f'.repeat(40), tree=base_sha=>[{github_repo:REPO,base_sha}];
+    assert.throws(()=>buildFixCommit({...input,originalAssignment:{...originalAssignment,inputs:tree(missing)}}),
+      {local_code:'steward_fix_scope_retry'});
+    const before=fetches();
+    assert.equal(buildFixCommit({...input,originalAssignment:{...originalAssignment,inputs:tree(missing),deny_path_terms:[]}}).already,true);
+    assert.deepEqual(fetches(),before,'empty deny terms require no original tree fetch');
+  }finally{if(previous===undefined)delete process.env.DALAN_GIT;else process.env.DALAN_GIT=previous;}
+});
+
 test('a fix for a branch that moved is stale and is not built over it', () => {
   const { bare, clone } = repoFixture('stale');
   const base = git(clone, 'rev-parse', 'HEAD');
@@ -1828,6 +1887,38 @@ test('adopt makes a pull request published by hand the steward\'s to repair, and
   const release = acquirePassLock(dataDir);
   await assert.rejects(() => stewardCommand(['adopt', `${REPO}#1`], deps, seams), /another steward pass is running/);
   release();
+});
+
+test('steward buildFix distinguishes a missing read from a proven denial before downloading', async () => {
+  const dir=scratch('scope-get'),grantFile=path.join(dir,'materialize.json');
+  installFixturePublisher(grantFile,[REPO]);
+  const original={request_id:'job-owner-scope',status:'finished',assignment:{inputs:[{github_repo:REPO,base_sha:sha('scope')}]}};
+  let gets=0, downloads=0, reply=original, readError=false;
+  const deps={home:dir,receipts:dir,receiptFor:()=>({token:'fixture'}),
+    async request(url,method){
+      assert.equal(url,'/get?id=job-owner-scope&peek=1');
+      assert.equal(method,'GET');
+      gets++;
+      if(readError)throw new Error('temporary read');
+      return reply;
+    },
+    async downloadBytes(){downloads++;throw new Error('fixture reached download');}};
+  const ops=createStewardOps(deps,{policy:{repos:{}},grantFile});
+  const fix={clone:dir,repo:REPO,branch:'dalan/job-owner-scope',expectedSha:sha('fix'),
+    originalRequestId:original.request_id,got:{request_id:'job-fix-scope'},art:{artifact_id:'fixture'},message:'fix'};
+  readError=true;
+  await assert.rejects(ops.buildFix(fix),{local_code:'steward_fix_scope_retry'});
+  readError=false;reply=null;
+  await assert.rejects(ops.buildFix(fix),{local_code:'steward_fix_scope_retry'});
+  for(const denied of [{authority_revoked:true},{revised_by:'new-job'},{status:'queued'},{assignment:{inputs:[{github_repo:'other/repo',base_sha:sha('scope')}]}}]){
+    reply={...original,...denied};
+    await assert.rejects(ops.buildFix(fix),{local_code:'steward_fix_scope_unverified'});
+  }
+  assert.equal(gets,6);
+  assert.equal(downloads,0);
+  reply=original;
+  await assert.rejects(ops.buildFix(fix),/fixture reached download/);
+  assert.equal(downloads,1);
 });
 
 test('a kept fix that cannot be built names the real publisher problem (R-127)', async () => {

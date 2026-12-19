@@ -75,7 +75,7 @@ const scopeRefusal = (code, detail) => Object.assign(new Error(detail), { local_
 
 export function assertStewardFixPaths(original, files, tracked) {
   if (!original || !['implementation','read-only'].includes(original.execution_scope) ||
-      ['scope_paths','output_paths','scope_excluded'].some(key => original[key] != null && !Array.isArray(original[key])))
+      ['scope_paths','output_paths','scope_excluded','deny_path_terms'].some(key => original[key] != null && !Array.isArray(original[key])))
     throw scopeRefusal('steward_fix_scope_unverified', 'the original job’s writable scope could not be verified');
   let writable;
   try { writable = writableScope(original); }
@@ -112,14 +112,18 @@ export function buildFixCommit({ clone, remote, branch, expectedSha, patchBytes,
     const tracked = new Set();
     // A later branch may contain paths that were not tracked by the original
     // job. For name-term exceptions, only the original exact tree is proof.
-    if (originalAssignment?.deny_path_terms) {
+    if (Array.isArray(originalAssignment?.deny_path_terms) && originalAssignment.deny_path_terms.length > 0) {
       const base = originalAssignment.inputs?.find(input => input.github_repo === repo)?.base_sha;
-      if (!sha40.test(base ?? '') || !has(base))
-        throw scopeRefusal('steward_fix_scope_unverified', 'the original job’s exact tree is unavailable');
+      if (!sha40.test(base ?? ''))
+        throw scopeRefusal('steward_fix_scope_unverified', 'the original job does not name a valid exact tree');
+      if (!has(base)) {
+        run(clone, ['fetch', '--no-tags', '--no-write-fetch-head', remote, base], { env: netEnv, label: 'fetch the original commit' });
+        if (!has(base)) throw scopeRefusal('steward_fix_scope_retry', 'the original job’s exact tree is unavailable');
+      }
       for (const file of files) {
         const r = run(clone, ['--literal-pathspecs', 'ls-tree', '-z', base, '--', file],
           { env: localEnv, label: 'read only the original path entry', encoding: 'buffer' });
-        if (r.error || r.status !== 0) throw scopeRefusal('steward_fix_scope_unverified', 'the original job’s exact tree is unavailable');
+        if (r.error || r.status !== 0) throw scopeRefusal('steward_fix_scope_retry', 'the original job’s exact tree could not be read');
         if (r.stdout.length) tracked.add(file);
       }
     }

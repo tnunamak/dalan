@@ -60,9 +60,13 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
       if (!publisher || !publisher.covers(repo)) throw publisherRefusal(publisher ? 'publisher_credential_scope' : 'publisher_credential_missing', repo);
       let source;
       try { source = await getJob(originalRequestId); }
-      catch { throw Object.assign(new Error('the original job’s writable scope could not be read'), { local_code: 'steward_fix_scope_unverified' }); }
-      if (source?.request_id !== originalRequestId || source.status !== 'finished' || source.authority_revoked || source.revised_by ||
-          !source.assignment?.inputs?.some(input => input.github_repo === repo && /^[a-f0-9]{40}$/.test(input.base_sha))) {
+      catch { throw Object.assign(new Error('the original job’s writable scope could not be read'), { local_code: 'steward_fix_scope_retry' }); }
+      if (source?.request_id !== originalRequestId || typeof source.status !== 'string') {
+        throw Object.assign(new Error('the original job’s owner response could not be verified'), { local_code: 'steward_fix_scope_retry' });
+      }
+      if (source.status !== 'finished' || source.authority_revoked || source.revised_by ||
+          !Array.isArray(source.assignment?.inputs) ||
+          !source.assignment.inputs.some(input => input?.github_repo === repo && /^[a-f0-9]{40}$/.test(input.base_sha))) {
         throw Object.assign(new Error('the original job’s writable scope could not be verified'), { local_code: 'steward_fix_scope_unverified' });
       }
       const bytes = await deps.downloadBytes(art.artifact_id, headers(got.request_id));
