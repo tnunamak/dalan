@@ -19,6 +19,16 @@ const prNumber = (url, repo) => { const prefix = 'https://github.com/' + repo.to
   return /^[1-9]\d{0,9}$/.test(tail) ? Number(tail) : null; };
 const githubUrl = value => typeof value === 'string' && /^https:\/\/github\.com\/[^\s]{1,400}$/.test(value) ? value : null;
 
+function monotonicPublication(rows) {
+  const newest=rows.at(-1);
+  if(!newest)return null;
+  const rank=row=>row.approval?.destination_gate?.phase==='pr'?2:row.approval?.destination_gate?.phase==='push'?1:0;
+  return rows.reduceRight((best,row)=>row.request_id===newest.request_id&&
+    typeof row.repo==='string'&&typeof newest.repo==='string'&&row.repo.toLowerCase()===newest.repo.toLowerCase()&&row.patch_sha256===newest.patch_sha256&&
+    row.branch===newest.branch&&row.pr_url===newest.pr_url&&row.head_sha===newest.head_sha&&
+    (row.generation??null)===(newest.generation??null)&&rank(row)>rank(best)?row:best,newest);
+}
+
 function readLog(file) {
   try {
     const entry = fs.lstatSync(file);
@@ -40,7 +50,7 @@ export function recordPublication(grantFile, publication, now = new Date()) {
 }
 
 function appendPublication(log, { request_id, repo, patch_sha256, branch, pr_url, head_sha, generation, visibility, base_moved, stale, approval }, now) {
-  const previous=readLog(log).findLast(row=>row?.request_id===request_id&&row.pr_url===pr_url&&row.head_sha===head_sha);
+  const previous=monotonicPublication(readLog(log).filter(row=>row?.request_id===request_id&&row.pr_url===pr_url&&row.head_sha===head_sha));
   const gate=approval?.destination_gate;
   const canonicalScope=values=>Array.isArray(values)&&values.length>0&&
     values.every(destination=>typeof destination==='string'&&repoPattern.test(destination))
@@ -83,7 +93,7 @@ export function readPublication(grantFile, requestId, { repo = null, patchSha256
     sha40.test(row.head_sha ?? '') && sha256.test(row.patch_sha256 ?? '') &&
     prNumber(row.pr_url, row.repo) !== null &&
     (!repo || row.repo.toLowerCase() === repo.toLowerCase()) && (!patchSha256 || row.patch_sha256 === patchSha256);
-  return readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)).filter(valid).at(-1) ?? null;
+  return monotonicPublication(readLog(path.join(path.dirname(grantFile), PUBLICATION_LOG)).filter(valid));
 }
 
 // The job a branch was published for. A branch Dalan named after the job (dalan/<id>) says so itself; a content-addressed one

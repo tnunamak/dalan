@@ -269,3 +269,22 @@ test('every not-run fix key is defined once; the checks.json one covers submit t
   assert.match(text, /no check plan was frozen/);
   assert.match(text, /owner host/);
 });
+
+test('legacy audit append cannot regress an exact draft across rollout', () => {
+  const grant=grantDir('mixed-audit-writers');
+  const pub={...publication(NEW),generation:1};
+  const file=path.join(path.dirname(grant),'materialize-audit.jsonl');
+  const approval=phase=>({kind:'per_pr',patch_sha256:PATCH,base_sha:OLD,head_sha:NEW,approved_head_sha:NEW,
+    destination_gate:{state:'on',opt_out:false,destinations:[REPO],phase}});
+  recordPublication(grant,{...pub,approval:approval('pr')});
+  const oldAppend=row=>fs.appendFileSync(file,JSON.stringify({...row,approval:approval('push')})+'\n');
+  oldAppend(pub);
+  assert.equal(readPublication(grant,ID).approval.destination_gate.phase,'pr');
+  const previous=fs.readFileSync(file,'utf8');
+  recordPublication(grant,{...pub,approval:approval('push')});
+  assert.equal(fs.readFileSync(file,'utf8'),previous);
+  oldAppend({...pub,generation:2});
+  const latest=readPublication(grant,ID);
+  assert.equal(latest.generation,2);
+  assert.equal(latest.approval.destination_gate.phase,'push');
+});
