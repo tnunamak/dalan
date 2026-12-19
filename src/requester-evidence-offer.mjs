@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
+import {requesterLocalContextSelection} from './requester-local-context.mjs';
 
 const maxAssignmentBytes=1024*1024;
 const valueFlags=new Set(['--file','--context-file','--worker','--execution']);
@@ -76,6 +77,12 @@ export async function requesterEvidenceOffer(argv, {
   const linked=follow||correct;
   const flags=linked?parseEvidenceFollow(argv):parseEvidenceOffer(argv);
   if(!flags||(correct&&flags.local_context_file))return {exitCode:2,value:{code:correct?'invalid_active_correction_arguments':follow?'invalid_follow_arguments':'invalid_offer_arguments',error:correct?'dalan correct-active SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) --json':follow?followUsage:usage,request_certainty:'not_sent'}};
+  if(flags.local_context_file!==undefined) {
+    try { requesterLocalContextSelection(flags.local_context_file); }
+    catch(error) {
+      return {exitCode:2,value:{code:error.code,error:'Select a relative Markdown or text file under the configured local root. No request was submitted.',request_certainty:'not_sent'}};
+    }
+  }
   let assignment;
   try {
     assignment=flags.file?read(flags.file):{schema_version:1,request_id:flags.id,brief:flags.brief,inputs:[],execution_scope:'read-only',expected_output:'A plain-text answer.'};

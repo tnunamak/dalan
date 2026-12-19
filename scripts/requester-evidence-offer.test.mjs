@@ -260,3 +260,96 @@ test('a top-level repo repeated as the only input, with no commit, is the shorth
     {assignment:{inputs:[{github_repo:pin.github_repo}]}},
   ]) assert.equal(withoutRepeatedRepository(kept),kept);
 });
+
+test('absolute or traversal context selectors are refused before reading work files or resolving an offer',async t=>{
+  const {root,args}=fixture(t);
+  let read=0,work=0,complete=0,bridge=0,capture=0;
+  const route=createRequesterWorkRoute({
+    complete:async params=>{complete++;return {args:params,filled:[]};},
+    credential:()=> 'inert-owner',
+    call:async()=>{bridge++;return {};},
+    capture:()=>{capture++;throw new Error('owned fixture must not be read');},
+  });
+  for(const selector of [join(root,'evidence.md'),'C:/fixture/evidence.md','../evidence.md','file:///fixture/evidence.md']) {
+    const cliArgs=args.map(x=>x==='evidence.md'?selector:x);
+    const adapters={read:()=>{read++;return assignment;},work:async()=>{work++;return {};}};
+    const cli=await requesterEvidenceOffer(cliArgs,adapters);
+    const follow=await requesterEvidenceOffer([subagent_id,'fixture_prior_1206','--file',args[1],'--context-file',selector,'--json'],
+      {...adapters,follow:true});
+    const direct=await route('dalan_work_offer',{
+      assignment,worker:'dot',execution:'none',local_context_file:selector,require_local_context:true,
+    });
+    assert.deepEqual({read,work,complete,bridge,capture},{read:0,work:0,complete:0,bridge:0,capture:0});
+    assert.equal(cli.exitCode,2);
+    assert.equal(cli.value.code,'context_invalid_selection');
+    assert.equal(cli.value.request_certainty,'not_sent');
+    assert.deepEqual(follow,cli);
+    assert.equal(direct.structuredContent.code,'context_invalid_selection');
+    assert.equal(direct.structuredContent.request_certainty,'not_sent');
+    assert.equal(JSON.stringify([cli,direct]).includes(selector),false,'refusal must not copy the selector');
+  }
+});
+
+test('repo-less prose mentioning an owned filename stays text and does not select the file',async t=>{
+  const {root}=fixture(t);
+  const prose={...assignment,brief:'Discuss the examples named evidence.md and '+join(root,'evidence.md')+'.'};
+  let capture=0, payload;
+  const route=createRequesterWorkRoute({
+    complete:async args=>({args,filled:[]}),
+    credential:()=> 'inert-owner',
+    capture:()=>{capture++;throw new Error('prose cannot select bytes');},
+    call:async (pathname,options)=>{
+      if(pathname.startsWith('/subagent?')) return {subagent_id:new URL(pathname,'https://fixture.invalid').searchParams.get('id'),work:[]};
+      assert.equal(pathname,'/submit');
+      payload=options.payload;
+      return {request_id:assignment.request_id,subagent_id:payload.subagent_id,status:'queued'};
+    },
+  });
+  const result=await route('dalan_work_offer',{assignment:prose,worker:'dot',execution:'none'});
+  assert.equal(result.isError,undefined,JSON.stringify(result));
+  assert.equal(capture,0);
+  assert.equal(payload.assignment.brief,prose.brief);
+  assert.deepEqual(payload.assignment.inputs,[]);
+  assert.equal(JSON.stringify(payload).includes('x'.repeat(200)),false);
+});
+
+test('only the explicitly selected repo-less document crosses the inert owner route',async t=>{
+  const {root,args}=fixture(t);
+  const {createHash}=await import('node:crypto');
+  const {realpathSync}=await import('node:fs');
+  const canonicalRoot=realpathSync(root); // The hosted runner may expose tmpdir through an alias.
+  const {captureRequesterLocalContext,decodeRequesterLocalContext}=await import('../src/requester-local-context.mjs');
+  const selected='Only these synthetic notes were selected.';
+  const file=join(root,'evidence.md');
+  writeFileSync(file,selected);
+  writeFileSync(join(root,'withheld.md'),'Synthetic excluded file, not part of the selected context.');
+  const offered={...assignment,brief:'Compare this evidence with the filename withheld.md mentioned here.'};
+  writeFileSync(args[1],JSON.stringify(offered));
+  let sent=0,selections=[];
+  const route=createRequesterWorkRoute({
+    complete:async args=>({args,filled:[]}),
+    credential:()=> 'inert-owner',
+    capture:(selection,maxBytes)=>{
+      selections.push(selection);
+      return captureRequesterLocalContext({root:canonicalRoot,selection,maxBytes,localRequester:true,
+        policy:{excludedPaths:['withheld.md'],credentialPathTerms:[]}});
+    },
+    call:async (pathname,{payload})=>{
+      if(pathname==='/requester-capabilities')return {selected_context_max_bytes:1024};
+      if(pathname.startsWith('/subagent?')) return {subagent_id:new URL(pathname,'https://fixture.invalid').searchParams.get('id'),work:[]};
+      assert.equal(pathname,'/submit'); sent++;
+      const attached=decodeRequesterLocalContext(payload.assignment.brief);
+      assert.deepEqual(payload.assignment.inputs,[]);
+      assert.deepEqual(attached,{text:selected,manifest:{version:1,kind:'requester_text',display_name:'evidence.md',
+        encoding:'utf-8',byte_length:Buffer.byteLength(selected),sha256:createHash('sha256').update(selected).digest('hex')}});
+      assert.equal(JSON.stringify(payload).includes(root),false);
+      assert.equal(JSON.stringify(payload).includes(canonicalRoot),false);
+      assert.equal(JSON.stringify(payload).includes('Synthetic excluded file'),false);
+      return {request_id:assignment.request_id,subagent_id:payload.subagent_id,status:'queued'};
+    },
+  });
+  const result=await requesterEvidenceOffer(args,{work:route});
+  assert.equal(result.exitCode,0,JSON.stringify(result));
+  assert.equal(sent,1);
+  assert.deepEqual(selections,['evidence.md']);
+});

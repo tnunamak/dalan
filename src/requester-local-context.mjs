@@ -37,18 +37,25 @@ export function assertRequesterLocalContextPath(selection, {excludedPaths,creden
       hasSecretContent(selection) || hasCredentialFieldText(selection)) fail('context_path_withheld');
 }
 
+// The selector is a local interface field, not a filename to derive from
+// prose or a URI to resolve. Validate it before consulting an owner route.
+export function requesterLocalContextSelection(selection) {
+  if (!isLiteralScopePath(selection)||/^[A-Za-z][A-Za-z0-9+.-]*:/.test(selection)||
+      selection.split('/').some(part=>!part||part==='.'||part==='..'||part.startsWith('.')))
+    fail('context_invalid_selection');
+  const displayName=path.posix.basename(selection).normalize('NFC');
+  if (!nameOK(displayName)) fail('context_unsupported_document');
+  return displayName;
+}
+
 // The local requester must provide this explicit selection. No remote worker setting,
 // environment variable, working directory or embedded reference is accepted as a substitute.
 export function captureRequesterLocalContext({root, selection, policy, localRequester=false, maxBytes=requesterLocalContextMaxBytes}) {
   if (localRequester!==true) fail('context_local_requester_required');
   requesterAdvertisedContextLimit(maxBytes);
   checkedPolicy(policy);
-  if (typeof root!=='string'||!path.isAbsolute(root)||path.resolve(root)!==root||
-      !isLiteralScopePath(selection)||typeof selection!=='string'||selection.includes('\\')||
-      selection.split('/').some(p=>!p||p==='.'||p==='..'||p.startsWith('.')))
-    fail('context_invalid_selection');
-  const display_name=path.posix.basename(selection).normalize('NFC');
-  if (!nameOK(display_name)) fail('context_unsupported_document');
+  if (typeof root!=='string'||!path.isAbsolute(root)||path.resolve(root)!==root) fail('context_invalid_selection');
+  const display_name=requesterLocalContextSelection(selection);
   assertRequesterLocalContextPath(selection,policy);
   let fd;
   try {

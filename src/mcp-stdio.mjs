@@ -35,7 +35,7 @@ import { callerWakeDecision, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BI
 import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-recovery.mjs';
 import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
-import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
+import { captureRequesterLocalContext, requesterAdvertisedContextLimit, requesterLocalContextSelection, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion } from './contract-versions.mjs';
 import { consumerCandidates, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
@@ -886,6 +886,12 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting) {
         const refusal=workInstructionRefusal(name,rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
+        if(rawArgs.local_context_file!==undefined) {
+          try { requesterLocalContextSelection(rawArgs.local_context_file); }
+          catch(error) {
+            throw unavailable(error.code,'Select a relative Markdown or text file under the configured local root. No request was submitted.');
+          }
+        }
       }
       // Selected-local-context implementation already has a stricter pre-I/O
       // validator with stable refusal codes. Keep checking raw shorthand here
