@@ -235,7 +235,15 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   const recordClaimWork = (r, { managerActive = false } = {}) => {
     if (r.state !== 'working' || r.cancel_requested_at || !r.claim_id || !Number.isSafeInteger(r.claim_epoch) || !(now() < r.claim_wall_until_ms)) return;
     let bytes = 0;
-    try { const stat = fs.lstatSync(path.join(r.dir, 'out.log')); if (stat.isFile()) bytes = stat.size; } catch { /* no output yet */ }
+    try {
+      const fd = openRunLog(r);
+      if (fd !== null) {
+        try { const stat = fs.fstatSync(fd); if (stat.isFile()) bytes = stat.size; }
+        finally { fs.closeSync(fd); }
+      }
+    } catch { /* unavailable output cannot attest work */ }
+    const observedAt = now();
+    if (!(observedAt < r.claim_wall_until_ms)) return;
     const grew = bytes > r.claim_output_bytes;
     if (grew) { try { db.prepare('UPDATE lent_runs SET claim_output_bytes=max(claim_output_bytes,?) WHERE id=?').run(bytes, r.id); }
       catch (error) { log({ kind: 'lent_claim_activity_refused', run_id: r.id, reason: error.code ?? 'claim_output_unrecorded' }); return; } }
@@ -245,7 +253,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     try {
       // Check the old grant/evidence before publishing fresh evidence: an expired active row cannot be revived.
       if (store.recordLentRunClaimWork?.(r.request_id, r.claim_id, r.claim_epoch, r.worker))
-        db.prepare('UPDATE lent_runs SET claim_live_seen_ms=? WHERE id=?').run(now(), r.id);
+        db.prepare('UPDATE lent_runs SET claim_live_seen_ms=? WHERE id=?').run(observedAt, r.id);
     }
     catch (error) { log({ kind: 'lent_claim_activity_refused', run_id: r.id, reason: error.code ?? 'claim_not_current' }); }
   };
@@ -270,7 +278,34 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (!hasDirectoryIdentity(r)) throw new Error('run directory has no recorded identity');
     return withRunDirectory(r, use);
   }
-  const openRunManifest = r => withRunDirectory(r, fd => openAt(fd, 'manifest.json'));
+  // Do not expose a run's path to output readers. Resolve files only below a
+  // held exact-directory descriptor, and never return an OS path in a refusal.
+  function withOutputDirectory(r, use) {
+    try { return withBoundRunDirectory(r, use); }
+    catch (error) {
+      if (error instanceof LentError) throw error;
+      throw new LentError('output_unavailable', 'the run output is unavailable');
+    }
+  }
+  const openRunLog = r => withOutputDirectory(r, fd => {
+    try { return openAt(fd, 'out.log'); }
+    catch (error) {
+      if (error.code === 'ENOENT') return null;
+      if (error.code === 'ELOOP') throw new LentError('invalid_path', 'the run output is not a regular file');
+      throw error;
+    }
+  });
+  const openRunOut = r => withOutputDirectory(r, fd => {
+    try { return openAt(fd, 'out', { directory:true }); }
+    catch (error) {
+      if (error.code === 'ENOENT') throw new LentError('file_not_found', 'no such file');
+      if (error.code === 'ENOTDIR' || error.code === 'ELOOP')
+        throw new LentError('invalid_path', 'out/ is not a directory');
+      throw error;
+    }
+  });
+  const listRunOut = (r, options) => withOutputDirectory(r, fd => listOutFiles(undefined, { ...options, runFd:fd }));
+  const openRunManifest = r => withBoundRunDirectory(r, fd => openAt(fd, 'manifest.json'));
   const setState = (id, state, fields = {}) => {
     const keys = Object.keys(fields);
     db.prepare(`UPDATE lent_runs SET state=?${keys.map(k => `,${k}=?`).join('')} WHERE id=?`).run(state, ...keys.map(k => fields[k]), id);
@@ -512,9 +547,9 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
 
   // ---- reconcile ---------------------------------------------------------------------------------------------------------
   // exit.json as a regular file (never through a link the command left there) holding only an exit record's fields.
-  const readExit = dir => {
+  const readExit = r => {
     let fd;
-    try { fd = openNoFollow(path.join(dir, 'exit.json')); } catch { return null; }
+    try { fd = withBoundRunDirectory(r, runFd => openAt(runFd, 'exit.json')); } catch { return null; }
     try {
       const stat = fs.fstatSync(fd);
       if (!stat.isFile() || stat.size > 4096) return null;
@@ -531,15 +566,15 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   };
   // An exit.json that is a link, a directory or holds something other than a record: the command touched it (the bridge
   // pre-creates it empty, and only the wrapper writes it). Success is then unprovable, which is said, not guessed.
-  const exitRecordTampered = dir => {
-    try { const stat = fs.lstatSync(path.join(dir, 'exit.json')); return !stat.isFile() || stat.size > 0; } catch { return false; }
+  const exitRecordTampered = r => {
+    try { const stat = withBoundRunDirectory(r, fd => fs.lstatSync(heldPath(fd, 'exit.json'))); return !stat.isFile() || stat.size > 0; } catch { return false; }
   };
   async function reconcile(id) {
     const r = row(id);
     if (!r || TERMINAL.has(r.state) || r.state === 'queued') return r;
     if (r.state === 'preparing' || launching.has(id)) return r; // owned by this process's launch(); recover() requeues it after a restart
     const shown = r.unit ? await systemd.show(r.unit) : null;
-    const recordedRaw = readExit(r.dir);
+    const recordedRaw = readExit(r);
     // Unknown is not absent: keep the unit/resource reserved. A wrapper exit, however, ends claim keepalive.
     if (r.unit && shown === null) {
       if (recordedRaw) db.prepare('UPDATE lent_runs SET claim_live_seen_ms=NULL WHERE id=?').run(id);
@@ -582,7 +617,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     else if (['signal', 'exit-code', 'core-dump'].includes(managerResult)) finish(id, 'failed', { cause: managerResult === 'exit-code' ? 'exit_code' : 'signal', signal: Number(shown?.ExecMainStatus) === 9 ? 'SIGKILL' : null, ended_at: ended,
       ...(loaded && managerResult === 'exit-code' && Number(shown.ExecMainCode) === 1 ? { exit_code: Number(shown.ExecMainStatus) } : {}) });
     else if (r.state === 'starting' && !loaded) finish(id, 'lost', { cause: 'launch_unconfirmed', ended_at: ended });
-    else finish(id, 'lost', { cause: exitRecordTampered(r.dir) ? 'exit_record_unusable' : 'no_evidence', ended_at: ended });
+    else finish(id, 'lost', { cause: exitRecordTampered(r) ? 'exit_record_unusable' : 'no_evidence', ended_at: ended });
     if (loaded && !activeNow && r.unit) await systemd.resetFailed(r.unit);
     return row(id);
   }
@@ -653,7 +688,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
         return settleCapture(r);
       return r;
     }
-    if (r.manifest_pending !== null && r.manifest_sha256 === null && t - (r.manifest_retry_started_ms ?? Date.parse(r.ended_at)) >= RETENTION.manifestRetryMs) {
+    if (r.manifest_pending !== null && r.manifest_sha256 === null &&
+        (!hasDirectoryIdentity(r) || t - (r.manifest_retry_started_ms ?? Date.parse(r.ended_at)) >= RETENTION.manifestRetryMs)) {
       // An abandoned publication has no committed digest. Never promote a file
       // or publish different bytes; the owner read already says unavailable.
       db.prepare(`UPDATE lent_runs SET manifest_pending=NULL
@@ -681,12 +717,15 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   function purge({ force = false } = {}) {
     const t = now(), purged = [];
     const terminal = db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL ORDER BY ended_at").all();
-    const measured = terminal.map(original => {
-      const r = expireManifest(original, t);
+    const measured = [];
+    for (const original of terminal) {
+      let r;
+      try { r = expireManifest(original, t); }
+      catch { log({ kind:'lent_manifest_expiry_failed', run_id:original.id }); continue; }
       let size = 0;
-      try { size = withRunDirectory(r, fd => dirBytes(`/proc/self/fd/${fd}`)); } catch { /* missing or replaced */ }
-      return { r, size };
-    });
+      try { size = withBoundRunDirectory(r, fd => dirBytes(`/proc/self/fd/${fd}`)); } catch { /* missing or replaced */ }
+      measured.push({ r, size });
+    }
     let total = measured.reduce((n, {size}) => n + size, 0);
     for (const { r, size } of measured) {
       if (r.manifest_pending !== null) continue;
@@ -710,5 +749,5 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   const startTimer = () => { timer ??= setInterval(() => { reconcileAll().then(() => purge()).catch(() => {}); }, reconcileMs); timer.unref?.(); };
   const stopTimer = () => { clearInterval(timer); timer = null; };
   const forRequest = requestId => db.prepare('SELECT * FROM lent_runs WHERE request_id=? ORDER BY created_at').all(requestId);
-  return { start, advance, reconcile, reconcileAll, recover, cancel, purge, row, forRequest, startTimer, stopTimer, systemd, runDir, openRunManifest };
+  return { start, advance, reconcile, reconcileAll, recover, cancel, purge, row, forRequest, startTimer, stopTimer, systemd, runDir, openRunManifest, openRunLog, openRunOut, listRunOut };
 }

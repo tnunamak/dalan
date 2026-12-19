@@ -451,3 +451,72 @@ for (const column of ['claim_output_bytes', 'claim_live_seen_ms']) {
     assert.equal(f.lent.row(id).claim_live_seen_ms, null);
   });
 }
+
+test('all lent output views require a recorded matching directory identity', async t => {
+  const f=fixture(t), id=f.start(), dir=f.lent.runDir(id);
+  const worker='fixture-worker', content='harmless fixture line\n';
+  fs.writeFileSync(path.join(dir,'out.log'),content);
+  fs.writeFileSync(path.join(dir,'out','report.txt'),content);
+  await f.lent.cancel(id);
+  const tail=args=>f.tools.owner.tail(id,args);
+  const files=args=>f.tools.owner.files(id,args);
+  const workerTail=args=>f.tools.handlers.lent_follow.run({worker,args:{run_id:id,...args}});
+  const workerFiles=args=>f.tools.handlers.lent_files.run({worker,args:{run_id:id,...args}});
+  assert.equal((await tail({})).chunk,content);
+  assert.equal((await workerTail({tail_lines:1})).chunk,content);
+  assert.equal(files({path:'report.txt'}).chunk,content);
+  assert.equal((await workerFiles({path:'report.txt',grep:'fixture'})).matches.length,1);
+  assert.equal(files({}).files.length,1);
+  assert.equal(f.tools.owner.get(id).output_bytes,Buffer.byteLength(content));
+  assert.equal(f.tools.owner.get(id).manifest_status,'available');
+  const refused=error=>error.code==='output_unavailable'&&!error.message.includes(dir);
+  for (const invalid of [null,'0:0']) {
+    // Inert negative control: an unbound receipt, no directory replacement or alternate data.
+    f.db.prepare('UPDATE lent_runs SET manifest_dir_identity=? WHERE id=?').run(invalid,id);
+    const owner=f.tools.owner.get(id);
+    assert.equal(owner.output_bytes,0);
+    assert.equal(owner.last_output_age_ms,null);
+    assert.equal(owner.manifest,null);
+    assert.equal((await f.tools.handlers.lent_follow.run({worker,args:{}})).runs[0].output_bytes,0);
+    await assert.rejects(tail({}),refused);
+    await assert.rejects(workerTail({tail_lines:1}),refused);
+    assert.throws(()=>files({}),refused);
+    assert.throws(()=>files({path:'report.txt'}),refused);
+    await assert.rejects(workerFiles({}),refused);
+    await assert.rejects(workerFiles({path:'report.txt',grep:'fixture'}),refused);
+  }
+});
+
+test('restart leaves legacy frozen pending bytes unavailable without rebinding', async t => {
+  const f=fixture(t), id=f.start(), dir=f.lent.runDir(id);
+  await f.lent.cancel(id);
+  const manifest=path.join(dir,'manifest.json'), original=fs.readFileSync(manifest,'utf8');
+  f.db.prepare('UPDATE lent_runs SET manifest_dir_identity=NULL, manifest_pending=?, manifest_sha256=NULL WHERE id=?')
+    .run(original,id);
+  await f.reopen();
+  const row=f.lent.row(id);
+  assert.equal(row.manifest_dir_identity,null);
+  assert.equal(row.manifest_sha256,null);
+  assert.equal(row.manifest_pending,null);
+  assert.equal(f.tools.owner.get(id).manifest_status,'unavailable');
+  assert.equal(fs.readFileSync(manifest,'utf8'),original);
+});
+
+test('retention isolates an expiry-row refusal without removing unbound fixture files', async t => {
+  const f=fixture(t), blocked=f.start('expiry-blocked');
+  await f.lent.cancel(blocked);
+  const healthy=f.start('expiry-healthy');
+  await f.lent.cancel(healthy);
+  const pending=f.db.prepare('UPDATE lent_runs SET manifest_dir_identity=NULL, manifest_pending=?, manifest_sha256=NULL WHERE id=?');
+  const paths=[blocked,healthy].map(id=>path.join(f.lent.runDir(id),'manifest.json'));
+  const contents=paths.map(file=>fs.readFileSync(file,'utf8'));
+  pending.run(contents[0],blocked);
+  pending.run(contents[1],healthy);
+  f.db.exec(`CREATE TRIGGER fixture_expiry_refusal BEFORE UPDATE OF manifest_pending ON lent_runs
+    WHEN OLD.id='${blocked}' AND NEW.manifest_pending IS NULL BEGIN SELECT RAISE(ABORT, 'fixture expiry refused'); END;`);
+  assert.deepEqual(f.lent.purge(),[]);
+  assert.equal(f.lent.row(blocked).manifest_pending,contents[0]);
+  assert.equal(f.lent.row(healthy).manifest_pending,null);
+  assert.deepEqual(paths.map(file=>fs.readFileSync(file,'utf8')),contents);
+  assert.ok(f.logs.some(log=>log.kind==='lent_manifest_expiry_failed' && log.run_id===blocked));
+});

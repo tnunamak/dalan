@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { RegistryError } from './tool-registry.mjs';
 import { LentError, ENV_NAME, RESOURCE_NAME, maskBuffer, readMasked, maxSecretBytes as maxSecret } from './lent-env.mjs';
-import { TERMINAL, openNoFollow, openAt, openOutDir, listOutFiles } from './lent-run.mjs';
+import { TERMINAL, openNoFollow, openAt } from './lent-run.mjs';
 import { validRepo, validSha } from './lent-source.mjs';
 import { redactOutput } from './redaction.mjs';
 import { createLentSnapshotHandler, snapshotSchema } from './lent-snapshot.mjs';
@@ -106,24 +106,15 @@ export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chun
     }
   } finally { if (held === undefined) fs.closeSync(fd); }
 }
-const tailText = (file, lines, secrets, lookahead = 0) => {
-  // One descriptor, opened without following a link: the command can replace out.log with a link to any bridge file.
-  let fd;
-  try { fd = openNoFollow(file); } catch (error) {
-    if (error.code === 'ENOENT') return { text: '', next: 0, size: 0 };
-    if (error.code === 'ELOOP') throw new RegistryError('invalid_path', 'the run output is not a regular file');
-    throw error;
-  }
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) throw new RegistryError('invalid_path', 'the run output is not a regular file');
-    const size = Math.max(0, stat.size - lookahead);
-    if (!size) return { text: '', next: 0, size: 0 };
-    const start = Math.max(0, size - 65536);
-    const text = readMasked(fd, start, size - start, secrets).toString('utf8').split('\n');
-    if (text.at(-1) === '') text.pop();
-    return { text: `${text.slice(-lines).join('\n')}\n`, next: size, size };
-  } finally { fs.closeSync(fd); }
+const tailText = (fd, lines, secrets, lookahead = 0) => {
+  const stat = fs.fstatSync(fd);
+  if (!stat.isFile()) throw new RegistryError('invalid_path', 'the run output is not a regular file');
+  const size = Math.max(0, stat.size - lookahead);
+  if (!size) return { text: '', next: 0, size: 0 };
+  const start = Math.max(0, size - 65536);
+  const text = readMasked(fd, start, size - start, secrets).toString('utf8').split('\n');
+  if (text.at(-1) === '') text.pop();
+  return { text: `${text.slice(-lines).join('\n')}\n`, next: size, size };
 };
 
 export function createLentTools({ store, lent, environments, source, claimSource, now = () => Date.now(), log = () => {} }) {
@@ -139,9 +130,13 @@ export function createLentTools({ store, lent, environments, source, claimSource
     }
     catch { throw new RegistryError('redaction_unavailable', 'the run\'s environment cannot be read, so its output cannot be masked; ask the owner to restore lent-exec.json'); }
   };
-  const logOf = r => path.join(r.dir, 'out.log');
-  // out.log's own size and time, never those of a file a link named out.log points to: a link or anything else reads as no output.
-  const logStat = r => { try { const stat = fs.lstatSync(logOf(r)); return stat.isFile() ? stat : null; } catch { return null; } };
+  // Lists and status must not disclose even size/time when the output is unbound.
+  const logStat = r => {
+    let fd;
+    try { fd = lent.openRunLog(r); if (fd === null) return null; const stat = fs.fstatSync(fd); return stat.isFile() ? stat : null; }
+    catch { return null; }
+    finally { if (fd != null) fs.closeSync(fd); }
+  };
   const exitOf = r => r.exit_code === null && r.signal === null ? null : { code: r.exit_code, signal: r.signal };
   const ownRun = (worker, id) => {
     const r = typeof id === 'string' ? lent.row(id) : null;
@@ -169,8 +164,14 @@ export function createLentTools({ store, lent, environments, source, claimSource
     const reply = text => ({ ...head, next_offset: 0, poll_after_ms: 0, chunk: text });
     // While the run is live the last bytes may be the start of a secret that is still being written: withhold them until more arrives.
     const lookahead = TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secrets) - 1);
-    const got = tail_lines ? tailText(logOf(r), tail_lines, secrets, lookahead)
-      : readChunk(logOf(r), offset, secrets, reply, { lookahead, preserveRunCursor: !r.purged_at });
+    let fd;
+    try { fd = lent.openRunLog(r); } catch (error) { throw asRegistryError(error); }
+    let got;
+    try {
+      got = fd === null ? { text:'', next:tail_lines ? 0 : offset }
+        : tail_lines ? tailText(fd, tail_lines, secrets, lookahead)
+        : readChunk(null, offset, secrets, reply, { fd, lookahead, preserveRunCursor: !r.purged_at });
+    } finally { if (fd !== null) fs.closeSync(fd); }
     const quiet = head.last_output_age_ms ?? 0;
     const poll = TERMINAL.has(r.state) ? 0 : got.text ? 1000 : Math.min(30000, Math.max(2000, Math.floor(quiet / 2)));
     return { ...head, next_offset: got.next, poll_after_ms: poll, chunk: redactOutput(got.text),
@@ -192,10 +193,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
     const parts = rel.split('/').filter(part => part && part !== '.');
     if (!parts.length) throw new RegistryError('invalid_path', 'path is not a file');
     let fd;
-    try { fd = openOutDir(r.dir); } catch (error) {
-      if (error.code === 'ENOENT') throw new RegistryError('file_not_found', 'no such file');
-      throw new RegistryError('invalid_path', 'out/ is not a directory');
-    }
+    try { fd = lent.openRunOut(r); } catch (error) { throw asRegistryError(error); }
     try {
       for (const [i, part] of parts.entries()) {
         let next;
@@ -214,7 +212,8 @@ export function createLentTools({ store, lent, environments, source, claimSource
   }
   function listFiles(r) {
     if (r.purged_at) return { files: [], bytes: 'purged' };
-    return { files: listOutFiles(r.dir, { max: FOLLOW.maxFiles, hashCap: 16 * 1024 ** 2 }) };
+    try { return { files: lent.listRunOut(r, { max: FOLLOW.maxFiles, hashCap: 16 * 1024 ** 2 }) }; }
+    catch (error) { throw asRegistryError(error); }
   }
   function grepFile(r, { fd, stat }, pattern, cursor, owner) {
     let regex;
