@@ -379,6 +379,10 @@ test('pickup status distinguishes production push projection from verified recei
   assert.equal(webhook.state, 'live_verified');
   assert.equal(webhook.last_callback_2xx_at, at);
   assert.equal(signal.pickup_poll.state, 'observed');
+  for (const push of [webhook, signal]) {
+    assert.equal(push.pickup_qualification, 'not_observed');
+    assert.equal(push.pickup_qualification_reason, 'event_to_claim_receipt_unavailable');
+  }
   const by_worker = {
     webhook:{ subscriptions_active:1, last_call_at:at, event_subscription:webhook },
     signal:{ subscriptions_active:0, last_call_at:at, event_subscription:signal },

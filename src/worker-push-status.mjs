@@ -46,6 +46,7 @@ export function workerPushStatus({eligible,oldestEligibleAt,liveCount,last,lastP
   return {state,eligible_queued:eligible,verified_live_subscriptions:liveCount,
     // Challenges, transport ACKs and polls have no authenticated event-to-claim receipt.
     pickup_qualification:'not_observed',
+    pickup_qualification_reason:'event_to_claim_receipt_unavailable',
     queued_without_verified_subscription:queuedWithout,
     ...(pickupPoll?{pickup_poll:pickupPoll}:{}),
     alert:pickupPoll?.state==='stale'?'eligible_work_awaiting_signal_poll':
