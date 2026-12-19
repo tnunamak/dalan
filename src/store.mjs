@@ -5287,14 +5287,18 @@ export class Store {
     // A parked question (including accepted-but-unconsumed input) has authority
     // on its original job even if that run already released its claim.
     if(openPark(this.db,id)) return true;
-    if(status!=='claimed') return false;
-    const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
-    if(!claim||this.leaseExpired(claim)) return false;
+    // Legacy questions may have no park. A released/expired claim is not a
+    // disposition for the question; only the exact original's recorded facts count.
     return !!this.db.prepare(`SELECT 1 FROM job_questions q
-      LEFT JOIN continuing_question_declines d USING(request_id,question_id)
-      WHERE q.request_id=? AND q.claim_id=? AND q.epoch=?
-        AND q.answered_at IS NULL AND q.consumed_at IS NULL AND d.question_id IS NULL
-      LIMIT 1`).get(id,claim.claim_id,claim.epoch);
+      LEFT JOIN continuing_question_declines d
+        ON d.request_id=q.request_id AND d.question_id=q.question_id AND d.epoch=q.epoch
+      LEFT JOIN question_parks p
+        ON p.request_id=q.request_id AND p.question_id=q.question_id
+        AND p.claim_id=q.claim_id AND p.epoch=q.epoch
+        AND p.state IN ('consumed','expired','declined','retired','no_successor')
+      WHERE q.request_id=? AND q.answered_at IS NULL AND q.consumed_at IS NULL
+        AND d.question_id IS NULL AND p.question_id IS NULL
+      LIMIT 1`).get(id);
   }
   // A clarification row keeps the shape it had before purposes existed; a row with another purpose shows it.
   questions(id) { this.assertProtocolAvailable(id);return this.db.prepare('SELECT q.*, d.decided_at AS declined_at FROM job_questions q LEFT JOIN continuing_question_declines d USING(request_id,question_id) WHERE q.request_id=? ORDER BY q.rowid').all(id).map(({purpose,declined_at,...row})=>{
