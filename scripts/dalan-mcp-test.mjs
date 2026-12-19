@@ -676,7 +676,8 @@ try {
   const forecastAnswer = textOf(forecast);
   assert.equal(forecastAnswer.verdict,'admissible');
   assert.ok(forecastAnswer.admission);
-  assert.ok(Object.keys(forecastAnswer).every(key=>['verdict','reasons','admission','track_record'].includes(key)));
+  assert.ok(Object.keys(forecastAnswer).every(key=>['verdict','reasons','admission','track_record','execution','check_preparation'].includes(key)));
+  assert.equal(forecastAnswer.execution,'none','the forecast answers with the selected execution mode');
   assert.equal((await call('dalan_result', { request_id: requestId })).isError, true, 'forecast did not queue the request');
   const invalid = { ...assignment, brief: '' };
   const badForecast = await call('dalan_forecast', { assignment: invalid, execution: 'none' });
@@ -702,11 +703,21 @@ try {
     assert.equal(new Date(at).toISOString(), at);
     return record;
   };
+  // The MCP answer shows an agent only the readiness, verification, evidence class and preparation of the checks plan; the
+  // CLI envelope also carries the plan's frozen scope. The only keys the MCP answer may leave out of w5 are those four.
+  const MCP_WITHHELD_W5 = ['check_scope', 'dependency_mode', 'plan', 'qualification'];
+  const cliComparable = (key, value) => {
+    if (key !== 'admission' || !value.w5) return value;
+    const { w5, ...rest } = value;
+    const kept = Object.fromEntries(Object.entries(w5).filter(([name]) => !MCP_WITHHELD_W5.includes(name)));
+    return { ...rest, w5: kept };
+  };
   const comparable = (key, value) => key === 'track_record' || key === 'admission' ? withoutAt(value) : value;
   for (const key of Object.keys(forecastAnswer)) {
     assert.ok(Object.hasOwn(cliEnvelope, key), `MCP forecast key ${key} is missing from the CLI envelope`);
-    assert.deepEqual(comparable(key, cliEnvelope[key]), comparable(key, forecastAnswer[key]), `forecast ${key} differs between the CLI and MCP`);
+    assert.deepEqual(comparable(key, cliComparable(key, cliEnvelope[key])), comparable(key, forecastAnswer[key]), `forecast ${key} differs between the CLI and MCP`);
   }
+  assert.deepEqual(Object.keys(forecastAnswer.admission.w5).filter(name => MCP_WITHHELD_W5.includes(name)), [], 'the MCP answer withholds the plan scope');
   assert.equal(Object.hasOwn(forecastAnswer, 'track_record'), Object.hasOwn(cliEnvelope, 'track_record'));
   assert.equal((await call('dalan_result', { request_id: cliId })).isError, true, 'dalan forecast did not queue the request');
   const noJob=await cli(['forecast']);
