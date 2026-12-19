@@ -27,11 +27,11 @@ import { controlService } from '../src/service-update-runtime.mjs';
   function runRecovery(published) {
     const calls=[];
     const invoke=new Function('readReceipt','pendingInstallPath','readPendingInstall','routeNotDispatched',
-      'observeRetainedRoute','closeExactRoute','fs','fail',source.slice(start,end)+'\n}\nreturn uninstallServiceLocked;')(
+      'observeRetainedRoute','closeExactRoute','fs','fail','defaultPath','requireRecoveryReadback',source.slice(start,end)+'\n}\nreturn uninstallServiceLocked;')(
       ()=>null,()=>'/pending',()=>({home:'/fixture',operationId:'fixture'}),()=>false,
       async()=>({state:'known',view:{state:'released',cleanup:{state:'confirmed'},published,handle:'fixture'}}),
       async()=>{calls.push('close');return {removed:false,detail:'fixture'};},
-      {rmSync:()=>calls.push('removed receipt')},message=>{throw new Error(message);});
+      {rmSync:()=>calls.push('removed receipt')},message=>{throw new Error(message);},defaultPath,()=>assert.fail('no receipt means no recovery readback'));
     return {calls, done:invoke({home:'/fixture',confirmRouteStop:async()=>true},
       {env:{},platform:'linux',gozar:{}})};
   }

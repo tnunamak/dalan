@@ -42,6 +42,6 @@ export async function turnWakeOn({home,caps,clarify=false,timeZone='UTC'}) {
   };
   await step('policy',{time_zone:timeZone,quiet:[],...(caps?{caps}:{})});
   await step('pair',{isolation:'same-uid'});
-  for(const part of W24_PARTS) await step('w24',{part,evidence_ref:`fixture-w24-${part}`});
+  for(const route of ['harness:claude','harness:claude:clarify']) for(const part of W24_PARTS) await step('w24',{route,part,evidence_ref:`fixture-w24-${route}-${part}`});
   return step('on',{clarify});
 }

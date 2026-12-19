@@ -77,18 +77,20 @@ const effectKeyOf=(owner,requestId,revision,eventId,kind,generation)=>
 // `autoContinuationEnabled` is the release switch of src/w2-auto-continuation.mjs. Production passes nothing, so every
 // start path refuses while it is false; only a test's scratch store passes true to drive the start path.
 // `resumeConfigs()` lists the Claude Code configs the session records name; `checkResumeTools` reads their settings files.
+/** The serving release id a service was given, read now: a string or a function returning one; anything else is 'unknown'. */
+const servingReleaseOf=source=>{
+  try { const value=typeof source==='function'?source():source; return typeof value==='string'&&value?value:'unknown'; }
+  catch { return 'unknown'; }
+};
 export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,resumeCli,stateDir,talk=talkToRunner,
   bridgeUid=typeof process.getuid==='function'?process.getuid():null,autoContinuationEnabled=AUTO_CONTINUATION_ENABLED,
   resumeConfigs=()=>[],checkResumeTools=checkResumeToolsInSettings,routeDecide,servingReleaseId=null,observeSessionFingerprint=inst=>sessionFingerprint(inst),observeSupervisor=null,
   // The production observer for worker routes: the serving worker release id, the host receipt protocol, and the paired
   // installation's id, incarnation, state and isolation. No paired installation reads 'unknown' (fails closed).
-  observeRouteFingerprint=(inst,route)=>productionRouteFingerprint(releaseId())(inst,route),
+  observeRouteFingerprint=(inst,route)=>productionRouteFingerprint(servingReleaseOf(servingReleaseId))(inst,route),
   protectedWake=requestId=>jobGrantCarriesOutsideEffect(store,requestId),checkHarnessAccount=()=>{}}) {
   // `servingReleaseId` is a string or a function returning it, read at each check: the server builds the worker release after this.
-  function releaseId() {
-    try { const value=typeof servingReleaseId==='function'?servingReleaseId():servingReleaseId; return typeof value==='string'&&value?value:'unknown'; }
-    catch { return 'unknown'; }
-  }
+  const releaseId=()=>servingReleaseOf(servingReleaseId);
   const switchOn=autoContinuationEnabled===true;
   const db=store.db, tx=fn=>store.inTransaction(fn), effects=store.w2Effects;
   migrateW2RouteQualification(db);

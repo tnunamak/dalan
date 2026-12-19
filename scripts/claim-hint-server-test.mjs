@@ -40,7 +40,7 @@ test_H0338();
   assert.ok(start>=0&&end>start);
   const capacity=(free,slots,queued=4,reserved=0)=>runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{},{},undefined,undefined,slots).next_action',{
-    slots,describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
+    slots,hintGeneration:()=>'fixture-generation',describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:4},claimCapacity:4,
     recordStarvation:step=>step(),workerStarvation:{observe(){},forget(){}},
     store:{batchClaimRoom:()=>({free_lanes:free,ready:Array.from({length:queued},()=>({})),ready_queued:queued,available:free+reserved}),paused:()=>false,reservationWidth:()=>width,routeReservation:()=>({width,source:'record'}),routeReservationView:ticket=>ticket},
   });
@@ -60,7 +60,7 @@ test_H0338();
   const logged=[],starvationObserved=[];
   const reply=runInNewContext(source.slice(start,end)
     +'\nbatchCapacityReply("list_pending",{assignments:visible},{worker:"dot",subject:"fixture"},"fixture-list",undefined,2)',{
-    describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
+    hintGeneration:()=>'fixture-generation',describePullOffer,ownerBoundOffer:()=>false,maxBatchPull,batchClaimProfile:true,quiescing:()=>false,redeliveryLimits:{laneCapacity:2},claimCapacity:2,
     visible:waiting.map(request_id=>({request_id})),
     store:{batchClaimRoom:()=>({free_lanes:2,available:2,ready:waiting.map(request_id=>({request_id})),ready_queued:waiting.length,reservedId:null}),
       claimHint:()=>null,recentClaimCount:()=>0,paused:()=>false,reservationWidth:()=>8,routeReservation:()=>({width:8,source:'record'}),routeReservationView:ticket=>ticket},

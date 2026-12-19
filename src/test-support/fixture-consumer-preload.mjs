@@ -27,9 +27,24 @@ process.once('exit', () => { try { rmSync(gitRoot, {recursive:true,force:true});
 // Any checkout's src/store.mjs: a test may run a copy of the repository (for example one with no git).
 const isStore = url => url.startsWith('file:') && url.endsWith('/src/store.mjs');
 const patch = new URL('./fixture-consumer.mjs', import.meta.url).href;
+// A scratch bridge has no real supervisor, edition or recorded worker-route pass to observe, so a bridge process
+// (src/server.mjs as the entry) is given fixed ones; without them no wake could ever be turned on in a bridge test.
+// Unit tests build their own wake service and are not touched.
+const isWakeService = url => url.startsWith('file:') && url.endsWith('/src/w2-wake-service.mjs') && /[\\/]src[\\/]server\.mjs$/.test(process.argv[1] ?? '');
+const realObservers = 'routeDecide,servingReleaseId=null,observeSessionFingerprint=inst=>sessionFingerprint(inst),observeSupervisor=null,';
+const fixtureObservers = `routeDecide=()=>({qualified:true,reasons:[],receipt_refs:[{receipt_id:'fixture-r1',scenario:'submit',work_id:'req_fixture_1',attempt_id:'run_fixture_1',evidence_ref:'fixture-ref-1'}]}),
+  servingReleaseId=null,observeSessionFingerprint=inst=>sessionFingerprint(inst,'fixture-supervisor-edition'),
+  observeSupervisor=async({sessionId,installation,stopGeneration,route,requestNonce})=>({...installation,sessionId,stopGeneration,route,requestNonce,
+    release:sessionFingerprint(installation,'fixture-supervisor-edition').release,state:'stopped',durable:true}),`;
 registerHooks({
   load(url, context, nextLoad) {
     const result = nextLoad(url, context);
+    if (isWakeService(url)) {
+      const text = result.source == null ? readFileSync(fileURLToPath(url), 'utf8')
+        : typeof result.source === 'string' ? result.source : new TextDecoder().decode(result.source);
+      if (!text.includes(realObservers)) throw new Error('fixture preload: the wake service default observers moved');
+      return { ...result, format: result.format ?? 'module', source: text.replace(realObservers, fixtureObservers) };
+    }
     if (!isStore(url)) return result;
     // Another loader in the chain may leave the source to be read later; read it here so the patch is not lost.
     const source = result.source == null ? readFileSync(fileURLToPath(url), 'utf8')
