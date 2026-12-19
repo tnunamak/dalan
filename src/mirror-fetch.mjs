@@ -13,10 +13,18 @@ const inheritedLock = () => lockFd === undefined ? [] : Array.from({ length: loc
 const retention = ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'gc.autoDetach=false'];
 const corrupt = /unresolved deltas|unpack-objects failed|index-pack failed|missing (?:blob|tree|commit) object|did not send all necessary objects|bad object|is corrupt/i;
 
-export function fetchMirror(mirror, url, env, timeoutMs = 900000, revisions = null, { refetch = false } = {}) {
+export function fetchMirror(mirror, url, env, timeoutMs = 900000, revisions = null,
+  { refetch = false, absoluteDeadline = Infinity } = {}, { now = () => performance.now(), launch = spawnSync } = {}) {
   if(revisions!==null&&(!Array.isArray(revisions)||!revisions.length||revisions.some(sha=>typeof sha!=='string'||!/^[a-f0-9]{40}$/.test(sha)))) throw new Error('full pinned revisions required');
-  const result = spawnSync(process.execPath, [file, '--fetch'], {
-    input: JSON.stringify({ mirror, url, timeoutMs, revisions, refetch: refetch === true }), env: gitEnv(env), encoding: 'utf8', maxBuffer: 1024 * 1024,
+  const beforeStart=()=>Object.assign(new Error('mirror fetch timed out before a new attempt started'),{code:'mirror_fetch_deadline_before_admission'});
+  const started=now(), deadline=Math.min(started+timeoutMs,absoluteDeadline);
+  if(!Number.isFinite(timeoutMs)||!Number.isFinite(deadline)||!(deadline-started>=1))throw beforeStart();
+  const launchEnv=gitEnv(env);
+  const remaining=Math.floor(deadline-now());
+  if(!(remaining>=1))throw beforeStart();
+  // Only a pre-admission gate: never infer stop or release from elapsed caller time after launch.
+  const result = launch(process.execPath, [file, '--fetch'], {
+    input: JSON.stringify({ mirror, url, timeoutMs:remaining, revisions, refetch: refetch === true }), env: launchEnv, encoding: 'utf8', maxBuffer: 1024 * 1024,
   });
   // Repair notices must survive a later fetch failure as well as success.
   for (const line of String(result.stderr || '').split('\n')) {

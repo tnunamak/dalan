@@ -6,7 +6,29 @@ import os from 'node:os';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gitEnv } from '../src/git-env.mjs';
+import { fetchMirror } from '../src/mirror-fetch.mjs';
 import { randomBytes, createHash } from 'node:crypto';
+
+// Pure caller admission checks. This fake never starts a wrapper, process or writer.
+{
+  const mirror='/fixture/mirror',url='file:///fixture/source',env={};
+  const refusal={code:'mirror_fetch_deadline_before_admission'};
+  const forbidden=()=>assert.fail('an expired fetch started bootstrap');
+  assert.throws(()=>fetchMirror(mirror,url,env,0,null,{}, {now:()=>100,launch:forbidden}),refusal);
+  assert.throws(()=>fetchMirror(mirror,url,env,10,null,{refetch:true,absoluteDeadline:100},
+    {now:()=>100,launch:forbidden}),refusal);
+  const elapsed=[90,100];
+  assert.throws(()=>fetchMirror(mirror,url,env,20,null,{absoluteDeadline:100},
+    {now:()=>elapsed.shift(),launch:forbidden}),refusal);
+  const clock=[90,94], passed=[];
+  fetchMirror(mirror,url,env,20,null,{refetch:true,absoluteDeadline:100},{
+    now:()=>clock.shift(),launch:(_command,_args,options)=>{
+      passed.push(JSON.parse(options.input));
+      return {status:0,stderr:''};
+    },
+  });
+  assert.deepEqual(passed,[{mirror,url,timeoutMs:6,revisions:null,refetch:true}]);
+}
 
 const evidence = process.env.MIRROR_FETCH_EVIDENCE;
 const live = pid => {

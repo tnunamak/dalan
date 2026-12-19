@@ -273,7 +273,7 @@ export function prepareGithubRepo(input,{worker}={}) {
   const fetch = options => {
     const budget=Math.floor(deadline-performance.now());
     if(budget<=0) throw Object.assign(new Error('GitHub mirror fetch timed out before the incomplete mirror could be refetched'),{code:'DOT_BRIDGE_INFRASTRUCTURE'});
-    try { fetchMirror(mirror, url, env, budget, pins.map(([,sha])=>sha), options); }
+    try { fetchMirror(mirror, url, env, budget, pins.map(([,sha])=>sha), { ...options, absoluteDeadline:deadline }); }
     catch (error) {
       const lines=String(error.message).split(/\r?\n/);
       const missing=pins.find(([,sha])=>lines.some(line=>line.endsWith(`not our ref ${sha}`)||line.endsWith(`couldn't find remote ref ${sha}`)));
