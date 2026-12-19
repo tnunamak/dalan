@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -21,6 +21,8 @@ import { hostReadiness } from '../src/execution.mjs';
 import { workspaceRoot } from '../src/paths.mjs';
 import { withRequesterLocalContext } from '../src/requester-local-context.mjs';
 import { delegatedInputs } from '../src/delegated-receipts-store.mjs';
+import { ownerReportProjection } from '../src/owner-report-return.mjs';
+import { verificationEvidence } from '../src/forge-verification.mjs';
 
 const subject='fixture-subject', worker='dot', sha='a'.repeat(64), lock='b'.repeat(64);
 function fixture(t) {
@@ -246,7 +248,7 @@ test('schema 79 upgrade preserves preexisting results, receipts are not invented
 });
 
 function materializationFixture(t,{links=false}={}) {
-  const scratch=mkdtempSync(join(tmpdir(),'dalan-materialization-'));
+  const scratch=realpathSync(mkdtempSync(join(tmpdir(),'dalan-materialization-')));
   const mirror=join(scratch,'local-repo'), root=join(scratch,'private'), workerWorkspace=join(scratch,'working');
   for(const directory of [mirror,root,workerWorkspace]) mkdirSync(directory,{mode:0o700});
   t.after(()=>rmSync(scratch,{recursive:true,force:true}));
@@ -377,11 +379,12 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
     const {store}=fixture(t), id='materialized-finish';
     const claim=start(store,id), report_id=`report_${randomUUID()}`;
     const repo='fixture/repo';
-    const ownerConfig={[repo]:{verification_plan:{id:'owner-plan',version:1,checks:['unit']},
+    const ownerConfig={[repo]:{verification_plan:{id:'owner-plan',version:1,checks:['unit'],acceptance_checks:['unit']},
       checks:{unit:{argv:['node','--test','scripts/example-test.mjs']}}}};
     if(scenario.startsWith('planned-')) {
       const accepted=freezeRequirements({execution_scope:'implementation',
-        inputs:[{github_repo:repo,base_sha:request.base_sha}]},ownerConfig);
+        inputs:[{github_repo:repo,base_sha:request.base_sha}],
+        ...(scenario==='planned-pass'?{required_acceptance_checks:['unit']}:{})},ownerConfig);
       store.transaction(()=>recordFrozenRequirements(store.db,id,accepted));
     }
     const patch=scenario==='unappliable'?Buffer.from(request.patch.toString().replace('-before\n','-unrelated\n')):request.patch;
@@ -475,6 +478,37 @@ for(const scenario of ['exact','unappliable','changed','planned-pass','planned-w
           }
           assert.equal(leg.receipts[0].state,passed?'passed':'not_run');
         } else assert.equal(leg.verification.checks[0].reason,'permission_withdrawn');
+        if(passed) {
+          assert.equal(savedResult.verification.checks[0].check_run_id,savedResult.verification.acceptance[0].check_run_id);
+          assert.equal(store.get(id).use_states.verified.value,true);
+          assert.equal(verificationEvidence(store.get(id)).label,'bridge_verified');
+          assert.equal(store.get(id).use_states.used.value,false,'owner verification did not consume or use the result');
+          const amend=store.db.prepare("UPDATE delegated_result_obligations SET receipt=? WHERE report_id=? AND kind='verification'");
+          try {
+            for(const changed of [
+              [],
+              leg.receipts.map(row=>({...row,candidate_tree_digest:'f'.repeat(64)})),
+              leg.receipts.map(row=>({...row,end_tree_digest:'f'.repeat(64)})),
+              leg.receipts.map(row=>({...row,request_id:'other-request'})),
+              leg.receipts.map(row=>({...row,report_id:'other-report'})),
+              leg.receipts.map(row=>({...row,plan_id:'other-owner-plan'})),
+              leg.receipts.map(row=>({...row,execution_input_sha256:'e'.repeat(64)})),
+            ]) {
+              amend.run(JSON.stringify({...leg,receipts:changed}),report_id);
+              const read=store.get(id);
+              assert.equal(read.report.receipt_id,report_id);
+              assert.equal(read.report.result,report.result);
+              assert.equal(read.report.delegated_result.verification.state,'not_run');
+              assert.equal(read.report.delegated_result.verification.reason,'verification_receipt_mismatch');
+              assert.equal(read.report.delegated_result.obligations.find(row=>row.kind==='verification').receipt.verification,undefined);
+              assert.equal(read.report.delegated_result.receipts.e5_check_runs,undefined);
+              assert.equal(read.use_states.verified.value,false);
+              assert.equal(verificationEvidence(read).label,'not_run');
+              assert.equal(read.use_states.used.value,false);
+            }
+          } finally { amend.run(JSON.stringify(leg),report_id); }
+          assert.equal(store.get(id).report.delegated_result.verification.state,'passed');
+        }
       }
       if(scenario==='exact') {
         const crashed=join(root,'candidate-crash'), active=join(root,'candidate-active');
@@ -841,4 +875,42 @@ test('R-136: intake and the owner check follow-up map a not-run leg to one oblig
   assert.equal(verificationObligationState(leg('not_run','host_busy')),'unresolved','a later run may settle it');
   assert.equal(verificationObligationState(leg('not_run','no_change_to_check'),{terminal:true}),'refused','nothing can settle it later');
   assert.equal(verificationObligationState(leg('not_run','no_change_to_check')),'unresolved');
+});
+
+
+test('the original repo-less report recovers after a lost finish reply without conflating return and use',t=>{
+  const fixtureStore=fixture(t);
+  let store=fixtureStore.store;
+  const id='fixture-405-context',owner='fixture-owner';
+  const text='Two inert observations for the original brief.';
+  const manifest={version:1,kind:'requester_text',encoding:'utf-8',display_name:'selected.md',
+    byte_length:Buffer.byteLength(text),sha256:createHash('sha256').update(text).digest('hex')};
+  const payload=withRequesterLocalContext({schema_version:1,request_id:id,brief:'Write an answer without a repository.',
+    inputs:[],execution_scope:'read-only',expected_output:'text'},{manifest,text});
+  store.submit(payload,{mode:'none'},null,owner);
+  const grant=store.claim(id,'fixture',subject,10,null,worker);
+  const bytes='Original answer: one unsent observation.';
+  const finish=()=>store.finish(id,grant.claim_id,'completed','Fixture summary.',bytes,subject,null,worker);
+  const committed=finish(); // Discard the reply at the caller boundary and reopen the Store.
+  store=fixtureStore.reopen();
+  assert.throws(()=>store.owner(id,'other-fixture-owner'),/invalid owner capability/);
+  store.owner(id,owner);
+  const read=ownerReportProjection(store.get(id),true);
+  assert.equal(read.report.receipt_id,committed.receipt_id);
+  assert.equal(read.report.result,bytes);
+  assert.equal(read.report.delegated_result.receipts.candidate,'none');
+  const {display_name,byte_length,sha256}=manifest;
+  assert.deepEqual(read.report.delegated_result.receipts.inputs,
+    {repositories:[],selected_context:{display_name,byte_length,sha256}});
+  assert.equal(JSON.stringify(read.report.delegated_result.receipts.inputs).includes(text),false);
+  assert.equal(finish().receipt_id,committed.receipt_id);
+  assert.equal(read.result_delivery.report_receipt_id,committed.receipt_id);
+  assert.equal(read.result_delivery.attempt_state,'not_attempted');
+  assert.equal(read.result_delivery.acknowledgment,'not_observed');
+  assert.equal(read.use_states.verified.value,false);
+  assert.equal(read.use_states.landed.value,false);
+  assert.equal(read.use_states.used.value,false);
+  store.recordConsumed(id,'get');
+  assert.equal(store.get(id).use_states.fetched.value,true);
+  assert.equal(store.get(id).use_states.used.value,false,'result recovery is not using the answer in another step');
 });

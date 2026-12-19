@@ -41,6 +41,7 @@ test('a new epoch that was handed a saved checkpoint is checkpoint_replay, also 
   f.lapse(id);
   const second=f.store.claim(id,'run b');
   assert.ok(second.epoch>first.epoch);
+  assert.equal(recovery.workContinuity(f.store,id),'fresh','an older checkpoint alone is not proof of a new projection');
   const view=f.worker(id,second);
   assert.equal(view.checkpoint.epoch,first.epoch);
   assert.equal(view.continuity,'checkpoint_replay');
@@ -60,6 +61,20 @@ test('a new epoch with no checkpoint is fresh; a checkpoint saved in the current
   f.store.progress(id,second.claim_id,note('step-1','Own progress.'));
   assert.equal(f.worker(id,second).checkpoint.epoch,second.epoch);
   assert.equal(f.worker(id,second).continuity,'fresh','work did not start from that checkpoint');
+  assert.equal(recovery.workContinuity(f.store,id),'fresh');
+});
+
+test('saving a new checkpoint does not claim an earlier one was projected',t=>{
+  const f=fixture(t),id='fixture_unprojected_431';
+  f.submit(id);
+  const first=f.store.claim(id,'run a');
+  f.store.progress(id,first.claim_id,note('before','Saved old fixture work.'));
+  f.lapse(id);
+  const current=f.store.claim(id,'run b');
+  f.store.progress(id,current.claim_id,note('current','Saved new fixture work.'));
+  const view=f.worker(id,current);
+  assert.equal(view.checkpoint.epoch,current.epoch);
+  assert.equal(view.continuity,'fresh');
   assert.equal(recovery.workContinuity(f.store,id),'fresh');
 });
 
@@ -87,6 +102,8 @@ test('a follow-up is a new request: fresh unless its own recovery delivered a ch
   f.store.progress(prior,a.claim_id,note('p1','Prior progress.'));
   f.lapse(prior);
   const b=f.store.claim(prior,'run b');
+  assert.equal(recovery.workContinuity(f.store,prior),'fresh');
+  assert.equal(f.worker(prior,b).continuity,'checkpoint_replay');
   assert.equal(recovery.workContinuity(f.store,prior),'checkpoint_replay');
   f.store.finish(prior,b.claim_id,'completed','Prior done.','Prior result.');
   f.submit(next,{prior_id:prior,prior_token:owner});

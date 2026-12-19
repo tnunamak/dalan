@@ -333,14 +333,20 @@ test('a same-UID installation continues ordinary work but not protected work', a
   assert.equal(runner.calls.ownerTurns,1);
 });
 
-test('the stop generation is the session id and its last transcript record', t => {
+test('native stop generation requires the exact conversation on its latest record', t => {
   const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','w2hr-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const file=path.join(dir,'s.jsonl');
-  fs.writeFileSync(file,JSON.stringify({type:'user',uuid:'u1'})+'\n'+JSON.stringify({type:'assistant',uuid:'u2'})+'\n');
-  const first=readStopGeneration(SESSION,file);
-  assert.equal(first,sha(`${SESSION}\nu2`));
-  fs.appendFileSync(file,JSON.stringify({type:'user',uuid:'u3'})+'\n');
-  assert.notEqual(readStopGeneration(SESSION,file),first);
+  const append=record=>fs.appendFileSync(file,JSON.stringify(record)+'\n');
+  append({type:'user',sessionId:SESSION,uuid:'u1'});
+  append({type:'assistant',sessionId:SESSION,uuid:'u2'});
+  assert.equal(readStopGeneration(SESSION,file),sha(`${SESSION}\nu2`));
+  assert.equal(readStopGeneration('66666666-7777-4888-9999-000000000000',file),null);
+  append({type:'assistant',uuid:'unbound'});
+  assert.equal(readStopGeneration(SESSION,file),null,'no older record can identify the latest unidentified turn');
+  append({type:'user',sessionId:SESSION,uuid:'u3'});
+  assert.equal(readStopGeneration(SESSION,file),sha(`${SESSION}\nu3`));
+  fs.appendFileSync(file,'{"type":"assistant"');
+  assert.equal(readStopGeneration(SESSION,file),null,'an incomplete footer cannot prove the current stop');
   assert.equal(readStopGeneration(SESSION,path.join(dir,'missing.jsonl')),null);
 });
 

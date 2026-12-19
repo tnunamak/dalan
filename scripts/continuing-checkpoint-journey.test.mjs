@@ -1,6 +1,7 @@
 import { requesterLocalContextMarker } from '../src/requester-local-context.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,6 +21,62 @@ test('ordinary work has a current-claim recovery view, never inferred from a hea
   const recovery=store.workerRecovery(id,grant.claim_id,'local-principal','dot');
   assert.equal(recovery.kind,'open_work');
   assert.equal(recovery.checkpoint,null);
+});
+
+test('fresh recovery without native identity names the missing checkpoint and keeps a finished original terminal after reopen',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'checkpoint-missing-'));
+  const file=path.join(dir,'bridge.db'), id='fixture_fresh_without_checkpoint', next=id+'_next', owner='fixture owner';
+  let now=Date.parse('2026-11-18T09:00:00Z');
+  const open=()=>new Store(file,{now:()=>now,resumeIdleMs:0});
+  let store=open();
+  t.after(()=>{store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const reopen=()=>{store.db.close();store=open();};
+  const assignment=request_id=>({schema_version:1,request_id,brief:'Authorized fixture instruction',inputs:[],
+    expected_output:'One result',execution_scope:'read-only'});
+  store.submit(assignment(id),{mode:'none'},null,owner);
+  const first=store.claim(id,'fixture first');
+  now=Date.parse(store.get(id).claim.lease_expires_at);
+  reopen();
+  const fresh=store.claim(id,'fixture fresh');
+  assert.equal(fresh.epoch,first.epoch+1);
+  assert.equal(fresh.assignment.brief,'Authorized fixture instruction');
+  assert.equal(store.workerRecovery(id,first.claim_id,'local-principal','dot'),null);
+  const view=store.workerRecovery(id,fresh.claim_id,'local-principal','dot');
+  assert.equal(view.continuity,'fresh');
+  assert.equal(view.runtime_state,'not_resumed');
+  assert.equal(view.context_availability,'no_accepted_checkpoint');
+  assert.deepEqual(view.missing_context,['native_conversation','tool_state','unsaved_progress','checkpoint']);
+  const finish=()=>store.finish(id,fresh.claim_id,'completed','fixture complete','original result');
+  const original=finish();
+  // Lose the reply and reopen in a separate process: no identity or result
+  // can come from the first process's memory or a native conversation.
+  store.db.close();
+  const code=`
+    import {Store} from ${JSON.stringify(new URL('../src/store.mjs',import.meta.url).href)};
+    const [file,id,claim,clock,owner,source]=process.argv.slice(1);
+    const s=new Store(file,{now:()=>Number(clock),resumeIdleMs:0});
+    try {
+      const replay=s.finish(id,claim,'completed','fixture complete','original result');
+      const terminal=s.workerRecovery(id,null,'local-principal','dot');
+      const a=JSON.parse(source);
+      const args=[a,{mode:'none'},null,owner,false,null,'normal',null,a];
+      args[22]={prior_id:id,prior_token:owner};
+      s.submit(...args);
+      console.log(JSON.stringify({replay,terminal}));
+    }finally{s.db.close();}
+  `;
+  const child=spawnSync(process.execPath,['--input-type=module','-e',code,file,id,fresh.claim_id,String(now),owner,
+    JSON.stringify(assignment(next))],{encoding:'utf8',timeout:10_000});
+  store=open();
+  assert.equal(child.status,0,child.stderr);
+  const {replay,terminal}=JSON.parse(child.stdout);
+  assert.equal(replay.receipt_id,original.receipt_id);
+  assert.equal(replay.duplicate,true);
+  assert.deepEqual(terminal,{kind:'completed_result',receipt_id:original.receipt_id,outcome:'completed'});
+  const follow=store.get(next);
+  assert.equal(follow.follows?.request_id,id);
+  assert.equal(follow.status,'queued');
+  assert.equal(store.get(id).report.receipt_id,original.receipt_id);
 });
 
 function continuationLeaseFixture(t,id) {

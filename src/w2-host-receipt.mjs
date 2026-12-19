@@ -92,15 +92,25 @@ export function sweepResumeFetch(db,{now}) {
 /** The stop generation of a stopped session: its id and the uuid of its transcript's last record, as one digest. A session
  *  that someone resumed by hand after the wake was reserved has a different one, so the host accept refuses it. */
 export function readStopGeneration(sessionId,transcriptPath) {
-  let fd, uuid=null;
+  let fd;
   try {
     fd=fs.openSync(transcriptPath,'r');
     const size=fs.fstatSync(fd).size, length=Math.min(size,1<<20), buffer=Buffer.alloc(length);
-    fs.readSync(fd,buffer,0,length,size-length);
+    if(fs.readSync(fd,buffer,0,length,size-length)!==length||fs.fstatSync(fd).size!==size)return null;
     const lines=buffer.toString('utf8').split('\n');
-    for(let i=lines.length-1;i>=0&&!uuid;i--) { try { const v=JSON.parse(lines[i])?.uuid; if(typeof v==='string'&&v) uuid=v; } catch {} }
+    for(let i=lines.length-1;i>=0;i--) {
+      if(!lines[i].trim())continue;
+      const record=JSON.parse(lines[i]); // an incomplete latest record cannot attest a stop
+      if(!record||typeof record!=='object')return null;
+      if(record.sessionId!==undefined&&record.sessionId!==sessionId)return null;
+      if(record.type!=='user'&&record.type!=='assistant'&&record.uuid===undefined)continue;
+      // A path and a UUID from a different transcript are not evidence that
+      // the named conversation is the one the native host can continue.
+      if(record.sessionId!==sessionId||typeof record.uuid!=='string'||!record.uuid)return null;
+      return sha(`${sessionId}\n${record.uuid}`);
+    }
   } catch { return null; } finally { if(fd!==undefined) fs.closeSync(fd); }
-  return uuid?sha(`${sessionId}\n${uuid}`):null;
+  return null;
 }
 
 const effectRow=(db,key)=>db.prepare('SELECT * FROM w2_effects WHERE effect_key=?').get(key);

@@ -13,7 +13,7 @@ import {workerPushDecision,parseWorkerPublished,WORKER_PUBLISHED_LABEL} from './
 import {ensureWorkerModeTable,refreshWorkerMode} from './worker-mode.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
-import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,projectWorkRecovery} from './work-recovery.mjs';
+import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,recordWorkCheckpointProjection,projectWorkRecovery,workContinuity} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,migrateW1PullOrders,orderTurnError,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import { defaultPath } from './paths.mjs';
 import { readEnv } from './env.mjs';
@@ -7200,11 +7200,24 @@ export class Store {
     if(!this.mayAct(worker,id)||this.isProtocolJob(id))return null;
     const status=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status;
     if(status==='finished')return projectWorkRecovery(this,id);
-    const grant=claimId?this.liveHeldClaim(id,claimId,subject,worker):null;
-    if(!grant||status!=='claimed')return null;
-    try {this.assertMutationConnection(id,grant,connectionId);}
-    catch {return null;}
-    return projectWorkRecovery(this,id,grant);
+    const currentGrant=()=>{
+      const grant=claimId?this.liveHeldClaim(id,claimId,subject,worker):null;
+      if(!grant)return null;
+      try {this.assertMutationConnection(id,grant,connectionId);return grant;}
+      catch {return null;}
+    };
+    const grant=status==='claimed'?currentGrant():null;
+    if(!grant)return null;
+    const view=projectWorkRecovery(this,id,grant);
+    if(!view?.checkpoint||view.checkpoint.epoch>=grant.epoch||workContinuity(this,id)==='checkpoint_replay')return view;
+    // One durable observation per epoch, only on the first authorized projection.
+    return this.inTransaction(()=>{
+      const current=currentGrant();
+      if(!current)return null;
+      const projected=projectWorkRecovery(this,id,current);
+      recordWorkCheckpointProjection(this,id,current,projected?.checkpoint);
+      return projected;
+    });
   }
   progress(id,claimId,note,subject='local-principal',blocker=false,worker='dot',question=null,ctx=null,connectionId=null) {
     const result=this.transaction(()=>{

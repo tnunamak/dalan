@@ -30,6 +30,13 @@ export function migrateWorkRecovery(db) {
     UNIQUE(request_id,epoch,operation)
   );
   CREATE INDEX IF NOT EXISTS work_checkpoint_latest ON work_checkpoints(request_id,worker,seq);
+  CREATE TABLE IF NOT EXISTS work_checkpoint_projections(
+    request_id TEXT NOT NULL REFERENCES assignments(request_id) ON DELETE CASCADE,
+    claim_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+    checkpoint_seq INTEGER NOT NULL REFERENCES work_checkpoints(seq) ON DELETE CASCADE,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY(request_id,claim_id,epoch)
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS claim_progress_dedup(
     request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
     claim_id TEXT NOT NULL, note_digest TEXT NOT NULL
@@ -153,10 +160,9 @@ function priorWorkReference(store,work,grant) {
   };
 }
 
-// v2 section 14 continuity label, derived from recorded facts only (no stored state). 'checkpoint_replay': a checkpoint saved in
-// an earlier epoch was handed to this epoch. 'fresh': otherwise, including a follow-up, whose predecessor result is not a
-// checkpoint. 'native_resume' needs host proof that the original conversation resumed; no host gives it, so it is not in the
-// emit set and emitContinuity refuses it. continuityLabel takes no proof argument, so no caller can ask for it.
+// v2 section 14: checkpoint_replay means an authorized newer-epoch projection
+// contained the checkpoint. It is not a delivery ACK, a start or runtime resume.
+// Older databases have no such observations; merely reopening them creates none.
 export const CONTINUITY_LABELS=Object.freeze(['checkpoint_replay','fresh']);
 export function emitContinuity(label) {
   if(label==='native_resume')fail('native_resume_unproven');
@@ -166,12 +172,24 @@ export function emitContinuity(label) {
 export function continuityLabel({checkpointEpoch=null,epoch=null}={}) {
   return emitContinuity(Number.isInteger(checkpointEpoch)&&Number.isInteger(epoch)&&checkpointEpoch<epoch?'checkpoint_replay':'fresh');
 }
-const earlierCheckpointEpoch=(db,work,worker,epoch)=>
-  db.prepare('SELECT MAX(epoch) AS epoch FROM work_checkpoints WHERE request_id=? AND worker=? AND epoch<?').get(work,worker,epoch).epoch;
-// The requester's view of the request's current (or last) epoch. Each request is judged on its own checkpoints only.
+const earlierProjection=(db,work,claim)=>db.prepare(`SELECT c.epoch FROM work_checkpoint_projections p
+  JOIN work_checkpoints c ON c.seq=p.checkpoint_seq AND c.request_id=p.request_id
+  WHERE p.request_id=? AND p.claim_id=? AND p.epoch=? AND c.worker=? AND c.epoch<p.epoch`)
+  .get(work,claim.claim_id,claim.epoch,claim.worker)?.epoch??null;
 export function workContinuity(store,work) {
-  const claim=store.db.prepare('SELECT worker,epoch FROM claims WHERE request_id=?').get(work);
-  return claim?continuityLabel({checkpointEpoch:earlierCheckpointEpoch(store.db,work,claim.worker,claim.epoch),epoch:claim.epoch}):continuityLabel();
+  const claim=store.db.prepare('SELECT claim_id,worker,epoch FROM claims WHERE request_id=?').get(work);
+  return claim?continuityLabel({checkpointEpoch:earlierProjection(store.db,work,claim),epoch:claim.epoch}):continuityLabel();
+}
+
+// The Store calls this only after rechecking the exact current grant inside
+// the transaction. No runtime field, grant or checkpoint is changed.
+export function recordWorkCheckpointProjection(store,work,grant,checkpoint) {
+  if(!store.db.isTransaction)fail('transaction_required');
+  if(!checkpoint||checkpoint.epoch>=grant.epoch)return;
+  store.db.prepare(`INSERT INTO work_checkpoint_projections(request_id,claim_id,epoch,checkpoint_seq,observed_at)
+    SELECT request_id,?,?,seq,? FROM work_checkpoints WHERE request_id=? AND worker=? AND seq=? AND epoch=?
+    ON CONFLICT(request_id,claim_id,epoch) DO NOTHING`)
+    .run(grant.claim_id,grant.epoch,store.stamp(),work,grant.worker,checkpoint.sequence,checkpoint.epoch);
 }
 
 export function projectWorkRecovery(store,work,grant=null) {
@@ -192,11 +210,11 @@ export function projectWorkRecovery(store,work,grant=null) {
   const predecessor=grant?priorWorkReference(store,work,grant):undefined;
   return {kind:'open_work',claim_epoch:grant?.epoch??null,...(predecessor?{predecessor}:{}),
     prior_runtime_stop:'not_observed_by_bridge_lease',
-    continuity:grant?continuityLabel({checkpointEpoch:earlierCheckpointEpoch(db,work,grant.worker,grant.epoch),epoch:grant.epoch}):continuityLabel(),
+    continuity:grant?continuityLabel({checkpointEpoch:latest?.epoch<grant.epoch?latest.epoch:earlierProjection(db,work,grant),epoch:grant.epoch}):continuityLabel(),
     checkpoint:latest?{summary:latest.summary,accepted_at:latest.accepted_at,epoch:latest.epoch,sequence:latest.seq,
       evidence:'worker_report_accepted',artifacts}:null,
     runtime_state:'not_resumed',
-    ...(latest?{missing_context:missingContext}:{}),
+    ...(grant?{missing_context:latest?missingContext:[...missingContext,'checkpoint']}:{}),
     context_availability:!grant?'current_claim_required':latest?'checkpoint_only_no_runtime_state':'no_accepted_checkpoint',
     questions:questionRows.map(({question_id,epoch,purpose})=>({question_id,purpose,epoch,
       state:epoch===grant.epoch?'open':'requires_new_question'}))};

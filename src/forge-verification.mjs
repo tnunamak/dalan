@@ -153,6 +153,7 @@ const FIXES = {
   verification_permission_unavailable: ['Dalan could not read the owner\'s check permissions when the check finished, so it did not use its result. Fix checks.json and the host check allowlist for {repo}, then resubmit.', publish],
   no_tests_ran: ['The check exited 0 but ran no tests, so it did not check the change; this is not a test failure. Make the owner check for {repo} in checks.json run the tests, then resubmit.', publish],
   evidence_below_minimum: ['The check ran and did not fail, but the owner plan requires observed test cases and this version of Dalan cannot observe them yet. To accept this check, lower the minimum to attested exit in the verification_plan for {repo}.', publish],
+  verification_receipt_mismatch: ['Dalan could not match the saved owner check receipt to this exact result. No independent check is confirmed.', hostPlan],
   check_still_running: ['A host check was still running when the worker finished, so its result is not part of this report.', publish],
   ...Object.fromEntries(['host_execution_not_admitted', 'verification_install_unsupported', 'verification_definition_changed', 'host_execution_input_mismatch',
     'host_immutable_snapshot_unavailable', 'host_stop_unverified', 'host_execution_unavailable', 'candidate_changed', 'required_checks_not_run',

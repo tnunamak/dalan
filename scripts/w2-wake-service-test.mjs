@@ -58,7 +58,9 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
     workerPushAuthority:id=>w.pushGrants.has(id)?{worker_push_grant:{ fixture:true }}:null};
   const dir=fs.mkdtempSync(path.join(os.homedir(),'.tmp','w2svc-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const transcript=path.join(dir,'s.jsonl');
-  fs.writeFileSync(transcript,JSON.stringify({type:'assistant',uuid:'last-1'})+'\n');
+  const otherTranscript=path.join(dir,'other.jsonl');
+  for(const [file,sessionId] of [[transcript,SESSION],[otherTranscript,OTHER_SESSION]])
+    fs.writeFileSync(file,JSON.stringify({type:'assistant',sessionId,uuid:'last-1'})+'\n');
   const hooks=typeof runnerOpts==='function'?runnerOpts({transcript,w}):runnerOpts;
   const runner=fakeRunner(w,hooks);
   const talk=(command,args,...rest)=>{
@@ -72,7 +74,7 @@ function bridge(t,runnerOpts={},{autoContinuationEnabled=true,resume={},primeQua
       ?{qualified:true,reasons:[],receipt_refs:w.decision}:{qualified:false,reasons:['fixture: no passing receipts'],receipt_refs:[]},
     ...(autoContinuationEnabled===null?{}:{autoContinuationEnabled}),
     resumeConfigs:()=>[{configDir:'/owner/.claude',home:'/owner',configExplicit:false}],checkResumeTools:()=>({ok:true,servers:['dalan']}),...resume,
-    inspectSession:async id=>id===SESSION||id===OTHER_SESSION?{state:'active',record:{transcript_path:transcript,cwd:'/owner/proj',config_dir:'/owner/.claude',home:'/owner',config_explicit:false}}:{state:'unknown'}});
+    inspectSession:async id=>id===SESSION||id===OTHER_SESSION?{state:'active',record:{transcript_path:id===SESSION?transcript:otherTranscript,cwd:'/owner/proj',config_dir:'/owner/.claude',home:'/owner',config_explicit:false}}:{state:'unknown'}});
   if(w24) recordW24(db);
   const refs=n=>[{receipt_id:`fixture-r${n}`,scenario:'submit',work_id:`req_fixture_${n}`,attempt_id:`run_fixture_${n}`,evidence_ref:`fixture-ref-${n}`}];
   // These refs exist only in an isolated in-memory fixture. No real route is qualified by this test.
@@ -141,6 +143,22 @@ test('with the release switch passed off, wake on, live, deliver and the claim a
   assert.equal(wake.live().ok,false);
   assert.deepEqual(await deliver('req0b','n0b'),{state:'held',reason:'inbox_only:auto_continuation_not_enabled'});
   assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0,'nothing was reserved');
+});
+
+test('unverified original conversation cannot reserve a native turn',async t=>{
+  const {wake,db,runner,deliver,transcript}=bridge(t);
+  wake.policy({timeZone:'UTC'});
+  assert.equal((await wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(wake.on().ok,true);
+  fs.writeFileSync(transcript,JSON.stringify({type:'assistant',sessionId:OTHER_SESSION,uuid:'last-1'})+'\n');
+  assert.deepEqual(await deliver('req_closed_native','event_closed_native'),
+    {state:'held',reason:'inbox_only:session_stop_unknown'});
+  const mismatch=await wake.deliver({harness:'claude',sessionId:SESSION,route:`resume:claude:${OTHER_SESSION}`,
+    effectId:JSON.stringify(['req_closed_native','event_closed_native']),prompt:'fixture',
+    claim(){assert.fail('the wrong route must never reserve a turn');}});
+  assert.deepEqual(mismatch,{state:'held',reason:'inbox_only:session_identity_unverified'});
+  assert.equal(db.prepare('SELECT count(*) n FROM w2_effects').get().n,0);
+  assert.equal(runner.calls.ownerTurns,0);
 });
 
 test('a session wake needs no route record: wake on and the start work while the route-decision module is absent', async t => {
@@ -345,7 +363,7 @@ test('a corrupt quiet rule refuses wake on and live as policy_invalid', async t 
 
 test('a session someone resumed by hand between reservation and accept is not resumed again', async t => {
   const {wake,deliver,runner,db}=bridge(t,({transcript})=>({before:{accept:()=>
-    fs.appendFileSync(transcript,JSON.stringify({type:'user',uuid:'typed-by-hand'})+'\n')}}));
+    fs.appendFileSync(transcript,JSON.stringify({type:'user',sessionId:SESSION,uuid:'typed-by-hand'})+'\n')}}));
   wake.policy({timeZone:'UTC'}); await wake.pair({isolation:'isolated-account'}); wake.on();
   const out=await deliver();
   assert.equal(out.state,'held'); assert.equal(runner.calls.ownerTurns,0);
@@ -569,7 +587,7 @@ async function resumeHarness(t,runnerOpts) {
 
 test('W2a-40: a pre-accept refusal is retried through the resume destination, counted, and a 4th attempt is refused', async t => {
   let moves=0;
-  const h=await resumeHarness(t,({transcript})=>({before:{accept:()=>fs.appendFileSync(transcript,JSON.stringify({type:'user',uuid:`typed-${moves++}`})+'\n')}}));
+  const h=await resumeHarness(t,({transcript})=>({before:{accept:()=>fs.appendFileSync(transcript,JSON.stringify({type:'user',sessionId:SESSION,uuid:`typed-${moves++}`})+'\n')}}));
   const first=await h.send();
   assert.equal(first.state,'pending'); assert.equal(first.reason,'delivery rejected before accept; retry scheduled');
   assert.equal(h.effect().state,'reserved'); assert.equal(h.attempts(),1);
