@@ -163,11 +163,22 @@ try {
     // A create that fails while another account already has a pull request for this head: not adopted, no second create.
     reset({ visibility: 'public' }, 'fail');
     let id = nextId('pr');
-    const first = await publish(makeRow(id, 'branch'));
+    // A branch-only proof cannot attribute a draft (r091-wide-draft-login-mutants): the later draft widens the stored effect and is refused before it adopts or opens anything.
+    const branchLedger = testLedger();
+    const first = await publish(makeRow(id, 'branch'), { ledger: branchLedger });
     setPrs([{ n: 7, head: first.branch, author: 'intruder', state: 'open' }]);
     const made = creates();
-    const foreign = await publish(makeRow(id)).then(() => assert.fail('a foreign pull request must not be adopted'), e => e);
-    assert.equal(foreign.publicationCode, 'attribution'); assert.equal(creates(), made, 'no create when the branch already existed');
+    const unattributed = await publish(makeRow(id), { ledger: branchLedger }).then(() => assert.fail('a foreign pull request must not be adopted'), e => e);
+    assert.equal(unattributed.local_code, 'publication_effect_widening'); assert.equal(creates(), made, 'no create after a branch-only intent');
+    // The draft intent exists once a draft was dispatched and its create failed; the same Store then reads the foreign pull request and names it, not adopts it.
+    reset({ visibility: 'public' }, 'fail');
+    id = nextId('pr');
+    const draftLedger = testLedger();
+    const draftFailed = await publish(makeRow(id), { ledger: draftLedger }).then(() => assert.fail('a failed create is not a published draft'), e => e);
+    setPrs([{ n: 7, head: draftFailed.remote_effect.branch, author: 'intruder', state: 'open' }]);
+    const madeAfterFail = creates();
+    const foreign = await publish(makeRow(id), { ledger: draftLedger }).then(() => assert.fail('a foreign pull request must not be adopted'), e => e);
+    assert.equal(foreign.publicationCode, 'attribution'); assert.equal(creates(), madeAfterFail, 'no create when the branch already existed');
     // A create that fails on a fresh branch while someone else's pull request now exists for that head: not adopted, and the create is not repeated.
     reset({ visibility: 'public' }, 'foreign');
     const raced = creates();
@@ -182,26 +193,26 @@ try {
     assert.match(adopted.pr_url, /\/pull\/100$/); assert.equal(creates(), createdBefore + 1, 'one create only');
     const listed = calls(/"pr","list"/).at(-1);
     assert.equal(listed[listed.indexOf('--state') + 1], 'all', 'every state is searched');
+    // A draft whose create failed leaves the draft intent in the Store (r091-wide-draft-login-mutants); only a retry against that same Store may adopt.
+    const failedDraft = async () => { reset({ visibility: 'public' }, 'fail'); const id = nextId('pr'), ledger = testLedger();
+      const error = await publish(makeRow(id), { ledger }).then(() => assert.fail('a failed create is not a published draft'), e => e);
+      return { id, ledger, branch: error.remote_effect.branch }; };
     // Create failed and the only pull request is another account's: reported, never adopted, and still one create.
-    reset({ visibility: 'public' }, 'fail');
-    id = nextId('pr');
-    const probe = await publish(makeRow(id, 'branch'));
+    const twoPrs = await failedDraft();
     fs.rmSync(path.join(root, 'ignore'), { force: true });
-    setPrs([{ n: 8, head: probe.branch, author: 'intruder', state: 'open' }, { n: 9, head: probe.branch, author: 'Fixture', state: 'open' }]);
-    const both = await publish(makeRow(id));
+    setPrs([{ n: 8, head: twoPrs.branch, author: 'intruder', state: 'open' }, { n: 9, head: twoPrs.branch, author: 'Fixture', state: 'open' }]);
+    const both = await publish(makeRow(twoPrs.id), { ledger: twoPrs.ledger });
     assert.match(both.pr_url, /\/pull\/9$/, 'the publisher\'s own pull request is the one adopted, whatever the case of its login');
     // The publisher's own pull request for this branch is closed: reported (state changed), never adopted as a draft, no second create.
-    reset({ visibility: 'public' }, 'ok');
-    id = nextId('pr');
-    const prior = await publish(makeRow(id, 'branch'));
+    const prior = await failedDraft();
     setPrs([{ n: 11, head: prior.branch, author: 'fixture', state: 'closed' }]);
     const before = creates();
-    const closed = await publish(makeRow(id)).then(() => assert.fail('a closed pull request is not an open draft'), e => e);
+    const closed = await publish(makeRow(prior.id), { ledger: prior.ledger }).then(() => assert.fail('a closed pull request is not an open draft'), e => e);
     assert.equal(closed.publicationCode, 'identity'); assert.match(closed.message, /state changed/); assert.equal(creates(), before);
     assert.equal(calls(/"pr","list"/).at(-1)[calls(/"pr","list"/).at(-1).indexOf('--state') + 1], 'all', 'a closed pull request is found only because every state is searched');
     // An attributable pull request at another head is still not adopted.
     setPrs([{ n: 12, head: prior.branch, author: 'fixture', state: 'open', sha: 'e'.repeat(40) }]);
-    const moved = await publish(makeRow(id)).then(() => assert.fail('a pull request at another head is not this draft'), e => e);
+    const moved = await publish(makeRow(prior.id), { ledger: prior.ledger }).then(() => assert.fail('a pull request at another head is not this draft'), e => e);
     assert.equal(moved.publicationCode, 'identity'); assert.equal(creates(), before);
   });
 
