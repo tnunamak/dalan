@@ -1080,9 +1080,11 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     requireCurrentScan();
     // Expect absence at the server, even if another publisher races this push.
     const headOf=out=>{ const [h,r,...more]=String(out).split(/\s+/); return r===ref&&more.length===0&&/^[a-f0-9]{40}$/.test(h)?h:null; };
+    if(recordPrepared) await recordPrepared({operation,repo,branch,head:preparedHead,base:targetBase,base_oid:baseSha,
+      patch_sha256:sha256,generation:refFields[9],intent_sha256:named.sha256,selected_effect:selectedEffect});
     if (!tip) {
       // The record is reserved, and answered positively, before the first byte leaves. A lost or refused reply sends nothing.
-      if(recordPrepared) await recordPrepared({operation,repo,branch,head:preparedHead,base:targetBase});
+
       const claim=ledger?await reserveWrite('branch'):null;
       if(ledger) await recheckClaim('branch',claim);
       if(ledger&&ownerNarrowing) await evidence('observe',{kind:'owner_consent',consent:'branch_only',declared:'draft',published:'branch',note:ownerNarrowing});
