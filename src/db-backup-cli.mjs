@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { backupDatabase, listCopies, restoreDatabase } from './db-backup.mjs';
+import { backupDatabase, completeBackupHeader, listCopies, previewCompleteBackup, restoreDatabase } from './db-backup.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 import { unitName } from './service.mjs';
 import { witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
@@ -55,8 +55,25 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
       : `no pre-upgrade copies or backups beside ${dbFile}. Make one with: dalan backup`, plain: true };
   }
   if (opts.positional.length !== 1 || opts.values['--dir'] || (opts.values['--archive'] && opts.flags.has('--yes'))) throw new Error(usage.restore);
-  const yes = opts.flags.has('--yes'), cmds = serviceCommands(bridgeHome);
+  const yes = opts.flags.has('--yes');
   const target = fs.existsSync(opts.positional[0]) ? opts.positional[0] : path.join(path.dirname(dbFile), opts.positional[0]);
+  if(completeBackupHeader(target)){
+    if(yes||opts.values['--archive'])throw Object.assign(
+      new Error('complete-set backups can be checked, not installed or extracted by this release; nothing was changed'),
+      {code:'restore_complete_set_preview_only'});
+    const result=previewCompleteBackup(dbFile,target);
+    if(!result)throw Object.assign(new Error('backup changed during preview; nothing was changed'),{code:'restore_unreadable'});
+    if(!result.verified)throw Object.assign(new Error('complete-set backup check failed: '+result.problems.map(problem=>
+      [problem.store,problem.member,problem.reason].filter(Boolean).join(': ')).join('; ')+'; nothing was changed'),
+      {code:'restore_complete_set_invalid',problems:result.problems});
+    if(json)return {result,plain:false};
+    return {result:[
+      'Complete-set backup: '+result.backup.path,
+      ...result.stores.map(store=>store.name+': '+store.files+' file(s) checked'),
+      'All recorded member digests match. Preview only: restore authority, live history and installation compatibility were not checked. Nothing was changed.',
+    ].join('\n'),plain:true};
+  }
+  const cmds = serviceCommands(bridgeHome);
   const plan = restoreDatabase(dbFile, target, { supported: SUPPORTED_SCHEMA_VERSION, apply: yes, archive: opts.values['--archive'] ?? null, isRunning, stopHelp: cmds.stop, startHelp: cmds.start, configRoot, witnessRoot: witnessRoot ?? witnessRootFor(bridgeHome, { dbFile }) });
   const witnessLimit = 'This single-location witness detects a missing newest checkpoint when its signed head remains, but cannot detect a rollback of the whole witness folder.';
   if (json) return { result: { ...plan, limits: [witnessLimit] }, plain: false };

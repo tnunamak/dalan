@@ -13,6 +13,7 @@ import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGenerat
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
 import { carryLiveHighWater } from './w4-restore.mjs';
+import { verifySealedCompletePayload } from './backup-complete-payload.mjs';
 
 const MANUAL_SUFFIX = /\.backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 const SIDECARS = ['-wal', '-shm', '-journal'];
@@ -24,6 +25,7 @@ export function inspectDatabase(file, { integrity = false } = {}) {
   let db;
   try {
     const sealed = readSealedHeader(file);
+    if (sealed?.header?.kind === 'backup_complete_set') return { complete_set: true, complete_set_version: sealed.header.complete_set_version, schema: Number.isSafeInteger(sealed.header.schema)?sealed.header.schema:null, size: fs.statSync(file).size, encrypted: true };
     if (sealed) return { schema: sealed.header.schema, ...(typeof sealed.header.created_by_release === 'string' ? { created_by_release: sealed.header.created_by_release } : {}), has_jobs_table: true, size: fs.statSync(file).size, encrypted: true };
     db = new DatabaseSync(file, { readOnly: true });
     const schema = db.prepare('PRAGMA user_version').get().user_version;
@@ -109,8 +111,14 @@ export function listCopies(dbFile, supported, { extraDirs = [] } = {}) {
       if (!stat?.isFile() || (anyName && (SIDECARS.some(tail => name.endsWith(tail)) || file === dbFile))) continue;
       const info = inspectDatabase(file);
       const readable = !info.error && info.has_jobs_table && info.schema > 0;
-      if (anyName && !readable) continue;
+      if (anyName && !readable && !info.complete_set) continue;
       const at = match ? isoOfStamp(match[pre ? 2 : 1]) : stat.mtime.toISOString().replace(/\.\d+Z$/, 'Z');
+      if (info.complete_set) {
+        entries.push({ path: file, kind: 'complete-set', at, seq: Number(match?.[pre ? 3 : 2] ?? 0),
+          size: stat.size, schema: info.schema, encrypted: true, openable: false,
+          problem: info.complete_set_version === 1 ? 'unverified; use restore FILE to check all stores (preview only)' : 'unsupported complete backup version' });
+        continue;
+      }
       entries.push({ path: file, kind: pre ? 'pre-upgrade' : 'backup', at, seq: Number(match?.[pre ? 3 : 2] ?? 0),
         size: stat.size, schema: info.error ? null : info.schema, ...(info.created_by_release ? { created_by_release: info.created_by_release } : {}), ...(info.encrypted ? { encrypted: true } : {}),
         openable: readable && !info.archive && info.schema <= supported,
@@ -196,11 +204,43 @@ const liveState = dbFile => { try { return historyState(dbFile); } catch { retur
 // A copy is restored only when it matches the newest witness checkpoint and the covered live history (see restore-witness.mjs);
 // otherwise it is `restore_unverified` and archive-only, and `archive` writes it read-only to a folder outside the home. Every check runs against a staged copy before
 // anything is moved. `isRunning`, `stopHelp` and `startHelp` come from the caller, which knows how this home is served.
+export function completeBackupHeader(file) {
+  if(!fs.statSync(file,{throwIfNoEntry:false})?.isFile())return null;
+  const header=readSealedHeader(file)?.header;
+  return header?.kind==='backup_complete_set'?header:null;
+}
+
+// Complete-set checking authenticates the existing seal and checks all
+// manifest members. Nothing qualifies an in-place restore on this path.
+export function previewCompleteBackup(dbFile,source) {
+  const expected=completeBackupHeader(source);
+  if(!expected)return null;
+  if(expected.complete_set_version!==1)throw fail('restore_complete_set_invalid','this complete-set backup version is not supported; nothing was changed');
+  const parent=path.dirname(path.resolve(dbFile));
+  if(fs.existsSync(dbFile)&&fs.realpathSync(source)===fs.realpathSync(dbFile))
+    throw fail('restore_is_live','that file is the live database; choose a backup copy');
+  const stage=fs.mkdtempSync(path.join(parent,'.complete-preview-'));
+  try {
+    const key=snapshotKey(readOwnerKey(dbFile));
+    const check=verifySealedCompletePayload(source,key,stage);
+    return { backup: { path:path.resolve(source), kind:'complete-set', encrypted:true,
+      schema: Number.isSafeInteger(check.header.schema)?check.header.schema:null }, verified:check.ok, preview_only:true,
+      stores:check.manifest.stores.map(store=>({name:store.name,files:store.files.length})),
+      problems:check.problems };
+  } finally {
+    // Do not follow links or recurse into a stage of unknown identity. The
+    // verifier owns and removes its single private plaintext scratch member.
+    fs.rmdirSync(stage);
+  }
+}
+
 export function restoreDatabase(dbFile, source, { supported, apply = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now() } = {}) {
   const file = path.resolve(source);
   if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw fail('restore_no_file', `${file} is not a file; run \`dalan restore --list\` to see the copies`);
   if (fs.existsSync(dbFile) && fs.realpathSync(file) === fs.realpathSync(dbFile)) throw fail('restore_is_live', 'that file is the live database; choose a backup copy');
   const dir = path.dirname(dbFile), base = path.basename(dbFile), stamp = stampOf(now), root = witnessRoot ?? defaultWitnessRoot(dbFile);
+  if(readSealedHeader(file)?.header?.kind==='backup_complete_set')
+    throw fail('restore_complete_set_preview_only','complete-set backups can be checked, not installed by this release; nothing was changed');
   const stage = stageCopy(file, dbFile);
   try {
     const found = inspectDatabase(stage.staged, { integrity: true });
