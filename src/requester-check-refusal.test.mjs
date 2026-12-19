@@ -30,7 +30,12 @@ test('the work offer preserves the named bridge refusal and does not send the re
   const reply=result.structuredContent;
   assert.equal(result.isError,true);
   assert.equal(reply.code,reason.code);
-  assert.equal(reply.error,reason.message);
+  // The requester is shown a fixed sentence naming the malformed entry, never the bridge's own prose (row fxl-acc91-check-format);
+  // the entry's index and the authorized IDs travel as structured fields.
+  assert.equal(reply.error,'required_acceptance_checks[0] must contain named owner check IDs, not commands or free text.');
+  assert.equal(reply.field,'required_acceptance_checks[0]');
+  assert.equal(reply.acceptance_check.index,0);
+  assert.doesNotMatch(reply.error,new RegExp(reason.message.slice(0,40).replace(/[[\]]/g,'\\$&')));
   assert.equal(reply.request_certainty,'declined');
   assert.equal(reply.acceptable,'yes_after_fix');
   assert.match(reply.requester_advice[0].fix,/remove/i);

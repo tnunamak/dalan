@@ -72,7 +72,7 @@ const submitProperties = {
       execution_scope: { type: 'string', enum: workExecutionScopes, description: 'read-only (default) or implementation (the worker may change files).' },
       required_acceptance_checks: { type: 'array', items: { type: 'string', maxLength: 128,
           pattern: '^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_./-]{1,128}$' }, examples: [['unit']],
-        description: 'Optional JSON array of exact owner check IDs (1–128 ASCII letters, digits, underscore, dot, slash or hyphen; not reserved object-property names), never free text or commands. Ask the repository owner for verification_plan.acceptance_checks. Example ["unit"] only if that plan authorizes unit. Omit if you have no authorized IDs.' },
+        description: 'Optional JSON array of exact owner check IDs (1–128 ASCII letters, digits, underscore, dot, slash or hyphen; not reserved object-property names), never free text or commands. Ask the repository owner for verification_plan.acceptance_checks. Example ["unit"] only if that plan authorizes unit. Omit if you have no authorized IDs. Put free-text acceptance wishes in assignment.brief.' },
       publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published. branch and draft need the repository owner check plan.' } } },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: ['normal', 'background'], description: 'Queue priority (default normal).' },
