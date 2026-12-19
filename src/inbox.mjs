@@ -63,14 +63,20 @@ export function parseWhen(text,now=Date.now()) {
 }
 const stale=(item,cutoff)=>cutoff!==null&&item.group!=='question'&&Date.parse(item.updated_at)<cutoff;
 
-// Old receipt-only results are counted, not listed. Stream rows and unanswered questions are not age-filtered.
+// Old receipt-only results are counted, not listed, when they were fetched. Stream rows and unanswered questions are
+// not age-filtered. A windowed read may never fetch an older receipt-only result at all (the recent-window route
+// omits it), so hidden_older alone cannot prove none exist: every windowed inbox therefore carries an explicit,
+// unchecked continuation instead of silently implying the window is the whole unread list. It marks nothing read.
 export function buildInbox(states,scope,{cutoff=null,streamIds=new Set()}={}) {
   const all=states.map(inboxItem).filter(Boolean).sort((a,b)=>String(a.updated_at).localeCompare(String(b.updated_at)));
   const items=all.filter(i=>streamIds.has(i.request_id)||!stale(i,cutoff)), hidden_older=all.length-items.length;
   const delivered_t3=states.filter(s=>!s.error&&s.status==='finished'&&s.inbox&&!s.inbox.consumed&&s.inbox.delivered_t3).length;
   const unknown=states.filter(s=>s.error).map(s=>s.request_id);
   const counts=Object.fromEntries(inboxGroups.map(g=>[g,items.filter(i=>i.group===g).length]));
-  return {scope,total:items.length,counts,hidden_older,delivered_t3,items,...(unknown.length?{unknown}:{})};
+  const older_unread_continuation=cutoff===null?null:{checked:false,next:'dalan inbox --all --since all',
+    note:'Older unread results outside this window were not checked and may exist; run the next command, or dalan_inbox with since all, to list them. Nothing was marked read.'};
+  return {scope,total:items.length,counts,hidden_older,delivered_t3,items,
+    ...(older_unread_continuation?{older_unread_continuation}:{}),...(unknown.length?{unknown}:{})};
 }
 
 
@@ -151,6 +157,8 @@ export async function readInboxPages(receipts,readPage,{budgetMs=3000,concurrenc
 
 export function formatInbox(inbox) {
   const hidden=inbox.hidden_older?`${inbox.hidden_older} older item${inbox.hidden_older===1?'':'s'} hidden (--since all to show)`:'';
+  const continuation=inbox.older_unread_continuation&&!inbox.hidden_older?
+    `older unread results outside this window were not checked and may exist; run ${inbox.older_unread_continuation.next} to list them (nothing was marked read)`:'';
   const partial=inbox.partial_read?`Inbox partially read: could not check ${inbox.partial_read.unresolved_receipts} receipt(s) on ${inbox.partial_read.failed_pages.length} page(s). Try again for the full inbox.`:'';
   const gaps=(inbox.inbox_gaps??[]).map(g=>terminalSafeLine(`gap  ${g.requestId??'-'}  ${g.reason}  (an item the bridge could not show; it is not lost)`));
   // A finished job whose owner check is still open is waiting, not lost: the result shows here when the check settles.
@@ -161,7 +169,7 @@ export function formatInbox(inbox) {
   // A receipt the bridge no longer recognises (for example after its retention ended) is a stated limit, never an empty inbox.
   const shown=(inbox.unknown??[]).slice(0,UNKNOWN_IDS_SHOWN), more=(inbox.unknown?.length??0)-shown.length;
   const unrecognised=shown.length?`${inbox.unknown.length} receipt${inbox.unknown.length===1?'':'s'} the bridge does not recognise, so ${inbox.unknown.length===1?'its':'their'} work is not listed: ${shown.join(', ')}${more>0?` and ${more} more`:''}`:'';
-  if(!inbox.total) return [partial||(gaps.length||unrecognised?'':'inbox empty'),...gaps,unrecognised,hidden].filter(Boolean).join('\n');
+  if(!inbox.total) return [partial||(gaps.length||unrecognised?'':'inbox empty'),...gaps,unrecognised,hidden,continuation].filter(Boolean).join('\n');
   const lines=partial?[partial]:[];
   lines.push(...gaps);
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
@@ -172,7 +180,7 @@ export function formatInbox(inbox) {
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:'')+delivered+superseded+held;
     lines.push(terminalSafeLine(`${g}  ${i.request_id}  ${i.worker}  ${i.status}  ${i.updated_at??''}  ${i.title}${why}  -> ${i.next.join(' | ')}`));
   }
-  lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${unrecognised?`; ${unrecognised}`:''}`);
+  lines.push(`${inbox.total} item${inbox.total===1?'':'s'}: ${inboxGroups.map(g=>`${inbox.counts[g]} ${g}`).join(', ')}${hidden?`; ${hidden}`:''}${continuation?`; ${continuation}`:''}${unrecognised?`; ${unrecognised}`:''}`);
   return lines.join('\n');
 }
 

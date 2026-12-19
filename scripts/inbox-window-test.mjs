@@ -17,7 +17,7 @@ const OLD_RECEIPTS=5000, TIME_BUDGET_MS=5000, MAX_OWNER_STATE_READS=3;
 const SILENT_RECENT_BUDGET_MS=INBOX_READ_HARD_CAP_MS+1500;
 const DAY=86400000, now=Date.now();
 const recentId='req_recent_unread_job', staleId='req_older_than_window_job', badPageId='req_recent_on_failing_page';
-const jobs=new Map([[recentId,now-3600000],[staleId,now-10*DAY]]);
+const jobs=new Map([[recentId,now-3600000],[staleId,now-8*DAY]]);
 const parent=await mkdtemp(join(process.env.TMPDIR??tmpdir(),'wi-'));
 const home=join(parent,'home'), dir=join(home,'.local/share/dot-bridge'), receipts=join(dir,'receipts');
 await mkdir(receipts,{recursive:true,mode:0o700}); await mkdir(join(home,'.config/dot-bridge'),{recursive:true,mode:0o700});
@@ -27,7 +27,7 @@ for(let i=0;i<OLD_RECEIPTS;i++) await receipt('req_old_resolved_'+i);
 for(const id of jobs.keys()) await receipt(id);
 const state=(id,at)=>({request_id:id,status:'finished',inbox:{target_worker:'dot',brief:'fixture '+id,finished_at:new Date(at).toISOString(),delivered_t3:false,consumed:false,decision:null}});
 
-let reads, recentCalls, recentStatus=200, failPagesWithout=null, hangPages=false, hangRecent=false, legacyPages=false;
+let reads, recentCalls, ackCalls=0, recentStatus=200, failPagesWithout=null, hangPages=false, hangRecent=false, legacyPages=false;
 const faux=http.createServer((req,res)=>{
   let data=''; req.on('data',c=>data+=c);
   req.on('end',()=>{
@@ -46,6 +46,7 @@ const faux=http.createServer((req,res)=>{
       if(failPagesWithout&&!items.some(i=>i.id===failPagesWithout)) return send(503,{error:'fixture page failed'});
       return send(200,{states:items.map(i=>jobs.has(i.id)?state(i.id,jobs.get(i.id)):{request_id:i.id,status:'finished',inbox:{target_worker:'dot',brief:'old',finished_at:new Date(now-90*DAY).toISOString(),consumed:true,decision:'accepted'}}),refill:{}});
     }
+    if(url.pathname==='/owner-mark-read'||url.pathname==='/owner-inbox/ack') ackCalls++;
     send(404,{error:'not found'});
   });
 });
@@ -96,11 +97,24 @@ try {
   assert.deepEqual(JSON.parse(r.stdout).items.map(i=>i.request_id),[recentId]);
   assert.ok(reads<=MAX_OWNER_STATE_READS,`owner-state reads ${reads} must not grow with ${OLD_RECEIPTS} receipts`);
   assert.ok(r.ms<TIME_BUDGET_MS,`inbox took ${Math.round(r.ms)} ms`);
-  // 3. A result older than the window stays out of --since 7d and shows under --since all.
+  // 3. An eight-day-old receipt-only unread result (the fresh-session dalan_inbox default window) is not fetched,
+  // so it must not vanish silently: the windowed inbox carries an unchecked, actionable continuation, and listing
+  // it again still marks/acks nothing. It shows, still unread, under --since all, with no continuation there.
   assert.ok(!r.stdout.includes(staleId));
+  const windowed=JSON.parse(r.stdout);
+  assert.equal(windowed.hidden_older,0,'the older result was never fetched, so it cannot be counted as hidden');
+  assert.equal(windowed.older_unread_continuation?.checked,false);
+  assert.equal(windowed.older_unread_continuation?.next,'dalan inbox --all --since all');
+  assert.match(windowed.older_unread_continuation?.note??'',/dalan_inbox with since all.*Nothing was marked read/);
+  r=await cli('inbox','--all','--since','7d','--json');
+  assert.equal(JSON.parse(r.stdout).older_unread_continuation?.next,'dalan inbox --all --since all','a fresh listing repeats the continuation');
+  assert.equal(ackCalls,0,'listing the windowed inbox marks and acks nothing');
   reset();
   r=await cli('inbox','--all','--since','all','--json');
-  assert.ok(JSON.parse(r.stdout).items.some(i=>i.request_id===staleId),'plain --all still lists the older unread result');
+  const all=JSON.parse(r.stdout);
+  assert.ok(all.items.some(i=>i.request_id===staleId&&i.result_consumed===false),'plain --all still lists the older result unread');
+  assert.equal(all.older_unread_continuation,undefined,'an unbounded listing needs no continuation');
+  assert.equal(ackCalls,0,'listing every unread result marks and acks nothing');
   // 2. A bridge without the recent route (older bridge) is walked in pages; a failing page does not fail the call.
   reset(); recentStatus=404; failPagesWithout=recentId;
   r=await cli('inbox','--all','--since','7d','--json');
