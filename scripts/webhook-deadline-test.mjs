@@ -4,6 +4,7 @@
 // one such subscriber used to hold the serialized delivery drain and starve every other subscriber.
 import http from 'node:http';
 import { EventEmitter } from 'node:events';
+import { timingSafeEqual } from 'node:crypto';
 import dns from 'node:dns/promises';
 import strictAssert from 'node:assert/strict';
 import https from 'node:https';
@@ -19,8 +20,16 @@ const listen=server=>new Promise(resolve=>server.listen(0,'127.0.0.1',()=>resolv
 const sockets=new Set(),track=server=>{server.on('connection',s=>{sockets.add(s);s.on('close',()=>sockets.delete(s));});return server;};
 
 async function verifyUnusedEventBody() {
+  const server=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
   const code=readFileSync(new URL('../src/webhooks.mjs',import.meta.url),'utf8').split('export const WEBHOOK_DEADLINE_MS')[1];
-  const fake=(acceptOnHeaders,statusCode=202)=>{
+  function section(begin,end) {
+    const start=server.indexOf(begin), stop=server.indexOf(end,start);
+    strictAssert.ok(start>=0&&stop>start,'registered fixture must still reach the production branch');
+    return server.slice(start,stop);
+  }
+  const eventCode=section('const sentAt=Date.now(),sentMono=performance.now();','\n            }\n          }\n        }\n      } catch(e)');
+  const subscribeCode=section('async function subscribe(p,principal) {','\n// Errors written by Dalan');
+  const fake=(statusCode)=>{
     let deadline,answer,requests=0,closed=0;
     const response=new EventEmitter();
     Object.assign(response,{statusCode});
@@ -35,23 +44,54 @@ async function verifyUnusedEventBody() {
       'const WEBHOOK_DEADLINE_MS'+code.replace(/^export /gm,'')+'\nreturn sendWebhook;')(
       transport,transport,async()=>({url:new URL('https://fixture.invalid/'),hostname:'fixture.invalid'}),
       ()=> 'fixture-signature',fn=>{deadline=fn;return 1;},()=>{deadline=null;},new Set());
-    return {send:send('fixture','fixture','fixture','fixture','{}',{acceptOnHeaders}),
-      async headers(){await new Promise(resolve=>setImmediate(resolve));answer();},
-      expire:()=>deadline?.(),requests:()=>requests,closed:()=>closed,response};
+    return {send,async headers(){await new Promise(resolve=>setImmediate(resolve));answer();},
+      body(text){response.emit('data',Buffer.from(text));response.emit('end');},
+      expire:()=>deadline?.(),requests:()=>requests,closed:()=>closed};
   };
-  const event=fake(true);
-  const observed=event.send.then(value=>value,error=>({error:error.message}));
+  function eventAttempt(f) {
+    const records=[], traces=[], statuses=[], ack={};
+    const invoke=Function('sendWebhook','sub','store','item','phaseTrace','ackLedger','ack','log',
+      'return async()=>{let positiveAckObserved=false,ackDurablyRecorded=false,state,reason;\n'+eventCode+
+      '\nreturn {state,reason,ackDurablyRecorded};};')(
+      f.send,{url:'https://fixture.invalid/',id:'sub_fixture',worker:'dot'},
+      {subscriptionSecret:()=> 'fixture',eventResult:(_id,status)=>statuses.push(status)},
+      {id:'msg_fixture',body:'{}'}, {wake:entry=>traces.push(entry)},
+      {record:value=>records.push(value)},ack,()=>{});
+    return {attempt:invoke(),records,traces,statuses,ack};
+  }
+  const event=fake(202);
+  const delivered=eventAttempt(event);
+  const observed=delivered.attempt.then(value=>value,error=>({error:error.message}));
   await event.headers();
   event.expire();
-  strictAssert.deepEqual(await observed,{status:202,body:''});
+  strictAssert.deepEqual(await observed,{state:'delivered',reason:'',ackDurablyRecorded:true});
+  strictAssert.deepEqual(delivered.records,[delivered.ack]);
+  strictAssert.deepEqual(delivered.statuses,[202]);
+  strictAssert.equal(delivered.traces[0].state,'delivered');
   strictAssert.equal(event.requests(),1);
   strictAssert.equal(event.closed(),1);
-  const challenge=fake(false,200);
+
+  const unavailable=fake(503), failed=eventAttempt(unavailable);
+  await unavailable.headers();
+  strictAssert.equal(unavailable.closed(),0,'ordinary failure still waits for the response body');
+  unavailable.body('try later');
+  strictAssert.deepEqual(await failed.attempt,{state:'failed',reason:'HTTP 503',ackDurablyRecorded:false});
+  strictAssert.deepEqual(failed.records,[]);
+  strictAssert.deepEqual(failed.statuses,[503]);
+  strictAssert.equal(failed.traces[0].state,'failed');
+
+  const challenge=fake(200), verified=[], challengeBytes=Buffer.alloc(24,1);
+  const subscribe=Function('sendWebhook','validEventParams','str','validSecret','subId','randomBytes','randomUUID',
+    'workerWakeBodyRefusal','timingSafeEqual','WEBHOOK_TRANSPORT_UNSUPPORTED','log','store',subscribeCode+'\nreturn subscribe;')(
+    challenge.send,()=>true,value=>value,()=>true,()=> 'sub_fixture',()=>challengeBytes,()=> 'fixture',
+    ()=>null,timingSafeEqual,'fixture_unsupported',()=>{},{subscribe:(...args)=>verified.push(args)});
+  const registration=subscribe({delivery:{url:'https://fixture.invalid/',secret:'fixture'}},{subject:'fixture',worker:'dot'});
   await challenge.headers();
-  strictAssert.equal(challenge.closed(),0);
-  challenge.response.emit('data',Buffer.from('{"challenge":"fixture"}'));
-  challenge.response.emit('end');
-  strictAssert.deepEqual(await challenge.send,{status:200,body:'{"challenge":"fixture"}'});
+  strictAssert.equal(challenge.closed(),0,'verification must not accept headers before reading the challenge');
+  strictAssert.deepEqual(verified,[]);
+  challenge.body(JSON.stringify({challenge:challengeBytes.toString('base64url')}));
+  strictAssert.equal((await registration).id,'sub_fixture');
+  strictAssert.equal(verified.length,1);
 }
 await verifyUnusedEventBody();
 
