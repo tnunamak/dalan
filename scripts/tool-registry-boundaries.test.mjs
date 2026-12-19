@@ -104,3 +104,29 @@ test('the bare registry ignores a wall-clock step while a read holds its lease',
     assert.equal(runs, 1);
   } finally { release(); await first; }
 });
+
+test('owner grant projection labels time status without granting authority', async()=>{
+  const { DatabaseSync }=await import('node:sqlite');
+  const { projectToolGrants }=await import('../src/tool-registry.mjs');
+  assert.equal(typeof projectToolGrants,'function','route needs an expiry-aware projection');
+  const now=Date.parse('2026-11-05T00:00:00Z');
+  const stamp=delta=>new Date(now+delta).toISOString();
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec('CREATE TABLE registered_tools(name TEXT, enabled INT); CREATE TABLE tool_grants(tool TEXT,worker TEXT,granted_at TEXT,scope TEXT,expires_at TEXT); INSERT INTO registered_tools VALUES (\'fixture\',1),(\'disabled\',0)');
+    const insert=db.prepare('INSERT INTO tool_grants VALUES(?,?,?,?,?)');
+    insert.run('fixture','past',stamp(-1000),null,stamp(-1));
+    insert.run('fixture','equal',stamp(-1000),null,stamp(0));
+    insert.run('fixture','future',stamp(-1000),null,stamp(1));
+    insert.run('fixture','unlimited',stamp(-1000),null,null);
+    insert.run('fixture','@scoped',stamp(-1000),JSON.stringify({expires_at:stamp(0)}),stamp(1));
+    insert.run('fixture','@outer',stamp(-1000),JSON.stringify({expires_at:stamp(1)}),stamp(0));
+    insert.run('fixture','@missing',stamp(-1000),null,null);
+    insert.run('fixture','malformed',stamp(-1000),null,'bad fixture');
+    insert.run('disabled','hidden',stamp(-1000),null,null);
+    const rows=projectToolGrants(db,now);
+    assert.deepEqual(Object.fromEntries(rows.map(({worker,expiry_status})=>[worker,expiry_status])),
+      {past:'expired',equal:'expired',future:'not_expired',unlimited:'unbounded',scoped:'expired',outer:'expired',missing:'unverified',malformed:'unverified'});
+    assert.ok(rows.every(row=>row.enforcer==='tool_registry'&&!Object.hasOwn(row,'authorized')));
+  } finally {db.close();}
+});

@@ -50,6 +50,27 @@ export function parseGrantDurationMs(value) {
   return ms;
 }
 const grantScope = row => row.scope === null ? null : JSON.parse(row.scope);
+
+// This owner view describes expiry alone. It deliberately does not decide call authority.
+export function projectToolGrants(db, observedAt, malformedScope = () => null) {
+  return db.prepare('SELECT g.tool,g.worker,g.granted_at,g.scope,g.expires_at AS grant_expires_at FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE t.enabled=1')
+    .all().map(({ scope: rawScope, grant_expires_at, ...row }) => {
+      const scoped = row.worker.startsWith('@');
+      let scope = rawScope;
+      if (rawScope !== null) { try { scope = JSON.parse(rawScope); } catch { scope = malformedScope(rawScope); } }
+      const outer = grant_expires_at == null ? null : Date.parse(grant_expires_at);
+      const inner = scoped ? Date.parse(scope?.expires_at) : null;
+      const dates = [outer, inner].filter(value => value !== null);
+      const expiry_status = dates.some(value => Number.isFinite(value) && value <= observedAt) ? 'expired'
+        : !Number.isFinite(observedAt) || dates.some(value => !Number.isFinite(value)) ? 'unverified'
+        : dates.length ? 'not_expired' : 'unbounded';
+      return { ...row, worker: publicGrantWorker(row.worker), scope,
+        expires_at: grant_expires_at ?? scope?.expires_at ?? null,
+        expiry_status, age_seconds: Math.max(0, Math.floor((observedAt - Date.parse(row.granted_at)) / 1000)),
+        enforcer: 'tool_registry' };
+    });
+}
+
 const configStrings = (value, out = []) => {
   if (typeof value === 'string') out.push(value);
   else if (Array.isArray(value)) value.forEach(v => configStrings(v, out));
