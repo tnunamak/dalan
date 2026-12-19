@@ -51,9 +51,9 @@ function framesInSrc() {
   }
   return frames;
 }
-function record(db, sql, started, cpuStart) {
+function record(db, sql, started, cpuStart, rows) {
   const at = request.getStore(), ms = performance.now() - started;
-  if (at) { log.push({ request: at.id, path: at.path, db, sql, cache: cacheKeys.at(-1) ?? null, ms }); return; }
+  if (at) { log.push({ request: at.id, path: at.path, db, sql, cache: cacheKeys.at(-1) ?? null, ms, rows }); return; }
   if (!idleOn) return;
   const frames = framesInSrc(), cache = cacheKeys.at(-1) ?? null, key = `${sql}\u0000${frames.join('|')}\u0000${db}\u0000${cache}`;
   const row = idle.get(key) ?? { sql, frames, db, cache, count: 0, ms: 0, cpuMs: 0 };
@@ -65,20 +65,38 @@ for (const name of ['all', 'get', 'run', 'iterate']) {
   const original = StatementSync.prototype[name];
   StatementSync.prototype[name] = function (...args) {
     const started = performance.now(), cpu = idleOn ? process.threadCpuUsage() : undefined;
-    try { return original.apply(this, args); } finally { record(fileOf.get(this) ?? null, this.sourceSQL, started, cpu); }
+    let rows = name === 'iterate' ? null : 0;
+    try {
+      const result = original.apply(this, args);
+      if (name === 'all') rows = result.length;
+      else if (name === 'get') rows = Number(result !== undefined);
+      return result;
+    } finally { record(fileOf.get(this) ?? null, this.sourceSQL, started, cpu, rows); }
   };
 }
 // db.exec runs text with no statement object, so the database file is the connection's own.
 const exec = DatabaseSync.prototype.exec;
 DatabaseSync.prototype.exec = function (sql) {
   const started = performance.now(), cpu = idleOn ? process.threadCpuUsage() : undefined;
-  try { return exec.call(this, sql); } finally { record(locationOf(this), sql, started, cpu); }
+  try { return exec.call(this, sql); } finally { record(locationOf(this), sql, started, cpu, 0); }
 };
 // Stores are remembered at construction so a cold request can empty their caches even before the first status read.
 const cachedRead = Store.prototype.cachedStatusRead;
+const fixedCacheTime = Date.now();
 if (cachedRead) Store.prototype.cachedStatusRead = function (key, compute) {
   stores.add(this);
-  return cachedRead.call(this, key, at => { cacheKeys.push(key); try { return compute(at); } finally { cacheKeys.pop(); } });
+  const ownNow = Object.getOwnPropertyDescriptor(this, 'nowMs');
+  // Only the status-cost experiment pins cache time: runner scheduling must not turn a warm probe into a cold one.
+  const fixed = process.env.STATUS_SPY_FIXED_CACHE_TIME === '1' && request.getStore()?.path === '/status';
+  if (fixed) this.nowMs = () => fixedCacheTime;
+  try {
+    return cachedRead.call(this, key, at => { cacheKeys.push(key); try { return compute(at); } finally { cacheKeys.pop(); } });
+  } finally {
+    if (fixed) {
+      if (ownNow) Object.defineProperty(this, 'nowMs', ownNow);
+      else delete this.nowMs;
+    }
+  }
 };
 const status = Store.prototype.status;
 Store.prototype.status = function (...args) { stores.add(this); return status.apply(this, args); };
