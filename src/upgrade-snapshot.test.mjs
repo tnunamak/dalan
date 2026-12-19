@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { openSealed, readOwnerKey, sealFile, snapshotKey } from './upgrade-snapshot.mjs';
 import os from 'node:os';
-import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, latestWitness, witnessInsideHome, witnessRootFor, writeWitness } from './restore-witness.mjs';
+import { checkRestore, compareRetainedEffects, defaultWitnessRoot, historyState, homeIdOf, latestWitness, witnessInsideHome, witnessRootFor, writeWitness } from './restore-witness.mjs';
 
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
 fs.mkdirSync(scratch, { recursive: true });
@@ -233,6 +233,31 @@ test('a restore is refused when the live database holds a fact the copy lacks, a
   // A copy whose covered rows were changed no longer matches its version 2 checkpoint.
   const edited = new DatabaseSync(copyFile); edited.exec("UPDATE relationships SET publish_grant=NULL"); edited.close();
   assert.throws(() => checkRestore({ witnessRoot: root, homeId: home, candidate: historyState(copyFile), issuer: 'g1', live: liveOver() }), error => error.reason === 'restore_witness_mismatch');
+  db.close();
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('a retained-effect refusal names the differing tables', () => {
+  const dir = tmp(), file = path.join(dir, 'data', 'bridge.db'), copyFile = path.join(dir, 'copy.db'), root = path.join(dir, 'witness');
+  fs.mkdirSync(path.dirname(file));
+  const db = database(file), home = homeIdOf(file);
+  factTables(db);
+  db.exec("CREATE TABLE w2_host_receipts (id TEXT PRIMARY KEY); INSERT INTO w2_effects VALUES ('e1','sending',NULL); INSERT INTO w2_host_receipts VALUES ('r1')");
+  db.prepare('VACUUM INTO ?').run(copyFile);
+  const candidate = historyState(copyFile);
+  writeWitness(root, home, { kind: 'backup', state: candidate, issuer: 'g1', copy: 'retained' });
+  // Benign progression of two retained ledgers: the comparison names both, in order.
+  db.exec("UPDATE w2_effects SET state='host_accepted'; INSERT INTO w2_host_receipts VALUES ('r2')");
+  assert.deepEqual(compareRetainedEffects(candidate, historyState(file)),
+    { code: 'rollback_past_new_commit', tables: ['w2_effects', 'w2_host_receipts'] });
+  db.exec("UPDATE w2_effects SET state='sending'; DELETE FROM w2_host_receipts WHERE id='r2'");
+  // A shape change makes one nonempty ledger incomparable: the refusal names it, in the message and as detail.
+  db.exec('ALTER TABLE w2_effects ADD COLUMN note TEXT');
+  const live = historyState(file, { shape: candidate.fact_shape });
+  assert.throws(() => checkRestore({ witnessRoot: root, homeId: home, candidate, issuer: 'g1', live }),
+    error => error.code === 'restore_unverified' && error.reason === 'retained_effect_evidence_incomparable'
+      && error.message.includes('w2_effects') && !error.message.includes('w2_host_receipts')
+      && JSON.stringify(error.tables) === JSON.stringify(['w2_effects']));
   db.close();
   fs.rmSync(dir, { recursive: true });
 });
