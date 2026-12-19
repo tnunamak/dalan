@@ -42,8 +42,8 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
     getPull: (repo, number) => fetchGithub.pullByNumber(repo, number),
     // The pass supplies only a previously recorded exact repository/number.
     getRecordedPull: (repo, number) => fetchGithub.pullByNumber(repo, number),
-    baseTip: (repo, entry, base) => baseTipOrNull({ clone: entry.clone, remote: remoteFor(entry.clone, repo), base }),
-    changesOnBase: (repo, entry, pull, baseTip) => changesOnBase({ clone: entry.clone, remote: remoteFor(entry.clone, repo), baseTip, ...(pull.number ? { number: pull.number } : { branch: pull.head }), headSha: pull.headSha }),
+    baseTip: (repo, entry, base) => baseTipOrNull({ clone: entry.clone, repo, remote: remoteFor(entry.clone, repo), base }),
+    changesOnBase: (repo, entry, pull, baseTip) => changesOnBase({ clone: entry.clone, repo, remote: remoteFor(entry.clone, repo), base: pull.base ?? entry.pr_base, baseTip, ...(pull.number ? { number: pull.number } : { branch: pull.head }), headSha: pull.headSha }),
     grantFingerprint() { try { return sha256(fs.readFileSync(grantFile)); } catch { return ''; } },
     async materialize({ id, clone, prBase, recordPrepared }) {
       const got = await getJob(id), h = headers(id);
