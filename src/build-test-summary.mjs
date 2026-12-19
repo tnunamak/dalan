@@ -27,9 +27,24 @@ export function buildTestSummary(job) {
   const receipts=list(delegated.receipts?.e5_check_runs);
   const exact=list(v.checks).filter(c=>c?.selector&&c.check_run_id&&['passed','failed'].includes(c.state));
   if(exact.length&&['passed','failed','partial'].includes(v.state)) {
+    // A selector names the nominal plan; it is not proof. Owner verification
+    // is claimed only when every shown check has exactly one durable E5
+    // receipt bound to this job, report, plan, candidate tree, run and exit.
+    const proof=exact.map(c=>{
+      const sameRun=receipts.filter(r=>r?.run_id===c.check_run_id);
+      const r=sameRun.length===1?sameRun[0]:null;
+      return r&&r.check_id===c.check_id&&c.selector.check_id===c.check_id&&
+        r.plan_id===c.selector.plan?.id&&r.plan_version===c.selector.plan?.version&&
+        (job.request_id==null||r.request_id===job.request_id)&&
+        (report.receipt_id==null||r.report_id===report.receipt_id)&&
+        (c.candidate?.tree_digest==null||r.candidate_tree_digest===c.candidate.tree_digest)&&
+        r.state===c.state&&Number.isSafeInteger(r.exit_code)&&
+        (c.state==='passed'?r.exit_code===0:r.exit_code!==0)&&
+        (c.result?.exit_code==null||r.exit_code===c.result.exit_code)?r:null;
+    });
+    if(proof.some(r=>!r)) return 'Tests: owner verification not established (check_receipt_absent).';
     const lines=exact.map(c=>checkText(checkName(c.check_id),c.result?.exit_code??(c.state==='passed'?0:'nonzero'),counts(c.runner_reported_test_count)));
-    const matching=receipts.filter(r=>exact.some(c=>c.check_run_id===r.run_id&&c.check_id===r.check_id));
-    return `Tests: owner verification ${v.state}; ${lines.slice(0,3).join('; ')}${lines.length>3?'; more checks in the full record':''}${output(matching)}.`;
+    return `Tests: owner verification ${v.state}; ${lines.slice(0,3).join('; ')}${lines.length>3?'; more checks in the full record':''}${output(proof)}.`;
   }
   const ev=report.workspace_evidence, patch=ev?.patch_artifact;
   const digest=patch?.kind==='patch'&&patch.sha256===ev.diff_sha256&&sha(patch.sha256)?patch.sha256:null;
