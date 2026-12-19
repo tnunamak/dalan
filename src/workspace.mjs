@@ -1496,7 +1496,7 @@ export class Workspace {
     } finally { if(!cacheOnly) this.cleanupInFlight.delete(requestId); }
   }
   async sweepExpired(log) {
-    const now=new Date().toISOString(),summary={artifacts_removed:0,workspaces_removed:0,caches_removed:0,shared_caches_removed:0,mirrors_removed:0,pressure:false,errors:0},db=this.store.db;
+    const summary={artifacts_removed:0,workspaces_removed:0,caches_removed:0,shared_caches_removed:0,mirrors_removed:0,pressure:false,errors:0},db=this.store.db;
     const failed=(entry,error)=>{summary.errors++;log({kind:'artifact_cleanup_error',...entry,reason:error.message});};
     try { await this.sweepMaterializedOrphans(); }
     catch(error) { failed({kind:'candidate_cleanup_error'},error); }
@@ -1509,11 +1509,14 @@ export class Workspace {
         WHERE a.request_id=x.request_id AND a.status='claimed' AND held.state='active')
       AND NOT EXISTS(SELECT 1 FROM w2_return_terminal t WHERE t.artifact_id=x.id AND t.expires_ms>?)
       AND NOT EXISTS(SELECT 1 FROM job_input_bindings h WHERE h.input_id=x.id AND h.hold_until_ms>?)`);
-    const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
+    const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(this.store.stamp()).map(row=>row.id);
     const indexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
     const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
-    // A W2 terminal result still promises these bytes; no sweep may take them while that promise stands.
-    const promised=db.prepare('SELECT 1 FROM w2_return_terminal WHERE artifact_id=? AND expires_ms>? LIMIT 1');
+    // Both W2 return and W4 input retention can protect a retired pathname.
+    const liveArtifactHold=db.prepare(`SELECT 1
+      WHERE EXISTS(SELECT 1 FROM w2_return_terminal WHERE artifact_id=? AND expires_ms>?)
+         OR EXISTS(SELECT 1 FROM job_input_bindings WHERE input_id=? AND hold_until_ms>?)`);
+    const held=(id,nowMs)=>liveArtifactHold.get(id,nowMs,id,nowMs);
     const retire=db.prepare(`INSERT INTO workspace_artifact_retirements(artifact_id,path,file_identity)
       VALUES(?,?,?) ON CONFLICT DO NOTHING`);
     const chargeRetirement=db.prepare(`INSERT INTO workspace_upload_retirement_charges
@@ -1524,7 +1527,8 @@ export class Workspace {
       const id=artifactIds[i];
       try {
         this.store.transaction(()=>{
-          const row=expiredArtifact.get(id,now,Date.parse(now),Date.parse(now));
+          const nowMs=this.store.nowMs();
+          const row=expiredArtifact.get(id,new Date(nowMs).toISOString(),nowMs,nowMs);
           // A historical overlap may have a different generation recorded
           // under this ID or pathname. Do not replace its charge or the current index.
           if(!row||retiring.get(id,row.path)) return;
@@ -1548,7 +1552,6 @@ export class Workspace {
 
     // First commit any aged unindexed generation into its own bounded
     // reserve; send it through the same fenced cleanup as other retirements.
-    const orphanCutoff=BigInt(Date.parse(now)-24*60*60*1000)*1000000n;
     const orphanReserve=db.prepare('SELECT count(*) count,total(byte_charge) bytes FROM workspace_orphan_retirement_charges');
     const chargeOrphan=db.prepare(`INSERT INTO workspace_orphan_retirement_charges
       (artifact_id,path,file_identity,byte_charge) VALUES(?,?,?,?)`);
@@ -1563,7 +1566,7 @@ export class Workspace {
         const staged=path.join(artifacts,id);
         try {
           this.store.transaction(()=>{
-            if(Date.now()-fs.statSync(staged).mtimeMs<ARTIFACT_STAGING_HORIZON_MS) return;
+            if(this.store.nowMs()-fs.statSync(staged).mtimeMs<ARTIFACT_STAGING_HORIZON_MS) return;
             fs.unlinkSync(staged);summary.artifacts_removed++;
           });
         } catch(error) { if(error.code!=='ENOENT') failed({artifact_id:id},error); }
@@ -1573,7 +1576,9 @@ export class Workspace {
       const file=path.join(artifacts,id);
       try {
         this.store.transaction(()=>{
-          if(indexed.get(id,file)||retiring.get(id,file)||promised.get(id,Date.parse(now))) return;
+          const nowMs=this.store.nowMs();
+          if(indexed.get(id,file)||retiring.get(id,file)||held(id,nowMs)) return;
+          const orphanCutoff=BigInt(Math.trunc(nowMs)-24*60*60*1000)*1000000n;
           const observed=workspaceArtifactSnapshot(id,file);
           if(!observed||observed.modifiedNs>orphanCutoff) return;
           const reserve=orphanReserve.get(),limit=BigInt(ORPHAN_RETIREMENT_RESERVE.bytes);
@@ -1595,7 +1600,9 @@ export class Workspace {
       const {artifact_id:id,path:file,file_identity:retiredIdentity}=retirements[i];
       try {
         const removed=this.store.transaction(()=>{
-          if(!stillRetired.get(id,file,retiredIdentity)||indexed.get(id,file)) return false;
+          // A hold can become visible while the sweep is yielded. Consult the
+          // current Store authority inside the same fence as unlink/retirement.
+          if(!stillRetired.get(id,file,retiredIdentity)||indexed.get(id,file)||held(id,this.store.nowMs())) return false;
           const identity=workspaceArtifactIdentity(id,file);
           // The SQLite write lock fences all bridge writers through the
           // last identity check and unlink. A different generation is not ours.

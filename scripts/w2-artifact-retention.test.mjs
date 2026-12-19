@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {migrateLegacyT3Readback,legacyT3Readback} from '../src/w2-effects.mjs';
@@ -144,4 +145,65 @@ test('the Store only proves the sealed bytes inside the original active attempt 
   store.deleteJob(requestId,owner);
   assert.equal(store.w2WakeArtifactRead(notice,attempt,row,reference),null);
   assert.throws(()=>store.readW2Report(requestId,owner,reference),/deleted/);
+});
+
+test('artifact sweep uses Store time and retains newly held or uncertain retirement records',async()=>{
+  const source=readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('  async sweepExpired(log)'), end=source.indexOf('    const terminal=',start);
+  assert(start>=0&&end>start);
+  const sweep=Function('fs','artifacts','yieldLoop','workspaceArtifactSnapshot','workspaceArtifactIdentity','syncArtifactDirectories',
+    'ORPHAN_RETIREMENT_RESERVE','isArtifactStagingName','Date',
+    source.slice(start,end).replace('  async sweepExpired(log)','async function sweepExpired(log)')+
+    '\nreturn summary;} return sweepExpired;');
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE artifacts(id,path,request_id,kind,sealed,size,retention_until,claim_id);
+      CREATE TABLE workspace_upload_stage_owners(artifact_id,principal);
+      CREATE TABLE claims(request_id,claim_id,subject,state);
+      CREATE TABLE assignments(request_id,status);
+      CREATE TABLE w2_return_terminal(artifact_id,expires_ms);
+      CREATE TABLE job_input_bindings(input_id,hold_until_ms);
+      CREATE TABLE workspace_artifact_retirements(artifact_id,path,file_identity,PRIMARY KEY (artifact_id,path,file_identity));
+      CREATE TABLE workspace_upload_retirement_charges(artifact_id,path,file_identity,request_id,principal,byte_charge);
+      CREATE TABLE workspace_orphan_retirement_charges(artifact_id,path,file_identity,byte_charge);`);
+    const paths=new Set(),lost=[];
+    const storeTime=Date.parse('2026-01-01T00:00:00Z');
+    const retention='2026-01-01T00:00:01.000Z';
+    const liveExpiry=storeTime+10000;
+    db.prepare("INSERT INTO artifacts VALUES('future','/fixture/future','job','patch',1,10,?,NULL)").run(retention);
+    paths.add('/fixture/future');
+    for(const id of ['w2','w4','retire','uncertain']){
+      const file='/fixture/'+id;
+      paths.add(file);
+      db.prepare('INSERT INTO workspace_artifact_retirements VALUES(?,?,?)').run(id,file,id);
+    }
+    const fakeFs={promises:{readdir:async()=>[]},unlinkSync:file=>{lost.push(file);paths.delete(file);}};
+    let yields=0;
+    const yieldLoop=async()=>{
+      if(++yields!==1)return;
+      db.prepare("INSERT INTO w2_return_terminal VALUES('w2',?)").run(liveExpiry);
+      db.prepare("INSERT INTO job_input_bindings VALUES('w4',?)").run(liveExpiry);
+    };
+    class WrongLocalDate extends Date {
+      constructor(...args){super(...(args.length?args:[storeTime+60000]));}
+      static now(){return storeTime+60000;}
+    }
+    const identity=(id,file)=>paths.has(file)?id:null;
+    let syncs=0;
+    const fn=sweep(fakeFs,'/fixture',yieldLoop,(id,file)=>identity(id,file)?{identity:id}:null,identity,()=>{
+      if(++syncs===2)throw new Error('fixture sync unknown');
+    },{},()=>false,WrongLocalDate);
+    const store={db,nowMs:()=>storeTime,stamp:()=>new Date(storeTime).toISOString(),transaction:fn=>{
+      db.exec('BEGIN IMMEDIATE');
+      try {const result=fn();db.exec('COMMIT');return result;}
+      catch(error){db.exec('ROLLBACK');throw error;}
+    }};
+    const result=await fn.call({store,sweepMaterializedOrphans:async()=>{}},()=>{});
+    assert(paths.has('/fixture/future'));
+    assert(paths.has('/fixture/w2')&&paths.has('/fixture/w4'));
+    assert.deepEqual(lost,['/fixture/retire','/fixture/uncertain']);
+    assert.deepEqual(db.prepare('SELECT artifact_id FROM workspace_artifact_retirements ORDER BY artifact_id').all().map(row=>row.artifact_id),['uncertain','w2','w4']);
+    assert.equal(result.artifacts_removed,1);
+    assert.equal(result.errors,1);
+  } finally {db.close();}
 });

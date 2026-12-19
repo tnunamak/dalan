@@ -128,3 +128,14 @@ test('send settles a server answer_conflict by reading back instead of resending
   assert.equal(posts, 1);
   assert.equal(readJournal(file, job, questionId).state, 'prepared');
 });
+
+test('reconcile does not mark a pending question stale from a local deadline alone',async t=>{
+  const {receiptsDir,file}=fixture(t);
+  await prepare(job,questionId,text,{receiptsDir,readRevision:async()=>7});
+  assert.deepEqual(await reconcile(job,questionId,{
+    receiptsDir,readQuestion:async()=>({answer:null,park:{state:'parked',expires_ms:1}}),
+  }),{state:'pending'});
+  const entry=readJournal(file,job,questionId);
+  assert.equal(entry.state,'prepared');
+  assert.equal(entry.text,text);
+});
