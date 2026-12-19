@@ -133,7 +133,7 @@ import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} fro
 import { normalizeMeta } from './objectives.mjs';
 import { createRequestLog } from './request-log.mjs';
 import { createLoopbackProbe } from './loopback-probe.mjs';
-import { closeShutdownListener, logShutdownSignals } from './shutdown-signal.mjs';
+import { closeShutdownListener, createShutdownIntake, logShutdownSignals, SHUTDOWN_INTAKE_STOPPED } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
 import { inspectManagedServiceStartup, bindManagedServiceOwner, managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey } from './service-home-binding.mjs';
@@ -315,6 +315,7 @@ if(legacyProfile&&!existingInstall&&!explicitLegacy) {
   process.exit(1);
 }
 let restartPhase='open',processStopping=false;
+const shutdownIntake=createShutdownIntake();
 const quiescing=()=>restartPhase!=='open';
 const sealing=()=>restartPhase==='sealing'||restartPhase==='sealed';
 const pinOffers=createPinOfferReadiness();
@@ -940,16 +941,8 @@ function json(res, status, value, eventStream = null) { if(tryWriteOwnerProblem(
   const body = JSON.stringify(value), bytes = Buffer.byteLength(body);
   if(eventStream) { eventStream.finish(body,streamBytes=>recordMcpResponse(res,value,streamBytes)); return; }
   recordMcpResponse(res,value,bytes); res.writeHead(status, { 'content-type': problem ? PROBLEM_CONTENT_TYPE : 'application/json', 'content-length': bytes }); res.end(body); }
-async function readBodyBytes(req, outcome) {
-  const chunks = []; let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > 1024 * 1024) { if(outcome)outcome.error_type='body_too_large';throw new Error('body too large'); }
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
-}
-const readBody = async (req, outcome) => (await readBodyBytes(req,outcome)).toString('utf8');
+const readBodyBytes = req => shutdownIntake.readBytes(req);
+const readBody = async req => (await readBodyBytes(req)).toString('utf8');
 function rpcError(id, code, message, data) { return { jsonrpc: '2.0', id, error: { code, message, ...(data ? { data } : {}) } }; }
 function str(value, name, max = 65536) { if (typeof value !== 'string' || !value || Buffer.byteLength(value) > max) throw new Error(`invalid ${name}`); return value; }
 function id(value,name='request_id') { const s=str(value,name,128); if(!/^[-\w]{8,128}$/.test(s)) throw new Error(`invalid ${name}`); return s; }
@@ -2291,6 +2284,11 @@ let admittedInFlight=0;
 const restartQuiesceText='bridge_quiescing: bridge paused for a restart; retry after it reopens.';
 const drainingHeldTools=new Set(['progress','release','finish','ask_question','consume_answer','checkpoint','renew_claim']);
 const quiesceProblem=()=>({code:'bridge_quiescing',error:restartQuiesceText,retryable:true});
+function refuseShutdownIntake(res,owner=false) {
+  if(res.headersSent||res.destroyed)return;
+  res.setHeader('Connection','close');
+  return json(res,503,owner?{...quiesceProblem(),request_certainty:'declined'}:quiesceProblem());
+}
 const quiesceRpcRefusal=()=>({content:[{type:'text',text:restartQuiesceText}],structuredContent:quiesceProblem(),isError:true});
 function assertNewWorkOpen() {
   if(quiescing())throw Object.assign(new Error(restartQuiesceText),{code:'bridge_quiescing'});
@@ -2313,6 +2311,7 @@ function quiesceStatus() {
 }
 async function stopManagedService() {
   processStopping=true;
+  shutdownIntake.stop();
   if(restartPhase!=='sealed')restartPhase='sealing';
   for(;;) {
     if(quiesceStatus().phase==='sealed')break;
@@ -3097,7 +3096,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
   const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
   try {
     // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
-    if(processStopping)return json(res,503,quiesceProblem());
+    if(processStopping)return refuseShutdownIntake(res);
     if(updateWindowOpen()) return refuseDuringUpdate(res);
     if(sealing()&&req.url!==publicPath)return json(res,503,quiesceProblem());
     if(loopback && !loopbackRequestAllowed(req, `http://127.0.0.1:${port}`)) { log({kind:'mcp_inbound',status:403,route:'loopback',ua:uaToken(req)}); res.writeHead(403); res.end(); return; }
@@ -3121,6 +3120,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
       if(req.method==='GET'&&req.url==='/a2a/agent-card')return json(res,200,a2aRequester.card(version));
       if(req.method==='POST'&&req.url==='/a2a'){
         const raw=await readBody(req);
+        if(processStopping)return refuseShutdownIntake(res);
         let message;
         try{message=JSON.parse(raw);}catch{return json(res,400,rpcError(null,-32700,'Parse error'));}
         if(['message/stream','tasks/resubscribe','SendStreamingMessage','SubscribeToTask'].includes(message?.method))
@@ -3142,8 +3142,8 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     }
     outcome.state.worker=principal.worker;
     outcome.state.phase='body';
-    const bytes=await readBodyBytes(req,outcome.state);
-    if(processStopping)return json(res,503,quiesceProblem());
+    const bytes=await readBodyBytes(req);
+    if(processStopping)return refuseShutdownIntake(res);
     // MCP 2025-11-25 Session Management: a client ends its session with DELETE. Only a session this bridge issued to this
     // principal can end; claims granted on it keep their state. Without the header DELETE stays unsupported, as before.
     if(req.method==='DELETE'&&ISSUE_TRANSPORT_SESSIONS&&req.headers['mcp-session-id']) {
@@ -3240,7 +3240,14 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     }});
     // Response-byte accounting for the throttle and the break ledger; the response is already written, so a failure only logs.
     if(outcome.state.tool) try { store.recordResponseBytes(principal.subject,outcome.state.tool,outcome.state.response_bytes,principal.worker); } catch(e) { log({kind:'response_bytes_error',call_id:outcome.state.call_id,reason:e.message}); }
-  } catch(e) { const errorType=e.message==='body too large'?'body_too_large':req.aborted?'request_aborted':'request_error';if(outcome)outcome.state.error_type=errorType;log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType}); if(!res.headersSent&&!res.destroyed) json(res,400,rpcError(null,-32700,publicErrorText(e,'request'))); }
+  } catch(e) {
+    if(e.code===SHUTDOWN_INTAKE_STOPPED) {
+      if(outcome)outcome.state.error_type=SHUTDOWN_INTAKE_STOPPED;
+      log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:SHUTDOWN_INTAKE_STOPPED});
+      return refuseShutdownIntake(res);
+    }
+    const errorType=e.message==='body too large'?'body_too_large':req.aborted?'request_aborted':'request_error';if(outcome)outcome.state.error_type=errorType;log({kind:'inbound_error',call_id:outcome?.state.call_id,error_type:errorType}); if(!res.headersSent&&!res.destroyed) json(res,400,rpcError(null,-32700,publicErrorText(e,'request')));
+  }
 });
 const adminServer=http.createServer(async(req,res)=>{
   // A refused submit is logged with its reason so the owner can distinguish rejected requests from stored assignments.
@@ -3256,8 +3263,10 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       url.pathname=operation.legacy;
     }
-    const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{};
-    if(processStopping)return json(res,503,quiesceProblem());
+    if(processStopping)return refuseShutdownIntake(res,true);
+    const raw=req.method==='POST'?await readBody(req):'';
+    if(processStopping)return refuseShutdownIntake(res,true);
+    const body=raw?JSON.parse(raw):{};
     const continuesRecoveryIntent=!operation&&req.method==='POST'&&url.pathname==='/submit'
       ? acceptedRecoveryReplay.accept(req.headers['x-dalan-accepted-recovery-replay'],raw) : ()=>false;
 
@@ -4600,6 +4609,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     json(res,404,{error:'not found'});
   } catch(e) {
+    if(e.code===SHUTDOWN_INTAKE_STOPPED)return refuseShutdownIntake(res,true);
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
     if(e.code===RECOVERY_POINT_REQUIRED)return json(res,503,recoveryPoint.problem());
     if(e.destinationMetadataTimeout===true) {

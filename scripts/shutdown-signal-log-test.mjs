@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { logShutdownSignals } from '../src/shutdown-signal.mjs';
+import * as shutdownSignal from '../src/shutdown-signal.mjs';
+const { logShutdownSignals }=shutdownSignal;
 import { Deadman } from '../src/deadman.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 
@@ -62,6 +63,34 @@ async function shutdownFixtures() {
   await turn();expire();await failed;
 }
 await shutdownFixtures();
+
+async function intakeFixture() {
+  const intake=shutdownSignal.createShutdownIntake?.();
+  assert.ok(intake,'pre-admission bodies have their own shutdown stage');
+  assert.equal(await intake.read(()=>Buffer.from('received')).then(b=>b.toString()),'received');
+  const incoming=new EventEmitter();
+  let completed, received=false;
+  const stoppedReader=new Promise(resolve=>{completed=resolve;});
+  incoming.destroy=()=>assert.fail('must not destroy the shared connection');
+  incoming.iterator=async function* (options) {
+    assert.deepEqual(options,{destroyOnReturn:false});
+    try {
+      const bytes=await new Promise(resolve=>this.once('body',resolve));
+      yield bytes;
+      received=true;
+    } finally {completed();}
+  };
+  const body=intake.readBytes(incoming);
+  const refused=assert.rejects(body,{code:'shutdown_intake_stopped'});
+  await Promise.resolve();
+  intake.stop();intake.stop();
+  await refused;
+  incoming.emit('body',Buffer.from('late fixture bytes'));
+  await stoppedReader;
+  assert.equal(received,false,'reader returns without consuming past shutdown');
+  await assert.rejects(intake.read(()=>assert.fail('must not start intake after shutdown')),{code:'shutdown_intake_stopped'});
+}
+await intakeFixture();
 
 const repoRoot = path.resolve(new URL('..', import.meta.url).pathname);
 const base = path.join(process.env.HOME || os.homedir(), '.tmp'); fs.mkdirSync(base, { recursive: true });
