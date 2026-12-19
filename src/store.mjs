@@ -16,7 +16,7 @@ import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
 import {deliveryUnknown,startReceipt} from './delivery-unknown.mjs';
 import {workerPushStatus} from './worker-push-status.mjs';
 import {workerPushDecision,parseWorkerPublished,WORKER_PUBLISHED_LABEL} from './worker-self-push.mjs';
-import {ensureWorkerModeTable,refreshWorkerMode} from './worker-mode.mjs';
+import {ensureWorkerModeTable,readOnlyWorkerMode,refreshWorkerMode} from './worker-mode.mjs';
 import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,recordWorkCheckpointProjection,projectWorkRecovery,workContinuity} from './work-recovery.mjs';
@@ -9470,11 +9470,16 @@ export class Store {
     }
     return !blocked(offered.request_id,offered)&&this.repositoryOfferReady(JSON.parse(offered.payload),offered.target_worker);
   }
-  due() {
+  due({t3DryRun=false}={}) {
     this.settleDelegatedLanding();
     const blocked=this.destinationBlockRecheck();
+    const dryRunRoute=t3DryRun?this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=?
+      AND (delivery='t3' OR delivery GLOB 't3:?*')`):null;
+    // Exclude simulated T3 sends before the cap, not worker webhook events
+    // for the same assignment and not other owner destinations.
     return this.db.prepare(`SELECT * FROM notifications WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=? AND ${RESULT_SETTLED} ORDER BY next_at,created_at,id`)
-      .iterate(Date.now()).filter(row=>this.workerWakeSourceReady(row,blocked)).take(10).toArray();
+      .iterate(Date.now()).filter(row=>(row.kind==='event'||!dryRunRoute?.get(row.request_id))&&
+        this.workerWakeSourceReady(row,blocked)).take(10).toArray();
   }
   uncertain(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND (? IS NULL OR request_id=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC").all(id??null,id??null); }
   uncertainOne(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND request_id=? ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC LIMIT 1").get(id)??null; }
@@ -9799,8 +9804,6 @@ export class Store {
   status({limits=this.limits,capacity=this.capacity}={}) {
     // Queued counts are live: rows past valid_until are reported as queued_expired, and protocol jobs past retention are
     // left out, never counted as queue, cap or throttle room.
-    // An authorized owner read also runs the due scan, so a notice does not wait for the periodic sweep.
-    try { this.scanPickupNotices(); } catch { /* a read still answers */ }
     const queuedExpired=this.queuedExpired(), queuedExpiredRequeued=this.queuedExpiredRequeued();
     const counts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE status<>'queued' OR (${live(this.nowMs())} AND ${claimable('assignments')}) GROUP BY status`).all().filter(x=>x.count>0);
     const sub=this.db.prepare("SELECT * FROM subscriptions WHERE worker='dot' ORDER BY verified_at DESC LIMIT 1").get();
@@ -9901,7 +9904,7 @@ export class Store {
         last:history.get(worker),lastExpiry:expiry.get(worker,iso(statusNow)).at,
         lastPoll:liveness.last_list_pending_at,now:statusNow,routeManaged:this.workers.workers.has(worker),
         signalPoll:!!this.signalPollSubject?.(worker)});
-      return [worker,{scope:'worker',...deadlines,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},wake_mode:refreshWorkerMode(this.db,worker,statusNow),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
+      return [worker,{scope:'worker',...deadlines,unworked_handbacks:handbacks.get(worker)??{last_hour:0,last_24h:0},wake_mode:readOnlyWorkerMode(this.db,worker,statusNow),event_subscription:push,queued_without_active_subscription:push.queued_without_verified_subscription,...(hold?{worker_break:{active:true,source:hold.source,since:hold.since,...this.breakForecast(hold.id)}}:{}),...(Object.hasOwn(limits.workerHeartbeatMs??{},worker)?{heartbeat_ms:limits.workerHeartbeatMs[worker]}:{}),counts:workerCounts,queued_expired:expired,queued_expired_requeued:requeued,active_claims:liveness.claimed_outer_count,queued_live:liveQueued.length,queued_normal:queuedNormal,queued_waiting:liveQueued.filter(row=>row.priority==='normal'&&row.caller_waiting===1).length,queued_waiting_background:liveQueued.filter(row=>row.priority==='background'&&row.caller_waiting===1).length,subscriptions_active:workerSubscriptions.length,capacity:workerCapacity,last_call_at:liveness.last_worker_call_at,last_list_pending_at:liveness.last_list_pending_at,stale_claims:liveness.stale_claims,queue_classes:liveness.queue_classes,unclaimed_after_reannounce:liveness.unclaimed_after_reannounce,oldest_claim_age_ms:liveness.oldest_claim_age_ms,oldest_claim_progress_age_ms:liveness.oldest_claim_progress_age_ms,oldest_unclaimed_event_2xx_age_ms:liveness.oldest_unclaimed_event_2xx_age_ms,silence_ms:liveness.worker_silence_ms}];
     }));
     // rel91: name a worker that leaves claimable work unclaimed past the threshold with lanes free.
     const stallMs=this.workerStallMs(limits);

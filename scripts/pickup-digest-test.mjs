@@ -454,3 +454,48 @@ test('readback and fields expose the digest state',async t=>{
   const item=h.store.status().by_worker.dot.pickup.items[0];
   assert.ok(item.notice_episodes.every(e=>'alerted_at' in e));
 });
+
+
+test('composed passive status leaves pickup and landing maintenance to explicit writers',t=>{
+  const h=fixture(t,{file:':memory:'});
+  h.add(1);
+  h.advance(4*MIN);
+  let landingCalls=0;
+  h.store.settleDelegatedLanding=()=>{landingCalls++;};
+  const changes=()=>h.store.db.prepare('SELECT total_changes() n').get().n;
+  const before=changes();
+  h.store.status();
+  assert.equal(h.rows().length,0);
+  assert.equal(landingCalls,0);
+  assert.equal(changes(),before);
+  h.sweep();
+  assert.ok(h.rows().length>0);
+});
+
+test('composed passive status projects stale worker evidence without changing its persisted mode',t=>{
+  const h=fixture(t,{file:':memory:'});
+  const db=h.store.db;
+  db.prepare("INSERT INTO worker_modes(worker,evidenced_mode,evidence,since) VALUES('dot','poll','previous fixture evidence',?)").run(h.at());
+  const before=db.prepare("SELECT * FROM worker_modes WHERE worker='dot'").get();
+  const seen=h.store.status().by_worker.dot.wake_mode;
+  assert.equal(seen.evidenced_mode,'unknown');
+  assert.equal(seen.since,null);
+  assert.deepEqual(db.prepare("SELECT * FROM worker_modes WHERE worker='dot'").get(),before);
+});
+
+test('composed dry-run T3 rows use no slots and do not hide a same-job webhook or another destination',t=>{
+  const h=fixture(t,{file:':memory:'});
+  const [t3,other]=h.add(2);
+  const db=h.store.db;
+  db.prepare("UPDATE assignments SET delivery='t3:fixture-thread' WHERE request_id=?").run(t3);
+  db.prepare("UPDATE assignments SET delivery='resume:fixture:session' WHERE request_id=?").run(other);
+  const add=db.prepare("INSERT INTO notifications(id,request_id,kind,state,next_at,created_at) VALUES(?,?,?,'pending',?,'2020-01-01')");
+  for(let i=0;i<10;i++)add.run('fixture-state-'+i,t3,'blocker',0);
+  add.run('fixture-worker-event',t3,'event',1);
+  add.run('fixture-other-owner',other,'blocker',2);
+  h.store.settleDelegatedLanding=()=>{}; // Do not run any external evidence or maintenance in selection proof.
+  assert.equal(h.store.due().length,10);
+  const before=db.prepare('SELECT total_changes() n FROM notifications').get().n;
+  assert.deepEqual(h.store.due({t3DryRun:true}).map(row=>row.id),['fixture-worker-event','fixture-other-owner']);
+  assert.equal(db.prepare('SELECT total_changes() n FROM notifications').get().n,before);
+});

@@ -4689,7 +4689,7 @@ async function drain() {
   if(delivering||quiescing()||store.paused()) return; delivering=true;
   try {
     store.reannounceQueued(redeliveryLimits);
-    for(const item of store.due()) {
+    for(const item of store.due({t3DryRun:readEnv('DALAN_T3_DRY_RUN')==='1'})) {
       if(quiescing()||store.paused()) break;
       const row=item.kind==='event'?null:store.get(item.request_id);
       let destination=null;
