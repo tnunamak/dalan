@@ -85,6 +85,21 @@ try {
     assert.equal(store.get(candidate.request_id).claim,undefined);
   }
 
+  // FI8: the watch mirrors claim-time refusal: a PR closed without merging
+  // (same head) and an open PR whose base moved both withdraw, even though
+  // neither moves the pinned head.
+  const closedSameHead=await submitReview('req_pr_watch_closed_same_head',17);
+  const baseMoved=await submitReview('req_pr_watch_base_moved',18);
+  const checkStale=pr.createQueuedPrReviewWatch(store,{now:()=>now,read:async input=>{
+    const row=verified(input);
+    if(input.pr_number===17)row.state='closed';
+    if(input.pr_number===18)row.base.sha='c'.repeat(40);
+    return row;
+  }});
+  assert.deepEqual((await checkStale()).sort(),[baseMoved.candidate.request_id,closedSameHead.candidate.request_id].sort());
+  assert.equal(store.get(closedSameHead.candidate.request_id).cancelled_reason,'pr_closed');
+  assert.equal(store.get(baseMoved.candidate.request_id).cancelled_reason,'pr_head_mismatch');
+
   const race=await submitReview('req_pr_watch_claim_race',15);
   let resolveRead,markRead;
   const started=new Promise(resolve=>{markRead=resolve;});

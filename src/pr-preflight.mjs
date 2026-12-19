@@ -72,10 +72,16 @@ export async function observeQueuedPrReview(assignment,{now=Date.now,read=readPu
   const baseRepo=remote?.base?.repo?.full_name, headRepo=remote?.head?.repo?.full_name;
   if(remote?.number!==input.pr_number||typeof remote.merged!=='boolean'||
      !['open','closed'].includes(remote.state)||typeof baseRepo!=='string'||baseRepo.toLowerCase()!==repo||
-     typeof headRepo!=='string'||headRepo.toLowerCase()!==repo||!fullSha.test(remote.head?.sha??'')) return null;
-  if(remote.merged ? remote.state!=='closed' : remote.head.sha===input.head_sha) return null;
+     typeof headRepo!=='string'||headRepo.toLowerCase()!==repo||!fullSha.test(remote.head?.sha??'')||
+     !fullSha.test(remote.base?.sha??'')) return null;
+  // Mirror claim-time refusal (preflightPR): a PR closed without merging and
+  // an open PR whose base moved withdraw too, not only a merged PR or a
+  // moved head. A merged-but-open report is inconsistent, not evidence.
+  if(remote.merged&&remote.state!=='closed') return null;
+  if(remote.state==='open'&&remote.head.sha===input.head_sha&&remote.base.sha===input.base_sha) return null;
   return Object.freeze({github_repo:input.github_repo,pr_number:input.pr_number,
     head_sha:input.head_sha,base_sha:input.base_sha,observed_head:remote.head.sha,
+    observed_base:remote.base.sha,state:remote.state,
     merged:remote.merged,checked_at:new Date(checked).toISOString()});
 }
 
@@ -85,9 +91,10 @@ export function queuedPrReviewWithdrawalReason(assignment,evidence,now) {
   const checked=Date.parse(evidence?.checked_at);
   if(!input||!evidence||evidence.github_repo!==input.github_repo||evidence.pr_number!==input.pr_number||
      evidence.head_sha!==input.head_sha||evidence.base_sha!==input.base_sha||!fullSha.test(evidence.observed_head??'')||
+     !fullSha.test(evidence.observed_base??'')||!['open','closed'].includes(evidence.state)||
      !Number.isFinite(checked)||checked<Date.parse(assignment.prepared_at)||checked>now||now-checked>15000) return null;
-  if(evidence.merged===true) return 'pr_closed';
-  return evidence.merged===false&&evidence.observed_head!==input.head_sha?'pr_head_mismatch':null;
+  if(evidence.merged===true||evidence.state==='closed') return 'pr_closed';
+  return evidence.merged===false&&(evidence.observed_head!==input.head_sha||evidence.observed_base!==input.base_sha)?'pr_head_mismatch':null;
 }
 
 // One bounded read batch in flight, off the claim / offer path. Advancing
