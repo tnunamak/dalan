@@ -601,9 +601,10 @@ test('RestoreDoesNotExtendDeadlineOrResurrectRights', () => {
   const old = open();
   try {
     old.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,'requester','retired-fixture','outbound_only','unknown','none',?)").run(relationship, old.stamp());
+    // The fair service order grants one worker's jobs oldest first, so the job this fixture claims and finishes is submitted first.
+    old.submit(job(completedId), { mode: 'none' }, null, owner);
     old.submit({ ...job(expiredId), valid_until: until }, { mode: 'none' }, null, owner);
     old.submit(job(revokedId), { mode: 'none' }, null, owner);
-    old.submit(job(completedId), { mode: 'none' }, null, owner);
     old.db.prepare('UPDATE assignments SET relationship_id=? WHERE request_id IN (?,?)').run(relationship, revokedId, completedId);
     const finishedClaim = old.claim(completedId, 'fixture runner');
     old.finish(completedId, finishedClaim.claim_id, 'completed', 'kept', resultText);
