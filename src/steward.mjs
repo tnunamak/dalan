@@ -30,6 +30,8 @@ const MAX_REQUEST_ID = 128;
 const parse = text => { try { return JSON.parse(text) ?? {}; } catch { return {}; } };
 const first = text => String(text ?? '').split('\n')[0].slice(0, 300);
 const pullNumber = url => Number(/\/pull\/(\d+)$/.exec(String(url))?.[1]) || null;
+const fullHead = value => typeof value==='string'&&/^[a-f0-9]{40}$/.test(value);
+const exactPr = (url,repo) => pullNumber(url)&&String(url).toLowerCase()===`https://github.com/${repo.toLowerCase()}/pull/${pullNumber(url)}`;
 const head7 = sha => String(sha).slice(0, 7);
 const head12 = sha => String(sha).slice(0, 12);
 
@@ -140,6 +142,43 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       return;
     }
     if (dryRun) { act(id, 'publish', key, 'would_publish'); return; }
+    const preparedKey=`publication_prepared:${id}`;
+    const prepared=parse(record.get(preparedKey)?.detail);
+    const authority={patch:art.sha256,policy:policy.policy_sha256,entry:entry.name,clone:entry.clone,prBase:entry.pr_base??null,grant:ops.grantFingerprint?.()??''};
+    if(prepared.operation) {
+      // Only the owner's exact core receipt can mark the prepared head as published.
+      const receipt=await ops.readPublicationReceipt?.(id,prepared.operation);
+      const exact=prepared.authority?.patch===art.sha256&&prepared.repo===entry.name&&
+        receipt?.op_id===prepared.operation&&receipt.request_id===id&&receipt.repo===prepared.repo&&
+        receipt.branch_ref==='refs/heads/'+prepared.branch&&receipt.commit_oid===prepared.head&&
+        receipt.intent_fields?.[6]==='refs/heads/'+prepared.base;
+      if(exact&&receipt.terminal==='published'&&receipt.stage==='observed_draft'&&exactPr(receipt.pr_url,prepared.repo)) {
+        const pr=pullNumber(receipt.pr_url);
+        record.addPushed(entry.name,pr,prepared.head);
+        record.settle(key,'done',JSON.stringify({url:receipt.pr_url,pr,branch:prepared.branch,head:prepared.head}));
+        act(id,'publish',key,'recovered exact published draft receipt','published');
+        return;
+      }
+      if(exact&&receipt.terminal==='published'&&receipt.stage==='observed_branch'&&!receipt.pr_url) {
+        record.settle(key,'done',JSON.stringify({url:null,pr:null,repo:entry.name,branch:prepared.branch,head:prepared.head,base:prepared.base}));
+        act(id,'publish',key,'recovered exact published branch receipt','published');
+        return;
+      }
+      if((receipt&&!exact) || JSON.stringify(prepared.authority)!==JSON.stringify(authority)) {
+        act(id,'publish',key,'publication_authority_changed: review the original prepared record','needs_owner');
+        return;
+      }
+    }
+    if(prepared.operation&&row?.attempts>=MAX_PUBLISH_ERROR_ATTEMPTS) {
+      act(id,'publish',key,'publication_readback_pending: retry cap reached; review the original prepared record','needs_owner');
+      return;
+    }
+    const recordPrepared=next=>{
+      if(!next.operation||next.repo!==entry.name||!fullHead(next.head)) throw new Error('steward could not record exact publication candidate');
+      const value=JSON.stringify({...next,authority});
+      if(prepared.operation&&JSON.stringify(prepared)!==value) throw new Error('steward publication candidate changed; review the original prepared record');
+      if(!prepared.operation) record.note(preparedKey,id,'publication_prepared',value);
+    };
     write(() => record.forget(`excluded:${id}`));
     const intent = record.begin({ key, object: id, action: 'publish', input: art.sha256 ?? art.artifact_id });
     // A row still in `intent` was begun by a pass that died. A loop of such deaths ends at the same cap as a loop of errors.
@@ -148,15 +187,23 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       throw new Error(`publish gave up after ${intent.attempts - 1} interrupted attempts`);
     }
     let result;
-    try { result = await ops.materialize({ id, clone: entry.clone, prBase: entry.pr_base ?? null }); }
+    try { result = await ops.materialize({ id, clone: entry.clone, prBase: entry.pr_base ?? null, recordPrepared }); }
     catch (error) {
       // The base commit is not on the pull request base yet, or could not be fetched: the branch or the network can change that.
       if (WAITING_CODES.has(error?.local_code)) { waitRetry(key, error.local_code, { message: first(error.message) }); act(id, 'publish', key, `waiting: ${first(error.message)}`, 'waiting'); return; }
-      if (branchExists(error)) { record.settle(key, 'terminal', JSON.stringify({ reason: 'branch_pushed_draft_unconfirmed', message: first(error.message) })); act(id, 'publish', key, 'branch_pushed_draft_unconfirmed', 'needs_owner'); return; }
+      if (branchExists(error) && !record.get(preparedKey)) { record.settle(key, 'terminal', JSON.stringify({ reason: 'branch_pushed_draft_unconfirmed', message: first(error.message) })); act(id, 'publish', key, 'branch_pushed_draft_unconfirmed', 'needs_owner'); return; }
       if (terminalError(error)) { record.settle(key, 'terminal', JSON.stringify({ reason: error.local_code ?? error.publicationCode ?? 'refused', message: first(error.message) })); act(id, 'publish', key, `refused: ${first(error.message)}`); return; }
-      if (intent.attempts >= MAX_PUBLISH_ERROR_ATTEMPTS) { record.settle(key, 'terminal', JSON.stringify({ reason: 'gave_up', message: first(error.message) })); throw new Error(`publish gave up after ${intent.attempts} attempts: ${first(error.message)}`); }
+      if (intent.attempts >= MAX_PUBLISH_ERROR_ATTEMPTS && !record.get(preparedKey)) { record.settle(key, 'terminal', JSON.stringify({ reason: 'gave_up', message: first(error.message) })); throw new Error(`publish gave up after ${intent.attempts} attempts: ${first(error.message)}`); }
       settleRetry(key, 'error', { message: first(error.message) });
       throw error;
+    }
+    const checkpoint=parse(record.get(preparedKey)?.detail);
+    if(checkpoint.operation&&(result?.pr_url||result?.published)&&
+      (result.verified_head_sha!==checkpoint.head||result.branch!==checkpoint.branch||
+        (result.pr_url&&!exactPr(result.pr_url,checkpoint.repo)))) {
+      settleRetry(key,'publication_receipt_mismatch');
+      act(id,'publish',key,'publication_receipt_mismatch: use the exact core receipt','needs_owner');
+      return;
     }
     if (result?.pr_url) {
       const pr = pullNumber(result.pr_url);
@@ -347,6 +394,24 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (row?.state === 'done') { state('fix_running'); return; }
     if (row?.state === 'terminal') { state(parse(row.detail).reason === NO_EVIDENCE ? 'needs_owner' : 'waiting'); return; }
     // Jobs that were never sent (no failure evidence yet) do not use up the budget.
+    const originalId=idForBranch(pull.head,repo);
+    const original=originalId&&await ops.getJob(originalId);
+    const assignment=original?.assignment, paths=assignment?.scope_paths;
+    const scopeSafe=Array.isArray(paths)&&paths.length>0&&!paths.includes('.')&&
+      !assignment.deny_path_terms?.length&&!assignment.output_paths?.length&&!assignment.scope_excluded?.length&&
+      !assignment.read_paths?.length&&assignment.paged_read_scope!==true;
+    const sameAuthority=original?.request_id===originalId&&original.status==='finished'&&!original.revised_by&&
+      !original.cancellation_requested&&!original.authority_revoked&&assignment?.execution_scope==='implementation'&&
+      assignment.inputs?.length===1&&assignment.inputs[0].github_repo===repo&&
+      original.target_worker===entry.repair.worker&&original.execution===entry.repair.execution&&scopeSafe;
+    const snapshot=sameAuthority?JSON.stringify({originalId,repo,head:pull.headSha,paths,worker:original.target_worker,
+      execution:original.execution,policy:policy.policy_sha256,grant:ops.grantFingerprint?.()??''}):null;
+    const scopeKey='repair_scope:'+key, priorScope=record.get(scopeKey)?.detail;
+    if(!snapshot||(row?.payload&&!priorScope)||(priorScope&&priorScope!==snapshot)) {
+      state('needs_owner');
+      act(obj,'needs_owner',key,'repair_authority_changed: verify the original worker, execution and repository write scope','needs_owner');
+      return;
+    }
     const used = record.byAction('fix_job', obj).filter(item => item.payload).length;
     if (!row?.payload && used >= entry.repair.max_fix_attempts) {
       const stopKey = `needs_owner:${obj}`;
@@ -363,11 +428,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       const brief = fixBrief({ repo, pull, failures: failures.text });
       const payload = JSON.stringify({ schema_version: 1, request_id: requestId, brief, inputs: [{ github_repo: repo, base_sha: pull.headSha }],
         expected_output: 'A patch against the pinned base commit that fixes the problem described in the brief.',
-        execution_scope: 'implementation', scope_paths: ['.'] });
+        execution_scope: 'implementation', scope_paths: paths });
+      if(!priorScope) record.note(scopeKey,obj,'repair_scope',snapshot);
       row = record.begin({ key, object: obj, action: 'fix_job', input: payload, payload });
     } else row = record.begin({ key, object: obj, action: 'fix_job', input: row.payload, payload: row.payload });
     // The stored bytes are the job: a retry never rebuilds a brief for an ID already used.
-    try { await ops.submit({ payload: row.payload, worker: entry.repair.worker, execution: entry.repair.execution }); }
+    try { await ops.submit({ payload: row.payload, worker: original.target_worker, execution: original.execution }); }
     catch (error) { record.settle(key, 'retry', first(error.message)); throw error; }
     record.settle(key, 'done', JSON.stringify({ request_id: requestId, expected_head: pull.headSha }));
     state('fix_running');
@@ -384,15 +450,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
           const id = idForBranch(pull.head, name), obj = `${name}#${pull.number}`;
           if (!id) return;
           if (!(record.get(`publish:${id}`)?.state === 'done' || record.byAction('fix_job', obj).length)) return;
-          // The merged (or closed) head must be a head Dalan recorded: the published head, a head it pushed or the owner
-          // adopted, or a built fix. A pull request merged at some other head is manual/external work, not this job's
-          // result, so it records no integrated/applied decision for the job.
-          const recordedHeads = [parse(record.get(`publish:${id}`)?.detail).head,
-            ...record.byAction('apply_fix', obj).map(row => parse(row.detail).sha)];
-          if (!record.isPushed(name, pull.number, pull.headSha) && !recordedHeads.includes(pull.headSha)) return;
+          // A known/adopted or locally built head is not evidence this job was used.
+          const published=parse(record.get(`publish:${id}`)?.detail);
+          if(published.head!==pull.headSha || published.pr!==pull.number || published.branch!==pull.head ||
+            published.url!==pull.url || !record.isPushed(name,pull.number,pull.headSha)) return;
           write(() => record.note(`pr:${obj}`, obj, 'pr_state', pull.merged ? 'merged' : 'closed'));
-          const jobs = [record.get(`publish:${id}`)?.state === 'done' ? id : null,
-            ...record.byAction('apply_fix', obj).filter(row => row.state === 'done').map(row => row.key.slice('apply:'.length))].filter(Boolean);
+          const jobs = [id];
           if (!jobs.length || jobs.every(jobId => record.get(`decide:${jobId}`)?.state === 'done')) return;
           let note = `merged in ${pull.url}`;
           if (!pull.merged) {
