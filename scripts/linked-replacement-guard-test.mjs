@@ -102,6 +102,8 @@ try {
   // Same-time legacy records are conservative when their exact event ordering has been rolled up.
   for(const id of ['lr_c_repl_0001','lr_c_repl_0002','lr_d_repl_0001','lr_e_follow_0002','lr_f_repl_0001'])
     s.cancel(id,'withdrawn');
+  // The fair service order grants only the oldest queued job: clear the still-queued prior of the T6 scenario so the roll-up prior is next.
+  s.cancel('lr_c_prior_0001','withdrawn');
   submit(s,'lr_roll_prior','or',{m:meta('r1','ctx:roll')});
   submit(s,'lr_roll_correction','nr',{m:meta('r2','ctx:roll'),revises:link('lr_roll_prior','or')});
   end('lr_roll_prior','blocked');
