@@ -144,3 +144,49 @@ test('bounded fleet counters keep forge, bridge, and not-run distinct',async t=>
   assert.deepEqual(counts,{scope:'recent_finished_completed',limit:6,truncated:true,sampled:6,
     bridge_verified:{passed:0,failed:1},forge_ci:{passed:1,failed:1,pending:1},not_run:2});
 });
+
+test('owner workflow opts into exactly the sealed draft; records, reads, and follows via injected adapters',async t=>{
+  const {ownerForgeWorkflow}=await import('../src/forge-owner-workflow.mjs');
+  const f=setup(t);
+  const job={request_id:base.request_id,status:'finished',assignment:{inputs:[{github_repo:base.repo}]},
+    report:{workspace_evidence:{patch_artifact:{sha256:base.patch_sha256}}}};
+  let active=proof, version=1, running='pending', at=clock, checked=[], posts=[], fakeClock=0;
+  const workflow=ownerForgeWorkflow({job,now:()=>at,
+    get:async id=>{assert.equal(id,base.request_id);return {generation_fence:version,binding:active,current:f.read(active).current};},
+    post:async (id,value,{expectedBinding,signal})=>{
+      signal?.throwIfAborted();assert.equal(id,base.request_id);
+      if(expectedBinding.generation!==active.generation||expectedBinding.branch!==active.branch)
+        throw Object.assign(new Error('binding differs'),{code:'forge_observation_binding_mismatch'});
+      posts.push([value.head_sha,value.state,expectedBinding.generation]);
+      return recordForgeObservationInTransaction(f.db,value,{binding:active,observer:owner,now:at});
+    },
+    readChecks:async ({repo,headSha,signal})=>{
+      signal?.throwIfAborted();assert.equal(repo,base.repo);checked.push(headSha);
+      const verdict=running;
+      return {checkRuns:{check_runs:[{head_sha:headSha,name:'unit',status:verdict==='pending'?'in_progress':'completed',
+          conclusion:verdict==='passed'?'success':verdict==='failed'?'failure':null}]}};
+    }});
+  const draft={published:true,pr_url:proof.pr_url,verified_head_sha:proof.head_sha,branch:proof.branch,generation:proof.generation};
+  assert.equal(await workflow.recordDraft({...draft,published:false}),null);
+  assert.equal((await workflow.recordDraft({...draft,generation:2})).observation_not_recorded,true);
+  assert.equal(posts.length,0);
+  assert.equal((await workflow.recordDraft(draft)).receipt.state,'pending');
+  assert.equal(checked.length,0);
+  const tracked=await workflow.follow({timeoutMs:20000,now:()=>fakeClock,random:()=>.5,
+    sleep:async ms=>{fakeClock+=ms;at+=ms;running='passed';}});
+  assert.equal(tracked.state,'passed');
+  assert.equal(tracked.observation_not_recorded,false);
+  assert.ok(checked.every(x=>x===proof.head_sha));
+  assert.equal(f.read().current.state,'passed');
+  running='failed';at++;
+  const corrected=await workflow.record({rerun:true});
+  assert.equal(corrected.label,'forge_ci');assert.equal(corrected.state,'failed');
+  assert.equal(corrected.receipt.reason,'forge_rerun');
+  assert.equal(f.read().current.state,'failed');
+  active={...proof,generation:9};
+  const before=posts.length;
+  assert.equal((await workflow.recordDraft(draft)).observation_not_recorded,true);
+  version=undefined;
+  assert.equal((await workflow.follow()).reason,'forge_observation_route_unavailable');
+  assert.equal(posts.length,before);
+});

@@ -2,7 +2,7 @@
 // Each label is set by the one function that reads its source, so a weaker source can never be shown as a stronger one:
 // bridge_verified from the bridge's delegated result, forge_ci from the forge for the exact published head SHA,
 // worker_attested from the worker's own runs. not_run carries every reason with its fix.
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ghEnv } from './gh-env.mjs';
@@ -72,6 +72,20 @@ function forgeApi(route, { gh, timeoutMs }) {
 export function readForgeChecks({ repo, headSha, gh = process.env.DALAN_GH || 'gh', timeoutMs = 10000 }) {
   const api = route => forgeApi(route, { gh, timeoutMs });
   return { checkRuns: api(`repos/${repo}/commits/${headSha}/check-runs?filter=latest&per_page=100`), status: api(`repos/${repo}/commits/${headSha}/status?per_page=100`) };
+}
+
+// Abortable owner follow: never outlive the poll or hold its deadline with
+// synchronous subprocess work. The checked repo/head come from the owner ledger.
+export async function readForgeChecksBounded({repo,headSha,signal,gh=process.env.DALAN_GH||'gh'}) {
+  const api=route=>new Promise((resolve,reject)=>{
+    execFile(gh,['api','-H','Accept: application/vnd.github+json',route],
+      {env:{...ghEnv(),GH_HOST:'github.com'},encoding:'utf8',timeout:9500,signal,killSignal:'SIGKILL',maxBuffer:8*1024*1024},
+      (error,stdout)=>{if(error)return reject(error);try{resolve(JSON.parse(stdout));}catch(error){reject(error);}});
+  });
+  const checks=await api(`repos/${repo}/commits/${headSha}/check-runs?filter=latest&per_page=100`);
+  signal?.throwIfAborted();
+  const status=await api(`repos/${repo}/commits/${headSha}/status?per_page=100`);
+  return {checkRuns:checks,status};
 }
 
 // Where the published branch is now (v3:480: a link is today's observation, not the published candidate). Returns the head SHA.

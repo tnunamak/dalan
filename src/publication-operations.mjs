@@ -297,10 +297,12 @@ export function createPublicationOperations({ db, clock, transaction, readSealed
     // Never accept the authority context or publication binding from a JSON
     // body. Verify this job's owner and use the current exact tuple under the
     // same Store transaction as both the append and its projected read.
-    recordOwnerForgeObservation: (requestId, ownerCapability, observation) => transaction(() => {
+    recordOwnerForgeObservation: (requestId, ownerCapability, observation, expectedBinding) => transaction(() => {
       assertForgeOwner(requestId,ownerCapability);
       const binding=currentForgeBinding(requestId);
       if(!binding) throw Object.assign(new Error('forge_observation_unqualified'),{code:'forge_observation_unqualified'});
+      if(expectedBinding!==undefined && (expectedBinding?.branch!==binding.branch||expectedBinding?.generation!==binding.generation))
+        throw Object.assign(new Error('forge_observation_binding_mismatch'),{code:'forge_observation_binding_mismatch'});
       return recordForgeObservationInTransaction(db,observation,{
         binding,observer:{kind:'owner',subject:'job-owner'},now:clock(),
       });
@@ -308,7 +310,7 @@ export function createPublicationOperations({ db, clock, transaction, readSealed
     ownerForgeEvidence: (requestId, ownerCapability) => transaction(() => {
       assertForgeOwner(requestId,ownerCapability);
       const binding=currentForgeBinding(requestId);
-      return {binding,...readForgeObservations(db,binding)};
+      return {binding,generation_fence:1,...readForgeObservations(db,binding)};
     }),
     // Only the operator route exposes these aggregate counts. Hold a
     // consistent read of both the report sample and current publication.

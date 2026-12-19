@@ -49,7 +49,9 @@ import { docsUrl } from '../src/docs-url.mjs';
 import { configuredStandingWorkerPrompt, workerPrompt } from '../src/worker-prompt.mjs';
 import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
-import { readJobVerification, resolveOwnerJobVerification } from '../src/forge-verification.mjs';
+import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
+import { FORGE_FOLLOW_MAX_MS } from '../src/forge-follow.mjs';
+import { readForgeChecksBounded, readJobVerification, resolveOwnerJobVerification, verificationEvidence } from '../src/forge-verification.mjs';
 import {readW2InboxViaOwner,readW2ReportViaOwner,readW2AdmissionViaOwner,formatW2Inbox,formatW2Admission} from '../src/w2-owner-inbox.mjs';
 import {adminRequest} from '../src/admin-http-client.mjs';
 import {entryRouteHeader} from '../src/requester-route.mjs';
@@ -425,7 +427,28 @@ async function readAnswerStdin(input) {
 
 
 // Who checked a finished job's change: owner host, the repository's CI on the published head SHA, or nobody (with the fix).
-function jobVerification(job,headers) {
+const forgeEnabled=()=>process.env.DALAN_ENABLE_FORGE_OBSERVATION_RECORD==='1';
+function ownerForge(job,headers) {
+  const token=headers?.['x-owner-capability'];
+  if(!forgeEnabled()||!token)return null;
+  const auth={'x-owner-capability':token};
+  return ownerForgeWorkflow({job,readChecks:readForgeChecksBounded,
+    get:(id,{signal})=>request('/publication/forge-evidence?id='+encodeURIComponent(id),'GET',null,auth,2000,true,signal),
+    post:(id,observation,{signal,expectedBinding})=>request('/publication/forge-evidence','POST',
+      {id,observation,expected_binding:expectedBinding},auth,2000,true,signal)});
+}
+async function jobVerification(job,headers,{recordForge=false}={}) {
+  if(recordForge) {
+    const workflow=ownerForge(job,headers);
+    if(workflow) {
+      try {
+        const observation=await workflow.record();
+        if(observation.state!=='not_run'||observation.evidence)return observation;
+      } catch { /* The old/disabled bridge must not make get fail. */ }
+    }
+    return {...readJobVerification(job,{grantFile:defaultPath(home,'.config/dot-bridge/materialize.json')}),
+      observation_not_recorded:true};
+  }
   const ownerCapability=headers?.['x-owner-capability'];
   const readOwnerEvidence=process.env.DALAN_ENABLE_FORGE_OBSERVATION_RECORD==='1'&&ownerCapability
     ? id=>request('/publication/forge-evidence?id='+encodeURIComponent(id),'GET',null,{'x-owner-capability':ownerCapability},2000,true)
@@ -1249,8 +1272,9 @@ async function main() {
     }
     case 'get': {
       const w2=args.includes('--w2-inbox'), w2Report=args.includes('--w2-report'), w2Admission=args.includes('--w2-admission');
-      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report','--w2-admission'],values:['--consumer'],requestId:true,strictPositionals:w2||w2Report||w2Admission});
+      const id=refuseUnknownOptions('get',{flags:['--json','--peek','--w2-inbox','--w2-report','--w2-admission','--record-forge'],values:['--consumer'],requestId:true,strictPositionals:w2||w2Report||w2Admission});
       if(!id) throw Object.assign(new Error(`get needs a request ID: ${cli} get REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]});
+      if(args.includes('--record-forge')&&(w2Admission||w2Report||w2||id.startsWith('msg_'))) throw new Error('--record-forge needs an ordinary owner job');
       if(w2Admission) {
         if(id.startsWith('msg_')||w2||w2Report||args.includes('--peek'))throw new Error('usage: dalan get JOB_ID --w2-admission [--json]');
         const original=receipt(id);
@@ -1276,7 +1300,7 @@ async function main() {
         break;
       }
       const headers=getReadHeaders(id); result=await request('/get?id='+encodeURIComponent(id)+(headers['x-operator-key']||args.includes('--peek')?'&peek=1':'')+readerQuery(),'GET',null,headers); if(!id.startsWith('msg_')) indexArtifacts(id,result);
-      if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=await jobVerification(result,headers);
+      if(!id.startsWith('msg_')&&result?.status==='finished') result.verification_evidence=await jobVerification(result,headers,{recordForge:args.includes('--record-forge')});
       // v3 W2b-32: a different session than the job recorded is reading it back; say the original did not resume.
       if(!id.startsWith('msg_')) { let reader=null; try { reader=currentSession({dataDir:root})?.session_id??null; } catch {}
         const notice=newSessionNotice(result?.delivery_mode,reader);
@@ -1426,7 +1450,10 @@ async function main() {
     case 'inbox': { result=await inbox();
       if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
       if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
-    case 'wait': { const id=refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--consumer','--timeout','--producer-thread','--max-claimed','--max-queued'],requestId:true});
+    case 'wait': { const id=refuseUnknownOptions('wait',{flags:['--json','--drained','--for-checks'],values:['--consumer','--timeout','--timeout-ms','--producer-thread','--max-claimed','--max-queued'],requestId:true});
+      const forChecks=args.includes('--for-checks'), checkMs=option('--timeout-ms');
+      if(forChecks&&args.includes('--drained') || checkMs!==null&&(!forChecks||!/^\d+$/.test(checkMs)||Number(checkMs)<1||Number(checkMs)>FORGE_FOLLOW_MAX_MS))
+        throw new Error('--timeout-ms needs --for-checks and a bound of 1 ms to 2 hours; --drained cannot follow checks');
       if(!args.includes('--drained')) {
         for(const flag of ['--producer-thread','--max-claimed','--max-queued'])
           if(args.includes(flag)) throw new Error(`${flag} needs --drained`);
@@ -1434,7 +1461,16 @@ async function main() {
       if(args.includes('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; }
       if(!id) throw Object.assign(new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
-      if(result?.status==='finished') { try { const headers={'x-owner-capability':receipt(id).token}; result.verification_evidence=await jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),headers); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
+      if(result?.status==='finished') { try {
+        const headers={'x-owner-capability':receipt(id).token};
+        const job=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers);
+        if(forChecks) {
+          result.forge_follow=await ownerForge(job,headers)?.follow(checkMs===null?{}:{timeoutMs:Number(checkMs)})
+            ??{state:'not_run',reason:'forge_observation_route_unavailable'};
+          // Show bridge evidence independently without starting a fallback forge subprocess afterward.
+          result.verification_evidence=verificationEvidence(job);
+        } else result.verification_evidence=await jobVerification(job,headers);
+      } catch {if(forChecks)result.forge_follow={state:'not_run',reason:'forge_observation_route_unavailable'};} } waitOutput=true; process.exitCode=result.forge_follow?.reason==='forge_follow_timeout'?2:result.forge_follow?.state==='failed'?1:waitExitCode(result.status); if(!forChecks&&!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
     case 'note': { const [id,...parts]=args.filter(a=>a!=='--json'); if((id&&!positionalRequestId(id))||parts.some(a=>a.startsWith('-'))) throw new Error('note accepts only --json as an option'); const text=parts.join(' '); if(!id||!text) throw new Error('note requires request id and text'); result=await request('/note','POST',{id,text},{'x-owner-capability':receipt(id).token}); break; }
     case 'questions': { const ids=args.filter(a=>a!=='--json');if(ids.length!==1||!existingRequestId.test(ids[0])) throw new Error('questions requires one request id (optional --json)');result=await request('/questions?id='+encodeURIComponent(ids[0]),'GET',null,{'x-owner-capability':receipt(ids[0]).token});break; }
     case 'answer': {
@@ -1638,12 +1674,28 @@ async function main() {
         ...result.observations.map(o=>'  #'+o.revision+' '+o.kind+' '+JSON.stringify(o.data)+(o.kind==='provider_nonapplication'?'  [owner-stated: Dalan did not read this from GitHub]':'')+(o.notice?' notice:'+o.notice:''))].join('\n'); }
       break;
     }
+    case 'forge': {
+      const words=args.filter(word=>word!=='--json'), action=words.shift();
+      if(action==='status'&&words.length===0) {
+        if(!forgeEnabled())throw new Error('forge observation is not enabled');
+        result=await request('/publication/forge-status','GET',null,{'x-operator-key':operator()},2000,true);
+        break;
+      }
+      const [id,rerun]=words;
+      if(action!=='record'||!/^[-\w]{8,128}$/.test(id??'')||words.length>2||rerun!==undefined&&rerun!=='--rerun')
+        throw new Error('usage: dalan forge record ID [--rerun] [--json] | dalan forge status [--json]');
+      if(!forgeEnabled())throw new Error('forge observation is not enabled');
+      const headers={'x-owner-capability':receipt(id).token};
+      const job=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers);
+      result=await ownerForge(job,headers).record({rerun:rerun==='--rerun'});
+      break;
+    }
     case 'materialize': {
       const id=args[0], flags=args.slice(1), parsed=new Map();
-      const usage='usage: dalan materialize ID [--dir PATH] [--base BRANCH] [--approve | --standing-only] [--require-draft | --branch-only] [--new-operation] [--dry-run] [--json]';
+      const usage='usage: dalan materialize ID [--dir PATH] [--base BRANCH] [--approve | --standing-only] [--require-draft | --branch-only] [--new-operation] [--record-forge] [--dry-run] [--json]';
       for(let i=0;i<flags.length;i++) {
         const flag=flags[i];
-        if(!['--dir','--base','--approve','--standing-only','--require-draft','--branch-only','--new-operation','--dry-run','--json'].includes(flag) || parsed.has(flag)) throw new Error(usage);
+        if(!['--dir','--base','--approve','--standing-only','--require-draft','--branch-only','--new-operation','--record-forge','--dry-run','--json'].includes(flag) || parsed.has(flag)) throw new Error(usage);
         const value=['--dir','--base'].includes(flag) ? flags[++i] : true;
         if(!value || (['--dir','--base'].includes(flag) && value.startsWith('--'))) throw new Error(usage);
         parsed.set(flag,value);
@@ -1651,19 +1703,26 @@ async function main() {
       // A dry run publishes nothing, so it never starts the new operation this flag asks for (R-205).
       if(parsed.has('--new-operation')&&parsed.has('--dry-run')) throw Object.assign(new Error('--new-operation cannot be combined with --dry-run: a dry run publishes nothing, so it cannot start a new operation'),{fix:['run the dry run without --new-operation to preview, then run the real command with --new-operation']});
       if(!/^[-\w]{8,128}$/.test(id??'') || (parsed.has('--dry-run') || parsed.has('--standing-only')) && parsed.has('--approve') ||
-         parsed.has('--require-draft') && parsed.has('--branch-only')) throw new Error(usage);
+         parsed.has('--require-draft') && parsed.has('--branch-only') ||
+         parsed.has('--record-forge')&&(parsed.has('--branch-only')||parsed.has('--dry-run'))) throw new Error(usage);
       readMaterializeGrant(defaultPath(home,'.config/dot-bridge/materialize.json'));
       const headers={'x-owner-capability':receipt(id).token};
-      result=await materialize({id, got:await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers), grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
+      const got=await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers);
+      const workflow=parsed.has('--record-forge')?ownerForge(got,headers):null;
+      let sealedPatchBinding=false;
+      if(workflow) {try {await workflow.read();sealedPatchBinding=true;} catch {/* Older bridges still materialize with the previous ledger. */}}
+      result=await materialize({id, got, grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
         dir:path.resolve(parsed.get('--dir')||process.cwd()), dryRun:parsed.has('--dry-run'), approve:parsed.has('--approve'),
         standingOnly:parsed.has('--standing-only'), prBase:parsed.get('--base')??null,
-        ledger:publicationLedgerOver((route,payload)=>request(route,'POST',payload,headers)), requireDraft:parsed.has('--require-draft'), branchOnly:parsed.has('--branch-only'), newOperation:parsed.has('--new-operation'),
+        ledger:publicationLedgerOver((route,payload)=>request(route,'POST',payload,headers),{sealedPatchBinding}), requireDraft:parsed.has('--require-draft'), branchOnly:parsed.has('--branch-only'), newOperation:parsed.has('--new-operation'),
         recheck:()=>request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),
         download:async art=>{
           const temp=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-download-')), file=path.join(temp,'patch.diff');
           try { await download(art.artifact_id,file,headers); return fs.readFileSync(file); }
           finally { fs.rmSync(temp,{recursive:true,force:true}); }
         }});
+      if(parsed.has('--record-forge')&&result.pr_url&&result.published)
+        result.forge_observation=sealedPatchBinding?await workflow.recordDraft(result):{observation_not_recorded:true};
       // A refusal names its own reason (for example check_failed); a publication without a draft still names its branch.
       const newOperationNoEffect=newOperationNote(parsed.has('--new-operation'),result);
       const published=result.published, refused=!published&&result.reason&&result.reason!==result.decision.reason?result.reason:null;
@@ -1676,7 +1735,7 @@ async function main() {
           : published ? 'Branch published, no pull request: '+result.branch+(result.draft_refused||result.decision.draft_refused?' ('+(result.draft_refused??result.decision.draft_refused)+')':'')+(result.stale?' (stale: base advanced, archive only)':'')+(result.owner_narrowing?' ('+result.owner_narrowing+')':'')
           : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+reason+(result.decision.branch ? '; branch '+result.decision.branch : '')+(help?' ('+help+')':'')+
             '';
-        result=[result.repo+' at '+result.base_sha, message+(newOperationNoEffect?' ('+newOperationNoEffect+')':''), ...result.files.map(file=>'  '+file)].join('\n');
+        result=[result.repo+' at '+result.base_sha, message+(result.forge_observation?.observation_not_recorded?' (forge observation not recorded)':'')+(newOperationNoEffect?' ('+newOperationNoEffect+')':''), ...result.files.map(file=>'  '+file)].join('\n');
         plainOutput=true;
       }
       break;

@@ -3806,7 +3806,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const capability=req.headers['x-owner-capability'];
       try {
         return json(res,200,req.method==='GET'?store.publication.ownerForgeEvidence(requestId,capability)
-          :store.publication.recordOwnerForgeObservation(requestId,capability,body.observation));
+          :store.publication.recordOwnerForgeObservation(requestId,capability,body.observation,body.expected_binding));
       } catch(error) {
         if(typeof error?.code==='string'&&/^forge_observation_[a-z_]+$/.test(error.code))
           return json(res,409,{error:error.code,code:error.code,...(error.supported_versions?{
