@@ -103,6 +103,7 @@ try {
     const store={db,transaction:fn=>fn(),assertClaim:()=>{},
       lifecycle:(id,type,_actor,reason,{claim_id})=>db.prepare('INSERT INTO lifecycle_events(request_id,claim_id,type,reason) VALUES(?,?,?,?)').run(id,claim_id,type,reason),
       get:()=>({status:'claimed',execution:'host',assignment:{execution_scope:'implementation',inputs:[{github_repo:'fixture/repo'}]}}),
+      assignmentMetadata(id){return this.get(id);},
     };
     const { checkBeforeFinish,recordHostBudgetBusy }=CheckWorkspace.prototype;
     const insert=(id,status='running',error=null,owner=claim)=>db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,error,started_at) VALUES(?,?,?,?,?,?,?,'fixture')").run(id,request,owner,checkId,diff,status,error);
@@ -154,6 +155,7 @@ try {
     ];
     const result=CheckWorkspace.prototype.result.call({
       store:{mayAct:()=>true,get:()=>({status:'claimed',assignment:{inputs:[{github_repo:'fixture/repo'}]}}),
+        assignmentMetadata(id){return this.get(id);},
         assertClaim:()=>{},db:{prepare:sql=>({all:()=>sql.includes('FROM check_jobs')?rows:[]})}},
       ensure:()=>({dir:'/fixture',input:{base_sha:'fixture-base'}}),diffFilter:()=>null,diffScope:()=>null,
       diff:()=>({patch:'',sha256:'current',bytes:0,omissions:[]}),availableChecksResponse:()=>({}),
@@ -391,6 +393,7 @@ try {
       const ws={
         store:{
           get:()=>({status:'claimed',execution:'host',assignment:{execution_scope:'implementation',inputs:[input]}}),
+          assignmentMetadata(id){return this.get(id);},
           db:{prepare:()=>({get:()=>undefined})},
           transaction:fn=>fn(),
           assertClaim:()=>{},

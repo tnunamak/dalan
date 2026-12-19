@@ -533,7 +533,7 @@ test('workspace normalizes additions only for absent granted output files',()=> 
     const assignment={execution_scope:'implementation',scope_paths:['.'],output_paths:['out.txt','canonical.txt']};
     const current={status:'claimed',assignment};
     const workspace={context(){},checkedPatchReapplication:()=>null,ensure:()=>({dir,input:{},a:current}),
-      store:{get:()=>current,transaction:fn=>fn(),assertClaim(){}},noteIgnoredWritten(){},diff:()=>({sha256:'fixture'})};
+      store:{get:()=>current,assignmentMetadata:()=>current,transaction:fn=>fn(),assertClaim(){}},noteIgnoredWritten(){},diff:()=>({sha256:'fixture'})};
     const apply=patch=>Workspace.prototype.apply.call(workspace,'request','claim','subject',patch);
     const short=file=>`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -0,0 +1 @@\n+fixture line\n`;
     assert.deepEqual(apply(short('out.txt')).files,['out.txt']);

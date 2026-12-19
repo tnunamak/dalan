@@ -850,6 +850,13 @@ function repositoryPatchTarget(assignment) {
   const {github_repo,base_sha,head_sha}=input;
   return {repository_patch_target:{github_repo,base_sha,head_sha:head_sha??base_sha,apply_in:'matching_repository_checkout'}};
 }
+function ownerProgressContinuation(response,requestId) {
+  const history=response.progress_history;
+  if(!history)return response;
+  const {next_before}=history;
+  return {...response,progress_history:{...history,
+    next_path:next_before===null?null:`/progress-history?id=${encodeURIComponent(requestId)}&before=${encodeURIComponent(next_before)}`}};
+}
 function projectedOwnerRead(response,exactOwner=false) {
   const out=ownerBuildRead(exactOwner?response:withholdRequesterText(response),{exactOwner});
   if(out.late_evidence) out.late_evidence={...out.late_evidence,summary:maskText(out.late_evidence.summary)};
@@ -893,7 +900,7 @@ function withoutOwnerEvidence(response) {
 }
 // What a connection other than the one that made a result sees of that job: its state, never the work itself (report, run
 // output, progress notes, late evidence, check output, artifacts, PR preflights). v3 W6.1: no role change opens that read.
-const WORKER_MADE_FIELDS=['progress','late_evidence','worker_runs','worker_published','artifacts','checks','pr_preflights'];
+const WORKER_MADE_FIELDS=['progress','progress_history','late_evidence','worker_runs','worker_published','artifacts','checks','pr_preflights'];
 function withheldFromOtherConnection(response,withheld) {
   if(!withheld) return response;
   const kept=Object.fromEntries(Object.entries(response).filter(([key])=>!WORKER_MADE_FIELDS.includes(key)));
@@ -908,7 +915,11 @@ function publicWorkerGet(response) {
   if(response.owner_notes) response={...response,owner_notes:response.owner_notes.map(({receipt,...note})=>note)};
   const questions=store.questions(response.request_id).map(({claim_id,subject,...question})=>question);
   if(questions.length) response={...response,questions};
-  const {assignment,publication_authority,publication_source,worker_push,outcome_stages,...rest}=response;
+  const {assignment,publication_authority,publication_source,worker_push,outcome_stages,progress_history,...rest}=response;
+  if(progress_history) {
+    const {next_before,...counts}=progress_history;
+    rest.progress_history=counts;
+  }
   const projected=rest.claim?{...rest,claim:projectWorkerClaim(rest.claim)}:rest;
   const redacted=omitWorkerCapabilityKeys(projected);
   return Object.hasOwn(response,'assignment')?{...redacted,assignment}:redacted;
@@ -969,8 +980,11 @@ function verificationFields(requestId) {
 }
 function ownerStateRow(requestId) {
   const row=store.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
-  const blockers=store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(requestId).map(p=>p.note).filter(note=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(note));
-  return {request_id:requestId,status:requesterStatus(row.status,requestId),worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId),...(row.status==='finished'?verificationFields(requestId):{})};
+  let blocker_count=0,last_blocker=null;
+  for(const {note} of store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').iterate(requestId)) {
+    if(/^\s*(?:BLOCKED:|QUESTION:)/im.test(note)){blocker_count++;last_blocker=note;}
+  }
+  return {request_id:requestId,status:requesterStatus(row.status,requestId),worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count,last_blocker,inbox:store.ownerInbox(requestId),...(row.status==='finished'?verificationFields(requestId):{})};
 }
 function adminOperator(req) { authorize(req.headers['x-operator-key'],operatorKey,'operator key'); }
 const questionPurpose=value=>{
@@ -2727,7 +2741,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         // Historical exact repeats still take the stored-result comparator in Store.finish.
         if(!existing) checkFinishResult(a.result,a.summary,{allowExplicitEmpty:finishAllowsEmpty(a.outcome)});
         store.applyFacadeWithdrawal(requestId);
-        const request=existing?null:store.get(requestId);
+        const request=existing?null:store.assignmentMetadata(requestId);
         const ctx=commandContext('finish',{artifact_ids:a.artifact_ids??[]});
         let captureEvidence=null,workerWorkspaceEnabled=false,pendingIntake=null,attachments=null;
         const workerRuns=parseWorkerRuns(a.runs,a.run_limit,redactOutput), workerSession=parseWorkerSession(a.session,store.nowMs());
@@ -3835,6 +3849,11 @@ const adminServer=http.createServer(async(req,res)=>{
       const status=inspectOwnerOffer(store,{requestId,subagentId,token:req.headers['x-owner-capability']});
       return json(res,200,{...status,status:requesterStatus(status.status,requestId)});
     }
+    if(url.pathname==='/progress-history'&&req.method==='GET') {
+      res.setHeader('Cache-Control','no-store');
+      const requestId=id(url.searchParams.get('id'));
+      return json(res,200,ownerProgressContinuation(store.ownerProgressHistory(requestId,req.headers['x-owner-capability'],url.searchParams.get('before')),requestId));
+    }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));
       // An authorized owner read of this request, peek and recover reads included, ends a woken turn's fetch watch
@@ -3884,6 +3903,8 @@ const adminServer=http.createServer(async(req,res)=>{
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=projectedOwnerRead(withAvailableChecks(row),!operatorPeek);
+      if(!operatorPeek)got.progress_history=ownerProgressContinuation(got,requestId).progress_history;
+      else if(got.progress_history)delete got.progress_history.next_before;
       got.status=requesterStatus(got.status,requestId);
       if(got.status==='finished') Object.assign(got,verificationFields(requestId));
       if(!operatorPeek) {
@@ -4569,6 +4590,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code===CONSUMER_REQUIRED||e.code===CONSUMER_UNREACHABLE||e.code==='invalid_consumer'||e.code===ACTION_REQUIRED||e.code==='invalid_action'||e.code==='action_changed'||e.code===CONSUMER_CHANGED)return json(res,400,{code:e.code,error:e.message,fix:e.fix??[],request_certainty:'declined'});
     if(e.code==='deleted')return json(res,410,{code:'deleted',error:e.message,request_certainty:'not_sent'});
     if(e.code==='unknown_request')return json(res,404,{code:'unknown_request',error:e.message,request_certainty:'not_sent'});
+    if(e.code==='invalid_progress_cursor')return json(res,400,{code:e.code,error:e.message});
     if(e.code==='owner_unattributable')return json(res,400,{code:'owner_unattributable',error:e.message,request_certainty:'not_sent'});
     if(e.code===SUCCESSOR_CAPACITY_FULL&&rejected) {
       const successor_refusal=safeSuccessorCapacityRefusal(e.successor_refusal);
