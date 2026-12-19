@@ -147,7 +147,7 @@ test('new installs default off and retries preserve the saved update choice', as
     fs.writeFileSync(path.join(f.config, 'service-install.json'), JSON.stringify(oldReceipt));
     const serviceFile = path.join(receipt.unit_dir, `${receipt.unit}.service`);
     fs.writeFileSync(serviceFile, fs.readFileSync(serviceFile, 'utf8')
-      .replace(/^ExecStartPre=.*\n/m, '') // 0.6.0 and 0.6.1 units have no recovery step
+      .replace(/^ExecCondition=.*\n/m, '') // 0.6.0 and 0.6.1 units have no recovery step
       .replace(/^WorkingDirectory=.*$/m, 'WorkingDirectory=/opt/previous-dalan')
       .replace(path.join(f.home, 'current', 'src/server.mjs'), '/opt/previous-dalan/src/server.mjs'));
     const enrolled = await installService(options, seams);
