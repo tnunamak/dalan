@@ -31,7 +31,7 @@ test('real CLI HTTP wrapper sees one committed effect and an aborted reply, reta
     return req;
   }};
   const {request,humanError}=runInNewContext(source.slice(start,end)+human+';({request,humanError})',{
-    http:fake,Buffer,socket:'/inert',supportMode:false,adminSocketPathError:()=>null,adminRequestContext,requesterTransportFields,
+    http:fake,Buffer,setTimeout,clearTimeout,socket:'/inert',supportMode:false,adminSocketPathError:()=>null,adminRequestContext,requesterTransportFields,
   });
   await assert.rejects(request('/submit','POST',{assignment:{request_id:'original_fixture_01'}}),error=>{
     assert.equal(error.request_certainty,'unconfirmed');assert.equal(error.action,'submit');
@@ -75,7 +75,7 @@ function formatW2HttpSubmit(httpStatus, certainty) {
   const {request,humanError,applyW2Error}=runInNewContext(
     source.slice(start,end)+source.slice(humanStart,humanEnd)+
       `function applyW2Error(error,id) { const activeW2=true,dryRun=false,cli='dalan'; ${source.slice(w2Start,w2End)} }\n({request,humanError,applyW2Error})`,
-    {http,Buffer,socket:'/inert',supportMode:false,adminSocketPathError:()=>null,adminRequestContext,requesterTransportFields,safeRequesterAdvice,
+    {http,Buffer,setTimeout,clearTimeout,socket:'/inert',supportMode:false,adminSocketPathError:()=>null,adminRequestContext,requesterTransportFields,safeRequesterAdvice,
       JOB_EXAMPLE_URL:'https://fixture.invalid/job.json'},
   );
   return {id,seen,send:()=>request('/submit','POST',{assignment:{request_id:id}}),humanError,applyW2Error};

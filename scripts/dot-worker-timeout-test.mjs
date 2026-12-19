@@ -14,12 +14,14 @@ function fakeSocket(writeFileSync=()=>{}, {supportMode=false}={}) {
   let respond, timer;
   req.end=()=>{};
   req.destroy=error=>req.emit('error',error);
-  req.setTimeout=(ms,expire)=>{timer={ms,expire};};
+  req.setTimeout=()=>assert.fail('socket-idle timers do not bound the complete response');
   const requestSource=source.slice(source.indexOf('\nfunction request('),source.indexOf('\nfunction download('));
   const waitSource=source.slice(source.indexOf('\nasync function waitForAssignment('),source.indexOf('\n// Records which request owns each artifact'));
   const downloadSource=source.slice(source.indexOf('\nfunction download('),source.indexOf('\nconst artifactIdPattern='));
   let writes=0;
   const helpers=runInNewContext(requestSource+waitSource+downloadSource+'\n({request,waitForAssignment,download})',{
+    setTimeout(expire,ms){timer={ms,expire};return timer;},
+    clearTimeout(handle){if(handle===timer)timer=undefined;},
     socket:'/tmp/synthetic-admin.sock',
     http:{request:(_options,response)=>{respond=response;return req;}},
     adminSocketPathError:()=>null, bridgeNotRunning:error=>error,
@@ -118,13 +120,13 @@ test('support status timeout and socket failure report a generic error without t
   await rejected;
 });
 
-test('assignment wait opts out of the default timeout and resolves only on response',async()=>{
+test('assignment wait honors the logical wait and adds 1000 ms transport grace',async()=>{
   const fake=fakeSocket();
   const pending=fake.waitForAssignment('fixture',null);
   let received=false;
   pending.then(()=>{received=true;});
   await Promise.resolve();
-  assert.equal(fake.timer(),undefined);
+  assert.equal(fake.timer()?.ms,301000);
   assert.equal(received,false);
   fake.reply({status:'finished'});
   assert.equal((await pending).status,'finished');
@@ -202,7 +204,7 @@ test('download response error or abort rejects once without output, 200 and non-
     await Promise.resolve();
     assert.equal(settled(),1);
     assert.equal(fake.writes(),0);
-    assert.equal(fake.timer()?.ms,0,'timeout cleared after settlement');
+    assert.equal(fake.timer(),undefined,'timeout cleared after settlement');
   }
 });
 
@@ -219,7 +221,7 @@ test('stalled download stream times out once without output, 200 and non-200',as
     await Promise.resolve();
     assert.equal(settled(),1);
     assert.equal(fake.writes(),0);
-    assert.equal(fake.timer()?.ms,0,'timeout cleared after settlement');
+    assert.equal(fake.timer(),undefined,'timeout cleared after settlement');
   }
 });
 
@@ -233,9 +235,161 @@ test('successful download clears its timeout and ignores a later response error'
   const result=await settleWithin(pending);
   assert.equal(result.bytes,bytes.length);
   assert.equal(fake.writes(),1);
-  assert.equal(fake.timer()?.ms,0,'timeout cleared after success');
+  assert.equal(fake.timer(),undefined,'timeout cleared after success');
   assert.doesNotThrow(()=>res.emit('error',new Error('late synthetic failure')));
   await Promise.resolve();
   assert.equal(settled(),1);
   assert.equal(fake.writes(),1);
+});
+
+function clock(){
+  let now=0;
+  const jobs=new Map();
+  const setTimeout=(fn,ms)=>{const key={};jobs.set(key,{fn,at:now+ms});return key;};
+  const advance=ms=>{
+    const until=now+ms;
+    for(;;){
+      const next=[...jobs].sort((a,b)=>a[1].at-b[1].at)[0];
+      if(!next||next[1].at>until)break;
+      const [key,{fn,at}]=next; jobs.delete(key); now=at;fn();
+    }
+    now=until;
+  };
+  return {jobs,advance,setTimeout,clearTimeout:key=>jobs.delete(key),performance:{now:()=>now},
+    Date:{now:()=>now},AbortSignal:{any:signals=>AbortSignal.any(signals),timeout:ms=>{
+      const c=new AbortController();setTimeout(()=>c.abort(new Error('deadline')),ms);return c.signal;
+    }}};
+}
+
+const sourceOf=name=>readFileSync(new URL(name,import.meta.url),'utf8');
+function cli(timer,{write=()=>{throw new Error('unexpected write')}}={}){
+  let req,res;
+  const raw=sourceOf('../bin/dot-worker.mjs');
+  const code=raw.slice(raw.indexOf('function request('),raw.indexOf('const artifactIdPattern='))+
+    '\n'+raw.slice(raw.indexOf('async function waitForAssignment'),raw.indexOf('// Records which request owns'));
+  const fake={
+    ...timer,Buffer, socket:'/fixture', supportMode:false, adminSocketPathError:()=>null,
+    adminRequestContext:()=>({}),requesterTransportFields:(_,{mayHaveReachedBridge})=>
+      ({error:'transport failed',request_certainty:mayHaveReachedBridge?'unconfirmed':'not_sent'}),
+    artifactIdPattern:/^art_/,receiptForArtifact:()=>({token:'fixture'}),readerQuery:()=>'',receipt:()=>({token:'fixture'}),
+    fs:{writeFileSync:write},http:{request:(options,cb)=>{
+      req=new EventEmitter();req.setTimeout=()=>req;req.destroy=()=>req;req.end=()=>{};
+      res=new EventEmitter();res.statusCode=200;res.headers={};
+      req.respond=()=>cb(res);return req;
+    }},
+  };
+  const funcs=runInNewContext(code+'\n({request,download,waitForAssignment})',fake);
+  return {...funcs,req:()=>req,res:()=>res};
+}
+
+test('admin logical wait is bounded and timeout settles before a late body',async()=>{
+  const timer=clock(), client=cli(timer);
+  const promise=client.waitForAssignment('synthetic',2);
+  const result=promise.then(v=>({v}),e=>({e}));
+  client.req().respond();
+  client.res().emit('data','{"progress":');
+  assert.ok(timer.jobs.size===1,'wait must have a total timer');
+  timer.advance(2000);
+  assert.equal(timer.jobs.size,1);
+  timer.advance(10000);
+  client.res().emit('data','true}');client.res().emit('end');
+  assert.equal((await result).e.request_certainty,'unconfirmed');
+  assert.equal(timer.jobs.size,0);
+});
+
+test('admin mutation and artifact trickles do not extend total timers',async()=>{
+  for(const artifact of [false,true]){
+    const timer=clock(),client=cli(timer);
+    const promise=artifact?client.download('art_fixture','/fixture/output',{}):client.request('/submit','POST',{request_id:'fixture'});
+    const result=promise.then(v=>({v}),e=>({e}));
+    client.req().respond();
+    assert.ok(timer.jobs.size===1,'expected a total timer, not a socket idle alarm');
+    timer.advance(29999);
+    client.res().emit('data',Buffer.from('{}'));
+    timer.advance(1);
+    client.res().emit('end');
+    const error=(await result).e;
+    assert.equal(error.code,'ETIMEDOUT');
+    if(!artifact)assert.equal(error.request_certainty,'unconfirmed');
+  }
+});
+
+function demo(timer,fetch){
+  const raw=sourceOf('../src/demo-worker.mjs').replace(/^import .*;\n/gm,'').replace(/^export /gm,'');
+  return runInNewContext(raw+'\n({beginPairing,openSession})',{
+    ...timer,fetch,URL,URLSearchParams,JSON,parseJsonBody:JSON.parse,safeDiagnostic:x=>x,
+    sleep:()=>{throw new Error('unexpected sleep');},
+    randomBytes:()=>Buffer.alloc(32, 1), createHash,
+  });
+}
+const response=(status,text)=>({status,text,headers:new Headers()});
+
+test('discovery shares the original pairing budget through the second body',async()=>{
+  const timer=clock(), seen=[];
+  let firstBody;
+  const client=demo(timer,(_url,{signal})=>{
+    seen.push(signal);
+    return Promise.resolve(seen.length===1?response(200,()=>new Promise(r=>{firstBody=r;})):
+      response(200,()=>new Promise((_r,reject)=>signal?.addEventListener('abort',()=>reject(signal.reason),{once:true}))));
+  });
+  const pairing=client.beginPairing('http://fixture.invalid/mcp',{timeoutMs:100}).catch(e=>e);
+  for(let i=0;i<6;i++)await Promise.resolve();
+  assert.equal(seen.length,1);
+  assert.ok(seen[0],'discovery fetch must carry a deadline signal');
+  timer.advance(70);firstBody('{"authorization_servers":["http://fixture.invalid/issuer"]}');
+  for(let i=0;i<10;i++)await Promise.resolve();
+  assert.equal(seen.length,2);
+  timer.advance(30);
+  assert.equal((await pairing).message,'deadline');
+  assert.ok(seen[1].aborted);
+});
+
+test('MCP stalled body retains caller cancellation and a transport deadline',async()=>{
+  const timer=clock(), caller=new AbortController();
+  let bound;
+  const client=demo(timer,(_url,{signal})=>{
+    bound=signal;
+    return Promise.resolve(response(200,()=>new Promise((_r,reject)=>signal?.addEventListener('abort',()=>reject(signal.reason),{once:true}))));
+  });
+  const outcome=client.openSession('http://fixture.invalid/mcp','synthetic',{signal:caller.signal}).catch(e=>e);
+  for(let i=0;i<6;i++)await Promise.resolve();
+  assert.notEqual(bound,caller.signal);
+  assert.ok(timer.jobs.size>0);
+  caller.abort(new Error('caller aborted'));
+  assert.equal((await outcome).message,'caller aborted');
+});
+
+test('approval and token body spend only the remaining original pairing budget',async()=>{
+  const timer=clock(), seen=[];
+  const location=(status,value)=>({status,headers:new Headers({location:value})});
+  let tokenStarted;
+  const atToken=new Promise(resolve=>{tokenStarted=resolve;});
+  const client=demo(timer,(url,{signal})=>{
+    seen.push(signal);
+    const json=(status,value)=>response(status,async()=>JSON.stringify(value));
+    switch(seen.length){
+      case 1:return json(200,{authorization_servers:['http://fixture.invalid/issuer']});
+      case 2:return json(200,{registration_endpoint:'http://fixture.invalid/register',
+        authorization_endpoint:'http://fixture.invalid/authorize',token_endpoint:'http://fixture.invalid/token'});
+      case 3:return json(201,{client_id:'synthetic'});
+      case 4:return location(303,'/interaction');
+      case 5:return response(200,async()=>'<div class="code">FIXTURE</div>');
+      case 6:return location(303,'/resume');
+      case 7:return location(303,'http://fixture.invalid/callback?code=fixture&state='+Buffer.alloc(32,1).toString('hex'));
+      case 8:return response(200,()=>new Promise((_resolve,reject)=>{
+        signal?.addEventListener('abort',()=>reject(signal.reason),{once:true});tokenStarted();
+      }));
+      default:assert.fail('unexpected fake request');
+    }
+  });
+  const pair=await client.beginPairing('http://fixture.invalid/mcp',{timeoutMs:100,redirect:'http://fixture.invalid/callback'});
+  assert.equal(pair.code,'FIXTURE');
+  assert.ok(pair.signal,'the demo must be able to carry the remaining pairing budget');
+  assert.ok(seen.every(signal=>signal===pair.signal));
+  timer.advance(75);
+  const outcome=pair.complete().catch(error=>error);
+  await atToken;
+  assert.equal(seen[7],pair.signal);
+  timer.advance(25);
+  assert.equal((await outcome).message,'deadline');
 });

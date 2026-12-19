@@ -271,13 +271,23 @@ function bridgeNotRunning(error) {
   }
   return Object.assign(error,details);
 }
-function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wallDeadline=false, signal=null) {
-  return new Promise((resolve, reject) => {
+function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, _wallDeadline=true, signal=null) {
+  return new Promise((resolveResult, rejectResult) => {
+    let settled=false, deadline, onAbort;
+    const settle=(finish,value)=>{
+      if(settled)return;
+      settled=true;
+      clearTimeout(deadline);
+      if(onAbort)signal.removeEventListener('abort',onAbort);
+      finish(value);
+    };
+    const resolve=value=>settle(resolveResult,value), reject=error=>settle(rejectResult,error);
     const bytes = payload ? JSON.stringify(payload) : '';
     const context=adminRequestContext(route,method,payload);
     const supportRead=supportMode&&route==='/status'&&method==='GET';
     const supportUnavailable=()=>reject(new Error('support status unavailable'));
     const transportFailure=error=>{
+      if(settled)return;
       if(supportRead) return supportUnavailable();
       const beforeConnect=error.syscall==='connect'&&['ENOENT','ECONNREFUSED','EACCES','EPERM'].includes(error.code);
       const detail=requesterTransportFields(context,{mayHaveReachedBridge:!beforeConnect});
@@ -293,12 +303,15 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
         fix:stopped?diagnosed.fix:detail.fix,local_code:diagnosed.local_code??detail.code}));
     };
     const socketPathError=adminSocketPathError(socket); if(socketPathError) return reject(socketPathError);
+    const timeoutError=message=>Object.assign(new Error(message),{code:'ETIMEDOUT',[Symbol.for('dalan.admin_timed_out')]:true});
+    if(signal?.aborted)return transportFailure(timeoutError('admin request abandoned'));
     const req = http.request({ socketPath: socket, path: route, method, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(bytes),...headers } }, res => {
       let out = '';
-      res.on('data', b => out += b);
+      res.on('data', b => { if(!settled)out += b; });
       res.on('error',transportFailure);
       res.on('aborted',()=>transportFailure(new Error('admin response aborted')));
       res.on('end', () => {
+        if(settled)return;
         if(supportRead&&(res.statusCode<200||res.statusCode>=300)) return supportUnavailable();
         let value;
         try { value=JSON.parse(out); }
@@ -309,15 +322,16 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
         else resolve(value);
       });
     });
-    if(timeoutMs>0) {
-      // Marks a request that got no answer in time, so the doctor can name a busy service. A symbol never reaches printed error fields; a
-      // registered one (Symbol.for), not a module constant, because tests evaluate this function on its own.
-      const expire=()=>req.destroy(Object.assign(new Error(`admin request timed out after ${timeoutMs} ms`),{code:'ETIMEDOUT',[Symbol.for('dalan.admin_timed_out')]:true}));
-      if(wallDeadline) { const deadline=setTimeout(expire,timeoutMs); req.once('close',()=>clearTimeout(deadline)); }
-      else req.setTimeout(timeoutMs,expire);
+    // A body that keeps producing bytes does not reset this total budget.
+    const abandon=message=>{transportFailure(timeoutError(message));req.destroy();};
+    deadline=setTimeout(()=>abandon(`admin request timed out after ${timeoutMs} ms`),timeoutMs);
+    req.on('error',transportFailure);
+    if(signal){
+      onAbort=()=>abandon('admin request abandoned');
+      signal.addEventListener('abort',onAbort,{once:true});
+      if(signal.aborted){onAbort();return;}
     }
-    if(signal) { const gone=()=>req.destroy(Object.assign(new Error('admin request abandoned'),{code:'ETIMEDOUT',[Symbol.for('dalan.admin_timed_out')]:true})); if(signal.aborted) gone(); else signal.addEventListener('abort',gone,{once:true}); }
-    req.on('error',transportFailure); req.end(bytes);
+    req.end(bytes);
   });
 }
 const submitBridgeRequest=request;
@@ -328,18 +342,18 @@ function download(id,output,ownerHeaders) {
     if(socketPathError) return reject(socketPathError);
     if(!artifactIdPattern.test(id)) return reject(new Error('invalid artifact ID'));
     // Settle once: a response error, abort, stall or late end after any of those must neither
-    // write a file nor settle again. The socket timeout bounds a stalled stream, as in request().
-    let settled=false;
+    // write a file nor settle again. This is a total deadline through the body.
+    let settled=false, deadline;
+    const settle=(finish,value)=>{if(settled)return;settled=true;clearTimeout(deadline);finish(value);};
+    const fail=error=>settle(reject,error), done=value=>settle(resolve,value);
     const req=http.request({socketPath:socket,path:'/artifact?id='+encodeURIComponent(id),headers:ownerHeaders??{'x-owner-capability':receiptForArtifact(id).token}},res=>{
-      const fail=error=>{ if(settled) return; settled=true; req.setTimeout(0); reject(error); };
-      const done=value=>{ if(settled) return; settled=true; req.setTimeout(0); resolve(value); };
       res.on('error',error=>{ fail(error); req.destroy(); });
       res.on('aborted',()=>{ fail(new Error('artifact download aborted')); req.destroy(); });
       res.once('close',()=>{ if(!settled) fail(new Error('artifact download interrupted before the response ended')); });
       if(res.statusCode!==200){
         let body='', tooLarge=false;
         res.on('data',chunk=>{
-          if(tooLarge) return;
+          if(settled||tooLarge) return;
           body+=chunk;
           if(body.length>8192){ body=''; tooLarge=true; }
         });
@@ -351,7 +365,7 @@ function download(id,output,ownerHeaders) {
         return;
       }
       const bytes=[];
-      res.on('data',b=>bytes.push(b));
+      res.on('data',b=>{if(!settled)bytes.push(b);});
       res.on('end',()=>{
         if(settled) return;
         const data=Buffer.concat(bytes),digest=createHash('sha256').update(data).digest('hex');
@@ -361,8 +375,8 @@ function download(id,output,ownerHeaders) {
         done({artifact_id:id,output,bytes:data.length,sha256:digest});
       });
     });
-    req.setTimeout(30000,()=>{ const error=Object.assign(new Error('artifact download timed out after 30000 ms'),{code:'ETIMEDOUT',kind:'transport'}); if(!settled){ settled=true; req.setTimeout(0); reject(error); } req.destroy(); });
-    req.on('error',error=>{ if(settled) return; settled=true; req.setTimeout(0); reject(error); });
+    deadline=setTimeout(()=>{fail(Object.assign(new Error('artifact download timed out after 30000 ms'),{code:'ETIMEDOUT',kind:'transport'}));req.destroy();},30000);
+    req.on('error',fail);
     req.end();
   });
 }
@@ -446,7 +460,7 @@ function jobVerification(job) {
 async function waitForAssignment(id, timeout) {
   const seconds=timeout===null?300:Number(timeout);
   if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('wait timeout must be an integer from 1 to 3600 seconds');
-  return request(`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}${readerQuery()}`,'GET',null,{'x-owner-capability':receipt(id).token},0); // The server owns the long-poll deadline.
+  return request(`/wait?id=${encodeURIComponent(id)}&timeout=${seconds}${readerQuery()}`,'GET',null,{'x-owner-capability':receipt(id).token},seconds*1000+1000); // Server logical wait plus bounded transport grace.
 }
 // Records which request owns each artifact so `artifact ART_ID` can find the owner receipt. Called by get and wait.
 function indexArtifacts(requestId,result) {

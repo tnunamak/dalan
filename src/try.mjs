@@ -549,7 +549,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     const pairing = await beginPairing(mcpUrl, { signal });
     await dalan(['connect', 'approve', pairing.code, '--worker', WORKER, '--confirm-redirect', DEMO_REDIRECT, '--replace']);
     const token = await pairing.complete();
-    await workJob(mcpUrl, token, demoId, { report: REPORT, signal });
+    await workJob(mcpUrl, token, demoId, { report: REPORT, signal: pairing.signal });
     const done = await job(demoId);
     if (done.status !== 'finished' || done.report?.result !== REPORT) throw new Error(`demo job did not finish as expected: ${done.status}`);
     await dalan(['decide', demoId, 'accepted']);
@@ -577,7 +577,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       if (!stillDenied) { const error = new Error(`a repository job for ${DENIED_REPO} was not refused after the grant; stopping`); error.tryKind = 'invariant'; throw error; }
       const repoId = `req_${randomUUID()}`;
       await submitRepo(DEMO_REPO, repoId);
-      await workRepositoryJob(mcpUrl, token, repoId, { sha: demoRepo.sha, signal });
+      await workRepositoryJob(mcpUrl, token, repoId, { sha: demoRepo.sha, signal: pairing.signal });
       const repoDone = await job(repoId);
       if (repoDone.status !== 'finished' || !repoDone.report?.result?.includes(DEMO_TITLE) || !repoDone.report.result.includes(demoRepo.sha)) throw new Error(`repository demo job did not finish as expected: ${repoDone.status}`);
       await dalan(['decide', repoId, 'accepted']);

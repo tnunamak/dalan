@@ -2,6 +2,7 @@
 // token) and the real job tools, with no vendor client. It proves that the bridge works end to end. It is not a
 // claim that any particular client works.
 import { createHash, randomBytes } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { parseJsonBody, safeDiagnostic } from './diagnostic.mjs';
 import { mcpResponseText } from './mcp-sse.mjs';
 
@@ -13,14 +14,28 @@ const get = (url, { headers = {}, ...init } = {}) => fetch(url, { redirect: 'man
 const json = async (url, label, signal) => {
   const res = await get(url, { signal });
   if (res.status !== 200) throw new Error(`${label} returned HTTP ${res.status}`);
-  return parseJsonBody(await res.text(), label);
+  return parseJsonBody(await readBody(res, signal), label);
 };
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const MCP_REQUEST_MS = 30_000;
+function withinBudget(caller, ms) {
+  const deadline = AbortSignal.timeout(ms);
+  return caller ? AbortSignal.any([caller, deadline]) : deadline;
+}
+async function readBody(res, signal) {
+  signal.throwIfAborted();
+  const text = await res.text();
+  signal.throwIfAborted();
+  return text;
+}
 
 // Start OAuth against the MCP URL. Resolves with the pairing code the owner must approve and a `complete()` that
 // waits for that approval and returns an access token.
 // `signal` aborts every request and the wait for approval.
 export async function beginPairing(mcpUrl, { redirect = DEMO_REDIRECT, clientName = 'dalan demo worker', timeoutMs = 600_000, signal } = {}) {
+  // One budget starts before discovery and includes the owner's approval,
+  // token exchange, and body consumption. It does not measure public readiness.
+  signal = withinBudget(signal, timeoutMs);
+  signal.throwIfAborted();
   const resource = new URL(mcpUrl);
   const protectedResource = await json(new URL(`/.well-known/oauth-protected-resource${resource.pathname}`, resource.origin), 'resource metadata', signal);
   const issuer = new URL(protectedResource.authorization_servers?.[0]);
@@ -31,14 +46,14 @@ export async function beginPairing(mcpUrl, { redirect = DEMO_REDIRECT, clientNam
   });
   if (registration.status !== 201) {
     // Show what the server said. Only a refused callback is fixed by allowing it; a registration limit is not.
-    const body = await registration.text();
+    const body = await readBody(registration, signal);
     const said = (() => { try { return JSON.parse(body).error_description; } catch { return undefined; } })();
     const detail = typeof said === 'string' && said ? `: ${safeDiagnostic(said, 300)}` : '';
     throw new Error(registration.status === 429
       ? `client registration refused (HTTP 429)${detail || ': registration limit reached. Reuse the client this worker already registered; run dalan connect reset only if you cannot'}`
       : `client registration refused (HTTP ${registration.status})${detail}; allow the callback with: dalan connect allow-callback '${redirect.replace(/:\d+/, '')}'`);
   }
-  const { client_id: clientId } = parseJsonBody(await registration.text(), 'client registration');
+  const { client_id: clientId } = parseJsonBody(await readBody(registration, signal), 'client registration');
 
   const cookies = new Map();
   const send = async (url, init) => {
@@ -60,12 +75,12 @@ export async function beginPairing(mcpUrl, { redirect = DEMO_REDIRECT, clientNam
   const first = await send(authorize.href);
   const interaction = first.headers.get('location');
   if (first.status !== 303 || !interaction) throw new Error(`authorization request refused (HTTP ${first.status})`);
-  const code = (await (await send(here(interaction))).text()).match(/class="code">([A-Z0-9-]+)</)?.[1];
+  const code = (await readBody(await send(here(interaction)), signal)).match(/class="code">([A-Z0-9-]+)</)?.[1];
   if (!code) throw new Error('the bridge showed no pairing code');
 
   async function complete() {
-    const deadline = Date.now() + timeoutMs;
     for (;;) {
+      signal.throwIfAborted();
       const done = await send(here(interaction));
       if (done.status === 303) {
         const resume = await send(here(done.headers.get('location')));
@@ -76,14 +91,12 @@ export async function beginPairing(mcpUrl, { redirect = DEMO_REDIRECT, clientNam
           body: new URLSearchParams({ client_id: clientId, grant_type: 'authorization_code', code: callback.searchParams.get('code'), redirect_uri: redirect, code_verifier: verifier, resource: resource.href }),
         });
         if (token.status !== 200) throw new Error(`token request refused (HTTP ${token.status})`);
-        return parseJsonBody(await token.text(), 'token response').access_token;
+        return parseJsonBody(await readBody(token, signal), 'token response').access_token;
       }
-      if (Date.now() > deadline) throw new Error('pairing was not approved in time');
-      signal?.throwIfAborted();
-      await sleep(500);
+      await sleep(500, undefined, { signal });
     }
   }
-  return { code, complete };
+  return { code, complete, signal };
 }
 
 const MCP_PROTOCOL = '2025-11-25';
@@ -94,11 +107,13 @@ export async function openSession(mcpUrl, token, { signal } = {}) {
   let nextId = 0;
   let sessionHeaders = {};
   const post = async (message, { expect = 200 } = {}) => {
+    const exchange = withinBudget(signal, MCP_REQUEST_MS);
+    exchange.throwIfAborted();
     const res = await get(mcpUrl, {
-      signal, method: 'POST', body: JSON.stringify(message),
+      signal: exchange, method: 'POST', body: JSON.stringify(message),
       headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${token}`, ...sessionHeaders },
     });
-    const text = await res.text();
+    const text = await readBody(res, exchange);
     if (res.status !== expect) throw new Error(`${message.method} returned HTTP ${res.status}: ${safeDiagnostic(text, 200)}`);
     return { res, text };
   };
