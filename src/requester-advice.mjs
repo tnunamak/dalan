@@ -222,11 +222,12 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
   }
   // The bridge has one fixed public reason for malformed check IDs. Keep its
   // code and exact wording without echoing arbitrary text from a backend.
-  if(action==='submit'&&error?.kind==='http'&&[400,422].includes(error.http_status)&&
+  // The error action labels the refusal; it does not establish certainty.
+  if((action==='submit'||error?.action==='submit')&&error?.kind==='http'&&[400,422].includes(error.http_status)&&
       error.request_certainty==='declined'&&(advice.some(item=>item.code==='invalid_acceptance_checks')||
       [error.code,error.cause_code].includes('invalid_acceptance_checks'))) {
     const item=adviceFor('invalid_acceptance_checks');
-    return {code:item.code,cause_code:item.code,verdict:verdicts.has(error.verdict)?error.verdict:'reject',
+    return {code:item.code,cause_code:item.code,...(verdicts.has(error.verdict)?{verdict:error.verdict}:{}),
       field:'required_acceptance_checks',
       request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }
