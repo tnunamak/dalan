@@ -900,5 +900,6 @@
   "node --test src/lent-run-qualification.test.mjs",
   "node --test src/material-revision.test.mjs",
   "node --test src/port-race.test.mjs",
-  "node --test src/w4-successor-capacity.test.mjs"
+  "node --test src/w4-successor-capacity.test.mjs",
+  "node --test src/lent-fixture-receipts.test.mjs"
 ]
