@@ -446,6 +446,9 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
   errorContext.logFile = logFile;
   errorContext.shellLog = shellQuote(logFile);
   let server = null, exited = true, stopped = Promise.resolve();
+  let logDiagnostic;
+  const noteLogFailure=()=>{logDiagnostic??=Object.assign(new Error('Trial process diagnostics could not be saved.'),{code:'trial_log_failed',tryKind:'unexpected'});};
+  const appendTrialLog=text=>{try {fs.appendFileSync(logFile,text);} catch {noteLogFailure();}};
   let listening = false, addressInUse = false;
   const startServer = () => {
     const log = fs.openSync(logFile, 'w', 0o600);
@@ -458,7 +461,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     const child = server;
     const sinks = [child.stdout, child.stderr].map(stream => {
       const persist = createLineMasker(text => {
-        fs.appendFileSync(logFile, text);
+        appendTrialLog(text);
         // The masker emits complete lines even when the child splits a marker across chunks.
         listening ||= /^MCP listening(?:[ \t]|$)/m.test(text);
         addressInUse ||= /(?:^|\n)(?:Error:[ \t]*)?listen EADDRINUSE(?=[: \t\r\n]|$)/.test(text);
@@ -467,8 +470,9 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
       return persist;
     });
     stopped = waitForChildExit(child, {
-      onClose: () => { for (const flush of sinks) flush('', true); exited = true; },
-      onError: error => { fs.appendFileSync(logFile, `process error: ${safeDiagnostic(error.message, 1000)}\n`); },
+      onClose: () => { exited=true; for(const flush of sinks)try {flush('',true);} catch {noteLogFailure();} },
+      onDiagnosticError:noteLogFailure,
+      onError: error => { appendTrialLog( `process error: ${safeDiagnostic(error.message, 1000)}\n`); },
     });
   };
   const stop = async () => {
@@ -703,6 +707,7 @@ async function runLocalTrial({ home, options, env, out, input, signal, pickPort,
     if (cleanupOnExit && stoppedCleanly && !await cleanupTrial()) failure ??= new Error('the trial could not be fully cleaned up');
   }
   if (failure) throw failure;
+  if(logDiagnostic)throw logDiagnostic;
   say(`Stopped. Trial home kept at ${home}; delete it to start over. The demo grant and files are removed.`);
   say(`Next steps (connect your own worker, repository jobs, other machines): ${docsUrl('README.md', 'next-steps')}`);
 }

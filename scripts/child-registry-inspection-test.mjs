@@ -5,6 +5,27 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { sweepChildren } from '../src/child-registry.mjs';
 
+test('child exit settles even when diagnostics fail and removes all observers',async()=>{
+  const {EventEmitter}=await import('node:events');
+  const {waitForChildExit}=await import('../src/child-exit.mjs');
+  const reporting=()=>{throw Error('fixture diagnostics unavailable');};
+  const stalled=new EventEmitter();
+  const failure=waitForChildExit(stalled,{onError:reporting,onClose:reporting});
+  assert.doesNotThrow(()=>stalled.emit('error',Error('fixture child failed before spawn')));
+  assert.equal((await failure).diagnostic_error.code,'child_diagnostic_failed');
+  assert.equal(stalled.listenerCount('close'),0);
+  assert.equal(stalled.listenerCount('exit'),0);
+  assert.equal(stalled.listenerCount('error'),0);
+  const running=new EventEmitter();running.pid=88;
+  let settled=false;
+  const done=waitForChildExit(running,{onError:reporting}).then(result=>{settled=true;return result;});
+  assert.doesNotThrow(()=>running.emit('error',Error('fixture signal failed')));
+  await Promise.resolve();
+  assert.equal(settled,false,'an error is not stop proof for a known PID');
+  assert.doesNotThrow(()=>running.emit('close',0,null));
+  assert.equal((await done).diagnostic_error.code,'child_diagnostic_failed');
+});
+
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'child-registry-'));
 process.on('exit', () => fs.rmSync(root, { recursive: true, force: true }));
 const makeRegistry = name => {

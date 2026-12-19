@@ -207,6 +207,9 @@ export async function runHosted({ options, env, out, input, signal, errorContext
         error ? reject(fail(new Error((stderr || stdout || error.message).trim()))) : resolve(stdout)));
   };
 
+  let logDiagnostic;
+  const noteLogFailure=()=>{logDiagnostic??=Object.assign(new Error('Trial process diagnostics could not be saved.'),{code:'trial_log_failed',tryKind:'unexpected'});};
+  const appendTrialLog=text=>{try {fs.appendFileSync(logFile,text);} catch {noteLogFailure();}};
   const startServer = () => {
     const log = fs.openSync(logFile, 'w', 0o600); fs.fchmodSync(log, 0o600); fs.closeSync(log);
     exited = false;
@@ -214,10 +217,11 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     const forgetServer = registerChild({ registry, child: server });
     server.once('close', forgetServer);
     const child = server;
-    const sinks = [child.stdout, child.stderr].map(stream => { const persist = createLineMasker(text => fs.appendFileSync(logFile, text)); stream.setEncoding('utf8').on('data', chunk => persist(chunk)); return persist; });
+    const sinks = [child.stdout, child.stderr].map(stream => { const persist = createLineMasker(appendTrialLog); stream.setEncoding('utf8').on('data', chunk => persist(chunk)); return persist; });
     stopped = waitForChildExit(child, {
-      onClose: () => { for (const flush of sinks) flush('', true); exited = true; },
-      onError: error => { fs.appendFileSync(logFile, `process error: ${safeDiagnostic(error.message, 1000)}\n`); },
+      onClose: () => { exited=true; for(const flush of sinks)try {flush('',true);} catch {noteLogFailure();} },
+      onDiagnosticError:noteLogFailure,
+      onError: error => { appendTrialLog( `process error: ${safeDiagnostic(error.message, 1000)}\n`); },
     });
   };
   const stopServer = async () => {
@@ -613,6 +617,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     throw Object.assign(cleanupError, { tryKind: 'unexpected' });
   }
   if (revocationUnconfirmed) throw new RouteError('cleanup_debt', `Credential revocation is unconfirmed for worker ${HOSTED_WORKER}.`);
+  if(logDiagnostic)throw logDiagnostic;
   if (route) say(durable ? 'Bridge stopped. The saved route remains.' : 'Public route removed. Bridge stopped.');
   else if (routeRef) say('Bridge stopped. The saved route operation is retained.');
   else say('No public route was started. Bridge stopped.');
