@@ -5,10 +5,15 @@ import { redactSecrets } from './redaction.mjs';
 const textFields = ['message', 'prompt', 'text'];
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 
-// Free text is never stored: only the digest is kept. Only short mode-like
-// values of a few fields stay readable; any other string is hashed.
-const readableFields=new Set(['workspaceMode','status','mode','provider','thinkingEffort','permission','interactionMode','speedMode','environmentMode','projectPolicy']);
-const enumShaped=value=>/^[a-z][a-z0-9_-]{0,23}$/.test(value)&&!/[0-9a-f]{32,}/i.test(value)&&!/^whsec_/i.test(value);
+// Free text is never stored. Only fixed values defined by their specific
+// field are readable. Provider IDs are installation-defined, not an enum.
+const readableEnums=new Map([
+  ['workspaceMode',new Set(['local','worktree'])],
+  ['status',new Set(['active','settled','all'])],
+  ['mode',new Set(['refuse','queue','steer','restart'])],
+]);
+const numericFields=new Set(['turns','maxChars','timeoutMs']);
+const booleanFields=new Set(['firstTurn','wakeSettled']);
 
 const auditFields=new Set(['threadId','projectId','cwd','workspaceMode','status','detail','turns','firstTurn','maxChars','timeoutMs','mode','wakeSettled','provider','model','thinkingEffort','permission','interactionMode','speedMode','environmentMode','projectPolicy','open','options']);
 
@@ -16,11 +21,11 @@ export function prepareT3Audit(tool, args = {}, worker='dot') {
   const value = textFields.map(key => args[key]).find(item => typeof item === 'string');
   const summary = {};
   for(const [key,item] of Object.entries(args)) {
-    if(!auditFields.has(key)) continue;
+    if(!auditFields.has(key)||item===undefined) continue;
     const serialized=JSON.stringify(item);
-    const bounded=typeof item==='string'&&readableFields.has(key)&&enumShaped(item)&&redactSecrets(item).redacted===0?item
-      :typeof item==='boolean'||typeof item==='number'||item===null?item
-      :{sha256:sha256(serialized),bytes:Buffer.byteLength(serialized)};
+    const known=readableEnums.get(key)?.has(item)||(numericFields.has(key)&&Number.isSafeInteger(item))||
+      (booleanFields.has(key)&&typeof item==='boolean');
+    const bounded=known?item:{sha256:sha256(serialized),bytes:Buffer.byteLength(serialized)};
     if(Buffer.byteLength(JSON.stringify({...summary,[key]:bounded}))>2048) break;
     summary[key]=bounded;
   }

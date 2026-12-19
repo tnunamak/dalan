@@ -2,13 +2,14 @@ import { createHash } from 'node:crypto';
 import { canonicalTaskKind, fromStoredSource, objectiveSources } from './objectives.mjs';
 import { REFUSAL_ACCEPTABILITY } from './refusal-acceptability.mjs';
 
+const requestIdLabel=value=>typeof value==='string'&&/^[-\w]{8,128}$/.test(value)?value:null;
 const taskFamilies=new Set(['review','audit-review','audit','fix-loop','build','implementation']);
 const privateLabel=value=>typeof value==='string'&&value.length<=512&&value.trim()
   ?createHash('sha256').update(value.trim()).digest('hex'):null;
 export const submissionLogLabels=body=>{
   const id=body?.assignment?.request_id,meta=body?.meta;
   const source=fromStoredSource(meta?.source),taskKind=canonicalTaskKind(meta?.task_kind);
-  return {request_id:typeof id==='string'&&/^[-\w]{8,128}$/.test(id)?id:null,
+  return {request_id:requestIdLabel(id),
     source:objectiveSources.includes(source)?source:null,task_kind:taskFamilies.has(taskKind)?taskKind:null,
     objective_key_sha256:privateLabel(meta?.objective_key),revision_sha256:privateLabel(meta?.revision)};
 };
@@ -38,3 +39,11 @@ export const t3AuditFailure=error=>{
   const code=error?.t3ErrorCode??error?.code;
   return t3Codes.has(code)?`error: ${code}`:'error: unavailable';
 };
+
+// The request log does not carry the exception that the owner notice may need.
+export function startupHeldLogEvent(item) {
+  const status=['queued','claimed'].includes(item?.status)?item.status:null;
+  const worker=typeof item?.worker==='string'&&/^[a-z][a-z0-9_-]{0,31}$/.test(item.worker)?item.worker:null;
+  return {kind:'worker_authority_revoked_held',request_id:requestIdLabel(item?.request_id),worker,status,
+    error_class:status===null?'scan_unavailable':'settlement_unavailable'};
+}

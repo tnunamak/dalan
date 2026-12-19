@@ -197,3 +197,21 @@ test('submit telemetry keeps only closed labels and numeric size telemetry',asyn
   assert.equal(t3AuditFailure({code:'THREAD_NOT_FOUND',message:prose}),'error: THREAD_NOT_FOUND');
   assert.equal(t3AuditFailure({code:prose,message:prose}),'error: unavailable');
 });
+
+test('startup held-job diagnostic projects a closed shape instead of copying an exception',async()=>{
+  const {readFileSync}=await import('node:fs');
+  const helpers=await import('../src/diagnostic-events.mjs');
+  // Observe only the actual server log statement with a fake sink. No server is started.
+  const source=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const first=source.indexOf('for(const item of bootRevokedHeld) log('),last=source.indexOf('\nif(bootRevokedHeld.length)',first);
+  assert.ok(first>=0&&last>first);
+  const emitted=[];
+  new Function('bootRevokedHeld','log','startupHeldLogEvent',source.slice(first,last))([
+    {request_id:'fixture-job',worker:'fixture-worker',status:'claimed',error:'synthetic private explanation',extra:'synthetic arbitrary field'},
+    {request_id:null,worker:null,error:'synthetic scan exception',status:'synthetic-open-status'},
+  ],entry=>emitted.push(entry),helpers.startupHeldLogEvent);
+  assert.deepEqual(emitted,[
+    {kind:'worker_authority_revoked_held',request_id:'fixture-job',worker:'fixture-worker',status:'claimed',error_class:'settlement_unavailable'},
+    {kind:'worker_authority_revoked_held',request_id:null,worker:null,status:null,error_class:'scan_unavailable'},
+  ]);
+});

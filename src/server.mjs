@@ -1,4 +1,4 @@
-import { submissionLogLabels, logReasonCodes, logSubmissionBytes, t3AuditFailure } from './diagnostic-events.mjs';
+import { submissionLogLabels, logReasonCodes, logSubmissionBytes, t3AuditFailure, startupHeldLogEvent } from './diagnostic-events.mjs';
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
@@ -405,7 +405,7 @@ const ownerNotices=ownerAttention({db:store.db,threadId:redeliveryLimits.ownerTh
   send:async({threadId,message,mode})=>({accepted:true,data:await ownerT3.callT3(ownerT3.threadSendArgs({thread:threadId,if_busy:mode}),message)})});
 if(bootRevokedSettled.length) log({kind:'worker_authority_revoked',count:bootRevokedSettled.length,request_ids:bootRevokedSettled.slice(0,20)});
 if(bootRevokedFenced.length) log({kind:'worker_authority_revoked_fenced',count:bootRevokedFenced.length,request_ids:bootRevokedFenced.slice(0,20)});
-for(const item of bootRevokedHeld) log({kind:'worker_authority_revoked_held',...item});
+for(const item of bootRevokedHeld) log(startupHeldLogEvent(item));
 if(bootRevokedHeld.length) {
   const lines=bootRevokedHeld.map(h=>`${h.request_id??'(scan)'}${h.worker?` (worker ${h.worker})`:''}${h.status?` [${h.status}]`:''}: ${h.error}`);
   void ownerNotices.alert('Dalan attention',`${bootRevokedHeld.length} job(s) for a removed worker could not be settled at startup and stay as they were. A queued one cannot be claimed; a claimed one is still the removed worker's. Cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,
