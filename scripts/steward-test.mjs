@@ -1287,6 +1287,52 @@ test('the legacy cohort cursor advances only after the status read completes', a
   assert.deepEqual(batches[2], ids.slice(32));
 });
 
+test('a cohort denial whose receipt no longer scans is forgotten, and the cursor stops at an unread cohort job', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  const ids = ['cohort-a-dead', 'cohort-b-unread', 'cohort-c-read'];
+  for (const id of ids) w.record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason: 'owner_state_error: not_owned', policy: 'policy-1' }));
+  // cohort-a-dead has no receipt/job, so it never scans; cohort-b-unread scans but the status read
+  // silently returns nothing for it; only cohort-c-read is actually read.
+  w.addJob(finishedJob('cohort-b-unread'));
+  w.addJob({ ...finishedJob('cohort-c-read'), status: 'claimed' });
+  let complete = false;
+  w.ops.statuses = async items => items.filter(item => complete || item.id === 'cohort-c-read').map(item => ({ id: item.id, status: 'claimed' }));
+  await w.pass();
+  assert.equal(w.record.get('ineligible:cohort-a-dead'), null, 'a denial whose receipt no longer scans is forgotten');
+  assert.equal(w.record.get('legacy-owner-denial-cursor').detail, 'cohort-a-dead', 'the cursor does not advance past the unread cohort job');
+  assert.ok(w.record.get('ineligible:cohort-b-unread'), 'the unread denial keeps its row for the next pass');
+  complete = true;
+  await w.pass();
+  // cohort-c-read was read (and its row forgotten) in the first pass, so the remaining cohort is
+  // cohort-b-unread alone; once it is read the cursor advances over it.
+  assert.equal(w.record.get('legacy-owner-denial-cursor').detail, 'cohort-b-unread', 'once read, the cursor advances over the remaining cohort');
+  assert.equal(w.record.get('ineligible:cohort-b-unread'), null);
+});
+
+test('the cohort cursor is not written until after the publish loop', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  w.addJob(finishedJob('cohort-publish-1'));
+  w.record.note('ineligible:cohort-publish-1', 'cohort-publish-1', 'ineligible', JSON.stringify({ reason: 'owner_state_error: not_owned', policy: 'policy-1' }));
+  let cursorDuringPublish = 'not-called';
+  w.materializeImpl = async ({ id }) => { cursorDuringPublish = w.record.get('legacy-owner-denial-cursor'); return { published: true, pr_url: `https://github.com/${REPO}/pull/9`, branch: `dalan/${id}`, verified_head_sha: sha(`head-${id}`) }; };
+  await w.pass();
+  assert.equal(cursorDuringPublish, null, 'a crash during publishing would retry the cohort, not skip it');
+  assert.equal(w.record.get('legacy-owner-denial-cursor').detail, 'cohort-publish-1');
+});
+
+test('a recorded denial that keeps failing with another error is re-reported after a bounded number of passes', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  w.addJob(finishedJob('denial-other-error'));
+  w.record.note('ineligible:denial-other-error', 'denial-other-error', 'ineligible', JSON.stringify({ reason: 'owner_state_error: not_owned', policy: 'policy-1' }));
+  w.ops.statuses = async (items, options) => { for (const item of items) options.onItemError(item.id, 'temporarily_unavailable'); return []; };
+  for (let pass = 1; pass <= 4; pass++) assert.deepEqual((await w.pass()).errors, [], `pass ${pass} stays quiet during a transient outage`);
+  const fifth = await w.pass();
+  assert.deepEqual(fifth.errors.map(error => error.object), ['denial-other-error'], 'the fifth consecutive other error is reported again');
+  assert.match(fifth.errors[0].message, /temporarily_unavailable/);
+  assert.ok(w.record.get('ineligible:denial-other-error'), 'the denial row is kept, so the job stays cohort-bound');
+  assert.deepEqual((await w.pass()).errors, [], 'the count starts again after re-reporting');
+});
+
 test('a read-only open refuses a symlinked directory or record, and an empty record reads as empty', () => {
   const real = scratch('ro-real'), link = path.join(scratch('ro-links'), 'steward');
   fs.symlinkSync(real, link);

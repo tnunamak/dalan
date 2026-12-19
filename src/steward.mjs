@@ -20,6 +20,9 @@ const SUBMIT_LEAD_MS = 48 * HOUR_MS;
 const LEGACY_OWNER_DENIALS_PER_PASS = 32;
 const LEGACY_OWNER_DENIAL_CURSOR = 'legacy-owner-denial-cursor';
 const MAX_APPLY_ERROR_ATTEMPTS = 5;
+// Consecutive non-denial read errors for a recorded denial before it is reported again, so a permanent
+// error misreported as temporary cannot hide a job forever; the count then starts again.
+const MAX_DENIAL_OTHER_ERRORS = 5;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
 const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
 // An apply that cannot work however often it is tried: the patch itself.
@@ -106,17 +109,24 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const recheck = [...legacy.slice(start), ...legacy.slice(0, start)].slice(0, LEGACY_OWNER_DENIALS_PER_PASS);
     const recheckIds = new Set(recheck);
     for (const id of legacy) if (!recheckIds.has(id)) settled.add(id);
+    const scanned = new Set(), read = new Set(), pruned = new Set();
     for (const item of await ops.scanReceipts({ sinceMs, settled })) {
-      if (STEWARD_JOB.test(item.id)) { ineligible(item.id, 'steward_job'); continue; }
+      scanned.add(item.id);
+      if (STEWARD_JOB.test(item.id)) { read.add(item.id); ineligible(item.id, 'steward_job'); continue; }
       candidates.push(item);
     }
+    // A cohort denial whose receipt no longer scans (aged out or deleted) can never be rechecked or
+    // publish: forget its row instead of letting it consume a rotating cohort slot forever.
+    for (const id of recheck) if (!scanned.has(id)) { pruned.add(id); write(() => record.forget(`ineligible:${id}`)); }
     const options = {
-      onUnreadable: (id, error) => errors.push({ object: id, message: `its state could not be read: ${first(error?.message)}` }),
+      onUnreadable: (id, error) => { read.add(id); errors.push({ object: id, message: `its state could not be read: ${first(error?.message)}` }); },
       onItemError: (id, message, classification) => {
+        read.add(id);
         const reason = first(message);
         // Only a recorded not_owned denial is cohort-bound; a legacy note for another error (for example
         // temporarily_unavailable) is not a denial and must not hide the job or suppress a fresh error.
-        const denialRow = parse(record.get(`ineligible:${id}`)?.detail).reason === 'owner_state_error: not_owned';
+        const detail = parse(record.get(`ineligible:${id}`)?.detail);
+        const denialRow = detail.reason === 'owner_state_error: not_owned';
         if (reason === 'not_owned' && classification === OWNER_DENIAL_CLASSIFICATION) {
           if (!denialRow) errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
           ineligible(id, 'owner_state_error: not_owned', { policyBound: true, classification });
@@ -132,24 +142,37 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         }
         // Any other item error (for example temporarily_unavailable during an outage) is not conclusive for
         // a recorded denial: keep that row in its cohort rather than forgetting it into an unbounded
-        // every-pass candidate, and do not re-report it. Only a conclusive status above or a proven denial
-        // forgets or upgrades a denial row. With no denial row, forget any stale note and report the error
-        // so the job is read again on a later pass.
-        if (denialRow) return;
+        // every-pass candidate. Only a conclusive status above or a proven denial forgets or upgrades a
+        // denial row. But a permanent error misreported as temporary would then hide the job forever, so
+        // count consecutive such errors on the row and re-report after a bounded number, then start the
+        // count again. With no denial row, forget any stale note and report the error so the job is read
+        // again on a later pass.
+        if (denialRow) {
+          const otherErrors = (Number(detail.other_errors) || 0) + 1;
+          const report = otherErrors >= MAX_DENIAL_OTHER_ERRORS;
+          if (report) errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
+          write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ ...detail, other_errors: report ? 0 : otherErrors })));
+          return;
+        }
         write(() => record.forget(`ineligible:${id}`));
         errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
       },
     };
     const jobs = await ops.statuses(candidates, options);
-    // Advance the cohort cursor only after the read completes: a crash or transport failure before this
-    // point leaves the cursor where it was, so the same cohort is retried instead of skipped until wrap.
-    if (recheck.length) write(() => record.note(LEGACY_OWNER_DENIAL_CURSOR, 'owner-state', 'migration', recheck.at(-1)));
+    for (const job of jobs) read.add(job.id);
     for (const job of jobs) {
       if (legacyIds.has(job.id)) write(() => record.forget(`ineligible:${job.id}`));
       if (job.status === 'cancelled') { ineligible(job.id, 'cancelled'); continue; }
       if (job.status !== 'finished') continue;
       await guard(job.id, () => publishOne(job.id));
     }
+    // Advance the cohort cursor only after the publish loop, and only over the leading cohort ids that
+    // were actually read (statused, errored, or unreadable) or pruned above: a crash during the loop, or
+    // a cohort id the read never reached, leaves the cursor before it so it is retried on the next pass
+    // instead of being skipped until the cursor wraps.
+    let cursor = null;
+    for (const id of recheck) { if (!read.has(id) && !pruned.has(id)) break; cursor = id; }
+    if (cursor) write(() => record.note(LEGACY_OWNER_DENIAL_CURSOR, 'owner-state', 'migration', cursor));
   });
 
   // A job that can never publish is written down once, so later passes do not fetch it again. `policyBound` reasons depend on
