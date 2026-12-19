@@ -1314,7 +1314,7 @@ function waitSummary(requestId, attention=null) {
   const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL,refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,report,...failure,status});
   const testSummary=report?buildTestSummary(row):null;
-  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:note,artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...(status==='finished'?{...hostCheckSummary(requestId,report),...verificationFields(requestId)}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:checking?null:note,artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...(status==='finished'?{...hostCheckSummary(requestId,report),...verificationFields(requestId)}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -1360,6 +1360,10 @@ function notifyAttachedWaiter(requestId) {
     try { summary=waitSummary(requestId,attention); } catch {
       release();
       return json(waiter.res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId});
+    }
+    if(summary.status==='timeout') {
+      release(); // Checking is not a fetch or consumption of the held result or old attention.
+      return json(waiter.res,200,summary);
     }
     return json(waiter.res,200,summary);
   };

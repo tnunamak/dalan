@@ -901,5 +901,6 @@
   "node --test src/material-revision.test.mjs",
   "node --test src/port-race.test.mjs",
   "node --test src/w4-successor-capacity.test.mjs",
-  "node --test src/lent-fixture-receipts.test.mjs"
+  "node --test src/lent-fixture-receipts.test.mjs",
+  "node --test scripts/w5-requester-result-gate.test.mjs"
 ]

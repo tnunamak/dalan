@@ -2894,11 +2894,11 @@ export class Store {
       .all(subagentId,after,limit+1);
     const work=rows.slice(0,limit).map(({request_id})=>{
       const item=this.get(request_id), status=this.requesterResultStatus(request_id,item.status);
-      const report=status==='finished'?item.report:null;
+      const report=status==='finished'?item.report:null, verified=report?.delegated_result?.verification;
       return {request_id,selected_worker:item.target_worker,status,created_at:item.created_at,delivery_mode:item.delivery_mode,return_mode:w2ReturnRecord(this.db,request_id)?.mode??null,follows:item.follows??null,
         revises:item.revises??null,report:report?{receipt_id:report.receipt_id,outcome:report.outcome,
           summary:report.summary,result:report.result,created_at:report.created_at,
-          ...(report.delegated_result?{delegated_result:report.delegated_result}:{})}:null};
+          ...(verified?{delegated_result:{verification:{state:verified.state,evidence:verified.evidence,reason:verified.reason}}}:{})}:null};
     });
     return {subagent_id:subagentId,work,next_after:rows.length>limit?rows[limit-1].seq:null};
   }
@@ -8956,10 +8956,11 @@ export class Store {
   }); }
   // The owner received a finished report (wait delivery or admin get). Only the first receipt per request counts.
   consumeOnce(id,via) {
-    if(this.verificationSettling(id)) return false;
+    const status=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status;
+    if(this.requesterResultStatus(id,status)==='checking') return false;
     this.pullQueue.consume(id);
     this.db.prepare("UPDATE assignments SET owner_read_at=? WHERE request_id=? AND status='cancelled' AND owner_read_at IS NULL").run(this.stamp(),id);
-    if(this.db.prepare("SELECT status FROM assignments WHERE request_id=?").get(id)?.status!=='finished') return false;
+    if(status!=='finished') return false;
     if(this.db.prepare("SELECT 1 FROM lifecycle_events WHERE request_id=? AND type='consumed' LIMIT 1").get(id)) return false;
     this.lifecycle(id,'consumed','owner',via);
     settleConsumedWaitNotices(this.db,this.stamp(),id);
@@ -9005,7 +9006,7 @@ export class Store {
       delivery_unknown:(n=>n?deliveryUnknown(n.state,n.uncertain_reason):null)(one("SELECT state,uncertain_reason FROM notifications WHERE request_id=? AND kind='t3' AND state IN ('uncertain','uncertain_terminal') ORDER BY created_at DESC LIMIT 1",id)),
       cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancelled_by_owner:cancelActor==='owner',read:a.owner_read_at!==null,
       ...(pending?{failure_type:null,failure_type_source:null,check_failed_observed:false}:this.failureFields(id)),
-      unanswered_blocker:lastBlocker&&(lastAnswer===null||lastBlocker.created_at>lastAnswer)?{text:lastBlocker.note,at:lastBlocker.created_at}:null,
+      unanswered_blocker:!pending&&lastBlocker&&(lastAnswer===null||lastBlocker.created_at>lastAnswer)?{text:lastBlocker.note,at:lastBlocker.created_at}:null,
       // A job with a newer revision keeps its result for reading; the bridge does not send it to the parent (v3 T6).
       superseded_by:this.newerRevision(id)?.request_id??null,
       held_wake:this.heldWake(id),

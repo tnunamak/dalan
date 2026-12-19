@@ -42,7 +42,7 @@ test('requester inbox and consume paths withhold the same pending result until v
   const history=store.subagentHistory(handle,owner).work[0];
   assert.equal(history.status,'finished');
   assert.equal(history.report.result,'kept result');
-  assert.deepEqual(history.report.delegated_result.verification,store.get(id).report.delegated_result.verification);
+  assert.deepEqual(history.report.delegated_result,{verification:store.ownerInbox(id).verification});
   assert.equal(store.recordConsumed(id,'get',['owner-digest']),true);
   assert.equal(store.ownerInbox(id).consumed,true);
   assert.equal(store.get(id).report.result,'kept result');
@@ -89,4 +89,52 @@ test('get, wait and ACP keep the exact owner-host evidence label and never call 
     assert.match(text,/not pinned, not offline/);
   }
   assert.match(wait,/owner check passed; attested_exit/);
+});
+
+test('checking suppresses stale attention and does not expose a recovery result',async t=>{
+  const {store}=fixture(t);
+  const {pendingRequesterGet,requesterWaitDisposition}=await import('../src/requester-result-view.mjs');
+  const {inboxItem}=await import('../src/inbox.mjs');
+  const row=store.get(id);
+  for(const note of ['BLOCKED: stale fixture','QUESTION: stale fixture']) {
+    assert.deepEqual(requesterWaitDisposition(store,row,note),{status:'timeout',checking:true,report:null});
+  }
+  const pending=pendingRequesterGet({db:store.db,requesterResultStatus:()=> 'checking',
+    readW2Inbox:()=>({receipt_id:'fixture-ref',artifact:{artifact_id:'fixture-artifact'},result:'inert old bytes'})},row,{owner});
+  assert.equal(pending.target_worker,row.target_worker,'ACP can verify the exact selected worker');
+  assert.equal(pending.w2_return,undefined);
+  const item=inboxItem({request_id:id,status:'checking',inbox:{...store.ownerInbox(id),unanswered_blocker:{text:'QUESTION: stale fixture'}}});
+  assert.equal(item,null,'a check is neither an unread result nor actionable old attention');
+});
+
+test('an unresolved verification does not keep a terminal cancellation unread',t=>{
+  const {store}=fixture(t);
+  // Restore fixture: a terminal cancellation and a retained open verification obligation.
+  store.db.prepare("UPDATE assignments SET status='cancelled',cancelled_at=? WHERE request_id=?").run(store.stamp(),id);
+  assert.equal(store.verificationSettling(id),true);
+  assert.equal(store.markInboxRead(id,'inbox-mark-read'),true);
+  assert.equal(store.ownerInbox(id).read,true);
+  assert.equal(store.markInboxRead(id,'inbox-mark-read'),false,'replay is not unread again');
+  assert.equal(store.receiveResult(id,['owner-digest'],'recover'),null,'cancellation is an acknowledgment, not a report receipt');
+  assert.deepEqual(store.consumptionFor(id),[]);
+});
+
+test('ACP does not render stored text or build handles while verification is open',async()=>{
+  const {buildResultText,materializeBuildResult}=await import('../src/acp-bridge.mjs');
+  const row={request_id:id,status:'checking',report:{result:'inert unfinished text',receipt_id:'fixture-ref',
+    workspace_evidence:{patch_artifact:{artifact_id:'fixture-artifact'}}}};
+  const args=[row,'inert unfinished text','inert patch'];
+  assert.doesNotMatch(buildResultText(...args),/inert unfinished text|fixture-artifact|inert patch/);
+  assert.doesNotMatch(buildResultText({...row,status:'finished',report:{...row.report,
+    delegated_result:{verification:{state:'not_run',reason:'verification_pending'}}}},...args.slice(1)),/inert unfinished text|fixture-artifact/);
+  // An open result must exit before entering materialization, even without options.
+  assert.match(await materializeBuildResult(...args,null),/still checking/i);
+});
+
+test('wait does not label absent, open or malformed verification as settled',async()=>{
+  const {formatWaitLine}=await import('../src/get-summary.mjs');
+  for(const verification of [{evidence:'attested_exit'},{state:'pending',evidence:'attested_exit'},
+    {state:'not_run',reason:'verification_pending',evidence:'none'}]) {
+    assert.doesNotMatch(formatWaitLine({status:'finished',delegated_result:{verification}},{id,cli:'dalan'}),/owner check/);
+  }
 });

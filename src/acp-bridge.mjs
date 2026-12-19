@@ -2,6 +2,7 @@ import { buildTestSummary } from './build-test-summary.mjs';
 import { requesterVerification, verificationLines } from './forge-verification.mjs';
 import { workerRunEvidenceLines } from './worker-runs.mjs';
 import { checkEvidenceLines } from './get-summary.mjs';
+import { isRequesterResultChecking } from './requester-result-view.mjs';
 import { adviceFromVerdict } from './requester-advice.mjs';
 import { isOwnerWorkReply } from './owner-report-return.mjs';
 export { workerRunEvidenceLines };
@@ -785,7 +786,9 @@ export const decideHint = rid => `decide: dalan decide ${rid} accepted|applied|u
 // A build answer includes the worker's result, patch evidence and owner-decision instructions.
 // patch is the artifact's bytes (Buffer or string) or null when it could not be read.
 // Publication is best effort: keep all build evidence and the patch on every failure.
-export async function materializeBuildResult(row, text, patch, proseCheck, {cwd, getCurrent, timeoutMs, ledger}, {materializeResult=materialize}={}) {
+export async function materializeBuildResult(row, text, patch, proseCheck, options, {materializeResult=materialize}={}) {
+  if (isRequesterResultChecking(row)) return 'Result is still checking.';
+  const {cwd, getCurrent, timeoutMs, ledger}=options;
   let publication;
   try {
     const result=await materializeResult({id:row.request_id, got:row, dir:cwd, recheck:getCurrent,
@@ -800,6 +803,7 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
 }
 
 export function buildResultText(row, text, patch, proseCheck = null, publication = null) {
+  if (isRequesterResultChecking(row)) return 'Result is still checking.';
   const rid = row.request_id, ev = row.report?.workspace_evidence ?? {}, input = row.assignment?.inputs?.[0] ?? {};
   const art = ev.patch_artifact;
   const verification=row.verification_evidence??requesterVerification({...row,status:row.status??'finished'});
