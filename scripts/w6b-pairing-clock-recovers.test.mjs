@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-// W6b-49 with v3:238 and Amendment 2: after the host clock jumps forward across a bridge restart (laptop sleep in the same
-// boot, or an NTP step after a reboot), pairing is refused as clock_unverified at first and accepted again by itself within
-// about one requalification interval. No operator acts, no deadline moves, and a revoked connection stays revoked.
-// A real Store (injected wall, elapsed and boot clocks), a real provider and an HTTP listener run in this process.
+// Pairing refuses unverified time. After a same-boot suspend, automatic recovery requires
+// an independent suspend-inclusive witness. After reboot, steady samples alone are insufficient.
+// Exercise both with a real Store, injected clocks and the local pairing provider.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -17,7 +16,7 @@ import { W4_CLOCK_REQUALIFY_MS, W4_CLOCK_STEP_MS } from '../src/w4-clock.mjs';
 const SEC = 1000, MIN = 60 * SEC, ROUND = 20 * SEC, JUMP = 599 * SEC;
 const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'w6b-pairing-clock-'));
 const realNow = Date.now;
-const c = { mono: 1_000_000, wall: realNow(), boot: 'boot-a' };
+const c = { mono: 1_000_000, suspend: 1_000_000, wall: realNow(), boot: 'boot-a' };
 Date.now = () => c.wall;
 const quiet = { intervalMs: 0, horizonMs: 60 * MIN, maxDrainAgeMs: 1_000_000, maxOldestDueAgeMs: 1_000_000, clockUncertaintyMs: 2000 };
 const payload = id => ({ schema_version: 1, request_id: id, brief: `clock test ${id}`, inputs: [], expected_output: 'findings', execution_scope: 'read-only' });
@@ -34,7 +33,7 @@ try {
   initAsFiles(dir, { publicUrl: pub, allowHttp: true });
   // One bridge lifetime: the Store owns the one W4 clock and the AS reads it, as src/server.mjs wires them.
   function boot() {
-    store = new Store(dbFile, { elapsedNow: () => c.mono, wallNow: () => c.wall, bootId: c.boot, capacity: 8, settlement: quiet });
+    store = new Store(dbFile, { elapsedNow: () => c.mono, wallNow: () => c.wall, suspendNow: () => c.suspend, bootId: c.boot, capacity: 8, settlement: quiet });
     as = createAs({ dir, resource, allowHttp: true, now: () => Date.now(), workerNames: () => ['lark'], clockState: () => store.settlement.readClock() });
     as.ops.allowCallback({ pattern: callback });
   }
@@ -73,12 +72,12 @@ try {
 
   // Restart with the clock jumped forward; then wait with ordinary drain rounds (the server runs one every 500 ms) and
   // try to open a pairing window after each one. Returns the steady time it took to accept again.
-  async function restartAndRecover(id, jumpAcross) {
+  async function restartAndRecover(id, jumpAcross, needsAttestation = false) {
     // Each case has its own bridge database, so neither inherits the other's clock state.
     dbFile = path.join(root, `${id}.db`); boot();
-    try { return await jumpAndWait(id, jumpAcross); } finally { if (store.db.open) shutdown(); }
+    try { return await jumpAndWait(id, jumpAcross, needsAttestation); } finally { if (store.db.open) shutdown(); }
   }
-  async function jumpAndWait(id, jumpAcross) {
+  async function jumpAndWait(id, jumpAcross, needsAttestation) {
     assert.equal(store.settlement.drain().status, 'verified'); as.ops.stop();
     // Before: one connection that the owner then revoked, and one job with a recorded deadline.
     const old = await pair();
@@ -95,8 +94,14 @@ try {
     let waited = 0;
     while (await refusal(() => as.ops.start({ worker: 'lark', minutes: 10 }))) {
       assert.ok(waited <= W4_CLOCK_REQUALIFY_MS + 2 * ROUND, `still refusing after ${waited / SEC} s of steady time: ${JSON.stringify(store.settlement.readClock())}`);
-      c.mono += ROUND; c.wall += ROUND; waited += ROUND;
+      c.mono += ROUND; c.suspend += ROUND; c.wall += ROUND; waited += ROUND;
       store.settlement.drain();
+      if (needsAttestation && waited === W4_CLOCK_REQUALIFY_MS + 2 * ROUND) {
+        assert.equal(store.settlement.readClock().reason, 'boot_changed');
+        assert.equal((await refusal(() => as.ops.start({worker:'lark',minutes:10})))?.code,'clock_unverified');
+        assert.equal(store.settlement.attestClock('fixture-operator').status,'draining');
+        store.settlement.drain();
+      }
     }
     as.ops.stop();
     const fresh = await pair();
@@ -112,13 +117,13 @@ try {
   assert.ok(JUMP > W4_CLOCK_STEP_MS);
 
   await check('R1', 'laptop sleep across a restart (same boot, wall +599 s, elapsed clock stopped): pairing is refused, then accepted again by itself within one requalification interval', async () => {
-    const waited = await restartAndRecover('sleep', () => { c.mono += 2 * SEC; c.wall += 2 * SEC + JUMP; });
+    const waited = await restartAndRecover('sleep', () => { c.mono += 2 * SEC; c.suspend += 2 * SEC + JUMP; c.wall += 2 * SEC + JUMP; });
     assert.ok(waited >= W4_CLOCK_REQUALIFY_MS, `accepted after only ${waited} ms: the jump was not treated as a fault`);
   });
 
-  await check('R2', 'NTP steps the clock after a reboot (new boot, wall +599 s): pairing is refused, then accepted again by itself within one requalification interval', async () => {
-    const waited = await restartAndRecover('reboot', () => { Object.assign(c, { boot: 'boot-b', mono: 5_000 }); c.wall += 30 * SEC + JUMP; });
-    assert.ok(waited >= W4_CLOCK_REQUALIFY_MS, `accepted after only ${waited} ms: the jump was not treated as a fault`);
+  await check('R2', 'new boot: pairing stays refused until explicit clock attestation and drain', async () => {
+    const waited = await restartAndRecover('reboot', () => { Object.assign(c, { boot: 'boot-b', mono: 5_000, suspend: 5_000 }); c.wall += 30 * SEC + JUMP; }, true);
+    assert.equal(waited,W4_CLOCK_REQUALIFY_MS+2*ROUND,'steady samples did not bypass attestation');
   });
 } finally {
   Date.now = realNow;
