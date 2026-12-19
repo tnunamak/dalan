@@ -106,7 +106,7 @@ const systemIdentity = () => osRelease ??= (() => { try { return hash(fs.readFil
 
 export function resolveToolchain(commands, { cwd = process.cwd(), env = process.env } = {}) {
   const binds = [], pathDirs = [], identity = [], missing = [], unsupported = [];
-  const seenRoots = new Set(), seenNames = new Set();
+  const seenRoots = new Set(), seenNames = new Set(), selected = new Map();
   const requested = commands.flatMap(name => {
     if(typeof name!=='string') return [name];
     const prerequisite=PREREQUISITES[path.basename(name)];
@@ -120,18 +120,18 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
       if (SANDBOX_OWN.some(prefix => name.startsWith(prefix))) continue;
       if (visibleInSandbox(name)&&executable(name)) {
         real=fs.realpathSync(name);
-        if(visibleInSandbox(real)) { identity.push(fileIdentity(name,real)); continue; }
+        if(visibleInSandbox(real)) { selected.set(name,real); continue; }
       } else if (executable(name)) real=unwrap(path.basename(name),name,cwd,env);
       if (!real) { missing.push(name); continue; }
     } else {
       if (name.includes('/')) continue; // ./gradlew and friends come from the repository itself
-      if (GUEST_PROVIDED.has(name)) { identity.push({ name, guest: process.version }); continue; }
+      if (GUEST_PROVIDED.has(name)) { selected.set(name,null); continue; }
       const sandboxDirectories = [...pathDirs, ...SANDBOX_PATH];
       const system = sandboxDirectories.map(dir => path.join(dir, name)).find(executable);
       if (system) {
         real=fs.realpathSync(system);
         if(visibleInSandbox(real)||pathDirs.includes(path.dirname(real))) {
-          identity.push(fileIdentity(name,real)); continue;
+          selected.set(name,real); continue;
         }
       }
       for (const dir of real?[]:searchDirs(env)) {
@@ -148,7 +148,7 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
       unsupported.push(name);
       continue;
     }
-    identity.push(fileIdentity(name, real));
+    selected.set(name,real);
     if (visibleInSandbox(real)) { if (!pathDirs.includes(path.dirname(real))) pathDirs.push(path.dirname(real)); continue; }
     if (root) {
       if (!seenRoots.has(root)) { seenRoots.add(root); binds.push({ host: root, dest: root }); }
@@ -156,11 +156,54 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
     } else if (!path.isAbsolute(name)) binds.push({ host: real, dest: '/budget/bin/' + name });
     else binds.push({ host: real, dest: name });
   }
+  // Discovery above composes the complete mount and PATH plan. An SDK added by
+  // any later command can shadow an earlier discovery in that final PATH.
+  // Resolve without host PATH or new binds; only the sandbox's existing views
+  // may supply the executable now.
+  const covered = file => visibleInSandbox(file) || [...seenRoots].some(root => file.startsWith(root+'/'));
+  const finalPath = [...new Set([...pathDirs, ...SANDBOX_PATH])];
+  const finalCommand = name => {
+    const isolated = binds.find(bind => bind.dest === '/budget/bin/'+name);
+    if (isolated) return isolated.host;
+    for (const dir of finalPath) {
+      // The sandbox creates /bin -> /usr/bin; do not inspect a separate host /bin.
+      const candidate = path.join(dir === '/bin' ? '/usr/bin' : dir,name);
+      let st;
+      try { st = fs.statSync(candidate); }
+      catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+        // An unresolved symlink is not proof of an absent earlier candidate.
+        try { if (fs.lstatSync(candidate).isSymbolicLink()) return null; }
+        catch (missing) { if (missing.code !== 'ENOENT' && missing.code !== 'ENOTDIR') throw missing; }
+        continue;
+      }
+      if (!st.isFile() || !(st.mode & 0o111)) continue;
+      const real = fs.realpathSync(candidate);
+      return covered(candidate) && covered(real) ? real : null;
+    }
+    return null;
+  };
+  for (const name of seenNames) {
+    if (path.isAbsolute(name) && !selected.has(name)) continue; // sandbox-owned path, or already refused
+    if (!path.isAbsolute(name) && name.includes('/')) continue;
+    if (!path.isAbsolute(name) && GUEST_PROVIDED.has(name)) {
+      identity.push({ name, guest: process.version });
+      continue;
+    }
+    // Keep existing typed discovery refusals; do not bless a command that
+    // could not be resolved/approved during bind discovery.
+    if (!selected.has(name)) continue;
+    let real;
+    try { real = path.isAbsolute(name) ? selected.get(name) : finalCommand(name); }
+    catch { real = null; }
+    if (real === null) unsupported.push(name);
+    else identity.push(fileIdentity(name,real));
+  }
   return { binds, pathDirs, identity, missing, unsupported };
 }
 
 export function toolchainLayoutError(unsupported) {
-  return failure('toolchain_unsupported_layout', `${unsupported.join(', ')} found outside the sandbox's visible system paths and supported SDK layouts; install a supported toolchain on the bridge computer`);
+  return failure('toolchain_unsupported_layout', `${unsupported.join(', ')} could not be resolved within the sandbox's visible system paths and supported SDK layouts; install a supported toolchain on the bridge computer`);
 }
 
 export function toolchainMissingError(missing) {
@@ -182,8 +225,8 @@ function inputs(dir, setup, toolchain, { repo = null, read, masks = [], companio
     files[name] = bytes === null || bytes === undefined ? null : hash(bytes);
   }
   const maskSet = [...new Set((masks ?? []).filter(name => typeof name === 'string' && name))].sort();
-  const identity = { repo, inputs: files, argv: setup.argv, masks: maskSet, ...(companion?{companion}:{}), toolchain: toolchain.identity, system: systemIdentity(), platform: process.platform, arch: process.arch };
-  return { root, identity, name: hash(JSON.stringify({ repo, files })), key: hash(JSON.stringify({ argv: identity.argv, masks: maskSet, ...(companion?{companion}:{}), toolchain: identity.toolchain, system: identity.system, platform: identity.platform, arch: identity.arch })) };
+  const identity = { repo, inputs: files, argv: setup.argv, masks: maskSet, ...(companion?{companion}:{}), toolchain: toolchain.identity, toolchainPath: toolchain.pathDirs ?? [], system: systemIdentity(), platform: process.platform, arch: process.arch };
+  return { root, identity, name: hash(JSON.stringify({ repo, files })), key: hash(JSON.stringify({ argv: identity.argv, masks: maskSet, ...(companion?{companion}:{}), toolchain: identity.toolchain, toolchainPath: identity.toolchainPath, system: identity.system, platform: identity.platform, arch: identity.arch })) };
 }
 const entryPath = (base, input) => path.join(base, input.name, input.key);
 

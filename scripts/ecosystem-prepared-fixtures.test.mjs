@@ -80,6 +80,8 @@ for(const rule of protocols) test(rule.ecosystem+' setup publishes package bytes
   assert.equal(reused,treePath);
   assert.equal(setups,1);
   assert.equal(resolvePreparedEnv(f.candidate,spec.setup,toolchain,options).treePath,treePath);
+  assert.equal(resolvePreparedEnv(f.candidate,spec.setup,{...toolchain,pathDirs:['/usr/bin',...toolchain.pathDirs]},options),null,
+    'the ordered sandbox PATH is part of the prepared cache key');
   assert.equal(resolvePreparedEnv(f.candidate,spec.setup,toolchain,{...options,read:()=>Buffer.from('changed pinned input')}),null);
   // Model the existing copy-on-write view without mounting or starting a
   // sandbox. The tiny adapters have no command runner or network function.
@@ -116,7 +118,7 @@ test('a missing executable is named exactly and an isolated SDK launcher is type
   const invalid=resolveToolchain(['dotnet'],{env:{PATH:isolated}});
   assert.deepEqual(invalid.unsupported,['dotnet']);
   assert.deepEqual(invalid.binds,[]);
-  assert.match(resolver.toolchainLayoutError(invalid.unsupported).message,/^toolchain_unsupported_layout: dotnet found outside/);
+  assert.match(resolver.toolchainLayoutError(invalid.unsupported).message,/^toolchain_unsupported_layout: dotnet could not be resolved within/);
 });
 
 test('unsupported .NET layouts give an owner a typed refusal instead of a misleading offline recipe',t=>{
@@ -127,4 +129,48 @@ test('unsupported .NET layouts give an owner a typed refusal instead of a mislea
   assert.throws(check,{code:'unsupported_check_layout'});
   f.write(f.candidate,{'App.csproj':'<Project><ProjectReference Include="Other.csproj"/></Project>','packages.lock.json':'{}'});
   assert.throws(check,{code:'unsupported_check_layout'});
+});
+
+test('Maven preparation identifies the Maven that the final Java SDK PATH exposes',t=>{
+  const f=fixture(t,{});
+  const oldMaven='/usr/bin/mvn';
+  const packagedMaven=path.join(f.root,'packaged-maven');
+  const selectedMaven=path.join(f.sdk,'mvn');
+  fs.writeFileSync(packagedMaven,'inert packaged Maven',{mode:0o755});
+  fs.writeFileSync(selectedMaven,'inert Java SDK Maven',{mode:0o755});
+  fs.writeFileSync(path.join(f.sdk,'java'),'inert Java SDK launcher',{mode:0o755});
+  const stat=fs.statSync, open=fs.openSync;
+  t.mock.method(fs,'statSync',(name,...args)=>name===oldMaven?stat(packagedMaven,...args):stat(name,...args));
+  t.mock.method(fs,'openSync',(name,...args)=>name===oldMaven?open(packagedMaven,...args):open(name,...args));
+  const realpath=fs.realpathSync;
+  const resolve=name=>name===oldMaven?oldMaven:realpath(name);
+  Object.assign(resolve,{native:realpath.native});
+  t.mock.method(fs,'realpathSync',resolve);
+  const first=resolveToolchain(['mvn'],{env:f.env});
+  assert.deepEqual(first.unsupported,[]);
+  assert.deepEqual(first.missing,[]);
+  assert.deepEqual(first.binds,[{host:path.dirname(f.sdk),dest:path.dirname(f.sdk)}]);
+  assert.equal(first.identity.find(x=>x.name==='mvn').path,selectedMaven);
+  fs.writeFileSync(selectedMaven,'edited SDK Maven');
+  const edited=resolveToolchain(['mvn'],{env:f.env});
+  assert.notDeepEqual(edited.identity,first.identity,'editing the actually selected executable changes the cache identity');
+});
+
+test('an earlier final PATH entry with an unmounted symlink target fails closed',t=>{
+  const f=fixture(t,{});
+  const selected=path.join(f.sdk,'mvn'), outside=path.join(f.root,'outside-sdk');
+  fs.writeFileSync(outside,'inert unmounted target',{mode:0o755});
+  fs.writeFileSync(path.join(f.sdk,'java'),'inert Java SDK launcher',{mode:0o755});
+  // A later command adds the SDK tree; a late symlink can then shadow even
+  // a bare tool that previously resolved in the system PATH.
+  fs.symlinkSync(outside,selected);
+  const systemMaven='/usr/bin/mvn';
+  const stat=fs.statSync;
+  t.mock.method(fs,'statSync',(name,...args)=>name===systemMaven?stat(outside,...args):stat(name,...args));
+  const realpath=fs.realpathSync;
+  t.mock.method(fs,'realpathSync',name=>name===systemMaven?systemMaven:realpath(name));
+  const result=resolveToolchain(['mvn'],{env:f.env});
+  assert.deepEqual(result.unsupported,['mvn']);
+  assert.equal(result.identity.some(x=>x.name==='mvn'),false);
+  assert.equal(result.binds.some(x=>x.host===outside),false);
 });

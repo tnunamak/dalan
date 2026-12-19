@@ -77,7 +77,8 @@ test('toolchain: system commands need nothing, others are bound, unknown are nam
   const bin = path.join(home, 'tools', 'bin'); fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(path.join(bin, 'mytool'), '#!/bin/sh\necho hi\n', { mode: 0o755 });
   const sdk = path.join(home, 'opt-like', '.sdkman', 'candidates', 'java', '21', 'bin'); fs.mkdirSync(sdk, { recursive: true });
-  fs.writeFileSync(path.join(sdk, 'sdktool-xyz'), '#!/bin/sh\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(sdk, 'sdktool-xyz'), 'inert SDK command', { mode: 0o755 });
+  fs.writeFileSync(path.join(sdk, 'java'), 'inert Gradle prerequisite', { mode: 0o755 });
   const env = { PATH: '/usr/bin:/bin', DALAN_TOOL_PATH: `${bin}:${sdk}` };
   const result = resolveToolchain(['sh', 'mytool', 'sdktool-xyz', 'sdktool-xyz', 'no-such-tool-xyz', './gradlew', '/cache/venv/bin/python', 'npm'], { env });
   assert.deepEqual(result.missing, ['no-such-tool-xyz']);
@@ -87,7 +88,7 @@ test('toolchain: system commands need nothing, others are bound, unknown are nam
   ]);
   assert.deepEqual(result.pathDirs, [fs.realpathSync(sdk)]);
   // Every tool the environment depends on is in its key, including system tools and the guest runtime.
-  assert.deepEqual(result.identity.map(entry => entry.name), ['sh', 'mytool', 'sdktool-xyz', 'npm']);
+  assert.deepEqual(result.identity.map(entry => entry.name), ['sh', 'mytool', 'sdktool-xyz', 'java', 'npm']);
 });
 
 test('toolchain identity changes when executable bytes change at the same size and mtime', () => {
