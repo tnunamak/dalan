@@ -102,7 +102,14 @@ if (help) {
   catch (error) {
     const { explainRouteError } = await import('../src/gozar-routes.mjs');
     const { fix } = explainRouteError(error);
-    process.stderr.write(`dalan: service: ${error.message}\n${fix ? `Next: ${fix}\n` : ''}`);
+    const jsonService = ['status','update','install','migrate-workers'].includes(process.argv[3])&&process.argv.slice(4).includes('--json');
+    if(jsonService) {
+      const {safeDiagnostic}=await import('../src/diagnostic.mjs');
+      const code=typeof error.code==='string'&&/^[A-Za-z0-9_]+$/.test(error.code)?error.code:'service_error';
+      const envelope={schema_version:1,kind:'local',code,error:safeDiagnostic(error.message),
+        ...(fix?{fix:safeDiagnostic(String(fix))}:{})};
+      process.stderr.write(JSON.stringify(envelope)+'\n');
+    } else process.stderr.write(`dalan: service: ${error.message}\n${fix ? `Next: ${fix}\n` : ''}`);
     process.exitCode = automaticRecovery ? RECOVERY_FAILED_EXIT : 1;
   }
 } else if (process.argv[2] === 'try') {

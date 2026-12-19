@@ -28,6 +28,19 @@ const job = path.join(tmp, 'first-job.json');
 fs.writeFileSync(job, JSON.stringify({ schema_version: 1, request_id: 'req_errors_test_0001', brief: 'Report the exact phrase: hi.', inputs: [], expected_output: 'hi', execution_scope: 'read-only' }));
 const quote = value => `'${value}'`;
 
+test('service status returns one structured error when its JSON invocation fails to parse',()=>{
+  const run=dalan(['service','status','--json','--bogus-service-option']);
+  assert.equal(run.status,1,run.stderr);
+  assert.equal(run.stdout,'');
+  assert.equal(run.stderr.trim().split('\n').length,1,run.stderr);
+  const error=JSON.parse(run.stderr);
+  assert.equal(error.schema_version,1);
+  assert.equal(error.kind,'local');
+  assert.match(error.error,/bogus-service-option/);
+  const human=dalan(['service','status','--bogus-service-option']);
+  assert.match(human.stderr,/^dalan: service: /);
+});
+
 test('a blank operator key is reported before trying the bridge',()=>{
   // The CLI resolves the key through defaultPath, so the test writes where it reads, and removes the folder it made.
   const file=defaultPath(trial,'.config/dot-bridge/operator.key'), dir=path.dirname(file);
