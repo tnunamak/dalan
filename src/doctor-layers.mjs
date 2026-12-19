@@ -38,7 +38,8 @@ export function buildDoctorLayers(facts) {
   if (snapshot?.update_restore_marker === true && snapshot.update_restore_marker_mode_ok === false) home.push(finding('unresolved_restore', 'blocked', 'update_restore_marker_wrong_mode',
     `${homeArg}/update-transaction.json is present but is not a 0600 file, so the updater did not leave it as it is; check who changed it, then finish or roll back the update: ${cli} service recover --home ${homeArg}`));
   else if (snapshot?.update_restore_marker === true) home.push(finding('unresolved_restore', 'blocked', 'update_restore_marker_present', `finish or roll back the interrupted update: ${cli} service update --home ${homeArg}`));
-  if (diskFree !== null && diskFree < diskFloor) home.push(finding('disk_low', 'blocked', 'disk_free_below_floor', `free disk space on the volume that holds ${homeArg} until at least ${diskFloor} bytes are free`));
+  if (diskFloor === null) home.push(finding('disk_floor_invalid', 'blocked', 'invalid_disk_floor', 'set DALAN_MIN_FREE_BYTES to a nonnegative integer number of bytes, or unset it to use the default'));
+  else if (diskFree !== null && diskFree < diskFloor) home.push(finding('disk_low', 'blocked', 'disk_free_below_floor', `free disk space on the volume that holds ${homeArg} until at least ${diskFloor} bytes are free`));
   if (serviceInstall === 'installer-plan-binding-mismatch') home.push(finding('stale_plan', 'blocked', serviceInstall, `the install record no longer matches its setup plan; run again: ${cli} service install --home ${homeArg}`));
   if (serviceInstall === 'installer-home-binding-mismatch') home.push(finding('home_drift', 'blocked', serviceInstall, `the install record belongs to a different home or config directory; select that home, or run: ${cli} service install --home ${homeArg}`));
   // v3 W6.4 unsupported store/replica: one finding covers the home's storage (sync marker or unsupported mount) and the schema.

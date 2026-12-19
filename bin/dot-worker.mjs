@@ -20,7 +20,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID, createHash, createHmac } from 'node:crypto';
 import { readServiceReadiness } from '../src/service-readiness.mjs';
-import { buildDoctorLayers, formatDoctorLayers, DOCTOR_DISK_FLOOR_BYTES } from '../src/doctor-layers.mjs';
+import { buildDoctorLayers, formatDoctorLayers } from '../src/doctor-layers.mjs';
+import { diskFloorBytes } from '../src/disk-floor.mjs';
+import { parseSubmitTimeout } from '../src/numeric-settings.mjs';
 import { explainStatus } from '../src/status-evidence.mjs';
 import { currentSession, defaultReturnBinding, wakeRouteDecision, RETURN_BINDING_OPTED_OUT, RETURN_BINDING_WAITING } from '../src/wake.mjs';
 import { newSessionNotice } from '../src/work-recovery.mjs';
@@ -940,7 +942,13 @@ async function main() {
       break;
     }
     case 'submit': {
-      refuseUnknownOptions('submit',{flags:SUBMIT_FLAGS,values:SUBMIT_VALUES});
+      let submitTimeout=null;
+      refuseUnknownOptions('submit',{flags:SUBMIT_FLAGS,values:SUBMIT_VALUES,validateValue:(flag,value)=>{
+        if(flag==='--timeout') {
+          const seconds=parseSubmitTimeout(value);
+          submitTimeout??=seconds;
+        }
+      }});
       let activeW2=null;
       const request=async(path,method,payload,headers,...rest)=>{
         const envelope=w2SubmitEnvelope(path,payload,activeW2);
@@ -1223,7 +1231,7 @@ async function main() {
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).
       if(args.includes('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
-      if(args.includes('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
+      if(args.includes('--wait')) { result=await waitForAssignment(id,submitTimeout); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
       if(result?.status==='finished') { try { result.verification_evidence=await jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
       // Discovery labels are not capabilities. Report only the persisted, validated binding.
@@ -2045,7 +2053,9 @@ async function main() {
       let supportedSchema=null;
       try { supportedSchema=(await import('../src/store.mjs')).SUPPORTED_SCHEMA_VERSION; } catch { /* Not observed. */ }
       const installObservation=homeSelected?readServiceReadiness(home):null;
-      const envFloor=readEnv('DALAN_MIN_FREE_BYTES'), diskFloor=envFloor!=null&&Number.isSafeInteger(Number(envFloor))?Number(envFloor):DOCTOR_DISK_FLOOR_BYTES;
+      let diskFloor;
+      try { diskFloor=diskFloorBytes(readEnv('DALAN_MIN_FREE_BYTES')); }
+      catch(error) { if(error.code!=='invalid_disk_floor')throw error; diskFloor=null; }
       const {layers,first_blocking:firstBlocking,setup_readiness:setupReadiness}=buildDoctorLayers({homeSelected,running,snapshot,snapshotReason,diskFree,diskFloor,resourceOrigin,
         hostReady:readiness.ready,hostReason:readiness.reason,workers:workersObserved,platform:process.platform,
         serviceInstall:installObservation?.reason??null,artifactPin:installObservation?.artifact_pin??null,homeStorage,homeStorageReason,serviceSchema,supportedSchema,cli,homeArg:shellQuote(home),

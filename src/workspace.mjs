@@ -12,7 +12,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { checkOutcome, withCheckBusy, withCheckOutcome, checkRunOutcome } from './lifecycle.mjs';
 import { CHECK_RESPONSE_MS, checkResponse } from './check-response.mjs';
 import { refusalText } from './requester-advice.mjs';
-import { MIN_FREE_BYTES_DEFAULT } from './disk-floor.mjs';
+import { diskFloorBytes } from './disk-floor.mjs';
+import { intervalSetting } from './numeric-settings.mjs';
 import { secretContent, isSensitiveRepoPath, matchesCredentialPathTerm, withheldRepoPath, isSourceExemptionPath, sensitivePolicyPaths } from './submission-policy.mjs';
 import { argvTestFiles, assignmentInput, assignmentNamedCheck, isNamedCheck, prepareGithubRepo, detectCheck, detectCheckWithOrigin, availableChecks, workspaceCheck, mirrorPath, withCheckMetadata, checkSpecsAt, checkSummary, selectCheckTestFiles, isCheckTestPath } from './projects.mjs';
 import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence } from './execution.mjs';
@@ -184,7 +185,7 @@ export function savedWorkspaceMirror(workspaceDir,requestId) {
     return actual.startsWith(allowed+path.sep)?actual:null;
   } catch { return null; }
 }
-const minFreeBytes=()=>Number(readEnv('DALAN_MIN_FREE_BYTES')??MIN_FREE_BYTES_DEFAULT);
+const minFreeBytes=()=>diskFloorBytes(readEnv('DALAN_MIN_FREE_BYTES'));
 // Last-use clocks are file mtimes (no schema); touched at most once a minute.
 function touch(file) { try { const t=new Date();if(t-fs.statSync(file).mtime<60000) return;fs.utimesSync(file,t,t); } catch { try{fs.closeSync(fs.openSync(file,'a'));}catch{} } }
 // Remove a directory that a concurrent check or submit may want next: the rename is atomic and sync, so no one can start using it after
@@ -515,7 +516,7 @@ const absBytes=(dir,name)=>Buffer.concat([Buffer.from(dir+path.sep),nameBytes(na
 const UNTRACKED_FILE_CAP=8*2**20, UNTRACKED_FILE_COUNT=200, DIFF_TOTAL_CAP=SEALED_PATCH_MAX_BYTES;
 // The check the bridge runs for a patch the worker did not check, and how long finish waits for it (the host wall budget is 180 s).
 class FinishCheckPending extends Error { constructor() { super('the default check is still running; call finish again when it ends'); } }
-const CHECK_BEFORE_FINISH='default', CHECK_BEFORE_FINISH_WAIT_MS=Number(process.env.DALAN_FINISH_CHECK_WAIT_MS)||330000;
+const CHECK_BEFORE_FINISH='default', CHECK_BEFORE_FINISH_WAIT_MS=intervalSetting('DALAN_FINISH_CHECK_WAIT_MS',process.env.DALAN_FINISH_CHECK_WAIT_MS,330000,{zero:'default'});
 const DIGEST_DEADLINE_MS=120000, CHANGED_PATHS_SHOWN=100, PREVIEW_SHOWN=25, DETAIL_ARTIFACT_CAP=2**20;
 // What every receipt says it does not identify. Fixed text: no counts and no walk, so there is no partial number to misread.
 export const NOT_IDENTIFIED='Ignored files, generated or dependency directories (node_modules, .venv, target, __pycache__, build output), unreadable or special files, content conversions (eol and ident attributes), nested repositories and submodule paths, and anything outside git\'s view of the workspace are not identified by this receipt. A check can read and execute them.';
@@ -1449,8 +1450,9 @@ export class Workspace {
   }
   // Called before a tool call that may create a workspace: if the disk is below the floor, free space first instead of waiting for the hourly sweep.
   async makeRoom(requestId) {
+    const minFree=minFreeBytes();
     if(this.store.db.prepare('SELECT 1 FROM workspaces WHERE request_id=?').get(requestId)) return;
-    if(await this.freeBytes()>=minFreeBytes()) return;
+    if(await this.freeBytes()>=minFree) return;
     await this.cleanupExpired();
   }
   // One terminal row's leftovers, removed the same way for the sweep and the finish path: the dependency cache,
@@ -1496,6 +1498,7 @@ export class Workspace {
     } finally { if(!cacheOnly) this.cleanupInFlight.delete(requestId); }
   }
   async sweepExpired(log) {
+    const minFree=minFreeBytes();
     const now=new Date().toISOString(),summary={artifacts_removed:0,workspaces_removed:0,caches_removed:0,shared_caches_removed:0,mirrors_removed:0,pressure:false,errors:0},db=this.store.db;
     const failed=(entry,error)=>{summary.errors++;log({kind:'artifact_cleanup_error',...entry,reason:error.message});};
     try { await this.sweepMaterializedOrphans(); }
@@ -1616,7 +1619,6 @@ export class Workspace {
     const current=db.prepare(`${terminal} AND w.request_id=?`);
     const terminalTime=row=>Date.parse(row.status==='cancelled'?row.cancelled_at:row.finished_at)||0;
     // Below the free-space floor, retention no longer protects terminal workspaces: drop idle shared caches, then evict oldest first until above it.
-    const minFree=minFreeBytes();
     let pressure=await this.freeBytes()<minFree;
     if(pressure) { summary.pressure=true;summary.shared_caches_removed=await this.sweepSharedCaches(true);pressure=await this.freeBytes()<minFree; }
     const rows=db.prepare(terminal).all().sort((x,y)=>terminalTime(x)-terminalTime(y));

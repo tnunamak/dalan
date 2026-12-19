@@ -42,6 +42,7 @@ import { createBridgeTelemetry } from './bridge-telemetry.mjs';
 import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
 import { readEnv } from './env.mjs';
+import { intervalSetting } from './numeric-settings.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
@@ -272,6 +273,8 @@ const t3ToolsEnabled=t3ToolsSetting==='1';
 for(const config of [oauth,oauthMetadata]) if(config) config.t3Tools=t3ToolsEnabled;
 if(!['stable','questions-v1','protocol-v0','legacy-v46','batch-claim-v1'].includes(catalogProfile)) throw new Error('DALAN_CATALOG_PROFILE must be stable, questions-v1, protocol-v0, legacy-v46 or batch-claim-v1');
 if(protocolServiceAdapters&&catalogProfile!=='protocol-v0')throw new Error('protocol dependencies require protocol-v0 profile');
+const loopbackProbeMs=intervalSetting('DALAN_LOOPBACK_PROBE_MS',readEnv('DALAN_LOOPBACK_PROBE_MS'),30000,{min:1000,zero:'off'});
+const heldRecheckMs=intervalSetting('DALAN_T3_HELD_RECHECK_MS',readEnv('DALAN_T3_HELD_RECHECK_MS'),15000,{zero:'default'});
 const port=Number(readEnv('DALAN_PORT')||8787);
 if(!Number.isInteger(port)||port<0||port>65535) { const error=new RangeError(`options.port should be >= 0 and < 65536. Received ${port}`); error.code='ERR_SOCKET_BAD_PORT'; throw error; }
 if(loopback && (new URL(asConfig.public_url).origin!==`http://127.0.0.1:${port}` || port===0)) throw new Error('loopback public_url must be http://127.0.0.1:<DALAN_PORT> with a fixed port');
@@ -4877,8 +4880,6 @@ const adminListening=new Promise(resolve=>adminServer.listen(socket,()=>{fs.chmo
 // Built-in mode sits behind a tunnel on this computer: only loopback may reach the listener.
 const bindHost=readEnv('DALAN_BIND_HOST')||(as||loopbackOnly||loopback?'127.0.0.1':'0.0.0.0');
 const publicListening=new Promise(resolve=>publicServer.listen(port,bindHost,()=>{console.log(`MCP listening on ${bindHost}:${publicServer.address().port}`);resolve();}));
-const loopbackProbeMs=Number(readEnv('DALAN_LOOPBACK_PROBE_MS')??30000);
-if(!Number.isInteger(loopbackProbeMs)||loopbackProbeMs<0||(loopbackProbeMs>0&&loopbackProbeMs<1000)) throw new Error('DALAN_LOOPBACK_PROBE_MS must be 0 or at least 1000');
 let loopbackProbe=null;
 // Every background writer starts only when no update window is open, so a candidate restarted inside the window changes no state
 // the rollback snapshot would discard. Outside a window this runs at once, in the same order as before.
@@ -4921,7 +4922,7 @@ const releaseHeldWakes=async()=>{
   catch(error) { log({kind:'held_release_error',reason:String(error?.message??error).slice(0,300)}); }
   finally { releasingHeld=false; }
 };
-setInterval(releaseHeldWakes,Number(readEnv('DALAN_T3_HELD_RECHECK_MS'))||15000).unref();
+setInterval(releaseHeldWakes,heldRecheckMs).unref();
 const reconcile=()=>{if(!sealing())void trackRestartEffect(reconcileTick).catch(e=>log({kind:'reconciliation_error',reason:e.message}));};
 reconcile();
 setInterval(reconcile,60000).unref();

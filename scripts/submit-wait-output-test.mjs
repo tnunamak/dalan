@@ -1,5 +1,6 @@
 // `dalan submit --wait` must print the request ID and the worker prompt as soon as the job is queued, not after the wait ends.
 // A stand-in bridge on the admin socket holds /wait open, so the test sees what the CLI has printed while it still waits.
+import './numeric-boundaries-test.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
