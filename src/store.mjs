@@ -3496,7 +3496,7 @@ export class Store {
   // Admission and wakes count shared worker lanes plus this subject's historical lanes, using recorded scope/key.
   // A takeover excludes the claim being replaced; changing or removing the profile cannot hide other active work.
   activeClaims(subject,worker,exceptId=null) {
-    return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND (c.lane_scope='worker' OR c.lane_key=?) AND c.request_id IS NOT ?").all(worker,subject,exceptId);
+    return this.db.prepare("SELECT c.* FROM assignments a CROSS JOIN claims c ON c.request_id=a.request_id WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND (c.lane_scope='worker' OR c.lane_key=?) AND c.request_id IS NOT ?").all(worker,subject,exceptId);
   }
   ordinaryLaneOccupancy(subject,worker,exceptId=null,active=this.activeClaims(subject,worker,exceptId),stops=this.chargesWithoutStopProof(worker)) {
     return stops.length?this.laneCharges(subject,worker,exceptId,active,stops).size:active.length;
@@ -3606,7 +3606,7 @@ export class Store {
     const calls=this.db.prepare('SELECT max(last_call_at) call, max(last_list_pending_at) list FROM worker_activity WHERE worker=?').get(worker);
     const lastCall=calls.call??null, lastList=calls.list??null;
     const silence=lastCall?age(lastCall):Infinity;
-    const claims=this.db.prepare("SELECT c.request_id,c.subject,c.worker,c.lane_key,c.lane_scope,c.lease_ms,c.lease_deadline_at,c.lease_boot_id,c.lease_deadline_monotonic_ms,c.claimed_at,c.last_claim_activity_at,c.last_progress_at,c.last_tool_at,COALESCE(c.last_claim_activity_at,c.claimed_at) activity FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=?").all(worker);
+    const claims=this.db.prepare("SELECT c.request_id,c.subject,c.worker,c.lane_key,c.lane_scope,c.lease_ms,c.lease_deadline_at,c.lease_boot_id,c.lease_deadline_monotonic_ms,c.claimed_at,c.last_claim_activity_at,c.last_progress_at,c.last_tool_at,COALESCE(c.last_claim_activity_at,c.claimed_at) activity FROM assignments a CROSS JOIN claims c ON c.request_id=a.request_id WHERE a.status='claimed' AND c.state='active' AND c.worker=?").all(worker);
     // Activity warnings are not lease expiry. Renewals and post-start holds must
     // not hide a silent claim; only progress or assignment-specific tool activity
     // refreshes this observation. claimed_at is the fallback for a new grant.
@@ -7669,7 +7669,7 @@ export class Store {
     return Number.isSafeInteger(limit)&&limit>=0?limit:W1_DEFAULT_POOL_CAP_K;
   }
   liveWorkerClaimRows(worker,exceptId=null) {
-    return this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
+    return this.db.prepare("SELECT c.* FROM assignments a CROSS JOIN claims c ON c.request_id=a.request_id WHERE a.status='claimed' AND c.state='active' AND c.worker=? AND c.request_id IS NOT ?").all(worker,exceptId)
       // M-398: every open stop_unproved hold stays charged, even once the fence would release the epoch.
       .filter(claim=>!this.leaseExpired(claim)||!this.expiredEpochReleasable(claim)||!!this.stopUnprovedHold(claim.request_id,claim.claim_id));
   }
@@ -7742,9 +7742,10 @@ export class Store {
   // A cancel is a stop request, never stop proof (v3 Amendment 6 item 3). Each keeps its lane until stop proof or retirement.
   chargesWithoutStopProof(worker) {
     // The same sparse persisted stop evidence applies to both existing caps.
-    // CROSS JOIN keeps SQLite's join order (it is still an inner join): start from the few open holds, not from every cancelled job.
+    // CROSS JOIN keeps SQLite's join order (it is still an inner join): start from the few open holds, not from every cancelled job,
+    // and read the claims of a job from its own key, not through the worker index (the open claims of one worker).
     // cancelled_held marks the second branch: only those ids can be a held worker-push lane (leaseRecoveryStatus).
-    return this.db.prepare(`SELECT DISTINCT c.request_id,c.lane_scope,c.lane_key,0 cancelled_held FROM check_jobs j JOIN claims c
+    return this.db.prepare(`SELECT DISTINCT c.request_id,c.lane_scope,c.lane_key,0 cancelled_held FROM check_jobs j CROSS JOIN claims c
       ON c.request_id=j.request_id AND c.claim_id=j.claim_id
       WHERE (j.status='running' OR j.stop_verified IS NOT 1) AND c.worker=?
       UNION SELECT c.request_id,c.lane_scope,c.lane_key,1 cancelled_held FROM stop_unproved_holds h CROSS JOIN claims c
