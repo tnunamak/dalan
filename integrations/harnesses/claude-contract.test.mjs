@@ -115,3 +115,39 @@ test('no generated text names a person as the one who merges or lands the change
     assert.doesNotMatch(text,/returns? [^.\n]* to (?:Tim|the owner|the user)[^.\n]*(?:merge|decides)/i,file);
   }
 });
+
+test('acceptance checks give repairable refusal and exact requester guidance on both harnesses',async()=>{
+  const {evaluateFrozenAdmission}=await import('../../src/delegated-frozen-requirements.mjs');
+  const repo='fixture/project';
+  const assignment={execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}]};
+  const bad='run all tests and echo this';
+  const owner={
+    [repo]:{verification_plan:{id:'plan',version:1,checks:['unit'],acceptance_checks:['unit']},
+      checks:{unit:{argv:['node','--version']},other:{argv:['node','--version']}}},
+    'other/private':{verification_plan:{id:'other',version:1,checks:[],acceptance_checks:['foreign']},
+      checks:{foreign:{argv:['node','--version']}}},
+  };
+  const evaluate=(fields,readConfig=()=>owner)=>evaluateFrozenAdmission({...assignment,...fields},{execution:'host',readConfig});
+  assert.throws(()=>evaluate({required_acceptance_checks:[bad]}),error=>{
+    assert.equal(error.code,'invalid_acceptance_checks');
+    assert.match(error.message,/required_acceptance_checks\[0\]/);
+    assert.match(error.message,/Authorized check IDs: unit\./);
+    assert.match(error.message,/omit this field/i);
+    assert.doesNotMatch(error.message,/run all tests|foreign|other/);
+    return true;
+  });
+  assert.throws(()=>evaluate({required_acceptance_checks:[bad]},()=>{throw Error('unavailable');}),
+    error=>error.code==='invalid_acceptance_checks'&&/ask the repository owner/i.test(error.message));
+  assert.deepEqual(evaluate({}).acceptance,[]);
+  assert.deepEqual(evaluate({required_acceptance_checks:['unit']}).acceptance,['unit']);
+  const toolSource=readFileSync(join(root,'../../src/mcp-stdio.mjs'),'utf8');
+  assert.match(toolSource,/required_acceptance_checks:.*?examples: \[\['unit'\]\]/s);
+  assert.match(toolSource,/verification_plan\.acceptance_checks/);
+  assert.match(toolSource,/\.\.\.submitProperties\.assignment\.properties/);
+  for(const files of [claudeFiles(),codexFiles()]){
+    const skill=files['skills/dalan/SKILL.md'];
+    assert.match(skill,/verification_plan\.acceptance_checks/);
+    assert.match(skill,/"required_acceptance_checks": \["unit"\]/);
+    assert.match(skill,/omit the field/i);
+  }
+});

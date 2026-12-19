@@ -123,10 +123,15 @@ export function readFrozenPublication(db, requestId) {
  * acceptance_checks: [allowed named checks]}. Both lists name existing
  * entries under the same owner-controlled repo's checks object.
  */
-function acceptanceList(assignment) {
+function acceptanceList(assignment, guidance = () => '') {
   const provided=Object.hasOwn(assignment,'required_acceptance_checks')?assignment.required_acceptance_checks:[];
-  if(!Array.isArray(provided)||!Array.from(provided).every(safeId))
-    throw refuse('invalid_acceptance_checks','required_acceptance_checks must be a list of named owner check IDs.');
+  const invalid=Array.isArray(provided)?Array.from(provided).findIndex(value=>!safeId(value)):0;
+  if (invalid!==-1) {
+    const field=Array.isArray(provided)?`required_acceptance_checks[${invalid}]`:'required_acceptance_checks';
+    const known=guidance();
+    throw refuse('invalid_acceptance_checks',
+      `${field} must ${Array.isArray(provided)?'be a named owner check ID':'be a JSON array of named owner check IDs'}, not free text or a command. ${known || 'Ask the repository owner for verification_plan.acceptance_checks.'} If you have no authorized IDs, omit this field.`);
+  }
   return [...new Set(provided)];
 }
 function pinnedImplementationRepo(assignment) {
@@ -144,8 +149,20 @@ function normalizedDefinition(catalog, checkId) {
   }
   catch { return null; } // raw argv and config errors are never requester text
 }
+function acceptanceGuidance(assignment, ownerConfig) {
+  const repo=pinnedImplementationRepo(assignment);
+  if(repo===null) return '';
+  const entry=own(ownerConfig,repo), plan=own(entry,'verification_plan'), catalog=own(entry,'checks');
+  if(!record(plan)||!safeId(plan.id)||!validVersion(plan.version)||!record(catalog)||!validIds(plan.checks)) return '';
+  try { evidenceMinimums(plan); } catch { return ''; }
+  if (own(plan,'allow_partial')!==undefined && typeof plan.allow_partial!=='boolean') return '';
+  const ids=own(plan,'acceptance_checks')??[];
+  if(!validIds(ids)||[...new Set([...plan.checks,...ids])].some(id=>!normalizedDefinition(catalog,id))) return '';
+  if(!ids.length) return 'This repository has no authorized acceptance check IDs.';
+  return `Authorized check IDs: ${ids.slice(0,16).join(', ')}.${ids.length>16?' Ask the repository owner for the full verification_plan.acceptance_checks list.':''}`;
+}
 export function freezeRequirements(assignment, ownerConfig) {
-  const acceptance=acceptanceList(assignment);
+  const acceptance=acceptanceList(assignment,()=>acceptanceGuidance(assignment,ownerConfig));
   const repo=pinnedImplementationRepo(assignment);
   const entry=repo===null?null:own(ownerConfig,repo);
   const configured=own(entry,'verification_plan');
@@ -199,7 +216,10 @@ export const knownPlanUnavailable = value => Object.values(PLAN_UNAVAILABLE_REAS
 // What a receipt records when an owner plan was frozen but its record cannot be read: the plan exists, so it is never reported as absent.
 export const UNREADABLE_PLAN_REASON = PLAN_UNAVAILABLE_REASONS.owner_verification_plan_invalid;
 function frozenPlan(assignment,{execution,readConfig,onWarning=()=>{}}) {
-  const acceptance=acceptanceList(assignment);
+  const acceptance=acceptanceList(assignment,()=>{
+    if(!pinnedImplementationRepo(assignment)) return '';
+    try { return acceptanceGuidance(assignment,readConfig()); } catch { return ''; }
+  });
   if(!acceptance.length&&(execution!=='host'||!pinnedImplementationRepo(assignment))) return null;
   if(!pinnedImplementationRepo(assignment)) return freezeRequirements(assignment,{});
   let config;
