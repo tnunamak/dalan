@@ -3,6 +3,7 @@ import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-success
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
 import {checkFinishResult,finishAttachmentUnavailable,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {pendingRequesterGet,requesterWaitDisposition} from './requester-result-view.mjs';
+import { createOwnerWaitResponses } from './owner-wait-response.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
 import {deletedArtifactJob,deletedError} from './job-delete.mjs';
@@ -1223,6 +1224,13 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
 // `notifications` until that response completes, so a disconnect falls back to
 // the existing durable T3 delivery path.
 const waiters=new Map();
+const ownerWaitResponses=createOwnerWaitResponses({
+  authorize:(requestId,credential)=>{ store.owner(requestId,credential);return true; },
+  denied:res=>json(res,404,{error:'assignment not found'}),
+});
+function answerRegisteredWaiter(res,requestId) {
+  if(ownerWaitResponses.check(res,requestId)) return json(res,200,waitSummary(requestId));
+}
 function artifactIdsFor(requestId, report) {
   const ids=new Set(store.db.prepare("SELECT id FROM artifacts WHERE request_id=? AND sealed=1 ORDER BY id").all(requestId).map(row=>row.id));
   const evidence=report?.workspace_evidence;
@@ -1283,6 +1291,9 @@ function waitSummary(requestId, attention=null) {
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
   if(!waiter) return false;
+  if(!ownerWaitResponses.check(waiter.res,requestId)) {
+    waiters.delete(requestId);clearTimeout(waiter.timer);return false;
+  }
   const attention=store.claimWaiterDelivery(requestId,waiter.cursor);
   if(!attention) return false;
   admittedInFlight++;
@@ -1302,19 +1313,26 @@ function notifyAttachedWaiter(requestId) {
   waiter.res.once('finish',()=>{
     if(settled) return;
     settled=true;
-    try { store.settleWaiterDelivery(attention.id,waiter.consume,waiter.res.dalanReaders??[]); }
-    finally { admittedInFlight--; }
+    try {
+      if(ownerWaitResponses.current(waiter.res,requestId)) {
+        store.recordFetched(requestId);
+        store.settleWaiterDelivery(attention.id,waiter.consume,waiter.res.dalanReaders??[]);
+      } else { store.releaseWaiterDelivery(attention.id);runDrain(); }
+    } catch {
+      try { store.releaseWaiterDelivery(attention.id);runDrain(); } catch { /* Recovery owns a failed requeue. */ }
+      log({kind:'wait_delivery_settlement_failed',request_id:requestId});
+    } finally { admittedInFlight--; }
   });
   // Build the reply before anything is marked fetched: a summary that cannot be read releases the delivery for the next wait (#416).
   const respond=()=>{
     if(settled)return;
     if(store.requesterRelationshipEnded(requestId)) {release();return json(waiter.res,400,publicOwnerDenial());}
+    if(!ownerWaitResponses.check(waiter.res,requestId)) { release();return; }
     let summary;
     try { summary=waitSummary(requestId,attention); } catch {
       release();
       return json(waiter.res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId});
     }
-    store.recordFetched(requestId);
     return json(waiter.res,200,summary);
   };
   const responseDelay=Number(readEnv('DALAN_WAIT_RESPONSE_DELAY_MS')||0);
@@ -1328,14 +1346,14 @@ function sweepExpired() {
   const ids=store.sweepExpired();
   if(ids.length) log({kind:'assignments_expired',count:ids.length,request_ids:ids.slice(0,20)});
   if(ids.requeued?.length) log({kind:'assignments_expired_requeued',count:ids.requeued.length,request_ids:ids.requeued.slice(0,20)});
-  for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
+  for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } }
   return ids;
 }
 // Cancel queued assignments the worker skipped for DALAN_SKIP_EXPIRE_HOURS (Store.sweepSkipped), so the sender sees the reason.
 function sweepSkipped() {
   const ids=store.sweepSkipped();
   if(ids.length) log({kind:'skip_expired',count:ids.length,request_ids:ids.slice(0,20)});
-  for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
+  for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } }
   return ids;
 }
 // A worker removed from workers.json (live, or while the service was stopped) loses its queued jobs, which settle worker_authority_revoked,
@@ -1345,7 +1363,7 @@ function settleRevokedWorkerJobs(scope) {
   if(ids.length) log({kind:'worker_authority_revoked',count:ids.length,request_ids:ids.slice(0,20)});
   if(fenced.length) log({kind:'worker_authority_revoked_fenced',count:fenced.length,request_ids:fenced.slice(0,20)});
   for(const item of held) log({kind:'worker_authority_revoked_held',...item});
-  for(const requestId of [...ids,...fenced]) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
+  for(const requestId of [...ids,...fenced]) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } }
   return {settled:ids,fenced,held};
 }
 function notifyStalePrCancellation(requestId) {
@@ -1354,7 +1372,7 @@ function notifyStalePrCancellation(requestId) {
   if(waiter) {
     waiters.delete(requestId);
     clearTimeout(waiter.timer);
-    json(waiter.res,200,waitSummary(requestId));
+    answerRegisteredWaiter(waiter.res,requestId);
   }
 }
 // Expired claims (Store.sweepStaleLeases): requeued when the claim fence is a release basis (the run can change nothing through the bridge), else held as stop_unproved.
@@ -1443,10 +1461,16 @@ function deliverSettledResult(requestId) {
 }
 function terminalWaitReply(res,requestId,consume) {
   if(store.requesterRelationshipEnded(requestId))return json(res,400,publicOwnerDenial());
+  if(!ownerWaitResponses.check(res,requestId)) return;
   const summary=waitSummary(requestId);
   if(!['finished','cancelled'].includes(summary.status)) return json(res,200,summary);
-  store.recordFetched(requestId);
-  if(consume)store.recordConsumed(requestId,'wait',res.dalanReaders??[]);
+  res.once('finish',()=>{
+    if(!ownerWaitResponses.current(res,requestId)) return;
+    try {
+      store.recordFetched(requestId);
+      if(consume)store.recordConsumed(requestId,'wait',res.dalanReaders??[]);
+    } catch { log({kind:'wait_read_mark_failed',request_id:requestId}); }
+  });
   return json(res,200,summary);
 }
 function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
@@ -1466,6 +1490,7 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
     if(closed)return;
     if(store.requesterRelationshipEnded(requestId)){detach();return json(res,400,publicOwnerDenial());}
     if(sealing()){detach();return json(res,503,quiesceProblem());}
+    if(!ownerWaitResponses.check(res,requestId)){detach();return;}
     let row=null;
     try { row=store.get(requestId); } catch { /* retry until our own deadline */ }
     if(resultReady(row,requestId)) {
@@ -1492,6 +1517,7 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
 async function waitHeld(req,res,requestId,timeoutMs,consume) {
   const end=Date.now()+timeoutMs;
   for(;;) {
+    if(!ownerWaitResponses.check(res,requestId)) return;
     const view=heldView(store.db,requestId);
     if(!view) return attachWaiter(req,res,requestId,Math.max(1000,end-Date.now()),consume);
     if(view.status==='cancelled') return json(res,200,{status:'cancelled',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[],after:view.after,cancelled_reason:view.cancelled_reason});
@@ -1511,6 +1537,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   const destination=await destinations.for(immediate.delivery_mode);
   if(req.aborted||res.destroyed)return;
   if(store.requesterRelationshipEnded(requestId))return json(res,400,publicOwnerDenial());
+  if(!ownerWaitResponses.check(res,requestId))return;
   const current=store.get(requestId);
   if(resultReady(current,requestId)) {
     return terminalWaitReply(res,requestId,consume);
@@ -1529,6 +1556,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
     waiters.delete(requestId);
     if(sealing())return json(res,503,quiesceProblem());
     if(store.requesterRelationshipEnded(requestId))return json(res,400,publicOwnerDenial());
+    if(!ownerWaitResponses.check(res,requestId))return;
     let blocker=null;
     try {
       const row=store.get(requestId);
@@ -3612,7 +3640,7 @@ const adminServer=http.createServer(async(req,res)=>{
       // Only a committed first replacement wakes the TARGET's already-attached waiter.
       if(supersedes&&!result.duplicate) {
         const targetId=supersedes.target_id,waiter=waiters.get(targetId);
-        if(waiter) { waiters.delete(targetId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(targetId)); }
+        if(waiter) { waiters.delete(targetId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,targetId); }
       }
       if(workerPushAsk&&!result.duplicate&&!dryRequested) store.recordWorkerPushAsk(payload.request_id,workerPushAsk.asked_by); // same synchronous step as the admission
       if(attachPrepared) log({kind:'tools_attached',request_id:payload.request_id,tools:attachPrepared.map(t=>t.name)});
@@ -3788,6 +3816,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const seconds=Number(url.searchParams.get('timeout')??300);
       if(!Number.isInteger(seconds)||seconds<1||seconds>3600) throw new Error('timeout must be an integer from 1 to 3600 seconds');
       res.dalanReaders=readersOf(url.searchParams.get('reader'));
+      ownerWaitResponses.bind(res,requestId,req.headers['x-owner-capability']);
       if(heldView(store.db,requestId)) return await waitHeld(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
       return await attachWaiter(req,res,requestId,seconds*1000,url.searchParams.get('peek')!=='1');
     }
@@ -4277,7 +4306,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const requestId=id(body.id); cancelOwner(req,requestId);
       // Read before the cancel: the scope text depends on whether a worker held the job.
       const wasClaimed=store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(requestId)!==undefined;
-      const result=store.cancel(requestId,requesterCancelReason(body.reason),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed}),...store.continuingAttribution(requestId)});
+      const result=store.cancel(requestId,requesterCancelReason(body.reason),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed}),...store.continuingAttribution(requestId)});
     }
     if(url.pathname==='/delete'&&req.method==='POST') {
       const requestId=id(body.id);
@@ -4290,7 +4319,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/cancel-if-queued'&&req.method==='POST') {
       const requestId=id(body.id); cancelOwner(req,requestId);
       const result=store.cancelIfQueued(requestId,{key:body.command_key,owner:req.headers['x-owner-capability']});
-      if(result.cancelled) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } }
+      if(result.cancelled) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } }
       return json(res,200,{...result,...(result.cancelled?{scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:false})}:{}),...store.continuingAttribution(requestId)});
     }
     if(url.pathname==='/break'&&req.method==='POST') {
@@ -4550,7 +4579,7 @@ function settleDeadlines() {
   answerSettled(round.ended);
   try { store.settlement.noteService(round); } catch(error) { log({kind:'settlement_service_incident_error',reason:String(error?.message).slice(0,200)}); }
 }
-function answerSettled(ids) { for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } } }
+function answerSettled(ids) { for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } } }
 // v3:495: tombstone expired protocol jobs and prune their answer journals, every 10 minutes (the prune reads one
 // directory entry per tombstone).
 let retentionSweptAt=-Infinity;
@@ -4574,7 +4603,7 @@ function maintain() {
       try {
         if(!store.applyFacadeWithdrawal(requestId)) continue;
         const waiter=waiters.get(requestId);
-        if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); }
+        if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); }
       } catch(error) { log({kind:'facade_withdrawal_error',request_id:requestId,reason:error.message}); }
     }
     sweepExpired();

@@ -138,6 +138,14 @@ try {
     stillExpired('after the sweep');
     const hold=store.stopUnprovedHold(late.id,late.c.claim_id);
     assert.equal(hold.fence_refused,'native_protocol_job');assert.equal(hold.resolved_at,null,'a refused call is not the holder returning');
+    const heldLanes=store.freeLanes('subject','dot',20,20);
+    await refused(late.id,()=>observer.observeStop(late.id,null,input(late.id,'outside-stop')), /unauthorized/);
+    await refused(late.id,()=>observer.observeStop(late.id,authority,input(late.id,'missing-stop','confirmed','missing-proof')), /stop_evidence_invalid/);
+    evidence.set('not-stopped',{...valid(late.b),stopped:false,remaining_pids:[42]});
+    assert.equal((await observer.observeStop(late.id,authority,input(late.id,'unverified-stop','unverified','not-stopped'))).stop,'unverified');
+    assert.equal(store.stopUnprovedHold(late.id,late.c.claim_id).resolved_at,null);
+    assert.equal(store.freeLanes('subject','dot',20,20),heldLanes,'unverified stop keeps its lane charged');
+    assert.ok(!store.listPending('dot').some(row=>row.request_id===late.id));
     evidence.set('late-stop',valid(late.b));
     await observer.observeStop(late.id,authority,input(late.id,'late-stop','confirmed','late-stop'));
     assert.equal(store.db.prepare('SELECT resolution FROM stop_unproved_holds WHERE request_id=?').get(late.id).resolution,'stop_proved');

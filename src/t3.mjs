@@ -262,11 +262,11 @@ export function generationDrift(recorded,current) {
 export function classifyThread(thread) {
   if(thread.deletedAt) return {state:'deleted'};
   if(thread.archivedAt) return {state:'archived'};
+  if(['stopped','settled','archived','deleted','cancelled','canceled'].includes(thread.status)) return {state:thread.status};
   const runStatus=thread.latestRun?.status;
   if(heldRunStatuses.includes(runStatus)) return {state:'held',reason:`latest run ${runStatus}`};
   // Fail closed: only a status Dalan knows to be runnable lets a wake through. A thread with no run yet has none to check.
   if(thread.latestRun&&!runnableRunStatuses.includes(runStatus)) return {state:'held',reason:`latest run status ${JSON.stringify(runStatus??null)} is not recognized`};
-  if(['stopped','settled','archived','deleted','cancelled','canceled'].includes(thread.status)) return {state:thread.status};
   if(thread.status==='active') return {state:'active'};
   return {state:'uncertain_lifecycle'};
 }
