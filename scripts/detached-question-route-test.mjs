@@ -110,29 +110,34 @@ assert.equal(touched,0,'human-only questions never touch the parent agent');
   const adapter=new DotBridgeAdapter({serverEnv:{DOT_BRIDGE_CATALOG_PROFILE:'questions-v1'}});
   try {
     await adapter.init(); await adapter.reset();
-    const submit=async(name,consumer)=>{
+    const submit=async(name,consumer,waiting=false)=>{
       const id=adapter.requestId(name),cap=adapter.ownerToken(name);
       const assignment={schema_version:1,request_id:id,brief:`detached question fixture ${name}`,inputs:[],expected_output:'one answer',execution_scope:'read-only'};
-      const sent=await adapter.admin('POST','/submit',{consumer,assignment,delivery:'none',owner_token:cap});
+      const sent=await adapter.admin('POST','/submit',{consumer,assignment,delivery:'none',owner_token:cap,caller_waiting:waiting});
       assert.ok(sent.value,JSON.stringify(sent));
       const grant=(await adapter.mcp('W1','claim',{request_id:id,claimant:'W1',acquisition_id:`acq-${name}`,lease_ms:60000})).value;
       assert.ok(grant?.claim_id,JSON.stringify(grant));
       return {id,cap,grant};
     };
-    const detached=await submit('detached_t3','t3:thread-detached1234');
-    const refusedAsk=await adapter.mcp('W1','ask_question',{request_id:detached.id,claim_id:detached.grant.claim_id,question_id:'Q',text:'Which option?'});
-    assert.equal(refusedAsk.value?.code,DETACHED_QUESTION_ROUTE_UNAVAILABLE,JSON.stringify(refusedAsk));
-    assert.equal(refusedAsk.value?.reason,'legacy_job','ordinary (non-native) detached job is refused typed');
-    assert.equal(refusedAsk.value?.held,false);assert.equal(refusedAsk.value?.recorded,false);
-    assert.match(refusedAsk.value?.next_step??'',/native protocol job|foreground/);
-    assert.equal(adapter.q1('SELECT count(*) n FROM job_questions WHERE request_id=?',detached.id).n,0,'detached ask parks no question');
-    assert.equal(adapter.q1('SELECT count(*) n FROM question_parks WHERE request_id=?',detached.id).n,0,'detached ask creates no park');
-    assert.equal(adapter.q1('SELECT state FROM claims WHERE request_id=?',detached.id).state,'active','claim stays live after refusal');
-    // Foreground baseline: an owner-digest ask still parks exactly as before.
-    const foreground=await submit('foreground_owner','owner-digest');
-    const parked=await adapter.mcp('W1','ask_question',{request_id:foreground.id,claim_id:foreground.grant.claim_id,question_id:'Q',text:'Which option?'});
-    assert.equal(parked.value?.question_id,'Q',JSON.stringify(parked));
-    assert.equal(adapter.q1('SELECT count(*) n FROM job_questions WHERE request_id=?',foreground.id).n,1,'foreground ask still parks');
+    // An idle requester is not evidence of a detached session. No submitted job
+    // or session schema on this pin declares the future detached ask mode.
+    for(const [name,consumer,waiting,purpose] of [
+      ['idle_t3','t3:thread-idle1234',false,'clarification'],
+      ['waiting_t3','t3:thread-wait1234',true,'clarification'],
+      ['human_t3','t3:thread-human1234',false,'human_decision'],
+      ['foreground_owner','owner-digest',false,'clarification'],
+    ]) {
+      const job=await submit(name,consumer,waiting);
+      const asked=await adapter.mcp('W1','ask_question',{request_id:job.id,claim_id:job.grant.claim_id,
+        question_id:'Q',text:'Which fixture option?',purpose});
+      assert.notEqual(asked.value?.code,DETACHED_QUESTION_ROUTE_UNAVAILABLE,JSON.stringify(asked));
+      assert.equal(asked.value?.question_id,'Q',JSON.stringify(asked));
+      assert.equal(adapter.q1('SELECT purpose FROM job_questions WHERE request_id=?',job.id).purpose,purpose);
+      assert.equal(adapter.q1('SELECT count(*) n FROM question_parks WHERE request_id=?',job.id).n,1);
+      if(purpose!=='clarification') {
+        assert.match(adapter.serverLog,/Dalan question for you/,'server invokes the owner attention route');
+      }
+    }
     // Startup rejects an invalid setting typed, like t3ReadToolsOff.
     const limitsFile=path.join(adapter.home,'.config/dot-bridge/limits.json');
     const limits=JSON.parse(fs.readFileSync(limitsFile,'utf8'));
@@ -146,4 +151,4 @@ assert.equal(touched,0,'human-only questions never touch the parent agent');
   } finally { await adapter.close(); }
 }
 
-console.log('PASS detached question route off: typed refusals, owner setting cannot turn on without T3 external admission, human-only never elicits');
+console.log('PASS detached question route off: typed policy refusals, normal questions still park, and owner setting stays closed without T3 external admission');
