@@ -1648,6 +1648,9 @@ export class Store {
         this.db.exec('ALTER TABLE voluntary_release_receipts ADD COLUMN end_context_json TEXT');
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('voluntary_release_receipts') WHERE name='work_observation_json'").get())
         this.db.exec('ALTER TABLE voluntary_release_receipts ADD COLUMN work_observation_json TEXT');
+      // Separate the release-fill observation from the deadline's narrower start signal.
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('start_deadlines') WHERE name='qualified_work_at'").get())
+        this.db.exec('ALTER TABLE start_deadlines ADD COLUMN qualified_work_at TEXT');
       this.db.exec("CREATE INDEX IF NOT EXISTS release_fill_batch_window ON settlement_envelopes(admitted_at) WHERE kind='batch_slot' AND due_source='admission'");
       // One row per expired epoch that had no stop proof. An open row (resolved_at NULL) holds the claim and its lane.
       this.db.exec(`CREATE TABLE IF NOT EXISTS stop_unproved_holds(
@@ -3700,10 +3703,18 @@ export class Store {
     if(!claim||this.isProtocolJob(id))return false;
     this.assertMutationConnection(id,claim,connectionId);
     if(!this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed' AND cancelled_at IS NULL").get(id))return false;
-    this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(this.stamp(),id,claimId);
+    const at=this.stamp();
+    this.db.prepare('UPDATE claims SET last_successful_work_at=? WHERE request_id=? AND claim_id=?').run(at,id,claimId);
+    this.recordGrantWorkObservation(claim,at);
     this.refreshClaimActivity(id,claimId);
     return true;
   }); }
+  recordGrantWorkObservation(claim,at) {
+    // Keep the first exact observation; neither a repeat nor a new epoch rewrites it.
+    this.db.prepare(`UPDATE start_deadlines SET qualified_work_at=?
+      WHERE request_id=? AND claim_id=? AND worker=? AND qualified_work_at IS NULL`)
+      .run(at,claim.request_id,claim.claim_id,claim.worker);
+  }
   // Internal observation of the exact epoch that started a lent command. A replay, successor or expired grant
   // must not inherit its activity. Use the same lease deadline and connection fences as real workspace work.
   recordLentRunClaimWork(id,claimId,epoch,worker) { return this.inTransaction(()=>{
@@ -6743,6 +6754,8 @@ export class Store {
     const id=old.request_id, claimId=`claim_${randomUUID()}`, at=this.stamp(), epoch=old.epoch+1;
     if(!this.isProtocolJob(id))this.assertUnstartedClaimRoom(old.subject,old.worker,id);
     const seen=this.db.prepare('SELECT COALESCE(max(sequence),0) n FROM owner_notes WHERE request_id=?').get(id).n;
+    // Preserve an observation made by a still-live pre-upgrade grant before replacing its claim row.
+    if(old.last_successful_work_at)this.recordGrantWorkObservation(old,old.last_successful_work_at);
     this.db.prepare("UPDATE claims SET claimant=?,claim_id=?,claimed_at=?,last_claim_activity_at=?,last_seen_note_seq=?,last_progress_at=NULL,epoch=?,tool_calls=0,last_tool=NULL,last_tool_at=NULL,last_tool_error=NULL,first_workspace_tool_at=NULL,last_successful_work_at=NULL,declared_expected_end_at=NULL,last_substantive_progress_at=NULL,acquisition_id=?,lease_ms=?,connection_id=?,transport_session_id=? WHERE request_id=?").run(claimant,claimId,at,at,seen,epoch,acquisitionId,leaseMs,connectionId??null,currentTransportSession(),id);
     this.recordNoteDeliveries(id,claimId,epoch);
     this.stampExposureInTransaction(id,claimId,'claim_next_epoch');
@@ -6923,7 +6936,7 @@ export class Store {
               AND earlier.worker=e.worker AND earlier.type='claimed' AND earlier.source='live' AND earlier.at<?)
           GROUP BY request_id,claim_id,epoch,worker ORDER BY granted_at,request_id,epoch LIMIT ?
       ) SELECT g.*,
-        c.last_successful_work_at, s.started_at,
+        COALESCE(s.qualified_work_at,c.last_successful_work_at) AS last_successful_work_at, s.started_at,
         r.work_observation_json,
         EXISTS(SELECT 1 FROM worker_runs w WHERE w.request_id=g.request_id AND w.claim_id=g.claim_id
           AND (w.kind IS NULL OR w.kind='check')) AS attested,

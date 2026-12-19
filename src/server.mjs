@@ -114,7 +114,7 @@ import { retainLifecycle, controlScopeText, withCheckBusy, withCheckOutcome } fr
 import { createMetricsThread } from './metrics-thread.mjs';
 import { hasLocalAttachment } from './local-attachment-result.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
-import { projectWorkerClaim, runCapFields } from './worker-claim-projection.mjs';
+import { projectWorkerClaim, projectWorkerLifecycle, runCapFields } from './worker-claim-projection.mjs';
 import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} from './worker-starvation.mjs';
 import { normalizeMeta } from './objectives.mjs';
 import { createRequestLog } from './request-log.mjs';
@@ -826,8 +826,8 @@ function withheldFromOtherConnection(response,withheld) {
 function publicWorkerGet(response) {
   // Typed hand-back dispositions are owner-visible evidence. Workers receive the unchanged lifecycle reason;
   // release replay returns this metadata only to the exact original authenticated holder.
-  if(response.lifecycle_events?.some(event=>event.end_context)) response={...response,lifecycle_events:response.lifecycle_events.map(
-    ({end_context,end_context_source,work_observation,...event})=>event)};
+  if(response.lifecycle_events?.some(event=>event.end_context))
+    response={...response,lifecycle_events:projectWorkerLifecycle(response.lifecycle_events)};
 
   if(response.destination_approval) {
     const {actor,...approval}=response.destination_approval;
