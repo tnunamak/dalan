@@ -1322,7 +1322,13 @@ async function main() {
       break;
     }
     case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
-    case 'delete': { const id=args[0]; if(!id) throw new Error('delete requires request id'); result=await request('/delete','POST',{id},{'x-owner-capability':receipt(id).token}); break; }
+    case 'delete': {
+      const targets=args.filter(arg=>arg!=='--json');
+      if(targets.length!==1||!positionalRequestId(targets[0])||args.length-targets.length>1)
+        throw new Error('delete requires exactly one request ID and optional --json (usage: dalan delete ID [--json])');
+      const [id]=targets;
+      result=await request('/delete','POST',{id},{'x-owner-capability':receipt(id).token}); break;
+    }
     case 'cancel': { const id=args[0]; if(!id) throw new Error('cancel requires request id'); result=await request('/cancel','POST',{id,reason:option('--reason')},{'x-owner-capability':receipt(id).token}); break; }
     case 'status': {
       if(supportMode) {

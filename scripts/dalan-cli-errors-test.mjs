@@ -28,6 +28,22 @@ const job = path.join(tmp, 'first-job.json');
 fs.writeFileSync(job, JSON.stringify({ schema_version: 1, request_id: 'req_errors_test_0001', brief: 'Report the exact phrase: hi.', inputs: [], expected_output: 'hi', execution_scope: 'read-only' }));
 const quote = value => `'${value}'`;
 
+test('delete refuses an ambiguous target before reading a receipt or contacting a bridge',()=>{
+  for(const args of [
+    ['delete','fixture-first','fixture-second','--json'],
+    ['delete','fixture-first','--unsupported','--json'],
+    ['delete','fixture-first','--json','--json'],
+    ['delete','--json'],
+  ]){
+    const run=dalan(args);
+    assert.equal(run.status,1,run.stderr);
+    assert.equal(run.stdout,'');
+    const error=JSON.parse(run.stderr);
+    assert.match(error.error,/delete requires exactly one request ID/);
+    assert.doesNotMatch(error.error,/no job|receipt|cannot reach/i);
+  }
+});
+
 test('a blank operator key is reported before trying the bridge',()=>{
   // The CLI resolves the key through defaultPath, so the test writes where it reads, and removes the folder it made.
   const file=defaultPath(trial,'.config/dot-bridge/operator.key'), dir=path.dirname(file);
