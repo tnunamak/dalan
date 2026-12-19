@@ -7386,7 +7386,8 @@ export class Store {
       .get(claim.request_id,claim.worker,claim.epoch);
   }
   handbackGenerationKey(generation) {
-    return generation==null?null:createHash('sha256').update(generation).digest('hex');
+    // false is hintGeneration's unattributed caller: it holds no handback, like a null generation.
+    return generation==null||generation===false?null:createHash('sha256').update(generation).digest('hex');
   }
   handbackReserved(id,generation,subject=null) {
     // W1's live chooser owns queue eligibility and its durable domain scan. Don't introduce a caller-specific
@@ -7464,9 +7465,11 @@ export class Store {
   }
   // Result hints for list_pending and claim. Free lanes are bounded by both the lane capacity and the claim cap, so the
   // count never invites a claim that capacity_full would refuse.
-  laneState(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity) {
+  // generation: the verified credential generation of the claimant this view answers; undefined is the
+  // unscoped global count, which includes jobs held for another generation (gross, not claimable by one caller).
+  laneState(subject,worker='dot',laneCapacity=this.limits.laneCapacity??6,claimCapacity=this.capacity,generation=undefined) {
     const max=this.workerMaxClaims(worker);
-    const ready=this.listPending(worker,{withMessages:false,workerPoll:true}).filter(x=>x.kind==='assignment'&&!x.resume&&!x.blocked);
+    const ready=this.listPending(worker,{withMessages:false,generation,workerPoll:true}).filter(x=>x.kind==='assignment'&&!x.resume&&!x.blocked);
     const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
     const reserved_request_id=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
     return {...(max===null?{}:{worker_max_claims:max}),free_lanes,queued:ready.length,...(reserved_request_id?{reserved_request_id}:{})};
@@ -7477,8 +7480,8 @@ export class Store {
         this.freeLanes(subject,worker,laneCapacity,claimCapacity,reserved.request_id)>0) return reserved.request_id;
     return null;
   }
-  batchClaimRoom(subject,worker,laneCapacity,claimCapacity) {
-    const ready=this.ordinaryBatchReady(worker);
+  batchClaimRoom(subject,worker,laneCapacity,claimCapacity,generation=undefined) {
+    const ready=this.ordinaryBatchReady(worker,50,generation);
     const free_lanes=this.freeLanes(subject,worker,laneCapacity,claimCapacity);
     const reservedId=this.readyReservedLane(subject,worker,ready,laneCapacity,claimCapacity);
     const laneCredit=free_lanes+Number(!!reservedId);

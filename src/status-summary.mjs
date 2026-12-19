@@ -129,7 +129,7 @@ export function formatStatusSummary(status, { home, url = null, trial = false, n
   }
   for (const [name, offer] of Object.entries(status?.worker_pull_offers ?? {})) {
     const hint = offer.last_observed_hint?.recommended_claims;
-    lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued} ready, last hint ${hint ?? 'unknown'}`);
+    lines.push(`${name} pull: ${offer.free_lanes} free lanes, ${offer.ready_queued_gross ?? offer.ready_queued} ready (gross, all generations), last hint ${hint ?? 'unknown'}`);
   }
   const unreadLine=unreadByReaderLine(status?.unconsumed_by_reader);
   if(unreadLine) lines.push(unreadLine+countedAt(status?.unconsumed_results_computed_at));

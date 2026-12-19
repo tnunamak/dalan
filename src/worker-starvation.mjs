@@ -1,5 +1,6 @@
 // Keep confirmed demand process-local: a replacement process must see a fresh
 // authenticated declaration. Persist only the bounded metric intervals, not identities.
+import { hintGeneration } from './w4-returning-poll.mjs';
 export const starvationSampleMs=5_000;
 const maxGap=2*starvationSampleMs, demandLifetime=60_000;
 export const starvationSchema=`CREATE TABLE IF NOT EXISTS worker_starvation_intervals(
@@ -10,12 +11,12 @@ export const starvationSchema=`CREATE TABLE IF NOT EXISTS worker_starvation_inte
 
 // Use the same scoped claim-room and ready-queue policy as list_pending.
 export function inspectWorkerStarvation(store,demand,{laneCapacity,claimCapacity,quiescing}) {
-  const {worker,subject,connection_id,slots}=demand;
+  const {worker,subject,connection_id,slots,generation}=demand;
   if(quiescing()||store.paused()||store.holdingBreak(worker)||store.capacityHoldUntil(worker)) return null;
   const live=store.activeSubscriptions().find(sub=>sub.worker===worker&&sub.principal===subject&&
     (store.subscriptionConnection(sub)?.connection_id??null)===(connection_id??null)&&store.admissionSubscriptionReady(sub));
   if(!live)return null;
-  const {ready,available}=store.batchClaimRoom(subject,worker,laneCapacity,claimCapacity);
+  const {ready,available}=store.batchClaimRoom(subject,worker,laneCapacity,claimCapacity,generation);
   const head=ready[0]?.request_id??null;
   return {name:slots>0&&available>0&&head!==null?'starved':'not_starved',
     key:JSON.stringify([live.id,live.verified_at,head,available,slots])};
@@ -52,7 +53,7 @@ export function createWorkerStarvation(store,inspect) {
   }
   return {
     observe(principal,slots) {
-      const {worker,subject,connection_id}=principal;
+      const {worker,subject,connection_id}=principal, generation=hintGeneration(principal);
       if(typeof worker!=='string'||typeof subject!=='string')return;
       const prior=demands.get(worker);
       if(!Number.isInteger(slots)||slots<0) {
@@ -61,7 +62,7 @@ export function createWorkerStarvation(store,inspect) {
       const at=store.nowMs();
       if(prior&&(at<prior.at||at>=prior.at+demandLifetime||prior.subject!==subject||
           prior.connection_id!==connection_id||prior.slots!==slots)) previous.delete(worker);
-      demands.set(worker,{worker,subject,connection_id,slots,at});
+      demands.set(worker,{worker,subject,connection_id,generation,slots,at});
       sample();
     },
     forget(worker){demands.delete(worker);previous.delete(worker);},

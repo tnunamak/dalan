@@ -1611,9 +1611,11 @@ function recordStarvation(step) {
 function ownerOfferStatus(){
   if(!as||!batchClaimProfile)return {};
   return Object.fromEntries(releaseTargets().map(pin=>{
-    const {free_lanes,ready_queued,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
-    const eligible_queued=store.listPending(pin.worker,{batch:true,signalCount:true,includeDeferred:true});
-    return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued,eligible_queued,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
+    // Owner view, no one claimant: these queue counts are gross across generations, so a job held
+    // briefly for its prior generation counts here even though another generation cannot claim it yet.
+    const {free_lanes,ready_queued:ready_queued_gross,available}=store.batchClaimRoom(pin.subject,pin.worker,redeliveryLimits.laneCapacity,claimCapacity);
+    const eligible_queued_gross=store.listPending(pin.worker,{batch:true,signalCount:true,includeDeferred:true});
+    return [pin.worker,{free_lanes,claimable_lanes:available,ready_queued_gross,eligible_queued_gross,last_observed_hint:lastOwnerOffer.get(offerKey(pin))??null}];
   }));
 }
 function logPendingReply(reply,{worker,subject},callId,batch={}) {
@@ -1625,7 +1627,7 @@ function logPendingReply(reply,{worker,subject},callId,batch={}) {
 // Derive it after the call (and any finish handoff) so it describes remaining capacity.
 function batchRoom(principal,freeSlots,handoffSlots) {
   const {worker,subject}=principal;
-  const {free_lanes,ready,ready_queued,available,gap_wait_ms,unstarted_claim_limited}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const {free_lanes,ready,ready_queued,available,gap_wait_ms,unstarted_claim_limited}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal));
   const offer=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
   // W1-03 (Amendment 6): one poll reserves at most the route's width, so the advice never asks for more than a batch grants.
   const route=store.routeReservation(worker,subject,principal.builtin?(principal.connection_id??''):null);
@@ -1907,7 +1909,7 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
       if(verifiedExchange)return rows.filter(row=>store.w1Exchanges.domainOf(row.request_id)===exchange.profile);
       return rows.filter(row=>{const a=store.db.prepare('SELECT target_worker,execution,required_capabilities FROM assignments WHERE request_id=?').get(row.request_id);
         return a&&store.w1DomainOf(a).key===exchange.profile;});};
-    const freshRoom=()=>Math.min(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes,
+    const freshRoom=()=>Math.min(store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal)).free_lanes,
       store.ordinaryUnstartedClaimRoom(subject,worker)??Infinity);
     for(;;) {
       if(signal?.aborted||store.paused()||verifiedExchange&&!store.w1Exchanges.mayGrant(store.w1Exchanges.get(exchange.finish_key))||store.workerRunCapEnded(runCap)||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
@@ -1995,7 +1997,7 @@ function disposeFinishExchange(row,{job,empty,principal,signal,verifiedExchange}
   if(hold) return x.dispose(key,'held',null,
     `allocator_hold: a ${hold.provenance} allocator hold on ${hold.realm}/${hold.capability} is in force until ${hold.until} (hold ${hold.id})`);
   if(empty) return x.dispose(key,'no_matching_work');
-  const free=store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
+  const free=store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal)).free_lanes;
   return x.dispose(key,free<=0||(batchClaimProfile&&phaseTrace.handoffBackingOff(principal.worker))?'held':'no_matching_work');
 }
 async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
@@ -2048,7 +2050,7 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
   }
   const hint=batchClaimProfile?null:store.claimHint(principal.worker);
   if (!reply.receipt_id || store.paused()) return reply;
-  const { free_lanes, queued } = store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity);
+  const { free_lanes, queued } = store.laneState(principal.subject,principal.worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal));
   const hintRoom = hint===null ? Infinity : Math.max(0,hint-store.recentClaimCount(principal.worker));
   if (free_lanes<=0 || hintRoom===0) {
     const {next_queued,next_action,...rest}=reply;
@@ -2405,7 +2407,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     assertNewWorkOpen();
     const claimed=store.pullQueue.acquire(a.request_id,{worker,subject:principal.subject,connectionId:principal.builtin?(principal.connection_id??''):null,
       claimant:str(a.claimant,'claimant',128),acquisitionId:a.acquisition_id,leaseMs:a.lease_ms,capacity:claimCapacity,preflight,admit:admitPolicyWorker});
-    const {free_lanes,queued}=store.laneState(principal.subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+    const {free_lanes,queued}=store.laneState(principal.subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal));
     return withAvailableChecks(nonterminalOutcome(claimed.request_id,{...claimed,...(claimed.guidance?{guidance:claimed.guidance+checkpointHint(store.isProtocolJob(claimed.request_id))}:{}),free_lanes,queued_after_claim:queued}),true,worker,principal.subject,workspaceAllowed,principal.builtin?(principal.connection_id??''):null);
   }
   if(name==='finish'&&typeof a?.request_id==='string'&&typeof a?.claim_id==='string') {
@@ -2466,7 +2468,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const handoff=w1Live()?handOffOnPoll(principal,connectionId,signal):await handOffOnPollLegacy(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
       const departed=!!signal?.aborted;
       const replayed=handoff?.replay?{handoff_replays:[handoff.replay]}:{};
-      const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+      const {free_lanes,worker_max_claims,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal));
       const pickup=batchClaimProfile?batchRoom(principal,a.free_slots,handed||handoff?.replay?1:0):null;
       const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
       const generation=pollGeneration(principal);
@@ -2506,8 +2508,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'claim': {
       if(Object.hasOwn(a,'next')) {
         const claimant=str(a.claimant,'claimant',128);
-        const lanes=()=>store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity).free_lanes;
-        const {available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+        const lanes=()=>store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal)).free_lanes;
+        const {available}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal));
         const {claims,retry,acquisition_receipt}=await store.claimBatch({next:a.next,available,worker,subject,connectionId,claimant,acquisitionId:a.acquisition_id,leaseMs:a.lease_ms,heartbeatMs:a.heartbeat_ms,runTimeoutMs:a.run_timeout_ms},
           (request_id,acquisition_id,mode,cap)=>signal?.aborted?null:tool('claim',{request_id,claimant,acquisition_id,...(a.lease_ms===undefined?{}:{lease_ms:a.lease_ms}),...(a.heartbeat_ms===undefined?{}:{heartbeat_ms:a.heartbeat_ms,run_timeout_ms:a.run_timeout_ms})},principal,notifyMeta,signal,mode,null,null,cap));
         return {claims,...(retry?{retry:true}:{}),...(acquisition_receipt?{acquisition_receipt}:{}),free_lanes:lanes()};
@@ -2558,7 +2560,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),
           pickup:principal.builtin&&principal.connection_id&&workerRelease.matchesCurrent(principal,notifyMeta?.[releaseMetadataKey])?
             {releaseId:workerRelease.metadata.release_id,connectionId:principal.connection_id}:null,createdAt:store.db.prepare('SELECT created_at FROM assignments WHERE request_id=?').get(requestId)?.created_at});
-        const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
+        const {free_lanes,queued,reserved_request_id}=store.laneState(subject,worker,redeliveryLimits.laneCapacity,claimCapacity,hintGeneration(principal));
         const recovery=store.workerRecovery(requestId,claimed.claim_id,subject,worker,principal.builtin?(principal.connection_id??''):null);
         return withAvailableChecks({...claimed,...(recovery?.checkpoint||recovery?.predecessor||recovery?.handback_note?{recovery}:{}),lease_ms:store.claimLeaseMs(grant),...runCapFields(grant),...(grant.run_timeout_ms==null?{}:{
           heartbeat_interval_ms:Math.max(1,Math.floor(store.claimLeaseMs(grant)/3)),
