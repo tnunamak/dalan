@@ -102,9 +102,18 @@ function fixture(root) {
 const ledgerOver = store => { const call = fn => async payload => JSON.parse(JSON.stringify(fn(payload)));
   return Object.fromEntries(Object.entries(store.publication).filter(([, fn]) => typeof fn === 'function').map(([name, fn]) => [name, call(fn)])); };
 const withFixture = (name, fn) => test(name, async () => {
+  // The fake git and gh are Node executables launched from disposable worktrees.
+  const options = process.env.NODE_OPTIONS;
+  if (options?.includes('--import=./src/test-support/fixture-consumer-preload.mjs')) {
+    process.env.NODE_OPTIONS = options.replace('--import=./src/test-support/fixture-consumer-preload.mjs',
+      '--import=' + new URL('../src/test-support/fixture-consumer-preload.mjs', import.meta.url).href);
+  }
   const root = tmp('w3-binding-'), store = fixturePublicationLedger(new Store(path.join(root, 'bridge.db')),REPO);
   try { await fn({ ...fixture(root), store, ledger: ledgerOver(store), root }); }
-  finally { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); }
+  finally {
+    if (options === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = options;
+    store.db.close(); fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // The shape check of the pre-0.9.83 reader, copied from src/patch-apply.mjs at c8fab580^ (readMaterializeGrant): exactly two keys.
@@ -358,4 +367,44 @@ withFixture('draft stops when successful auth status has no account after branch
   assert.equal(f.pushes(), 1);
   assert.equal(f.creates(), 0);
   assert.equal(f.store.publication.forRequest(row.request_id)[0].stage, 'observed_branch');
+});
+
+// Emulate the old Store writer on the fixture database only: it recorded the
+// exact successful observation and terminal, but not a durable send receipt.
+function seedLegacyDraft(store, op, { reservationOnly = false } = {}) {
+  store.db.exec('DROP TRIGGER publication_observations_append_only_delete; DROP TRIGGER publication_observations_append_only_update');
+  store.db.prepare("DELETE FROM publication_observations WHERE op_id=? AND kind='draft_dispatch_sent'").run(op.op_id);
+  const row = op.observations.find(o => o.kind === 'draft' && o.data.exact);
+  assert.ok(row);
+  const data = { ...row.data };
+  delete data.dispatch_proved;
+  store.db.prepare('UPDATE publication_observations SET data=? WHERE op_id=? AND revision=?').run(JSON.stringify(data), op.op_id, row.revision);
+  if (reservationOnly) {
+    // The old writer could also attribute an expired, never-settled reservation.
+    store.db.prepare("INSERT INTO publication_observations(op_id,revision,at_ms,kind,stage,data) VALUES(?,?,0,'dispatch_uncertain','draft',?)")
+      .run(op.op_id, row.revision - 1, JSON.stringify({ reason: 'claim_not_settled' }));
+  }
+}
+
+withFixture('upgrade can read back an exact legacy terminal draft without spending a claim or changing history', async f => {
+  const row = f.makeRow('fixture_legacy_draft');
+  assert.ok((await f.publish(row, { ledger: f.ledger })).published);
+  const [op] = f.store.publication.forRequest(row.request_id);
+  seedLegacyDraft(f.store, op);
+  const [before] = f.store.publication.forRequest(row.request_id);
+  const effects = [f.pushes(), f.creates()];
+  const repeated = await f.publish(row, { ledger: f.ledger });
+  assert.equal(repeated.pr_url, op.pr_url);
+  assert.deepEqual([f.pushes(), f.creates()], effects);
+  assert.deepEqual(f.store.publication.forRequest(row.request_id), [before]);
+});
+
+withFixture('upgrade does not treat a legacy expired draft reservation as terminal proof', async f => {
+  const row = f.makeRow('fixture_expired_draft');
+  assert.ok((await f.publish(row, { ledger: f.ledger })).published);
+  const [op] = f.store.publication.forRequest(row.request_id);
+  seedLegacyDraft(f.store, op, { reservationOnly: true });
+  const error = await f.writes('expired reservation', () => f.publish(row, { ledger: f.ledger }));
+  assert.equal(error.local_code, 'draft_route_unfenced');
+  assert.match(error.message, /no matching Store draft dispatch/);
 });

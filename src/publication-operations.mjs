@@ -97,6 +97,24 @@ export function hasDraftDispatchEvidence(op, observations = op?.observations) {
   ));
 }
 
+// The old writer did not store a positive send receipt. Its exact terminal
+// observation can identify a draft for readback, but never proves dispatch.
+export function hasLegacyTerminalDraftHistory(op) {
+  if (op?.terminal !== 'published' || op.stage !== 'observed_draft' ||
+      op.terminal_detail?.stage !== 'observed_draft' || !repoPattern.test(op.repo ?? '') ||
+      !Array.isArray(op.observations)) return false;
+  const prefix = 'https://github.com/' + op.repo.toLowerCase() + '/pull/';
+  if (!op.pr_url?.toLowerCase().startsWith(prefix) || !/^[1-9]\d*$/.test(op.pr_url.slice(prefix.length))) return false;
+  const rows = op.observations.filter(row => row.stage === 'draft');
+  // The old writer could attribute an exact observation after mere expiry;
+  // that lineage cannot be recovered through the legacy-only path.
+  if (rows.some(row => row.kind === 'dispatch_uncertain' &&
+    (row.data?.reason === 'claim_not_settled' || row.data?.was === 'reserved_draft'))) return false;
+  return rows.some(row => row.kind === 'draft' && row.data?.exact === true &&
+    row.data.state === 'open' && row.data.attributable === true && row.data.epoch === op.epoch &&
+    row.data.pr_url === op.pr_url && !Object.hasOwn(row.data, 'dispatch_proved'));
+}
+
 
 export function createPublicationOperations({ db, clock, transaction, writeRefusal = null }) {
   const get = opId => db.prepare('SELECT * FROM publication_operations WHERE op_id=?').get(opId);
