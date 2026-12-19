@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
+import { listenErrorForFixture, portFromListeningBanner, reservedPort } from '../src/test-support/port.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
@@ -21,7 +21,7 @@ async function check(name, fn) {
 async function makeHome(name) {
   const home = fs.mkdtempSync(path.join(tempRoot, `lis-${name}-`));
   homes.push(home);
-  let port = await reservedPort(), pub = `http://127.0.0.1:${port}`, established = false;
+  let port = 1, pub = `http://127.0.0.1:${port}`, established = false;
   const env = { ...process.env, HOME: home, DOT_BRIDGE_PORT: String(port), DOT_BRIDGE_AUTH_MODE: 'builtin', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', NODE_ENV: 'test' };
   delete env.DALAN_LEGACY_PROFILE; delete env.DOT_BRIDGE_LEGACY_PROFILE;
   const cli = args => { const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; };
@@ -36,9 +36,9 @@ async function makeHome(name) {
       child.stdout.on('data', chunk => { output += String(chunk); ready ||= portFromListeningBanner(output) !== null; });
       child.stderr.on('data', chunk => { stderr += String(chunk); });
       child.once('error', reject);
-      child.once('exit', code => {
+      child.once('close', code => {
         if (ready) { established = true; resolve({ ready, code, stderr }); }
-        else if (!established && /EADDRINUSE/.test(stderr)) reject(Object.assign(new Error(stderr), { code: 'EADDRINUSE' }));
+        else if (!established && Number.isInteger(code) && code>0 && listenErrorForFixture(stderr,port)) reject(Object.assign(new Error(stderr), { code: 'EADDRINUSE' }));
         else resolve({ ready, code, stderr });
       });
       const timer = setInterval(() => {
@@ -49,7 +49,7 @@ async function makeHome(name) {
       child.once('exit', () => clearTimeout(timeout));
     });
     if (established) return launch(port);
-    const started = await reservedPort({ start: launch });
+    const started = await reservedPort({ attempts:5,start:launch });
     return started.value;
   };
   return { home, cli, start, get pub() { return pub; }, config: path.join(home, '.config/dalan'), data: path.join(home, '.local/share/dalan') };

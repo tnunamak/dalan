@@ -10,7 +10,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Jar, Vendor, form, hit, pkce } from './live-trial/fake-vendor.mjs';
 import { fetchFresh as fetch } from '../src/test-support/fetch.mjs';
-import { reservedPort } from '../src/test-support/port.mjs';
+import { fixtureListening, reservedPort } from '../src/test-support/port.mjs';
 import { markTestHuman } from '../src/human-confirmation.mjs';
 
 const repo = process.env.DALAN_REPO ?? path.resolve(new URL('..', import.meta.url).pathname);
@@ -30,7 +30,7 @@ class Bridge {
   cli(args, input) { markTestHuman(this.home); const r = spawnSync(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env }, input, encoding: 'utf8' }); return { code: r.status, stdout: r.stdout, stderr: r.stderr, json() { return JSON.parse(r.stdout); } }; }
   cliAsync(args) { markTestHuman(this.home); return new Promise(resolve => { const c = spawn(process.execPath, ['bin/dot-worker.mjs', ...args], { cwd: repo, env: { ...this.env } }); let stdout = '', stderr = ''; c.stdout.on('data', b => { stdout += b; }); c.stderr.on('data', b => { stderr += b; }); c.on('close', code => resolve({ code, stdout, stderr })); }); }
   async init() {
-    this.port = await reservedPort();
+    this.port = 1; // private setup placeholder; replaced before startup
     this.pub = `http://127.0.0.1:${this.port}`;
     fs.mkdirSync(this.config, { recursive: true });
     fs.writeFileSync(path.join(this.config, 'workers.json'), JSON.stringify({ workers: { lark: {}, duet: {} } }), { mode: 0o600 });
@@ -43,20 +43,19 @@ class Bridge {
     return this;
   }
   async start(attempts = 3) {
-    this.stderr = ''; this.exited = null;
-    this.child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env: this.env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let ready = false;
-    this.child.stdout.on('data', b => { if (/MCP listening on/.test(String(b))) ready = true; });
-    this.child.stderr.on('data', b => { this.stderr += b; });
-    this.child.once('exit', code => { this.exited = code; });
-    for (let i = 0; i < 300 && !ready && this.exited === null; i++) await sleep(50);
-    if (!ready && !this.startedOnce && attempts > 1 && /EADDRINUSE/.test(this.stderr)) {
-      await this.stop();
-      fs.rmSync(this.config, { recursive: true, force: true });
-      await this.init();
-      return this.start(attempts - 1);
-    }
-    assert.ok(ready, `bridge did not start: ${this.stderr}`);
+    const launch=async port=>{
+      this.port=port; this.pub=`http://127.0.0.1:${port}`;
+      const asFile=path.join(this.config,'as.json');
+      const config=JSON.parse(fs.readFileSync(asFile,'utf8'));
+      fs.writeFileSync(asFile,JSON.stringify({...config,public_url:this.pub})+'\n',{mode:0o600});
+      this.stderr=''; this.exited=null;
+      this.child=spawn(process.execPath,['src/server.mjs'],{cwd:repo,env:this.env,stdio:['ignore','pipe','pipe']});
+      this.child.stderr.on('data',b=>{this.stderr+=b;});
+      this.child.once('exit',code=>{this.exited=code;});
+      await fixtureListening(this.child,{port,timeout:15_000});
+    };
+    if(this.startedOnce)await launch(this.port);
+    else await reservedPort({attempts,start:launch});
     this.startedOnce = true;
     this.secret = fs.readFileSync(path.join(this.config, 'env'), 'utf8').match(/BRIDGE_PATH_SECRET=(.+)/)[1];
     this.resource = `${this.pub}/${this.secret}/mcp`;

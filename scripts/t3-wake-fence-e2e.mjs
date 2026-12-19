@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
-import { reservedPort } from '../src/test-support/port.mjs';
+import { fixtureListening } from '../src/test-support/port.mjs';
 import { dispatchT3Result, resultDeliveryIds } from '../src/t3-transport.mjs';
 import { classifyThread } from '../src/t3.mjs';
 import { r4ThreadStates } from './fixtures/t3-r4-thread-states.mjs';
@@ -26,7 +26,8 @@ const repo = resolve(new URL('..', import.meta.url).pathname);
 const tempRoot = join(os.homedir(), '.tmp');
 mkdirSync(tempRoot, { recursive: true });
 const home = mkdtempSync(join(tempRoot, 'dalan-wake-fence-'));
-const port = Number(process.env.WAKE_FENCE_PORT) || await reservedPort();
+const fixedPort=Number(process.env.WAKE_FENCE_PORT)||0;
+let port=fixedPort;
 const thread = '00000000-0000-4000-8000-0000000000f1';
 const environmentId = 'fake-environment';
 const env = {
@@ -67,10 +68,10 @@ async function waitFor(fn, label, timeout = 10000) {
 const inspectCalls = () => { try { return readFileSync(join(home, 't3-argv.jsonl'), 'utf8').split('\n').filter(l => /"(inspect|read)"/.test(l)).length; } catch { return 0; } };
 async function start(crash, requestId) {
   env.DOT_BRIDGE_CRASH_AT = crash || ''; env.DOT_BRIDGE_CRASH_REQUEST_ID = requestId || '';
-  service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let output = '';
-  service.stdout.on('data', b => output += b); service.stderr.on('data', b => process.stderr.write(b));
-  await waitFor(() => output.includes('MCP listening'), 'server ready');
+  service = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env:{...env,DOT_BRIDGE_PORT:String(fixedPort)}, stdio: ['ignore', 'pipe', 'pipe'] });
+  service.stderr.on('data',b=>process.stderr.write(b));
+  port=await fixtureListening(service,{port:fixedPort,timeout:10_000});
+  env.DOT_BRIDGE_PORT=String(port);
 }
 async function stop() {
   const child = service;

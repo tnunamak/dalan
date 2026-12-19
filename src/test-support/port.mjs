@@ -1,8 +1,6 @@
-// A port for a child server that the test starts later, possibly more than once.
-// listen(0) returns a port from the kernel's ephemeral range. After it is closed, the kernel can give that
-// port to any outgoing connection or listen(0) on the host, so a later bind by the child fails with
-// EADDRINUSE and requests to it fail with "fetch failed". Ports below the ephemeral range are never
-// assigned automatically; pick one at random and confirm that it is free now.
+// Prefer listen(0) and retain the listener, or retry the actual startup
+// callback if a fixed issuer needs its port before binding. A port number
+// alone is only a candidate, never a reservation against another process.
 import { once } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -29,27 +27,66 @@ const bindable = port => new Promise(resolve => {
   s.listen(port, '127.0.0.1', () => s.close(() => resolve(true)));
 });
 
-// Without start, return a port that is free now. With start, retry only if the actual bind
-// fails with EADDRINUSE; return both the selected port and the callback's result.
+// The no-callback form is for legacy/unbound test inputs. The callback form
+// never opens a probe listener; only the actual bind can authorize a retry.
 export async function reservedPort({ low = 20000, attempts = 200, start } = {}) {
   const high = Math.min(ephemeralRange()[0], 32768) - 1;
-  for (let i = 0; i < attempts; i++) {
-    const port = low + Math.floor(Math.random() * (high - low + 1));
-    if (!await bindable(port)) continue;
-    if (!start) return port;
+  const width = high - low + 1;
+  if(width < 1) throw new Error(`no candidate port in ${low}-${high}`);
+  const offset = Math.floor(Math.random() * width);
+  for (let i = 0; i < Math.min(attempts,width); i++) {
+    const port = low + (offset+i) % width;
+    if (!start) {
+      if(await bindable(port))return port;
+      continue;
+    }
     try { return { port, value: await start(port) }; }
     catch (error) { if (error.code !== 'EADDRINUSE') throw error; }
   }
   throw new Error(`no free port in ${low}-${high}`);
 }
 
-// Bind the fixture itself outside the host's ephemeral range. Keeping the
-// listener bound after the retry avoids any further port handoff.
+export function listenErrorForFixture(stderr, port) {
+  if(!Number.isInteger(port)||port<1||port>65535)return false;
+  return new RegExp(`(?:^|\\n)(?:Error: )?listen EADDRINUSE: address already in use [^\\s]+:${port}(?:\\r?\\n|$)`).test(stderr);
+}
+
+// Resolve only from the child's actual listening banner. An exact bind
+// diagnostic counts only on pre-readiness close, never on a timeout or from
+// unrelated output. Keep draining child pipes on success.
+export function fixtureListening(child, {port=0,timeout=15_000}={}) {
+  return new Promise((resolve,reject) => {
+    let output='',stderr='',settled=false;
+    const finish=(error,actualPort)=>{
+      if(settled)return;
+      settled=true;
+      clearTimeout(timer);
+      if(error)reject(error);else resolve(actualPort);
+    };
+    const timer=setTimeout(()=>{
+      if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');
+      finish(new Error(`fixture startup timed out: ${stderr}`));
+    },timeout);
+    child.stdout.on('data',chunk=>{
+      if(settled)return;
+      output+=String(chunk);
+      const actual=portFromListeningBanner(output);
+      if(actual!==null)finish(port&&actual!==port?new Error(`fixture bound ${actual}, expected ${port}`):null,actual);
+    });
+    child.stderr.on('data',chunk=>{if(!settled)stderr+=String(chunk);});
+    child.once('error',error=>finish(error));
+    child.once('close',(code,signal)=>{
+      const error=new Error(`fixture exited ${code??signal} before listening: ${stderr}`);
+      if(Number.isInteger(code)&&code>0&&listenErrorForFixture(stderr,port))error.code='EADDRINUSE';
+      finish(error);
+    });
+  });
+}
+
+// In-process fixtures retain the kernel-assigned listener; no port handoff.
 export async function listenFixtureLoopback(server) {
-  const { port } = await reservedPort({ start: async candidate => {
-    const listening = once(server, 'listening');
-    server.listen(candidate, '127.0.0.1');
-    await listening;
-  } });
-  return port;
+  const listening=once(server,'listening');
+  server.listen(0,'127.0.0.1');
+  await listening;
+  return server.address().port;
 }
