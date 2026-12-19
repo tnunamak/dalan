@@ -49,7 +49,7 @@ function runAsync(env,argv=args) {
   });
 }
 
-test('plain doctor offline reports unknown service facts without opening Store',t=>{
+test('DoctorWritesStore: plain doctor offline reports unknown service facts without opening or creating Store',t=>{
   const f=fixture(t);
   const out=spawnSync(process.execPath,args,{env:f.env,encoding:'utf8',timeout:5000});
   assert.equal(out.status,0,out.stderr);
@@ -62,6 +62,11 @@ test('plain doctor offline reports unknown service facts without opening Store',
   assert.equal(report.first_blocking,'home_platform_service');
   assert.equal(getLayer(report,'home_platform_service').facts.port_bound,null);
   assert.equal(getLayer(report,'w2_readiness').status,'unknown');
+  fs.rmSync(f.db);
+  const empty=spawnSync(process.execPath,args,{env:f.env,encoding:'utf8',timeout:5000});
+  assert.equal(empty.status,0,empty.stderr);
+  assert.equal(fs.existsSync(f.opened),false,'no SQLite open even when there is no Store');
+  assert.equal(fs.existsSync(f.db),false,'doctor did not initialize a Store');
 });
 
 test('plain doctor reads a bounded operator snapshot; rejects stale versioned state',async t=>{

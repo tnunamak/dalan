@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createAs } from '../src/as.mjs';
+import { initAsFiles } from '../src/as-files.mjs';
+import { observeHomeStorage, homeStorageRefusal } from '../src/home-storage.mjs';
+import { acquirePrivateLock } from '../src/service-update-lock.mjs';
 import { createEnrollmentFixture } from '../src/w6-enrollment.mjs';
 import { createIntentFixture } from '../src/w6-direct-intent.mjs';
 import { createComposerFixture } from '../src/w6-requester-composer.mjs';
@@ -98,4 +103,113 @@ test('SliceDefaultLeavesItsJournalUntouched', () => {
   const o = createOriginFixture({}, { journal: spy });
   o.issue({}, {}); o.serve('x', 'y', {}); o.observe({}, {}); o.historical('x');
   assert.equal(touched, 0, 'a disabled fixture never opens its journal');
+});
+
+// Mandatory-now controls use the shipped primitives, never the deferred W6 fixtures above.
+// Full entry-point controls: w4-restore.test.mjs (matching/stale history),
+// doctor-snapshot-test.mjs (Store-open tripwire), w6a-one-owner-per-home.test.mjs
+// (startup), and as-strict-expiry.test.mjs (provider expiry and clock).
+function privateFixture(t, close) {
+  const dir = mkdtempSync(join(tmpdir(), 'dalan-w6-matrix-'));
+  t.after(() => { try { close?.(); } finally { rmSync(dir, { recursive: true, force: true }); } });
+  return dir;
+}
+
+test('ServeSharedHomeTwice: lock holds across a same-home alias, not a distinct home, and is reusable after release', t => {
+  const home = privateFixture(t), otherHome = privateFixture(t);
+  const alias = join(otherHome, 'same-home');
+  symlinkSync(home, alias, 'dir');
+  const name = 'home-owner.sqlite', busy = 'fixture home already owned';
+  const lock = dir => acquirePrivateLock(join(dir, name), busy);
+  const release = lock(home);
+  try {
+    assert.throws(() => lock(alias), { message: busy });
+    const unrelated = lock(otherHome);
+    unrelated();
+    assert.throws(() => lock(home), { message: busy });
+  } finally { release(); }
+  lock(alias)();
+});
+
+test('ServeSharedHomeTwice: supported local, observed shared and unknown storage stay distinct', t => {
+  const home = realpathSync(privateFixture(t));
+  for (const [type, synced, expected] of [
+    [0xef53, false, true], [0xef53, true, false], [0x6969, false, false], [0x794c7630, false, 'unknown'],
+  ]) {
+    const observed = observeHomeStorage(home, { platform: 'linux', statfs: () => ({ type }),
+      exists: file => synced && file === join(home, '.stfolder') });
+    assert.equal(observed.supported, expected);
+    if (expected === false) assert.match(homeStorageRefusal(observed), /^home_storage_unsupported: /);
+    else assert.equal(homeStorageRefusal(observed), null, 'unknown is not proof, but not a known unsupported mount');
+  }
+});
+
+function pairingFixture(t, readClock) {
+  let as;
+  const dir = privateFixture(t, () => as?.close()), publicUrl = 'https://fixture.invalid', resource = publicUrl + '/fixture/mcp';
+  let now = Date.parse('2026-01-01T00:00:00Z');
+  initAsFiles(dir, { publicUrl });
+  as = createAs({ dir, resource, workerNames: () => ['fixture'], now: () => now, clockState: readClock });
+  const { store } = as;
+  const start = () => as.ops.start({ worker: 'fixture', minutes: 1 });
+  const pending = () => store.pairingFor('fixture-interaction', { client_id: 'fixture-client', client_name: 'fixture',
+    redirect_uri: publicUrl + '/callback', resource, scopes: 'dalan.read', interaction_expires_at: now + 600_000 }, store.window());
+  return { as, store, start, pending, at: instant => { now = instant; } };
+}
+
+test('RecordedExpiry: token, pairing and window are valid 1 ms before expiry, not at or after it', async t => {
+  const { as, store, start, pending, at } = pairingFixture(t, () => ({ status: 'verified' }));
+  start();
+  const pairing = pending();
+  const end = store.window().expires_at;
+  assert.equal(pairing.expires_at, end, 'the opening window is the shorter bound');
+  store.upsert('AccessToken', 'fixture-token', { grantId: 'fixture-grant' }, 60);
+  at(end - 1);
+  assert.ok(store.find('AccessToken', 'fixture-token'));
+  assert.equal(store.pendingPairings()[0]?.code, pairing.code);
+  assert.equal(store.window()?.expires_at, end);
+  const plan = as.ops.pending().pending[0].plan_digest;
+  for (const instant of [end, end + 1]) {
+    at(instant);
+    assert.equal(store.find('AccessToken', 'fixture-token'), undefined);
+    assert.deepEqual(store.pendingPairings(), []);
+    assert.equal(store.window(), null);
+    await assert.rejects(as.ops.approve({ code: pairing.code, worker: 'fixture', plan_digest: plan }), /pairing code expired/);
+  }
+  assert.equal(store.pairingByCode(pairing.code).state, 'pending', 'expiry refusal did not consume the record');
+});
+
+test('UnknownClockRefusesFreshAuthority: a failed clock read is typed, leaves the pairing intact, and never opens a window', async t => {
+  let readClock = () => ({ status: 'verified' });
+  const { as, store, start, pending } = pairingFixture(t, () => readClock());
+  assert.equal(start().window_open, true);
+  const pairing = pending();
+  const plan = as.ops.pending().pending[0].plan_digest;
+  const approve = () => as.ops.approve({ code: pairing.code, worker: 'fixture', plan_digest: plan });
+  const typed = (expectedReason) => error => {
+    assert.equal(error.code, 'clock_unverified');
+    assert.equal(error.reason, expectedReason);
+    assert.doesNotMatch(error.message, /private fixture detail/);
+    return true;
+  };
+  const controls = [
+    [() => ({ status: 'unverified', reason: 'wall_below_high_water' }), 'wall_below_high_water'],
+    [() => undefined, null],
+    [() => { throw new Error('private fixture detail'); }, null],
+  ];
+  for (const [source, reason] of controls) {
+    readClock = source;
+    await assert.rejects(approve(), typed(reason));
+    assert.equal(store.pairingByCode(pairing.code).state, 'pending');
+    assert.equal(store.db.prepare('SELECT count(*) n FROM connections').get().n, 0);
+  }
+  assert.equal(as.ops.stop().closed, 1);
+  for (const [source, reason] of controls) {
+    readClock = source;
+    assert.throws(start, typed(reason));
+    assert.equal(store.window(), null);
+    assert.equal(store.pairingByCode(pairing.code).state, 'pending', 'failed start did not purge the earlier pairing');
+  }
+  readClock = () => ({ status: 'verified' });
+  assert.equal(start().window_open, true);
 });
