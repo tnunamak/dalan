@@ -870,7 +870,7 @@ function publicWorkerGet(response) {
   if(response.owner_notes) response={...response,owner_notes:response.owner_notes.map(({receipt,...note})=>note)};
   const questions=store.questions(response.request_id).map(({claim_id,subject,...question})=>question);
   if(questions.length) response={...response,questions};
-  const {assignment,publication_authority,worker_push,outcome_stages,...rest}=response;
+  const {assignment,publication_authority,publication_source,worker_push,outcome_stages,...rest}=response;
   const projected=rest.claim?{...rest,claim:projectWorkerClaim(rest.claim)}:rest;
   const redacted=omitWorkerCapabilityKeys(projected);
   return Object.hasOwn(response,'assignment')?{...redacted,assignment}:redacted;

@@ -1,8 +1,7 @@
 // M-509 (v3:577): a job whose publication is a required deliverable (branch or draft) must carry a target branch someone selected.
 // Through a real bridge, each requester route is checked: `dalan submit` (CLI), dalan_submit (MCP) and the editor adapter's build
-// assignment (ACP). With no target the job is refused at submit with a one-line fix and no job is created; with a target it is
-// admitted, and the submit receipt, `dalan jobs --json` and `dalan recent-jobs` show it. A job that is not to be published is
-// still admitted without one. Nothing reads a repository's default branch to fill the gap.
+// assignment (ACP). Missing targets and unavailable publication routes have separate typed refusals. A valid target is
+// not an authorized route; only the requester's explicit weaker patch-only selection (or no published deliverable) admits work.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -86,14 +85,15 @@ try {
       assert.equal(stored(missing.request_id), false, `${publication}: no job was created`);
     }
 
-    // CLI with --base: admitted; the receipt, dalan jobs and recent-jobs show the selected target.
+    // CLI with --base: a named target is not a qualified publication route.
     const named = job();
-    const admitted = submit(named, '--publication', 'draft', '--base', 'release/2');
-    assert.equal(admitted.status, 0, output(admitted));
-    assert.equal(JSON.parse(admitted.stdout).target_branch, 'release/2', 'the submit receipt shows the target');
-    assert.equal(store.publicationTarget(named.request_id), 'release/2', 'frozen with the job at admission');
-    assert.equal(jobsRow(named.request_id).target_branch, 'release/2');
-    assert.equal(recentRow(named.request_id).target_branch, 'release/2');
+    const namedPreview = submit(named,'--publication','draft','--base','release/2','--dry-run');
+    assert.equal(JSON.parse(namedPreview.stdout).reasons[0].code,'publication_route_unqualified');
+    const refusedNamed = submit(named,'--publication','draft','--base','release/2');
+    assert.notEqual(refusedNamed.status,0,output(refusedNamed));
+    assert.match(output(refusedNamed),/publication_route_unqualified/);
+    assert.match(output(refusedNamed),/patch_only/);
+    assert.equal(stored(named.request_id),false);
     const badBase = submit(job(), '--publication', 'draft', '--base', '../x');
     assert.notEqual(badBase.status, 0);
     assert.match(output(badBase), /--base needs one branch name/);
@@ -108,7 +108,7 @@ try {
       assert.equal(recentRow(plain.request_id).target_branch, null);
     }
 
-    // MCP dalan_submit goes through the same admission: refused with the fix, then admitted with base_ref, shown by dalan_jobs.
+    // MCP dalan_submit goes through the same admission, with distinct typed target and route refusals.
     for (const key of Object.keys(process.env)) if (!(key in env)) delete process.env[key];
     Object.assign(process.env, env);
     const { callTool } = await import('../src/mcp-stdio.mjs');
@@ -121,11 +121,11 @@ try {
     assert.ok(JSON.stringify(mcpRefused.structuredContent).includes(FIX));
     assert.equal(stored(mcpMissing), false, 'MCP: no job was created');
     const mcpNamed = `req_${randomUUID()}`;
-    const mcpAdmitted = await callTool('dalan_submit', { ...mcpJob(mcpNamed), base_ref: 'main' });
-    assert.notEqual(mcpAdmitted.isError, true, JSON.stringify(mcpAdmitted.structuredContent));
-    assert.equal(mcpAdmitted.structuredContent.target_branch, 'main', 'the MCP reply shows the target');
-    const listed = (await callTool('dalan_jobs', {})).structuredContent.jobs.find(row => row.request_id === mcpNamed);
-    assert.equal(listed.target_branch, 'main');
+    const mcpRouteRefused = await callTool('dalan_submit', { ...mcpJob(mcpNamed), base_ref:'main' });
+    assert.equal(mcpRouteRefused.isError,true,JSON.stringify(mcpRouteRefused.structuredContent));
+    assert.match(JSON.stringify(mcpRouteRefused.structuredContent),/publication_route_unqualified/);
+    assert.match(JSON.stringify(mcpRouteRefused.structuredContent),/patch_only/);
+    assert.equal(stored(mcpNamed),false);
 
     // ACP: the editor adapter's build from a session on branch topic carries it; from a detached HEAD it carries none and is refused.
     const { prepareAssignmentWithContext } = await import('../src/acp-bridge.mjs');
@@ -142,10 +142,10 @@ try {
     const onTopic = await acp(`acp_${randomUUID()}`);
     assert.equal(onTopic.publication, 'branch');
     assert.equal(onTopic.inputs[0].base_ref, 'topic');
-    const acpAdmitted = submit(onTopic);
-    assert.equal(acpAdmitted.status, 0, output(acpAdmitted));
-    assert.equal(JSON.parse(acpAdmitted.stdout).target_branch, 'topic');
-    assert.equal(store.publicationTarget(onTopic.request_id), 'topic', 'recorded at admission; never looked up again');
+    const acpRouteRefused = submit(onTopic);
+    assert.notEqual(acpRouteRefused.status,0,output(acpRouteRefused));
+    assert.match(output(acpRouteRefused),/publication_route_unqualified/);
+    assert.equal(stored(onTopic.request_id),false);
     git(checkout, 'checkout', '-q', '--detach');
     const detached = await acp(`acp_${randomUUID()}`);
     assert.equal(Object.hasOwn(detached.inputs[0], 'base_ref'), false);

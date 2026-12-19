@@ -1,5 +1,6 @@
 // Apply a worker build patch to a checkout, or observe a matching tree. Used by `dalan apply` and by the ACP
 // adapter's read-only check. Nothing here talks to the bridge.
+import { publicationScopeDigest } from './delegated-frozen-requirements.mjs';
 import { spawnSync } from 'node:child_process';
 import { publisherAttestationProblem, publisherGhEnv, publisherCommitIdentity, publisherGitEnv, publisherRemote, publisherExecutable, publisherProcessEnv, readPublisherCredential } from './publisher-credential.mjs';
 import { gitEnv } from './git-env.mjs';
@@ -257,10 +258,14 @@ export function w4DisclosureGate(got,{inputRepo,destinations,verify=null}={}) {
     destinations.some(repo=>typeof repo!=='string'||repo.toLowerCase()!==inputRepo?.toLowerCase())) return refuse;
   const pin=got?.assignment?.inputs?.[0], result=got?.report?.delegated_result, operation=result?.requirements?.publication;
   if(pin?.github_repo?.toLowerCase()!==inputRepo?.toLowerCase()||!['branch','draft'].includes(operation))return refuse;
-  const a=got.assignment;
+  const a=got.assignment, binding=got.publication_source, requirements=result.requirements;
+  if(a.inputs.length!==1||a.request_id!==got.request_id||typeof got.report.receipt_id!=='string'||
+    !/^[a-f0-9]{64}$/.test(binding?.source_sha256??'')||binding.scope_sha256!==publicationScopeDigest(a)||
+    binding.operation!==operation||binding.base_ref!==(requirements.pr_base??null)||
+    binding.base_advance!==requirements.base_advance) return refuse;
   const expected={work:got.request_id,repo:inputRepo.toLowerCase(),source:pin.base_sha,report:got.report.receipt_id,
-    relationship:got.publication_authority?.relationship_id??null,execution:a.execution_scope,delivery:got.delivery_mode??null,operation,
-    scope_sha256:createHash('sha256').update(JSON.stringify([a.scope_paths??[],a.output_paths??[],a.scope_text??null])).digest('hex')};
+    relationship:got.publication_authority?.relationship_id??null,execution:got.execution,delivery:binding.delivery_adapter,
+    operation,source_sha256:binding.source_sha256};
   let proof;
   try { proof=verify(Object.freeze({...expected})); } catch { return refuse; }
   if(!proof||proof.execution_qualified!==true||proof.delivery_qualified!==true||proof.publication_qualified!==true||

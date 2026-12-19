@@ -115,6 +115,8 @@ export function reasonsFromError(error) {
   if(['invalid_acceptance_checks','acceptance_check_not_authorized','owner_verification_plan_invalid','owner_verification_config_unavailable'].includes(error?.code))
     return [{verdict:'reject',code:error.code,field:'required_acceptance_checks',message,
       fix:'Use named checks authorized by the repository owner verification plan.'}];
+  if(error?.code==='publication_route_unqualified')
+    return [{verdict:'reject',code:error.code,field:'publication',message,fix:error.fix}];
   if(error?.code==='invalid_publication')
     return [{verdict:'reject',code:error.code,field:'publication',message,
       fix:'Set publication to patch_only, branch or draft (dalan submit --publication VALUE, or assignment.publication).'}];
