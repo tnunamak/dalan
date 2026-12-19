@@ -111,8 +111,9 @@ export function evaluateClock(row, s, k) {
     }
   }
   // Keep the elapsed reference as the centre, but include both reference drift and the tolerated wall envelope.
-  const L = Math.max(Math.min(center - radius, s.wall - k.uncertaintyMs), hw);
-  const U = Math.max(center + radius, s.wall + k.uncertaintyMs);
+  // Whole milliseconds, widened outward: the drift term is fractional, and every reader of the interval wants integers.
+  const L = Math.floor(Math.max(Math.min(center - radius, s.wall - k.uncertaintyMs), hw));
+  const U = Math.ceil(Math.max(center + radius, s.wall + k.uncertaintyMs));
   return { status: 'verified', reason: null, L, U, center };
 }
 

@@ -3,7 +3,7 @@ import os from 'node:os';
 import { defaultPath } from './paths.mjs';
 
 const glob = pattern => new RegExp(`^${pattern.toLowerCase().replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
-function configuredOwners(value) {
+export function configuredOwners(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
   const owners = value.split(',').map(owner => owner.trim().toLowerCase());
   if (owners.some(owner => !/^[a-z0-9_.-]+$/.test(owner))) return null;

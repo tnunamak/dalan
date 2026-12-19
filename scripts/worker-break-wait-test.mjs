@@ -7,6 +7,7 @@ import { runInNewContext } from 'node:vm';
 import { Store } from '../src/store.mjs';
 import { parsePrompt } from '../src/acp-bridge.mjs';
 import { safeRequesterAdvice } from '../src/requester-advice.mjs';
+import { isRequesterResultChecking } from '../src/requester-result-view.mjs';
 
 const source = await readFile(new URL('../bin/dot-acp-agent.mjs', import.meta.url), 'utf8');
 const start = source.indexOf('\nasync function waitLoop('), end = source.indexOf('\nasync function handleQuestions(', start);
@@ -47,7 +48,7 @@ function scenario(steps, breakActive = false, confirmMs = 20, {row=()=>({}),canc
       now += after;
       return { status };
     },
-    safeRequesterAdvice,
+    safeRequesterAdvice, isRequesterResultChecking,
     refuse: (message, details) => Object.assign(new Error(message), details),
     readRowOrThrow: async () => row(index), resultText: async () => 'synthetic result', takeIn: async () => null, trackBuild: () => {},
   });

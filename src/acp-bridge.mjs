@@ -25,7 +25,7 @@ import { readablePath } from './path-syntax.mjs';
 import { readOrCreateSecret, ownerToken } from './owner-capability.mjs';
 import { CONTINUE_PROMPT, promptText, unwrapUserRequest, isT3RuntimeBlock, parseIdentity, delegatedRole } from '../integrations/t3/acp-kit/src/t3-envelope.mjs';
 import { resolveRepositoryPin } from './requester-defaults.mjs';
-import { buildRepositoryPolicy } from './requester-repo-policy.mjs';
+import { buildRepositoryPolicy, configuredOwners } from './requester-repo-policy.mjs';
 import { validPrBase } from './publication-binding.mjs';
 import { resolveGithubCommit } from './requester-defaults.mjs';
 import { adminSocketPath } from './admin-socket.mjs';

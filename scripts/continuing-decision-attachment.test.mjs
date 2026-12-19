@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import {test} from 'node:test';
+import {isRequesterResultChecking} from '../src/requester-result-view.mjs';
 import {
   attemptId, explicitReadIntent, nativeContinuingHandle, parseNativeFollow, parsePrompt, Refusal, sha256, withoutNote,
 } from '../src/acp-bridge.mjs';
@@ -72,7 +73,7 @@ test('stopping an observed foreign attachment leaves the original worker running
 test('observing a completed build cannot publish it',async()=>{
   const resultText=runInNewContext(slice('async function resultText(', '// ---------------------------------------------------------------- patch observations')+'\nresultText',{
     withoutNote, isBuild:()=>true, workerRunEvidenceLines:()=>['worker-reported check'],
-    decideHint:request=>`decide ${request}`,
+    isRequesterResultChecking, decideHint:request=>`decide ${request}`,
     adminArtifact:()=>assert.fail('observer fetched publication bytes'),
     materializeBuildResult:()=>assert.fail('observer published the original build'),
   });
