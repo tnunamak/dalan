@@ -736,7 +736,13 @@ store.capacity=claimCapacity; store.limits=redeliveryLimits;
 // claim. Read the current roster without the repo audit, and do not silently
 // fall back to the legacy profile if the named roster disappears.
 store.workerEnrollmentLive=worker=>{
-  const current=loadWorkers(workersFile,{builtin:builtinMode});
+  let current;
+  try { current=loadWorkers(workersFile,{builtin:builtinMode}); }
+  catch(error) {
+    // The caller learns only that enrollment could not be verified; the real cause stays in this server's log.
+    log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)});
+    throw error;
+  }
   return !legacyProfile&&current.legacy?null:current.workers.has(worker);
 };
 store.afterCommitFailed=error=>{ try { log({kind:'after_commit_failed',reason:String(error?.message??error).slice(0,200)}); } catch { /* the log itself failed; nothing else to do */ } };
