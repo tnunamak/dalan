@@ -231,3 +231,56 @@ test('queued replacement never launches and a working run without its directory 
   assert.equal(f.tools.owner.get(working).manifest_status, 'unavailable');
   assert.equal(f.db.prepare("SELECT count(*) AS n FROM lent_runs WHERE state IN ('queued','preparing','starting','working','stopping')").get().n, 0);
 });
+
+test('a transient capture failure is retried, cleans the checkout, and expires if it never clears', async t => {
+  const f = fixture(t), id = f.start('transient'), dir = f.lent.runDir(id);
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src', 'checkout'), 'not evidence');
+  fs.writeFileSync(path.join(dir, 'out', 'report.txt'), 'kept');
+  const original = fs.openSync;
+  fs.openSync = (file, ...args) => {
+    if (typeof file === 'string' && file.endsWith(`/${id}`)) throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+    return original(file, ...args);
+  };
+  try { await f.lent.cancel(id); } finally { fs.openSync = original; }
+  assert.equal(f.lent.row(id).state, 'cancelled');
+  assert.equal(f.lent.row(id).manifest_pending, '', 'transient failure keeps a retry marker');
+  assert.equal(f.tools.owner.get(id).manifest_status, 'pending');
+  await f.lent.reconcileAll();
+  assert.equal(f.tools.owner.get(id).manifest_status, 'available');
+  assert.equal(fs.existsSync(path.join(dir, 'src')), false, 'checkout removed once capture succeeds');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).files[0].path, 'report.txt');
+
+  const stuck = f.start('transient-stuck'), stuckDir = f.lent.runDir(stuck);
+  fs.mkdirSync(path.join(stuckDir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(stuckDir, 'src', 'checkout'), 'not evidence');
+  fs.openSync = (file, ...args) => {
+    if (typeof file === 'string' && file.endsWith(`/${stuck}`)) throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+    return original(file, ...args);
+  };
+  try { await f.lent.cancel(stuck); } finally { fs.openSync = original; }
+  assert.equal(f.lent.row(stuck).manifest_pending, '');
+  f.time(RETENTION.manifestRetryMs + 1);
+  f.lent.purge({ force: true });
+  assert.equal(f.tools.owner.get(stuck).manifest_status, 'unavailable');
+  assert.equal(fs.existsSync(path.join(stuckDir, 'src')), false, 'expired retry still cleans a proven directory');
+});
+
+test('advance refuses a cancel-requested queued row that still has pending sources', async t => {
+  const f = fixture(t), id = f.start('advance-cancelled');
+  f.db.prepare('UPDATE lent_runs SET cancel_requested_at=created_at WHERE id=?').run(id);
+  await f.lent.advance();
+  assert.equal(f.lent.row(id).state, 'queued', 'advance must not launch a cancel-requested run');
+  await f.lent.reconcileAll();
+  assert.equal(f.lent.row(id).state, 'cancelled');
+  assert.equal(f.lent.row(id).cause, 'cancelled_while_queued');
+});
+
+test('a preparing cancellation survives restart', async t => {
+  const f = fixture(t), id = f.start('preparing-cancelled');
+  f.db.prepare("UPDATE lent_runs SET state='preparing', cancel_requested_at=created_at WHERE id=?").run(id);
+  await f.reopen();
+  assert.equal(f.lent.row(id).state, 'cancelled');
+  assert.equal(f.lent.row(id).cause, 'cancelled_before_launch');
+  assert.equal(f.tools.owner.get(id).manifest_status, 'available');
+});
