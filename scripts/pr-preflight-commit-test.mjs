@@ -115,6 +115,10 @@ try {
   assert.equal(seen.get(19),2,'stale candidate re-observed before withdrawal');
   assert.equal(seen.get(20),2,'stale candidate re-observed before withdrawal');
 
+  // Fair claim order grants one worker's jobs oldest first. This race is about the claim, not the queue, so the
+  // older jobs this fixture left queued are cancelled and the race job is the oldest one the worker can be given.
+  for(const id of store.db.prepare("SELECT request_id FROM assignments WHERE status='queued' ORDER BY rowid").all().map(r=>r.request_id))store.cancel(id,'fixture: the race job is the oldest queued');
+  assert.equal(store.db.prepare("SELECT count(*) n FROM assignments WHERE status='queued'").get().n,0);
   const race=await submitReview('req_pr_watch_claim_race',15);
   let resolveRead,markRead;
   const started=new Promise(resolve=>{markRead=resolve;});
