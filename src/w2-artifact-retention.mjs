@@ -57,8 +57,8 @@ function protectedRead(row) {
 //    directory, never a link, so the confined path names no link.
 // 3. lstat the leaf path: not a link, and the same dev/ino as the descriptor. A swap made before or during the
 //    open leaves a different inode at the confined path and is refused.
-// 4. fstat the descriptor again, last: same dev/ino and exactly one link. A hard link planted between 1 and 3
-//    shows up here as a second link.
+// 4. fstat the descriptor again, last: exactly one link. A hard link planted between 1 and 3 shows up here as a
+//    second link. (Its dev/ino comparison is a belt-and-braces restatement of the descriptor's identity.)
 // Bytes are read only from that descriptor. Any failure refuses (the caller maps a throw to no bytes).
 function verifiedPathRead(row,directory,anchor,{afterOpen}={}) {
   const {O_RDONLY,O_NOFOLLOW,O_NONBLOCK}=fs.constants;

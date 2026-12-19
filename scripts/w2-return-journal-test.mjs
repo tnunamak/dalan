@@ -1247,6 +1247,19 @@ test('macOS archive reads prove the opened file and refuse links, swaps and seco
   }}),null,'an ancestor swapped to a link during the check is refused');
 
   reset();
+  assert.equal(darwin({afterOpen:()=>{fs.rmSync(leaf);fs.symlinkSync(path.join(base,'target'),leaf);}}),null,
+    'a leaf swapped to a link after the open is refused at the leaf check');
+
+  reset();
+  fs.rmSync(leaf);(await import('node:child_process')).execFileSync('mkfifo',[leaf]);
+  assert.equal(darwin(),null,'a FIFO leaf is refused without hanging');
+
+  reset();
+  fs.rmSync(root,{recursive:true,force:true});fs.writeFileSync(root,'not a directory');
+  assert.equal(darwin(),null,'an ancestor that is not a directory is refused');
+  fs.rmSync(root);
+
+  reset();
   assert.deepEqual(darwin(),body,'the same tree reads again once nothing has changed');
   assert.throws(()=>readAnchoredOwnerArchive(row,{platform:'win32'}),{code:'w2_archive_platform_unsupported'},
     'a platform with neither reader keeps the typed refusal');
