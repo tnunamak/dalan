@@ -42,3 +42,21 @@ test('its own explicitly scoped finished job appears, and owner listing is uncha
   assert.deepEqual(verified.items.map(item=>item.request_id),[own]);
   assert.match(formatNotice(verified.items),/1 finished job.*fixture-own-job/);
 });
+test('more finished jobs than the cap page oldest-first, so none starve behind newer ones',t=>{
+  const db=fixture(t);
+  // Three finished jobs, cap 2: the first page must be the two oldest (not the two newest, which would
+  // be re-fetched already-announced at every start while the oldest is never reached), and offset
+  // paging must reach the rest.
+  const jobs=[['fixture-oldest-job',now-300000],['fixture-middle-job',now-200000],['fixture-newest-job',now-100000]];
+  for(const [id,at] of jobs) {
+    const iso=new Date(at).toISOString();
+    db.prepare("INSERT INTO assignments VALUES(?,'finished',?,?,NULL)").run(id,consumer,iso);
+    db.prepare('INSERT INTO reports VALUES(?,?)').run(id,iso);
+  }
+  const first=recentOwnerRequestIds(db,{sinceMs,consumer,limit:2});
+  assert.deepEqual(first.ids,['fixture-oldest-job','fixture-middle-job']);
+  assert.equal(first.more,true);
+  const second=recentOwnerRequestIds(db,{sinceMs,consumer,limit:2,offset:first.ids.length});
+  assert.deepEqual(second.ids,['fixture-newest-job']);
+  assert.equal(second.more,false);
+});

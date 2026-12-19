@@ -3562,8 +3562,8 @@ const adminServer=http.createServer(async(req,res)=>{
     // each state is still read through /owner-states with the request's own capability.
     if(url.pathname==='/owner-inbox/recent'&&req.method==='GET') {
       adminOperator(req); res.setHeader('Cache-Control','no-store');
-      const limit=url.searchParams.get('limit');
-      const options={sinceMs:Number(url.searchParams.get('since')),...(limit===null?{}:{limit:Number(limit)})};
+      const limit=url.searchParams.get('limit'), offset=url.searchParams.get('offset');
+      const options={sinceMs:Number(url.searchParams.get('since')),...(limit===null?{}:{limit:Number(limit)}),...(offset===null?{}:{offset:Number(offset)})};
       const consumer=url.searchParams.get('consumer');
       return json(res,200,recentOwnerRequestIds(store.db,consumer===null?options:{...options,consumer}));
     }
