@@ -23,6 +23,8 @@ export function finishUnknownFieldError(field) {
     :`finish takes no ${name}. Call finish again with the same claim_id and without ${name}. No result was stored, and your claim is still open.`;
   return new FinishResultInputError('finish_unknown_field',action,{callError:true});
 }
+// Internal commit fence, never a serialized result field.
+export const FINISH_ATTACHMENT_COMMIT_FENCE=Symbol('finish attachment commit fence');
 export const FINISH_ATTACHMENT_LIMITS=Object.freeze({count:64,perFileBytes:8*1024*1024,totalBytes:64*1024*1024});
 export function finishAttachmentUnavailable() {
   return new FinishResultInputError('finish_attachment_unavailable',

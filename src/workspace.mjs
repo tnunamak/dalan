@@ -1,4 +1,4 @@
-import { FINISH_ATTACHMENT_LIMITS, finishAttachmentUnavailable } from './finish-result.mjs';
+import { FINISH_ATTACHMENT_LIMITS, FINISH_ATTACHMENT_COMMIT_FENCE, finishAttachmentUnavailable } from './finish-result.mjs';
 import { artifactReadyEvent } from './continuing-events.mjs';
 import { workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
@@ -2706,7 +2706,12 @@ export class Workspace {
     this.verifyFinishAttachments(plan,{bytes:false});
     const result=capture();
     this.verifyFinishAttachments(plan);
-    return result;
+    // Only uploads currently have pinned byte generations; other declared
+    // artifacts retain the existing sealed row-binding check.
+    return {...result,[FINISH_ATTACHMENT_COMMIT_FENCE]:()=>{
+      if(!this.store.db.isTransaction)throw new Error('finish attachment verification requires a caller-owned transaction');
+      this.verifyFinishAttachments(plan,{bytes:false});
+    }};
   }
 
   snapshotBusyFinishInTransaction(requestId,claimId,subject,worker,artifactIds,attempt,onRollback,attachments=null) {

@@ -3,7 +3,7 @@ import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchang
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
 import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
-import {blockedReportReason,checkBlockedReportReason,checkFinishResult,finishAttachmentUnavailable} from './finish-result.mjs';
+import {blockedReportReason,checkBlockedReportReason,checkFinishResult,finishAttachmentUnavailable,FINISH_ATTACHMENT_COMMIT_FENCE} from './finish-result.mjs';
 import {implementationGuidance,implementationCompletionWarning,repositoryReadJob,REPOSITORY_READ_GUIDANCE,SEALED_PATCH_TURN_BACK,DECISION_QUESTION_TURN_BACK,sealedPatchBlockedFinish} from './implementation-patch-guidance.mjs';
 import {starvationSchema} from './worker-starvation.mjs';
 import {collectWorkTiming,summarizeWorkTiming} from './work-timing.mjs';
@@ -7525,6 +7525,9 @@ export class Store {
       requestId:id,claimId,epoch:claim.epoch,sealedPatch:sealedCandidate,baseSha:evidence?.base_sha
     }) : null;
     const receipt=materialization?.report_id??`report_${randomUUID()}`, encodedEvidence=evidence?JSON.stringify(evidence):null;
+    // Hashes were verified through pinned descriptors during capture. Check
+    // those generations again at the report boundary.
+    evidence?.[FINISH_ATTACHMENT_COMMIT_FENCE]?.();
     // Authorize and timestamp the report at the insert, after evidence capture.
     const recordedAt=this.nowMs();
     if(this.facadeWithdrawalDue(id,recordedAt)) throw new FacadeFinishCutoff(recordedAt);
