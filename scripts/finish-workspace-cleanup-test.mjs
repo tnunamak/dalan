@@ -189,15 +189,31 @@ try {
     const secondId = `req_${randomUUID()}`;
     await submit(impl(secondId));
     const done = await finish(first);
-    assert(done.next_job?.request_id === secondId && done.next_job.claim_id, `the finish must hand the next job: ${JSON.stringify(done)}`);
-    await ok('list_files', { request_id: secondId, claim_id: done.next_job.claim_id });
-    assert(fs.existsSync(tree(secondId)) && row(secondId), 'the handed-off job must have its own workspace');
+    let secondClaimId;
+    if (process.env.DALAN_W1_LIVE === '1') {
+      // With the fair claim order on, a finish hands the next seat only to the exact verified bridge run
+      // (r091-v3-w1-exchange-scope). This local bridge presents no builtin transport run, so the finish hands no job and holds
+      // its exchange. The hand-off to a verified run is proven at the store level in src/w1-exchange-scope.test.mjs. What this
+      // case still proves here: the finish names the queued job without taking it, and the cleanup property below holds when
+      // the worker claims it in the ordinary way.
+      assert(!done.next_job && !done.handoff_claims?.length, `an unverified run is handed no job: ${JSON.stringify(done)}`);
+      assert.equal(done.finish_exchange?.disposition, 'held');
+      assert.equal(done.finish_exchange?.hold_reason, 'run_binding_unverified');
+      assert.equal(done.next_queued?.[0]?.request_id, secondId, 'the queued job is named, not taken');
+      assert(!row(secondId) && !fs.existsSync(tree(secondId)), 'a queued job has no workspace before it is claimed');
+      secondClaimId = (await ok('claim', { request_id: secondId, claimant: 'dot' })).claim_id;
+    } else {
+      assert(done.next_job?.request_id === secondId && done.next_job.claim_id, `the finish must hand the next job: ${JSON.stringify(done)}`);
+      secondClaimId = done.next_job.claim_id;
+    }
+    await ok('list_files', { request_id: secondId, claim_id: secondClaimId });
+    assert(fs.existsSync(tree(secondId)) && row(secondId), 'the next job must have its own workspace');
     assert(await rowGone(first.id) && !fs.existsSync(tree(first.id)), 'the finished tree must be removed while the next workspace lives');
-    const second = { id: secondId, claimId: done.next_job.claim_id };
+    const second = { id: secondId, claimId: secondClaimId };
     const receipt = await finish(second);
     assert(receipt.receipt_id, `the handed-off job must finish: ${JSON.stringify(receipt)}`);
     assert(await rowGone(secondId) && !fs.existsSync(tree(secondId)), 'the second finish removes its own tree');
-    console.log('PASS finish_handoff hands the next job; the next claim keeps its workspace; each finish cleans only its own tree');
+    console.log('PASS the next job (handed, or claimed after a held exchange) keeps its workspace; each finish cleans only its own tree');
   }
 
   // 5. Read-only and no-workspace assignments finish exactly as today: nothing to clean, no error.
