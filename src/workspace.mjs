@@ -111,6 +111,15 @@ const UPLOAD_STAGE_JOB={count:64,bytes:64*1024*1024};
 const UPLOAD_STAGE_OWNER={count:256,bytes:256*1024*1024};
 // Opaque orphan names have no trustworthy request or owner attribution.
 const ORPHAN_RETIREMENT_RESERVE={count:64,bytes:256*1024*1024};
+const ORPHAN_ARTIFACT_HORIZON_MS=24*60*60*1000;
+
+// Filesystem mtimes are civil time. Store's monotonic-derived epoch is only
+// for persisted deadlines and holds, never for aging unindexed bytes.
+export function artifactFilesystemAgeReached(kind, modifiedNs, civilNowMs=Date.now()) {
+  const horizon=kind==='staging'?ARTIFACT_STAGING_HORIZON_MS:kind==='orphan'?ORPHAN_ARTIFACT_HORIZON_MS:null;
+  return horizon!==null&&typeof modifiedNs==='bigint'&&Number.isSafeInteger(civilNowMs)&&
+    modifiedNs<=BigInt(civilNowMs-horizon)*1000000n;
+}
 
 function requireUploadStageCapacity(db,requestId,principal,addedCount,addedBytes) {
   if(!addedCount&&!addedBytes) return;
@@ -1566,7 +1575,7 @@ export class Workspace {
         const staged=path.join(artifacts,id);
         try {
           this.store.transaction(()=>{
-            if(this.store.nowMs()-fs.statSync(staged).mtimeMs<ARTIFACT_STAGING_HORIZON_MS) return;
+            if(!artifactFilesystemAgeReached('staging',fs.statSync(staged,{bigint:true}).mtimeNs)) return;
             fs.unlinkSync(staged);summary.artifacts_removed++;
           });
         } catch(error) { if(error.code!=='ENOENT') failed({artifact_id:id},error); }
@@ -1578,9 +1587,8 @@ export class Workspace {
         this.store.transaction(()=>{
           const nowMs=this.store.nowMs();
           if(indexed.get(id,file)||retiring.get(id,file)||held(id,nowMs)) return;
-          const orphanCutoff=BigInt(Math.trunc(nowMs)-24*60*60*1000)*1000000n;
           const observed=workspaceArtifactSnapshot(id,file);
-          if(!observed||observed.modifiedNs>orphanCutoff) return;
+          if(!observed||!artifactFilesystemAgeReached('orphan',observed.modifiedNs)) return;
           const reserve=orphanReserve.get(),limit=BigInt(ORPHAN_RETIREMENT_RESERVE.bytes);
           // A single oversized file consumes the entire reserve. Do not
           // count it as a small file or infer ownership from its name.

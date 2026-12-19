@@ -11,7 +11,7 @@ const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-artifact-durable-'));
 process.env.HOME=home; // src/workspace.mjs reads HOME at import
 process.env.DOT_BRIDGE_MIN_FREE_BYTES='0';
 const {Store}=await import('../src/store.mjs');
-const {Workspace}=await import('../src/workspace.mjs');
+const {Workspace,artifactFilesystemAgeReached}=await import('../src/workspace.mjs');
 const {ARTIFACT_STAGING_HORIZON_MS,ARTIFACT_STAGING_PREFIX}=await import('../src/artifact-durable-write.mjs');
 const MIN=60000,HOUR=60*MIN,now=Date.parse('2026-12-14T00:00:00.000Z');
 const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:HOUR};
@@ -23,6 +23,21 @@ const job=()=>{
   store.submit({schema_version:1,request_id:id,brief:'durable',inputs:[],expected_output:'one',execution_scope:'read-only'},{mode:'none'},'','owner');
   return {id,claim:store.claim(id,'worker-a','sub-a',10)};
 };
+test('the sweep ages filesystem names against civil time, not Store hold time',()=>{
+  const civilNow=1_000_000_000;
+  const logicalNow=civilNow+48*HOUR; // Clock moved backwards since the Store anchored its epoch.
+  for(const [kind,horizon] of [['staging',ARTIFACT_STAGING_HORIZON_MS],['orphan',24*HOUR]]) {
+    const fsTime=ms=>BigInt(ms)*1000000n;
+    const fresh=fsTime(civilNow-60000);
+    assert.equal(artifactFilesystemAgeReached(kind,fresh,logicalNow),true,'using the logical epoch would retire a fresh file');
+    assert.equal(artifactFilesystemAgeReached(kind,fresh,civilNow),false,kind);
+    const threshold=fsTime(civilNow-horizon);
+    assert.equal(artifactFilesystemAgeReached(kind,threshold+1n,civilNow),false,kind);
+    assert.equal(artifactFilesystemAgeReached(kind,threshold,civilNow),true,kind);
+    assert.equal(artifactFilesystemAgeReached(kind,fsTime(civilNow+60000),civilNow),false,'future mtimes stay');
+  }
+});
+
 const spyIo=({failFsyncOn}={})=>{
   const log=[],fdPath=new Map();
   const io={...fs,
