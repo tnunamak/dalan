@@ -182,16 +182,22 @@ export function formatInbox(inbox) {
     const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:'';
     const superseded=i.superseded_by?` [superseded by ${i.superseded_by}; kept as evidence, not sent to the parent]`:'';
     const pickup=i.requester_pickup;
+    const pickupFacts=pickup?[pickup.host_start.state==='observed'?'host start observed':'host start unknown',
+      pickup.requester_read.state==='observed'?'result read observed':'result read not observed']:[];
     const pickupHint=pickup&&pickup.notification.state!=='not_requested'?[
       pickup.notification.state==='accepted'?'notice accepted':
         pickup.notification.state==='held'?`notice held: ${pickup.notification.reason}`:
           `notice acceptance unknown: ${pickup.notification.reason}`,
-      pickup.host_start.state==='observed'?'host start observed':'host start unknown',
-      pickup.requester_read.state==='observed'?'result read observed':'result read not observed',
+      ...pickupFacts,
       'the result is recoverable here',
     ].join('; '):null;
-    const delivered=pickupHint?` [${pickupHint}]`:i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':
-      i.group==='finished_unread'&&i.notice_delivery?` [notice delivery unknown: ${i.notice_delivery.uncertain_reason??'no reason recorded'}; the result is recoverable here]`:'';
+    // The persisted delivery disposition is independent of pickup evidence.
+    const uncertain=i.group==='finished_unread'&&i.notice_delivery?.delivery==='unknown';
+    const delivered=uncertain?` [${[
+      `notice delivery unknown: ${i.notice_delivery.uncertain_reason??'no reason recorded'}`,
+      'the result is recoverable here',...pickupFacts,
+    ].join('; ')}]`:pickupHint?` [${pickupHint}]`:
+      i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':'';
     const verification=i.verification_evidence?` [${verificationSummary(i.verification_evidence)}]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:i.group==='dot_pickup_stall'?
       ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+delivered+superseded+held+verification;
