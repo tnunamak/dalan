@@ -601,6 +601,65 @@ test('StreamingBatchPreviewKeepsApprovedReservationPriorityAndWorkerScope',t=>{
   assert.equal(store.batchClaimRoom(subject,worker,6,6).reservedId,reserved);
 });
 
+test('a late queued reservation takes the first bounded batch slot and only its own credit',async t=>{
+  const routeWidthEnforced=process.env.DALAN_W1_LIVE==='1';
+  for(const [width,busy] of [[1,true],[1,false],[2,false]]) {
+    await t.test(`route width ${width}, ${busy?'only reserved credit':'one ordinary lane'}`,async t=>{
+      const running='batch_reservation_running',older='batch_reservation_older',reserved='batch_reservation_late';
+      const {store,advance}=fixture(t,busy?[running]:[],{capacity:2,limits:{leaseMs:3600000,laneCapacity:2},
+        w1QualifiedReservationWidth:width});
+      const put=request_id=>store.submit({
+        schema_version:1,request_id,brief:'Ordinary reservation fixture.',inputs:[],
+        expected_output:'Result',execution_scope:'read-only',
+      },{mode:'none'},null,'owner');
+      if(busy)assert.ok(take(store)(running,'existing-lane','queued').claim_id);
+      advance(1000); put(older);
+      advance(1000); put(reserved);
+      assert.deepEqual(store.ordinaryBatchReady(worker,1).map(x=>x.request_id),[older]);
+      // Only the issuance of the live reservation is simulated; listing, plan,
+      // per-grant admission and durable accounting are the real Store methods.
+      const state=store.db.prepare('SELECT status FROM assignments WHERE request_id=?');
+      store.admissionReservation=name=>name===worker&&state.get(reserved).status==='queued'?{request_id:reserved}:null;
+      const room=store.batchClaimRoom(subject,worker,2,2);
+      const offered=busy?1:2;
+      const prepared=[];
+      const result=await store.claimBatch({...options,available:offered,acquisitionId:'late-reservation'},(id,key,mode)=>{
+        prepared.push(id);
+        return take(store)(id,key,mode);
+      });
+      const ordinary=!busy&&(!routeWidthEnforced||width===2);
+      const ids=ordinary?[reserved,older]:[reserved];
+      assert.deepEqual(prepared,ids);
+      assert.deepEqual(result.claims.map(x=>x.request_id),ids);
+      assert.equal(room.free_lanes,busy?0:1);
+      assert.equal(room.reservedId,reserved);
+      assert.equal(room.available,offered);
+      assert.equal(store.get(older).status,ordinary?'claimed':'queued');
+      if(!ordinary)assert.deepEqual(result.acquisition_receipt.slots[1],noGrant(1,routeWidthEnforced?'reservation_width':'capacity_unavailable'));
+      assert.equal(store.freeLanes(subject,worker),busy||ordinary?0:1);
+    });
+  }
+});
+
+test('a filtered reservation never lends its held lane to an ordinary batch candidate',async t=>{
+  const running='batch_filtered_reservation_running',older='batch_filtered_reservation_older',reserved='batch_filtered_reservation_late';
+  const {store}=fixture(t,[running,older,reserved],{capacity:2,limits:{leaseMs:3600000,laneCapacity:2},
+    repositoryOfferReady:payload=>payload.request_id!==reserved});
+  assert.ok(take(store)(running,'existing-filtered-lane','queued').claim_id);
+  store.admissionReservation=name=>name===worker?{request_id:reserved}:null;
+  assert.equal(store.ordinaryBatchReady(worker,1)[0].request_id,older);
+  const room=store.batchClaimRoom(subject,worker,2,2);
+  assert.equal(room.free_lanes,0);
+  assert.equal(room.reservedId,null);
+  assert.equal(room.available,0);
+  // A stale positive caller-side offer must still not spend the held lane.
+  const result=await store.claimBatch({...options,next:1,available:1,acquisitionId:'filtered-reservation'},impossible);
+  assert.deepEqual(result.claims,[]);
+  assert.deepEqual(result.acquisition_receipt.slots,[noGrant(0,'capacity_unavailable',older)]);
+  assert.equal(store.get(older).status,'queued');
+  assert.equal(store.get(reserved).status,'queued');
+});
+
 function freshPrepFixture(t,ids,limits={}) {
   let now=start;
   const store=new Store(':memory:',{w1QualifiedReservationWidth:8,now:()=>now});
