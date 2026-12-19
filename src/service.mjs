@@ -8,7 +8,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isIP } from 'node:net';
 import { defaultPath } from './paths.mjs';
-import { managedServiceDataPath, matchesStoredServiceHome, serviceHomeDirectoryDigest, readServiceOperatorKey, readStoredServiceOwner, verifyManagedServiceOwner } from './service-home-binding.mjs';
+import { managedServiceDataPath, matchesStoredServiceHome, serviceHomeDirectoryDigest, readServiceOperatorKey, readStoredServiceOwner, verifyManagedServiceOwner, restoredHomeRebindHint, rebindStoppedLegacyRollback } from './service-home-binding.mjs';
 import { installPlanBindingMatches, installPlanFields, serviceInstallPlanDigest } from './service-plan-binding.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { redactSinkText } from './redaction.mjs';
@@ -337,7 +337,7 @@ function checkHomeScope(home, configDir, o, workers) {
     if (!existing) fail(`service receipt changed during install preflight: ${receiptFile}`);
     const homeBinding = serviceHomeDirectoryDigest(home, configDir);
     if (!homeBinding || !matchesStoredServiceHome(existing, homeBinding)) {
-      fail('this is no longer the inspected service home; refusing to change its install record');
+      fail(restoredHomeRebindHint(o.home,configDir,defaultPath(o.home,'.local/share/dot-bridge'),existing) ?? 'this is no longer the inspected service home; refusing to change its install record');
     }
     const data=managedServiceDataPath(home,defaultPath(home,'.local/share/dot-bridge'),existing);
     if (Object.hasOwn(existing,'install_owner_sha256')||readStoredServiceOwner(data)!==null)
@@ -1093,6 +1093,16 @@ export async function serviceMain(argv, seams = {}) {
     return result;
   }
   if (action !== 'install') fail('use dalan service install, uninstall, update, auto-update, workspace, steward, status, recover or migrate-workers');
+  if(args.includes('--repair-restored-home')) {
+    const parsed=parseArgs(args,{values:['--home'],flags:['--repair-restored-home','--confirm-same-home']});
+    const home=parsed['--home'];
+    if(parsed._.length || typeof home!=='string' || !path.isAbsolute(home) || !SAFE_PATH.test(home))
+      fail('Use dalan service install --home ABSOLUTE_PATH --repair-restored-home --confirm-same-home');
+    if(!parsed['--confirm-same-home'])fail('Confirm this is the original stopped home by passing --confirm-same-home.');
+    const result=rebindStoppedLegacyRollback(home,defaultPath(home,'.config/dot-bridge'),defaultPath(home,'.local/share/dot-bridge'));
+    (seams.out??console.log)('Restored home binding repaired. The service was not started and its release, keys and routes were not changed.');
+    return result;
+  }
   const o = parseOptions(args, seams.env ?? process.env);
   if (o.help) return serviceMain(['help'], seams);
   const out0 = seams.out ?? console.log;

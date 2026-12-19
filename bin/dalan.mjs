@@ -26,7 +26,7 @@ if(process.argv[2]===versionFlag || process.argv[2]?.startsWith(versionFlag+'=')
 // These local-only modes must not hand off to an installed program.
 const localReadiness = process.argv[2] === 'doctor' && process.argv.slice(3).includes('--readiness');
 const localUnitPreparation = process.argv[2] === 'service' && process.argv[3] === 'install'
-  && process.argv.slice(4).includes('--write-units-only');
+  && process.argv.slice(4).some(flag=>flag==='--write-units-only'||flag==='--repair-restored-home');
 // Follow the version the service runs, so the CLI and the service never drift. Then find the recorded home without DALAN_HOME.
 let followed;
 try { followed = localReadiness || localUnitPreparation ? null : followTarget({ ownBin: fileURLToPath(import.meta.url), argv: process.argv.slice(2) }); }
