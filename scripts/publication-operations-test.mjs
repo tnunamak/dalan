@@ -389,14 +389,12 @@ test('W3-43 a dispatch with no settle is uncertain and is read back read-only, n
     // The process dies after the push: every call to the Store after the reserve is lost.
     const inner = ledgerOver(store, { trace: f.trace });
     let reserved = false;
-    const dying = { check: inner.check, reserve: async p => { if (reserved) throw new Error('process gone'); const r = await inner.reserve(p); reserved = true; return r; },
+    // The draft intent is readable (peek works); only the claim reserve and later calls are lost: the original ledger_unconfirmed path.
+    const dying = { check: inner.check, peek: inner.peek, reserve: async p => { if (reserved) throw new Error('process gone'); const r = await inner.reserve(p); reserved = true; return r; },
       settle: async () => { throw new Error('process gone'); }, observe: async () => { throw new Error('process gone'); }, complete: async () => { throw new Error('process gone'); } };
     const first = await refused(f.publish(f.makeRow('ledger_crash_1'), { ledger: dying }));
     assert.ok(reserved); assert.equal(f.pushes(), 1); assert.equal(f.creates(), 0);
-    // r091-wide-draft-login-mutants: with the Store unreachable after the push, the draft intent cannot be read back, so the draft route stays fenced
-    // before any draft claim is even attempted.
-    assert.equal(first.publicationCode, 'authority', 'the draft intent is not confirmed, so the draft is not created');
-    assert.equal(first.local_code, 'draft_route_unfenced');
+    assert.equal(first.publicationCode, 'ledger_unconfirmed', 'the draft is not reserved, so it is not created');
     const [held] = store.publication.forRequest('ledger_crash_1');
     assert.equal(held.stage, 'reserved_branch');
     // The claim lapses: the stage is uncertain, and the next run only reads the remote.
@@ -423,6 +421,18 @@ test('W3-43 a dispatch with no settle is uncertain and is read back read-only, n
     assert.equal(two.stage, 'dispatch_uncertain'); assert.equal(two.terminal, null);
     assert.ok(two.observations.some(o => o.kind === 'branch_head' && o.data.head === null), 'absence is an observation, not a conclusion');
     s2.db.close(); fs.rmSync(g.root, { recursive: true, force: true });
+    // r091-wide-draft-login-mutants: when the Store is unreachable for the draft intent too, the draft route stays fenced before any claim
+    // is attempted. Same crash, no readable intent: still one push and no draft.
+    {
+      const h = fixture(tmp('w3-43d-')), s3 = openStore(h.root, clock), inner3 = ledgerOver(s3, { trace: h.trace });
+      let reserved3 = false;
+      const gone = async () => { throw new Error('process gone'); };
+      const blind = { check: inner3.check, reserve: async p => { if (reserved3) throw new Error('process gone'); const r = await inner3.reserve(p); reserved3 = true; return r; }, settle: gone, observe: gone, complete: gone };
+      const blindFirst = await refused(h.publish(h.makeRow('ledger_crash_3'), { ledger: blind }));
+      assert.ok(reserved3); assert.equal(h.pushes(), 1); assert.equal(h.creates(), 0);
+      assert.equal(blindFirst.publicationCode, 'authority'); assert.equal(blindFirst.local_code, 'draft_route_unfenced');
+      s3.db.close(); fs.rmSync(h.root, { recursive: true, force: true });
+    }
     store.db.close();
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
