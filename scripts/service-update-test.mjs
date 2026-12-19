@@ -476,7 +476,7 @@ try {
     fs.writeFileSync(marker, 'old');
     const rename = fs.renameSync;
     fs.renameSync = function(source, destination) {
-      if (destination === path.join(f.home, 'update-transaction.json') && fs.existsSync(source) && JSON.parse(fs.readFileSync(source, 'utf8')).phase === 'committed') {
+      if (destination === path.join(f.home, 'update-transaction.json') && fs.existsSync(source) && JSON.parse(fs.readFileSync(source, 'utf8')).phase === 'committed_retaining') {
         throw new Error('committed journal rename failed');
       }
       return rename.call(fs, source, destination);
@@ -496,7 +496,7 @@ try {
     const marker = path.join(f.home, '.config', 'dot-bridge', 'mutable'); fs.writeFileSync(marker, 'old');
     const rename = fs.renameSync;
     fs.renameSync = function(source, destination) {
-      if (destination === path.join(f.home, 'update-transaction.json') && fs.existsSync(source) && JSON.parse(fs.readFileSync(source, 'utf8')).phase === 'committed') {
+      if (destination === path.join(f.home, 'update-transaction.json') && fs.existsSync(source) && JSON.parse(fs.readFileSync(source, 'utf8')).phase === 'committed_retaining') {
         rename.call(fs, source, destination);
         throw new Error('committed journal directory sync failed');
       }
@@ -513,7 +513,7 @@ try {
     assert.equal(result.outcome, 'commit_uncertain'); assert.match(result.cleanup_warning, /durability check failed/);
     assert.equal(fs.readFileSync(marker, 'utf8'), 'candidate mutation');
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(path.join(f.home, 'versions', '0.7.0', 'node_modules', '@tnunamak', 'dalan')));
-    assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, 'update-transaction.json'), 'utf8')).phase, 'committed');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, 'update-transaction.json'), 'utf8')).phase, 'committed_retaining');
     assert.ok(fs.existsSync(path.join(f.home, 'update-backup', 'snapshot', '.snapshot-complete.json')));
   }
   {
@@ -521,7 +521,7 @@ try {
     const marker = path.join(f.home, '.config', 'dot-bridge', 'mutable'); fs.writeFileSync(marker, 'old');
     const rename = fs.renameSync;
     fs.renameSync = function(source, destination) {
-      if (destination === path.join(f.home, 'update-transaction.json') && fs.existsSync(source) && JSON.parse(fs.readFileSync(source, 'utf8')).phase === 'committed') {
+      if (destination === path.join(f.home, 'update-transaction.json') && fs.existsSync(source) && JSON.parse(fs.readFileSync(source, 'utf8')).phase === 'committed_retaining') {
         fs.writeFileSync(destination, '{ambiguous journal');
         throw new Error('committed journal visibility is ambiguous');
       }
@@ -588,7 +588,7 @@ try {
       return rm.call(fs, file, ...rest);
     };
     if (warnDurability) fs.renameSync = function (from, to) {
-      if (to === path.join(f.home, 'update-transaction.json') && JSON.parse(fs.readFileSync(from, 'utf8')).phase === 'committed') {
+      if (to === path.join(f.home, 'update-transaction.json') && JSON.parse(fs.readFileSync(from, 'utf8')).phase === 'committed_retaining') {
         rename.call(fs, from, to);
         throw new Error('fixture committed journal durability check failed');
       }
@@ -748,7 +748,7 @@ test('a visible but non-durable commit has its own outcome', async t => {
   const rename=fs.renameSync.bind(fs);
   t.mock.method(fs,'renameSync',(from,to)=>{
     rename(from,to);
-    if(to===marker&&JSON.parse(fs.readFileSync(to,'utf8')).phase==='committed') {
+    if(to===marker&&JSON.parse(fs.readFileSync(to,'utf8')).phase==='committed_retaining') {
       throw new Error('fixture directory sync failed');
     }
   });

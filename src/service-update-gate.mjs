@@ -4,10 +4,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { acquireUpdateLock } from './service-update-lock.mjs';
+import { COMMITTED_RETENTION_PHASE, isCommittedUpdatePhase } from './update-fence.mjs';
 
 const JOURNAL = 'update-transaction.json';
 const ATTEMPT = 'recovery-attempt';
-const PHASES = new Set(['prepared', 'switched', 'committed', 'forward_retaining']);
+const PHASES = new Set(['prepared', 'switched', 'committed', 'forward_retaining', COMMITTED_RETENTION_PHASE]);
 // What a refused rollback leaves (src/service-update.mjs `keepForward`); the same names src/service.mjs `isServiceHomeEntry` accepts.
 const KEPT = /^update-backup\.kept-[0-9TZ]+-[0-9]+$/;
 const real = dir => { try { return fs.realpathSync(dir); } catch { return path.resolve(dir); } };
@@ -33,7 +34,9 @@ export function updateWindowOpen(home = os.homedir(), { onAbandoned = exitForRec
   try { journal = JSON.parse(text); } catch { return true; }
   if (journal === null || typeof journal !== 'object' || Array.isArray(journal) || !Object.hasOwn(journal, 'phase')) return true;
   const held = automaticRecoveryHeld(home, text);
-  const open = held || journal.phase !== 'prepared' && journal.phase !== 'committed';
+  const committed = isCommittedUpdatePhase(journal.phase) && (journal.phase !== COMMITTED_RETENTION_PHASE ||
+    typeof journal.fence_release === 'string' && !!journal.fence_release);
+  const open = held || journal.phase !== 'prepared' && !committed;
   if (!held && (journal.phase === 'prepared' || journal.phase === 'switched') && recoverable(home, journal)) handOnIfAbandoned(home, onAbandoned, now);
   return open;
 }

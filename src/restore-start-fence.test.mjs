@@ -64,7 +64,7 @@ const sourceNodes=()=>[[dir,'dir'],[stage,'dir'],[staged,'new'],...tails.map(tai
 test('fake low-level restore stops at each failed move and never claims rollback or completion',()=>{
   for(let fault=0;fault<5;fault++)for(const landed of [false,true]){
     const f=syntheticFs(sourceNodes(),{fault,landed});
-    assert.throws(()=>activateStagedDatabase({db,aside,staged,io:f.io}),{code:'restore_recovery_required'});
+    assert.throws(()=>activateStagedDatabase({db,aside,staged,io:f.io}),error=>error.code==='restore_recovery_required'&&/Do not start an earlier release/.test(error.message));
     assert.equal(f.renames.length,fault+1);
     assert.equal(f.nodes.has(receipt),false);
     assert.equal(f.nodes.has(stage),true);
@@ -525,9 +525,32 @@ test('forward custody preserves typed recovery holds across the update result bo
 test('forward custody fences the candidate and treats missing forward release as unreadable',()=>{
   let journal={phase:'forward_retaining',fence_release:'next'};
   const check=updateSourceSeam('./update-fence.mjs','const PHASES','\n}', 'checkUpdateFence',
-    {path,fs:{readFileSync:()=>JSON.stringify(journal)}});
+    {path,fs:{readFileSync:()=>JSON.stringify(journal)},COMMITTED_RETENTION_PHASE:'committed_retaining'});
   assert.doesNotThrow(()=>check({home:'/fixture',version:'next'}));
   assert.throws(()=>check({home:'/fixture',version:'old'}),/update_fence_mismatch/);
   journal={phase:'forward_retaining'};
   assert.throws(()=>check({home:'/fixture',version:'old'}),/update_fence_unreadable/);
+});
+
+test('a new commit retains custody without using the old auto-discard phase',()=>{
+  // v0.9.90 service-update.mjs readJournal accepted only these phases
+  // before entering its cleanup that discards the committed snapshot.
+  const v0990Phases=new Set(['prepared','switched','committed']);
+  const phase='committed_retaining';
+  assert.equal(v0990Phases.has(phase),false);
+  let journal={phase,backup_migration:null,fence_release:'next'};
+  const check=updateSourceSeam('./update-fence.mjs','const PHASES','\n}','checkUpdateFence',
+    {path,fs:{readFileSync:()=>JSON.stringify(journal)},COMMITTED_RETENTION_PHASE:phase});
+  assert.doesNotThrow(()=>check({home:'/fixture',version:'next'}));
+  assert.throws(()=>check({home:'/fixture',version:'previous'}),/update_fence_mismatch/);
+  journal={...journal,fence_release:''};
+  assert.throws(()=>check({home:'/fixture',version:'next'}),/update_fence_unreadable/);
+  const archived=[];
+  const recover=updateSourceSeam('./service-update.mjs','function restoreFromJournal','\n// Run at service start','restoreFromJournal',{
+    isCommittedUpdatePhase:value=>value==='committed'||value===phase,
+    archiveCommittedUpdateFallback:home=>{archived.push(home);return '/fixture/kept';},
+    discardJournal:()=>assert.fail('a retained commit may not discard its fallback'),
+  });
+  assert.match(recover('/fixture',{phase,backup_migration:null}),/fallback kept/);
+  assert.deepEqual(archived,['/fixture']);
 });

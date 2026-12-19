@@ -12,7 +12,7 @@ const stageName=/^\.restore-stage-[A-Za-z0-9]+$/;
 const treeTail=/^\.(?:restore-\d+|previous-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 const isTreeResidue=(name,base)=>name.startsWith(base)&&treeTail.test(name.slice(base.length));
 export const restoreRecoveryRequired=(cause=null)=>Object.assign(new Error(
-  'restore_recovery_required: Dalan cannot prove the canonical Store is safe to open. Keep the database, its sidecars, and any staged or prior copies unchanged. Stop writers and have the owner verify recovery before starting this home.',
+  'restore_recovery_required: Dalan cannot prove the canonical Store is safe to open. Keep the database, its sidecars, and any staged or prior copies unchanged. Stop writers and have the owner verify recovery before starting this home. Use the Dalan release that left these recovery records or a newer one. Do not start an earlier release while custody is unresolved.',
   cause?{cause}:{}),{code:'restore_recovery_required'});
 
 export function present(file,io=fs) {

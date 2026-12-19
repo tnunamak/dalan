@@ -8,6 +8,7 @@ import { matchesStoredServiceHome, serviceHomeDirectoryDigest } from './service-
 import { verifyManagedEntries } from './service-manifest.mjs';
 import { installPlanBindingMatches } from './service-plan-binding.mjs';
 import { pendingUpdate, keptUpdates } from './service-update-gate.mjs';
+import { COMMITTED_RETENTION_PHASE } from './update-fence.mjs';
 
 const RELEASE_PIN=/^sha512-[A-Za-z0-9+/]{86}==$/;
 const VERSION=/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
@@ -34,7 +35,7 @@ export function readServiceReadiness(home) {
   if (!home) return result;
   const pending = pendingUpdate(home), kept = keptUpdates(home);
   return { ...result,
-    ...(pending ? { pending_update: { ...pending, remedy: pending.phase === 'committed' ? 'The update committed; the next update run or service start removes its record.' : 'If no update is running (dalan service status shows it), restart the service: its start runs dalan service recover first, which finishes or undoes the update.' } } : {}),
+    ...(pending ? { pending_update: { ...pending, remedy: pending.phase === COMMITTED_RETENTION_PHASE ? 'The update committed; backup custody still needs confirmation. Use the Dalan release that wrote the journal or a newer one before downgrading.' : pending.phase === 'committed' ? 'The update committed; the next update run or service start removes its record.' : 'If no update is running (dalan service status shows it), restart the service: its start runs dalan service recover first, which finishes or undoes the update.' } } : {}),
     ...(kept.length ? { kept_updates: kept.map(entry => ({ path: entry, remedy: 'A refused rollback kept the copy saved before an update. Fix forward with dalan service update once a corrected release is out, or read the copy with dalan restore --archive.' })) } : {}) };
 }
 function readInstallRecord(home) {
@@ -116,7 +117,9 @@ export function formatServiceReadiness(result) {
     'home-storage-not-observed': 'Whether this bridge home is on local, unsynced storage could not be observed. Check by hand that it is.',
     'installer-record-present': 'A legacy service install record is present without a completion milestone.',
   };
-  const pending = result.pending_update && result.pending_update.phase !== 'committed'
+  const pending = result.pending_update?.phase === COMMITTED_RETENTION_PHASE
+    ? ` ${result.pending_update.remedy}`
+    : result.pending_update && result.pending_update.phase !== 'committed'
     ? ` A pending update record (phase ${result.pending_update.phase}, written ${result.pending_update.age_s ?? 'an unknown number of'} s ago) is in this home; if no update is running, the update stopped part way: ${result.pending_update.remedy}` : '';
   const kept = result.kept_updates?.length ? ` ${result.kept_updates.length} kept update ${result.kept_updates.length === 1 ? 'copy is' : 'copies are'} in this home (${result.kept_updates.map(entry => entry.path).join(', ')}): ${result.kept_updates[0].remedy}` : '';
   const pin=result.artifact_pin?` Release pin ${result.artifact_pin.version} (${result.artifact_pin.integrity}) recorded, not verified serving.`:' Release pin not observed.';
