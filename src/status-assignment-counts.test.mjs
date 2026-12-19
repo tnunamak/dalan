@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { migrateStatusAssignmentCounts, readStatusAssignmentCounts, statusAssignmentWorkers } from './status-assignment-counts.mjs';
+const db=new DatabaseSync(':memory:');
+db.exec(`CREATE TABLE assignments(request_id INTEGER PRIMARY KEY,target_worker TEXT NOT NULL,status TEXT NOT NULL,valid INTEGER);
+ CREATE INDEX assignments_expiry ON assignments(status,valid);
+ CREATE INDEX assignments_worker_status ON assignments(target_worker,status);
+ WITH RECURSIVE work(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM work WHERE n<50000)
+ INSERT INTO assignments SELECT n,CASE WHEN n%2=0 THEN 'a' ELSE 'b' END,'finished',0 FROM work;
+ INSERT INTO assignments VALUES(50001,'a','queued',1),(50002,'b','queued',0)`);
+migrateStatusAssignmentCounts(db);
+const rows=worker=>readStatusAssignmentCounts(db,'valid=1',worker).map(r=>({...r}));
+const oracle=(worker)=>db.prepare("SELECT status,count(*) count FROM assignments WHERE (status<>'queued' OR valid=1) "+(worker===undefined?'':'AND target_worker=?')+" GROUP BY status ORDER BY status").all(...(worker===undefined?[]:[worker])).map(r=>({...r}));
+const check=()=>{for(const who of [undefined,'a','b','c'])assert.deepEqual(rows(who),oracle(who));};
+check(); assert.equal(db.prepare('SELECT count(*) n FROM status_assignment_counts').get().n,4);
+db.exec("BEGIN; UPDATE assignments SET target_worker='c',status='cancelled' WHERE request_id=1; DELETE FROM assignments WHERE request_id=2; INSERT INTO assignments VALUES(60000,'c','claimed',0);");
+check(); assert.deepEqual(statusAssignmentWorkers(db),['a','b','c']);db.exec('ROLLBACK');check();
+db.exec("UPDATE assignments SET target_worker='c',status='cancelled' WHERE request_id=1; DELETE FROM assignments WHERE request_id=2;");check();
+const old=db.prepare("EXPLAIN QUERY PLAN SELECT status,count(*) count FROM assignments WHERE status<>'queued' OR valid=1 GROUP BY status").all().map(r=>r.detail);
+assert(old.some(line=>/SCAN assignments/.test(line)));
+const fresh=db.prepare("EXPLAIN QUERY PLAN SELECT count(*) count FROM assignments WHERE status='queued' AND valid=1").all().map(r=>r.detail);
+assert(fresh.some(line=>/SEARCH assignments.*status=/.test(line)));
+console.log('PASS 50,000 historical rows, compact counters, exact old answers, transfer/deletion/rollback, indexed live queue');
+db.close();

@@ -1,4 +1,5 @@
 import {openBridgeDatabase} from './restore-start-fence.mjs';
+import { migrateStatusAssignmentCounts, readStatusAssignmentCounts, statusAssignmentWorkers } from './status-assignment-counts.mjs';
 import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { REVIEW_MARK } from './review-cohort.mjs';
@@ -145,7 +146,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-export const SUPPORTED_SCHEMA_VERSION = 90;
+export const SUPPORTED_SCHEMA_VERSION = 92;
 const ADMISSION_RESERVATION_MS = 15_000;
 // W1-20 v3-silent: a held-job notice the owner channel did not take is retried after ten minutes (src/alerts.mjs).
 const HELD_NOTICE_RETRY_MS = 600_000;
@@ -201,7 +202,9 @@ function validateQuestion(questionId,text) {
 }
 
 function unsupportedSchemaVersion(found,filename) {
-  return new Error(`database schema version ${found} is newer than supported version ${SUPPORTED_SCHEMA_VERSION}, so this Dalan cannot open it. ${schemaRefusalFix(filename,SUPPORTED_SCHEMA_VERSION)} Do not reset user_version.`);
+  return Object.assign(new Error(`database schema version ${found} is newer than supported version ${SUPPORTED_SCHEMA_VERSION}, so this Dalan cannot open it. ${schemaRefusalFix(filename,SUPPORTED_SCHEMA_VERSION)} Do not reset user_version.`), {
+    code: 'unsupported_schema_version', foundVersion: found, supportedVersion: SUPPORTED_SCHEMA_VERSION,
+  });
 }
 
 // Owner decisions on a finished result, in the words the CLI takes. 'stale' is only ever written by the sweep.
@@ -1640,6 +1643,8 @@ export class Store {
       // sealed pre-upgrade copy and witness checkpoint first.
       migrateDeletedCandidateCleanup(this.db); // Includes the additive path index for existing schema 90.
       if(version<90) this.db.exec('PRAGMA user_version=90;');
+      // Derived from current claims only; neither index nor scan state is a restore fact.
+      this.db.exec("CREATE INDEX IF NOT EXISTS claims_active_sweep_order ON claims(COALESCE(last_claim_activity_at,claimed_at),claim_id) WHERE state='active'");
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
@@ -1906,6 +1911,17 @@ export class Store {
           BEGIN SELECT RAISE(ABORT,'subscription storage requires encryption'); END`);
       }
       installStoreWitness(this.db);
+      if(version<91) this.db.exec('PRAGMA user_version=91;');
+    });
+    // Status is a separate forward-only step, after the enforcement fence.
+    // No competing schema-91 status layout was released.
+    this.transaction(()=> {
+      const version=this.db.prepare('PRAGMA user_version').get().user_version;
+      if(version>SUPPORTED_SCHEMA_VERSION) throw unsupportedSchemaVersion(version,this.dbPath);
+      if(version<92) {
+        migrateStatusAssignmentCounts(this.db);
+        this.db.exec('PRAGMA user_version=92;');
+      }
     });
   }
   sealSubscription(id, field, value) { return this.subscriptionCodec.seal(value, `subscriptions:${id}:${field}`); }
@@ -8692,15 +8708,55 @@ export class Store {
     const done=[];
     // v3 W1.3: an untrusted clock freezes release; nothing expires early and nothing is resurrected.
     if(!this.clockAllowsRelease()) return done;
-    const stale=this.db.prepare(`SELECT c.*,COALESCE(c.last_claim_activity_at,c.claimed_at) activity,
-      p.request_id IS NOT NULL AS handoff_pending FROM claims c JOIN assignments a USING(request_id)
-      LEFT JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
-      WHERE a.status='claimed' AND c.state='active'${handoffsOnly?' AND (p.request_id IS NOT NULL OR c.run_cap_deadline_at IS NOT NULL) AND c.worker=?':''}`)
-      .all(...(handoffsOnly?[worker]:[]))
-      .filter(c=>!handoffsOnly||c.handoff_pending||this.workerRunCapEnded(c))
-      .filter(c=>!this.heldAfterStart(c,c.handoff_pending))
-      .filter(c=>this.fenceReleases(c)||!this.stopUnprovedHold(c.request_id,c.claim_id))
-      .filter(c=>this.leaseExpired(c)).sort((a,b)=>a.activity<b.activity?-1:1).slice(0,limit);
+    const eligible=c=>!this.heldAfterStart(c,c.handoff_pending)
+      &&(this.fenceReleases(c)||!this.stopUnprovedHold(c.request_id,c.claim_id))&&this.leaseExpired(c);
+    let stale;
+    if(handoffsOnly) {
+      // The worker-scoped path keeps its exact existing search and is never moved
+      // ahead or behind by the ordinary maintenance cursor.
+      stale=this.db.prepare(`SELECT c.*,COALESCE(c.last_claim_activity_at,c.claimed_at) activity,
+        p.request_id IS NOT NULL AS handoff_pending FROM claims c JOIN assignments a USING(request_id)
+        LEFT JOIN pending_handoff_starts p ON p.request_id=c.request_id AND p.claim_id=c.claim_id AND p.epoch=c.epoch
+        WHERE a.status='claimed' AND c.state='active' AND (p.request_id IS NOT NULL OR c.run_cap_deadline_at IS NOT NULL) AND c.worker=?`)
+        .all(worker).filter(c=>c.handoff_pending||this.workerRunCapEnded(c))
+        .filter(eligible).sort((a,b)=>a.activity<b.activity?-1:1).slice(0,limit);
+    } else {
+      if(limit<=0)return done;
+      const size=64, activity='COALESCE(last_claim_activity_at,claimed_at)';
+      const state=this.staleLeaseScan;
+      const through=state?.through??this.db.prepare(`SELECT ${activity} AS activity,claim_id
+        FROM claims INDEXED BY claims_active_sweep_order WHERE state='active'
+        ORDER BY ${activity} DESC,claim_id DESC LIMIT 1`).get();
+      const page=(where,bindings,count,order=`${activity},claim_id`)=>this.db.prepare(`SELECT *,${activity} AS activity
+        FROM claims INDEXED BY claims_active_sweep_order WHERE state='active' AND ${where}
+        ORDER BY ${order} LIMIT ?`).all(...bindings,count);
+      const after=state?.after;
+      // Separate the equality/tie seek from the strictly greater activity seek.
+      // No authority predicate or assignment join can make SQLite walk past this page.
+      let rows=[];
+      if(through) rows=after?page(`${activity}=? AND claim_id>?`,[after.activity,after.claim_id],size,'claim_id'):
+        page(`${activity}<=?`,[through.activity],size);
+      if(after&&rows.length<size&&after.activity<through.activity)
+        rows.push(...page(`${activity}>? AND ${activity}<=?`,[after.activity,through.activity],size-rows.length));
+      const assignment=this.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'");
+      const handoff=this.db.prepare("SELECT 1 FROM pending_handoff_starts WHERE request_id=? AND claim_id=? AND epoch=?");
+      stale=[];
+      let last=null, wrapped=rows.length<size;
+      for(const c of rows) {
+        if(c.activity===through.activity&&c.claim_id>through.claim_id) { wrapped=true; break; }
+        last={activity:c.activity,claim_id:c.claim_id};
+        if(assignment.get(c.request_id)) {
+          c.handoff_pending=Boolean(handoff.get(c.request_id,c.claim_id,c.epoch));
+          if(eligible(c)) stale.push(c);
+        }
+        if(stale.length>=limit) {wrapped=false;break;}
+      }
+      // This is intentionally a process hint, never a claim or persisted result.
+      // A pass wraps at its original high-water; new rows cannot extend the pass.
+      // Reopening can only restart discovery from the oldest candidate.
+      this.staleLeaseScan=last&&!wrapped&&!(last.activity===through.activity&&last.claim_id===through.claim_id)?
+        {after:last,through}:null;
+    }
     // Held ids ride along unenumerated, so callers comparing the abandoned ids are unchanged.
     Object.defineProperty(done,'held',{value:[]});
     for(const c of stale) {
@@ -9802,7 +9858,7 @@ export class Store {
     // An authorized owner read also runs the due scan, so a notice does not wait for the periodic sweep.
     try { this.scanPickupNotices(); } catch { /* a read still answers */ }
     const queuedExpired=this.queuedExpired(), queuedExpiredRequeued=this.queuedExpiredRequeued();
-    const counts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE status<>'queued' OR (${live(this.nowMs())} AND ${claimable('assignments')}) GROUP BY status`).all().filter(x=>x.count>0);
+    const counts=readStatusAssignmentCounts(this.db,`${live(this.nowMs())} AND ${claimable('assignments')}`);
     const sub=this.db.prepare("SELECT * FROM subscriptions WHERE worker='dot' ORDER BY verified_at DESC LIMIT 1").get();
     const allActive=this.activeSubscriptions();
     const active=allActive.filter(sub=>sub.worker==='dot');
@@ -9848,7 +9904,7 @@ export class Store {
         AND source='live' AND actor='system' AND reason GLOB 'unworked:*' GROUP BY worker`)
       .all(iso(statusNow-HOUR),iso(statusNow-24*HOUR),iso(statusNow))
       .map(({worker,...counts})=>[worker,counts]));
-    const workerNames=new Set([...this.workers.workers.keys(),...this.db.prepare('SELECT DISTINCT target_worker worker FROM assignments').all().map(r=>r.worker),...this.claimHistoryWorkers(),...handbacks.keys()]);
+    const workerNames=new Set([...this.workers.workers.keys(),...statusAssignmentWorkers(this.db),...this.claimHistoryWorkers(),...handbacks.keys()]);
     // Work remains eligible while waiting for a lane. Use the same snapshot for worker queue and push status.
     const blocked=this.destinationBlockRecheck(), eligibleByWorker=new Map();
     const liveQueuedRows=this.queuedRows(blocked);
@@ -9871,7 +9927,7 @@ export class Store {
       const workerSubscriptions=allActive.filter(row=>row.worker===worker);
       const liveness=this.liveness(limits,capacity,worker),expired=this.queuedExpired(worker);
       const requeued=this.queuedExpiredRequeued(worker);
-      const workerCounts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE target_worker=? AND (status<>'queued' OR (${live(this.nowMs())} AND ${claimable('assignments')})) GROUP BY status`).all(worker).filter(row=>row.count>0);
+      const workerCounts=readStatusAssignmentCounts(this.db,`${live(this.nowMs())} AND ${claimable('assignments')}`,worker);
       const liveQueued=liveQueuedRows.filter(row=>row.target_worker===worker);
       const queuedNormal=liveQueued.filter(row=>row.priority==='normal').length;
       const hold=this.holdingBreak(worker);

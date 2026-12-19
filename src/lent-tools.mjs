@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { RegistryError } from './tool-registry.mjs';
 import { LentError, ENV_NAME, RESOURCE_NAME, maskBuffer, readMasked, maxSecretBytes as maxSecret } from './lent-env.mjs';
-import { TERMINAL, openNoFollow, openAt, openOutDir, listOutFiles } from './lent-run.mjs';
+import { TERMINAL, openNoFollow, openAt } from './lent-run.mjs';
 import { validRepo, validSha } from './lent-source.mjs';
 import { redactOutput } from './redaction.mjs';
 import { createLentSnapshotHandler, snapshotSchema } from './lent-snapshot.mjs';
@@ -106,24 +106,15 @@ export function readChunk(file, offset, secrets, build, { maxBytes = FOLLOW.chun
     }
   } finally { if (held === undefined) fs.closeSync(fd); }
 }
-const tailText = (file, lines, secrets, lookahead = 0) => {
-  // One descriptor, opened without following a link: the command can replace out.log with a link to any bridge file.
-  let fd;
-  try { fd = openNoFollow(file); } catch (error) {
-    if (error.code === 'ENOENT') return { text: '', next: 0, size: 0 };
-    if (error.code === 'ELOOP') throw new RegistryError('invalid_path', 'the run output is not a regular file');
-    throw error;
-  }
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) throw new RegistryError('invalid_path', 'the run output is not a regular file');
-    const size = Math.max(0, stat.size - lookahead);
-    if (!size) return { text: '', next: 0, size: 0 };
-    const start = Math.max(0, size - 65536);
-    const text = readMasked(fd, start, size - start, secrets).toString('utf8').split('\n');
-    if (text.at(-1) === '') text.pop();
-    return { text: `${text.slice(-lines).join('\n')}\n`, next: size, size };
-  } finally { fs.closeSync(fd); }
+const tailText = (fd, lines, secrets, lookahead = 0) => {
+  const stat = fs.fstatSync(fd);
+  if (!stat.isFile()) throw new RegistryError('invalid_path', 'the run output is not a regular file');
+  const size = Math.max(0, stat.size - lookahead);
+  if (!size) return { text: '', next: 0, size: 0 };
+  const start = Math.max(0, size - 65536);
+  const text = readMasked(fd, start, size - start, secrets).toString('utf8').split('\n');
+  if (text.at(-1) === '') text.pop();
+  return { text: `${text.slice(-lines).join('\n')}\n`, next: size, size };
 };
 
 // Worker claim replies and worker Get can name attached tools before list_tools.
@@ -146,9 +137,13 @@ export function createLentTools({ store, lent, environments, source, claimSource
     }
     catch { throw new RegistryError('redaction_unavailable', 'the run\'s environment cannot be read, so its output cannot be masked; ask the owner to restore lent-exec.json'); }
   };
-  const logOf = r => path.join(r.dir, 'out.log');
-  // out.log's own size and time, never those of a file a link named out.log points to: a link or anything else reads as no output.
-  const logStat = r => { try { const stat = fs.lstatSync(logOf(r)); return stat.isFile() ? stat : null; } catch { return null; } };
+  // Lists and status must not disclose even size/time when the output is unbound.
+  const logStat = r => {
+    let fd;
+    try { fd = lent.openRunLog(r); if (fd === null) return null; const stat = fs.fstatSync(fd); return stat.isFile() ? stat : null; }
+    catch { return null; }
+    finally { if (fd != null) fs.closeSync(fd); }
+  };
   const exitOf = r => r.exit_code === null && r.signal === null ? null : { code: r.exit_code, signal: r.signal };
   const ownRun = (worker, id) => {
     const r = typeof id === 'string' ? lent.row(id) : null;
@@ -176,8 +171,14 @@ export function createLentTools({ store, lent, environments, source, claimSource
     const reply = text => ({ ...head, next_offset: 0, poll_after_ms: 0, chunk: text });
     // While the run is live the last bytes may be the start of a secret that is still being written: withhold them until more arrives.
     const lookahead = TERMINAL.has(r.state) ? 0 : Math.max(0, maxSecret(secrets) - 1);
-    const got = tail_lines ? tailText(logOf(r), tail_lines, secrets, lookahead)
-      : readChunk(logOf(r), offset, secrets, reply, { lookahead, preserveRunCursor: !r.purged_at });
+    let fd;
+    try { fd = lent.openRunLog(r); } catch (error) { throw asRegistryError(error); }
+    let got;
+    try {
+      got = fd === null ? { text:'', next:tail_lines ? 0 : offset }
+        : tail_lines ? tailText(fd, tail_lines, secrets, lookahead)
+        : readChunk(null, offset, secrets, reply, { fd, lookahead, preserveRunCursor: !r.purged_at });
+    } finally { if (fd !== null) fs.closeSync(fd); }
     const quiet = head.last_output_age_ms ?? 0;
     const poll = TERMINAL.has(r.state) ? 0 : got.text ? 1000 : Math.min(30000, Math.max(2000, Math.floor(quiet / 2)));
     return { ...head, next_offset: got.next, poll_after_ms: poll, chunk: redactOutput(got.text),
@@ -199,10 +200,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
     const parts = rel.split('/').filter(part => part && part !== '.');
     if (!parts.length) throw new RegistryError('invalid_path', 'path is not a file');
     let fd;
-    try { fd = openOutDir(r.dir); } catch (error) {
-      if (error.code === 'ENOENT') throw new RegistryError('file_not_found', 'no such file');
-      throw new RegistryError('invalid_path', 'out/ is not a directory');
-    }
+    try { fd = lent.openRunOut(r); } catch (error) { throw asRegistryError(error); }
     try {
       for (const [i, part] of parts.entries()) {
         let next;
@@ -221,7 +219,8 @@ export function createLentTools({ store, lent, environments, source, claimSource
   }
   function listFiles(r) {
     if (r.purged_at) return { files: [], bytes: 'purged' };
-    return { files: listOutFiles(r.dir, { max: FOLLOW.maxFiles, hashCap: 16 * 1024 ** 2 }) };
+    try { return { files: lent.listRunOut(r, { max: FOLLOW.maxFiles, hashCap: 16 * 1024 ** 2 }) }; }
+    catch (error) { throw asRegistryError(error); }
   }
   function grepFile(r, { fd, stat }, pattern, cursor, owner) {
     let regex;
@@ -312,7 +311,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
   const manifestOf = r => {
     if (!r.manifest_sha256) return null;
     let fd;
-    try { fd = openNoFollow(path.join(r.dir, 'manifest.json')); } catch { return null; }
+    try { fd = lent.openRunManifest(r); } catch { return null; }
     try {
       const stat = fs.fstatSync(fd);
       if (!stat.isFile() || stat.size > MANIFEST_BYTES) return null;
@@ -321,9 +320,11 @@ export function createLentTools({ store, lent, environments, source, claimSource
       return JSON.parse(bytes.toString('utf8'));
     } catch { return null; } finally { fs.closeSync(fd); }
   };
+  const manifestStatus = (r, manifest) => TERMINAL.has(r.state)
+    ? { manifest_status: manifest ? 'available' : r.manifest_pending != null ? 'pending' : 'unavailable' } : {};
   const owner = {
     list: () => ({ runs: db.prepare('SELECT * FROM lent_runs ORDER BY created_at DESC LIMIT 50').all().map(r => ({ ...view(r), worker: r.worker, request_id: r.request_id })) }),
-    get: id => { const r = ownRun(undefined, id); return { ...view(r), worker: r.worker, request_id: r.request_id, environment: r.env_name, unit: r.unit, sources: JSON.parse(r.sources), manifest: manifestOf(r) }; },
+    get: id => { const r = ownRun(undefined, id), manifest = manifestOf(r); return { ...view(r), worker: r.worker, request_id: r.request_id, environment: r.env_name, unit: r.unit, sources: JSON.parse(r.sources), manifest, ...manifestStatus(r, manifest) }; },
     tail: (id, args) => follow(ownRun(undefined, id), args, { owner: true }),
     files: (id, args) => files(ownRun(undefined, id), args, { owner: true }),
     cancel: async id => view(await lent.cancel(id)),
@@ -342,7 +343,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
       }
       return { run_id: r.id, tool: r.tool, isolation: r.isolation ? JSON.parse(r.isolation) : { home: 'visible', network: 'on' }, state: TERMINAL.has(r.state) ? r.state : 'in_flight', ...(TERMINAL.has(r.state) ? {} : { run_state: r.state }),
         exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at, argv_digest: sha256(r.argv), out_log_sha256: manifest?.out_log_sha256 ?? null, files: fileList, ...(withheld ? { files_withheld: true } : {}),
-        ...(r.cause ? { cause: r.cause } : {}) };
+        ...(r.cause ? { cause: r.cause } : {}), ...manifestStatus(r, manifest) };
     });
   }
 

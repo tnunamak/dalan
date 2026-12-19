@@ -25,7 +25,13 @@ export function inspectPublisherCredentialDirs(dirs, stat = fs.statSync) {
 export const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'lost']);
 const ACTIVE = ['preparing', 'starting', 'working', 'stopping'];
 export const CAPS = Object.freeze({ perWorker: 3, perBridge: 6, queueDepth: 8 });
-export const RETENTION = Object.freeze({ logMs: 3 * 86_400_000, rowMs: 30 * 86_400_000, perRunBytes: 256 * 1024 ** 2, totalBytes: 5 * 1024 ** 3 });
+export const RETENTION = Object.freeze({ logMs: 3 * 86_400_000, rowMs: 30 * 86_400_000, manifestRetryMs: 7 * 86_400_000, perRunBytes: 256 * 1024 ** 2, totalBytes: 5 * 1024 ** 3 });
+const GENERATION_MARKER = '.run-generation';
+const CAPTURE_RETRY_BASE_MS = 30_000;
+const CAPTURE_RETRY_MAX_MS = 15 * 60_000;
+const CAPTURE_RETRY_LIMIT = 10;
+const ABSENT_OUTPUT = new Set(['ENOENT', 'ENOTDIR', 'ELOOP']);
+const TRANSIENT_CAPTURE = new Set(['EACCES', 'EAGAIN', 'EBUSY', 'EINTR', 'EIO', 'EMFILE', 'ENFILE', 'ENOMEM', 'ESTALE', 'ETIMEDOUT']);
 const WRAPPER = fileURLToPath(new URL('./lent-wrapper.mjs', import.meta.url));
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const canonical = value => {
@@ -81,6 +87,12 @@ export function programDirs(nodePath, wrapper, pathValue = '') {
 }
 export const runId = ({ requestId, tool, schemaHash, key }) => sha256(canonical([requestId, tool, schemaHash, key])).slice(0, 16);
 const iso = ms => new Date(ms).toISOString();
+function lentExitTimeMs(value) {
+  if (typeof value !== 'string' || value.length > 40 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value)) return null;
+  const ms = Date.parse(value);
+  // Date.parse can roll invalid calendar dates forward. Do not age out unknown history.
+  return Number.isFinite(ms) && iso(ms).slice(0, 19) === value.slice(0, 19) ? ms : null;
+}
 const run = (file, args, { timeoutMs = 15_000, env } = {}) => new Promise(resolve => {
   execFile(file, args, { timeout: timeoutMs, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, ...(env ? { env } : {}) }, (error, stdout, stderr) => resolve({ ok: !error, stdout, stderr: String(stderr ?? '').slice(0, 400), code: error?.code }));
 });
@@ -126,40 +138,68 @@ export const openNoFollow = (file, { directory = false } = {}) => fs.openSync(fi
 export const openAt = (dirFd, name, options) => openNoFollow(`/proc/self/fd/${dirFd}/${name}`, options);
 // The run's own out/, never where a link named out/ points.
 export const openOutDir = runDir => openNoFollow(path.join(fs.realpathSync(runDir), 'out'), { directory: true });
+// An incomplete probe must not become durable evidence of missing output.
+const incompleteCapture = () => Object.assign(new Error('run output observation incomplete'), { code: 'EAGAIN' });
+function strictOpenFailure(file, error, { directory = false } = {}) {
+  if (!ABSENT_OUTPUT.has(error.code)) throw error;
+  // Top-level absence/special-file policy is intentional. A plain object still
+  // at this name means the failed open did not prove it was absent.
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (directory ? stat?.isDirectory() : stat?.isFile()) throw incompleteCapture();
+}
 // SHA-256 of the first `size` bytes of an open file.
-const hashFd = (fd, size) => {
+const hashFd = (fd, size, strict = false) => {
   const hash = createHash('sha256'), buffer = Buffer.alloc(Math.max(1, Math.min(1 << 20, size)));
-  for (let at = 0, n; at < size && (n = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - at), at)) > 0; at += n) hash.update(buffer.subarray(0, n));
+  for (let at = 0; at < size;) {
+    const n = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - at), at);
+    if (n === 0) {
+      if (strict) throw incompleteCapture();
+      break;
+    }
+    hash.update(buffer.subarray(0, n));
+    at += n;
+  }
   return hash.digest('hex');
 };
 // Size and SHA-256 (up to `cap` bytes) of the regular file at `file`: undefined when it does not exist, null when it is a link or
 // anything else. One descriptor serves the check and the read.
-export function regularDigest(file, cap = RETENTION.perRunBytes) {
+export function regularDigest(file, cap = RETENTION.perRunBytes, { strict = false } = {}) {
   let fd;
-  try { fd = openNoFollow(file); } catch (error) { return error.code === 'ENOENT' ? undefined : null; }
+  try { fd = openNoFollow(file); } catch (error) {
+    if (strict) strictOpenFailure(file, error);
+    return error.code === 'ENOENT' ? undefined : null;
+  }
   try {
     const stat = fs.fstatSync(fd);
-    return stat.isFile() ? { bytes: stat.size, sha256: stat.size <= cap ? hashFd(fd, stat.size) : null } : null;
+    return stat.isFile() ? { bytes: stat.size, sha256: stat.size <= cap ? hashFd(fd, stat.size, strict) : null } : null;
   } finally { fs.closeSync(fd); }
 }
 // The regular files under a run's out/, sorted, at most `max`, each with its size and SHA-256 up to `hashCap` bytes. A linked out/
 // lists nothing; a link, FIFO or device inside it is left out.
-export function listOutFiles(runDir, { max, hashCap }) {
+export function listOutFiles(runDir, { max, hashCap, runFd, strict = false }) {
   const files = [];
+  const afterObservation = error => {
+    if (strict) throw ABSENT_OUTPUT.has(error.code) ? incompleteCapture() : error;
+  };
   let root;
-  try { root = openOutDir(runDir); } catch { return files; }
+  try { root = runFd === undefined ? openOutDir(runDir) : openAt(runFd, 'out', { directory: true }); }
+  catch (error) {
+    if (strict) strictOpenFailure(runFd === undefined ? path.join(runDir, 'out') : `/proc/self/fd/${runFd}/out`, error, { directory: true });
+    return files;
+  }
   const walk = (dirFd, rel) => {
     let entries;
-    try { entries = fs.readdirSync(`/proc/self/fd/${dirFd}`, { withFileTypes: true }); } catch { return; }
+    try { entries = fs.readdirSync(`/proc/self/fd/${dirFd}`, { withFileTypes: true }); } catch (error) { afterObservation(error); return; }
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (files.length >= max) return;
       if (!entry.isDirectory() && !entry.isFile()) continue;
       let fd;
-      try { fd = openAt(dirFd, entry.name, { directory: entry.isDirectory() }); } catch { continue; }
+      try { fd = openAt(dirFd, entry.name, { directory: entry.isDirectory() }); } catch (error) { afterObservation(error); continue; }
       try {
         const stat = fs.fstatSync(fd), p = rel ? path.join(rel, entry.name) : entry.name;
+        if (strict && (stat.isDirectory() !== entry.isDirectory() || stat.isFile() !== entry.isFile())) throw incompleteCapture();
         if (stat.isDirectory()) walk(fd, p);
-        else if (stat.isFile()) files.push({ path: p, bytes: stat.size, sha256: stat.size <= hashCap ? hashFd(fd, stat.size) : null });
+        else if (stat.isFile()) files.push({ path: p, bytes: stat.size, sha256: stat.size <= hashCap ? hashFd(fd, stat.size, strict) : null });
       } finally { fs.closeSync(fd); }
     }
   };
@@ -216,13 +256,21 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     idempotency_key TEXT NOT NULL, inputs_digest TEXT NOT NULL, args_digest TEXT NOT NULL, argv TEXT NOT NULL, env_name TEXT NOT NULL,
     env_version TEXT, unit TEXT, dir TEXT NOT NULL, state TEXT NOT NULL, cause TEXT, resources TEXT NOT NULL, wall_ms INTEGER NOT NULL,
     sources TEXT NOT NULL, plan TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT, ended_at TEXT, exit_code INTEGER, signal TEXT,
-    cancel_requested_at TEXT, manager_result TEXT, manifest_sha256 TEXT, purged_at TEXT);
+    cancel_requested_at TEXT, manager_result TEXT, manifest_sha256 TEXT, purged_at TEXT, manifest_pending TEXT, manifest_dir_identity TEXT);
     CREATE INDEX IF NOT EXISTS lent_runs_state ON lent_runs(state);
     CREATE INDEX IF NOT EXISTS lent_runs_request ON lent_runs(request_id);`);
   // Existing runs retain their receipts and can still be followed. Do not guess which epoch started one.
-  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0'], ['claim_live_seen_ms', 'INTEGER'], ['isolation', 'TEXT']]) {
+  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0'], ['claim_live_seen_ms', 'INTEGER'], ['isolation', 'TEXT'], ['manifest_pending', 'TEXT'], ['manifest_dir_identity', 'TEXT'], ['manifest_dir_generation','TEXT'], ['manifest_evidence_ms','INTEGER'], ['manifest_retry_started_ms', 'INTEGER'], ['manifest_retry_next_ms', 'INTEGER'], ['manifest_retry_attempts', 'INTEGER NOT NULL DEFAULT 0'], ['expiry_cleanup', 'TEXT']]) {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('lent_runs') WHERE name=?").get(name)) db.exec(`ALTER TABLE lent_runs ADD COLUMN ${name} ${type}`);
   }
+  db.function('dalan_lent_exit_time_ms', { deterministic: true }, lentExitTimeMs);
+  db.function('dalan_lent_exit_time_iso', { deterministic: true }, value => {
+    const ms = lentExitTimeMs(value);
+    return ms === null ? null : iso(ms);
+  });
+  // One atomic, repeatable metadata update. Captured/published evidence and its digests are immutable.
+  db.exec(`UPDATE lent_runs SET ended_at=dalan_lent_exit_time_iso(ended_at)
+    WHERE ended_at <> dalan_lent_exit_time_iso(ended_at)`);
   const row = id => db.prepare('SELECT * FROM lent_runs WHERE id=?').get(id);
   // Permit one missed reconcile, not the whole wall limit on a cached working row. The flag authorizes no new epoch.
   const holdingClaim = () => db.prepare(`SELECT 1 FROM lent_runs r JOIN assignments a USING (request_id)
@@ -237,20 +285,93 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   const recordClaimWork = (r, { managerActive = false } = {}) => {
     if (r.state !== 'working' || r.cancel_requested_at || !r.claim_id || !Number.isSafeInteger(r.claim_epoch) || !(now() < r.claim_wall_until_ms)) return;
     let bytes = 0;
-    try { const stat = fs.lstatSync(path.join(r.dir, 'out.log')); if (stat.isFile()) bytes = stat.size; } catch { /* no output yet */ }
+    try {
+      const fd = openRunLog(r);
+      if (fd !== null) {
+        try { const stat = fs.fstatSync(fd); if (stat.isFile()) bytes = stat.size; }
+        finally { fs.closeSync(fd); }
+      }
+    } catch { /* unavailable output cannot attest work */ }
+    const observedAt = now();
+    if (!(observedAt < r.claim_wall_until_ms)) return;
     const grew = bytes > r.claim_output_bytes;
-    if (grew) db.prepare('UPDATE lent_runs SET claim_output_bytes=max(claim_output_bytes,?) WHERE id=?').run(bytes, r.id);
+    if (grew) { try { db.prepare('UPDATE lent_runs SET claim_output_bytes=max(claim_output_bytes,?) WHERE id=?').run(bytes, r.id); }
+      catch (error) { log({ kind: 'lent_claim_activity_refused', run_id: r.id, reason: error.code ?? 'claim_output_unrecorded' }); return; } }
     if (!managerActive && !grew) return;
     // This is work independently confirmed by the manager or newly observed output, not a poll from the agent.
     // Never let the command revive a revoked claim or fail run reconciliation because its old holder is gone.
     try {
       // Check the old grant/evidence before publishing fresh evidence: an expired active row cannot be revived.
       if (store.recordLentRunClaimWork?.(r.request_id, r.claim_id, r.claim_epoch, r.worker))
-        db.prepare('UPDATE lent_runs SET claim_live_seen_ms=? WHERE id=?').run(now(), r.id);
+        db.prepare('UPDATE lent_runs SET claim_live_seen_ms=? WHERE id=?').run(observedAt, r.id);
     }
     catch (error) { log({ kind: 'lent_claim_activity_refused', run_id: r.id, reason: error.code ?? 'claim_not_current' }); }
   };
   const runDir = id => path.join(root, id);
+  const heldPath = (fd, name) => `/proc/self/fd/${fd}/${name}`;
+  const directoryIdentity = fd => { const { dev, ino } = fs.fstatSync(fd, { bigint: true }); return `${dev}:${ino}`; };
+  function withRunDirectory(r, use) {
+    if (!/^[a-f0-9]{16}$/.test(r.id) || r.dir !== runDir(r.id)) throw new Error('run directory does not match its row');
+    const rootFd = openNoFollow(root, { directory: true });
+    try {
+      const fd = openAt(rootFd, r.id, { directory: true });
+      try {
+        const identity = directoryIdentity(fd);
+        if (r.manifest_dir_identity !== null && r.manifest_dir_identity !== undefined && r.manifest_dir_identity !== identity)
+          throw new Error('run directory was replaced');
+        return use(fd, identity, rootFd);
+      } finally { fs.closeSync(fd); }
+    } finally { fs.closeSync(rootFd); }
+  }
+  const hasDirectoryIdentity = r => typeof r?.manifest_dir_identity === 'string' && /^\d+:\d+$/.test(r.manifest_dir_identity)
+    && typeof r.manifest_dir_generation === 'string' && /^[a-f0-9]{64}$/.test(r.manifest_dir_generation);
+  function requireGeneration(fd, expected) {
+    const marker = openAt(fd, GENERATION_MARKER);
+    try {
+      const stat = fs.fstatSync(marker);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size !== 64 || (stat.mode & 0o777) !== 0o400 ||
+          (process.getuid && stat.uid !== process.getuid())) throw new Error('run directory generation unavailable');
+      const bytes = Buffer.alloc(64);
+      if (fs.readSync(marker, bytes, 0, bytes.length, 0) !== bytes.length || bytes.toString('latin1') !== expected)
+        throw new Error('run directory generation changed');
+      return directoryIdentity(marker);
+    } finally { fs.closeSync(marker); }
+  }
+  function withBoundRunDirectory(r, use) {
+    if (!hasDirectoryIdentity(r)) throw new Error('run directory has no recorded identity');
+    return withRunDirectory(r, (fd, identity, rootFd) => {
+      requireGeneration(fd, r.manifest_dir_generation);
+      return use(fd, identity, rootFd);
+    });
+  }
+  // Do not expose a run's path to output readers. Resolve files only below a
+  // held exact-directory descriptor, and never return an OS path in a refusal.
+  function withOutputDirectory(r, use) {
+    try { return withBoundRunDirectory(r, use); }
+    catch (error) {
+      if (error instanceof LentError) throw error;
+      throw new LentError('output_unavailable', 'the run output is unavailable');
+    }
+  }
+  const openRunLog = r => withOutputDirectory(r, fd => {
+    try { return openAt(fd, 'out.log'); }
+    catch (error) {
+      if (error.code === 'ENOENT') return null;
+      if (error.code === 'ELOOP') throw new LentError('invalid_path', 'the run output is not a regular file');
+      throw error;
+    }
+  });
+  const openRunOut = r => withOutputDirectory(r, fd => {
+    try { return openAt(fd, 'out', { directory:true }); }
+    catch (error) {
+      if (error.code === 'ENOENT') throw new LentError('file_not_found', 'no such file');
+      if (error.code === 'ENOTDIR' || error.code === 'ELOOP')
+        throw new LentError('invalid_path', 'out/ is not a directory');
+      throw error;
+    }
+  });
+  const listRunOut = (r, options) => withOutputDirectory(r, fd => listOutFiles(undefined, { ...options, runFd:fd }));
+  const openRunManifest = r => withBoundRunDirectory(r, fd => openAt(fd, 'manifest.json'));
   const setState = (id, state, fields = {}) => {
     const keys = Object.keys(fields);
     db.prepare(`UPDATE lent_runs SET state=?${keys.map(k => `,${k}=?`).join('')} WHERE id=?`).run(state, ...keys.map(k => fields[k]), id);
@@ -279,12 +400,30 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     // The run id is deterministic. A directory without its row means the database was restored from before this start: the command
     // may already have run, so fail closed and never launch it again under the same key.
     if (fs.existsSync(dir)) throw new LentError('launch_unconfirmed', 'a run with this key left files here but has no record (a restored database?); the owner can look in the runs directory under the bridge data directory, and a new key is safe only after the owner confirms it did not run');
-    fs.mkdirSync(path.join(dir, 'out'), { recursive: true, mode: 0o700 });
-    for (const [name, frozen] of Object.entries(sources)) if (frozen.patch !== undefined) { fs.mkdirSync(path.join(dir, 'inputs'), { recursive: true, mode: 0o700 }); fs.writeFileSync(path.join(dir, 'inputs', `${name}.patch`), frozen.patch, { mode: 0o600 }); }
+    const newRoot = fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(dir, { mode: 0o700 });
+    const generation = randomBytes(32).toString('hex');
+    const identity = withRunDirectory({ id, dir }, (fd, identity, rootFd) => {
+      const marker = fs.openSync(heldPath(fd, GENERATION_MARKER), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW, 0o400);
+      try { fs.fchmodSync(marker, 0o400); fs.writeFileSync(marker, generation); fs.fsyncSync(marker); } finally { fs.closeSync(marker); }
+      fs.mkdirSync(heldPath(fd, 'out'), { mode: 0o700 });
+      for (const [name, frozen] of Object.entries(sources)) if (frozen.patch !== undefined) {
+        fs.mkdirSync(heldPath(fd, 'inputs'), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(heldPath(fd, `inputs/${name}.patch`), frozen.patch, { mode: 0o600 });
+      }
+      // Never publish a row bound to a generation that was not durable first.
+      fs.fsyncSync(fd);
+      fs.fsyncSync(rootFd);
+      if (newRoot !== undefined) {
+        const parent = openNoFollow(path.dirname(root), { directory:true });
+        try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+      }
+      return identity;
+    });
     const frozenRecord = Object.fromEntries(Object.entries(sources).map(([name, frozen]) => [name, source.record(frozen)]));
-    db.prepare(`INSERT INTO lent_runs(id,worker,request_id,tool,schema_hash,idempotency_key,inputs_digest,args_digest,argv,env_name,env_version,dir,state,resources,wall_ms,sources,plan,created_at,claim_id,claim_epoch,isolation)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?)`)
-      .run(id, worker, requestId, tool, schemaHash, key, inputs, argsDigest, JSON.stringify(argv), envName, env.version, dir, JSON.stringify(resources), wallMs ?? env.limits.wall_ms, JSON.stringify(frozenRecord), JSON.stringify({ argv }), iso(now()), claim?.claim_id ?? null, claim?.epoch ?? null, JSON.stringify({ ...DEFAULT_ISOLATION, ...(env.isolation ?? {}) }));
+    db.prepare(`INSERT INTO lent_runs(id,worker,request_id,tool,schema_hash,idempotency_key,inputs_digest,args_digest,argv,env_name,env_version,dir,state,resources,wall_ms,sources,plan,created_at,claim_id,claim_epoch,isolation,manifest_dir_identity,manifest_dir_generation)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?)`)
+      .run(id, worker, requestId, tool, schemaHash, key, inputs, argsDigest, JSON.stringify(argv), envName, env.version, dir, JSON.stringify(resources), wallMs ?? env.limits.wall_ms, JSON.stringify(frozenRecord), JSON.stringify({ argv }), iso(now()), claim?.claim_id ?? null, claim?.epoch ?? null, JSON.stringify({ ...DEFAULT_ISOLATION, ...(env.isolation ?? {}) }), identity, generation);
     pending.set(id, { sources, stillCurrent });
     setImmediate(() => advance().catch(error => log({ kind: 'lent_advance_failed', error: String(error.message).slice(0, 200) })));
     return { run_id: id, state: 'queued' };
@@ -305,7 +444,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   const advance = () => serial(async () => {
     // One scan: a resource held by a running or earlier-queued run stays blocked for every later run in the same scan.
     const blocked = heldResources();
-    for (const next of db.prepare("SELECT id,worker,resources FROM lent_runs WHERE state='queued' ORDER BY created_at, rowid").all()) {
+    for (const next of db.prepare("SELECT id,worker,resources,cancel_requested_at FROM lent_runs WHERE state='queued' ORDER BY created_at, rowid").all()) {
+      if (next.cancel_requested_at || !pending.has(next.id)) continue;
       const needs = JSON.parse(next.resources);
       const skip = needs.some(n => blocked.has(n));
       for (const n of needs) blocked.add(n);
@@ -381,42 +521,122 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   }
 
   // ---- terminal: manifest, cleanup ---------------------------------------------------------------------------------------
+  function publishManifest(r) {
+    if (!r || !TERMINAL.has(r.state) || !r.manifest_pending || r.manifest_sha256 !== null) return;
+    const text = r.manifest_pending;
+    try {
+      withBoundRunDirectory(r, fd => {
+        const file = heldPath(fd, 'manifest.json'), digest = sha256(text);
+        // Existing matching bytes can be the result of a cut after rename. Keep those bytes, not a fresh capture.
+        if (regularDigest(file, Buffer.byteLength(text), { strict: true })?.sha256 !== digest) {
+          const temporary = heldPath(fd, `.manifest-${randomBytes(8).toString('hex')}.tmp`);
+          let ownedTemporary = false;
+          try {
+            const out = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW, 0o400);
+            ownedTemporary = true;
+            try { fs.writeFileSync(out, text); fs.fsyncSync(out); } finally { fs.closeSync(out); }
+            // Move a planted directory aside inside this held run directory. Never recurse through it to publish.
+            if (fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory())
+              fs.renameSync(file, heldPath(fd, `.manifest-obstruction-${randomBytes(8).toString('hex')}`));
+            fs.renameSync(temporary, file);
+            ownedTemporary = false;
+          } finally { if (ownedTemporary) fs.rmSync(temporary, { force: true }); }
+        }
+        // Sync the actual destination, including the resume path, and the rename before making its digest visible.
+        const manifest = openAt(fd, 'manifest.json');
+        try {
+          const stat = fs.fstatSync(manifest);
+          if (!stat.isFile() || stat.size !== Buffer.byteLength(text) || hashFd(manifest, stat.size, true) !== digest)
+            throw new Error('published manifest does not match the terminal record');
+          fs.fsyncSync(manifest);
+        } finally { fs.closeSync(manifest); }
+        fs.fsyncSync(fd);
+        db.prepare(`UPDATE lent_runs SET manifest_sha256=?, manifest_pending=NULL
+          WHERE id=? AND state=? AND manifest_pending=? AND manifest_dir_identity=? AND manifest_dir_generation=? AND manifest_sha256 IS NULL`)
+          .run(digest, r.id, r.state, text, r.manifest_dir_identity, r.manifest_dir_generation);
+      });
+    } catch (error) { log({ kind: 'lent_manifest_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
+  }
+  function captureManifest(done, state) {
+    return withBoundRunDirectory(done, (fd, identity) => {
+      // Capture once. Replay never inspects mutable logs or output.
+      const output = regularDigest(heldPath(fd, 'out.log'), RETENTION.perRunBytes, { strict: true });
+      const manifest = { run_id: done.id, worker: done.worker, request_id: done.request_id, tool: done.tool, args_digest: done.args_digest, argv_digest: sha256(done.argv),
+        environment: done.env_name, environment_version: done.env_version, isolation: done.isolation ? JSON.parse(done.isolation) : { ...DEFAULT_ISOLATION }, sources: JSON.parse(done.sources), state, cause: done.cause, exit_code: done.exit_code, signal: done.signal,
+        started_at: done.started_at, ended_at: done.ended_at, captured_at: iso(now()),
+        out_log_bytes: output?.bytes ?? 0, out_log_sha256: output === undefined ? sha256('') : output?.sha256 ?? null,
+        files: listOutFiles(null, { runFd: fd, max: 500, hashCap: RETENTION.perRunBytes, strict: true }) };
+      return { text: JSON.stringify(manifest, null, 1), identity };
+    });
+  }
+  const cleanCheckout = r => {
+    try { withBoundRunDirectory(r, fd => fs.rmSync(heldPath(fd, 'src'), { recursive: true, force: true })); }
+    catch { /* best effort; never clean an unproven or replaced directory */ }
+  };
+  const retryableCapture = error => TRANSIENT_CAPTURE.has(error?.code);
+  const captureDelay = attempts => Math.min(CAPTURE_RETRY_MAX_MS, CAPTURE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
+  // Both time and attempt expiry settle through this path. Legacy evidence
+  // without a committed generation and clock may not be recaptured.
+  function settleCapture(r) {
+    const settled = db.prepare("UPDATE lent_runs SET manifest_pending=NULL WHERE id=? AND manifest_pending='' AND manifest_sha256 IS NULL").run(r.id);
+    if (settled.changes) cleanCheckout(r);
+    return row(r.id);
+  }
+  function retryCapture(r) {
+    if (!r || r.manifest_pending !== '' || r.manifest_sha256 !== null) return r;
+    if (!hasDirectoryIdentity(r)) return settleCapture(r);
+    const t = now(), started = r.manifest_evidence_ms;
+    if (!Number.isSafeInteger(started)) return settleCapture(r);
+    if (t - started >= RETENTION.manifestRetryMs || r.manifest_retry_attempts >= CAPTURE_RETRY_LIMIT) return settleCapture(r);
+    if (t < (r.manifest_retry_next_ms ?? t)) return r;
+    let frozen;
+    try { frozen = captureManifest(r, r.state); }
+    catch (error) {
+      const attempts = r.manifest_retry_attempts + 1;
+      if (!retryableCapture(error) || attempts >= CAPTURE_RETRY_LIMIT) return settleCapture(r);
+      db.prepare("UPDATE lent_runs SET manifest_retry_started_ms=?, manifest_retry_next_ms=?, manifest_retry_attempts=? WHERE id=? AND manifest_pending='' AND manifest_sha256 IS NULL")
+        .run(started, t + captureDelay(attempts), attempts, r.id);
+      return row(r.id);
+    }
+    const written = db.prepare("UPDATE lent_runs SET manifest_pending=? WHERE id=? AND manifest_pending='' AND manifest_sha256 IS NULL AND manifest_dir_identity=? AND manifest_dir_generation=?")
+      .run(frozen.text, r.id, r.manifest_dir_identity, r.manifest_dir_generation);
+    if (written.changes) cleanCheckout(r);
+    return row(r.id);
+  }
   function finish(id, state, fields) {
     const current = row(id);
     if (!current || TERMINAL.has(current.state)) return;
-    // A real terminal transition is the last evidence. The ordinary silence window resumes from here.
-    recordClaimWork(current, { managerActive: !!fields.ended_at && state !== 'lost' });
-    setState(id, state, fields);
-    const done = row(id);
-    try {
-      // A missing out.log (the run never launched) digests as empty; a link or FIFO the command left there is recorded as unreadable.
-      const log = regularDigest(path.join(done.dir, 'out.log'));
-      const manifest = { run_id: id, worker: done.worker, request_id: done.request_id, tool: done.tool, args_digest: done.args_digest, argv_digest: sha256(done.argv),
-        environment: done.env_name, environment_version: done.env_version, isolation: done.isolation ? JSON.parse(done.isolation) : { ...DEFAULT_ISOLATION }, sources: JSON.parse(done.sources), state, cause: done.cause, exit_code: done.exit_code, signal: done.signal,
-        started_at: done.started_at, ended_at: done.ended_at, captured_at: iso(now()),
-        out_log_bytes: log?.bytes ?? 0, out_log_sha256: log === undefined ? sha256('') : log?.sha256 ?? null, files: listOutFiles(done.dir, { max: 500, hashCap: RETENTION.perRunBytes }) };
-      const text = JSON.stringify(manifest, null, 1);
-      // Written beside and renamed into place: whatever the command left at manifest.json (a file, a link) is replaced, never kept.
-      // Readers check the file against manifest_sha256, so a manifest the bridge did not write is never served.
-      const file = path.join(done.dir, 'manifest.json'), tmp = `${file}.${randomBytes(8).toString('hex')}.tmp`;
-      fs.writeFileSync(tmp, text, { mode: 0o400, flag: 'wx' });
-      try { fs.renameSync(tmp, file); } catch (error) {
-        // A rename cannot replace a non-empty directory the command planted at manifest.json: remove the planted entry (rm -rf
-        // never follows a link) and place the manifest once more.
-        try { fs.rmSync(file, { recursive: true, force: true }); fs.renameSync(tmp, file); } catch { fs.rmSync(tmp, { force: true }); throw error; }
-      }
-      db.prepare('UPDATE lent_runs SET manifest_sha256=? WHERE id=?').run(sha256(text), id);
-    } catch (error) { log({ kind: 'lent_manifest_failed', run_id: id, error: String(error.message).slice(0, 200) }); }
-    // The checkout is not evidence; the manifest records what it measured.
-    try { fs.rmSync(path.join(done.dir, 'src'), { recursive: true, force: true }); } catch { /* best effort */ }
+    const evidenceAt = now();
+    const done = { ...current, ...fields };
+    let frozen = null, retry = false;
+    try { frozen = captureManifest(done, state); }
+    catch (error) {
+      retry = retryableCapture(error);
+      log({ kind: 'lent_manifest_capture_unavailable', run_id: id, retry });
+    }
+    // A proven terminal state must not depend on file availability. A failed
+    // SQL commit is different: it may be retried, and was not terminal.
+    const keys = Object.keys(fields);
+    const retryStarted = retry ? evidenceAt : null;
+    const written = db.prepare(`UPDATE lent_runs SET state=?,manifest_pending=?,manifest_evidence_ms=?,manifest_retry_started_ms=?,manifest_retry_next_ms=?,manifest_retry_attempts=?${keys.map(k => `,${k}=?`).join('')}
+      WHERE id=? AND state=? AND manifest_pending IS NULL AND manifest_sha256 IS NULL`)
+      .run(state, frozen?.text ?? (retry ? '' : null), evidenceAt, retryStarted, retry ? retryStarted + captureDelay(1) : null, retry ? 1 : 0,
+        ...keys.map(k => fields[k]), id, current.state);
+    if (!written.changes) return;
+    // Post-commit bookkeeping must not mask the committed terminal state or block publication/advance.
+    try { recordClaimWork(current, { managerActive: !!fields.ended_at && state !== 'lost' }); }
+    catch (error) { log({ kind: 'lent_claim_activity_refused', run_id: id, reason: error.code ?? 'claim_not_current' }); }
+    // A capture cannot supply a new identity. Recheck the original recorded identity before cleanup.
+    cleanCheckout(current);
+    publishManifest(row(id));
     advance().catch(() => {});
   }
 
   // ---- reconcile ---------------------------------------------------------------------------------------------------------
   // exit.json as a regular file (never through a link the command left there) holding only an exit record's fields.
-  const readExit = dir => {
+  const readExit = r => {
     let fd;
-    try { fd = openNoFollow(path.join(dir, 'exit.json')); } catch { return null; }
+    try { fd = withBoundRunDirectory(r, runFd => openAt(runFd, 'exit.json')); } catch { return null; }
     try {
       const stat = fs.fstatSync(fd);
       if (!stat.isFile() || stat.size > 4096) return null;
@@ -427,21 +647,21 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       if (!valid) return null;
       // Only these fields are taken from a file the command can also write. ended_at must be a real ISO time that is not in the
       // future, else the bridge's own time is used where the record is stored.
-      const at = typeof exit.ended_at === 'string' && exit.ended_at.length <= 40 && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(exit.ended_at) ? Date.parse(exit.ended_at) : NaN;
-      return { code: exit.code, signal: exit.signal ?? null, ...(Number.isFinite(at) && at <= now() + 60_000 ? { ended_at: exit.ended_at } : {}), ...(exit.wrapper_terminated === true ? { wrapper_terminated: true } : {}) };
+      const at = lentExitTimeMs(exit.ended_at);
+      return { code: exit.code, signal: exit.signal ?? null, ...(at !== null && at <= now() + 60_000 ? { ended_at: iso(at) } : {}), ...(exit.wrapper_terminated === true ? { wrapper_terminated: true } : {}) };
     } catch { return null; } finally { fs.closeSync(fd); }
   };
   // An exit.json that is a link, a directory or holds something other than a record: the command touched it (the bridge
   // pre-creates it empty, and only the wrapper writes it). Success is then unprovable, which is said, not guessed.
-  const exitRecordTampered = dir => {
-    try { const stat = fs.lstatSync(path.join(dir, 'exit.json')); return !stat.isFile() || stat.size > 0; } catch { return false; }
+  const exitRecordTampered = r => {
+    try { const stat = withBoundRunDirectory(r, fd => fs.lstatSync(heldPath(fd, 'exit.json'))); return !stat.isFile() || stat.size > 0; } catch { return false; }
   };
   async function reconcile(id) {
     const r = row(id);
     if (!r || TERMINAL.has(r.state) || r.state === 'queued') return r;
     if (r.state === 'preparing' || launching.has(id)) return r; // owned by this process's launch(); recover() requeues it after a restart
     const shown = r.unit ? await systemd.show(r.unit) : null;
-    const recordedRaw = readExit(r.dir);
+    const recordedRaw = readExit(r);
     // Unknown is not absent: keep the unit/resource reserved. A wrapper exit, however, ends claim keepalive.
     if (r.unit && shown === null) {
       if (recordedRaw) db.prepare('UPDATE lent_runs SET claim_live_seen_ms=NULL WHERE id=?').run(id);
@@ -484,30 +704,50 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     else if (['signal', 'exit-code', 'core-dump'].includes(managerResult)) finish(id, 'failed', { cause: managerResult === 'exit-code' ? 'exit_code' : 'signal', signal: Number(shown?.ExecMainStatus) === 9 ? 'SIGKILL' : null, ended_at: ended,
       ...(loaded && managerResult === 'exit-code' && Number(shown.ExecMainCode) === 1 ? { exit_code: Number(shown.ExecMainStatus) } : {}) });
     else if (r.state === 'starting' && !loaded) finish(id, 'lost', { cause: 'launch_unconfirmed', ended_at: ended });
-    else finish(id, 'lost', { cause: exitRecordTampered(r.dir) ? 'exit_record_unusable' : 'no_evidence', ended_at: ended });
+    else finish(id, 'lost', { cause: exitRecordTampered(r) ? 'exit_record_unusable' : 'no_evidence', ended_at: ended });
     if (loaded && !activeNow && r.unit) await systemd.resetFailed(r.unit);
     return row(id);
   }
-  async function reconcileAll() {
+  function reconcileUnstarted(restarted = false) {
+    for (const r of db.prepare("SELECT id,state,cancel_requested_at FROM lent_runs WHERE state IN ('queued','preparing')").all()) {
+      if (launching.has(r.id) || (r.state === 'queued' && !r.cancel_requested_at && pending.has(r.id))) continue;
+      try {
+        finish(r.id, r.cancel_requested_at ? 'cancelled' : 'failed', {
+          cause: r.cancel_requested_at ? (r.state === 'queued' ? 'cancelled_while_queued' : 'cancelled_before_launch') : restarted ? 'restarted_before_launch' : 'not_started',
+          ended_at: iso(now()),
+        });
+      } catch (error) {
+        log({ kind: 'lent_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) });
+      }
+    }
+  }
+  async function reconcileAll(restarted = false) {
+    for (const r of db.prepare('SELECT * FROM lent_runs WHERE manifest_pending IS NOT NULL AND manifest_sha256 IS NULL').all()) {
+      try { publishManifest(retryCapture(expireManifest(r, now()))); }
+      catch (error) { log({ kind: 'lent_manifest_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
+    }
+    reconcileUnstarted(restarted);
     for (const r of db.prepare(`SELECT id FROM lent_runs WHERE state IN ('starting','working','stopping')`).all()) {
       try { await reconcile(r.id); } catch (error) { log({ kind: 'lent_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
     }
     await advance();
   }
-  // After a restart a `preparing` row never launched (intent is written at `starting`), so it goes back to the queue. Its
-  // frozen sources lived in memory, so it is failed instead when they are gone.
-  async function recover() {
-    for (const r of db.prepare("SELECT id FROM lent_runs WHERE state='preparing'").all()) finish(r.id, 'failed', { cause: 'restarted_before_launch', ended_at: iso(now()) });
-    for (const r of db.prepare("SELECT id FROM lent_runs WHERE state='queued'").all()) if (!pending.has(r.id)) finish(r.id, 'failed', { cause: 'restarted_before_launch', ended_at: iso(now()) });
-    await reconcileAll();
-  }
+  // Lost in-memory preparations cannot be launched again after restart.
+  // Reconcile them one at a time, preserving any durable cancellation.
+  async function recover() { await reconcileAll(true); }
 
   // ---- cancel ------------------------------------------------------------------------------------------------------------
   async function cancel(id, { worker } = {}) {
     const r = row(id);
     if (!r || (worker !== undefined && r.worker !== worker)) throw new LentError('run_not_found', 'no such run');
     if (TERMINAL.has(r.state)) throw new LentError('already_terminal', `run is already ${r.state}`);
-    if (r.state === 'queued') { pending.delete(id); finish(id, 'cancelled', { cause: 'cancelled_while_queued', cancel_requested_at: iso(now()), ended_at: iso(now()) }); return row(id); }
+    if (r.state === 'queued') {
+      const result = db.prepare("UPDATE lent_runs SET cancel_requested_at=COALESCE(cancel_requested_at,?) WHERE id=? AND state='queued'").run(iso(now()), id);
+      if (!result.changes) throw new LentError('run_state_changed', 'run changed while recording cancellation; read the current state');
+      pending.delete(id);
+      finish(id, 'cancelled', { cause: 'cancelled_while_queued', ended_at: iso(now()) });
+      return row(id);
+    }
     db.prepare('UPDATE lent_runs SET cancel_requested_at=COALESCE(cancel_requested_at,?) WHERE id=?').run(iso(now()), id);
     if (r.state === 'working' || r.state === 'starting') setState(id, 'stopping');
     if (r.unit) await systemd.stop(r.unit);
@@ -517,20 +757,256 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   }
 
   // ---- retention ---------------------------------------------------------------------------------------------------------
-  const dirBytes = dir => { let n = 0; const walk = d => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.isFile()) n += fs.statSync(p).size; } }; try { walk(dir); } catch { /* gone */ } return n; };
+  const dirBytes = dir => {
+    let bytes = 0;
+    const walk = d => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name), info = fs.lstatSync(p, { throwIfNoEntry: false });
+        if (info?.isDirectory()) walk(p);
+        else if (info?.isFile()) bytes += info.size;
+      }
+    };
+    try { walk(dir); } catch { /* count what remains readable */ }
+    return bytes;
+  };
+  function expireManifest(r, t) {
+    if (r.manifest_pending === '' && r.manifest_sha256 === null) {
+      if (!hasDirectoryIdentity(r) || !Number.isSafeInteger(r.manifest_evidence_ms) || t - r.manifest_evidence_ms >= RETENTION.manifestRetryMs)
+        return settleCapture(r);
+      return r;
+    }
+    if (r.manifest_pending !== null && r.manifest_sha256 === null &&
+        (!hasDirectoryIdentity(r) || !Number.isSafeInteger(r.manifest_evidence_ms) || t - r.manifest_evidence_ms >= RETENTION.manifestRetryMs)) {
+      // An abandoned publication has no committed digest. Never promote a file
+      // or publish different bytes; the owner read already says unavailable.
+      db.prepare(`UPDATE lent_runs SET manifest_pending=NULL
+        WHERE id=? AND manifest_pending=? AND manifest_sha256 IS NULL`).run(r.id, r.manifest_pending);
+      return row(r.id);
+    }
+    return r;
+  }
+  function removeRunContents(fd, r, removeDirectory) {
+    for (const name of fs.readdirSync(`/proc/self/fd/${fd}`)) {
+      if (name !== GENERATION_MARKER && (removeDirectory || r.manifest_sha256 === null || name !== 'manifest.json'))
+        fs.rmSync(heldPath(fd, name), { recursive: true, force: true });
+    }
+  }
+  function cleanRun(r) {
+    return withBoundRunDirectory(r, fd => removeRunContents(fd, r, false));
+  }
+  function expiryEntry(rootFd, id) {
+    try { return { fd: openAt(rootFd, id, { directory: true }) }; }
+    catch (error) {
+      if (!['ENOENT','ENOTDIR','ELOOP'].includes(error?.code)) throw error;
+      const entry = fs.lstatSync(heldPath(rootFd, id), { throwIfNoEntry: false });
+      if (!entry) return { disposition: 'absent' };
+      if (!entry.isDirectory()) return { disposition: 'replaced' };
+      throw error;
+    }
+  }
+  const expiryHeld = () => new Error('run cleanup finalization held');
+  const privateDirectory = stat => process.getuid?.() !== undefined && stat.isDirectory() &&
+    stat.uid === BigInt(process.getuid()) && (stat.mode & 0o7777n) === 0o700n;
+  const entryStat = file => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  const statIdentity = stat => stat && `${stat.dev}:${stat.ino}`;
+  const only = (fd, name) => fs.readdirSync(`/proc/self/fd/${fd}`).every(item => item === name);
+  function persistExpiry(r, previous, next) {
+    // The Store opens its production SQLite connection with synchronous=FULL.
+    // Never move evidence under an outer (not yet durable) transaction.
+    if (db.isTransaction || db.prepare(`UPDATE lent_runs SET expiry_cleanup=? WHERE id=? AND state IN
+        ('succeeded','failed','cancelled','timed_out','lost') AND manifest_pending IS NULL AND expiry_cleanup IS ?`)
+        .run(JSON.stringify(next), r.id, previous).changes !== 1) throw expiryHeld();
+  }
+  function finalizeExpiry(rootFd, linked, r, hold, holdPath) {
+    const parent = fs.fstatSync(rootFd, { bigint: true });
+    if (!privateDirectory(parent) || !only(linked, GENERATION_MARKER)) throw expiryHeld();
+    const marker = requireGeneration(linked, r.manifest_dir_generation);
+    fs.mkdirSync(holdPath, { mode: 0o700 });
+    const holdFd = openAt(rootFd, hold, { directory: true });
+    try {
+      const sidecar = fs.fstatSync(holdFd, { bigint: true });
+      if (!privateDirectory(sidecar) || sidecar.dev !== parent.dev || !only(holdFd, null)) throw expiryHeld();
+      fs.fsyncSync(linked);
+      fs.fsyncSync(holdFd);
+      fs.fsyncSync(rootFd);
+      persistExpiry(r, null, { phase:'prepared', parent:statIdentity(parent), hold:statIdentity(sidecar),
+        original:r.manifest_dir_identity, generation:r.manifest_dir_generation, marker });
+    } finally { fs.closeSync(holdFd); }
+    return resumeExpiry(rootFd, r, hold, holdPath, row(r.id).expiry_cleanup);
+  }
+  function resumeExpiry(rootFd, r, hold, holdPath, stored) {
+    const j = JSON.parse(stored);
+    const parent = fs.fstatSync(rootFd, { bigint: true });
+    if (!['prepared','removed'].includes(j?.phase) || !privateDirectory(parent) || statIdentity(parent) !== j.parent ||
+        j.original !== r.manifest_dir_identity || j.generation !== r.manifest_dir_generation ||
+        !/^\d+:\d+$/.test(j.marker) || !/^\d+:\d+$/.test(j.hold)) throw expiryHeld();
+    const ls = entryStat(holdPath);
+    if (!ls) {
+      if (j.phase !== 'removed') throw expiryHeld();
+      fs.fsyncSync(rootFd);
+      return 'removed';
+    }
+    const holdFd = openAt(rootFd, hold, { directory: true });
+    try {
+      const assertHold = () => {
+        const stat = fs.fstatSync(holdFd, { bigint: true }), current = entryStat(holdPath);
+        if (!privateDirectory(stat) || stat.dev !== parent.dev || !current || !privateDirectory(current) ||
+            statIdentity(stat) !== j.hold || statIdentity(current) !== j.hold || !only(holdFd, GENERATION_MARKER)) throw expiryHeld();
+      };
+      const heldMarker = heldPath(holdFd, GENERATION_MARKER), original = heldPath(rootFd, r.id);
+      const verifyMarker = fd => {
+        if (requireGeneration(fd, j.generation) !== j.marker) throw expiryHeld();
+      };
+      assertHold();
+      if (j.phase === 'prepared') {
+        const entry = expiryEntry(rootFd, r.id);
+        if (entry.disposition === 'replaced') throw expiryHeld();
+        if (!entry.disposition) {
+          const linked = entry.fd, localMarker = heldPath(linked, GENERATION_MARKER);
+          try {
+            const assertOriginal = () => {
+              const current = entryStat(original);
+              if (!current?.isDirectory() || statIdentity(current) !== j.original ||
+                  directoryIdentity(linked) !== j.original || !only(linked, GENERATION_MARKER)) throw expiryHeld();
+            };
+            assertOriginal();
+            if (entryStat(localMarker)) {
+              verifyMarker(linked);
+              if (entryStat(heldMarker)) throw expiryHeld();
+              assertHold();
+              fs.renameSync(localMarker, heldMarker);
+            }
+            verifyMarker(holdFd);
+            fs.fsyncSync(holdFd);
+            fs.fsyncSync(linked);
+            assertOriginal(); assertHold();
+            try { fs.rmdirSync(original); }
+            catch (error) {
+              // An ordinary busy refusal can restore the exact marker. A crash
+              // after rmdir leaves it in escrow for recovery, not reconstruction.
+              if (error?.code === 'EBUSY' && entryStat(original) && !entryStat(localMarker)) {
+                assertOriginal(); assertHold(); verifyMarker(holdFd);
+                fs.renameSync(heldMarker, localMarker);
+                fs.fsyncSync(linked); fs.fsyncSync(holdFd);
+              }
+              throw error;
+            }
+          } finally { fs.closeSync(linked); }
+        }
+        assertHold(); verifyMarker(holdFd);
+        fs.fsyncSync(rootFd);
+        persistExpiry(r, stored, { ...j, phase:'removed' });
+      }
+      // Removal is durable before custody of the last marker is dropped.
+      // Never reopen or mutate the original pathname after that commitment.
+      assertHold();
+      if (entryStat(heldMarker)) {
+        verifyMarker(holdFd);
+        fs.unlinkSync(heldMarker);
+      }
+      fs.fsyncSync(holdFd);
+      assertHold();
+      fs.rmdirSync(holdPath);
+      fs.fsyncSync(rootFd);
+      return 'removed';
+    } finally { fs.closeSync(holdFd); }
+  }
+  function clearEmptyExpiryHold(rootFd, hold, holdPath, r) {
+    // A pre-move failure may leave only the mkdir. Clearing that sidecar
+    // does not grant authority from it: the original must still be bound.
+    const held = () => new Error('run cleanup finalization held');
+    const uid = process.getuid?.();
+    const privateDirectory = stat => uid !== undefined && stat.isDirectory() &&
+      stat.uid === BigInt(uid) && (stat.mode & 0o7777n) === 0o700n;
+    const parent = fs.fstatSync(rootFd, { bigint: true });
+    if (!privateDirectory(parent)) throw held();
+    const holdFd = openAt(rootFd, hold, { directory: true });
+    try {
+      const sidecar = fs.fstatSync(holdFd, { bigint: true });
+      if (!privateDirectory(sidecar) || sidecar.dev !== parent.dev) throw held();
+      const contents = fs.opendirSync(`/proc/self/fd/${holdFd}`, { bufferSize: 1 });
+      try { if (contents.readSync() !== null) throw held(); } finally { contents.closeSync(); }
+      const original = expiryEntry(rootFd, r.id);
+      if (original.disposition) throw held();
+      try {
+        if (directoryIdentity(original.fd) !== r.manifest_dir_identity) throw held();
+        requireGeneration(original.fd, r.manifest_dir_generation);
+        const linked = fs.lstatSync(holdPath, { bigint: true });
+        if (!privateDirectory(linked) || linked.dev !== sidecar.dev || linked.ino !== sidecar.ino) throw held();
+        // Nonrecursive: if emptiness changed, rmdir refuses. As with final
+        // run removal, the private parent is owned by the bridge actor.
+        fs.rmdirSync(holdPath);
+        fs.fsyncSync(rootFd);
+      } finally { fs.closeSync(original.fd); }
+    } finally { fs.closeSync(holdFd); }
+  }
+  function removeExpiredRun(r) {
+    if (!hasDirectoryIdentity(r) || !/^[a-f0-9]{16}$/.test(r.id) || r.dir !== runDir(r.id))
+      throw new Error('run directory has no exact cleanup locator');
+    const rootFd = openNoFollow(root, { directory: true });
+    const hold = `.lent-cleanup-${r.id}`, holdPath = heldPath(rootFd, hold);
+    try {
+      if (r.expiry_cleanup !== null) return resumeExpiry(rootFd, r, hold, holdPath, r.expiry_cleanup);
+      // Legacy interrupted marker movement must not rebind the original pathname.
+      if (fs.lstatSync(holdPath, { throwIfNoEntry: false })) clearEmptyExpiryHold(rootFd, hold, holdPath, r);
+      const entry = expiryEntry(rootFd, r.id);
+      if (entry.disposition) return entry.disposition;
+      const { fd } = entry;
+      try {
+        if (directoryIdentity(fd) !== r.manifest_dir_identity) return 'replaced';
+        requireGeneration(fd, r.manifest_dir_generation);
+        removeRunContents(fd, r, true);
+        const current = expiryEntry(rootFd, r.id);
+        if (current.disposition) return current.disposition;
+        const linked = current.fd;
+        try {
+          if (directoryIdentity(linked) !== r.manifest_dir_identity) return 'replaced';
+          requireGeneration(linked, r.manifest_dir_generation);
+          finalizeExpiry(rootFd, linked, r, hold, holdPath);
+          return 'removed';
+        } finally { fs.closeSync(linked); }
+      } finally { fs.closeSync(fd); }
+    } finally { fs.closeSync(rootFd); }
+  }
   function purge({ force = false } = {}) {
     const t = now(), purged = [];
-    const terminal = db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL ORDER BY ended_at").all();
-    let total = terminal.reduce((n, r) => n + dirBytes(r.dir), 0);
-    for (const r of terminal) {
-      const size = dirBytes(r.dir);
-      if (force || t - Date.parse(r.ended_at) > RETENTION.logMs || size > RETENTION.perRunBytes || total > RETENTION.totalBytes) {
-        for (const name of fs.existsSync(r.dir) ? fs.readdirSync(r.dir) : []) if (name !== 'manifest.json') fs.rmSync(path.join(r.dir, name), { recursive: true, force: true });
-        db.prepare('UPDATE lent_runs SET purged_at=? WHERE id=?').run(iso(t), r.id);
-        total -= size; purged.push(r.id);
+    // Wrapper timestamps are presentation data. Rows without a bridge clock sort last.
+    const terminal = db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL AND expiry_cleanup IS NULL ORDER BY manifest_evidence_ms IS NULL, manifest_evidence_ms, rowid").all();
+    const measured = [];
+    for (const original of terminal) {
+      let r;
+      try { r = expireManifest(original, t); }
+      catch { log({ kind:'lent_manifest_expiry_failed', run_id:original.id }); continue; }
+      let size = 0;
+      try { size = withBoundRunDirectory(r, fd => dirBytes(`/proc/self/fd/${fd}`)); } catch { /* missing or replaced */ }
+      measured.push({ r, size });
+    }
+    let total = measured.reduce((n, {size}) => n + size, 0);
+    for (const { r, size } of measured) {
+      if (r.manifest_pending !== null) continue;
+      if (force || (Number.isSafeInteger(r.manifest_evidence_ms) && t - r.manifest_evidence_ms > RETENTION.logMs) || size > RETENTION.perRunBytes || total > RETENTION.totalBytes) {
+        try { cleanRun(r); } catch { continue; }
+        // Physical cleanup succeeded even if its receipt cannot be recorded.
+        total -= size;
+        try {
+          if (db.prepare('UPDATE lent_runs SET purged_at=? WHERE id=?').run(iso(t), r.id).changes)
+            purged.push(r.id);
+        } catch { log({ kind:'lent_purge_mark_failed', run_id:r.id }); }
       }
     }
-    for (const r of db.prepare("SELECT id,dir FROM lent_runs WHERE ended_at IS NOT NULL AND ended_at < ?").all(iso(t - RETENTION.rowMs))) { fs.rmSync(r.dir, { recursive: true, force: true }); db.prepare('DELETE FROM lent_runs WHERE id=?').run(r.id); }
+    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_dir_generation,manifest_sha256,expiry_cleanup FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND manifest_pending IS NULL AND ended_at IS NOT NULL AND COALESCE(manifest_evidence_ms, dalan_lent_exit_time_ms(ended_at)) < ? ORDER BY rowid").all(t - RETENTION.rowMs)) {
+      try {
+        // Legacy rows expire as metadata only. An exact bound row remains a
+        // retry locator unless removed or its entry is proved absent/replaced.
+        if (r.expiry_cleanup !== null && !hasDirectoryIdentity(r)) throw expiryHeld();
+        if (hasDirectoryIdentity(r)) removeExpiredRun(r);
+      } catch {
+        log({ kind:'lent_purge_cleanup_held', run_id:r.id });
+        continue;
+      }
+      try { db.prepare('DELETE FROM lent_runs WHERE id=?').run(r.id); }
+      catch { log({ kind:'lent_purge_delete_failed', run_id:r.id }); }
+    }
     return purged;
   }
 
@@ -538,5 +1014,5 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   const startTimer = () => { timer ??= setInterval(() => { reconcileAll().then(() => purge()).catch(() => {}); }, reconcileMs); timer.unref?.(); };
   const stopTimer = () => { clearInterval(timer); timer = null; };
   const forRequest = requestId => db.prepare('SELECT * FROM lent_runs WHERE request_id=? ORDER BY created_at').all(requestId);
-  return { start, advance, reconcile, reconcileAll, recover, cancel, purge, row, forRequest, startTimer, stopTimer, systemd, runDir };
+  return { start, advance, reconcile, reconcileAll, recover, cancel, purge, row, forRequest, startTimer, stopTimer, systemd, runDir, openRunManifest, openRunLog, openRunOut, listRunOut };
 }
