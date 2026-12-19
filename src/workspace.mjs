@@ -2280,12 +2280,18 @@ export class Workspace {
       const code='dependencies_changed_by_job';
       throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use dependencies prepared from the base commit's manifests and lock only`),{code});
     };
-    const unchangedFromBase=(files,options)=>{
+    const unchangedFromBase=(files,options,requireProof=false)=>{
       let unchanged=true;
       for(const file of files) {
         const comparison=comparePinnedDependencyInput(dir,baseSha,file,options);
         if(comparison==='changed') changedByJob(file);
-        if(comparison!=='unchanged') unchanged=false;
+        if(comparison!=='unchanged') {
+          if(requireProof) {
+            const code='setup_input_unverified';
+            throw Object.assign(new Error(`${code}: could not verify ${file} against the pinned base commit`),{code});
+          }
+          unchanged=false;
+        }
       }
       return unchanged;
     };
@@ -2327,7 +2333,13 @@ export class Workspace {
     // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
     const pnpmInputs=()=>{try{return pnpmInputFiles(fs.readFileSync(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
     const pnpmFiles=pnpmInputs();
-    if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(pnpmFiles.filter(name=>name!=='pnpm-workspace.yaml'))&&unchangedFromBase(['pnpm-workspace.yaml'],{optional:true})) await prepare(preparePnpmInChild);
+    if(pnpmFiles) {
+      // A matching cache identity only proves these working-tree inputs
+      // match the cache; the job still has to prove agreement with its pin.
+      unchangedFromBase(pnpmFiles.filter(name=>name!=='pnpm-workspace.yaml'),undefined,true);
+      unchangedFromBase(['pnpm-workspace.yaml'],{optional:true},true);
+      if(unprepared(resolvePreparedPnpm)) await prepare(preparePnpmInChild);
+    }
     // go.sum is optional, but absence must agree in the base tree, index, and worktree.
     if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(goInputs)&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
     return prepared?'prepared':reused?'reused':'none';
