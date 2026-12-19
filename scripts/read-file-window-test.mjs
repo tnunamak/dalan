@@ -12,6 +12,32 @@ const {Store}=await import('../src/store.mjs'),{Workspace}=await import('../src/
 const run=(cmd,args,cwd)=>{const x=spawnSync(cmd,args,{cwd,encoding:'utf8'});if(x.status!==0)throw new Error(x.stderr||x.stdout);return x.stdout.trim();};
 const assert=(x,m)=>{if(!x)throw new Error(m);};
 try {
+// Inert route ordering: use the exact dispatcher fragment with read-only fake authorities and maintenance spies.
+{
+ const source=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+ const begin=source.indexOf('  const subject=principal.subject,connectionId=',source.indexOf('  a=repaired.args;'));
+ const end=source.indexOf('  switch(name)',begin);
+ const cases=source.slice(source.indexOf("    case 'list_files':",end),source.indexOf("    case 'apply_patch':",end));
+ assert(begin>=0 && end>begin && cases.includes("case 'read_file'"),'workspace read dispatch present');
+ const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
+ const dispatch=new AsyncFunction('name','a','principal','worker','store','workspace','sweepExpired','id','phaseTrace','workspaceEnabled','workerWorkspaceAllowed','catalogProfile','refusalText',
+   source.slice(begin,end)+'\nswitch(name){'+cases+'}');
+ for(const verb of ['list_files','read_file']) for(const scenario of ['denied','admitted','changed']) {
+   let held=scenario!=='denied',swept=0,room=0,reads=0;
+   const ensure=()=>{if(!held)throw new Error('fixture claim unavailable');};
+   const store={isProtocolJob:()=>false,hasAssignment:()=>true,touchClaim:()=>false,
+     assertClaim(_id,_claim,_subject,_worker,options){assert(options.revive===false,'read guard cannot revive');ensure();return {};},
+     assertWorkerConnection:ensure,assertMutationConnection:ensure};
+   const workspace={async makeRoom(){room++;if(scenario==='changed')held=false;},
+     list(){reads++;},read(){reads++;}};
+   let refused=false;
+   try{await dispatch(verb,{request_id:'fixture-job',claim_id:'fixture-claim'},{subject:'fixture-owner'},'fixture-worker',store,workspace,
+     ()=>swept++,value=>value,{action(){}},true,()=>true,'fixture',(_code,message)=>message);}
+   catch(error){assert(error.message==='fixture claim unavailable',error.stack);refused=true;}
+   const expected=scenario==='denied'?[true,0,0,0]:scenario==='changed'?[true,1,1,0]:[false,1,1,1];
+   assert(JSON.stringify([refused,swept,room,reads])===JSON.stringify(expected),verb+' '+scenario+' did not maintain authority and effect order');
+ }
+}
  const repo=path.join(home,'repo');fs.mkdirSync(repo);run('git',['init','-q'],repo);run('git',['config','user.email','test@example.com'],repo);run('git',['config','user.name','Test'],repo);
  fs.writeFileSync(path.join(repo,'leak.ts'),'seed\n');run('git',['add','.'],repo);run('git',['commit','-qm','base'],repo);const base=run('git',['rev-parse','HEAD'],repo);
  process.env.DALAN_GITHUB_REPO_URL_EXAMPLE_HOWNER_SFIXTURE=repo;

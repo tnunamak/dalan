@@ -2510,6 +2510,19 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   const strictJob=typeof a.request_id==='string'&&store.isProtocolJob(a.request_id);
   if(strictJob&&catalogProfile!=='protocol-v0') throw new Error('protocol jobs require DALAN_CATALOG_PROFILE=protocol-v0');
   if(strictJob)store.assertProtocolAvailable(a.request_id);
+  // These reads make room before reading a file. Authorize both before that
+  // maintenance and again after it, without reviving a past claim.
+  const workspaceReadFence=()=>{
+    const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
+    const claim=store.assertClaim(requestId,claimId,subject,worker,{revive:false});
+    store.assertMutationConnection(requestId,claim,connectionId);
+    workspaceScopeFence(requestId);
+  };
+  const workspaceScopeFence=requestId=>{
+    if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId))
+      throw new Error(refusalText('capability_not_enabled','The current worker profile does not grant workspace access for this job.'));
+  };
+  if(name==='list_files'||name==='read_file')workspaceReadFence();
   sweepExpired();
   if(name==='claim'||name==='list_pending')store.sweepStaleLeases(20,{handoffsOnly:true,worker});
   // Strict commands validate authority, replay and revision in their transaction.
@@ -2524,10 +2537,6 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     if(typeof a.claim_id!=='string'||typeof a.request_id!=='string')return;
     if(name==='finish')store.assertWorkerFinishNotRevoked(a.request_id,a.claim_id,subject,worker,connectionId);
     store.assertWorkerConnection(a.request_id,a.claim_id,subject,worker,connectionId);
-  };
-  const workspaceScopeFence=requestId=>{
-    if(!workspaceEnabled||!workerWorkspaceAllowed(worker,requestId))
-      throw new Error(refusalText('capability_not_enabled','The current worker profile does not grant workspace access for this job.'));
   };
   const commandContext=(operation,args)=>{
     if(!strictJob) return undefined;
@@ -2893,8 +2902,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         return finishReply({...receipt,...repaired.marks,...(recorded?.state?{verification_state:recorded.state,
           ...(recorded.reason?{verification_reason:recorded.reason}:{})}:{})},{principal,requestId,claimId,outcome:a.outcome,signal});
       }
-    case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceFence();workspaceScopeFence(a.request_id);return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
-    case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceFence();workspaceScopeFence(a.request_id);return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
+    case 'list_files': await workspace.makeRoom(id(a.request_id));workspaceReadFence();return workspace.list(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.limit??200,worker,a.cursor);
+    case 'read_file': await workspace.makeRoom(id(a.request_id));workspaceReadFence();return workspace.read(id(a.request_id),id(a.claim_id,'claim_id'),subject,a.path,a.start_line??1,a.max_lines??200,worker);
     case 'apply_patch': {
       const requestId=id(a.request_id),claimId=id(a.claim_id,'claim_id');
       await workspace.prepareMutation(requestId,claimId,subject,worker,connectionId,{patch:a.patch});
