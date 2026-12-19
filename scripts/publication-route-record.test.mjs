@@ -47,6 +47,12 @@ before(() => {
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(a[0]==='repo') console.log('main');
+    else if(a[0]==='pr'&&a[1]==='list') {
+      const head=a[a.indexOf('--head')+1], into=a.includes('--base')?a[a.indexOf('--base')+1]:null;
+      const created=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x))
+        .filter(x=>x[0]==='gh'&&x[1]==='pr'&&x[2]==='create'&&x[x.indexOf('--head')+1]===head&&(!into||x[x.indexOf('--base')+1]===into));
+      if(created.length) console.log('https://github.com/example-owner/example-repo/pull/1');
+    }
     else if(a[1]==='create') console.log('https://github.com/example-owner/example-repo/pull/1');
     else if(a[0]==='api') {
       const created=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x)).filter(x=>x[0]==='gh'&&x[2]==='create').at(-1);
@@ -62,12 +68,14 @@ after(() => fs.rmSync(root, {recursive: true, force: true}));
 const exactChecks=value=>bindCheckReceipts(value,{tree:candidateTree});
 const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)) : [];
 const pushes = () => calls(/^\["git".*"push"/).length, ghCalls = () => calls(/^\["gh"/).length, drafts = () => calls(/^\["gh","pr","create"/).length;
-const publish = (file, { publication = 'draft', ...extra } = {}) => {
+const publish = (file, { publication = 'draft', missingWitness = false, sealedTree = candidateTree, ...extra } = {}) => {
   const id = 'route_gate_' + (++n);
   const row = exactChecks({request_id: id, status: 'finished', publication_authority: {relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner']},
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
     report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication, pr_base: 'main'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});
+  row.report.delegated_result.candidate.git_tree=sealedTree;
+  if(missingWitness) row.publication_source=null;
   return fixtureMaterialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, routeRecordFile: file, ledger: testLedger(), ...extra}, patch);
 };
 
@@ -87,6 +95,23 @@ test('W3-02 an unqualified route refuses a branch-only publication too, with zer
   assert.equal(result.published, false); assert.equal(result.reason, 'route_unqualified'); assert.equal(result.refusal, 'route_unqualified');
   assert.equal(result.patch_available, true);
   assert.equal(pushes(), pushesBefore, 'no push'); assert.equal(ghCalls(), ghBefore, 'no gh call');
+});
+
+test('a qualified route cannot supply a missing W4 source witness', async () => {
+  const pushesBefore = pushes(), ghBefore = ghCalls();
+  const result = await publish(recordFile('qualified-no-w4', route([amendment], 'qualified_fenced')), {missingWitness:true});
+  assert.equal(result.published, false);
+  assert.equal(result.refusal, 'w4_class_missing');
+  assert.equal(pushes(), pushesBefore);
+  assert.equal(ghCalls(), ghBefore);
+});
+
+test('a qualified route still refuses a sealed tree different from the prepared patch', async () => {
+  const pushesBefore = pushes(), draftsBefore = drafts();
+  await assert.rejects(publish(recordFile('qualified-tree-mismatch', route([amendment], 'qualified_fenced')),
+    {sealedTree:'9'.repeat(40)}), {refusal:'verified_candidate_tree_mismatch',outcome:'refused_before_write',patch_available:true});
+  assert.equal(pushes(), pushesBefore);
+  assert.equal(drafts(), draftsBefore);
 });
 
 test('an amendment receipt qualifies and fences the route, and a draft opens', async () => {
