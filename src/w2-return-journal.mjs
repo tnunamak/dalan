@@ -345,7 +345,7 @@ export function readW2Archive(db,id,reference,{at,reader=readAnchoredOwnerArchiv
   if(cutoff===null||at<terminal.occurred_ms||at>=cutoff)return null;
   const ref={kind:'owner-report',artifact_id:artifactId,size,sha256};
   const candidate=exactOwnerArtifact(db,id,ref);
-  const bytes=readVerifiedOwnerBytes(candidate,reader);
+  const bytes=readVerifiedOwnerBytes(candidate,reader,{reportUnsupported:true});
   if(!bytes||!sameArtifactBinding(candidate,exactOwnerArtifact(db,id,ref))||verificationOpen(db,id))return null;
   const checkedAt=now();
   return epochMs(checkedAt)&&checkedAt>=at&&checkedAt<cutoff?bytes:null;

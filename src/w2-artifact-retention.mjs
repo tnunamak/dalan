@@ -6,6 +6,8 @@ import {workspaceRoot} from './paths.mjs';
 import {openAt,openNoFollow} from './lent-run.mjs';
 
 export const DAY_MS=86400000;
+export const W2_ARCHIVE_PLATFORM_UNSUPPORTED='w2_archive_platform_unsupported';
+export const W2_ARCHIVE_PLATFORM_MESSAGE='The verified W2 report cannot be read on this bridge platform: descriptor-anchored archive reads are unavailable. No archive bytes were returned.';
 const MAX_SECONDS=30*DAY_MS/1000;
 const MAX_BYTES=8*1024*1024;
 const positive=value=>Number.isSafeInteger(value)&&value>0;
@@ -47,12 +49,13 @@ function protectedRead(row) {
 // Receipt-authorized byte egress uses the Workspace-managed artifacts/<id>
 // layout, never a pathname selected by the artifact row. No path-based
 // fallback when directory descriptors or no-follow opens are unavailable.
-export function readAnchoredOwnerArchive(row) {
+export function readAnchoredOwnerArchive(row,{platform=process.platform}={}) {
   const {O_DIRECTORY,O_NOFOLLOW,O_NONBLOCK}=fs.constants;
-  if(process.platform!=='linux'||![O_DIRECTORY,O_NOFOLLOW,O_NONBLOCK].every(positive))return null;
   const root=workspaceRoot();
   if(!path.isAbsolute(root)||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(row.id)||
     row.path!==path.join(root,'artifacts',row.id))return null;
+  if(platform!=='linux'||![O_DIRECTORY,O_NOFOLLOW,O_NONBLOCK].every(positive))
+    throw Object.assign(new Error(W2_ARCHIVE_PLATFORM_MESSAGE),{code:W2_ARCHIVE_PLATFORM_UNSUPPORTED});
   const directory=path.join(root,'artifacts'), anchor=path.parse(directory).root;
   const held=[];
   const hold=fd=>{held.push(fd);return fd;};
@@ -72,14 +75,17 @@ export function readAnchoredOwnerArchive(row) {
   }
 }
 
-export function readVerifiedOwnerBytes(row,reader=protectedRead) {
+export function readVerifiedOwnerBytes(row,reader=protectedRead,{reportUnsupported=false}={}) {
   if(!row||row.kind!=='owner-report'||row.sealed!==1||!positive(row.size)||row.size>MAX_BYTES||
     !/^[0-9a-f]{64}$/.test(row.sha256??''))return null;
   try {
     const bytes=reader(row);
     return Buffer.isBuffer(bytes)&&bytes.length===row.size&&createHash('sha256').update(bytes).digest('hex')===row.sha256
       ? bytes:null;
-  } catch {return null;}
+  } catch(error) {
+    if(reportUnsupported&&error?.code===W2_ARCHIVE_PLATFORM_UNSUPPORTED) throw error;
+    return null;
+  }
 }
 
 export function exactOwnerArtifact(db,requestId,ref) {
@@ -113,7 +119,9 @@ export function proveW2WakeArchive(store,row,item,started,expected=null){
   // Only the small bounded document is admissible for an automatic turn.
   if(reference.size>64*1024)return omit('report_too_large');
   if(expected&&JSON.stringify(reference)!==JSON.stringify(expected))return omit('reference_changed');
-  let bytes; try { bytes=store.w2WakeArtifactRead?.(item,started,row,reference); } catch { return omit('reference_unavailable'); }
+  let bytes;
+  try { bytes=store.w2WakeArtifactRead?.(item,started,row,reference); }
+  catch(error) { return omit(error?.code===W2_ARCHIVE_PLATFORM_UNSUPPORTED?W2_ARCHIVE_PLATFORM_UNSUPPORTED:'reference_unavailable'); }
   if(!Buffer.isBuffer(bytes))return omit('reference_unavailable');
   if(bytes.length!==reference.size||createHash('sha256').update(bytes).digest('hex')!==reference.sha256)return omit('reference_changed');
   try {
