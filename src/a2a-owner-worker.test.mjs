@@ -113,10 +113,12 @@ test('production owner worker seam uses an ordinary approved Store claim, fake S
       assert.equal(result.status,'cancelled');
       assert.equal(result.cancel_request_acknowledged,true);
       assert.equal(result.a2a_cancel_state,'canceled');
-      assert.equal(result.compute_stop.state,'already_terminal');
+      assert.equal(result.compute_stop.state,'not_stoppable');
+      assert.equal(result.a2a_compute_stop.state,'already_terminal');
+      assert.equal(result.a2a_compute_stopped,null);
       assert.equal(result.compute_stopped,false);
     }
-    assert.equal(ownerA2aCancellationView(store.get(fourth),run,fourth).compute_stop.state,'already_terminal');
+    assert.equal(ownerA2aCancellationView(store.get(fourth),run,fourth).a2a_compute_stop.state,'already_terminal');
     assert.equal(ownerA2aCancellationView(store.get(third),run,third).a2a_cancel_state,undefined);
   }finally{store.db.close();rmSync(root,{recursive:true,force:true});}
 });
@@ -218,4 +220,50 @@ test('local withdrawal keeps the exact owner fence across an adapter await',asyn
   const worker={async cancelBeforeWithdrawal(){permitted=false;}};
   await assert.rejects(createOwnerWithdrawal({store,getWorker:()=>worker})('fixture-job',null,null,'fixture-owner'),/owner changed/);
   assert.equal(local,0);
+});
+
+test('owner stop projection keeps verified bridge-host evidence beside a terminal unverified A2A stop',()=>{
+  const host={state:'stopped_verified',adapter:'bridge_host',evidence:'host_sandbox_verified',reason_code:'host_sandbox_verified'};
+  const sandbox={reason:'verified',host_sandboxes:1,unverified:[]};
+  const local={status:'cancelled',compute_stopped:true,compute_stop:host,sandbox_stop:sandbox,
+    stop_report:'Withdrawn: the job no longer has authority. Bridge side: 1 host sandbox check stopped and verified.'};
+  const remote={state:'canceled',cancel_request_acknowledged:true,compute_stopped:null,
+    compute_stop:{state:'already_terminal',adapter:'a2a',attempted_at:null,evidence:'a2a_task_terminal:canceled',reason_code:'adapter_task_terminal'}};
+  const worker={readCancellation(id){assert.equal(id,'fixture-job');return remote;}};
+  const got=ownerA2aCancellationView(local,worker,'fixture-job');
+  assert.equal(got.compute_stopped,true);
+  assert.deepEqual(got.compute_stop,host);
+  assert.deepEqual(got.sandbox_stop,sandbox);
+  assert.equal(got.a2a_cancel_state,'canceled');
+  assert.equal(got.cancel_request_acknowledged,true);
+  assert.equal(got.a2a_compute_stopped,null);
+  assert.deepEqual(got.a2a_compute_stop,remote.compute_stop);
+  assert.ok(got.stop_report.startsWith(local.stop_report));
+  assert.match(got.stop_report,/A2A task.*canceled.*remote worker compute stop is not verified/i);
+  assert.deepEqual(ownerA2aCancellationView({...local,stop_report:undefined},worker,'fixture-job').compute_stop,host);
+});
+
+test('owner stop projection never upgrades remote claims to stop proof or invents host evidence',()=>{
+  const local={status:'cancelled',compute_stopped:false,sandbox_stop:{reason:'no_host_sandbox_ran'}};
+  const alleged={state:'completed',compute_stopped:true,compute_stop:{adapter:'a2a',state:'stopped_verified',evidence:'untrusted'}};
+  const got=ownerA2aCancellationView(local,{readCancellation:()=>alleged},'fixture-job');
+  assert.equal(got.compute_stopped,false);
+  assert.equal(Object.hasOwn(got,'compute_stop'),false);
+  assert.equal(got.a2a_compute_stopped,null);
+  assert.equal(got.a2a_compute_stop.state,'already_terminal');
+  assert.equal(got.a2a_compute_stop.evidence,'a2a_task_terminal:completed');
+  const absent=ownerA2aCancellationView(local,{readCancellation:()=>null},'fixture-job');
+  assert.equal(absent,local);
+});
+
+test('owner stop projection retains pending and unresolved A2A observations without host attribution',()=>{
+  const local={status:'cancelled',compute_stopped:false,compute_stop:{adapter:'bridge_host',state:'stop_unknown'}};
+  for(const [state,expected,reason] of [['working','stop_requested',null],['cancel_unresolved','stop_unknown','adapter_cancel_timeout']]){
+    const remote={state,compute_stopped:null,compute_stop:{adapter:'a2a',state:expected,attempted_at:null,evidence:null,reason_code:reason}};
+    const out=ownerA2aCancellationView(local,{readCancellation:()=>remote},'fixture-job');
+    assert.deepEqual(out.compute_stop,local.compute_stop);
+    assert.deepEqual(out.a2a_compute_stop,remote.compute_stop);
+    assert.equal(out.a2a_compute_stopped,null);
+    assert.equal(Object.hasOwn(out,'cancel_request_acknowledged'),false);
+  }
 });

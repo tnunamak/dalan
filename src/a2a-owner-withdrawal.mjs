@@ -30,13 +30,28 @@ export function createOwnerWithdrawal({store,getWorker,log=()=>{}}) {
   };
 }
 
+const terminalA2aStates=new Set(['completed','failed','rejected','canceled']);
+const pendingA2aStates=new Set(['accepted','working','input_required','auth_required']);
+const unresolvedCodes=new Set(['adapter_cancel_timeout','adapter_cancel_unresolved']);
+
 export function ownerA2aCancellationView(result,worker,requestId) {
   const exact=worker?.readCancellation(requestId);
   if(!exact)return result;
-  const out={...result,a2a_cancel_state:exact.state,compute_stop:exact.compute_stop,
-    compute_stopped:exact.compute_stop.state==='stopped_verified'&&exact.compute_stopped===true,
+  const terminal=terminalA2aStates.has(exact.state), pending=pendingA2aStates.has(exact.state);
+  const state=terminal||pending||exact.state==='acceptance_unresolved'?exact.state:'cancel_unresolved';
+  // Keep the Store's compute_stopped / compute_stop / sandbox_stop intact:
+  // they are bridge-side facts, never an assertion about A2A worker compute.
+  const remote=exact.compute_stop;
+  const attemptedAt=typeof remote?.attempted_at==='string'&&
+    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(remote.attempted_at)
+    ?remote.attempted_at:null;
+  const a2a_compute_stop={state:terminal?'already_terminal':pending?'stop_requested':'stop_unknown',
+    adapter:'a2a',attempted_at:attemptedAt,evidence:terminal?'a2a_task_terminal:'+state:null,
+    reason_code:terminal?'adapter_task_terminal':pending?null:
+      unresolvedCodes.has(remote?.reason_code)?remote.reason_code:'adapter_cancel_unresolved'};
+  const out={...result,a2a_cancel_state:state,a2a_compute_stop,a2a_compute_stopped:null,
     ...(exact.cancel_request_acknowledged===true?{cancel_request_acknowledged:true}:{})};
   if(typeof result.stop_report==='string')
-    out.stop_report='Withdrawn locally. The bound A2A task reported '+exact.state+'; worker compute stop is not verified.';
+    out.stop_report=result.stop_report+' The bound A2A task reported '+state+'; remote worker compute stop is not verified.';
   return out;
 }
