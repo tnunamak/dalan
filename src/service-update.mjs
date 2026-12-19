@@ -366,8 +366,8 @@ function readJournal(home) {
 // uses: every table of the saved copy's fact_shape that the candidate's open did not rewrite must hold the same rows (fact_digest per table, over that
 // shape), and the version-1 history digest must match (or, when the migration rewrote a value it covers, the row counts it keeps). So an owner decision or a
 // revoked relationship committed during the health window refuses the rollback, while the migration's own rewrites do not. A table the open rewrites is
-// covered by the version-1 history only. With no such report (no rehearsal, or it could not be read) the version-1 history_digest decision stands, so a
-// missing rehearsal never blocks a rollback. When the live database cannot be inspected, nothing proves what a rollback would discard.
+// covered by the version-1 history only. With no such report (the rehearsal could not read its copy) the version-1 history_digest must match and
+// every fact table of the saved copy's shape must hold the same rows, so a missing report refuses rather than discards an owner fact. When the live database cannot be inspected, nothing proves what a rollback would discard.
 const validMigrationEffect = m => !!m && typeof m === 'object' && typeof m.history_changed === 'boolean' && typeof m.counts_changed === 'boolean' &&
   Array.isArray(m.rewritten_tables) && m.rewritten_tables.every(table => typeof table === 'string');
 // Reading the saved copy must leave the sealed snapshot as it was. SQLite opens a WAL-mode file, even read-only, by creating its -shm and -wal
@@ -437,7 +437,16 @@ function refuseRollbackPastNewRows(home, tx) {
   const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
   if (before&&!effectRefusal) {
     const effect = validMigrationEffect(tx.migration_effect) ? tx.migration_effect : null;
-    if (!effect) { if (before.history_digest === now.history_digest) return; } // no rehearsal report: the version-1 decision
+    if (!effect) {
+      // No rehearsal report: the version-1 history digest must match, and so must every owner fact of the saved copy's shape. The history digest does
+      // not cover owner decisions, so without this a grant or revocation made during the health window would be undone. A candidate that rewrote a fact
+      // table on open is then refused too: it stays selected and the saved copy is kept, so a missing report never discards owner facts.
+      if (before.history_digest === now.history_digest) {
+        let shaped;
+        try { shaped = historyState(live, { shape: before.fact_shape }); } catch { throw cannotVerify(); }
+        if (Object.keys(before.fact_shape).every(table => shaped.fact_tables[table] === before.fact_tables[table])) return;
+      }
+    }
     else {
       let shaped;
       try { shaped = historyState(live, { shape: before.fact_shape }); } catch { throw cannotVerify(); }
