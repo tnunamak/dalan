@@ -4,6 +4,7 @@ import { REVIEW_MARK } from './review-cohort.mjs';
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { W1Exchanges, W1_EXCHANGE_MS, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
+import { readRequesterPickup } from './requester-pickup.mjs';
 import { migratePickupEvidence } from './pickup-evidence.mjs';
 import { assignmentInput } from './assignment-input.mjs';
 import {blockedReportReason,checkBlockedReportReason,checkFinishResult,finishAttachmentUnavailable} from './finish-result.mjs';
@@ -8601,6 +8602,8 @@ export class Store {
     settleConsumedWaitNotices(this.db,this.stamp(),id);
     return true;
   }
+  // Exact owner projections call this after authorization; worker reads never use it.
+  requesterPickup(id) { return readRequesterPickup(this,id); }
   // Read-only view of one request for the owner's inbox: what the owner has and has not seen. Writes nothing.
   ownerInbox(id) {
     const stall=dotLivenessInbox(this.db,id);
@@ -8620,6 +8623,7 @@ export class Store {
     const blockers=this.db.prepare('SELECT note,created_at FROM progress WHERE request_id=? ORDER BY id').all(id).filter(p=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(p.note));
     const lastAnswer=one('SELECT max(at) at FROM owner_notes WHERE request_id=?',id)?.at??null;
     const lastBlocker=blockers.at(-1)??null;
+    const requesterPickup=a.status==='finished'?this.requesterPickup(id):null;
     return {
       target_worker:a.target_worker,brief:String(JSON.parse(a.payload).brief??''),created_at:a.created_at,
       finished_at:report?.created_at??null,outcome:report?.outcome??null,
@@ -8638,6 +8642,7 @@ export class Store {
       superseded_by:this.newerRevision(id)?.request_id??null,
       held_wake:this.heldWake(id),
       ...liveness,
+      ...(requesterPickup?{requester_pickup:requesterPickup}:{}),
     };
   }
   // The oldest wake still held for this request, with the typed reason its wake_held event recorded. Reads only.

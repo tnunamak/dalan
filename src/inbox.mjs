@@ -25,6 +25,7 @@ export function inboxItem(state) {
     ...(v.delivered_t3!==true&&v.delivery_unknown?{notice_delivery:v.delivery_unknown}:{}),
     result_consumed:typeof v.consumed==='boolean'?v.consumed:null,
     ...(['attested_exit','observed_cases','none'].includes(v.verification?.evidence)?{verification:v.verification}:{}),
+    ...(v.requester_pickup?{requester_pickup:v.requester_pickup}:{}),
     ...(typeof v.superseded_by==='string'?{superseded_by:v.superseded_by}:{}),
   }:{};
   if(!held) return item?{...item,...evidence}:item;
@@ -173,7 +174,16 @@ export function formatInbox(inbox) {
   for(const g of inboxGroups) for(const i of inbox.items.filter(x=>x.group===g)) {
     const held=i.wake_held?` [wake held: ${i.wake_held.reason}${i.wake_held.detail?`, ${i.wake_held.detail}`:''}; it sends when the parent runs again]`:'';
     const superseded=i.superseded_by?` [superseded by ${i.superseded_by}; kept as evidence, not sent to the parent]`:'';
-    const delivered=i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':
+    const pickup=i.requester_pickup;
+    const pickupHint=pickup&&pickup.notification.state!=='not_requested'?[
+      pickup.notification.state==='accepted'?'notice accepted':
+        pickup.notification.state==='held'?`notice held: ${pickup.notification.reason}`:
+          `notice acceptance unknown: ${pickup.notification.reason}`,
+      pickup.host_start.state==='observed'?'host start observed':'host start unknown',
+      pickup.requester_read.state==='observed'?'result read observed':'result read not observed',
+      'the result is recoverable here',
+    ].join('; '):null;
+    const delivered=pickupHint?` [${pickupHint}]`:i.group==='finished_unread'&&i.notice_delivered===true?' [notice delivered; result read not observed]':
       i.group==='finished_unread'&&i.notice_delivery?` [notice delivery unknown: ${i.notice_delivery.uncertain_reason??'no reason recorded'}; the result is recoverable here]`:'';
     const why=(i.group==='cancelled_unread'?` (${i.reason??'cancelled'})`:i.group==='question'?` ${i.text}`:i.group==='dot_pickup_stall'?
       ` (ready with a free Dot lane in repeated samples; time between samples unverified${i.alternate_offer?`; also offerable to ${i.alternate_offer}`:''})`:'')+delivered+superseded+held;
