@@ -124,3 +124,44 @@ test('periodic ticks are single flight across stop and restart; retired rounds n
   assert.deepEqual(f.calls.show,['unit-one','unit-one','unit-two']);
   assert.equal(f.calls.purgeReads,1);
 });
+
+test('a retired periodic observation cannot settle, stamp or reset a unit after its await',async t=>{
+  const f=fixture(t), id=f.seed('retired');
+  const pending=held();f.behavior.show=()=>pending.promise;
+  f.lent.startTimer();f.fire(f.list('interval',30000)[0]);await flush();
+  assert.deepEqual(f.calls.show,['unit-retired']);
+  f.lent.stopTimer();
+  pending.resolve({...inactive,Result:'timeout'});await flush();
+  const row=f.lent.row(id);
+  assert.equal(row.state,'working');
+  assert.equal(row.manager_result,null);
+  assert.equal(row.ended_at,null);
+  assert.deepEqual(f.calls.reset,[]);
+  assert.equal(f.calls.purgeReads,0);
+});
+
+test('retiring the last cancel watcher before show resolves cannot reissue stop',async t=>{
+  const f=fixture(t), id=f.seed('held-watch');
+  await f.lent.cancel(id);
+  const pending=held();f.behavior.show=()=>pending.promise;
+  f.fire(f.list('interval',500)[0]);await flush();
+  assert.deepEqual(f.calls.show,['unit-held-watch']);
+  f.lent.stopTimer();
+  pending.resolve(active);await flush();
+  assert.deepEqual(f.calls.stop,['unit-held-watch'],'only the explicitly requested stop before shutdown');
+  assert.equal(f.lent.row(id).state,'stopping');
+});
+
+test('an explicit reconciliation participating in the shared observation can still settle after the timer stops',async t=>{
+  const f=fixture(t), id=f.seed('explicit');
+  const pending=held();f.behavior.show=()=>pending.promise;
+  f.lent.startTimer();f.fire(f.list('interval',30000)[0]);await flush();
+  assert.deepEqual(f.calls.show,['unit-explicit']);
+  f.lent.stopTimer();
+  const explicit=f.lent.reconcile(id);
+  pending.resolve({...inactive,Result:'timeout'});
+  assert.equal((await explicit).state,'timed_out');
+  assert.deepEqual(f.calls.show,['unit-explicit'],'the qualified explicit read shares the original observation');
+  assert.deepEqual(f.calls.reset,['unit-explicit']);
+  assert.equal(f.calls.purgeReads,0);
+});

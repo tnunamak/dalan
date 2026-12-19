@@ -382,13 +382,13 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   }
 
   // ---- terminal: manifest, cleanup ---------------------------------------------------------------------------------------
-  function finish(id, state, fields) {
+  function finish(id, state, fields, stillCurrent) {
     const current = row(id);
     if (!current || TERMINAL.has(current.state)) { stopCancelWatch(id); return; }
     // A real terminal transition is the last evidence. The ordinary silence window resumes from here.
     recordClaimWork(current, { managerActive: !!fields.ended_at && state !== 'lost' });
     setState(id, state, fields);
-    stopCancelWatch(id);
+    stopCancelWatch(id, undefined, {terminal:true});
     const done = row(id);
     try {
       // A missing out.log (the run never launched) digests as empty; a link or FIFO the command left there is recorded as unreadable.
@@ -411,7 +411,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     } catch (error) { log({ kind: 'lent_manifest_failed', run_id: id, error: String(error.message).slice(0, 200) }); }
     // The checkout is not evidence; the manifest records what it measured.
     try { fs.rmSync(path.join(done.dir, 'src'), { recursive: true, force: true }); } catch { /* best effort */ }
-    advance().catch(() => {});
+    advance(stillCurrent).catch(() => {});
   }
 
   // ---- reconcile ---------------------------------------------------------------------------------------------------------
@@ -439,19 +439,38 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     try { const stat = fs.lstatSync(path.join(dir, 'exit.json')); return !stat.isFile() || stat.size > 0; } catch { return false; }
   };
   const inFlight = new Map();
-  function reconcile(id) {
-    const current = inFlight.get(id);
-    if (current) return current;
-    const work = Promise.resolve().then(() => reconcileOnce(id)).finally(() => inFlight.delete(id));
-    inFlight.set(id, work);
-    return work;
+  function reconcile(id, stillCurrent = null) {
+    // The observation may be shared, but its freshness is not authority to
+    // act. Explicit callers can join even after the timer that began it stops.
+    let flight = inFlight.get(id);
+    if (!flight) {
+      flight = { explicit: false, guards: new Set(), work: null };
+      const qualified = () => {
+        if (flight.explicit) return true;
+        for (const guard of flight.guards) if (guard()) return true;
+        return false;
+      };
+      flight.work = Promise.resolve().then(() => reconcileOnce(id,qualified))
+        .catch(error => { if (qualified()) throw error; })
+        .finally(() => inFlight.delete(id));
+      inFlight.set(id, flight);
+    }
+    if (stillCurrent === null) flight.explicit = true;
+    else {
+      // An observer whose deadline passed is not retained when another joins.
+      for (const guard of flight.guards) if (!guard()) flight.guards.delete(guard);
+      if (stillCurrent()) flight.guards.add(stillCurrent);
+    }
+    return flight.work;
   }
 
-  async function reconcileOnce(id) {
+  async function reconcileOnce(id, qualified) {
+    if (!qualified()) return;
     const observed = row(id);
     if (!observed || TERMINAL.has(observed.state)) { stopCancelWatch(id); return observed; }
     if (observed.state === 'queued' || observed.state === 'preparing' || launching.has(id)) return observed;
     const shown = observed.unit ? await systemd.show(observed.unit) : null;
+    if (!qualified()) return;
     // A newer cancel is authoritative; the old response only describes the same
     // observed unit/directory and cannot mutate a replaced or terminal row.
     const r = row(id);
@@ -478,38 +497,40 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (refused) log({ kind: 'lent_exit_record_refused', run_id: id, manager_result: shown.Result, manager_status: shown.ExecMainStatus ?? null });
     const exit = refused ? null : recorded;
     const ended = iso(now());
+    const finishObserved = (state, fields) => finish(id,state,fields,qualified);
     // The wrapper's exit record is not the end of the unit: wait until the manager says it is inactive before the resource is freed.
     if (activeNow && exit && !exit.wrapper_terminated) return row(id);
     if (exit && !exit.wrapper_terminated) {
       const cancelled = r.cancel_requested_at && (exit.signal || exit.code !== 0);
-      finish(id, cancelled ? 'cancelled' : exit.code === 0 ? 'succeeded' : 'failed', { exit_code: exit.code, signal: exit.signal, ended_at: exit.ended_at ?? ended, ...(exit.signal && !cancelled ? { cause: 'signal' } : {}) });
+      finishObserved(cancelled ? 'cancelled' : exit.code === 0 ? 'succeeded' : 'failed', { exit_code: exit.code, signal: exit.signal, ended_at: exit.ended_at ?? ended, ...(exit.signal && !cancelled ? { cause: 'signal' } : {}) });
     } else if (activeNow && r.cancel_requested_at) {
       // A stop intent is durable: whenever the unit is observable and a cancel was asked for, the stop is (re)issued. It is idempotent.
       if (r.state !== 'stopping') setState(id, 'stopping');
       await systemd.stop(r.unit);
-      return row(id);
+      return qualified() ? row(id) : undefined;
     } else if (activeNow) {
       if (r.state === 'starting') setState(id, 'working', { started_at: r.started_at ?? ended });
       const live = row(id);
       recordClaimWork(live, { managerActive: true });
       return live;
-    } else if (r.cancel_requested_at) finish(id, 'cancelled', { exit_code: exit?.code ?? null, signal: exit?.signal ?? null, ended_at: ended });
-    else if (managerResult === 'timeout') finish(id, 'timed_out', { cause: 'wall_limit', signal: exit?.signal ?? null, ended_at: ended });
-    else if (managerResult === 'oom-kill') finish(id, 'failed', { cause: 'oom', signal: 'SIGKILL', ended_at: ended });
-    else if (exit) finish(id, 'failed', { exit_code: exit.code, signal: exit.signal, cause: 'signal', ended_at: ended });
+    } else if (r.cancel_requested_at) finishObserved('cancelled', { exit_code: exit?.code ?? null, signal: exit?.signal ?? null, ended_at: ended });
+    else if (managerResult === 'timeout') finishObserved('timed_out', { cause: 'wall_limit', signal: exit?.signal ?? null, ended_at: ended });
+    else if (managerResult === 'oom-kill') finishObserved('failed', { cause: 'oom', signal: 'SIGKILL', ended_at: ended });
+    else if (exit) finishObserved('failed', { exit_code: exit.code, signal: exit.signal, cause: 'signal', ended_at: ended });
     // The manager saw the unit die by a signal or a non-zero exit with no exit.json (the wrapper was killed with the command).
-    else if (['signal', 'exit-code', 'core-dump'].includes(managerResult)) finish(id, 'failed', { cause: managerResult === 'exit-code' ? 'exit_code' : 'signal', signal: Number(shown?.ExecMainStatus) === 9 ? 'SIGKILL' : null, ended_at: ended,
+    else if (['signal', 'exit-code', 'core-dump'].includes(managerResult)) finishObserved('failed', { cause: managerResult === 'exit-code' ? 'exit_code' : 'signal', signal: Number(shown?.ExecMainStatus) === 9 ? 'SIGKILL' : null, ended_at: ended,
       ...(loaded && managerResult === 'exit-code' && Number(shown.ExecMainCode) === 1 ? { exit_code: Number(shown.ExecMainStatus) } : {}) });
-    else if (r.state === 'starting' && !loaded) finish(id, 'lost', { cause: 'launch_unconfirmed', ended_at: ended });
-    else finish(id, 'lost', { cause: exitRecordTampered(r.dir) ? 'exit_record_unusable' : 'no_evidence', ended_at: ended });
-    if (loaded && !activeNow && r.unit) await systemd.resetFailed(r.unit);
-    return row(id);
+    else if (r.state === 'starting' && !loaded) finishObserved('lost', { cause: 'launch_unconfirmed', ended_at: ended });
+    else finishObserved('lost', { cause: exitRecordTampered(r.dir) ? 'exit_record_unusable' : 'no_evidence', ended_at: ended });
+    if (qualified() && loaded && !activeNow && r.unit) await systemd.resetFailed(r.unit);
+    return qualified() ? row(id) : undefined;
   }
   async function reconcileAll(stillCurrent = () => true) {
     if (!stillCurrent()) return;
     for (const r of db.prepare(`SELECT id FROM lent_runs WHERE state IN ('starting','working','stopping')`).all()) {
       if (!stillCurrent()) return;
-      try { await reconcile(r.id); } catch (error) { log({ kind: 'lent_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
+      try { await reconcile(r.id,stillCurrent); }
+      catch (error) { if (stillCurrent()) log({ kind: 'lent_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
     }
     if (stillCurrent()) await advance(stillCurrent);
   }
@@ -523,21 +544,26 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
 
   // ---- cancel ------------------------------------------------------------------------------------------------------------
   const cancelWatches = new Map();
-  function stopCancelWatch(id, watch = cancelWatches.get(id)) {
+  function stopCancelWatch(id, watch = cancelWatches.get(id), {terminal=false}={}) {
     if (!watch || cancelWatches.get(id) !== watch) return;
+    // A terminal transition has already used this guard: only its queued
+    // follow-through is left. Deadline/stop revokes a still-pending guard.
+    if (!terminal) watch.active = false;
     cancelWatches.delete(id);
     if (watch.interval != null) scheduler.clearInterval(watch.interval);
     if (watch.deadline != null) scheduler.clearTimeout(watch.deadline);
   }
   function watchCancel(id, current) {
     if (!current || TERMINAL.has(current.state) || cancelWatches.has(id)) return;
-    const watch = { interval: null, deadline: null, busy: false };
+    const generation = timerGeneration;
+    const watch = { interval: null, deadline: null, busy: false, active:true };
+    const stillCurrent = () => watch.active && generation === timerGeneration;
     cancelWatches.set(id, watch);
     try {
       watch.interval = scheduler.setInterval(() => {
         if (cancelWatches.get(id) !== watch || watch.busy) return;
         watch.busy = true;
-        reconcile(id).then(next => {
+        reconcile(id,stillCurrent).then(next => {
           if (!next || TERMINAL.has(next.state)) stopCancelWatch(id, watch);
         }).catch(() => stopCancelWatch(id, watch)).finally(() => { watch.busy = false; });
       }, 500);
