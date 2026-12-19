@@ -54,6 +54,11 @@ export function createSavedTools({ configDir, uid = process.getuid?.() }) {
       throw new Error('saved_tool_invalid: saved_limits may hold workers (names), repos (OWNER/REPO) and expires_at (a future ISO time)');
   }
   const splitLimits = ({ saved_limits: limits, ...spec }) => ({ spec, limits });
+  // Only the final name carries authority. Hidden staging/backup/tomb entries
+  // are never resolved as saved tools. Cleanup must not mask a failed commit,
+  // or make a durable commit look failed and skip registry withdrawal.
+  const bestEffort = fn => { try { fn(); } catch { /* non-authoritative cleanup */ } };
+  const discard = entry => bestEffort(() => fs.rmSync(entry,{force:true}));
   function save(definition) {
     const spec = definitionOf(definition);
     ensureDir();
@@ -82,9 +87,9 @@ export function createSavedTools({ configDir, uid = process.getuid?.() }) {
       }
       throw error;
     } finally {
-      try { fs.rmSync(tmp,{force:true}); } finally {
-        try { if(preserved&&(!published||committed)) fs.rmSync(backup,{force:true}); } finally { fs.closeSync(parent); }
-      }
+      discard(tmp);
+      if(preserved&&(!published||committed)) discard(backup);
+      bestEffort(() => fs.closeSync(parent));
     }
     return { name: spec.name, class: spec.class };
   }
@@ -97,11 +102,11 @@ export function createSavedTools({ configDir, uid = process.getuid?.() }) {
       fs.renameSync(target,tomb);
       try { fs.fsyncSync(parent); }
       catch(error) { fs.renameSync(tomb,target); fs.fsyncSync(parent); throw error; }
-      fs.rmSync(tomb,{force:true});
+      discard(tomb);
     } catch(e) {
       if(e.code==='ENOENT') throw new Error(`saved_tool_unknown: ${name}; saved tools: ${names().join(', ') || 'none'}`);
       throw e;
-    } finally { if(parent!==undefined) fs.closeSync(parent); }
+    } finally { if(parent!==undefined) bestEffort(() => fs.closeSync(parent)); }
     return { name, removed: true };
   }
   const list = () => ({ tools: names().flatMap(n => { try { const s = read(n); return [{ name: n, class: s.class, description: s.description }]; } catch { return []; } }) });
