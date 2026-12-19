@@ -19,7 +19,7 @@ import { hostBackend, hostReadiness, capabilityNotAvailable, TRUST, withEvidence
 import { redactSecrets, redactOutput, privateKeyHeader } from './redaction.mjs';
 import { hostCheckRefusal, hostCheckAuthorization, isFilteredHostRead, readScopeNarrowed } from './host-execution-policy.mjs';
 import { OWNER_VERIFICATION_SENSITIVE_PATHS_PRESENT } from './delegated-result-fields.mjs';
-import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, localInputFiles, preparedNodeStore } from './prepared-node-modules.mjs';
+import { resolvePreparedNodeModules, prepareNodeModulesInChild, unsupportedDependencies, classifyNpmDependencies, preparedNodeStore } from './prepared-node-modules.mjs';
 import { sweepStoreTombstones } from './prepared-store-prune.mjs';
 import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgePreparation } from './bridge-prepared-retention.mjs';
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported, preparedGoStore } from './prepared-go-modules.mjs';
@@ -262,7 +262,7 @@ function resolveBaseToolchain(dir,baseSha,commands,preparedSetup) {
 }
 const gitCrlfToLf=bytes=>Buffer.from(bytes.toString('latin1').replace(/\r\n/g,'\n'),'latin1');
 const missingDependencyEntry=error=>['ENOENT','ENOTDIR','EISDIR','ELOOP'].includes(error.code);
-export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false}={}) {
+export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false,exactBytes=false}={}) {
   let fd;
   try {
     const name=relative(file);
@@ -292,6 +292,7 @@ export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false}={
     if(!pinnedAttrs||!currentAttrs) return 'unverified';
     if(DEPENDENCY_ATTRIBUTES.some(key=>pinnedAttrs[key]!==currentAttrs[key])) return 'changed';
     if(identical) return 'unchanged';
+    if(exactBytes) return 'changed';
     // An external filter, recoding or ident expansion cannot be verified here by a bounded byte comparison.
     if(['filter','working-tree-encoding','ident'].some(key=>!['unspecified','unset'].includes(pinnedAttrs[key]))) return 'unverified';
     const {text,eol}=pinnedAttrs;
@@ -303,6 +304,38 @@ export function comparePinnedDependencyInput(dir,baseSha,file,{optional=false}={
   } catch(error) {
     return missingDependencyEntry(error)?'changed':'unverified';
   } finally {if(fd!==undefined) fs.closeSync(fd);}
+}
+// Verify the original committed cache selectors and their input closure
+// before a delegated immutable attempt can look up any prepared tree.
+export function verifyOwnerCheckDependencyInputs(dir,baseSha) {
+  const fail=(code,file)=>Object.assign(new Error(`${code}: could not prove ${file} matches the original base commit`),{code});
+  const check=(file,optional=false)=>{
+    const comparison=comparePinnedDependencyInput(dir,baseSha,file,{optional,exactBytes:true});
+    if(comparison!=='unchanged')throw fail(comparison==='changed'?'dependencies_changed_by_job':'setup_input_unverified',file);
+  };
+  for(const file of ['package-lock.json','pnpm-lock.yaml','go.mod'])check(file,true);
+  const pinned=file=>{
+    try {return baseBlob(dir,baseSha,file);}
+    catch {throw fail('setup_input_unverified',file);}
+  };
+  const npmLock=pinned('package-lock.json');
+  if(npmLock) {
+    // An absent manifest at both pins is different from a removed tracked one.
+    check('package.json',true);
+    const dependencies=classifyNpmDependencies(pinned('package.json'),npmLock);
+    if(dependencies.kind==='unsupported')
+      throw Object.assign(new Error(`dependencies_unsupported: ${dependencies.reason}`),{code:'dependencies_unsupported'});
+    for(const file of dependencies.localFiles)check(file);
+  }
+  const pnpmLock=pinned('pnpm-lock.yaml');
+  if(pnpmLock) {
+    let files;
+    try {files=pnpmInputFiles(pnpmLock);}
+    catch {throw fail('setup_input_unverified','pnpm-lock.yaml');}
+    for(const file of files)check(file,file==='pnpm-workspace.yaml');
+  }
+  if(pinned('go.mod'))for(const file of ['go.sum','go.work'])check(file,true);
+  return true;
 }
 // scope_paths is the assignment's read/write allow-list (submission-policy `within`). No scope_paths, or the repo-wide
 // scope ".", means unrestricted, as before. Entries are normalised the same way submission-policy normalises them.
@@ -2399,12 +2432,18 @@ export class Workspace {
       const code='dependencies_changed_by_job';
       throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use dependencies prepared from the base commit's manifests and lock only`),{code});
     };
-    const unchangedFromBase=(files,options)=>{
+    const unchangedFromBase=(files,options,requireProof=false)=>{
       let unchanged=true;
       for(const file of files) {
         const comparison=comparePinnedDependencyInput(dir,baseSha,file,options);
         if(comparison==='changed') changedByJob(file);
-        if(comparison!=='unchanged') unchanged=false;
+        if(comparison!=='unchanged') {
+          if(requireProof) {
+            const code='setup_input_unverified';
+            throw Object.assign(new Error(`${code}: could not verify ${file} against the pinned base commit`),{code});
+          }
+          unchanged=false;
+        }
       }
       return unchanged;
     };
@@ -2440,15 +2479,45 @@ export class Workspace {
     const goInputs=['go.mod'];
     unchangedFromBase(npmInputs,{optional:true});
     unchangedFromBase(goInputs,{optional:true});
-    // Workspace manifests and local tarballs are inputs of the prepared tree too: each must equal the pinned base.
-    const localFiles=()=>{try{return localInputFiles(fs.readFileSync(path.join(dir,'package-lock.json')));}catch{return [];}};
-    if(unprepared(resolvePreparedNodeModules)&&unchangedFromBase(npmInputs)&&unchangedFromBase(localFiles())) await prepare(prepareNodeModulesInChild);
+    if(fs.existsSync(path.join(dir,'package-lock.json'))) {
+      unchangedFromBase(['package-lock.json'],undefined,true);
+      unchangedFromBase(['package.json'],{optional:true},true);
+      // Derive local dependencies from the owner's verified lock, not a second working-tree read.
+      // Missing proof and proved-but-unsupported bytes are different requester outcomes.
+      const hasManifest=fs.existsSync(path.join(dir,'package.json'));
+      let lock, manifest;
+      try {
+        lock=baseBlob(dir,baseSha,'package-lock.json');
+        manifest=hasManifest ? baseBlob(dir,baseSha,'package.json') : null;
+      } catch { /* A failed pinned read is an evidence failure, not an unsupported lock. */ }
+      if(!lock || (hasManifest && !manifest)) {
+        const code='setup_input_unverified';
+        throw Object.assign(new Error(`${code}: could not verify npm inputs against the pinned base commit`),{code});
+      }
+      const classified=classifyNpmDependencies(manifest,lock);
+      if(classified.kind==='unsupported') {
+        const code='dependencies_unsupported';
+        throw Object.assign(new Error(`${code}: ${classified.reason}`),{code});
+      }
+      unchangedFromBase(classified.localFiles,undefined,true);
+      if(classified.kind==='npm' && unprepared(resolvePreparedNodeModules)) await prepare(prepareNodeModulesInChild);
+    }
     // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
     const pnpmInputs=()=>{try{return pnpmInputFiles(fs.readFileSync(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
     const pnpmFiles=pnpmInputs();
-    if(pnpmFiles&&unprepared(resolvePreparedPnpm)&&unchangedFromBase(pnpmFiles.filter(name=>name!=='pnpm-workspace.yaml'))&&unchangedFromBase(['pnpm-workspace.yaml'],{optional:true})) await prepare(preparePnpmInChild);
+    if(pnpmFiles) {
+      // A matching cache identity only proves these working-tree inputs
+      // match the cache; the job still has to prove agreement with its pin.
+      unchangedFromBase(pnpmFiles.filter(name=>name!=='pnpm-workspace.yaml'),undefined,true);
+      unchangedFromBase(['pnpm-workspace.yaml'],{optional:true},true);
+      if(unprepared(resolvePreparedPnpm)) await prepare(preparePnpmInChild);
+    }
     // go.sum is optional, but absence must agree in the base tree, index, and worktree.
-    if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(goInputs)&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
+    if(fs.existsSync(path.join(dir,'go.mod'))) {
+      unchangedFromBase(goInputs,undefined,true);
+      unchangedFromBase(['go.sum'],{optional:true},true);
+      if(unprepared(resolvePreparedGoModules)) await prepare(prepareGoModulesInChild);
+    }
     return prepared?'prepared':reused?'reused':'none';
   }
   // A check's commands may live outside /usr (uv, cargo, a JDK): resolve them on the bridge and bind them read-only. When the owner's
@@ -2507,7 +2576,7 @@ export class Workspace {
     });
   }
 
-  async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted,singleAttempt=false}={}) {
+  async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,verifyDependencyInputs,onStarted,singleAttempt=false}={}) {
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
     const refusal=hostCheckRefusal(this.store.assignmentMetadata(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.assignmentMetadata(requestId).assignment));
@@ -2533,7 +2602,7 @@ export class Workspace {
       if(fresh.refusal||JSON.stringify(fresh.spec?.first_party_build)!==JSON.stringify(spec.first_party_build))
         throw new Error('first_party_build_authority_changed');
     }
-    return runHostBudget({dir,budgets,singleAttempt,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,
+    return runHostBudget({dir,budgets,singleAttempt,verifyDependencyInputs,...(executionInputSha256?{executionInputSha256}:{}),...(checkRunId?{checkRunId,receiptDir:path.join(root,'host-receipts')}:{}),firstPartyBuild:spec.first_party_build,maskPaths:spec.maskPaths,sourceExemptions:spec.sourceExemptions,toolchain:spec.toolchain??null,preparedEnv:spec.preparedEnv??null,companionMount:spec.companionMount??null,
       onStarted,phases:[...(spec.install_argv?[{name:'install',argv:spec.install_argv}]:[]),{name:'check',argv:command}],
       cancelled:cancelled??(()=>this.store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status!=='claimed')});
   }
@@ -2609,6 +2678,10 @@ export class Workspace {
         const admissionRefusal=verificationLaunchRefusal(frozen,check_id,job.execution);
         if(admissionRefusal) return notRun(admissionRefusal);
         const assignment=job.assignment;
+        let originalBaseSha;
+        try {originalBaseSha=assignmentInput(assignment).base_sha;}
+        catch {return notRun('candidate_changed');}
+        if(originalBaseSha!==candidate.base_sha)return notRun('candidate_changed');
         const authorization=hostCheckAuthorization(frozen.repo,check_id,null,assignment);
         if(authorization.refusal) return notRun('check_not_allowlisted');
         if(!stillPermitted(check_id)) return notRun('check_not_allowlisted');
@@ -2635,6 +2708,8 @@ export class Workspace {
         const scratch=fs.mkdtempSync(path.join(root,'candidate-check-'));
         // A refusal thrown at a launch step keeps its typed reason; any other error stays bridge_check_not_run.
         const typedRefusal=error=>{
+          if(['dependencies_changed_by_job','setup_input_unverified','dependencies_unsupported'].includes(error?.code))
+            return notRun('dependency_preparation_failed');
           const reason=ownerVerificationScopeReason(String(error?.message),assignment);
           if(reason==='host_execution_unavailable') throw error;
           return notRun(reason);
@@ -2675,13 +2750,14 @@ export class Workspace {
             if(!stillOpen()) return notRun('verification_no_longer_open');
             hosted=await this.runConfined(requestId,materialized_path,spec.argv,{...spec,maskPaths:[],sourceExemptions:[],
               toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{
-              repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled});
+              repo:frozen.repo,checkId:check_id,expectedSpec:spec,checkRunId:'check_'+run_id,executionInputSha256:input,cancelled,
+              verifyDependencyInputs:dir=>verifyOwnerCheckDependencyInputs(dir,originalBaseSha)});
           } catch(error) {return typedRefusal(error);}
           if(hosted.notStarted===true||hosted.check_busy===true||hosted.error==='check_busy') delete facts.host_stop;
           else if(hosted.stop?.verified===true) facts.host_stop='verified';
           const checkPhase=hosted.phases?.find(item=>item.name==='check');
           if(!hosted.notStarted&&hosted.check_busy!==true) keepOutput(checkPhase?'check':'not_started',checkPhase?.bytes??hosted.bytes,Math.min(spec.output_bytes??budgets.output_bytes,hosted.budgets?.output_bytes??budgets.output_bytes));
-          if(!spec.setup&&(hosted.dependencies||hosted.go_modules)) facts.dependencies=VERIFICATION_DEPENDENCIES.base_lockfile;
+          if(!spec.setup&&checkPhase&&hosted.baseLockfileVerified===true) facts.dependencies=VERIFICATION_DEPENDENCIES.base_lockfile;
           if(environment.companion) facts.companion=environment.companion;
           if(environment.owner_check)facts.owner_check=environment.owner_check;
           if(!recheckDelegatedCandidate(materializedCandidates,candidate).ok) return notRun('candidate_changed');
