@@ -185,6 +185,7 @@ const selectedDataDir = defaultPath(home,'.local/share/dot-bridge');
 const managedLaunch=path.resolve(process.argv[1]??'')===path.join(home,'current','src','server.mjs');
 // Inspect the resolved destination before the existing storage check or any writes.
 const {receipt:managedInstall,data:dataDir}=inspectManagedServiceStartup(home,configDir,selectedDataDir,{managedLaunch});
+if(successorFixture&&(managedLaunch||managedInstall))throw new Error('successor fixtures are not supported by a managed service');
 const bridgeDb=path.join(dataDir,'bridge.db');
 const stateDir = defaultPath(home,'.local/state/dot-bridge');
 // Clients derive short socket names from the configured path, not its symlink target.
@@ -390,7 +391,6 @@ const absentId=`req_${randomUUID()}`;
 if(store.hasAssignment(absentId)) throw new Error('absent gate id collision');
 const log = createRequestLog(path.join(stateDir, 'requests.jsonl'));
 // Installed and direct launches use only shipped route records and admission's stored caller route.
-if(successorFixture&&managedLaunch)throw new Error('successor fixtures are not supported by a managed service');
 const successorGate=successorFixture?.createGate({log})??createSuccessorGate({log});
 const storedRequesterRoute=requestId=>callerRouteOfJob(id=>store.jobRoute(id),requestId);
 const requesterRouteOf=successorFixture
