@@ -98,7 +98,7 @@ import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
 import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
 import { parseWorkerPushAsk, checkWorkerPushAsk, previewWorkerPushAsk, workerPushAsker } from './worker-self-push.mjs';
-import { requesterLocalContextMaxBytes } from './requester-local-context.mjs';
+import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
 import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccessError, publicOwnerDenial } from './requester-advice.mjs';
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
@@ -799,7 +799,7 @@ function repositoryReadScope(assignment) {
   return {repository_scope:{github_repo,base_sha,...(head_sha?{head_sha}:{}),...scope,...(input_patch?{includes_local_patch:true}:{})}};
 }
 function projectedOwnerRead(response,exactOwner=false) {
-  const out=ownerBuildRead(response,{exactOwner});
+  const out=ownerBuildRead(exactOwner?response:withholdRequesterText(response),{exactOwner});
   if(out.late_evidence) out.late_evidence={...out.late_evidence,summary:maskText(out.late_evidence.summary)};
   if(out.claim?.activity) out.claim={...out.claim,activity:{...out.claim.activity,last_tool_error:maskText(out.claim.activity.last_tool_error)}};
   const advice=lifecycleAdvice(out);
@@ -2564,7 +2564,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       // and a new MCP session keep. A claim recorded before connections were (connection_id NULL) matches no connection, so it
       // fails closed. The owner recovers the result through owner authority, not here.
       const otherConnection=!!row.report&&connectionId!==null&&!store.db.prepare('SELECT 1 FROM claims WHERE request_id=? AND connection_id=?').get(requestId,connectionId);
-      const visible=row.report&&!activeGrant?withoutOwnerEvidence(row):row;
+      // After a rotation an old holder of the same identity must present its
+      // new claim ID; a request ID does not distinguish the two epochs.
+      const inputClaim=a.claim_id??(row.claim?.epoch===1?recoveryClaim:undefined);
+      const inputView=store.requesterTextForWorker(row,{worker,subject,connection:connectionId,claim_id:inputClaim});
+      const visible=row.report&&!activeGrant?withoutOwnerEvidence(inputView):inputView;
       const slot=store.workerSlotFacts(row,worker,subject);
       return {...withheldFromOtherConnection(publicWorkerGet(withAvailableChecks(visible,true,worker,subject,null,connectionId)),otherConnection),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...(activeGrant&&!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),

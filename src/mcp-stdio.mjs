@@ -14,7 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { redactLogEntry, redactOutput, redactSinkText } from './redaction.mjs';
+import { hasSecretContent, redactLogEntry, redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { recordClaimInternalError } from './claim-internal-error.mjs';
 import { encodeRequesterResult } from './owner-report-return.mjs';
@@ -36,7 +36,7 @@ import { callerWakeDecision, currentSession, RETURN_BINDING_OPTED_OUT, RETURN_BI
 import { newSessionNotice, continuityLabel, CONTINUITY_LABELS } from './work-recovery.mjs';
 import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
-import { captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
+import { assertPortableRequesterMetadata, assertRequesterContextSelector, captureRequesterLocalContext, requesterAdvertisedContextLimit, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
 import { consumerCandidates, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
@@ -757,12 +757,12 @@ function localWorkLink() {
     returnRoute:requesterWakeDecision,
     readingSession:()=>{ try { return currentSession({dataDir})?.session_id??null; } catch { return null; } },
     savedOwnerCredential:id=>savedWorkOwnerCredential(path.join(dataDir,'receipts'),id),
-    capture:(selection,maxBytes)=>{
+    capture:(selection,maxBytes,credentialPathTerms=[])=>{
       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
       if(!root)throw Object.assign(new Error('context_root_unavailable'),{code:'context_root_unavailable'});
       const policy=sensitivePolicyPaths();
       return captureRequesterLocalContext({root,selection,maxBytes,localRequester:true,
-        policy:{excludedPaths:policy.paths,credentialPathTerms:[],error:policy.error}});
+        policy:{excludedPaths:policy.paths,credentialPathTerms,error:policy.error}});
     },
   };
 }
@@ -900,6 +900,23 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         const refusal=workInstructionRefusal(name,rawArgs);
         if(refusal) return asResult({isError:true,value:refusal});
       }
+      const offering=name==='dalan_work_offer'||name==='dalan_work_follow'||correcting;
+      const portable=(assignment,args)=>{
+        if(hasSecretContent([assignment,args.task,args.action]))
+          throw unavailable('context_sensitive_content_withheld','Recognized sensitive content was withheld. No request was submitted.');
+        try {
+          assertPortableRequesterMetadata(assignment);
+          assertPortableRequesterMetadata({repo:args.repo,base:args.base,base_ref:args.base_ref});
+          if(args.local_context_file!==undefined)assertRequesterContextSelector(args.local_context_file);
+        } catch(e) {
+          throw unavailable(e.code,'Use only relative portable input selectors and metadata. No request was submitted.');
+        }
+      };
+      if(offering) {
+        if(rawArgs.require_local_context===true&&rawArgs.local_context_file===undefined)
+          throw unavailable('context_selection_required','Select one relative local text file before offering this work.');
+        portable(rawArgs.assignment,rawArgs);
+      }
       // Selected-local-context implementation already has a stricter pre-I/O
       // validator with stable refusal codes. Keep checking raw shorthand here
       // because normalization would otherwise discard its original shape.
@@ -915,6 +932,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         catch(e) { throw unavailable(e?.code==='invalid_repo'||e?.code==='invalid_base'||e?.code==='base_unresolved'?e.code:'request_incomplete',String(e?.message??e).slice(0,300)+' No request was submitted.'); }
       }
       let a=args.assignment===undefined?null:normalizedAssignment(args);
+      if(offering&&a)portable(a,args);
       if(a&&!new RegExp(requestId.pattern).test(a.request_id??'')) throw fail('assignment requires a valid request_id');
       if(a&&(a.protocol!==undefined||a.routing!==undefined)) throw fail('continuing work requires an ordinary assignment');
       if(name==='dalan_work_offer'||name==='dalan_work_follow'||correcting){
@@ -971,7 +989,11 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         } catch {
           throw unavailable('context_limit_unavailable','The local bridge did not advertise a usable selected-text limit. No request was submitted.');
         }
-        try { a=withRequesterLocalContext(a,capture(args.local_context_file,maxBytes),maxBytes); }
+        const pathTerms=a.deny_path_terms??[];
+        if(!Array.isArray(pathTerms)||pathTerms.length>128||
+           pathTerms.some(term=>typeof term!=='string'||!term.trim()||term.length>128||/[\x00-\x1f\x7f]/.test(term)))
+          throw unavailable('context_policy_unavailable','The selected file policy could not be checked. No request was submitted.');
+        try { a=withRequesterLocalContext(a,capture(args.local_context_file,maxBytes,pathTerms),maxBytes); }
         catch(e) {
           const code=typeof e?.code==='string'&&/^context_[a-z_]{1,80}$/.test(e.code)?e.code:'context_selection_unavailable';
           throw unavailable(code,code==='context_too_large'
