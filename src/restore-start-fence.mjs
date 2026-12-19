@@ -149,7 +149,11 @@ export function openBridgeDatabase(file,{allowPristine=false,beforeOpen=()=>{},a
   assertBridgeDatabaseOpen(file,{allowPristine,managedHome}); // refuse known residue before touching even the lock
   return withBridgeDatabaseNamespace(file,()=>{
     const exists=assertBridgeDatabaseOpen(file,{allowPristine,managedHome});
-    if(!exists)publishCompletion(file,fs); // explicit standalone Store provisioning, not a SQLite open fallback
+    if(!exists) {
+      // Explicit standalone Store provisioning, not a SQLite open fallback; it never creates the data folder.
+      try { publishCompletion(file,fs); }
+      catch(error) { throw error.code==='ENOENT'?restoreRecoveryRequired(error):error; }
+    }
     return openExistingBridgeDatabase(file,construct);
   },{acquire,managedHome});
 }
