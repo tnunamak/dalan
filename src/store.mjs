@@ -5560,7 +5560,16 @@ export class Store {
     }
     const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     if(assignment.status!=='claimed'||claim?.state!=='active'||claim.claim_id!==question.claim_id||
-      claim.epoch!==question.epoch||this.leaseExpired(claim))return record('stale');
+      claim.epoch!==question.epoch)return record('stale');
+    // A prior boot's monotonic deadline cannot be compared here. Do not let
+    // an unverified wall clock convert a new answer into a durable decision.
+    // Exact replays, parked questions and protocol jobs are handled earlier.
+    if(claim.lease_boot_id!==null && claim.lease_boot_id!==this.leaseBootId &&
+       Number.isFinite(Date.parse(claim.lease_deadline_at)) && this.settlement.readClock().status!=='verified') {
+      return {request_id:id,question_id:questionId,code:'clock_unverified',retryable:true,
+        error:'The bridge clock is not verified. No answer was recorded; retry after the clock is verified.'};
+    }
+    if(this.leaseExpired(claim))return record('stale');
     this.answerQuestionInTransaction(id,questionId,text,false,authority);
     return record('answered');
   }

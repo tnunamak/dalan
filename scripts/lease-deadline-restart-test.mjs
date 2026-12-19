@@ -53,6 +53,15 @@ try {
     store.submit({...payload,request_id:rid},{mode:'none'},null,'owner');
     store.claim(rid,'worker','subject',1,null,'dot',null,lease);
     assert.equal(store.settlement.drain().status,'verified');
+    // Ordinary questions from before parking retain a grant and no park row.
+    const insert=store.db.prepare(`INSERT INTO job_questions (request_id,question_id,claim_id,epoch,worker,subject,text,asked_at)
+      SELECT request_id,?,claim_id,epoch,worker,subject,?,? FROM claims WHERE request_id=?`);
+    for(const q of ['already-recorded','new-answer']) insert.run(q,'Fixture question',iso(wallBefore),rid);
+    const answer=question=>store.answerQuestion(rid,question,'Fixture answer',{key:question});
+    const recorded=answer('already-recorded');
+    assert.equal(recorded.answered,true);
+    const receipts=()=>store.db.prepare('SELECT * FROM ordinary_question_answer_receipts WHERE request_id=? ORDER BY rowid').all(rid);
+    const beforeReceipts=receipts();
     const previous=read();
     store.db.close();store=null;
     wallBefore+=30*86400000;elapsedBefore=100;
@@ -60,6 +69,13 @@ try {
     assert.notEqual(store.settlement.readClock().status,'verified');
     assert.deepEqual(read(),previous,'unverified new boot must retain the original lease time evidence');
     assert.deepEqual(store.sweepStaleLeases(),[],'the unverified clock cannot release the old holder');
+    const held=answer('new-answer');
+    assert.equal(held.code,'clock_unverified');
+    assert.equal(held.retryable,true);
+    assert.equal(store.db.prepare("SELECT answered_at FROM job_questions WHERE request_id=? AND question_id='new-answer'").get(rid).answered_at,null);
+    assert.deepEqual(receipts(),beforeReceipts,'a refused answer must not commit stale or answered state');
+    assert.deepEqual(answer('already-recorded'),recorded,'an exact stored replay does not need a fresh clock decision');
+    assert.deepEqual(receipts(),beforeReceipts);
     store.db.close();store=null;
   }
 
