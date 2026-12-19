@@ -354,7 +354,14 @@ async function recoveryReceipt(job,repo,patch,op,readPull) {
   if(pr?.number!==number||pr.html_url!==op.pr_url||pr.head?.sha!==op.commit_oid||
      pr.head.ref!==branch||pr.base?.ref!==fields[6].slice('refs/heads/'.length)||
      !exactRepo(pr.head.repo,binding.head)||!exactRepo(pr.base.repo,binding.base)) return null;
-  return {request_id:job.request_id,repo,patch_sha256:patch,head_sha:op.commit_oid,pr_url:op.pr_url,branch,
+  // An exact historical binding does not establish today's PR state or
+  // authorize any operation. Current branch/head and PR lifecycle are separate.
+  const prState=pr.state==='closed'
+    ? pr.merged===true?'historical_merged':'historical_closed'
+    : pr.state==='open'&&pr.merged===false
+      ? pr.draft===true?'open_draft':pr.draft===false?'historical_promoted':'unknown'
+      : 'unknown';
+  return {request_id:job.request_id,repo,patch_sha256:patch,head_sha:op.commit_oid,pr_url:op.pr_url,branch,prState,
     ...(typeof pr.created_at==='string'&&Number.isFinite(Date.parse(pr.created_at))?{at:pr.created_at}:{})};
 }
 
@@ -368,7 +375,8 @@ function answerJob(job, { grantFile, read = readForgeChecks, readHead = readPubl
   let forge;
   try { forge = forgeVerdict(read({ repo: publication.repo, headSha: publication.head_sha }), { publication, now }); }
   catch (error) { forge = { reason: 'forge_ci_unreadable', detail: redactSinkText(String(error?.message ?? error)).slice(0, 400), head_sha: publication.head_sha, pr_url: publication.pr_url }; }
-  return { ...verificationEvidence(job, { forge, repo, publication }), published_head: headObservation(publication, readHead, now) };
+  return { ...verificationEvidence(job, { forge, repo, publication }), published_head: headObservation(publication, readHead, now),
+    ...(recovered?{publication_pr:{state:recovered.prState,url:recovered.pr_url,observed_at:new Date(now).toISOString()}}:{}) };
 }
 
 // The terminal lines of `dalan get`: who checked it, or why nobody did and what to do.
@@ -393,9 +401,16 @@ export function verificationLines(view) {
   }
   // The published link is today's observation of a branch, not the candidate Dalan verified, and never a merge check.
   const head = view.published_head;
-  if (head?.state === 'current') lines.push('Published head: still ' + head.published.slice(0, 12) + ' (a draft link, not a merge check)');
+  if (head?.state === 'current') lines.push('Published head: still ' + head.published.slice(0, 12) + ' (branch observation, not a merge check)');
   else if (head?.state === 'stale') lines.push('Published head: stale; ' + (head.current ? 'the branch is now at ' + head.current.slice(0, 12) + ', not the published ' + head.published.slice(0, 12) : 'the branch is gone') + '; the checks above describe the published head only');
   else if (head) lines.push('Published head: unknown (' + head.detail + '); the checks above describe the published head only');
   if(view.evidence?.some(entry=>entry.label==='worker_attested')) lines.push('  Worker evidence: worker_attested (not a verification verdict).');
+  const pr=view.publication_pr;
+  if(pr?.state==='open_draft') lines.push('Publication PR: open draft when observed; not publication authority');
+  else if(pr?.state==='historical_closed') lines.push('Publication PR: closed; historical evidence only');
+  else if(pr?.state==='historical_merged') lines.push('Publication PR: merged; historical evidence only');
+  else if(pr?.state==='historical_promoted') lines.push('Publication PR: no longer a draft; historical evidence only');
+  else if(pr) lines.push('Publication PR state unknown; historical evidence only');
+  // Worker runs already print above with their own worker_reported label (src/worker-runs.mjs).
   return lines;
 }

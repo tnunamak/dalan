@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {recordPublication,readJobVerificationWithRecovery} from '../src/forge-verification.mjs';
+import {recordPublication,readJobVerificationWithRecovery,verificationLines} from '../src/forge-verification.mjs';
 
 const REPO='example-owner/example-repo', ID='req_forge_verify_01';
 const OLD='a'.repeat(40), NEW='b'.repeat(40), PATCH='c'.repeat(64), OTHER_PATCH='d'.repeat(64);
@@ -30,16 +30,32 @@ test('read-only fallback recovers an exact draft after the local audit append fa
     stage:'observed_draft',terminal:'published',pr_url:recorded.pr_url,binding:{schema:'dalan.publication_binding.v1',
       repo_name_at_reserve:REPO, effect:{declared:'draft',selected:'draft'}, sealed_patch_sha256:PATCH,
       base:{repo_id:101,owner_id:202,ref:'refs/heads/main',oid:fields[7]},head:{repo_id:101,owner_id:202}}};
-  const pr={html_url:recorded.pr_url,number:7,draft:true,head:{sha:NEW,ref:encoded.ref.slice(11),repo:{id:101,owner:{id:202},full_name:REPO}},
+  const pr={html_url:recorded.pr_url,number:7,state:'open',draft:true,merged:false,head:{sha:NEW,ref:encoded.ref.slice(11),repo:{id:101,owner:{id:202},full_name:REPO}},
     base:{ref:'main',repo:{id:101,owner:{id:202},full_name:REPO}}};
   let forgeCalls=0;
   const opt={grantFile:grant,now:NOW,readOperation:async ()=>op,readPull:()=>{forgeCalls++;return pr;},
-    read:()=>({checkRuns:{total_count:1,check_runs:[{head_sha:NEW,name:'unit',conclusion:'success'}]},
+    read:()=>({checkRuns:{total_count:1,check_runs:[{head_sha:NEW,name:'unit',status:'completed',conclusion:'success'}]},
       status:{sha:NEW,statuses:[]}}),readHead:()=>NEW};
   const recover=readJobVerificationWithRecovery;
   const found=await recover(job(),opt);
   assert.equal(found.label,'forge_ci');
   assert.equal(found.published_head.published,NEW);
+  for(const [current,state] of [
+    [{state:'closed',draft:true,merged:false},'historical_closed'],
+    [{state:'open',draft:false,merged:false},'historical_promoted'],
+    [{state:'closed',draft:false,merged:true},'historical_merged'],
+    [{state:undefined,draft:true,merged:undefined},'unknown'],
+  ]) {
+    const prior=await recover(job(),{...opt,readPull:()=>({...pr,...current})});
+    assert.equal(prior.label,'forge_ci','exact historical commit evidence remains readable');
+    assert.equal(prior.evidence.find(entry=>entry.label==='forge_ci').head_sha,NEW);
+    assert.equal(prior.published_head.state,'current','branch head observation does not establish draft status');
+    const lines=verificationLines(prior).join('\n');
+    assert.doesNotMatch(lines,/a draft link/);
+    assert.deepEqual(prior.publication_pr,{state,url:recorded.pr_url,observed_at:new Date(NOW).toISOString()});
+    assert.match(lines,state==='unknown'?/PR state unknown/:/historical/);
+  }
+  assert.deepEqual(found.publication_pr,{state:'open_draft',url:recorded.pr_url,observed_at:new Date(NOW).toISOString()});
   for(const bad of [{...op,binding:{...op.binding,sealed_patch_sha256:OTHER_PATCH}},
     {...op,binding:{...op.binding,effect:{declared:'draft',selected:'branch'}}},{...op,commit_oid:OLD},
     {...op,binding:{...op.binding,sealed_patch_sha256:undefined}}]) {
