@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -2048,4 +2049,65 @@ test('a kept fix that cannot be built names the real publisher problem (R-127)',
   const file = path.join(dir, 'publisher.json'), good = JSON.parse(fs.readFileSync(file, 'utf8'));
   fs.writeFileSync(file, JSON.stringify({ ...good, custody: undefined }), { mode: 0o600 });
   await assert.rejects(ops().buildFix(args), error => /publisher_attestation_invalid: publisher\.json fails on custody/.test(error.message) && !/no usable commit identity/.test(error.message));
+});
+
+test('reopen after apply intent preserves the scope and apply retry counters', async () => {
+  const w=world({repos:{[REPO]:repoEntry({repair:repair()})}});
+  const head=await publishAndWatch(w,'job-scope-budget-reopened',{checks:[check('unit')]});
+  await w.pass();
+  const fixId=jobId('fix',head), key=`apply:${fixId}`;
+  w.finishFix(fixId,head);
+  const failApply=async()=>{throw new Error('fixture apply error');};
+  const failScope=async()=>{throw Object.assign(new Error('fixture scope read'),{local_code:'steward_fix_scope_retry'});};
+  w.ops.buildFix=failApply;
+  for(let i=0;i<4;i++){await w.pass();w.advance(3600001);}
+  w.ops.buildFix=failScope;
+  await w.pass();
+  const previous=JSON.parse(w.record.get(key).detail);
+  assert.deepEqual([previous.apply_errors,previous.scope_retries],[4,1]);
+  const reopenIntent=()=>{
+    w.record.begin({key,object:REPO+'#1',action:'apply_fix',input:fixId});
+    w.record.close();
+    w.record=openRecord(w.dir,{now:()=>w.clock});
+  };
+  w.advance(1000);
+  reopenIntent();
+  w.grant='fixture-grant-changed';
+  await w.pass(); // Same hour, while still failing to read scope.
+  const after=JSON.parse(w.record.get(key).detail);
+  assert.deepEqual([after.apply_errors,after.scope_retries,after.scope_retry_at],[4,1,previous.scope_retry_at]);
+  reopenIntent();
+  w.ops.buildFix=failApply;
+  await w.pass();
+  const row=w.record.get(key), detail=JSON.parse(row.detail);
+  assert.equal(row.state,'terminal','the fifth apply error is still the fifth after reopening');
+  assert.match(detail.message,/after 5 attempts/);
+});
+
+test('recoverable scope settlement and its attempt reset are atomic', async () => {
+  const w=world({repos:{[REPO]:repoEntry({repair:repair()})}});
+  const head=await publishAndWatch(w,'job-scope-atomic-reset',{checks:[check('unit')]});
+  await w.pass();
+  const fixId=jobId('fix',head), key=`apply:${fixId}`;
+  w.finishFix(fixId,head);
+  w.ops.buildFix=async()=>{throw Object.assign(new Error('fixture scope read'),{local_code:'steward_fix_scope_retry'});};
+  const db=new DatabaseSync(path.join(w.dir,'steward.sqlite'));
+  try {
+    db.exec(`CREATE TRIGGER fixture_reset_refusal BEFORE UPDATE OF attempts ON actions
+      WHEN NEW.key='${key}' AND NEW.attempts=0 BEGIN SELECT RAISE(ABORT,'fixture reset refused'); END;`);
+    const interrupted=await w.pass();
+    assert.ok(interrupted.errors.some(error=>error.message.includes('fixture reset refused')));
+    w.record.close();
+    w.record=openRecord(w.dir,{now:()=>w.clock});
+    const row=w.record.get(key);
+    assert.equal(row.state,'intent','failed reset cannot separately commit the retry settlement');
+    assert.equal(row.detail,null);
+    assert.equal(row.attempts,1);
+    db.exec('DROP TRIGGER fixture_reset_refusal');
+    await w.pass();
+    const retried=w.record.get(key);
+    assert.equal(retried.state,'retry');
+    assert.equal(retried.attempts,0);
+    assert.equal(JSON.parse(retried.detail).scope_retries,1);
+  } finally {db.close();}
 });

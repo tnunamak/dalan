@@ -69,9 +69,9 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (row?.state !== 'retry') return true;
     return parse(row.detail).fingerprint !== fingerprint || now().getTime() - Date.parse(row.updated_at) >= HOUR_MS;
   };
-  const settleRetry = (key, reason, extra = {}) => record.settle(key, 'retry', JSON.stringify({ reason, fingerprint, ...extra }));
-  // A refusal that waits for the grant or the policy to change. It is no failed attempt, so it starts the count again.
-  const waitRetry = (key, reason, extra = {}) => { settleRetry(key, reason, extra); record.resetAttempts(key); };
+  const settleRetry = (key, reason, extra = {}, options) => record.settle(key, 'retry', JSON.stringify({ reason, fingerprint, ...extra }), options);
+  // Reset the row's attempt counter in the same write; the independent retry budgets live in detail.
+  const waitRetry = (key, reason, extra = {}) => settleRetry(key, reason, extra, { resetAttempts:true });
   const pullsByRepo = new Map(), baseFailuresByRepo = new Map(), baseTips = new Map();
   const pullsOf = async repo => { if (!pullsByRepo.has(repo)) pullsByRepo.set(repo, await ops.listPulls(repo)); return pullsByRepo.get(repo); };
   const baseFailures = async (repo, branch) => {
@@ -270,7 +270,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied: the pass was interrupted ${intent.attempts - 1} times`);
         continue;
       }
-      const prior = applied?.state === 'retry' ? parse(applied.detail) : {};
+      // begin() preserves detail: an intent left by an interrupted pass still carries the last settled budgets.
+      const prior = ['retry','intent'].includes(applied?.state) ? parse(applied.detail) : {};
       const scopeRetries = Number.isSafeInteger(prior.scope_retries) ? prior.scope_retries : 0;
       const previousScopeAt = Number.isFinite(prior.scope_retry_at) ? prior.scope_retry_at :
         prior.reason === 'steward_fix_scope_retry' && scopeRetries > 0 ? Date.parse(applied.updated_at) : null;

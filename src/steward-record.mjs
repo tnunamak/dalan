@@ -70,11 +70,11 @@ export function openRecord(dir, { now = () => new Date(), dryRun = false, readOn
         .run(key, object, action, input === undefined ? null : sha256(input), payload, at, at);
       return get(key);
     },
-    settle(key, state, detail = null) {
-      db.prepare('UPDATE actions SET state=?, detail=?, updated_at=? WHERE key=?').run(state, detail === null ? null : String(detail), stamp(), key);
+    settle(key, state, detail = null, { resetAttempts = false } = {}) {
+      // One statement: a stopped pass cannot leave a retry row carrying attempts its reason should not spend.
+      const reset = resetAttempts ? ', attempts=0' : '';
+      db.prepare(`UPDATE actions SET state=?, detail=?, updated_at=?${reset} WHERE key=?`).run(state, detail === null ? null : String(detail), stamp(), key);
     },
-    // A refusal that waits for the owner or the policy to change is not a failed attempt: it starts the count again.
-    resetAttempts(key) { db.prepare('UPDATE actions SET attempts=0 WHERE key=?').run(key); },
     // Observations the steward makes without an effect (a pull request's current state). Not an intent.
     note(key, object, action, detail) {
       const at = stamp();
