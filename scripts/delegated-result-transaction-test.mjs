@@ -79,7 +79,8 @@ test('a failure creating obligations rolls back the report and terminal notifica
   const attention=store.claimWaiterDelivery(id,0);
   assert.equal(attention.id,result_delivery.event_id);
   assert.equal(delivery().state,'open');
-  store.settleWaiterDelivery(attention.id);
+  assert.equal(store.beginWaiterResponse(attention.id,attention.attempt_id),true);
+  store.settleWaiterDelivery(attention.id,true,[],attention.attempt_id);
   assert.equal(delivery().state,'done');
   assert.deepEqual(delivery().receipt,{event_id:attention.id,notification_state:'delivered',attempts:0});
   assert.equal(delivery().operation_id,result_delivery.event_id);
@@ -493,8 +494,10 @@ test('E8 uncertain exact operation holds the terminal outbox and settles once fr
     if(resolution==='unresolved')f.setTime(f.deadline);
     assert.equal(f.status().landing.state,resolution==='confirmed'?'published':'indeterminate');
     assert.deepEqual(f.status().completion,{state:'terminal'});
-    assert.equal(f.store.claimWaiterDelivery(f.id,0).id,event);
-    f.store.settleWaiterDelivery(event,false);
+    const attention=f.store.claimWaiterDelivery(f.id,0);
+    assert.equal(attention.id,event);
+    assert.equal(f.store.beginWaiterResponse(attention.id,attention.attempt_id),true);
+    f.store.settleWaiterDelivery(attention.id,false,[],attention.attempt_id);
     f.reopen();
     f.setObservation('confirmed');
     assert.equal(f.store.claimWaiterDelivery(f.id,0),null);
@@ -509,8 +512,10 @@ test('E8 keeps the original terminal and links one authorized late publication o
   f.setTime(f.deadline);
   assert.equal(f.status().landing.state,'indeterminate');
   const event=f.store.get(f.id).result_delivery.event_id;
-  assert.equal(f.store.claimWaiterDelivery(f.id,0).id,event);
-  f.store.settleWaiterDelivery(event,false);
+  const attention=f.store.claimWaiterDelivery(f.id,0);
+  assert.equal(attention.id,event);
+  assert.equal(f.store.beginWaiterResponse(attention.id,attention.attempt_id),true);
+  f.store.settleWaiterDelivery(attention.id,false,[],attention.attempt_id);
   const prior=f.store.continuingEvents(f.id,owner,{limit:100}).next_cursor;
   const binding={installation:'fixture-poll-only',harness:'fixture-inbox'};
   const read=()=>f.store.readW2InboxPage(f.id,owner,binding,{limit:32});

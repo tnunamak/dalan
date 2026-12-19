@@ -171,11 +171,15 @@ try {
     s.submit(payload('req_wait'),{mode:'none'},null,'owner');
     const cw=s.claim('req_wait','dot','subject_a',6);
     s.progress('req_wait',cw.claim_id,'QUESTION: ok?','subject_a');
-    const question=s.claimWaiterDelivery('req_wait',0); s.settleWaiterDelivery(question.id);
+    const question=s.claimWaiterDelivery('req_wait',0);
+    assert.equal(s.beginWaiterResponse(question.id,question.attempt_id),true);
+    s.settleWaiterDelivery(question.id,true,[],question.attempt_id);
     assert.ok(!types(s,'req_wait').includes('consumed'),'a delivered question counted as consumption');
     assert.equal(s.recordConsumed('req_wait','get'),false,'get before finish counted as consumption');
     s.finish('req_wait',cw.claim_id,'completed','done','result','subject_a');
-    const result=s.claimWaiterDelivery('req_wait',0); s.settleWaiterDelivery(result.id);
+    const result=s.claimWaiterDelivery('req_wait',0);
+    assert.equal(s.beginWaiterResponse(result.id,result.attempt_id),true);
+    s.settleWaiterDelivery(result.id,true,[],result.attempt_id);
     assert.deepEqual([last(s,'req_wait').type,last(s,'req_wait').actor,last(s,'req_wait').reason],['consumed','owner','wait']);
     assert.equal(s.recordConsumed('req_wait','get'),false);
     assert.equal(types(s,'req_wait').filter(t=>t==='consumed').length,1,'consumed is first-time only');
