@@ -109,7 +109,15 @@ const systemIdentity = () => osRelease ??= (() => { try { return hash(fs.readFil
 // version or launchers. Use only bounded reads from this managed tree.
 const MAX_NPM_FILES = 20000, MAX_NPM_BYTES = 128 * 1024 ** 2;
 function mountedNpmIdentity(nodePath) {
-  const root = path.resolve(path.dirname(nodePath), '../lib/node_modules/npm');
+  // Only a cleanly missing mount is an identity. A present but malformed tree stays unverified.
+  let root = path.resolve(path.dirname(nodePath), '..');
+  for (const component of ['lib', 'node_modules', 'npm']) {
+    root = path.join(root, component);
+    let stat;
+    try { stat = fs.lstatSync(root); }
+    catch (error) { if (error.code === 'ENOENT') return 'absent'; throw error; }
+    if (!stat.isDirectory()) throw changingTool();
+  }
   const records = new Map(), stamps = new Map();
   let bytesLeft = MAX_NPM_BYTES;
   const visit = rel => {
@@ -173,6 +181,7 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
   const binds = [], pathDirs = [], identity = [], missing = [], unsupported = [];
   const seenRoots = new Set(), seenNames = new Set(), selected = new Map();
   // The guest exposes npm to all prepared setups, including opaque shell wrappers.
+  const requiresNpm = commands.some(name => ['npm', 'npx'].includes(guestCommand(name)));
   const requested = (preparedSetup ? [...commands, 'npm'] : commands).flatMap(name => {
     if(typeof name!=='string') return [name];
     const prerequisite=PREREQUISITES[path.basename(name)];
@@ -262,6 +271,7 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
         try {
           const node = guestNode ??= mountedNodeIdentity(nodePath);
           const npm = guest === 'node' ? null : guestNpm ??= mountedNpmIdentity(nodePath);
+          if (npm === 'absent' && requiresNpm) throw changingTool();
           identity.push({ name, guest_node: node.sha256, ...(npm ? { guest_npm: npm } : {}) });
         } catch { unverified.push(name); }
       }
