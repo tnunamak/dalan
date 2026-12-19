@@ -131,7 +131,7 @@ test('ReadAdmitted/get known limit: B can read the brief approved for A but chan
   assert.equal(assertAuthorized(res,'B get of A job').assignment.brief,'CANARY state path'); // the limit: B reads A's brief
   assert.deepEqual(f.state('req_http_read_get'),before); // no claim, report, note-seen cursor or lifecycle change
 });
-test('ReadAdmitted/list_pending: B does not list the job approved for A and changes nothing',async t=>{
+test('ReadAdmitted/list_pending: B does not list the job approved for A and nothing changes',async t=>{
   const f=await fixture(t);await f.queued('req_http_read_list');
   const idsFor=async c=>(await f.ok(c,'list_pending',{},'list_pending')).assignments.map(x=>x.request_id);
   assert.deepEqual(await idsFor(f.a),['req_http_read_list']); // the job is listed for its approved connection
@@ -140,7 +140,8 @@ test('ReadAdmitted/list_pending: B does not list the job approved for A and chan
   await f.queued('req_http_read_list_b'); // approved for B after it became live
   const listed=await idsFor(b);
   assert.ok(listed.includes('req_http_read_list_b'),'B list_pending must work and list its own job: '+listed); // B is authorized and the call works
-  assert.ok(!listed.includes('req_http_read_list'),'B does not list the job approved for A: '+listed);
+  // A generic poll lists only jobs the polling connection can pick up; a job held for A is not shown to B (row r091-v3-w4-no-visible-ready).
+  assert.deepEqual(listed,['req_http_read_list_b'],'B lists only the job approved for it: '+listed);
   assert.deepEqual(f.state('req_http_read_list'),before);
 });
 test('GrantAdmitted/http: live B cannot recover A claim with same run identifiers',async t=>{
