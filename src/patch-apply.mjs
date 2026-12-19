@@ -1282,7 +1282,14 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         await checkDispatch('draft',expected,claim);
         // Ledger awaits can outlive the first observation. No await between
         // this independent check and create (not an atomic provider fence).
+        // The first claim check can outlive the first head observation, and
+        // these provider reads can in turn outlive the claim or owner approval.
         requireExactDraftHead();
+        await recheck('pr');
+        assertW4([...(intent?[intent.binding?.repo_name_at_reserve]:[]),refFields[2]+'/'+refFields[3],refFields[4]+'/'+refFields[5]],'pr');
+        if(ledger) await recheckClaim('draft',claim);
+        // No provider probe after the last Store gate. This is not an atomic
+        // provider fence; the exact-head check above is an observation.
         requireCurrentScan();
         let createStarted = false;
         try {

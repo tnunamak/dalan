@@ -10,8 +10,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { ghLoginCount, materialize, newOperationNote, publicationFailureText as publicationFailure, publicationReasonHelp } from '../src/patch-apply.mjs';
+import { ghLoginCount, listPatchFiles, materialize, newOperationNote, publicationFailureText as publicationFailure, publicationReasonHelp } from '../src/patch-apply.mjs';
 import { bindingMismatch } from '../src/publication-binding.mjs';
 import { Store } from '../src/store.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
@@ -52,6 +53,7 @@ function fixture(root) {
     const headObservation=${JSON.stringify(path.join(root,'draft-head-observation'))};
     if(args.includes('ls-remote')&&args.includes(${JSON.stringify(REMOTE)})&&args.at(-1).startsWith('refs/heads/dalan/v1/')&&fs.existsSync(headObservation)) {
       const result=fs.readFileSync(headObservation,'utf8');
+      if(result==='late') fs.writeFileSync(headObservation+'.observed','1');
       if(result==='unknown') { console.log('unreadable fixture observation'); process.exit(0); }
       if(result==='changed') { console.log('9'.repeat(40)+' '+args.at(-1)); process.exit(0); }
     }
@@ -1452,14 +1454,36 @@ test('B2 a granted draft loses dispatch after the linked branch-only choice but 
   assert.equal(store.publication.check({op_id:next.op.op_id,claim:nextDraft.claim,epoch:nextDraft.epoch}).ok,true);
 }));
 
+// The fake provider forks Node from private Git working directories. Keep the
+// supplied fixture preload resolvable there, and prevent the enclosing checkout
+// from influencing apply --numstat in the otherwise repository-free temp dir.
+function draftHeadFixture(t,root) {
+  const keys=['TMPDIR','HOME','NODE_OPTIONS','DALAN_GIT','DALAN_GH','GIT_CEILING_DIRECTORIES','GIT_ALLOW_PROTOCOL','GIT_CONFIG_NOSYSTEM'];
+  const saved=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
+  t.after(()=>{for(const key of keys) {
+    if(saved[key]===undefined) delete process.env[key]; else process.env[key]=saved[key];
+  }});
+  const preload=fs.realpathSync(fileURLToPath(new URL('../src/test-support/fixture-consumer-preload.mjs',import.meta.url)));
+  assert.ok(fs.statSync(preload).isFile());
+  if(process.env.NODE_OPTIONS) process.env.NODE_OPTIONS=process.env.NODE_OPTIONS.replace(
+    /--import=\.\/src\/test-support\/fixture-consumer-preload\.mjs(?=\s|$)/g,()=> '--import='+JSON.stringify(preload));
+  process.env.TMPDIR=root;
+  process.env.GIT_CEILING_DIRECTORIES=root;
+  process.env.GIT_ALLOW_PROTOCOL='file';
+  process.env.GIT_CONFIG_NOSYSTEM='1';
+  const f=fixture(root), inspection=fs.mkdtempSync(path.join(root,'inspect-'));
+  assert.deepEqual(listPatchFiles(inspection,f.patch),['a.txt']);
+  return f;
+}
+
 for (const [at, observation, code, stage] of [
   ['peek','changed','draft_head_changed',null],
   ['draft-check','unknown','draft_head_unverified','reserved_draft'],
-]) test('draft creation requires a fresh exact head at '+at, async () => {
+]) test('draft creation requires a fresh exact head at '+at, async t => {
   const root=tmp('r091-draft-head-'), clock={t:Date.parse('2026-12-14T10:00:00Z')};
   const store=openStore(root,clock);
   try {
-    const f=fixture(root), row=f.makeRow('fixture_draft_head_'+at);
+    const f=draftHeadFixture(t,root), row=f.makeRow('fixture_draft_head_'+at);
     const change=()=>fs.writeFileSync(path.join(root,'draft-head-observation'),observation);
     let branchStage;
     const ledger=ledgerOver(store,{trace:f.trace,hooks:{
@@ -1478,5 +1502,37 @@ for (const [at, observation, code, stage] of [
     assert.equal(intent.stage,stage??branchStage);
     const draftReservations=f.calls(/^\["ledger","reserve","draft"/);
     assert.equal(draftReservations.length,at==='peek'?0:1);
+  } finally {store.db.close();fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('draft creation refuses an expired claim after a slow exact-head probe', async t => {
+  const root=tmp('r091-draft-head-'), clock={t:Date.parse('2026-12-14T10:00:00Z')};
+  const store=openStore(root,clock);
+  try {
+    const f=draftHeadFixture(t,root), row=f.makeRow('fixture_draft_head_late');
+    const observation=path.join(root,'draft-head-observation');
+    let draftDeadline, expiredCheck=false;
+    const ledger=ledgerOver(store,{trace:f.trace,hooks:{
+      check:(_payload,reply)=>{
+        if(reply.ok&&reply.op?.stage==='reserved_draft') {
+          draftDeadline=reply.op.issue_deadline_ms;
+          fs.writeFileSync(observation,'late');
+        }
+      },
+    },before:{
+      check:()=>{if(fs.existsSync(observation+'.observed')) {
+        assert.ok(Number.isFinite(draftDeadline));
+        clock.t=draftDeadline;
+        expiredCheck=true;
+      }},
+    }});
+    await assert.rejects(f.publish(row,{ledger}),error=>{
+      assert.ok(expiredCheck,'the Store checked after the provider probe');
+      assert.match(error.message,/issue.deadline|claim/i);
+      assert.equal(f.pushes(),1);
+      assert.equal(f.creates(),0);
+      assert.equal(error.remote_effect.draft_attempted,false);
+      return true;
+    });
   } finally {store.db.close();fs.rmSync(root,{recursive:true,force:true});}
 });
