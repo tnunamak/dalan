@@ -6,7 +6,62 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { logShutdownSignals } from '../src/shutdown-signal.mjs';
+import { Deadman } from '../src/deadman.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
+
+async function shutdownFixtures() {
+  const makeProc=()=>{
+    const proc=new EventEmitter();
+    Object.assign(proc,{pid:1,kill(_pid,signal){this.events.push(signal);},events:[]});
+    return proc;
+  };
+  const turn=()=>new Promise(resolve=>setImmediate(resolve));
+  const options={setTimer:()=>1,clearTimer:()=>{}};
+  const proc=makeProc(), lines=[];
+  let settle, calls=0;
+  logShutdownSignals(()=>{}, {proc,write:line=>lines.push(JSON.parse(line)),...options,shutdown:()=>{
+    calls++;
+    return new Promise(resolve=>{settle=resolve;});
+  }});
+  proc.emit('SIGTERM');proc.emit('SIGINT');await turn();
+  assert.equal(calls,1,'one managed drain');
+  assert.deepEqual(proc.events,[],'do not re-raise before the drain settles');
+  settle();await turn();
+  assert.deepEqual(proc.events,['SIGTERM'],'preserve the first stop signal');
+  assert.equal(lines.length,1);
+
+  let expire;
+  const deadline={setTimer:fn=>{expire=fn;return 1;},clearTimer:()=>{}};
+  const uncertain=makeProc(), outcomes=[];
+  logShutdownSignals(()=>{}, {proc:uncertain,write:line=>outcomes.push(JSON.parse(line)),...deadline,shutdown:()=>new Promise(()=>{})});
+  uncertain.emit('SIGTERM');await turn();
+  expire();await turn();
+  assert.deepEqual(uncertain.events,['SIGTERM']);
+  assert.equal(outcomes.at(-1).kind,'shutdown_unconfirmed');
+
+  const fake=Object.create(Deadman.prototype), events=[];
+  let listener,tick;
+  Object.assign(fake,{
+    stopTimer:()=>events.push('timer'),
+    server:{close:done=>{events.push('listener');listener=done;}},
+    receiving:new Set([{destroy:()=>events.push('body')}]),
+    tickPromise:new Promise(resolve=>{tick=resolve;}),
+    db:{close:()=>events.push('db')},
+  });
+  const closed=fake.close(deadline);
+  assert.equal(fake.close(deadline),closed,'one dead-man close promise');
+  await turn();
+  assert.deepEqual(events,['timer','listener','body']);
+  listener();await turn();assert.equal(events.includes('db'),false);
+  tick();await closed;assert.deepEqual(events,['timer','listener','body','db']);
+  const stuck=Object.create(Deadman.prototype);
+  Object.assign(stuck,{receiving:new Set(),tickPromise:new Promise(()=>{}),db:{close:()=>assert.fail('unproved active tick cannot close Store')}});
+  const failed=assert.rejects(stuck.close(deadline),{code:'shutdown_unconfirmed'});
+  await turn();expire();await failed;
+}
+await shutdownFixtures();
 
 const repoRoot = path.resolve(new URL('..', import.meta.url).pathname);
 const base = path.join(process.env.HOME || os.homedir(), '.tmp'); fs.mkdirSync(base, { recursive: true });

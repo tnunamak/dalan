@@ -133,7 +133,7 @@ import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} fro
 import { normalizeMeta } from './objectives.mjs';
 import { createRequestLog } from './request-log.mjs';
 import { createLoopbackProbe } from './loopback-probe.mjs';
-import { logShutdownSignals } from './shutdown-signal.mjs';
+import { closeShutdownListener, logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
 import { inspectManagedServiceStartup, bindManagedServiceOwner, managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey } from './service-home-binding.mjs';
@@ -314,7 +314,7 @@ if(legacyProfile&&!existingInstall&&!explicitLegacy) {
   console.error(`dalan: startup: no worker is configured (${workersFile} is missing); run \`dalan init --worker NAME\` to create one, or \`dalan init --legacy\` (or set DALAN_LEGACY_PROFILE=1) to keep the single-worker legacy profile`);
   process.exit(1);
 }
-let restartPhase='open';
+let restartPhase='open',processStopping=false;
 const quiescing=()=>restartPhase!=='open';
 const sealing=()=>restartPhase==='sealing'||restartPhase==='sealed';
 const pinOffers=createPinOfferReadiness();
@@ -511,7 +511,7 @@ const phaseTrace=createPhaseTrace({log,telemetry:bridgeTelemetry,subscriptionSti
   const current=store.subscriptionConnection(sub);
   return current?.builtin===true&&current.connection_id===connectionId;
 }});
-logShutdownSignals(log);
+logShutdownSignals(log,{shutdown:stopManagedService});
 // Registry definitions are discovered through list_tools. The native tools/list stays fixed.
 // The job owns repository, pin and path policy. A grant pins those stored values without copying them.
 const scopedInputIdentity = row => createHash('sha256')
@@ -2311,6 +2311,17 @@ function quiesceStatus() {
   }
   return {on:quiescing(),phase:restartPhase,...counts};
 }
+async function stopManagedService() {
+  processStopping=true;
+  if(restartPhase!=='sealed')restartPhase='sealing';
+  for(;;) {
+    if(quiesceStatus().phase==='sealed')break;
+    // The signal runner owns the sole hard wait deadline. Its timeout
+    // reports uncertainty and lets ordinary startup recovery reconcile.
+    await new Promise(resolve=>setTimeout(resolve,25));
+  }
+  await Promise.all([closeShutdownListener(publicServer),closeShutdownListener(adminServer)]);
+}
 async function trackRestartEffect(run) {
   admittedInFlight++;
   try { return await run(); }
@@ -3086,6 +3097,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
   const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
   try {
     // Updater window: no entry may acknowledge a write the rollback snapshot would erase. Clients retry after the commit.
+    if(processStopping)return json(res,503,quiesceProblem());
     if(updateWindowOpen()) return refuseDuringUpdate(res);
     if(sealing()&&req.url!==publicPath)return json(res,503,quiesceProblem());
     if(loopback && !loopbackRequestAllowed(req, `http://127.0.0.1:${port}`)) { log({kind:'mcp_inbound',status:403,route:'loopback',ua:uaToken(req)}); res.writeHead(403); res.end(); return; }
@@ -3131,6 +3143,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
     outcome.state.worker=principal.worker;
     outcome.state.phase='body';
     const bytes=await readBodyBytes(req,outcome.state);
+    if(processStopping)return json(res,503,quiesceProblem());
     // MCP 2025-11-25 Session Management: a client ends its session with DELETE. Only a session this bridge issued to this
     // principal can end; claims granted on it keep their state. Without the header DELETE stays unsupported, as before.
     if(req.method==='DELETE'&&ISSUE_TRANSPORT_SESSIONS&&req.headers['mcp-session-id']) {
@@ -3244,6 +3257,7 @@ const adminServer=http.createServer(async(req,res)=>{
       url.pathname=operation.legacy;
     }
     const raw=req.method==='POST'?await readBody(req):'',body=raw?JSON.parse(raw):{};
+    if(processStopping)return json(res,503,quiesceProblem());
     const continuesRecoveryIntent=!operation&&req.method==='POST'&&url.pathname==='/submit'
       ? acceptedRecoveryReplay.accept(req.headers['x-dalan-accepted-recovery-replay'],raw) : ()=>false;
 

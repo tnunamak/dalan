@@ -4,6 +4,7 @@ import { request as requestHttps } from 'node:https';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
+import {boundedShutdown,closeShutdownListener} from './shutdown-signal.mjs';
 import path from 'node:path';
 
 const defaults = { deadlineMs: 5 * 60_000, clearMs: 15 * 60_000, reminderMs: 2 * 60 * 60_000, tickMs: 10_000, retryMs: 60_000 };
@@ -148,6 +149,8 @@ export class Deadman {
     this.stopTimer = null;
     this.backgroundTick = null;
     this.server = null;
+    this.stopping = false;
+    this.receiving = new Set();
   }
 
   #row() { return this.db.prepare('SELECT * FROM monitor WHERE id=1').get(); }
@@ -181,7 +184,8 @@ export class Deadman {
   }
 
   async tick() {
-    const next = this.tickPromise.then(() => this.#advance());
+    if(this.stopping)return;
+    const next = this.tickPromise.then(() => this.stopping?undefined:this.#advance());
     this.tickPromise = next.catch(() => {});
     return next;
   }
@@ -284,16 +288,21 @@ export class Deadman {
     await this.tick();
     this.stopTimer = this.scheduleTick(() => this.#requestTick(), this.config.tickMs);
     this.server = createServer(async (req, res) => {
+      if(this.stopping)return this.#reply(res,503,{error:'dead-man service is stopping'});
       if (req.method !== 'POST' || !['/heartbeat','/reconcile'].includes(req.url)) return this.#reply(res, 404, { error: 'not found' });
       const authorization = req.headers.authorization || '';
       const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
       if (!token || !safeTokenEqual(token, this.tokenHash)) return this.#reply(res, 401, { error: 'unauthorized' });
       let raw = '';
       try {
-        for await (const chunk of req) {
-          raw += chunk.toString('utf8');
-          if (Buffer.byteLength(raw) > 1024) { req.destroy(); return; }
-        }
+        this.receiving.add(req);
+        try {
+          for await (const chunk of req) {
+            raw += chunk.toString('utf8');
+            if (Buffer.byteLength(raw) > 1024) { req.destroy(); return; }
+          }
+        } finally {this.receiving.delete(req);}
+        if(this.stopping)return this.#reply(res,503,{error:'dead-man service is stopping'});
         const body=JSON.parse(raw);
         if(req.url==='/heartbeat') {
           const result=await this.heartbeat(token,body);
@@ -353,13 +362,17 @@ export class Deadman {
     });
   }
 
-  close() {
-    this.closePromise ??= (async () => {
+  close(deadline) {
+    if(this.closePromise)return this.closePromise;
+    this.stopping=true;
+    this.closePromise=boundedShutdown(async()=>{
       this.stopTimer?.();
-      if (this.server) await new Promise(resolve => this.server.close(resolve));
-      await this.tickPromise;
+      const listener=closeShutdownListener(this.server);
+      for(const req of this.receiving)req.destroy();
+      // The last admitted tick owns its publication record until it settles.
+      await Promise.all([listener,this.tickPromise]);
       this.db.close();
-    })();
+    },deadline);
     return this.closePromise;
   }
 }

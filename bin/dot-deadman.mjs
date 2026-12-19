@@ -76,8 +76,16 @@ try {
     const monitor = createDeadmanFromEnv();
     const address = await monitor.start({ host: process.env.DOT_DEADMAN_HOST || '127.0.0.1', port: Number(process.env.DOT_DEADMAN_PORT || 8788) });
     console.log(`dead-man listening on ${typeof address === 'object' ? `${address.address}:${address.port}` : address}`);
-    const stop = async () => { await monitor.close(); process.exit(0); };
-    process.once('SIGTERM', stop); process.once('SIGINT', stop);
+    let stopping=false;
+    const stop = () => {
+      if(stopping)return;
+      stopping=true;
+      void monitor.close().then(()=>process.exit(0),()=>{
+        console.error('dalan-deadman: shutdown could not be confirmed');
+        process.exit(1);
+      });
+    };
+    process.on('SIGTERM', stop); process.on('SIGINT', stop);
   } else throw new Error('usage: dalan-deadman [serve|heartbeat|status|reconcile]');
 } catch (error) {
   console.error(`dalan-deadman: ${error.message}`);
