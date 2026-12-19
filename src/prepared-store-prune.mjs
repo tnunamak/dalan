@@ -10,7 +10,11 @@ import { failure, checkParents, checkDirectory, thawTree, preparedNodeStore } fr
 // resolved moments ago. Entries rank by last use (markUsed touches metadata.json when a check resolves one), not publication time, so a
 // busy repository's entry is not evicted by newer entries of idle ones. Stale `.replaced-*` and abandoned `.stage-*` directories follow the same age rule.
 const HOUR = 3600e3, DAY = 24 * HOUR;
-const list = dir => { try { return fs.readdirSync(dir); } catch { return []; } };
+const list = dir => {
+  try { return fs.readdirSync(dir); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+};
+const optionalStat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const remove = target => { try { thawTree(target); fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); return null; } catch (error) { return String(error?.message ?? error).slice(0, 300); } };
 
 // The deleting half of a pass: what an earlier pass renamed (`.pruned-*`, an hour after the rename; ctime moves on rename) and what has
@@ -19,16 +23,25 @@ const remove = target => { try { thawTree(target); fs.rmSync(target, { recursive
 // An unsafe store throws; a tombstone that cannot be removed is reported in `failed`, never dropped.
 export function sweepStoreTombstones(base, { now = Date.now(), mayDelete = () => true } = {}) {
   const result = { deleted: [], failed: [], held: [] };
-  if (!fs.existsSync(base)) return result;
+  if (!optionalStat(base)) return result;
   checkParents(base); checkDirectory(base, true);
+  const eligible = [];
   for (const name of list(base)) {
     const limit = name.startsWith('.pruned-') ? HOUR : /^\.(replaced|stage)-/.test(name) ? DAY : Infinity;
     if (limit === Infinity) continue;
     const target = path.join(base, name);
-    let st;
-    try { st = fs.lstatSync(target); } catch { continue; }
-    if (now - (name.startsWith('.stage-') ? st.mtimeMs : st.ctimeMs) < limit) continue;
+    const st = optionalStat(target);
+    if (!st || now - (name.startsWith('.stage-') ? st.mtimeMs : st.ctimeMs) < limit) continue;
     if (!mayDelete(st.ctimeMs)) { result.held.push(target); continue; }
+    eligible.push({ target, stat: st });
+  }
+  for (const { target, stat } of eligible) {
+    const current = optionalStat(target);
+    if (!current) continue;
+    if (current.dev !== stat.dev || current.ino !== stat.ino || current.ctimeMs !== stat.ctimeMs) {
+      result.held.push(target);
+      continue;
+    }
     const error = remove(target);
     if (error) result.failed.push({ path: target, error }); else result.deleted.push(target);
   }
@@ -40,14 +53,15 @@ export function pruneNodeStore(options = {}) {
   if (!Number.isInteger(keep) || keep < 1) throw failure('dependencies_invalid', 'keep must be a positive integer');
   const base = options.base ?? preparedNodeStore(options);
   const result = { kept: [], renamed: [], deleted: [], skipped_young: [], failed: [] };
-  if (!fs.existsSync(base)) return result;
+  if (!optionalStat(base)) return result;
   checkParents(base); checkDirectory(base, true);
   // Published entries: <lock hash>/<key>/metadata.json; its mtime is the last use (publication time until a check resolves the entry).
   const entries = [];
   for (const lockName of list(base).filter(name => !name.startsWith('.'))) {
     for (const key of list(path.join(base, lockName))) {
       const entry = path.join(base, lockName, key);
-      try { entries.push({ entry, published: fs.lstatSync(path.join(entry, 'metadata.json')).mtimeMs }); } catch { /* not an entry */ }
+      const metadata = optionalStat(path.join(entry, 'metadata.json'));
+      if (metadata) entries.push({ entry, published: metadata.mtimeMs });
     }
   }
   entries.sort((a, b) => b.published - a.published);
@@ -65,15 +79,23 @@ export function pruneNodeStore(options = {}) {
   // (the publish is far later than the stage's creation, so the directory is in place before it).
   const liveStage = () => list(base).some(name => {
     if (!name.startsWith('.stage-')) return false;
-    try { return now - fs.lstatSync(path.join(base, name)).mtimeMs < DAY; } catch { return false; }
+    const stage = optionalStat(path.join(base, name));
+    return !!stage && now - stage.mtimeMs < DAY;
   });
   for (const lockName of list(base).filter(name => !name.startsWith('.'))) {
     const dir = path.join(base, lockName);
-    try {
-      if (now - fs.lstatSync(dir).mtimeMs < DAY || liveStage()) continue;
-      fs.rmdirSync(dir);
-    } catch { continue; /* not empty or gone */ }
-    if (liveStage()) { try { fs.mkdirSync(dir, { mode: 0o700 }); } catch { /* recreated by the preparation */ } }
+    const stat = optionalStat(dir);
+    if (!stat || now - stat.mtimeMs < DAY || liveStage()) continue;
+    try { fs.rmdirSync(dir); }
+    catch (error) { if (['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) continue; throw error; }
+    const restore = () => {
+      try { fs.mkdirSync(dir, { mode: 0o700 }); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+    };
+    let stageAfterRemoval;
+    try { stageAfterRemoval = liveStage(); }
+    catch (error) { restore(); throw error; }
+    if (stageAfterRemoval) restore();
   }
   const swept = sweepStoreTombstones(base, { now });
   result.deleted.push(...swept.deleted);

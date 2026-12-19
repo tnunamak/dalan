@@ -11,6 +11,17 @@ import { fileURLToPath } from 'node:url';
 import { LentError, DEFAULT_ISOLATION, reservedEnvName } from './lent-env.mjs';
 import { publisherCredentialDirs } from './publisher-credential.mjs';
 
+export function inspectPublisherCredentialDirs(dirs, stat = fs.statSync) {
+  return dirs.filter(dir => {
+    try { return stat(dir).isDirectory(); }
+    catch (error) {
+      if (error.code === 'ENOENT') return false;
+      throw Object.assign(new Error('credential_isolation_unavailable: could not verify publisher directory isolation',
+        { cause: error }), { code: 'credential_isolation_unavailable' });
+    }
+  });
+}
+
 export const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'lost']);
 const ACTIVE = ['preparing', 'starting', 'working', 'stopping'];
 export const CAPS = Object.freeze({ perWorker: 3, perBridge: 6, queueDepth: 8 });
@@ -336,7 +347,9 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     // a user service manager without user-namespace rights logs "proceeding without" and runs the unit unconfined.
     const isolation = { ...DEFAULT_ISOLATION, ...(env.isolation ?? {}) };
     // The publisher credential folders that exist here are covered whatever the isolation (v3:571): the command never reads them.
-    const hide = publisherCredentialDirs().filter(dir => { try { return fs.statSync(dir).isDirectory(); } catch { return false; } });
+    let hide;
+    try { hide = inspectPublisherCredentialDirs(publisherCredentialDirs()); }
+    catch (error) { return fail('credential_isolation_unavailable', error); }
     const expect = { ...(isolation.home === 'hidden' || isolation.network === 'off'
       ? { isolation, home: os.homedir(), home_dev: fs.statSync(os.homedir()).dev } : {}), unset: maskedCredentials(env.env, managerEnv), ...(hide.length ? { hide } : {}) };
     fs.writeFileSync(path.join(dir, 'launch.json'), JSON.stringify({ argv, cwd: path.join(dir, 'src'), ...(expect ? { expect } : {}) }), { mode: 0o600 });
