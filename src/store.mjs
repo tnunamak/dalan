@@ -4961,6 +4961,16 @@ export class Store {
       return answer_receipt?{...question,answer_receipt:{...answer_receipt}}:question;
     });
   }
+  continuingModelAnswerReadback(id,ownerToken,handle,questionId) {
+    this.owner(id,ownerToken);
+    const bound=this.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(id)?.subagent_id;
+    if(!bound||bound!==handle) throw ownerAccessError('continuing question scope unavailable');
+    const found=this.continuingQuestions(id,ownerToken).find(q=>q.question_id===questionId);
+    if(!found) throw ownerAccessError('continuing question scope unavailable');
+    const receipt=this.db.prepare('SELECT epoch,answer_digest FROM w2_clarify_answers WHERE request_id=? AND question_id=?').get(id,questionId);
+    return {request_id:id,subagent_id:bound,question_id:questionId,epoch:found.epoch,state:found.state,purpose:found.purpose,
+      model_answer_replay:1,...(receipt?{model_receipt:receipt}:{})};
+  }
   continuingQuestions(id,ownerToken) {
     this.owner(id,ownerToken);
     const claim=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);

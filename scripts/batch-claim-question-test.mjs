@@ -38,7 +38,7 @@ try {
     if (reply.error) throw Object.assign(new Error(reply.error), { code: reply.errorCode ?? reply.error, ...(reply.errorCode === 'owner_access_unavailable' ? { owner_access_unavailable: true } : {}) });
     return reply.value;
   };
-  const requesterWork = createRequesterWorkRoute({ call, credential: () => 'owner-token-batch-question' });
+  const requesterWork = createRequesterWorkRoute({ call, credential: () => 'owner-token-batch-question', answerReceiptsDir:path.join(adapter.home,'.local/share/dot-bridge/receipts') });
   const rpc = async (name, args) => {
     const frame = await handleFrame(
       { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },

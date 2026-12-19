@@ -58,6 +58,22 @@ export function journalPath(receiptsDir, job, questionId) {
     Buffer.byteLength(legacy) <= 255 ? legacy : `~${sha256(questionId)}.json`);
 }
 
+const modelFilename = (handle, questionId) => `+model+${sha256(JSON.stringify([handle,questionId]))}.json`;
+const modelFile = (receiptsDir, job, handle, questionId) => path.join(receiptsDir, `${job}.answers`,modelFilename(handle,questionId));
+const modelKey = (handle,questionId,epoch) => `model-answer:${sha256(JSON.stringify([handle,questionId,epoch]))}`;
+function validatedModel(entry,file,job) {
+  const ok = entry?.kind==='continuing_model' && entry.v===1 && entry.job===job &&
+    typeof entry.handle==='string' && /^sg_[A-Za-z0-9_-]{16,128}$/u.test(entry.handle) &&
+    typeof entry.question_id==='string' && QUESTION_ID.test(entry.question_id) &&
+    Number.isSafeInteger(entry.expected_revision) && entry.expected_revision>=0 &&
+    typeof entry.text_sha256==='string' && /^[a-f0-9]{64}$/u.test(entry.text_sha256) &&
+    !Object.hasOwn(entry,'text') && STATES.has(entry.state) &&
+    entry.key===modelKey(entry.handle,entry.question_id,entry.expected_revision) &&
+    path.basename(file)===modelFilename(entry.handle,entry.question_id);
+  if (!ok) throw corruptJournal(file);
+  return entry;
+}
+
 function fsyncDir(dir, io = fs) {
   const fd = io.openSync(dir, 'r');
   try { io.fsyncSync(fd); } finally { io.closeSync(fd); }
@@ -109,9 +125,12 @@ export function inspectJournalFile(receiptsDir, job, name, { validateLegacy = fa
   const unsafeFile = () => new AnswerJournalError('unsafe_journal_entry', 'answer journal is not a regular file');
   if (!JOB_ID.test(job) || typeof name !== 'string' || path.basename(name) !== name || !name.endsWith('.json')) throw badName();
   const file = path.join(receiptsDir, `${job}.answers`, name);
+  const model = name.startsWith('+model+');
   const hashed = name.startsWith('~');
   let questionId;
-  if (hashed) {
+  if (model) {
+    if (!/^\+model\+[a-f0-9]{64}\.json$/u.test(name)) throw badName();
+  } else if (hashed) {
     if (!/^~[a-f0-9]{64}\.json$/u.test(name)) throw badName();
   } else {
     try { questionId = decodeURIComponent(name.slice(0, -5)); } catch { throw badName(); }
@@ -120,7 +139,7 @@ export function inspectJournalFile(receiptsDir, job, name, { validateLegacy = fa
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.isSymbolicLink()) throw unsafeFile();
   // Retention has always pruned canonical encoded names without reading their contents.
-  if (!hashed && !validateLegacy) return { questionId, stat };
+  if (!hashed && !model && !validateLegacy) return { questionId, stat };
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
     // Where O_NOFOLLOW is unavailable, verify the opened identity before any data read.
@@ -128,6 +147,10 @@ export function inspectJournalFile(receiptsDir, job, name, { validateLegacy = fa
       if (!current.isFile() || current.isSymbolicLink() || current.dev !== stat.dev || current.ino !== stat.ino) throw unsafeFile();
     }
     const parsed = parseJournal(fs.readFileSync(fd, 'utf8'));
+    if (model) {
+      const entry = validatedModel(parsed, file, job);
+      return { questionId: entry.question_id, state: entry.state, stat };
+    }
     if (hashed) {
       questionId = parsed?.question_id;
       if (typeof questionId !== 'string' || !QUESTION_ID.test(questionId)) throw corruptJournal(file);
@@ -290,4 +313,66 @@ export async function reconcile(job, questionId, { receiptsDir, readQuestion, io
 
 export async function answerThroughJournal({ job, questionId, text, ...deps }) {
   return send(await prepare(job, questionId, text, deps), deps);
+}
+
+// A continuing model answer stores identity and digest, never plaintext. A
+// repeat call must present the same text to reproduce the exact envelope.
+export async function answerContinuingModel({ receiptsDir, job, handle, questionId, text, readQuestion, post, io=fs }) {
+  checkInput(job,questionId,text);
+  if (typeof receiptsDir!=='string'||!path.isAbsolute(receiptsDir)||
+      typeof handle!=='string'||!/^sg_[A-Za-z0-9_-]{16,128}$/u.test(handle))
+    throw new AnswerJournalError('answer_state_unknown','Could not bind the local journal to this continuing work. Nothing was sent.');
+  const file=modelFile(receiptsDir,job,handle,questionId), digest=sha256(text);
+  const read=()=>{
+    let fd;
+    try { fd=io.openSync(file,io.constants.O_RDONLY | (io.constants.O_NOFOLLOW??0) | (io.constants.O_NONBLOCK??0)); }
+    catch (error) { if(error.code==='ENOENT')return null; throw error; }
+    try {
+      const stat=io.fstatSync(fd);
+      if(!stat.isFile()||stat.size>4096) throw corruptJournal(file);
+      return validatedModel(parseJournal(io.readFileSync(fd,'utf8')),file,job);
+    } finally { io.closeSync(fd); }
+  };
+  const match=entry=>{
+    if(entry && entry.text_sha256!==digest)
+      throw new AnswerJournalError('answer_text_mismatch','This question already has a saved model answer with different text. Nothing was sent.');
+  };
+  let entry=read();
+  match(entry);
+  // Even a local committed receipt cannot substitute for current owner scope.
+  const view=await readQuestion();
+  if(view?.request_id!==job||view?.subagent_id!==handle||view?.question_id!==questionId||
+      !Number.isSafeInteger(view.epoch)||view.epoch<0||view.model_answer_replay!==1)
+    throw new AnswerJournalError('answer_state_unknown','The bridge did not verify the original question and owner scope. Nothing was sent.');
+  const reply={request_id:job,question_id:questionId};
+  if(view.model_receipt?.epoch===view.epoch && view.model_receipt?.answer_digest===digest &&
+      (!entry||entry.expected_revision===view.epoch)){
+    if(entry) setState(file,entry,'committed',io);
+    return {...reply,answered:true,confirmed:true};
+  }
+  if (entry?.state==='stale'||entry&&entry.expected_revision!==view.epoch||['expired','declined','closed','retired','superseded','no_successor','consumed'].includes(view.state)) {
+    if(entry&&entry.state!=='committed')setState(file,entry,'stale',io);
+    return {...reply,disposition:'stale'};
+  }
+  if(entry?.state==='committed'||!['open','parked'].includes(view.state)||view.purpose!=='clarification')
+    throw new AnswerJournalError('answer_state_unknown','The saved answer is not confirmed and the exact question is not proved answerable. Nothing was sent.');
+  if(!entry){
+    const fresh={v:1,kind:'continuing_model',job,handle,question_id:questionId,expected_revision:view.epoch,
+      text_sha256:digest,key:modelKey(handle,questionId,view.epoch),state:'prepared'};
+    entry=createJournal(file,fresh,io)?fresh:read();
+    if(!entry) throw corruptJournal(file);
+    match(entry);
+    if(entry.state!=='prepared'||entry.expected_revision!==view.epoch)
+      throw new AnswerJournalError('answer_state_unknown','The saved attempt changed during readback. Nothing was sent.');
+  }
+  const exact={id:job,question_id:questionId,text,command_key:entry.key,expected_revision:entry.expected_revision,answered_by:'model',
+    authority:{request_id:job,question_id:questionId,epoch:entry.expected_revision,answer_digest:digest}};
+  // Each call may send once and only on freshly verified pending evidence.
+  // A lost reply leaves the exact envelope recoverable by the next call.
+  const observed=await post(exact);
+  if(observed?.request_id!==job||observed?.question_id!==questionId||
+      (observed.answered!==true&&observed.disposition!=='stale'))
+    throw new AnswerJournalError('answer_receipt_mismatch','The bridge did not return the exact answer receipt; recover by reading the saved attempt again.');
+  setState(file,entry,observed.disposition==='stale'?'stale':'committed',io);
+  return observed;
 }

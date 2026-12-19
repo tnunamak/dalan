@@ -133,6 +133,8 @@ if (!process.argv.includes('--continuing-fixture-only')) await checkNativeTaskFa
 if(process.argv.includes('--continuing-fixture-only')) {
   const ids={first:'fixture_mcp_first',next:'fixture_mcp_next',subagent:'sg_'+ 'A'.repeat(26)};
   const bridgeCalls=[], postCalls=[], ownerJobs=new Map(), fingerprints=new Map();
+  const answerReceiptsDir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-mcp-work-answer-'));
+  process.once('exit',()=>fs.rmSync(answerReceiptsDir,{recursive:true,force:true}));
   let completionCalls=0;
   let legacy=false, offer=true, native=false, verifyOffer=true;
   const credential=()=> 'fixture qualification';
@@ -164,13 +166,18 @@ if(process.argv.includes('--continuing-fixture-only')) {
       }
       return {...job,...(offer?{offer:{state:'accepted'}}:{})};
     }
-    if(url.pathname==='/questions')return {request_id:url.searchParams.get('id'),questions:[{question_id:'fixture-question'}]};
+    if(url.pathname==='/questions') {
+      const request_id=url.searchParams.get('id');
+      if(url.searchParams.get('model_answer_replay')==='1')return {request_id,subagent_id:ids.subagent,question_id:'fixture-question',epoch:1,
+        model_answer_replay:1,state:'open',purpose:'clarification'};
+      return {request_id,questions:[{question_id:'fixture-question'}]};
+    }
     if(url.pathname==='/answer')return {request_id:payload.id,question_id:payload.question_id,answered:true};
     if(url.pathname==='/cancel-if-queued')return {request_id:payload.id,status:'claimed',cancelled:false,disposition:'already_accepted'};
     throw new Error('unexpected owner route');
   };
   const newSession=()=>{
-    const requesterWork=createRequesterWorkRoute({call,credential,complete:args=>{ completionCalls++; return completeRequest(args); }});
+    const requesterWork=createRequesterWorkRoute({call,credential,answerReceiptsDir,complete:args=>{ completionCalls++; return completeRequest(args); }});
     return (name,args)=>handleFrame({jsonrpc:'2.0',id:21,method:'tools/call',
       params:{name,arguments:args,...(native?{_meta:{
         'io.modelcontextprotocol/protocolVersion':'2026-07-28',

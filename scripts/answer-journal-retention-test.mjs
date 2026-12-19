@@ -6,10 +6,10 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {Store} from '../src/store.mjs';
-import {prepare,journalPath} from '../src/answer-journal.mjs';
+import {answerContinuingModel,prepare,journalPath} from '../src/answer-journal.mjs';
 import {assertJournalAllowed,pruneExpiredAnswerJournals,sweepAnswerJournalRetention} from '../src/answer-journal-retention.mjs';
 
-const root=fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP??os.tmpdir(),'answer-retention-'));
+const root=fs.realpathSync(fs.mkdtempSync(path.join(process.env.DOT_BRIDGE_TEST_TMP??os.tmpdir(),'answer-retention-')));
 const receiptsDir=path.join(root,'receipts');fs.mkdirSync(receiptsDir,{mode:0o700});
 let now=1800000000000;
 const store=new Store(path.join(root,'state.sqlite'),{now:()=>now});
@@ -31,6 +31,11 @@ try {
   await save(live);await save(expired,'Q.:one');
   const expiredLong=await save(expired,longQuestion);
   assert.match(path.basename(expiredLong.file),/^~[a-f0-9]{64}\.json$/u);
+  const handle='sg_'+'m'.repeat(26), modelQuestion='model-fixture';
+  await answerContinuingModel({receiptsDir,job:expired,handle,questionId:modelQuestion,text:'synthetic model answer',
+    readQuestion:async()=>({request_id:expired,subagent_id:handle,question_id:modelQuestion,epoch:1,model_answer_replay:1,state:'parked',purpose:'clarification'}),
+    post:async()=>({request_id:expired,question_id:modelQuestion,answered:true})});
+  assert.ok(fs.readdirSync(path.join(receiptsDir,expired+'.answers')).some(n=>n.startsWith('+model+')));
   const outside=path.join(root,'outside');fs.mkdirSync(outside);
   fs.writeFileSync(path.join(outside,'Q.json'),'outside sentinel');
   fs.symlinkSync(outside,path.join(receiptsDir,linked+'.answers'),'dir');

@@ -1,5 +1,9 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {inspectJournalFile} from '../src/answer-journal.mjs';
 import {requesterEvidenceOffer} from '../src/requester-evidence-offer.mjs';
 import {Store} from '../src/store.mjs';
 import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
@@ -156,4 +160,55 @@ test('an inner action is still sent on format 1, and beside a top-level action o
   assert.equal(v2only.structuredContent.code,'action_required');
   assert.equal(v2only.structuredContent.request_certainty,'not_sent');
   assert.equal(sent.length,2);
+});
+
+test('a lost model-answer response resumes the exact saved attempt without a second mutation',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-replay-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-answer-job', question='exact:q', text='Choose Cedar';
+  let ownerProof=true, epoch=1, state='parked', committed=null, lost=true, commitOnLost=true;
+  const posts=[];
+  const bridge=(route,{method,payload})=>{
+    if(!ownerProof)throw Object.assign(new Error('owner unavailable'),{owner_access_unavailable:true});
+    if(method==='GET')return {request_id:work,subagent_id:handle,questions:[{question_id:question,epoch}],
+      question_id:question,epoch,state,purpose:'clarification',model_answer_replay:1,...(committed?{model_receipt:committed}:{})};
+    assert.equal(route,'/answer');
+    posts.push(structuredClone(payload));
+    if(!lost||commitOnLost) committed={epoch,answer_digest:payload.authority.answer_digest};
+    if(lost){lost=false;throw Object.assign(new Error('fixture lost reply'),{kind:'transport'});}
+    return {request_id:work,question_id:question,answered:true};
+  };
+  const dispatch=(answer=text,directory=dir)=>createRequesterWorkRoute({credential:()=>owner,call:bridge,answerReceiptsDir:directory})('dalan_work_answer',
+    {subagent_id:handle,request_id:work,question_id:question,text:answer});
+  const first=await dispatch();
+  assert.equal(first.isError,true);
+  const second=await dispatch();
+  assert.equal(posts.length,1,'committed lost reply must be recovered by owner readback');
+  assert.equal(second.structuredContent.confirmed,true);
+  const filenames=fs.readdirSync(path.join(dir,work+'.answers'));
+  assert.equal(filenames.length,1);
+  assert.match(filenames[0],/^\+model\+/);
+  assert.equal(inspectJournalFile(dir,work,filenames[0],{validateLegacy:true}).state,'committed');
+  assert.doesNotMatch(fs.readFileSync(path.join(dir,work+'.answers',filenames[0]),'utf8'),/Choose Cedar/);
+  assert.equal((await dispatch('Choose Birch')).structuredContent.code,'answer_text_mismatch');
+  ownerProof=false;
+  assert.equal((await dispatch()).isError,true,'a saved answer cannot bypass current scope');
+  assert.equal(posts.length,1);
+
+  ownerProof=true;epoch=2;state='parked';committed=null;lost=true;commitOnLost=false;
+  const pending=path.join(dir,'pending');
+  assert.equal((await dispatch(text,pending)).isError,true);
+  const exact=posts.at(-1);
+  assert.equal((await dispatch(text,pending)).structuredContent.answered,true);
+  assert.deepEqual(posts.at(-1),exact,'proved pending may reuse only the saved envelope');
+  assert.ok(exact.command_key);
+  assert.equal(exact.expected_revision,2);
+
+  epoch=3;state='parked';committed=null;lost=true;
+  const stale=path.join(dir,'stale');
+  assert.equal((await dispatch(text,stale)).isError,true);
+  const attempted=posts.length;
+  epoch=4;state='parked';
+  assert.equal((await dispatch(text,stale)).structuredContent.disposition,'stale');
+  assert.equal(posts.length,attempted,'a fresh epoch must not silently receive the old answer');
 });

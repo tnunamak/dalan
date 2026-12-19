@@ -23,7 +23,7 @@ import { completeRequest, repositoryAlias } from './requester-defaults.mjs';
 import { statusVerdict } from './status-summary.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { adviceFor, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
-import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
+import { MAX_ANSWER_BYTES, AnswerJournalError, answerContinuingModel } from './answer-journal.mjs';
 import { REQUESTER_CANCEL_REASON_MAX_BYTES } from './protocol-owner-mutations.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { publicationReasonHelp, shellWord } from './patch-apply.mjs';
@@ -752,6 +752,7 @@ function localWorkLink() {
     returnRoute:requesterWakeDecision,
     readingSession:()=>{ try { return currentSession({dataDir})?.session_id??null; } catch { return null; } },
     savedOwnerCredential:id=>savedWorkOwnerCredential(path.join(dataDir,'receipts'),id),
+    answerReceiptsDir:path.join(dataDir,'receipts'),
     capture:(selection,maxBytes)=>{
       const root=process.env.DALAN_REQUESTER_CONTEXT_ROOT;
       if(!root)throw Object.assign(new Error('context_root_unavailable'),{code:'context_root_unavailable'});
@@ -800,7 +801,7 @@ export function workOfferRepositoryRefusal(args) {
   return null;
 }
 
-export function createRequesterWorkRoute({call, credential, homeCredential,savedOwnerCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=completeRequest}) {
+export function createRequesterWorkRoute({call, credential, homeCredential,savedOwnerCredential, capture, remember, returnRoute=()=>'none', readingSession=()=>null, complete=completeRequest,answerReceiptsDir}) {
   const unavailable=(code,message,detail)=>({kind:'work_error',code,message,...(detail?{detail}:{})});
   const esc=encodeURIComponent;
   function receiptStatus(id,token,delivery='none') {
@@ -1081,13 +1082,22 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(name==='dalan_work_questions') return asResult({value:await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder)});
       if(name==='dalan_work_answer') {
         if(!args.text.trim()||Buffer.byteLength(args.text)>MAX_ANSWER_BYTES||args.text.includes('\0')) throw fail('invalid clarification text');
-        // v3 W2.3: this tool is a model's route, so it says so and names exact authority (request, question, epoch, answer digest).
-        // The bridge answers only when the owner has opted in and budget remains; otherwise the question stays parked for the owner.
-        const listed=await sendOwner(work,'/questions'+suffix,token,'GET',undefined,holder);
-        const epoch=listed?.questions?.find?.(q=>q?.question_id===args.question_id)?.epoch;
-        mutationSent=true;
-        return asResult({value:await sendOwner(work,'/answer',token,'POST',{id:work,question_id:args.question_id,text:args.text,answered_by:'model',
-          authority:{request_id:work,question_id:args.question_id,epoch,answer_digest:createHash('sha256').update(args.text).digest('hex')}},holder)});
+        try {
+          const value=await answerContinuingModel({job:work,handle,questionId:args.question_id,text:args.text,
+            receiptsDir:answerReceiptsDir,
+            readQuestion:()=>sendOwner(work,'/questions'+suffix+'&model_answer_replay=1&subagent_id='+esc(handle)+
+              '&question_id='+esc(args.question_id),token,'GET',undefined,holder),
+            post:envelope=>{
+              mutationSent=true;
+              return send('/answer',holder.token,'POST',envelope);
+            }});
+          return asResult({value});
+        } catch(error) {
+          if(error instanceof AnswerJournalError)
+            throw unavailable(error.code,
+              error.code==='answer_journal_corrupt'?'Could not read the saved attempt. Nothing new was sent.':error.message);
+          throw error;
+        }
       }
       if(name==='dalan_work_use') {
         mutationSent=true;
