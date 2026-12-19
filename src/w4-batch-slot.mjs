@@ -112,13 +112,20 @@ const decisionOf = (db,obligationId,requestId) => db.prepare(
   .get(obligationId,requestId)?.decision;
 const outcomeOf = decision => decision==='granted'?'finished':decision==='not_granted'?'cancelled':'batch_slot_unreconciled';
 
-// Called in the transaction that seals the plan. Envelopes that were never reserved (a plan made before this module) are skipped.
+// The envelope, not the plan slot being judged, supplies the expected request.
+const openBatchEnvelopes = (db,digest) => db.prepare(
+  "SELECT obligation_id,request_id FROM settlement_envelopes WHERE kind='batch_slot' AND state='open' AND obligation_id GLOB ?")
+  .all(digest+'_*');
+
+// Called in the transaction that seals the plan. An envelope missing its
+// exact receipt is unreconciled; a receipt without an envelope has nothing to settle.
 export function settleBatchSlotsInTransaction(store, key, plan) {
   if (!plan?.settlement?.sealed || !key.startsWith(PLAN_PREFIX)) return;
   const digest = key.slice(PLAN_PREFIX.length);
-  for (const slot of plan.settlement.slots) if (slot?.status && slot.status !== 'pending' && typeof slot.request_id==='string') {
-    const obligation=slotObligation(digest,slot.slot);
-    store.settlement.settleObligationInTransaction('batch_slot',obligation,outcomeOf(decisionOf(store.db,obligation,slot.request_id??null)));
+  if (!/^[0-9a-f]{64}$/.test(digest)) return;
+  for (const {obligation_id,request_id} of openBatchEnvelopes(store.db,digest)) {
+    const outcome=outcomeOf(decisionOf(store.db,obligation_id,request_id));
+    store.settlement.settleObligationInTransaction('batch_slot',obligation_id,outcome);
   }
 }
 
@@ -131,9 +138,13 @@ export function decideDueBatchSlot(store, envelope) {
   const plan=JSON.parse(db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key).value);
   // Seal inside the drain transaction before marking a pending slot cancelled.
   // Contradictory sibling evidence stays pending and drains as unreconciled.
-  plan.settlement.slots=plan.settlement.slots.map(item=>
-    item?.status==='pending'&&decisionOf(db,slotObligation(digest,item.slot),item.request_id)==='pending'
-      ? {...item,status:'not_granted',reason:'settlement_deadline'}:item);
+  const requests=new Map(openBatchEnvelopes(db,digest).map(row=>[row.obligation_id,row.request_id]));
+  plan.settlement.slots=plan.settlement.slots.map(item=>{
+    if(item?.status!=='pending')return item;
+    const obligation=slotObligation(digest,item.slot);
+    return requests.has(obligation)&&decisionOf(db,obligation,requests.get(obligation))==='pending'
+      ? {...item,status:'not_granted',reason:'settlement_deadline'}:item;
+  });
   plan.settlement.sealed=true;
   db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan),key);
   settleBatchSlotsInTransaction(store,key,plan);

@@ -137,8 +137,12 @@ test('M-381b: slot numbers above 7 / not equal to array position still resolve f
   const { store } = fixture(['u1', 'u2'], { capacity: 10 });
   const digest = 'a'.repeat(64), key = `claim_batch_v1_${digest}`;
   const plan = { settlement: { sealed: false, slots: [{ slot: 10, request_id: 'u2', status: 'pending' }, { slot: 9, request_id: 'u1', status: 'pending' }] } };
-  store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key, JSON.stringify(plan));
-  assert.deepEqual(decideDueBatchSlot(store, { obligation_id: `${digest}_9`, request_id: 'u1' }), { outcome: 'cancelled' });
+  store.transaction(()=>{
+    reserveBatchSlotsInTransaction(store,digest,plan.settlement.slots);
+    store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key, JSON.stringify(plan));
+  });
+  const due=slots(store).find(row=>row.obligation_id===`${digest}_9`);
+  assert.deepEqual(store.transaction(()=>decideDueBatchSlot(store,due)),{outcome:'cancelled'});
   const after = JSON.parse(store.db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key).value);
   assert.equal(after.settlement.sealed, true);
   assert.deepEqual(after.settlement.slots.map(slot => slot.status), ['not_granted', 'not_granted']);
@@ -468,4 +472,60 @@ for(const settleBy of ['finish','deadline']) test('durable batch grant survives 
     assert.equal(replay.acquisition_receipt.slots[0].epoch,receipt.epoch);
     assert.equal(slots(s)[0].outcome,'finished');
   } finally {s.db.close();}
+});
+
+test('seal, terminal and drain classify a receipt for the wrong persisted request without transferring capacity', () => {
+  for (const route of ['seal', 'terminal', 'drain']) {
+    const a='persisted-a', b='unrelated-b';
+    const {store,clock}=fixture([a,b],{capacity:6,horizonMs:60*60_000});
+    try {
+      const digest='f'.repeat(64), key='claim_batch_v1_'+digest;
+      const registered={slot:0,status:'pending',request_id:a};
+      store.transaction(()=>{
+        reserveBatchSlotsInTransaction(store,digest,[registered]);
+        const plan={settlement:{sealed:route!=='seal',slots:[
+          {slot:0,status:'granted',request_id:b,epoch:1,claim_id:'synthetic-unrelated-receipt'},
+        ]}};
+        store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key,JSON.stringify(plan));
+      });
+      const before=slots(store)[0];
+      assert.equal(before.request_id,a);
+      assert.equal(before.state,'open');
+      assert.equal(store.settlement.weightedOccupancy(),6);
+      if(route==='seal') store.sealBatchPlan(key);
+      if(route==='terminal') store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id=?").run(a);
+      if(route==='drain') {
+        clock.now+=BATCH_SLOT_DECISION_MS+10_000;
+        assert.equal(store.settlement.drain().status,'verified');
+      }
+      assert.deepEqual({...slots(store)[0]},{...before,state:'settled',outcome:'batch_slot_unreconciled'},route);
+      assert.deepEqual(claims(store),[],'no receipt was turned into a claim for either job');
+      assert.equal(store.get(b).status,'queued','the unrelated job does not acquire or lose a claim');
+      assert.equal(store.settlement.weightedOccupancy(),route==='terminal'?3:6,'only terminal job closure may free the job base');
+      assert.equal(Object.hasOwn(store.settlement.status(),'over_capacity'),false);
+    } finally {store.db.close();}
+  }
+});
+
+test('drain fences the exact pending sibling, but not one naming an unrelated request',()=>{
+  const {store}=fixture(['slot-a','slot-b','unrelated'],{capacity:9});
+  try {
+    const digest='b'.repeat(64), key='claim_batch_v1_'+digest;
+    store.transaction(()=>{
+      reserveBatchSlotsInTransaction(store,digest,[
+        {slot:0,status:'pending',request_id:'slot-a'},
+        {slot:1,status:'pending',request_id:'slot-b'},
+      ]);
+      const plan={settlement:{sealed:false,slots:[
+        {slot:0,status:'pending',request_id:'slot-a'},
+        {slot:1,status:'pending',request_id:'unrelated'},
+      ]}};
+      store.db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?)').run(key,JSON.stringify(plan));
+    });
+    assert.deepEqual(store.transaction(()=>decideDueBatchSlot(store,slots(store)[0])),{outcome:'cancelled'});
+    assert.deepEqual(slots(store).map(row=>row.outcome),['cancelled','batch_slot_unreconciled']);
+    assert.deepEqual(store.batchPlan(key).settlement.slots.map(row=>row.status),['not_granted','pending']);
+    assert.deepEqual(claims(store),[]);
+    assert.equal(store.settlement.weightedOccupancy(),9);
+  } finally {store.db.close();}
 });
