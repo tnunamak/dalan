@@ -66,7 +66,12 @@ export async function startStatusBridge(home, { extraEnv = {} } = {}) {
   };
   const end = () => terminate(child);
   // The off-request statements the spy aggregated since the last reset (needs STATUS_SPY_IDLE=1 in extraEnv).
-  const idle = async ({ reset = false } = {}) => JSON.parse((await timedGet(socket, `/__idle_spy${reset ? '?reset=1' : ''}`)).body);
+  const idle = async ({ reset = false, maintenance = 0, heldWakes = 0 } = {}) => {
+    const query = new URLSearchParams({ reset: Number(reset), maintenance, heldWakes });
+    const response = await timedGet(socket, `/__idle_spy?${query}`);
+    if (response.status !== 200) throw new Error(`idle spy refused the observation: ${response.body}`);
+    return JSON.parse(response.body);
+  };
   return { socket, pid: child.pid, stop, end, idle, stderr: () => err };
 }
 

@@ -20,9 +20,19 @@ http.Server.prototype.emit = function (event, req, ...rest) {
   // Work the request started but did not await (a statement on a later turn of the event loop) lands in the log first.
   if (req.url === '/__status_spy') { const res = rest[0]; setImmediate(() => setImmediate(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(log)); })); return true; }
   if (req.url.startsWith('/__idle_spy')) {
-    const res = rest[0], reset = req.url.includes('reset=1'), rows = [...idle.values()];
-    if (reset) idle.clear();
-    res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(rows)); return true;
+    const res = rest[0], query = new URL(req.url, 'http://spy').searchParams;
+    const wait = { res, reset: query.get('reset') === '1',
+      maintenance: Number(query.get('maintenance')), heldWakes: Number(query.get('heldWakes')) };
+    if (![wait.maintenance, wait.heldWakes].every(n => Number.isSafeInteger(n) && n >= 0 && n <= 1000)) {
+      res.writeHead(400); res.end('invalid idle cycle count'); return true;
+    }
+    if (!idleOn || idleWaiter) {
+      res.writeHead(409); res.end('idle spy is disabled or already observing'); return true;
+    }
+    idleWaiter = wait;
+    res.once('close', () => { if (idleWaiter === wait) idleWaiter = null; });
+    resolveIdleObservation();
+    return true;
   }
   if (req.headers['x-status-spy-cold']) for (const store of stores) store.statusReads?.clear();
   return request.run({ id: ++next, path: new URL(req.url, 'http://spy').pathname }, () => emit.call(this, event, req, ...rest));
@@ -39,6 +49,21 @@ DatabaseSync.prototype.prepare = function (...args) {
 const locationOf = db => { try { return db.location?.() ?? null; } catch { return null; } };
 const idle = new Map();
 const idleOn = Boolean(process.env.STATUS_SPY_IDLE);
+let maintenanceCycles = 0, heldWakeCycles = 0, idleWaiter = null, idleReplyScheduled = false;
+function resolveIdleObservation() {
+  const wait = idleWaiter;
+  if (!wait || idleReplyScheduled || maintenanceCycles < wait.maintenance || heldWakeCycles < wait.heldWakes) return;
+  // Give the triggering timer callback its remaining statements before taking the snapshot.
+  idleReplyScheduled = true;
+  setImmediate(() => {
+    idleReplyScheduled = false;
+    if (idleWaiter !== wait || wait.res.destroyed) { resolveIdleObservation(); return; }
+    idleWaiter = null;
+    const rows = [...idle.values()];
+    if (wait.reset) { idle.clear(); maintenanceCycles = 0; heldWakeCycles = 0; }
+    wait.res.writeHead(200, { 'content-type': 'application/json' }); wait.res.end(JSON.stringify(rows));
+  });
+}
 // Up to three frames inside src/, innermost first: "function file:line".
 function framesInSrc() {
   const limit = Error.stackTraceLimit; Error.stackTraceLimit = 60;
@@ -60,6 +85,14 @@ function record(db, sql, started, cpuStart) {
   // Wall time grows when the host is busy; this thread's CPU time (user plus system, where read() is counted) does not.
   const cpu = process.threadCpuUsage(cpuStart);
   row.count++; row.ms += ms; row.cpuMs += (cpu.user + cpu.system) / 1000; idle.set(key, row);
+  // Count one witnessed read per relevant timer, not distinct SQL or elapsed time. Startup and later windows reset together.
+  if (/\bFROM stop_unproved_holds\b/i.test(sql) && frames.some(frame => frame.includes('host-lent-stop-observer.mjs:'))) {
+    maintenanceCycles++; resolveIdleObservation();
+  }
+  if (/^SELECT \* FROM notifications WHERE held_kind IS NOT NULL\b/i.test(sql)
+      && frames.some(frame => /\breleaseHeldWakes\b.*\bserver\.mjs:/.test(frame))) {
+    heldWakeCycles++; resolveIdleObservation();
+  }
 }
 for (const name of ['all', 'get', 'run', 'iterate']) {
   const original = StatementSync.prototype[name];
