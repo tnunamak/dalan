@@ -233,11 +233,17 @@ test('a definitively refused model answer can be revised; ended and answered sta
   };
   const dispatch=(answer,directory=dir)=>createRequesterWorkRoute({credential:()=>owner,call:bridge,answerReceiptsDir:directory})('dalan_work_answer',
     {subagent_id:handle,request_id:work,question_id:question,text:answer});
+  const savedState=()=>{
+    const file=fs.readdirSync(path.join(dir,work+'.answers')).find(name=>name.startsWith('+model+'));
+    return inspectJournalFile(dir,work,file).state;
+  };
   assert.equal((await dispatch('Choose Cedar')).isError,true,'definitive refusal surfaces');
+  assert.equal(savedState(),'stale','a definitive refusal settles the saved attempt');
   refuse=false;
   const revised=await dispatch('Choose Birch');
   assert.equal(revised.structuredContent.answered,true,'revised text supersedes the refused journal');
   assert.equal(posts.at(-1).text,'Choose Birch');
+  assert.equal(savedState(),'committed');
   // A differing recorded receipt is a conflict, not unknown.
   committed={epoch:1,answer_digest:'0'.repeat(64)};
   assert.equal((await dispatch('Choose Birch',path.join(dir,'other'))).structuredContent.code,'answer_conflict');
@@ -254,4 +260,58 @@ test('a definitively refused model answer can be revised; ended and answered sta
   const legacyReply=await dispatch('Choose Cedar',path.join(dir,'legacy'));
   assert.equal(legacyReply.structuredContent.code,'answer_replay_unsupported');
   assert.match(legacyReply.structuredContent.error,/upgrade the bridge/);
+});
+
+test('two different answers cannot replace the same journal while the first post is in flight', async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-race-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-model-race', question='race:q', sent=[];
+  let refuse=true, committed, sawFirst, resume;
+  const firstPosted=new Promise(resolve=>{sawFirst=resolve;});
+  const firstWaits=new Promise(resolve=>{resume=resolve;});
+  const call=async (_route,{method,payload})=>{
+    if(method==='GET') return {request_id:work,subagent_id:handle,question_id:question,epoch:1,state:'parked',
+      purpose:'clarification',model_answer_replay:1,...(committed?{model_receipt:committed}:{})};
+    if(refuse) throw Object.assign(new Error('model_answer_not_opted_in'),{kind:'http',http_status:403});
+    sent.push(payload.text);
+    if(payload.text==='Cedar'){sawFirst();await firstWaits;}
+    committed={epoch:1,answer_digest:payload.authority.answer_digest};
+    return {request_id:work,question_id:question,answered:true};
+  };
+  const dispatch=text=>createRequesterWorkRoute({credential:()=>owner,call,answerReceiptsDir:dir})('dalan_work_answer',
+    {subagent_id:handle,request_id:work,question_id:question,text});
+  assert.equal((await dispatch('Seed')).isError,true);
+  refuse=false;
+  const first=dispatch('Cedar');
+  let rival;
+  try { await firstPosted; rival=await dispatch('Birch'); }
+  finally { resume(); }
+  assert.equal((await first).structuredContent.answered,true);
+  assert.equal(rival.structuredContent.code,'answer_busy');
+  assert.deepEqual(sent,['Cedar']);
+  assert.equal((await dispatch('Cedar')).structuredContent.confirmed,true,'retry reads the same answer once the lock releases');
+});
+
+test('same answer digest from an earlier epoch is stale without rewriting the prepared journal',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-old-epoch-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-old-model-epoch', question='epoch:q';
+  let epoch=1, receipt, posts=0;
+  const call=async (_route,{method,payload})=>{
+    if(method==='GET') return {request_id:work,subagent_id:handle,question_id:question,epoch,state:'parked',
+      purpose:'clarification',model_answer_replay:1,...(receipt?{model_receipt:receipt}:{})};
+    posts++;
+    receipt={epoch:1,answer_digest:payload.authority.answer_digest};
+    throw Object.assign(new Error('lost fixture reply'),{kind:'transport'});
+  };
+  const dispatch=()=>createRequesterWorkRoute({credential:()=>owner,call,answerReceiptsDir:dir})('dalan_work_answer',
+    {subagent_id:handle,request_id:work,question_id:question,text:'Cedar'});
+  assert.equal((await dispatch()).isError,true);
+  const directory=path.join(dir,work+'.answers');
+  const file=fs.readdirSync(directory).find(name=>name.startsWith('+model+'));
+  const before=fs.readFileSync(path.join(directory,file),'utf8');
+  epoch=2;
+  assert.equal((await dispatch()).structuredContent.disposition,'stale');
+  assert.equal(fs.readFileSync(path.join(directory,file),'utf8'),before);
+  assert.equal(posts,1);
 });

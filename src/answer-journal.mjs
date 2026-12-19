@@ -36,6 +36,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 
 const JOB_ID = /^[-\w]{8,128}$/;
 const QUESTION_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -336,6 +337,26 @@ export async function answerContinuingModel({ receiptsDir, job, handle, question
       typeof handle!=='string'||!/^sg_[A-Za-z0-9_-]{16,128}$/u.test(handle))
     throw new AnswerJournalError('answer_state_unknown','Could not bind the local journal to this continuing work. Nothing was sent.');
   const file=modelFile(receiptsDir,job,handle,questionId), digest=sha256(text);
+  // A stable, bounded lock set outside per-job answer directories does not obstruct their retention prune.
+  // The kernel frees the SQLite lock on process exit. Hold it across readback, any replacement, POST and settlement.
+  const dir=path.join(receiptsDir,'.model-answer-locks');
+  const stripe=sha256(JSON.stringify([job,handle,questionId])).slice(0,2);
+  const busy='another model answer is in progress';
+  let unlock;
+  try {
+    mkdirDurable(dir,fs);
+    const stat=fs.lstatSync(dir);
+    if(!stat.isDirectory()||stat.isSymbolicLink()||(stat.mode&0o777)!==0o700) throw new Error('unsafe model answer lock directory');
+    unlock=acquirePrivateLock(path.join(dir,`${stripe}.sqlite`),busy);
+  } catch(error) {
+    if(error.message===busy) throw new AnswerJournalError('answer_busy','Another answer is being checked or sent. Retry after it finishes. Nothing was sent by this call.');
+    throw new AnswerJournalError('answer_state_unknown','Could not lock the saved answer safely. Nothing was sent.');
+  }
+  try {
+    return await answerContinuingModelLocked({file,digest,job,handle,questionId,text,readQuestion,post,io});
+  } finally { unlock(); }
+}
+async function answerContinuingModelLocked({file,digest,job,handle,questionId,text,readQuestion,post,io}) {
   const read=()=>{
     let fd;
     try { fd=io.openSync(file,io.constants.O_RDONLY | (io.constants.O_NOFOLLOW??0) | (io.constants.O_NONBLOCK??0)); }
@@ -356,9 +377,10 @@ export async function answerContinuingModel({ receiptsDir, job, handle, question
       !Number.isSafeInteger(view.epoch)||view.epoch<0||view.model_answer_replay!==1)
     throw new AnswerJournalError('answer_state_unknown','The bridge did not verify the original question and owner scope. Nothing was sent.');
   const reply={request_id:job,question_id:questionId};
-  if(view.model_receipt?.epoch===view.epoch && view.model_receipt?.answer_digest===digest &&
-      (!entry||entry.expected_revision===view.epoch)){
-    if(entry) setState(file,entry,'committed',io);
+  if(view.model_receipt?.answer_digest===digest){
+    if(view.model_receipt.epoch!==view.epoch||(entry&&entry.expected_revision!==view.epoch))
+      return {...reply,disposition:'stale'};
+    if(entry?.text_sha256===digest) setState(file,entry,'committed',io);
     return {...reply,answered:true,confirmed:true};
   }
   if(view.model_receipt){
