@@ -214,8 +214,8 @@ const BLOCKER_LIKE=['%BLOCKED:%','%QUESTION:%'];
  * they are bounded too: at most RECENT_INBOX_ID_LIMIT of them, oldest first, and `more_questions` (also folded into `more`)
  * says newer ones were cut; they surface as the older ones are answered, so no question starves behind newer arrivals.
  */
-export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT,consumer,offset}) {
-  if(consumer!==undefined) return recentSessionNoticeIds(db,{sinceMs,limit,consumer,offset});
+export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT,consumer,offset,after}) {
+  if(consumer!==undefined) return recentSessionNoticeIds(db,{sinceMs,limit,consumer,offset,after});
   if(!Number.isFinite(sinceMs))throw new Error('since must be a time in milliseconds');
   const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),RECENT_INBOX_ID_LIMIT);
   const hasLiveness=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dot_liveness'").get();
@@ -250,22 +250,25 @@ export function recentOwnerRequestIds(db,{sinceMs,limit=RECENT_INBOX_ID_LIMIT,co
 // Startup needs terminal notices only, not the owner's global recent history.
 // Apply the exact consumer before ordering/limiting so no global identifiers
 // are sent to the hook and another stream cannot crowd its rows out.
-// Oldest first, with offset paging: newest-first capped at `limit` would re-fetch the same
-// already-announced newest jobs at every start while older unread jobs past the cap are never
-// reached. Oldest-first plus paging past announced/read pages reaches every job in turn, and
-// newly finished jobs append at the end, so an offset stays stable while paging.
-export function recentSessionNoticeIds(db,{sinceMs,consumer,limit=RECENT_INBOX_ID_LIMIT,offset=0}) {
+// Walk unread terminal jobs oldest first. Keyset paging cannot skip a still
+// unread later row just because an earlier row is read or moves forward.
+export function recentSessionNoticeIds(db,{sinceMs,consumer,limit=RECENT_INBOX_ID_LIMIT,offset=0,after=null}) {
   if(!isSessionNoticeConsumer(consumer)) return {ids:[],more:false};
   if(!Number.isFinite(sinceMs)) throw new Error('since must be a time in milliseconds');
+  if(after!==null&&(!iso(after.at)||!shortId(after.id))) throw new Error('invalid startup inbox cursor');
   const since=new Date(sinceMs).toISOString(), cap=Math.min(Math.max(1,Math.trunc(limit)),RECENT_INBOX_ID_LIMIT);
-  const skip=Number.isFinite(offset)?Math.max(0,Math.trunc(offset)):0;
+  // Offset is only for older clients. A cursor always takes precedence.
+  const skip=after===null&&Number.isFinite(offset)?Math.max(0,Math.trunc(offset)):0;
   const rows=db.prepare(`SELECT request_id,max(at) AS at FROM (
     SELECT a.request_id,r.created_at AS at FROM reports r JOIN assignments a ON a.request_id=r.request_id
       WHERE r.created_at>=?1 AND a.status='finished' AND a.consumer=?2
+        AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed')
     UNION ALL SELECT request_id,cancelled_at AS at FROM assignments
-      WHERE cancelled_at>=?1 AND status='cancelled' AND consumer=?2
-    ) GROUP BY request_id ORDER BY at ASC,request_id ASC LIMIT ?3 OFFSET ?4`).all(since,consumer,cap+1,skip);
-  return {consumer,ids:rows.slice(0,cap).map(row=>row.request_id),more:rows.length>cap};
+      WHERE cancelled_at>=?1 AND status='cancelled' AND consumer=?2 AND owner_read_at IS NULL
+    ) GROUP BY request_id HAVING ?5 IS NULL OR (max(at),request_id)>(?5,?6)
+    ORDER BY at ASC,request_id ASC LIMIT ?3 OFFSET ?4`).all(since,consumer,cap+1,skip,after?.at??null,after?.id??null);
+  const more=rows.length>cap, last=rows[cap-1];
+  return {consumer,ids:rows.slice(0,cap).map(row=>row.request_id),more,...(more?{next_cursor:{at:last.at,id:last.request_id}}:{})};
 }
 
 export function sessionNoticeOwnsRequest(db,requestId,consumer) {

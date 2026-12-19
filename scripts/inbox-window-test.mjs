@@ -122,6 +122,8 @@ try {
   assert.deepEqual(JSON.parse(r.stdout).items,[]);
   assert.equal(recentCalls,1);
   assert.equal(reads,0,'the slow recent route exhausted the shared budget');
+  // The earlier notice already announced this job; a session that never saw it needs a fresh announcement ledger.
+  await rm(join(dir,'inbox-noticed'),{recursive:true,force:true});
   // 4. Owner-state pages that never answer: the notice process still prints its JSON and exits inside the hook's 10 s kill.
   reset(); hangPages=true;
   r=await cli('inbox','--notice','--json');

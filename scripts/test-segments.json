@@ -764,7 +764,7 @@
   "node scripts/w2-inbox-default-test.mjs",
   "node scripts/steward-test.mjs",
   "node --test scripts/steward-recorded-pull.test.mjs scripts/w6-publisher-route-boundary.test.mjs",
-  "node --test src/steward-preview.test.mjs"
+  "node --test src/steward-preview.test.mjs",
   "node scripts/service-steward-test.mjs",
   "node scripts/publish-moved-base-test.mjs",
   "node scripts/publish-draft-policy-test.mjs",
