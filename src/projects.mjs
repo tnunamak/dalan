@@ -1,3 +1,4 @@
+import { readLimitsPolicy } from './limits.mjs';
 import { defaultPath,workspaceRoot } from './paths.mjs';
 import { normalizeFirstPartyBuild } from './delegated-build-output-cache.mjs';
 import { readEnv } from './env.mjs';
@@ -92,31 +93,7 @@ export function githubAuthRecovery(error) {
 
 
 export function loadCapacity(file = defaultPath(os.homedir(),'.config/dot-bridge/limits.json'), ownerUid = process.getuid?.()) {
-  // Same owner-file checks as ownerChecks (M-208): lstat, O_NOFOLLOW open, then
-  // re-verify the opened file; parse failures are a typed LimitsPolicyError.
-  const typed = (message, cause) => Object.assign(new Error(message, cause ? { cause } : undefined), { name: 'LimitsPolicyError', code: 'LIMITS_POLICY_INVALID' });
-  let entry;
-  try { entry = fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return 1; throw typed('cannot read limits policy', error); }
-  if (!entry.isFile() || entry.isSymbolicLink() || entry.uid !== ownerUid) throw typed('limits policy must be an owner-owned mode-0600 regular file');
-  if ((entry.mode & 0o777) !== 0o600) throw typed('limits policy must be mode 0600');
-  let fd, policy;
-  try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== ownerUid || stat.dev !== entry.dev || stat.ino !== entry.ino) throw typed('limits policy must be an owner-owned mode-0600 regular file');
-    if ((stat.mode & 0o777) !== 0o600) throw typed('limits policy must be mode 0600');
-    if (stat.size > 1024 * 1024) throw typed('limits policy exceeds the size limit');
-    const bytes = Buffer.alloc(stat.size + 1);
-    const count = fs.readSync(fd, bytes, 0, bytes.length, 0);
-    if (count > 1024 * 1024) throw typed('limits policy exceeds the size limit');
-    try { policy = JSON.parse(bytes.subarray(0, count).toString('utf8')); } catch (error) { throw typed('invalid limits policy JSON', error); }
-    if (!policy || Array.isArray(policy) || typeof policy !== 'object') throw typed('invalid limits policy JSON');
-  } catch (error) {
-    if (error.code === 'LIMITS_POLICY_INVALID') throw error;
-    if (error.code === 'ELOOP') throw typed('limits policy must be an owner-owned mode-0600 regular file', error);
-    throw typed('cannot read limits policy', error);
-  } finally { if (fd !== undefined) fs.closeSync(fd); }
-  const value = policy.max_claimed_outer_assignments ?? 1;
+  const value = readLimitsPolicy(file, ownerUid)?.max_claimed_outer_assignments ?? 1;
   if (!Number.isInteger(value) || value < 1 || value > 10) throw new Error('invalid max_claimed_outer_assignments');
   return value;
 }
