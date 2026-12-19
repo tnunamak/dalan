@@ -9,6 +9,8 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
+import * as w4 from "../src/w4-settlement.mjs";
+const answerSettledDeadlineWaiters=w4.answerSettledDeadlineWaiters;
 import { cliError } from '../src/mcp-stdio.mjs';
 
 const MIN = 60_000;
@@ -648,4 +650,48 @@ test('a concurrently ended captured row is not reported as another drain transit
   assert.deepEqual(round.ended, ['first', 'last']);
   assert.equal(envelope(store, 'owner-cancelled').outcome, 'cancelled');
   store.db.close();
+});
+
+test('a paused or unverified round still yields exact committed owner and waiter notices once', ()=>{
+  for(const kind of ['paused','unverified','verified']) {
+    const {store,clock,file}=open({horizonMs:10*MIN,budget:3});
+    try {
+      for(const id of ['notice-prefix','notice-next','notice-last'])submit(store,id);
+      assert.equal(store.settlement.drain().status,'verified');
+      const cancel=store.cancelInTransaction.bind(store);
+      store.cancelInTransaction=(id,...args)=>{
+        const result=cancel(id,...args);
+        if(kind==='paused'&&id==='notice-prefix')
+          store.db.exec("UPDATE settlement_profile SET version_state='version_unverified' WHERE id=1");
+        if(kind==='unverified'&&id==='notice-next')
+          throw Object.assign(new Error('synthetic storage I/O failure'),{code:'ERR_SQLITE_ERROR',errcode:10});
+        return result;
+      };
+      clock.t=11*MIN;
+      const round=store.settlement.drain();
+      assert.equal(round.status,kind);
+      const notices=()=>{
+        const table=store.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='settlement_terminal_notices'").get();
+        return table?store.db.prepare('SELECT request_id FROM settlement_terminal_notices ORDER BY seq').all().map(row=>row.request_id):[];
+      };
+      const expected=kind==='verified'?['notice-prefix','notice-next','notice-last']:['notice-prefix'];
+      assert.deepEqual(notices(),expected,kind+': each notice belongs to a committed row');
+      const reopened=new DatabaseSync(file,{readOnly:true});
+      try {assert.equal(reopened.prepare('SELECT count(*) n FROM settlement_terminal_notices').get().n,expected.length);}
+      finally {reopened.close();}
+      const waiters=new Map(['notice-prefix','notice-next','notice-last'].map(id=>[id,{timer:id}]));
+      const responses=[], fault=[];
+      let summaryFails=true;
+      const flush=()=>answerSettledDeadlineWaiters({waiters,lookup:store.settlement.terminalNotice,
+        summary:id=>{if(id==='notice-prefix'&&summaryFails)throw Error('synthetic summary failure');return {id};},
+        clear:()=>{},send:(waiter,body)=>responses.push(body.id),onError:id=>fault.push(id)});
+      flush();
+      summaryFails=false; flush(); flush();
+      assert.deepEqual(fault,['notice-prefix']);
+      assert.deepEqual(responses.slice().sort(),expected.slice().sort());
+      assert.deepEqual(responses.length,new Set(responses).size,'no duplicate waiter response');
+      for(const id of expected) assert.equal(store.db.prepare("SELECT count(*) n FROM continuing_events WHERE request_id=? AND kind='cancelled'").get(id).n,1,
+        'the existing durable owner inbox event survives and is not emitted twice');
+    } finally {store.db.close();}
+  }
 });

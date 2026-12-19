@@ -13,6 +13,22 @@ import { createDrainMeter } from './w4-drain-meter.mjs';
 import { refusalText } from './requester-advice.mjs';
 import { createRecoveryCatchup, RECOVERY_REASON } from './w4-restore.mjs';
 
+// A live waiter is already scoped to its exact owner read. Only a durable per-row
+// marker can wake it after an incomplete round; this never starts an outbound notice.
+export function answerSettledDeadlineWaiters({waiters,lookup,summary,clear,send,onError=()=>{}},ids=waiters.keys()) {
+  for(const id of [...new Set(ids)]) {
+    const waiter=waiters.get(id);
+    if(!waiter)continue;
+    try {
+      if(!lookup(id))continue;
+      const reply=summary(id);
+      // A projection failure leaves the exact waiter attached for retry. Once
+      // writing starts it is not safe to ever try that HTTP response again.
+      waiters.delete(id);clear(waiter.timer);send(waiter,reply);
+    } catch(error) {onError(id,error);}
+  }
+}
+
 export const LOCAL_TENANT = 'local';
 const ELAPSED = 'store-elapsed';
 const ENVELOPE_VERSION = 1;
@@ -56,6 +72,11 @@ CREATE TABLE IF NOT EXISTS settlement_envelopes(
   outcome TEXT CHECK(outcome IN ${sqlList(SETTLEMENT_OUTCOMES)}),
   settled_at TEXT, UNIQUE(kind, obligation_id),
   CHECK(kind<>'job' OR (request_id IS NOT NULL AND obligation_id=request_id))
+);
+-- One durable marker per ended original; no payload and no outbound route.
+CREATE TABLE IF NOT EXISTS settlement_terminal_notices(
+  request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS settlement_job ON settlement_envelopes(request_id) WHERE kind='job';
 CREATE INDEX IF NOT EXISTS settlement_request ON settlement_envelopes(request_id);
@@ -247,6 +268,18 @@ export function createSettlement(store, options = {}) {
 
   // The normal transition of one due envelope. Throws to isolate it (or, for a storage failure, to abort the round).
   function settleNormally(e, ended) {
+    const assignment=()=>e.request_id==null?null:db.prepare('SELECT request_id,status,payload,cancelled_reason FROM assignments WHERE request_id=?').get(e.request_id);
+    const prior=assignment(), wasOpen=prior?.status==='queued'||prior?.status==='claimed';
+    const noteEnded=()=>{
+      if(!wasOpen)return;
+      const now=assignment();
+      if(now?.status!=='finished'&&now?.status!=='cancelled')return;
+      // Existing lifecycle/W2 inbox records own the owner-facing event. This
+      // exact index is written with that transition, not with the round receipt.
+      const inserted=db.prepare('INSERT INTO settlement_terminal_notices(request_id,seq) VALUES(?,?) ON CONFLICT(request_id) DO NOTHING')
+        .run(e.request_id,e.seq);
+      if(inserted.changes)ended.push(e.request_id);
+    };
     const settle = outcome => {
       if (!SETTLEMENT_OUTCOMES.includes(outcome)) throw new Error(`disposition refused: outcome ${outcome}`);
       // 'isolated' is reachable only through the operator's reconcile; the drain selects open rows only. A kind's own
@@ -262,21 +295,22 @@ export function createSettlement(store, options = {}) {
       const handler = kindHandlers.get(e.kind);
       if (!handler) throw Object.assign(new Error(`no settlement handler for kind ${e.kind}`), { repairClass: 'kind_unsupported' });
       settle(handler(e)?.outcome);
+      noteEnded(); // A clarification deadline can end the exact original job too.
       return;
     }
-    const a = db.prepare('SELECT request_id,status,payload,cancelled_reason FROM assignments WHERE request_id=?').get(e.request_id);
+    const a = prior;
     if (!a) throw new Error('job record missing');
     JSON.parse(a.payload);
     const custom = (a.status === 'queued' || a.status === 'claimed') ? jobDeadlineHooks.map(h => h(e, a)).find(Boolean) : null;
     if (custom) {
       settle(custom.outcome);
       custom.end();
-      ended.push(e.request_id);
+      noteEnded();
     } else if (a.status === 'queued' || a.status === 'claimed') {
       // Mark the typed end first; the cancel's own terminal trigger then finds nothing open to overwrite.
       settle(a.status === 'queued' ? 'capacity_timeout' : 'execution_unknown');
       store.cancelInTransaction(e.request_id, 'settlement_deadline', 'system');
-      ended.push(e.request_id);
+      noteEnded();
     } else if (a.status === 'finished' || a.status === 'cancelled') {
       // Already ended under another path: a reread, not a fault.
       settle(a.status === 'cancelled' ? (a.cancelled_reason === 'expired' ? 'expired' : 'cancelled') : 'finished');
@@ -634,6 +668,16 @@ export function createSettlement(store, options = {}) {
       // Still open: a transient refusal is waiting for its next attempt, so the writer has not proved the end.
       if (after.state === 'open') return { settlement: 'unknown', reason: 'writer_unverified' };
       return { settlement: after.state, outcome: after.outcome, ended };
+    },
+    // Indexed recovery for attached waiters, even if the caller never got a round receipt.
+    terminalNotice(requestId) {
+      return db.prepare(`SELECT 1 FROM settlement_terminal_notices n
+        JOIN settlement_envelopes e ON e.seq=n.seq AND e.request_id=n.request_id
+        JOIN assignments a ON a.request_id=n.request_id
+        WHERE n.request_id=? AND e.state='settled' AND a.status IN ${TERMINAL}
+          AND (a.relationship_id IS NULL OR EXISTS(SELECT 1 FROM relationships r
+            WHERE r.relationship_id=a.relationship_id AND r.ended_at IS NULL))
+          AND NOT EXISTS (SELECT 1 FROM job_deletions d WHERE d.request_id=n.request_id)`).get(requestId)!==undefined;
     },
     // The authority interval from this one clock instance. W1 allocator holds and lease release read it too (src/allocator-holds.mjs).
     readClock: () => clock.read(),

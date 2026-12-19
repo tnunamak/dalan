@@ -8,6 +8,7 @@ import {guardStockHarnessLaunch} from './harness-account-launch.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
 import {deletedArtifactJob,deletedError} from './job-delete.mjs';
+import { answerSettledDeadlineWaiters } from './w4-settlement.mjs';
 import { asFreshAcpIntent, workOfferFingerprint, readOwnerSecret } from './owner-capability.mjs';
 import { inspectOwnerOffer } from './owner-offer-inspection.mjs';
 import { isProblemCandidate, problemDocument, PROBLEM_CONTENT_TYPE } from './http-problems.mjs';
@@ -4439,7 +4440,11 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.action==='ack') return json(res,200,store.settlement.acknowledgeIncident(String(body.incident_id??''),'operator'));
       if(body.action==='attest-clock') return json(res,200,store.settlement.attestClock('operator'));
       if(body.action==='reconcile-version') return json(res,200,store.settlement.reconcileVersion('operator'));
-      if(body.action==='reconcile') return json(res,200,store.settlement.reconcile(id(body.request_id),'operator'));
+      if(body.action==='reconcile') {
+        const requestId=id(body.request_id), result=store.settlement.reconcile(requestId,'operator');
+        answerSettled([requestId]);
+        return json(res,200,result);
+      }
       if(body.action==='attest-unable') return json(res,200,store.settlement.attestUnable(id(body.request_id),'operator'));
       throw new Error('settlement action must be ack, attest-clock, reconcile-version, reconcile or attest-unable');
     }
@@ -4677,7 +4682,13 @@ function settleDeadlines() {
   answerSettled(round.ended);
   try { store.settlement.noteService(round); } catch(error) { log({kind:'settlement_service_incident_error',reason:String(error?.message).slice(0,200)}); }
 }
-function answerSettled(ids) { for(const requestId of ids) { const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); answerRegisteredWaiter(waiter.res,requestId); } } }
+function answerSettled(ids) {
+  let current=null;
+  answerSettledDeadlineWaiters({waiters,lookup:requestId=>store.settlement.terminalNotice(requestId),
+    summary:requestId=>{current=requestId;return waitSummary(requestId);},clear:clearTimeout,
+    send:(waiter,body)=>{if(ownerWaitResponses.check(waiter.res,current))json(waiter.res,200,body);},
+    onError:(requestId,error)=>log({kind:'settlement_waiter_error',request_id:requestId,reason:String(error?.message).slice(0,200)})},ids);
+}
 // v3:495: tombstone expired protocol jobs and prune their answer journals, every 10 minutes (the prune reads one
 // directory entry per tombstone).
 let retentionSweptAt=-Infinity;
@@ -4692,7 +4703,12 @@ function sweepRetention() {
 function maintain() {
   // The drain grants no new right, so it keeps running while the bridge seals (v3:333); once sealed the database is
   // read-only for the restart snapshot, and the drain resumes after the restart.
-  if(restartPhase!=='sealed') try { settleDeadlines(); } catch(error) { log({kind:'settlement_drain_error',reason:error.message}); }
+  if(restartPhase!=='sealed') {
+    try { settleDeadlines(); } catch(error) { log({kind:'settlement_drain_error',reason:error.message}); }
+    // Retry attached waiters from committed row evidence even on a paused round
+    // or if a rejected outer receipt never returned the ended prefix.
+    answerSettled();
+  }
   if(sealing())return;
   try { store.sweepW2Effects(); } catch(error) { log({kind:'w2_effect_retire_error',reason:String(error?.message).slice(0,200)}); }
   try { const n=store.sweepPublications(); if(n) log({kind:'publication_indeterminate',count:n}); } catch(error) { log({kind:'publication_sweep_error',reason:String(error?.message).slice(0,200)}); }
