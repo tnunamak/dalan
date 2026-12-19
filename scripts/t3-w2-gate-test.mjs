@@ -24,7 +24,7 @@ const T0=Date.UTC(2026,11,15,3,0,0); // 21:00 in Chicago
 const THREAD='thread-0001', ENV='env-1';
 const generation={threadId:THREAD,environmentId:ENV,runId:'r1',ordinal:1};
 
-function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,policy={timeZone:'UTC'},withWake=true,paired=true,realAck=false,legacyAck=false}={}) {
+function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,policy={timeZone:'UTC'},withWake=true,paired=true,realAck=false,legacyAck=false,authRetryMax}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
   db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, target_worker TEXT NOT NULL)');
@@ -66,7 +66,7 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   const gate=withWake?{...wake,settleThread:(...a)=>{ if(t3.failSettle>0) { t3.failSettle--; throw new Error('fixture: transient W2 write failure'); } return wake.settleThread(...a); }}:null;
   const destStore={get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,breakNoticeMoot:()=>false,
     quietDelivery:(id,reason)=>quieted.push([id,reason]),holdDelivery:()=>assert.fail('not held')};
-  const destination=createT3Destination({store:destStore,ackLedger,...(withWake?{w2Wake:gate}:{}),mainThreadIds:()=>[],quiet:()=>null,env:{},
+  const destination=createT3Destination({store:destStore,ackLedger,authRetryMax,...(withWake?{w2Wake:gate}:{}),mainThreadIds:()=>[],quiet:()=>null,env:{},
     inspectThread:async()=>({state:'active',generation}),
     callT3:async(...args)=>{ if(t3.fail) { const error=t3.fail; t3.fail=null; throw error; } sends.push(args); return {}; }});
   let n=0;
@@ -373,4 +373,29 @@ test('R-156 a T3 start with no paired installation is refused with installation_
   const out=await f.send(f.job());
   assert.deepEqual([out.state,out.reason,out.sendStarted],['suppressed','inbox_only:installation_missing',false],JSON.stringify(out));
   assert.equal(f.sends.length,0); assert.equal(f.db.prepare('SELECT count(*) n FROM w2_effects').get().n,0);
+});
+
+test('typed pre-dispatch exhaustion is terminal only with a settled ledger rejection', async t => {
+  const f=fixture(t,{authRetryMax:()=>3});
+  const item=f.job();
+  for(let attempt=0;attempt<3;attempt++) {
+    f.t3.fail=new T3PreDispatchError('inert transport did not dispatch');
+    const out=await f.send(item,attempt);
+    if(attempt<2) {
+      assert.equal(out.state,'pending');
+      f.w.now+=out.retryInMs;
+    } else {
+      assert.equal(out.state,'suppressed');
+      assert.match(out.reason,/did not accept delivery; retry exhausted/);
+    }
+  }
+  assert.equal(f.effect(item).state,'rejected_before_accept');
+  assert.equal(f.sends.length,0);
+  const unproved=fixture(t,{authRetryMax:()=>3});
+  const other=unproved.job();
+  unproved.t3.fail=new T3PreDispatchError('inert transport did not dispatch');
+  unproved.t3.failSettle=1;
+  const out=await unproved.send(other,2);
+  assert.equal(out.state,'uncertain');
+  assert.equal(unproved.effect(other).state,'sending');
 });

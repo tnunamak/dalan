@@ -2,7 +2,7 @@ import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-success
 import {ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
 import http from 'node:http';
 import { adminSocketPathError } from './admin-socket.mjs';
-import { safeRequesterAdvice, isContinuingSelectionCode } from './requester-advice.mjs';
+import { safeRequesterAdvice, isContinuingSelectionCode, safeDeferHint } from './requester-advice.mjs';
 
 export class BridgeError extends Error {
   constructor(message, kind, httpStatus) { super(message); this.kind = kind; this.http_status = httpStatus ?? null; }
@@ -16,6 +16,18 @@ function validAdminVerdict(value) {
       isReplyRecord(reason) && typeof reason.message === 'string' && typeof reason.fix === 'string' &&
       (reason.candidates === undefined || (Array.isArray(reason.candidates) &&
         reason.candidates.every(candidate => typeof candidate === 'string'))));
+}
+
+// Only a parsed response on the exact write route can supply these facts.
+export function admissionRefusalEvidence(route,status,value) {
+  if(route!=='/submit'||value?.request_certainty!=='declined')return {};
+  if(status===503&&value.code==='t3_metadata_timeout')
+    return {code:value.code,action:'submit'};
+  if(status===409&&value.code==='admission_deferred'&&value.verdict==='defer') {
+    const hint=safeDeferHint(value.retry_after_seconds);
+    return {code:value.code,action:'submit',...(hint===undefined?{}:{retry_after_seconds:hint})};
+  }
+  return {};
 }
 
 export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes, responseType, acceptedRecoveryReplay } = {}) {
@@ -92,7 +104,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             value.request_certainty==='declined'?safeSuccessorCapacityRefusal(value.successor_refusal):null;
           reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
             successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{},
-            value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
+            value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.verdict==='defer'?{}:{retry_after_seconds:value.retry_after_seconds}) } : {},
             ['unconfirmed','declined'].includes(value.request_certainty)?{request_certainty:value.request_certainty}:{},
             isContinuingSelectionCode(value.code)?{code:value.code,...(typeof value.detail==='string'?{detail:value.detail.slice(0,400)}:{}),...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
             value.code==='subagent_offer_unresolved'&&url.pathname==='/submit'&&typeof value.unresolved_request_id==='string'?{code:value.code,unresolved_request_id:value.unresolved_request_id.slice(0,128),remedies:['wait','stop','overlap']}:{},
@@ -102,6 +114,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
               url.pathname==='/cancel-if-queued'&&res.statusCode===409&&value.code==='withdrawal_key_conflict')?{code:value.code}:{},
             value.code==='recovery_point_unverified'&&url.pathname==='/submit'&&res.statusCode===503
               ?{code:value.code,retry_after_seconds:value.retry_after_seconds}:{},
+            method==='POST'?admissionRefusalEvidence(url.pathname,res.statusCode,value):{},
             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
         }
         else resolve(value);

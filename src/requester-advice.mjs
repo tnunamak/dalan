@@ -6,6 +6,8 @@ export const HOST_CHECK_SCOPE_FIX = 'For a tested change with a narrow scope, as
 // Safe requester presentation, not a grant or proof that a mutation did not run.
 // Reconstruct text from closed codes; never copy upstream strings, paths or payloads.
 const facts = new Map(Object.entries({
+  admission_deferred:['admission','The bridge deferred the offer; this attempt did not queue work.','Check worker readiness after any supplied interval before deciding whether to offer the work.'],
+  t3_metadata_timeout:['admission','The destination could not be verified before the bridge queued any work.','Check that the original destination can be verified before offering the work.'],
   missing_scope:['admission','The job needs an explicit repository scope.','Add the permitted repository-relative files or directories to scope_paths.'],
   missing_inputs:['admission','Repository scope has no pinned input.','Add the permitted repository and exact base revision, or remove the repository scope.'],
   pinned_source_unavailable:['admission','The exact pinned revision is unavailable to this worker.','No job was created. Pin a base_sha that exists in the repository and is available to the approved worker. Do not substitute another revision.'],
@@ -214,6 +216,8 @@ export function definiteAcceptanceCheckError(error) {
   return {code:item.code,cause_code:item.code,...(verdict?{verdict}:{}),field,request_certainty:'declined',acceptance_check:detail,
     error:`${field} must contain named owner check IDs, not commands or free text.`,requester_advice:[item]};
 }
+export const safeDeferHint=value=>Number.isSafeInteger(value)&&value>=60&&value<=3600?value:undefined;
+
 function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
   const acceptanceCheck=definiteAcceptanceCheckError(error);
   if(acceptanceCheck) return acceptanceCheck;
@@ -230,6 +234,16 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
     return {code:error.code,cause_code:error.code,request_certainty:'declined',
       error:'New work is on hold until a backup is verified. Run `dalan backup` for this service home; Dalan will check it again.'};
   }
+  if(error?.kind==='http'&&error.action==='submit'&&error.request_certainty==='declined') {
+    const metadata=error.http_status===503&&error.code==='t3_metadata_timeout';
+    const deferred=error.http_status===409&&error.code==='admission_deferred'&&error.verdict==='defer';
+    if(metadata||deferred) {
+      const item=adviceFor(error.code);
+      const hint=deferred?safeDeferHint(error.retry_after_seconds):undefined;
+      return {code:item.code,cause_code:item.code,request_certainty:'declined',error:item.cause,
+        requester_advice:[item],...(deferred?{verdict:'defer'}:{}),...(hint===undefined?{}:{retry_after_seconds:hint})};
+    }
+  }
   const advice=adviceFromVerdict(error);
   const access=error?.owner_access_unavailable===true||
     [401,403,404].includes(error?.http_status)||
@@ -243,7 +257,7 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
   // created. A 409, 5xx or transport error proves no such thing and keeps
   // the unconfirmed handling below (typed 409 defer advice included).
   if(error?.kind==='http'&&[400,422].includes(error.http_status)&&
-      error.request_certainty!=='unconfirmed'&&isPinnedInputRefusal(error)) {
+      error.request_certainty==='declined'&&isPinnedInputRefusal(error)) {
     const item=adviceFor('missing_inputs');
     return {code:'owner_request_refused',cause_code:item.code,verdict:'clarify',field:'inputs',
       request_certainty:'declined',error:item.cause,requester_advice:[item]};
@@ -260,13 +274,17 @@ function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
       request_certainty:'declined',error:item.cause,requester_advice:[item]};
   }
   if(advice.length) {
-    const definite=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty!=='unconfirmed';
+    const definite=error?.kind==='http'&&[400,409,422].includes(error.http_status)&&error.request_certainty==='declined';
     const uncertain=mutationSent&&!definite;
-    return {code:uncertain?'owner_result_unconfirmed':'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
-      ...(!uncertain&&advice[0].excluded_path?{
+    if(uncertain) {
+      const item=adviceFor('owner_result_unconfirmed');
+      return {code:item.code,cause_code:item.code,request_certainty:'unconfirmed',error:item.cause,requester_advice:[item]};
+    }
+    return {code:'owner_request_refused',cause_code:advice[0].code,verdict:error.verdict,
+      ...(advice[0].excluded_path?{
         ...(advice[0].field?{field:advice[0].field}:{}),excluded_path:advice[0].excluded_path}:{}),
       request_certainty:mutationSent?(definite?'declined':'unconfirmed'):'not_sent',
-      error:advice[0].cause,requester_advice:uncertain?[...advice,adviceFor('owner_result_unconfirmed')]:advice};
+      error:advice[0].cause,requester_advice:advice};
   }
   // A definite HTTP refusal (the bridge answered and said nothing was stored) is
   // not uncertain, even when it names no reason this requester knows.
