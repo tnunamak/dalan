@@ -21,7 +21,7 @@ import {WORK_CONTRACT_VERSION} from './contract-versions.mjs';
 import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attemptRef,continuingEvent,continuingPage,isContinuingEventKind,readContinuingW2Rows,setupContinuingEvents} from './continuing-events.mjs';
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,recordWorkCheckpointProjection,projectWorkRecovery,workContinuity} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,migrateW1PullOrders,orderTurnError,PULL_PAGE_PREFIX} from './pull-queue.mjs';
-import { defaultPath } from './paths.mjs';
+import { defaultPath, workspaceRoot } from './paths.mjs';
 import { readEnv } from './env.mjs';
 import { validateOwnerNote } from './submission-policy.mjs';
 import { artifactSecretRule, hasCredentialFieldText, hasSecretContent, redactOutput } from './redaction.mjs';
@@ -3209,9 +3209,9 @@ export class Store {
     if(jobDeletion(this.db,id))throw deletedError(id);
     return checkProtocolAvailable(this,id);
   }
-  // v3 Amendment 5 item 2 (W2a-61): the owner deletes a finished or cancelled job. Bytes go at once, whatever the retention.
+  // v3 Amendment 5 item 2 (W2a-61): the owner deletes a finished or cancelled job. Access ends at once, whatever the retention.
   // Owner revocation must call removeJobBytesInTransaction/unlinkJobBytes (src/job-delete.mjs) too: one place takes the bytes.
-  deleteJob(id,ownerToken) {
+  deleteJob(id,ownerToken,{root=path.join(workspaceRoot(),'artifacts')}={}) {
     this.owner(id,ownerToken,{deleted:true});
     const row=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
     if(!row)throw Object.assign(new Error('only a stored job can be deleted'),{code:'delete_not_stored'});
@@ -3222,7 +3222,7 @@ export class Store {
     const at=this.stamp();
     const ids=this.transaction(()=>{
       this.db.prepare('INSERT INTO job_deletions(request_id,deleted_at,status_before) VALUES(?,?,?)').run(id,at,row.status);
-      const removed=removeJobBytesInTransaction(this.db,id);
+      const removed=removeJobBytesInTransaction(this.db,id,{root});
       // Taken out of the owner's unread and undecided work: the inbox reads these two records, so it drops the job on its own.
       this.consumeOnce(id,'deleted');
       // A real decision (accepted, applied, rejected) stays the job's decision; only an undecided job is marked stale.
@@ -3230,8 +3230,9 @@ export class Store {
         this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,'stale','deleted by owner','system','delete',?,'policy',NULL)").run(id,at);
       return removed;
     });
-    const failed=unlinkTombstonedFiles(this.db,{ids}).failed;
-    return {request_id:id,deleted:true,deleted_at:at,replayed:false,...(failed.length?{files_not_removed:failed.length}:{})};
+    const cleanup=unlinkTombstonedFiles(this.db,{root,ids});
+    const pending=cleanup.failed.length+cleanup.refused.length;
+    return {request_id:id,deleted:true,deleted_at:at,replayed:false,...(pending?{files_not_removed:pending}:{})};
   }
   // Retry the unlink of tombstoned files a crash left behind. Only files inside `root` (the artifact directory) are removed.
   retryDeletedFileUnlinks(root) { return unlinkTombstonedFiles(this.db,{root}); }

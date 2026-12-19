@@ -4496,7 +4496,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/delete'&&req.method==='POST') {
       const requestId=id(body.id);
-      const deleted=store.deleteJob(requestId,req.headers['x-owner-capability']);
+      const deleted=store.deleteJob(requestId,req.headers['x-owner-capability'],{root:path.join(workspaceRoot(home),'artifacts')});
       // The delete transaction recorded the candidate directory (job_deleted_candidates). Complete that record now; a crash
       // before this line leaves it pending for startup and the next orphan sweep. A replay completes a record left pending.
       workspace?.completeDeletedCandidates({requestId});

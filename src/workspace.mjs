@@ -39,7 +39,7 @@ import { uploadedArtifactId, decodeUploadedPatch, UPLOADED_PATCH_MAX_BYTES } fro
 import { writeArtifactDurably, ARTIFACT_STAGING_HORIZON_MS, isArtifactStagingName } from './artifact-durable-write.mjs';
 import { reverifyHostStop } from './host-stop-reverify.mjs';
 import { LOCAL_ATTACHMENT_ENVELOPE } from './local-attachment-result-route.mjs';
-import { completeDeletedCandidates as completeCandidateRecords } from './job-delete.mjs';
+import { completeDeletedCandidates as completeCandidateRecords, observeArtifactCleanup, pendingArtifactDeletion, retireAgedArtifactStage, retireArtifactGeneration } from './job-delete.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const root=workspaceRoot();
@@ -1511,6 +1511,7 @@ export class Workspace {
       AND NOT EXISTS(SELECT 1 FROM job_input_bindings h WHERE h.input_id=x.id AND h.hold_until_ms>?)`);
     const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
     const indexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
+    const tombstoned=pendingArtifactDeletion(db);
     const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
     // A W2 terminal result still promises these bytes; no sweep may take them while that promise stands.
     const promised=db.prepare('SELECT 1 FROM w2_return_terminal WHERE artifact_id=? AND expires_ms>? LIMIT 1');
@@ -1527,19 +1528,19 @@ export class Workspace {
           const row=expiredArtifact.get(id,now,Date.parse(now),Date.parse(now));
           // A historical overlap may have a different generation recorded
           // under this ID or pathname. Do not replace its charge or the current index.
-          if(!row||retiring.get(id,row.path)) return;
-          const snapshot=workspaceArtifactSnapshot(id,row.path);
-          if(!snapshot) return;
+          if(!row||retiring.get(id,row.path)||tombstoned.get(id,row.path)) return;
+          const snapshot=observeArtifactCleanup(artifacts,id,row.path);
+          if(snapshot?.size==null) return;
           // Move the index and any staging charge to the exact retirement in
           // one commit. A quarantine that may still occupy disk is not free.
-          if(retire.run(id,row.path,snapshot.identity).changes!==1) throw new Error('artifact retirement was not reserved');
+          if(retire.run(id,row.path,snapshot.generation).changes!==1) throw new Error('artifact retirement was not reserved');
           if(row.kind==='upload'&&row.sealed===0) {
             // Saturate only beyond the largest admission limit; there is no
             // reason to narrow an abnormally large file into the open budget.
             const maxCharge=UPLOAD_STAGE_OWNER.bytes+1;
             const physical=Number(snapshot.size>BigInt(maxCharge)?BigInt(maxCharge):snapshot.size);
             const bytes=Math.min(maxCharge,Math.max(0,row.size,physical));
-            chargeRetirement.run(id,row.path,snapshot.identity,row.request_id,row.staging_principal||null,bytes);
+            chargeRetirement.run(id,row.path,snapshot.generation,row.request_id,row.staging_principal||null,bytes);
           }
           if(deleteArtifact.run(id,row.path).changes!==1) throw new Error('artifact retirement index changed');
         });
@@ -1563,8 +1564,9 @@ export class Workspace {
         const staged=path.join(artifacts,id);
         try {
           this.store.transaction(()=>{
-            if(Date.now()-fs.statSync(staged).mtimeMs<ARTIFACT_STAGING_HORIZON_MS) return;
-            fs.unlinkSync(staged);summary.artifacts_removed++;
+            if(indexed.get(id,staged)||retiring.get(id,staged)||tombstoned.get(id,staged)) return;
+            const cutoffNs=BigInt(Date.now()-ARTIFACT_STAGING_HORIZON_MS)*1000000n;
+            if(retireAgedArtifactStage(artifacts,id,cutoffNs)) summary.artifacts_removed++;
           });
         } catch(error) { if(error.code!=='ENOENT') failed({artifact_id:id},error); }
         continue;
@@ -1573,16 +1575,16 @@ export class Workspace {
       const file=path.join(artifacts,id);
       try {
         this.store.transaction(()=>{
-          if(indexed.get(id,file)||retiring.get(id,file)||promised.get(id,Date.parse(now))) return;
-          const observed=workspaceArtifactSnapshot(id,file);
-          if(!observed||observed.modifiedNs>orphanCutoff) return;
+          if(indexed.get(id,file)||retiring.get(id,file)||tombstoned.get(id,file)||promised.get(id,Date.parse(now))) return;
+          const observed=observeArtifactCleanup(artifacts,id,file);
+          if(observed?.size==null||observed.modifiedNs>orphanCutoff) return;
           const reserve=orphanReserve.get(),limit=BigInt(ORPHAN_RETIREMENT_RESERVE.bytes);
           // A single oversized file consumes the entire reserve. Do not
           // count it as a small file or infer ownership from its name.
           const size=Number(observed.size>limit?limit:observed.size);
           if(reserve.count>=ORPHAN_RETIREMENT_RESERVE.count||reserve.bytes+size>ORPHAN_RETIREMENT_RESERVE.bytes) return;
-          if(retire.run(id,file,observed.identity).changes!==1) throw new Error('orphan artifact retirement was not reserved');
-          chargeOrphan.run(id,file,observed.identity,size);
+          if(retire.run(id,file,observed.generation).changes!==1) throw new Error('orphan artifact retirement was not reserved');
+          chargeOrphan.run(id,file,observed.generation,size);
         });
       } catch(error) { if(error.code!=='ENOENT') failed({artifact_id:id},error); }
     }
@@ -1595,15 +1597,10 @@ export class Workspace {
       const {artifact_id:id,path:file,file_identity:retiredIdentity}=retirements[i];
       try {
         const removed=this.store.transaction(()=>{
-          if(!stillRetired.get(id,file,retiredIdentity)||indexed.get(id,file)) return false;
-          const identity=workspaceArtifactIdentity(id,file);
-          // The SQLite write lock fences all bridge writers through the
-          // last identity check and unlink. A different generation is not ours.
-          if(identity!==null&&identity!==retiredIdentity) return false;
-          if(identity!==null) {
-            try {fs.unlinkSync(file);} catch(error) {if(error.code!=='ENOENT') throw error;}
-          }
-          syncArtifactDirectories();
+          if(!stillRetired.get(id,file,retiredIdentity)||indexed.get(id,file)||tombstoned.get(id,file)||promised.get(id,Date.now())) return false;
+          // Keep legacy/unknown retirement identities and their storage charges.
+          // Do not re-observe an unproven name and manufacture a newer proof.
+          if(!retireArtifactGeneration(artifacts,id,file,retiredIdentity)) return false;
           return clearRetired.run(id,file,retiredIdentity).changes===1;
         });
         if(removed) summary.artifacts_removed++;
