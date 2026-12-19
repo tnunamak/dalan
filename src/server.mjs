@@ -15,6 +15,7 @@ import { createA2aOwnerWorker, loadA2aOwnerConfig } from './a2a-owner-worker.mjs
 import { createA2aRequester, assertA2aRequesterConfig } from './a2a-requester.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
+import { confirmServiceRecoveryPoint, createRecoveryPointGate, RECOVERY_POINT_REQUIRED } from './service-recovery-point.mjs';
 import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
@@ -55,7 +56,7 @@ import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
-import { Store, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
+import { Store, SUPPORTED_SCHEMA_VERSION, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
 import { workerWakeBodyRefusal } from './webhook-events.mjs';
@@ -283,12 +284,14 @@ let restartPhase='open';
 const quiescing=()=>restartPhase!=='open';
 const sealing=()=>restartPhase==='sealing'||restartPhase==='sealed';
 const pinOffers=createPinOfferReadiness();
-const store = new Store(path.join(dataDir, 'bridge.db'),{
+const bridgeDb=path.join(dataDir,'bridge.db');
+const bridgeWitness=witnessRootFor(home,{adopt:true});
+const store = new Store(bridgeDb,{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
   workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,admitPolicyWorker,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
-  readOwnerVerificationConfig:ownerChecks,readBaseAdvance:repo=>baseAdvanceOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),readPrBase:repo=>prBaseOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home,{adopt:true})},
+  readOwnerVerificationConfig:ownerChecks,readBaseAdvance:repo=>baseAdvanceOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),readPrBase:repo=>prBaseOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),upgradeSnapshot:{configDir,witnessDir:bridgeWitness},
   onVerificationConfigWarning:(request_id,reason)=>log({kind:'optional_verification_plan_unavailable',request_id,reason}),
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
@@ -299,6 +302,19 @@ const store = new Store(path.join(dataDir, 'bridge.db'),{
   ownerIssuer:ownerIssuerFingerprint(operatorKey)
 });
 ensureRecentOwnerInboxIndexes(store.db);
+// Start held for a managed home before either listener is available. An old
+// updater may start this code while its rollback window still holds the home.
+const managedRecoveryPoint=['service-install.json','service-catalog.json'].some(name=>
+  fs.existsSync(path.join(configDir,name)))||fs.existsSync(path.join(home,'update-transaction.json'));
+const recoveryPointHome={dbFile:bridgeDb,configRoot:configDir,
+  witnessRoot:bridgeWitness,supported:SUPPORTED_SCHEMA_VERSION};
+const recoveryPoint=createRecoveryPointGate(recoveryPointHome,{
+  required:managedRecoveryPoint,
+  canCheck:()=>!updateWindowOpen()&&!quiescing()&&!fs.existsSync(path.join(configDir,'service-catalog.json')),
+  confirm:proof=>store.inTransaction(()=>confirmServiceRecoveryPoint(recoveryPointHome,proof)),
+  onState:state=>log({kind:'managed_recovery_point',...state}),
+});
+
 const metricsThread=createMetricsThread({file:path.join(dataDir,'bridge.db'),clock:{
   offsetMs:store.nowMs()-Number(process.hrtime.bigint())/1e6,bootId:store.leaseBootId,
 }});
@@ -1979,7 +1995,7 @@ async function submitPolicy(body,req,dryRun) {
   }
   preflight=await preflightPR(payload);
   options.environmentId=(await destination.validate(delivery)).environmentId??'';
-  if(!dryRun)assertNewWorkOpen();
+  if(!dryRun){assertNewWorkOpen();recoveryPoint.assertOpen();}
   for(const worker of routing.allowed_workers)if(!dryRun)admitPolicyWorker(worker,payload,execution,approvals[worker]);
   // Capture each candidate's relationship at the same transaction boundary as admission.
   // Acquisition uses this binding, so ending it later does not revoke accepted work.
@@ -2713,7 +2729,8 @@ if(requesterWorker||requesterConnection||requesterTarget){
     authorize:p=>p?.builtin===true&&p.connection?.worker===requesterWorker&&p.connection_id===requesterConnection&&
       p.scopes.has('dalan.read')&&p.scopes.has('dalan.work')&&as.store.connectionIsLive(p.connection_id),
     credential:context=>createHmac('sha256',operatorKey).update('a2a-requester-owner:'+context).digest('hex'),
-    admin:(route,options)=>adminRequest(socket,route,options),redact:redactSinkText});
+    admin:(route,options)=>adminRequest(socket,route,options),redact:redactSinkText,
+    recoveryRefusal:()=>recoveryPoint.blocked()?recoveryPoint.problem():null});
 }
 const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)=>{
   const outcome=req.url===publicPath?beginMcpOutcome(req,res,log,toolNames,!!oauth):null;
@@ -2917,7 +2934,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       // Identity the updater compares across a switch: the schema this server opened, its signing key, and its workspace gate.
       const schema_version=store.db.prepare('PRAGMA user_version').get().user_version;
-      return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1,restart_drain:true,schema_version,issuer_generation:issuerGeneration(configDir),enable_workspace:workspaceEnabled});
+      return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1,restart_drain:true,recovery_point:recoveryPoint.status(),schema_version,issuer_generation:issuerGeneration(configDir),enable_workspace:workspaceEnabled});
     }
     if(req.method==='GET'&&url.pathname==='/doctor/snapshot') {
       adminOperator(req);
@@ -2975,7 +2992,7 @@ const adminServer=http.createServer(async(req,res)=>{
         assertReachable(heldConsumer,body,parseDelivery(body.delivery===undefined?'none':body.delivery));
       admissionAction(body.action,body.assignment?.schema_version);
       // A predecessor still open: the submit is held and answered here. One that ended: body is rewritten and submitted below.
-      const reply=submitAfter(store,body);
+      const reply=submitAfter(store,body,{admitNew:()=>recoveryPoint.assertOpen()});
       if(reply) return json(res,200,reply);
     } else if(url.pathname==='/submit'&&body.follows===undefined&&typeof body.assignment?.request_id==='string'&&hasHeldFollowup(store.db,body.assignment.request_id)) {
       // A retry of a held submit by its plain ID: same owner, same answer. The release replay carries follows, so it passes through.
@@ -3337,6 +3354,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const committedAtSubmit=store.hasAssignment(payload.request_id);
       if(sealing()||!committedAtSubmit)assertNewWorkOpen();
       if(!committedAtSubmit) {
+        recoveryPoint.assertOpen();
         if(body.facade_submit_until!==undefined) {
           const until=body.facade_submit_until;
           if(!Number.isSafeInteger(until)||until>requestStartedAt+600_000) throw new Error('invalid facade submission deadline');
@@ -3369,6 +3387,7 @@ const adminServer=http.createServer(async(req,res)=>{
       mutationMayHaveCommitted=true;
       let result;
       try {
+            if(!store.hasAssignment(payload.request_id))recoveryPoint.assertOpen();
             result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest);
       } catch(error) {
         if(heldToAllowance&&!store.hasAssignment(payload.request_id)) store.db.prepare('DELETE FROM requester_allowance_events WHERE request_id=?').run(payload.request_id);
@@ -3642,7 +3661,7 @@ const adminServer=http.createServer(async(req,res)=>{
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
     // One attention read per status: it carries the unseen counts (cached, see Store.cachedStatusRead) and the channel.
-    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],db:store.db}),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...storeStatus,w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
+    if(url.pathname==='/status') { const attention=ownerNotices.status(), storeStatus=store.status({limits:redeliveryLimits,capacity:claimCapacity}); return json(res,200,{...store.statusUnreadStatus(),...ownerWorkerDestinations(),configured_workers:[...workers.workers.keys()].sort(),routes:routeQualifications({workers:[...workers.workers.keys()],db:store.db}),worker_pull_offers:ownerOfferStatus(),owner_alert_channel:attention.channel,owner_attention:attention,owner_features:{continuing_subagents:1,active_correction:1},requester_allowance:describeRequesterAllowance(),effects:store.w2Effects.status(W2_OWNER,store.nowMs()),worker_instruction_release:workerRelease.status([...workers.workers.keys()],{currentPrincipals:releaseTargets()}),last_registry_change:toolRegistry.lastChange(),default_worker:workers.legacy ? 'dot' : workers.workers.size === 1 ? [...workers.workers.keys()][0] : null,...storeStatus,recovery_point:recoveryPoint.status(),w1_allocation:store.w1AllocationStatus({settlement:storeStatus.settlement}),max_claimed_outer_assignments:claimCapacity,worker_lane_capacity:redeliveryLimits.laneCapacity,version:packageVersion,supported_assignment_versions:[...SUPPORTED_ASSIGNMENT_VERSIONS],owner_waiter_count:waiters.size+[...terminalWaiters.values()].reduce((sum,count)=>sum+count,0),loopback_probe:loopbackProbe?.snapshot()??null,steward:(()=>{try {return stewardStatus();} catch {return {enabled:false};}})()}); }
     if(metricsRead) {
       if(process.env.DALAN_METRICS_DISABLED==='1')return json(res,503,{error:'metrics_disabled',
         reason:'The owner turned metrics off on this bridge because computing them stops it from serving workers. Unset DALAN_METRICS_DISABLED to turn them on again.'});
@@ -4089,6 +4108,7 @@ const adminServer=http.createServer(async(req,res)=>{
     json(res,404,{error:'not found'});
   } catch(e) {
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
+    if(e.code===RECOVERY_POINT_REQUIRED)return json(res,503,recoveryPoint.problem());
     if(e.destinationMetadataTimeout===true) {
       if(rejected) log({kind:'submit_rejected',...rejected,status:503,reason:e.code,attempt_latency_ms:Date.now()-requestStartedAt});
       return json(res,503,{code:e.code,error:e.message,request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
@@ -4436,6 +4456,7 @@ setInterval(()=>{
 }
 const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else startBackground(); };
 startWhenWindowCloses();
+void recoveryPoint.attempt();
 
 }
 

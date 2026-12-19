@@ -27,8 +27,8 @@ function fixture(){
     if(route==='/cancel')row.status='cancelled';
     return row;
   };
-  const make=()=>createA2aRequester({db,endpoint,worker:'worker',credential:c=>'synthetic-cap-'+c,admin,
-    authorize:p=>!!p&&!revoked&&['a','b'].includes(p.connection_id)});
+  const make=(recoveryRefusal)=>createA2aRequester({db,endpoint,worker:'worker',credential:c=>'synthetic-cap-'+c,admin,
+    authorize:p=>!!p&&!revoked&&['a','b'].includes(p.connection_id),recoveryRefusal});
   return {db,jobs,offers,make,lost:()=>{lose=true},revoke:()=>{revoked=true},failGets:error=>{getFailure=error}};
 }
 test('legacy SDK preserves task, context and result across lost reply and restart, denies foreign bindings',async()=>{
@@ -132,4 +132,19 @@ test('an admitted task keeps its ID through a bridge 5xx, and an open worker que
     job.lifecycle_events.push({type:'waiting',reason:'question:answer:q1'},{type:'working',reason:'question:consume:q1'});
     assert.equal((await entry.dispatch(e('tasks/get',{id}),a)).result.status.state,'working');
   }finally{f.db.close();}
+});
+
+test('A2A holds before inserting a new task but existing task reads and retries continue',async()=>{
+  const f=fixture();
+  try {
+    const opened=f.make();
+    const admitted=(await opened.dispatch(send('old-recovery-op','Existing inert work'),a)).result;
+    const held=f.make(()=>({code:'recovery_point_unverified',error:'Run dalan backup',retry_after_seconds:15}));
+    const refusal=await held.dispatch(send('new-recovery-op','New inert work'),a);
+    assert.match(JSON.stringify(refusal.error),/recovery_point_unverified|Run dalan backup/);
+    assert.equal(f.db.prepare('SELECT count(*) n FROM inbound_a2a_tasks').get().n,1);
+    assert.equal(f.offers.length,1);
+    assert.equal((await held.dispatch(e('tasks/get',{id:admitted.id}),a)).result.id,admitted.id);
+    assert.equal((await held.dispatch(send('old-recovery-op','Existing inert work'),a)).result.id,admitted.id);
+  } finally { f.db.close(); }
 });
