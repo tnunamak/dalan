@@ -1394,3 +1394,21 @@ test('IntakeGateOrder: changed attachment seal, kind or scope CannotBeAccepted',
     assert.equal(bytes.opened(),0);
   });
 });
+
+test('a nominal owner plan without its exact E5 receipt is not established, not verified',()=>{
+  const plan={id:'fixture-plan',version:1};
+  const receipt={request_id:'fixture-job',report_id:'report_exact',plan_id:plan.id,plan_version:plan.version,
+    candidate_tree_digest:'4'.repeat(64),check_id:'changed-test',run_id:'run-exact',exit_code:0,state:'passed',
+    output_artifact_id:'art_fixture_run_output'};
+  const jobWith=receipts=>({status:'finished',request_id:'fixture-job',assignment:{execution_scope:'implementation'},
+    report:{receipt_id:'report_exact',outcome:'completed',delegated_result:{
+      verification:{state:'passed',reason:null,plan,checks:[{check_id:'changed-test',state:'passed',check_run_id:'run-exact',
+        selector:{check_id:'changed-test',plan},result:{exit_code:0},candidate:{tree_digest:'4'.repeat(64)},
+        runner_reported_test_count:{tests:1,pass:1,fail:0,skipped:0}}]},
+      receipts:{e5_check_runs:receipts}}}});
+  assert.match(buildTestSummary(jobWith([receipt])),/^Tests: owner verification passed; changed-test reported 1 passed.*art_fixture_run_output/);
+  for(const receipts of [[],[{...receipt,run_id:'run-elsewhere'}],[{...receipt,plan_version:2}],
+      [{...receipt,report_id:'report_other'}],[{...receipt,candidate_tree_digest:'5'.repeat(64)}],
+      [{...receipt,state:'failed',exit_code:1}],[receipt,{...receipt,state:'failed',exit_code:1}]])
+    assert.equal(buildTestSummary(jobWith(receipts)),'Tests: owner verification not established (check_receipt_absent).');
+});
