@@ -9,7 +9,7 @@ An existing managed install that updates from 0.9.90 now keeps serving. 0.9.91 r
 ### Before you update
 
 - **Skip 0.9.91 for a managed install.** Update from 0.9.90 straight to 0.9.92. You no longer need to run `dalan service install` first to record the owner pin: the first start that can prove the home records it. If you already ran it, nothing changes.
-- **Restart once after the update, then check the pin.** The 0.9.90 updater writes back its own copy of the install record after the new release starts, which removes the pin that start recorded. The next start records it again. After one restart, `service-install.json` carries `install_owner_sha256`; until then the 0.9.92 updater will not update this home.
+- **Restart once after the update, then check the pin.** The 0.9.90 updater writes back its own copy of the install record after the new release starts, which removes the pin that start recorded. The next start records it again, so after one restart `service-install.json` carries `install_owner_sha256`. The bridge serves either way.
 
 ### Changes
 
