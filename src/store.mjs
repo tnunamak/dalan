@@ -890,6 +890,8 @@ export class Store {
   ensureReadIndexes() {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS notifications_due_live ON notifications(state,next_at) WHERE kind IN ('event','t3','blocker','watch','break');
+      CREATE INDEX IF NOT EXISTS notifications_due_page ON notifications(next_at,created_at,id)
+        WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed');
       CREATE INDEX IF NOT EXISTS notifications_held ON notifications(state) WHERE held_kind IS NOT NULL;
       CREATE INDEX IF NOT EXISTS progress_request ON progress(request_id,id);
       CREATE INDEX IF NOT EXISTS assignments_worker_status ON assignments(target_worker,status,valid_until,valid_until_source,request_id);
@@ -8546,12 +8548,56 @@ export class Store {
     return !blocked(offered.request_id,offered)&&this.repositoryOfferReady(JSON.parse(offered.payload),offered.target_worker);
   }
   due() {
+    const sendCap=10, oldestSize=16, tailSize=48, now=Date.now();
     const blocked=this.destinationBlockRecheck();
-    return this.db.prepare(`SELECT * FROM notifications WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=? AND ${RESULT_SETTLED} ORDER BY next_at,created_at,id`)
-      .iterate(Date.now()).filter(row=>this.workerWakeSourceReady(row,blocked))
-      // An ordinary wake awaiting proof must not take a dispatch slot. Leave it unchanged and recheck at send time too.
-      .filter(row=>row.kind!=='event'||!['submit','rewake'].includes(row.wake_kind)||this.workerWakeProofReady(row,this.workerWakeNamedRequest(row)))
-      .take(10).toArray();
+    const compare=(a,b)=>a[0]-b[0] || (a[1]===b[1]?0:a[1]<b[1]?-1:1) || (a[2]===b[2]?0:a[2]<b[2]?-1:1);
+    const key=row=>[row.next_at,row.created_at,row.id];
+    // Take the indexed page *before* evaluating cross-table predicates.
+    // Otherwise SQL itself could walk an unbounded prefix of held results.
+    const page=(limit,after=null,through=null)=>this.db.prepare(`WITH due_page AS MATERIALIZED (
+      SELECT * FROM notifications INDEXED BY notifications_due_page
+      WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=?
+      ${after?'AND (next_at,created_at,id)>(?,?,?)':''} ${through?'AND (next_at,created_at,id)<=(?,?,?)':''}
+      ORDER BY next_at,created_at,id LIMIT ?
+    ) SELECT *,(${RESULT_SETTLED}) AS result_ready FROM due_page AS notifications ORDER BY next_at,created_at,id`)
+      .all(now,...(after??[]),...(through??[]),limit);
+    const ready=[];
+    const consider=({result_ready,...row})=>{
+      if(!result_ready)return;
+      if(row.kind==='event'&&['submit','rewake'].includes(row.wake_kind)&&!this.workerWakeProofReady(row,this.workerWakeNamedRequest(row)))return;
+      if(this.workerWakeSourceReady(row,blocked)) ready.push(row);
+    };
+    const oldest=page(oldestSize);
+    if(!oldest.length) {this.duePageScan=null;return ready;}
+    // Always revisit the oldest candidates: a proof can become valid
+    // without changing its notification. The tail cursor is a discovery
+    // hint, not an acknowledgement, permission, or global FIFO guarantee.
+    for(const row of oldest) {
+      consider(row);
+      if(ready.length===sendCap)return ready;
+    }
+    if(oldest.length<oldestSize) {this.duePageScan=null;return ready;}
+    const front=key(oldest.at(-1));
+    const scan=this.duePageScan;
+    // Fence a tail pass to the last due key visible when it starts. A steady
+    // stream of newer wakes cannot keep pushing the wrap point away.
+    const last=scan?null:this.db.prepare(`SELECT next_at,created_at,id FROM notifications INDEXED BY notifications_due_page
+      WHERE kind IN ('event','t3','blocker','watch','break') AND state IN ('pending','failed') AND next_at<=?
+      ORDER BY next_at DESC,created_at DESC,id DESC LIMIT 1`).get(now);
+    const through=scan?.through??(last?key(last):front);
+    const prior=scan?.after;
+    const tail=page(tailSize,prior&&compare(prior,front)>0?prior:front,through);
+    let seen=0;
+    for(const row of tail) {
+      seen++;
+      this.duePageScan={after:key(row),through};
+      consider(row);
+      if(ready.length===sendCap)break;
+    }
+    // Wrap on a completed short page. Never skip entries already loaded
+    // but not examined because the send cap was reached.
+    if(seen===tail.length&&(tail.length<tailSize||compare(key(tail.at(-1)),through)===0))this.duePageScan=null;
+    return ready;
   }
   uncertain(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND (? IS NULL OR request_id=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC").all(id??null,id??null); }
   uncertainOne(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND request_id=? ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC LIMIT 1").get(id)??null; }

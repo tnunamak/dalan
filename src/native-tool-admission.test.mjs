@@ -221,3 +221,52 @@ test('an owner read is enough to log a malformed capability row exactly once',as
   assert.deepEqual(f.store.listPending('dot',{generation:generationKey}),[]);
   assert.deepEqual(f.malformedLogged,['malformed_read_first'],'later owner and worker reads share the diagnostic dedupe');
 });
+
+test('due visits bounded ordered pages, reaches ordinary work and revisits refreshed proof',async t=>{
+  const f=fixture(t,true,{connectionIsLive:()=>true});
+  await f.verify(search);await f.verify(fetch);
+  f.submit('paged_gated_job',[search]);f.submit('paged_middle_job',[fetch]);f.submit('paged_ordinary_job',null);
+  const gated=140, ordinary=12, ids=[];
+  function insert(i,req) {
+    const sub='page-sub-'+i;
+    f.store.subscribe(sub,'http://127.0.0.1/fixture'+i,'fixture-signing-value',
+      new Date(base+3600_000).toISOString(),'local-principal','dot',
+      {builtin:true,issuer:'fixture',connection_id:'fixture-connection',connection:{worker:'dot'}});
+    const id=f.store.queueEvent(req,{id:sub},true);
+    assert.ok(id);
+    f.store.db.prepare('UPDATE notifications SET next_at=? WHERE id=?').run(i,id);
+    return id;
+  }
+  for(let i=0;i<gated+ordinary;i++)
+    ids.push(insert(i,i===20?'paged_middle_job':i<gated?'paged_gated_job':'paged_ordinary_job'));
+  // Subscription setup also creates normal catch-up rows; retain only the
+  // intentionally ordered notices in this discriminator.
+  f.store.db.prepare("UPDATE notifications SET state='delivered' WHERE id NOT IN (SELECT value FROM json_each(?))").run(JSON.stringify(ids));
+  f.advance(100);
+  let examined=0;
+  for(const name of ['workerWakeProofReady','workerWakeSourceReady']) {
+    const original=f.store[name].bind(f.store);
+    f.store[name]=(...args)=>{examined++;return original(...args);};
+  }
+  const poll=()=>{examined=0;const due=f.store.due();assert.ok(examined<=74,'unavailable history must not monopolize one poll: '+examined);return due;};
+  assert.deepEqual(poll(),[]);
+  await f.verify(fetch); // A formerly held older row is now behind the cursor.
+  const arrival=insert(gated+ordinary,'paged_ordinary_job');
+  f.store.db.prepare("UPDATE notifications SET state='delivered' WHERE subscription_id=? AND id<>?").run('page-sub-'+(gated+ordinary),arrival);
+  assert.deepEqual(poll(),[]);
+  const first=poll();
+  assert.deepEqual(first.map(row=>row.id),ids.slice(gated,gated+10),'ordinary work beyond the held prefix is reached in age order');
+  for(const row of first) assert.ok(f.store.startAttempt(row.id,null));
+  const remainder=poll();
+  assert.deepEqual(remainder.map(row=>row.id),ids.slice(gated+10),'the ready rows beyond the dispatch cap cannot be skipped; a later arrival does not extend the current pass');
+  for(const row of remainder) assert.ok(f.store.startAttempt(row.id,null));
+  assert.equal(f.store.db.prepare('SELECT attempts FROM notifications WHERE id=?').get(arrival).attempts,0);
+  assert.deepEqual(poll().map(row=>row.id),[ids[20]],'the wrap revisits proof that refreshed behind the cursor');
+  assert.equal(f.store.startAttempt(ids[0],null),null,'send-time proof check is independent of scheduling');
+  await f.verify(search);
+  const restored=poll();
+  assert.deepEqual(restored.map(row=>row.id),ids.slice(0,10),'new proof reopens the oldest held notices before the cursor');
+  f.advance(100);
+  assert.equal(f.store.startAttempt(restored[0].id,null),null,'a returned row does not retain proof after it expires');
+  assert.deepEqual({...f.store.db.prepare('SELECT state,attempts FROM notifications WHERE id=?').get(ids[0])},{state:'pending',attempts:0});
+});
