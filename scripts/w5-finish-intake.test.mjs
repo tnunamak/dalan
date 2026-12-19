@@ -1396,3 +1396,34 @@ for(const [dimension,count,size] of [['count',64,0],['bytes',1,256*MiB]])
     assert.equal(s.item(),orphan);assert.equal(s.pending(),0);
     assert.equal(orphanRetirementCharge(s.f.store),undefined);assert.deepEqual(s.observed,[]);
   });
+
+test('same-process interruption after dispatch retains exact run evidence before pruning',async t=>{
+  const f=verificationFixture(t,'same-process-interruption');
+  let calls=0,stamps=0,runId;
+  await assert.rejects(scheduleCommittedVerification(f.store,{...f.options,now:()=>{
+    if(++stamps===3) throw Error('fixture post-dispatch settlement failure');return STAMP;
+  },runCheck:async spec=>{calls++;runId=spec.run_id;return f.exited;}}),/fixture post-dispatch settlement failure/);
+  assert.equal(calls,1);
+  assert.equal(f.attemptRuns(),1);
+  const {attempt_id}=f.store.db.prepare('SELECT attempt_id FROM delegated_verification_attempts').get();
+  f.store.db.prepare('INSERT INTO delegated_verification_attempt_runs VALUES(?,?,?,?)')
+    .run(attempt_id,'fixture-malformed','/fixture/private/path',STAMP);
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store:f.store});
+  workspace.finishVerificationNotRun(f.requestId,f.reportId,'verification_interrupted');
+  assert.equal(f.obligation().state,'failed','leave the existing terminal disposition unchanged');
+  assert.deepEqual(JSON.parse(f.obligation().receipt),{
+    state:'not_run',reason:'verification_interrupted',dispatch_state:'dispatch_unconfirmed',run_ids:[runId],
+  });
+  assert.equal(f.attempts(),0);
+  assert.equal(f.attemptRuns(),0);
+  assert.equal(await scheduleCommittedVerification(f.store,{...f.options,runCheck:async()=>{calls++;return f.exited;}}),null);
+  assert.equal(calls,1);
+});
+
+test('same-process interruption without a tracked attempt keeps its legacy receipt',t=>{
+  const f=verificationFixture(t,'same-process-legacy');
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store:f.store});
+  workspace.finishVerificationNotRun(f.requestId,f.reportId,'verification_interrupted');
+  assert.equal(f.obligation().state,'failed');
+  assert.deepEqual(JSON.parse(f.obligation().receipt),{state:'not_run',reason:'verification_interrupted'});
+});
