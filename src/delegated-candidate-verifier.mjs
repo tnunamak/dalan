@@ -1,4 +1,4 @@
-import { publicOwnerCheckReceipt } from './check-companions.mjs';
+import { publicCompanionReceipt, publicOwnerCheckReceipt } from './check-companions.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { deriveResultFields } from './delegated-result-fields.mjs';
@@ -172,6 +172,11 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
     const summary = parseTestSummary(output?.output);
     const definition=Object.hasOwn(frozen.checkDigests??{},check_id)?frozen.checkDigests[check_id]:undefined;
     const ownerCheck=sha256(definition)?publicOwnerCheckReceipt(output?.owner_check,{plan:definition,base:seal.base_sha}):null;
+    // Legacy host output may carry only the companion receipt (no frozen digest
+    // entry, or no owner_check wrapper). Keep it when it validates against this
+    // base (and the frozen plan, when one is frozen) instead of dropping it.
+    const companion=ownerCheck?.companion??publicCompanionReceipt(output?.companion??output?.owner_check?.companion,
+      {plan:sha256(definition)?definition:ownerCheck?.plan_digest,base:seal.base_sha});
     // A zero exit that ran no tests is not a pass (only when the summary was read and says zero). It did not check the
     // change, and it is not a test failure either, so it is not run (v3 W5.4: separate test failures from other failures).
     const noTests = exit === 0 && !treeProblem && summary.test_count?.tests === 0;
@@ -191,7 +196,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       started_at, finished_at,
       // A saved output artifact's digest replaces the raw one: it names bytes the owner can read.
       ...receiptFacts(output),
-      ...(ownerCheck?{owner_check:ownerCheck,...(ownerCheck.companion?{companion:ownerCheck.companion}:{})}:{}),
+      ...(ownerCheck?{owner_check:ownerCheck}:{}),...(companion?{companion}:{}),
       state, reason
     });
   }

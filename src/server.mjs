@@ -1231,6 +1231,7 @@ function hostCheckSummary(requestId,report) {
     FROM check_jobs j LEFT JOIN check_runs r ON r.id=j.id
     WHERE j.request_id=? ORDER BY j.started_at,j.id`).all(requestId);
   const checks=rows.map(c=>{
+    // The projection fails closed when the snapshot cannot name its base.
     const ownerCheck=c.owner_check&&digest(delivered)&&c.diff_sha256===delivered&&report?.claim_id===c.claim_id?
       publicOwnerCheckReceipt(JSON.parse(c.owner_check),{base:snapshot?.base_sha}):null;
     return {check_id:c.check_id,status:c.status,phase:c.phase??null,exit_code:c.exit_code??null,

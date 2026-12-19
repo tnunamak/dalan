@@ -75,10 +75,25 @@ export function ownerCheckReceipt(spec,baseSha,{frozenDigest,prepared,companion}
 
 // The two reader surfaces use one closed projection. Raw setup argv, local
 // cache paths, unknown keys, or a companion attributed to another plan never pass it.
-export function publicOwnerCheckReceipt(value,{plan,base}={}) {
+// One companion receipt, validated on its own: identity, issuer, algorithm, and
+// the plan/base it claims when the caller can name them.
+export function publicCompanionReceipt(value,{plan,base}={}) {
   if(!value||value.issuer!==COMPANION_ISSUER||!DIGEST.test(value.plan_digest??'')||
      !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.base_sha??'')||
-     (plan!==undefined&&value.plan_digest!==plan)||(base!==undefined&&value.base_sha!==base))return null;
+     (plan!==undefined&&value.plan_digest!==plan)||(base!==undefined&&value.base_sha!==base)||
+     value.algorithm!==COMPANION_DIGEST_ALGORITHM)return null;
+  try {
+    const identity=normalizeCompanion({repo:value.repo,path:value.path,digest:value.digest});
+    return {...identity,plan_digest:value.plan_digest,base_sha:value.base_sha,issuer:COMPANION_ISSUER,algorithm:COMPANION_DIGEST_ALGORITHM};
+  } catch {return null;}
+}
+export function publicOwnerCheckReceipt(value,{plan,base}={}) {
+  // The expected base is required: without it a receipt minted for another base
+  // would pass projection, so a caller that cannot name its base gets no receipt.
+  if(!value||value.issuer!==COMPANION_ISSUER||!DIGEST.test(value.plan_digest??'')||
+     !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.base_sha??'')||
+     !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base??'')||value.base_sha!==base||
+     (plan!==undefined&&value.plan_digest!==plan))return null;
   const {setup,companion,plan_digest,base_sha,issuer}=value;
   let prepared;
   if(setup?.state==='none')prepared={state:'none'};
@@ -89,12 +104,8 @@ export function publicOwnerCheckReceipt(value,{plan,base}={}) {
   else return null;
   let verified;
   if(companion!==undefined) {
-    try {
-      if(companion.plan_digest!==plan_digest||companion.base_sha!==base_sha||companion.issuer!==issuer||
-         companion.algorithm!==COMPANION_DIGEST_ALGORITHM)return null;
-      const identity=normalizeCompanion({repo:companion.repo,path:companion.path,digest:companion.digest});
-      verified={...identity,plan_digest,base_sha,issuer,algorithm:COMPANION_DIGEST_ALGORITHM};
-    } catch {return null;}
+    verified=publicCompanionReceipt(companion,{plan:plan_digest,base:base_sha});
+    if(!verified)return null;
   }
   return {plan_digest,base_sha,issuer,setup:prepared,...(verified?{companion:verified}:{})};
 }
