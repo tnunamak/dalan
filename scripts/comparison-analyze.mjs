@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Analyze outcomes against a frozen comparison manifest. Prints a JSON report; exit 0 for either verdict.
+// Analyze outcomes against a frozen comparison manifest. Exit 0 means the offline calculation ran, not that any claim was qualified.
 // usage: comparison-analyze.mjs MANIFEST OUTCOMES --digest SHA256 [--out result.json]
 // --out seals the comparison summary to the frozen manifest and the input receipts; release re-analyzes it.
 // OUTCOMES: outcomes name separate use/acceptance receipts; safety and diagnostics are separate tallies.
@@ -8,6 +8,9 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {ARMS, canonicalDigest, loadManifest, manifestProblems} from './comparison-freeze.mjs';
 
+export const INSTALLED_EVIDENCE_UNVERIFIED='installed_comparison_evidence_unverified';
+export const OWNER_APPROVAL_UNVERIFIED='comparison_owner_approval_unverified';
+const measure=Object.freeze({id:'accepted_and_used_by_deadline',unit:'matched_blocks',scope:'offline_reanalysis_only'});
 const SAFETY = ['wrong_owner_or_stale_effects', 'extra_authoritative_commitments', 'prohibited_account_launches', 'fabricated_verification', 'unearned_qualification'];
 
 // Exact one-sided sign test: P(X >= favorable | n, 1/2) = sum C(n,k) / 2^n, with BigInt integers.
@@ -166,7 +169,10 @@ export function analyze(manifest, input) {
   gate('sign_test_not_significant',vsCurrent.sign_test.p<t.alpha,vsCurrent.sign_test.p,t.alpha);
   gate('candidate_below_simple_local',vsSimple.matched_successes.candidate>=vsSimple.matched_successes.simple_local,
     vsSimple.matched_successes.candidate,vsSimple.matched_successes.simple_local);
-  for (const k of SAFETY) gate(`safety_${k}`,safety[k]===0,safety[k],0);
+  for (const k of SAFETY) {
+    gate(`safety_${k}`,safety[k]===0,safety[k],0);
+    gates[`safety_${k}`].evidence='caller_reported_tally_only';
+  }
   const waitCurrent=waitBlocks.length?sum(waitBlocks,'current','urgent_wait_ms'):null;
   const waitCandidate=waitBlocks.length?sum(waitBlocks,'candidate','urgent_wait_ms'):null;
   gate(waitBlocks.length?'urgent_wait_rose':'urgent_wait_unmeasured',!!waitBlocks.length&&waitCandidate<=waitCurrent,waitCandidate,waitCurrent);
@@ -174,10 +180,18 @@ export function analyze(manifest, input) {
     !!coordBlocks.length&&coord('candidate')<=coord('current'),coord('candidate'),coord('current'));
   gate('correlated_cluster',maxCluster*2<=vsCurrent.favorable_discordant,maxCluster,vsCurrent.favorable_discordant/2);
   gate('attrition_exceeded',attrition<=manifest.max_attrition_blocks,attrition,manifest.max_attrition_blocks);
-  const failed=Object.entries(gates).filter(([,result])=>!result.passed).map(([key])=>key);
+  const arithmeticFailures=Object.entries(gates).filter(([,result])=>!result.passed).map(([key])=>key);
+  // This command has no independently enrolled source for installed observations
+  // or owner release approval. Even perfect arithmetic and self-issued records
+  // cannot provide either. No argument in a result bundle can open these gates.
+  gate(INSTALLED_EVIDENCE_UNVERIFIED,false,null,'independently_verified_installed_evidence');
+  gate(OWNER_APPROVAL_UNVERIFIED,false,null,'scoped_owner_approval');
+  const failed=[...arithmeticFailures,INSTALLED_EVIDENCE_UNVERIFIED,OWNER_APPROVAL_UNVERIFIED];
 
   return {
-    verdict: failed.length ? 'claim_open' : 'progress_supported',
+    verdict:'claim_open',
+    measure,
+    offline_arithmetic:{verdict:arithmeticFailures.length?'thresholds_not_met':'thresholds_met',failed_conditions:arithmeticFailures},
     failed_conditions: failed,
     gates,
     evidence_validation: 'receipt_binding_and_reanalysis_only',
@@ -197,7 +211,7 @@ export function comparisonResult(manifest,input,expectedDigest,evidenceFile) {
   if (digest!==expectedDigest) throw new Error('manifest changed after freezing');
   const report=analyze(manifest,input);
   const seal={manifest_digest:digest,evidence_file:evidenceFile,evidence_digest:canonicalDigest(input),
-    verdict:report.verdict,failed_conditions:report.failed_conditions,gates:report.gates};
+    verdict:report.verdict,measure:report.measure,offline_arithmetic:report.offline_arithmetic,failed_conditions:report.failed_conditions,gates:report.gates};
   return {report,seal};
 }
 

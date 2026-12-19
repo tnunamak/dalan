@@ -55,7 +55,8 @@ const outFile = path.join(dir, 'outcomes.json');
 fs.writeFileSync(outFile, JSON.stringify(fixtureEvidence(m,five)));
 const cli = run('comparison-analyze.mjs', file, outFile, '--digest', digest);
 assert.equal(cli.status, 0, cli.stderr);
-assert.equal(JSON.parse(cli.stdout).verdict, 'progress_supported');
+assert.equal(JSON.parse(cli.stdout).verdict,'claim_open');
+assert.equal(JSON.parse(cli.stdout).offline_arithmetic.verdict,'thresholds_met');
 assert.notEqual(run('comparison-analyze.mjs',file,outFile).status,0,'analysis needs the saved freeze digest');
 assert.notEqual(run('comparison-analyze.mjs',file,outFile,'--digest','f'.repeat(64)).status,0);
 fs.rmSync(dir, {recursive: true});
@@ -72,12 +73,13 @@ const evaluate=(spec=five,update=()=>{})=>{
 };
 let r=evaluate();
 assert.equal(r.candidate_vs_current.sign_test.p,0.03125);
-assert.equal(r.verdict,'progress_supported');
-assert(Object.values(r.gates).every(g=>g.passed));
+assert.equal(r.verdict,'claim_open');
+assert.equal(r.offline_arithmetic.verdict,'thresholds_met');
+assert.deepEqual(r.failed_conditions,['installed_comparison_evidence_unverified','comparison_owner_approval_unverified']);
 // With five favorable cases and one unfavorable, only significance fails.
 r=evaluate(fixtureArms([...five.slice(0,5),[false,true,false]]));
 assert.equal(r.candidate_vs_current.sign_test.p,0.109375);
-assert.deepEqual(r.failed_conditions,['sign_test_not_significant']);
+assert.deepEqual(r.offline_arithmetic.failed_conditions,['sign_test_not_significant']);
 assert.equal(r.gates.too_few_favorable_discordant.passed,true);
 assert.equal(r.gates.sign_test_not_significant.passed,false);
 // An unknown third arm excludes the entire block from both contrasts.
@@ -85,7 +87,8 @@ r=evaluate(fixtureArms([...five.slice(0,5),[true,false,null]]));
 assert.deepEqual(r.missing_or_unknown.map(x=>x.block_id),['b5']);
 assert.equal(r.candidate_vs_current.compared_blocks,11);
 assert.equal(r.candidate_vs_current.favorable_discordant,5);
-assert.equal(r.verdict,'progress_supported');
+assert.equal(r.verdict,'claim_open');
+assert.equal(r.offline_arithmetic.verdict,'thresholds_met');
 // A bare declaration of use and acceptance adds no evidence.
 r=evaluate(five,input=>input.outcomes.forEach(row=>{delete row.use_receipt;delete row.acceptance_receipt;row.used_before_boundary=true;row.accepted=true;}));
 assert.equal(r.attrition.blocks,12);
@@ -112,22 +115,24 @@ assert.equal(r.candidate_vs_current.favorable_discordant,4);
 assert.equal(r.gates.too_few_favorable_discordant.passed,false);
 
 r=evaluate(five,input=>{input.safety.fabricated_verification=1;});
-assert.deepEqual(r.failed_conditions,['safety_fabricated_verification']);
+assert.deepEqual(r.offline_arithmetic.failed_conditions,['safety_fabricated_verification']);
 const below=evaluate(fixtureArms([...five.slice(0,5),[false,false,true]]));
-assert.deepEqual(below.failed_conditions,['candidate_below_simple_local']);
+assert.deepEqual(below.offline_arithmetic.failed_conditions,['candidate_below_simple_local']);
 const diag=evaluate(five,input=>{input.diagnostics={starts:999,occupancy:0.1,utilization:0.1};});
-assert.equal(diag.verdict,'progress_supported');
+assert.equal(diag.verdict,'claim_open');
+assert.equal(diag.offline_arithmetic.verdict,'thresholds_met');
 assert.deepEqual(diag.diagnostics,{starts:999,occupancy:0.1,utilization:0.1});
-assert.deepEqual(evaluate(five,input=>input.outcomes.filter(x=>x.arm==='candidate').forEach(x=>{x.urgent_wait_ms=100;})).failed_conditions,
+assert.deepEqual(evaluate(five,input=>input.outcomes.filter(x=>x.arm==='candidate').forEach(x=>{x.urgent_wait_ms=100;} )).offline_arithmetic.failed_conditions,
   ['urgent_wait_rose']);
 const clustered=fixtureManifest();
 clustered.blocks.slice(0,3).forEach(b=>{b.requester='same';b.incident_window='same';});
 r=analyze(clustered,fixtureEvidence(clustered,five));
-assert.deepEqual(r.failed_conditions,['correlated_cluster']);
+assert.deepEqual(r.offline_arithmetic.failed_conditions,['correlated_cluster']);
 const attr=count=>evaluate(five,input=>{
   input.outcomes=input.outcomes.filter(x=>!(Number(x.block_id.slice(1))>=12-count&&x.arm==='simple_local'));
 });
-assert.equal(attr(3).verdict,'progress_supported');
-assert.deepEqual(attr(4).failed_conditions,['attrition_exceeded']);
+assert.equal(attr(3).verdict,'claim_open');
+assert.equal(attr(3).offline_arithmetic.verdict,'thresholds_met');
+assert.deepEqual(attr(4).offline_arithmetic.failed_conditions,['attrition_exceeded']);
 
 console.log('comparison-analysis-test: PASS (exact freeze, receipt binding, complete blocks, independent gates)');
