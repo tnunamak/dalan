@@ -188,13 +188,25 @@ if sys.argv[1] != '--inside':
     if config.get('goModules'):
         command += ['--ro-bind', config['goModules']['treePath'], '/budget/cache/go/pkg/mod']
     # Empty sensitive files and host-approved source overlays stay read-only.
-    # One shared empty memfd backs every mask bind: no per-file descriptor,
-    # so the manifest size is bounded by neither fds nor the config argv.
+    # One shared empty memfd backs every mask bind: no per-file descriptor.
+    # The bind list itself goes through bwrap's --args descriptor (NUL-separated),
+    # never argv: a large withheld manifest would otherwise exceed the exec argv
+    # capacity of bwrap -- and, on setup runs, of the pasta launcher carrying it --
+    # while every mask must still be applied. The descriptor is in extra_fds, so
+    # both launch paths (pass_fds, and send_fds through the setup launcher, which
+    # restores the same numbers) deliver it at the number named in argv.
     if config['maskPaths']:
         empty=os.memfd_create('dot-host-mask')
         extra_fds.append(empty)
-        for name in config['maskPaths']:
-            command += ['--ro-bind-data', str(empty), '/budget/workspace/' + name]
+        mask_args=os.memfd_create('dot-host-mask-args')
+        extra_fds.append(mask_args)
+        payload=b'\0'.join(part.encode() for name in config['maskPaths']
+                              for part in ('--ro-bind-data', str(empty), '/budget/workspace/' + name)) + b'\0'
+        view=memoryview(payload)
+        while view:
+            view=view[os.write(mask_args, view):]
+        os.lseek(mask_args,0,0)
+        command += ['--args', str(mask_args)]
     # The namespace has only `lo`, but the NAME localhost needs files too. Bridge-generated, host-data-free and read-only:
     # public names still fail at once because there is no resolver and no route.
     # Setup also needs DNS and the system CA certificates; nothing else of /etc.

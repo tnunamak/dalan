@@ -155,6 +155,39 @@ class StorageSupervisorTest(unittest.TestCase):
         _, result = guest(exit_code=1)
         self.assertEqual(base64.b64decode(result['phases'][0]['output']), b'fixture assertion')
 
+    def test_large_mask_manifest_travels_by_args_descriptor_not_argv(self):
+        # A large withheld manifest must not inflate the bwrap argv (nor the
+        # setup launcher argv carrying it): every mask bind is complete in the
+        # --args descriptor instead, and no mask name appears in argv.
+        names = [f'withheld/dir-{index}/secret-{index}.txt' for index in range(5000)]
+        config = {**CONFIG, 'maskPaths': names}
+        captured = {}
+
+        def capture(command, pass_fds=(), **_):
+            captured['command'] = list(command)
+            captured['pass_fds'] = list(pass_fds)
+            if '--args' in command:
+                fd = int(command[command.index('--args') + 1])
+                captured['args_fd'] = fd
+                captured['payload'] = os.pread(fd, 1 << 24, 0)
+            raise FileNotFoundError('fixture executable')
+
+        with patch('subprocess.Popen', capture):
+            with self.assertRaises(FileNotFoundError):
+                run([json.dumps(config), '/fixture/cgroup'])
+        command = captured['command']
+        self.assertFalse(any(name in part for name in names[:50] for part in command))
+        self.assertLess(len(command), 200)
+        self.assertIn(captured['args_fd'], captured['pass_fds'])
+        parts = captured['payload'].decode().split('\0')
+        self.assertEqual(parts[-1], '')
+        triples = [parts[i:i + 3] for i in range(0, len(parts) - 1, 3)]
+        self.assertEqual([triple[2] for triple in triples],
+                         ['/budget/workspace/' + name for name in names])
+        self.assertTrue(all(triple[0] == '--ro-bind-data' for triple in triples))
+        self.assertEqual(len({triple[1] for triple in triples}), 1)
+        self.assertIn(int(triples[0][1]), captured['pass_fds'])
+
 
 if __name__ == '__main__':
     unittest.main()
