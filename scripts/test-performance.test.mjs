@@ -143,6 +143,45 @@ test('fixture performance checks name each violated decision', () => {
   assert.match(violations.join('\n'), /in-memory admission databases/);
 });
 
+test('fixture wait lint counts returned sleeps and complete AbortSignal observation windows', () => {
+  const file = 'scripts/observation-test.mjs';
+  const source = `
+    import { once } from 'node:events';
+    import { setTimeout as sleep } from 'node:timers/promises';
+    const sample = ms => once(AbortSignal.timeout(ms), 'abort').catch(() => {});
+    const fakeRead = () => { return sleep(2_000).then(() => []); };
+    const SECOND = 1_000;
+    await sample(3 * SECOND);
+    const signal = AbortSignal.timeout(25);
+    await once(signal, 'abort');
+  `;
+  assert.deepEqual(checkFixturePerformance({[file]: source}, {[file]: [3,5025]}), []);
+  assert.match(checkFixturePerformance({[file]: source}, {[file]: [3,5024]}).join(''), /3 calls, 5025 ms/);
+});
+
+test('fixture wait lint excludes readiness and rejection guards but charges resolving timers', () => {
+  const file = 'scripts/readiness-test.mjs';
+  const source = `
+    import { once } from 'node:events';
+    import { setTimeout as pause } from 'node:timers/promises';
+    const deadline = AbortSignal.timeout(10_000);
+    await once(child, 'ready', {signal: deadline});
+    await Promise.race([ready, once(AbortSignal.timeout(12_000), 'abort')]);
+    await Promise.race([ready, pause(6_000)]);
+    await new Promise(resolve => { child.once('ready', resolve); setTimeout(resolve, 7_000); });
+    const timeout = new Promise((_, reject) => setTimeout(() => reject(Error('startup')), 8_000));
+    await Promise.race([ready, timeout]);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    clearTimeout(setTimeout(() => fail('watchdog'), 20_000));
+    await observe.ready();
+    function fake() { return pause(10).then(() => {}); }
+    // return pause(999);
+    const example = "return pause(999);";
+  `;
+  assert.deepEqual(checkFixturePerformance({[file]: source}, {[file]: [2,40]}), []);
+  assert.match(checkFixturePerformance({[file]: source}, {[file]: [2,39]}).join(''), /2 calls, 40 ms/);
+});
+
 test('each optimized fixture rejects a regression to its former setup', () => {
   const cases = [
     ['dalan-try-test', "const again = startTry(['--home', home])", "const again = startTry(['--home', otherHome])", /one persisted trial home/],

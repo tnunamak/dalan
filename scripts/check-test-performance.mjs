@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
+import { parse } from 'acorn';
 import { planAffectedOrdinals } from './test-affected.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -15,15 +16,144 @@ function* sources(dir, prefix = '') {
   }
 }
 
-function fixtureWaitCost(source) {
-  const aliases = [...source.matchAll(/\bsetTimeout\s+as\s+([\w$]+)/g)].map(match => match[1]);
-  const names = ['sleep', 'sleepMs', 'waitMs', 'delay', 'setTimeout', ...aliases];
-  const awaited = String.raw`\bawait\s+(?:(?:\w+\.)?(?:${names.join('|')})\s*\(\s*|new Promise\s*\([^\n;]*?\bsetTimeout\s*\(\s*[^,\n]+,\s*)([\d_]+)?`;
-  const shell = String.raw`\bsleep[ \t]+(\d+(?:\.\d+)?)(?=[^\w.]|$)`;
-  const waits = new RegExp(awaited + '|' + shell, 'g');
-  const matches = [...source.matchAll(waits)];
-  return [matches.length, matches.reduce((sum, [, js, shell]) =>
-    sum + (shell ? Math.ceil(Number(shell) * 1000) : Number(js?.replaceAll('_','') ?? 0)), 0)];
+// Source analysis only: an observation consumes the timer's entire window.
+// A timer that rejects a pending operation is a guard, not a fixture wait.
+function fixtureWaitCost(source, file) {
+  const shell = [...source.matchAll(/\bsleep[ \t]+(\d+(?:\.\d+)?)(?=[^\w.]|$)/g)];
+  let count = shell.length, ms = shell.reduce((sum, [, seconds]) => sum + Math.ceil(Number(seconds) * 1000), 0);
+  if (file.endsWith('.sh')) return [count, ms];
+
+  const tree = parse(source, {ecmaVersion:'latest', sourceType:'module', allowHashBang:true});
+  const parents = new Map(), nodes = [], bindings = new Map(), functions = new Map();
+  const ownScope = n => n?.type === 'Program' || n?.type === 'BlockStatement' || /Function/.test(n?.type ?? '');
+  function walk(node, parent) {
+    parents.set(node,parent);
+    nodes.push(node);
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const child of value) if (child?.type) walk(child,node);
+      } else if (value?.type) walk(value,node);
+    }
+  }
+  walk(tree,null);
+  const ancestors = function* (node) {
+    for (let n=parents.get(node); n; n=parents.get(n)) yield n;
+  };
+  const method = (node, object, name) => node?.type === 'MemberExpression' && !node.computed &&
+    node.object.name === object && node.property.name === name;
+  const resolveCall = (node, names) => {
+    const name = node?.type === 'Identifier' ? node.name : !node?.computed && node?.property?.name;
+    return names.has(name);
+  };
+  for (const n of nodes) {
+    if (n.type === 'VariableDeclarator' && n.id.type === 'Identifier' && n.init) {
+      const scope = [...ancestors(n)].find(ownScope);
+      if (!bindings.has(scope)) bindings.set(scope,new Map());
+      bindings.get(scope).set(n.id.name,n.init);
+    }
+    if (n.type === 'FunctionDeclaration' && n.id) {
+      const scope = [...ancestors(n)].find(ownScope);
+      if (!functions.has(scope)) functions.set(scope,new Map());
+      functions.get(scope).set(n.id.name,n);
+    }
+  }
+  const bound = (n, table) => n?.type === 'Identifier' &&
+    [...ancestors(n)].map(p=>table.get(p)?.get(n.name)).find(Boolean);
+  function number(n, depth=0) {
+    if (depth > 8) return NaN;
+    if (n?.type === 'Literal' && typeof n.value === 'number') return n.value;
+    if (n?.type === 'Identifier') return number(bound(n,bindings), depth+1);
+    if (n?.type === 'BinaryExpression' && ['*','+','-','/'].includes(n.operator)) {
+      const a=number(n.left,depth+1), b=number(n.right,depth+1);
+      return n.operator==='*' ? a*b : n.operator==='+' ? a+b : n.operator==='-' ? a-b : a/b;
+    }
+    return NaN;
+  }
+  const charge = n => {
+    const amount=number(n);
+    count++;
+    if (Number.isFinite(amount) && amount > 0) ms+=Math.ceil(amount);
+  };
+  const promiseTimers = new Set(['sleep','sleepMs','waitMs','delay']);
+  const promiseNamespaces = new Set();
+  const eventsOnce = new Set(['once']);
+  for (const n of tree.body.filter(n => n.type === 'ImportDeclaration')) {
+    for (const arm of n.specifiers) {
+      if (/^(?:node:)?timers\/promises$/.test(n.source.value)) {
+        if (arm.imported?.name === 'setTimeout') promiseTimers.add(arm.local.name);
+        if (arm.type === 'ImportNamespaceSpecifier') promiseNamespaces.add(arm.local.name);
+      }
+      if (/^(?:node:)?events$/.test(n.source.value) && arm.imported?.name === 'once') eventsOnce.add(arm.local.name);
+    }
+  }
+  const promised = n => n?.type === 'NewExpression' && n.callee.name === 'Promise';
+  const calls = nodes.filter(n=>n.type==='CallExpression');
+  const insideResolver = (callback, name) => callback?.name === name ||
+    (callback && /Function/.test(callback.type) &&
+      calls.some(n=>n.callee.name===name && n.start>=callback.start && n.end<=callback.end));
+  // These expressions bound an independent readiness/exit operation.
+  const raceGuards = new Set();
+  for (const n of calls) {
+    if (!method(n.callee,'Promise','race') || n.arguments[0]?.type!=='ArrayExpression') continue;
+    for (const item of n.arguments[0].elements) {
+      raceGuards.add(item);
+      const binding=bound(item,bindings);
+      if (binding) raceGuards.add(binding);
+    }
+  }
+  const timedGuard = n => {
+    if (raceGuards.has(n)) return true;
+    const method=parents.get(n), chain=parents.get(method);
+    return method?.type==='MemberExpression' &&
+      ['then','catch','finally','unref'].includes(method.property.name) && chain?.type==='CallExpression' &&
+      raceGuards.has(chain);
+  };
+  const abort = n => n?.type==='CallExpression' && method(n.callee,'AbortSignal','timeout');
+  const windows = new Set(), wrappers = new Map();
+  const chargeAtCall = (window, delay) => {
+    const f=[...ancestors(window)].find(p=>/Function/.test(p.type));
+    const param=f?.params.findIndex(p => p.type==='Identifier' && p.name===delay?.name);
+    if (param>=0 && (f.id || parents.get(f)?.type==='VariableDeclarator')) wrappers.set(f,param);
+    else charge(delay);
+  };
+  for (const n of calls) {
+    let signal;
+    if (timedGuard(n)) continue;
+    if (resolveCall(n.callee,eventsOnce) && n.arguments[1]?.value === 'abort') signal=n.arguments[0];
+    if (n.callee.type === 'MemberExpression' && n.callee.property.name === 'addEventListener' &&
+        n.arguments[0]?.value === 'abort') {
+      const promise=[...ancestors(n)].find(promised);
+      const resolver=promise?.arguments[0]?.params?.[0]?.name;
+      if (resolver && !timedGuard(promise) && insideResolver(n.arguments[1],resolver)) signal=n.callee.object;
+    }
+    const timer=abort(signal) ? signal : bound(signal,bindings);
+    if (!abort(timer) || windows.has(timer)) continue;
+    windows.add(timer);
+    chargeAtCall(timer,timer.arguments[0]);
+  }
+  // Callback timers only count when a promise actually waits for that timer.
+  // If another branch can resolve it (banner, socket, exit), it is a guard.
+  for (const n of calls) {
+    if (!(n.callee.type==='Identifier' && n.callee.name==='setTimeout') ||
+        promiseTimers.has(n.callee.name) || parents.get(n)?.type==='AwaitExpression') continue;
+    const promise=[...ancestors(n)].find(promised), callback=promise?.arguments[0];
+    const resolver=callback?.params?.[0];
+    if (!resolver?.name || resolver.name==='_' || !insideResolver(n.arguments[0],resolver.name) || timedGuard(promise)) continue;
+    // A resolver outside this timer is a second exit path. Other resolver
+    // references inside the one timer callback (e.g. a delayed mock read) are fine.
+    if (nodes.some(x => x.type==='Identifier' && x.name===resolver.name && x!==resolver &&
+        x.start>=callback.start && x.end<=callback.end && (x.start<n.start || x.end>n.end))) continue;
+    chargeAtCall(promise,n.arguments[1]);
+  }
+  for (const n of calls) {
+    if (timedGuard(n)) continue;
+    const wrapped=bound(n.callee,bindings) || bound(n.callee,functions);
+    if (wrappers.has(wrapped)) { charge(n.arguments[wrappers.get(wrapped)]); continue; }
+    if (resolveCall(n.callee,promiseTimers) ||
+        (n.callee.type==='MemberExpression' && n.callee.property.name==='setTimeout' && promiseNamespaces.has(n.callee.object.name)) ||
+        (n.callee.name==='setTimeout' && parents.get(n)?.type==='AwaitExpression')) charge(n.arguments[0]);
+  }
+  return [count, ms];
 }
 
 // Each check names the measured decision and the cost of undoing it.
@@ -102,7 +232,7 @@ export function checkFixturePerformance(files, waitBudgets = {}) {
     // The policy's mutation controls contain intentionally invalid source text.
     if (file === 'scripts/test-performance.test.mjs') continue;
     if (/(?:-test|\.test|-e2e|-fixture)\.[cm]?js$|(?:^|\/)test-support\/|(?:^|\/)test\/|\.sh$/.test(file)) {
-      const [count, ms] = fixtureWaitCost(source);
+      const [count, ms] = fixtureWaitCost(source, file);
       const [allowedCount, allowedMs] = waitBudgets[file] ?? [0, 0];
       if (count > allowedCount || ms > allowedMs) {
         violations.push(`${file}: fixed fixture waits increased (${count} calls, ${ms} ms). Wait for the event or condition, or advance a test clock.`);
