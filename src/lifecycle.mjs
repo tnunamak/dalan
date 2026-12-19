@@ -1,3 +1,4 @@
+import {CONTINUING_LIFECYCLE_DDL} from './continuing-lifecycle-ddl.mjs';
 // Append-only lifecycle events: one row per state change, written in the same transaction as the change.
 // Metrics derive from these rows only; anything the rows cannot show is reported as unknown with a reason, never as zero.
 import {blockedReportReason} from './finish-result.mjs';
@@ -46,6 +47,7 @@ const lifecycleObjects = new Map([
     type:'trigger', drop:'DROP TRIGGER lifecycle_events_no_delete',
     create:"CREATE TRIGGER IF NOT EXISTS lifecycle_events_no_delete BEFORE DELETE ON lifecycle_events WHEN NOT EXISTS (SELECT 1 FROM lifecycle_retention WHERE id=1 AND cutoff IS NOT NULL AND old.at<cutoff) BEGIN SELECT RAISE(ABORT, 'lifecycle events are append-only'); END",
   }],
+  ...CONTINUING_LIFECYCLE_DDL,
 ]);
 const ddlShape=sql=>{
   const tokens=(sql.match(/'(?:''|[^'])*'|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[^\s]/g)??[])
@@ -59,7 +61,7 @@ export const lifecycleSchema=`CREATE TABLE IF NOT EXISTS lifecycle_events (${lif
   CREATE TABLE IF NOT EXISTS lifecycle_daily (day TEXT NOT NULL, type TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(day,type,kind));
   CREATE TABLE IF NOT EXISTS lifecycle_retention (id INTEGER PRIMARY KEY CHECK(id=1), cutoff TEXT, rolled_up_before TEXT);
   INSERT OR IGNORE INTO lifecycle_retention(id) VALUES(1);
-  ${[...lifecycleObjects.values()].map(o=>o.create+';').join('\n')}`;
+  ${[...lifecycleObjects.values()].filter(o=>!o.continuing).map(o=>o.create+';').join('\n')}`;
 
 // Migration 72 widens the existing CHECK by rebuilding the table. Preserve only supported
 // lifecycle objects with code-owned DDL; refuse custom or altered durable definitions before any mutation.
@@ -79,6 +81,18 @@ export function addControlColumns(db) {
     if(!expected||expected.type!==row.type||typeof row.sql!=='string'||ddlShape(row.sql)!==ddlShape(expected.create)) throw schemaRefusal();
     return expected;
   });
+  if(knownObjects.some(object=>object.continuing)) {
+    const present=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='continuing_events'").get();
+    if(!present)throw schemaRefusal();
+    const columns=new Set(db.prepare("SELECT name FROM pragma_table_info('continuing_events')").all().map(row=>row.name));
+    if(!['request_id','claim_id','epoch','kind','at','source','reason','lifecycle_id'].every(column=>columns.has(column)))throw schemaRefusal();
+    const identityIndex=db.prepare("SELECT name FROM pragma_index_list('continuing_events') WHERE \"unique\"=1 AND partial=0").all()
+      .some(({name})=>{
+        const indexed=db.prepare('SELECT name FROM pragma_index_info(?)').all(name);
+        return indexed.length===1&&indexed[0].name==='lifecycle_id';
+      });
+    if(!identityIndex)throw schemaRefusal();
+  }
   const columns=db.prepare("SELECT name FROM pragma_table_info('lifecycle_events')").all().map(c=>c.name);
   const wanted=['id','request_id','claim_id','epoch','type','at','actor','source','reason','worker'];
   const missing=wanted.filter(c=>!columns.includes(c));

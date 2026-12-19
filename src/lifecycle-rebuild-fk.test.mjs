@@ -64,3 +64,46 @@ test('lifecycle rebuild refuses a renamed definition occupying a canonical index
     assert.equal(db.prepare('SELECT count(*) n FROM lifecycle_events').get().n,1);
   } finally { db.close(); }
 });
+
+test('lifecycle widening preserves shipped continuing-event triggers and retained rows',async()=>{
+  const {setupContinuingEvents}=await import('./continuing-events.mjs');
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec(`PRAGMA foreign_keys=ON;
+      CREATE TABLE lifecycle_events (id INTEGER PRIMARY KEY AUTOINCREMENT,request_id TEXT NOT NULL,claim_id TEXT,epoch INTEGER,
+        type TEXT NOT NULL CHECK(type IN ('queued','claimed')),at TEXT NOT NULL,actor TEXT NOT NULL,
+        source TEXT NOT NULL CHECK(source IN ('live','backfill')),reason TEXT,worker TEXT NOT NULL DEFAULT 'unknown');
+      CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT);
+      CREATE TABLE job_questions(request_id TEXT,question_id TEXT,PRIMARY KEY(request_id,question_id));`);
+    setupContinuingEvents(db);
+    const insert=db.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor,source) VALUES(?,?,'2026-01-01','system','live')");
+    const old=insert.run('retained','queued').lastInsertRowid;
+    const before=db.prepare('SELECT request_id,kind,lifecycle_id FROM continuing_events').all();
+    assert.equal(before.length,1);
+    assert.doesNotThrow(()=>addControlColumns(db));
+    assert.deepEqual(db.prepare('SELECT request_id,kind,lifecycle_id FROM continuing_events').all(),before);
+    const fresh=db.prepare("INSERT INTO lifecycle_events(request_id,type,at,actor,source) VALUES('new','detach','2026-01-02','system','live')").run().lastInsertRowid;
+    assert.equal(db.prepare('SELECT kind FROM continuing_events WHERE lifecycle_id=?').get(fresh).kind,'detach');
+    db.prepare('DELETE FROM lifecycle_events WHERE id=?').run(old);
+    assert.equal(db.prepare('SELECT 1 FROM continuing_events WHERE lifecycle_id=?').get(old),undefined);
+    assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys,1);
+  } finally { db.close(); }
+});
+
+test('lifecycle widening refuses incomplete shipped-trigger dependencies before changing the schema',async()=>{
+  const {setupContinuingEvents}=await import('./continuing-events.mjs');
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE lifecycle_events (id INTEGER PRIMARY KEY AUTOINCREMENT,request_id TEXT NOT NULL,claim_id TEXT,epoch INTEGER,
+      type TEXT NOT NULL CHECK(type IN ('queued','claimed')),at TEXT NOT NULL,actor TEXT NOT NULL,source TEXT NOT NULL,reason TEXT,
+      worker TEXT NOT NULL DEFAULT 'unknown');
+      CREATE TABLE bridge_state(key TEXT PRIMARY KEY,value TEXT);
+      CREATE TABLE job_questions(request_id TEXT,question_id TEXT,PRIMARY KEY(request_id,question_id));`);
+    setupContinuingEvents(db);
+    db.exec('DROP TABLE continuing_events');
+    const schema=()=>db.prepare("SELECT type,name,sql FROM sqlite_master WHERE tbl_name='lifecycle_events' ORDER BY type,name").all();
+    const before=schema();
+    assert.throws(()=>addControlColumns(db),{code:'lifecycle_schema_unrecognized'});
+    assert.deepEqual(schema(),before);
+  } finally { db.close(); }
+});
