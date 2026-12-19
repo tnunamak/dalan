@@ -27,13 +27,27 @@ const releaseFields = (created, schema) => ({
   schema_release: schema.value, ...(schema.unreadable ? { schema_release_unreadable: true } : {}),
 });
 const headerReleaseFields = header => releaseFields(releaseField(header, 'created_by_release'), releaseField(header, 'schema_release'));
+// Restore diagnostics are formed only after the staged copy is readable and
+// passes integrity checks. A legacy header may know who made the copy but
+// omit the unreadable-writer marker. Keep those two observations separate.
+export function restoreReleaseFields(header, staged) {
+  const stagedUnreadable=staged.schema_release===null&&staged.schema_release_unreadable===true;
+  if(!header) return releaseFields({value:null},
+    {value:staged.schema_release,...(staged.schema_release_unreadable?{unreadable:true}:{})});
+  const releases=headerReleaseFields(header);
+  if(releases.schema_release===null&&!releases.schema_release_unreadable&&stagedUnreadable)
+    return {...releases,schema_release_unreadable:true,schema_release_unreadable_source:'staged_database'};
+  return releases;
+}
 // Plain words for the two releases, keeping the copy's maker apart from the writer of its schema:
 // only the schema writer is a release that can run the restored copy.
 export function releaseSummary(copy) {
   const made = copy.created_by_release ? `made by Dalan ${copy.created_by_release}`
     : copy.created_by_release_unreadable ? 'maker unreadable in the copy header' : 'maker not recorded';
   const wrote = copy.schema_release ? `schema written by Dalan ${copy.schema_release}`
-    : copy.schema_release_unreadable ? 'schema writer unreadable in the copy header' : 'schema writer not recorded';
+    : copy.schema_release_unreadable
+      ? copy.schema_release_unreadable_source==='staged_database' ? 'schema writer unreadable in the staged database' : 'schema writer unreadable in the copy header'
+      : 'schema writer not recorded';
   return `${made}; ${wrote}`;
 }
 
@@ -227,8 +241,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
     if (found.archive) throw archiveRefusal();
     if (!found.has_jobs_table || found.schema < 1) throw fail('restore_not_bridge', `${file} is a SQLite database but not a Dalan bridge database; nothing was changed`);
     const header = readSealedHeader(file)?.header;
-    const releases = header ? headerReleaseFields(header)
-      : releaseFields({ value: null }, { value: found.schema_release, ...(found.schema_release_unreadable ? { unreadable: true } : {}) });
+    const releases = restoreReleaseFields(header, found);
     if (found.schema > supported) throw fail('restore_too_new', `${file} is schema ${found.schema}, newer than this Dalan supports (${supported}); nothing was changed. Install ${releases.schema_release ? `Dalan ${releases.schema_release}, the release that wrote schema ${found.schema}` : releases.schema_release_unreadable ? 'the Dalan version that wrote that schema (its writer record in this copy is unreadable)' : 'the Dalan version that wrote that schema (its writer is not recorded in this copy)'}, or pick an older copy: dalan restore --list`);
     const candidate = historyState(stage.staged);
     if (header && header.history_digest !== candidate.history_digest) throw fail('restore_unreadable', `${file} does not hold the history its header records; nothing was changed. Try an older copy: dalan restore --list`);
