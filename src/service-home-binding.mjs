@@ -110,9 +110,12 @@ function legacyStartupOwnerProof(home,config,selectedData,receipt) {
     const scope=serviceHomeDirectoryDigest(home,config);
     if(!scope||receipt.home!==home||!matchesStoredServiceHome(receipt,scope))throw unpinned();
     const data=managedServiceDataPath(home,selectedData,receipt);
-    if(readStoredServiceOwner(data,{repair:false})!==null)throw unpinned();
     const key=readServiceOperatorKey(config,{repair:false});
+    // An updater from before pins rewrites the receipt from its own copy after the new release has started, dropping the pin that start
+    // recorded but not the stored owner. A stored owner equal to the one this key and home prove is that lost pin; any other refuses.
+    const stored=readStoredServiceOwner(data,{repair:false});
     const owner=verifyManagedServiceOwner(home,config,key,receipt);
+    if(stored!==null&&stored!==owner)throw unpinned();
     return {data,scope,owner};
   } catch {throw unpinned();}
 }

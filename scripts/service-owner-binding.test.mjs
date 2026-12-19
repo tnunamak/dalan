@@ -125,6 +125,28 @@ test('a provable legacy startup records one pin without installing, and observes
   assert.equal(fs.readFileSync(file,'utf8'),bytes);
 });
 
+test('a start re-records a pin that an older updater dropped from the receipt, but never one for a different owner',t=>{
+  const {home}=fixture(t),a=home('startup-dropped'),file=path.join(a.config,'service-install.json');
+  fs.writeFileSync(path.join(a.config,'operator.key'),keyA,{mode:0o600});
+  const old={schema_version:1,home:a.home,unit:'fixture'};
+  fs.writeFileSync(file,JSON.stringify(old),{mode:0o600});
+  const start=()=>binding.inspectManagedServiceStartup(a.home,a.config,a.data,{managedLaunch:true});
+  const first=binding.pinManagedServiceOwnerOnStart(a.home,a.config,a.data,start().receipt);
+  const owner=binding.bindManagedServiceOwner(a.home,a.config,a.data,keyA,first);
+  // The 0.9.90 updater writes its pre-switch receipt back after the health check.
+  fs.writeFileSync(file,JSON.stringify(old),{mode:0o600});
+  const again=start();
+  assert.equal(again.owner_pin_pending,true);
+  const repinned=binding.pinManagedServiceOwnerOnStart(a.home,a.config,a.data,again.receipt);
+  assert.equal(repinned.install_owner_sha256,owner);
+  assert.equal(binding.bindManagedServiceOwner(a.home,a.config,a.data,keyA,repinned),owner);
+  const text=JSON.stringify(old);
+  fs.writeFileSync(file,text,{mode:0o600});
+  fs.writeFileSync(path.join(a.data,'service-owner-binding'),'0'.repeat(64)+'\n',{mode:0o600});
+  assert.throws(start,{code:'service_owner_pin_required'});
+  assert.equal(fs.readFileSync(file,'utf8'),text);
+});
+
 test('legacy startup cannot establish new ownership if the old home proof is absent or differs',t=>{
   const {home}=fixture(t),a=home('startup-refuse'),other=home('startup-other');
   const file=path.join(a.config,'service-install.json'),key=path.join(a.config,'operator.key');
