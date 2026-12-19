@@ -182,13 +182,20 @@ const destinationFields=['operator','provider','data_categories','retention','tr
 export const DESTINATION_DATA_CATEGORIES=Object.freeze({
   assignment:'assignment',assignments:'assignment',repository:'repository',result:'result',results:'result',
 });
+function categoryWarnings(categories) {
+  // Keep the owner-facing string contract and give this warning a stable code.
+  return categories?.some(category=>!Object.hasOwn(DESTINATION_DATA_CATEGORIES,category))
+    ?['unknown_destination_data_category: Custom data labels do not count toward coverage. Review the worker destination configuration.']
+    :[];
+}
 const missingDestinationDeclaration='No destination declaration: provider, data categories, retention and training are unverified.';
 export function destinationSubmissionWarnings(disclosure) {
   return disclosure==null?[missingDestinationDeclaration]:[...disclosure.data_flow_warnings??[]];
 }
 export function workerDestinationWarnings(profile) {
-  return Object.fromEntries([...profile.workers].filter(([,config])=>config.destination===undefined)
-    .map(([worker])=>[worker,destinationSubmissionWarnings(null)]));
+  return Object.fromEntries([...profile.workers].map(([worker,config])=>[worker,config.destination===undefined
+    ?destinationSubmissionWarnings(null):categoryWarnings(config.destination.data_categories)])
+    .filter(([,warnings])=>warnings.length));
 }
 function parseDestinationDeclaration(value) {
   object(value,destinationFields);
@@ -198,9 +205,6 @@ function parseDestinationDeclaration(value) {
     if(field==='data_categories') {
       if(entry!==null&&(!Array.isArray(entry)||entry.length>32||entry.some(x=>typeof x!=='string'||!x.trim()||x.length>256)))
         fail('destination.data_categories must be null or at most 32 nonempty strings');
-      if(entry?.some(category=>!Object.hasOwn(DESTINATION_DATA_CATEGORIES,category)))
-        throw Object.assign(new Error('workers: unknown destination data category; allowed values: '+Object.keys(DESTINATION_DATA_CATEGORIES).join(', ')),
-          {code:'unknown_destination_data_category'});
       result[field]=entry===null?null:[...new Set(entry)].sort();
     } else {
       if(entry!==null&&(typeof entry!=='string'||!entry.trim()||entry.length>2048))
@@ -248,8 +252,11 @@ export function destinationDisclosure(profile,worker,execution,assignment={},{re
   // invalidating existing approvals or blocking older workers.
   const jobCategories=['assignment',...(repositories.length?['repository']:[])];
   const declared=identity.declaration;
-  const canonicalCategories=new Set(declared.data_categories?.map(category=>DESTINATION_DATA_CATEGORIES[category]));
+  const canonicalCategories=new Set(declared.data_categories
+    ?.filter(category=>Object.hasOwn(DESTINATION_DATA_CATEGORIES,category))
+    .map(category=>DESTINATION_DATA_CATEGORIES[category]));
   const data_flow_warnings=[
+    ...categoryWarnings(declared.data_categories),
     ...(declared.data_categories===null
       ?['data_categories undeclared: cannot confirm this worker may receive '+jobCategories.join(', ')+' data']
       :jobCategories.filter(c=>!canonicalCategories.has(c))
