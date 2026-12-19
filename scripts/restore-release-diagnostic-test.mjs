@@ -27,8 +27,17 @@ test('missing staged writer evidence never invents a writer or marker',()=>{
   const legacy={created_by_release:'0.9.92',schema_release:null,schema_release_unreadable:'true'};
   assert.deepEqual(restoreReleaseFields(legacy,{}),{created_by_release:'0.9.92',schema_release:null});
   assert.deepEqual(restoreReleaseFields(legacy,{schema_release:'0.9.83'}),{created_by_release:'0.9.92',schema_release:null});
-  assert.deepEqual(restoreReleaseFields(null,badWriter),
-    {created_by_release:null,schema_release:null,schema_release_unreadable:true});
+  assert.deepEqual(restoreReleaseFields(null,{schema_release:null}),
+    {created_by_release:null,schema_release:null});
+  assert.deepEqual(restoreReleaseFields(null,{schema_release:'0.9.83'}),
+    {created_by_release:null,schema_release:'0.9.83'});
+});
+
+test('an unsealed copy reports the staged database, not a nonexistent copy header',()=>{
+  const restored=restoreReleaseFields(null,badWriter);
+  assert.equal(releaseSummary(restored),'maker not recorded; schema writer unreadable in the staged database');
+  assert.deepEqual(restored,{created_by_release:null,schema_release:null,schema_release_unreadable:true,
+    schema_release_unreadable_source:'staged_database'});
 });
 
 test('invalid maker text stays unreadable and does not displace staged proof',()=>{

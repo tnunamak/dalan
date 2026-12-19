@@ -32,8 +32,10 @@ const headerReleaseFields = header => releaseFields(releaseField(header, 'create
 // omit the unreadable-writer marker. Keep those two observations separate.
 export function restoreReleaseFields(header, staged) {
   const stagedUnreadable=staged.schema_release===null&&staged.schema_release_unreadable===true;
-  if(!header) return releaseFields({value:null},
-    {value:staged.schema_release,...(staged.schema_release_unreadable?{unreadable:true}:{})});
+  if(!header) return {
+    ...releaseFields({value:null},{value:staged.schema_release,unreadable:stagedUnreadable}),
+    ...(stagedUnreadable?{schema_release_unreadable_source:'staged_database'}:{}),
+  };
   const releases=headerReleaseFields(header);
   if(releases.schema_release===null&&!releases.schema_release_unreadable&&stagedUnreadable)
     return {...releases,schema_release_unreadable:true,schema_release_unreadable_source:'staged_database'};
@@ -242,7 +244,13 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
     if (!found.has_jobs_table || found.schema < 1) throw fail('restore_not_bridge', `${file} is a SQLite database but not a Dalan bridge database; nothing was changed`);
     const header = readSealedHeader(file)?.header;
     const releases = restoreReleaseFields(header, found);
-    if (found.schema > supported) throw fail('restore_too_new', `${file} is schema ${found.schema}, newer than this Dalan supports (${supported}); nothing was changed. Install ${releases.schema_release ? `Dalan ${releases.schema_release}, the release that wrote schema ${found.schema}` : releases.schema_release_unreadable ? 'the Dalan version that wrote that schema (its writer record in this copy is unreadable)' : 'the Dalan version that wrote that schema (its writer is not recorded in this copy)'}, or pick an older copy: dalan restore --list`);
+    if (found.schema > supported) {
+      const unreadableIn = releases.schema_release_unreadable_source === 'staged_database' ? 'the staged database' : 'this copy';
+      const writer = releases.schema_release ? `Dalan ${releases.schema_release}, the release that wrote schema ${found.schema}`
+        : releases.schema_release_unreadable ? `the Dalan version that wrote that schema (its writer record in ${unreadableIn} is unreadable)`
+        : 'the Dalan version that wrote that schema (its writer is not recorded in this copy)';
+      throw fail('restore_too_new', `${file} is schema ${found.schema}, newer than this Dalan supports (${supported}); nothing was changed. Install ${writer}, or pick an older copy: dalan restore --list`);
+    }
     const candidate = historyState(stage.staged);
     if (header && header.history_digest !== candidate.history_digest) throw fail('restore_unreadable', `${file} does not hold the history its header records; nothing was changed. Try an older copy: dalan restore --list`);
     const backup = { path: file, schema: found.schema, ...releases, size: fs.statSync(file).size, encrypted: !!header, jobs: candidate.high_water.assignments, newest: candidate.high_water.newest_created_at };

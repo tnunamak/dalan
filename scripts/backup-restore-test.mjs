@@ -338,8 +338,8 @@ test('an unreadable schema-writer record stays unreadable in backup, header, lis
   const vacuum = new DatabaseSync(db); vacuum.prepare('VACUUM INTO ?').run(plain); vacuum.close();
   assert.throws(() => restoreDatabase(db, plain, { supported: SUPPORTED_SCHEMA_VERSION - 1, witnessRoot: witnessDir(home) }), error => {
     assert.equal(error.code, 'restore_too_new');
-    assert.match(error.message, /writer record in this copy is unreadable/);
-    assert.doesNotMatch(error.message, /not recorded/);
+    assert.match(error.message, /writer record in the staged database is unreadable/);
+    assert.doesNotMatch(error.message, /not recorded|copy header|FAKE-LINE/);
     return true;
   });
   // A crafted header schema adds no line to the plain list and is shown as unreadable there.
