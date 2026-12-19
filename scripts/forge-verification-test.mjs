@@ -305,6 +305,39 @@ test('same display name keeps distinct forge check identities apart', () => {
   assert.deepEqual(result.entry.checks.filter(c => c.flaky).map(c => c.attempts.map(a => a.state)), [['failed', 'passed']]);
 });
 
+test('audit scan checks opening work and every clock sample without certifying absence',()=>{
+  const run=(times,options={})=>{
+    let snapshots=0, reads=0, i=0;
+    const result=scanPublicationAuditProof({
+      snapshot:()=>{snapshots++;return {identity:'ordinary-fixture',end:0};},
+      read:()=>{reads++;assert.fail('empty fixture should not read bytes');},
+    },()=>false,{now:()=>{
+      const value=times[i++];
+      if(value instanceof Error)throw value;
+      return value;
+    },...options});
+    assert.equal(reads,0);
+    return [result,snapshots];
+  };
+  const cases=[
+    [[0,51,51],{},'slice_time_budget',1],
+    [[0,20],{scanMs:20},'scan_time_budget',1],
+    [[NaN],{},'clock_unavailable',0],
+    [[0,0,NaN,0],{},'clock_unavailable',1],
+    [[0,10,9,11],{},'clock_unavailable',1],
+    [[0,0,50],{scanMs:50},'scan_time_budget',1],
+    [[0,0,0,new Error('mock clock')],{},'clock_unavailable',2],
+  ];
+  for(const [times,options,reason,count] of cases){
+    const [result,snapshots]=run(times,options);
+    assert.equal(result.state,'incomplete');
+    assert.equal(result.reason,reason);
+    assert.equal(snapshots,count);
+    assert.equal(result.coverage,undefined);
+  }
+  assert.deepEqual(run([0,1,2,3]),[{state:'absent',coverage:{identity:'ordinary-fixture',end:0}},2]);
+});
+
 test('bounded audit scan preserves latest physical proof and only certifies absence after completeness',()=>{
   const lines=[
     '{"request_id":"ignored","memo":{"x":[1,"escaped\\n🍐"]}}',

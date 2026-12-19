@@ -12,23 +12,35 @@ export function scanPublicationAuditProof(source,select,{
   const options={chunkBytes,recordBytes,scanBytes,sliceMs,scanMs};
   if(Object.entries(options).some(([name,value])=>!Number.isSafeInteger(value)||value<1||value>limits[name]))
     return incomplete('unsupported_budget');
+  let previous=-Infinity;
+  const sample=()=>{
+    let current;
+    try{current=now();}catch{return null;}
+    if(!Number.isFinite(current)||current<previous)return null;
+    previous=current;
+    return current;
+  };
+  const started=sample();
+  if(started===null)return incomplete('clock_unavailable');
+  const elapsed=(current,slice)=>{
+    if(current===null)return 'clock_unavailable';
+    if(current-started>=scanMs)return 'scan_time_budget';
+    return current-slice>=sliceMs?'slice_time_budget':null;
+  };
+  const timed=slice=>elapsed(sample(),slice);
   let pin;
   try { pin=source.snapshot(); }catch{return incomplete('source_unavailable');}
+  const openingLate=timed(started);if(openingLate)return incomplete(openingLate);
   if(typeof pin?.identity!=='string'||!pin.identity||pin.identity.length>512||
       !Number.isSafeInteger(pin.end)||pin.end<0)return incomplete('invalid_source_boundary');
   const {identity,end}=pin;
   if(end>scanBytes)return incomplete('scan_byte_budget');
   const record=new Uint8Array(recordBytes),decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
-  const started=now();
   let used=0,offset=0,recordStart=0,latest=null;
-  const timed=slice=>{
-    const current=now();
-    if(!Number.isFinite(started)||!Number.isFinite(current)||current<slice||slice<started)return 'clock_unavailable';
-    if(current-started>=scanMs)return 'scan_time_budget';
-    return current-slice>=sliceMs?'slice_time_budget':null;
-  };
   while(offset<end) {
-    const slice=now(), size=Math.min(chunkBytes,end-offset);
+    const slice=sample(), startLate=elapsed(slice,slice);
+    if(startLate)return incomplete(startLate);
+    const size=Math.min(chunkBytes,end-offset);
     let bytes;
     try{bytes=source.read(offset,size);}catch{return incomplete('source_read_failed');}
     if(!(bytes instanceof Uint8Array)||bytes.length===0||bytes.length>size)return incomplete('source_read_incomplete');
@@ -72,7 +84,8 @@ export function scanPublicationAuditProof(source,select,{
     const expired=timed(slice);if(expired)return incomplete(expired);
   }
   if(used!==0)return incomplete('unfinished_record');
-  const checking=now();
+  const checking=sample(), closingLate=elapsed(checking,checking);
+  if(closingLate)return incomplete(closingLate);
   let after;
   try{after=source.snapshot();}catch{return incomplete('source_unavailable');}
   const late=timed(checking);if(late)return incomplete(late);
