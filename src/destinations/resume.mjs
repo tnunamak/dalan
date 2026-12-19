@@ -211,7 +211,8 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
   function localFence(item,row,started) {
     if(muted(row)) { store.quietDelivery(item.id,muted(row));notify(item.request_id);return answer('pending',muted(row)); }
     if(store.paused()) return answer('pending','bridge paused before send');
-    if(row.status==='cancelled'||!recoverPrompt(item,row)) return answer('suppressed','request resolved or notification unavailable');
+    if(row.status==='cancelled'||store.ownerQuestionNoticeRefusal?.(item)||!recoverPrompt(item,row))
+      return answer('suppressed','request resolved or notification unavailable');
     if(!started?.attempt_id||!store.deliveryAttemptIsCurrent?.(item.id,started.attempt_id))
       return answer('pending','delivery attempt changed before send');
     return null;
@@ -298,7 +299,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         let startBytes=null;
         const authorize=()=>{
           const now=store.get(item.request_id);
-          if(now?.status==='cancelled') return {qualified:false,reason:'withdrawn'};
+          if(now?.status==='cancelled'||store.ownerQuestionNoticeRefusal?.(item)) return {qualified:false,reason:'withdrawn'};
           if(muted(now)||store.paused()) return {qualified:false,reason:'muted'};
           return {qualified:true};
         };
@@ -310,6 +311,8 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           return Buffer.from(text);
         };
         const claim=(ctx=null)=>{
+          const fence=localFence(item,store.get(item.request_id),started);
+          if(fence)return {state:'refused',reason:'inbox_only:notice_no_longer_current'};
           const claimed=reserveWake(current,item,prompt,ctx);
           if(claimed.uncertain) return {state:'uncertain'};
           if(!claimed.ok) return {state:'refused',reason:claimed.reason};
@@ -322,8 +325,8 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
           startBytes=read.bytes.toString('utf8');
           // v3:404: only the claimant that reserved the occurrence holds its fence. One that merely replays it, or whose binding
           // changed, is refused with a typed reason; the effect and the inbox result are left as they were.
-          const started=store.w2Effects.startSending(claimed.effectKey,{fence:claimed.fence});
-          if(!started.ok) return {state:'refused',reason:typedReason(started.reason)};
+          const dispatch=store.w2Effects.startSending(claimed.effectKey,{fence:claimed.fence});
+          if(!dispatch.ok) return {state:'refused',reason:typedReason(dispatch.reason)};
           // Fence the non-idempotent side effect. A crash anywhere after writing the marker can lose a wake, but it must not
           // wake a session a second time blindly.
           ledger.record(attempt);
@@ -344,7 +347,11 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         // gets them up front and `claim` still refuses the start. Every other runner gets only what the start read returned.
         const result=await runner({harness:latest.saved.harness,sessionId:latest.saved.session_id,prompt:runnerClaims?prompt:startBytes,effectId:effectFor(item),
           kind:item.kind,route:`resume:${resumeRouteOf(current)}`,revision:Number(current.revision)||0,claim});
-        if(!sendStarted) return result?.state==='uncertain'?uncertain(false):result?.state==='pending'?answer('pending',typedReason(result?.reason)):answer('suppressed',typedReason(result?.reason));
+        if(!sendStarted) {
+          if(result?.state==='delivered') return answer('suppressed','inbox_only:dispatch_receipt_missing');
+          return result?.state==='uncertain'?uncertain(false):result?.state==='pending'
+            ?answer('pending',typedReason(result?.reason)):answer('suppressed',typedReason(result?.reason));
+        }
         // No refund for an ambiguous acceptance (v3:360). A runner with host receipts settled the effect from its signed
         // receipt; these interim edges are only for a runner without one.
         if(store.w2Effects.get(effectKey)?.state==='sending')

@@ -10,7 +10,8 @@ import { QUESTION_PARK_MAX_MS, clarificationsUsed, questionReminderInterval } fr
 import { inboxItem } from '../src/inbox.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
 import { ownerInboxStream } from '../src/w2-owner-inbox-stream.mjs';
-import { messageFor } from '../src/destinations/t3.mjs';
+import { createT3Destination, messageFor } from '../src/destinations/t3.mjs';
+import {createResumeDestination} from '../src/destinations/resume.mjs';
 import {ownerNoticeRoute,bridgeMayQueueOwnerWake} from '../src/owner-notice-route.mjs';
 
 const HOUR = 3_600_000;
@@ -441,4 +442,126 @@ test('bounded notice route policy never makes a native follower a second bridge 
     assert.ok(!JSON.stringify(selected).includes('fixture-'),'no destination identifiers in the owner notice policy');
     assert.equal(Object.hasOwn(selected,'accepted'),false,'a route candidate cannot claim delivery');
   }
+});
+
+// Only injected adapters and a temporary Store; no real destination is contacted.
+const TRACE_THREAD='11111111-1111-4111-8111-111111111111';
+const TRACE_ENV='fake-env', TRACE_GENERATION={threadId:TRACE_THREAD,environmentId:TRACE_ENV,runId:'fake-run',ordinal:1};
+const noticeState=(s,id)=>s.db.prepare('SELECT state FROM notifications WHERE id=?').get(id).state;
+const noticeFor=(s,id,kind)=>s.due().find(n=>n.request_id===id&&n.kind===kind);
+function t3Trace(store,{duringInspect=()=>{},dispatch=()=>undefined}={}){
+  const trace=[], keys=new Set();
+  const adapter=createT3Destination({store,env:{},quiet:()=>null,mainThreadIds:()=>[],
+    inspectThread:async()=>{trace.push('inspect');duringInspect();return {state:'active',generation:TRACE_GENERATION};},
+    callT3:async()=>{trace.push('dispatch');return dispatch();},
+    w2Wake:{claimThread:()=>{trace.push('reserve');return {state:'sending',effectKey:'fake-effect'};},
+      settleThread:(_key,outcome)=>{trace.push(outcome);return {ok:true};}},
+    ackLedger:{key:(...args)=>JSON.stringify(args),has:key=>keys.has(key),record:key=>{trace.push('ack');keys.add(key);}}});
+  return {adapter,trace,keys};
+}
+function traceSubmit(store,id){
+  store.submit(payload(id),{mode:'t3',threadId:TRACE_THREAD},TRACE_ENV,'owner');
+  store.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?').run(JSON.stringify(TRACE_GENERATION),id);
+}
+test('wake outbox: an answer after claim of an exact pending notice prevents adapter dispatch',async t=>{
+  const {store}=open(); t.after(()=>store.db.close());
+  const id='trace-stale', q='trace-q';
+  traceSubmit(store,id);
+  ask(store,id,claim(store,id),q);
+  const item=noticeFor(store,id,'blocker'); assert.ok(item);
+  const started=store.startAttempt(item.id,null); assert.ok(started);
+  let reads=0;
+  const f=t3Trace(store,{duringInspect:()=>{if(++reads===2)answer(store,id,q,'answered while inspecting');}});
+  const sent=await f.adapter.send(item,{started});
+  store.finishAttempt(item.id,started.attempt_id,sent.state,sent.reason);
+  assert.deepEqual(f.trace,['inspect','inspect']);
+  assert.equal(sent.state,'suppressed');
+  assert.equal(noticeState(store,item.id),'suppressed');
+});
+
+test('wake outbox: a dropped wake leaves its original result available to its inbox reader',t=>{
+  const {store}=open(); t.after(()=>store.db.close());
+  const id='trace-dropped'; traceSubmit(store,id);
+  const c=claim(store,id);
+  store.finish(id,c.claim_id,'completed','retained fixture result','retained body');
+  const item=noticeFor(store,id,'t3'); assert.ok(item);
+  store.holdDelivery(item.id,'fake thread expired before wake');
+  store.retireHeld(item.id,'fake thread deleted',{keepWait:true});
+  assert.ok(!noticeFor(store,id,'t3'),'no additional dispatch is queued');
+  const view=store.ownerInbox(id);
+  assert.equal(view.outcome,'completed');
+  assert.equal(view.delivered_t3,false);
+  assert.equal(inboxItem({request_id:id,status:'finished',inbox:view}).next[0],`dalan get ${id}`);
+  assert.equal(store.get(id).report.summary,'retained fixture result');
+});
+
+test('wake outbox: an uncertain dispatch records no positive ACK and stays out of retry',async t=>{
+  const {store}=open(); t.after(()=>store.db.close());
+  const id='trace-uncertain'; traceSubmit(store,id);
+  const c=claim(store,id); store.finish(id,c.claim_id,'completed','retained after unknown','retained body');
+  const item=noticeFor(store,id,'t3'); assert.ok(item);
+  const started=store.startAttempt(item.id,null); assert.ok(started);
+  const f=t3Trace(store,{dispatch:()=>{throw new Error('fixture: response lost after send');}});
+  const sent=await f.adapter.send(item,{started});
+  store.finishAttempt(item.id,started.attempt_id,sent.state,sent.reason);
+  assert.deepEqual(f.trace,['inspect','inspect','reserve','dispatch','unknown']);
+  assert.equal(noticeState(store,item.id),'uncertain');
+  assert.equal(f.keys.size,0);
+  assert.equal((await f.adapter.reconcilePositiveAck(item,store.get(id))).state,'ambiguous');
+  assert.equal(store.startAttempt(item.id,null),null);
+  assert.equal(store.ownerInbox(id).delivered_t3,false);
+  assert.equal(store.get(id).report.summary,'retained after unknown');
+});
+
+test('wake outbox: a false runner acceptance without a pre-dispatch claim cannot become delivered',async t=>{
+  const {store}=open(); t.after(()=>store.db.close());
+  const id='trace-false-accept', session='11111111-1111-4111-8111-111111111111', home='/fixture/bridge-home';
+  store.submit(payload(id),{mode:'resume',address:`claude:${session}`},'', 'owner');
+  store.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?')
+    .run(JSON.stringify({harness:'claude',session_id:session,bridge_home:home,offered_at:2}),id);
+  const c=claim(store,id); store.finish(id,c.claim_id,'completed','original result','retained body');
+  const item=noticeFor(store,id,'t3'); assert.ok(item);
+  const started=store.startAttempt(item.id,null); assert.ok(started);
+  const trace=[], keys=new Set();
+  const adapter=createResumeDestination({store,runnerClaims:true,resumeBridgeHome:home,
+    resumeCommands:{claude:['/fixture/never-start','{session_id}','{prompt}','{effect_id}']},
+    inspectResumeSession:async()=>({state:'active',harness:'claude',sessionId:session,bridgeHome:home,createdAt:1,sessionClass:'terminal'}),
+    runResume:async()=>{trace.push('returned acceptance without claim');return {state:'delivered'};},
+    ackLedger:{key:(...args)=>JSON.stringify(args),has:k=>keys.has(k),record:k=>keys.add(k)}});
+  const sent=await adapter.send(item,{started});
+  store.finishAttempt(item.id,started.attempt_id,sent.state,sent.reason);
+  assert.deepEqual(trace,['returned acceptance without claim']);
+  assert.deepEqual(sent,{state:'suppressed',reason:'inbox_only:dispatch_receipt_missing',sendStarted:false});
+  assert.equal(noticeState(store,item.id),'suppressed');
+  assert.equal(keys.size,0);
+  assert.equal((await adapter.reconcilePositiveAck(item,store.get(id))).state,'ambiguous');
+  assert.equal(store.ownerInbox(id).delivered_t3,false);
+});
+
+test('wake outbox: the deferred resume claim rechecks a question answered while the host was preparing',async t=>{
+  const {store}=open(); t.after(()=>store.db.close());
+  const id='trace-deferred-claim', q='deferred-q', session=TRACE_THREAD, home='/fixture/bridge-home';
+  store.submit(payload(id),{mode:'resume',address:`claude:${session}`},'', 'owner');
+  store.db.prepare('UPDATE assignments SET parent_generation=? WHERE request_id=?')
+    .run(JSON.stringify({harness:'claude',session_id:session,bridge_home:home,offered_at:2}),id);
+  ask(store,id,claim(store,id),q);
+  const item=noticeFor(store,id,'blocker'); assert.ok(item);
+  const started=store.startAttempt(item.id,null); assert.ok(started);
+  const keys=new Set();
+  let deferredClaim;
+  const adapter=createResumeDestination({store,runnerClaims:true,resumeBridgeHome:home,
+    resumeCommands:{claude:['/fixture/never-start','{session_id}','{prompt}','{effect_id}']},
+    inspectResumeSession:async()=>({state:'active',harness:'claude',sessionId:session,bridgeHome:home,createdAt:1,sessionClass:'terminal'}),
+    runResume:async({claim:reserve})=>{
+      answer(store,id,q,'answered before host claim');
+      deferredClaim=reserve(); return {state:'delivered'};
+    },
+    ackLedger:{key:(...args)=>JSON.stringify(args),has:k=>keys.has(k),record:k=>keys.add(k)}});
+  const sent=await adapter.send(item,{started});
+  store.finishAttempt(item.id,started.attempt_id,sent.state,sent.reason);
+  assert.deepEqual(deferredClaim,{state:'refused',reason:'inbox_only:notice_no_longer_current'});
+  assert.equal(sent.sendStarted,false);
+  assert.equal(noticeState(store,item.id),'suppressed');
+  assert.equal(keys.size,0);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM w2_effects WHERE request_id=?').get(id).n,0);
 });

@@ -91,8 +91,9 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
     if(!inspected?.thread||inspected.thread.id!==delivery.threadId||inspected.thread.deletedAt||!inspected.runtime?.environmentId) throw new Error('thread unavailable');
     return inspected;
   };
-  // A usage-break notice is moot once the break ended or none of its requests is still queued.
-  const moot=item=>item.kind==='break'&&store.breakNoticeMoot(item);
+  // Recheck at each asynchronous inspection cut: a pending result still exists when
+  // its question is answered, while a break can become moot without ending the request.
+  const moot=item=>(item.kind==='break'&&store.breakNoticeMoot(item))||Boolean(store.ownerQuestionNoticeRefusal?.(item));
   return {
     name:'t3',
     quietReason:quiet,

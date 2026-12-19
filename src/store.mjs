@@ -8093,7 +8093,7 @@ export class Store {
     });
   }
   setPause(reason) { return this.transaction(() => { this.db.prepare('UPDATE operator_state SET paused_at=?,reason=? WHERE id=1').run(reason?this.stamp():null,reason||null); if(!reason) this.restartSkipClock(); return {paused:!!reason,reason:reason||null}; }); }
-  suppressStaleQuestion(row) {
+  ownerQuestionNoticeRefusal(row) {
     if(!row||!['blocker','wait'].includes(row.kind)||!row.body) return false;
     let body;try{body=JSON.parse(row.body);}catch{return false;}
     if(typeof body.note!=='string'||!Number.isInteger(body.epoch)||!Number.isInteger(body.owner_note_seq)) return false;
@@ -8105,12 +8105,17 @@ export class Store {
       if(park) current=question.answered_at===null&&park.state==='parked'&&park.epoch===body.epoch&&park.expires_ms>this.nowMs()
         &&(!body.question_reminder||this.questionReminderCurrent(row.request_id,body.question_id));
       else if(question&&question.answered_at===null&&question.epoch===body.epoch) try{this.assertQuestionGrant(row.request_id,question);current=true;}catch{}
-      if(!current) return this.db.prepare("UPDATE notifications SET state='suppressed',last_error='structured question no longer current' WHERE id=? AND state IN ('pending','failed','waiting','quiet')").run(row.id).changes===1;
+      if(!current) return 'structured question no longer current';
       return false;
     }
     const claim=this.db.prepare('SELECT epoch FROM claims WHERE request_id=?').get(row.request_id);
     if(!claim||body.epoch>=claim.epoch) return false;
-    return this.db.prepare("UPDATE notifications SET state='suppressed',last_error='claim epoch superseded question' WHERE id=? AND state IN ('pending','failed','waiting','quiet')").run(row.id).changes===1;
+    return 'claim epoch superseded question';
+  }
+  suppressStaleQuestion(row) {
+    const reason=this.ownerQuestionNoticeRefusal(row);
+    if(!reason) return false;
+    return this.db.prepare("UPDATE notifications SET state='suppressed',last_error=? WHERE id=? AND state IN ('pending','failed','waiting','quiet')").run(reason,row.id).changes===1;
   }
   startAttempt(id,argv) { return this.transaction(() => {
     const row=this.db.prepare('SELECT * FROM notifications WHERE id=?').get(id);
