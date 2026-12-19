@@ -3,6 +3,7 @@ import {implementationSubmissionWarnings} from './implementation-patch-guidance.
 import {skippedCheckActivity} from './check-response.mjs';
 import {deletedArtifactJob,deletedError} from './job-delete.mjs';
 import { asFreshAcpIntent, workOfferFingerprint, readOwnerSecret } from './owner-capability.mjs';
+import { inspectOwnerOffer } from './owner-offer-inspection.mjs';
 import { isProblemCandidate, problemDocument, PROBLEM_CONTENT_TYPE } from './http-problems.mjs';
 import { resolveRequesterRoute, ROUTE_UNLABELLED } from './requester-route.mjs';
 import { publicationRequestOf } from './publication-operations.mjs';
@@ -3428,6 +3429,13 @@ const adminServer=http.createServer(async(req,res)=>{
       const history=store.subagentHistory(url.searchParams.get('id'),req.headers['x-owner-capability'],
         Number(url.searchParams.get('after')??0),Number(url.searchParams.get('limit')??30));
       return json(res,200,{...history,work:history.work.map(item=>projectedOwnerRead(item,true))});
+    }
+    if(req.method==='GET'&&url.pathname==='/owner-offer-inspect') {
+      res.setHeader('Cache-Control','no-store');
+      const requestId=id(url.searchParams.get('id'));
+      const subagentId=url.searchParams.get('subagent_id');
+      const status=inspectOwnerOffer(store,{requestId,subagentId,token:req.headers['x-owner-capability']});
+      return json(res,200,{...status,status:requesterStatus(status.status,requestId)});
     }
     if(url.pathname==='/get') {
       const requestId=id(url.searchParams.get('id'));

@@ -244,7 +244,7 @@ const workTools = [
   workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,overlap:{type:'boolean',default:false,description:'Set true only to deliberately start new work on this handle while its previous offer is still open. Default: Dalan refuses with subagent_offer_unresolved.'},...localSelectionProps},['assignment']),
   workTool('dalan_work_recover','Recover work','Give subagent_id for continuing work, or request_id alone for a job sent with dalan_submit. After an unconfirmed offer, use the complete recovery arguments from its reply.',
-    {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput,consumer:{type:'string',maxLength:300,description:'Plain work only: who takes the result in, as submit names it (leave out for the current agent session; a placeholder is replaced by it). The read counts as taken in for this reader.'}},[],true),
+    {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput,inspect_only:{type:'boolean',description:'Inspect the authorized status of the two supplied IDs without taking in a result. It does not verify an unconfirmed offer.'},consumer:{type:'string',maxLength:300,description:'Plain work only: who takes the result in, as submit names it (leave out for the current agent session; a placeholder is replaced by it). The read counts as taken in for this reader.'}},[],true),
   workTool('dalan_work_artifact','Read exact work artifact','Return bounded sealed bytes for this authorized work and subagent, including intermediate artifacts before finish.',
     {...workIdProps,artifact_id:workArtifactId},['subagent_id','request_id','artifact_id'],true),
   workTool('dalan_work_follow','Follow up on continuing work','Offer a new request on the same handle after an identified predecessor.',
@@ -965,6 +965,25 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
             ? `Select Markdown or text up to ${maxBytes.toLocaleString('en-US')} UTF-8 bytes. No request was submitted.`
             : 'The selected local text could not be shared. No request was submitted.');
         }
+      }
+      if(name==='dalan_work_recover'&&args.inspect_only===true) {
+        const {request_id:work,subagent_id:handle}=args;
+        if(!work||!handle||args.after!==undefined||args.consumer!==undefined||args.offer_fingerprint!==undefined)
+          throw fail('inspect_only requires request_id and subagent_id, without offer_fingerprint, consumer or after');
+        const token=credential(handle);
+        let result;
+        try {
+          result=await sendOwner(work,'/owner-offer-inspect?id='+esc(work)+'&subagent_id='+esc(handle),token);
+        } catch {
+          // An older server has no endpoint. Never substitute /get: even a
+          // peek there can record a fetch, before any recovery receipt exists.
+          throw unavailable('offer_inspection_unavailable','The bridge could not inspect the original ID without taking in a result. The offer remains unconfirmed; do not submit again.');
+        }
+        if(result?.request_id!==work||result.subagent_id!==handle||result.inspection!=='status_only'||
+           !['queued','claimed','checking','finished','cancelled'].includes(result.status))
+          throw unavailable('offer_inspection_unavailable','The bridge did not return matching status-only inspection. The offer remains unconfirmed; do not submit again.');
+        return asResult({value:{request_id:work,subagent_id:handle,status:result.status,inspection:'status_only',
+          request_certainty:'unconfirmed',offer_identity_verified:false}});
       }
       // Recover plain work with the original saved owner authority, never a
       // guessed continuing handle or an operator capability.
