@@ -8,6 +8,25 @@ import {Store,SUPPORTED_SCHEMA_VERSION as supported} from '../src/store.mjs';
 import {backupDatabase,listCopies,restoreDatabase} from '../src/db-backup.mjs';
 import {openSealed,readOwnerKey,readSealedHeader,sealFile,snapshotKey} from '../src/upgrade-snapshot.mjs';
 import {createAcceptedRecoveryReplay,createRecoveryPointGate,verifyServiceRecoveryPoint} from '../src/service-recovery-point.mjs';
+import * as recoveryPoint from '../src/service-recovery-point.mjs';
+
+test('large Store gets enough time for a preview over the old 120-second ceiling',async t=>{
+  const h=setup(t);
+  const sized=path.join(h.data,'sized.db');
+  fs.closeSync(fs.openSync(sized,'wx',0o600));
+  fs.truncateSync(sized,2*1024**3);
+  fs.writeFileSync(sized+'-wal','');
+  fs.truncateSync(sized+'-wal',64*1024**2);
+  const requiredMs=280_000;
+  const fakeChild=(_program,_argv,options,done)=>{
+    assert.ok(options.timeout>requiredMs && options.timeout<=1_800_000);
+    assert.equal(options.killSignal,'SIGKILL');
+    const error=options.timeout<requiredMs?new Error('simulated child deadline'):null;
+    done(error,JSON.stringify({fixture:'slow preview finished'}),'');
+  };
+  assert.deepEqual(await recoveryPoint.runIsolatedRecoveryCheck({...h,dbFile:sized},fakeChild),
+    {fixture:'slow preview finished'});
+});
 
 function setup(t) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-recovery-point-'));
@@ -19,6 +38,37 @@ function setup(t) {
   t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
   return {home,data,dbFile,configRoot,witnessRoot,supported};
 }
+
+test('admission reports an abandoned unsealed upload without vouching for its bytes',t=>{
+  const h=setup(t);
+  const original=new Store(h.dbFile);
+  const id='abandoned-recovery-upload-job';
+  original.submit({schema_version:1,request_id:id,brief:'unfinished upload',inputs:[],
+    expected_output:'findings',execution_scope:'read-only'},{mode:'none'},'','owner');
+  original.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sealed,created_at) VALUES(?,?,?,?,?,?,0,?)")
+    .run('abandoned-recovery-upload',id,'no-longer-active','upload',path.join(h.home,'absent.body'),24,new Date().toISOString());
+  original.db.close();
+  const point=backupDatabase(h.dbFile,h).path;
+  const proof=restoreDatabase(h.dbFile,point,{...h,verifyAdmissionSnapshot:true});
+  assert.equal(proof.witness.ok,true);
+  assert.deepEqual(proof.witness.abandoned_uploads,{count:1,ids:['abandoned-recovery-upload']});
+  assert.equal(restoreDatabase(h.dbFile,point,h).witness.code,'restore_artifact_unverified','in-place validation is unchanged');
+});
+
+test('admission checks the authenticated snapshot while actual restore refuses newer work',t=>{
+  const h=setup(t);
+  const original=new Store(h.dbFile);
+  const point=backupDatabase(h.dbFile,h).path;
+  original.submit({schema_version:1,request_id:'later-recovery-work',brief:'arrived during preview',
+    inputs:[],expected_output:'findings',execution_scope:'read-only'},{mode:'none'},'','owner');
+  original.db.close();
+  assert.equal(restoreDatabase(h.dbFile,point,h).witness.ok,false,'do not authorize replacement of a newer Store');
+  const admission=restoreDatabase(h.dbFile,point,{...h,verifyAdmissionSnapshot:true});
+  assert.equal(admission.witness.ok,true);
+  assert.equal(admission.applied,false);
+  fs.writeFileSync(path.join(h.configRoot,'service-install.json'),'{"fixture":false}');
+  assert.equal(restoreDatabase(h.dbFile,point,{...h,verifyAdmissionSnapshot:true}).witness.code,'restore_config_unverified');
+});
 
 test('startup replaces the manifest-less recovery gap and reuses the verified point on restart',async t=>{
   const h=setup(t);

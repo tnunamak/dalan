@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { PRE_UPGRADE_SUFFIX, discardScratch, stampOf } from './pre-migration-backup.mjs';
 import { isSealed, openSealed, readOwnerKey, readSealedHeader, sealFile, snapshotKey } from './upgrade-snapshot.mjs';
-import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness } from './restore-witness.mjs';
+import { checkRestore, checkAdmissionSnapshot, defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness } from './restore-witness.mjs';
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
 import { carryLiveHighWater } from './w4-restore.mjs';
@@ -280,7 +280,8 @@ function checkStagedConfig(stage, dbFile, configRoot, timeout) {
 // A copy is restored only when it matches the newest witness checkpoint and the covered live history (see restore-witness.mjs);
 // otherwise it is `restore_unverified` and archive-only, and `archive` writes it read-only to a folder outside the home. Every check runs against a staged copy before
 // anything is moved. `isRunning`, `stopHelp` and `startHelp` come from the caller, which knows how this home is served.
-export function restoreDatabase(dbFile, source, { supported, apply = false, verifyStaged = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now(), scratchDirectory = null, managedHome } = {}) {
+export function restoreDatabase(dbFile, source, { supported, apply = false, verifyStaged = false, verifyAdmissionSnapshot = false, archive = null, isRunning = () => false, stopHelp = '', startHelp = '', configRoot = null, witnessRoot = null, fenceWaitMs = 5000, now = Date.now(), scratchDirectory = null, managedHome } = {}) {
+  if(verifyAdmissionSnapshot&&(apply||archive||!configRoot))throw fail('restore_config_unverified','Admission proof is a read-only preview for the exact owner configuration.');
   if(!archive)assertManagedRestoreCoverage(dbFile,{managedHome});
   if(apply&&!archive)assertBridgeDatabaseOpen(dbFile,{managedHome});
   const file = path.resolve(source);
@@ -328,9 +329,25 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, veri
         ||header.issuer_generation!==issuerGeneration(configRoot)
         ||recoveryConfigGeneration(configRoot,snapshotKey(readOwnerKey(dbFile)))!==header.config_generation)
         throw fail('restore_config_unverified','The exact saved owner configuration cannot be proved. The current Store was not changed. This copy is archive-only.');
-      verifyRecoveryArtifacts(stage.staged,dbFile);
+      return verifyRecoveryArtifacts(stage.staged,dbFile,{admissionAt:verifyAdmissionSnapshot?now:null});
     };
     const verdict = live => { try { assertConfig(); const witness = checkRestore({ witnessRoot: root, homeId, candidate, issuer, live: overCopy(live) }); return { ok: true, generation: witness.witness_generation, at: witness.at }; } catch (error) { if (!error.code) throw error; return { ok: false, code: error.code, message: error.message, error }; } };
+    if(verifyAdmissionSnapshot) {
+      let seen;
+      try {
+        if(header?.kind!=='backup') throw fail('restore_unreadable','Admission requires a sealed backup.');
+        assertConfig();
+        const witness=checkAdmissionSnapshot({witnessRoot:root,homeId,candidate,issuer,live:liveState(dbFile),now,createdAt:header.created_at});
+        checkStagedConfig(stage,dbFile,configRoot);
+        const abandoned=assertConfig();
+        seen={ok:true,generation:witness.witness_generation,at:witness.at,
+          ...(abandoned?.count?{abandoned_uploads:abandoned}:{})};
+      } catch(error) {
+        if(!error.code)throw error;
+        seen={ok:false,code:error.code,message:error.message};
+      }
+      return {...plan,witness:seen};
+    }
     if (!apply) {
       let seen = verdict(fs.existsSync(dbFile) ? liveState(dbFile) : null);
       if(verifyStaged&&seen.ok&&configRoot) {

@@ -4186,6 +4186,7 @@ export class Store {
     if(windowMs===null) return false;
     const row=c.claimed_at&&c.state?c:this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(c.request_id);
     if(!row||(c.claim_id&&row.claim_id!==c.claim_id)||!this.claimUnworked(row)) return false;
+    if(this.priorBootUnstarted(row))return true;
     const windowEnd=Date.parse(row.claimed_at)+windowMs;
     return this.db.prepare(`SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE c.worker=? AND c.subject=? AND c.request_id<>?
       AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL`).all(row.worker,row.subject,row.request_id)
@@ -4432,8 +4433,16 @@ export class Store {
   }
   // True while a claim idle since before this process started is inside its post-start window: its own lease, or the shorter
   // limits.json worker_post_start_hold_ms for its worker.
+  priorBootUnstarted(claim) {
+    // A drained restart does not turn a never-started, fence-releasable
+    // claim into a working claim. The ordinary configured start window
+    // must have elapsed; never infer a stop for external-effect runs.
+    return claim.last_successful_work_at===null&&
+      Date.parse(claim.last_claim_activity_at??claim.claimed_at)<this.startedMs&&
+      this.claimUnworked(claim)&&this.fenceReleases(claim);
+  }
   heldAfterStart(claim,handoffPending=false) {
-    if(this.workerRunCapEnded(claim))return false;
+    if(this.workerRunCapEnded(claim)||(!handoffPending&&this.priorBootUnstarted(claim)))return false;
     const activity=Date.parse(claim.activity??claim.last_claim_activity_at??claim.claimed_at);
     const holds=this.limits.workerPostStartHoldMs??{};
     // A pending handoff gets only its original start window after restart, not a working lease.
