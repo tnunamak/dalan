@@ -1,11 +1,11 @@
 // Inert tests only. No application CLI, server, worker, or provider imports this module.
 // The tests using this helper route the fake forge to private temporary fixtures.
-import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {isAbsolute,join,resolve} from 'node:path';
 import {materialize} from '../../src/patch-apply.mjs';
+import {publicationScopeDigest,publicationSourceWitness} from '../../src/delegated-frozen-requirements.mjs';
 import {createPublicationOperations} from '../../src/publication-operations.mjs';
 
 function observedTree(dir,base,body) {
@@ -28,19 +28,32 @@ function observedTree(dir,base,body) {
 export function fixtureMaterialize(args,body,{current=()=>true,objectSource=args.dir}={}) {
   const original=args.got, pin=original.assignment?.inputs?.[0], report=original.report;
   if(!pin?.github_repo||!report?.delegated_result?.candidate)return materialize(args);
-  const tree=observedTree(objectSource,pin.base_sha,body);
-  const withTree=row=>{
-    if(!tree||!row?.report?.delegated_result?.candidate||row.report.receipt_id!==report.receipt_id||
+  const requirements=report.delegated_result.requirements;
+  if (!['branch','draft'].includes(requirements?.publication)) return materialize(args);
+  const execution=original.execution??'host';
+  const delivery=original.delivery_mode??'fixture';
+  const relationship=original.publication_authority?.relationship_id??null;
+  const assignment={...original.assignment,request_id:original.request_id};
+  const frozen={publication:requirements.publication,base_ref:requirements.pr_base??null,
+    base_advance:requirements.base_advance,source:{version:1,work_id:original.request_id,
+      repository:{name:pin.github_repo,oid:pin.base_sha},scope_sha256:publicationScopeDigest(assignment),
+      execution,delivery_mode:delivery,relationship_id:relationship,disclosure:'not_qualified'}};
+  const witness=publicationSourceWitness(frozen,assignment,execution,delivery,relationship);
+  // Legacy fixture-only sentinel. Do not replace an explicitly sealed tree (including a negative fixture).
+  const tree=report.delegated_result.candidate.git_tree==='2'.repeat(40)?observedTree(objectSource,pin.base_sha,body):null;
+  const withFixtureReceipt=row=>{
+    if(!row?.report?.delegated_result?.candidate||row.report.receipt_id!==report.receipt_id||
       row.report.delegated_result.candidate.git_tree!==report.delegated_result.candidate.git_tree)return row;
-    return {...row,report:{...row.report,delegated_result:{...row.report.delegated_result,
-      candidate:{...row.report.delegated_result.candidate,git_tree:tree}}}};
+    const candidate=row.report.delegated_result.candidate;
+    return {...row,assignment:{...row.assignment,request_id:row.assignment.request_id??row.request_id},
+      execution:row.execution??execution,publication_source:Object.hasOwn(row,'publication_source')?row.publication_source:witness,
+      report:{...row.report,delegated_result:{...row.report.delegated_result,
+        candidate:{...candidate,git_tree:tree??candidate.git_tree}}}};
   };
   const proof=Object.freeze({work:original.request_id,repo:pin.github_repo.toLowerCase(),source:pin.base_sha,
-    report:report.receipt_id,relationship:original.publication_authority?.relationship_id??null,
-    execution:original.assignment.execution_scope,delivery:original.delivery_mode??null,
-    scope_sha256:createHash('sha256').update(JSON.stringify([original.assignment.scope_paths??[],original.assignment.output_paths??[],original.assignment.scope_text??null])).digest('hex'),
-    operation:report.delegated_result.requirements.publication,execution_qualified:true,delivery_qualified:true,publication_qualified:true});
-  return materialize({...args,got:withTree(original),...(args.recheck?{recheck:async value=>withTree(await args.recheck(value))}:{})},
+    report:report.receipt_id,relationship,execution,delivery,operation:requirements.publication,
+    source_sha256:witness.source_sha256,execution_qualified:true,delivery_qualified:true,publication_qualified:true});
+  return materialize({...args,got:withFixtureReceipt(original),...(args.recheck?{recheck:async value=>withFixtureReceipt(await args.recheck(value))}:{})},
     {verifyW4:requested=>current()&&Object.keys(requested).every(k=>requested[k]===proof[k])?proof:null});
 }
 
