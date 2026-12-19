@@ -89,16 +89,17 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,admi
     // answer/consumption event for that id; later unrelated events do not answer it, so it need
     // not be the last event.
     let question=false;
-    for(let i=events.length-1;i>=0&&!question;i--){
+    const settled=new Set();
+    for(let i=events.length-1;i>=0;i--){
       const e=events[i],reason=typeof e?.reason==='string'?e.reason:'';
-      if(e?.type!=='waiting'||!reason.startsWith('question:ask:')||reason.length<='question:ask:'.length)continue;
-      const id=reason.slice('question:ask:'.length);
-      question=!events.slice(i+1).some(later=>{
-        const r=typeof later?.reason==='string'?later.reason:'',t=typeof later?.type==='string'?later.type:'';
-        return (r.includes(id)||r.startsWith('question:answer')||r.startsWith('question:consum'))&&
-          /answer|consum|resolv/.test(r+' '+t);
-      });
-      break;
+      if(e?.type==='waiting'&&reason.startsWith('question:answer:'))
+        settled.add(reason.slice('question:answer:'.length));
+      else if(e?.type==='working'&&reason.startsWith('question:consume:'))
+        settled.add(reason.slice('question:consume:'.length));
+      else if(e?.type==='waiting'&&reason.startsWith('question:ask:')){
+        const id=reason.slice('question:ask:'.length);
+        if(id&&!settled.has(id)){question=true;break;}
+      }
     }
     if(got.status==='claimed'&&question)
       return view(row,TaskState.TASK_STATE_INPUT_REQUIRED,null,{reason:'worker_question'});

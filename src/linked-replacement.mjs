@@ -29,7 +29,19 @@ export function assertLinkedReplacementAllowed(db, priorId, priorStatus, request
   const terminal = terminalNoPatch(db, priorId);
   if (!terminal) return;
   // With no recorded terminal time (finished with no report row) every existing correction counts, as before.
-  const existing = db.prepare("SELECT r.request_id FROM job_revisions r JOIN assignments a ON a.request_id=r.request_id WHERE r.prior_id=? AND r.request_id<>? AND a.status<>'cancelled' AND (? IS NULL OR r.at>=?) ORDER BY r.rowid LIMIT ?").all(priorId, requestId, terminal.at, terminal.at, LINKED_REPLACEMENTS_PER_TERMINAL_JOB);
+  // A correction may share the terminal report's millisecond without being a replacement. Only the
+  // bridge's retained event order can prove it was earlier; missing historical events stay conservative.
+  const existing = db.prepare(`SELECT r.request_id FROM job_revisions r JOIN assignments a ON a.request_id=r.request_id
+    WHERE r.prior_id=? AND r.request_id<>? AND a.status<>'cancelled'
+      AND (? IS NULL OR r.at>? OR (r.at=? AND NOT EXISTS(
+        SELECT 1 FROM lifecycle_events terminal
+        WHERE terminal.request_id=r.prior_id AND terminal.at=r.at
+          AND terminal.type=CASE ? WHEN 'finished' THEN 'completed' ELSE 'cancelled' END
+          AND terminal.source<>'backfill' AND EXISTS(
+            SELECT 1 FROM lifecycle_events created WHERE created.request_id=r.request_id AND created.type='queued'
+              AND created.actor='owner' AND created.reason IS NULL AND created.source<>'backfill'
+              AND created.at=r.at AND created.id<terminal.id))))
+    ORDER BY r.rowid LIMIT ?`).all(priorId, requestId, terminal.at, terminal.at, terminal.at, priorStatus, LINKED_REPLACEMENTS_PER_TERMINAL_JOB);
   if (existing.length >= LINKED_REPLACEMENTS_PER_TERMINAL_JOB)
     throw new Error(`replacement_already_linked: ${priorId} already has the replacement ${existing[0].request_id}; read it instead of sending another`);
 }
