@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { createDestinations, parseDelivery } from '../src/destinations/index.mjs';
-import { createW2Effects, migrateW2Effects, w2Gates } from '../src/w2-effects.mjs';
+import { createW2Effects, migrateW2Effects, w2Gates, W2_LIMITS } from '../src/w2-effects.mjs';
 import { migrateW2Installation } from '../src/w2-installation.mjs';
 import { migrateW2OwnerPolicy } from '../src/w2-owner-policy.mjs';
 
@@ -15,11 +15,11 @@ const offeredAt=1000;
 const recordedParent=JSON.stringify({harness:'fixture',session_id:'session-100',bridge_home:home,offered_at:offeredAt});
 // The wake reserves on the Store's one effect ledger (v3:356). Open gates stand in for the owner policy and installation, which
 // have their own tests; `gates:w2Gates` uses the real ones.
-function effectLedger(gates={check:()=>null}) {
+function effectLedger(gates={check:()=>null},clock=()=>offeredAt) {
   const db=new DatabaseSync(':memory:');
   migrateW2Effects(db); migrateW2OwnerPolicy(db); migrateW2Installation(db);
   db.exec('CREATE TABLE continuing_subagent_jobs(subagent_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE)');
-  const w2Effects=createW2Effects({db,clock:()=>offeredAt,wallClock:()=>offeredAt,rootOf:id=>id,readyOf:()=>offeredAt,gates});
+  const w2Effects=createW2Effects({db,clock,wallClock:clock,rootOf:id=>id,readyOf:()=>offeredAt,gates});
   // The owner turned wake on (v3:434: only a job submitted after that derives a session binding).
   w2Effects.bind({owner:'owner',kind:'continue',route:'harness:claude',enabled:true,maxUnitCost:1});
   const transaction=fn=>{ db.exec('BEGIN IMMEDIATE'); try { const out=fn(); db.exec('COMMIT'); return out; } catch(e) { db.exec('ROLLBACK'); throw e; } };
@@ -294,4 +294,31 @@ test('resume never takes a claim after the requester route changes during the fa
   assert.equal(startedAfterMove,0);
   assert.match(out.reason,/binding_changed/);
   assert.equal(f.row.report.summary,'Test result.');
+});
+
+test('default and exact routes recover the original result without a replacement wake after close or expiry',async()=>{
+  const {defaultReturnBinding}=await import('../src/wake.mjs');
+  const consumer='session:fixture:session-100';
+  const defaultRoute=defaultReturnBinding({consumer}).route;
+  assert.equal(defaultRoute,route);
+  const exact=parseDelivery(route);
+  assert.deepEqual(exact,parseDelivery(defaultRoute));
+  const f=fixture({result:{state:'uncertain',reason:'fixture response lost after close'}});
+  const first=await f.current();
+  assert.equal((await first.send(f.item,{started})).state,'uncertain');
+  const reopened=await f.current();
+  assert.equal((await reopened.reconcile(f.item,f.row)).state,'ambiguous');
+  assert.equal((await reopened.send(f.item,{started})).state,'uncertain');
+  assert.equal(f.calls.length,1);
+  assert.equal(f.row.report.summary,'Test result.');
+
+  let clocks=offeredAt;
+  const effects=effectLedger(undefined,()=>clocks);
+  const late=fixture({effects});
+  const dest=await late.current();
+  clocks+=W2_LIMITS.continue.windowMs;
+  assert.equal((await dest.send(late.item,{started})).reason,'inbox_only:window_expired');
+  assert.equal(late.calls.length,0);
+  assert.equal(late.row.report.summary,'Test result.');
+  effects.db.close();
 });

@@ -531,7 +531,8 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
   const open=()=>new Store(join(root,'store.sqlite'),{now:()=>movingClock?clock++:clock});
   store=open();
   const owner='fixture-owner',subject='fixture-subject';
-  function submit(requestId,horizon=frozen,capability=owner) {
+  const shorter={...frozen,seconds:120};
+  function submit(requestId,horizon=shorter,capability=owner) {
     const payload={schema_version:1,request_id:requestId,inputs:[],brief:'Offline W2 fixture',
       execution_scope:'read-only',expected_output:'fixture only'};
     const args=[payload,{mode:'none'},null,capability,false,null,'normal',null,payload,null,'dot','worker'];
@@ -543,9 +544,10 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
   assert.equal(typeof store.readW2Inbox,'function','native owner read must be wired');
   const submitted=submit(requestId);
   assert.equal(submitted.w2_return.state,'pending');
+  assert.deepEqual(submitted.w2_return.horizon,shorter,'admission discloses the exact accepted byte horizon');
   assert.equal(submit(requestId).duplicate,true);
   assert.throws(()=>submit(requestId,{...frozen,seconds:60}),/KEY_CONFLICT/u);
-  assert.throws(()=>submit(requestId,frozen,'other-fixture-owner'),/invalid owner capability/u);
+  assert.throws(()=>submit(requestId,shorter,'other-fixture-owner'),/invalid owner capability/u);
   assert.throws(()=>store.readW2Inbox(requestId,'other-fixture-owner'),/invalid owner capability/u);
   let claim=store.claim(requestId,'fixture-worker',subject,30,null,'dot','fixture-acq-native',1000);
   const workspace=new Workspace(store,false), summary='Fixture summary', result='Fixture result';
@@ -581,7 +583,7 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
   const readEvents=()=>store.continuingEvents(requestId,owner,{after:0,limit:30}).w2_return;
   const artifactPath=store.db.prepare('SELECT path FROM artifacts WHERE id=?').get(ready.artifact.artifact_id).path;
   const artifactStat=fs.statSync(artifactPath), originalRead=fs.default.readSync;
-  const atCutoff=now+30*DAY_MS;
+  const atCutoff=now+shorter.seconds*1000;
   for(const readProjection of [projectedInbox,readEvents]) {
     clock=atCutoff-1;
     assert.deepEqual(readProjection().artifact,ready.artifact);
@@ -634,12 +636,12 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
     }
   }
   assert.equal(count(),before,'retirement observation did not arm any delivery');
-  clock=now+30*DAY_MS-1;
+  clock=atCutoff-1;
   assert.equal(store.readW2Inbox(requestId,owner).artifact.state,'ready');
 
   const {serveW2ReportProjection,readW2ReportViaOwner}=await import('../src/w2-owner-inbox.mjs');
   const {parseW2SubmitConsent}=await import('../src/w2-submit-consent.mjs');
-  const fixtureConsent=parseW2SubmitConsent(requestId,{minimum:String(frozen.minimum_seconds)});
+  const fixtureConsent=parseW2SubmitConsent(requestId,{minimum:String(shorter.minimum_seconds),shorter:String(shorter.seconds)});
   const fakeInbox=(_route,_method,_body,headers)=>({kind:'w2-owner-inbox',request_id:requestId,
     w2_return:store.readW2Inbox(requestId,headers['x-owner-capability'])});
   const fakeArchive=(route,options)=>{
@@ -673,6 +675,31 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
   const archiveRef={receiptId:ready.receipt_id,artifactId:ready.artifact.artifact_id,
     sha256:ready.artifact.sha256,size:ready.artifact.size};
   assert.throws(()=>store.readW2Report(requestId,'other-fixture-owner',archiveRef),/invalid owner capability/u);
+  // Even an already-open, digest-valid descriptor no longer belongs to this
+  // exact receipt if the private artifact index was retired or rebound.
+  for(const change of [
+    ()=>retire.run(ready.artifact.artifact_id).changes,
+    ()=>rebind.run(artifactPath+'.fictional-replacement',ready.artifact.artifact_id).changes,
+  ]) {
+    store.db.exec('SAVEPOINT fictional_archive_change');
+    let changed=0;
+    fs.default.readSync=(fd,...args)=>{
+      const n=originalRead(fd,...args), stat=fs.fstatSync(fd);
+      if(n>0&&changed===0&&stat.ino===artifactStat.ino&&stat.dev===artifactStat.dev) changed=change();
+      return n;
+    };
+    try {
+      assert.equal(store.readW2Report(requestId,owner,archiveRef),null,
+        'still-valid bytes are not disclosure authority after the exact archive binding changes');
+      assert.equal(changed,1);
+    } finally {
+      fs.default.readSync=originalRead;
+      store.db.exec('ROLLBACK TO fictional_archive_change; RELEASE fictional_archive_change');
+    }
+    assert.deepEqual(store.readW2Report(requestId,owner,archiveRef),archived);
+  }
+  assert.deepEqual(store.get(requestId).report.retention,{kind:'floor',days:30,retain_until:new Date(now+30*DAY_MS).toISOString()});
+
   await assert.rejects(readW2ReportViaOwner(fakeInbox,(route,options)=>fakeArchive(route,{...options,token:'other-fixture-owner'}),
     requestId,owner),{message:'W2 report unavailable for this receipt',owner_access_unavailable:true});
   await assert.rejects(readW2ReportViaOwner(fakeInbox,(route,options)=>{
@@ -681,6 +708,8 @@ test('native ordinary Store keeps one return through rollback, owner re-open and
   },requestId,owner),{message:'W2 report unavailable for this receipt',owner_access_unavailable:true});
   assert.equal(count(),before,'exact readback or expiry may not arm another delivery');
   assert.equal(store.readW2Inbox(requestId,owner).artifact.state,'expired');
+  assert.equal(store.get(requestId).report.receipt_id,resultReceipt.receipt_id,'byte expiry does not remove the ordinary result');
+  assert.equal(store.get(requestId).report.result,result);
   const cancelled='fixture-w2-native-cancel';
   submit(cancelled);
   claim=store.claim(cancelled,'fixture-worker',subject,30,null,'dot','fixture-acq-cancel',1000);

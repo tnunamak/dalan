@@ -79,6 +79,21 @@ export function locateTranscript(configDir,sessionId) {
   } catch {}
   return null;
 }
+// Absence is stronger than locateTranscript's null (which includes I/O failures).
+// Check only this exact name in each accessible project; an uncertain entry keeps the wake held.
+function transcriptAbsenceKnown(configDir,sessionId) {
+  if(!configDir)return false;
+  try {
+    const root=path.join(configDir,'projects');
+    for(const project of fs.readdirSync(root,{withFileTypes:true})) {
+      if(project.isSymbolicLink())return false;
+      if(!project.isDirectory())continue;
+      const names=fs.readdirSync(path.join(root,project.name));
+      if(names.includes(`${sessionId}.jsonl`)||names.includes(`${sessionId}.jsonl.zst`))return false;
+    }
+    return true;
+  } catch { return false; }
+}
 const recordFile=(dataDir,pid)=>path.join(sessionsDir(dataDir),`${pid}.json`);
 export function readRecords(dataDir) {
   let names=[];
@@ -326,10 +341,7 @@ export function inspectClaudeSession({dataDir,sessionId,sessionRecords=readRecor
   if(processes.includes('running')) return {state:'running',sessionClass,nativeFollower};
   // Missing proof is neither a running session nor permission to start one.
   if(processes.includes('unknown')) return {state:'unknown',sessionClass,nativeFollower};
-  if(!found) {
-    const readable=record.config_dir&&fs.existsSync(path.join(record.config_dir,'projects'));
-    return {state:record.transcript_seen&&readable?'deleted':'unknown',sessionClass,nativeFollower};
-  }
+  if(!found) return {state:record.transcript_seen&&transcriptAbsenceKnown(record.config_dir,sessionId)?'deleted':'unknown',sessionClass,nativeFollower};
   if(found.compressed) return {state:'unknown',sessionClass,nativeFollower};
   const createdAt=firstRecordTime(found.file);
   return createdAt===null?{state:'unknown',sessionClass,nativeFollower}:{state:'active',sessionClass,nativeFollower,createdAt,record:{cwd:record.cwd,config_dir:record.config_dir,config_explicit:record.config_explicit,home:record.home,transcript_path:found.file}};

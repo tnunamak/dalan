@@ -48,6 +48,12 @@ const ids=page=>page.events.map(e=>e.requestId);
 test('a finished job with an open check is not terminal in the W2 return read, and is unchanged once it settles',t=>{
   const store=fixture(t), id='gate-return', receipt=finishChecked(store,id);
   assert.equal(store.verificationSettling(id),true);
+  // The internal report is stable, but opening a verification leg must not
+  // make it a requester result or extend the ordinary result's original floor.
+  const original=store.get(id).report;
+  assert.equal(original.receipt_id,receipt.receipt_id);
+  assert.deepEqual(original.retention,{kind:'floor',days:30,
+    retain_until:new Date(Date.parse(original.created_at)+30*86_400_000).toISOString()});
   const held=read(store,id);
   assert.deepEqual(Object.keys(held).sort(),['horizon','state']);
   assert.equal(held.state,'verification_pending');
@@ -56,6 +62,10 @@ test('a finished job with an open check is not terminal in the W2 return read, a
   const done=read(store,id);
   assert.equal(done.state,'terminal');
   assert.equal(done.receipt_id,receipt.receipt_id);
+  const settled=store.get(id).report;
+  assert.equal(settled.receipt_id,original.receipt_id);
+  assert.equal(settled.result,original.result);
+  assert.deepEqual(settled.retention,original.retention);
 });
 
 test('the W2 archive read refuses while the check is open',t=>{

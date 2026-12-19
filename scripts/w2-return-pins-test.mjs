@@ -136,10 +136,10 @@ function taskFixture(t,{status='claimed',questions=[],answerReply,withdrawReply,
   const file=ownerReceiptFile(defaultPath(home,'.local/share/dot-bridge/receipts'),row.request_id);
   mkdirSync(dirname(file),{recursive:true});
   writeFileSync(file,JSON.stringify({request_id:row.request_id,token:'task-pin-owner-token-2'}));
-  const calls={answer:[],decline:[],withdraw:[],cancel:[],asResult:[]};
+  const calls={answer:[],decline:[],withdraw:[],cancel:[],asResult:[],read:[]};
   const route=createTaskRoute({
     submit:async()=>({isError:false,value:{request_id:row.request_id,duplicate:true,status:row.status}}),
-    readJob:async()=>({isError:false,value:row}),
+    readJob:async(_id,options)=>{calls.read.push(options?.peek??false);return {isError:false,value:row};},
     readQuestions:async()=>({isError:false,value:{...(bridgeOffsetMs===undefined?{}:{bridge_time:new Date(Date.now()+bridgeOffsetMs).toISOString()}),questions:questions.map(q=>({claim_id:'c1',epoch:1,answer:null,answered_at:null,...q}))}}),
     answer:async args=>{calls.answer.push(args);return answerReply?.(args)??{structuredContent:{request_id:row.request_id,question_id:args.question_id,answered:true}};},
     decline:async(id,questionId)=>{calls.decline.push([id,questionId]);return declineReply?.(id,questionId)??{structuredContent:{request_id:id,question_id:questionId,disposition:'declined'}};},
@@ -247,4 +247,37 @@ test('owner events are built only by the journal adapter and owner-attention is 
   assert.doesNotMatch(adapter,/\b(?:FROM|JOIN)\s+(?!continuing_events\b|bridge_state\b)\w+/i,'the adapter reads no event table but the journal (bridge_state is only its source id)');
   const attention=strip(text('owner-attention.mjs'));
   assert.doesNotMatch(attention,/owner-wake-envelope|owner-feed-cloud-events|ownerWakeEnvelope|cloudevents/i);
+});
+
+test('native polling does not mark a result received until a readable terminal report; no host acceptance or turn is implied',async t=>{
+  const f=taskFixture(t,{status:'queued'});
+  const taskId=await f.ready();
+  assert.deepEqual(f.calls.read,[true]);
+  f.row.status='checking';
+  const checking=await f.route.request('tasks/get',{taskId},{});
+  assert.equal(checking.status,'working');
+  assert.equal(checking.result,undefined);
+  assert.deepEqual(f.calls.read,[true,true]);
+  f.row.status='finished';
+  f.row.report={outcome:'completed',summary:'Fictional result.',result:'One label'};
+  const read=await f.route.request('tasks/get',{taskId},{});
+  assert.equal(read.status,'completed');
+  assert.equal(read.result.structuredContent.report.result,'One label');
+  assert.deepEqual(f.calls.read,[true,true,true,false]);
+  assert.deepEqual(read.result.structuredContent.native_return,{
+    result_readback:'prepared_for_caller',host_acceptance:'not_observed',turn_start:'not_observed',automatic_resume:'not_armed'});
+  // The fake client, not the bridge's readback, owns separately observed native stages.
+  const client={received:null,accepted:false,observedTurn:null,
+    receive(payload){this.received=payload;},
+    accept(){assert.equal(this.received.report.result,'One label');this.accepted=true;},
+    observeTurn(id){assert(this.accepted);this.observedTurn=id;}
+  };
+  client.receive(read.result.structuredContent);
+  assert.deepEqual([client.accepted,client.observedTurn],[false,null]);
+  client.accept(); assert.equal(client.observedTurn,null);
+  client.observeTurn('fixture-native-turn'); assert.equal(client.observedTurn,'fixture-native-turn');
+  assert.equal(read.result.structuredContent.native_return.turn_start,'not_observed');
+  const reopened=await f.route.request('tasks/get',{taskId},{});
+  assert.equal(reopened.result.structuredContent.report.result,'One label');
+  assert.equal(reopened.result.structuredContent.native_return.host_acceptance,'not_observed');
 });
