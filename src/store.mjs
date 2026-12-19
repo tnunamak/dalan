@@ -8088,9 +8088,28 @@ export class Store {
     const unread=this.unreadRepositoryFinish(id,claim,outcome,worker,summary);
     if(unread) return unread;
     checkBlockedReportReason(outcome,summary);
+    // The caller's earlier validation is advisory. The exact attachment must still bind this fresh finish
+    // at the transaction cut, including after capture. An already accepted replay never reopens its bytes.
+    const attachmentFacts=rows=>rows.map(a=>[a.id,a.request_id,a.claim_id,a.origin_claim_id,a.origin_epoch,
+      a.kind,a.path,a.size,a.sha256,a.client_artifact_id??null]);
+    let declared;
+    try { declared=this.assertSealedArtifacts(id,claimId,replayArtifactIds); }
+    catch(error) {
+      // An id that names no stored upload at all is an unavailable attachment; a stored one that is not sealed keeps its refusal.
+      if(/invalid sealed artifact/.test(error?.message??'')&&replayArtifactIds.some(artifactId=>
+        !this.db.prepare('SELECT 1 FROM artifacts WHERE COALESCE(client_artifact_id,id)=? AND request_id=?').get(artifactId,id))) throw finishAttachmentUnavailable();
+      throw error;
+    }
+    const pinned=declared.length ? JSON.stringify(attachmentFacts(declared)) : null;
     if(captureEvidence) {
       const original=replayArtifactIds.length?JSON.stringify(this.finishAttachmentAuthority(id,claimId)):null;
       evidence=captureEvidence();
+      if(pinned!==null) {
+        let current;
+        try { current=JSON.stringify(attachmentFacts(this.assertSealedArtifacts(id,claimId,replayArtifactIds))); }
+        catch { throw finishAttachmentUnavailable(); }
+        if(current!==pinned)throw finishAttachmentUnavailable();
+      }
       if(original!==null) {
         const current=this.assertFinishClaim(id,claimId,subject,worker);
         this.assertMutationConnection(id,current,connectionId);

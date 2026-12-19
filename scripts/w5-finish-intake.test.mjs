@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { constants as sqlite } from 'node:sqlite';
 import { fixtureEdit } from '../src/test-support/witnessed-db.mjs';
@@ -96,15 +97,24 @@ const SUBJECT='fixture-subject';
 const STAMP='2026-01-01T00:00:00.000Z';
 const NO_START=JSON.stringify({host:{verified:true,reason:'host_supervisor_not_started',receipt_protocol:1}});
 
-function fixture(t) {
+function fixture(t,{dbFile=':memory:',connected=false}={}) {
   const opts={now:()=>Date.parse(STAMP)};
-  const store=new Store(':memory:',opts),session=store.db.createSession();
+  const open=name=>{
+    const instance=new Store(name,opts);
+    if(connected){
+      instance.connectionIsLive=id=>['fixture-conn-a','fixture-conn-b'].includes(id);
+      instance.destinationProfile=()=>instance.workers;
+      instance.inClaimQuestionWorkers.add('dot');
+    }
+    return instance;
+  };
+  const store=open(dbFile),session=store.db.createSession();
   t.after(()=>{session.close();store.db.close();});
   const submit=id=>{
     const data={schema_version:1,request_id:id,brief:'Inert finish fixture',execution_scope:'implementation',
       expected_output:'fixture only',inputs:[{github_repo:'fixture/patches',base_sha:BASE}]};
     store.submit(data,{mode:'none'},null,SUBJECT,false,null,'normal',null,data,null,'dot','host');
-    return store.claim(id,'fixture',SUBJECT,10,null,'dot','fixture-'+id,60000);
+    return store.claim(id,'fixture',SUBJECT,10,null,'dot','fixture-'+id,60000,null,connected?'fixture-conn-a':null);
   };
   const a=submit('fixture-verifier-a'),b=submit('fixture-finisher-b');
   // A strict (protocol) job runs the same intake inside its own command receipt.
@@ -211,7 +221,7 @@ function fixture(t) {
     assert.equal(applied,true,'the committed rows must restore without a foreign key or data conflict');
     return fresh;
   };
-  return {store,a,b,add,finish,attempt,workspace,captured,upload,reopen,strict,strictFinish};
+  return {store,a,b,add,finish,attempt,workspace,captured,upload,reopen,strict,strictFinish,peer:()=>open(dbFile)};
 }
 
 test('finish preserves a usable build and reads one typed line when the host did not run tests', t=>{
@@ -642,6 +652,7 @@ test('IntakeLinearization: a withdrawal that falls due before the insert fences 
 
 test('IntakeLinearization: a finish that wins the order keeps its accepted result against a later cancel, note or claim change',t=>{
   const f=fixture(t),ids=['art_fixture_declared_a'];
+  for(const attachmentId of ids) f.upload(attachmentId,'fictional ordinary bytes');
   const accepted=ordinaryFinish(f,{artifactIds:ids});
   assert.equal(accepted.duplicate,false);
   assert.throws(()=>f.store.cancel('fixture-finisher-b','too late'),/already finished/);
@@ -697,7 +708,7 @@ test('FinishCanonicalReplayMatrix: changed outcome, result bytes or attachment s
 // The ordinary (not busy) intake path: the same replay identity as the busy path.
 const ordinaryFinish=(f,options={})=>(options.target??f.store).finish('fixture-finisher-b',f.b.claim_id,options.outcome??'completed',
   options.summary??'An offline candidate',options.result??'Exact fictional result',SUBJECT,null,'dot',null,
-  rollback=>f.workspace.snapshotInTransaction('fixture-finisher-b',f.b.claim_id,SUBJECT,'dot',rollback),null,options.artifactIds??[]);
+  rollback=>f.workspace.snapshotInTransaction('fixture-finisher-b',f.b.claim_id,SUBJECT,'dot',rollback),options.connectionId??null,options.artifactIds??[]);
 const alreadyAccepted=receipt=>error=>{
   const reply=JSON.parse(error.message);
   return reply.error==='already_accepted'&&reply.request_id==='fixture-finisher-b'&&reply.receipt_id===receipt&&
@@ -706,6 +717,7 @@ const alreadyAccepted=receipt=>error=>{
 
 test('FinishCanonicalReplayMatrix: SummaryOnlyChangeIsExactReplay on the ordinary path keeps the first summary',t=>{
   const f=fixture(t),ids=['art_fixture_declared_a','art_fixture_declared_b'];
+  for(const attachmentId of ids) f.upload(attachmentId,'fictional ordinary bytes');
   const accepted=ordinaryFinish(f,{artifactIds:ids});
   assert.equal(accepted.duplicate,false);
   const fresh=f.reopen();
@@ -719,6 +731,7 @@ test('FinishCanonicalReplayMatrix: SummaryOnlyChangeIsExactReplay on the ordinar
 
 test('FinishCanonicalReplayMatrix: AttachmentReorderIsReplay on the ordinary path',t=>{
   const f=fixture(t),a='art_fixture_declared_a',b='art_fixture_declared_b';
+  f.upload(a,'first fictional bytes'); f.upload(b,'second fictional bytes');
   const accepted=ordinaryFinish(f,{artifactIds:[a,b]});
   for(const artifactIds of [[b,a],[a,b,a]]) {
     const replay=ordinaryFinish(f,{artifactIds});
@@ -731,6 +744,7 @@ test('FinishCanonicalReplayMatrix: AttachmentReorderIsReplay on the ordinary pat
 
 test('FinishCanonicalReplayMatrix: ResultChangeIsTypedAlreadyAccepted on the ordinary path',t=>{
   const f=fixture(t),ids=['art_fixture_declared_a'];
+  for(const attachmentId of ids) f.upload(attachmentId,'fictional ordinary bytes');
   const accepted=ordinaryFinish(f,{artifactIds:ids});
   for(const result of ['Exact fictional result\n','Another fictional result'])
     assert.throws(()=>ordinaryFinish(f,{artifactIds:ids,result,summary:'Regenerated display wording'}),alreadyAccepted(accepted.receipt_id));
@@ -740,6 +754,7 @@ test('FinishCanonicalReplayMatrix: ResultChangeIsTypedAlreadyAccepted on the ord
 
 test('FinishCanonicalReplayMatrix: OutcomeChangeIsTypedAlreadyAccepted on the ordinary path',t=>{
   const f=fixture(t),ids=['art_fixture_declared_a'];
+  for(const attachmentId of ids) f.upload(attachmentId,'fictional ordinary bytes');
   const accepted=ordinaryFinish(f,{artifactIds:ids});
   for(const outcome of ['blocked','failed'])
     assert.throws(()=>ordinaryFinish(f,{artifactIds:ids,outcome}),alreadyAccepted(accepted.receipt_id));
@@ -748,6 +763,7 @@ test('FinishCanonicalReplayMatrix: OutcomeChangeIsTypedAlreadyAccepted on the or
 
 test('FinishCanonicalReplayMatrix: TypedReasonIsHashed on the ordinary path, display text is not',t=>{
   const f=fixture(t),ids=['art_fixture_declared_a'];
+  for(const attachmentId of ids) f.upload(attachmentId,'fictional ordinary bytes');
   const blocked=summary=>ordinaryFinish(f,{artifactIds:ids,outcome:'blocked',summary});
   // A sealed patch turns the first blocked finish back once per claim; the second is stored. (needs_decision is not used here:
   // while the worker can still ask, that ending is turned back into a question instead.)
@@ -762,6 +778,7 @@ test('FinishCanonicalReplayMatrix: TypedReasonIsHashed on the ordinary path, dis
 
 test('FinishCanonicalReplayMatrix: a report stored before its attachment set was kept replays on outcome and result',t=>{
   const f=fixture(t);
+  f.upload('art_fixture_declared_a','fictional ordinary bytes');
   const accepted=ordinaryFinish(f,{artifactIds:['art_fixture_declared_a']});
   f.store.db.prepare("UPDATE delegated_results SET fields=json_remove(fields,'$._busy_finish_replay')").run();
   const replay=ordinaryFinish(f,{summary:'Regenerated display wording'});
@@ -769,6 +786,42 @@ test('FinishCanonicalReplayMatrix: a report stored before its attachment set was
   assert.equal(replay.receipt_id,accepted.receipt_id);
   assert.throws(()=>ordinaryFinish(f,{result:'Another fictional result'}),alreadyAccepted(accepted.receipt_id));
   assert.throws(()=>ordinaryFinish(f,{outcome:'failed'}),alreadyAccepted(accepted.receipt_id));
+});
+
+test('IntakeGateOrder: connected question or note and finish on two connections preserve the original winner',async t=>{
+  const id='fixture-finisher-b',A='fixture-conn-a',B='fixture-conn-b';
+  for(const kind of ['note','question']) for(const gateFirst of [true,false]) await t.test(`${kind} ${gateFirst?'before':'after'}`,sub=>{
+    const dir=fs.mkdtempSync(join(tmpdir(),'dalan-w5-intake-writers-'));
+    const f=fixture(sub,{dbFile:join(dir,'intake.db'),connected:true}),peer=f.peer();
+    sub.after(()=>{peer.db.close();fs.rmSync(dir,{recursive:true,force:true});});
+    const win=()=>kind==='note'?peer.note(id,'Consider the fictional input'):
+      peer.askQuestion(id,f.b.claim_id,'question_fixture_intake','Which fictional option?',SUBJECT,'dot',null,A);
+    const finish=(connectionId=A)=>ordinaryFinish(f,{connectionId});
+    const measures=()=>[f.store.freeLanes(SUBJECT),...['reports','delegated_results','notifications','artifacts'].map(table=>
+      f.store.db.prepare('SELECT count(*) n FROM '+table+' WHERE request_id=?').get(id).n)];
+    if(gateFirst){
+      let afterGate;
+      const restore=interleave(f,()=>{win();afterGate=measures();});
+      try {
+        if(kind==='note') {
+          const reply=finish();assert.equal(reply.deferred,true); assert.equal(reply.owner_notes.length,1);
+          assert.equal(f.store.db.prepare('SELECT last_seen_note_seq FROM claims WHERE request_id=?').get(id).last_seen_note_seq,0);
+        } else {
+          assert.equal(f.store.db.prepare('SELECT count(*) n FROM question_parks').get().n,0);
+          assert.throws(()=>finish(),{code:'QUESTION_OPEN'});
+        }
+      } finally { restore(); }
+      noReport(f);
+      assert.deepEqual(measures(),afterGate);
+    } else {
+      const accepted=finish();
+      assert.throws(win,/terminal|finished|claim|job_ended/i);
+      assert.equal(peer.get(id).report.receipt_id,accepted.receipt_id);
+      assert.throws(()=>finish(B),e=>e.destination?.error==='connection_not_live'&&!e.message.includes(accepted.receipt_id));
+      assert.equal(finish().receipt_id,accepted.receipt_id);
+      assert.equal(f.captured.length,1);
+    }
+  });
 });
 
 function uploadStorage(t) {
@@ -1297,4 +1350,47 @@ test('pending verification gives no new summary, even if the display has a usabl
   job.report.receipt_id='report_exact';
   job.report.delegated_result.obligations=[{kind:'verification',operation_id:'report_exact:verification',state:'open'}];
   assert.equal(buildTestSummary(job),null);
+});
+
+test('FinishCanonicalReplayMatrix: two lost acknowledgments preserve one receipt and the exact first headings',t=>{
+  const f=fixture(t),id='fixture-finisher-b',a='art_fixture_heading_a',b='art_fixture_heading_b',other='art_fixture_heading_other';
+  f.upload(a,'same fictional bytes');f.upload(b,'other fictional bytes');f.upload(other,'same fictional bytes');
+  const result='# Observation\nA fictional result.',summary='# First display';
+  const lost=fn=>assert.throws(()=>{fn();throw new Error('fixture discarded reply');},/fixture discarded reply/);
+  lost(()=>f.finish({artifactIds:[a,b],result,summary}));
+  const original=f.store.get(id).report;
+  lost(()=>f.finish({artifactIds:[b,a],result,summary:'# Regenerated display'}));
+  const fresh=f.reopen(),replay=f.finish({target:fresh,artifactIds:[a,b,a],result,summary:'# Third display'});
+  assert.equal(replay.duplicate,true); assert.equal(replay.receipt_id,original.receipt_id);
+  for(const options of [{artifactIds:[b,a],result:'# Different heading\nA fictional result.'},{artifactIds:[other,b],result}])
+    assert.throws(()=>f.finish({target:fresh,...options}),alreadyAccepted(original.receipt_id));
+  assert.equal(fresh.get(id).report.summary,summary);
+  assert.equal(fresh.get(id).report.result,result);
+  assert.equal(fresh.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(id).n,1);
+  assert.equal(f.captured.length,1);
+});
+
+test('IntakeGateOrder: changed attachment seal, kind or scope CannotBeAccepted',async t=>{
+  for(const edit of ['seal before capture','kind during capture','scope during capture'])await t.test(edit,sub=>{
+    const f=fixture(sub),declared='art_fixture_kind_gate',which='fixture-finisher-b';
+    const bytes=f.upload(declared,'fictional attachment'),real=f.workspace.snapshotInTransaction;
+    f.store.assertSealedArtifacts(which,f.b.claim_id,[declared]); // requester worker's earlier advisory check
+    if(edit.startsWith('seal')) {
+      const restore=interleave(f,()=>f.store.db.prepare('UPDATE artifacts SET sealed=0 WHERE id=?').run(declared));
+      try {assert.throws(()=>ordinaryFinish(f,{artifactIds:[declared]}),/invalid sealed artifact/);}
+      finally {restore();}
+    }else{
+      f.workspace.snapshotInTransaction=(...args)=>{
+        const captured=real(...args);
+        if(edit.startsWith('kind'))f.store.db.prepare("UPDATE artifacts SET kind='patch' WHERE id=?").run(declared);
+        else f.store.db.prepare("UPDATE artifacts SET request_id='fixture-verifier-a' WHERE id=?").run(declared);
+        return captured;
+      };
+      assert.throws(()=>ordinaryFinish(f,{artifactIds:[declared]}),/finish_attachment_unavailable/);
+      const row=f.store.db.prepare('SELECT kind,request_id FROM artifacts WHERE id=?').get(declared);
+      assert.deepEqual({...row},{kind:'upload',request_id:which});
+    }
+    noReport(f);
+    assert.equal(bytes.opened(),0);
+  });
 });
