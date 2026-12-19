@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { PullQueue } from '../src/pull-queue.mjs';
@@ -69,4 +72,61 @@ test('expired, cancelled and acquired orders are not diagnosed as routing blocke
     assert.equal(ownerReason(queue,token,()=>{called=true;throw new Error('fixture');}),null);
     assert.equal(called,false);
   }
+});
+
+// Exercise the actual server waiter functions with fake responses and a deterministic
+// clock, not a server import (which would start listeners) or an HTTP request.
+function secondaryWaitFixture({ready=false,owner=true,ownerAtDeadline=owner,blocked=true,relationshipEnded=false}={}) {
+  const server=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const start=server.indexOf('function waitDeadlineReply(');
+  const text=server.slice(start>=0?start:server.indexOf('function attachTerminalWaiter('),server.indexOf('// A held follow-up'));
+  const req=Object.assign(new EventEmitter(),{headers:{'x-owner-capability':token}});
+  const res=new EventEmitter();
+  const queue={code:'policy_routes_blocked',message:'No approved route is available.',causes:['repository_not_ready']};
+  const calls=[], results=[], timers=[], terminalWaiters=new Map();
+  let time=0;
+  const row={request_id:id,status:'queued',work_order_id:'fixture-order',target_worker:null};
+  const ownerPolicyQueueBlocker=(request,capability)=>{
+    calls.push('blocker'); assert.equal(request,id); assert.equal(capability,token);
+    return blocked?queue:null;
+  };
+  const attach=runInNewContext(text+'; attachTerminalWaiter', {
+    terminalWaiters,performance:{now:()=>time},setTimeout(callback,delay){timers.push({callback,delay});return {};},clearTimeout(){},
+    store:{requesterRelationshipEnded:()=>relationshipEnded, get:()=>row, continuingAttribution:()=>({})},
+    sealing:()=>false, publicOwnerDenial:()=>({status:'denied'}),
+    ownerWaitResponses:{check(){calls.push('owner');return time===0?owner:ownerAtDeadline;}},
+    resultReady:()=>ready, terminalWaitReply(){calls.push('terminal');results.push({status:'finished'});},
+    ownerPolicyQueueBlocker, queuedRepositoryBlocker:(_,capability)=>ownerPolicyQueueBlocker(id,capability),
+    activeBreakWait(){calls.push('break');return null;}, verificationFields:()=>({}),
+    json:(_res,_status,body)=>results.push(body),
+  });
+  attach(req,res,id,100,false);
+  return {calls,results,timers,terminalWaiters,finish(){time=100;timers.shift().callback();}};
+}
+
+test('secondary exact-owner wait projects the policy blocker at its existing deadline',()=>{
+  const item=secondaryWaitFixture();
+  assert.deepEqual(item.results,[]);
+  assert.equal(item.timers[0].delay,100);
+  item.finish();
+  assert.equal(item.results[0].status,'blocker');
+  assert.equal(item.results[0].queue_blocker.code,'policy_routes_blocked');
+  assert.deepEqual(item.calls,['owner','owner','blocker']);
+  assert.equal(item.terminalWaiters.size,0);
+});
+
+test('secondary wait does not diagnose after authorization fails or a terminal result wins',()=>{
+  const terminal=secondaryWaitFixture({ready:true});
+  assert.deepEqual(terminal.calls,['owner','terminal']);
+  const withdrawn=secondaryWaitFixture({ownerAtDeadline:false});
+  withdrawn.finish();
+  assert.deepEqual(withdrawn.calls,['owner','owner']);
+  assert.deepEqual(withdrawn.results,[]);
+  assert.equal(withdrawn.terminalWaiters.size,0);
+  const ended=secondaryWaitFixture({relationshipEnded:true});
+  assert.deepEqual(ended.calls,[]);
+  assert.equal(ended.results[0].status,'denied');
+  const open=secondaryWaitFixture({blocked:false}); open.finish();
+  assert.equal(open.results[0].status,'timeout');
+  assert.equal(open.results[0].queue_blocker,undefined);
 });

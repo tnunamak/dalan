@@ -1538,6 +1538,10 @@ function terminalWaitReply(res,requestId,consume) {
   });
   return json(res,200,summary);
 }
+function waitDeadlineReply(res,requestId,blocker=null) {
+  return json(res,200,{status:blocker?'blocker':'timeout',report_summary:null,blocker_text:blocker?.message??null,artifact_ids:[],
+    ...(blocker?{queue_blocker:blocker}:{}),request_id:requestId,...store.continuingAttribution(requestId),...verificationFields(requestId)});
+}
 function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
   const count=terminalWaiters.get(requestId)??0;
   if(count>=7)return json(res,429,{error:'too many waits for this job'});
@@ -1568,9 +1572,14 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
     const left=deadline-performance.now();
     if(left<=0) {
       detach();
-      let workerBreak=null;
-      try { workerBreak=activeBreakWait(row); } catch { /* a failed break lookup still completes this wait */ }
-      return json(res,200,workerBreak??{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId,...store.continuingAttribution(requestId),...verificationFields(requestId)});
+      let blocker=null;
+      try {
+        if(row?.status==='queued'&&row.work_order_id&&!row.target_worker)
+          blocker=ownerPolicyQueueBlocker(requestId,req.headers['x-owner-capability']);
+        const workerBreak=!blocker&&activeBreakWait(row);
+        if(workerBreak)return json(res,200,workerBreak);
+      } catch { /* a failed lookup still completes this wait */ }
+      return waitDeadlineReply(res,requestId,blocker);
     }
     timer=setTimeout(poll,Math.min(200,left));timer.unref?.();
   };
@@ -1632,7 +1641,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
       const workerBreak=!blocker&&activeBreakWait(row);
       if(workerBreak) return json(res,200,workerBreak);
     } catch { /* the request may have expired while waiting */ }
-    json(res,200,{...(blocker?{status:'blocker',report_summary:null,blocker_text:blocker.message,artifact_ids:[],queue_blocker:blocker}:{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]}),request_id:requestId,...store.continuingAttribution(requestId),...verificationFields(requestId)});
+    waitDeadlineReply(res,requestId,blocker);
   },timeoutMs);
   waiter.timer.unref();
   waiters.set(requestId,waiter);
