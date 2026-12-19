@@ -1361,3 +1361,50 @@ test('R-006 a removed base-fetch option is refused, never silently ignored', asy
   for (const option of [{ fetchBase: false }, { fetchBase: true }, { quietFetch: true }])
     await assert.rejects(materialize({ id: 'job_1', got: { request_id: 'job_1' }, ...option }), /fetchBase and quietFetch are no longer options/, JSON.stringify(option));
 });
+
+const b2ObserveBranch = (store, op) =>
+  store.publication.observe({op_id:op.op_id,kind:'branch_head',head:op.commit_oid}).op;
+const b2Draft = (store,id,options={}) =>
+  store.publication.reserve({stage:'draft',...intent(id,options),binding:b2Effect('draft')});
+const b2Link = (from,reason,selected) => ({from:from.op_id,reason,declared:'draft',selected});
+
+test('B2 linked branch-only selection refuses a fresh draft across earlier base generations',()=>b2Fixture((reserve,store)=>{
+  const id='b2_old_draft_reserve';
+  const first=b2ObserveBranch(store,reserve(id,b2Effect('draft')).op);
+  const rebase=reserve(id,b2Effect('draft'),{generation:2,base:sha(3),link:b2Link(first,'owner_base','draft')});
+  assert.equal(rebase.ok,true);
+  b2ObserveBranch(store,rebase.op);
+  const narrowed=reserve(id,b2Effect('branch'),{generation:3,base:sha(4),link:b2Link(rebase.op,'owner_base','branch')});
+  assert.equal(narrowed.ok,true);
+  const before=store.publication.forRequest(id);
+  for(const options of [{},{generation:2,base:sha(3)}])
+    assert.equal(b2Draft(store,id,options).code,'publication_effect_superseded');
+  assert.equal(reserve(id,b2Effect('draft'),{generation:4,base:sha(5),link:b2Link(first,'owner_base','draft')}).code,
+    'publication_effect_superseded','a later base selection cannot restore the superseded draft in the same lineage');
+  assert.deepEqual(store.publication.forRequest(id),before,'no old claim, epoch, evidence or immutable intent changed');
+}));
+
+test('B2 a granted draft loses dispatch after the linked branch-only choice but old exact evidence still reads',()=>b2Fixture((reserve,store)=>{
+  const id='b2_old_draft_dispatch';
+  const first=b2ObserveBranch(store,reserve(id,b2Effect('draft')).op);
+  const draft=b2Draft(store,id);
+  const check={op_id:first.op_id,claim:draft.claim,epoch:draft.epoch};
+  assert.equal(store.publication.check(check).ok,true);
+  const narrower=reserve(id,b2Effect('branch'),{generation:2,link:b2Link(first,'owner_narrowed','branch')});
+  assert.equal(narrower.ok,true);
+  assert.equal(store.publication.check(check).code,'publication_effect_superseded');
+  assert.equal(store.publication.show(first.op_id).stage,'reserved_draft','do not claim physical nonapplication or discard the old receipt');
+  const pr_url='https://github.com/example-owner/example-repo/pull/7';
+  const readback=store.publication.observe({op_id:first.op_id,kind:'draft',exact:true,pr_url,state:'open'});
+  assert.equal(readback.op.pr_url,pr_url);
+  assert.equal(readback.op.binding.effect.selected,'draft');
+  assert.equal(store.publication.peek({op_id:first.op_id}).op.pr_url,pr_url,'exact readback remains available');
+  assert.equal(store.publication.complete({op_id:first.op_id}).ok,true);
+  b2ObserveBranch(store,narrower.op);
+  assert.equal(store.publication.complete({op_id:narrower.op.op_id}).ok,true);
+  const next=reserve(id,b2Effect('draft'),{generation:3,base:sha(4),link:b2Link(narrower.op,'owner_new_target','draft')});
+  assert.equal(next.ok,true,'the independently authorized selection keeps its own effect');
+  b2ObserveBranch(store,next.op);
+  const nextDraft=b2Draft(store,id,{generation:3,base:sha(4)});
+  assert.equal(store.publication.check({op_id:next.op.op_id,claim:nextDraft.claim,epoch:nextDraft.epoch}).ok,true);
+}));

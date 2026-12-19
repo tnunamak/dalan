@@ -76,7 +76,9 @@ export function migratePublicationBinding(db) {
   // W3-18: a later owner selection is a new intent linked to the one it follows. The link is written once, with the new intent.
   if (!db.prepare("SELECT 1 FROM pragma_table_info('publication_operations') WHERE name='linked_from'").get()) db.exec('ALTER TABLE publication_operations ADD COLUMN linked_from TEXT');
   db.exec(`CREATE TRIGGER IF NOT EXISTS publication_operations_link_fixed BEFORE UPDATE OF linked_from ON publication_operations
-    BEGIN SELECT RAISE(ABORT,'publication_intent_immutable'); END;`);
+    BEGIN SELECT RAISE(ABORT,'publication_intent_immutable'); END;
+    CREATE INDEX IF NOT EXISTS publication_operations_selection_parent
+      ON publication_operations(json_extract(linked_from,'$.from'));`);
 }
 
 const isOid = value => typeof value === 'string' && sha40.test(value);
@@ -84,6 +86,20 @@ const isOid = value => typeof value === 'string' && sha40.test(value);
 export function createPublicationOperations({ db, clock, transaction }) {
   const get = opId => db.prepare('SELECT * FROM publication_operations WHERE op_id=?').get(opId);
   const byRef = ref => db.prepare('SELECT * FROM publication_operations WHERE branch_ref=?').get(ref);
+  // A recorded branch-only selection withdraws its ancestors' permission to dispatch a draft.
+  // Follow selection links only; an independently authorized --new-operation starts its own lineage.
+  // The old record and claim are retained for evidence because a send could have crossed before the selection.
+  const draftSuperseded = op => Boolean(db.prepare(`WITH RECURSIVE selections(op_id,generation,branch_only) AS (
+    SELECT op_id,generation,0 FROM publication_operations WHERE op_id=?
+    UNION ALL
+    SELECT child.op_id,child.generation,
+      COALESCE(json_extract(child.linked_from,'$.selected')='branch'
+        AND json_extract(child.binding,'$.effect.selected')='branch',0)
+    FROM selections parent JOIN publication_operations child
+      ON json_extract(child.linked_from,'$.from')=parent.op_id
+    WHERE parent.branch_only=0 AND child.request_id=? AND lower(child.repo)=lower(?)
+      AND child.generation>parent.generation AND json_extract(child.linked_from,'$.reason') IN ('owner_base','owner_narrowed')
+  ) SELECT 1 FROM selections WHERE branch_only=1 LIMIT 1`).get(op.op_id,op.request_id,op.repo));
   const revisionOf = opId => db.prepare('SELECT COALESCE(MAX(revision),0) AS n FROM publication_observations WHERE op_id=?').get(opId).n;
   const rankOf = op => RANK[op.stage] ?? RANK[op.prior_stage] ?? 0;
   const priorEffect = op => {
@@ -219,6 +235,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
         return refuse('link_invalid', { message: 'the linked effect must agree with the new binding' });
       if (link.reason === 'owner_narrowed' && old.selected !== 'draft')
         return refuse('link_not_a_selection', { message: 'the effect is not narrower than the earlier intent' });
+      if (next.selected === 'draft' && draftSuperseded(from)) return effectRefusal('publication_effect_superseded');
     }
     return null;
   };
@@ -303,6 +320,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
         return rankOf(op) >= 2 ? refuse('branch_drifted', { op: view(op) }) : refuse('claim_unavailable', { op: view(op) });
       }
       if (rankOf(op) !== 3) return refuse(rankOf(op) > 3 ? 'draft_already_dispatched' : 'stage_order', { op: view(op) });
+      if (draftSuperseded(op)) return { ...effectRefusal('publication_effect_superseded'), op: view(op) };
       if (now >= op.issue_deadline_ms) return refuse('issue_deadline_passed', { op: view(op) });
       // Each new claim of the same intent raises the epoch; it never goes down and nothing resets it (v3 Amendment 8, W3-42/48).
       db.prepare("UPDATE publication_operations SET stage='reserved_draft',prior_stage=?,claim_id=?,claim_stage='draft',claim_expires_ms=?,epoch=epoch+1 WHERE op_id=?")
@@ -322,6 +340,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
       if (clockBehind(op)) return refuse('clock_discontinuity', { op: view(op) });
       // v3:600: the issue deadline bounds the send itself, not only the claim. A claim granted just before it sends nothing after it.
       if (clock() >= op.issue_deadline_ms) return refuse('issue_deadline_passed', { op: view(op) });
+      if (op.claim_stage === 'draft' && draftSuperseded(op)) return { ...effectRefusal('publication_effect_superseded'), op: view(op) };
       return { ok: true, epoch: op.epoch, op: view(op) };
     }),
 
