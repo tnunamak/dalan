@@ -74,15 +74,26 @@ try {
   assert.equal(declared.claim_offer.declared_worker_free_slots,N);
   assert.equal(declared.claim_offer.advised_worker_free_slots,null,'advice is not offered as a limit once the worker declares slots');
   assert.equal(declared.claim_offer.effective_worker_slots,N);
-  assert.equal(declared.recommended_claims,N,'the offer authorises every declared slot');
+  // A route-width record is bound to a live paired connection (r091-v3-w1-route-width): this unpaired local caller gets one seat per
+  // poll, whatever it declares. Declared slots still stand in the evidence; the limit comes from the route, not from advice.
+  assert.equal(declared.recommended_claims,1,'the unpaired caller gets one seat per poll, not the declared slots');
+  assert.equal(declared.claim_offer.route_width.source,'unqualified_connection');
 
-  // The claim outcome: the worker holds N claims at once; nothing is refused or deferred for the advice.
+  // The claim outcome: one seat per poll, but nothing is refused or deferred for the advice; N polls hold all N declared slots.
   const batch=parse(await rpc('claim',{next:N,claimant:'fixture-worker',acquisition_id:'advice-not-authority'}));
-  assert.equal(batch.claims.length,N,'a worker keeps all its declared slots');
-  assert.deepEqual(batch.acquisition_receipt.slots.map(s=>s.status).filter(s=>s!=='granted'),[],'no slot is not_granted or deferred');
-  assert.equal(new Set(batch.claims.map(c=>c.claim_id)).size,N);
-  assert.equal(batch.free_lanes,0);
-  for(const id of batch.claims.map(c=>c.assignment.request_id))assert.equal(parse(await rpc('get',{request_id:id})).status,'claimed');
+  assert.equal(batch.claims.length,1,'the unpaired poll receives one grant');
+  assert.equal(batch.acquisition_receipt.route_width.source,'unqualified_connection');
+  assert.deepEqual(batch.acquisition_receipt.slots.slice(1).map(s=>s.reason),Array(N-1).fill('reservation_width'),'the extra slots are refused for the route width, not for advice');
+  const claims=[...batch.claims];
+  for(let i=1;i<N;i++) {
+    const more=parse(await rpc('claim',{next:N,claimant:'fixture-worker',acquisition_id:`advice-not-authority-${i}`}));
+    assert.equal(more.claims.length,1,`poll ${i+1} receives one grant`);
+    claims.push(...more.claims);
+  }
+  assert.equal(claims.length,N,'a worker keeps all its declared slots');
+  assert.equal(new Set(claims.map(c=>c.claim_id)).size,N);
+  assert.equal(parse(await rpc('claim',{next:N,claimant:'fixture-worker',acquisition_id:'advice-not-authority-full'})).free_lanes,0);
+  for(const id of claims.map(c=>c.request_id??c.assignment.request_id))assert.equal(parse(await rpc('get',{request_id:id})).status,'claimed');
   assert.equal(parse(await rpc('get',{request_id:ids[N]})).status,'queued','only the extra job beyond N waits');
   console.log(`PASS advice is not authority: ${N} declared slots all granted while advice was ${advisory.recommended_claims} and the claim hint ${ADVISED_HINT}`);
 } finally {
