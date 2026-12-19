@@ -255,7 +255,7 @@ const privateKeptDirectory=(stat,uid)=>stat.isDirectory()&&(stat.mode&0o077n)===
 // Caller serializes this with the existing update lock. A missing active
 // directory is not evidence of archival: find one exact journal-linked copy.
 export const UPDATE_CLEANUP_UNCONFIRMED='update_cleanup_unconfirmed';
-export function retainUpdateFallback(home,{io=fs,name,verify,uid=BigInt(process.getuid())}) {
+export function retainUpdateFallback(home,{io=fs,name,verify,retainExtra,uid=BigInt(process.getuid())}) {
   const active=path.join(home,'update-backup'), journal=path.join(home,'update-transaction.json');
   try {
     const journalIdentity=statNamed(journal,io);
@@ -295,6 +295,7 @@ export function retainUpdateFallback(home,{io=fs,name,verify,uid=BigInt(process.
     if(!privateKeptDirectory(statNamed(kept,io),uid)||!privateKeptDirectory(expected,uid)||
         !sameInode(expected,statNamed(retained,io)))throw restoreRecoveryRequired();
     verify(retained); // Recheck the existing snapshot inventory at the retained name.
+    retainExtra?.({kept,syncTree:file=>syncRollbackTree(file,io),syncDirectory:file=>syncNamedDirectory(file,io)});
     syncRollbackTree(retained,io);
     syncNamed(saved,statNamed(saved,io),io);
     syncNamedDirectory(kept,io);

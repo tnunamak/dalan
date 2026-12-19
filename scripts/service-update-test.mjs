@@ -1013,3 +1013,46 @@ test('update reports an enrolled requester marketplace skipped after the owner e
   assert.equal(serviceStatus({home:f.home}).last_result.cleanup_warning,r.cleanup_warning);
   assert.equal(fs.readFileSync(config,'utf8'),edited);
 });
+for (const mode of ['owner-edit','no-drift','copy-refused']) {
+  test(`failed update keeps changed config without changing rollback (${mode})`,async()=>{
+    const f=fixture(), local=path.join('dot-bridge','owner-fixture.json');
+    const dir=path.join(f.home,'.config'), file=path.join(dir,local);
+    const before='fixture pre-update value', edited='fixture changed value';
+    fs.writeFileSync(file,before,{mode:0o640});
+    const originalProbe=f.seams.probeService, mkdir=fs.mkdirSync;
+    let changed=false, forced=false;
+    f.seams.probeService=async(home,receipt,options)=>{
+      const result=await originalProbe(home,receipt,options);
+      if(result.version!=='0.7.0')return result;
+      if(!changed){changed=true;if(mode!=='no-drift')fs.writeFileSync(file,edited);}
+      return {...result,version:'fixture-unhealthy'};
+    };
+    if(mode==='copy-refused')fs.mkdirSync=function(target,...args){
+      if(path.basename(String(target))==='changed-config'){
+        forced=true;throw Object.assign(new Error('fixture retained copy refused'),{code:'EIO'});
+      }
+      return mkdir.call(this,target,...args);
+    };
+    try {
+      await assert.rejects(updateService({home:f.home},f.seams),error=>{
+        assert.equal(error.updateOutcome,'rolled_back');
+        const note=error.message.match(/Configuration files changed during the update were kept in (.*); compare them with the restored files\./);
+        if(mode==='no-drift'){assert.equal(note,null);return true;}
+        assert.ok(note);
+        const output=note[1];
+        assert.equal(path.basename(output),mode==='copy-refused'?'changed-config.replaced':'changed-config');
+        assert.equal(fs.readFileSync(path.join(output,local),'utf8'),edited);
+        assert.equal(fs.statSync(path.join(output,local)).mode&0o777,fs.statSync(file).mode&0o777);
+        if(mode==='owner-edit'){
+          assert.equal(fs.statSync(output).mode&0o777,0o700);
+          assert.equal(fs.existsSync(path.join(output,'dot-bridge','service-catalog.json')),false);
+        }
+        return true;
+      });
+    } finally {fs.mkdirSync=mkdir;}
+    assert.equal(changed,true);
+    assert.equal(forced,mode==='copy-refused');
+    assert.equal(fs.readFileSync(file,'utf8'),before);
+    assert.equal(fs.realpathSync(path.join(f.home,'current')),fs.realpathSync(f.repo));
+  });
+}
