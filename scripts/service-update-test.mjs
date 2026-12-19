@@ -200,20 +200,22 @@ function testReplaceTree() {
   const rename=fs.renameSync;
   const failure=new Error('synthetic restore activation failure');
   fs.renameSync=(from,to)=>{if(from===staging&&to===dst) throw failure; return rename(from,to);};
-  try { assert.throws(()=>replaceTree(src,dst),error=>error===failure); }
+  try { assert.throws(()=>replaceTree(src,dst),{code:'restore_recovery_required'}); }
   finally { fs.renameSync=rename; }
-  assert.equal(fs.readFileSync(path.join(dst,'a.txt'),'utf8'),'old');
-  assert.equal(fs.existsSync(staging),false);
-  assert.equal(fs.readdirSync(home).some(name=>name.startsWith('destination.previous-')),false);
-  replaceTree(src, dst);
-  assert.deepEqual(fs.readdirSync(dst).sort(), ['a.txt', 'b.txt']);
-  assert.equal(fs.readFileSync(path.join(dst, 'a.txt'), 'utf8'), 'new');
-  assert.equal(fs.readFileSync(path.join(dst, 'b.txt'), 'utf8'), 'second');
-  assert.equal(fs.existsSync(staging), false);
+  assert.equal(fs.existsSync(dst),false);
+  assert.equal(fs.readFileSync(path.join(staging,'a.txt'),'utf8'),'new');
+  const aside=fs.readdirSync(home).find(name=>name.startsWith('destination.previous-'));
+  assert.equal(fs.readFileSync(path.join(home,aside,'a.txt'),'utf8'),'old');
+  assert.throws(()=>replaceTree(src,dst),{code:'restore_recovery_required'});
+  const clean=path.join(home,'clean-destination');
+  replaceTree(src, clean);
+  assert.deepEqual(fs.readdirSync(clean).sort(), ['a.txt', 'b.txt']);
+  assert.equal(fs.readFileSync(path.join(clean, 'a.txt'), 'utf8'), 'new');
+  assert.equal(fs.existsSync(clean+'.restore-'+process.pid), false);
   assert.equal(fs.readFileSync(path.join(src, 'a.txt'), 'utf8'), 'new');
-  replaceTree(path.join(home, 'absent'), dst, { copy: () => assert.fail('missing source must not copy') });
-  assert.equal(fs.existsSync(dst), false);
-  assert.equal(fs.existsSync(staging), false);
+  replaceTree(path.join(home, 'absent'), clean, { copy: () => assert.fail('missing source must not copy') });
+  assert.equal(fs.existsSync(clean), false);
+
 }
 
 try {

@@ -1,3 +1,4 @@
+import {assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
@@ -183,6 +184,7 @@ const selectedDataDir = defaultPath(home,'.local/share/dot-bridge');
 const managedLaunch=path.resolve(process.argv[1]??'')===path.join(home,'current','src','server.mjs');
 // Inspect the resolved destination before the existing storage check or any writes.
 const {receipt:managedInstall,data:dataDir}=inspectManagedServiceStartup(home,configDir,selectedDataDir,{managedLaunch});
+const bridgeDb=path.join(dataDir,'bridge.db');
 const stateDir = defaultPath(home,'.local/state/dot-bridge');
 // Clients derive short socket names from the configured path, not its symlink target.
 const socket=adminSocketPath(selectedDataDir);
@@ -214,6 +216,8 @@ if(externalPublicBind && readEnv('DALAN_TRUST_PROXY')!=='1' && !testHttpAllowed)
 // An update in flight names the one release allowed to serve; refuse before any lock, database or socket is touched.
 try { checkUpdateFence({home,version:JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version}); }
 catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1); }
+if(!managedInstall&&readEnv('DALAN_INITIALIZE_STORE')==='1')provisionEmptyBridgeDatabase(bridgeDb);
+assertBridgeDatabaseOpen(bridgeDb);
 const asOwner=builtinMode?acquireAsOwner(configDir):null;
 if(managedInstall)managedServiceDataPath(home,selectedDataDir,{...managedInstall,install_data_path:dataDir},{create:true});
 for (const dir of [configDir, dataDir, stateDir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -315,7 +319,6 @@ let restartPhase='open';
 const quiescing=()=>restartPhase!=='open';
 const sealing=()=>restartPhase==='sealing'||restartPhase==='sealed';
 const pinOffers=createPinOfferReadiness();
-const bridgeDb=path.join(dataDir,'bridge.db');
 const bridgeWitness=witnessRootFor(home,{adopt:true});
 const store = new Store(bridgeDb,{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
