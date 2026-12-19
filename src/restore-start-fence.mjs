@@ -197,13 +197,108 @@ export function activateStagedDatabase({db,aside,staged,io=fs}) {
   } catch(error) { if(error.code==='restore_recovery_required')throw error; throw restoreRecoveryRequired(error); }
 }
 
+const sameInode=(a,b)=>!!a&&!!b&&typeof a.dev==='bigint'&&typeof a.ino==='bigint'&&a.dev===b.dev&&a.ino===b.ino;
+const statNamed=(file,io)=>io.lstatSync(file,{bigint:true});
+function stableSnapshot(a,b) {
+  return sameInode(a,b)&&a.size===b.size&&a.mode===b.mode&&a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs;
+}
+function syncNamed(file,before,io) {
+  const flags=fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK|
+    (before.isDirectory()?fs.constants.O_DIRECTORY:0);
+  const fd=io.openSync(file,flags);
+  try {
+    if(!stableSnapshot(before,io.fstatSync(fd,{bigint:true})))throw restoreRecoveryRequired();
+    io.fsyncSync(fd);
+    if(!stableSnapshot(before,io.fstatSync(fd,{bigint:true}))||!stableSnapshot(before,statNamed(file,io)))
+      throw restoreRecoveryRequired();
+  } finally {io.closeSync(fd);}
+}
+function syncRollbackTree(file,io) {
+  const before=statNamed(file,io);
+  if(before.isSymbolicLink())return; // The containing directory persists the entry; never open the target.
+  if(before.isDirectory())for(const name of io.readdirSync(file))syncRollbackTree(path.join(file,name),io);
+  else if(!before.isFile())throw restoreRecoveryRequired();
+  syncNamed(file,before,io);
+}
+const syncNamedDirectory=(file,io)=>{
+  const st=statNamed(file,io);
+  if(!st.isDirectory())throw restoreRecoveryRequired();
+  syncNamed(file,st,io);
+};
+
 export function activateRestoredTree({destination,aside,staging,io=fs}) {
   try {
-    if(present(aside,io))throw restoreRecoveryRequired();
-    const moved=!!present(destination,io);
-    if(moved)io.renameSync(destination,aside);
-    io.renameSync(staging,destination);
-    syncPath(path.dirname(destination),io,{directory:true});
-    return moved;
+    const parent=path.dirname(destination);
+    if(path.dirname(aside)!==parent||(staging!==null&&path.dirname(staging)!==parent)||present(aside,io))
+      throw restoreRecoveryRequired();
+    const old=present(destination,io)?statNamed(destination,io):null;
+    const next=staging===null?null:statNamed(staging,io);
+    if((old&&!old.isDirectory())||(next&&!next.isDirectory()))throw restoreRecoveryRequired();
+    if(next)syncRollbackTree(staging,io);
+    if(old)io.renameSync(destination,aside);
+    if(next)io.renameSync(staging,destination);
+    syncNamedDirectory(parent,io);
+    if((old&&!sameInode(old,statNamed(aside,io)))||
+        (next?(!sameInode(next,statNamed(destination,io))||present(staging,io)):present(destination,io)))
+      throw restoreRecoveryRequired();
+    return !!old;
   } catch(error) { if(error.code==='restore_recovery_required')throw error; throw restoreRecoveryRequired(error); }
+}
+
+const keptUpdate=/^update-backup\.kept-[0-9TZ]+-[0-9]+$/;
+const privateKeptDirectory=(stat,uid)=>stat.isDirectory()&&(stat.mode&0o077n)===0n&&stat.uid===uid;
+
+// Caller serializes this with the existing update lock. A missing active
+// directory is not evidence of archival: find one exact journal-linked copy.
+export function retainCommittedUpdateFallback(home,{io=fs,name,verify,uid=BigInt(process.getuid())}) {
+  const active=path.join(home,'update-backup'), journal=path.join(home,'update-transaction.json');
+  try {
+    const journalIdentity=statNamed(journal,io);
+    if(!journalIdentity.isFile()||(journalIdentity.mode&0o7777n)!==0o600n||journalIdentity.uid!==uid)
+      throw restoreRecoveryRequired();
+    const activeIdentity=present(active,io)?statNamed(active,io):null;
+    let kept, expected;
+    if(activeIdentity) {
+      if(!privateKeptDirectory(activeIdentity,uid))throw restoreRecoveryRequired();
+      const next=name();
+      if(!keptUpdate.test(next))throw restoreRecoveryRequired();
+      kept=path.join(home,next);
+      io.mkdirSync(kept,{mode:0o700});
+      const saved=path.join(kept,'update-transaction.json');
+      io.linkSync(journal,saved);
+      if(!sameInode(journalIdentity,statNamed(saved,io)))throw restoreRecoveryRequired();
+      // Make the recovery locator durable before moving its fallback.
+      syncNamed(saved,statNamed(saved,io),io);
+      syncNamedDirectory(kept,io);
+      syncNamedDirectory(home,io);
+      io.renameSync(active,path.join(kept,'update-backup'));
+      expected=activeIdentity;
+    } else {
+      const matches=[];
+      for(const entry of io.readdirSync(home)) {
+        if(!keptUpdate.test(entry))continue;
+        const candidate=path.join(home,entry), saved=path.join(candidate,'update-transaction.json');
+        if(!privateKeptDirectory(statNamed(candidate,io),uid)||!present(saved,io)||
+            !sameInode(journalIdentity,statNamed(saved,io))||!present(path.join(candidate,'update-backup'),io))continue;
+        matches.push(candidate);
+      }
+      if(matches.length!==1)throw restoreRecoveryRequired();
+      [kept]=matches;
+      expected=statNamed(path.join(kept,'update-backup'),io);
+    }
+    const retained=path.join(kept,'update-backup'), saved=path.join(kept,'update-transaction.json');
+    if(!privateKeptDirectory(statNamed(kept,io),uid)||!privateKeptDirectory(expected,uid)||
+        !sameInode(expected,statNamed(retained,io)))throw restoreRecoveryRequired();
+    verify(retained); // Recheck the existing snapshot inventory at the retained name.
+    syncRollbackTree(retained,io);
+    syncNamed(saved,statNamed(saved,io),io);
+    syncNamedDirectory(kept,io);
+    syncNamedDirectory(home,io);
+    if(present(active,io)||!sameInode(expected,statNamed(retained,io))||
+        !sameInode(journalIdentity,statNamed(saved,io))||!sameInode(journalIdentity,statNamed(journal,io)))
+      throw restoreRecoveryRequired();
+    io.unlinkSync(journal);
+    syncNamedDirectory(home,io);
+    return kept;
+  } catch(error) {if(error.code==='restore_recovery_required')throw error;throw restoreRecoveryRequired(error);}
 }

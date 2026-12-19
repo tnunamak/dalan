@@ -100,12 +100,13 @@ test('canonical cannot be inferred from prior sidecars, whole-tree residues or u
   assert.throws(()=>assertBridgeDatabaseOpen(db,{allowPristine:true,io:clean.io}),{code:'restore_recovery_required'});
 });
 test('fake whole-tree activation leaves both generations after uncertain movement',()=>{
-  const tree='/fake/.local', previous='/fake/.local.previous-05ca929b-66d2-4da3-b442-91f9351ad414', pending='/fake/.local.restore-123';
-  for(const fault of [0,1])for(const landed of [false,true]){
-    const f=syntheticFs([['/fake','dir'],[tree,'old'],[pending,'new']],{fault,landed});
-    assert.throws(()=>activateRestoredTree({destination:tree,aside:previous,staging:pending,io:f.io}),{code:'restore_recovery_required'});
-    assert.deepEqual([...f.nodes.values()].sort(),['dir','new','old']);
-  }
+  for(const failure of ['move:/fixture/.local.previous-fixture','move:/fixture/.local'])
+    for(const afterMove of [false,true]) {
+      const f=updateIo({failure,afterMove});
+      assert.throws(()=>activateRestoredTree({destination:f.dest,aside:f.prev,staging:f.stage,io:f.io}),{code:'restore_recovery_required'});
+      assert.equal([...f.nodes.keys()].filter(name=>name.endsWith('/old')).length,1);
+      assert.equal([...f.nodes.keys()].filter(name=>name.endsWith('/new')).length,1);
+    }
 });
 
 test('only explicit first provisioning opens an empty canonical slot',t=>{
@@ -295,4 +296,93 @@ test('an external link recorded in the saved tree is not a local snapshot of the
   assert.throws(()=>recoverService({home}),{code:'restore_managed_data_uncovered'});
   assert.equal(fs.readlinkSync(saved),external);
   assert.deepEqual(JSON.parse(fs.readFileSync(journal,'utf8')),tx);
+});
+
+function updateIo({failure, afterMove=false, missing=false, explicitKept=false, changeAfterSync=false}={}) {
+  const H='/fixture', active=H+'/update-backup', journal=H+'/update-transaction.json';
+  const K=H+'/update-backup.kept-20261219T121314-7', A=K+'/update-backup', J=K+'/update-transaction.json';
+  const dest=H+'/.local', prev=H+'/.local.previous-fixture', stage=H+'/.local.restore-7';
+  const nodes=new Map(),steps=[]; let index=0;
+  const add=(name,kind,ino=++index)=>nodes.set(name,{kind,ino});
+  add(H,'dir'); add(journal,'file'); add(dest,'dir'); add(dest+'/old','file'); add(stage,'dir');
+  add(stage+'/sub','dir'); add(stage+'/sub/new','file'); add(stage+'/link','link');
+  if(!missing&&!explicitKept) {add(active,'dir'); add(active+'/snapshot','dir');add(active+'/snapshot/data','file');}
+  if(explicitKept){add(K,'dir');add(A,'dir');add(A+'/snapshot','dir');add(A+'/snapshot/data','file');nodes.set(J,nodes.get(journal));}
+  const stat=name=>{
+    const node=nodes.get(name); if(!node)throw err('ENOENT');
+    return {dev:1n,ino:BigInt(node.ino),size:1n,mode:node.kind==='dir'?0o700n:0o600n,uid:BigInt(process.getuid()),
+      mtimeNs:1n,ctimeNs:1n,isFile:()=>node.kind==='file',isDirectory:()=>node.kind==='dir',isSymbolicLink:()=>node.kind==='link'};
+  };
+  const log=key=>{steps.push(key);return key===failure;};
+  const io={
+    lstatSync:stat,fstatSync:stat,openSync(name){stat(name);return name;},closeSync(){},
+    fsyncSync(name){
+      if(log('sync:'+name))throw err('EIO');
+      if(changeAfterSync&&name===H&&nodes.has(prev))add(dest,'dir');
+    },
+    readdirSync(name){stat(name);return [...nodes.keys()].filter(p=>p!==name&&path.dirname(p)===name).map(p=>path.basename(p));},
+    mkdirSync(name){if(nodes.has(name))throw err('EEXIST');add(name,'dir');},
+    linkSync(from,to){stat(from);if(nodes.has(to))throw err('EEXIST');nodes.set(to,nodes.get(from));log('link:'+to);},
+    renameSync(from,to){
+      stat(from); const fail=log('move:'+to);
+      if(fail&&!afterMove)throw err('EIO');
+      for(const [name,node] of [...nodes])if(name===from||name.startsWith(from+'/')){nodes.set(to+name.slice(from.length),node);nodes.delete(name);}
+      if(fail)throw err('EIO');
+    },
+    unlinkSync(name){stat(name); if(log('unlink:'+name))throw err('EIO'); nodes.delete(name);},
+  };
+  return {io,nodes,steps,H,active,journal,K,A,J,dest,prev,stage};
+}
+const archiveFake=async f=>(await import('./restore-start-fence.mjs')).retainCommittedUpdateFallback(f.H,{
+  io:f.io,name:()=>path.basename(f.K),verify:root=>assert.ok(f.nodes.has(root+'/snapshot/data')),
+});
+
+test('update custody archive verifies and syncs retained fallback and both namespaces before retiring journal',async()=>{
+  const f=updateIo();
+  assert.equal(await archiveFake(f),f.K);
+  assert(!f.nodes.has(f.journal));
+  assert(f.nodes.has(f.J)); assert(f.nodes.has(f.A+'/snapshot/data'));
+  const retire=f.steps.indexOf('unlink:'+f.journal);
+  for(const wanted of [f.J,f.A+'/snapshot/data',f.A+'/snapshot',f.A,f.K,f.H])
+    assert(f.steps.slice(0,retire).includes('sync:'+wanted),wanted);
+  const repeat=updateIo({explicitKept:true});
+  assert.equal(await archiveFake(repeat),repeat.K);
+  assert(!repeat.nodes.has(repeat.journal));
+});
+
+test('update custody archive keeps the active journal on uncertain rename, sync, or missing prior proof',async()=>{
+  for(const opts of [{missing:true},{failure:'move:/fixture/update-backup.kept-20261219T121314-7/update-backup',afterMove:true},
+    {failure:'sync:/fixture/update-backup.kept-20261219T121314-7'}, {failure:'sync:/fixture'}]){
+    const f=updateIo(opts);
+    await assert.rejects(()=>archiveFake(f),{code:'restore_recovery_required'});
+    assert(f.nodes.has(f.journal));
+    assert(!f.steps.includes('unlink:'+f.journal));
+  }
+});
+
+test('update custody tree fsyncs files then directories before activation and holds prior on uncertain parent sync',()=>{
+  for(const opts of [{},{failure:'sync:/fixture'},{failure:'sync:/fixture/.local.restore-7/sub/new'}]){
+    const f=updateIo(opts);
+    const run=()=>activateRestoredTree({destination:f.dest,aside:f.prev,staging:f.stage,io:f.io});
+    if(opts.failure)assert.throws(run,{code:'restore_recovery_required'});else assert.equal(run(),true);
+    const file=f.steps.indexOf('sync:'+f.stage+'/sub/new'),sub=f.steps.indexOf('sync:'+f.stage+'/sub'),root=f.steps.indexOf('sync:'+f.stage);
+    if(opts.failure?.endsWith('/new')){assert(f.nodes.has(f.dest+'/old'));assert.equal(f.steps.some(step=>step.startsWith('move:')),false);}
+    else {assert(file>=0&&file<sub&&sub<root&&root<f.steps.indexOf('move:'+f.prev)); assert(f.nodes.has(f.prev+'/old'));}
+    assert(!f.steps.includes('sync:'+f.stage+'/link'),'symlink target was not opened');
+  }
+});
+
+test('update custody refuses a changed published tree and preserves the prior identity',()=>{
+  const f=updateIo({changeAfterSync:true});
+  assert.throws(()=>activateRestoredTree({destination:f.dest,aside:f.prev,staging:f.stage,io:f.io}),
+    {code:'restore_recovery_required'});
+  assert(f.nodes.has(f.prev+'/old'));
+});
+
+test('update custody absence activates only after retaining the old tree and syncing the parent',()=>{
+  const f=updateIo({failure:'sync:/fixture'});
+  assert.throws(()=>activateRestoredTree({destination:f.dest,aside:f.prev,staging:null,io:f.io}),
+    {code:'restore_recovery_required'});
+  assert(f.nodes.has(f.prev+'/old'));
+  assert(!f.nodes.has(f.dest));
 });

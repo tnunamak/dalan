@@ -1,4 +1,4 @@
-import {assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,withRestoreTreeNamespace} from './restore-start-fence.mjs';
+import {assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,retainCommittedUpdateFallback,restoreRecoveryRequired,withRestoreTreeNamespace} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import { retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
 import path from 'node:path';
@@ -154,7 +154,8 @@ export function replaceTree(src, dst, { copy = copyTree } = {}) {
 function replaceTreeUnderNamespace(src,dst,copy) {
   assertRestoreTreeClear(dst);
   if (!present(src)) {
-    fs.rmSync(dst, { recursive: true, force: true });
+    const aside=dst+'.previous-'+randomUUID();
+    if(activateRestoredTree({destination:dst,aside,staging:null}))fs.rmSync(aside,{recursive:true,force:true});
     return;
   }
   const staging = dst + '.restore-' + process.pid;
@@ -540,30 +541,18 @@ function discardJournal(home, tx) {
 // A committed update whose retention gate did not complete keeps its fallback outside the
 // one writable transaction slot. The next update cannot overwrite it and this is not a restore.
 export function archiveCommittedUpdateFallback(home) {
-  const active=path.join(home,'update-backup'), journal=path.join(home,'update-transaction.json');
-  const existing=fs.lstatSync(active,{throwIfNoEntry:false});
-  if(!existing) {
-    fs.rmSync(journal,{force:true}); // The snapshot and its metadata already moved.
-    return null;
-  }
-  if(!existing.isDirectory()||existing.isSymbolicLink())throw new Error('the transaction fallback is not a private directory');
-  const suffix=new Date().toISOString().replace(/[-:.]/g,'').slice(0,15);
-  let kept;
-  for(let n=process.pid;;n++) {
-    kept=path.join(home,`update-backup.kept-${suffix}-${n}`);
-    try {fs.mkdirSync(kept,{mode:0o700});break;}
-    catch(error){if(error.code!=='EEXIST')throw error;}
-  }
-  // Preserve the exact committed marker before moving the data. A crash before moving
-  // the data leaves the active journal/fallback intact; a crash after leaves a complete archive.
-  const savedJournal=path.join(kept,'update-transaction.json');
-  const journalInfo=fs.lstatSync(journal);
-  if(!journalInfo.isFile()||(journalInfo.mode&0o777)!==0o600)
-    throw new Error('the committed transaction marker is not a private file');
-  fs.linkSync(journal,savedJournal);
-  fs.renameSync(active,path.join(kept,'update-backup'));
-  fs.unlinkSync(journal);
-  return kept;
+  const journal=readJournal(home);
+  if(journal?.tx.phase!=='committed')throw restoreRecoveryRequired();
+  return retainCommittedUpdateFallback(home,{
+    name:()=>{
+      const suffix=new Date().toISOString().replace(/[-:.]/g,'').slice(0,15);
+      for(let n=process.pid;;n++){
+        const candidate=`update-backup.kept-${suffix}-${n}`;
+        if(!present(path.join(home,candidate)))return candidate;
+      }
+    },
+    verify:retained=>validateSnapshot({...journal.tx,snapshot:path.join(retained,'snapshot')}),
+  });
 }
 
 function restoreFromJournal(home, tx) {
@@ -1049,7 +1038,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
             const kept=archiveCommittedUpdateFallback(home);
             if(kept){result.kept=kept;cleanupWarnings.push('The transaction fallback is kept in '+kept+'.');}
           }
-        } catch { cleanupWarnings.push('The committed journal is retained for recovery; do not replace its transaction fallback.'); }
+        } catch { cleanupWarnings.push('The committed journal cleanup was not confirmed; keep the transaction fallback and any remaining journal unchanged for recovery.'); }
       }
       try { pruneVersions(home, r.version, oldVersion, receipt.repo); } catch { cleanupWarnings.push('version pruning failed'); }
       try { pruneRequesterPlugins(home, r.version, oldVersion, tx.requester_plugins); } catch { cleanupWarnings.push('requester integrations pruning failed'); }
