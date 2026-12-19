@@ -26,8 +26,17 @@ export function readRequesterPickup(store,id) {
     AND NOT EXISTS(SELECT 1 FROM job_deletions d WHERE d.request_id=a.request_id)`).get(id);
   if(!original?.receipt_id||store.verificationSettling(id)) return null;
 
-  const notice=db.prepare(`SELECT id,kind,held_kind,state,attempt_id,last_reconciled_at,last_error FROM notifications
-    WHERE request_id=? AND kind IN ('t3','wait') AND body IS NULL ORDER BY rowid LIMIT 1`).get(id);
+  // The notice for this finished result, not an earlier question/blocker wake on
+  // the same job: the delegated delivery obligation names it exactly. Reports
+  // from before that record fall back to the latest body-less notice (the result
+  // notice is written at finish, after any question), excluding held rows whose
+  // original kind was not the result's 't3'.
+  const notice=db.prepare(`SELECT n.id,n.kind,n.held_kind,n.state,n.attempt_id,n.last_reconciled_at,n.last_error
+    FROM notifications n WHERE n.request_id=? AND n.kind IN ('t3','wait') AND n.body IS NULL
+    AND (n.held_kind IS NULL OR n.held_kind='t3')
+    ORDER BY EXISTS(SELECT 1 FROM delegated_result_obligations o
+      WHERE o.report_id=? AND o.kind='delivery' AND o.operation_id=n.id) DESC, n.rowid DESC
+    LIMIT 1`).get(id,original.receipt_id);
   const route=original.delivery?.startsWith('resume:')?original.delivery:
     original.delivery?.startsWith('t3:')?t3RouteOf(original.thread_id):null;
   const effect=notice&&route?db.prepare(`SELECT e.effect_key,e.state,e.reason,e.installation_id,e.incarnation FROM w2_effects e

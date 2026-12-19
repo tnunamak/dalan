@@ -95,3 +95,25 @@ test('an owner check still settling exposes no pickup projection or original rec
   store.verificationSettling=()=>true;
   assert.equal(view(),undefined);
 });
+
+test('pickup state describes the finished result notice, not an earlier or later notice',t=>{
+  const {db,view,effect}=fixture(t);
+  // An earlier question/blocker wake was accepted; the result notice (EID) is held.
+  db.prepare('DELETE FROM notifications WHERE id=?').run(EID);
+  db.prepare(`INSERT INTO notifications(id,kind,request_id,created_at,state,attempt_id)
+    VALUES ('earlier-question','t3',?,?,'delivered','attempt_question')`).run(ID,AT);
+  db.prepare('INSERT INTO notifications(id,kind,request_id,created_at,state) VALUES (?,?,?,?,?)')
+    .run(EID,'t3',ID,AT,'pending');
+  effect('result',EID,'held','inbox_only:wake_off');
+  assert.deepEqual(view().notification,{state:'held',reason:'inbox_only:wake_off'},
+    'the earlier accepted question notice does not make the result notice accepted');
+  // A later stray body-less notice must not replace the exact result notice either:
+  // the delegated delivery obligation names the finished result's notification.
+  db.prepare(`INSERT INTO delegated_results(report_id,request_id,fields) VALUES (?,?,'{}')`).run(RECEIPT,ID);
+  db.prepare(`INSERT INTO delegated_result_obligations(report_id,request_id,kind,state,operation_id,created_at,updated_at)
+    VALUES (?,?,'delivery','open',?,?,?)`).run(RECEIPT,ID,EID,AT,AT);
+  db.prepare(`INSERT INTO notifications(id,kind,request_id,created_at,state,attempt_id)
+    VALUES ('later-stray','t3',?,?,'delivered','attempt_stray')`).run(ID,AT);
+  assert.deepEqual(view().notification,{state:'held',reason:'inbox_only:wake_off'},
+    'the exact result notice wins over a later notice');
+});
