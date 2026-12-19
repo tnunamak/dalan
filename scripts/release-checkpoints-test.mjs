@@ -62,11 +62,13 @@ test('invalid pins, closed PRs, conflicts and missing human release evidence cau
   assert.deepEqual(writes,[]);
 });
 
-// The snapshot check cuts a release from the checked-in, unreleased tree. On the release tree itself the version is
-// already cut, so there is nothing to cut and the check does not apply.
+// The snapshot check cuts a release from the checked-in, unreleased tree. Once the tree is at or past the fixture's
+// version (a release tree, or a later hotfix tree), there is nothing to cut and the check does not apply.
 const checkedInVersion=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
-const releaseTree=checkedInVersion===input.version;
-test('candidate snapshot cuts exact versions, notes and honest evidence without executing candidate scripts',{skip:releaseTree&&`the checked-in tree is already release ${input.version}`},()=>{
+const versionParts=v=>v.split('.').map(Number);
+const atOrPast=(a,b)=>{const x=versionParts(a),y=versionParts(b);for(let i=0;i<Math.max(x.length,y.length);i++){if((x[i]??0)!==(y[i]??0))return (x[i]??0)>(y[i]??0);}return true;};
+const releaseTree=atOrPast(checkedInVersion,input.version);
+test('candidate snapshot cuts exact versions, notes and honest evidence without executing candidate scripts',{skip:releaseTree&&`the checked-in tree ${checkedInVersion} is already at or past release ${input.version}`},()=>{
   const read=(name,optional=false)=>{
     try { return readFileSync(new URL('../'+name,import.meta.url),'utf8'); }
     catch(error) { if (!optional||error.code!=='ENOENT') throw error; }
