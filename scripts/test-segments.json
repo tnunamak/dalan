@@ -1,5 +1,4 @@
 [
-  "node --test src/port-race.test.mjs",
   "node --test scripts/test-shard-plan-test.mjs",
   "node --test scripts/full-snapshot-oracle-test.mjs",
   "node scripts/relationship-lifecycle-e2e.mjs",
@@ -855,5 +854,6 @@
   "node --test src/record-use.test.mjs",
   "node --test src/route-publication.test.mjs",
   "node --test scripts/w2-return-admission-test.mjs",
-  "node --test src/t3-wait-transport.test.mjs"
+  "node --test src/t3-wait-transport.test.mjs",
+  "node --test src/port-race.test.mjs"
 ]

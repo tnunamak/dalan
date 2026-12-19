@@ -62,3 +62,36 @@ test('accept the actual port-zero banner, retry only the exact pre-ready bind fa
   const rival=net.createServer();
   await assert.rejects(listen(rival,actual),{code:'EADDRINUSE'});
 });
+
+test('a mismatched listening banner kills and detaches only its fake child before rejecting',async()=>{
+  const {EventEmitter}=await import('node:events');
+  const child=new EventEmitter();
+  child.stdout=new EventEmitter();
+  child.stderr=new EventEmitter();
+  child.exitCode=child.signalCode=null;
+  const killed=[];
+  const ignored=()=>{};
+  child.stdout.on('data',ignored);
+  child.kill=signal=>{killed.push(signal);return true;};
+  const started=fixtureListening(child,{port:22000});
+  child.stdout.emit('data','MCP listening on 127.0.0.1:22001\n');
+  await assert.rejects(started,/fixture bound 22001, expected 22000/);
+  assert.deepEqual(killed,['SIGKILL']);
+  assert.deepEqual(child.stdout.listeners('data'),[ignored]);
+  assert.equal(child.stderr.listenerCount('data'),0);
+});
+
+test('bounded fixed-issuer retries spread across the candidate range with no repeat',async t=>{
+  t.mock.method(Math,'random',()=>0);
+  const tried=[];
+  const limit=5;
+  const result=await reservedPort({attempts:limit,start:async port=>{
+    tried.push(port);
+    if(tried.length<limit)throw Object.assign(Error('synthetic bind collision'),{code:'EADDRINUSE'});
+    return 'ready';
+  }});
+  assert.equal(result.value,'ready');
+  assert.equal(result.port,tried.at(-1));
+  assert.equal(new Set(tried).size,limit);
+  assert.ok(Math.max(...tried)-Math.min(...tried)>limit*4,'retries are not a walk along the occupied block');
+});
