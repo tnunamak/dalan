@@ -3896,14 +3896,17 @@ const adminServer=http.createServer(async(req,res)=>{
         if(!saved?.fingerprint) return json(res,409,{code:'work_offer_unverified',error:'The bridge cannot verify this offer.'});
         if(saved.fingerprint!==offerFingerprint) return json(res,409,{code:'work_offer_conflict',error:'A different job holds this ID.'});
       }
-      const row=store.get(requestId);
+      const row=store.get(requestId,{ownerProgressIds:!operatorPeek});
       const checking=pendingRequesterGet(store,row,{operatorPeek,owner:req.headers['x-owner-capability'],offerFingerprint});
       if(checking) return json(res,200,{...checking,...verificationFields(requestId)});
       if(!operatorPeek) noteFetch();
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=projectedOwnerRead(withAvailableChecks(row),!operatorPeek);
-      if(!operatorPeek)got.progress_history=ownerProgressContinuation(got,requestId).progress_history;
+      if(!operatorPeek) {
+        got.progress_history=ownerProgressContinuation(got,requestId).progress_history;
+        got.current_asks=store.currentOwnerAsks(requestId);
+      }
       else if(got.progress_history)delete got.progress_history.next_before;
       got.status=requesterStatus(got.status,requestId);
       if(got.status==='finished') Object.assign(got,verificationFields(requestId));

@@ -5,6 +5,7 @@
 import { isRequesterResultChecking } from '../src/requester-result-view.mjs';
 import { safeRequesterAdvice, requesterErrorFields, nativeSelectionDisposition } from '../src/requester-advice.mjs';
 import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
+import { acknowledgeAcpProgress, mayOmitAcpProgress, planAcpProgress } from '../src/acp-progress-cursor.mjs';
 import { Readable, Writable } from 'node:stream';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -961,13 +962,19 @@ async function recoverAnswers(s, ctl, say, client) {
 }
 // Progress stays on this child transcript. The cursor survives adapter restarts.
 async function relayProgress(s, ctl, say, row) {
-  const progress = row.progress ?? [];
   const pending = ctl.pending;
-  for (let i = pending.progress_count ?? 0; i < progress.length; i++) {
+  if(!currentTurn(s,ctl)||ctl.cancelled||!pending)return;
+  if(!pending.progress_window_noted&&mayOmitAcpProgress(pending,row)) {
+    if(!await say('agent_message_chunk','This is the recent progress window; earlier notes may not appear here.\n\n'))return;
+    if(!currentTurn(s,ctl)||ctl.cancelled||ctl.pending!==pending)return;
+    pending.progress_window_noted=true;
+    publishPending(s,ctl);
+  }
+  for (const item of planAcpProgress(pending,row)) {
     if (!currentTurn(s, ctl) || ctl.cancelled || ctl.pending !== pending) return;
-    if (!await say('agent_message_chunk', `${progress[i].note}\n\n`)) return;
+    if (!await say('agent_message_chunk', `${item.note}\n\n`)) return;
     if (!currentTurn(s, ctl) || ctl.pending !== pending) return;
-    pending.progress_count = i + 1;
+    acknowledgeAcpProgress(pending,item);
     publishPending(s, ctl);
   }
 }

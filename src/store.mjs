@@ -5085,7 +5085,7 @@ export class Store {
     const {payload,review,...fields}=a;
     return {...fields,cancelled_reason:a.cancelled_reason??null,assignment:JSON.parse(payload),review:!!review};
   }
-  progressPage(id,before=null) {
+  progressPage(id,before=null,{ownerIds=false}={}) {
     const limit=32,maxNoteBytes=16384;
     const invalid=()=>Object.assign(new Error('Invalid progress history cursor.'),{code:'invalid_progress_cursor'});
     if(before!==null&&(typeof before!=='string'||!/^[1-9][0-9]{0,18}$/.test(before)||
@@ -5113,15 +5113,49 @@ export class Store {
       return message_id===null?event:{...event,kind:'ack_message',message_id,acknowledged_by_worker:worker};
     });
     const total_count=this.db.prepare('SELECT count(*) n FROM progress WHERE request_id=?').get(id).n;
-    return {progress,progress_history:{total_count,returned_count:progress.length,truncated_count,has_more:more,next_before}};
+    return {progress,progress_history:{total_count,returned_count:progress.length,truncated_count,has_more:more,next_before,
+      ...(ownerIds?{row_ids:rows.map(row=>row.cursor)}:{})}};
   }
   ownerProgressHistory(id,token,before=null) {
     this.owner(id,token);
     const a=this.assignmentMetadata(id);
-    if(this.requesterResultStatus(id,a.status)==='checking')return {request_id:id,status:'checking'};
-    return {request_id:id,...this.progressPage(id,before)};
+    // This history route only observes persisted state. Settlement is a
+    // maintenance operation, not a side effect of opening a progress page.
+    if(a.status==='finished'&&verificationOpen(this.db,id))return {request_id:id,status:'checking'};
+    return {request_id:id,...this.progressPage(id,before,{ownerIds:true})};
   }
-  get(id) {
+  // Exact owner get adds current requests for attention independently of the
+  // recent progress window. Never load every historical note or question.
+  currentOwnerAsks(id) {
+    const state=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status;
+    if(!['queued','claimed'].includes(state)||this.newerRevision(id))return [];
+    const limit=3,maxBytes=1024;
+    const view=(row,kind)=>{
+      let end=Math.min(row.text_bytes.length,maxBytes);
+      while(end>0&&(row.text_bytes[end]&0xc0)===0x80)end--;
+      return {kind,text:Buffer.from(row.text_bytes.buffer,row.text_bytes.byteOffset,end).toString('utf8'),
+        ...(row.question_id===undefined?{}:{question_id:row.question_id}),...(end<row.text_bytes.length?{truncated:true}:{})};
+    };
+    const current=this.db.prepare(`SELECT q.question_id,q.epoch,substr(CAST(q.text AS BLOB),1,?) text_bytes
+      FROM job_questions q
+      LEFT JOIN question_parks p ON p.request_id=q.request_id AND p.question_id=q.question_id
+      LEFT JOIN claims c ON c.request_id=q.request_id AND c.claim_id=q.claim_id AND c.epoch=q.epoch AND c.state='active'
+      WHERE q.request_id=? AND q.answered_at IS NULL AND q.consumed_at IS NULL
+        AND NOT EXISTS(SELECT 1 FROM continuing_question_declines d WHERE d.request_id=q.request_id AND d.question_id=q.question_id)
+        AND ((p.state='parked' AND p.epoch=q.epoch AND p.claim_id=q.claim_id AND p.expires_ms>?)
+          OR (p.question_id IS NULL AND c.claim_id IS NOT NULL AND ?='claimed'))
+      ORDER BY q.asked_at DESC,q.question_id DESC LIMIT ?`).all(maxBytes+1,id,this.nowMs(),state,limit*2);
+    const questions=current.filter(q=>this.w2QuestionCurrent(id,q.question_id,q.epoch)).slice(0,limit).map(q=>view(q,'question'));
+    if(questions.length===limit)return questions;
+    const legacy=this.db.prepare(`SELECT substr(CAST(p.note AS BLOB),1,?) text_bytes FROM progress p
+      WHERE p.request_id=? AND p.created_at>COALESCE((SELECT max(at) FROM owner_notes WHERE request_id=p.request_id),'')
+        AND (upper(ltrim(p.note,char(9,10,11,12,13,32))) LIKE 'BLOCKED:%'
+          OR upper(ltrim(p.note,char(9,10,11,12,13,32))) LIKE 'QUESTION:%')
+        AND NOT EXISTS(SELECT 1 FROM job_questions q WHERE q.request_id=p.request_id AND p.note='QUESTION: '||q.text)
+      ORDER BY p.id DESC LIMIT ?`).all(maxBytes+1,id,limit-questions.length);
+    return [...questions,...legacy.map(row=>view(row,'note'))];
+  }
+  get(id,{ownerProgressIds=false}={}) {
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) { const work=this.pullQueue.row(id);if(work)return this.pullQueue.project(work);throw new Error('assignment not found'); }
     this.assertProtocolAvailable(id);
     const claimRow=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
@@ -5150,7 +5184,7 @@ export class Store {
     }
     const lateRow=this.db.prepare('SELECT summary,truncated,full_sha256,created_at FROM late_evidence WHERE request_id=? ORDER BY created_at LIMIT 1').get(id);
     const late_evidence=lateRow?{...lateRow,truncated:!!lateRow.truncated}:null;
-    const history=this.progressPage(id);
+    const history=this.progressPage(id,null,{ownerIds:ownerProgressIds});
     // rel91: a notice terminalized before its reason was kind-specific carries the generic text; show its own kind's text.
     const delivery=this.db.prepare('SELECT id,kind,state,attempts,last_error,argv,attempt_started_at,attempt_id,last_reconciled_at,uncertain_reason,terminal_at,terminal_reason FROM notifications WHERE request_id=? ORDER BY created_at').all(id).map(n=>({...n,argv:n.argv?JSON.parse(n.argv):null,
       last_error:noticeReasonForKind(n.kind,n.last_error),uncertain_reason:noticeReasonForKind(n.kind,n.uncertain_reason),terminal_reason:noticeReasonForKind(n.kind,n.terminal_reason)}));

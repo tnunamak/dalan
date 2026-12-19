@@ -37,9 +37,19 @@ export function formatGetSummary(job, { id, cli }) {
   if (verification.length) lines.push('', ...verification);
   if (!report?.retention?.retain_until && (state === 'queued' || state === 'claimed')) lines.push('', ordinaryRetentionStatement);
   if (report?.retention?.retain_until) lines.push('', `Result kept until: ${report.retention.retain_until} (${report.retention.days}-day floor after completion)`);
-  // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
-  const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));
-  if (asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);
+  // New bridges report current asks separately from bounded history. An
+  // explicit empty list means answered or absent, not "look at old notes".
+  if(state==='queued'||state==='claimed') {
+    const current=Array.isArray(job.current_asks)?job.current_asks.slice(0,3):
+      (job.progress??[]).map(p=>p?.note).filter(n=>typeof n==='string'&&/^\s*(?:BLOCKED:|QUESTION:)/i.test(n))
+        .slice(-3).map(text=>({kind:'note',text}));
+    const asks=current.filter(row=>typeof row?.text==='string');
+    if(asks.length) {
+      lines.push('', 'Worker asks or is blocked:', ...asks.map(row=>`  ${row.text.trim()}${row.truncated?' …':''}`));
+      if(asks.some(row=>row.kind==='question'))lines.push(`See and answer current questions with: ${cli} questions ${id}`);
+      if(asks.some(row=>row.kind==='note'))lines.push(`Answer with: ${cli} note ${id} "TEXT"`);
+    }
+  }
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
