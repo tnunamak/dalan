@@ -133,3 +133,37 @@ test('an admitted task keeps its ID through a bridge 5xx, and an open worker que
     assert.equal((await entry.dispatch(e('tasks/get',{id}),a)).result.status.state,'working');
   }finally{f.db.close();}
 });
+
+test('A2A task status only settles the exact question, including after adapter restart',async()=>{
+  const f=fixture();
+  try{
+    let entry=f.make();
+    const {id,contextId}=(await entry.dispatch(send('question-scope','One inert assignment'),a)).result;
+    const job=f.jobs.get(id);
+    job.status='claimed';
+    job.lifecycle_events=[
+      {type:'waiting',reason:'question:ask:q-prior'},
+      {type:'waiting',reason:'question:ask:q'},
+      {type:'waiting',reason:'question:answer:q-prior'},
+      {type:'working',reason:'question:consume:q-prior'},
+      {type:'working',reason:'question:consume:q:other'},
+    ];
+    entry=f.make();
+    for(const [method,version,status] of [['tasks/get',undefined,'input-required'],['GetTask','1.0','TASK_STATE_INPUT_REQUIRED']]){
+      const reply=await entry.dispatch(e(method,{id}),a,version);
+      assert.equal(reply.result.id,id);
+      assert.equal(reply.result.contextId,contextId);
+      assert.equal(reply.result.status.state,status);
+      assert.equal(reply.result.metadata.reason,'worker_question');
+    }
+    job.lifecycle_events.push({type:'waiting',reason:'question:answer:q'});
+    assert.equal((await entry.dispatch(e('tasks/get',{id}),a)).result.status.state,'working');
+    job.lifecycle_events=[
+      {type:'waiting',reason:'question:ask:q'},
+      {type:'waiting',reason:'question:ask:q-newer'},
+      {type:'working',reason:'question:consume:q-newer'},
+    ];
+    assert.equal((await entry.dispatch(e('tasks/get',{id}),a)).result.status.state,'input-required');
+    assert.equal(f.offers.length,1);
+  }finally{f.db.close();}
+});
