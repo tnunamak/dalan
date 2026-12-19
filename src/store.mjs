@@ -4964,11 +4964,14 @@ export class Store {
   continuingModelAnswerReadback(id,ownerToken,handle,questionId) {
     this.owner(id,ownerToken);
     const bound=this.db.prepare('SELECT subagent_id FROM continuing_subagent_jobs WHERE request_id=?').get(id)?.subagent_id;
-    if(!bound||bound!==handle) throw ownerAccessError('continuing question scope unavailable');
+    // No continuing-subagent binding: the owner capability checked above is
+    // the scope the parent route used, so it still suffices to answer. A
+    // binding to a different handle remains out of scope for this caller.
+    if(bound&&bound!==handle) throw ownerAccessError('continuing question scope unavailable');
     const found=this.continuingQuestions(id,ownerToken).find(q=>q.question_id===questionId);
     if(!found) throw ownerAccessError('continuing question scope unavailable');
     const receipt=this.db.prepare('SELECT epoch,answer_digest FROM w2_clarify_answers WHERE request_id=? AND question_id=?').get(id,questionId);
-    return {request_id:id,subagent_id:bound,question_id:questionId,epoch:found.epoch,state:found.state,purpose:found.purpose,
+    return {request_id:id,subagent_id:bound??handle,question_id:questionId,epoch:found.epoch,state:found.state,purpose:found.purpose,
       model_answer_replay:1,...(receipt?{model_receipt:receipt}:{})};
   }
   continuingQuestions(id,ownerToken) {

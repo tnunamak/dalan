@@ -316,7 +316,20 @@ export async function answerThroughJournal({ job, questionId, text, ...deps }) {
 }
 
 // A continuing model answer stores identity and digest, never plaintext. A
-// repeat call must present the same text to reproduce the exact envelope.
+// repeat call must present the same text to reproduce the exact envelope,
+// unless readback proves the saved attempt was never committed (no model
+// receipt and the question is still answerable), in which case a revised
+// answer may supersede it. A definitive refusal (owner not opted in, budget
+// exhausted, authority mismatch) commits nothing, so it marks the journal
+// stale; a lost reply keeps it prepared until readback settles it.
+const DEFINITIVE_REFUSAL=/model_answer_not_opted_in|model_answer_budget_exhausted|model_answer_authority_mismatch/;
+const ENDED_MODEL_STATES=['expired','declined','closed','retired','superseded','no_successor','consumed','timed_out','stale'];
+function replaceJournal(file,entry,io){
+  const tmp=stage(file,entry,io);
+  try{ io.renameSync(tmp,file); fsyncDir(path.dirname(file),io); }
+  finally{ io.rmSync(tmp,{force:true}); }
+  return entry;
+}
 export async function answerContinuingModel({ receiptsDir, job, handle, questionId, text, readQuestion, post, io=fs }) {
   checkInput(job,questionId,text);
   if (typeof receiptsDir!=='string'||!path.isAbsolute(receiptsDir)||
@@ -333,14 +346,12 @@ export async function answerContinuingModel({ receiptsDir, job, handle, question
       return validatedModel(parseJournal(io.readFileSync(fd,'utf8')),file,job);
     } finally { io.closeSync(fd); }
   };
-  const match=entry=>{
-    if(entry && entry.text_sha256!==digest)
-      throw new AnswerJournalError('answer_text_mismatch','This question already has a saved model answer with different text. Nothing was sent.');
-  };
   let entry=read();
-  match(entry);
-  // Even a local committed receipt cannot substitute for current owner scope.
+  // Even a local committed receipt cannot substitute for current owner scope,
+  // and readback decides whether a different text may supersede the journal.
   const view=await readQuestion();
+  if(view?.request_id===job&&Array.isArray(view?.questions)&&view.model_answer_replay!==1)
+    throw new AnswerJournalError('answer_replay_unsupported','This bridge does not support model-answer readback, so a lost answer reply could not be recovered safely. Nothing was sent; upgrade the bridge, then answer again.');
   if(view?.request_id!==job||view?.subagent_id!==handle||view?.question_id!==questionId||
       !Number.isSafeInteger(view.epoch)||view.epoch<0||view.model_answer_replay!==1)
     throw new AnswerJournalError('answer_state_unknown','The bridge did not verify the original question and owner scope. Nothing was sent.');
@@ -350,26 +361,52 @@ export async function answerContinuingModel({ receiptsDir, job, handle, question
     if(entry) setState(file,entry,'committed',io);
     return {...reply,answered:true,confirmed:true};
   }
-  if (entry?.state==='stale'||entry&&entry.expected_revision!==view.epoch||['expired','declined','closed','retired','superseded','no_successor','consumed'].includes(view.state)) {
-    if(entry&&entry.state!=='committed')setState(file,entry,'stale',io);
+  if(view.model_receipt){
+    if(entry?.state==='committed'&&entry.text_sha256!==digest)
+      throw new AnswerJournalError('answer_text_mismatch','This question already has a saved model answer with different text. Nothing was sent.');
+    if(entry&&entry.state!=='committed') setState(file,entry,'stale',io);
+    throw new AnswerJournalError('answer_conflict','A different model answer is already recorded for this question. Nothing was sent.');
+  }
+  if (entry?.state==='committed')
+    throw new AnswerJournalError(entry.text_sha256===digest?'answer_state_unknown':'answer_text_mismatch',
+      entry.text_sha256===digest?'The saved answer is not confirmed by the bridge. Nothing was sent.'
+        :'This question already has a saved model answer with different text. Nothing was sent.');
+  if ((entry&&entry.expected_revision!==view.epoch)||ENDED_MODEL_STATES.includes(view.state)) {
+    if(entry) setState(file,entry,'stale',io);
     return {...reply,disposition:'stale'};
   }
-  if(entry?.state==='committed'||!['open','parked'].includes(view.state)||view.purpose!=='clarification')
+  if(['answered','input_ready'].includes(view.state)){
+    if(entry) setState(file,entry,'stale',io);
+    throw new AnswerJournalError('answer_conflict','This question already has an answer. Nothing was sent.');
+  }
+  if(!['open','parked'].includes(view.state)||view.purpose!=='clarification')
     throw new AnswerJournalError('answer_state_unknown','The saved answer is not confirmed and the exact question is not proved answerable. Nothing was sent.');
-  if(!entry){
+  // No model receipt and the question is still answerable: any saved attempt
+  // was definitively refused or never landed, so this text may supersede it.
+  if(!entry||entry.state==='stale'||entry.text_sha256!==digest){
     const fresh={v:1,kind:'continuing_model',job,handle,question_id:questionId,expected_revision:view.epoch,
       text_sha256:digest,key:modelKey(handle,questionId,view.epoch),state:'prepared'};
-    entry=createJournal(file,fresh,io)?fresh:read();
-    if(!entry) throw corruptJournal(file);
-    match(entry);
-    if(entry.state!=='prepared'||entry.expected_revision!==view.epoch)
-      throw new AnswerJournalError('answer_state_unknown','The saved attempt changed during readback. Nothing was sent.');
+    if(entry) entry=replaceJournal(file,fresh,io);
+    else {
+      entry=createJournal(file,fresh,io)?fresh:read();
+      if(!entry) throw corruptJournal(file);
+      if(entry.text_sha256!==digest||entry.state!=='prepared'||entry.expected_revision!==view.epoch)
+        throw new AnswerJournalError('answer_state_unknown','The saved attempt changed during readback. Nothing was sent.');
+    }
   }
   const exact={id:job,question_id:questionId,text,command_key:entry.key,expected_revision:entry.expected_revision,answered_by:'model',
     authority:{request_id:job,question_id:questionId,epoch:entry.expected_revision,answer_digest:digest}};
   // Each call may send once and only on freshly verified pending evidence.
-  // A lost reply leaves the exact envelope recoverable by the next call.
-  const observed=await post(exact);
+  // A lost reply leaves the exact envelope recoverable by the next call; a
+  // definitive refusal committed nothing, so the journal is marked stale and
+  // a revised answer can supersede it after readback.
+  let observed;
+  try { observed=await post(exact); }
+  catch(error){
+    if(error?.kind!=='transport'&&DEFINITIVE_REFUSAL.test(`${error?.code??''} ${error?.message??''}`))
+      setState(file,entry,'stale',io);
+    throw error;
+  }
   if(observed?.request_id!==job||observed?.question_id!==questionId||
       (observed.answered!==true&&observed.disposition!=='stale'))
     throw new AnswerJournalError('answer_receipt_mismatch','The bridge did not return the exact answer receipt; recover by reading the saved attempt again.');

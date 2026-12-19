@@ -212,3 +212,46 @@ test('a lost model-answer response resumes the exact saved attempt without a sec
   assert.equal((await dispatch(text,stale)).structuredContent.disposition,'stale');
   assert.equal(posts.length,attempted,'a fresh epoch must not silently receive the old answer');
 });
+
+test('a definitively refused model answer can be revised; ended and answered states settle clearly',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-refused-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-refused-job', question='exact:q';
+  let state='parked', committed=null, refuse=true, legacy=false;
+  const posts=[];
+  const bridge=(route,{method,payload})=>{
+    if(method==='GET'){
+      if(legacy) return {request_id:work,questions:[{question_id:question,epoch:1}]};
+      return {request_id:work,subagent_id:handle,question_id:question,epoch:1,state,
+        purpose:'clarification',model_answer_replay:1,...(committed?{model_receipt:committed}:{})};
+    }
+    posts.push(structuredClone(payload));
+    if(refuse) throw Object.assign(new Error('model_answer_not_opted_in: owner has not opted in'),
+      {kind:'http',http_status:403,code:'model_answer_not_opted_in'});
+    committed={epoch:1,answer_digest:payload.authority.answer_digest};
+    return {request_id:work,question_id:question,answered:true};
+  };
+  const dispatch=(answer,directory=dir)=>createRequesterWorkRoute({credential:()=>owner,call:bridge,answerReceiptsDir:directory})('dalan_work_answer',
+    {subagent_id:handle,request_id:work,question_id:question,text:answer});
+  assert.equal((await dispatch('Choose Cedar')).isError,true,'definitive refusal surfaces');
+  refuse=false;
+  const revised=await dispatch('Choose Birch');
+  assert.equal(revised.structuredContent.answered,true,'revised text supersedes the refused journal');
+  assert.equal(posts.at(-1).text,'Choose Birch');
+  // A differing recorded receipt is a conflict, not unknown.
+  committed={epoch:1,answer_digest:'0'.repeat(64)};
+  assert.equal((await dispatch('Choose Birch',path.join(dir,'other'))).structuredContent.code,'answer_conflict');
+  committed=null;
+  for(const ended of ['timed_out','superseded']){
+    state=ended;
+    assert.equal((await dispatch('Choose Cedar',path.join(dir,ended))).structuredContent.disposition,'stale',ended);
+  }
+  for(const answeredState of ['answered','input_ready']){
+    state=answeredState;
+    assert.equal((await dispatch('Choose Cedar',path.join(dir,answeredState))).structuredContent.code,'answer_conflict',answeredState);
+  }
+  state='parked';legacy=true;
+  const legacyReply=await dispatch('Choose Cedar',path.join(dir,'legacy'));
+  assert.equal(legacyReply.structuredContent.code,'answer_replay_unsupported');
+  assert.match(legacyReply.structuredContent.error,/upgrade the bridge/);
+});

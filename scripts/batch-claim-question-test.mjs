@@ -85,7 +85,7 @@ try {
     const req = http.request({ socketPath: adapter.socket, method: 'POST', path: '/clarification-optin', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'x-operator-key': operator } }, res => { res.resume(); res.on('end', () => res.statusCode === 200 ? resolve() : reject(new Error('opt-in refused'))); });
     req.on('error', reject); req.end(body);
   });
-  const answered = await rpc('dalan_work_answer', { subagent_id: handle, request_id: id, question_id: 'Q', text: 'Use option A.' });
+  const answered = await rpc('dalan_work_answer', { subagent_id: handle, request_id: id, question_id: 'Q', text: 'Use option B.' });
   assert.notEqual(answered.isError, true, JSON.stringify(answered));
   assert.equal(adapter.q1('SELECT state FROM question_parks WHERE request_id=? AND question_id=?', id, 'Q')?.state, 'input_ready');
 
@@ -96,9 +96,9 @@ try {
   const next = nextBatch.value?.claims?.[0];
   assert.ok(next?.claim_id, JSON.stringify(nextBatch));
   assert.equal(next.request_id, id);
-  assert.equal(next.parked_answer?.answer, 'Use option A.', JSON.stringify(next.parked_answer));
+  assert.equal(next.parked_answer?.answer, 'Use option B.', JSON.stringify(next.parked_answer));
   const consumed = await adapter.mcp('W1', 'consume_answer', { request_id: id, claim_id: next.claim_id, question_id: 'Q' });
-  assert.equal(consumed.value?.answer, 'Use option A.', JSON.stringify(consumed));
+  assert.equal(consumed.value?.answer, 'Use option B.', JSON.stringify(consumed));
   console.log('PASS batch-claim-v1 direct question parks, requester answers, next claim consumes');
 } finally { await adapter.close(); }
 
