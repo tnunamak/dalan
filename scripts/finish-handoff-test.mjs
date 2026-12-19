@@ -145,6 +145,39 @@ const pass = message => console.log(`PASS ${message}`);
   pass('an opted-in batch worker receives eight compact working-lease grants and exact replay');
 }
 
+// Delayed failure exchange continuation: the original failed reply returns before ready_at, so it names the exact
+// authorized continuation; retrying that same finish inside the window collects one same-domain successor, and a
+// further retry only replays it. (Legacy exchange here: the verified W1 path shares this finishReply wiring and
+// additionally requires the exact builtin transport run, which this local fixture cannot present.)
+{
+  const b = await startBridge('delayed-exchange-continuation', {finish_handoff: {wait_ms: 0, max_jobs: 1, lease: 'working'}},
+    {max_claimed_outer_assignments: 8, worker_lane_capacity: 8, worker_claim_lease_ms: {dot: 600000}, worker_run_cap_ms: {dot: 120000}});
+  try {
+    const held = await b.claimNew('req_delayed_failed');
+    const failed = await b.finish(held, { outcome: 'failed', summary: 'could not do it', result: 'blocked: could not do it' });
+    assert.equal(failed.finish_exchange?.disposition, 'open', 'the failed finish leaves its exchange open until ready_at');
+    assert.match(failed.guidance ?? '', /Retry this exact finish/, 'the original reply names the authorized continuation');
+    assert.equal(failed.next_job, undefined);
+    await b.submit('req_delayed_same');
+    const other = await b.admin('/submit', { delivery: 'none', owner_token: 'synthetic-owner-capability', execution: 'worker', assignment: assignment('req_delayed_other') });
+    assert.equal(other.status, 200, JSON.stringify(other));
+    const early = await b.finish(held, { outcome: 'failed', summary: 'could not do it', result: 'blocked: could not do it' });
+    assert.equal(early.next_job, undefined, 'a retry before ready_at grants nothing');
+    assert.equal((await b.ok('get', { request_id: 'req_delayed_same' })).status, 'queued');
+    await sleep(31000);
+    const collected = await b.finish(held, { outcome: 'failed', summary: 'could not do it', result: 'blocked: could not do it' });
+    const grant = collected.next_job ?? collected.handoff_claims?.[0];
+    assert.equal(grant?.request_id, 'req_delayed_same', JSON.stringify(collected).slice(0, 500));
+    assert.ok(grant.claim_id);
+    assert.equal(collected.finish_exchange?.disposition, 'granted');
+    assert.equal(collected.finish_exchange?.taken_request_id, 'req_delayed_same');
+    assert.equal((await b.ok('get', { request_id: 'req_delayed_other' })).status, 'queued', 'another domain is not granted under the released seat');
+    const again = await b.finish(held, { outcome: 'failed', summary: 'could not do it', result: 'blocked: could not do it' });
+    assert.equal(again.handoff_replays?.[0]?.claim_id, grant.claim_id, 'a further retry only replays the collected grant');
+  } finally { await b.stop(); }
+  pass('a delayed failure exchange is collected by retrying the exact failed finish inside its window');
+}
+
 // M-086: with W1 live and no route-width record, one finish grants one seat even when max_jobs is 8.
 {
   const b = await startBridge('w1-width-cap', {finish_handoff: {wait_ms: 0, max_jobs: 8, lease: 'working'}},
