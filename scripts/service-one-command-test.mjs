@@ -100,6 +100,27 @@ const options = (box, extra = {}) => ({ home: path.join(box.userHome, '.local/sh
 
 try {
   {
+    const left=seamsFor('auto-port-left','linux'),right=seamsFor('auto-port-right','linux');
+    const autoPortLockPath=path.join(root,'same-user-auto-port.sqlite');
+    let enter,release;
+    const entered=new Promise(r=>{enter=r;}),hold=new Promise(r=>{release=r;});
+    const first=installService(options(left),{...left.seams,autoPortLockPath,freePort:async()=>{
+      enter();await hold;throw Error('fixture stopped before first service setup');
+    }});
+    const firstResult=assert.rejects(first,/fixture stopped before first service setup/);
+    await entered;
+    let probes=0;
+    const second=()=>installService(options(right),{...right.seams,autoPortLockPath,freePort:async()=>{
+      probes++;throw Error('fixture stopped before second service setup');
+    }});
+    try {
+      await assert.rejects(second(),/another automatic Dalan listener selection is in progress/);
+      assert.equal(probes,0,'a second home cannot select a port while the first has not completed');
+    } finally {release();await firstResult;}
+    await assert.rejects(second(),/fixture stopped before second service setup/);
+    assert.equal(probes,1,'an interrupted first install releases its reservation lock');
+  }
+  {
     const box = seamsFor('unknown-install', 'darwin');
     const installed = await installService(options(box), box.seams);
     const receipt = JSON.parse(fs.readFileSync(path.join(defaultPath(installed.home, '.config/dot-bridge'), 'service-install.json'), 'utf8'));

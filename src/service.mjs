@@ -10,7 +10,7 @@ import { isIP } from 'node:net';
 import { defaultPath } from './paths.mjs';
 import { managedServiceDataPath, matchesStoredServiceHome, serviceHomeDirectoryDigest, readServiceOperatorKey, readStoredServiceOwner, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { installPlanBindingMatches, installPlanFields, serviceInstallPlanDigest } from './service-plan-binding.mjs';
-import { adminSocketPath } from './admin-socket.mjs';
+import { adminSocketPath, ensureAdminSocketDir, shortSocketDir } from './admin-socket.mjs';
 import { redactSinkText } from './redaction.mjs';
 import { initAsFiles, writeAtomic } from './as-files.mjs';
 import { parseWorkers, addWorker, validWorkerName } from './workers.mjs';
@@ -555,7 +555,16 @@ function assertGozarStatePath(env) {
 export async function installService(o, seams = {}) {
   const env = seams.env ?? process.env;
   if (!path.isAbsolute(o.home) || !SAFE_PATH.test(o.home)) fail('--home must be an absolute service-safe path');
-  return o.writeUnitsOnly ? installServiceLocked(o, seams) : withRouteInstallLock(env, o.home, () => installServiceLocked(o, seams));
+  if(o.writeUnitsOnly)return installServiceLocked(o,seams);
+  return withRouteInstallLock(env,o.home,async()=>{
+    if(!o.auto)return installServiceLocked(o,seams);
+    // Separate service homes under the same user still share one localhost
+    // port namespace. Keep the selection serialized through listener startup.
+    const lockFile=seams.autoPortLockPath??path.join(shortSocketDir(),'automatic-listener.sqlite');
+    if(!seams.autoPortLockPath)ensureAdminSocketDir(lockFile);
+    const release=acquirePrivateLock(lockFile,'another automatic Dalan listener selection is in progress; let that install finish and retry');
+    try {return await installServiceLocked(o,seams);} finally {release();}
+  });
 }
 
 // A supplied address does not silently opt into a provider or strand a route.
