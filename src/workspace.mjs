@@ -2327,9 +2327,22 @@ export class Workspace {
     const goInputs=['go.mod'];
     unchangedFromBase(npmInputs,{optional:true});
     unchangedFromBase(goInputs,{optional:true});
-    // Workspace manifests and local tarballs are inputs of the prepared tree too: each must equal the pinned base.
-    const localFiles=()=>{try{return localInputFiles(fs.readFileSync(path.join(dir,'package-lock.json')));}catch{return [];}};
-    if(unprepared(resolvePreparedNodeModules)&&unchangedFromBase(npmInputs)&&unchangedFromBase(localFiles())) await prepare(prepareNodeModulesInChild);
+    if(fs.existsSync(path.join(dir,'package-lock.json'))) {
+      unchangedFromBase(npmInputs,undefined,true);
+      // The lock that declares the complete input set is the pinned blob, not
+      // a second read through a potentially changed working-tree lock.
+      let files;
+      try {
+        const lock=baseBlob(dir,baseSha,'package-lock.json');
+        if(lock) files=localInputFiles(lock);
+      } catch { /* A missing proof is never an empty workspace or tarball list. */ }
+      if(!files) {
+        const code='setup_input_unverified';
+        throw Object.assign(new Error(`${code}: could not verify package-lock.json dependency inputs against the pinned base commit`),{code});
+      }
+      unchangedFromBase(files,undefined,true);
+      if(unprepared(resolvePreparedNodeModules)) await prepare(prepareNodeModulesInChild);
+    }
     // A pnpm repository: pnpm-lock.yaml, the root and importer manifests must equal the pinned base; pnpm-workspace.yaml may be absent from the base, and then must be absent here.
     const pnpmInputs=()=>{try{return pnpmInputFiles(fs.readFileSync(path.join(dir,'pnpm-lock.yaml')));}catch{return null;}};
     const pnpmFiles=pnpmInputs();
@@ -2341,7 +2354,11 @@ export class Workspace {
       if(unprepared(resolvePreparedPnpm)) await prepare(preparePnpmInChild);
     }
     // go.sum is optional, but absence must agree in the base tree, index, and worktree.
-    if(unprepared(resolvePreparedGoModules)&&unchangedFromBase(goInputs)&&unchangedFromBase(['go.sum'],{optional:true})) await prepare(prepareGoModulesInChild);
+    if(fs.existsSync(path.join(dir,'go.mod'))) {
+      unchangedFromBase(goInputs,undefined,true);
+      unchangedFromBase(['go.sum'],{optional:true},true);
+      if(unprepared(resolvePreparedGoModules)) await prepare(prepareGoModulesInChild);
+    }
     return prepared?'prepared':reused?'reused':'none';
   }
   // A check's commands may live outside /usr (uv, cargo, a JDK): resolve them on the bridge and bind them read-only. When the owner's
