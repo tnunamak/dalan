@@ -98,6 +98,26 @@ const seamsFor = (name, platform, extra = {}) => {
 const options = (box, extra = {}) => ({ home: path.join(box.userHome, '.local/share/dalan-service'), auto: true, origin: null, port: null, target: null, lanPort: null,
   enableWorkspace: false, enableT3: false, workers: ['muse'], verifyCmd: null, route: 'work', autoUpdate: undefined, writeUnitsOnly: false, json: false, ...extra });
 
+{
+  const box=seamsFor('route-stop-before-close','darwin');
+  const installed=await installService(options(box),box.seams);
+  const file=path.join(defaultPath(installed.home,'.config/dot-bridge'),'service-install.json');
+  const receipt=JSON.parse(fs.readFileSync(file,'utf8'));
+  assert.ok(receipt.route_handle);
+  const cleanup={home:installed.home,confirmRouteStop:async()=>true};
+  const baseline=box.seams.launchd;
+  const refusing={...baseline,spawn(command,args){
+    if(args[0]==='bootout')return {status:1,stderr:'fixture stop refused'};
+    return baseline.spawn(command,args);
+  }};
+  await assert.rejects(uninstallService(cleanup,{...box.seams,launchd:refusing}),/bootout/);
+  assert.deepEqual(box.closed,[],'the verified route must not be released before the local stop');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')).route_handle,receipt.route_handle);
+  assert.ok(fs.existsSync(installed.home),'failed stop preserves service home');
+  await uninstallService(cleanup,box.seams);
+  assert.equal(box.closed.length,1);
+}
+
 try {
   {
     const box = seamsFor('unknown-install', 'darwin');

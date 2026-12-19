@@ -31,7 +31,7 @@ import { LOST_KEYS_SENTENCE, RECOVERY_NEW_HOME, findLostKeys } from './lost-keys
 import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { REVOKE_KINDS, readRolesLeftActive, revokeRoles, assertExistingRoleStore } from './service-roles.mjs';
 import { requireRecoveryReadback } from './service-recovery-custody.mjs';
-import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, lintPlist, isLoaded } from './service-launchd.mjs';
+import { launchdLabels, launchAgentsDir, servicePlist, updatePlist, preflightAgentFile, preflightAgentPreview, writeAgentFile, writeAgentPreviewFile, loadAgent, unloadAgent, removeAgents, stopAgentsForRemoval, lintPlist, isLoaded } from './service-launchd.mjs';
 
 const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const SAFE_PATH = /^[A-Za-z0-9_@+=:,./-]+$/;
@@ -932,6 +932,8 @@ async function uninstallServiceLocked({ home, confirmRouteStop, revoke }, seams)
       const absent = loadState === 'not-found' && activeState === undefined;
       if (!stopped && !absent) fail(`Could not confirm ${unit} stopped; service files and home were retained.`);
     }
+  } else {
+    removed.push(...stopAgentsForRemoval({unit:receipt.unit,unit_dir:unitDir},seams.launchd));
   }
   await releasePending?.();
   if (receipt.route_handle) {
