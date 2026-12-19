@@ -110,12 +110,16 @@ test('status intake names the recovery backlog while it refuses submits, and reo
   const dir = mkdtempSync(join(tmpdir(), 'dalan-w4-intake-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'bridge.db');
-  const settlement = { intervalMs: 0, horizonMs: 10 * MIN, budget: 2 };
+  // An honest elapsed clock makes the rows overdue by the 10 minutes the host was down; the raised oldest-due bound keeps the
+  // service-age watchdog out of the way, so this test is about the recovery backlog (the bound is the service reference maximum).
+  const settlement = { intervalMs: 0, horizonMs: 10 * MIN, budget: 2, maxOldestDueAgeMs: 1_000_000 };
   const first = new Store(file, { elapsedNow: () => 0, settlement });
   for (const id of ['due-1', 'due-2', 'due-3']) admitJob(first, id);
+  first.settlement.drain(); // the bridge that wrote this database anchored its clock
   first.db.close();
+  // The host was down for 20 minutes on the same boot: elapsed time and wall time both moved on by that much.
   const later = Date.now() + 20 * MIN;
-  const store = new Store(file, { elapsedNow: () => 0, now: () => later, settlement });
+  const store = new Store(file, { elapsedNow: () => 20 * MIN, now: () => later, bootId: first.leaseBootId, settlement });
   try {
     store.settlement.drain();
     assert.equal(refusal(() => admitJob(store, 'fresh'))?.reason, 'recovery-backlog');
