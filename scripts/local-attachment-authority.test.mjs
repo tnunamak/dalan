@@ -248,8 +248,11 @@ test('RevocationCannotReviveFinishOrRecipient',t=>{
   assert.throws(()=>queue.finish('unsubmitted',pending.claim_id,'completed','late','not a new report'),
     /assignment_cancelled.*requester_authority_revoked/);
   assert.equal(queue.get('unsubmitted').report,null);
-  queue.owner('retained',owner);
-  assert.deepEqual(queue.get('retained').report,report);
+  assert.throws(()=>queue.owner('retained',owner),error=>error.owner_access_unavailable===true&&!error.message.includes('retained'),'the ended requester can no longer read the retained work');
+  // Ending the requester closes the unsent wake it was owed (r091-v3-w6-revoked-worker); the committed result itself is untouched.
+  const kept=queue.get('retained').report;
+  assert.equal(kept.result,'original label');assert.equal(typeof kept.receipt_id,'string');
+  for(const field of ['receipt_id','outcome','summary','result','claim_id','created_at'])assert.deepEqual(kept[field],report[field],`the committed report keeps its ${field}`);
 
   // The separate registered local-attachment recipient route is not the owner receipt.
   const f=fixture(t);
