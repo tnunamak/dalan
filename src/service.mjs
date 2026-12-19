@@ -398,6 +398,15 @@ function writeServiceReceipt(file, text, create = false) {
     } else {
       fs.renameSync(temp, file);
     }
+    // The receipt name must be durable before the installer advances or
+    // discards its pending route record. A failure here is not a rollback.
+    try {
+      const dir = fs.openSync(path.dirname(file), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+      try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+    } catch (cause) {
+      throw Object.assign(new Error('Service receipt publication was not durably confirmed. Keep the current receipt and pending install data unchanged for reconciliation.', { cause }),
+        { code: 'service_receipt_durability_unconfirmed' });
+    }
   } finally {
     fs.rmSync(temp, { force: true });
   }
