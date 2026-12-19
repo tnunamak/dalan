@@ -212,23 +212,76 @@ test('shipped deadman unit restarts on any exit without start-limit parking', ()
 });
 
 
+const MAX_PREPARED_MANIFEST_BYTES = 1024 ** 2;
+
+function preparedPathStat(root, file) {
+  const relative = path.relative(root, file);
+  if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
+    throw new Error('path is outside the prepared dependencies');
+  let current = root;
+  let info = fs.lstatSync(root);
+  for (const part of relative.split(path.sep)) {
+    if (!info.isDirectory()) throw new Error('path crosses a non-directory or symbolic link');
+    current = path.join(current, part);
+    info = fs.lstatSync(current);
+  }
+  return info;
+}
+
+function readPreparedManifest(directory, preparedRoot) {
+  try {
+    let file = path.join(directory, 'package.json');
+    let info = preparedPathStat(preparedRoot, file);
+    if (info.isSymbolicLink()) {
+      const target = fs.readlinkSync(file);
+      // Resolve this one relative link against the original package. Reject
+      // intermediate links and paths whose normalization could skip a component.
+      if (path.isAbsolute(target) || path.normalize(target) !== target || target.endsWith(path.sep))
+        throw new Error('manifest link must be a normalized relative path');
+      file = path.resolve(directory, target);
+      info = preparedPathStat(preparedRoot, file);
+    }
+    if (!info.isFile() || info.size > MAX_PREPARED_MANIFEST_BYTES)
+      throw new Error('manifest must be a bounded regular file');
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const opened = fs.fstatSync(fd);
+      if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size)
+        throw new Error('manifest changed before reading');
+      const bytes = Buffer.alloc(info.size + 1);
+      let size = 0;
+      while (size < bytes.length) {
+        const count = fs.readSync(fd, bytes, size, bytes.length - size, null);
+        if (!count) break;
+        size += count;
+      }
+      if (size !== info.size) throw new Error('manifest changed during reading');
+      const manifest = JSON.parse(bytes.toString('utf8', 0, size));
+      if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest))
+        throw new Error('manifest must be a JSON object');
+      return manifest;
+    } finally { fs.closeSync(fd); }
+  } catch {
+    // Do not echo a parser error that might include source bytes.
+    throw new Error('unverified prepared manifest: expected a bounded regular JSON file inside the prepared dependencies');
+  }
+}
+
 // Stage a prepared dependency for packing: copy it without its top-level node_modules (nested dependencies are
 // separate lock entries, packed on their own) and without its pack lifecycle scripts. A shipped file or directory
 // that happens to be named node_modules deeper in the package stays, and symlinks stay symlinks with their targets
 // unchanged, so the staged tarball is the published dependency, not a dereferenced approximation of it.
-function stageDependency(directory, copy) {
-  const topLevelModules = path.join(directory, 'node_modules');
-  fs.cpSync(directory, copy, { recursive: true, dereference: false, verbatimSymlinks: true,
-    filter: source => source !== topLevelModules });
-  makeWritable(copy);
-  const manifestFile = path.join(copy, 'package.json');
-  const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+function stageDependency(directory, copy, preparedRoot) {
+  const manifest = readPreparedManifest(directory, preparedRoot);
   for (const hook of ['prepare', 'prepack', 'prepublish', 'prepublishOnly']) delete manifest.scripts?.[hook];
-  // The manifest is the one staged file this test edits, so it cannot stay a symlink into the prepared
-  // dependency (writing through it would edit, or fail on, the read-only original): replace the link with
-  // the edited copy. Every other shipped symlink stays as it was.
-  if (fs.lstatSync(manifestFile).isSymbolicLink()) fs.rmSync(manifestFile);
-  fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + '\n');
+  const topLevelModules = path.join(directory, 'node_modules');
+  const sourceManifest = path.join(directory, 'package.json');
+  fs.cpSync(directory, copy, { recursive: true, dereference: false, verbatimSymlinks: true,
+    filter: source => source !== topLevelModules && source !== sourceManifest });
+  makeWritable(copy);
+  // Stage just the edited manifest as a new regular file. No other shipped
+  // symlinks are rewritten, and the prepared source is never edited.
+  fs.writeFileSync(path.join(copy, 'package.json'), JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx' });
   return copy;
 }
 
@@ -258,7 +311,7 @@ test('staging a dependency drops only its top-level node_modules and keeps shipp
     fs.writeFileSync(path.join(directory, 'lib', 'node_modules', 'keep.txt'), 'shipped');
     fs.writeFileSync(path.join(directory, 'lib', 'real.txt'), 'real');
     fs.symlinkSync('real.txt', path.join(directory, 'lib', 'link.txt'));
-    const copy = stageDependency(directory, path.join(root, 'copy'));
+    const copy = stageDependency(directory, path.join(root, 'copy'), root);
     assert.equal(fs.existsSync(path.join(copy, 'node_modules')), false,
       'top-level node_modules are separate lock entries and are not copied');
     assert.equal(fs.readFileSync(path.join(copy, 'lib', 'node_modules', 'keep.txt'), 'utf8'), 'shipped',
@@ -274,6 +327,51 @@ test('staging a dependency drops only its top-level node_modules and keeps shipp
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('staging resolves a sibling manifest in the original prepared tree', t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-sibling-stage-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const prepared = path.join(root, 'prepared');
+  const dependency = path.join(prepared, 'dep');
+  const shared = path.join(prepared, 'shared');
+  const source = path.join(shared, 'manifest.json');
+  const staged = path.join(root, 'stage', '0');
+  fs.mkdirSync(dependency, { recursive: true });
+  fs.mkdirSync(shared);
+  fs.mkdirSync(path.dirname(staged));
+  const original = '{"name":"dep","version":"1.0.0","scripts":{"prepare":"exit 1","test":"exit 0"}}';
+  fs.writeFileSync(source, original, { mode: 0o444 });
+  fs.symlinkSync('../shared/manifest.json', path.join(dependency, 'package.json'));
+
+  assert.equal(stageDependency(dependency, staged, prepared), staged);
+  assert.ok(fs.lstatSync(path.join(staged, 'package.json')).isFile());
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(staged, 'package.json'), 'utf8')),
+    { name: 'dep', version: '1.0.0', scripts: { test: 'exit 0' } });
+  assert.equal(fs.readFileSync(source, 'utf8'), original);
+  assert.equal(fs.readlinkSync(path.join(dependency, 'package.json')), '../shared/manifest.json');
+});
+
+test('staging rejects escaping, chained, dangling and oversized manifests before copying', t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-unsafe-stage-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const prepared = path.join(root, 'prepared');
+  const dependency = path.join(prepared, 'dep');
+  const link = path.join(dependency, 'package.json');
+  const staged = path.join(root, 'stage');
+  fs.mkdirSync(dependency, { recursive: true });
+  fs.writeFileSync(path.join(root, 'fixture-outside.json'), '{"name":"fixture"}');
+  fs.symlinkSync('..', path.join(prepared, 'alias'));
+  for (const target of ['../../fixture-outside.json', '../alias/fixture-outside.json', '../missing.json']) {
+    fs.symlinkSync(target, link);
+    assert.throws(() => stageDependency(dependency, staged, prepared), /unverified prepared manifest/);
+    assert.equal(fs.existsSync(staged), false);
+    fs.unlinkSync(link);
+  }
+  fs.closeSync(fs.openSync(link, 'w'));
+  fs.truncateSync(link, 1024 ** 2 + 1);
+  assert.throws(() => stageDependency(dependency, staged, prepared), /unverified prepared manifest/);
+  assert.equal(fs.existsSync(staged), false);
 });
 
 test('an offline packed install returns a first job with the built-in worker and stops', { timeout: 170_000 }, () => {
@@ -310,15 +408,17 @@ test('an offline packed install returns a first job with the built-in worker and
     for (const [key, entry] of Object.entries(lock.packages)) {
       if (!key || entry.dev) continue;
       assert.ok(key.startsWith('node_modules/') && path.posix.normalize(key) === key && !entry.link, 'smoke requires locked runtime packages, not workspace links');
-      const directory = path.join(repo, key);
-      if (!fs.existsSync(directory)) {
+      const directory = path.join(moduleRoot, key.slice('node_modules/'.length));
+      let info;
+      try { info = preparedPathStat(moduleRoot, directory); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (!info) {
         assert.ok(entry.optional, 'missing prepared runtime package: ' + key);
         locations.set(key, null);
         continue;
       }
-      const relative = path.relative(moduleRoot, fs.realpathSync(directory));
-      assert.ok(relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative), 'runtime input is outside the checkout dependencies');
-      const metadata = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
+      assert.ok(info.isDirectory(), 'runtime input must be a directory within the prepared dependencies');
+      const metadata = readPreparedManifest(directory, moduleRoot);
       assert.equal(metadata.version, entry.version, 'prepared runtime version: ' + key);
       assert.equal(metadata.name, entry.name ?? key.split('node_modules/').at(-1), 'prepared runtime identity: ' + key);
       locations.set(key, { directory, id: metadata.name + '@' + metadata.version });
@@ -333,7 +433,7 @@ test('an offline packed install returns a first job with the built-in worker and
     const staging = path.join(root, 'staging');
     fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
     const staged = [...inputs.entries()].map(([id, directory], index) =>
-      directory === repo ? directory : stageDependency(directory, path.join(staging, String(index))));
+      directory === repo ? directory : stageDependency(directory, path.join(staging, String(index)), moduleRoot));
     const artifacts = new Map(JSON.parse(npm(['pack', '--json', '--pack-destination', archives, ...staged]))
       .map(item => [item.name + '@' + item.version, item]));
     const packedLock = id => {
