@@ -27,7 +27,7 @@ import { adviceFor, definiteAcceptanceCheckError, requesterErrorFields, lifecycl
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { REQUESTER_CANCEL_REASON_MAX_BYTES } from './protocol-owner-mutations.mjs';
 import { adminRequest } from './admin-http-client.mjs';
-import { publicationReasonHelp, shellWord } from './patch-apply.mjs';
+import { REFUSED_BEFORE_WRITE, publicationReasonHelp, shellWord } from './patch-apply.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
 import { defaultPath, ownerReceiptFile } from './paths.mjs';
 import { writeAtomic } from './as-files.mjs';
@@ -690,6 +690,24 @@ const handlers = {
     const id = args.request_id, dryRun = args.dry_run !== false;
     // Never --approve: only a standing grant publishes from here.
     const run = await runCli(['materialize', id, '--dir', args.dir, ...(dryRun ? ['--dry-run'] : [])], { timeoutMs: 90_000 });
+    // The CLI writes the exact pre-write refusal receipt to stdout and now
+    // exits 1. This is an error reply, not a successful publication result.
+    if (!dryRun && run.code === 1 && !run.signal && !run.termination && !lastJsonLine(run.stderr ?? '')) {
+      const receipt = parseJson(run.stdout);
+      if (isRecord(receipt) && receipt.request_id === id && /^[-\w]{8,128}$/.test(id) &&
+          receipt.outcome === REFUSED_BEFORE_WRITE && receipt.patch_available === true &&
+          !receipt.pr_url && !receipt.verified_head_sha && !receipt.published &&
+          isRecord(receipt.decision) && receipt.decision.push === false && receipt.decision.draft_pr === false &&
+          receipt.decision.needs_approval === false && receipt.decision.reason === receipt.refusal &&
+          typeof receipt.refusal === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(receipt.refusal)) {
+        const help = publicationReasonHelp(receipt.refusal, shellWord(id), shellWord(args.dir));
+        const reason = help ? receipt.refusal : 'publication_refused';
+        return asResult({ isError: true, value: { code:'not_published', request_id:id, reason,
+          outcome:REFUSED_BEFORE_WRITE, refusal:reason, patch_available:true,
+          error:help ? 'Not published: ' + reason + '. ' + help : 'The publication was refused before writing.',
+          fix:[help || 'Read the original job with dalan get ' + shellWord(id) + ' and review its publication evidence.'] } });
+      }
+    }
     const value = run.code === 0 ? parseJson(run.stdout) : undefined;
     if (value === undefined) return asResult(cliError(run, 'materialize', id));
     const decision = value.decision ?? {};

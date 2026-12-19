@@ -158,7 +158,7 @@ const reasonHelp = {
 };
 // One line: the meaning and the fix for a closed reason code, or '' for a code with no entry.
 export function publicationReasonHelp(reason, requestId, dir = 'DIR') {
-  const row = reasonHelp[reason];
+  const row = Object.hasOwn(reasonHelp, reason) ? reasonHelp[reason] : null;
   return row ? row[0] + '. Fix: ' + row[1](requestId).replace(/\bDIR\b/g, () => dir) : '';
 }
 

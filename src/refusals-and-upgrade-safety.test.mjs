@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { adviceFor, refusalText } from './requester-advice.mjs';
 import { hostCheckRefusal } from './host-execution-policy.mjs';
-import { handleFrame } from './mcp-stdio.mjs';
+import { callTool, handleFrame } from './mcp-stdio.mjs';
 import { requesterClientProfile } from './requester-client-profile.mjs';
 import { requesterWaitMaxFor, requesterWaitMaxSec } from './requester-wait-budget.mjs';
 import { backupBeforeMigration, discardScratch } from './pre-migration-backup.mjs';
@@ -227,4 +229,72 @@ test('restore-check warns when the archive schema differs from this install', ()
   const older = run(30);
   assert.match(older.stderr, /archive is from an older Dalan.*upgraded.*pre-upgrade copy/);
   fs.rmSync(dir, { recursive: true });
+});
+
+test('MCP publication classifies only an exact materialize exit-1 refusal receipt', async t => {
+  const id='fixture_materialize', dir="/fixture/owner's checkout";
+  const original=childProcess.spawn, calls=[];
+  let next;
+  t.after(()=>{childProcess.spawn=original;syncBuiltinESMExports();});
+  childProcess.spawn=(_file,argv)=>{
+    calls.push(argv.slice(1));
+    const child=new EventEmitter();
+    child.stdout=new EventEmitter();
+    child.stderr=new EventEmitter();
+    child.stdin=Object.assign(new EventEmitter(),{end(){queueMicrotask(()=>{
+      if(next.stdout!==undefined)child.stdout.emit('data',JSON.stringify(next.stdout)+'\n');
+      if(next.stderr!==undefined)child.stderr.emit('data',JSON.stringify(next.stderr)+'\n');
+      child.emit('close',next.code,next.signal??null);
+    });}});
+    return child;
+  };
+  syncBuiltinESMExports();
+  const publish=(result,dry_run=false)=>{
+    next=result;
+    return callTool('dalan_publish',{request_id:id,dir,dry_run});
+  };
+  const refusal={request_id:id,repo:'fixture/repo',files:[],outcome:'refused_before_write',
+    refusal:'check_failed',patch_available:true,
+    decision:{push:false,draft_pr:false,needs_approval:false,reason:'check_failed'}};
+  const ruledOut=await publish({code:1,stdout:refusal});
+  assert.equal(ruledOut.isError,true);
+  assert.equal(ruledOut.structuredContent.code,'not_published');
+  assert.equal(ruledOut.structuredContent.reason,'check_failed');
+  assert.equal(ruledOut.structuredContent.outcome,'refused_before_write');
+  assert.equal(ruledOut.structuredContent.refusal,'check_failed');
+  assert.equal(ruledOut.structuredContent.patch_available,true);
+  assert.match(ruledOut.structuredContent.fix[0],/owner host checks/);
+  assert.match(ruledOut.structuredContent.fix[0],/--dir '\/fixture\/owner'\\''s checkout'/);
+
+  for(const mutation of [
+    {code:2}, {signal:'SIGTERM'}, {stdout:{...refusal,request_id:'different_work'}},
+    {stdout:{...refusal,pr_url:'https://invalid.example/ignored'}},
+    {stdout:{...refusal,outcome:'unconfirmed'}}, {stdout:{...refusal,refusal:'different_reason'}},
+    {stdout:{...refusal,patch_available:false}},
+  ]) {
+    const reply=await publish({code:1,stdout:refusal,...mutation});
+    assert.equal(reply.isError,true);
+    assert.notEqual(reply.structuredContent.code,'not_published');
+  }
+  const realError={code:'fixture_cli_error',error:'fixture command failed'};
+  const error=await publish({code:1,stdout:refusal,stderr:realError});
+  assert.equal(error.isError,true);
+  assert.equal(error.structuredContent.code,realError.code);
+
+  const unknown=await publish({code:1,stdout:{...refusal,refusal:'constructor',decision:{...refusal.decision,reason:'constructor'}}});
+  assert.equal(unknown.isError,true);
+  assert.equal(unknown.structuredContent.code,'not_published');
+  assert.match(unknown.structuredContent.fix[0],/dalan get fixture_materialize/);
+  assert.doesNotMatch(unknown.structuredContent.error,/constructor/);
+
+  const preview=await publish({code:0,stdout:refusal},true);
+  assert.equal(preview.isError,undefined);
+  assert.equal(preview.structuredContent.dry_run,true);
+  const failedPreview=await publish({code:1,stdout:refusal},true);
+  assert.equal(failedPreview.isError,true);
+  assert.notEqual(failedPreview.structuredContent.code,'not_published');
+  const good=await publish({code:0,stdout:{request_id:id,verified_head_sha:'a'.repeat(40),branch:'dalan/fixture',decision:{push:true}}});
+  assert.equal(good.isError,undefined);
+  assert.equal(good.structuredContent.branch,'dalan/fixture');
+  assert.ok(calls.every(argv=>argv[0]==='materialize'&&!argv.includes('--approve')));
 });
