@@ -97,6 +97,44 @@ test('a claim far down a long queue still passes over everything ahead of it',t=
   assert.equal(row(store,ids[50]).passed_over,0,'a job never shown to the worker is not counted');
 });
 
+test('live W1 distinguishes a finish-local exclusion, a refused pass-over, and an idle skip',t=>{
+  const previous=process.env.DALAN_W1_LIVE;
+  process.env.DALAN_W1_LIVE='1';
+  t.after(()=>{
+    if(previous===undefined) delete process.env.DALAN_W1_LIVE;
+    else process.env.DALAN_W1_LIVE=previous;
+  });
+  const {store,submit,advance,now}=fixture(t);
+  const head='live-head',later='live-later';
+  submit(head);
+  advance(MIN);
+  submit(later);
+  assert.equal(store.listPending(worker).filter(x=>x.kind==='assignment').length,0,
+    'the ordinary first page is still filled by inbox messages');
+
+  const handoff=excluded=>store.nextQueued(1,null,worker,{applyHint:false,handoffExclusions:excluded})
+    .next_queued?.[0]?.request_id;
+  assert.equal(store.handoffLapsed(head,worker),false,'the excluded head has not lapsed');
+  assert.equal(handoff(new Set()),head);
+  assert.equal(handoff(new Set([head])),undefined,'excluding a non-lapsed head does not authorize jumping the queue');
+  assert.equal(handoff(new Set()),head,'a finish-local exclusion does not remove the head from queue order');
+
+  assert.equal(poll(store,[head,later])[0].request_id,head);
+  for(let n=0;n<3;n++) refusedOrder(store,later);
+  assert.deepEqual({...row(store,head)},{status:'queued',passed_over:0,skipped_at:null},
+    'three refused exact-ID claims do not count as successful pass-overs');
+
+  advance(10*MIN-1);
+  assert.equal(poll(store,[head,later])[0].request_id,head);
+  assert.equal(row(store,head).skipped_at,null,'the idle skip must not fire early');
+  advance(1);
+  assert.equal(poll(store,[head,later])[0].request_id,head);
+  const skippedAt=new Date(now()).toISOString();
+  assert.deepEqual({...row(store,head)},{status:'queued',passed_over:0,skipped_at:skippedAt},
+    'a real eligible poll now records a skip, without fabricating a successful pass-over');
+  assert.equal(store.get(head).skipped_by_worker?.at,skippedAt);
+});
+
 // The same crowding hid the queue from three more readers of the plain list: the admission reservation, the lane hints on
 // list_pending and claim, and the suggested next jobs. Each is checked against the same queue with an empty inbox.
 function laneFixture(t) {
