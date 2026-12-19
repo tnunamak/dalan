@@ -223,6 +223,27 @@ try {
       version: db.prepare('PRAGMA user_version').get().user_version,
     });
 
+    // Quoted names from the legacy SQLite catalog remain usable after the table rebuild.
+    {
+      const { path, raw } = oldShape('quoted-names', { types: noControl });
+      raw.exec(`CREATE INDEX "owner lifecycle lookup" ON lifecycle_events(worker,at);
+        CREATE TABLE migration_observations(event_type TEXT);
+        CREATE TRIGGER "owner lifecycle observation" AFTER INSERT ON lifecycle_events
+          BEGIN INSERT INTO migration_observations VALUES(new.type); END;`);
+      const attached = db => db.prepare("SELECT name,sql FROM sqlite_master WHERE name IN (?,?) ORDER BY name")
+        .all('owner lifecycle lookup', 'owner lifecycle observation').map(row => ({ ...row }));
+      const before = attached(raw);
+      raw.close();
+
+      const upgraded = new Store(path);
+      try {
+        assert.deepEqual(attached(upgraded.db), before);
+        assert.equal(upgraded.db.prepare('SELECT count(*) AS n FROM lifecycle_events').get().n, 3);
+        upgraded.db.exec("INSERT INTO lifecycle_events(request_id,type,at,actor,source) VALUES('edge','wake_held','t','a','live')");
+        assert.deepEqual(upgraded.db.prepare('SELECT event_type FROM migration_observations').all().map(row => ({ ...row })),
+          [{ event_type: 'wake_held' }]);
+      } finally { upgraded.db.close(); }
+    }
     // (1) A column this release does not know is never dropped: the migration refuses, names it, and changes nothing.
     {
       const { path, raw } = oldShape('unknown-col', { types: noControl, extraColumn: ', audit_tag TEXT' });

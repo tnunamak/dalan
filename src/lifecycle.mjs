@@ -62,7 +62,11 @@ export function addControlColumns(db) {
   const unknown=columns.filter(c=>!known.includes(c));
   if(unknown.length) throw new Error(`lifecycle_events has columns this release does not know: ${unknown.join(', ')}; refusing to rebuild it because that would drop their data`);
   const copied=known.filter(c=>columns.includes(c));
-  for(const a of attached) db.exec(`DROP ${a.type.toUpperCase()} ${a.name}`);
+  for(const a of attached) {
+    // SQLite catalog names are identifiers, including legacy owner-defined names with spaces.
+    const name = '"' + a.name.replaceAll('"', '""') + '"';
+    db.exec(`DROP ${a.type === 'index' ? 'INDEX' : 'TRIGGER'} ${name}`);
+  }
   // Build the replacement beside the old table and rename it into place last. Renaming the old table away first would
   // rewrite any child foreign key to the temporary name, leaving it dangling once that table is dropped; dropping the
   // old table with foreign keys on would also fail while a child row references it, so enforcement is paused for the
