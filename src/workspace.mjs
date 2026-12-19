@@ -1046,10 +1046,19 @@ export class Workspace {
       if(!stop) {results.push({check_run_id:job.id,verified:false});continue;}
       results.push({check_run_id:job.id,verified:true,basis:stop.basis??null});
       this.store.transaction(()=>{
-        const row=this.store.db.prepare('SELECT status,stop_verified FROM check_jobs WHERE id=?').get(job.id);
+        const row=this.store.db.prepare('SELECT status,stop_verified,stop_evidence FROM check_jobs WHERE id=?').get(job.id);
         if(!row||row.status==='running'||row.stop_verified===1) return;
+        // Replace partial stop observations, not proven Store-clock work timing
+        // for a run that actually stopped. A never-started seal carries none.
+        let timing={};
+        if(!stop.notStarted) {
+          let previous;
+          try { previous=JSON.parse(row.stop_evidence??'null'); } catch { /* no provable timing */ }
+          if(Number.isSafeInteger(previous?.progress_finished_ms)&&Number.isFinite(Date.parse(previous.admitted_at)))
+            timing={admitted_at:previous.admitted_at,progress_finished_ms:previous.progress_finished_ms};
+        }
         // Earlier partial-phase evidence cannot stand for this invocation's stop.
-        this.store.db.prepare('UPDATE check_jobs SET stop_verified=1,stop_evidence=? WHERE id=?').run(JSON.stringify({host:{verified:true,reason:stop.notStarted?'durable_host_admission_sealed':stop.reverified?'durable_systemd_control_group_reverified':'durable_systemd_control_group_stopped',invocation_id:stop.invocationId,remaining_pids:[]}}),job.id);
+        this.store.db.prepare('UPDATE check_jobs SET stop_verified=1,stop_evidence=? WHERE id=?').run(JSON.stringify({...timing,host:{verified:true,reason:stop.notStarted?'durable_host_admission_sealed':stop.reverified?'durable_systemd_control_group_reverified':'durable_systemd_control_group_stopped',invocation_id:stop.invocationId,remaining_pids:[]}}),job.id);
       });
     }
     return results;
@@ -2388,10 +2397,19 @@ export class Workspace {
       const ran=finishFacts?.host_invoked===true&&saved.phase!=='not_started';
       // Record the observed work before closing the running witness, in the same transaction.
       // Any outcome of a check that actually ran is work; refused/not-started checks stay unstamped.
-      if(type==='check_passed'||ran)
+      const observedWork=type==='check_passed'||ran;
+      if(observedWork)
         this.store.recordSuccessfulClaimWork(saved.request_id,saved.claim_id,grant.subject,grant.worker,connectionId??grant.connection_id);
-      this.store.db.prepare('UPDATE check_jobs SET status=?,error=?,output_preview=?,finished_at=?,delegated_finish_facts=? WHERE id=?')
-        .run(saved.status,saved.blocker??null,saved.output_preview,new Date().toISOString(),finishFacts?JSON.stringify(finishFacts):null,saved.id);
+      // Keep the host timestamp for display; separately record Store time for
+      // an observed completion with admission, in the same result transaction.
+      const finishedMs=observedWork?this.store.nowMs():null;
+      this.store.db.prepare(`UPDATE check_jobs SET status=?,error=?,output_preview=?,finished_at=?,delegated_finish_facts=?,
+        stop_evidence=CASE WHEN ? IS NOT NULL AND json_valid(stop_evidence) THEN
+          CASE WHEN json_type(stop_evidence,'$.admitted_at')='text'
+            THEN json_set(stop_evidence,'$.progress_finished_ms',?) ELSE stop_evidence END
+          ELSE stop_evidence END WHERE id=?`)
+        .run(saved.status,saved.blocker??null,saved.output_preview,new Date().toISOString(),finishFacts?JSON.stringify(finishFacts):null,
+          finishedMs,finishedMs,saved.id);
       this.store.lifecycle(saved.request_id,type,'system',reason,{claim_id:saved.claim_id});
     });
     return saved;

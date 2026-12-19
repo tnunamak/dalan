@@ -2002,8 +2002,8 @@ export class Store {
   recordSandboxStop(checkRunId,phase,stop) {
     const row=this.db.prepare('SELECT stop_verified,stop_evidence FROM check_jobs WHERE id=?').get(checkRunId);
     const phases={...(row?.stop_evidence?JSON.parse(row.stop_evidence):{}),[phase]:stop};
-    // stop_evidence also carries non-phase admission facts (admitted_at, timeout_ms, stamped by
-    // recordCheckLaunchForDeadline / check start); only phase objects decide verification, or a
+    // stop_evidence also carries non-phase timing facts (admission, timeout, supervised start and progress completion) from
+    // the check path; only phase objects decide verification, or a
     // verified host stop would read unverified and reconcileHostStops would overwrite host.reason
     // with its durable-receipt reason.
     const phaseStops=Object.values(phases).filter(x=>x&&typeof x==='object'&&'verified' in x);
@@ -3926,21 +3926,25 @@ export class Store {
     const age=this.nowMs()-Date.parse(claim.last_successful_work_at);
     return age>=0&&age<=(this.limits.recentClaimWorkMs??900000);
   }
-  // The host stamps admitted_at only when the registered check actually
+  // The Store stamps admitted_at only when the registered check actually
   // begins. Queue rows and preparation/refusal timestamps are not work.
   workSinceSubstantiveProgress(id,claimId) {
     const row=this.db.prepare('SELECT last_substantive_progress_at s,last_successful_work_at w FROM claims WHERE request_id=? AND claim_id=?').get(id,claimId);
     const since=Date.parse(row?.s);
     if(!Number.isFinite(since)) return false;
     if(Date.parse(row.w)>since) return true;
-    return this.db.prepare("SELECT status,finished_at,stop_evidence FROM check_jobs WHERE request_id=? AND claim_id=? AND status NOT IN ('queued','busy')").all(id,claimId)
+    return this.db.prepare("SELECT status,stop_evidence FROM check_jobs WHERE request_id=? AND claim_id=? AND status NOT IN ('queued','busy')").all(id,claimId)
       .some(job=>{
         let evidence;
         try { evidence=JSON.parse(job.stop_evidence??'null'); } catch { return false; }
         const admitted=Date.parse(evidence?.admitted_at);
         if(!Number.isFinite(admitted)||evidence?.host?.reason==='durable_host_admission_pending'||
-          evidence?.host?.reason==='host_supervisor_not_started'||evidence?.host?.reason==='durable_host_admission_sealed') return false;
-        return admitted>since||(job.status!=='interrupted'&&Date.parse(job.finished_at)>since);
+          ['host_supervisor_not_started','host_not_started','durable_host_admission_sealed'].includes(evidence?.host?.reason)) return false;
+        // Legacy rows without Store-domain completion can prove admission only.
+        // Host finished_at is audit evidence, not comparable to Store progress.
+        const completed=evidence.progress_finished_ms;
+        return admitted>since||(['completed','failed'].includes(job.status)&&Number.isSafeInteger(completed)&&
+          completed>=admitted&&completed>since);
       });
   }
   recordSuccessfulClaimWork(id,claimId,subject,worker,connectionId=null) { return this.inTransaction(()=>{
