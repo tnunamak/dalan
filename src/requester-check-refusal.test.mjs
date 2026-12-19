@@ -62,3 +62,16 @@ test('the work offer schema separates owner check IDs from acceptance prose',asy
   assert.equal(accepted.test('named/unit-v2'),true);
   assert.equal(accepted.test('run a test'),false);
 });
+
+test('a definite code-only check refusal keeps its code, verdict and field with safe advice',async()=>{
+  const reply=(await rejectOffer({kind:'http',http_status:400,request_certainty:'declined',
+    code:'invalid_acceptance_checks',verdict:'reject',field:'required_acceptance_checks',
+    message:'untrusted-response-marker'})).structuredContent;
+  assert.equal(reply.code,'invalid_acceptance_checks');
+  assert.equal(reply.cause_code,'invalid_acceptance_checks');
+  assert.equal(reply.verdict,'reject');
+  assert.equal(reply.field,'required_acceptance_checks');
+  assert.equal(reply.request_certainty,'declined');
+  assert.match(reply.requester_advice[0].fix,/verification_plan\.acceptance_checks/);
+  assert.doesNotMatch(JSON.stringify(reply),/untrusted-response-marker|dalan get|dalan_result/);
+});
