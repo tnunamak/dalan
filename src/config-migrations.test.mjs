@@ -6,7 +6,7 @@ import path from 'node:path';
 import { CONFIG_MIGRATIONS, migrationsBetween, planConfigMigrations, applyConfigMigrations, assertConfigRollbackImages, compareVersions } from './config-migrations.mjs';
 import { attestationProblem } from './publisher-credential.mjs';
 import { Store, loadRedeliveryLimits } from './store.mjs';
-import { updateService } from './service-update.mjs';
+import { updateService, recoverService, snapshotMarker } from './service-update.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { updateFixture } from './test-support/service-update-fixture.mjs';
 
@@ -286,4 +286,69 @@ test('standalone config migration shares the service update lock',()=>{
     assert.deepEqual(h.read('limits.json'),legacyLimits);
   } finally { release(); }
   assert.equal(apply().find(entry=>entry.id===LIM).status,'applied');
+});
+
+
+test('a post-rename sync failure rolls back the image actually installed',()=>{
+  const h=home({'limits.json':legacyLimits}), rename=fs.renameSync, sync=fs.fsyncSync;
+  let published=false, injected=false;
+  fs.renameSync=(from,to)=>{
+    const result=rename(from,to);
+    if(to===h.file('limits.json'))published=true;
+    return result;
+  };
+  fs.fsyncSync=fd=>{
+    if(published&&!injected) {
+      injected=true;
+      throw Object.assign(new Error('fixture sync failed after publication'),{code:'EIO'});
+    }
+    return sync(fd);
+  };
+  try {
+    assert.throws(()=>applyConfigMigrations({home:h.dir,fromVersion:'0.9.90',toVersion:'0.9.91'}),{code:'EIO'});
+  } finally { fs.renameSync=rename; fs.fsyncSync=sync; }
+  assert.equal(injected,true);
+  assert.deepEqual(h.read('limits.json'),legacyLimits);
+});
+
+test('recovery resumes exact config aside and leaves unknown parked edits alone',()=>{
+  for(const state of ['exact','edited','unmarked']) {
+    const f=crossingFixture(), txDir=path.join(f.home,'update-backup'), snapshot=path.join(txDir,'snapshot');
+    const config=path.join(f.home,'.config'), journal=path.join(f.home,'update-transaction.json');
+    const receipt=JSON.parse(fs.readFileSync(path.join(f.config,'service-install.json'),'utf8'));
+    fs.mkdirSync(snapshot,{recursive:true,mode:0o700}); fs.chmodSync(txDir,0o700);
+    fs.cpSync(config,path.join(snapshot,'.config'),{recursive:true});
+    fs.writeFileSync(path.join(snapshot,'.snapshot-complete.json'),JSON.stringify(snapshotMarker(snapshot,{'.config':true,'.local':false})));
+    fs.writeFileSync(journal,JSON.stringify({home:f.home,oldRepo:f.repo,snapshot,unitFile:path.join(receipt.unit_dir,receipt.unit+'.service'),
+      oldVersion:'0.9.90',oldReceipt:receipt,oldCatalogs:{},phase:'switched',config_migration_target:'0.9.91'}),{mode:0o600});
+    applyConfigMigrations({home:f.home,fromVersion:'0.9.90',toVersion:'0.9.91'});
+    const rename=fs.renameSync;
+    let aside;
+    fs.renameSync=(from,to)=>{
+      if(from===config && to.startsWith(config+'.previous-')) {
+        rename(from,to);
+        aside=to;
+        // Also prevent activation and the handler's ordinary undo, leaving the exact crash layout.
+        throw new Error('fixture stopped after moving config aside');
+      }
+      return rename(from,to);
+    };
+    try { assert.throws(()=>recoverService({home:f.home}),/fixture stopped/); }
+    finally { fs.renameSync=rename; }
+    assert.equal(fs.existsSync(config),false);
+    assert.ok(aside);
+    const asideLimits=path.join(aside,'dot-bridge','limits.json');
+    if(state==='unmarked')fs.unlinkSync(path.join(txDir,'config-rollback-aside.json'));
+    if(state!=='exact') {
+      const before=JSON.parse(fs.readFileSync(asideLimits,'utf8'));
+      if(state==='edited')fs.writeFileSync(path.join(aside,'owner-note'),'new owner edit');
+      assert.throws(()=>recoverService({home:f.home}),{code:'config_migration_stale'});
+      assert.equal(fs.existsSync(config),false);
+      assert.deepEqual(JSON.parse(fs.readFileSync(asideLimits,'utf8')),before);
+      if(state==='edited')assert.equal(fs.readFileSync(path.join(aside,'owner-note'),'utf8'),'new owner edit');
+    } else {
+      assert.equal(recoverService({home:f.home}).outcome,'recovered');
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.config,'limits.json'),'utf8')),legacyLimits);
+    }
+  }
 });

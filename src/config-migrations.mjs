@@ -174,9 +174,9 @@ function requireImage(file, expected, { identity = true } = {}) {
 
 // The update journal can outlive the process. Only restore a migration file
 // if it is still the saved pre-image or the migration's deterministic image.
-export function assertConfigRollbackImages({home,snapshot,fromVersion,toVersion}) {
+export function assertConfigRollbackImages({home,snapshot,fromVersion,toVersion,liveConfigDir=configDir(home)}) {
   for (const migration of migrationsBetween(fromVersion,toVersion)) {
-    const entry = planOne(snapshot,migration), file = path.join(configDir(home),migration.file);
+    const entry = planOne(snapshot,migration), file = path.join(liveConfigDir,migration.file);
     try { requireImage(file,entry.current??null,{identity:false}); }
     catch (error) {
       if (entry.status !== 'planned') throw error;
@@ -209,8 +209,7 @@ export function applyConfigMigrations({ home, fromVersion, toVersion, migrations
           // Atomic rename is not CAS against a non-cooperating editor; make
           // the comparison at the last possible boundary before replacing.
           requireImage(entry.file,entry.current);
-        }});
-        written.push({file:entry.file,before:entry.current,applied});
+        },afterReplace:()=>written.push({file:entry.file,before:entry.current,applied})});
         requireImage(entry.file,applied);
         report.push({ ...publicEntry(entry), status: 'applied', backup });
       }

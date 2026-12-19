@@ -146,7 +146,7 @@ function copyTree(src, dst) {
     fs.chmodSync(dst, st.mode & 0o777);
   } else { fs.copyFileSync(src, dst); fs.chmodSync(dst, st.mode & 0o777); }
 }
-export function replaceTree(src, dst, { copy = copyTree } = {}) {
+export function replaceTree(src, dst, { copy = copyTree, beforeAside } = {}) {
   if (!fs.existsSync(src)) {
     fs.rmSync(dst, { recursive: true, force: true });
     return;
@@ -163,7 +163,11 @@ export function replaceTree(src, dst, { copy = copyTree } = {}) {
   const aside=dst+'.previous-'+randomUUID();
   let moved=false;
   try {
-    if(fs.lstatSync(dst,{throwIfNoEntry:false})) { fs.renameSync(dst,aside); moved=true; }
+    const previous=fs.lstatSync(dst,{throwIfNoEntry:false});
+    if(previous) {
+      beforeAside?.(dst,aside,previous);
+      fs.renameSync(dst,aside); moved=true;
+    }
     fs.renameSync(staging,dst);
   } catch (error) {
     if(moved) {
@@ -176,14 +180,14 @@ export function replaceTree(src, dst, { copy = copyTree } = {}) {
   if(moved) fs.rmSync(aside,{recursive:true,force:true});
 }
 const SNAPSHOT_ROOTS = ['.config', '.local'];
-function snapshotInventory(root, roots) {
+function snapshotInventory(root, roots, paths) {
   const entries = [], buffer = Buffer.alloc(128 * 1024);
-  const visit = rel => {
-    const file = path.join(root, rel), stat = fs.lstatSync(file), mode = stat.mode & 0o777;
+  const visit = (rel,file) => {
+    const stat = fs.lstatSync(file), mode = stat.mode & 0o777;
     if (stat.isSymbolicLink()) { entries.push({ path: rel, type: 'link', target: fs.readlinkSync(file) }); return; }
     if (stat.isDirectory()) {
       entries.push({ path: rel, type: 'directory', mode });
-      for (const name of fs.readdirSync(file).sort()) visit(path.join(rel, name));
+      for (const name of fs.readdirSync(file).sort()) visit(path.join(rel, name), path.join(file, name));
       return;
     }
     if (!stat.isFile()) fail('transaction snapshot contains a non-regular entry');
@@ -202,10 +206,10 @@ function snapshotInventory(root, roots) {
       entries.push({ path: rel, type: 'file', mode, bytes, sha256: hash.digest('hex') });
     } finally { fs.closeSync(fd); }
   };
-  for (const item of SNAPSHOT_ROOTS) {
-    const info = fs.lstatSync(path.join(root, item), { throwIfNoEntry: false });
+  for (const item of paths ? Object.keys(paths) : SNAPSHOT_ROOTS) {
+    const file=paths?.[item]??path.join(root,item), info=fs.lstatSync(file,{throwIfNoEntry:false});
     if (!!info !== roots[item] || (info && !info.isDirectory())) fail(`transaction snapshot root is missing or invalid: ${item}`);
-    if (info) visit(item);
+    if (info) visit(item,file);
   }
   return entries;
 }
@@ -502,10 +506,36 @@ function keepForward(home, tx, refusal, state = '') {
   refusal.kept = kept;
   return refusal;
 }
+const configAsideRecord = tx => path.join(path.dirname(tx.snapshot),'config-rollback-aside.json');
+const asideFingerprint = (home,dir) => createHash('sha256')
+  .update(JSON.stringify(snapshotInventory(home,{'.config':true},{'.config':dir}))).digest('hex');
+// Persist the exact tree we are about to move. An absent live directory
+// alone does not prove that rollback moved it, nor which aside is ours.
+function rememberConfigAside(home,tx,live,aside,stat) {
+  assertConfigRollbackImages({home,snapshot:tx.snapshot,fromVersion:tx.oldVersion,toVersion:tx.config_migration_target});
+  const child=path.basename(defaultPath(home,'.config/dot-bridge'));
+  const fingerprint=asideFingerprint(home,live);
+  atomic(configAsideRecord(tx),JSON.stringify({name:path.basename(aside),child,dev:stat.dev,ino:stat.ino,fingerprint}));
+}
+function interruptedConfigDir(home,tx) {
+  if(fs.lstatSync(path.join(home,'.config'),{throwIfNoEntry:false}))return undefined;
+  const record=configAsideRecord(tx), marker=fs.lstatSync(record,{throwIfNoEntry:false});
+  if(!marker)return undefined; // Old journals cannot prove that an arbitrary aside belongs to them.
+  const stale=()=>Object.assign(new Error('Interrupted config rollback cannot verify the parked configuration. It was left intact.'),{code:'config_migration_stale'});
+  try {
+    if(!marker.isFile()||(marker.mode&0o777)!==0o600||marker.size>4096)throw stale();
+    const {name,child,dev,ino,fingerprint}=JSON.parse(fs.readFileSync(record,'utf8'));
+    if(!/^\.config\.previous-[a-f0-9-]{36}$/.test(name)||!['dalan','dot-bridge'].includes(child))throw stale();
+    const aside=path.join(home,name), stat=fs.lstatSync(aside);
+    if(!stat.isDirectory()||stat.dev!==dev||stat.ino!==ino||asideFingerprint(home,aside)!==fingerprint)throw stale();
+    // Use only for comparison; the parked tree remains untouched, even on successful recovery.
+    return path.join(aside,child);
+  } catch { throw stale(); }
+}
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
 function restoreFiles(home, tx) {
   validateSnapshot(tx);
-  if(tx.config_migration_target) assertConfigRollbackImages({home,snapshot:tx.snapshot,fromVersion:tx.oldVersion,toVersion:tx.config_migration_target});
+  if(tx.config_migration_target) assertConfigRollbackImages({home,snapshot:tx.snapshot,fromVersion:tx.oldVersion,toVersion:tx.config_migration_target,liveConfigDir:interruptedConfigDir(home,tx)});
   refuseRollbackPastNewRows(home, tx);
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
@@ -519,7 +549,10 @@ function restoreFiles(home, tx) {
   // Either replaced root can hold the witness (`witnessRootFor` accepts any explicit path), compared by real path so a link cannot hide it.
   const leftover = fs.existsSync(parked), witnessReal = canonicalPath(witness), keep = ['.config', '.local'].some(item => witnessInsideHome(witnessReal, canonicalPath(path.join(home, item)))) && (leftover || fs.existsSync(witness));
   if (keep && !leftover) fs.renameSync(witness, parked);
-  try { for (const item of ['.config', '.local']) replaceTree(path.join(tx.snapshot, item), path.join(home, item)); }
+  try {
+    for(const item of ['.config','.local']) replaceTree(path.join(tx.snapshot,item),path.join(home,item),
+      item==='.config'&&tx.config_migration_target?{beforeAside:(live,aside,stat)=>rememberConfigAside(home,tx,live,aside,stat)}:undefined);
+  }
   finally {
     if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); }
   }
