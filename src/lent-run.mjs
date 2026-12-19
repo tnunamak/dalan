@@ -209,7 +209,7 @@ export function createSystemd({ unitSuffix = process.env.DALAN_HOST_CHECK_UNIT_S
   };
 }
 
-export function createLentRuns({ store, root, environments, source, systemd = createSystemd(), now = () => Date.now(), log = () => {}, wrapper = WRAPPER, nodePath = process.execPath, reconcileMs = 30_000 }) {
+export function createLentRuns({ store, root, environments, source, systemd = createSystemd(), now = () => Date.now(), log = () => {}, wrapper = WRAPPER, nodePath = process.execPath, reconcileMs = 30_000, scheduler = { setInterval, clearInterval, setTimeout, clearTimeout } }) {
   const db = store.db;
   db.exec(`CREATE TABLE IF NOT EXISTS lent_runs(
     id TEXT PRIMARY KEY, worker TEXT NOT NULL, request_id TEXT NOT NULL, tool TEXT NOT NULL, schema_hash TEXT NOT NULL,
@@ -302,7 +302,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     for (const r of db.prepare(`SELECT resources FROM lent_runs WHERE state IN (${marks})`).all(...ACTIVE)) for (const name of JSON.parse(r.resources)) held.add(name);
     return held;
   };
-  const advance = () => serial(async () => {
+  const advance = (stillCurrent = () => true) => serial(async () => {
+    if (!stillCurrent()) return;
     // One scan: a resource held by a running or earlier-queued run stays blocked for every later run in the same scan.
     const blocked = heldResources();
     for (const next of db.prepare("SELECT id,worker,resources FROM lent_runs WHERE state='queued' ORDER BY created_at, rowid").all()) {
@@ -383,10 +384,11 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   // ---- terminal: manifest, cleanup ---------------------------------------------------------------------------------------
   function finish(id, state, fields) {
     const current = row(id);
-    if (!current || TERMINAL.has(current.state)) return;
+    if (!current || TERMINAL.has(current.state)) { stopCancelWatch(id); return; }
     // A real terminal transition is the last evidence. The ordinary silence window resumes from here.
     recordClaimWork(current, { managerActive: !!fields.ended_at && state !== 'lost' });
     setState(id, state, fields);
+    stopCancelWatch(id);
     const done = row(id);
     try {
       // A missing out.log (the run never launched) digests as empty; a link or FIFO the command left there is recorded as unreadable.
@@ -436,11 +438,26 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   const exitRecordTampered = dir => {
     try { const stat = fs.lstatSync(path.join(dir, 'exit.json')); return !stat.isFile() || stat.size > 0; } catch { return false; }
   };
-  async function reconcile(id) {
+  const inFlight = new Map();
+  function reconcile(id) {
+    const current = inFlight.get(id);
+    if (current) return current;
+    const work = Promise.resolve().then(() => reconcileOnce(id)).finally(() => inFlight.delete(id));
+    inFlight.set(id, work);
+    return work;
+  }
+
+  async function reconcileOnce(id) {
+    const observed = row(id);
+    if (!observed || TERMINAL.has(observed.state)) { stopCancelWatch(id); return observed; }
+    if (observed.state === 'queued' || observed.state === 'preparing' || launching.has(id)) return observed;
+    const shown = observed.unit ? await systemd.show(observed.unit) : null;
+    // A newer cancel is authoritative; the old response only describes the same
+    // observed unit/directory and cannot mutate a replaced or terminal row.
     const r = row(id);
-    if (!r || TERMINAL.has(r.state) || r.state === 'queued') return r;
-    if (r.state === 'preparing' || launching.has(id)) return r; // owned by this process's launch(); recover() requeues it after a restart
-    const shown = r.unit ? await systemd.show(r.unit) : null;
+    if (!r || TERMINAL.has(r.state)) { stopCancelWatch(id); return r; }
+    if (r.unit !== observed.unit || r.dir !== observed.dir || r.created_at !== observed.created_at ||
+        r.state === 'queued' || r.state === 'preparing' || launching.has(id)) return r;
     const recordedRaw = readExit(r.dir);
     // Unknown is not absent: keep the unit/resource reserved. A wrapper exit, however, ends claim keepalive.
     if (r.unit && shown === null) {
@@ -488,11 +505,13 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (loaded && !activeNow && r.unit) await systemd.resetFailed(r.unit);
     return row(id);
   }
-  async function reconcileAll() {
+  async function reconcileAll(stillCurrent = () => true) {
+    if (!stillCurrent()) return;
     for (const r of db.prepare(`SELECT id FROM lent_runs WHERE state IN ('starting','working','stopping')`).all()) {
+      if (!stillCurrent()) return;
       try { await reconcile(r.id); } catch (error) { log({ kind: 'lent_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
     }
-    await advance();
+    if (stillCurrent()) await advance(stillCurrent);
   }
   // After a restart a `preparing` row never launched (intent is written at `starting`), so it goes back to the queue. Its
   // frozen sources lived in memory, so it is failed instead when they are gone.
@@ -503,6 +522,30 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   }
 
   // ---- cancel ------------------------------------------------------------------------------------------------------------
+  const cancelWatches = new Map();
+  function stopCancelWatch(id, watch = cancelWatches.get(id)) {
+    if (!watch || cancelWatches.get(id) !== watch) return;
+    cancelWatches.delete(id);
+    if (watch.interval != null) scheduler.clearInterval(watch.interval);
+    if (watch.deadline != null) scheduler.clearTimeout(watch.deadline);
+  }
+  function watchCancel(id, current) {
+    if (!current || TERMINAL.has(current.state) || cancelWatches.has(id)) return;
+    const watch = { interval: null, deadline: null, busy: false };
+    cancelWatches.set(id, watch);
+    try {
+      watch.interval = scheduler.setInterval(() => {
+        if (cancelWatches.get(id) !== watch || watch.busy) return;
+        watch.busy = true;
+        reconcile(id).then(next => {
+          if (!next || TERMINAL.has(next.state)) stopCancelWatch(id, watch);
+        }).catch(() => stopCancelWatch(id, watch)).finally(() => { watch.busy = false; });
+      }, 500);
+      watch.interval.unref?.();
+      watch.deadline = scheduler.setTimeout(() => stopCancelWatch(id, watch), 60_000);
+      watch.deadline.unref?.();
+    } catch (error) { stopCancelWatch(id, watch); throw error; }
+  }
   async function cancel(id, { worker } = {}) {
     const r = row(id);
     if (!r || (worker !== undefined && r.worker !== worker)) throw new LentError('run_not_found', 'no such run');
@@ -510,10 +553,12 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (r.state === 'queued') { pending.delete(id); finish(id, 'cancelled', { cause: 'cancelled_while_queued', cancel_requested_at: iso(now()), ended_at: iso(now()) }); return row(id); }
     db.prepare('UPDATE lent_runs SET cancel_requested_at=COALESCE(cancel_requested_at,?) WHERE id=?').run(iso(now()), id);
     if (r.state === 'working' || r.state === 'starting') setState(id, 'stopping');
+    const generation = timerGeneration;
     if (r.unit) await systemd.stop(r.unit);
-    const watch = setInterval(() => { reconcile(id).then(next => { if (!next || TERMINAL.has(next.state)) clearInterval(watch); }).catch(() => clearInterval(watch)); }, 500);
-    watch.unref?.(); setTimeout(() => clearInterval(watch), 60_000).unref?.();
-    return row(id);
+    const current = row(id);
+    if (generation === timerGeneration && current?.dir === r.dir && current?.unit === r.unit)
+      watchCancel(id, current);
+    return current;
   }
 
   // ---- retention ---------------------------------------------------------------------------------------------------------
@@ -534,9 +579,25 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     return purged;
   }
 
-  let timer = null;
-  const startTimer = () => { timer ??= setInterval(() => { reconcileAll().then(() => purge()).catch(() => {}); }, reconcileMs); timer.unref?.(); };
-  const stopTimer = () => { clearInterval(timer); timer = null; };
+  let timer = null, timerGeneration = 0, periodicBusy = false;
+  const startTimer = () => {
+    if (timer !== null) return;
+    const generation = timerGeneration;
+    const stillCurrent = () => generation === timerGeneration;
+    timer = scheduler.setInterval(() => {
+      if (!stillCurrent() || periodicBusy) return;
+      periodicBusy = true;
+      reconcileAll(stillCurrent).then(() => { if (stillCurrent()) purge(); })
+        .catch(() => {}).finally(() => { periodicBusy = false; });
+    }, reconcileMs);
+    timer.unref?.();
+  };
+  const stopTimer = () => {
+    timerGeneration++;
+    if (timer !== null) scheduler.clearInterval(timer);
+    timer = null;
+    for (const id of cancelWatches.keys()) stopCancelWatch(id);
+  };
   const forRequest = requestId => db.prepare('SELECT * FROM lent_runs WHERE request_id=? ORDER BY created_at').all(requestId);
   return { start, advance, reconcile, reconcileAll, recover, cancel, purge, row, forRequest, startTimer, stopTimer, systemd, runDir };
 }

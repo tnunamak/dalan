@@ -1,5 +1,6 @@
 // Real systemd-run --user units, unit names carry a per-process suffix so they never meet the live bridge's. A mock alone is not
 // proof of survive-and-recover, so the launch cases skip with a named reason where a user systemd manager is absent.
+import './lent-timer-ownership.test.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
