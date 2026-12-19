@@ -6,14 +6,23 @@ export const webhookAckBinding=(sub,environment)=>`webhook\0${sub.id}\0${sub.url
 
 // Both queries are bounded; use the subscription/state/wake-time index,
 // not the unbounded retained jobs series. Exclude retired/legacy bindings;
-// an ACK from another environment, body, or event is not ours.
+// an ACK from another environment, body, or event is not ours. The repeated
+// wake_kind term is not redundant for SQLite: notifications_wake_time (the
+// index with the time column) is partial on IN ('submit','rewake','owner_note'),
+// and a partial index is usable only when the query repeats its WHERE terms.
+// Without the broader term the planner cannot use the time range and sorts
+// retained history on every status read despite the LIMIT; the narrower term
+// still excludes owner_note rows from the result.
+export const RECENT_CALLBACKS_SQL=`SELECT id,body FROM notifications WHERE subscription_id=? AND state='delivered'
+    AND kind='event' AND wake_kind IN ('submit','rewake')
+    AND wake_kind IN ('submit','rewake','owner_note')
+    AND COALESCE(attempt_started_at,created_at)>=?
+    ORDER BY COALESCE(attempt_started_at,created_at) DESC LIMIT ?`;
 export function readWorkerCallbacks(store, since) {
   const subs=store.db.prepare(`SELECT id,url,worker,principal,connection,state,expires_at
     FROM subscriptions WHERE worker='dot' AND state='active' AND connection IS NOT NULL AND expires_at>?
     ORDER BY id LIMIT ?`).all(store.stamp(),MAX_SUBSCRIPTIONS+1);
-  const recent=store.db.prepare(`SELECT id,body FROM notifications WHERE subscription_id=? AND state='delivered'
-    AND kind='event' AND wake_kind IN ('submit','rewake') AND COALESCE(attempt_started_at,created_at)>=?
-    ORDER BY COALESCE(attempt_started_at,created_at) DESC LIMIT ?`);
+  const recent=store.db.prepare(RECENT_CALLBACKS_SQL);
   let truncated=subs.length>MAX_SUBSCRIPTIONS;
   const candidates=[];
   for(const sub of subs.slice(0,MAX_SUBSCRIPTIONS)) {
