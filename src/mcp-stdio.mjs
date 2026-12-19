@@ -22,7 +22,7 @@ import { failureTypes } from './failure-type.mjs';
 import { completeRequest, repositoryAlias } from './requester-defaults.mjs';
 import { statusVerdict } from './status-summary.mjs';
 import { docsUrl } from './docs-url.mjs';
-import { adviceFor, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
+import { adviceFor, definiteAcceptanceCheckError, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
 import { REQUESTER_CANCEL_REASON_MAX_BYTES } from './protocol-owner-mutations.mjs';
 import { adminRequest } from './admin-http-client.mjs';
@@ -356,6 +356,7 @@ export function cliError(run, label, requestId) {
     return { isError: true, value: { ...requesterTransportFields(context,{mayHaveReachedBridge:false}), code:'cli_exec_failed', retryable: false } };
   }
   if (body) {
+    if(mutation&&definiteAcceptanceCheckError(body)) return {isError:true,value:requesterErrorFields(body,{mutationSent:true,action:label})};
     const advice=safeRequesterAdvice(body.requester_advice);
     if(advice.some(item=>item.code==='owner_access_unavailable'))
       return {isError:true,value:requesterErrorFields({owner_access_unavailable:true})};
