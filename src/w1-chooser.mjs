@@ -106,6 +106,10 @@ export function w1Domain(row) {
   return { key: JSON.stringify([pool, profile]), pool, profile, execution, required_capabilities: capabilities, protocol };
 }
 
+// Routed work is classified by worker and execution, not by the child's capability spelling.
+export const w1PullDomain = (worker, execution) =>
+  w1Domain({target_worker:worker,execution,required_capabilities:null,work_order:true}).key;
+
 // v3 W1.1: FIFO by outstanding service sequence, then stable ID, within each class.
 // Amendment 6 W1-10: caller_waiting or any other requester-set label orders no job.
 // A NULL sequence was never granted a place by the SQL range, so it lists after every numbered row, not first.

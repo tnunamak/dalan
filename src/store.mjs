@@ -52,7 +52,7 @@ import {migrateLocalAttachmentVerifications,hasSettledLocalAttachmentAcceptance,
 import {migrateJobRetention} from './job-retention.mjs';
 import {DALAN_VERSION} from './contract-versions.mjs';
 import {suspendInclusiveClock} from './suspend-clock.mjs';
-import {w1DiscoveryQualification,w1Live,w1Status,migrateW1Chooser,w1Domain,w1ClassOf,w1ClassCompare,w1RingPick,w1ServiceOrder,allocationOrderError,allocationContendedError,scanInProgressError,legacyAdmissionClosedError,w1LegacyAdmissionClosed,w1IsLegacyRow,w1ReservationWidth,W1_SERVICE_RING,W1_DISCOVERY_WINDOW_M,W1_DISCOVERY_MIN_SLICE_S,W1_DISCOVERY_SLICES_PER_CALL,W1_DISCOVERY_BOUND_SOURCE} from './w1-chooser.mjs';
+import {w1DiscoveryQualification,w1Live,w1Status,migrateW1Chooser,w1Domain,w1PullDomain,w1ClassOf,w1ClassCompare,w1RingPick,w1ServiceOrder,allocationOrderError,allocationContendedError,scanInProgressError,legacyAdmissionClosedError,w1LegacyAdmissionClosed,w1IsLegacyRow,w1ReservationWidth,W1_SERVICE_RING,W1_DISCOVERY_WINDOW_M,W1_DISCOVERY_MIN_SLICE_S,W1_DISCOVERY_SLICES_PER_CALL,W1_DISCOVERY_BOUND_SOURCE} from './w1-chooser.mjs';
 import {declareOrdinaryRetentionInTransaction,readOrdinaryRetention} from './ordinary-retention.mjs';
 import {migrateRequesterAllowance} from './requester-allowance.mjs';
 import {migrateScopeConfirmations,consumeConfirmation,repoConfirmed} from './scope-confirmation.mjs';
@@ -6317,7 +6317,7 @@ export class Store {
   // and K stay shared. Candidates are the orders still waiting for this worker with this execution; the child being
   // acquired stands in its own order's place, at the sequence the order reserved at admission. One order offered to two
   // workers sits in both workers' pull domains; the acquisition transaction grants it once.
-  w1PullDomain(worker,execution) { return w1Domain({target_worker:worker,execution,required_capabilities:null,work_order:true}).key; }
+  w1PullDomain(worker,execution) { return w1PullDomain(worker,execution); }
   // The admission check list and get use (the server's admitPolicyWorker), for the acquisition in progress.
   w1WithOrderAdmit(admit,run) { const before=this.w1OrderAdmit; this.w1OrderAdmit=admit; try { return run(); } finally { this.w1OrderAdmit=before; } }
   w1PullGateInTransaction(a,worker,route={}) {

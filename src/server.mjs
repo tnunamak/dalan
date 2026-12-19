@@ -1892,11 +1892,11 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
 // W1 v3-silent: "safely resolved job-local failure" is a finish with outcome 'failed'; its exchange opens 30 s later.
 function openFinishExchangeLegacy({principal,requestId,claimId,outcome,signal}) {
   try {
-    const held=store.db.prepare(`SELECT c.epoch,c.connection_id,a.target_worker,a.execution,a.required_capabilities FROM claims c LEFT JOIN assignments a USING(request_id) WHERE c.request_id=? AND c.claim_id=?`).get(requestId,claimId);
+    const held=store.db.prepare('SELECT epoch FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId);
     if(!held) return null;
     const connectionId=principal.builtin?(principal.connection_id??''):null;
     // M-168: bind the exchange to the finished job's domain (exact released seat profile).
-    const profile=held.target_worker!==undefined&&held.target_worker!==null||held.execution?store.w1DomainOf(held).key:'';
+    const profile=store.w1Exchanges.domainOf(requestId)??'';
     const row=store.w1Exchanges.open({requestId,claimId,epoch:held.epoch,worker:principal.worker,subject:principal.subject,connectionId,profile,
       jobLocalFailure:outcome==='failed'});
     if(row.disposition===null&&(signal?.aborted||(connectionId&&!store.connectionIsLive?.(connectionId))))

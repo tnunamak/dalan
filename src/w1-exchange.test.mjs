@@ -129,6 +129,44 @@ test('R-043: a grant in another domain leaves the exchange open for its own doma
   assert.equal(x.get(row.finish_key).taken_request_id,'job-p');
 });
 
+// Local ledger fixtures use a deliberately inert persisted order/child relationship.
+function markOrderChild(store,id) {
+  store.db.prepare(`INSERT INTO policy_work_orders
+    (work_order_id,request_id,intent_digest,owner_hash,payload,options,routing,approvals,created_at,priority,state,child_request_id)
+    VALUES(?,?,?,?,'{}','{}','{}','{}',?,'normal','acquired',?)`)
+    .run('fixture-order-'+id,id,'fixture-intent','fixture-owner',new Date(start).toISOString(),id);
+}
+
+test('the ledger refuses a take across ordinary and work-order domains',t=>{
+  const {store,x}=fixture(t);
+  const ordinary=queue(store,'job-ordinary');
+  queue(store,'job-order-child');
+  markOrderChild(store,'job-order-child');
+  const execution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get('job-order-child').execution;
+  const pull=store.w1PullDomain(worker,execution);
+  assert.notEqual(ordinary,pull);
+  const regularExchange=x.open({...finish,profile:ordinary});
+  assert.equal(x.dispose(regularExchange.finish_key,'granted','job-order-child'),false);
+  assert.equal(x.get(regularExchange.finish_key).disposition,null);
+  assert.equal(x.get(regularExchange.finish_key).taken_request_id,null);
+  const pullExchange=x.open({...finish,requestId:'from-order',profile:pull});
+  assert.equal(x.dispose(pullExchange.finish_key,'granted','job-ordinary'),false);
+  assert.equal(x.get(pullExchange.finish_key).disposition,null);
+  assert.equal(x.domainOf('job-order-child'),pull);
+  assert.equal(x.dispose(pullExchange.finish_key,'granted','job-order-child'),true);
+  assert.equal(x.get(pullExchange.finish_key).taken_request_id,'job-order-child');
+});
+
+test('an unknown taken job records no exchange grant',t=>{
+  const {store,x}=fixture(t);
+  const profile=queue(store,'job-known');
+  const row=x.open({...finish,profile});
+  assert.equal(x.domainOf('job-unknown'),null);
+  assert.equal(x.dispose(row.finish_key,'granted','job-unknown'),false);
+  assert.equal(x.get(row.finish_key).disposition,null);
+  assert.equal(x.get(row.finish_key).taken_request_id,null);
+});
+
 test('R-044: a grant without a recorded profile or a taken job is not recorded as granted',t=>{
   const {store,x}=fixture(t);
   const profile=queue(store,'job-b');

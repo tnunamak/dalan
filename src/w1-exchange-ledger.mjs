@@ -1,6 +1,6 @@
 // W1 finish exchange (v3 W1.1): one 120 s exchange per accepted finish, persisted on the bridge DB.
 // The ledger only records the exchange and its typed disposition. Every grant still goes through Store.claim().
-import { w1Domain } from './w1-chooser.mjs';
+import { w1Domain, w1PullDomain } from './w1-chooser.mjs';
 
 export const W1_EXCHANGE_MS=120_000;
 export const W1_RETRY_DELAY_MIN_MS=30_000;
@@ -83,15 +83,18 @@ export class W1Exchanges {
     return this.db.prepare('UPDATE w1_exchanges SET disposition=?,taken_request_id=?,hold_reason=?,disposed_at=? WHERE finish_key=? AND disposition IS NULL')
       .run(disposition,takenRequestId,disposition==='held'?holdReason:null,iso(at),key).changes===1;
   }
-  // R-042 (v3:210,214): the taken job's full W1 domain, as Store.w1DomainOf computes it, including the protocol-job mark
-  // that w1Domain hashes (a native protocol job has its own profile). null when the job is unknown.
+  // Reconstruct the scheduler's domain from persisted provenance for either side of the exchange.
+  // A missing job or missing classifier inputs cannot prove a match.
   domainOf(requestId) {
-    // A ledger database without native protocol jobs (no protocol_jobs table) marks no job as a protocol job.
-    const protocol=!!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='protocol_jobs'").get();
+    const sources=this.db.prepare(`SELECT count(*) n FROM sqlite_master
+      WHERE type='table' AND name IN ('protocol_jobs','policy_work_orders')`).get().n;
+    if(sources!==2) return null;
     const a=this.db.prepare(`SELECT target_worker,execution,required_capabilities,
-      ${protocol?'EXISTS(SELECT 1 FROM protocol_jobs p WHERE p.request_id=assignments.request_id)':'0'} protocol_job
+      EXISTS(SELECT 1 FROM protocol_jobs p WHERE p.request_id=assignments.request_id) protocol_job,
+      EXISTS(SELECT 1 FROM policy_work_orders o WHERE o.child_request_id=assignments.request_id) work_order
       FROM assignments WHERE request_id=?`).get(requestId);
-    return a?w1Domain(a).key:null;
+    if(!a) return null;
+    return a.work_order?w1PullDomain(a.target_worker,a.execution):w1Domain(a).key;
   }
   // The undisposed exchange of this exact worker/subject/connection (a same-run pull).
   openFor(worker,subject,connectionId=null,sessionId=null) {
