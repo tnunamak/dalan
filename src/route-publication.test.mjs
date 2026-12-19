@@ -78,6 +78,9 @@ function backgroundSeam(file,start,end,injected) {
   const body=full.slice(at,until+(symbol==='watchServicePublication'?2:0)).replace(/^export /,'');
   return Function(...Object.keys(injected),body+'\nreturn '+symbol+';')(...Object.values(injected));
 }
+const fakeRegular = (generation=1n) => ({isFile:()=>true,dev:1n,ino:generation,
+  birthtimeNs:generation,ctimeNs:generation,mtimeNs:generation,size:1n});
+const noEntry=()=>Object.assign(new Error('missing fixture file'),{code:'ENOENT'});
 const backgroundFixture=async()=>{
   // Keep the exact baseline runnable before the new helper exists.
   const known=new URL('./background-result.mjs',import.meta.url);
@@ -89,6 +92,7 @@ test('background custody handles expiry removal faults without claiming route re
   let removalFails=true, url='handed-off';
   const io={
     existsSync:()=>false,
+    lstatSync(file){if(file.endsWith('service-install.json')||file.endsWith('resource-url')&&url===null)throw noEntry();return fakeRegular();},
     readFileSync(file){return file.endsWith('resource-url')?url:'{"home":"/fixture","handle":"test"}';},
     rmSync(){if(removalFails)throw new Error('fixture removal fault');url=null;},
   };
@@ -160,8 +164,10 @@ test('background custody resolves hosted route-loss wait when local removal fail
 test('background custody keeps publication refresh scheduled after withdrawal and observer fault',async()=>{
   const helpers=await backgroundFixture(), observed=[], timers=[];
   let canWrite=false, failed=true;
+  let present=true;
   const io={existsSync:()=>true,readFileSync:()=>'{}',
-    rmSync(){if(failed)throw new Error('fixture refresh removal fault');}};
+    lstatSync(file){if(file.endsWith('resource-url')&&!present)throw noEntry();return fakeRegular();},
+    rmSync(){if(failed)throw new Error('fixture refresh removal fault');present=false;}};
   const schedule=(fn,delay)=>{const tick={fn,delay,unref(){}};timers.push(tick);return tick;};
   const watch=backgroundSeam('./route-publication.mjs','export function watchServicePublication','\n}',{
     ...helpers,fs:io,path,setTimeout:schedule,clearTimeout:()=>{},writeAtomic:()=>{},
@@ -176,4 +182,37 @@ test('background custody keeps publication refresh scheduled after withdrawal an
   await timers.shift().fn();
   assert.equal(timers.length,1);
   assert.equal(observed.length,1);
+});
+
+test('an equal-byte handoff replacement survives an old expiry and a failed async observation',async()=>{
+  const helpers=await backgroundFixture(),timers=[],observed=[];
+  let handoff=4n, route=8n, pending=null, removals=0;
+  const io={existsSync:file=>!file.endsWith('service-install.json'),
+    lstatSync(file){
+      if(file.endsWith('service-install.json'))throw noEntry();
+      return fakeRegular(file.endsWith('resource-url')?handoff:route);
+    },
+    readFileSync:file=>file.endsWith('resource-url')?`${origin}/fixture/mcp\n`:'{"home":"/fixture","handle":"fixture"}',
+    rmSync(){removals++;}
+  };
+  const schedule=(fn,delay)=>{const entry={fn,delay,unref(){}};timers.push(entry);return entry;};
+  const watch=backgroundSeam('./route-publication.mjs','export function watchServicePublication','\n}',{
+    ...helpers,fs:io,path,setTimeout:schedule,clearTimeout:()=>{},writeAtomic:()=>{},
+    resolveGozar:async()=>({routeStatus:()=>pending??{state:'published',published:origin,verification:{validUntil:{known:false}}}}),
+    isPublished:view=>view.state==='published',
+  });
+  await watch({home:'/fiction',configDir:'/fiction',origin,secret:'fixture',canWrite:()=>true,
+    io,schedule,cancel:()=>{},onState:value=>observed.push(value)});
+  handoff++;
+  await timers[0].fn();
+  assert.equal(removals,0,'expiry cannot remove an equal-byte newer handoff');
+  let fail;
+  pending=new Promise((_,reject)=>{fail=reject;});
+  const refresh=timers[1].fn();
+  await Promise.resolve();
+  route++;
+  fail(new Error('fixture old observation failed'));
+  await refresh;
+  assert.equal(removals,0,'the failed observation cannot remove a newer route generation');
+  assert.deepEqual(observed,[]);
 });
