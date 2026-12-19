@@ -595,7 +595,7 @@ assert.deepEqual(calls, [], 'missing Gozar refuses before starting or enabling a
   assert.match(fs.readFileSync(strayResult.resource_url_file, 'utf8'), /^https:\/\/stray\.example\.test\/[^/]+\/mcp\n$/);
   const legacyFile = path.join(xdg, 'systemd/user', legacyResult.unit);
   const fresh = fs.readFileSync(legacyFile, 'utf8');
-  assert.match(fresh, new RegExp(`^ExecStart=/usr/bin/node .*src/server\\.mjs\\nExecStartPre=/usr/bin/node \\S+/current/bin/dalan\\.mjs service recover --home ${legacyHome} --quiet\\n`, 'm'));
+  assert.match(fresh, new RegExp(`^ExecStart=/usr/bin/node .*src/server\\.mjs\\nExecStartPre=/usr/bin/node \\S+/current/bin/dalan\\.mjs service recover --home ${legacyHome} --startup-check\\n`, 'm'));
   fs.writeFileSync(legacyFile, fresh.split('\n').filter(l => !l.startsWith('ExecStartPre=')).join('\n'), { mode: 0o600 });
   // A 0.6.x receipt predates the install manifest, so it records no unit fingerprints to compare against.
   {

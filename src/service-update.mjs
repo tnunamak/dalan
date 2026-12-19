@@ -8,8 +8,7 @@ import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
 import { autoUpdateUnits, UPDATE_TIMEOUT_MINUTES } from './service-auto-update.mjs';
-import { pendingUpdate, keptUpdates, updaterRunning } from './service-update-gate.mjs';
-import { launchdLabels } from './service-launchd.mjs';
+import { pendingUpdate, keptUpdates, updaterRunning, stoppedRecoveryRemedy, stoppedRecoveryRequired } from './service-update-gate.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { assertSealedDrain, captureRunningWriter, takeStoppedWriterFence } from './service-writer-fence.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
@@ -267,7 +266,7 @@ function rewrittenUnitText(before,current,home,file) {
   const lines = fixed.split('\n').filter(l => !/^ExecStartPre=.*\sservice recover\s/.test(l));
   const i = lines.findIndex(l => /^ExecStart=/.test(l));
   const execLine = lines[i].slice('ExecStart='.length), nodeBin = execLine.slice(0, execLine.indexOf(' '));
-  lines.splice(i + 1, 0, `ExecStartPre=${nodeBin} ${current}/bin/dalan.mjs service recover --home ${home} --quiet`);
+  lines.splice(i + 1, 0, `ExecStartPre=${nodeBin} ${current}/bin/dalan.mjs service recover --home ${home} --startup-check`);
   return lines.join('\n');
 }
 // At commit the unit was just rewritten: refresh its fingerprint and start a new operation. A legacy receipt gets its manifest now,
@@ -467,16 +466,20 @@ function keepForward(home, tx, refusal, state = '') {
   refusal.kept = kept;
   return refusal;
 }
+function assertRecoveryUnit(tx) {
+  if(tx.unitFile&&fs.readFileSync(tx.unitFile,'utf8')!==tx.oldUnit&&
+      (!tx.switchedUnitSha256||fileSHA(tx.unitFile)!==tx.switchedUnitSha256))
+    fail('the managed unit changed during recovery; no service files were replaced');
+}
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
-function restoreFiles(home, tx, writerObservations) {
-  const writer=takeStoppedWriterFence(home,{...writerObservations,receipt:tx.oldReceipt});
+function restoreFiles(home, tx, writerObservations, heldWriter = null) {
+  const writer=heldWriter??takeStoppedWriterFence(home,{...writerObservations,receipt:tx.oldReceipt});
   try {
     validateSnapshot(tx);
     refuseRollbackPastNewRows(home, tx);
     const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
     refuseWitnessAtReplacedRoot(home, witness);
-    if(tx.unitFile&&fs.readFileSync(tx.unitFile,'utf8')!==tx.oldUnit&&
-        (!tx.switchedUnitSha256||fileSHA(tx.unitFile)!==tx.switchedUnitSha256)) fail('the managed unit changed during rollback; no service files were replaced');
+    assertRecoveryUnit(tx);
     writer.check();
     atomic(path.join(home, 'update-transaction.json'),JSON.stringify({...tx,fence_release:tx.oldVersion}));
     select(home, tx.oldRepo);
@@ -491,13 +494,13 @@ function restoreFiles(home, tx, writerObservations) {
     finally {
       if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); }
     }
-  } finally { writer.release(); }
+  } finally { if(!heldWriter) writer.release(); }
 }
 function discardJournal(home, tx) {
   fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
   fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true });
 }
-function restoreFromJournal(home, tx) {
+function restoreFromJournal(home, tx, writerObservations) {
   if (tx.phase === 'committed') {
     fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
     try { fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true }); }
@@ -506,23 +509,41 @@ function restoreFromJournal(home, tx) {
   }
   if (tx.phase === 'switched') {
     validateSnapshot(tx);
-    const refusal = rollbackRefusal(home, tx);
-    if (refusal) return { forward: keepForward(home, tx, refusal, 'The service starts on the release selected now.') };
-    restoreFiles(home, tx);
+    // Neither rollback nor adoption of the candidate may be decided while its
+    // Store writer or this unit's own start hook is still in the supervisor scope.
+    const writer=takeStoppedWriterFence(home,{...writerObservations,receipt:tx.oldReceipt});
+    try {
+      assertRecoveryUnit(tx);
+      const refusal=rollbackRefusal(home,tx);
+      writer.check();
+      if(refusal) return {forward:keepForward(home,tx,refusal,'After recovery, only the release selected now may start.')};
+      restoreFiles(home,tx,writerObservations,writer);
+      discardJournal(home,tx);
+      return;
+    } finally {writer.release();}
   }
+  // Prepared never changed the selection or restored Store files.
   discardJournal(home, tx);
 }
-// Run at service start (ExecStartPre): finish filesystem recovery without touching systemd.
-export function recoverService({ home }) {
+
+// ExecStartPre is in the activating unit and cannot prove that unit stopped.
+// An active updater owns the lock and the server still checks the exact release
+// fence. For an orphaned journal, fail closed without rewriting anything.
+export function recoverService({ home, startupCheck=false, writerObservations }) {
   home = resolveHome(home);
-  if (!fs.existsSync(path.join(home, 'update-transaction.json'))) return { outcome: 'nothing_pending' };
+  try {fs.lstatSync(path.join(home,'update-transaction.json'));}
+  catch(error) {if(error.code==='ENOENT')return {outcome:'nothing_pending'};throw error;}
   let release;
   try { release = acquireUpdateLock(home); }
   catch (error) { if (/already running/.test(error.message)) return { outcome: 'update_running' }; throw error; }
   try {
     const journal = readJournal(home);
     if (!journal) return { outcome: 'nothing_pending' };
-    const warning = restoreFromJournal(home, journal.tx);
+    if(startupCheck) {
+      if(journal.tx.phase==='committed') return {outcome:'cleanup_pending'};
+      throw stoppedRecoveryRequired(home);
+    }
+    const warning = restoreFromJournal(home, journal.tx, writerObservations);
     if (warning?.forward) return { outcome: 'rolled_forward', code: warning.forward.code, message: warning.forward.message, kept: warning.forward.kept };
     return { outcome: 'recovered', ...(warning ? { cleanup_warning: warning } : {}) };
   } finally { release(); }
@@ -551,31 +572,31 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}, writ
     if (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs))) fail('interrupted update recovery could not verify old service');
     outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: false });
   } else {
-    validateSnapshot(tx);
-    let refusal = rollbackRefusal(home, tx), stopped = false;
-    if (!refusal) {
-      await control(oldReceipt, 'stop'); stopped = true;
-      refusal = rollbackRefusal(home, tx);
-      if (refusal) { try { await control(oldReceipt, 'restart'); } catch { /* the state sentence says whether it runs */ } }
-    }
-    if (refusal) {
-      const running = tx.candidate ? { ...oldReceipt, repo: tx.candidate, release_integrity: tx.candidate_integrity ?? null }
-        : { ...oldReceipt, repo: tx.oldRepo };
-      const forward = keepForward(home, tx, refusal, await serviceStateSentence(probe, home, running, { control, restartIfDown: !stopped }));
-      outcome.receipt = rollbackReceipt({ home, repo: running.repo, receipt: running, live: null, databaseRestored: false });
-      outcome.receipt.refusal = { code: forward.code, message: forward.message, kept: forward.kept };
-      return forward.message;
-    }
-    // The old release is about to serve again: the fence must name it before it starts.
-    try { restoreFiles(home, tx, writerObservations); }
-    catch (error) {
-      outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: null, restoreNote: `restoring the saved copy failed part way (${String(error.message).slice(0, 200)}); the state of the database is unknown` });
+    await control(oldReceipt, 'stop');
+    assertRecoveryUnit(tx);
+    await control(oldReceipt, 'daemon-reload');
+    let reconciliation;
+    try { reconciliation=restoreFromJournal(home,tx,writerObservations); }
+    catch(error) {
+      const noRestore=error.code==='old_writer_unverified';
+      outcome.receipt=rollbackReceipt({home,repo:tx.oldRepo,receipt:oldReceipt,live:null,databaseRestored:noRestore?false:null,
+        restoreNote:noRestore?undefined:`restoring the saved copy did not finish (${String(error.message).slice(0,200)})`});
       throw error;
     }
-    await control(oldReceipt, 'daemon-reload'); await control(oldReceipt, 'restart');
+    if(reconciliation?.forward) {
+      const running=tx.candidate?{...oldReceipt,repo:tx.candidate,release_integrity:tx.candidate_integrity??null}:{...oldReceipt,repo:tx.oldRepo};
+      const forward=reconciliation.forward;
+      forward.message+=` ${await serviceStateSentence(probe,home,running,{control,restartIfDown:true})}`;
+      outcome.receipt=rollbackReceipt({home,repo:running.repo,receipt:running,live:null,databaseRestored:false});
+      outcome.receipt.refusal={code:forward.code,message:forward.message,kept:forward.kept};
+      return forward.message;
+    }
+    await control(oldReceipt, 'daemon-reload');
+    await control(oldReceipt, 'restart');
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
     if (tx.oldCatalogs && (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
     outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: true });
+    return;
   }
   discardJournal(home, tx);
 }
@@ -988,12 +1009,9 @@ function pendingUpdateStatus(home, receipt) {
   const pending = pendingUpdate(home);
   if (!pending) return null;
   const running = updaterRunning(home);
-  const restart = receipt.platform === 'darwin' && typeof process.getuid === 'function'
-    ? `launchctl kickstart -k user/${process.getuid()}/${launchdLabels(receipt.unit).service}` : `systemctl --user restart ${receipt.unit}.service`;
   const remedy = running === true ? 'An update is running now; wait for it to finish.'
-    : pending.phase === 'committed' ? 'The update committed; only its cleanup is left. The next update run or service start removes this record.'
-    : pending.phase === 'unreadable' ? `The update record cannot be read, so the bridge holds every call. Stop the service, run \`dalan service recover --home ${home}\` and read the error it prints.`
-    : `An update stopped part way and no updater is running${pending.phase === 'switched' ? ', so the bridge refuses every call' : '; after its drain the bridge may refuse new work'}. Restart the service (${restart}); its start runs \`dalan service recover\` first, which finishes or undoes the update.`;
+    : pending.phase === 'committed' ? 'The update committed; only cleanup remains. The next update run or standalone service recover removes the record.'
+    : stoppedRecoveryRemedy(home);
   return { ...pending, updater_running: running, remedy };
 }
 function keptRemedy(home, kept) {

@@ -121,3 +121,66 @@ test('managed restore reads a fresh stopped-writer receipt in addition to the ex
   assert.equal(plan.witness.ok,true);
   assert.deepEqual(plan.restore_qualification.writer_stop,{status:'verified',source:'systemd_user_cgroup'});
 });
+
+test('a switched journal survives startup and recovers only outside the stopped unit',async t=>{
+  for(const module of ['../src/service.mjs','../src/service-update.mjs'])
+    assert.match(fs.readFileSync(new URL(module,import.meta.url),'utf8'),/ExecStartPre=.*service recover .*--startup-check/);
+  assert.match(fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8'),/assertUpdateStartup\(home\); checkUpdateFence/);
+  const {recoverService,snapshotMarker}=await import('../src/service-update.mjs');
+  const {serviceMain}=await import('../src/service.mjs');
+  const {assertUpdateStartup,updateWindowOpen}=await import('../src/service-update-gate.mjs');
+  const {acquireUpdateLock}=await import('../src/service-update-lock.mjs');
+  const f=fixture(t);
+  const witnessRoot=path.join(f.home,'fixture-witness');
+  const prior=process.env.DALAN_WITNESS_DIR;
+  process.env.DALAN_WITNESS_DIR=witnessRoot;
+  t.after(()=>{if(prior===undefined)delete process.env.DALAN_WITNESS_DIR;else process.env.DALAN_WITNESS_DIR=prior;});
+  const snapshot=path.join(f.home,'update-backup','snapshot'), oldRepo=path.join(f.home,'old'), candidate=path.join(f.home,'candidate');
+  for(const dir of [path.join(snapshot,'.config'),path.join(snapshot,'.local','share','dalan'),oldRepo,candidate])fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(snapshot,'.config','fixture'),'saved');
+  fs.mkdirSync(path.join(f.home,".config"),{recursive:true,mode:0o700});
+  fs.writeFileSync(path.join(f.home,'.config','fixture'),'candidate');
+  fs.writeFileSync(path.join(snapshot,'.snapshot-complete.json'),JSON.stringify(snapshotMarker(snapshot,{'.config':true,'.local':true})),{mode:0o600});
+  const unitFile=f.writer.fragment, oldUnit=fs.readFileSync(unitFile,'utf8');
+  const journalFile=path.join(f.home,'update-transaction.json'), current=path.join(f.home,'current');
+  fs.symlinkSync(candidate,current);
+  const journal={home:f.home,phase:'switched',oldRepo,candidate,oldVersion:'0.9.90',fence_release:'0.9.91',
+    oldCatalogs:{},oldReceipt:{...f.options.receipt,schema_version:1},unitFile,oldUnit,snapshot};
+  fs.writeFileSync(journalFile,JSON.stringify(journal),{mode:0o600});
+  const unchanged=()=>{
+    assert.deepEqual(JSON.parse(fs.readFileSync(journalFile,'utf8')),journal);
+    assert.equal(fs.readlinkSync(current),candidate);
+    assert.equal(fs.readFileSync(path.join(f.home,'.config','fixture'),'utf8'),'candidate');
+  };
+  const halted={code:'update_stopped_recovery_required'};
+  const active=acquireUpdateLock(f.home);
+  try {
+    assert.doesNotThrow(()=>assertUpdateStartup(f.home));
+    assert.deepEqual(recoverService({home:f.home,startupCheck:true}),{outcome:'update_running'});
+  } finally {active();}
+  const events=[];
+  assert.equal(updateWindowOpen(f.home,{onAbandoned:(_home,phase)=>events.push('signal:'+phase)}),true);
+  Object.assign(f.state.service,{ActiveState:'activating',SubState:'start-pre',MainPID:'0'});
+  f.state.host.proc=null;
+  f.state.empty=false; // the unit's own ExecStartPre is still inside its scope
+  for(const flag of ['--startup-check','--quiet'])
+    await assert.rejects(()=>serviceMain(['recover','--home',f.home,flag],{out:()=>assert.fail('unexpected success')}),halted);
+  assert.throws(()=>assertUpdateStartup(f.home),halted,'old units without the hook must also stay held before opening a Store');
+  const recover=()=>recoverService({home:f.home,writerObservations:f.options});
+  assert.throws(recover,{code:'old_writer_unverified'}); unchanged();
+  events.push('stop'); f.stop();
+  assert.throws(recover,{code:'old_writer_unverified'}); unchanged();
+  f.state.empty=true;
+  f.state.service.NeedDaemonReload='yes';
+  assert.throws(recover,{code:'old_writer_unverified'}); unchanged();
+  events.push('reload-stopped');
+  f.state.service.NeedDaemonReload='no';
+  events.push('standalone-recover');
+  assert.deepEqual(recover(),{outcome:'recovered'});
+  assert.equal(fs.realpathSync(current),oldRepo);
+  assert.equal(fs.readFileSync(path.join(f.home,'.config','fixture'),'utf8'),'saved');
+  assert.equal(fs.existsSync(journalFile),false);
+  events.push('reload','start');
+  assert.doesNotThrow(()=>assertUpdateStartup(f.home));
+  assert.deepEqual(events,['signal:switched','stop','reload-stopped','standalone-recover','reload','start']);
+});

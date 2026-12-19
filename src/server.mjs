@@ -15,7 +15,7 @@ import { createA2aOwnerWorker, loadA2aOwnerConfig } from './a2a-owner-worker.mjs
 import { createA2aRequester, assertA2aRequesterConfig } from './a2a-requester.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { describePullOffer, maxBatchPull, ownerBoundPullWorker } from './pull-pacing.mjs';
-import { updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
+import { assertUpdateStartup, updateWindowOpen, refuseDuringUpdate } from './service-update-gate.mjs';
 import { startManagedWriter } from './service-writer-fence.mjs';
 import {routingPolicy,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import {inspect} from 'node:util';
@@ -192,7 +192,7 @@ if(externalPublicBind && readEnv('DALAN_TRUST_PROXY')!=='1' && !testHttpAllowed)
   if(storage.supported==='unknown') console.error(`dalan: startup: home storage could not be observed (${process.platform}); not treated as isolation evidence`);
 }
 // An update in flight names the one release allowed to serve; refuse before any lock, database or socket is touched.
-try { checkUpdateFence({home,version:JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version}); }
+try { assertUpdateStartup(home); checkUpdateFence({home,version:JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version}); }
 catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1); }
 const asOwner=builtinMode?acquireAsOwner(configDir):null;
 for (const dir of [configDir, dataDir, stateDir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });

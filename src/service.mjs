@@ -200,7 +200,7 @@ function unitFiles(o, { home, repo = REPO, node = nodePath(process.execPath), pr
     [`${name}.service`]: [
       '[Unit]', 'Description=Dalan worker bridge', 'After=network-online.target', '', '[Service]',
       `WorkingDirectory=${repo}`, `ExecStart=${node} ${path.join(repo, 'src/server.mjs')}`,
-      ...(recover ? [`ExecStartPre=${node} ${path.join(repo, 'bin/dalan.mjs')} service recover --home ${home} --quiet`] : []),
+      ...(recover ? [`ExecStartPre=${node} ${path.join(repo, 'bin/dalan.mjs')} service recover --home ${home} --startup-check`] : []),
       `Environment=HOME=${home}`, 'Environment=NODE_ENV=production', 'Environment=DALAN_AUTH_MODE=builtin',
       'Environment=DALAN_BIND_HOST=127.0.0.1', `Environment=DALAN_GOZAR_SERVICE=${o.useGozar === false ? '0' : '1'}`, 'Environment=DALAN_CATALOG_PROFILE=stable',
       `Environment=DALAN_ENABLE_WORKSPACE=${o.enableWorkspace ? '1' : '0'}`, `Environment=DALAN_ENABLE_T3_TOOLS=${o.enableT3 ? '1' : '0'}`,
@@ -983,12 +983,13 @@ export async function serviceMain(argv, seams = {}) {
     return migrationMain(args);
   }
   if (action === 'recover') {
-    const parsed = parseArgs(args, { values: ['--home'], flags: ['--quiet', '--help'] });
+    const parsed = parseArgs(args, { values: ['--home'], flags: ['--quiet', '--startup-check', '--help'] });
     if (parsed['--help']) return serviceMain(['help'], seams);
     if (parsed._.length) fail(`unexpected argument ${parsed._[0]}`);
     const home = path.resolve(parsed['--home'] ?? serviceHomeFor(seams.env ?? process.env));
     const { recoverService } = await import('./service-update.mjs');
-    const result = recoverService({ home });
+    // --quiet was emitted by older generated startup hooks. Keep it guard-only.
+    const result = recoverService({ home, startupCheck:parsed['--startup-check']||parsed['--quiet'] });
     if (result.outcome === 'rolled_forward') (seams.err ?? console.error)(result.message);
     if (!parsed['--quiet']) (seams.out ?? console.log)(JSON.stringify(result));
     return result;
@@ -1031,7 +1032,7 @@ export async function serviceMain(argv, seams = {}) {
     return result;
   }
   if (action === 'help' || action === '--help' || !action) {
-    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--accept-same-uid] [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR] [--revoke workers|requesters ...]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service steward on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR [--quiet]\nInstall first asks you to accept that tools running as your user can reach the bridge owner key (--accept-same-uid accepts it without a terminal). New installs leave automatic updates off unless you pass --auto-update. Enabled checks run daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
+    (seams.out ?? console.log)('Usage: dalan service install --worker NAME [--accept-same-uid] [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update]\n       dalan service install --public-url https://HOST --port N --target HOST:PORT [--home DIR] [--lan-port N] [--worker NAME ...] [--verify-cmd COMMAND] [--gozar] [--write-units-only]   (an address you already serve; --gozar also registers it with Gozar to check it)\n       dalan service uninstall [--home DIR] [--revoke workers|requesters ...]\n       dalan service migrate-workers --home DIR --source workers.json [--source workers.json ...] [--source-db DB ...] [--workspace-worker NAME ...] [--json]\n       dalan service update [--check|--yes] [--retry] [--home DIR] [--json]\n       dalan service auto-update on|off [--home DIR]\n       dalan service workspace on|off [--home DIR]   (repository tools; keeps your data)\n       dalan service steward on|off [--home DIR]\n       dalan service status [--home DIR] [--json]\n       dalan service recover --home DIR (while the managed service is stopped)\nInstall first asks you to accept that tools running as your user can reach the bridge owner key (--accept-same-uid accepts it without a terminal). New installs leave automatic updates off unless you pass --auto-update. Enabled checks run daily with jitter. Catalog changes stage until --yes authorizes a connector refresh. --check reports availability without installing. Runs under systemd on Linux and launchd on macOS.\nUninstall confirms removal of the saved public route before removing local files.');
     return null;
   }
   if (action === 'uninstall') {

@@ -21,10 +21,11 @@ const real = dir => { try { return fs.realpathSync(dir); } catch { return path.r
 // The updater holds the update lock from before it writes the journal until after it removes it. A 'prepared' or 'switched'
 // journal whose lock is free therefore means the updater died part way (the timer limit, an out-of-memory kill). Nothing else
 // would reconcile it before the next daily run: a candidate refuses every call, or an old bridge stays sealed after its drain.
-// v3 (docs/design/target-architecture-v3.md:790): a crash at any point restarts held and reconciles that exact transaction. So the
-// server hands itself to recovery: by default it exits with an error, its service manager (systemd Restart=on-failure, launchd
-// KeepAlive) starts it again, and the start runs `dalan service recover` first, under the lock. Only a journal recovery can act on
-// is handed on; any other journal stays held as before, so a damaged journal never turns into a restart loop.
+// A healthy updater controls its own candidate start. An orphaned candidate
+// exits once and the next start stays held; it must never do journal recovery
+// from inside the activating service. Malformed records stay held in place.
+export const stoppedRecoveryRemedy=home=>`The pending update needs stopped recovery. Stop the managed service and reload the supervisor configuration while stopped, then run \`dalan service recover --home ${home}\` separately. Only after recovery succeeds, reload the supervisor configuration and start the service. A restart alone cannot recover the update.`;
+
 export function updateWindowOpen(home = os.homedir(), { onAbandoned = exitForRecovery, now = Date.now } = {}) {
   let text;
   try { text = fs.readFileSync(path.join(home, JOURNAL), 'utf8'); }
@@ -87,7 +88,7 @@ function markRecoveryAttempt(home, journalText, mtime) {
   } catch { return false; }
 }
 function exitForRecovery(home, phase) {
-  console.error(`dalan: an update stopped part way (phase ${phase}) and no updater is running. Exiting so the service manager starts this bridge again; the start runs \`dalan service recover --home ${home}\` first, which finishes or undoes that update.`);
+  console.error(`dalan: update interrupted in phase ${phase}. ${stoppedRecoveryRemedy(home)}`);
   process.exit(75);
 }
 
@@ -111,6 +112,19 @@ export function updaterRunning(home) {
   try { release = acquireUpdateLock(home); } catch (error) { return /already running/.test(error.message) ? true : null; }
   release();
   return false;
+}
+
+export const stoppedRecoveryRequired=home=>Object.assign(new Error(stoppedRecoveryRemedy(home)),{code:'update_stopped_recovery_required'});
+// Legacy units may lack a pre-start hook. Server startup enforces the same
+// hold before opening the Store; a valid release fence is still checked separately.
+export function assertUpdateStartup(home) {
+  const pending=pendingUpdate(home);
+  if(!pending)return;
+  const info=fs.lstatSync(path.join(home,JOURNAL),{throwIfNoEntry:false});
+  if(!info)return; // The owning updater completed while the status was read.
+  if(info.isFile()&&(info.mode&0o777)===0o600&&pending.phase!=='unreadable'&&
+      (pending.phase==='committed'||updaterRunning(home)===true))return;
+  throw stoppedRecoveryRequired(home);
 }
 
 export const UPDATE_RETRY_SECONDS = 15;

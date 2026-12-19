@@ -259,11 +259,11 @@ try {
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo));
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, '.config', 'dot-bridge', 'service-install.json'), 'utf8')).version, undefined);
     assert.equal(fs.existsSync(path.join(f.home, '.config', 'dot-bridge', 'service-catalog.json')), false);
-    assert.deepEqual(f.events.slice(0, 3), ['stop', 'daemon-reload', 'restart']);
+    assert.deepEqual(f.events.slice(0, 4), ['stop', 'daemon-reload', 'daemon-reload', 'restart']);
     assert.notEqual(candidate, fs.realpathSync(path.join(f.home, 'current')));
   }
   {
-    // Updater killed after the pin was written: a plain service start must recover with no control seam.
+    // Updater killed after the pin was written: startup must hold, not reconcile from the unit.
     const pin = home => path.join(home, '.config', 'dot-bridge', 'service-catalog.json');
     const killed = () => {
       const f = fixture(); const { candidate } = interruptedSwitch(f);
@@ -287,13 +287,14 @@ try {
     { const f = fixture(); assert.deepEqual(recoverService({ home: f.home }), { outcome: 'nothing_pending' }); }
     { const { f } = killed();
       const run = spawnSync(process.execPath, [path.resolve('bin/dalan.mjs'), 'service', 'recover', '--home', f.home, '--quiet'], { encoding: 'utf8' });
-      assert.equal(run.status, 0, run.stderr); assert.equal(run.stdout, ''); assertRecovered(f); }
+      assert.notEqual(run.status, 0); assert.equal(run.stdout, ''); assert.match(run.stderr, /pending update needs stopped recovery/i);
+      assert.ok(fs.existsSync(pin(f.home))); assert.ok(fs.existsSync(path.join(f.home,'update-transaction.json'))); }
   }
   {
     const f = fixture(); await updateService({ home: f.home }, f.seams);
     const unit = fs.readFileSync(path.join(f.home, 'units', 'dalan-unit.service'), 'utf8');
     const pre = unit.split('\n').filter(l => l.startsWith('ExecStartPre='));
-    assert.deepEqual(pre, [`ExecStartPre=${process.execPath} ${path.join(f.home, 'current')}/bin/dalan.mjs service recover --home ${f.home} --quiet`]);
+    assert.deepEqual(pre, [`ExecStartPre=${process.execPath} ${path.join(f.home, 'current')}/bin/dalan.mjs service recover --home ${f.home} --startup-check`]);
   }
   for (const configState of ['missing', 'partial']) {
     const f = fixture();
@@ -303,7 +304,7 @@ try {
     await updateService({ home: f.home }, seams);
     assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo));
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, '.config', 'dot-bridge', 'service-install.json'), 'utf8')).home, f.home);
-    assert.deepEqual(f.events.slice(0, 3), ['stop', 'daemon-reload', 'restart']);
+    assert.deepEqual(f.events.slice(0, 4), ['stop', 'daemon-reload', 'daemon-reload', 'restart']);
     assert.ok(controlReceipts.every(r => r.repo === oldReceipt.repo));
     assert.notEqual(candidate, fs.realpathSync(path.join(f.home, 'current')));
   }

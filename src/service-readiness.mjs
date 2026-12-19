@@ -7,7 +7,7 @@ import { defaultPath } from './paths.mjs';
 import { matchesStoredServiceHome, serviceHomeDirectoryDigest } from './service-home-binding.mjs';
 import { verifyManagedEntries } from './service-manifest.mjs';
 import { installPlanBindingMatches } from './service-plan-binding.mjs';
-import { pendingUpdate, keptUpdates } from './service-update-gate.mjs';
+import { pendingUpdate, keptUpdates, stoppedRecoveryRemedy } from './service-update-gate.mjs';
 
 const maxReceiptBytes = 64 * 1024;
 const report = (installation, reason) => ({
@@ -32,7 +32,7 @@ export function readServiceReadiness(home) {
   if (!home) return result;
   const pending = pendingUpdate(home), kept = keptUpdates(home);
   return { ...result,
-    ...(pending ? { pending_update: { ...pending, remedy: pending.phase === 'committed' ? 'The update committed; the next update run or service start removes its record.' : 'If no update is running (dalan service status shows it), restart the service: its start runs dalan service recover first, which finishes or undoes the update.' } } : {}),
+    ...(pending ? { pending_update: { ...pending, remedy: pending.phase === 'committed' ? 'The update committed; the next update run or standalone service recover removes its record.' : stoppedRecoveryRemedy(home) } } : {}),
     ...(kept.length ? { kept_updates: kept.map(entry => ({ path: entry, remedy: 'A refused rollback kept the copy saved before an update. Fix forward with dalan service update once a corrected release is out, or read the copy with dalan restore --archive.' })) } : {}) };
 }
 function readInstallRecord(home) {
