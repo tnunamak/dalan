@@ -161,10 +161,21 @@ async function prepare({ mirror, url, timeoutMs, revisions = null, refetch = fal
   }
 }
 
+// Timeout only the preflight executable. The real guardian must keep its locks
+// until its writers are settled; a preflight timeout cannot start any attempt.
+export function mirrorPythonPrerequisite(check = spawnSync) {
+  const result = check('python3', [guardianFile, '--check'], {
+    encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL',
+  });
+  if (result.error?.code === 'ETIMEDOUT') return 'Mirror fetch could not confirm Python 3.8+ before the prerequisite deadline. Verify python3 on the bridge service PATH, then retry.';
+  if (result.error || result.status !== 0) return 'Mirror fetch requires Python 3.8+ on Linux or macOS. Install Python 3 and put python3 on the bridge service PATH, then retry. ' + (result.stderr || result.error?.message || '');
+  return null;
+}
+
 if (process.argv[1] === file && process.argv[2] === '--fetch') {
-  const check = spawnSync('python3', [guardianFile, '--check'], { encoding: 'utf8' });
-  if (check.error || check.status !== 0) {
-    console.error('Mirror fetch requires Python 3.8+ on Linux or macOS. Install Python 3 and put python3 on the bridge service PATH, then retry. ' + (check.stderr || check.error?.message || ''));
+  const prerequisite = mirrorPythonPrerequisite();
+  if (prerequisite) {
+    console.error(prerequisite);
     process.exit(1);
   }
   const result = spawnSync('python3', [guardianFile, process.execPath, file], {

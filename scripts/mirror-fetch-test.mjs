@@ -6,7 +6,22 @@ import os from 'node:os';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gitEnv } from '../src/git-env.mjs';
+import { mirrorPythonPrerequisite } from '../src/mirror-fetch.mjs';
 import { randomBytes, createHash } from 'node:crypto';
+
+// This prerequisite seam is inert: no interpreter, guardian, writer or Git is started.
+{
+  const run = (result) => mirrorPythonPrerequisite((command, args, options) => {
+    assert.equal(command, 'python3');
+    assert.equal(args.at(-1), '--check');
+    assert.equal(options.timeout, 5000);
+    assert.equal(options.killSignal, 'SIGKILL');
+    return result;
+  });
+  assert.equal(run({status:0}), null);
+  assert.match(run({error:{code:'ETIMEDOUT'}}), /prerequisite deadline/);
+  assert.match(run({error:{code:'ENOENT',message:'missing'}}), /Install Python 3.*bridge service PATH/);
+}
 
 const evidence = process.env.MIRROR_FETCH_EVIDENCE;
 const live = pid => {
