@@ -9,7 +9,8 @@
 //   or a re-pairing, which is a new connection) starts a fresh tuple: the renewed credential never sees, resumes or
 //   takes over the old tuple's held claim, and the job's original deadline stays in the settlement drain.
 // - One poll scans only its own tuples: at most K tuples (classes) and R held claims per tuple, each in deadline order
-//   (due_ms, seq) of the job's settlement envelope, within the scan budget P. A held claim is offered for resume only
+//   (due_ms, seq) of the job's settlement envelope, within the scan budget P. When the bounded search cannot reach
+//   the remaining keys, the next poll starts after the last visited key. A held claim is offered for resume only
 //   while its deadline is more than P plus the clock uncertainty away; the claim that follows is still gated by the
 //   settlement envelope (U < d) and by the same tuple check at commit.
 // - A poll never learns about another tuple's held claims: no IDs, counts or reasons. The authorized original
@@ -20,7 +21,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { refusalText } from './requester-advice.mjs';
 
 // v3 W4.2 illustrative values (R=16, K=4, P=2s), unmeasured: "to be measured with drain reservation".
-export const RETURNING_POLL_LIMITS = Object.freeze({ tuplesPerPoll: 4, membersPerTuple: 16, scanBudgetMs: 2_000 });
+export const RETURNING_POLL_LIMITS = Object.freeze({ tuplesPerPoll: 4, membersPerTuple: 16, scanBudgetMs: 2_000, candidatesPerPoll: 128 });
 export const RETURNING_POLL_FINDINGS = Object.freeze(['blocked_binding_changed', 'eligibility_unverified']);
 // A job submitted with no worker relationship carries this envelope relationship; it is bound to no relationship.
 const UNBOUND_RELATIONSHIP = 'direct';
@@ -35,6 +36,55 @@ CREATE TRIGGER IF NOT EXISTS returning_poll_findings_job_deleted AFTER DELETE ON
   DELETE FROM returning_poll_findings WHERE request_id=OLD.request_id;
 END;`;
 
+// Transactional discovery projection only. Decisions always re-read the claim, assignment and envelope;
+// this key merely avoids sorting or walking the held population to find the next deadline.
+const seekTable = 'returning_poll_deadline';
+const isBuiltin = 'c.connection_id IS NOT NULL';
+const generationExpr = `CASE WHEN c.connection_id IS NOT NULL THEN
+    CASE WHEN c.connection_id<>'' THEN 'connection:'||c.connection_id END
+    ELSE COALESCE(NULLIF(c.credential_generation,''), 'subject:'||NULLIF(c.subject,'')) END`;
+const project = id => `INSERT INTO ${seekTable}
+  SELECT c.request_id,c.worker,${isBuiltin},${generationExpr},
+    e.due_ms IS NOT NULL,COALESCE(e.due_ms,0),COALESCE(e.seq,0)
+  FROM claims c LEFT JOIN assignments a ON a.request_id=c.request_id
+    LEFT JOIN settlement_envelopes e ON e.kind='job' AND e.request_id=c.request_id AND e.state='open' AND a.request_id IS NOT NULL
+  WHERE c.state='active' AND ${generationExpr} IS NOT NULL
+    AND (a.request_id IS NULL OR (a.status='claimed' AND a.cancelled_at IS NULL))${id ? ' AND c.request_id='+id : ''};`;
+const refresh = id => `DELETE FROM ${seekTable} WHERE request_id=${id}; ${project(id)}`;
+const migrateDeadlineSeek = db => {
+  const backfill = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(seekTable);
+  db.exec(`CREATE TABLE IF NOT EXISTS ${seekTable} (
+    request_id TEXT PRIMARY KEY,worker TEXT NOT NULL,builtin INTEGER NOT NULL,generation TEXT NOT NULL,
+    has_due INTEGER NOT NULL,due INTEGER NOT NULL,settlement_seq INTEGER NOT NULL
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS returning_poll_deadline_seek
+    ON ${seekTable}(worker,builtin,generation,has_due,due,settlement_seq,request_id);
+  CREATE INDEX IF NOT EXISTS returning_poll_parks_claim ON question_parks(claim_id);
+  CREATE INDEX IF NOT EXISTS returning_poll_running_checks ON check_jobs(request_id) WHERE status='running';
+  CREATE INDEX IF NOT EXISTS returning_poll_live_relationship ON relationships(counterpart_ref) WHERE ended_at IS NULL;
+
+  CREATE TRIGGER IF NOT EXISTS returning_seek_claim_insert AFTER INSERT ON claims BEGIN ${refresh('NEW.request_id')} END;
+  CREATE TRIGGER IF NOT EXISTS returning_seek_claim_update
+    AFTER UPDATE OF worker,state,connection_id,subject,credential_generation,request_id ON claims BEGIN
+    DELETE FROM ${seekTable} WHERE request_id=OLD.request_id; ${refresh('NEW.request_id')} END;
+  CREATE TRIGGER IF NOT EXISTS returning_seek_claim_delete AFTER DELETE ON claims BEGIN
+    DELETE FROM ${seekTable} WHERE request_id=OLD.request_id; END;
+  CREATE TRIGGER IF NOT EXISTS returning_seek_envelope_insert AFTER INSERT ON settlement_envelopes
+    WHEN NEW.kind='job' BEGIN ${refresh('NEW.request_id')} END;
+  CREATE TRIGGER IF NOT EXISTS returning_seek_envelope_update
+    AFTER UPDATE OF request_id,kind,state,due_ms,seq ON settlement_envelopes
+    WHEN OLD.kind='job' OR NEW.kind='job' BEGIN ${refresh('OLD.request_id')} ${refresh('NEW.request_id')} END;
+  CREATE TRIGGER IF NOT EXISTS returning_seek_envelope_delete AFTER DELETE ON settlement_envelopes
+    WHEN OLD.kind='job' BEGIN ${refresh('OLD.request_id')} END;
+  CREATE TRIGGER IF NOT EXISTS returning_seek_assignment_insert AFTER INSERT ON assignments BEGIN ${refresh('NEW.request_id')} END;
+  CREATE TRIGGER IF NOT EXISTS returning_seek_assignment_delete AFTER DELETE ON assignments BEGIN ${refresh('OLD.request_id')} END;
+  CREATE TRIGGER IF NOT EXISTS returning_seek_assignment_move AFTER UPDATE OF request_id ON assignments
+    WHEN OLD.request_id<>NEW.request_id BEGIN ${refresh('OLD.request_id')} ${refresh('NEW.request_id')} END;
+  CREATE TRIGGER IF NOT EXISTS returning_seek_assignment_status AFTER UPDATE OF status,cancelled_at ON assignments
+    WHEN OLD.status IS NOT NEW.status OR OLD.cancelled_at IS NOT NEW.cancelled_at BEGIN ${refresh('NEW.request_id')} END;`);
+  if (backfill) db.exec(project());
+};
+
 // Additive and idempotent; an older binary ignores the table and the column.
 export function migrateReturningPoll(db) {
   db.exec(schema);
@@ -42,9 +92,9 @@ export function migrateReturningPoll(db) {
   // claim path name one generation. NULL for a built-in connection (claims.connection_id says it) and older grants.
   if (!db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='credential_generation'").get())
     db.exec('ALTER TABLE claims ADD COLUMN credential_generation TEXT');
-  // The returning scan seeks one worker's held claims of one credential generation through this index and
-  // returns at most K tuples and R members per tuple; it never loads the held population to bound it.
+  // Keep the old index for an older binary opening this additive schema. New polls use the deadline seek.
   db.exec('CREATE INDEX IF NOT EXISTS returning_poll_claims ON claims(worker,state,connection_id,subject,credential_generation,request_id)');
+  migrateDeadlineSeek(db);
 }
 
 // The credential generation of the request being dispatched (pollGeneration of its principal). Claim writes read it,
@@ -101,46 +151,33 @@ export function createReturningPoll(store, options = {}) {
   };
   const record = db.prepare(`INSERT INTO returning_poll_findings(request_id,claim_id,code,reason,at) VALUES(?,?,?,?,?)
     ON CONFLICT(request_id,claim_id,code) DO UPDATE SET reason=excluded.reason,at=excluded.at WHERE reason<>excluded.reason`);
-  // The bounded selection, by indexed query before any ID is built: the first K tuples (relationship, class)
-  // in deadline order of their earliest member, then the first R eligible members of each in deadline order.
-  // The population predicate is Store.idleClaims' SQL half plus this credential's generation, sought through
-  // returning_poll_claims; each returned row (at most K tuple rows and R members per tuple per batch) is then
-  // re-checked with idleClaims' JS half (isIdleClaim + fenceReleases), refilling a tuple past ineligible rows
-  // in bounded batches, so no fence is weakened and the held population is never loaded or window-bound.
-  // LEFT JOIN assignments: a held claim whose assignment row is missing still gets a row (execution and,
-  // since the envelope joins only with the assignment, envelope both NULL), evaluated as deadline_unknown
-  // instead of being dropped into excess with no finding.
-  const generationSql = generation => {
-    if (generation.startsWith('connection:')) {
-      const id = generation.slice('connection:'.length);
-      return id ? ['c.connection_id=?', [id]] : ['0', []];
-    }
-    return [`c.connection_id IS NULL AND ((c.credential_generation IS NOT NULL AND c.credential_generation<>'' AND c.credential_generation=?)
-      OR ((c.credential_generation IS NULL OR c.credential_generation='') AND 'subject:'||c.subject=?))`, [generation, generation]];
-  };
-  const population = (worker, generation, now) => {
-    const [genSql, genParams] = generationSql(generation);
-    const idleMs = typeof store.resumeIdleMs === 'function' ? store.resumeIdleMs() : 0;
-    return {
-      idleMs,
-      from: `FROM claims c LEFT JOIN assignments a ON a.request_id=c.request_id
-        LEFT JOIN settlement_envelopes e ON e.kind='job' AND e.request_id=c.request_id AND e.state='open' AND a.request_id IS NOT NULL`,
-      where: `c.worker=? AND c.state='active' AND ${genSql}
-        AND (a.request_id IS NULL OR (a.status='claimed' AND a.cancelled_at IS NULL
-          AND NOT (a.valid_until IS NOT NULL AND a.valid_until<=? AND COALESCE(a.valid_until_source,'')<>'queue_p90')))
-        AND NOT EXISTS(SELECT 1 FROM question_parks qp WHERE qp.claim_id=c.claim_id)
-        AND NOT EXISTS(SELECT 1 FROM check_jobs j WHERE j.request_id=c.request_id AND j.status='running')
-        AND NOT EXISTS(SELECT 1 FROM pending_handoff_starts h WHERE h.request_id=c.request_id AND h.claim_id=c.claim_id AND h.epoch=c.epoch)
-        AND COALESCE(c.last_claim_activity_at,c.claimed_at)<=?`,
-      params: [worker, ...genParams, new Date(now).toISOString(), new Date(now - idleMs).toISOString()],
-    };
-  };
+  const candidateCap = Number.isSafeInteger(cfg.candidatesPerPoll) && cfg.candidatesPerPoll > 0
+    ? Math.min(cfg.candidatesPerPoll, RETURNING_POLL_LIMITS.candidatesPerPoll) : RETURNING_POLL_LIMITS.candidatesPerPoll;
+  // All key columns are non-null. A row-value range is one indexed seek, followed by at most candidateCap
+  // index entries. No join, aggregate, OFFSET, or residual eligibility predicate is allowed on this statement.
+  const seek = () => db.prepare(`SELECT has_due,due,settlement_seq,request_id
+    FROM ${seekTable} INDEXED BY returning_poll_deadline_seek
+    WHERE worker=? AND builtin=? AND generation=? AND (has_due,due,settlement_seq,request_id)>(?,?,?,?)
+    ORDER BY has_due,due,settlement_seq,request_id LIMIT ?`);
+  const candidate = db.prepare(`SELECT c.*,a.execution AS __execution,e.seq AS __seq,
+      e.relationship AS __relationship,e.due_ms AS __due_ms
+    FROM claims c LEFT JOIN assignments a ON a.request_id=c.request_id
+      LEFT JOIN settlement_envelopes e ON e.kind='job' AND e.request_id=c.request_id AND e.state='open' AND a.request_id IS NOT NULL
+    WHERE c.request_id=? AND c.worker=? AND c.state='active'
+      AND (a.request_id IS NULL OR (a.status='claimed' AND a.cancelled_at IS NULL
+        AND NOT (a.valid_until IS NOT NULL AND a.valid_until<=? AND COALESCE(a.valid_until_source,'')<>'queue_p90')))
+      AND NOT EXISTS(SELECT 1 FROM question_parks qp WHERE qp.claim_id=c.claim_id)
+      AND NOT EXISTS(SELECT 1 FROM check_jobs j WHERE j.request_id=c.request_id AND j.status='running')
+      AND NOT EXISTS(SELECT 1 FROM pending_handoff_starts h WHERE h.request_id=c.request_id AND h.claim_id=c.claim_id AND h.epoch=c.epoch)
+      AND COALESCE(c.last_claim_activity_at,c.claimed_at)<=?`);
   const eligible = c => typeof store.isIdleClaim !== 'function' || (store.isIdleClaim(c) && store.fenceReleases(c));
-  // scan_bound as of each worker's last poll: worker -> { generation, excess, evaluated } where evaluated is
-  // the bounded set of request_ids that poll evaluated (at most K*R) and excess is the indexed count past
-  // them. No excess IDs are built or cached; requesterView re-checks eligibility for the one job it reads.
-  // One entry per worker, replaced wholesale on its next poll.
-  const scanBoundByWorker = new Map();
+  const scanState = new Map();
+  const scopeKey = (worker,generation) => JSON.stringify([worker,generation]);
+  const remember = (key,value) => {
+    scanState.delete(key);
+    scanState.set(key,value);
+    if (scanState.size > 256) scanState.delete(scanState.keys().next().value);
+  };
 
   return {
     config: cfg,
@@ -155,36 +192,38 @@ export function createReturningPoll(store, options = {}) {
       const started = elapsed();
       const lead = store.settlement.config.clockUncertaintyMs + cfg.scanBudgetMs;
       const now = store.nowMs();
-      const pop = population(worker, generation, now);
-      if (pop.idleMs <= 0) return { offered: [], findings: [], excess: 0 };
-      // Only this credential's own tuples are scanned. Another credential's held claim is not part of this
-      // poll: no IDs, counts or reasons. The claims past the bound are neither read nor written; they are
-      // one indexed count (`excess`). Only the claims evaluated here get a finding.
-      const tuples = db.prepare(`SELECT e.relationship AS relationship, a.execution AS execution,
-          min(e.due_ms) AS first_due, min(e.seq) AS first_seq, sum(e.due_ms IS NULL)>0 AS has_undated
-        ${pop.from} WHERE ${pop.where} GROUP BY e.relationship, a.execution
-        ORDER BY has_undated DESC, first_due IS NOT NULL, first_due, first_seq, relationship, execution LIMIT ?`)
-        .all(...pop.params, cfg.tuplesPerPoll);
-      const picked = [];
-      for (const tuple of tuples) {
-        let accepted = 0;
-        for (let offset = 0; accepted < cfg.membersPerTuple; offset += cfg.membersPerTuple) {
-          const rows = db.prepare(`SELECT c.*, a.execution AS __execution, e.seq AS __seq,
-              e.relationship AS __relationship, e.due_ms AS __due_ms
-            ${pop.from} WHERE ${pop.where} AND e.relationship IS ? AND a.execution IS ?
-            ORDER BY e.due_ms IS NOT NULL, e.due_ms, e.seq, c.request_id LIMIT ? OFFSET ?`)
-            .all(...pop.params, tuple.relationship, tuple.execution, cfg.membersPerTuple, offset);
-          for (const row of rows) {
-            const { __execution, __seq, __relationship, __due_ms, ...c } = row;
-            if (!eligible(c)) continue;
-            picked.push({ c, e: __due_ms === null && __seq === null ? null : { seq: __seq, relationship: __relationship, due_ms: __due_ms } });
-            if (++accepted >= cfg.membersPerTuple) break;
-          }
-          if (rows.length < cfg.membersPerTuple) break;
+      const idleMs = typeof store.resumeIdleMs === 'function' ? store.resumeIdleMs() : 0;
+      if (idleMs <= 0) return { offered: [], findings: [], excess: 0 };
+      const scope = scopeKey(worker,generation), start = [-1, 0, 0, ''];
+      const keys = seek().all(worker, Number(generation.startsWith('connection:')), generation,
+        ...(scanState.get(scope)?.cursor ?? start), candidateCap);
+      const nowIso = new Date(now).toISOString(), cutoff = new Date(now-idleMs).toISOString();
+      const picked = [], tuples = new Map();
+      let processed = 0;
+      for (const key of keys) {
+        if (processed && elapsed() - started > cfg.scanBudgetMs) break;
+        processed++;
+        const row = candidate.get(key.request_id,worker,nowIso,cutoff);
+        if (!row || claimGeneration(row) !== generation) continue;
+        const { __execution, __seq, __relationship, __due_ms, ...c } = row;
+        const e = __seq === null ? null : { seq: __seq, relationship: __relationship, due_ms: __due_ms };
+        // Refuse changed/stale discovery keys rather than presenting them in the wrong deadline order.
+        if (key.has_due !== Number(e !== null) || key.due !== (e?.due_ms ?? 0) || key.settlement_seq !== (e?.seq ?? 0)) continue;
+        const tuple = JSON.stringify([__relationship,__execution]);
+        if (!tuples.has(tuple)) {
+          if (tuples.size >= cfg.tuplesPerPoll) continue;
+          tuples.set(tuple,0);
         }
+        const count = tuples.get(tuple);
+        if (count >= cfg.membersPerTuple || !eligible(c)) continue;
+        tuples.set(tuple,count+1);
+        picked.push({ c, e });
       }
-      // Deadline order across tuples, as the windowed selection returned: undated first, then due, then seq.
-      picked.sort((x, y) => (x.e?.due_ms ?? -Infinity) - (y.e?.due_ms ?? -Infinity) || (x.e?.seq ?? 0) - (y.e?.seq ?? 0));
+      // Continue after every visited key, including rejected entries. Newly inserted earlier keys are seen
+      // on wrap. Do not keep materialized claims or claim authority in the cursor.
+      const last = keys[processed-1];
+      const hasMore = processed < keys.length || keys.length === candidateCap;
+      const cursor = hasMore && last ? [last.has_due,last.due,last.settlement_seq,last.request_id] : null;
       const offered = [], findings = [], evaluated = [];
       const hold = (c, code, reason) => findings.push({ request_id: c.request_id, claim_id: c.claim_id, code, reason });
       for (const { c, e } of picked) {
@@ -194,9 +233,9 @@ export function createReturningPoll(store, options = {}) {
         else if (e.due_ms - now <= lead) hold(c, 'eligibility_unverified', 'insufficient_lead_time');
         else offered.push(c);
       }
-      const total = db.prepare(`SELECT count(*) AS n FROM claims c LEFT JOIN assignments a ON a.request_id=c.request_id
-        WHERE ${pop.where}`).get(...pop.params).n;
-      const excess = Math.max(0, total - evaluated.length);
+      // Lower bound only; never count the unvisited suffix. The owner projection only needs a nonzero
+      // indication that this poll may have omitted otherwise eligible work.
+      const excess = Math.max(0, keys.length - evaluated.length) + Number(hasMore && processed === keys.length);
       // A scan that ran past its budget cannot show its offers are still timely: offer nothing this poll.
       if (offered.length && elapsed() - started > cfg.scanBudgetMs) {
         for (const c of offered.splice(0)) hold(c, 'eligibility_unverified', 'scan_over_budget');
@@ -217,7 +256,7 @@ export function createReturningPoll(store, options = {}) {
           .run(JSON.stringify(stale.map(r => [r.request_id, r.claim_id, r.code])));
       }
       for (const f of findings) record.run(f.request_id, f.claim_id, f.code, f.reason, at);
-      scanBoundByWorker.set(worker, { generation, excess, evaluated: new Set(evaluated.map(c => c.request_id)) });
+      remember(scope, { cursor, excess, evaluated: new Set(evaluated.map(c => c.request_id)) });
       return { offered, findings, excess };
     },
     // Called in the claim transaction before a held claim is resumed (a new epoch of the same run). Only the tuple's
@@ -239,7 +278,7 @@ export function createReturningPoll(store, options = {}) {
         finding = { code: 'blocked_binding_changed', reason: 'relationship_changed', at: null };
       }
       // A claim past the K*R bound has no stored finding (a poll writes none for it); say why it is not offered,
-      // from the last poll's bounded cache (excess count + evaluated IDs) rather than re-scanning every held
+      // from the last poll's bounded cache (omission flag + evaluated IDs) rather than re-scanning every held
       // claim on each owner read. Eligibility is re-checked for this one claim, so a claim the poll could not
       // have offered anyway never reads as scan_bound.
       // Checked before the stored finding so a code stored by an earlier in-bound poll cannot mask scan_bound
@@ -247,8 +286,8 @@ export function createReturningPoll(store, options = {}) {
       // has covered yet, or whose credential generation has moved on since the cached poll, gets no
       // scan_bound until the next poll caches it.
       if (!finding) {
-        const cached = scanBoundByWorker.get(c.worker);
-        if (cached && cached.generation === claimGeneration(c) && cached.excess > 0 && !cached.evaluated.has(requestId) && eligible(c))
+        const cached = scanState.get(scopeKey(c.worker,claimGeneration(c)));
+        if (cached && cached.excess > 0 && !cached.evaluated.has(requestId) && eligible(c))
           finding = { code: 'eligibility_unverified', reason: 'scan_bound', at: null };
       }
       if (!finding)

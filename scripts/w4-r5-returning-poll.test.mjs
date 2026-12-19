@@ -117,8 +117,7 @@ test('ReturningPollPreservesOriginalDeadlineAndOrder', t => {
   // K=2 tuples by earliest deadline, R=2 members each in deadline order: d1,d2 (first tuple) and e1 (second).
   assert.deepEqual([...offered].sort(), ['d1', 'd2', 'e1']);
   assert.equal(new Set(offered).size, offered.length, 'no duplicate offer');
-  // R-067: a claim past the K*R bound is not read or written by the poll (no stored finding, one excess count); the
-  // owner read still says why it is not offered.
+  // R-067: a claim not evaluated by the bounded scan receives no stored finding; the owner can still see why it was not offered.
   assert.deepEqual(f.findings('d3'), []);
   assert.deepEqual(f.findings('h1'), []);
   assert.equal(f.store.returningPoll.scan(f.store.idleClaims('dot'), { worker: 'dot', generation: pollGeneration({ builtin: true, connection_id: a, subject: SUBJECT }) }).excess, 2);
@@ -237,13 +236,11 @@ test('ExternalCredentialFindsItsOwnHeldClaimOnReturn', t => {
 
 test('ReturningPollScanBoundedOnLargeHeldPopulation', t => {
   // The scan is bounded by an indexed query on the held population before it builds or window-binds IDs:
-  // with 3,000 held claims in 6 tuples, one poll materializes only the K tuple rows and K*R member rows
-  // (plus per-evaluated-row fence reads), offers the earliest K tuples' R members, and counts the rest.
-  const f = fixture(t);
+  // with 3,000 held claims in 6 tuples, an SQL seek limits examined candidates before rejection or sorting.
+  // A rejection-heavy prefix uses one budget; a second poll resumes at the exact next deadline.
+  const f = fixture(t, { returningPoll: { candidatesPerPoll: 32 } });
   const a = f.pair('A');
   const db = f.store.db;
-  assert.match(db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='returning_poll_claims'").get()?.sql ?? '',
-    /claims\(worker,state,connection_id,subject,credential_generation,request_id\)/, 'the scan seeks by worker, state and generation');
   f.submit('seed'); f.claim('seed', a);
   const base = f.envelope('seed').due_ms;
   db.prepare("UPDATE assignments SET execution='class0' WHERE request_id='seed'").run();
@@ -265,27 +262,74 @@ test('ReturningPollScanBoundedOnLargeHeldPopulation', t => {
     }
   });
   f.clock(MIN);
-  let materialized = 0;
+  // Foreign rows, earlier by deadline, must not consume any of this generation's budget.
+  const foreign = 'foreign-fixture-connection';
+  db.prepare("UPDATE claims SET connection_id=? WHERE request_id LIKE 'bulk-5-%'").run(foreign);
+  db.prepare("UPDATE settlement_envelopes SET due_ms=due_ms-6000000 WHERE request_id LIKE 'bulk-5-%'").run();
+  const realEligible = f.store.isIdleClaim.bind(f.store);
+  const examined = [];
+  f.store.isIdleClaim = c => {
+    examined.push(c.request_id);
+    return c.request_id !== 'seed' && !/^bulk-0-(?:[1-9]|[12]\d|3[01])$/.test(c.request_id) && realEligible(c);
+  };
   const prepare = db.prepare.bind(db);
-  db.prepare = (...args) => {
-    const stmt = prepare(...args);
+  const plans = [], fetched = [];
+  db.prepare = (sql, ...opts) => {
+    const stmt = prepare(sql, ...opts);
+    if (!sql.includes('returning_poll_deadline_seek')) return stmt;
     return new Proxy(stmt, { get: (target, key) => {
       const value = target[key];
-      if (key === 'all') return (...a) => { const rows = value.apply(target, a); materialized += rows.length; return rows; };
-      if (key === 'get') return (...a) => { const row = value.apply(target, a); if (row !== undefined) materialized++; return row; };
+      if (key === 'all') return (...args) => {
+        plans.push(prepare('EXPLAIN QUERY PLAN '+sql).all(...args).map(row => row.detail).join('\n'));
+        const rows = value.apply(target, args);
+        fetched.push(rows.map(row => row.request_id));
+        return rows;
+      };
       return typeof value === 'function' ? value.bind(target) : value;
     } });
   };
-  let result;
+  const scope = { worker: 'dot', generation: pollGeneration({ builtin: true, connection_id: a, subject: SUBJECT }) };
+  let first, second;
   try {
-    result = f.store.returningPoll.scan(null, { worker: 'dot', generation: pollGeneration({ builtin: true, connection_id: a, subject: SUBJECT }) });
+    first = f.store.returningPoll.scan(null, scope);
+    assert.equal(examined.length, 32, 'the total reject work must not exceed one budget');
+    assert.equal(first.offered.length, 0);
+    second = f.store.returningPoll.scan(null, scope);
   } finally { db.prepare = prepare; }
-  const offered = result.offered.map(c => c.request_id).sort();
-  const expected = ['seed', ...Array.from({ length: 15 }, (_, i) => `bulk-0-${i + 1}`),
-    ...[1, 2, 3].flatMap(tuple => Array.from({ length: 16 }, (_, i) => `bulk-${tuple}-${i}`))].sort();
-  assert.deepEqual(offered, expected, 'the earliest K=4 tuples, R=16 members each, in deadline order');
-  assert.equal(result.excess, TUPLES * PER_TUPLE - expected.length, 'the rest is one indexed count, not loaded IDs');
-  assert.ok(materialized < 1000, `one poll materialized ${materialized} rows for a ${TUPLES * PER_TUPLE}-claim held population`);
-  assert.deepEqual(f.findings('bulk-5-0'), [], 'a claim past the bound is not read or written by the poll');
-  assert.equal(f.store.returningPoll.requesterView('bulk-5-0').returning_worker.reason, 'scan_bound');
+  assert.equal(examined.length, 48, 'the second poll stops decisions at R even when more keys fit');
+  assert.deepEqual(fetched.map(rows=>rows.length),[32,32]);
+  assert.equal(new Set(fetched.flat()).size, 64, 'the next poll seeks strictly after the last exact deadline key');
+  assert.deepEqual(second.offered.map(c => c.request_id), Array.from({length:16}, (_, i) => `bulk-0-${32+i}`));
+  assert.equal(plans.length, 2);
+  for (const plan of plans) {
+    assert.match(plan,/SEARCH .*COVERING INDEX returning_poll_deadline_seek.*worker=\?.*builtin=\?.*generation=\?.*\(has_due,due,settlement_seq,request_id\)>\(\?,\?,\?,\?\)/);
+    assert.doesNotMatch(plan,/TEMP B-TREE|SCAN /);
+  }
+  assert.deepEqual(f.findings('bulk-5-0'), [], 'another credential is never read or written by the poll');
+  assert.equal(f.store.returningPoll.requesterView('bulk-4-0').returning_worker.reason, 'scan_bound');
+});
+
+test('ReturningPollDeadlineProjectionTracksTransactionalRekey', t => {
+  const f=fixture(t);
+  const a=f.pair('A');
+  f.submit('earlier'); f.clock(20); f.submit('later');
+  f.claim('earlier',a); f.claim('later',a);
+  const db=f.store.db, initial=f.envelope('earlier').due_ms;
+  const lookup=id => db.prepare('SELECT generation,due FROM returning_poll_deadline WHERE request_id=?').get(id);
+  assert.equal(lookup('earlier').due,initial);
+  assert.throws(()=>f.store.transaction(()=>{
+    db.prepare('UPDATE settlement_envelopes SET due_ms=? WHERE request_id=?').run(initial+300,'earlier');
+    assert.equal(lookup('earlier').due,initial+300);
+    throw new Error('fixture rollback');
+  }),/fixture rollback/);
+  assert.equal(lookup('earlier').due,initial);
+  db.prepare('UPDATE settlement_envelopes SET due_ms=? WHERE request_id=?').run(initial+300,'earlier');
+  f.clock(MIN);
+  const scope={worker:'dot',generation:pollGeneration({builtin:true,connection_id:a})};
+  assert.deepEqual(f.store.returningPoll.scan(null,scope).offered.map(c=>c.request_id),['later','earlier']);
+  db.prepare('UPDATE claims SET connection_id=? WHERE request_id=?').run('new-fixture-binding','earlier');
+  assert.equal(lookup('earlier').generation,'connection:new-fixture-binding');
+  assert.deepEqual(f.store.returningPoll.scan(null,scope).offered.map(c=>c.request_id),['later']);
+  db.prepare("UPDATE assignments SET status='finished' WHERE request_id='later'").run();
+  assert.equal(lookup('later'),undefined,'terminal history is not in the held search index');
 });
