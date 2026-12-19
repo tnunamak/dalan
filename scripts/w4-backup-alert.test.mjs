@@ -30,7 +30,7 @@ function fixture(t, { backup = true, preUpgrade = false } = {}) {
   });
   const monitor = (publish, options) => createBackupAlertMonitor({
     enabled: true, homeId, witnessRoot, receiptDir, operatorCapability: operator, maxAgeMs: MAX_AGE,
-    publish, now: () => elapsed, ...options,
+    incidentKey: Buffer.alloc(32, 7), publish, now: () => elapsed, ...options,
   });
   const receipts = () => {
     const db = new DatabaseSync(receiptFile, { readOnly: true });
@@ -65,7 +65,7 @@ test('the latest good backup becomes overdue on its configured boundary even wit
   assert.equal(first.receipt.audience, 'operator');
   assert.equal(first.receipt.checkpoint_generation, x.done.witness_generation, 'a pre-upgrade checkpoint does not refresh ordinary backup freshness');
   assert.match(first.receipt.incident_id, opaqueId);
-  assert.deepEqual(await x.monitor(publish).check(x.operator), first, 'restart recovers the same local receipt without another alert attempt');
+  assert.deepEqual(await x.monitor(publish).check(x.operator), { status: 'previously_accepted_by_sink', code: first.receipt.code, incident_id: first.receipt.incident_id });
   assert.deepEqual(attempts, [first.receipt]);
   assert.equal(x.receipts().length, 1);
   assert.equal(x.receipts()[0].state, 'delivered'); // existing ledger's internal acceptance representation
@@ -83,15 +83,14 @@ test('a typed failed backup uses an independent private receipt, with no raw err
   assert.equal(failure.code, 'backup_failed', 'actual backup path returns the typed failure without a writer');
   const input = { attemptId: 'synthetic-schedule-1', errorCode: failure.code, raw: failure.message };
   const ordinaryMonitor = x.monitor(publish);
-  assert.deepEqual(await ordinaryMonitor.check(x.operator), { status: 'backup_monitor_unverified' });
   assert.deepEqual(await ordinaryMonitor.failed(Symbol('foreign'), input), { status: 'unavailable' });
   assert.equal(fs.existsSync(x.receiptFile), false);
   const first = await ordinaryMonitor.failed(x.operator, input);
   assert.equal(first.status, 'accepted_by_sink');
-  assert.deepEqual(Object.keys(first.receipt).sort(), ['audience', 'code', 'incident_id']);
+  assert.deepEqual(Object.keys(first.receipt).sort(), ['audience', 'code', 'error_code', 'incident_id']);
   assert.equal(first.receipt.code, 'backup_failed');
   assert.match(first.receipt.incident_id, opaqueId);
-  assert.deepEqual(await x.monitor(publish).failed(x.operator, input), first);
+  assert.deepEqual(await x.monitor(publish).failed(x.operator, input), { status: 'previously_accepted_by_sink', code: first.receipt.code, incident_id: first.receipt.incident_id });
   assert.deepEqual(attempts, [first.receipt]);
   assert.equal(x.receipts().length, 1);
   assert.ok(!JSON.stringify(first).includes('private-copy'));
@@ -110,8 +109,10 @@ test('rejected, uncertain and missing sink acceptance never become a delivery cl
   let invoked = 0, aborted = false;
   const stalls = x.monitor((_alert, { signal }) => {
     invoked++;
-    signal.addEventListener('abort', () => { aborted = true; });
-    return new Promise(() => {});
+    return new Promise(resolve => signal.addEventListener('abort', () => {
+      aborted = true;
+      resolve(false); // A timeout-triggered abort is not receiver rejection proof.
+    }));
   }, { timeoutMs: 15 });
   const ambiguous = await stalls.check(x.operator);
   assert.equal(ambiguous.status, 'backup_alert_unconfirmed');
@@ -121,18 +122,96 @@ test('rejected, uncertain and missing sink acceptance never become a delivery cl
   assert.deepEqual(x.receipts().map(r => r.state).sort(), ['pending', 'retryable']);
 });
 
-test('missing witness tail, unknown clock and unsafe receipt custody cannot report a verified alert', async t => {
+test('invalid clock and damaged witnesses get distinct private alerts; unsafe receipt custody never publishes', async t => {
   const x = fixture(t, { preUpgrade: true });
-  const never = async () => assert.fail('unverified or disabled monitor must not publish');
-  const monitor = x.monitor(never);
+  const attempts = [];
+  const publish = async alert => { attempts.push(alert); return true; };
+  const monitor = x.monitor(publish);
   x.advance(MAX_AGE);
-  assert.deepEqual(await x.monitor(never, { now: () => 0 }).check(x.operator), { status: 'backup_monitor_unverified' });
   fs.chmodSync(x.receiptDir, 0o755);
   assert.deepEqual(await monitor.check(x.operator), { status: 'backup_monitor_unverified', code: 'backup_overdue' });
+  assert.equal(fs.existsSync(x.receiptFile), false);
   fs.chmodSync(x.receiptDir, 0o700);
+  assert.equal((await x.monitor(publish, { now: () => 0 }).check(x.operator)).receipt.reason, 'clock_unverified');
   const generation = latestWitness(x.witnessRoot, x.homeId).witness_generation;
   fs.rmSync(path.join(x.witnessRoot, x.homeId, `checkpoint-${String(generation).padStart(10, '0')}.json`));
-  assert.deepEqual(await x.monitor(never).check(x.operator), { status: 'backup_monitor_unverified' });
-  assert.equal(fs.existsSync(x.receiptFile), false);
-  assert.deepEqual(await createBackupAlertMonitor().check(x.operator), { status: 'disabled' });
+  assert.equal((await monitor.check(x.operator)).receipt.reason, 'witness_unverified');
+  assert.notEqual(attempts[0].incident_id, attempts[1].incident_id);
+  assert.ok(!JSON.stringify(attempts).includes(x.root));
+  const disabled = createBackupAlertMonitor({ publish });
+  assert.equal(disabled.routing, 'adapter_only');
+  assert.equal(monitor.routing, 'adapter_only');
+  assert.deepEqual(await disabled.check(x.operator), { status: 'disabled' });
+  assert.equal(attempts.length, 2);
+});
+
+test('retained checkpoints without a backup are unknown, not an overdue proof', async t => {
+  const x = fixture(t, { backup: false, preUpgrade: true });
+  const got = await x.monitor(async () => true).check(x.operator);
+  assert.equal(got.receipt.code, 'backup_monitor_unverified');
+  assert.equal(got.receipt.reason, 'backup_not_in_retained_witness');
+  assert.ok(!Object.hasOwn(got.receipt, 'due_ms'));
+});
+
+test('receipt custody rejects both an unsafe mode and a symlink before publishing', async t => {
+  const x = fixture(t), calls = [];
+  x.advance(MAX_AGE);
+  const monitor = x.monitor(async alert => { calls.push(alert); return true; });
+  fs.writeFileSync(x.receiptFile, '', { mode: 0o644 });
+  // Creation mode is masked by the hosted runner's restrictive umask.
+  fs.chmodSync(x.receiptFile, 0o644);
+  assert.equal(fs.statSync(x.receiptFile).mode & 0o777, 0o644);
+  assert.equal((await monitor.check(x.operator)).status, 'backup_monitor_unverified');
+  fs.rmSync(x.receiptFile);
+  const target = path.join(x.root, 'unrelated');
+  fs.writeFileSync(target, 'do not touch', { mode: 0o600 });
+  fs.symlinkSync(target, x.receiptFile);
+  assert.equal((await monitor.check(x.operator)).status, 'backup_monitor_unverified');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'do not touch');
+  assert.equal(calls.length, 0);
+});
+
+test('the optional adapter notifies missing backups separately and deduplicates that observation', async t => {
+  const x = fixture(t, { backup: false }), attempts = [];
+  const publish = async alert => { attempts.push(alert); return true; };
+  assert.throws(() => x.monitor(publish, { incidentKey: undefined }), /invalid backup monitor binding/);
+  const first = await x.monitor(publish).check(x.operator);
+  assert.equal(first.status, 'accepted_by_sink');
+  assert.equal(first.receipt.code, 'backup_monitor_unverified');
+  assert.equal(first.receipt.reason, 'witness_missing');
+  assert.equal((await x.monitor(publish).check(x.operator)).incident_id, first.receipt.incident_id);
+  assert.equal(attempts.length, 1);
+});
+
+test('one old backup stays one incident even when the age threshold changes', async t => {
+  const x = fixture(t), attempts = [];
+  const publish = async alert => { attempts.push(alert); return true; };
+  x.advance(MAX_AGE * 2);
+  const first = await x.monitor(publish).check(x.operator);
+  const again = await x.monitor(publish, { maxAgeMs: MAX_AGE * 2 }).check(x.operator);
+  assert.deepEqual(again, { status: 'previously_accepted_by_sink', code: 'backup_overdue', incident_id: first.receipt.incident_id });
+  assert.equal(attempts.length, 1);
+});
+
+test('operator failure remedies are typed and distinguish two problems in one attempt', async t => {
+  const x = fixture(t), attempts = [];
+  const monitor = x.monitor(async alert => { attempts.push(alert); return true; });
+  for (const errorCode of ['owner_key_required', 'no_database']) {
+    const result = await monitor.failed(x.operator, {attemptId: 'same-attempt', errorCode, raw: '/private/data'});
+    assert.equal(result.receipt.error_code, errorCode);
+  }
+  assert.notEqual(attempts[0].incident_id, attempts[1].incident_id);
+  assert.ok(!JSON.stringify(attempts).includes('/private/data'));
+});
+
+test('undefined acceptance escalates the original incident locally without retrying', async t => {
+  const x = fixture(t), calls = [];
+  x.advance(MAX_AGE);
+  const publish = async alert => { calls.push(alert); };
+  const first = await x.monitor(publish).check(x.operator);
+  assert.equal(first.status, 'backup_alert_unconfirmed');
+  assert.equal(first.operator_action, 'reconcile_sink_acceptance_before_retry');
+  assert.deepEqual(await x.monitor(publish).check(x.operator), first);
+  assert.equal(calls.length, 1);
+  assert.equal(x.receipts()[0].state, 'pending');
 });
