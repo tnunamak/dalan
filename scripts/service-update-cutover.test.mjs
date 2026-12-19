@@ -14,6 +14,36 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const scratch = () => fs.realpathSync(fs.mkdtempSync(path.join(process.env.HOME, '.tmp', 'dalan-cutover-')));
 const mk = t => { fs.mkdirSync(path.join(process.env.HOME, '.tmp'), { recursive: true }); const d = scratch(); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
+test('rollback refusal reports legacy reachability without repeating the selected release', async () => {
+  const source = fs.readFileSync(new URL('../src/service-update.mjs', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf('async function serviceStateSentence('),
+    source.indexOf('// A refused rollback leaves the candidate selected'));
+  const { serviceStateSentence, forwardFailureObservation } = new Function('probeReady',
+    code + '\nreturn { serviceStateSentence, forwardFailureObservation };')(
+    (probe, home, running, timeout) => probe(home, running, timeout));
+  const selected = { repo:'/fixture/selected' };
+  let live = { legacy:true, version:'1.2.3', self_check:false }, recorded, calls = 0;
+  const probe = async (home, running, timeout) => {
+    assert.equal(home, '/fixture');
+    assert.equal(running, selected);
+    assert.equal(timeout, 3000);
+    calls++;
+    return live;
+  };
+  const sentence = () => serviceStateSentence(probe, '/fixture', selected, {
+    onObservation: value => { recorded = value; },
+  });
+  assert.equal(await sentence(), 'The legacy service endpoint responds, but its serving release could not be observed.');
+  assert.deepEqual(forwardFailureObservation(recorded), { state:'responding', version:null });
+  assert.equal(calls, 1, 'wording uses the same single bounded observation');
+  live = { version:'1.0.0', self_check:true };
+  assert.equal(await sentence(), 'The service is running release 1.0.0.');
+  assert.deepEqual(forwardFailureObservation(recorded), { state:'responding', version:'1.0.0' });
+  live = null;
+  assert.match(await sentence(), /The service is not answering/);
+  assert.deepEqual(forwardFailureObservation(recorded), { state:'not_observed', version:null });
+});
+
 test('an invalid update journal makes `service recover` exit nonzero, so the unit does not serve', t => {
   const home = mk(t);
   fs.writeFileSync(path.join(home, 'update-transaction.json'), '{not json', { mode: 0o600 });

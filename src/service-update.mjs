@@ -495,6 +495,7 @@ async function serviceStateSentence(probe, home, running, { control, restartIfDo
   let live = await answer();
   if (!live && restartIfDown && control) { try { await control(running, 'restart'); } catch { /* the sentence says whether it runs */ } live = await answer(); }
   onObservation(live);
+  if (live?.legacy) return 'The legacy service endpoint responds, but its serving release could not be observed.';
   return live ? `The service is running release ${live.version}.` : 'The service is not answering. Start it again; the release selected now is the only one that can open your data.';
 }
 function forwardFailureObservation(live) {
