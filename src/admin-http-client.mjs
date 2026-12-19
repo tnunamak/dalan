@@ -107,19 +107,19 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
 // listening) and a bridge_quiescing answer are retried until the budget (DOT_ACP_RESTART_RETRY_MS, default 150 s) is spent.
 // A read (GET) is also retried after a deadline, since repeating a read changes nothing. A write that timed out after it was
 // sent is not repeated here: whether it landed is the caller's own idempotency question (request_id conflict handling).
-export async function adminRequestThroughRestart(socket, route, options = {}) {
+export async function adminRequestThroughRestart(socket, route, options = {}, { now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), request = adminRequest } = {}) {
   const budgetMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_MS) : 150000;
   const stepMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_STEP_MS) : 2000;
-  const until = Date.now() + budgetMs;
+  const until = now() + budgetMs;
   const read = (options.method ?? 'GET') === 'GET';
   for (;;) {
-    try { return await adminRequest(socket, route, options); }
+    try { return await request(socket, route, options); }
     catch (e) {
       const unsent = ['ECONNREFUSED', 'ENOENT'].includes(e.code) || /ECONNREFUSED|ENOENT/.test(e.message ?? '');
       const quiescing = /bridge_quiescing/.test(e.message ?? '');
       const retry = e.retryable !== false && e.code !== 'admin_response_too_large' && (unsent || quiescing || (read && e.kind === 'transport'));
-      if (!retry || options.signal?.aborted || Date.now() + stepMs > until) throw e;
-      await new Promise(resolve => setTimeout(resolve, stepMs));
+      if (!retry || options.signal?.aborted || now() + stepMs > until) throw e;
+      await sleep(stepMs);
     }
   }
 }

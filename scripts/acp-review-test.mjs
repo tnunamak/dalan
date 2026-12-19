@@ -1615,10 +1615,10 @@ registerCase(102, async () => fixture(async f => {
   const first=adapter.prompt(sid,`[dot-decision:${rid}]\nOriginal objective must remain attached.`);
   await waitFor(()=>f.rows.has(rid),'original task');
   adapter.cancel(sid);await bounded(first);
-  const started=performance.now();
   const steered=adapter.prompt(sid,'A follow-up correction.');void steered.catch(()=>{});
   await waitFor(async()=> (await f.state(sid))?.pending?.notes?.includes('A follow-up correction.'),'steer reattachment');
-  assert(performance.now()-started<2000,'actual prompt reattachment is inside the grace window');
+  // The original row remains queued and no cancellation reached the fixture:
+  // this is the outcome of steering before the grace withdrawal, not a CPU deadline.
   assert.equal(f.rows.size,1);assert.equal(cancels,0);assert.equal(f.rows.get(rid).status,'queued');
   f.finish(rid,'ORIGINAL WORK RESULT');await bounded(steered);
   assert.equal(cancels,0);

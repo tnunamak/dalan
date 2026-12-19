@@ -53,10 +53,20 @@ test('a read that timed out is repeated, and the budget ends the retrying', asyn
     assert.deepEqual(await adminRequestThroughRestart(socket, '/status', { timeoutMs: 150 }), { counts: [] });
     assert.equal(seen, 2);
   } finally { await closeServer(server); }
+});
+
+test('restart retry spends the configured budget without scheduling a retry beyond it', async () => {
   process.env.DOT_ACP_RESTART_RETRY_MS = '300';
-  const started = Date.now();
-  await assert.rejects(adminRequestThroughRestart(path.join(scratch, 'nobody.sock'), '/status'), e => ['ENOENT', 'ECONNREFUSED'].includes(e.code) || /ENOENT|ECONNREFUSED/.test(e.message));
-  assert.ok(Date.now() - started >= 250 && Date.now() - started < 2000, 'gave up when the budget ended');
+  let time = 0;
+  const attempts = [], sleeps = [];
+  const absent = Object.assign(new Error('fixture socket absent'), {code: 'ENOENT'});
+  await assert.rejects(adminRequestThroughRestart(path.join(scratch, 'nobody.sock'), '/status', {}, {
+    now: () => time,
+    sleep: async ms => { sleeps.push(ms); time += ms; },
+    request: async () => { attempts.push(time); if (time > 300) assert.fail('attempt beyond restart budget'); throw absent; },
+  }), error => error === absent);
+  assert.deepEqual(attempts, [0, 40, 80, 120, 160, 200, 240, 280]);
+  assert.deepEqual(sleeps, Array(7).fill(40));
 });
 
 test('the default admin deadline allows a busy host: a 6 s answer is not a deadline error', async () => {

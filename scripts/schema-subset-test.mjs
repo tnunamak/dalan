@@ -73,9 +73,10 @@ test('pattern: only the closed form is admitted; it matches, and invalid or unsa
 
 test('evil input against a safe pattern cannot hang: strings are length-capped before the pattern runs', () => {
   const schema = { type: 'object', properties: { s: { type: 'string', pattern: '^[a-z]+$', maxLength: 50 } } };
-  const started = Date.now();
-  assert.equal(errorsFor(schema, { s: `${'a'.repeat(100000)}!` }).length, 1);
-  assert(Date.now() - started < 500);
+  assert.deepEqual(errorsFor(schema, { s: `${'a'.repeat(100000)}!` }),
+    [`value: larger than the ${SUBSET_LIMITS.maxBytes}-byte size cap`]);
+  // Within the total byte cap, report the field's own cap, not a pattern failure.
+  assert.deepEqual(errorsFor(schema, { s: `${'a'.repeat(60)}!` }), ['value.s: longer than 50']);
 });
 
 test('nesting depth is capped at 6 in schemas and in values', () => {

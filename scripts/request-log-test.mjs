@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequestLog, listGenerations, readLines } from '../src/request-log.mjs';
+import { redactLogEntry } from '../src/redaction.mjs';
 import armorEvasionCases from './armor-evasion-corpus.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-bridge-request-log-'));
@@ -49,9 +50,27 @@ try {
   const probeText = fs.readFileSync(probeFile, 'utf8');
   for (const needle of ['ABCsDEF', 'ABCDEF12', 'Summer2026', 'c=d', '4/0ABC', 'DEF123456']) assert(!probeText.includes(needle), `leaked ${needle}`);
   assert.match(probeText.split('\n')[0], /tail/, 'text after the secret stays');
-  const started = Date.now();
-  createRequestLog(file('long.jsonl'))({ m: 'authtokencode!'.repeat(30000) });
-  assert(Date.now() - started < 2000, 'long strings are capped before matching');
+  const longLog = file('long.jsonl');
+  createRequestLog(longLog)({ m: 'ordinary text '.repeat(30000) });
+  const [loggedLong] = entries(longLog);
+  assert.match(loggedLong.m, /\[truncated\]$/, 'long strings are capped');
+  assert(loggedLong.m.length < 20_000, 'the cap bounds the amount of text retained');
+  // Compare CPU work, not the time for which the CI scheduler descheduled us.
+  const logInputs = [64 * 1024, 256 * 1024].map(size =>
+    ({ m: 'ordinary text '.repeat(Math.ceil(size / 14)).slice(0, size) }));
+  const samples = [[], []];
+  const scan = entry => { for (let i = 0; i < 8; i++) redactLogEntry(entry); };
+  logInputs.forEach(scan);
+  for (let run = 0; run < 3; run++) {
+    for (const index of run % 2 ? [1, 0] : [0, 1]) {
+      const before = process.cpuUsage();
+      scan(logInputs[index]);
+      const { user, system } = process.cpuUsage(before);
+      samples[index].push(user + system);
+    }
+  }
+  const [small, large] = samples.map(values => Math.min(...values));
+  assert(small > 0 && large / small < 8, `the long-string scan scales at most near-linearly (${(large / small).toFixed(2)}x CPU)`);
   console.log('PASS request log redacts opaque sensitive fields before serialization');
 
   // Startup must account for bytes already present, and a reduced KEEP must prune older archives.
