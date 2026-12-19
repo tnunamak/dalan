@@ -4101,14 +4101,40 @@ export class Store {
     const c=this.liveHeldClaim(id,claimId,subject,worker);
     if(c)this.assertMutationConnection(id,c,connectionId);
   }
-  // The `get` cursor. Only the live holding connection moves it; any other caller (revoked, replaced, a different
-  // connection of the same worker) reads and changes nothing. Check and write share one transaction. Returns whether it moved.
-  markNotesSeenByHolder(id,subject,worker='dot',connectionId=null) { return this.inTransaction(()=>{
-    if(!this.mayAct(worker,id))return false;
-    const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND subject=? AND worker=? AND state='active'").get(id,subject,worker);
+  workerStatusRow(id) {
+    this.assertProtocolAvailable(id);
+    const row=this.db.prepare(`SELECT request_id,status,target_worker,execution,review,created_at,valid_until,cancelled_at,
+      CASE WHEN status='queued' THEN payload ELSE NULL END payload,
+      EXISTS (SELECT 1 FROM reports r WHERE r.request_id=a.request_id) report_exists
+      FROM assignments a WHERE request_id=?`).get(id);
+    if(!row)throw new Error('assignment not found');
+    const {payload,report_exists,review,...status}=row;
+    const claim=row.status==='claimed'?this.db.prepare("SELECT claim_id,epoch FROM claims WHERE request_id=? AND state='active'").get(id):null;
+    return {...status,review:!!review,report_exists:!!report_exists,cancellation_requested:!!row.cancelled_at,
+      authority_revoked:!!row.cancelled_at||this.isProtocolJob(id)&&row.status==='finished',
+      ...(payload===null?{}:{assignment:JSON.parse(payload)}),claim};
+  }
+  // Bound private get to the exact live grant and its intended worker.
+  // Legacy first-epoch request-only get may identify that same grant through
+  // its verified principal; after rotation a request id alone is ambiguous.
+  workerGetPrivateGrant(row,{claimId,subject,worker,connectionId=null}) {
+    if(row.status!=='claimed'||row.cancellation_requested||row.cancelled_at||row.authority_revoked||row.target_worker!==worker)return null;
+    const id=row.request_id, requested=claimId??(row.claim?.epoch===1?row.claim.claim_id:null);
+    if(!requested)return null;
+    try {
+      const grant=this.liveHeldClaim(id,requested,subject,worker);
+      if(!grant||this.workerRunCapEnded(grant)||claimGeneration(grant)!==commitGeneration(subject,connectionId)||
+        openPark(this.db,id)?.claim_id===requested)return null;
+      this.assertWorkerEnrollment(worker);
+      this.assertRetryConnection(id,grant,worker,connectionId);
+      return grant;
+    } catch {return null;}
+  }
+  // The get cursor uses the same exact authority inside its write transaction.
+  markNotesSeenByHolder(id,subject,worker='dot',connectionId=null,claimId=null) { return this.inTransaction(()=>{
+    const row=this.db.prepare('SELECT request_id,status,target_worker,cancelled_at FROM assignments WHERE request_id=?').get(id);
+    const claim=row&&claimId?this.workerGetPrivateGrant(row,{claimId,subject,worker,connectionId}):null;
     if(!claim)return false;
-    try { this.assertMutationConnection(id,claim,connectionId); }
-    catch(error) { if(error.destination?.error==='connection_not_live')return false; throw error; }
     this.markNotesSeen(id,subject,worker);
     // The initial holder's get proves activity on this claim. After reclaim, a request ID alone cannot
     // distinguish a delayed get from the previous epoch. Those reads need the current claim ID.

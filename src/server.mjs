@@ -127,7 +127,8 @@ import { retainLifecycle, controlScopeText, withCheckBusy, withCheckOutcome } fr
 import { createMetricsThread } from './metrics-thread.mjs';
 import { hasLocalAttachment } from './local-attachment-result.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
-import { projectWorkerClaim, runCapFields } from './worker-claim-projection.mjs';
+import { runCapFields } from './worker-claim-projection.mjs';
+import { projectWorkerStatus } from './worker-status-read.mjs';
 import {createWorkerStarvation, inspectWorkerStarvation, starvationSampleMs} from './worker-starvation.mjs';
 import { normalizeMeta } from './objectives.mjs';
 import { createRequestLog } from './request-log.mjs';
@@ -857,61 +858,6 @@ function projectedOwnerRead(response,exactOwner=false) {
   const advice=lifecycleAdvice(out);
   if(advice.length)out.requester_advice=advice;
   return out;
-}
-// Worker-visible get must never carry claim capability values. The claim-field
-// projection already drops claim_id; this recursive pass additionally drops
-// claim_id, origin_claim_id and acquisition_id from every other generated
-// worker-get field (claim activity, sealed-upload metadata, check and report
-// evidence, delivery arguments, nested objects and arrays included). The
-// submitted assignment is split out first and restored unchanged: same-named
-// keys inside assignment inputs or prose are ordinary data, not capability
-// values. Key-based redaction does not remove capability values embedded in
-// arbitrary strings or assignment prose. Owner reads do not use this
-// projection and keep the full evidence, as do stored reports, artifact
-// provenance and database rows. A successful claim response still returns the
-// newly acquired grant; that delivery is not a worker get.
-const workerHiddenMetadataKeys=new Set(['claim_id','origin_claim_id','acquisition_id']);
-function omitWorkerCapabilityKeys(value) {
-  if(Array.isArray(value)) return value.map(omitWorkerCapabilityKeys);
-  if(value&&typeof value==='object') return Object.fromEntries(Object.entries(value).filter(([key])=>!workerHiddenMetadataKeys.has(key)).map(([key,child])=>[key,omitWorkerCapabilityKeys(child)]));
-  return value;
-}
-// v3 W5.3 item 2: "A worker whose mutation grant ended does not acquire owner evidence visibility; any worker receipt-only
-// recovery is an explicit independently valid scope." Without an active grant on the job, a worker read keeps its own
-// report (receipt, outcome, its text) and loses the owner's evidence: the check and landing result, the owner's decision,
-// use and delivery records.
-const OWNER_EVIDENCE_FIELDS=['decision','consumption','action','use_states','outcome_stages','result_delivery','delivery','report.delegated_result','check_evidence_scope'];
-function withoutOwnerEvidence(response) {
-  const kept={...response};
-  const report=response.report?{...response.report}:null;
-  for(const field of OWNER_EVIDENCE_FIELDS) {
-    const [head,...rest]=field.split('.');
-    if(rest.length) { if(head==='report'&&report) delete report[rest.join('.')]; }
-    else { delete kept[head]; if(report) delete report[head]; }
-  }
-  return {...kept,...(report?{report}:{}),owner_evidence:'not_visible_after_grant_ended'};
-}
-// What a connection other than the one that made a result sees of that job: its state, never the work itself (report, run
-// output, progress notes, late evidence, check output, artifacts, PR preflights). v3 W6.1: no role change opens that read.
-const WORKER_MADE_FIELDS=['progress','late_evidence','worker_runs','worker_published','artifacts','checks','pr_preflights'];
-function withheldFromOtherConnection(response,withheld) {
-  if(!withheld) return response;
-  const kept=Object.fromEntries(Object.entries(response).filter(([key])=>!WORKER_MADE_FIELDS.includes(key)));
-  return {...kept,report:null,result_withheld:'This result was made under an earlier connection for this worker. A new pairing does not open it; the owner can read it with dalan get.'};
-}
-function publicWorkerGet(response) {
-  if(response.destination_approval) {
-    const {actor,...approval}=response.destination_approval;
-    response={...response,destination_approval:approval};
-  }
-  // Delivery receipts are for the sender; the worker reads the notes themselves.
-  if(response.owner_notes) response={...response,owner_notes:response.owner_notes.map(({receipt,...note})=>note)};
-  const questions=store.questions(response.request_id).map(({claim_id,subject,...question})=>question);
-  if(questions.length) response={...response,questions};
-  const {assignment,publication_authority,publication_source,worker_push,outcome_stages,...rest}=response;
-  const projected=rest.claim?{...rest,claim:projectWorkerClaim(rest.claim)}:rest;
-  const redacted=omitWorkerCapabilityKeys(projected);
-  return Object.hasOwn(response,'assignment')?{...redacted,assignment}:redacted;
 }
 function crashAt(point, requestId) { return readEnv('DALAN_CRASH_AT')===point && (!readEnv('DALAN_CRASH_REQUEST_ID') || readEnv('DALAN_CRASH_REQUEST_ID')===requestId); }
 const T3_READ_TOOLS_OFF={off:true,message:'T3 thread tools are off; the needed context is inlined in your assignment.'};
@@ -2492,7 +2438,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   if(name==='claim'||name==='list_pending')store.sweepStaleLeases(20,{handoffsOnly:true,worker});
   // Strict commands validate authority, replay and revision in their transaction.
   // The legacy implicit touch would mutate activity before a rejected CAS.
-  const touchedLease=!strictJob&&name!=='release'&&!(name==='ask_question'&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.parkedClaim(a.request_id,a.claim_id))&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)
+  const touchedLease=!strictJob&&name!=='release'&&name!=='get'&&!(name==='ask_question'&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.parkedClaim(a.request_id,a.claim_id))&&typeof a.request_id==='string'&&typeof a.claim_id==='string'&&store.hasAssignment(a.request_id)
     ? store.touchClaim(a.request_id,a.claim_id,subject,worker,connectionId) : false;
   if(typeof a.request_id==='string') phaseTrace.action({requestId:a.request_id,tool:name,subject});
   // Workspace tools (every one, reads included) refuse any caller but the live holding connection. Native jobs skip the implicit
@@ -2636,38 +2582,29 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
     case 'get': {
       const requestId=id(a.request_id);
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
-      const row=store.get(requestId);
-      if(row.status==='queued') store.requireRepositoryReady(row.assignment,worker);
-      store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
-      // The stable get takes no claim_id: the holder's own active grant is the one recovery is projected for.
-      const recoveryClaim=a.claim_id??store.db.prepare("SELECT claim_id FROM claims WHERE request_id=? AND state='active'").get(requestId)?.claim_id;
-      const recovery=store.workerRecovery(requestId,recoveryClaim,subject,worker,connectionId);
-      // A running bridge check must be visible here too: otherwise get shows
-      // only status claimed/report null and a polling worker has no exit condition.
-      const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND (? IS NULL OR claim_id=?) ORDER BY started_at DESC LIMIT 1").get(requestId,a.claim_id??null,a.claim_id??null);
-      // A claim row stays 'active' after finish; the grant ends when the job leaves 'claimed' or the claim is no longer active.
-      const activeGrant=row.status==='claimed'&&!!store.db.prepare("SELECT 1 FROM claims WHERE request_id=? AND state='active' AND worker=?").get(requestId,worker);
-      // v3 W6.1: no role change opens a committed result. A built-in connection reads a report only if it made the claim; a later
-      // pairing of the same worker name does not. The key is the pairing's connection_id (from its grant), which a refreshed token
-      // and a new MCP session keep. A claim recorded before connections were (connection_id NULL) matches no connection, so it
-      // fails closed. The owner recovers the result through owner authority, not here.
-      const otherConnection=!!row.report&&connectionId!==null&&!store.db.prepare('SELECT 1 FROM claims WHERE request_id=? AND connection_id=?').get(requestId,connectionId);
-      // After a rotation an old holder of the same identity must present its
-      // new claim ID; a request ID does not distinguish the two epochs.
-      const inputClaim=a.claim_id??(row.claim?.epoch===1?recoveryClaim:undefined);
-      const inputView=store.requesterTextForWorker(row,{worker,subject,connection:connectionId,claim_id:inputClaim});
-      const visible=row.report&&!activeGrant?withoutOwnerEvidence(inputView):inputView;
-      const slot=store.workerSlotFacts(row,worker,subject);
-      let guidanceClaim=null;
-      if(a.claim_id&&store.liveHeldClaim(requestId,a.claim_id,subject,worker)) {
-        try { store.assertWorkerConnection(requestId,a.claim_id,subject,worker,connectionId); guidanceClaim=a.claim_id; }
-        catch { /* Ordinary status still reads; no publication guidance for an unverified holder. */ }
-      }
-      return {...withheldFromOtherConnection(publicWorkerGet(withAvailableChecks(visible,true,worker,subject,null,connectionId)),otherConnection),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...(activeGrant&&!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
-        ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
-        checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
-        ...pinnedSourceReply(row,principal,connectionId,a),guidance:(slot.slot_note?`${slot.slot_note} `:'')+store.guidanceFor(worker,row.assignment,guidanceClaim)+checkpointHint(strictJob||!activeGrant)+questionHint(strictJob||!activeGrant)+(pendingCheck?
-          ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}). Poll workspace_result for its result, or call finish now: finish stores your report once and records a check that has not ended as not run. Do not keep polling get.`:'')};
+      const status=store.workerStatusRow(requestId);
+      if(status.status==='queued') store.requireRepositoryReady(status.assignment,worker);
+      const projected=projectWorkerStatus(store,status,{claimId:a.claim_id,subject,worker,connectionId},grant=>{
+        const touched=!strictJob&&a.claim_id?store.touchClaim(requestId,grant.claim_id,subject,worker,connectionId):false;
+        const row=store.get(requestId);
+        const recovery=store.workerRecovery(requestId,grant.claim_id,subject,worker,connectionId);
+        const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND claim_id=? ORDER BY started_at DESC LIMIT 1").get(requestId,grant.claim_id);
+        const inputView=store.requesterTextForWorker(row,{worker,subject,connection:connectionId,claim_id:grant.claim_id});
+        return {...withAvailableChecks(inputView,true,worker,subject,null,connectionId),
+          holds_your_slot:true,uses_your_lane:true,...(recovery?{recovery}:{}),
+          ...(!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),
+          ...store.workerGetHeartbeat(row,worker,subject,grant.claim_id),
+          ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touched),
+          checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
+          ...pinnedSourceReply(row,principal,connectionId,a),
+          guidance:store.guidanceFor(worker,row.assignment,a.claim_id?grant.claim_id:null)+checkpointHint(strictJob)+questionHint(strictJob)+(pendingCheck?
+            ` A bridge check is still running for this claim (check_run_id ${pendingCheck.id}). Poll workspace_result for its result, or call finish now: finish stores your report once and records a check that has not ended as not run. Do not keep polling get.`:'')};
+      });
+      if(projected.holds_your_slot===true)return projected;
+      const slot=store.workerSlotFacts(status,worker,subject);
+      return {...projected,holds_your_slot:false,uses_your_lane:slot.uses_your_lane,
+        claim_lease:a.claim_id?{mode:'not_current',renewed:false}:{mode:'request_only'},guidance:slot.holds_your_slot?
+          'Status only: this read does not prove a current grant. Do not use another claim ID.':slot.slot_note};
     }
     case 'ack_message': {const message=store.ackMessage(id(a.message_id,'message_id'),worker);log({kind:'message_acknowledged',message_id:message.message_id});return {kind:'message',message};}
     case 'progress': {
