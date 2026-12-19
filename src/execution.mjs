@@ -15,6 +15,13 @@ export const parseExecution = (value, what = 'execution') => {
   return value;
 };
 
+// An opener may ask explicitly; an omitted mode is a server decision, not a
+// transport promise. A replay without an explicit mode uses its admitted one.
+export function admissionExecution({requested, admitted, profileDefault}) {
+  const explicit=requested===undefined?null:parseExecution(requested);
+  return {explicit,effective:explicit??admitted??parseExecution(profileDefault,'admission profile execution')};
+}
+
 // Vocabulary of design section 13. A check may require any of these.
 export const CAPABILITY_NAMES = Object.freeze([
   'private_loopback', 'host_loopback_denied', 'lan_denied', 'unix_sockets_denied', 'credential_services_denied',

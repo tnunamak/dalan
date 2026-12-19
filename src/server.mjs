@@ -104,12 +104,12 @@ import { adviceFor, refusalText, adviceFromVerdict, lifecycleAdvice, ownerAccess
 import { assertNoDeclaredConsumer, unprovenSource } from './consumers.mjs';
 import { preflightPR, createQueuedPrReviewWatch, QUEUED_PR_REVIEW_INTERVAL_MS } from './pr-preflight.mjs';
 import { admitImplementation } from './check-readiness.mjs';
-import { parseExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
+import { admissionExecution, parseRequiredCapabilities, admitHostExecution, admitAdapterCapabilities, ADAPTER_CAPABILITY_NAMES, withEvidence } from './execution.mjs';
 import { isFilteredHostRead } from './host-execution-policy.mjs';
 import { buildTestSummary } from './build-test-summary.mjs';
 import { describeHostCheckObservations } from './delegated-result-fields.mjs';
 import { settleVerificationWithoutRun, settleOverdueVerifications, readPrivateMaterializedCandidate } from './delegated-results-store.mjs';
-import { readW5Admission } from './w5-admission-contribution.mjs';
+import { admittedW5, checkPreparation, readW5Admission } from './w5-admission-contribution.mjs';
 import { assignmentInput, loadCapacity, mirrorPath, ownerChecks, hostGitEnv } from './projects.mjs';
 import { createLentEnvironments, LentError } from './lent-env.mjs';
 import { createLentSource, createMirrorProvider } from './lent-source.mjs';
@@ -2135,7 +2135,7 @@ async function submitPolicy(body,req,dryRun) {
   // A retry that omits the action keeps the admitted one, so an exact retry returns its original receipt; a different action is changed intent.
   const action=old&&(body.action===undefined||body.action===null)?null:admissionAction(body.action,body.assignment.schema_version);
   if(old&&action!==null&&(oldOptions?.action??null)!==action) throw Object.assign(new Error('action_changed: this request ID was admitted with a different action; send a new request ID for changed intent'),{code:'action_changed'});
-  const execution=body.execution===undefined?oldOptions?.execution??workers.defaultExecution:parseExecution(body.execution);
+  const {effective:execution}=admissionExecution({requested:body.execution,admitted:oldOptions?.execution,profileDefault:workers.defaultExecution});
   if(execution==='host')throw new Error('routing v1 supports execution none or worker only');
   const delivery=parseDelivery(body.delivery??'none'),destination=await destinations.for(delivery);
   if(!old)assertReachable(consumer,body,delivery,selectReachabilityDisposition('policy'));
@@ -2149,7 +2149,11 @@ async function submitPolicy(body,req,dryRun) {
   if(!approvals||typeof approvals!=='object'||Array.isArray(approvals)||Object.keys(approvals).some(worker=>!routing.allowed_workers.includes(worker)))throw new Error('invalid destination_revisions');
   const options={delivery,environmentId:oldOptions?.environmentId??'',execution,review:body.review===true,priority,meta,...(old?(oldOptions?.consumer?{consumer:oldOptions.consumer}:{}):{consumer}),...(old?(oldOptions?.action?{action:oldOptions.action}:{}):(action?{action}:{}))};
   if(oldOptions&&Object.hasOwn(oldOptions,'relationships')) options.relationships=oldOptions.relationships;
-  if(old)return store.pullQueue.submit(JSON.parse(old.payload),identity,options,routing,approvals,owner,{dryRun});
+  const policyReceipt=result=>{
+    const preparation=checkPreparation({payload:identity,execution});
+    return {...result,execution,...(preparation?{check_preparation:preparation}:{})};
+  };
+  if(old)return policyReceipt(store.pullQueue.submit(JSON.parse(old.payload),identity,options,routing,approvals,owner,{dryRun}));
   let payload=identity,preflight=null;
   // Validate scope under each candidate's current repository policy. No candidate
   // is allowed to learn the title or brief before its exact approval is bound.
@@ -2188,9 +2192,9 @@ async function submitPolicy(body,req,dryRun) {
     }
     return store.pullQueue.submit(payload,identity,options,routing,approvals,owner,{dryRun});
   });
-  if(dryRun)return {...result,destination_disclosures:disclosures,excluded_workers:excludedWorkers};
+  if(dryRun)return policyReceipt({...result,destination_disclosures:disclosures,excluded_workers:excludedWorkers});
   log({kind:'policy_work_submitted',request_id:identity.request_id,work_order_id:result.work_order_id});
-  return {...result,execution,excluded_workers:excludedWorkers};
+  return policyReceipt({...result,excluded_workers:excludedWorkers});
 }
 
 let admittedInFlight=0;
@@ -3340,9 +3344,10 @@ const adminServer=http.createServer(async(req,res)=>{
         throw new Error('w2_inbox_only_requires_keyed_ordinary_read_only');
       if(continuingSelection&&!privateOwnerProse)throw ownerAccessError('subagent_unavailable');
       if(continuingSelection&&retry)store.owner(payload.request_id,owner);
-      const explicitExecution=body.execution===undefined?null:parseExecution(body.execution);
       const requiredCapabilities=parseRequiredCapabilities(body.required_capabilities);
-      const jobExecution=explicitExecution??workers.defaultExecution;
+      const admittedExecution=retry?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id)?.execution:undefined;
+      const {explicit:explicitExecution,effective:jobExecution}=admissionExecution({requested:body.execution,
+        admitted:admittedExecution,profileDefault:workers.defaultExecution});
       const quietOffer=quietRoute&&body.review!==true&&body.allow_main!==true&&body.sensitive_scope_override===undefined;
       // Implementation work that names no worker goes only to workers the owner marked auto_implementation.
       const autoImplementation=quietOffer&&payload.execution_scope==='implementation';
@@ -3533,6 +3538,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const assignedWorker=storedTarget??target??'dot';
       const assertWorkerAdapter=()=>admitWorkerAdapter(assignedWorker,jobExecution,requiredCapabilities);
       let order=null;
+      const preparedCheckDefinitions=new Map();
       if(isNew) {
         // checkRetry has already verified the prior owner's capability and the active worker.
         const priorAssignment=revises?.require_active_prior===true?store.get(revises.prior_id).assignment:null;
@@ -3553,7 +3559,7 @@ const adminServer=http.createServer(async(req,res)=>{
             pagedReadPrior:priorAssignment?.paged_read_scope===true?priorAssignment:null}),
           admitReadiness:p=>{
             if(p.execution_scope!=='implementation') return null;
-            const readiness=admitImplementation(p,{execution:jobExecution,worker:storedTarget??target??'dot'});
+            const readiness=admitImplementation(p,{execution:jobExecution,worker:storedTarget??target??'dot',preparedDefinitions:preparedCheckDefinitions});
             if(!dryRun) log({kind:'check_readiness',request_id:p.request_id,...readiness});
             return readiness;
           },
@@ -3579,10 +3585,13 @@ const adminServer=http.createServer(async(req,res)=>{
       // A preview never says "admissible" for a submit the real call would refuse; it checks the allowance and records nothing.
       if(dryRun&&payload&&!store.hasAssignment(payload.request_id)&&heldToRequesterAllowance()) assertRequesterAllowance(store.db,loadRequesterAllowance(),store.nowMs());
       if(dryRun) store.checkRetry(submitted,delivery,environmentId,owner,body.review===true,body.background===true?'background':'normal',meta,submitted,target,explicitExecution,requiredCapabilities,commandKey,supersedes,destinationRevision,revises,follows,body.caller_waiting,w2Horizon,returnRequest);
-      if(dryRun&&payload&&order&&!['reject','clarify'].includes(order.verdict)&&!order.blocking&&
-          !(order.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true)&&
-          !store.hasAssignment(payload.request_id))
-        store.verificationRequirements(payload,jobExecution,{warn:false});
+      let forecastW5=null;
+      if(dryRun&&payload&&(!order||!['reject','clarify'].includes(order.verdict)&&!order.blocking&&
+          !(order.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true))){
+        forecastW5=existingRequest?readW5Admission(store.db,payload.request_id):
+          admittedW5(store.verificationRequirements(payload,jobExecution,{warn:false}),payload,jobExecution,
+            order?.check_readiness?.host_check_observation,preparedCheckDefinitions);
+      }
       const disclosure=isNew?store.destinationSnapshot(target??'dot',jobExecution,payload):existingRequest.destination_approval?.snapshot??null;
       const submissionWarnings=[...(order?.warnings??[]),...implementationSubmissionWarnings(payload)];
       if(dryRun) {
@@ -3599,7 +3608,7 @@ const adminServer=http.createServer(async(req,res)=>{
         }
         log({kind:'submit_dry_run',request_id:submitted.request_id,task_kind:meta.task_kind??null,source:meta.source??null,verdict:order?.verdict??'admissible',reason_codes:(order?.reasons??[]).map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
         const scope=!order||order.verdict==='admissible'?repositoryReadScope(existingRequest?.assignment??payload):{};
-        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{admission:admission()}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...scope,...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
+        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{execution:jobExecution,admission:{...admission(),...(forecastW5?{w5:forecastW5}:{})}}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...scope,...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
       }
       // Defer refuses only for a requester that opts in; both the CLI and HTTP API queue by default.
       if(order?.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true) {
@@ -3653,7 +3662,7 @@ const adminServer=http.createServer(async(req,res)=>{
       mutationMayHaveCommitted=true;
       let result;
       try {
-            result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,workers.defaultExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval);
+            result=store.submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions});
       } catch(error) {
         if(heldToAllowance&&!store.hasAssignment(payload.request_id)) store.db.prepare('DELETE FROM requester_allowance_events WHERE request_id=?').run(payload.request_id);
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
@@ -3768,6 +3777,7 @@ const adminServer=http.createServer(async(req,res)=>{
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
         if(recovery) got.w2_return=recovery;
         got.wake_accounting=store.ownerWakeAccounting(requestId);
+        if(got.assignment?.execution_scope==='implementation')got.admission_w5=readW5Admission(store.db,requestId);
       }
       if(offerFingerprint!==null)got.offer_identity_verified=true;
       if(lazySettle&&(lazySettle.ended?.length||lazySettle.settlement==='unknown'))got.settlement_read={settlement:lazySettle.settlement,...(lazySettle.outcome?{outcome:lazySettle.outcome}:{}),...(lazySettle.reason?{reason:lazySettle.reason}:{})};
@@ -3788,7 +3798,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(manifests.length) got.scoped_input_manifests=manifests;
       if(req.method==='GET'&&url.searchParams.get('admission')==='1'&&got.status==='queued') {
         const snapshot=store.admissionForQueuedRequest(requestId);
-        if(snapshot) got.admission=snapshot;
+        if(snapshot) got.admission={...snapshot,w5:readW5Admission(store.db,requestId)};
       }
       const readers=readersOf(url.searchParams.get('reader')),receiveVia=url.searchParams.get('receive');
       // A peek is a status read and records nothing, unless the caller says it is taking the result in (an offer recovery or a steward pass).

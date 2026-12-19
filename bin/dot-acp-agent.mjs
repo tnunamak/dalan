@@ -207,6 +207,7 @@ const attachedAdmission = row => ({
   ...(row.status === 'queued' ? row.admission : {}),
   status: row.status,
   execution: row.execution ?? row.admission?.execution,
+  preparation: row.admission_w5?.preparation ?? row.admission?.w5?.preparation,
   submission_warnings: row.submission_warnings ?? row.admission?.submission_warnings,
 });
 
@@ -561,7 +562,7 @@ function storedRepositoryContext(assignment, preparedContext) {
 }
 
 function admissionText(admission, attached) {
-  const {start, status, execution, ahead, latency, worker_state, until, until_source, duration_ms, track_record, submission_warnings, reserved_until} = admission ?? {};
+  const {start, status, execution, ahead, latency, worker_state, until, until_source, duration_ms, track_record, submission_warnings, reserved_until, preparation} = admission ?? {};
   const count = value => Number.isSafeInteger(value) && value >= 0;
   const duration = ms => ms < 1000 ? `${ms} ms` : ms < 60000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`;
   const counts = (record, keys) => keys.filter(key => count(record?.[key])).map(key => `${key.replaceAll('_', ' ')} ${record[key]}`);
@@ -571,6 +572,10 @@ function admissionText(admission, attached) {
     start === 'now' && Date.parse(reserved_until)>Date.now() ? 'slot reserved' :
     status === 'queued' || ['queued','now'].includes(start) ? 'queued' : attached ? 'attached' : 'queued'];
   if (['host', 'worker', 'none'].includes(execution)) line.push(`execution ${execution}`);
+  if(preparation?.state==='ready')line.push('pinned check prerequisites observed at admission; not yet run');
+  if(preparation?.state==='not_preparable')line.push(preparation.reason==='host_execution_not_selected'?
+    'owner-host check not selected; result not independently verified':
+    'check preparation could not be confirmed at admission; result not independently verified');
   if (count(ahead?.count)) {
     const age = count(ahead.oldest_age_ms) ? ` (oldest ${duration(ahead.oldest_age_ms)})` : '';
     line.push(`${ahead.count} ${ahead.count === 1 ? 'job' : 'jobs'} ahead${age}`);
