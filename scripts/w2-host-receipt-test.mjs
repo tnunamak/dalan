@@ -673,3 +673,15 @@ test('a changed observation cannot reuse a signed receipt ID',async t=>{
   assert.equal(write({...facts,stage:'turn_started',execution:{kind:'host_run',run_id:'fixture-run'}}).reason,'receipt_replay_mismatch');
   assert.equal(w.row(key).state,'uncertain');
 });
+
+test('an unavailable consent recheck fails closed at fake host acceptance',async t=>{
+  const w=world(t);
+  const runner=fakeRunner(w);
+  let calls=0;
+  const out=await deliver(w,runner,{authorizeStart:()=>{calls++;throw new Error('synthetic authority unavailable');}});
+  assert.equal(calls,1,'the host boundary must recheck consent');
+  assert.equal(out.state,'held');
+  assert.equal(w.row(w.keyFor('req1')).reason,'preaccept_rejected:binding_changed');
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_acceptances').get().n,0);
+  assert.equal(runner.calls.ownerTurns,0);
+});
