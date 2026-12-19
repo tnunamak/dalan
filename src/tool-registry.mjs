@@ -368,6 +368,8 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, au
     const unavailable = outcome => ({ outcome, error: new RegistryError('tool_unavailable', 'tool unavailable') });
     const stale = () => ({ outcome: 'stale_registry', error: new RegistryError('stale_registry', 'call list_tools again') });
     const authorize = (current, previousHash) => {
+      try {store.assertWorkerEnrollment?.(name);}
+      catch(error) {return {outcome:error.code??'worker_authority_unconfirmed',error};}
       if (!current || JSON.parse(current.handler).kind === 't3_control') return unavailable('unknown_tool');
       const grant = authorizedGrant(current, name, args);
       // Same refusal as an absent grant; only the owner-visible registry log names the expiry.
@@ -670,6 +672,7 @@ export function createT3PostHandler({ store, post, command, timeoutMs, now = Dat
   // (only t3-post exit 3 does) marks the rows uncertain: they are never retried automatically.
   function flush(tool, worker, threadId, { timer = false } = {}) {
     return inTurn(`${tool}\0${worker}\0${threadId}`, async () => {
+      store.assertWorkerEnrollment?.(worker);
       const rows = db.prepare('SELECT * FROM tool_outbox WHERE tool=? AND worker=? AND thread_id=? AND sent_at IS NULL AND uncertain_at IS NULL ORDER BY id').all(tool, worker, threadId);
       if (!rows.length) return { sent: 0, remaining: 0 };
       const last = lastSent(tool, worker);
@@ -755,6 +758,8 @@ export function createT3PostHandler({ store, post, command, timeoutMs, now = Dat
       }
       catch (error) {
         settle('failed');
+        if(['worker_authority_revoked','worker_authority_unconfirmed'].includes(error?.code))
+          throw new RegistryError(error.code,error.message); // the flush never reserved or attempted the send
         // Only exit 3 proves nothing was delivered,
         // which is the one case where the caller may retry under the same idempotency key.
         throw Object.assign(new Error('delivery failed'), { userMessage: error?.exitCode === 3 ? 'delivery failed; the message is kept queued, retry later' : 'delivery failed and the message may have been delivered; it is not retried automatically, check the thread', cause: error, notDelivered: error?.exitCode === 3 });
