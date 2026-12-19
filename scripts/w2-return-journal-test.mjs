@@ -1054,3 +1054,69 @@ test('short byte horizon keeps separate 30-day metadata floor and owner/relation
   assert.match(journal.w2ReturnStatement(record),/metadata and receipt wait at least 30 days/);
   assert.throws(()=>f.db.prepare('UPDATE w2_return_binding SET owner_hash=? WHERE request_id=?').run('other',job),/w2_return_binding_immutable/);
 });
+
+test('W2 archive bytes require the retained directory descriptors before reading', {skip:process.platform!=='linux'}, async t=>{
+  const fs=(await import('node:fs')).default;
+  const root='/fixture-retention', leaf=root+'/artifacts/'+artifact.artifact_id;
+  const originalRoot=process.env.DALAN_WORKSPACE_ROOT;
+  process.env.DALAN_WORKSPACE_ROOT=root;
+  t.after(()=>{
+    if(originalRoot===undefined)delete process.env.DALAN_WORKSPACE_ROOT;
+    else process.env.DALAN_WORKSPACE_ROOT=originalRoot;
+  });
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();f.record();});
+  f.db.prepare('UPDATE artifacts SET path=? WHERE id=?').run(leaf,artifact.artifact_id);
+  const pinned={receiptId:receipt,artifactId:artifact.artifact_id,size:artifact.size,sha256:artifact.sha256};
+  let linked=true,anchorsAvailable=true,reads=0,openCalls=0;
+  const live=new Set(),opens=[];
+  const paths=new Map([['/',11],['/proc/self/fd/11/fixture-retention',12],
+    ['/proc/self/fd/12/artifacts',13],['/proc/self/fd/13/'+artifact.artifact_id,14],[leaf,14]]);
+  t.mock.method(fs,'openSync',(name,flags)=>{
+    openCalls++;
+    assert.ok(paths.has(name),'only fixture path lookups are allowed');
+    const child=/^\/proc\/self\/fd\/(\d+)\//u.exec(name);
+    if(child)assert.ok(live.has(Number(child[1])),'the parent directory stays pinned through lookup');
+    const fd=paths.get(name);
+    if(fd<14) {
+      assert.equal(flags & fs.constants.O_DIRECTORY,fs.constants.O_DIRECTORY);
+      assert.equal(flags & fs.constants.O_NOFOLLOW,fs.constants.O_NOFOLLOW);
+    }
+    opens.push(name);
+    if(!anchorsAvailable&&child)throw Object.assign(new Error('fixture descriptor path unavailable'),{code:'ENOENT'});
+    live.add(fd);return fd;
+  });
+  t.mock.method(fs,'fstatSync',fd=>{
+    assert.ok(live.has(fd));
+    return {isDirectory:()=>fd<14&&!(fd===13&&linked),isSymbolicLink:()=>fd===13&&linked,
+      isFile:()=>fd===14,size:body.length};
+  });
+  t.mock.method(fs,'readSync',(fd,out,offset,length,position)=>{
+    assert.ok(live.has(fd));assert.equal(fd,14);reads++;
+    return body.copy(out,offset,position,position+length);
+  });
+  t.mock.method(fs,'closeSync',fd=>assert.ok(live.delete(fd),'all descriptors close exactly once'));
+
+  const read=(reference=pinned)=>journal.readW2Archive(f.db,job,reference,{at:now});
+  assert.equal(read({...pinned,receiptId:'incorrect-fixture-receipt'}),null);
+  assert.deepEqual(opens,[],'receipt qualification precedes all descriptor opens');
+  assert.equal(read(),null,'an unqualified directory never provides an archive');
+  assert.equal(reads,0);
+  assert.equal(live.size,0);
+
+  linked=false;
+  assert.deepEqual(read(),body,'receipt-authorized fixture returns the exact digest-bound bytes');
+  assert.equal(opens.includes(leaf),false,'the stored absolute path was never used to open the file');
+  assert.equal(reads,1);
+  assert.equal(live.size,0);
+
+  anchorsAvailable=false;
+  assert.equal(read(),null,'no absolute fallback when the descriptor facility is unavailable');
+  assert.equal(reads,1);
+  assert.equal(live.size,0);
+
+  f.db.prepare('UPDATE artifacts SET path=? WHERE id=?').run(root+'/artifacts/art_other_fictional',artifact.artifact_id);
+  const before=openCalls;
+  assert.equal(read(),null);
+  assert.equal(openCalls,before,'the persisted path does not select an alternate leaf');
+});

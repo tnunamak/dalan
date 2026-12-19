@@ -1,6 +1,9 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {prepareOwnerReportArtifact} from './owner-report-artifact.mjs';
+import {workspaceRoot} from './paths.mjs';
+import {openAt,openNoFollow} from './lent-run.mjs';
 
 export const DAY_MS=86400000;
 const MAX_SECONDS=30*DAY_MS/1000;
@@ -22,20 +25,51 @@ export function normalizeW2Horizon(input) {
   return {kind:'owner-report',seconds:accepted??minimum,minimum_seconds:minimum};
 }
 
+function readReportDescriptor(row,fd) {
+  const stat=fs.fstatSync(fd);
+  if(!stat.isFile()||stat.size!==row.size)return null;
+  const bytes=Buffer.alloc(row.size);let offset=0;
+  while(offset<bytes.length) {
+    const n=fs.readSync(fd,bytes,offset,bytes.length-offset,offset);
+    if(!n)return null;
+    offset+=n;
+  }
+  // Length and digest validation use these same open-descriptor bytes.
+  return fs.fstatSync(fd).size===row.size?bytes:null;
+}
+
 function protectedRead(row) {
   const fd=fs.openSync(row.path,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+  try {return readReportDescriptor(row,fd);}
+  finally {fs.closeSync(fd);}
+}
+
+// Receipt-authorized byte egress uses the Workspace-managed artifacts/<id>
+// layout, never a pathname selected by the artifact row. No path-based
+// fallback when directory descriptors or no-follow opens are unavailable.
+export function readAnchoredOwnerArchive(row) {
+  const {O_DIRECTORY,O_NOFOLLOW,O_NONBLOCK}=fs.constants;
+  if(process.platform!=='linux'||![O_DIRECTORY,O_NOFOLLOW,O_NONBLOCK].every(positive))return null;
+  const root=workspaceRoot();
+  if(!path.isAbsolute(root)||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(row.id)||
+    row.path!==path.join(root,'artifacts',row.id))return null;
+  const directory=path.join(root,'artifacts'), anchor=path.parse(directory).root;
+  const held=[];
+  const hold=fd=>{held.push(fd);return fd;};
+  const isDirectory=fd=>{const stat=fs.fstatSync(fd);return stat.isDirectory()&&!stat.isSymbolicLink?.();};
   try {
-    const stat=fs.fstatSync(fd);
-    if(!stat.isFile()||stat.size!==row.size)return null;
-    const bytes=Buffer.alloc(row.size);let offset=0;
-    while(offset<bytes.length) {
-      const n=fs.readSync(fd,bytes,offset,bytes.length-offset,offset);
-      if(!n)return null;
-      offset+=n;
+    let parent=hold(openNoFollow(anchor,{directory:true}));
+    if(!isDirectory(parent))return null;
+    for(const segment of directory.slice(anchor.length).split(path.sep)) {
+      parent=hold(openAt(parent,segment,{directory:true}));
+      if(!isDirectory(parent))return null;
     }
-    // The exact byte length and digest must come from the same open descriptor.
-    return fs.fstatSync(fd).size===row.size?bytes:null;
-  } finally {fs.closeSync(fd);}
+    return readReportDescriptor(row,hold(openAt(parent,row.id)));
+  } finally {
+    let failure;
+    while(held.length)try {fs.closeSync(held.pop());} catch(error) {failure??=error;}
+    if(failure)throw failure;
+  }
 }
 
 export function readVerifiedOwnerBytes(row,reader=protectedRead) {
