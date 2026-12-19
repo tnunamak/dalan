@@ -159,6 +159,23 @@ test('ReturningPollOverBudgetOffersNothing', t => {
   assert.deepEqual(f.findings('slow'), [{ code: 'eligibility_unverified', reason: 'scan_over_budget' }]);
 });
 
+test('ReturningPollRetriesOverBudgetSuppressedOfferBeforeLaterDeadline', t => {
+  let reads = 0;
+  const f = fixture(t, { returningPoll: { candidatesPerPoll: 1, scanBudgetMs: 50,
+    elapsed: () => reads++ === 0 ? 0 : 100 } });
+  const a = f.pair('A');
+  f.submit('earlier'); f.claim('earlier', a);
+  f.clock(1);
+  f.submit('later'); f.claim('later', a);
+  f.clock(MIN);
+  assert.ok(f.envelope('earlier').due_ms < f.envelope('later').due_ms);
+  assert.deepEqual(f.resumes(a), []);
+  assert.deepEqual(f.findings('earlier'), [{ code: 'eligibility_unverified', reason: 'scan_over_budget' }]);
+  assert.deepEqual(f.resumes(a), ['earlier']);
+  assert.deepEqual(f.findings('earlier'), []);
+  assert.deepEqual(f.resumes(a), ['later']);
+});
+
 test('ReturningPollDoesNotDiscloseBlockedMetadata', t => {
   // Without built-in connections the generation is the subject: two principals of one worker, two tuples.
   const f = fixture(t, { builtin: false });
