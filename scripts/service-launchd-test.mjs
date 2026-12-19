@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { queryAgent, isLoaded, removeAgents, setUpdateAgent, launchdLabels, MARKER, lintPlist, writeAgentFile, loadAgent } from '../src/service-launchd.mjs';
+import { queryAgent, isLoaded, removeAgents, setUpdateAgent, launchdLabels, MARKER, lintPlist, writeAgentFile, loadAgent, servicePlist } from '../src/service-launchd.mjs';
 
 const label = 'xyz.dalan.fixture';
 const seams = result => ({ uid: 501, spawn(command, args) {
@@ -140,3 +140,13 @@ for (const failure of ['stage', 'publish', 'bootstrap']) {
     assert.equal(bootouts, failure === 'stage' ? 0 : 1);
   });
 }
+
+test('managed LaunchAgent clears both inherited roster aliases before recovery and server start',()=>{
+  const generated=servicePlist({unit:'fixture',node:'/fixture/bin/node',home:'/fixture/home',port:8080});
+  const shell=generated.match(/<key>ProgramArguments<\/key>\s*<array>\s*<string>\/bin\/sh<\/string>\s*<string>-c<\/string>\s*<string>([^<]*)<\/string>/)?.[1];
+  assert.ok(shell);
+  assert.equal(shell.split(';',1)[0],'unset DALAN_WORKERS_FILE DOT_BRIDGE_WORKERS_FILE || exit 1');
+  assert.match(shell,/service recover --home \/fixture\/home --quiet; case \$\? in 0\) exec \/fixture\/bin\/node \/fixture\/home\/current\/src\/server\.mjs/);
+  assert.match(generated,/<key>HOME<\/key>\s*<string>\/fixture\/home<\/string>/);
+  assert.match(generated,/<key>DALAN_PORT<\/key>\s*<string>8080<\/string>/);
+});
