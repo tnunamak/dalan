@@ -109,8 +109,10 @@ test('live W1 distinguishes a finish-local exclusion, a refused pass-over, and a
   submit(head);
   advance(MIN);
   submit(later);
-  assert.equal(store.listPending(worker).filter(x=>x.kind==='assignment').length,0,
-    'the ordinary first page is still filled by inbox messages');
+  // rel91: the plain page lists claimable jobs ahead of the inbox, so the first page is no longer filled by messages.
+  assert.deepEqual(store.listPending(worker).filter(x=>x.kind==='assignment').map(x=>x.request_id),[head,later],
+    'the ordinary first page lists both queued jobs, oldest first, ahead of the 60 inbox messages');
+  assert.notEqual(store.listPending(worker)[0].kind,'message','the plain first page puts jobs ahead of the inbox');
 
   const handoff=excluded=>store.nextQueued(1,null,worker,{applyHint:false,handoffExclusions:excluded})
     .next_queued?.[0]?.request_id;
