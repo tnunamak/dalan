@@ -22,7 +22,7 @@ try {
   const replay=await h.admin('/cancel-if-queued',{id:queued.id,command_key:'withdraw-'+queued.id},auth(queued));
   assert.equal(replay.body.disposition,'withdrawn_while_queued');
   const conflict=await h.admin('/cancel-if-queued',{id:queued.id,command_key:'another-key'},auth(queued));
-  assert.equal(conflict.status,400); assert.match(conflict.body.error,/KEY_CONFLICT/);
+  assert.equal(conflict.status,409); assert.deepEqual([conflict.body.code,conflict.body.request_certainty],['withdrawal_key_conflict','declined']);
 
   // A claimed job is never cancelled by a withdraw route: it reports the winning acceptance and the worker can still finish.
   const claimed=h.fixture(); await h.submit(claimed);
