@@ -99,37 +99,58 @@ test('the preview CLI never initializes the supplied bridge home or reports read
   } finally { fs.rmSync(temp,{recursive:true,force:true}); }
 });
 
-test('injected setup cannot submit before owner approval; uncertain submit reconciles the same job', async()=>{
+test('injected setup survives each lost reply, with one separately approved pairing and one exact proof', async()=>{
   const {runFirstWorkerSetup}=await import('../src/service-setup-runner.mjs');
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'setup-runner-fixture-'));
-  const journal=openFirstWorkerSetup(dir,binding);
-  let approved=false, acknowledged=false, submitted=[];
-  const reply=(status,extra={})=>({...binding,status,...extra});
+  let installed=false,started=false,approved=false,submitted=false,visible=true,routeAllowed=false;
+  let independent=false,explicit=false,wrongProof=false,foreignDecision=false,foreignStart=false,unsolicitedConfirm=false;
+  const writes=[];
+  const reply=(target,status,extra={})=>({...binding,setup_id:target.setup_id,status,...extra});
+  const pairingRef='fixture-pairing';
+  const installReceipt='fixture-install';
   const api={
-    readRoute:()=>reply('approved',{route_ref:'fixture-route'}),
-    install:()=>reply('ready',{route_approved:true,install_receipt:'fixture-install'}),
-    beginPairing:()=>reply('started',{pairing_ref:'fixture-pairing'}),
-    readPairing:()=>reply(approved?'confirmed':'sign_in_observed',{pairing_ref:'fixture-pairing',owner_approved:approved}),
-    readSmoke:({request_id})=>reply(acknowledged?'completed':'absent',{request_id,
-      claim_worker:binding.worker,claim_receipt:'fixture-claim',result_receipt:'fixture-report',authoritative:true}),
-    submitSmoke:({request_id, job})=>{
-      submitted.push({request_id,job});
-      acknowledged=true;
-      throw new Error('synthetic lost response');
+    readRoute:t=>reply(t,routeAllowed?'approved':'unapproved',{route_ref:'fixture-route'}),
+    readInstall:t=>reply(t,installed&&visible?'ready':'absent',{route_approved:true,install_receipt:installReceipt}),
+    install:t=>{assert.equal(t.route_ref,'fixture-route');writes.push('install');installed=true;throw Error('lost install URL http://private.invalid/secret');},
+    readPairingStart:t=>reply(t,started&&visible?'started':'absent',{pairing_ref:pairingRef,...(foreignStart?{setup_id:'foreign'}:{})}),
+    beginPairing:()=>{writes.push('begin');started=true;throw Error('lost pairing code');},
+    readPairing:t=>reply(t,approved&&visible||unsolicitedConfirm?'confirmed':'sign_in_observed',{pairing_ref:pairingRef,owner_approved:approved||unsolicitedConfirm}),
+    readOwnerDecision:t=>reply(t,'observed',{pairing_ref:foreignDecision?'other-pairing':pairingRef,independent_match:independent,
+      explicit_approval:explicit,display_code:'private-fixture-code'}),
+    approvePairing:t=>{assert.equal(t.pairing_ref,pairingRef);assert.equal(Object.hasOwn(t,'display_code'),false);writes.push('approve');approved=true;throw Error('lost approval reply');},
+    readSmoke:t=>reply(t,submitted&&visible?'completed':'absent',{request_id:t.request_id,
+      claim_worker:wrongProof?'other-worker':binding.worker,claim_receipt:'fixture-claim',result_receipt:'fixture-report',authoritative:true}),
+    submitSmoke:t=>{
+      writes.push(t.request_id);
+      assert.equal(t.job.execution,'none');assert.equal(t.job.consumer,'owner-digest');assert.deepEqual(t.job.inputs,[]);
+      submitted=true;throw Error('synthetic lost response');
     },
   };
+  async function run(){
+    const j=openFirstWorkerSetup(dir,binding);
+    try {return await runFirstWorkerSetup(j,api,options);} finally {j.close();}
+  }
   try {
-    const stopped=await runFirstWorkerSetup(journal,api,options);
-    assert.equal(stopped.blocker,'pairing_not_confirmed');
-    assert.deepEqual(submitted,[]);
-    approved=true;
-    const unknown=await runFirstWorkerSetup(journal,api,options);
-    assert.equal(unknown.blocker,'outcome_unknown');
-    assert.equal(unknown.cursor,'paired');
-    const verified=await runFirstWorkerSetup(journal,api,options);
-    assert.equal(verified.state,'verified');
-    assert.deepEqual(submitted.map(x=>x.request_id),[verified.smoke_request_id]);
-    assert.equal(submitted[0].job.execution,'none');
-    assert.equal(submitted[0].job.consumer,'owner-digest');
-  } finally { journal.close(); fs.rmSync(dir,{recursive:true,force:true}); }
+    assert.equal((await run()).blocker,'route_approval_required');assert.deepEqual(writes,[]);
+    routeAllowed=true;
+    assert.equal((await run()).pending_write,'install');
+    visible=false;assert.equal((await run()).pending_write,'install');assert.deepEqual(writes,['install']);
+    visible=true;assert.equal((await run()).pending_write,'begin_pairing');
+    foreignStart=true;assert.equal((await run()).blocker,'wrong_bridge_or_worker');
+    foreignStart=false;visible=false;assert.equal((await run()).pending_write,'begin_pairing');assert.deepEqual(writes,['install','begin']);
+    visible=true;unsolicitedConfirm=true;assert.equal((await run()).blocker,'pairing_not_confirmed');
+    unsolicitedConfirm=false;explicit=true;assert.equal((await run()).blocker,'pairing_not_confirmed');
+    independent=true;foreignDecision=true;assert.equal((await run()).blocker,'wrong_bridge_or_worker');
+    foreignDecision=false;assert.equal((await run()).pending_write,'approve_pairing');
+    visible=false;assert.equal((await run()).pending_write,'approve_pairing');assert.deepEqual(writes,['install','begin','approve']);
+    visible=true;const unknown=await run();
+    assert.equal(unknown.pending_write,'submit_smoke');
+    assert.deepEqual(writes,['install','begin','approve',unknown.smoke_request_id]);
+    visible=false;assert.equal((await run()).pending_write,'submit_smoke');
+    visible=true;wrongProof=true;assert.equal((await run()).blocker,'smoke_inconclusive');
+    wrongProof=false;
+    const verified=await run();assert.equal(verified.state,'verified');
+    assert.deepEqual(writes,['install','begin','approve',verified.smoke_request_id]);
+    assert.doesNotMatch(fs.readFileSync(path.join(dir,'first-worker-setup.json'),'utf8'),/secret|private-fixture-code|https?:/);
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });

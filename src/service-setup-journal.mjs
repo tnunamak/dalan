@@ -10,8 +10,14 @@ const reasons = new Set(['route_approval_required','pairing_not_confirmed','pair
 const ref = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value);
 const requireRef = value => { if (!ref(value)) throw new Error('invalid setup reference'); return value; };
 const fileFor = home => path.join(home, 'first-worker-setup.json');
+const writes = {
+  waiting_for_route:'install',
+  service_ready:'begin_pairing',
+  waiting_for_owner_confirmation:'approve_pairing',
+  paired:'submit_smoke',
+};
 const retained = new Set(['setup_version','bridge','worker','state','setup_id','smoke_request_id','cursor','updated_at',
-  'install_receipt','pairing_ref','claim_receipt','result_receipt','blocker']);
+  'install_receipt','pairing_ref','claim_receipt','result_receipt','blocker','pending_write','pairing_approval_observed']);
 function checkJournal(row, binding) {
   if (!row || Array.isArray(row) || typeof row!=='object' || row.setup_version!==1 ||
       !ref(row.bridge) || !ref(row.worker) || !ref(row.setup_id) || !ref(row.smoke_request_id) ||
@@ -27,6 +33,12 @@ function checkJournal(row, binding) {
     const valid = cursor>=steps.indexOf(since) ? ref(row[key]) : !Object.hasOwn(row,key);
     if (!valid) throw new Error('invalid setup journal');
   }
+  if (Object.hasOwn(row,'pending_write') &&
+      (!paused || !writes[row.cursor] || row.pending_write!==writes[row.cursor]))
+    throw new Error('invalid setup journal');
+  if (Object.hasOwn(row,'pairing_approval_observed') &&
+      (row.pairing_approval_observed!==true || cursor<steps.indexOf('paired')))
+    throw new Error('invalid setup journal');
   return row;
 }
 
@@ -51,6 +63,11 @@ export function advanceFirstWorkerSetup(current, observed, now=()=>new Date()) {
   const changed = { ...current, updated_at:now().toISOString() };
   if (pause.has(next)) {
     if (!reasons.has(observed.reason)) throw new Error('invalid setup blocker');
+    if (observed.pending_write!==undefined) {
+      if (writes[current.cursor]!==observed.pending_write || observed.reason!=='outcome_unknown')
+        throw new Error('invalid setup write');
+      changed.pending_write=observed.pending_write;
+    }
     return {...changed, state:next, blocker:observed.reason};
   }
   if (steps.indexOf(next)<0 || steps.indexOf(next)!==steps.indexOf(current.cursor)+1) throw new Error('setup step is out of order');
@@ -66,6 +83,8 @@ export function advanceFirstWorkerSetup(current, observed, now=()=>new Date()) {
     changed.claim_receipt = requireRef(observed.claim_receipt);
     changed.result_receipt = requireRef(observed.result_receipt);
   }
+  if (next==='paired' && current.pending_write==='approve_pairing') changed.pairing_approval_observed=true;
+  delete changed.pending_write;
   delete changed.blocker;
   return {...changed,state:next,cursor:next};
 }
