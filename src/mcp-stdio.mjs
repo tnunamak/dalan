@@ -1095,7 +1095,8 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         } catch(error) {
           if(error instanceof AnswerJournalError)
             throw unavailable(error.code,
-              error.code==='answer_journal_corrupt'?'Could not read the saved attempt. Nothing new was sent.':error.message);
+              error.code==='answer_journal_corrupt'?'Could not read the saved attempt. Nothing new was sent.':error.message,
+              error.fix?.length?{fix:error.fix}:undefined);
           throw error;
         }
       }

@@ -3,7 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {inspectJournalFile} from '../src/answer-journal.mjs';
+import {spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {answerContinuingModel,inspectJournalFile} from '../src/answer-journal.mjs';
 import {requesterEvidenceOffer} from '../src/requester-evidence-offer.mjs';
 import {Store} from '../src/store.mjs';
 import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
@@ -289,6 +291,10 @@ test('two different answers cannot replace the same journal while the first post
   assert.equal((await first).structuredContent.answered,true);
   assert.equal(rival.structuredContent.code,'answer_busy');
   assert.deepEqual(sent,['Cedar']);
+  // After release the busy rival reaches a definitive outcome, not busy again:
+  // its different text is refused against the recorded answer and nothing reposts.
+  assert.equal((await dispatch('Birch')).structuredContent.code,'answer_text_mismatch','busy rival retry settles after release');
+  assert.deepEqual(sent,['Cedar']);
   assert.equal((await dispatch('Cedar')).structuredContent.confirmed,true,'retry reads the same answer once the lock releases');
 });
 
@@ -314,4 +320,145 @@ test('same answer digest from an earlier epoch is stale without rewriting the pr
   assert.equal((await dispatch()).structuredContent.disposition,'stale');
   assert.equal(fs.readFileSync(path.join(directory,file),'utf8'),before);
   assert.equal(posts,1);
+});
+
+const sha256=text=>createHash('sha256').update(text,'utf8').digest('hex');
+const modelView=(work,question,extra={})=>({request_id:work,subagent_id:handle,question_id:question,epoch:1,
+  state:'parked',purpose:'clarification',model_answer_replay:1,...extra});
+const answerDispatch=(dir,work,question,call)=>text=>createRequesterWorkRoute(
+  {credential:()=>owner,call,answerReceiptsDir:dir})('dalan_work_answer',
+  {subagent_id:handle,request_id:work,question_id:question,text});
+const savedModelState=(dir,work)=>{
+  const file=fs.readdirSync(path.join(dir,work+'.answers')).find(name=>name.startsWith('+model+'));
+  return inspectJournalFile(dir,work,file).state;
+};
+
+test('killing the lock holder mid-post frees the rival, which then answers exactly once',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-crash-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-model-crash', question='crash:q';
+  let committed, posts=0;
+  const call=async (_route,{method,payload})=>{
+    if(method==='GET') return modelView(work,question,committed?{model_receipt:committed}:{});
+    posts++; committed={epoch:1,answer_digest:payload.authority.answer_digest};
+    return {request_id:work,question_id:question,answered:true};
+  };
+  const dispatch=answerDispatch(dir,work,question,call);
+  const script=`
+    const {answerContinuingModel}=await import(process.env.FXL3_JOURNAL);
+    await answerContinuingModel({receiptsDir:process.env.FXL3_DIR,job:process.env.FXL3_JOB,
+      handle:process.env.FXL3_HANDLE,questionId:'crash:q',text:'Cedar',
+      readQuestion:async()=>({request_id:process.env.FXL3_JOB,subagent_id:process.env.FXL3_HANDLE,
+        question_id:'crash:q',epoch:1,state:'parked',purpose:'clarification',model_answer_replay:1}),
+      post:async()=>{process.stdout.write('IN-POST\\n');setInterval(()=>{},1000);await new Promise(()=>{});}});`;
+  const child=spawn(process.execPath,['--input-type=module','-e',script],{env:{...process.env,
+    FXL3_JOURNAL:new URL('../src/answer-journal.mjs',import.meta.url).pathname,
+    FXL3_DIR:dir,FXL3_JOB:work,FXL3_HANDLE:handle},stdio:['ignore','pipe','pipe']});
+  t.after(()=>{try{child.kill('SIGKILL');}catch{}});
+  let stderr=''; child.stderr.on('data',chunk=>{stderr+=chunk;});
+  await new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>reject(new Error('holder never reached post: '+stderr)),15_000);
+    child.stdout.on('data',chunk=>{if(String(chunk).includes('IN-POST')){clearTimeout(timer);resolve();}});
+    child.on('exit',()=>{clearTimeout(timer);reject(new Error('holder exited early: '+stderr));});
+  });
+  assert.equal((await dispatch('Cedar')).structuredContent.code,'answer_busy','rival is busy while the holder is in the post');
+  child.kill('SIGKILL');
+  await new Promise(resolve=>child.on('exit',resolve));
+  assert.equal((await dispatch('Cedar')).structuredContent.answered,true,'rival succeeds after the holder is killed');
+  assert.equal(posts,1,'the saved attempt is posted exactly once');
+  assert.equal((await dispatch('Cedar')).structuredContent.confirmed,true);
+  assert.equal(posts,1);
+});
+
+test('the lock is per question and a hung holder releases it at the hold bound',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-per-question-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-per-question';
+  // Two questions that shared one of the old 256 lock stripes.
+  const stripe=question=>sha256(JSON.stringify([work,handle,question])).slice(0,2);
+  const first='stripe:0';
+  let second; for(let i=1;!second;i++) if(stripe(`stripe:${i}`)===stripe(first)) second=`stripe:${i}`;
+  let resume, sawPost;
+  const inPost=new Promise(resolve=>{sawPost=resolve;});
+  const held=new Promise(resolve=>{resume=resolve;});
+  const holder=answerContinuingModel({receiptsDir:dir,job:work,handle,questionId:first,text:'Cedar',
+    readQuestion:async()=>modelView(work,first),
+    post:async()=>{sawPost();await held;return {request_id:work,question_id:first,answered:true};}});
+  await inPost;
+  const rival=await answerContinuingModel({receiptsDir:dir,job:work,handle,questionId:second,text:'Birch',
+    readQuestion:async()=>modelView(work,second),
+    post:async()=>({request_id:work,question_id:second,answered:true})});
+  assert.equal(rival.answered,true,'an unrelated question is not wedged by the holder');
+  resume();
+  assert.equal((await holder).answered,true);
+  // A post that never answers cannot hold its question past the bound.
+  const hung='fixture-hung-holder';
+  await assert.rejects(answerContinuingModel({receiptsDir:dir,job:hung,handle,questionId:'hung:q',text:'Cedar',
+    lockHoldTimeoutMs:50,readQuestion:async()=>modelView(hung,'hung:q'),post:()=>new Promise(()=>{})}),
+    error=>error.code==='answer_state_unknown');
+  const retry=await answerContinuingModel({receiptsDir:dir,job:hung,handle,questionId:'hung:q',text:'Cedar',
+    readQuestion:async()=>modelView(hung,'hung:q'),
+    post:async()=>({request_id:hung,question_id:'hung:q',answered:true})});
+  assert.equal(retry.answered,true,'the question is answerable again after the bound');
+});
+
+test('a lock folder or file restored with the wrong mode is repaired; an unsafe one is explained',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-lock-mode-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-lock-mode', question='mode:q';
+  const call=async (_route,{method})=>method==='GET'?modelView(work,question)
+    :{request_id:work,question_id:question,answered:true};
+  const lockDir=path.join(dir,'.model-answer-locks');
+  fs.mkdirSync(lockDir); fs.chmodSync(lockDir,0o755);
+  const lockFile=path.join(lockDir,`${sha256(JSON.stringify([work,handle,question]))}.sqlite`);
+  fs.writeFileSync(lockFile,''); fs.chmodSync(lockFile,0o644);
+  assert.equal((await answerDispatch(dir,work,question,call)('Cedar')).structuredContent.answered,true,
+    'a 0755 lock folder restored from backup does not wedge answers');
+  assert.equal(fs.lstatSync(lockDir).mode&0o777,0o700);
+  assert.equal(fs.lstatSync(lockFile).mode&0o777,0o600);
+  // A symlinked lock folder is not repaired through the link; the refusal
+  // names the path and the mode to set.
+  const unsafe=path.join(dir,'unsafe');
+  fs.mkdirSync(path.join(dir,'elsewhere'));
+  fs.mkdirSync(unsafe);
+  fs.symlinkSync(path.join(dir,'elsewhere'),path.join(unsafe,'.model-answer-locks'));
+  const refused=await answerDispatch(unsafe,work,question,call)('Cedar');
+  assert.equal(refused.structuredContent.code,'answer_state_unknown');
+  const guidance=[refused.structuredContent.error,...(refused.structuredContent.fix??[])].join(' ');
+  assert.match(guidance,/\.model-answer-locks/);
+  assert.match(guidance,/0700/);
+});
+
+test('a receipt confirming this text at the current epoch settles a mismatched journal',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-receipt-settle-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  // Saved revision differs from the current epoch, receipt epoch matches it.
+  const work='fixture-receipt-revision', question='receipt:q';
+  let epoch=1, receipt, posts=0;
+  const call=async (_route,{method,payload})=>{
+    if(method==='GET') return modelView(work,question,{epoch,...(receipt?{model_receipt:receipt}:{})});
+    posts++; receipt={epoch,answer_digest:payload.authority.answer_digest};
+    throw Object.assign(new Error('lost fixture reply'),{kind:'transport'});
+  };
+  const dispatch=answerDispatch(dir,work,question,call);
+  assert.equal((await dispatch('Cedar')).isError,true);
+  epoch=2; receipt={epoch:2,answer_digest:sha256('Cedar')};
+  assert.equal((await dispatch('Cedar')).structuredContent.confirmed,true,
+    'receipt epoch matching the current epoch confirms, despite the saved revision');
+  assert.equal(savedModelState(dir,work),'stale','the mismatched entry is settled, not left prepared');
+  assert.equal(posts,1);
+  // Saved text differs from the confirmed digest.
+  const other='fixture-receipt-text';
+  let otherReceipt, otherPosts=0;
+  const otherCall=async (_route,{method,payload})=>{
+    if(method==='GET') return modelView(other,question,otherReceipt?{model_receipt:otherReceipt}:{});
+    otherPosts++;
+    throw Object.assign(new Error('lost fixture reply'),{kind:'transport'});
+  };
+  const otherDispatch=answerDispatch(dir,other,question,otherCall);
+  assert.equal((await otherDispatch('Cedar')).isError,true);
+  otherReceipt={epoch:1,answer_digest:sha256('Birch')};
+  assert.equal((await otherDispatch('Birch')).structuredContent.confirmed,true);
+  assert.equal(savedModelState(dir,other),'stale','the different-text entry is settled, not left prepared');
+  assert.equal(otherPosts,1);
 });

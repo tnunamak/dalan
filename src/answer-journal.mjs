@@ -331,30 +331,73 @@ function replaceJournal(file,entry,io){
   finally{ io.rmSync(tmp,{force:true}); }
   return entry;
 }
-export async function answerContinuingModel({ receiptsDir, job, handle, questionId, text, readQuestion, post, io=fs }) {
+// Repair a wrong mode (e.g. receipts restored from backup as 0755/0644) when the
+// entry is ours and not a symlink; anything else is reported with the exact fix.
+function repairMode(target, want, kind) {
+  let stat;
+  try { stat=fs.lstatSync(target); } catch (error) { if(error.code==='ENOENT') return; throw error; }
+  const rightKind=kind==='directory'?stat.isDirectory():stat.isFile();
+  const owned=typeof process.getuid!=='function'||stat.uid===process.getuid();
+  if(rightKind&&!stat.isSymbolicLink()&&owned&&(stat.mode&0o777)!==want) {
+    try { fs.chmodSync(target,want); stat=fs.lstatSync(target); } catch { /* reported below */ }
+  }
+  if(!rightKind||stat.isSymbolicLink()||(stat.mode&0o777)!==want)
+    throw new AnswerJournalError('answer_state_unknown',
+      `Could not lock the saved answer safely. Nothing was sent. The model answer lock ${kind} ${target} must be a private ${kind} with mode 0${want.toString(8)}; it is currently mode 0${(stat.mode&0o777).toString(8)}${stat.isSymbolicLink()?' and a symlink':''}.`,
+      [`set mode 0${want.toString(8)} on ${target} (for example: chmod 0${want.toString(8)} ${target}), replacing it first if it is a symlink or not a ${kind}, then answer again`]);
+}
+// Bound how long the lock holder may wait on the bridge, so a hung readback or
+// POST cannot wedge this question (or, with per-question locks, any other) for
+// the life of the process. A timed-out POST may still land; the prepared
+// journal makes the same-text retry reconcile it by readback, as with a lost reply.
+const LOCK_HOLD_TIMEOUT_MS=60_000;
+function boundedAwait(deadline, start, what) {
+  const remaining=deadline-Date.now();
+  if(remaining<=0) return Promise.reject(new AnswerJournalError('answer_state_unknown',
+    `The answer ${what} did not finish within the time one answer may hold its lock. Nothing new was prepared; answer again with the same text to resume the saved attempt.`));
+  let timer;
+  return Promise.race([Promise.resolve().then(start),
+    new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new AnswerJournalError('answer_state_unknown',
+      `The answer ${what} did not finish within the time one answer may hold its lock. It may or may not have been applied; answer again with the same text to resume the saved attempt.`)),remaining); })])
+    .finally(()=>clearTimeout(timer));
+}
+export async function answerContinuingModel({ receiptsDir, job, handle, questionId, text, readQuestion, post, io=fs, lockHoldTimeoutMs=LOCK_HOLD_TIMEOUT_MS }) {
   checkInput(job,questionId,text);
   if (typeof receiptsDir!=='string'||!path.isAbsolute(receiptsDir)||
       typeof handle!=='string'||!/^sg_[A-Za-z0-9_-]{16,128}$/u.test(handle))
     throw new AnswerJournalError('answer_state_unknown','Could not bind the local journal to this continuing work. Nothing was sent.');
   const file=modelFile(receiptsDir,job,handle,questionId), digest=sha256(text);
-  // A stable, bounded lock set outside per-job answer directories does not obstruct their retention prune.
-  // The kernel frees the SQLite lock on process exit. Hold it across readback, any replacement, POST and settlement.
+  // One lock file per question, outside per-job answer directories so it does not obstruct their retention
+  // prune; the file count is bounded by the questions answered from these receipts, like the journals.
+  // The kernel frees the SQLite lock on process exit, including SIGKILL. Hold it across readback, any
+  // replacement, POST and settlement, for at most lockHoldTimeoutMs of bridge waiting.
   const dir=path.join(receiptsDir,'.model-answer-locks');
-  const stripe=sha256(JSON.stringify([job,handle,questionId])).slice(0,2);
+  const lockFile=path.join(dir,`${sha256(JSON.stringify([job,handle,questionId]))}.sqlite`);
   const busy='another model answer is in progress';
   let unlock;
   try {
     mkdirDurable(dir,fs);
-    const stat=fs.lstatSync(dir);
-    if(!stat.isDirectory()||stat.isSymbolicLink()||(stat.mode&0o777)!==0o700) throw new Error('unsafe model answer lock directory');
-    unlock=acquirePrivateLock(path.join(dir,`${stripe}.sqlite`),busy);
+    repairMode(dir,0o700,'directory');
+    repairMode(lockFile,0o600,'file');
+    unlock=acquirePrivateLock(lockFile,busy);
   } catch(error) {
     if(error.message===busy) throw new AnswerJournalError('answer_busy','Another answer is being checked or sent. Retry after it finishes. Nothing was sent by this call.');
-    throw new AnswerJournalError('answer_state_unknown','Could not lock the saved answer safely. Nothing was sent.');
+    if(error instanceof AnswerJournalError) throw error;
+    throw new AnswerJournalError('answer_state_unknown',
+      `Could not lock the saved answer safely. Nothing was sent. Check the model answer lock folder ${dir} (mode 0700) and lock file ${lockFile} (mode 0600): ${error.message}`,
+      [`make sure ${dir} is a private directory with mode 0700 and ${lockFile} is a private regular file with mode 0600, then answer again`]);
   }
+  const deadline=Date.now()+(Number.isFinite(lockHoldTimeoutMs)&&lockHoldTimeoutMs>0?lockHoldTimeoutMs:LOCK_HOLD_TIMEOUT_MS);
   try {
-    return await answerContinuingModelLocked({file,digest,job,handle,questionId,text,readQuestion,post,io});
-  } finally { unlock(); }
+    return await answerContinuingModelLocked({file,digest,job,handle,questionId,text,io,
+      readQuestion:()=>boundedAwait(deadline,readQuestion,'readback'),
+      post:envelope=>boundedAwait(deadline,()=>post(envelope),'post')});
+  } finally {
+    // An unlock failure (e.g. SQLite ROLLBACK) must never mask the answer
+    // result or the original typed error; closing the database and process
+    // exit both release the kernel lock.
+    try { unlock(); } catch { /* result or original error stands */ }
+  }
 }
 async function answerContinuingModelLocked({file,digest,job,handle,questionId,text,readQuestion,post,io}) {
   const read=()=>{
@@ -378,9 +421,14 @@ async function answerContinuingModelLocked({file,digest,job,handle,questionId,te
     throw new AnswerJournalError('answer_state_unknown','The bridge did not verify the original question and owner scope. Nothing was sent.');
   const reply={request_id:job,question_id:questionId};
   if(view.model_receipt?.answer_digest===digest){
-    if(view.model_receipt.epoch!==view.epoch||(entry&&entry.expected_revision!==view.epoch))
+    if(view.model_receipt.epoch!==view.epoch)
       return {...reply,disposition:'stale'};
-    if(entry?.text_sha256===digest) setState(file,entry,'committed',io);
+    // The bridge confirms this text at the current epoch. Settle the journal
+    // either way: committed only when the saved attempt is exactly this one,
+    // stale when its revision or text differs, so no entry is left prepared
+    // to be re-reported on every retry.
+    if(entry) setState(file,entry,
+      entry.text_sha256===digest&&entry.expected_revision===view.epoch?'committed':'stale',io);
     return {...reply,answered:true,confirmed:true};
   }
   if(view.model_receipt){
