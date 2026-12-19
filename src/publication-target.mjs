@@ -3,7 +3,8 @@
 // A protected branch is the comparison target, never the destination of a push, so only the namespace Dalan writes to is judged here.
 // Pure over one injected reader: `gh(args, label)` returns the trimmed text of a gh call made with the publisher login, or throws.
 
-export const TARGET_CODES = Object.freeze(['protected_namespace', 'namespace_unavailable', 'visibility_changed', 'publisher_identity_mismatch', 'repository_identity_changed', 'publication_audience_unenforced']);
+export const TARGET_CODES = Object.freeze(['protected_namespace', 'namespace_unavailable', 'visibility_changed', 'publisher_identity_mismatch', 'repository_identity_changed', 'publication_audience_unenforced', 'publication_dispatch_unenforced', 'publication_payload_changed']);
+const exactProviderId = value => Number.isSafeInteger(value) && value > 0;
 const VISIBILITIES = new Set(['public', 'private', 'internal']);
 
 // Three small reads. jq keeps each answer to one word, so a wrapped or odd reply is rejected rather than half read.
@@ -35,7 +36,8 @@ export function readPublicationTarget(gh, { repo, branch }) {
   // the admin-gated classic reads would refuse every publication, which R-122 rules out.
   const login = api('user', '.login', 'read the publisher login');
   if (!VISIBILITIES.has(visibility)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not say whether ' + repo + ' is public or private' } };
-  if (!/^[1-9]\d{0,17}$/.test(repoId ?? '') || !/^[1-9]\d{0,17}$/.test(ownerId ?? '') || extra.length) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not give the numeric IDs of ' + repo + ' and its owner' } };
+  if (!/^[1-9]\d{0,17}$/.test(repoId ?? '') || !/^[1-9]\d{0,17}$/.test(ownerId ?? '') ||
+      !exactProviderId(Number(repoId)) || !exactProviderId(Number(ownerId)) || extra.length) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not give the numeric IDs of ' + repo + ' and its owner' } };
   if (!/^\d{1,6}$/.test(rules)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not answer the branch rules for ' + branch } };
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$/.test(login)) return { problem: { code: 'namespace_unavailable', detail: 'GitHub did not name the publisher login' } };
   // An absent branch has no readable classic-protection answer: record that unavailable state (null /
@@ -86,6 +88,8 @@ export function patternMatches(pattern, branch) {
 // The first read is the baseline. A later read must match it. Returns null when the target is as it was and writable, else the cause.
 export function judgeTarget(read, { baseline = null, principal, requireEnforceableAudience = false }) {
   if (read.problem) return read.problem;
+  if(!exactProviderId(read.repo_id)||!exactProviderId(read.owner_id))
+    return {code:'namespace_unavailable',detail:'the publication destination has no exact repository and owner identity'};
   if (read.login.toLowerCase() !== String(principal).toLowerCase()) {
     return { code: 'publisher_identity_mismatch', detail: 'gh is signed in as ' + read.login + ', but the publisher attestation names ' + principal };
   }
@@ -107,4 +111,39 @@ export function judgeTarget(read, { baseline = null, principal, requireEnforceab
     return {code:'publication_audience_unenforced',detail:'the publishing route cannot enforce a private audience at the time of sending'};
   }
   return null;
+}
+
+
+// This proof is about a provider-enforced conditional write, not the CLI's latest observation.
+// There is no such installed transport in this build. No owner grant, past receipt or config
+// switch can substitute for it. The injected proof in unit tests never grants a real send.
+const dispatchUnenforced = () => ({code:'publication_dispatch_unenforced',
+  detail:'the transport cannot condition this write on the exact repository, owner, audience and outgoing data'});
+const payloadFields = ['stage','ref','base_ref','tree','commit','parent','closure','scope','scan_rules','scan_epoch','draft_body','route'];
+const nonEmpty = value=>typeof value==='string'&&value.length>0&&value.length<=1024;
+const payloadComplete = value=>payloadFields.every(key=>
+  key==='draft_body'&&value.stage==='branch' ? value[key]===null : nonEmpty(value[key]));
+export function publicationDispatchCapability(expected, provider) {
+  const binding=provider?.binding;
+  if(!expected||!exactProviderId(expected.repo_id)||!exactProviderId(expected.owner_id)||
+    !['branch','draft'].includes(expected.stage)||!VISIBILITIES.has(expected.visibility)||
+    !payloadComplete(expected)||
+    provider?.provider_enforced!==true||!binding||
+    ['repo_id','owner_id','visibility',...payloadFields].some(key=>binding[key]!==expected[key]))
+    return dispatchUnenforced();
+  return null;
+}
+export async function publicationDispatchCut({expected,checkClaim,readCurrent,provider}) {
+  const frozen=Object.freeze({...expected});
+  await checkClaim(); // no target/scan observation made before this await can be the final observation
+  const current=readCurrent();
+  if(!current||!exactProviderId(current.repo_id)||!exactProviderId(current.owner_id))
+    return {code:'namespace_unavailable',detail:'the exact publication destination could not be read after the ledger check'};
+  if(current.repo_id!==frozen.repo_id||current.owner_id!==frozen.owner_id)
+    return {code:'repository_identity_changed',detail:'the repository or owner changed after the ledger check'};
+  if(current.visibility!==frozen.visibility)
+    return {code:'visibility_changed',detail:'the publication audience changed after the ledger check'};
+  if(payloadFields.some(key=>current[key]!==frozen[key]))
+    return {code:'publication_payload_changed',detail:'the exact outgoing binding or scanner changed after the ledger check'};
+  return publicationDispatchCapability(frozen,provider);
 }
