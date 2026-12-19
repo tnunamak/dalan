@@ -26,8 +26,9 @@ function run(argv, input) {
     child.stdin.end(input ?? '');
   });
 }
-async function startService() {
-  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+async function startService(extraEnv = {}) {
+  port = undefined;
+  const child = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env: { ...env, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
   children.add(child);
   let output = '';
   child.stdout.setEncoding('utf8').on('data', c => { output += c; const m = output.match(/MCP listening on 127\.0\.0\.1:(\d+)/); if (m) port = Number(m[1]); });
@@ -72,6 +73,23 @@ async function main() {
   const sendTyped = (j, more) => call('finish',{
     request_id:j.requestId,claim_id:j.claimId,outcome:'failed',result:'A fixture failure.',...more,
   });
+  const trackProbe = async label => {
+    const payload = { schema_version: 1, request_id: `req_${randomUUID()}`, brief: `track probe: ${label}`, inputs: [], expected_output: 'one line', execution_scope: 'read-only' };
+    const submit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--deliver', 'none', '--stdin', '--json'], JSON.stringify(payload));
+    assert(submit.code === 0, `track probe submit failed ${submit.stderr}`);
+    const admission = JSON.parse(submit.stdout).admission;
+    assert(admission?.track_record, `track probe has no track_record: ${submit.stdout}`);
+    return admission.track_record;
+  };
+  const trackBefore = await trackProbe('before typed finishes');
+  const completedTyped = await newClaim('completed with failure type');
+  const completedRefused = await call('finish', { request_id: completedTyped.requestId, claim_id: completedTyped.claimId,
+    outcome: 'completed', result: 'done', failure_type: 'usage_cap' });
+  assert.equal(completedRefused.isError, true, completedRefused.text);
+  assert.equal(completedRefused.structured?.code, 'invalid_failure_type');
+  assert.equal((await stored(completedTyped.requestId)).report, null);
+  const completedClean = await call('finish', { request_id: completedTyped.requestId, claim_id: completedTyped.claimId, outcome: 'completed', result: 'done' });
+  assert(!completedClean.isError, `completed finish after label rejection failed ${completedClean.text}`);
   const typed = await newClaim('canonical failure type');
   for (const bridgeOnly of ['expired','owner_cancelled','lease_expired','skipped_by_bridge','check_failed','unknown']) {
     const refused = await sendTyped(typed,{failure_type:bridgeOnly});
@@ -112,7 +130,48 @@ async function main() {
     assert.equal(old.failure_type_source,'worker_text_inference');
     assert.equal(old.report.failure_type,undefined);
   }
-  console.log('PASS canonical failure_type validates, persists, and reaches requester advice');
+  const trackAfter = await trackProbe('after typed finishes');
+  const reasonDelta = type => (trackAfter.unable_to_run_reasons[type] ?? 0) - (trackBefore.unable_to_run_reasons[type] ?? 0);
+  assert.equal(trackAfter.outcomes.owner_cancelled - trackBefore.outcomes.owner_cancelled, 0,
+    'a rejected owner_cancelled label must never count as owner_cancelled');
+  assert.equal(trackAfter.outcomes.refused_by_provider - trackBefore.outcomes.refused_by_provider, 1,
+    'only the provider-refusal outcome counts as refused_by_provider, not the provider_refusal label');
+  assert.equal(reasonDelta('usage_cap'), 1);
+  assert.equal(reasonDelta('provider_refusal'), 1, 'the provider_refusal label counts only as an unable_to_run reason');
+  assert.equal(reasonDelta('usage_break'), 1);
+  assert.equal(reasonDelta('unknown'), 1);
+  assert.equal(trackAfter.outcomes.unable_to_run - trackBefore.outcomes.unable_to_run, 4);
+  console.log('PASS canonical failure_type validates, persists, reaches requester advice, and counts in the track record');
+
+  // A protocol job's typed finish and replay go through the server too (protocol-v0 profile).
+  await stopService(service);
+  service = await startService({ DALAN_CATALOG_PROFILE: 'protocol-v0' });
+  const protocolId = `req_${randomUUID()}`;
+  const protocolPayload = { schema_version: 1, request_id: protocolId, brief: 'protocol typed finish', inputs: [], scope_paths: [],
+    execution_scope: 'read-only', expected_output: 'evidence',
+    protocol: { profile: 'job-v0', source: 'source', scope: 'scope', policy: 'policy', destination: 'owner', retain_until_ms: Date.now() + 86400000 } };
+  const protocolSubmit = await run([process.execPath, 'bin/dalan.mjs', 'submit', '--deliver', 'none', '--stdin', '--json'], JSON.stringify(protocolPayload));
+  assert(protocolSubmit.code === 0, `protocol submit failed ${protocolSubmit.stderr} ${protocolSubmit.stdout}`);
+  const protocolRevision = async () => (await stored(protocolId)).protocol_revision;
+  const protocolClaim = await call('claim', { request_id: protocolId, claimant: 'fake-worker',
+    command_key: 'claim-typed', expected_revision: await protocolRevision() });
+  assert(!protocolClaim.isError, `protocol claim failed ${protocolClaim.text}`);
+  const protocolFinish = label => call('finish', { request_id: protocolId, claim_id: protocolClaim.data.claim_id,
+    outcome: 'failed', summary: 'Fixture worker failure',
+    result: JSON.stringify({ source: 'source', policy: 'policy', deliverable: 'offline result' }),
+    failure_type: label, command_key: 'finish-typed', expected_revision: 2, epoch: protocolClaim.data.epoch });
+  const protocolReceipt = await protocolFinish('usage_cap');
+  assert(!protocolReceipt.isError, `protocol typed finish failed ${protocolReceipt.text}`);
+  const protocolReplay = await protocolFinish('usage_cap');
+  assert(!protocolReplay.isError, `protocol typed replay failed ${protocolReplay.text}`);
+  assert.equal(protocolReplay.data.receipt_id, protocolReceipt.data.receipt_id);
+  assert.match((await protocolFinish('usage_break')).text, /already_accepted/);
+  const protocolStored = await stored(protocolId);
+  assert.equal(protocolStored.report.failure_type, 'usage_cap');
+  assert.equal(protocolStored.failure_type_source, 'worker_reported_structured');
+  await stopService(service);
+  service = await startService();
+  console.log('PASS protocol job typed finish and replay via server');
 
   // 1. No summary at all: the report is stored with a summary taken from the first non-empty line of the result.
   let job = await newClaim('missing summary');

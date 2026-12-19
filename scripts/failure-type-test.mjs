@@ -2,7 +2,7 @@
 // Failure classification: structured worker signals win, prose is only a labelled fallback,
 // and usage_cap/provider_refusal are typed instead of folded into usage_break/worker_blocked.
 import assert from 'node:assert/strict';
-import { failureTypes, inferWorkerReport } from '../src/failure-type.mjs';
+import { failureTypes, inferWorkerReport, workerFailureTypes } from '../src/failure-type.mjs';
 
 assert.ok(failureTypes.includes('usage_cap'));
 assert.ok(failureTypes.includes('provider_refusal'));
@@ -47,6 +47,7 @@ try {
   finish(legacy,start(legacy),undefined,'failed','quota exceeded, retry in 60s');
   // Emulate a populated schema-89 database from before the nullable column existed.
   store.db.exec('ALTER TABLE reports DROP COLUMN failure_type');
+  store.db.exec('ALTER TABLE late_evidence DROP COLUMN failure_type');
   store.db.close();
   store=new Store(file);
   assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,89);
@@ -71,10 +72,47 @@ try {
   assert.equal(store.get(refusal).report.failure_type,'provider_refusal');
   assert.deepEqual(lifecycleAdvice(store.get(refusal)).map(a=>a.code),['provider_refused']);
 
+  // Every worker-reportable type reaches requester advice with a classified acceptability.
+  const {acceptabilityOf,REFUSAL_ACCEPTABILITY}=await import('../src/refusal-acceptability.mjs');
+  for(const type of workerFailureTypes) {
+    const advice=lifecycleAdvice({failure_type:type,failure_type_source:'worker_reported_structured'});
+    assert.equal(advice.length,1,type); assert.equal(advice[0].code,type);
+    assert.ok(Object.hasOwn(REFUSAL_ACCEPTABILITY,type),type);
+    assert.equal(advice[0].acceptable,acceptabilityOf(type),type);
+  }
+  assert.equal(acceptabilityOf('guardian_denied'),'no');
+  assert.equal(acceptabilityOf('transport_error'),'unknown');
+  assert.equal(acceptabilityOf('adapter_error'),'unknown');
+
+  // Cancelled finishes keep the label as late-evidence identity, like terminal replay.
+  const late='cancelled_typed_finish', lateClaim=start(late);
+  store.cancel(late,'owner cancelled');
+  const lateFinish=label=>{try{finish(late,lateClaim,label);assert.fail('cancelled finish must throw');}
+    catch(error){return JSON.parse(error.message);}};
+  assert.equal(lateFinish('usage_cap').contradiction,undefined);
+  assert.equal(store.get(late).late_evidence.failure_type,'usage_cap');
+  assert.equal(store.get(late).report,null);
+  assert.equal(lateFinish('usage_cap').contradiction,undefined);
+  assert.match(lateFinish('usage_break').message,/different output was already kept/);
+  assert.equal(store.get(late).late_evidence.failure_type,'usage_cap');
+
+  // Parent-binary style access to a labelled database: SELECT * surfaces the extra
+  // column harmlessly, prose-only classification ignores it, and an explicit-column
+  // insert omits it (NULL) instead of failing.
+  const parentRow=store.db.prepare('SELECT * FROM reports WHERE request_id=?').get(typed);
+  assert.equal(parentRow.failure_type,'usage_cap');
+  const {failure_type:_ignored,...parentView}=parentRow;
+  assert.equal(inferWorkerReport(parentView).type,'unknown');
+  store.db.prepare(`INSERT INTO late_evidence(request_id,claim_id,epoch,worker,outcome,summary,result,full_sha256,truncated,created_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?)`).run(typed,'parent-claim',1,'dot','failed','parent summary','parent result','parent-hash',0,new Date().toISOString());
+  assert.equal(store.db.prepare("SELECT failure_type FROM late_evidence WHERE claim_id='parent-claim'").get().failure_type,null);
+  store.db.prepare("DELETE FROM late_evidence WHERE claim_id='parent-claim'").run();
+
   store.db.close();
   store = new Store(file);
   assert.equal(store.get(typed).failure_type,'usage_cap');
   assert.equal(store.get(legacy).report.failure_type,undefined);
+  assert.equal(store.get(late).late_evidence.failure_type,'usage_cap');
 } finally {
   try {store?.db.close();} finally {rmSync(fixture,{recursive:true,force:true});}
 }
