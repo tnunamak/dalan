@@ -162,11 +162,16 @@ test('W4-46 RevokeAfterAdmissionBlocksTheJobKeepsItsDeadlineAndLeavesAnOpenClaim
   assert.deepEqual(envelope(s, 'rev-run'), before, 'the original deadline is kept');
   // A new job naming a revoked artifact is refused at admission.
   assert.equal(refusal(() => consumer(s, 'rev-new', art))?.code, 'input_scope_revoked');
+  assert.equal(s.hasQueuedFor(['dot']), false, 'a blocked queued row cannot wake the worker');
+  // Simulate the old lease entering the idle-claim scan without mutating the original claim.
+  s.idleClaims=()=>[claimBefore];
+  assert.equal(s.hasWakeFor('dot'), false, 'a blocked old claim cannot wake the worker');
+  const diagnostic = s.pendingResumeOffers('dot').find(row => row.request_id === 'rev-run');
+  assert.equal(diagnostic?.blocked, true, 'internal diagnosis retains the blocked resume');
   // The blocked job is no queue head: a later job is listed and starts.
   submit(s, payload('rev-next'));
-  assert.deepEqual(s.listPending('dot').filter(r => r.request_id.startsWith('rev-')).map(r => [r.request_id, !!r.blocked]), [['rev-next', false], ['rev-wait', true]]);
+  assert.deepEqual(s.listPending('dot').filter(r => r.request_id.startsWith('rev-')).map(r => [r.request_id, !!r.blocked]), [['rev-next', false], ['rev-run', true], ['rev-wait', true]]);
   // Both the queued block and a former grant whose lease expired must stay out of the worker poll.
-  s.idleClaims=()=>[claimBefore];
   const poll=()=>s.listPending('dot',{workerPoll:true,withMessages:false});
   const worker=poll();
   assert.deepEqual(worker.map(r=>r.request_id),['rev-next']);
