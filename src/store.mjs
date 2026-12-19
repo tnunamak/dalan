@@ -465,7 +465,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
     throw new Error('invalid worker_claim_hint');
   const workerMaxClaims=value.worker_max_claims??{};
   if(value.worker_max_claims===null||typeof workerMaxClaims!=='object'||Array.isArray(workerMaxClaims)||
-    Object.entries(workerMaxClaims).some(([worker,n])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(n)||n<1||n>10))
+    Object.entries(workerMaxClaims).some(([worker,n])=>!/^[a-z][a-z0-9_-]{0,31}$/.test(worker)||!Number.isInteger(n)||n<0||n>10))
     throw new Error('invalid worker_max_claims');
   const workerCallerReserve=value.worker_caller_reserve??{};
   if(value.worker_caller_reserve===null||typeof workerCallerReserve!=='object'||Array.isArray(workerCallerReserve)||
