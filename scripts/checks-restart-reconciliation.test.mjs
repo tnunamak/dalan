@@ -6,6 +6,11 @@ import test from 'node:test';
 import {hostChecksStep} from '../src/checks-enable.mjs';
 import {unitName} from '../src/service.mjs';
 
+test('the usual CI shard manifest selects this restart regression',()=>{
+  const segments=JSON.parse(fs.readFileSync(new URL('./test-segments.json',import.meta.url),'utf8'));
+  assert.ok(segments.includes('node --test scripts/checks-restart-reconciliation.test.mjs'));
+});
+
 test('explicit restart applies unchanged configured host checks and does not claim serving readiness',t=>{
   const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dalan-checks-reconcile-')));
   t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
