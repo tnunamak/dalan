@@ -238,9 +238,45 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     return ops.requestIdForBranch?.(branch, repo) ?? null;
   }
 
+  // When autonomous discovery cannot prove publisher identity, reconcile
+  // only durable exact receipts through the ordinary number-scoped reader.
+  // Historical publication evidence does not authorize new repair, use or
+  // publish effects under this read path.
+  if (ops.getRecordedPull) {
+    const wanted = new Map();
+    for (const row of record.byAction('publish')) {
+      if (row.state !== 'done' || row.key !== 'publish:' + row.object) continue;
+      const {url,pr,head,branch} = parse(row.detail);
+      const match = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/([1-9]\d{0,8})$/.exec(url ?? '');
+      if (!match || pr !== Number(match[2]) || !/^[a-f0-9]{40}$/.test(head ?? '') ||
+          typeof branch !== 'string' || !branch) continue;
+      const entry = repoPolicy(policy, match[1]);
+      if (!entry || !(entry.repair || entry.publish && entry.decide_merged) ||
+          !record.isPushed(entry.name,pr,head)) continue;
+      const object = entry.name + '#' + pr, prior = wanted.get(object);
+      const receipt = {id:row.object,entry,url,pr,head,branch};
+      // Ambiguous original jobs or intent for the same number are not authority.
+      wanted.set(object,prior === undefined ? receipt : null);
+    }
+    for (const [object,receipt] of wanted) {
+      if (!receipt) continue;
+      await guard(object, async () => {
+        const {id,entry,url,pr,head,branch} = receipt;
+        if (!(await ops.owns(id))) return;
+        const pull = await ops.getRecordedPull(entry.name,pr);
+        if (pull?.number !== pr || pull.url?.toLowerCase() !== url.toLowerCase() ||
+            pull.headSha !== head || pull.head !== branch || pull.isCrossRepository !== false ||
+            pull.headRepositoryOwner?.toLowerCase() !== entry.name.split('/')[0].toLowerCase()) return;
+        const state = pull.state === 'merged' && pull.merged === true ? 'merged'
+          : pull.merged === false && ['open','closed'].includes(pull.state) ? pull.state : null;
+        if (state) act(object,'reconcile_pull','reconcile:'+object,'observed_'+state);
+      });
+    }
+  }
+
   // ---- 2. Repair failing pull requests ----
   for (const [name, entry] of Object.entries(policy.repos)) {
-    if (!entry.repair) continue;
+    if (ops.getRecordedPull || !entry.repair) continue;
     await guard(name, async () => {
       for (const pull of await pullsOf(name)) await guard(`${name}#${pull.number}`, () => repairOne(name, entry, pull));
     });
@@ -442,7 +478,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
 
   // ---- 3. Record decisions for merged work ----
   for (const [name, entry] of Object.entries(policy.repos)) {
-    if (!entry.decide_merged || !(entry.publish || entry.repair)) continue;
+    if (ops.getRecordedPull || !entry.decide_merged || !(entry.publish || entry.repair)) continue;
     await guard(name, async () => {
       for (const pull of await pullsOf(name)) {
         if (!pull.merged && pull.state !== 'closed') continue;
