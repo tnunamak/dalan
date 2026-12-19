@@ -144,13 +144,16 @@ export function regularDigest(file, cap = RETENTION.perRunBytes) {
 }
 // The regular files under a run's out/, sorted, at most `max`, each with its size and SHA-256 up to `hashCap` bytes. A linked out/
 // lists nothing; a link, FIFO or device inside it is left out.
-export function listOutFiles(runDir, { max, hashCap }) {
+const unavailableFileInventory = () => Object.assign(new LentError('lent_file_inventory_unavailable',
+  'This platform cannot verify the retained run file inventory.'), {retryable:false});
+export function listOutFiles(runDir, { max, hashCap, platform=process.platform, io=fs, openRoot=openOutDir }) {
+  if(platform!=='linux') throw unavailableFileInventory();
   const files = [];
   let root;
-  try { root = openOutDir(runDir); } catch { return files; }
+  try { root = openRoot(runDir); } catch { return files; }
   const walk = (dirFd, rel) => {
     let entries;
-    try { entries = fs.readdirSync(`/proc/self/fd/${dirFd}`, { withFileTypes: true }); } catch { return; }
+    try { entries = io.readdirSync(`/proc/self/fd/${dirFd}`, { withFileTypes: true }); } catch { return; }
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (files.length >= max) return;
       if (!entry.isDirectory() && !entry.isFile()) continue;
@@ -163,8 +166,16 @@ export function listOutFiles(runDir, { max, hashCap }) {
       } finally { fs.closeSync(fd); }
     }
   };
-  try { walk(root, ''); } finally { fs.closeSync(root); }
+  try { walk(root, ''); } finally { io.closeSync(root); }
   return files;
+}
+// Preserve the retained run receipt even when its file inventory cannot be observed.
+export function retainedLentFileInventory(runDir, options) {
+  try { return {files:listOutFiles(runDir,options)}; }
+  catch(error) {
+    if(error?.code!=='lent_file_inventory_unavailable') throw error;
+    return {files_unavailable:{code:error.code,retryable:false}};
+  }
 }
 // exit.json is written inside the unit, where the command can write too. The wrapper exits with the command's own status (128 plus
 // the signal number for a signal), and the manager is the issuer of that status: when it reports a failed unit, exit.json counts
@@ -394,7 +405,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       const manifest = { run_id: id, worker: done.worker, request_id: done.request_id, tool: done.tool, args_digest: done.args_digest, argv_digest: sha256(done.argv),
         environment: done.env_name, environment_version: done.env_version, isolation: done.isolation ? JSON.parse(done.isolation) : { ...DEFAULT_ISOLATION }, sources: JSON.parse(done.sources), state, cause: done.cause, exit_code: done.exit_code, signal: done.signal,
         started_at: done.started_at, ended_at: done.ended_at, captured_at: iso(now()),
-        out_log_bytes: log?.bytes ?? 0, out_log_sha256: log === undefined ? sha256('') : log?.sha256 ?? null, files: listOutFiles(done.dir, { max: 500, hashCap: RETENTION.perRunBytes }) };
+        out_log_bytes: log?.bytes ?? 0, out_log_sha256: log === undefined ? sha256('') : log?.sha256 ?? null, ...retainedLentFileInventory(done.dir, { max: 500, hashCap: RETENTION.perRunBytes }) };
       const text = JSON.stringify(manifest, null, 1);
       // Written beside and renamed into place: whatever the command left at manifest.json (a file, a link) is replaced, never kept.
       // Readers check the file against manifest_sha256, so a manifest the bridge did not write is never served.

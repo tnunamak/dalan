@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { RegistryError } from './tool-registry.mjs';
 import { LentError, ENV_NAME, RESOURCE_NAME, maskBuffer, readMasked, maxSecretBytes as maxSecret } from './lent-env.mjs';
-import { TERMINAL, openNoFollow, openAt, openOutDir, listOutFiles } from './lent-run.mjs';
+import { TERMINAL, openNoFollow, openAt, openOutDir, retainedLentFileInventory } from './lent-run.mjs';
 import { validRepo, validSha } from './lent-source.mjs';
 import { redactOutput } from './redaction.mjs';
 import { createLentSnapshotHandler, snapshotSchema } from './lent-snapshot.mjs';
@@ -133,7 +133,7 @@ export function noteAttachedClaimTools(store,response,{worker,subject,connection
     response.claim_id?'attached_tools_grant':'attached_tools_get',names);
 }
 
-export function createLentTools({ store, lent, environments, source, claimSource, now = () => Date.now(), log = () => {} }) {
+export function createLentTools({ store, lent, environments, source, claimSource, inventoryPlatform=process.platform, now = () => Date.now(), log = () => {} }) {
   const db = store.db;
   // Fail closed: if the environment cannot be read, its secrets cannot be masked, so nothing is returned.
   // A run's output is masked with the environment version it ran under. After that environment's secrets rotate, a worker read is refused
@@ -221,7 +221,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
   }
   function listFiles(r) {
     if (r.purged_at) return { files: [], bytes: 'purged' };
-    return { files: listOutFiles(r.dir, { max: FOLLOW.maxFiles, hashCap: 16 * 1024 ** 2 }) };
+    return retainedLentFileInventory(r.dir,{max:FOLLOW.maxFiles,hashCap:16*1024**2,platform:inventoryPlatform});
   }
   function grepFile(r, { fd, stat }, pattern, cursor, owner) {
     let regex;
@@ -293,7 +293,12 @@ export function createLentTools({ store, lent, environments, source, claimSource
   }
   function files(r, { path: rel, offset = 0, length, grep, cursor } = {}, { owner = false } = {}) {
     const head = view(r);
-    if (rel === undefined) { const secrets = secretsFor(r, { owner }); const listed = listFiles(r); return { ...head, ...listed, ...(listed.files ? { files: listed.files.map(f => ({ ...f, path: maskBuffer(Buffer.from(f.path), secrets).toString() })) } : {}) }; }
+    if (rel === undefined) {
+      const listed=listFiles(r);
+      if(listed.files_unavailable) return {...head,...listed};
+      const secrets=secretsFor(r,{owner});
+      return {...head,...listed,files:listed.files.map(f=>({...f,path:maskBuffer(Buffer.from(f.path),secrets).toString()}))};
+    }
     if (r.purged_at) throw new RegistryError('purged', 'the files of this run were purged; its manifest remains');
     const opened = openOut(r, rel);
     try {
@@ -341,7 +346,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
         catch { fileList = []; withheld = true; }
       }
       return { run_id: r.id, tool: r.tool, isolation: r.isolation ? JSON.parse(r.isolation) : { home: 'visible', network: 'on' }, state: TERMINAL.has(r.state) ? r.state : 'in_flight', ...(TERMINAL.has(r.state) ? {} : { run_state: r.state }),
-        exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at, argv_digest: sha256(r.argv), out_log_sha256: manifest?.out_log_sha256 ?? null, files: fileList, ...(withheld ? { files_withheld: true } : {}),
+        exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at, argv_digest: sha256(r.argv), out_log_sha256: manifest?.out_log_sha256 ?? null, ...(manifest?.files_unavailable ? {files_unavailable:manifest.files_unavailable} : {files:fileList}), ...(withheld ? { files_withheld: true } : {}),
         ...(r.cause ? { cause: r.cause } : {}) };
     });
   }
