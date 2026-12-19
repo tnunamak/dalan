@@ -42,7 +42,8 @@ export function migrateDeletedCandidateCleanup(db) {
     completed_at TEXT,
     CHECK((state='pending')=(outcome IS NULL))
   );
-  CREATE INDEX IF NOT EXISTS job_deleted_candidates_pending ON job_deleted_candidates(recorded_at,request_id) WHERE state='pending';`);
+  CREATE INDEX IF NOT EXISTS job_deleted_candidates_pending ON job_deleted_candidates(recorded_at,request_id) WHERE state='pending';
+  CREATE INDEX IF NOT EXISTS job_deleted_candidates_path ON job_deleted_candidates(json_extract(candidate,'$.materialized_path'));`);
 }
 
 export const jobDeletion=(db,id)=>db.prepare('SELECT request_id,deleted_at FROM job_deletions WHERE request_id=?').get(id)??null;
