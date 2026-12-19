@@ -17,21 +17,24 @@ const fixture=(t,{authorized=true,supported=true,dropReply=false,decline=false,l
   const held=store.claim(old,'fixture-worker');
   assert.ok(held.claim_id);
   let writes=0;
+  const offers=new Map(), gets=[];
   const route=createRequesterWorkRoute({credential:()=>authorized?owner:'foreign-fixture-token',call:async(path,o)=>{
     if(path==='/status') return {owner_features:{continuing_subagents:1,...(supported?{active_correction:1}:{})}};
     if(path.startsWith('/subagent?'))return store.subagentHistory(handle,o.token,0);
-    if (path.startsWith('/get?')) {
-      const url=new URL(path,'https://fixture.invalid');
+    if(path.startsWith('/get?')) {
+      gets.push(path);
+      const q=new URLSearchParams(path.slice('/get?'.length)), id=q.get('id');
       assert.equal(o.method,'GET');
       assert.equal(o.token,owner);
-      assert.equal(url.searchParams.get('id'),next);
-      assert.equal(url.searchParams.get('subagent_id'),handle);
-      assert.equal(url.searchParams.get('peek'),'1');
-      assert.equal(url.searchParams.get('receive'),'recover');
-      const saved=store.db.prepare("SELECT json_extract(receipt,'$.offer_fingerprint') AS fingerprint FROM owner_submit_commands WHERE request_id=?").get(next);
-      assert.ok(saved?.fingerprint);
-      assert.equal(url.searchParams.get('offer_fingerprint'),saved.fingerprint);
-      return {...store.get(next),subagent_id:handle,offer_identity_verified:true};
+      assert.equal(q.get('peek'),'1');
+      assert.equal(q.get('receive'),'recover');
+      if(!store.hasAssignment(id)) throw {code:'unknown_request'};
+      const fingerprint=q.get('offer_fingerprint');
+      const verified=fingerprint!==null&&fingerprint===offers.get(id)&&q.get('subagent_id')===handle;
+      if(fingerprint!==null&&!verified) throw {code:'work_offer_unverified'};
+      const view=store.get(id);
+      return {request_id:id,subagent_id:handle,status:view.status,report:view.report,
+        progress:view.progress,selected_worker:worker,offer_identity_verified:verified};
     }
     assert.equal(path,'/submit');
     ++writes;
@@ -46,13 +49,14 @@ const fixture=(t,{authorized=true,supported=true,dropReply=false,decline=false,l
     assert.equal(grant.binding.target_worker,worker);
     const r=store.submit(p.assignment,delivery,null,p.owner_token,false,null,'normal',null,p.assignment,null,
       grant.binding.target_worker,null,'none',null,null,p.command_key,null,null,null,null,null,p.revises,null,undefined,scope);
+    offers.set(p.assignment.request_id,workOfferFingerprint(p,o.token));
     if(dropReply&&writes===1) throw Object.assign(new Error('fixture: reply dropped after Store commit'),{kind:'transport'});
     if (loseReply) throw new Error('fixture lost correction reply after commit');
     return {...r,...store.continuingAttribution(p.assignment.request_id)};
   }});
   const dispatch=(brief,id=next,parent=old)=>handleFrame({jsonrpc:'2.0',id:5,method:'tools/call',params:{name:'dalan_work_correct',
     arguments:{subagent_id:handle,prior_request_id:parent,assignment:assignment(id,brief)}}},{requesterWork:route});
-  return {store,held,dispatch,route,writes:()=>writes};
+  return {store,held,dispatch,route,gets,writes:()=>writes};
 };
 test('active MCP correction fences stale finish, retains handle and worker, and is idempotent',async t=>{
   const f=fixture(t);
@@ -217,6 +221,25 @@ test('a lost correction reply is unconfirmed, but retries the same linked replac
       .map(row=>row.request_id),[next]);
   };
   linked();
+  // Replay the exact advised tuple, not just its shape: dalan_work_recover must
+  // send that fingerprint to /get and return the committed successor's receipt.
+  const recover=args=>handleFrame({jsonrpc:'2.0',id:17,method:'tools/call',params:{name:'dalan_work_recover',
+    arguments:args}},{requesterWork:f.route});
+  const recovered=(await recover(recovery)).result;
+  assert.equal(recovered.isError,undefined,JSON.stringify(recovered));
+  assert.equal(recovered.structuredContent.request_id,next);
+  assert.equal(recovered.structuredContent.subagent_id,handle);
+  assert.equal(recovered.structuredContent.status,f.store.get(next).status);
+  assert.equal(f.gets.length,1);
+  const getQuery=new URLSearchParams(f.gets[0].slice('/get?'.length));
+  assert.equal(getQuery.get('id'),recovery.request_id);
+  assert.equal(getQuery.get('peek'),'1');
+  assert.equal(getQuery.get('receive'),'recover');
+  assert.equal(getQuery.get('subagent_id'),recovery.subagent_id);
+  assert.equal(getQuery.get('offer_fingerprint'),recovery.offer_fingerprint);
+  const tampered=(await recover({...recovery,offer_fingerprint:'0'.repeat(64)})).result;
+  assert.equal(tampered.isError,true);
+  assert.equal(tampered.structuredContent.code,'work_offer_unverified');
   const replay=(await f.dispatch('Choose Birch.',recovery.request_id)).result;
   assert.equal(replay.isError,undefined);
   assert.equal(replay.structuredContent.request_id,next);
