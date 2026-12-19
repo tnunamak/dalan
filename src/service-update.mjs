@@ -698,7 +698,7 @@ const KEPT_FORWARD = new Set(['rollback_past_new_commit', 'rollback_unverified',
 const UPDATE_FAILURES = new Set(['rolled_back', 'rollback_failed', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root', 'commit_uncertain', 'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch']);
 // After the switch, the running service must carry the identity the update promised. A promise that exists is checked
 // against what the service reported: a field it left out, or sent as the wrong type, is a mismatch, never a skip.
-// A leg is skipped only when there is no promise (no rehearsal schema, no issuer key on the old service).
+// A leg is skipped only when there is no promise (no rehearsal schema, no reported or configured issuer).
 export function cutoverMismatch(live, { schemaTo, issuer, workspace }) {
   if (Number.isInteger(schemaTo) && live.schema_version !== schemaTo) return ['candidate_schema_mismatch', Number.isInteger(live.schema_version) ? `schema ${live.schema_version}, expected ${schemaTo}` : `did not report its schema version, expected ${schemaTo}`];
   if (typeof issuer === 'string' && live.issuer_generation !== issuer) return ['candidate_issuer_mismatch', typeof live.issuer_generation === 'string' ? 'the issuer key generation changed' : 'did not report its issuer key generation'];
@@ -710,7 +710,7 @@ function incompatible(reason,detail) {
     {code:'update_incompatible',updateOutcome:'update_incompatible',reason,detail});
 }
 
-function requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal,storedIssuer}) {
+function requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal,storedIssuer,storedIssuerPresent}) {
   const workspace=!!receipt.enable_workspace,t3=!!receipt.enable_t3;
   for(const proof of [base,liveAgain,tested]) {
     if((proof.update_protocol===1||proof.enable_workspace!==undefined)&&proof.enable_workspace!==workspace)
@@ -722,9 +722,15 @@ function requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal
   // Only the two old-service readings and its configured signing generation are comparable.
   const oldIssuer=base.issuer_generation,newReading=liveAgain.issuer_generation;
   const validIssuer=value=>value===null||typeof value==='string'&&value.length>0;
+  const legacyOmission=base.update_protocol===undefined&&liveAgain.update_protocol===undefined&&
+    oldIssuer===undefined&&newReading===undefined;
+  // A legacy endpoint cannot name its issuer. Bind the new service to the
+  // persisted generation from the same config fenced before and after stopping.
   if((base.update_protocol===1&&(!validIssuer(oldIssuer)||!validIssuer(newReading)))||
     (tested.update_protocol===1&&(typeof tested.issuer_generation!=='string'||!tested.issuer_generation))||
-    oldIssuer!==newReading||(storedIssuer!==null&&storedIssuer!==oldIssuer))
+    oldIssuer!==newReading||
+    (legacyOmission ? storedIssuerPresent&&(!validIssuer(storedIssuer)||storedIssuer===null) :
+      storedIssuer!==null&&storedIssuer!==oldIssuer))
     throw incompatible('issuer','The running authorization issuer does not match its earlier or configured identity.');
   const validSchema=value=>Number.isSafeInteger(value)&&value>0;
   const from=base.schema_version,again=liveAgain.schema_version,to=tested.schema_version;
@@ -734,6 +740,7 @@ function requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal
       (from!==undefined&&rehearsal.schema_from!==from)||(to!==undefined&&rehearsal.schema_to!==to)))||
     (!rehearsal&&validSchema(from)&&validSchema(to)&&from!==to))
     throw incompatible('store','The running, candidate or migrated Store format does not agree with the migration rehearsal.');
+  return legacyOmission ? storedIssuer : newReading;
 }
 function failedUpdate(error, phase) {
   const outcome = UPDATE_FAILURES.has(error.updateOutcome) || NOT_STARTED.has(error.updateOutcome) ? error.updateOutcome : 'failed';
@@ -884,9 +891,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
     };
     const recoverySchema=verifyUpgradeCustody();
     phase = 'verify_compatibility';
+    const configRoot=defaultPath(home,'.config/dot-bridge');
+    const storedIssuerPresent=fs.existsSync(path.join(configRoot,'as-jwks.json'));
+    const storedIssuer=issuerGeneration(configRoot);
     if(configurationDigest(home,receipt)!==configBeforeCandidate) throw incompatible('config','Service configuration changed during the migration rehearsal.');
-    requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal,
-      storedIssuer:issuerGeneration(defaultPath(home,'.config/dot-bridge'))});
+    const expectedIssuer=requirePrecutoverCompatibility({base,liveAgain,tested,receipt,rehearsal,
+      storedIssuer,storedIssuerPresent});
     phase = 'switch';
     // Refuse to begin the switch, with nothing changed, unless the time left covers the drain, the stop and the switch's own reserve.
     const healthWindow = switchHealthWindow(healthTimeoutMs, rehearsal);
@@ -935,7 +945,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       phase = 'health_check';
       const live = await probeReady(probe, home, { ...receipt, repo: candidate }, healthWindow);
       if (live.version !== r.version || !completeCatalogs(tested, live, workers) || !catalogsEqual(tested, live, workers)) fail('updated service health or worker catalogs failed');
-      const mismatch = cutoverMismatch(live, { schemaTo: rehearsal?.schema_to, issuer: liveAgain.issuer_generation, workspace: receipt.enable_workspace });
+      const mismatch = cutoverMismatch(live, { schemaTo: rehearsal?.schema_to, issuer: expectedIssuer, workspace: receipt.enable_workspace });
       if (mismatch) { const e = new Error(`updated service ${mismatch[1]}`); e.cutoverOutcome = mismatch[0]; throw e; }
       phase = 'commit';
       receipt.repo = candidate; receipt.version = r.version; receipt.release_integrity = r.dist.integrity;
