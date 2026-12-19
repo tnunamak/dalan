@@ -258,3 +258,60 @@ test('M-249: a question-park terminal report passes its own reason to onSystemTe
   assert.match(seen[0].receipt, /^report_/);
   assert.equal(seen[0].reason, 'question_unanswered');
 });
+
+const correct = (s, id, prior_id, withdraw = false) => {
+  const p = payload(id);
+  return s.submit(p, { mode: 'none' }, '', 'owner', false, null, 'normal', null, p, null,
+    'dot', null, 'host', null, null, 'correct-' + id, null, null, null, null, null,
+    { prior_id, prior_token: 'owner', ...(withdraw ? { withdraw_prior: true } : {}) });
+};
+
+test('a non-withdrawing correction leaves the exact unanswered question held and creates no successor', () => {
+  const { store } = open();
+  const id = 'awaiting-question', edit = 'correction-successor';
+  submit(store, id);
+  const first = claim(store, id);
+  ask(store, id, first, 'q1');
+  assert.match(refusal(() => correct(store, edit, id)).message, /revises_prior_question_open/);
+  assert.equal(store.hasAssignment(edit), false);
+  assert.equal(park(store, id).state, 'parked');
+  assert.equal(park(store, id).claim_id, first.claim_id);
+  assert.equal(park(store, id).epoch, first.epoch);
+  assert.equal(store.get(id).revised_by, null);
+  assert.equal(answer(store, id, 'q1', 'original answer').answered, true);
+  assert.match(refusal(() => correct(store, edit, id)).message, /revises_prior_question_open/);
+  store.releaseWorkerClaim(id, first.claim_id, first.epoch, 'fixture acknowledged');
+  const later = claim(store, id, 'later-original');
+  assert.equal(later.epoch, first.epoch + 1);
+  assert.equal(store.consumeAnswer(id, later.claim_id, 'q1').answer, 'original answer');
+  assert.equal(correct(store, edit, id).request_id, edit);
+  assert.equal(store.get(id).status, 'claimed', 'the ordinary correction does not withdraw the original');
+});
+
+test('withdrawing correction retires the original question but stop-unproved still charges its lane', () => {
+  const { store } = open();
+  const id = 'awaiting-withdrawal', edit = 'withdrawn-successor';
+  submit(store, id);
+  const first = claim(store, id);
+  ask(store, id, first, 'q1');
+  const remaining = store.freeLanes('local-principal', 'dot', 6, 6);
+  const receipt = correct(store, edit, id, true);
+  assert.equal(receipt.request_id, edit);
+  assert.equal(correct(store, edit, id, true).duplicate, true);
+  assert.equal(store.get(id).status, 'cancelled');
+  assert.equal(store.get(id).revised_by.request_id, edit);
+  assert.equal(store.get(edit).revises.request_id, id);
+  const stoppedQuestion = park(store, id);
+  assert.equal(stoppedQuestion.state, 'retired');
+  assert.equal(stoppedQuestion.claim_id, first.claim_id);
+  assert.equal(stoppedQuestion.epoch, first.epoch);
+  assert.deepEqual(answer(store, id, 'q1', 'late'), { request_id: id, question_id: 'q1', disposition: 'stale' });
+  const oldFinish = refusal(() => store.finish(id, first.claim_id, 'completed', 'late fixture', 'late'));
+  assert.equal(code(oldFinish), 'question_parked');
+  assert.match(oldFinish.message, /will not return to the queue/);
+  assert.equal(report(store, id), undefined);
+  assert.equal(report(store, edit), undefined);
+  assert.equal(store.freeLanes('local-principal', 'dot', 6, 6), remaining);
+  assert.equal(store.stopUnprovedHold(id, first.claim_id).epoch, first.epoch);
+  assert.equal(store.get(id).compute_stopped, false);
+});

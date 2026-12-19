@@ -39,7 +39,7 @@ const typed = (error, message, extra = {}) => Object.assign(new Error(JSON.strin
 export const jobParkedRefusal = id => typed('job_parked',
   `Request ${id} is waiting for an answer to its question. It comes back to the queue when the answer arrives. This affects only ${id}.`, { request_id: id });
 export const runFencedRefusal = (id, claimId, park) => typed('question_parked',
-  `You asked question ${park.question_id} on ${id}, so this run's claim ${claimId} is over. Stop work on this job, and call release with this claim if your tools include it. The job comes back to the queue with the answer, and a new claim continues it.`,
+  `You asked question ${park.question_id} on ${id}, so this run's claim ${claimId} is over. Stop work on this job, and call release with this claim if your tools include it. ${park.state === 'retired' ? 'The earlier job has ended and will not return to the queue.' : 'The job comes back to the queue with the answer, and a new claim continues it.'}`,
   { request_id: id, question_id: park.question_id });
 export const answerNotConsumedRefusal = (id, park) => typed('answer_not_consumed',
   `Question ${park.question_id} on ${id} has its answer, and this run has not read it yet. Call consume_answer with this claim and question_id ${park.question_id} first; ask a new question only after that. This affects only ${id}.`,

@@ -2582,6 +2582,12 @@ export class Store {
           .get(revises.prior_id,targetWorker??'dot');
         if(!active) throw new Error('revises_prior_not_active: the prior job no longer waits for this worker');
       }
+      // Plain revisions promise not to withdraw the earlier grant. Don't create two
+      // branches of authority over a live question; leave the original untouched.
+      // A keyed withdrawal retires the exact question in the cancellation
+      // transaction without treating cancellation as proof that its run stopped.
+      if(!old&&!revises.withdraw_prior&&this.correctionWaitingForQuestion(revises.prior_id,prior.status))
+        throw new Error('revises_prior_question_open: resolve the question on the original job before correcting it, or explicitly withdraw the original through its authorized route.');
       if(!old) assertLinkedReplacementAllowed(this.db,revises.prior_id,prior.status,payload.request_id);
       if(!old&&revises.withdraw_prior&&['queued','claimed'].includes(prior.status)&&this.isProtocolJob(revises.prior_id))
         throw new Error('withdraw_prior requires the protocol cancellation path for this prior job');
@@ -5125,6 +5131,20 @@ export class Store {
     return this.db.prepare('SELECT n.id,n.at,n.text,d.delivered_at,d.claim_id,d.epoch FROM owner_notes n LEFT JOIN note_deliveries d ON d.note_id=n.id WHERE n.request_id=? ORDER BY n.sequence').all(id)
       .map(({delivered_at,claim_id,epoch,...note})=>({...note,receipt:delivered_at?{state:'delivered',at:delivered_at,claim_id,epoch}:ended?{state:'superseded',reason:'the job ended before a worker read this note'}:{state:'queued',since:note.at}}));
   }
+  correctionWaitingForQuestion(id,status) {
+    if(!['queued','claimed'].includes(status)) return false;
+    // A parked question (including accepted-but-unconsumed input) has authority
+    // on its original job even if that run already released its claim.
+    if(openPark(this.db,id)) return true;
+    if(status!=='claimed') return false;
+    const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(id);
+    if(!claim||this.leaseExpired(claim)) return false;
+    return !!this.db.prepare(`SELECT 1 FROM job_questions q
+      LEFT JOIN continuing_question_declines d USING(request_id,question_id)
+      WHERE q.request_id=? AND q.claim_id=? AND q.epoch=?
+        AND q.answered_at IS NULL AND q.consumed_at IS NULL AND d.question_id IS NULL
+      LIMIT 1`).get(id,claim.claim_id,claim.epoch);
+  }
   // A clarification row keeps the shape it had before purposes existed; a row with another purpose shows it.
   questions(id) { this.assertProtocolAvailable(id);return this.db.prepare('SELECT q.*, d.decided_at AS declined_at FROM job_questions q LEFT JOIN continuing_question_declines d USING(request_id,question_id) WHERE q.request_id=? ORDER BY q.rowid').all(id).map(({purpose,declined_at,...row})=>{
     const park=parkFor(this.db,id,row.question_id);
@@ -7598,7 +7618,7 @@ export class Store {
   }
   // The run asked a question and is over: every call but its release meets this refusal.
   parkFenceRefusal(id,claimId) {
-    return runFencedRefusal(id,claimId,this.db.prepare('SELECT question_id FROM question_parks WHERE request_id=? AND claim_id=? ORDER BY rowid DESC LIMIT 1').get(id,claimId)??{question_id:null});
+    return runFencedRefusal(id,claimId,this.db.prepare('SELECT question_id,state FROM question_parks WHERE request_id=? AND claim_id=? ORDER BY rowid DESC LIMIT 1').get(id,claimId)??{question_id:null});
   }
   // revive:false is for owner-side checks (answering a question): only the worker's own call shows its run came back.
   assertClaim(id,claimId,subject='local-principal',worker='dot',{release=false,revive=true,finishing=false}={}) {
