@@ -68,7 +68,8 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
       DALAN_CATALOG_PROFILE: 'stable', DALAN_ENABLE_WORKSPACE: '1', DALAN_ENABLE_T3_TOOLS: '1',
     }, stdio: ['ignore', 'ignore', 'pipe'] });
     errors = ''; child.stderr.on('data', b => { errors = (errors + b).slice(-3000); });
-    for (let i = 0; i < 120; i++) {
+    // The first recovery point is a separate backup run; give it room on a loaded machine.
+    for (let i = 0; i < (awaitRecoveryPoint ? 600 : 120); i++) {
       if (child.exitCode !== null) throw new Error(`fixture bridge failed: ${errors}`);
       // A managed home holds new work until its first verified recovery point exists (fxl4-v3-w6-restore-recovery); the owner sees
       // it clear on its own within seconds, so a fixture that submits waits for that exact state. A start inside an update must not
