@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createToolRegistry } from '../src/tool-registry.mjs';
 import http from 'node:http';
 import { readLines } from '../src/request-log.mjs';
 import { spawn } from 'node:child_process';
@@ -70,15 +71,24 @@ try {
   await waitFor(()=>ready,'service');
   const secret=(await readFile(join(home,'.config','dot-bridge','env'),'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
   const scopedSynthetic=syntheticThreadList().threads.filter(t=>t.id.length<=128).slice(0,51);
-  const store=new Store(join(home,'.local/share/dot-bridge/bridge.db'));
+  const dbPath=join(home,'.local/share/dot-bridge/bridge.db'), fixtureEnvironment='fixture-environment';
+  const store=new Store(dbPath);
   // Each destination keeps one claimed job open. The owner's worker cap sets the worker's pool cap K (src/w1-pool.mjs).
   store.limits={...store.limits,workerMaxClaims:{dot:1000}};
   const destinations=['thread_a','thread_b','thread_fake','thread_epipe','thread_after_epipe','thread_fail','thread_after_failure',...scopedSynthetic.map(t=>t.id)];
   for(const [index,thread] of destinations.entries()) {
     const payload={schema_version:1,request_id:`req_fixture_${index}`,brief:'fixture',inputs:[],expected_output:'result',execution_scope:'read-only'};
-    store.submit(payload,thread,null,'owner');store.claim(payload.request_id,'fixture','local-principal',1000,null,'dot');
+    store.submit(payload,thread,fixtureEnvironment,'owner');store.claim(payload.request_id,'fixture','local-principal',1000,null,'dot');
   }
   store.db.close();
+  const approvedSend=args=>{
+    const approval=new Store(dbPath);
+    try {createToolRegistry({store:approval}).grant('t3_thread_send','dot',{version:1,
+      request_id:`req_fixture_${destinations.indexOf(args.threadId)}`,thread_id:args.threadId,
+      environment_id:fixtureEnvironment,arguments:args},{for:'10m'});}
+    finally {approval.db.close();}
+    return rpc(secret,'t3_thread_send',args);
+  };
   // t3_thread_list returns the compact shape, never the raw t3code payload
   const list=toolResult(await rpc(secret,'t3_thread_list',{status:'all'}));
   assert(JSON.stringify(list.threads.map(t=>t.id))==='["thread_b","thread_a"]'&&list.total===2&&list.shown===2&&list.truncated===false,'compact list: '+JSON.stringify(list));
@@ -90,11 +100,11 @@ try {
   assert(read.command==='read','read command');
   assert(read.args.includes('--origin')&&read.args.includes('http://127.0.0.1:3773'),'origin not pinned');
   assert((await rpc(secret,'t3_thread_create',{prompt:'no unscoped creation'})).result.isError,'worker cannot create arbitrary threads');
-  const send=toolResult(await rpc(secret,'t3_thread_send',{threadId:'thread_fake',mode:'queue',wakeSettled:true,provider:'claudeAgent',model:'claude-haiku-4-5',permission:'full-access',message:'hello send'}));
+  const send=toolResult(await approvedSend({threadId:'thread_fake',mode:'queue',wakeSettled:true,provider:'claudeAgent',model:'claude-haiku-4-5',permission:'full-access',message:'hello send',idempotency_key:'approved'}));
   assert(send.command==='send'&&send.stdin==='hello send'&&send.args.includes('--wake-settled'),'send stdin wake');
   const partial=toolResult(await rpc(secret,'t3_thread_wait',{threadId:'thread_fake',timeoutMs:2500}));
   assert(partial.still_running===true&&partial.partial.thread.id==='thread_fake','wait partial');
-  assert(toolResult(await rpc(secret,'t3_thread_set',{threadId:'thread_fake',provider:'claudeAgent',model:'claude-haiku-4-5'})).command==='set','set command');
+  assert((await rpc(secret,'t3_thread_set',{threadId:'thread_fake',provider:'claudeAgent',model:'claude-haiku-4-5'})).result.isError,'set has no supported standing effect');
   const ownerNotices=async()=>(await readFile(join(home,'owner-notices'),'utf8')).trim().split('\n').map(JSON.parse);
   // One notify scenario: concurrent/sequential retries replay the first success.
   const notices=(await Promise.all([rpc(secret,'notify_owner',{text:'short alert'}),rpc(secret,'notify_owner',{text:'short alert'})])).map(toolResult);
@@ -111,10 +121,10 @@ try {
     assert(invalid.result.isError,'invalid explicit notify key accepted');
   }
   assert((await ownerNotices()).length===2&&calls.length===0,'invalid key or ntfy fallback caused another effect');
-  const failed=await rpc(secret,'t3_thread_send',{threadId:'thread_fake',message:'force failure'});
+  const failed=await approvedSend({threadId:'thread_fake',message:'force failure',idempotency_key:'existing-failure'});
   assert(failed.result.isError,'expected t3 failure');
-  const epiped=await rpc(secret,'t3_thread_send',{threadId:'thread_epipe',message:'x'.repeat(262144)});
-  assert(epiped.result.isError && epiped.result.content[0].text.includes('fixture closed stdin before reading'),'early-close fixture not reached: '+JSON.stringify(epiped));
+  const epiped=await approvedSend({threadId:'thread_epipe',message:'x'.repeat(262144),idempotency_key:'existing-early-close'});
+  assert(epiped.result.isError && epiped.result.content[0].text.includes('may have been accepted'),'early-close fixture not reached: '+JSON.stringify(epiped));
   assert(await readFile(join(home,'early-stdin-close'),'utf8')==='0','early-close child consumed stdin');
   assert(toolResult(await rpc(secret,'t3_thread_read',{threadId:'thread_after_epipe'})).thread.id==='thread_after_epipe','service did not survive child stdin closure');
   assert((await rpc(secret,'t3_thread_read',{threadId:'thread_fail'})).result.isError,'expected t3 read failure');
@@ -133,7 +143,7 @@ try {
   const audit=await run([process.execPath,'bin/dot-worker.mjs','audit','--json']);
   assert(audit.code===0,audit.stderr);
   const entries=JSON.parse(audit.stdout).entries;
-  for(const tool of ['t3_thread_list','t3_thread_read','t3_thread_send','t3_thread_wait','t3_thread_set','notify_owner']) assert(entries.some(row=>row.tool===tool&&row.result_status==='success'),`missing audit ${tool}`);
+  for(const tool of ['t3_thread_list','t3_thread_read','t3_thread_send','t3_thread_wait','notify_owner']) assert(entries.some(row=>row.tool===tool&&row.result_status==='success'),`missing audit ${tool}`);
   assert(entries.some(row=>row.tool==='t3_thread_send'&&row.result_status.startsWith('error:')),'missing failure audit');
   assert(entries.some(row=>row.tool==='t3_thread_send'&&row.text_sha256===createHash('sha256').update('hello send').digest('hex')&&row.text_preview===null),'missing send text digest audit');
   const listAudit=entries.find(row=>row.tool==='t3_thread_list'&&row.result_status==='success'&&row.args_summary.status==='all');

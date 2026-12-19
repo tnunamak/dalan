@@ -2338,13 +2338,18 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         // Linearization point: this synchronous live-grant read follows the last await before
         // send/set invokes the CLI. A revoke committed before it refuses the effect. No claim
         // is made about revokes after CLI dispatch cancelling an external effect.
-        authorize();
-        if(name==='t3_thread_list') {
+        if(!t3ReadTools.has(name)) {
+          result=await toolRegistry.dispatchT3Standing(name,principal,t3Arguments,audience=>
+            control.runT3Tool(name,t3Arguments,{worker:principal.worker,subject:principal.subject,
+              claimId:audience.requestId,expectedEnvironment:audience.environmentId}));
+        } else if(name==='t3_thread_list') {
+          authorize();
           const data=await t3.callT3(t3.listArgs({cwd:a.cwd,project:a.projectId,status:a.status,workspace_mode:a.workspaceMode}));
           const threads=authorize();
           result=control.compactThreadList({...data,threads:(data.threads??[]).filter(t=>threads.has(t.id))});
           result._audit_ids={threadIds:result.threads.map(t=>t.id),projectIds:result.projects.map(p=>p.id)};
         } else {
+          authorize();
           result=await control.runT3Tool(name,t3Arguments,{worker:principal.worker,subject:principal.subject});
           // Wait/read results require current authority. Writes linearize at dispatch:
           // revocation afterward cannot turn a successful effect into a denied receipt.

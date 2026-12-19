@@ -26,11 +26,13 @@ try {
   registry.remove('t3_thread_send');
   registry.initializeT3Grants(names,['dot']);
   assert.deepEqual(registry.listTools('dot').tools,[],'internal authority records are never ordinary dispatch tools');
-  registry.grant('t3_thread_send','dot',{threads:[]});
-  registry.grant('t3_thread_send','dot');
-  const scope=()=>store.db.prepare('SELECT scope FROM tool_grants WHERE tool=? AND worker=?').get('t3_thread_send','dot').scope;
+  assert.throws(()=>registry.grant('t3_thread_send','dot',{threads:[]}),{code:'invalid_tool'});
+  assert.throws(()=>registry.grant('t3_thread_send','dot'),{code:'invalid_tool'});
+  registry.grant('t3_thread_read','dot',{threads:[]});
+  registry.grant('t3_thread_read','dot');
+  const scope=()=>store.db.prepare('SELECT scope FROM tool_grants WHERE tool=? AND worker=?').get('t3_thread_read','dot').scope;
   assert.deepEqual(JSON.parse(scope()),{threads:[]},'repeated grant without scope must preserve narrowing');
-  registry.grant('t3_thread_send','dot',null);
+  registry.grant('t3_thread_read','dot',null);
   assert.equal(scope(),null,'explicit null restores the default job-derived scope');
   store.db.prepare('UPDATE registered_tools SET handler=? WHERE name=?').run(JSON.stringify({kind:'echo'}),'t3_thread_send');
   assert.throws(()=>registry.t3Threads('t3_thread_send',{worker:'dot',subject:'fixture'}),unavailable,'top-level authorization must require the internal handler kind');

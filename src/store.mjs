@@ -4312,6 +4312,17 @@ export class Store {
       .run(this.stamp(),edge,id,claimId);
     if(this.w1StartupConfig)this.w1ConfigWitness.bind(this.w1StartupConfig,id,claimId,'grant_exposure');
   }
+  markT3StandingExposure(claim,tool) {
+    if(!this.db.isTransaction) throw new Error('exposure stamp requires a transaction');
+    const previous=this.exposureMark(claim);
+    const tools=[...new Set([...(previous?.basis.tools??[]),tool])].sort();
+    const kinds={...previous?.basis.kinds,[tool]:'t3_control'};
+    const changed=this.db.prepare(`UPDATE claims SET effect_exposed_at=?,effect_exposed_basis=?
+      WHERE request_id=? AND claim_id=? AND epoch=? AND state='active'`)
+      .run(previous?.at??this.stamp(),JSON.stringify({edge:previous?.basis.edge??'t3_standing_effect',tools,kinds}),
+        claim.request_id,claim.claim_id,claim.epoch).changes;
+    if(changed!==1) throw new Error('T3 effect exposure claim changed');
+  }
   // Tool edges (list_tools, call_tool_*) disclose or use effect-capable authority with no claim write of their own. Before the reply or
   // the dispatch, every active claim of the worker takes the mark, with the tools in force at that moment (a later tool joins the set).
   // The handler kind of a registered tool now, or null when it is not registered or its handler has no kind.

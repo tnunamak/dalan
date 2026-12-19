@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { createToolRegistry } from '../src/tool-registry.mjs';
 import { Store } from '../src/store.mjs';
 import { portFromListeningBanner } from '../src/test-support/port.mjs';
 
@@ -50,10 +51,14 @@ process.stdin.on('end', () => {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()).result;
   const invocations = () => fs.existsSync(record) ? fs.readFileSync(record, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
   const stop = async () => { child.kill('SIGTERM'); if (child.exitCode === null) await new Promise(r => child.once('exit', r)); fs.rmSync(home, { recursive: true, force: true }); };
-  const grantThread=thread=>{
+  const grantThread=(thread,arguments_)=>{
     const store=new Store(path.join(home,'.local/share/dot-bridge/bridge.db'));
     const payload={schema_version:1,request_id:'req_local_scope',brief:'fixture',inputs:[],expected_output:'result',execution_scope:'read-only'};
-    store.submit(payload,thread,null,'owner');store.claim(payload.request_id,'fixture','local-principal',6,null,'dot');store.db.close();
+    const environment_id='fixture-environment';
+    store.submit(payload,thread,environment_id,'owner');store.claim(payload.request_id,'fixture','local-principal',6,null,'dot');
+    createToolRegistry({store}).grant('t3_thread_send','dot',{version:1,request_id:payload.request_id,
+      thread_id:thread,environment_id,arguments:arguments_},{for:'10m'});
+    store.db.close();
   };
   return { rpc, invocations, stop, grantThread };
 };
@@ -79,7 +84,8 @@ try {
     assert.equal((await on.rpc('tools/call',{name,arguments:args})).isError,true,`${name}: legacy worker without a claimed destination must be refused`);
   }
   assert.equal(on.invocations().length,0,'unscoped calls must not reach CLI');
-  on.grantThread('thread_x');
+  const approvedSend={threadId:'thread_x',message:'hello from a worker',idempotency_key:'approved-send'};
+  on.grantThread('thread_x',approvedSend);
   for(const [name,args] of [['t3_thread_read',{threadId:'thread_other'}],['t3_thread_send',{threadId:'thread_other',message:'foreign'}],['t3_thread_set',{threadId:'thread_other',model:'foreign'}]]) {
     assert.equal((await on.rpc('tools/call',{name,arguments:args})).isError,true,`${name}: foreign destination must be refused`);
   }
@@ -95,7 +101,7 @@ try {
   }
 
   // A direct call reaches the stub transport.
-  const sent = await on.rpc('tools/call', { name: 't3_thread_send', arguments: { threadId: 'thread_x', message: 'hello from a worker' } });
+  const sent = await on.rpc('tools/call', { name: 't3_thread_send', arguments: approvedSend });
   assert.equal(sent.isError, false, sent.content[0].text);
   const seen = on.invocations().find(i => i.args.includes('send'));
   assert.equal(seen?.stdin, 'hello from a worker');

@@ -14,6 +14,9 @@ const refuse = (code, message) => { throw new RegistryError(code, message); };
 
 const NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const WORKER = /^[a-z][a-z0-9_-]{0,31}$/;
+const T3_STANDING_MAX_MS=24*60*60_000;
+const t3AudienceId=value=>typeof value==='string'&&/^[A-Za-z0-9][A-Za-z0-9._:%-]{0,1023}$/.test(value);
+const T3_READ_NAMES=new Set(['t3_thread_list','t3_thread_read','t3_thread_wait']);
 const T3_NAMES = new Set(['t3_thread_list','t3_thread_read','t3_thread_wait','t3_thread_create','t3_thread_send','t3_thread_set']);
 const RESERVED = new Set(['list_tools', 'call_tool_read', 'call_tool_write', ...T3_NAMES]);
 const OWNER_READ_DECLARATION = 'owner_read_only_declaration';
@@ -240,9 +243,22 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
     const row = getTool(name);
     if (!row) refuse('unknown_tool', `tool "${String(name).slice(0, 64)}" is not registered`);
     if (typeof worker !== 'string' || !WORKER.test(worker)) refuse('invalid_tool', 'worker must be a worker name');
+    const t3Write=JSON.parse(row.handler).kind==='t3_control'&&!T3_READ_NAMES.has(name);
+    if(kind==='grant'&&t3Write) {
+      if(name!=='t3_thread_send') refuse('invalid_tool','this T3 operation has no supported exact standing effect');
+      const args=scope?.arguments;
+      if(!scope||Object.keys(scope).sort().join()!=='arguments,environment_id,request_id,thread_id,version'||
+        scope.version!==1||![scope.request_id,scope.thread_id,scope.environment_id].every(t3AudienceId)||
+        !args||typeof args!=='object'||Array.isArray(args)||args.threadId!==scope.thread_id||
+        typeof args.idempotency_key!=='string'||!args.idempotency_key||args.idempotency_key.length>128||
+        typeof args.message!=='string'||!args.message||expiresAt===null||Date.parse(expiresAt)-now()>T3_STANDING_MAX_MS)
+        refuse('invalid_tool','T3 send requires an owner-approved exact request, thread, environment, arguments with idempotency_key and an expiry within 24h');
+      scope={version:1,request_id:scope.request_id,thread_id:scope.thread_id,environment_id:scope.environment_id,
+        arguments_sha256:sha256(canonical(args)),operation_key_sha256:sha256(args.idempotency_key)};
+    }
     const impl = handlerFor(row);
     const restricted = scope != null && typeof impl?.prepareGrant === 'function' && (toolClass(row) === 'read' || impl.scopedWrite === true);
-    if (scope != null && !restricted) {
+    if (scope != null && !restricted && !t3Write) {
       if (!scope || Object.keys(scope).join() !== 'threads' || !Array.isArray(scope.threads) ||
           scope.threads.some(id=>typeof id!=='string'||!id||id.length>128)) refuse('invalid_tool', 'scope must be {threads: [thread IDs]}');
       if (JSON.parse(row.handler).kind !== 't3_control') refuse('invalid_tool','thread scope applies only to T3 control grants');
@@ -270,6 +286,16 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
         change = db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope,expires_at) VALUES(?,?,?,?,NULL) ON CONFLICT(tool,worker) DO UPDATE SET scope=excluded.scope,granted_at=excluded.granted_at,expires_at=NULL')
           .run(name, reserved, iso(now()), JSON.stringify(bound));
       } else {
+        if(t3Write) {
+          // Older dispatchers accept worker-wide entries. Use the private worker key for a grant
+          // older binaries cannot interpret, and remove any stale broad entry.
+          remove.run(name, worker);
+          db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET granted_at=excluded.granted_at,scope=excluded.scope,expires_at=excluded.expires_at')
+            .run(name,reserved,iso(now()),JSON.stringify(scope),expiresAt);
+          bump();
+          record({kind,tool:name,worker,outcome:'ok',schema_hash:row.schema_hash});
+          return;
+        }
         if (readGrant(name, reserved)) refuse('invalid_tool', 'revoke the assignment grant before adding a worker-wide grant');
         if (scope === undefined && expiresAt === null) change = db.prepare('INSERT OR IGNORE INTO tool_grants(tool,worker,granted_at) VALUES(?,?,?)').run(name,worker,iso(now()));
         else if (scope === undefined) change = db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,expires_at) VALUES(?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET granted_at=excluded.granted_at,expires_at=excluded.expires_at').run(name, worker, iso(now()), expiresAt);
@@ -457,7 +483,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
     const readKey = () => db.prepare('SELECT * FROM tool_idempotency WHERE worker=? AND tool=? AND key=?').get(name, row.name, key);
     if (key !== undefined) {
       // Age completed receipts only. Expiring an unresolved write would allow it to execute twice.
-      db.prepare("DELETE FROM tool_idempotency WHERE state='done' AND COALESCE(completed_at, created_at) < ?").run(iso(now() - LIMITS.idempotencyTtlMs));
+      db.prepare("DELETE FROM tool_idempotency WHERE tool<>'t3_thread_send' AND state='done' AND COALESCE(completed_at, created_at) < ?").run(iso(now() - LIMITS.idempotencyTtlMs));
       for (;;) {
         const stored = readKey();
         const paused = hooks.afterIdempotencyLookup?.(stored);
@@ -566,7 +592,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
       for(const worker of workers) {
         const key=`t3_initialized:${worker}`;
         if(db.prepare('SELECT 1 FROM tool_registry_meta WHERE key=?').get(key)) continue;
-        for(const name of names) grant(name,worker);
+        for(const name of names) if(T3_READ_NAMES.has(name)) grant(name,worker);
         db.prepare('INSERT INTO tool_registry_meta(key,value) VALUES(?,1)').run(key);
       }
     });
@@ -600,6 +626,48 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
       return conflicts;
     });
   }
+  async function dispatchT3Standing(tool,principal,args,dispatch) {
+    const unavailable=()=>refuse('tool_unavailable','T3 effect needs a current, exact owner approval for this operation and audience');
+    const uncertain=()=>refuse('outcome_uncertain','the original T3 effect may have been accepted; check its destination, do not send again');
+    if(tool!=='t3_thread_send'||typeof principal?.worker!=='string'||!WORKER.test(principal.worker)) unavailable();
+    const digest=sha256(canonical(args)), worker=principal.worker;
+    const bound=store.transaction(()=>{
+      const row=db.prepare(`SELECT g.scope,g.expires_at FROM tool_grants g JOIN registered_tools t ON t.name=g.tool
+        WHERE g.tool=? AND g.worker=? AND t.enabled=1 AND json_valid(t.handler) AND json_extract(t.handler,'$.kind')='t3_control'`)
+        .get(tool,scopedGrantWorker(worker));
+      if(!row?.expires_at||grantExpired(row)) return unavailable();
+      let scope;
+      try {scope=JSON.parse(row.scope);} catch {return unavailable();}
+      if(!scope||scope.version!==1||scope.thread_id!==args?.threadId||scope.arguments_sha256!==digest||
+        ![scope.request_id,scope.thread_id,scope.environment_id].every(t3AudienceId)||
+        typeof args.idempotency_key!=='string'||scope.operation_key_sha256!==sha256(args.idempotency_key)) return unavailable();
+      const claim=db.prepare(`SELECT c.* FROM assignments a JOIN claims c USING(request_id)
+        WHERE a.request_id=? AND a.status='claimed' AND a.cancelled_at IS NULL AND a.delivery=? AND a.thread_id=?
+        AND a.environment_id=? AND c.worker=? AND c.subject=? AND c.state='active'`)
+        .get(scope.request_id,'t3:'+scope.thread_id,scope.thread_id,scope.environment_id,worker,principal.subject);
+      if(!claim||!store.liveHeldClaim(claim.request_id,claim.claim_id,principal.subject,worker)) return unavailable();
+      try {store.assertMutationConnection(claim.request_id,claim,principal.builtin?(principal.connection_id??''):null);}
+      catch {return unavailable();}
+      // A known acceptance is historical only. An unresolved record has no expiry/retry edge.
+      // A new approval using the same operation key never extends its original semantics.
+      const key=sha256(canonical(['t3-standing-v1',scope.request_id,scope.operation_key_sha256]));
+      const past=db.prepare('SELECT state FROM tool_idempotency WHERE worker=? AND tool=? AND key=?').get(worker,tool,key);
+      if(past?.state==='done') refuse('already_dispatched','the original effect was already acknowledged; check its destination');
+      if(past) return uncertain();
+      db.prepare("INSERT INTO tool_idempotency(worker,tool,key,state,created_at) VALUES(?,?,?,'pending',?)")
+        .run(worker,tool,key,iso(now()));
+      store.markT3StandingExposure(claim,tool);
+      return {key,audience:{threadId:scope.thread_id,environmentId:scope.environment_id,requestId:scope.request_id}};
+    });
+    // No await between the serialized approval/exposure transaction and dispatch.
+    // A later revoke does not undo a send already accepted by the host.
+    try {
+      const result=await dispatch(bound.audience);
+      db.prepare("UPDATE tool_idempotency SET state='done',completed_at=? WHERE worker=? AND tool=? AND key=? AND state='pending'")
+        .run(iso(now()),worker,tool,bound.key);
+      return result;
+    } catch { return uncertain(); }
+  }
   function t3Threads(tool, principal) {
     // The legacy local principal also resolves to a worker; it has no owner bypass.
     const row=db.prepare("SELECT g.scope,g.expires_at FROM tool_grants g JOIN registered_tools t ON t.name=g.tool WHERE g.tool=? AND g.worker=? AND t.enabled=1 AND json_extract(t.handler,'$.kind')='t3_control'").get(tool,principal.worker);
@@ -625,7 +693,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
           age_seconds:Math.max(0,Math.floor((now()-Date.parse(row.granted_at))/1000)),expired:grantExpired(row)};
       });
   }
-  return { register, registerOwner, prepare, getTool: name => { const row = getTool(name); return row ? { ...row, handler: JSON.parse(row.handler) } : null; }, remove, grant, revoke, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, hasScopedReadGrant, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads };
+  return { register, registerOwner, prepare, getTool: name => { const row = getTool(name); return row ? { ...row, handler: JSON.parse(row.handler) } : null; }, remove, grant, revoke, list, listGrants, listTools, hasWorkerTools, registryVersion, callTool, hasScopedReadGrant, setEnabled, lastChange, initializeT3Grants, initializeWorkerTools, t3Threads, dispatchT3Standing };
 }
 
 // ---- t3_post: the owner_message handler ----------------------------------------------------------------------------
