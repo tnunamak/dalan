@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { FORGE_START_GRACE_MS, NOT_RUN_REASONS_WITH_FIXES, forgeVerdict, notRunFix, readForgeChecks, readJobVerification,
   readPublication, recordPublication, verificationEvidence, verificationLines } from '../src/forge-verification.mjs';
+import { scanPublicationAuditProof } from '../src/publication-audit-scan.mjs';
 import { VERIFICATION_NOT_RUN_REASONS } from '../src/delegated-result-fields.mjs';
 import { typedReasons } from '../src/delegated-verification-followup.mjs';
 
@@ -302,4 +303,50 @@ test('same display name keeps distinct forge check identities apart', () => {
   assert.equal(result.entry.state, 'failed');
   assert.equal(result.entry.checks.length, 8);
   assert.deepEqual(result.entry.checks.filter(c => c.flaky).map(c => c.attempts.map(a => a.state)), [['failed', 'passed']]);
+});
+
+test('bounded audit scan preserves latest physical proof and only certifies absence after completeness',()=>{
+  const lines=[
+    '{"request_id":"ignored","memo":{"x":[1,"escaped\\n🍐"]}}',
+    'not-a-complete-json-value',
+    '{"request_id":"demo","head_sha":"first","at":"later"}',
+    '{"request_id":"other","request_id":"demo","head_sha":"final","at":"earlier","memo":["é","\\u00e9"]}',
+  ];
+  const input=Buffer.from(lines.join('\n')+'\n'), source={
+    snapshot:()=>({identity:'fixture-generation',end:input.length}),
+    read:(offset,max)=>input.subarray(offset,offset+max),
+  };
+  const result=scanPublicationAuditProof(source,row=>row?.request_id==='demo',{chunkBytes:3,now:()=>0});
+  assert.deepEqual(result,{state:'found',coverage:{identity:'fixture-generation',end:input.length},
+    offset:Buffer.byteLength(lines.slice(0,3).join('\n')+'\n'),
+    proof:{at:'earlier',request_id:'demo',head_sha:'final'}});
+  assert.deepEqual(scanPublicationAuditProof(source,()=>false,{chunkBytes:5,now:()=>0}),
+    {state:'absent',coverage:{identity:'fixture-generation',end:input.length}});
+});
+
+test('an incomplete scan cannot yield older evidence or a negative audit verdict',()=>{
+  const line='{"request_id":"demo","head_sha":"earlier"}\n';
+  const make=(suffix='',extra={})=>{
+    const input=Buffer.from(line+suffix);
+    return {snapshot:()=>({identity:'fixture-generation',end:input.length}),
+      read:(offset,max)=>input.subarray(offset,offset+max),...extra};
+  };
+  let generation=0,time=0;
+  const cases=[
+    ['unfinished_record',make('{"request_id":"demo"'),{}],
+    ['record_byte_budget',make('{"memo":"'+ 'x'.repeat(180)+'"}\n'),{recordBytes:100}],
+    ['scan_byte_budget',make(),{scanBytes:10}],
+    ['source_read_failed',make('',{read:()=>{throw new Error('fixture read failure');}}),{}],
+    ['source_changed',make('',{snapshot:()=>({identity:'fixture-'+ ++generation,end:line.length})}),{}],
+    ['slice_time_budget',make('',{read:()=>{time+=15;return Buffer.from(line);}}),{sliceMs:10,now:()=>time}],
+    ['scan_time_budget',make('',{read:()=>{time+=15;return Buffer.from(line);}}),{scanMs:10,now:()=>time}],
+  ];
+  for(const [reason,source,options] of cases){
+    const result=scanPublicationAuditProof(source,row=>row?.request_id==='demo',{now:()=>0,...options});
+    assert.equal(result.state,'incomplete',reason);
+    assert.equal(result.reason,reason);
+    assert.equal(Object.hasOwn(result,'proof'),false);
+    assert.equal(Object.hasOwn(result,'coverage'),false);
+    assert.match(result.recovery,/keep the original audit unchanged/i);
+  }
 });
