@@ -216,3 +216,55 @@ export function formatNotice(items,{shown=5}={}) {
   const more=items.length>shown?`, and ${items.length-shown} more`:'';
   return terminalSafeLine(`Dalan: ${items.length} finished job${items.length===1?'':'s'} you have not read: ${listed.join(', ')}${more}. Read one with dalan_result or dalan get ID; list all with dalan_inbox or dalan inbox --all.`);
 }
+
+const INBOX_TIMEOUT_NOTICE='The inbox could not be read in time. Run `dalan inbox` to try again.';
+export async function scanSessionInboxNotice({consumer,noticeDir,readRecentWindow,nativeInboxReceipts,readPage,wallNow=Date.now,monotonicNow=()=>performance.now()}) {
+  const timeoutNotice=()=>({notice:INBOX_TIMEOUT_NOTICE,items:[],error:'inbox read timed out'});
+  if(!consumer) return {notice:null,items:[]};
+  try {
+    // A bridge that cannot attest this scope must not fall back to an owner-wide notice.
+    // Pages are oldest-first: page past jobs already announced (or already read, so never
+    // announced) until a page yields a fresh notice or the window is exhausted, so jobs past
+    // one page are reached instead of the same first page being re-fetched at every start.
+    const producer=consumer.slice(consumer.lastIndexOf(':')+1);
+    const observedAt=wallNow(), cutoff=observedAt-noticeWindowMs;
+    let native, after=null, offset=0;
+    const seenPages=new Set();
+    for(;;) {
+      const recent=await readRecentWindow(cutoff,INBOX_READ_HARD_CAP_MS,consumer,offset,after);
+      if(recent?.timed_out||monotonicNow()>=INBOX_READ_HARD_CAP_MS) return timeoutNotice();
+      if(!recent||recent.ids.size===0) return {notice:null,items:[]};
+      const next=recent.next_cursor;
+      const validNext=next&&typeof next.at==='string'&&typeof next.id==='string'&&recent.ids.has(next.id);
+      const pageKey=validNext?JSON.stringify([next.at,next.id]):[...recent.ids].join('\n');
+      // Old servers ignoring offsets, or any server repeating a cursor,
+      // cannot make the hook spin until timeout.
+      if(seenPages.has(pageKey)) return noticeAfterRead([],{nowMs:monotonicNow()});
+      seenPages.add(pageKey);
+      const candidates=unannouncedNoticeIds(noticeDir,[...recent.ids]);
+      const local=new Map(recent.receipts.map(r=>[r.id,r]));
+      const owned=[];
+      if(candidates.length) {
+        if(candidates.some(id=>!local.has(id))) native??=new Map(nativeInboxReceipts(producer).map(r=>[r.id,r]));
+        for(const id of candidates) {
+          const receipt=local.get(id)??native?.get(id);
+          if(receipt) owned.push(receipt);
+        }
+      }
+      // Even one synchronous walk can run across the cap.
+      if(inboxNoticeOutcome({nowMs:monotonicNow(),ownedSize:owned.length})==='timeout') return timeoutNotice();
+      let fresh=[];
+      if(owned.length) {
+        const read=await readInboxPages(owned,readPage,{originMs:0});
+        if((read.legacy||read.error)&&inboxNoticeOutcome({nowMs:monotonicNow(),ownedSize:owned.length,error:read.error??null,legacy:read.legacy===true})==='timeout') return timeoutNotice();
+        if(read.legacy||read.error) return {notice:null,items:[],error:read.legacy?'bridge predates dalan inbox':String(read.error.message)};
+        const items=buildInbox(sessionNoticeStates(read.states,consumer),consumer,{cutoff}).items.filter(i=>noticeGroups.has(i.group));
+        if(items.length) fresh=claimNotices(noticeDir,items,{now:observedAt});
+      }
+      if(fresh.length||!recent.more) return noticeAfterRead(fresh,{nowMs:monotonicNow()});
+      if(validNext) after=next;
+      else if(after) return noticeAfterRead([],{nowMs:monotonicNow()}); // never mix cursor and offset mid-scan
+      offset+=recent.ids.size; // older scoped servers may still use offsets
+    }
+  } catch(error) { return inboxNoticeOutcome({nowMs:monotonicNow(),ownedSize:1,error})==='timeout'?timeoutNotice():{notice:null,items:[],error:String(error?.message??error)}; }
+}

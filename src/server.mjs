@@ -3565,7 +3565,9 @@ const adminServer=http.createServer(async(req,res)=>{
       const limit=url.searchParams.get('limit'), offset=url.searchParams.get('offset');
       const options={sinceMs:Number(url.searchParams.get('since')),...(limit===null?{}:{limit:Number(limit)}),...(offset===null?{}:{offset:Number(offset)})};
       const consumer=url.searchParams.get('consumer');
-      return json(res,200,recentOwnerRequestIds(store.db,consumer===null?options:{...options,consumer}));
+      const afterAt=url.searchParams.get('after_at'), afterId=url.searchParams.get('after_id');
+      const after=afterAt!==null||afterId!==null?{at:afterAt,id:afterId}:undefined;
+      return json(res,200,recentOwnerRequestIds(store.db,consumer===null?options:{...options,consumer,after}));
     }
     if(url.pathname==='/owner-inbox/ack'&&req.method==='POST') {
       adminOperator(req);
