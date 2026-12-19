@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { marked } from 'marked';
+import './release/rehearse-upgrade-test.mjs';
 
 // npm's launcher may also resolve `node` via PATH. Prefer both tools from
 // the running Node installation, while retaining PATH as npm's fallback.
@@ -175,6 +176,7 @@ test('the scripts that the installed-package setup, upgrade and removal document
 });
 
 test('no tests, fixtures, local state or build leftovers ship', () => {
+  assert.ok(![...files].some(file => file.startsWith('scripts/release/') || file.startsWith('scripts/acceptance/')), 'development rehearsal and acceptance tools do not ship');
   const copilotAgent = 'integrations/harnesses/copilot/.github/agents/dalan.agent.md';
   const leaks = [...files].filter(file => file !== copilotAgent && /(^|\/)(test|tests|test-fixtures|test-support|fixtures|__pycache__|node_modules|\.git[^/]*|\.env[^/]*|\.config|\.local)(\/|$)|(?:-test|\.test)\.mjs$|-e2e\.mjs$|\.pyc$|\.log$|\.sock$|\.tgz$/.test(file));
   assert.deepEqual(leaks, []);
