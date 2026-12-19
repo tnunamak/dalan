@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { beginPairing, openSession } from '../src/demo-worker.mjs';
-import { CRASH_POINTS, fenceLegacyRecords, legacyRecordFiles, migrateLegacyRoute, unfenceLegacyRecords } from '../src/gozar-routes.mjs';
+import { CRASH_POINTS, explainRouteError, fenceLegacyRecords, legacyRecordFiles, migrateLegacyRoute, unfenceLegacyRecords } from '../src/gozar-routes.mjs';
 import { readJournal, readRouteSetting, writeJournal } from '../src/route-setting.mjs';
 import { createFakeGozar } from '../src/test-support/gozar-fake.mjs';
 import { fixtureListening } from '../src/test-support/port.mjs';
@@ -56,19 +56,29 @@ test('hand-back holds without a durable transfer and a persisted transfer resume
   const slice=code.slice(code.indexOf('export async function migrateLegacyRoute('),code.indexOf('// The fence for the files a 0.6 install wrote')).replace('export async','async');
   let journal={phase:'gozar-adopted',routeId:'fixture',origin:'https://fixture.invalid'},failTransfer=true;
   const steps=[];
+  let ensures=0;
   const migrate=Function('OWNER','buildQuery','readJournal','writeJournal','removeJournal','readRouteSetting','writeRouteSetting',
     slice+'\nreturn migrateLegacyRoute;')('fixture',x=>x,()=>journal,
       value=>{if(value.transfer&&failTransfer)throw new Error('fixture persistence fault');journal=value;steps.push(value.transfer?'synced-transfer':value.handBackDispatched?'synced-intent':'journal');},
       ()=>{journal=null;steps.push('retired');},()=>assert.fail('read setting'),()=>assert.fail('write setting'));
   const fixture={routeId:'fixture',origin:'https://fixture.invalid',generation:1,
-    gozar:{ensureRoute:async()=>({origin:'https://fixture.invalid'}),
+    gozar:{ensureRoute:async()=>{ensures++;return {origin:'https://fixture.invalid'};},
       releaseRoute:async()=>{steps.push('release');return {transfer:'fixture-transfer'};},
       confirmHandBack:async()=>{steps.push('confirm');}},
     restart:async()=>{},authenticatedCheck:async()=>false,unfence:async()=>{steps.push('unfence');}};
-  await assert.rejects(migrate(fixture),{code:'migration_handback_unknown'});
+  const requiresReconciliation=error=>{
+    assert.equal(error.code,'migration_handback_unknown');
+    const { fix }=explainRouteError(error);
+    assert.match(fix??'',/Reconcile the recorded transfer with the route provider/);
+    assert.match(fix,/Do not release again, remove the fence, or start a new migration/);
+    assert.match(fix,/Ordinary route status is not proof/);
+    return true;
+  };
+  await assert.rejects(migrate(fixture),requiresReconciliation);
   assert.deepEqual(steps,['journal','synced-intent','release']);
-  await assert.rejects(migrate(fixture),{code:'migration_handback_unknown'});
+  await assert.rejects(migrate(fixture),requiresReconciliation);
   assert.deepEqual(steps,['journal','synced-intent','release']);
+  assert.equal(ensures,1,'re-entry must not dispatch even an ensure call');
   journal={...journal,transfer:'fixture-transfer'};
   failTransfer=false;
   assert.equal((await migrate(fixture)).migrated,false);

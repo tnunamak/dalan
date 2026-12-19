@@ -435,7 +435,13 @@ export async function migrateLegacyRoute({
   const q = (extra = {}) => buildQuery({ home: gozarHome, target, usage: { kind: 'durable', routeId }, route: routeName, origin, address: 'stable', ...extra });
   const journal = (phase, extra = {}) => writeJournal({ phase, generation, origin, routeId, ...extra }, env);
   const adoptionUnknown = () => Object.assign(new Error('Route adoption outcome is unknown. The old route remains fenced and the recovery journal was kept. Rerun migration to reconcile the existing route; do not start a new adoption until the provider confirms its state.'), { code: 'migration_adoption_unknown' });
-  const handBackUnknown = () => Object.assign(new Error('Route hand-back could not be confirmed. Keep the old route fenced and the recovery journal unchanged until the provider confirms the transfer.'), { code: 'migration_handback_unknown' });
+  const handBackUnknown = () => Object.assign(
+    new Error('Route hand-back could not be confirmed. Keep the old route fenced and the recovery journal unchanged until the provider confirms the transfer.'),
+    { code: 'migration_handback_unknown', nextAction: {
+      label: 'Reconcile the recorded transfer with the route provider',
+      instructions: 'Use the same route and retained journal. Do not release again, remove the fence, or start a new migration. Ordinary route status is not proof of this transfer.',
+    } },
+  );
   // Before adoption, lifting the fence leaves the old ingress and sign-in state as found.
   const rollback = async () => {
     try { await unfence(); }
