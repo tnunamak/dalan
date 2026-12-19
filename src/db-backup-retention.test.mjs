@@ -127,7 +127,8 @@ test('a migrating update without its own witnessed pre-copy cannot retire the la
 });
 
 test('the committed transaction fallback moves aside without restoring or overwriting it',t=>{
-  const {root}=fixture(t);
+  const stagedFixture=fixture(t);
+  const root=fs.realpathSync(stagedFixture.root);
   const active=path.join(root,'update-backup'), snapshot=path.join(active,'snapshot');
   fs.mkdirSync(snapshot,{recursive:true,mode:0o700});
   fs.writeFileSync(path.join(snapshot,'inert-fallback'),'saved data');
@@ -156,4 +157,23 @@ test('an aged-out backup checkpoint leaves the candidate untouched and reports i
   const fresh=makeManagedBackup(file,{witnessRoot,keep:1});
   assert.ok(fs.existsSync(old.path));
   assert.ok(fresh.backup_retention.refusals.some(row=>row.code==='managed_backup_provenance_unavailable'&&row.path===old.path));
+});
+
+test('archive export does not publish a corrupted finalized stage',async t=>{
+  const {restoreDatabase}=await import('./db-backup.mjs');
+  const {root,file}=fixture(t);
+  const active=path.join(root,'active');fs.mkdirSync(active);
+  const archive=path.join(root,'read-only-copy.db');
+  const chmod=fs.chmodSync.bind(fs);
+  let faultAt=null;
+  t.mock.method(fs,'chmodSync',(name,mode)=>{
+    if(mode===0o400 && (name===archive || (typeof name==='string'&&name.startsWith(path.join(root,'.dalan-archive-'))))) {
+      faultAt=name;fs.writeFileSync(name,'discard-only archive fixture');
+    }
+    return chmod(name,mode);
+  });
+  assert.throws(()=>restoreDatabase(path.join(active,'bridge.db'),file,{supported:schema,archive}),
+    {code:'restore_archive_failed'});
+  assert.ok(faultAt,'the test must reach the finalized archive copy');
+  assert.equal(fs.existsSync(archive),false,'an unreadable copy must not be published');
 });

@@ -345,17 +345,47 @@ function archiveCopy(stage, backup, out, dir, now) {
   if (out === dir || out.startsWith(`${dir}${path.sep}`)) throw fail('restore_archive_inside_home', `${out} is inside the bridge data folder ${dir}; choose a folder outside the home. Nothing was written.`);
   if (!fs.statSync(path.dirname(out), { throwIfNoEntry: false })?.isDirectory()) throw fail('restore_archive_failed', `the folder ${path.dirname(out)} does not exist; create it first`);
   if (fs.existsSync(out) || fs.lstatSync(out, { throwIfNoEntry: false })) throw fail('restore_archive_exists', `restore_archive_exists: ${out} already exists, so nothing was changed. Choose a file name that does not exist yet.`);
-  let created = false;
+  const parent=path.dirname(out);
+  let scratch,published=false;
   try {
-    fs.copyFileSync(stage.staged, out, fs.constants.COPYFILE_EXCL);
-    created = true;
-    fs.chmodSync(out, 0o600);
-    const db = new DatabaseSync(out);
-    try { markArchive(db, { now }); } finally { db.close(); }
-    fs.chmodSync(out, 0o400);
-  } catch (error) {
-    if (created) try { fs.chmodSync(out, 0o600); fs.unlinkSync(out); } catch { /* nothing was written */ }
-    throw fail('restore_archive_failed', `could not write ${out}: ${error.message}; nothing was changed`);
+    scratch=fs.mkdtempSync(path.join(parent,'.dalan-archive-'));
+    const candidate=path.join(scratch,'archive.db');
+    fs.copyFileSync(stage.staged,candidate,fs.constants.COPYFILE_EXCL);
+    fs.chmodSync(candidate,0o600);
+    const db=new DatabaseSync(candidate);
+    try {markArchive(db,{now});} finally {db.close();}
+    fs.chmodSync(candidate,0o400);
+    const fd=fs.openSync(candidate,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);
+    try {
+      const before=fs.fstatSync(fd);
+      if(!before.isFile()||(before.mode&0o777)!==0o400)throw new Error('archive is not a read-only regular file');
+      const verified=new DatabaseSync(candidate,{readOnly:true});
+      try {
+        if(verified.prepare('PRAGMA integrity_check').get()?.integrity_check!=='ok'||!isArchive(verified))
+          throw new Error('final archive readback did not confirm an intact archive');
+      } finally {verified.close();}
+      fs.fsyncSync(fd);
+      const checked=fs.lstatSync(candidate);
+      if(checked.dev!==before.dev||checked.ino!==before.ino||checked.size!==before.size||
+        checked.mtimeMs!==before.mtimeMs||checked.mode!==before.mode)
+        throw new Error('archive changed during readback');
+      try {fs.linkSync(candidate,out);} catch(error) {
+        if(error.code==='EEXIST')throw fail('restore_archive_exists',`restore_archive_exists: ${out} already exists; no existing file was replaced`);
+        throw error;
+      }
+      published=true;
+      const named=fs.lstatSync(out);
+      if(named.dev!==checked.dev||named.ino!==checked.ino||named.size!==checked.size||named.mode!==checked.mode)
+        throw new Error('published name did not identify the verified archive');
+    } finally {fs.closeSync(fd);}
+    const dirFd=fs.openSync(parent,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
+    try {fs.fsyncSync(dirFd);} finally {fs.closeSync(dirFd);}
+  } catch(error) {
+    if(published)throw Object.assign(fail('restore_archive_unconfirmed',`Archive publication at ${out} was not confirmed. A visible copy was kept; check it before relying on it. The active database was not changed.`),{cause:error});
+    if(error.code==='restore_archive_exists')throw error;
+    throw fail('restore_archive_failed',`could not write ${out}: ${error.message}; no archive was published`);
+  } finally {
+    if(scratch)try {fs.rmSync(scratch,{recursive:true,force:true});} catch {/* private stage; never remove the final name */}
   }
   return { backup, current: null, jobs_not_in_backup: null, applied: false, archived: out };
 }
