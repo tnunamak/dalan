@@ -2780,6 +2780,8 @@ export class Store {
     }
     return {id:subagentId,binding,overlap};
   }
+  /** Whether this result's admission promised an owner-report archive (the owner command receipt is the witness). */
+  w2ArchivePromised(id) { return readW2Admission(this.db,id).state==='admitted'; }
   readW2Admission(id,ownerToken) {
     this.owner(id,ownerToken);
     return readW2Admission(this.db,id);

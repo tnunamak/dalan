@@ -60,12 +60,18 @@ export function exactOwnerArtifact(db,requestId,ref) {
 // no promised archive keeps its existing metadata-only return behavior.
 export function proveW2WakeArchive(store,row,item,started,expected=null){
   const omit=reason=>({ok:false,reason:'inbox_only:'+reason});
-  if(row?.request_id!==item?.request_id||row?.authority_revoked||row?.cancellation_requested||row?.status==='cancelled')
+  // authority_revoked is also true for a protocol job that simply finished. For a result that promised no archive, only a
+  // recorded cancellation time means a withdrawn authority.
+  const finishedUnpromised=row?.status==='finished'&&!row.cancelled_at&&store.w2ArchivePromised?.(row.request_id)===false;
+  if(row?.request_id!==item?.request_id||(row?.authority_revoked&&!finishedUnpromised)||row?.cancellation_requested||row?.status==='cancelled')
     return omit('authority_changed');
   if(row.revised_by)return omit('superseded');
   if(item.kind!=='t3')return {ok:true,reference:null};
   const source=row.report?.workspace_evidence?.owner_report_artifact;
   if(source==null&&!expected)return {ok:true,reference:null};
+  // Only a result admitted with its owner command receipt promises an archive. Any other result (for example a plain bridge
+  // submit with no command key) keeps the metadata-only return it always had; an admitted one must still verify below.
+  if(!expected&&store.w2ArchivePromised?.(row.request_id)===false)return {ok:true,reference:null};
   const reference={receiptId:row.report?.receipt_id,artifactId:source?.artifact_id,size:source?.size,sha256:source?.sha256};
   if(source?.kind!=='owner-report'||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(reference.artifactId??'')||
     !positive(reference.size)||!/^[0-9a-f]{64}$/.test(reference.sha256??'')||typeof reference.receiptId!=='string')
