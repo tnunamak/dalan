@@ -21,7 +21,7 @@ export function encodePublicationRef(fields) {
     if ((index === 7 || index === 10) && (value.length !== 40 || !/^[a-f0-9]{40}$/.test(value))) {
       throw new TypeError('Git OID must be 40 lowercase hexadecimal characters');
     }
-    if (index === 6 && (value.length > 240 || !/^refs\/heads\/[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(value)
+    if (index === 6 && (value.slice('refs/heads/'.length).toUpperCase()==='HEAD' || value.length > 240 || !/^refs\/heads\/[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(value)
         || value.includes('..') || value.endsWith('.') || value.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock')))) {
       throw new TypeError('full named base ref required');
     }

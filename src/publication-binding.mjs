@@ -8,7 +8,7 @@ export const validPrBase = name => typeof name === 'string' && /^[A-Za-z0-9][A-Z
 
 // A branch a person can name as a target: validPrBase plus what git refuses or reads differently (HEAD, a refs/ path, an empty
 // part, a part that starts with a period, a trailing period). namedBranch in requester-defaults excludes HEAD and refs/ too.
-export const plainBranchName = name => validPrBase(name) && name !== 'HEAD' && !name.startsWith('refs/') && !name.endsWith('.') &&
+export const plainBranchName = name => validPrBase(name) && name.toUpperCase() !== 'HEAD' && !name.startsWith('refs/') && !name.endsWith('.') &&
   name.split('/').every(part => part !== '' && !part.startsWith('.') && !part.endsWith('.') && !part.endsWith('.lock'));
 
 // What the owner may choose per repository for a base that moved (v3:479, v3:595). Frozen with the job at admission.
@@ -93,8 +93,8 @@ export const publicationEffectRefusals = Object.freeze({
 });
 
 // The pull request base of a publication (W3-11, M-048, M-509): the owner's --base, else the branch the requester named, else the owner's
-// binding frozen at admission, else the steward's current default. Never the repository's default branch.
-export function publicationBase({prBase=null,frozen=null,defaultPrBase=null}={}) {
-  const valid=value=>typeof value==='string'&&validPrBase(value)?value:null;
-  return valid(prBase)??valid(frozen?.pr_base)??valid(frozen?.owner_pr_base)??valid(defaultPrBase);
+// binding frozen at admission. Never infer a default from current configuration or repository state.
+export function publicationBase({prBase=null,frozen=null}={}) {
+  const valid=value=>plainBranchName(value)?value:null;
+  return prBase!==null?valid(prBase):valid(frozen?.pr_base)??valid(frozen?.owner_pr_base);
 }

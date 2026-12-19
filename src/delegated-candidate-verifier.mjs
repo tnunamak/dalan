@@ -193,6 +193,7 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       request_id: seal.request_id, report_id: seal.report_id,
       plan_id: planInput.id, plan_version: planInput.version,
       candidate_tree_digest: seal.tree_digest,
+      ...(Number.isSafeInteger(candidate.epoch)&&candidate.epoch>0?{candidate_epoch:candidate.epoch}:{}),
       check_id, run_id, exit_code: exit, start_tree_digest: start, end_tree_digest: end,
       ...(exit!==null&&typeof candidate.execution_input_sha256==='string'&&
         output.execution_input_sha256===candidate.execution_input_sha256?

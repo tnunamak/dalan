@@ -7,12 +7,13 @@ export function bindCheckReceipts(given, { planId = 'plan', version = 1, tree = 
   if (result?.verification?.state !== 'passed') return row;
   const checks = (result.verification.checks ?? []).map(check => check.check_id);
   const plan = { id: planId, version, checks };
-  const candidate = { state: 'materialized', request_id: id, report_id: report.receipt_id, base_sha: row.assignment.inputs[0].base_sha,
-    patch_sha256: report.workspace_evidence.patch_artifact.sha256, git_tree: tree, tree_digest: '3'.repeat(64), artifact_id: report.workspace_evidence.patch_artifact.artifact_id };
+  const candidate = { state: 'materialized', epoch:1, request_id: id, report_id: report.receipt_id, base_sha: row.assignment.inputs[0].base_sha,
+    patch_sha256: report.workspace_evidence.patch_artifact.sha256, git_tree: tree, tree_digest: '3'.repeat(64), execution_input_sha256:'4'.repeat(64), artifact_id: report.workspace_evidence.patch_artifact.artifact_id };
   result.requirements = { ...(result.requirements ?? {}), plan, acceptance: [] };
-  result.verification = { ...result.verification, plan, checks: result.verification.checks.map(check => ({ ...check, check_run_id: 'run-' + check.check_id })) };
+  result.verification = { ...result.verification, plan, checks: result.verification.checks.map(check => ({ ...check, check_run_id: 'run-' + check.check_id, issuer:{kind:'owner_host_check'} })) };
   result.candidate = candidate;
   result.receipts = { e5_check_runs: checks.map(check_id => ({ request_id: id, report_id: report.receipt_id, plan_id: planId, plan_version: version,
-    candidate_tree_digest: candidate.tree_digest, check_id, run_id: 'run-' + check_id, exit_code: 0, state: 'passed', reason: null })) };
+    candidate_tree_digest: candidate.tree_digest,candidate_epoch:candidate.epoch,start_tree_digest:candidate.tree_digest,end_tree_digest:candidate.tree_digest,
+    execution_input_sha256:candidate.execution_input_sha256,immutable_input_snapshot:'verified', check_id, run_id: 'run-' + check_id, exit_code: 0, state: 'passed', reason: null })) };
   return row;
 }

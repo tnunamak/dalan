@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {fixtureMaterialize} from './lib/w4-publication-fixture.mjs';
 // Publishing from any client: every refusal names its fix, and the MCP tool previews by default and never approves.
 // Offline: a local bare remote stands in for GitHub, a fake gh answers every call, a fake ssh resolves host aliases.
 import assert from 'node:assert/strict';
@@ -76,7 +77,7 @@ try {
   const row = id => exactChecks({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: repoName, base_sha: base }] },
     report: { delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt_fixture', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
-  const publish = (id, dir = work) => { const got = row(id); return materialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got, ledger: testLedger() }); };
+  const publish = (id, dir = work) => { const got = row(id); return fixtureMaterialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got, ledger: testLedger() }, patch); };
 
   // gh is not installed, then not signed in.
   const realGh = process.env.DALAN_GH;

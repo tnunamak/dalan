@@ -17,7 +17,7 @@ import { publicationOperationId } from './publication-operations.mjs';
 import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
-import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, bindingMismatch, buildPublicationBinding, grantRevision, publicationBase, publicationEffectChange, publicationEffectRefusals, sameRevision, validPrBase } from './publication-binding.mjs';
+import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, bindingMismatch, buildPublicationBinding, grantRevision, publicationBase, publicationEffectChange, publicationEffectRefusals, sameRevision, plainBranchName as validPrBase } from './publication-binding.mjs';
 import { checkReceiptProblem } from './owner-check-receipt.mjs';
 export { checkReceiptProblem, BASE_ADVANCE, validPrBase };
 
@@ -132,7 +132,7 @@ const reasonHelp = {
   publication_audience_unenforced: ['the provider cannot enforce this repository’s audience at dispatch; nothing was pushed', id => 'keep the patch and review it in an authorized checkout with dalan apply '+id],
   verified_candidate_tree_mismatch: ['the isolated tree does not match what the owner checked', id => 'get the exact candidate checked again before publishing '+id],
   verified_candidate_parent_mismatch: ['the isolated commit parent does not match what the owner checked', id => 'get the exact candidate checked again before publishing '+id],
-  w4_class_missing: ['this job has no W4 disclosure record, so it may be published only to the repository its input came from; this destination is another repository, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR, or publish it to the repository the work was for'],
+  w4_class_missing: ['this job has no qualified W4 publication class for this exact source and destination, so nothing was pushed', id => 'recover or apply the sealed patch locally with dalan apply ' + id + ' --dir DIR; copying it to the input repository does not grant publication authority'],
   publication_intent_not_declared: ['the requester did not say at submit what to do with this patch, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR, or submit the work again with dalan submit --publication branch (or draft), or with "publication": "branch" (or "draft") in the assignment or the dalan_submit tool'],
   publication_not_requested: ['the requester asked for the patch only, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
   draft_not_requested: ['the requester asked for a branch only, not a draft pull request', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
@@ -249,27 +249,36 @@ function publicationBudget(timeoutMs) {
 // run id, exit code), and the report names the sealed candidate (patch sha256, base, Git tree). Publication needs, for every check the
 // frozen plan names (and every frozen acceptance check), a receipt that is exactly this job's, this report's, this artifact's, this
 // base's and this candidate tree's, under the frozen plan id and version, from a run that passed. Anything else is not a receipt.
-// W3-19 (audit ruling R5; v3:463 "may refuse, never enlarge"): no job carries a W4 disclosure record on this build. Without one, the
-// only destination Dalan may reach is the pinned repository the job's input came from, and the result says so. Any other destination (a
-// fork, a mirror, another repository) is w4_class_missing. `destinations` are the real repositories the publish writes to or
-// opens a pull request against, computed inside materialize from the same values the push and `gh pr create` use (R-05); every
-// one must be the input repository, and an empty or unreadable destination refuses rather than enlarges (v3 W3).
-export function w4DisclosureGate(got,{inputRepo,destinations}) {
-  if(got?.report?.delegated_result?.disclosure!==undefined) return {refusal:'w4_class_missing'};
-  const ok=Array.isArray(destinations)&&destinations.length>0&&destinations.every(d=>typeof d==='string'&&d.toLowerCase()===String(inputRepo).toLowerCase());
-  return ok?{label:'no W4 record'}:{refusal:'w4_class_missing'};
+// This build has no authenticated issuer for exact W4 execution, delivery and publication authority. Neither matching
+// repo names, an owner publication setting, a requester flag nor a worker report is that evidence. Keep the sealed patch.
+export function w4DisclosureGate(got,{inputRepo,destinations,verify=null}={}) {
+  const refuse={refusal:'w4_class_missing'};
+  if(typeof verify!=='function'||!Array.isArray(destinations)||!destinations.length||
+    destinations.some(repo=>typeof repo!=='string'||repo.toLowerCase()!==inputRepo?.toLowerCase())) return refuse;
+  const pin=got?.assignment?.inputs?.[0], result=got?.report?.delegated_result, operation=result?.requirements?.publication;
+  if(pin?.github_repo?.toLowerCase()!==inputRepo?.toLowerCase()||!['branch','draft'].includes(operation))return refuse;
+  const a=got.assignment;
+  const expected={work:got.request_id,repo:inputRepo.toLowerCase(),source:pin.base_sha,report:got.report.receipt_id,
+    relationship:got.publication_authority?.relationship_id??null,execution:a.execution_scope,delivery:got.delivery_mode??null,operation,
+    scope_sha256:createHash('sha256').update(JSON.stringify([a.scope_paths??[],a.output_paths??[],a.scope_text??null])).digest('hex')};
+  let proof;
+  try { proof=verify(Object.freeze({...expected})); } catch { return refuse; }
+  if(!proof||proof.execution_qualified!==true||proof.delivery_qualified!==true||proof.publication_qualified!==true||
+    Object.keys(expected).some(k=>proof[k]!==expected[k]))return refuse;
+  return {label:'exact W4 class verified'};
 }
 
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export const OWNER_BRANCH_ONLY_NOTE='owner chose branch-only; the requester asked for a draft';
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null, recordPrepared=null, fetchBase=undefined, quietFetch=undefined}) {
+  dryRun=false, approve=false, standingOnly=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null, recordPrepared=null, fetchBase=undefined, quietFetch=undefined}, {verifyW4=null}={}) {
   // R-006: these two options were removed when the base fetch moved into Dalan's private repository (it always fetches there and never writes the
   // checkout's FETCH_HEAD). A caller that still passes one must hear that it does nothing, not have it silently ignored.
   if(fetchBase!==undefined||quietFetch!==undefined) throw new TypeError('materialize: fetchBase and quietFetch are no longer options; the base is always fetched into the private repository and the checkout is left alone');
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
-  if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
-  if(defaultPrBase!==null&&!validPrBase(defaultPrBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
+  if(prBase!==null&&!validPrBase(prBase)) throw Object.assign(
+    new Error('publication_binding_unavailable: the pull request base must be one branch name such as main'),
+    {local_code:'publication_binding_unavailable'});
   const grant=readMaterializeGrant(grantFile);
   if(got.status!=='finished'||got.revised_by||got.cancellation_requested===true||got.authority_revoked===true) {
     throw new Error('materialize needs a current, finished result');
@@ -288,7 +297,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(!Array.isArray(inputs)||inputs.length!==1||typeof inputs[0]?.github_repo!=='string'||typeof art?.artifact_id!=='string'||!art.artifact_id||!Number.isSafeInteger(art.size)||art.size<1||!/^[a-f0-9]{64}$/.test(art.sha256??'')) {
     throw new Error('materialize needs one repository and a sealed patch');
   }
-  const repo=inputs[0].github_repo, base_sha=ev.base_sha??inputs[0].base_sha;
+  const repo=inputs[0].github_repo, base_sha=inputs[0].base_sha;
   if(/^[a-f0-9]{64}$/.test(base_sha??'')) throw prerequisiteError('unsupported_object_format','this repository uses SHA-256 object names, and Dalan publishes SHA-1 repositories only; nothing pushed',
     'apply the patch with dalan apply '+id+' --dir DIR and push it yourself');
   if(!/^[a-f0-9]{40}$/.test(base_sha??'')) throw new Error('materialize needs a pinned base commit');
@@ -321,8 +330,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       report?.receipt_id??null,report?.outcome??null,report?.late===true,report?.result_authority===false,
       row.assignment.execution_scope??null,JSON.stringify(row.assignment.scope_paths??null),report?.created_at??null,
       row.assignment.title??null,report?.summary??null,reportedExits(row).join(','),
-      report?.delegated_result?.verification?.state??null,
-      report?.delegated_result?.candidate?.git_tree??null, report?.delegated_result?.candidate?.tree_digest??null,
+      JSON.stringify(report?.delegated_result?.requirements??null),
+      JSON.stringify(report?.delegated_result?.candidate??null),
+      JSON.stringify(report?.delegated_result?.verification??null),
+      JSON.stringify(report?.delegated_result?.receipts?.e5_check_runs??null),
+      JSON.stringify([row.assignment.scope_paths??[],row.assignment.scope_text??null,row.assignment.output_paths??[]]),
     ];
   };
   const originalPin=pinResult(got);
@@ -352,14 +364,15 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   const ownerNarrowing=branchOnly&&intent==='draft'?OWNER_BRANCH_ONLY_NOTE:null;
   if(intent==='branch') branchOnly=true;
   if(intent==='draft') requireDraft=true;
+  const effectiveBase=publicationBase({prBase,frozen});
+  if(couldWrite && !effectiveBase) return refused(result,decision,'publication_binding_unavailable');
+  if(couldWrite) {
+    const admission=w4DisclosureGate(got,{inputRepo:repo,destinations:[repo],verify:verifyW4});
+    if(admission.refusal)return refused(result,decision,admission.refusal);
+    result.disclosure=admission.label;
+  }
   // The publication route must be qualified (v3:445, v3:503): an unqualified route writes nothing, not even a branch.
   if(couldWrite && !publicationRouteQualified(repo,{recordFile:routeRecordFile}).qualified) return refused(result,decision,'route_unqualified');
-  // The label and the disclosure-present refusal are judged here; the destinations themselves are read live in
-  // materializePatch (checkout push remotes, push URL, PR base/head repository, binding repository) and gated there
-  // before any write and again in the recheck before the push and before the draft (R-05).
-  const w4=couldWrite?w4DisclosureGate(got,{inputRepo:repo,destinations:[repo]}):null;
-  if(w4?.refusal) return refused(result,decision,w4.refusal);
-  if(w4) result.disclosure=w4.label;
   // A request that needs a draft pull request and cannot get one stops here, before any write, unless the owner chose branch-only.
   if(requireDraft && !branchOnly && (decision.push || decision.needs_approval && approve) && !decision.draft_pr) {
     if(decision.draft_refused) throw grantError('draft_route_unfenced','this request needs a draft pull request, and no publication route is qualified for drafts yet (publish the branch only)');
@@ -380,12 +393,6 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     const inScope=got.assignment?.execution_scope?writableScope(got.assignment):null;
     const edited=inScope?patchEditedFiles(body.toString('utf8')):null,outside=inScope?result.files.filter(file=>!inScope(file,edited)):[];
     if(outside.length) return refused(result,decision,'patch_outside_scope',{outside_scope:outside});
-    // W3-11: the pull request base is the branch the requester named at submit (frozen with the job). --base (prBase) is the owner's
-    // override on the CLI only; the steward's pr_base is the default for a job that names none. M-048 (v3:577): never the repository's
-    // default branch, which can change between two runs: with no named base there is no binding, so the patch stays a patch.
-    // Judged for a preview and an unapproved decision too (R-003), so the owner sees this blocker before approving, not after.
-    const effectiveBase=publicationBase({prBase,frozen,defaultPrBase});
-    if(couldWrite && !effectiveBase) return refused(result,decision,'publication_binding_unavailable');
     if(!dryRun && (decision.push || decision.needs_approval && approve)) {
       // Custody is for the actual, already-approved publication only. Preview
       // and approval-required results never open the dedicated credential.
@@ -422,7 +429,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       const startRoute=publicationRouteReceipt(repo,{recordFile:routeRecordFile});
       Object.assign(result,await materializePatch({got,publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
         repo,branch:decision.branch,ownerNarrowing,declaredEffect:intent,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
-        qualification:startRoute,newOperation,budget,recordPrepared,
+        qualification:startRoute,newOperation,budget,recordPrepared,verifyW4,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
@@ -432,6 +439,11 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
              !originalPin||!currentPin||!originalPin.every((value,index)=>value===currentPin[index])||
              (standingOnly && !completed(current))) {
             throw publicationError('selection','materialize result changed before publication; '+after);
+          }
+          if(w4DisclosureGate(current,{inputRepo:repo,destinations:[repo],verify:verifyW4}).refusal) {
+            const refusal=Object.assign(publicationError('authority','w4_class_missing: publication authority is no longer verified; '+after),
+              {local_code:'w4_class_missing'});
+            throw phase==='pr'?refusal:refusedBeforeWrite(refusal,'w4_class_missing');
           }
           if(checkReceiptProblem(current,{id,sha256:art.sha256,baseSha:base_sha})) {
             throw publicationError('selection','materialize check receipt changed before publication; '+after);
@@ -670,10 +682,11 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
   }
   scanPublicationText(read.stdout,budget);
   // The digest of exactly what leaves: the whole commit object, which names its tree, parent, author, committer and message.
-  return createHash('sha256').update(read.stdout).digest('hex');
+  return {oid:head,tree_oid:tree,parent_oid:parent,bytes_base64:read.stdout.toString('base64'),
+    sha256:createHash('sha256').update(read.stdout).digest('hex')};
 }
 
-async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, prBase, baseAdvance, policyRevision=null, qualification=null, newOperation=false, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup, recordPrepared}) {
+async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, prBase, baseAdvance, policyRevision=null, qualification=null, newOperation=false, draft=false, requireDraft=false, ledger=null, budget, verifyW4=null, rememberCleanup, recordPrepared}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   // `branch` arrives as the legacy name dalan/<request id>; the branch published is named below, once the commit it holds exists.
   const legacyBranch = branch;
@@ -770,8 +783,8 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
   // read only to check one push URL matches this repository, so they keep their prerequisite errors below.
   const destinations=[githubPushRepo(publisherRemote(repo)), ghRepo.slice('github.com/'.length)];
   const assertW4=(extra=[],phase='push')=>{
-    if(!w4DisclosureGate(got,{inputRepo:repo,destinations:[...destinations,...extra]}).refusal) return;
-    const detail='this job has no W4 disclosure record, so it may be published only to '+repo+'; a destination here is another repository';
+    if(!w4DisclosureGate(got,{inputRepo:repo,destinations:[...destinations,...extra],verify:verifyW4}).refusal) return;
+    const detail='this job has no qualified W4 publication class for the exact source and destination';
     throw phase==='pr'?Object.assign(publicationError('authority','materialize: w4_class_missing: '+detail+'; the branch was pushed, so it exists, but no draft pull request was opened'),{local_code:'w4_class_missing'})
       :grantError('w4_class_missing',detail+'; nothing pushed');
   };
@@ -969,18 +982,19 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     if(!/^[a-f0-9]{40}$/.test(preparedHead) || parent!==parentSha || committedTree!==preparedTree || preparedExtra.length) {
       throw publicationError('selection','materialize commit no longer matches the prepared parent and tree');
     }
-    const outgoingDigest=verifyPreparedCommit(worktree,{head:preparedHead,tree:preparedTree,parent:parentSha,title,introduction,env:commitEnv,budget});
+    const preparedObject=verifyPreparedCommit(worktree,{head:preparedHead,tree:preparedTree,parent:parentSha,title,introduction,env:commitEnv,budget});
+    const outgoingDigest=preparedObject.sha256;
     const closure=()=>verifyDisclosedObjects(worktree,{head:preparedHead,parent:parentSha,expectedBlobs:[],budget,env:privateEnv});
     const {closure_sha256}=closure();
     const recheckOutgoing=()=>{
       requireCurrentScan();
-      if(verifyPreparedCommit(worktree,{head:preparedHead,tree:preparedTree,parent:parentSha,title,introduction,env:commitEnv,budget})!==outgoingDigest||
+      if(verifyPreparedCommit(worktree,{head:preparedHead,tree:preparedTree,parent:parentSha,title,introduction,env:commitEnv,budget}).sha256!==outgoingDigest||
          closure().closure_sha256!==closure_sha256)
         throw publicationError('content_unqualified','materialize outgoing content changed before publication');
     };
-    return {preparedHead,preparedTree,outgoingDigest,closure_sha256,recheckOutgoing};
+    return {preparedHead,preparedTree,preparedObject,outgoingDigest,closure_sha256,recheckOutgoing};
     };
-    const {preparedHead,preparedTree,outgoingDigest,closure_sha256,recheckOutgoing}=prepare(baseSha);
+    const {preparedHead,preparedTree,preparedObject,outgoingDigest,closure_sha256,recheckOutgoing}=prepare(baseSha);
     // A moved base keeps the original verified commit (v3:479 allow_same_ref: "It is not a rebase"). archive_only keeps it too, as a
     // branch only, recorded stale; a request that needs a draft is refused before any write rather than turned into that archive.
     let stale=false;
@@ -1109,7 +1123,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     if(ledger) intent.binding={...buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch,
       outgoing:{commit:preparedHead,tree:preparedTree,parent:baseSha,ref,closure_sha256,
         scope_sha256:createHash('sha256').update(JSON.stringify([got?.assignment?.execution_scope??null,got?.assignment?.scope_paths??null,[...files].sort()])).digest('hex'),
-        draft_sha256:createHash('sha256').update(JSON.stringify([title,description])).digest('hex')}}),effect:{declared:declaredEffect,selected:selectedEffect},sealed_patch_sha256:sha256};
+        draft_sha256:createHash('sha256').update(JSON.stringify([title,description])).digest('hex')}}),effect:{declared:declaredEffect,selected:selectedEffect},sealed_patch_sha256:sha256,prepared_object:preparedObject};
     await recheck('push');
     assertW4([...(intent?[intent.binding?.repo_name_at_reserve]:[]),refFields[2]+'/'+refFields[3],refFields[4]+'/'+refFields[5]]);
     checkTarget('push');

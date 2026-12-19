@@ -1,3 +1,4 @@
+import {fixtureMaterialize} from './lib/w4-publication-fixture.mjs';
 // The GitHub publication route needs a qualification record, and publication refuses an unqualified route (W3-02, v3:445, v3:476).
 // Offline: a local bare repository stands in for GitHub (a git wrapper maps the GitHub push URL to it) and a fake gh records every call.
 import test, {before, after} from 'node:test';
@@ -67,7 +68,7 @@ const publish = (file, { publication = 'draft', ...extra } = {}) => {
     assignment: {execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change line two', inputs: [{github_repo: 'example-owner/example-repo', base_sha: base}]},
     report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication, pr_base: 'main'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});
-  return materialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, routeRecordFile: file, ledger: testLedger(), ...extra});
+  return fixtureMaterialize({id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, routeRecordFile: file, ledger: testLedger(), ...extra}, patch);
 };
 
 test('a record with no receipts refuses publication with route_unqualified and makes no git push or gh call', async () => {
@@ -149,8 +150,8 @@ const flipDuring = async (name, flipOnCall, change) => {
     report: {outcome: 'completed', summary: 'done', created_at: '2026-12-14T10:00:00.000Z', receipt_id: 'receipt_' + id, delegated_result: {requirements: {publication: 'draft', pr_base: 'main'}, verification: {state: 'passed', checks: [{check_id: 'unit', state: 'passed'}]}},
       workspace_evidence: {patch_artifact: {artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex')}}}});
   const p0 = pushes(), d0 = drafts();
-  const error = await materialize({id, got: row, dir: work, grantFile, download: async () => patch, routeRecordFile: file, ledger: testLedger(),
-    recheck: async () => { calls++; if (calls === flipOnCall) flip(); return row; }}).then(() => null, e => e);
+  const error = await fixtureMaterialize({id, got: row, dir: work, grantFile, download: async () => patch, routeRecordFile: file, ledger: testLedger(),
+    recheck: async () => { calls++; if (calls === flipOnCall) flip(); return row; }}, patch).then(() => null, e => e);
   return {error, pushes: pushes() - p0, drafts: drafts() - d0};
 };
 

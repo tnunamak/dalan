@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { normalizeOwnerCheck, isNamedCheck } from './projects.mjs';
 import { DEFAULT_MIN_EVIDENCE } from './delegated-result-fields.mjs';
-import { BASE_ADVANCE, DEFAULT_BASE_ADVANCE, validPrBase } from './publication-binding.mjs';
+import { BASE_ADVANCE, DEFAULT_BASE_ADVANCE, plainBranchName as validPrBase } from './publication-binding.mjs';
 
 const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_.\/-]{1,128}$/.test(value) &&
   !['__proto__','constructor','prototype'].includes(value);
@@ -67,6 +67,11 @@ export function migrateFrozenPublication(db) {
       request_id TEXT PRIMARY KEY REFERENCES assignments(request_id) ON DELETE CASCADE,
       fields TEXT NOT NULL CHECK(json_valid(fields))
     );
+    CREATE TRIGGER IF NOT EXISTS frozen_publication_fixed BEFORE UPDATE ON frozen_publication
+      BEGIN SELECT RAISE(ABORT,'frozen_publication_immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS frozen_publication_no_direct_delete BEFORE DELETE ON frozen_publication
+      WHEN EXISTS(SELECT 1 FROM assignments WHERE request_id=OLD.request_id)
+      BEGIN SELECT RAISE(ABORT,'frozen_publication_immutable'); END;
   `);
 }
 // The branch the requester named at submit for the pinned repository (input field base_ref). Optional; a name that is not one valid

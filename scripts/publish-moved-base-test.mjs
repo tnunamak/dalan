@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {fixtureMaterialize} from './lib/w4-publication-fixture.mjs';
 // A change published from a base that moved is the original verified commit, never a rebase (v3:479). Offline: a local bare repository
 // stands in for GitHub (a git wrapper maps the GitHub push URL to it) and a fake gh records every call.
 import assert from 'node:assert/strict';
@@ -67,7 +68,7 @@ try {
       workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } },{tree:candidateTree});
   const calls = pattern => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(l => l && pattern.test(l)).map(l => JSON.parse(l)) : [];
   const pushes = () => calls(/^\["git".*"push"/).length, drafts = () => calls(/^\["gh","pr","create"/);
-  const publish = (row, extra = {}) => materialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ledger: testLedger(), ...extra });
+  const publish = (row, extra = {}) => fixtureMaterialize({ id: row.request_id, got: row, dir: work, grantFile, download: async () => patch, recheck: async () => row, ledger: testLedger(), ...extra }, patch);
   const remoteBranches = () => git(bare, 'for-each-ref', '--format=%(refname)', 'refs/heads/dalan');
   const nothingPushed = async (promiseOrResult, label) => {
     const before = pushes(), made = drafts().length;
@@ -155,7 +156,10 @@ try {
   const overridden = await publish(makeRow('moved_named_2', 'draft', 'allow_same_ref', 'release'), { ...qualified, prBase: 'main' });
   assert.equal(overridden.target_base, 'main');
   const stewardDefault = await publish(makeRow('moved_named_3', 'draft', 'allow_same_ref', null), { ...qualified, defaultPrBase: 'release' });
-  assert.equal(stewardDefault.target_base, 'release');
+  assert.equal(stewardDefault.reason, 'publication_binding_unavailable');
+  const frozenProject=makeRow('moved_frozen_project','draft','allow_same_ref',null);
+  frozenProject.report.delegated_result.requirements.owner_pr_base='release';
+  assert.equal((await publish(frozenProject,{...qualified,defaultPrBase:'main'})).target_base,'release');
   // M-048 (v3:577): no branch named anywhere is no binding. The repository default branch is never read; nothing is pushed.
   const noneNamed = await nothingPushed(publish(makeRow('moved_named_4', 'draft', 'allow_same_ref', null), qualified), 'no branch named');
   assert.equal(noneNamed.published, false); assert.equal(noneNamed.reason, 'publication_binding_unavailable');
