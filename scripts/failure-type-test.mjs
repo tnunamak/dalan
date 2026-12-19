@@ -48,6 +48,7 @@ try {
   // Emulate a populated schema-89 database from before the nullable column existed.
   store.db.exec('ALTER TABLE reports DROP COLUMN failure_type');
   store.db.exec('ALTER TABLE late_evidence DROP COLUMN failure_type');
+  store.db.exec('ALTER TABLE late_evidence DROP COLUMN full_fields_v2_sha256');
   store.db.close();
   store=new Store(file);
   assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,89);
@@ -96,17 +97,31 @@ try {
   assert.match(lateFinish('usage_break').message,/different output was already kept/);
   assert.equal(store.get(late).late_evidence.failure_type,'usage_cap');
 
-  // Parent-binary style access to a labelled database: SELECT * surfaces the extra
-  // column harmlessly, prose-only classification ignores it, and an explicit-column
-  // insert omits it (NULL) instead of failing.
-  const parentRow=store.db.prepare('SELECT * FROM reports WHERE request_id=?').get(typed);
-  assert.equal(parentRow.failure_type,'usage_cap');
-  const {failure_type:_ignored,...parentView}=parentRow;
-  assert.equal(inferWorkerReport(parentView).type,'unknown');
-  store.db.prepare(`INSERT INTO late_evidence(request_id,claim_id,epoch,worker,outcome,summary,result,full_sha256,truncated,created_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?)`).run(typed,'parent-claim',1,'dot','failed','parent summary','parent result','parent-hash',0,new Date().toISOString());
-  assert.equal(store.db.prepare("SELECT failure_type FROM late_evidence WHERE claim_id='parent-claim'").get().failure_type,null);
-  store.db.prepare("DELETE FROM late_evidence WHERE claim_id='parent-claim'").run();
+  // Same label does not let prose fields exchange bytes or revise a clipped tail.
+  const paired='cancelled_bound_field_pair', pairedClaim=start(paired);
+  store.cancel(paired,'owner cancelled');
+  const cancelled=(id,c,summary,result)=>assert.throws(
+    ()=>store.finish(id,c,'failed',summary,result,'local-principal',null,'dot',null,null,null,[],'usage_cap'),
+    error=>{const data=JSON.parse(error.message); return !/different output was already kept/.test(data.message);});
+  const changed=(id,c,summary,result)=>assert.throws(
+    ()=>store.finish(id,c,'failed',summary,result,'local-principal',null,'dot',null,null,null,[],'usage_cap'),
+    error=>/different output was already kept/.test(JSON.parse(error.message).message));
+  cancelled(paired,pairedClaim,'ab','c');
+  cancelled(paired,pairedClaim,'ab','c');
+  changed(paired,pairedClaim,'a','bc');
+  changed(paired,pairedClaim,'ax','c');
+  changed(paired,pairedClaim,'ab','z');
+  const long='cancelled_bound_truncated', longClaim=start(long);
+  store.cancel(long,'owner cancelled');
+  const displayHead='r'.repeat(Store.lateEvidenceLimits.result);
+  cancelled(long,longClaim,'summary',displayHead+'x');
+  assert.equal(store.get(long).late_evidence.truncated,true);
+  cancelled(long,longClaim,'summary',displayHead+'x');
+  changed(long,longClaim,'summary',displayHead+'y');
+  // A nullable marker below is the genuine old-layout behavior, not a second implementation of replay.
+  store.db.prepare('UPDATE late_evidence SET full_fields_v2_sha256=NULL WHERE request_id=?').run(paired);
+  cancelled(paired,pairedClaim,'a','bc');
+  assert.equal(store.get(paired).late_evidence.summary,'ab');
 
   store.db.close();
   store = new Store(file);

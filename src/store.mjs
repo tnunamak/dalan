@@ -1597,16 +1597,16 @@ export class Store {
       // This wave rebuilds tables on a database that was already at 88 (w1_pools, settlement_incidents, the w2_return_binding trigger, new
       // w1_debt_reviews columns). The number refuses an older binary, and makes the open take the sealed pre-upgrade copy and witness checkpoint first.
       if(version<89) this.db.exec('PRAGMA user_version=89;');
-      // Additive worker evidence: older binaries ignore these nullable columns. The parent binary
-      // reads reports with SELECT * (the extra field surfaces harmlessly in its report object),
-      // inserts reports/late_evidence with explicit column lists (the label stays NULL), and its
-      // prose-only failure classification never reads the column, so a labelled database opens,
-      // reads and finishes under the parent without error or corruption; schema stays 89.
+      // Additive columns keep schema 89 readable by both exact predecessors. The typed predecessor
+      // still classifies structured reports; binaries before it fall back to the stored prose.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('reports') WHERE name='failure_type'").get())
         this.db.exec('ALTER TABLE reports ADD COLUMN failure_type TEXT');
-      if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='late_evidence'").get()&&
-        !this.db.prepare("SELECT 1 FROM pragma_table_info('late_evidence') WHERE name='failure_type'").get())
-        this.db.exec('ALTER TABLE late_evidence ADD COLUMN failure_type TEXT');
+      if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='late_evidence'").get()) {
+        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('late_evidence') WHERE name='failure_type'").get())
+          this.db.exec('ALTER TABLE late_evidence ADD COLUMN failure_type TEXT');
+        if(!this.db.prepare("SELECT 1 FROM pragma_table_info('late_evidence') WHERE name='full_fields_v2_sha256'").get())
+          this.db.exec('ALTER TABLE late_evidence ADD COLUMN full_fields_v2_sha256 TEXT');
+      }
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
@@ -7558,12 +7558,16 @@ export class Store {
     if(a.status==='cancelled') {
       this.recordClaimDenials(id,`${summary}\n${result}`,worker);
       const limits=Store.lateEvidenceLimits, full=createHash('sha256').update(summary+result).digest('hex');
-      const kept=this.db.prepare('SELECT outcome,full_sha256,failure_type FROM late_evidence WHERE request_id=? AND claim_id=?').get(id,claimId);
+      // Keep the legacy projection for an older reader. For new receipts the typed, versioned
+      // tuple binds field boundaries and untrimmed content, independently of the display cap.
+      const fullFieldsV2=createHash('sha256').update(JSON.stringify(['dalan.late-evidence.v2',summary,result])).digest('hex');
+      const kept=this.db.prepare('SELECT outcome,full_sha256,failure_type,full_fields_v2_sha256 FROM late_evidence WHERE request_id=? AND claim_id=?').get(id,claimId);
       if(!kept&&!jobDeletion(this.db,id)) {
         const s=Store.clipBytes(summary,limits.summary), r=Store.clipBytes(result,limits.result);
-        this.db.prepare('INSERT INTO late_evidence(request_id,claim_id,epoch,worker,outcome,summary,result,full_sha256,truncated,created_at,failure_type) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,claimId,claim.epoch,worker,outcome,s,r,full,s!==summary||r!==result?1:0,this.stamp(),label);
+        this.db.prepare('INSERT INTO late_evidence(request_id,claim_id,epoch,worker,outcome,summary,result,full_sha256,truncated,created_at,failure_type,full_fields_v2_sha256) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,claimId,claim.epoch,worker,outcome,s,r,full,s!==summary||r!==result?1:0,this.stamp(),label,fullFieldsV2);
       }
-      return {cancelled:true,reason:a.cancelled_reason,contradiction:!!kept&&(kept.outcome!==outcome||kept.full_sha256!==full||kept.failure_type!==label)};
+      const unchanged=kept?.full_fields_v2_sha256==null ? kept?.full_sha256===full : kept.full_fields_v2_sha256===fullFieldsV2;
+      return {cancelled:true,reason:a.cancelled_reason,contradiction:!!kept&&(kept.outcome!==outcome||!unchanged||kept.failure_type!==label)};
     }
     this.assertQuestionsResolved(id,claimId,submittedOutcome);
     if(!this.isProtocolJob(id)) {
