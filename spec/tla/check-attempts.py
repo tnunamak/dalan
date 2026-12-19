@@ -8,6 +8,12 @@ parser = argparse.ArgumentParser(description="Check the scoped, bounded Dalan ha
 parser.add_argument("checker", type=Path, help="Path to the verified offline Everystate 0.4.2 executable")
 parser.add_argument("--receipts", type=Path)
 args = parser.parse_args()
+if args.receipts is not None:
+    if args.receipts.exists() and not args.receipts.is_dir():
+        parser.error("--receipts must name a directory")
+    args.receipts.mkdir(parents=True, exist_ok=True)
+    if any(args.receipts.iterdir()):
+        parser.error("--receipts must be empty")
 checker = args.checker.resolve(strict=True)
 version = subprocess.check_output([str(checker), "--version"], text=True, timeout=10).strip()
 if version != "everystate 0.4.2":
@@ -21,7 +27,23 @@ cases = [
     ("failure-only", "AttemptsFailure", "none", 2, 0, "ok", None, None),
     ("pinned", "AttemptsPinned", "none", 2, 0, "ok", None, None),
     ("restart", "AttemptsRestart", "none", 2, 0, "ok", None, None),
+    ("restart-expiry", "AttemptsRestartExpiry", "none", 2, 0, "ok", None, None),
+    ("restart-negative-deadline-witness", "AttemptsRestartExpiry", "none", 2, 12, "invariant",
+     "RestartDeadlineWitness", "RestartDeadlineWitness"),
+    ("restart-unobserved-deadline-witness", "AttemptsRestartExpiry", "none", 2, 12, "invariant",
+     "RestartUnobservedDeadlineWitness", "RestartUnobservedDeadlineWitness"),
     ("coupled-tools", "AttemptsCoupled", "none", 1, 0, "ok", None, None),
+    ("dark", "AttemptsDark", "none", 2, 0, "ok", None, None),
+    ("dark-no-proof", "AttemptsDarkNoProof", "none", 2, 0, "ok", None, None),
+    ("dark-expiry-held-witness", "AttemptsDarkNoProof", "none", 2, 12, "invariant",
+     "DarkExpiryHeldUnreachable", "DarkExpiryHeldUnreachable"),
+    ("opt-out", "AttemptsOptOut", "none", 2, 0, "ok", None, None),
+    ("opt-out-alpha-witness", "AttemptsOptOut", "none", 2, 12, "invariant", "OptOutAlphaWitness", "OptOutAlphaWitness"),
+    ("opt-out-beta-witness", "AttemptsOptOut", "none", 2, 12, "invariant", "OptOutBetaWitness", "OptOutBetaWitness"),
+    ("cancelled-drain-witness", "Attempts", "none", 2, 12, "invariant", "CancelledDrainWitness", "CancelledDrainWitness"),
+    ("dark-unproved-release", "AttemptsDark", "dark-unproved-release", 2, 12, "invariant", "NoUnprovedRelease", None),
+    ("dark-held-witness", "AttemptsDark", "none", 2, 12, "invariant", "DarkHeldUnreachable", "DarkHeldUnreachable"),
+    ("dark-successor-witness", "AttemptsDark", "none", 2, 12, "invariant", "DarkSuccessorUnreachable", "DarkSuccessorUnreachable"),
     ("global-tool-loss", "AttemptsCoupled", "global-tool-loss", 1, 13, "action-property", "ToolIndependence", None),
     ("post-restart-grant-witness", "AttemptsRestart", "none", 2, 12, "invariant",
      "PostRestartHandoverUnreachable", "PostRestartHandoverUnreachable"),
@@ -34,12 +56,17 @@ for fault, config, result in [
     ("pin-drop", "AttemptsPinned", "PinStable"),
     ("unknown-stop", "Attempts", "NoUnprovedRelease"),
     ("old-offer-close", "Attempts", "NoUnprovedRelease"),
+    ("retry-worker", "Attempts", "TriedOnce"),
+    ("freeze-cancel-history", "Attempts", "HistoryVisible"),
 ]:
     cases.append((fault, config, fault, 1 if fault == "over-cap" else 2, 12, "invariant", result, None))
 for fault, result in [
     ("claim-moves", "ClaimNeverMoves"),
     ("stale-report", "LateReportNoWrite"),
     ("foreign-report", "LateReportNoWrite"),
+    ("un-disclose", "AttemptFactsMonotone"),
+    ("resurrect-ended", "AttemptFactsMonotone"),
+    ("replay-writes", "ReplayReadsOnly"),
 ]:
     cases.append((fault, "Attempts", fault, 2, 13, "action-property", result, None))
 for fault, config, result in [
@@ -66,12 +93,6 @@ def check(root):
         (root / f"{name}.out").write_text(run.stdout)
         result = json.loads(run.stdout.splitlines()[-1])
         observed = result.get("name")
-        if outcome == "liveness" and observed is None:
-            temporal = {"FailedAttemptsTerminate", "PostRestartProgress"}
-            configured = {token for line in body.splitlines() if line.startswith("PROPERTIES ")
-                          for token in line.split()} & temporal
-            assert configured == {prop}, configured
-            observed = prop
         trace = len(result.get("trace", []))
         assert run.returncode == code and result["status"] == outcome, (name, code, run.returncode, result)
         if prop is not None:
@@ -83,7 +104,6 @@ def check(root):
 
 
 if args.receipts:
-    args.receipts.mkdir(parents=True, exist_ok=True)
     check(args.receipts.resolve())
 else:
     with tempfile.TemporaryDirectory(prefix="dalan-attempts-") as temp:
