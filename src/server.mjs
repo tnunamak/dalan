@@ -499,7 +499,7 @@ function revokeAttached(name) {
   return attached?[name]:[];
 }
 const lentTools=createLentTools({store,lent:lentRuns,environments:lentEnvironments,source:lentSource,claimSource:lentClaimSource,now:()=>Date.now()});
-const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),handlers:{
+const toolRegistry=createToolRegistry({store,now:()=>store.nowMs(),savedCurrent:savedTools.current,handlers:{
   ...lentTools.handlers,
   t3_post:t3PostHandler,
   // v3 W4.3 bounded_archive_read/v1: the one fixed, pinned reader that looks inside a job's archive input. It reads only
@@ -762,7 +762,7 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   const hasRepo=response.assignment?.inputs?.some(input=>input?.github_repo);
   const execution=response.execution??(hasRepo?store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(response.request_id)?.execution:undefined);
   const pinReadiness=response.report?{}:workerCheckReadiness(response.assignment,execution);
-  const attached=workerSurface?lentTools.attachedNames(response.request_id):[];
+  const attached=workerSurface?lentTools.attachedNames(response.request_id,savedTools.current):[];
   if(attached.length) noteAttachedClaimTools(store,response,{worker,subject,connectionId,names:attached});
   const lentRunList=lentTools.runsFor(response.request_id,{masked:workerSurface});
   const lentFields={...(attached.length?{available_tools:attached,tool_guidance:'Discover the attached tools and their classes with list_tools. Use call_tool_read with the current claim_id for snapshots (no idempotency_key). Use call_tool_write for commands; then use run_follow and run_files. A started command keeps going if your turn ends.'}:{}),...(lentRunList.length?{runs:lentRunList}:{})};
@@ -3412,6 +3412,7 @@ const adminServer=http.createServer(async(req,res)=>{
       assertRepoAllowed(storedTarget??target??'dot',payload,scopeApproval);
       // Attached command tools: only a requester holding the owner key may attach, and every refusal comes before anything is stored.
       let attachPrepared=null,attachSaved=[];
+      const savedGenerations=new Map();
       const attachExpiries={};
       if(body.tools!==undefined||body.tool_names!==undefined) {
         // Inline definitions need the owner key. A saved name needs none: the owner saving the tool on this computer was the grant.
@@ -3419,8 +3420,9 @@ const adminServer=http.createServer(async(req,res)=>{
         const savedNow=body.tool_names!==undefined?savedTools.resolve(body.tool_names,{worker:storedTarget??target??'dot',repo:payload.inputs?.[0]?.github_repo}):[];
         for(const saved of savedNow) if(saved.expires_at) attachExpiries[saved.tool.name]=saved.expires_at;
         attachSaved=savedNow.map(saved=>saved.tool.name);
+        for(const saved of savedNow) savedGenerations.set(saved.tool.name,saved.generation);
         const attachSpecs=[...(body.tools??[]),...savedNow.map(saved=>saved.tool)];
-        try { attachPrepared=await lentTools.prepareAttach(toolRegistry,attachSpecs,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:retry}); }
+        try { attachPrepared=await lentTools.prepareAttach(toolRegistry,attachSpecs,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:retry,savedGenerations}); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
       const admittedNonRepoNames=attachedReferenceNames(attachPrepared,payload.request_id);
@@ -3579,7 +3581,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const attachedNow=[];
       if(!store.hasAssignment(payload.request_id)) lentTools.dropOrphans(toolRegistry,id=>store.hasAssignment(id),payload.request_id);
       if(attachPrepared) {
-        try { for(const name of lentTools.commitAttach(toolRegistry,attachPrepared,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:store.hasAssignment(payload.request_id),expiries:attachExpiries})) attachedNow.push(name); if(attachSaved.length) log({kind:'saved_tool_attach',request_id:payload.request_id,worker:storedTarget??target??'dot',tools:attachSaved}); }
+        try { for(const name of lentTools.commitAttach(toolRegistry,attachPrepared,{requestId:payload.request_id,worker:storedTarget??target??'dot',exists:store.hasAssignment(payload.request_id),expiries:attachExpiries,savedCurrent:savedTools.current})) attachedNow.push(name); if(attachSaved.length) log({kind:'saved_tool_attach',request_id:payload.request_id,worker:storedTarget??target??'dot',tools:attachSaved}); }
         catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
       }
       // v3 W6.2: a requester without the owner key gets one live text job and three independently initiated ones per ten minutes.
@@ -3851,11 +3853,12 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/tools/save'&&req.method==='POST') {
       adminOperator(req);
       // The same validation a per-job --tool definition gets, before anything is written.
-      const definition=savedTools.definitionOf(body.spec);
-      revokeAttached(definition.name); // saving over a name withdraws the copies already attached; new jobs get the new definition
-      try { await lentTools.prepareAttach(toolRegistry,[definition],{requestId:'saved-tool-validation',worker:'saved'}); }
+      let saved;
+      try { saved=await savedTools.replace(body.spec,{
+        validate:definition=>lentTools.prepareAttach(toolRegistry,[definition],{requestId:'saved-tool-validation',worker:'saved',validateOnly:true}),
+        withdraw:revokeAttached,
+      }); }
       catch(error) { if(error instanceof LentError||error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
-      const saved=savedTools.save(body.spec);
       log({kind:'saved_tool_save',tool:saved.name});
       return json(res,200,saved);
     }
