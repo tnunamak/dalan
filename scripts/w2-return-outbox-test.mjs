@@ -25,7 +25,7 @@ function harness(t,capacity=10) {
   t.after(()=>store.db.close());
   const dir=fs.mkdtempSync(path.join(home,'run-'));
   const transcript=path.join(dir,'s.jsonl');
-  fs.writeFileSync(transcript,JSON.stringify({type:'assistant',uuid:'last-1'})+'\n');
+  fs.writeFileSync(transcript,JSON.stringify({type:'assistant',sessionId:SESSION,uuid:'last-1'})+'\n');
   const runner=fakeRunner(w,{});
   const wake=createW2Wake({store,clock:()=>w.clock.now,talk:runner.talk,bridgeUid:1000,runnerFile:'/x',resumeCli:'/y',stateDir:dir,
     autoContinuationEnabled:true,resumeConfigs:()=>[{configDir:'/o/.claude',home:'/o',configExplicit:false}],checkResumeTools:()=>({ok:true,servers:['dalan']}),
@@ -36,7 +36,11 @@ function harness(t,capacity=10) {
   wake.pair=async options=>{const result=await pair(options);if(result.ok)for(const part of W24_PARTS)
     assert.equal(wake.w24Record({part,evidenceRef:`fixture-w24-${part}`}).ok,true);return result;};
   const submit=id=>{
-    store.submit({schema_version:1,request_id:id,brief:'outbox',inputs:[],expected_output:'one',execution_scope:'read-only'},{mode:'resume',address:`claude:${SESSION}`},'','owner');
+    const submitArgs=[{schema_version:1,request_id:id,brief:'outbox',inputs:[],expected_output:'one',execution_scope:'read-only'},
+      {mode:'resume',address:`claude:${SESSION}`},'','owner'];
+    // Store.submit's named consumer mirrors the synthetic requesting session, not the worker.
+    submitArgs[28]=`session:claude:${SESSION}`;
+    store.submit(...submitArgs);
     return store.claim(id,'worker-a','sub-a',capacity);
   };
   const finish=(id,claim)=>store.finish(id,claim.claim_id,'completed','done','ok','sub-a',{artifacts:[]},'dot');
