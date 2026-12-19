@@ -12,6 +12,36 @@ import { DatabaseSync } from 'node:sqlite';
 import { completeDeletedCandidates, removeJobBytesInTransaction } from '../src/job-delete.mjs';
 import { materializeDelegatedCandidate, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
 
+// This fixture models namespace responses without creating or deleting files.
+{
+  const root='/fixture/candidates', file=root+'/candidate-fixture';
+  const calls=[];
+  const parent={isDirectory:()=>true,mode:0o700n,uid:BigInt(process.getuid?.()??0),dev:1n,ino:2n};
+  let exists=true, phase='pending', failSync=true, drift=false, outcome;
+  const db={prepare(sql){return sql.startsWith('SELECT')?
+    {all:()=>phase==='pending'?[{request_id:'fixture',candidate:JSON.stringify({materialized_path:file})}]:[]}:
+    {run:state=>{calls.push('complete');phase='complete';outcome=state;}};}};
+  const namespace={constants:fs.constants,realpathSync:()=>root,
+    lstatSync:p=>p===root?(drift?{...parent,ino:3n}:parent):exists?{}:undefined,
+    openSync:(p,flags)=>{assert.equal(p,root);assert(flags&fs.constants.O_NOFOLLOW);assert(flags&fs.constants.O_DIRECTORY);return 7;},
+    fstatSync:fd=>{assert.equal(fd,7);return parent;},closeSync:fd=>assert.equal(fd,7),
+    fsyncSync:fd=>{assert.equal(fd,7);calls.push('sync');if(failSync) throw Error('fixture sync failure');},
+  };
+  const complete=()=>completeDeletedCandidates(db,{root,namespace,
+    recheck:()=>({ok:true}),remove:()=>{calls.push('remove');exists=false;return true;}});
+  assert.deepEqual(complete().pending,['fixture']);
+  assert.deepEqual(calls,['remove','sync']);
+  assert.equal(phase,'pending');
+  failSync=false;
+  drift=true;
+  assert.deepEqual(complete().pending,['fixture']);
+  assert.deepEqual(calls,['remove','sync']);
+  drift=false;
+  assert.equal(complete().absent,1,'replay re-verifies and syncs the absent namespace');
+  assert.deepEqual(calls,['remove','sync','sync','complete']);
+  assert.equal(outcome,'absent');
+}
+
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'job-delete-candidate-'));
 const workspaceRoot=path.join(home,'workspace');
 process.env.DALAN_WORKSPACE_ROOT=workspaceRoot;

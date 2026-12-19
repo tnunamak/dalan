@@ -116,17 +116,38 @@ export function unlinkTombstonedFiles(db,{root=null,rm=fs.rmSync,sync=syncDir,re
   return result;
 }
 
+// Bind absence and its durability barrier to the verified candidate parent.
+function syncCandidateAbsence(root,file,namespace) {
+  const {O_RDONLY,O_DIRECTORY,O_NOFOLLOW}=namespace.constants;
+  if(!Number.isInteger(O_DIRECTORY)||!Number.isInteger(O_NOFOLLOW)) return false;
+  const parent=namespace.realpathSync(root);
+  if(path.dirname(path.resolve(file))!==parent) return false;
+  const fd=namespace.openSync(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
+  try {
+    const observed=namespace.fstatSync(fd,{bigint:true});
+    const sameParent=()=>{
+      const current=namespace.lstatSync(root,{bigint:true});
+      return current.isDirectory()&&current.dev===observed.dev&&current.ino===observed.ino&&
+        namespace.realpathSync(root)===parent;
+    };
+    const absent=()=>namespace.lstatSync(file,{throwIfNoEntry:false})===undefined;
+    if(!observed.isDirectory()||(observed.mode&0o077n)!==0n||
+      (process.getuid&&observed.uid!==BigInt(process.getuid()))||!sameParent()||!absent()) return false;
+    namespace.fsyncSync(fd);
+    return sameParent()&&absent();
+  } finally { namespace.closeSync(fd); }
+}
+
 /** Complete pending candidate-cleanup records (schema 90). For each record the recorded identity is verified first with
  *  `recheck` (the same root and tree checks the verifier uses: an immediate, owner-private child of `root` that still holds
  *  the sealed tree), and only then is the directory removed with `remove`. A path that no longer holds that tree is never
- *  removed: the record completes as identity_changed, so no deletion is replayed from a stale path. A path already gone
- *  completes as absent while the root exists. A record whose job `skip` names (its build or check still runs), or whose
- *  removal failed, stays pending for the next start or retry. */
-export function completeDeletedCandidates(db,{root,recheck,remove,requestId=null,skip=()=>false,stamp=()=>new Date().toISOString()}) {
+ *  removed: the record completes as identity_changed, so no deletion is replayed from a stale path. Removed and already
+ *  absent paths complete only after the same verified parent is synced. An active job or inconclusive cleanup stays pending. */
+export function completeDeletedCandidates(db,{root,recheck,remove,requestId=null,skip=()=>false,stamp=()=>new Date().toISOString(),namespace=fs}) {
   const rows=db.prepare(`SELECT request_id,candidate FROM job_deleted_candidates
     WHERE state='pending' AND (? IS NULL OR request_id=?) ORDER BY recorded_at,request_id`).all(requestId,requestId);
   const complete=db.prepare("UPDATE job_deleted_candidates SET state='complete',outcome=?,completed_at=? WHERE request_id=? AND state='pending'");
-  const present=file=>fs.lstatSync(file,{throwIfNoEntry:false})!==undefined;
+  const present=file=>namespace.lstatSync(file,{throwIfNoEntry:false})!==undefined;
   const result={removed:0,absent:0,identity_changed:0,pending:[]};
   for(const row of rows) {
     let outcome=null;
@@ -134,9 +155,10 @@ export function completeDeletedCandidates(db,{root,recheck,remove,requestId=null
       const candidate=JSON.parse(row.candidate);
       if(skip(row.request_id)) outcome=null;
       else if(typeof candidate?.materialized_path!=='string'||!path.isAbsolute(candidate.materialized_path)) outcome='identity_changed';
-      else if(!present(candidate.materialized_path)) outcome=present(root)?'absent':null;
-      else if(!recheck(root,candidate)?.ok) outcome='identity_changed';
-      else if(remove(root,candidate)) outcome='removed';
+      else if(!present(candidate.materialized_path)) {
+        if(syncCandidateAbsence(root,candidate.materialized_path,namespace)) outcome='absent';
+      } else if(!recheck(root,candidate)?.ok) outcome='identity_changed';
+      else if(remove(root,candidate)&&syncCandidateAbsence(root,candidate.materialized_path,namespace)) outcome='removed';
     } catch { outcome=null; }
     if(!outcome) { result.pending.push(row.request_id); continue; }
     complete.run(outcome,stamp(),row.request_id);
