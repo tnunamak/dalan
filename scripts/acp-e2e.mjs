@@ -728,8 +728,10 @@ else console.log(JSON.stringify({ok:true,data:{}}));
   const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
   const gitEntered = join(shim, 'entered'), gitReleased = join(shim, 'released');
   await writeFile(join(shim, 'git'), `#!/bin/sh
+# The held Git writes its own pid, so the test can tell a Git still held by the barrier from one that the
+# adapter's per-call timeout already killed (a Git run on the event loop answers only after that kill).
 if [ ! -e "$FIXTURE_GIT_ENTERED" ]; then
-  : > "$FIXTURE_GIT_ENTERED"
+  printf %s $$ > "$FIXTURE_GIT_ENTERED.tmp" && mv "$FIXTURE_GIT_ENTERED.tmp" "$FIXTURE_GIT_ENTERED"
   until [ -e "$FIXTURE_GIT_RELEASED" ]; do sleep 0.02; done
 fi
 exec "$FIXTURE_REAL_GIT" "$@"
@@ -743,13 +745,16 @@ exec "$FIXTURE_REAL_GIT" "$@"
   // Event order, not elapsed time: record whether the turn answered while the Git barrier was still held.
   let racedSettled = false; racing.then(() => { racedSettled = true; }, () => { racedSettled = true; });
   let transportAnsweredWhileHeld = false, settledBeforeCancel = true;
+  const running = pid => { if (!(pid > 0)) return false; try { process.kill(pid, 0); return true; } catch { return false; } };
   try {
     await waitFor(() => existsSync(gitEntered), 'repository preparation entered the Git barrier');
+    const heldGit = Number(readFileSync(gitEntered, 'utf8'));
     settledBeforeCancel = racedSettled;
     slow.cancel(sr);
     // Wait for the same ACP transport to process a request sent after the cancellation.
     assert.ok((await slow.newSession(noGit)).sessionId);
-    transportAnsweredWhileHeld = !existsSync(gitReleased);
+    // Held means the barrier was not released and the held Git process was not killed by its timeout either.
+    transportAnsweredWhileHeld = !existsSync(gitReleased) && running(heldGit);
   } finally {
     await writeFile(gitReleased, '');
   }

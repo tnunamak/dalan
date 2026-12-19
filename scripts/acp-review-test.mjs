@@ -176,18 +176,24 @@ registerCase(2, async () => fixture(async f => {
     return false;
   });
   await mkdir(shim);
-  await writeFile(join(shim, 'git'), '#!/bin/sh\nprintf started > "$GIT_STARTED"\nwhile [ ! -e "$GIT_RELEASE" ]; do sleep 0.01; done\nexit 1\n', { mode: 0o755 });
+  // The held Git writes its own pid, so the test can tell a Git still held by the barrier from one the adapter's
+  // per-call timeout already killed (a Git run on the event loop answers the cancel only after that kill).
+  await writeFile(join(shim, 'git'), '#!/bin/sh\nprintf %s $$ > "$GIT_STARTED.tmp" && mv "$GIT_STARTED.tmp" "$GIT_STARTED"\nwhile [ ! -e "$GIT_RELEASE" ]; do sleep 0.01; done\nexit 1\n', { mode: 0o755 });
   const a = await f.adapter({ PATH: `${shim}:${process.env.PATH}`, GIT_STARTED: marker, GIT_RELEASE: release, DOT_ACP_CANCEL_BUDGET_MS: '5000' });
   try {
     const sid = (await a.newSession(f.cwd)).sessionId;
     const prompt = a.prompt(sid, '[dot-decision:review_slow_git]\nslow git acquisition');
     await waitFor(async () => { try { await readFile(marker); return true; } catch { return false; } }, 'git started');
+    const heldGit = Number(await readFile(marker, 'utf8'));
     a.cancel(sid);
     // Event order, not elapsed time: Git is released only by this test, after the answer, so an answer at all
-    // means it arrived while Git was still held. The bound is a generous anti-hang guard.
+    // means it arrived while Git was still held, and the held Git process must still be running then: a Git that
+    // blocks the event loop answers only after its timeout killed it. The bound is a generous anti-hang guard.
     const cancelledTurn = await bounded(prompt, 60000);
+    const heldGitRunning = heldGit > 0 && (() => { try { process.kill(heldGit, 0); return true; } catch { return false; } })();
     assert.equal(cancelledTurn.result?.stopReason, 'cancelled');
     assert.equal(existsSync(release), false, 'cancel response must arrive while git is still held');
+    assert.equal(heldGitRunning, true, 'cancel response must arrive while the held git process is still running, not after it was killed');
     // Keep git blocked until the cancellation response, then wait for the post-Git preview boundary.
     await writeFile(release, 'release');
     await bounded(previewEntered.promise, 5000);
