@@ -67,3 +67,50 @@ test('a private webhook fixture flag alone does not bypass the protocol check',(
     assert.equal(result.status,0,result.stderr);
   }
 });
+
+test('OAuth HTTP fixture configuration requires operative fixture authority',()=>{
+  // Parse disposable config only; the process never runs OAuth, creates a
+  // listener, verifies a token, or requests either host.
+  const program=`
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import os from 'node:os';
+    import path from 'node:path';
+    import {authConfig} from './src/auth.mjs';
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-oauth-fixture-'));
+    const file=path.join(dir,'oauth.env');
+    const load=(issuerScheme='https',jwksHost='issuer.invalid',audienceScheme='https')=>{
+      const lines=[
+        'OAUTH_ISSUER='+issuerScheme+'://issuer.invalid',
+        'OAUTH_JWKS_URI='+issuerScheme+'://'+jwksHost+'/jwks',
+        'OAUTH_AUDIENCE='+audienceScheme+'://audience.invalid',
+        'OAUTH_ALLOWED_SUBJECTS=synthetic-fixture-subject',
+      ];
+      fs.writeFileSync(file,lines.join('\\n'),{mode:0o600});
+      return authConfig(file,false);
+    };
+    try {
+      assert.equal(load().OAUTH_ISSUER,'https://issuer.invalid');
+      if(process.env.GATE_EXPECT_FIXTURE==='1') assert.equal(load('http').OAUTH_ISSUER,'http://issuer.invalid');
+      else assert.throws(()=>load('http'),/invalid OAuth origins/);
+      assert.throws(()=>load('https','different.invalid'),/invalid OAuth origins/);
+      assert.throws(()=>load('https','issuer.invalid','http'),/invalid OAuth origins/);
+    } finally {fs.rmSync(dir,{recursive:true,force:true});}
+  `;
+  const cases=[
+    ['ordinary-test-label',{NODE_ENV:'test',NODE_OPTIONS:'',DALAN_TEST_OAUTH:'1'}],
+    ['ordinary-no-label',{NODE_OPTIONS:'',DALAN_TEST_OAUTH:'1'}],
+    ['ordinary-legacy-alias',{NODE_ENV:'test',NODE_OPTIONS:'',DOT_BRIDGE_TEST_OAUTH:'1'}],
+    ['qualified-current',{NODE_ENV:'test',DALAN_TEST_OAUTH:'1',GATE_EXPECT_FIXTURE:'1'}],
+    ['qualified-legacy',{NODE_ENV:'test',DOT_BRIDGE_TEST_OAUTH:'1',GATE_EXPECT_FIXTURE:'1'}],
+    ['qualified-flag-absent',{NODE_ENV:'test'}],
+    ['production-with-preload',{NODE_ENV:'production',DALAN_TEST_OAUTH:'1'}],
+  ];
+  for(const [name,vars] of cases) {
+    const env={...process.env};
+    for(const key of ['NODE_ENV','DALAN_TEST_OAUTH','DOT_BRIDGE_TEST_OAUTH','GATE_EXPECT_FIXTURE']) delete env[key];
+    Object.assign(env,vars);
+    const result=spawnSync(process.execPath,['--input-type=module','-e',program],{env,encoding:'utf8'});
+    assert.equal(result.status,0,name+': '+result.stderr);
+  }
+});

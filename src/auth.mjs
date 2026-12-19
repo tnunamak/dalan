@@ -1,5 +1,5 @@
 import { defaultPath } from './paths.mjs';
-import { readEnv } from './env.mjs';
+import { fixtureOAuthHttpAllowed, readEnv } from './env.mjs';
 import { ADVERTISED_SCOPES, advertisedScopeNames, canonicalScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,7 +15,7 @@ export function authConfig(file=readEnv('DALAN_OAUTH_FILE')||defaultPath(os.home
   for(const key of ['OAUTH_ISSUER','OAUTH_AUDIENCE','OAUTH_JWKS_URI','OAUTH_ALLOWED_SUBJECTS']) if(!values[key]) throw new Error(`OAuth ${key} missing`);
   // A misspelled value must not silently keep the legacy scope names the operator meant to leave.
   if(values.OAUTH_SCOPE_NAMES!==undefined&&!['legacy','neutral'].includes(values.OAUTH_SCOPE_NAMES)) throw new Error('OAuth OAUTH_SCOPE_NAMES must be legacy or neutral');
-  const testHttp=process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1';
+  const testHttp=fixtureOAuthHttpAllowed();
   if((!testHttp&&(new URL(values.OAUTH_ISSUER).protocol!=='https:'||new URL(values.OAUTH_JWKS_URI).protocol!=='https:'))||new URL(values.OAUTH_ISSUER).origin!==new URL(values.OAUTH_JWKS_URI).origin||new URL(values.OAUTH_AUDIENCE).protocol!=='https:') throw new Error('invalid OAuth origins');
   return values;
 }

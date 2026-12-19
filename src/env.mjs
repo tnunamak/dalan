@@ -28,6 +28,9 @@ export function readFixtureEnv(name, env=process.env) {
   return fixtureRuntimeEnabled(env)?readEnv(name,env):undefined;
 }
 
+// Both external and built-in OAuth share this test-only HTTP exception.
+export const fixtureOAuthHttpAllowed = (env=process.env) => readFixtureEnv('DALAN_TEST_OAUTH',env)==='1';
+
 export function fixtureClockOptions(env=process.env) {
   if(!fixtureRuntimeEnabled(env))return undefined;
   const elapsedNow=globalThis[Symbol.for('dalan.fixture.clock')];

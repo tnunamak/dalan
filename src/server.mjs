@@ -40,7 +40,7 @@ import { createWorkerCallbackEvidence, webhookAckBinding } from './worker-callba
 import { createBridgeTelemetry } from './bridge-telemetry.mjs';
 import { createFileTracer } from './telemetry-file-tracer.mjs';
 import { defaultPath,workspaceRoot,rootWarnings } from './paths.mjs';
-import { fixtureClockOptions, readEnv, readFixtureEnv } from './env.mjs';
+import { fixtureClockOptions, fixtureOAuthHttpAllowed, readEnv, readFixtureEnv } from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
@@ -195,7 +195,7 @@ const builtinMode=readEnv('DALAN_AUTH_MODE')==='builtin';
 // Refuse a second owner before creating or changing env, operator keys, databases, logs or sockets.
 const configuredBind=readEnv('DALAN_BIND_HOST');
 if((loopback||builtinMode||loopbackOnly) && configuredBind!==undefined && configuredBind!=='127.0.0.1') throw new Error('loopback mode requires DALAN_BIND_HOST=127.0.0.1');
-const testHttpAllowed=process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1';
+const testHttpAllowed=fixtureOAuthHttpAllowed();
 // The effective listener host: loopback modes bind 127.0.0.1, otherwise the configured host or the 0.0.0.0 default.
 const effectiveBindHost=(loopback||builtinMode||loopbackOnly)?'127.0.0.1':(configuredBind||'0.0.0.0');
 const externalPublicBind=readEnv('DALAN_AUTH_MODE')==='oauth'&&!loopback&&!loopbackOnly&&!isLoopbackBindHost(configuredBind||'0.0.0.0');
@@ -252,7 +252,7 @@ const externalOauth=builtinMode?null:authConfig();
 const workersFile=readEnv('DALAN_WORKERS_FILE')||path.join(configDir,'workers.json');
 const workers=loadWorkers(workersFile,{builtin:builtinMode,auditGrants:true}),legacyProfile=workers.legacy===true;
 const redeliveryLimits=loadRedeliveryLimits();
-const asConfig=builtinMode?loadAsConfig(configDir,{loopback,allowHttp:process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1'}):null;
+const asConfig=builtinMode?loadAsConfig(configDir,{loopback,allowHttp:testHttpAllowed}):null;
 if(builtinMode) loadKeys(configDir);
 const oauth= builtinMode ? {builtin:true,OAUTH_AUDIENCE:new URL(`/${secret}/mcp`,asConfig.public_url).href,OAUTH_CHALLENGE_SCOPE:'dalan.read dalan.work'} : externalOauth;
 assertPublicRouteAuth(oauth,undefined,{bindHost:effectiveBindHost});
@@ -710,9 +710,8 @@ for(const worker of workers.workers.keys()) if(startupPolicy.repoPolicy(worker)?
 let as=null;
 if(builtinMode) {
   const { createAs } = await import('./as.mjs');
-  const testHttp=process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1';
   const mcpUrl=oauth.OAUTH_AUDIENCE;
-  as=createAs({owner:asOwner,managedOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttp,loopback,workerNames:()=>[...workers.workers.keys()],
+  as=createAs({owner:asOwner,managedOwner,dir:configDir,resource:mcpUrl,allowHttp:testHttpAllowed,loopback,workerNames:()=>[...workers.workers.keys()],
     workerRepos:worker=>loadEffectiveOwnerWorkers(workersFile).repoPolicy(worker)?.repos,log,t3Tools:t3ToolsEnabled,
     onConnectionRevoked:(connectionId,reason)=>store.retireConnectionSubscriptions(connectionId,`connection ${reason}`),
     clockState:()=>store.settlement.readClock()});
