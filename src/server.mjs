@@ -1243,7 +1243,7 @@ function waitSummary(requestId, attention=null) {
   const failure=checking?{failure_type:null,failure_type_source:null}:store.failureFields(requestId);
   const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL,refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,report,...failure,status});
-  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),blocker_text:note,artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId,report):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),blocker_text:checking?null:note,artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId,report):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -1277,6 +1277,10 @@ function notifyAttachedWaiter(requestId) {
     try { summary=waitSummary(requestId,attention); } catch {
       release();
       return json(waiter.res,200,{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId});
+    }
+    if(summary.status==='timeout') {
+      release(); // Checking is not a fetch or consumption of the held result or old attention.
+      return json(waiter.res,200,summary);
     }
     store.recordFetched(requestId);
     return json(waiter.res,200,summary);
@@ -3469,7 +3473,7 @@ const adminServer=http.createServer(async(req,res)=>{
         if(saved.fingerprint!==offerFingerprint) return json(res,409,{code:'work_offer_conflict',error:'A different job holds this ID.'});
       }
       const row=store.get(requestId);
-      const checking=pendingRequesterGet(store,row,{operatorPeek,owner:req.headers['x-owner-capability'],offerFingerprint});
+      const checking=pendingRequesterGet(store,row,{operatorPeek,offerFingerprint});
       if(checking) return json(res,200,checking);
       if(!operatorPeek) noteFetch();
       store.recordFetched(requestId);

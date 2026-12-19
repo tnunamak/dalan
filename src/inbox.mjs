@@ -40,7 +40,7 @@ function ownerItem(state,v) {
   // Only observed consumption may advance to a decision prompt. An already known decision does not re-enter review.
   if(state.status==='finished'&&v.consumed===true&&v.decision===null) return {group:'undecided',...base,...failure,status:v.outcome==='blocked'?'blocked':'finished',finished_at:v.finished_at,updated_at:v.finished_at,next:[`dalan decide ${state.request_id} ${decideWords}`]};
   if(state.status==='cancelled'&&!v.read&&!v.cancelled_by_owner) return {group:'cancelled_unread',...base,...failure,...(v.failure_type==='expired'?{expired:true}:{}),status:state.status,reason:v.cancelled_reason,updated_at:v.cancelled_at,next:[get]};
-  if(state.status!=='finished'&&state.status!=='cancelled'&&v.unanswered_blocker) {
+  if(!['finished','cancelled','checking'].includes(state.status)&&v.unanswered_blocker) {
     const question=/^\s*QUESTION:/im.test(v.unanswered_blocker.text);
     const next=question?[
       `dalan questions ${state.request_id} --json`,

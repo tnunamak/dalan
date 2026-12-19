@@ -2,6 +2,7 @@
 // Stdio ACP agent (v1) that fronts the dot-bridge for T3 Code's acpRegistry "local" driver.
 // One process per T3 thread. stdout carries only protocol frames; every log line goes to stderr.
 // Shared ACP support lives in integrations/t3/acp-kit/.
+import { isRequesterResultChecking } from '../src/requester-result-view.mjs';
 import { safeRequesterAdvice, requesterErrorFields, nativeSelectionDisposition } from '../src/requester-advice.mjs';
 import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import { Readable, Writable } from 'node:stream';
@@ -489,6 +490,7 @@ async function acquire(s, parsed, ctl) {
 }
 
 async function resultText(row, s, observeOnly = false) {
+  if (isRequesterResultChecking(row)) return 'Result is still checking.';
   const r = row.report;
   if (r?.outcome === 'refused_by_provider') {
     const text = `[worker outcome: refused_by_provider]\n${r.result ?? r.summary ?? ''}`;
@@ -849,6 +851,10 @@ async function waitLoop(s, ctl, say, client) {
     }
     if (ctl.cancelled) return { cancelled: true };
     if (r.status === 'progress' || r.status === 'ack_message') { await say('agent_message_chunk', `${r.note ?? r.message?.text ?? r.text ?? r.status}\n\n`); continue; }
+    if (isRequesterResultChecking(row)) {
+      await sleep(Math.min(1000, HEARTBEAT_MS), ctl.abort.signal);
+      continue; // A stale wait reply or blocker is not actionable while the exact row is checking.
+    }
     await relayProgress(s, ctl, say, row);
     if (ctl.cancelled) return { cancelled: true };
     if (['finished', 'cancelled'].includes(row.status)) r = {status:row.status};
@@ -912,6 +918,7 @@ async function waitLoop(s, ctl, say, client) {
       }
       // takeIn re-reads the row: if the report changed since the text was built, rebuild it
       // (advice included) so the terminal ids below identify the text actually delivered.
+      if (isRequesterResultChecking(row)) continue;
       if ((row.report?.receipt_id ?? null) !== builtReceiptId) {
         advice=safeRequesterAdvice(row.requester_advice);
         text = (await resultText(row, s, !!ctl.pending.decisionAttachment?.handle))

@@ -121,7 +121,8 @@ export function formatWaitLine(result, { id, cli, seconds }) {
   if (result?.refusal_notice) return `Job ${id}: ${result.refusal_notice} Read the report with: ${cli} get ${id}`;
   const tail = state === 'cancelled' ? '' : `. Read it with: ${cli} get ${id}`;
   const verified=result?.delegated_result?.verification;
-  const label=state==='finished'&&Object.hasOwn(EVIDENCE_WORDS,verified?.evidence)
+  const settled=['passed','failed','not_run'].includes(verified?.state)&&verified.reason!=='verification_pending';
+  const label=state==='finished'&&settled&&Object.hasOwn(EVIDENCE_WORDS,verified.evidence)
     ? ` (owner check ${verified.state}; ${verified.evidence})` : '';
   return `Job ${id}: ${state}${label}${tail}`;
 }
