@@ -100,7 +100,7 @@ export function migrateWorkers({ home, sources, sourceDbs = [], workspaceWorkers
       const capacity = loadCapacity(sourceLimits);
       const rawLimits = JSON.parse(fs.readFileSync(sourceLimits, 'utf8'));
       const carried = { max_claimed_outer_assignments: capacity };
-      for (const key of ['main_thread_ids', 't3_read_tools']) if (Object.hasOwn(rawLimits, key)) carried[key] = rawLimits[key];
+      for (const key of ['main_thread_ids', 't3_read_tools', 'detached_question_route']) if (Object.hasOwn(rawLimits, key)) carried[key] = rawLimits[key];
       for (const key of Object.keys(rawLimits)) if (!Object.hasOwn(carried, key)) droppedLimitKeys.add(key);
       if (limits && JSON.stringify(limits) !== JSON.stringify(carried)) throw new Error('conflicting capacity limits in sources');
       limits = carried;

@@ -225,12 +225,12 @@ try {
     if (value !== undefined) save(path.join(dir, 'limits.json'), value);
     return source;
   };
-  const eight = capacitySource('eight', { max_claimed_outer_assignments: 8 });
-  const eightAgain = capacitySource('eightagain', { max_claimed_outer_assignments: 8 });
+  const eight = capacitySource('eight', { max_claimed_outer_assignments: 8, detached_question_route: false });
+  const eightAgain = capacitySource('eightagain', { max_claimed_outer_assignments: 8, detached_question_route: false });
   const absent = capacitySource('absent');
   const sourceBefore = snapshot(path.dirname(eight));
   const carried = migrateWorkers({ home: path.join(root, 'capacity-carried'), sources: [eight, eightAgain, absent] });
-  assert.deepEqual(carried.limits, { max_claimed_outer_assignments: 8 });
+  assert.deepEqual(carried.limits, { max_claimed_outer_assignments: 8, detached_question_route: false }, 'detached_question_route is carried through migration');
   assert.equal(carried.limits_file, path.join(carried.home, '.config/dalan/limits.json'));
   assert.equal(loadCapacity(carried.limits_file), 8);
   assert.equal(fs.statSync(carried.limits_file).mode & 0o777, 0o600);

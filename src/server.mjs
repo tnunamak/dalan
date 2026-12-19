@@ -76,7 +76,8 @@ import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
 import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-consent.mjs';
 import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
-import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
+import { loadMainThreadIds, t3ReadToolsOff, detachedQuestionRouteSetting, detachedQuestionRouteSettingValue } from './limits.mjs';
+import { detachedQuestionRefusal } from './detached-question-route.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance, recordRequesterJob } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
@@ -247,6 +248,7 @@ const envDeferQueued=readEnv('DALAN_DEFER_QUEUED')===undefined?null:Number(readE
 if(envDeferQueued!==null&&(!Number.isSafeInteger(envDeferQueued)||envDeferQueued<1)) throw new Error('DALAN_DEFER_QUEUED must be a positive integer');
 loadMainThreadIds();
 t3ReadToolsOff();
+detachedQuestionRouteSetting();
 loadRequesterAllowance();
 if(t3ToolsEnabled&&!legacyProfile) {
   const t3Workers=[...workers.workers].filter(([,worker])=>worker.capabilities.has('t3'));
@@ -2468,7 +2470,20 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       return receipt;
     }
     case 'ask_question': {
-      const requestId=id(a.request_id),question=str(a.question_id,'question_id',128),text=str(a.text,'text',4096),purpose=questionPurpose(a.purpose),receipt=store.askQuestion(requestId,id(a.claim_id,'claim_id'),question,text,subject,worker,commandContext('ask_question',{question,text,...(purpose==='clarification'?{}:{purpose})}),connectionId,purpose);
+      const requestId=id(a.request_id),question=str(a.question_id,'question_id',128),text=str(a.text,'text',4096),purpose=questionPurpose(a.purpose),claimId=id(a.claim_id,'claim_id');
+      // Detached T3 ask: the job's consumer/delivery is a T3 thread and no
+      // foreground turn is held (no attached waiter, caller not waiting).
+      // While the detached route is off this gets the typed refusal, never a
+      // silently parked question; foreground and non-T3 asks park as before.
+      // An invalid/parked claim falls through so its existing error/replay wins.
+      const row=store.hasAssignment(requestId)?store.db.prepare('SELECT consumer,delivery,caller_waiting FROM assignments WHERE request_id=?').get(requestId):null;
+      const detachedT3=row&&(String(row.consumer??'').startsWith('t3:')||String(row.delivery??'').startsWith('t3:'))
+        &&row.caller_waiting!==1&&!waiters.has(requestId)&&!store.parkedClaim(requestId,claimId)
+        &&store.liveHeldClaim(requestId,claimId,subject,worker);
+      if(detachedT3)
+        return {...detachedQuestionRefusal({purpose,setting:detachedQuestionRouteSettingValue(),
+          nativeJob:store.isProtocolJob(requestId),workId:requestId,questionId:question}),recorded:false};
+      const receipt=store.askQuestion(requestId,claimId,question,text,subject,worker,commandContext('ask_question',{question,text,...(purpose==='clarification'?{}:{purpose})}),connectionId,purpose);
       notifyAttachedWaiter(requestId);
       // A human-only question reaches the owner's attention channel, not only the requester's inbox; only the operator key answers it.
       if(purpose!=='clarification'&&receipt?.duplicate===false)

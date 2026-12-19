@@ -67,5 +67,12 @@ export function t3ReadToolsOff(file=limitsFile(), ownerUid) {
 // external admission; only a caller that can show it passes t3ExternalAdmission.
 export function detachedQuestionRouteSetting(file=limitsFile(), ownerUid, options={}) {
   const policy = readLimitsPolicy(file, ownerUid);
-  return resolveDetachedQuestionRoute({setting:policy?.detached_question_route,...options});
+  return resolveDetachedQuestionRoute({...options,setting:policy?.detached_question_route});
+}
+
+// The raw owner value, for a caller that must report the refusal itself
+// (detachedQuestionRefusal) rather than throw the typed setting error.
+export function detachedQuestionRouteSettingValue(file=limitsFile(), ownerUid) {
+  const policy = readLimitsPolicy(file, ownerUid);
+  return policy?.detached_question_route;
 }

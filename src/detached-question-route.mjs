@@ -36,11 +36,11 @@ export function resolveDetachedQuestionRoute({setting=undefined,t3ExternalAdmiss
 // Checking a proposed owner setting value: turning off always succeeds, turning
 // on succeeds only when T3 external admission is shown (see above).
 export const checkDetachedQuestionRouteSetting=(value,options={})=>
-  resolveDetachedQuestionRoute({setting:value,...options});
+  resolveDetachedQuestionRoute({...options,setting:value});
 
-const refusal=({code,reason,purpose,workId,questionId,message})=>Object.freeze({
-  state:'refused',code,reason,message,
-  setting:DETACHED_QUESTION_ROUTE_SETTING,enabled:false,
+const refusal=({code,reason,purpose,workId,questionId,message,nextStep,enabled=false,routeState='off'})=>Object.freeze({
+  state:'refused',code,reason,message,next_step:nextStep,
+  setting:DETACHED_QUESTION_ROUTE_SETTING,enabled,route_state:routeState,
   work_id:workId??null,question_id:questionId??null,purpose,
   expected_respondent:purpose==='clarification'?'parent_agent':'human_owner',
   held:false,wake:'none',elicited:false,remote_child:false,
@@ -53,21 +53,33 @@ const refusal=({code,reason,purpose,workId,questionId,message})=>Object.freeze({
 export function detachedQuestionRefusal({purpose='clarification',setting=undefined,
     t3ExternalAdmission=undefined,nativeJob=undefined,workId=undefined,questionId=undefined}={}) {
   const who={purpose,workId,questionId};
+  // Carry the resolved route into every refusal, even the early ones; an
+  // unresolvable setting reports off here and is refused typed below.
+  let resolved=null;
+  try { resolved=resolveDetachedQuestionRoute({setting,t3ExternalAdmission}); } catch {}
+  const routeFields=resolved?{enabled:resolved.enabled,routeState:resolved.state}:{};
   if(purpose!=='clarification')
-    return refusal({...who,code:'human_only_purpose',reason:'human_only_purpose',
-      message:'This question requires the human owner; it cannot be answered by the parent agent.'});
+    return refusal({...who,...routeFields,code:'human_only_purpose',reason:'human_only_purpose',
+      message:'This question requires the human owner; it cannot be answered by the parent agent.',
+      nextStep:'Wait for the human owner to answer, or ask again in a foreground session the human owner is attending.'});
   if(nativeJob===false)
-    return refusal({...who,code:DETACHED_QUESTION_ROUTE_UNAVAILABLE,reason:'legacy_job',
-      message:'A detached clarification needs a native protocol job; this job cannot use the detached question route.'});
+    return refusal({...who,...routeFields,code:DETACHED_QUESTION_ROUTE_UNAVAILABLE,reason:'legacy_job',
+      message:'A detached clarification needs a native protocol job; this job cannot use the detached question route.',
+      nextStep:'Resubmit as a native protocol job, or ask in the foreground session instead.'});
   let route;
   try { route=resolveDetachedQuestionRoute({setting,t3ExternalAdmission}); }
   catch(error) {
-    return refusal({...who,code:error.code??DETACHED_QUESTION_ROUTE_UNAVAILABLE,
-      reason:error.reason??'t3_external_admission_unavailable',message:error.message});
+    const code=error.code??DETACHED_QUESTION_ROUTE_UNAVAILABLE;
+    const bare=String(error.message??error).replace(new RegExp(`^${code}: `),'');
+    return refusal({...who,code,
+      reason:error.reason??'t3_external_admission_unavailable',message:bare,
+      nextStep:'Ask in the foreground session or wait for the answer in the inbox; the owner can fix detached_question_route in the limits policy.'});
   }
   if(!route.enabled)
-    return refusal({...who,code:DETACHED_QUESTION_ROUTE_UNAVAILABLE,reason:'route_disabled',
-      message:'The detached question route is off; ask in the foreground session or wait for the answer in the inbox.'});
-  return refusal({...who,code:DETACHED_QUESTION_ROUTE_UNAVAILABLE,reason:'detached_delivery_not_built',
-    message:'Detached question delivery is not built in this revision; it waits on T3 external admission upstream.'});
+    return refusal({...who,enabled:route.enabled,routeState:route.state,code:DETACHED_QUESTION_ROUTE_UNAVAILABLE,reason:'route_disabled',
+      message:'The detached question route is off; ask in the foreground session or wait for the answer in the inbox.',
+      nextStep:'Ask in the foreground session or wait for the answer in the inbox.'});
+  return refusal({...who,enabled:route.enabled,routeState:route.state,code:DETACHED_QUESTION_ROUTE_UNAVAILABLE,reason:'detached_delivery_not_built',
+    message:'Detached question delivery is not built in this revision; it waits on T3 external admission upstream.',
+    nextStep:'Ask in the foreground session or wait for the answer in the inbox until detached delivery ships.'});
 }
