@@ -1,4 +1,5 @@
 import './bounded-request-intake.test.mjs';
+import {bodyReceiveRefusal} from './builtin-http.mjs';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
@@ -262,4 +263,37 @@ test('OpenAPI declares the fixed no-attempt type and a closed non-identifying ce
   assert(def.properties.type.enum.includes(notAttempted));
   assert.deepEqual(def.properties.request_certainty.enum,['declined','unconfirmed']);
   assert.equal(def.additionalProperties,false);
+});
+
+test('owner body reader refusals keep status and definite no-effect without echoing intake data',()=>{
+  const cases=[
+    ['body_too_large',413,'urn:dalan:owner-problem:owner-body-too-large'],
+    ['body_receive_busy',503,notAttempted],
+  ];
+  for(const [code,status,type] of cases){
+    const refusal=bodyReceiveRefusal({code});
+    assert.equal(refusal.status,status);
+    const raw={code:refusal.code,request_certainty:'declined',
+      error:'synthetic body marker',request_id:'synthetic request',retry_after_seconds:300};
+    const written=[];
+    const res={writeHead:(...args)=>written.push(args),end:body=>written.push(body)};
+    assert.equal(tryWriteOwnerProblem(res,status,raw),false);
+    bindOwnerProblemResponse(res);
+    assert.equal(tryWriteOwnerProblem(res,status,raw),true);
+    assert.equal(written[0][0],status);
+    assert.equal(written[0][1]['content-type'],'application/problem+json');
+    const problem=JSON.parse(written[1]);
+    assert.deepEqual(Object.keys(problem).sort(),['detail','request_certainty','status','title','type']);
+    assert.equal(problem.type,type);
+    assert.equal(problem.status,status);
+    assert.equal(problem.request_certainty,'declined');
+    assert.doesNotMatch(written[1],/synthetic/);
+    assert.equal(ownerProblem(status,{...raw,request_certainty:'unconfirmed'}).request_certainty,undefined);
+    assert.equal(ownerProblem(status,{...raw,code:'other_error'}).request_certainty,undefined);
+    assert.equal(ownerProblem(status===413?503:413,raw).request_certainty,undefined);
+  }
+  const def=api.components.schemas.Problem;
+  assert(def.properties.type.enum.includes(cases[0][2]));
+  assert(def.properties.status.enum.includes(413));
+  assert(def.allOf[0].then.properties.status.enum.includes(413));
 });

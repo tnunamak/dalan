@@ -106,13 +106,17 @@
         "retry_after_seconds":{"type":"integer","minimum":60,"maximum":3600}
       },"additionalProperties":false},
       "Problem":{"type":"object","required":["type","title","status","detail"],"properties":{
-        "type":{"type":"string","enum":["urn:dalan:owner-problem:owner-not-found","urn:dalan:owner-problem:unsupported-method","urn:dalan:owner-problem:owner-store-unavailable","urn:dalan:owner-problem:owner-work-not-attempted","urn:dalan:owner-problem:invalid-owner-request"]},
-        "title":{"type":"string"},"status":{"type":"integer","enum":[400,404,405,503]},"detail":{"type":"string"},
-        "request_certainty":{"type":"string","enum":["declined","unconfirmed"],"description":"Only for a known 503 outcome classification. Declined means this attempt made no change; unconfirmed requires original-request reconciliation. Omission proves nothing."}
+        "type":{"type":"string","enum":["urn:dalan:owner-problem:owner-not-found","urn:dalan:owner-problem:unsupported-method","urn:dalan:owner-problem:owner-store-unavailable","urn:dalan:owner-problem:owner-work-not-attempted","urn:dalan:owner-problem:owner-body-too-large","urn:dalan:owner-problem:invalid-owner-request"]},
+        "title":{"type":"string"},"status":{"type":"integer","enum":[400,404,405,413,503]},"detail":{"type":"string"},
+        "request_certainty":{"type":"string","enum":["declined","unconfirmed"],"description":"Only for a known receive refusal or 503 outcome classification. Declined means this attempt made no change; unconfirmed requires original-request reconciliation. Omission proves nothing."}
       },"allOf":[
-        {"if":{"properties":{"type":{"const":"urn:dalan:owner-problem:owner-work-not-attempted"}}},
-         "then":{"required":["request_certainty"],"properties":{"status":{"const":503},"request_certainty":{"const":"declined"}}},
-         "else":{"if":{"required":["request_certainty"]},"then":{"properties":{"type":{"const":"urn:dalan:owner-problem:owner-store-unavailable"},"status":{"const":503},"request_certainty":{"const":"unconfirmed"}}}}}
+        {"if":{"properties":{"type":{"enum":["urn:dalan:owner-problem:owner-work-not-attempted","urn:dalan:owner-problem:owner-body-too-large"]}}},
+         "then":{"required":["request_certainty"],"properties":{"status":{"enum":[413,503]},"request_certainty":{"const":"declined"}}},
+         "else":{"properties":{"status":{"not":{"const":413}}},
+                 "if":{"required":["request_certainty"]},"then":{"properties":{"type":{"const":"urn:dalan:owner-problem:owner-store-unavailable"},"status":{"const":503},"request_certainty":{"const":"unconfirmed"}}}}},
+        {"if":{"properties":{"type":{"const":"urn:dalan:owner-problem:owner-body-too-large"}}},
+         "then":{"properties":{"status":{"const":413}}},
+         "else":{"properties":{"status":{"not":{"const":413}}}}}
       ],"additionalProperties":false}
     }
   }
