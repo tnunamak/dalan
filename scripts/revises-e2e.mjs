@@ -162,20 +162,35 @@ try {
   assert.deepEqual((await cli(['get','req_old_ggggggg1','--json'])).value.apply,{state:'released',reason:'released by the owner',at:read('SELECT resolved_at FROM apply_reservations WHERE request_id=?','req_old_ggggggg1')[0].resolved_at});
   pass('two-phase apply over the real server: reserve records nothing, a correction after it is new work and the confirm applies, a revised job cannot be reserved, a release leaves the job unapplied, a restart keeps the open reservation');
 
-  // ---- an open question survives a correction (c), across a restart
+  // ---- the original worker owns its open question until its answer is consumed (c), including after restart
   assert.equal((await submit('req_old_eeeeeee1',['--revision','r1'])).code,0);
   const eGrant=await whileStopped(s=>{const g=claimAlone(s,'req_old_eeeeeee1','W1','local-principal',100);s.askQuestion('req_old_eeeeeee1',g.claim_id,'Q1','which file?');return g;});
-  const asked=JSON.stringify(read('SELECT * FROM job_questions WHERE request_id=? ORDER BY rowid','req_old_eeeeeee1'));
-  assert.equal((await submit('req_new_eeeeeee1',['--revision','r2','--revises','req_old_eeeeeee1'])).code,0);
+  const originalQuestions=()=>JSON.stringify(read('SELECT * FROM job_questions WHERE request_id=? ORDER BY rowid','req_old_eeeeeee1'));
+  const asked=originalQuestions();
+  const correct=()=>submit('req_new_eeeeeee1',['--revision','r2','--revises','req_old_eeeeeee1']);
+  const refusedCorrection=async()=>{
+    const refused=await correct();
+    assert.notEqual(refused.code,0);
+    assert.match(JSON.stringify(refused.value),/revises_prior_question_open/);
+    assert.deepEqual(read('SELECT request_id FROM assignments WHERE request_id=?','req_new_eeeeeee1'),[]);
+    assert.deepEqual(read('SELECT request_id FROM job_revisions WHERE prior_id=?','req_old_eeeeeee1'),[]);
+  };
+  await refusedCorrection();
   await stop(); await start();
-  assert.equal(JSON.stringify(read('SELECT * FROM job_questions WHERE request_id=? ORDER BY rowid','req_old_eeeeeee1')),asked,'the open question is unchanged by the correction and the restart');
+  assert.equal(originalQuestions(),asked,'the refused correction and restart leave the open question untouched');
+  await refusedCorrection();
   const answered=await cli(['answer','req_old_eeeeeee1','Q1','src/a.mjs','--json']); assert.equal(answered.code,0,answered.err+JSON.stringify(answered.value));
-  // The question parked the asking run (v3 W2.3): it releases, and a new run consumes the answer and finishes.
-  await whileStopped(s=>{s.releaseWorkerClaim('req_old_eeeeeee1',eGrant.claim_id,eGrant.epoch,'parked on Q1');const next=claimAlone(s,'req_old_eeeeeee1','W1','local-principal',100);
-    assert.equal(next.parked_answer?.answer,'src/a.mjs');s.consumeAnswer('req_old_eeeeeee1',next.claim_id,'Q1');assert.equal(s.markNotesSeenByHolder('req_old_eeeeeee1','local-principal'),true);
-    assert.equal(typeof s.finish('req_old_eeeeeee1',next.claim_id,'completed','e','e').receipt_id,'string');});
+  await refusedCorrection();
+  // Release and re-claim the original, then consume its own answer before correcting it.
+  const resumed=await whileStopped(s=>{s.releaseWorkerClaim('req_old_eeeeeee1',eGrant.claim_id,eGrant.epoch,'parked on Q1');const next=claimAlone(s,'req_old_eeeeeee1','W1','local-principal',100);
+    assert.equal(next.parked_answer?.answer,'src/a.mjs');assert.equal(s.consumeAnswer('req_old_eeeeeee1',next.claim_id,'Q1').answer,'src/a.mjs');return next;});
+  const consumed=originalQuestions(), corrected=await correct();
+  assert.equal(corrected.code,0,corrected.err+JSON.stringify(corrected.value));
+  assert.equal(originalQuestions(),consumed,'the correction leaves the original consumed question untouched');
+  await whileStopped(s=>{assert.equal(s.markNotesSeenByHolder('req_old_eeeeeee1','local-principal'),true);
+    assert.equal(typeof s.finish('req_old_eeeeeee1',resumed.claim_id,'completed','e','e').receipt_id,'string');});
   assert.match(JSON.stringify((await cli(['decide','req_old_eeeeeee1','accepted','--json'])).value),/stale_revision/);
-  pass('(c) an open question survives a correction and a restart, is answered through the CLI, and the finished result is then stale');
+  pass('(c) a correction cannot bypass the original question across restart; after its answer is consumed, correction succeeds and the old result is stale');
 } finally {
   if(service) { const exited=new Promise(r=>service.once('exit',r)); service.kill('SIGKILL'); await exited; }
   if(!process.env.KEEP_HOME) fs.rmSync(home,{recursive:true,force:true}); else console.log('HOME',home);
