@@ -6,8 +6,7 @@
 //   - apply: keeps a backup of the file as it was (mode 0600, never overwriting an earlier one), writes the new content
 //     atomically (mode 0600), and reads the file back to prove it holds exactly that content.
 // A file that is absent is left absent. A file already migrated is left untouched, so a second run changes nothing.
-// A key the migration does not know is refused, unless it is a timestamp key (a name ending in `_at` holding a date),
-// which older releases or hand scripts wrote and the new release refuses: those are removed.
+// Migration may add missing keys only. Existing owner values and unrecognized fields are never rewritten or removed.
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultPath } from './paths.mjs';
@@ -19,8 +18,6 @@ const MAX_BYTES = 1024 * 1024;
 const fieldName = key => /^[a-z][a-z0-9_]{0,63}$/.test(key);
 // A key is named in a message only when it reads as a short field name; anything else (a pasted secret) is never echoed.
 const shown = key => fieldName(key) ? JSON.stringify(key) : 'a key that is not a field name';
-const isTimestampKey = (key, value) => /^[a-z][a-z0-9_]*_at$/.test(key) &&
-  ((typeof value === 'string' && Number.isFinite(Date.parse(value))) || (Number.isSafeInteger(value) && value > 0));
 
 export class ConfigMigrationRefused extends Error {
   constructor(message) { super(`config_migration_refused: ${message}`); this.name = 'ConfigMigrationRefused'; this.code = 'config_migration_refused'; }
@@ -44,21 +41,27 @@ function canonical(x) {
   return JSON.stringify(x);
 }
 const clone = value => JSON.parse(JSON.stringify(value));
+function keepsExistingValues(before, after) {
+  if (isMap(before)) return isMap(after) && Object.keys(before).every(key =>
+    Object.hasOwn(after, key) && keepsExistingValues(before[key], after[key]));
+  return canonical(before) === canonical(after);
+}
 const isMap = value => !!value && typeof value === 'object' && !Array.isArray(value);
 
-// publisher.json: 0.9.90 checks it strictly (src/publisher-credential.mjs attestationProblem). Install and attestation timestamps
-// that older setups wrote are refused there, and the reserved namespace must be the route's.
+// The publisher reader requires the known route namespace. Add it when absent; do not rewrite an
+// explicit legacy namespace or remove legacy metadata, even when it needs owner attention.
 function planPublisher(value) {
   if (!isMap(value)) refuse(`${PUBLISHER_ATTESTATION} is not a JSON object`);
   const next = clone(value), changes = [];
   for (const key of Object.keys(value)) {
     if (PUBLISHER_ATTESTATION_FIELDS.includes(key)) continue;
-    if (!isTimestampKey(key, value[key])) refuse(`${PUBLISHER_ATTESTATION} has the field ${shown(key)}, which 0.9.90 does not accept and this migration does not know how to carry. Remove it or move it elsewhere, then run the update again. Nothing was changed.`);
-    delete next[key]; changes.push(`remove ${key} (a timestamp 0.9.90 no longer accepts)`);
+    refuse(`${PUBLISHER_ATTESTATION} has the field ${shown(key)}, which the installed publisher schema cannot carry. Review it with the owner before retrying. Nothing was changed.`);
   }
-  if (next.reserved_namespace !== ROUTE_NAMESPACE) {
-    changes.push(`set reserved_namespace to ${ROUTE_NAMESPACE}`);
+  if (!Object.hasOwn(value, 'reserved_namespace')) {
+    changes.push(`add reserved_namespace ${ROUTE_NAMESPACE}`);
     next.reserved_namespace = ROUTE_NAMESPACE;
+  } else if (value.reserved_namespace !== ROUTE_NAMESPACE) {
+    refuse(`${PUBLISHER_ATTESTATION} has a different owner-set reserved_namespace. Review it with the owner before retrying. Nothing was changed.`);
   }
   return { next, changes };
 }
@@ -84,39 +87,29 @@ const workerMap = (value, key) => {
   return map;
 };
 
-// limits.json: 0.9.90 reads a worker's start window from worker_start_window_ms. The 0.9.90 fix wave first read it from
-// worker_post_start_hold_ms, and owners set that hold to get the window; the start window now does what the claim cap in
-// worker_max_claims stood in for (keeping a worker from holding claims it never starts). So for each worker with a hold and
-// no start window, the hold becomes its start window, and that worker's claim cap is removed.
+// Add a missing worker start window from its earlier hold. An explicit window, a hold, and a claim cap
+// are independent owner controls. In particular, zero remains a valid explicit cap or window.
 function planLimits(value) {
   if (!isMap(value)) refuse('limits.json is not a JSON object');
   const next = clone(value), changes = [];
   for (const key of Object.keys(value)) {
     if (LIMITS_KEYS.includes(key)) continue;
-    if (!isTimestampKey(key, value[key])) refuse(`limits.json has the key ${shown(key)}, which this migration does not know. Remove it or correct its name, then run the update again. Nothing was changed.`);
-    delete next[key]; changes.push(`remove ${key} (a timestamp no release reads)`);
+    refuse(`limits.json has the key ${shown(key)}, which this migration does not know. Review it with the owner before retrying. Nothing was changed.`);
   }
-  const holds = workerMap(value, 'worker_post_start_hold_ms'), windows = workerMap(value, 'worker_start_window_ms'), caps = workerMap(value, 'worker_max_claims');
+  const holds = workerMap(value, 'worker_post_start_hold_ms'), windows = workerMap(value, 'worker_start_window_ms');
+  workerMap(value, 'worker_max_claims');
   const start = { ...windows };
   for (const [worker, ms] of Object.entries(holds).sort(([a], [b]) => a.localeCompare(b))) {
     if (Object.hasOwn(start, worker)) continue;
     start[worker] = ms; changes.push(`set worker_start_window_ms.${worker} to ${ms} (its worker_post_start_hold_ms)`);
   }
   if (Object.keys(start).length !== Object.keys(windows).length) next.worker_start_window_ms = start;
-  const keptCaps = { ...caps };
-  for (const worker of Object.keys(caps).sort()) {
-    if (!Object.hasOwn(start, worker) || Object.hasOwn(windows, worker)) continue;
-    delete keptCaps[worker]; changes.push(`remove worker_max_claims.${worker} (its start window now applies)`);
-  }
-  if (Object.keys(keptCaps).length !== Object.keys(caps).length) {
-    if (Object.keys(keptCaps).length) next.worker_max_claims = keptCaps; else delete next.worker_max_claims;
-  }
   return { next, changes };
 }
 
 export const CONFIG_MIGRATIONS = Object.freeze([
-  Object.freeze({ id: '0.9.90-publisher-strict', from: '0.9.89', to: '0.9.90', file: PUBLISHER_ATTESTATION, plan: planPublisher }),
-  Object.freeze({ id: '0.9.90-limits-start-window', from: '0.9.89', to: '0.9.90', file: 'limits.json', plan: planLimits }),
+  Object.freeze({ id: '0.9.91-publisher-missing-namespace', from: '0.9.90', to: '0.9.91', file: PUBLISHER_ATTESTATION, plan: planPublisher }),
+  Object.freeze({ id: '0.9.91-limits-start-window', from: '0.9.90', to: '0.9.91', file: 'limits.json', plan: planLimits }),
 ]);
 
 export const migrationsBetween = (fromVersion, toVersion, migrations = CONFIG_MIGRATIONS) =>
@@ -146,6 +139,7 @@ function planOne(home, migration) {
   const current = readOwnerFile(file);
   if (!current) return { ...base, status: 'absent', changes: [] };
   const { next, changes } = migration.plan(current.value);
+  if (!keepsExistingValues(current.value, next)) refuse(`${migration.file} migration would change an owner-set value. Nothing was changed.`);
   return { ...base, status: changes.length ? 'planned' : 'unchanged', changes, current, next };
 }
 const publicEntry = ({ current: _current, next: _next, ...entry }) => entry;
