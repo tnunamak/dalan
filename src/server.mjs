@@ -137,7 +137,6 @@ import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
-import { admissionConsumer as consumerAtAdmission, admissionAction, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
 import { assertReachableWithDisposition, selectReachabilityDisposition } from './reachability-disposition.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion, workContractDiscovery } from './contract-versions.mjs';
 import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
