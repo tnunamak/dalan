@@ -122,10 +122,11 @@ export function readServiceOperatorKey(config,{create=false}={}) {
   if(!key||!/^[a-f0-9]{64}$/.test(key))throw mismatch();
   return key;
 }
+const ownerFor=(key,scope)=>createHmac('sha256',key).update('dalan-managed-owner-v1\0').update(scope).digest('hex');
 export function verifyManagedServiceOwner(home,config,key,receipt,data=null) {
   const scope=serviceHomeDirectoryDigest(home,config);
   if(!scope || !/^[a-f0-9]{64}$/.test(key) || receipt.home!==home || !matchesStoredServiceHome(receipt,scope))throw mismatch();
-  const owner=createHmac('sha256',key).update('dalan-managed-owner-v1\0').update(scope).digest('hex');
+  const owner=ownerFor(key,scope);
   if(Object.hasOwn(receipt,'install_owner_sha256')&&receipt.install_owner_sha256!==owner)throw mismatch();
   const recorded=data===null?null:readStoredServiceOwner(data);
   if(recorded!==null&&recorded!==owner)throw mismatch();
@@ -143,4 +144,24 @@ export function bindManagedServiceOwner(home,config,data,key,receipt) {
   }
   if(readPrivate(file,128)!==owner)throw mismatch();
   return owner;
+}
+
+// An update that rolls back puts the saved configuration and data folders back as fresh copies, so the folder identities the receipt and the
+// stored owner were derived from change while their contents do not. The updater, which already proved the home before it switched, calls
+// this once after the restore to bind the same receipt and owner record to the restored folders. A receipt and stored owner that disagree
+// with each other were not a consistent pin to begin with, so nothing is rebound.
+export function rebindRestoredServiceHome(home,config,data) {
+  const receipt=readManagedInstallReceipt(config,data,{repair:false});
+  const stored=readStoredServiceOwner(data,{repair:false});
+  if(!receipt||(!Object.hasOwn(receipt,'install_owner_sha256')&&stored===null))return false;
+  if(Object.hasOwn(receipt,'install_owner_sha256')&&stored!==null&&stored!==receipt.install_owner_sha256)throw mismatch();
+  const scope=serviceHomeDirectoryDigest(home,config);
+  if(!scope||receipt.home!==home)throw mismatch();
+  const owner=ownerFor(readServiceOperatorKey(config),scope);
+  const next={...receipt};
+  if(Object.hasOwn(receipt,'install_home_sha256'))next.install_home_sha256=scope;
+  if(Object.hasOwn(receipt,'install_owner_sha256'))next.install_owner_sha256=owner;
+  if(stored!==null)writeAtomic(ownerRecord(data),owner+'\n');
+  writeAtomic(path.join(config,'service-install.json'),JSON.stringify(next,null,2)+'\n');
+  return true;
 }

@@ -17,7 +17,7 @@ import { writeAtomic } from './as-files.mjs';
 import { prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
 import { requireUpgradeCustody } from './service-recovery-custody.mjs';
 import { planConfigMigrations, applyConfigMigrations } from './config-migrations.mjs';
-import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, verifyManagedServiceOwner } from './service-home-binding.mjs';
+import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, rebindRestoredServiceHome, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { wakeShimPreflight } from './w2-wake-shim-preflight.mjs';
 import { compareRetainedEffects, historyState, issuerGeneration, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
@@ -522,6 +522,7 @@ function restoreFiles(home, tx) {
   finally {
     if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); }
   }
+  rebindRestoredServiceHome(home, defaultPath(home, '.config/dot-bridge'), defaultPath(home, '.local/share/dot-bridge'));
 }
 function discardJournal(home, tx) {
   fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
