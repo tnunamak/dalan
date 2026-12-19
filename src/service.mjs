@@ -158,7 +158,7 @@ function sameHome(recordedHome, home) {
   try { return fs.realpathSync(recordedHome) === fs.realpathSync(home); } catch { return false; }
 }
 
-function readReceipt(home, file = defaultPath(home, '.config/dot-bridge', 'service-install.json')) {
+function readReceipt(home, file = defaultPath(home, '.config/dot-bridge', 'service-install.json'), observe) {
   assertRealDirectoryPath(path.dirname(file));
   let fd;
   try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
@@ -171,11 +171,16 @@ function readReceipt(home, file = defaultPath(home, '.config/dot-bridge', 'servi
     const stat = fs.fstatSync(fd);
     const owned = typeof process.getuid !== 'function' || stat.uid === process.getuid();
     if (!stat.isFile() || !owned || stat.nlink!==1) fail(`${file} must be a private regular file`);
-    if((stat.mode&0o7777)!==0o600)fs.fchmodSync(fd,0o600);
+    if ((stat.mode & 0o7777) !== 0o600) {
+      if (observe) throw receiptDurabilityUnconfirmed(new Error('The existing service receipt is not private'));
+      fs.fchmodSync(fd, 0o600);
+    }
     let value;
-    try { value = JSON.parse(fs.readFileSync(fd, 'utf8')); }
+    let bytes;
+    try { bytes = fs.readFileSync(fd); value = JSON.parse(bytes.toString('utf8')); }
     catch { fail(`service receipt is missing or invalid: ${file}`); }
     if (!value || value.schema_version !== 1 || !sameHome(value?.home, home) || !value.unit) fail(`${file} has an unsupported service receipt`);
+    observe?.({ bytes, stat });
     return value;
   } finally { fs.closeSync(fd); }
 }
@@ -375,6 +380,38 @@ function writePrivate(file, text) {
   }
 }
 
+function receiptDurabilityUnconfirmed(cause) {
+  return Object.assign(new Error('Service receipt publication was not durably confirmed. Keep the current receipt and pending install data unchanged for reconciliation.', { cause }),
+    { code: 'service_receipt_durability_unconfirmed' });
+}
+
+function confirmExistingServiceReceipt(file, bytes, expectedStat) {
+  const parent = path.dirname(file);
+  const same = (left, right) => left.dev === right.dev && left.ino === right.ino;
+  const privateFile = stat => stat.isFile() && stat.nlink === 1 && (stat.mode & 0o7777) === 0o600 &&
+    (typeof process.getuid !== 'function' || stat.uid === process.getuid());
+  const unchanged = (initial, next) => same(initial, next) && privateFile(next) &&
+    initial.size === next.size && initial.mtimeMs === next.mtimeMs && initial.ctimeMs === next.ctimeMs;
+  const invalid = () => fail('the existing service receipt changed or is not an exact private receipt');
+  try {
+    assertRealDirectoryPath(parent);
+    const dir = fs.openSync(parent, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try {
+      const dirStat = fs.fstatSync(dir);
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        const stat = fs.fstatSync(fd);
+        if (!privateFile(stat) || stat.size !== bytes.length || (expectedStat && !unchanged(expectedStat, stat)) ||
+            !fs.readFileSync(fd).equals(bytes) || !unchanged(stat, fs.fstatSync(fd)) ||
+            !unchanged(stat, fs.lstatSync(file)) || !same(dirStat, fs.lstatSync(parent))) invalid();
+        fs.fsyncSync(fd);
+        fs.fsyncSync(dir);
+        if (!unchanged(stat, fs.lstatSync(file)) || !same(dirStat, fs.lstatSync(parent))) invalid();
+      } finally { fs.closeSync(fd); }
+    } finally { fs.closeSync(dir); }
+  } catch (cause) { throw receiptDurabilityUnconfirmed(cause); }
+}
+
 // The strict receipt reader requires exactly 0600. Set it on the staged inode
 // before publishing, even when the inherited umask masks owner bits.
 function writeServiceReceipt(file, text, create = false) {
@@ -393,7 +430,8 @@ function writeServiceReceipt(file, text, create = false) {
       try { fs.linkSync(temp, file); }
       catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        writePrivate(file, text);
+        confirmExistingServiceReceipt(file, Buffer.from(text));
+        return;
       }
     } else {
       fs.renameSync(temp, file);
@@ -404,8 +442,7 @@ function writeServiceReceipt(file, text, create = false) {
       const dir = fs.openSync(path.dirname(file), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
       try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
     } catch (cause) {
-      throw Object.assign(new Error('Service receipt publication was not durably confirmed. Keep the current receipt and pending install data unchanged for reconciliation.', { cause }),
-        { code: 'service_receipt_durability_unconfirmed' });
+      throw receiptDurabilityUnconfirmed(cause);
     }
   } finally {
     fs.rmSync(temp, { force: true });
@@ -747,9 +784,9 @@ async function installServiceLocked(o, seams) {
   let requireRecordedHome = previous?.install_home_sha256 !== undefined;
   let requireRecordedOwner = previous?.install_owner_sha256 !== undefined;
   let requireRecordedPlan = previous?.install_plan_sha256 !== undefined;
-  const checkedReceipt = () => {
+  const checkedReceipt = observe => {
     if (serviceHomeDirectoryDigest(o.home, configDir) !== homeBinding) changedHome();
-    const row = readReceipt(o.home, receiptFile);
+    const row = readReceipt(o.home, receiptFile, observe);
     if (row && (!matchesStoredServiceHome(row, homeBinding) ||
         (requireRecordedHome && row.install_home_sha256 !== homeBinding))) changedHome();
     if(row&&(managedServiceDataPath(o.home,defaultPath(o.home,'.local/share/dot-bridge'),row)!==bindingData||verifyManagedServiceOwner(o.home,configDir,readServiceOperatorKey(configDir),row,bindingData)!==ownerBinding
@@ -816,11 +853,18 @@ async function installServiceLocked(o, seams) {
     fs.rmSync(homeFiles.resourceFile, { force: true });
     throw error;
   }
-  const done = checkedReceipt();
-  if (routeReply.handle && (JSON.stringify(done.route_handle) !== JSON.stringify(routeReply.handle) || done.gozar_home !== routeHome || done.route_custody !== custody)) {
+  let observedReceipt;
+  const done = checkedReceipt(pending ? proof => { observedReceipt = proof; } : undefined);
+  const routeMatches = routeReply.handle && JSON.stringify(done.route_handle) === JSON.stringify(routeReply.handle) &&
+    done.gozar_home === routeHome && done.route_custody === custody;
+  if (routeReply.handle && !routeMatches) {
     writeServiceReceipt(receiptFile, `${JSON.stringify({ ...done, route_handle: routeReply.handle, gozar_home: routeHome, route_custody: custody }, null, 2)}\n`);
   }
-  if (pending && readPendingInstall(pendingPath)?.operationId === pending.operationId) fs.rmSync(pendingPath, { force: true });
+  if (pending && readPendingInstall(pendingPath)?.operationId === pending.operationId) {
+    if (!routeReply.handle) throw receiptDurabilityUnconfirmed(new Error('Missing exact route handle for the pending install'));
+    if (routeMatches) confirmExistingServiceReceipt(receiptFile, observedReceipt.bytes, observedReceipt.stat);
+    fs.rmSync(pendingPath, { force: true });
+  }
   if (o.useGozar && !isPublished(routeReply)) {
     fs.rmSync(homeFiles.resourceFile, { force: true });
     throw routeFailure(routeReply, 'Gozar did not verify the route; the bridge is running and the route needs repair.');
