@@ -128,3 +128,29 @@ test('send settles a server answer_conflict by reading back instead of resending
   assert.equal(posts, 1);
   assert.equal(readJournal(file, job, questionId).state, 'prepared');
 });
+
+test('a delayed inconclusive read cannot replace terminal answer evidence', async t => {
+  const { receiptsDir, file } = fixture(t);
+  const prepareSame = () => prepare(job, questionId, text, { receiptsDir, readRevision: async () => 7 });
+  const original = await prepareSame();
+  let failRead;
+  const pendingRead = reconcile(job,questionId,{receiptsDir,readQuestion:()=>new Promise((_,reject)=>{failRead=reject;})});
+  await send(original,{post:async()=>({answered:true})});
+  failRead(new Error('invalid owner capability'));
+  assert.deepEqual(await pendingRead.catch(error=>({state:error.code})),{state:'committed'});
+  const disk=readJournal(file,job,questionId);
+  assert.equal(disk.state,'committed');
+  assert.equal(disk.text,undefined);
+  assert.equal(typeof disk.text_sha256,'string');
+});
+
+test('a stale prepared handle reuses local terminal evidence without another post', async t => {
+  const { receiptsDir } = fixture(t);
+  const deps={receiptsDir,readRevision:async()=>7};
+  const first=await prepare(job,questionId,text,deps),later=await prepare(job,questionId,text,deps);
+  await send(first,{post:async()=>({answered:true})});
+  let posted=0;
+  const result=await send(later,{post:async()=>{posted++;return {answered:true};}});
+  assert.equal(posted,0);
+  assert.equal(result.journal,'committed');
+});

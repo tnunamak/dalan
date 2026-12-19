@@ -575,7 +575,7 @@
   "node scripts/w1-question-route-test.mjs",
   "node --test src/blocked-build-keeps-patch.test.mjs",
   "node --test src/continuing-refusal-detail.test.mjs",
-  "node --test scripts/answer-journal-io-test.mjs",
+  "node --test scripts/answer-journal-io-test.mjs scripts/acp-cancellation-locator.test.mjs",
   "node --test scripts/disposable-native-bridge.test.mjs",
   "node --test scripts/host-budget-callbacks.test.mjs",
   "node --test scripts/native-amp-qualification.test.mjs",

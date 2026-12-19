@@ -36,6 +36,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { withPrivateStateLock } from './private-state-transaction.mjs';
 
 const JOB_ID = /^[-\w]{8,128}$/;
 const QUESTION_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -162,20 +163,36 @@ function createJournal(file, entry, io) {
     return true;
   } finally { io.rmSync(tmp, { force: true }); }
 }
+const journalDigest = entry => entry.text_sha256 ?? sha256(entry.text);
+function refreshEntry(file, entry, io) {
+  const current=readJournal(file,entry.job,entry.question_id,io);
+  if(!current||current.key!==entry.key||current.expected_revision!==entry.expected_revision||
+    journalDigest(current)!==journalDigest(entry))
+    throw new AnswerJournalError('answer_journal_changed','The exact saved answer attempt changed. No journal data was replaced.');
+  Object.assign(entry,current);
+  if(!Object.hasOwn(current,'text')) delete entry.text;
+  return current;
+}
 function setState(file, entry, state, io = fs) {
-  if (entry.state === state && (!digestOnly(state) || !Object.hasOwn(entry, 'text'))) return;
-  const next = {...entry, state};
-  if (digestOnly(state)) {
-    next.text_sha256 ??= sha256(next.text);
-    delete next.text;
-  }
-  const tmp = stage(file, next, io);
-  try {
-    io.renameSync(tmp, file);
-    fsyncDir(path.dirname(file), io);
-    Object.assign(entry, next);
-    if (digestOnly(state)) delete entry.text;
-  } finally { io.rmSync(tmp, {force: true}); }
+  const lock=path.join(path.dirname(file),`.state-${sha256(path.basename(file))}.lock`);
+  return withPrivateStateLock(lock,()=>{
+    const current=refreshEntry(file,entry,io);
+    const target=digestOnly(current.state)?current.state:state;
+    if(current.state===target&&(!digestOnly(target)||!Object.hasOwn(current,'text')))return target;
+    const next={...current,state:target};
+    if(digestOnly(target)) {
+      next.text_sha256=journalDigest(current);
+      delete next.text;
+    }
+    const tmp=stage(file,next,io);
+    try {
+      io.renameSync(tmp,file);
+      fsyncDir(path.dirname(file),io);
+      Object.assign(entry,next);
+      if(digestOnly(target)) delete entry.text;
+      return target;
+    } finally { io.rmSync(tmp,{force:true}); }
+  });
 }
 
 function classify(error) {
@@ -216,7 +233,7 @@ export async function prepare(job, questionId, text, { receiptsDir, readRevision
   if (!matches) throw new AnswerJournalError('answer_text_mismatch',
     `question ${questionId} on ${job} already has a saved answer attempt with different text. Nothing was sent. Run the same command with the saved text to finish that attempt`,
     [`the saved attempt is in ${file}`]);
-  if (digestOnly(entry.state)) setState(file, entry, entry.state, io);
+  if (digestOnly(entry.state)) await setState(file, entry, entry.state, io);
   return { job, questionId, file, entry };
 }
 
@@ -237,38 +254,59 @@ async function settle(prepared, readQuestion, cause, io = fs) {
   const { job, questionId, file, entry } = prepared;
   let question;
   try { question = await readQuestion(); } catch (error) {
-    if (classify(error) === 'unknown') { setState(file, entry, 'unknown', io); throw unknownError(job, questionId, file, error); }
+    if (classify(error) === 'unknown') {
+      const state=await setState(file,entry,'unknown',io);
+      if(digestOnly(state)) return {state};
+      throw unknownError(job, questionId, file, error);
+    }
     throw error;
   }
-  if (question && question.answer === entry.text) { setState(file, entry, 'committed', io); return { state: 'confirmed' }; }
+  refreshEntry(file,entry,io);
+  if(digestOnly(entry.state))return {state:entry.state};
+  if (question && question.answer === entry.text) {
+    const state=await setState(file,entry,'committed',io);
+    return {state:state==='committed'?'confirmed':state};
+  }
   if (question && typeof question.answer === 'string') return { state: 'conflict', cause };
-  if (question && !answerable(question)) { setState(file, entry, 'stale', io); return { state: 'stale', cause }; }
+  if (question && !answerable(question)) return {state:await setState(file,entry,'stale',io),cause};
   return { state: 'pending', cause };
 }
 
+const terminalReply=(job,questionId,state)=>state==='committed'
+  ? answered(job,questionId,{journal:'committed'})
+  : {request_id:job,question_id:questionId,disposition:'stale'};
+
 export async function send(prepared, { post, readQuestion, io = fs, attempts = 3, retryDelayMs = 200, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
   const { job, questionId, file, entry } = prepared;
-  if (entry.state === 'committed') return answered(job, questionId, { journal: 'committed' });
-  if (entry.state === 'stale') return {request_id:job,question_id:questionId,disposition:'stale'};
+  refreshEntry(file,entry,io);
+  if(digestOnly(entry.state)) return terminalReply(job,questionId,entry.state);
   // The envelope is frozen here. A retry sends these exact fields: same key, same expected revision, same text.
   const envelope = { id: job, question_id: questionId, text: entry.text, command_key: entry.key, ...(entry.expected_revision === null ? {} : { expected_revision: entry.expected_revision }) };
   for (let attempt = 1; ; attempt++) {
+    refreshEntry(file,entry,io);
+    if(digestOnly(entry.state))return terminalReply(job,questionId,entry.state);
     try {
       const reply = await post(envelope);
       if (reply?.disposition === 'stale') {
         if(reply.request_id!==job||reply.question_id!==questionId)
           throw new AnswerJournalError('answer_receipt_mismatch','The stale answer receipt did not match the original question. The saved attempt was kept.');
-        setState(file, entry, 'stale', io);
-      } else setState(file, entry, 'committed', io);
-      return reply;
+        const state=await setState(file,entry,'stale',io);
+        return state==='stale'?reply:terminalReply(job,questionId,state);
+      }
+      const state=await setState(file,entry,'committed',io);
+      return state==='committed'?reply:terminalReply(job,questionId,state);
     } catch (error) {
       const kind = classify(error);
       if (kind === 'transport' && attempt < attempts) { await sleep(retryDelayMs * attempt); continue; }
       if (kind === 'transport') throw Object.assign(error, { fix: [`the answer may or may not have been applied; run the same answer command again to re-send the saved attempt (${file})`] });
-      if (kind === 'unknown') { setState(file, entry, 'unknown', io); throw unknownError(job, questionId, file, error); }
+      if (kind === 'unknown') {
+        const state=await setState(file,entry,'unknown',io);
+        if(digestOnly(state))return terminalReply(job,questionId,state);
+        throw unknownError(job, questionId, file, error);
+      }
       if (kind !== 'readback') throw error;
       const settled = await settle(prepared, readQuestion, error, io);
-      if (settled.state === 'confirmed') return answered(job, questionId, { confirmed: true });
+      if (settled.state === 'confirmed'||settled.state==='committed') return answered(job, questionId, { confirmed: true });
       const holder = settled.state === 'conflict' ? 'a different answer is already recorded for this question' : 'the server did not apply this answer and its state has moved on';
       throw new AnswerJournalError('answer_conflict', `answer to ${questionId} on ${job} was refused (${error.message}): ${holder}. The saved attempt was left unchanged`, [`the saved attempt is in ${file}`]);
     }
@@ -281,8 +319,7 @@ export async function reconcile(job, questionId, { receiptsDir, readQuestion, io
   const entry = readJournal(file, job, questionId, io);
   if (!entry) return { state: 'none' };
   if (digestOnly(entry.state)) {
-    setState(file, entry, entry.state, io);
-    return { state: entry.state };
+    return {state:await setState(file,entry,entry.state,io)};
   }
   const settled = await settle({ job, questionId, file, entry }, readQuestion, undefined, io);
   return { state: settled.state };
