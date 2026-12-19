@@ -71,17 +71,32 @@ test('hermetic: a poisoned agent-session environment reaches neither child proce
     CODEX_THREAD_ID: 'thr-poison', CODEX_HOME: '/poison/codex', DALAN_CONSUMER: 'owner-digest',
     DALAN_CALLER_HOME: '/poison/home', DALAN_HOME: '/poison/dalan', DOT_BRIDGE_HOME: '/poison/legacy',
     T3CODE_HOME: '/poison/t3', XDG_CONFIG_HOME: '/poison/xdg' };
-  const saved = Object.fromEntries(Object.keys(poison).map(k => [k, process.env[k]]));
-  try {
-    Object.assign(process.env, poison);
-    const child = scrub(fresh('hermetic'));
-    for (const k of Object.keys(poison)) assert.equal(child[k], undefined, `${k} must not leak into a child`);
-    assert.equal(scrub(fresh('hermetic-explicit'), { CLAUDE_CODE_SESSION_ID: claudeId }).CLAUDE_CODE_SESSION_ID, claudeId,
-      'a session a case sets explicitly still stands');
-  } finally {
+  // A real agent session may have session variables set when this case runs, and restoring them after the poison
+  // must not be read as a leak: the assertion below is that each variable is back to the caller's value (or still
+  // absent), never that a restored caller variable is undefined. Simulate that caller here so the case covers it
+  // everywhere, and put this process back exactly as found afterwards.
+  const caller = { CLAUDE_CODE_SESSION_ID: 'caller-session', CODEX_THREAD_ID: 'caller-thread', DALAN_CONSUMER: 'caller-consumer' };
+  const prior = Object.fromEntries([...SESSION_VARS, ...Object.keys(poison)].map(k => [k, process.env[k]]));
+  const restore = saved => {
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  };
+  try {
+    Object.assign(process.env, caller);
+    const saved = Object.fromEntries(Object.keys(poison).map(k => [k, process.env[k]]));
+    try {
+      Object.assign(process.env, poison);
+      const child = scrub(fresh('hermetic'));
+      for (const k of Object.keys(poison)) assert.equal(child[k], undefined, `${k} must not leak into a child`);
+      assert.equal(scrub(fresh('hermetic-explicit'), { CLAUDE_CODE_SESSION_ID: claudeId }).CLAUDE_CODE_SESSION_ID, claudeId,
+        'a session a case sets explicitly still stands');
+    } finally {
+      restore(saved);
+    }
+    for (const k of SESSION_VARS)
+      assert.equal(process.env[k], k in caller ? caller[k] : prior[k], `${k} restored to the caller's value, not left poisoned`);
+  } finally {
+    restore(prior);
   }
-  for (const k of SESSION_VARS) assert.equal(process.env[k], undefined, `${k} cleared in-process at load`);
 });
 
 // A stand-in bridge on the admin socket that keeps exactly what the CLI sends.

@@ -234,6 +234,70 @@ test('shipped deadman unit restarts on any exit without start-limit parking', ()
 });
 
 
+// Stage a prepared dependency for packing: copy it without its top-level node_modules (nested dependencies are
+// separate lock entries, packed on their own) and without its pack lifecycle scripts. A shipped file or directory
+// that happens to be named node_modules deeper in the package stays, and symlinks stay symlinks with their targets
+// unchanged, so the staged tarball is the published dependency, not a dereferenced approximation of it.
+function stageDependency(directory, copy) {
+  const topLevelModules = path.join(directory, 'node_modules');
+  fs.cpSync(directory, copy, { recursive: true, dereference: false, verbatimSymlinks: true,
+    filter: source => source !== topLevelModules });
+  makeWritable(copy);
+  const manifestFile = path.join(copy, 'package.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+  for (const hook of ['prepare', 'prepack', 'prepublish', 'prepublishOnly']) delete manifest.scripts?.[hook];
+  // The manifest is the one staged file this test edits, so it cannot stay a symlink into the prepared
+  // dependency (writing through it would edit, or fail on, the read-only original): replace the link with
+  // the edited copy. Every other shipped symlink stays as it was.
+  if (fs.lstatSync(manifestFile).isSymbolicLink()) fs.rmSync(manifestFile);
+  fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + '\n');
+  return copy;
+}
+
+// Prepared dependencies may be read-only; a staged copy (and the offline-install scratch tree holding it) must stay
+// removable in a sandbox. Walk by lstat, never following a symlink: its target is not ours to chmod or remove.
+function makeWritable(dir) {
+  fs.chmodSync(dir, 0o700);
+  for (const name of fs.readdirSync(dir)) {
+    const child = path.join(dir, name);
+    const stat = fs.lstatSync(child);
+    if (stat.isDirectory()) makeWritable(child);
+    else if (!stat.isSymbolicLink()) fs.chmodSync(child, stat.mode | 0o200);
+  }
+}
+
+test('staging a dependency drops only its top-level node_modules and keeps shipped names and symlinks', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-stage-')));
+  try {
+    const directory = path.join(root, 'dep');
+    fs.mkdirSync(path.join(directory, 'node_modules', 'nested-dep'), { recursive: true });
+    fs.mkdirSync(path.join(directory, 'lib', 'node_modules'), { recursive: true });
+    fs.writeFileSync(path.join(directory, 'lib', 'manifest.json'),
+      JSON.stringify({ name: 'dep', version: '1.0.0', scripts: { prepare: 'exit 1' } }));
+    fs.chmodSync(path.join(directory, 'lib', 'manifest.json'), 0o444);
+    fs.symlinkSync(path.join('lib', 'manifest.json'), path.join(directory, 'package.json'));
+    fs.writeFileSync(path.join(directory, 'node_modules', 'nested-dep', 'index.js'), 'nested');
+    fs.writeFileSync(path.join(directory, 'lib', 'node_modules', 'keep.txt'), 'shipped');
+    fs.writeFileSync(path.join(directory, 'lib', 'real.txt'), 'real');
+    fs.symlinkSync('real.txt', path.join(directory, 'lib', 'link.txt'));
+    const copy = stageDependency(directory, path.join(root, 'copy'));
+    assert.equal(fs.existsSync(path.join(copy, 'node_modules')), false,
+      'top-level node_modules are separate lock entries and are not copied');
+    assert.equal(fs.readFileSync(path.join(copy, 'lib', 'node_modules', 'keep.txt'), 'utf8'), 'shipped',
+      'a shipped nested node_modules stays');
+    assert.ok(fs.lstatSync(path.join(copy, 'lib', 'link.txt')).isSymbolicLink(), 'a shipped symlink stays a symlink');
+    assert.equal(fs.readlinkSync(path.join(copy, 'lib', 'link.txt')), 'real.txt', 'with its target unchanged');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(copy, 'package.json'), 'utf8')).scripts.prepare, undefined,
+      'pack lifecycle scripts are removed from the staged copy');
+    assert.equal(fs.lstatSync(path.join(copy, 'package.json')).isSymbolicLink(), false,
+      'the edited staged manifest is a regular file, not a link into the prepared dependency');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(copy, 'lib', 'manifest.json'), 'utf8')).scripts.prepare, 'exit 1',
+      'editing the staged manifest does not write through to its link target');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('an offline packed install returns a first job with the built-in worker and stops', { timeout: 170_000 }, () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-pkg-')));
   try {
@@ -286,25 +350,12 @@ test('an offline packed install returns a first job with the built-in worker and
     // Hermetic local tarballs: `npm pack <dir>` always runs the package's prepare/prepack lifecycle (even with
     // --ignore-scripts), and a prepared dependency's prepare needs its own dev tools (koa's gen-esm-wrapper), which
     // are not installed and would need the network. The prepared node_modules copy is already the published content,
-    // so pack a staged copy of each dependency with those lifecycle scripts removed; nested node_modules are separate
-    // lock entries and are not copied. This package itself has no pack lifecycle and packs from the checkout as-is.
+    // so pack a staged copy of each dependency with those lifecycle scripts removed; its top-level node_modules are
+    // separate lock entries and are not copied. This package itself has no pack lifecycle and packs from the checkout as-is.
     const staging = path.join(root, 'staging');
     fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
-    const staged = [...inputs.entries()].map(([id, directory], index) => {
-      if (directory === repo) return directory;
-      const copy = path.join(staging, String(index));
-      fs.cpSync(directory, copy, { recursive: true, dereference: true,
-        filter: source => path.basename(source) !== 'node_modules' || source === directory });
-      const manifestFile = path.join(copy, 'package.json');
-      const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
-      for (const hook of ['prepare', 'prepack', 'prepublish', 'prepublishOnly']) delete manifest.scripts?.[hook];
-      fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + '\n');
-      // Prepared dependencies may be read-only; the staged copy must stay removable in a sandbox.
-      const makeWritable = dir => { fs.chmodSync(dir, 0o700); for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-        const child = path.join(dir, e.name); if (e.isDirectory()) makeWritable(child); else if (!e.isSymbolicLink()) fs.chmodSync(child, fs.statSync(child).mode | 0o200); } };
-      makeWritable(copy);
-      return copy;
-    });
+    const staged = [...inputs.entries()].map(([id, directory], index) =>
+      directory === repo ? directory : stageDependency(directory, path.join(staging, String(index))));
     const artifacts = new Map(JSON.parse(npm(['pack', '--json', '--pack-destination', archives, ...staged]))
       .map(item => [item.name + '@' + item.version, item]));
     const packedLock = id => {
@@ -349,6 +400,7 @@ test('an offline packed install returns a first job with the built-in worker and
     assert.match(stdout, /Self-check passed in [\d.]+ s: a demo worker, approved by this command, finished a job\./);
     assert.match(stdout, /^Stopped\. Trial home kept /m);
   } finally {
+    try { makeWritable(root); } catch { /* cleanup below reports what it cannot remove */ }
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
 });
