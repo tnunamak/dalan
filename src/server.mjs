@@ -3239,8 +3239,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(body.assignment?.request_id===absentId) throw new Error('invalid assignment');
       const commandKey=body.command_key===undefined?null:body.command_key;
       const w2Horizon=normalizeW2Horizon(body.w2_return);
-      // A named return mode can only be refused or confirmed here: the Store seals inbox_only for every job it admits.
+      // A required return mode is caller intent, not a suggestion wake routing may downgrade.
       let returnRequest=body.return_mode===undefined?null:{mode:body.return_mode,route:body.return_route};
+      store.returnModeOf(returnRequest,w2Horizon);
       const supersedes=body.supersedes===undefined?null:body.supersedes;
       // The Store checks correction authority before preview, and again in the submit transaction.
       const revises=body.revises===undefined?null:body.revises;
@@ -3264,14 +3265,12 @@ const adminServer=http.createServer(async(req,res)=>{
             body.return_binding_reason=wakeRouteDecision(requested,{dataDir}).reason??RETURN_BINDING_NOT_RESUMABLE;
           if(sealed!=='none') delete body.return_binding_reason;
           delivery=parseDelivery(sealed); body.delivery=sealed;
-          const sealedMode=store.returnRecordFields(body.assignment.request_id).return_record?.mode;
-          if(sealedMode) returnRequest={mode:sealedMode,...(sealedMode==='native_followed'?{route:'claude-transcript'}:{})};
         }
       } else if(delivery.mode==='resume') {
         const decision=wakeRouteDecision(body.delivery,{dataDir});
         if(decision.route==='none') {
           delivery=parseDelivery('none'); body.delivery='none'; body.return_binding_reason=decision.reason;
-          if(returnRequest?.mode!=='native_followed'||decision.mode!=='native_followed')
+          if(returnRequest===null)
             returnRequest={mode:decision.mode,...(decision.mode==='native_followed'?{route:'claude-transcript'}:{})};
         }
       }
