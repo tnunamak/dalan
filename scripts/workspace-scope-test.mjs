@@ -14,6 +14,12 @@ const denied=(fn,label)=>{try{fn();}catch(e){assert(/outside scope_paths/.test(e
 
 function verifyPositivelyBoundedWorkspaceRead() {
   const source=fs.readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
+  const coded=source.match(/^const coded=.*;$/m)?.[0];
+  assert(coded,'the actual workspace error constructor is present');
+  const server=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const first=server.indexOf('function publicErrorText('), last=server.indexOf('const workerRelease=',first);
+  const errorReply=Function('isCrash','redactSinkText',server.slice(first,last)+'\nreturn workerToolErrorReply;')(
+    ()=>false, text=>text);
   const head=source.indexOf('function readWorkspaceFileBounded(');
   const helper=head<0?'':source.slice(head,source.indexOf('\nfunction ',head+1));
   const start=source.indexOf('  read(requestId,claimId,subject,p,');
@@ -34,11 +40,10 @@ function verifyPositivelyBoundedWorkspaceRead() {
         const n=Math.min(count,3);
         readBytes+=n;return bytes.copy(out,offset,position,position+n);
       }};
-    const read=Function('fs','relative','scopeOf','trackedAtHead','requireScope','safePath','realRelative','redactSecrets','coded',
-      helper+'\n'+body+'\nreturn read;')(io,()=>{},()=>new Set(),()=>[],()=>{},()=>'/fixture/file',()=> 'file',
+    const read=Function('fs','relative','scopeOf','trackedAtHead','requireScope','safePath','realRelative','redactSecrets',
+      coded+'\n'+helper+'\n'+body+'\nreturn read;')(io,()=>{},()=>new Set(),()=>[],()=>{},()=>'/fixture/file',()=> 'file',
         whole=>{decoded++;assert(whole===bytes.toString(),'whole bounded input is passed to masking');
-          return {text:'masked fixture\n',redacted:true};},
-        code=>Object.assign(new Error('fixed fixture error'),{code}));
+          return {text:'masked fixture\n',redacted:true};});
     let result,error;
     try {result=read.call({ensure:()=>({dir:'/fixture',a:{assignment:{}}})},'job','claim','worker','file');}
     catch(cause){error=cause;}
@@ -49,7 +54,13 @@ function verifyPositivelyBoundedWorkspaceRead() {
     } else {
       assert(error&&decoded===0&&readBytes===0,'no incomplete bytes reach masking');
       assert(opened===closed,'refusal closes any descriptor');
-      if(kind==='short'||kind==='unverified')assert(error.code==='workspace_read_incomplete','typed uncertain read refusal');
+      const projected=errorReply(error,'tool read_file');
+      assert(projected.isError===true&&projected.content[0].text===error.message,'keep existing worker error text and status');
+      if(kind==='short'||kind==='unverified'){
+        assert(error.code==='workspace_read_incomplete','actual typed uncertain read error');
+        assert(projected.structuredContent?.code==='workspace_read_incomplete','worker JSON includes structured code');
+        assert(JSON.parse(projected.content[0].text).error===projected.structuredContent.code,'old text code still matches');
+      } else assert(projected.structuredContent===undefined,'unrelated file refusals keep their existing shape');
     }
   }
 }

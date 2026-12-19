@@ -223,7 +223,7 @@ function git(args,opts={}) { const r=spawnSync('git',args,{encoding:'utf8',timeo
 function relative(p,allowDot=false) { if (allowDot && (p===undefined||p==='')) return ''; if(typeof p!=='string'||!p||Buffer.byteLength(p)>1024||p.includes('\0')||path.isAbsolute(p)||p.split('/').some(x=>!x||x==='.'||x==='..'||x.toLowerCase()==='.git'||x.includes('\\'))) throw new Error('invalid project-relative path'); return p; }
 function readWorkspaceFileBounded(file, io=fs) {
   const MAX_SOURCE_BYTES=1024*1024;
-  const incomplete=()=>coded('workspace_read_incomplete','The source file could not be read completely as one verified version. Retry the workspace read.');
+  const incomplete=()=>Object.assign(coded('workspace_read_incomplete','The source file could not be read completely as one verified version. Retry the workspace read.'),{code:'workspace_read_incomplete'});
   const same=(before,after)=>after.isFile()&&['dev','ino','size','mtimeNs','ctimeNs'].every(key=>before[key]===after[key]);
   let named;
   try { named=io.lstatSync(file,{bigint:true}); } catch { throw incomplete(); }

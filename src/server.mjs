@@ -2960,6 +2960,11 @@ function publicErrorText(error,what) {
   log({kind:'request_error',what,error_id:errorId,detail:safeDiagnostic(error?.stack??error,4000)});
   return `Error executing ${what} (error id ${errorId}; details are in the request log)`;
 }
+function workerToolErrorReply(error,what) {
+  const reply={content:[{type:'text',text:publicErrorText(error,what)}],isError:true};
+  if(error.code==='workspace_read_incomplete')reply.structuredContent={code:error.code};
+  return reply;
+}
 const workerRelease=createWorkerInstructionRelease(store.db,{version:packageVersion,
   activation:readEnv('DALAN_RELEASE_ACTIVATION_ID'),tools:advertisedTools});
 const workerListen=createWorkerListenBoundary({identity:serverInfo,workerRelease});
@@ -3023,7 +3028,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
           log({kind:'claim_recovery',call_id:callId,boundary:e.detail.boundary,claim_state:e.detail.claim_state});
           return withClaimErrorAdvice({content:[{type:'text',text:e.message}],isError:true},p.arguments??{},principal,e.detail);
         }
-        const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
+        const error=workerToolErrorReply(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`);
         if(e.code==='bridge_quiescing') return quiesceRpcRefusal();
         if(['worker_authority_revoked','worker_authority_unconfirmed'].includes(e.code))error.structuredContent={code:e.code};
         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
