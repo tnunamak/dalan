@@ -100,7 +100,22 @@ test('finished changes have the same requester handoff in Claude and Codex packa
   assert.ok(!JSON.parse(codex['.mcp.json']).mcpServers.dalan.enabled_tools.includes('dalan_publish'));
   assert.match(agent,/return the request_id, the checks_summary[^.]*and the exact report\.result/);
   assert.match(agent,/Send action \(one line on what the consumer will do with the result\) at the top level, beside assignment, never inside it/);
-  assert.match(claude['skills/dalan/SKILL.md'],/dry_run/);
+  assert.match(agent,/This agent does not have dalan_publish/);
+  // Parent/requester publish flow, in the current wording: preview first,
+  // proceed only when the preview permits it, and report a typed refusal
+  // as a blocker instead of bypassing it or asking the user to publish.
+  for(const [name,skill] of Object.entries({
+    'Claude skill':claude['skills/dalan/SKILL.md'],
+    'Codex skill':codex['skills/dalan/SKILL.md'],
+  })){
+    assert.match(skill,/An offer is not authorization to publish/,name);
+    assert.match(skill,/use the original `request_id` and `dir`/,name);
+    assert.match(skill,/Preview first \(`dry_run` defaults to true\)/,name);
+    assert.match(skill,/only proceed with `dry_run: false` when the preview permits it and applicable approvals are satisfied/,name);
+    assert.match(skill,/Report `owner_approval_required` or `not_published` as a blocker without asking the user to publish/,name);
+    assert.match(skill,/do not bypass the refusal or use another route/,name);
+    assert.match(skill,/If the tool is unavailable, report the result and request ID without claiming a pull request was opened/,name);
+  }
 });
 
 test('no generated text names a person as the one who merges or lands the change',()=>{
