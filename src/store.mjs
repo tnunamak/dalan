@@ -1,4 +1,4 @@
-import { createNativeToolAdmission, publicToolRequirements } from './native-tool-proof.mjs';
+import { createNativeToolAdmission, parseCapabilityRow, publicToolRequirements, requiredToolRefusal } from './native-tool-proof.mjs';
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
@@ -631,6 +631,10 @@ export class Store {
     this.nativeToolAdmission=options.nativeToolAdmission??createNativeToolAdmission({
       declaredFor:worker=>this.workers.workers.get(worker)?.capabilities??[],
     });
+    // A malformed required_capabilities row is logged once per row content and
+    // shown separately on the owner read; it never silently hides a job.
+    this.onMalformedRequiredCapabilities=options.onMalformedRequiredCapabilities??null;
+    this.malformedCapabilityRowsLogged=new Set();
     // W1-08: the policy work admission check list and get use (server admitPolicyWorker); a takeover of a pull child needs it to read the queued orders it must wait behind.
     this.policyAdmit=options.admitPolicyWorker??null;
     this.destinationProfile=options.destinationProfile??null;
@@ -3309,6 +3313,14 @@ export class Store {
     if(this.isReleaseProbeId(id)||names!==id&&this.isReleaseProbeId(names))return null;
     sub=this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(sub.id);
     if(!this.subscriptionActive(sub)||!this.mayAct(sub.worker,id)) return null;
+    // A wake never names work this worker cannot see: a queued job whose
+    // public-tool proof is not currently verified (the wake generation is the
+    // current route, as at submit) does not wake its worker on submit,
+    // requeue, expiry or re-announce. The named head is judged the same way.
+    for(const wakeId of new Set([id,names])) {
+      const wakeRow=this.db.prepare('SELECT request_id,target_worker,required_capabilities FROM assignments WHERE request_id=?').get(wakeId);
+      if(wakeRow&&!this.nativeToolVisible(wakeRow,sub.worker))return null;
+    }
     // Only assignment wakes (submit, rewake) dedupe: an owner-note event for the item never stands in for one.
     const existing=this.db.prepare("SELECT id,state FROM notifications WHERE request_id=? AND subscription_id=? AND wake_kind IN ('submit','rewake') AND state IN ('pending','sending','failed','delivered') ORDER BY created_at DESC, rowid DESC LIMIT 1").get(id,sub.id);
     if (existing && (!force || !['delivered','failed'].includes(existing.state))) return existing.id;
@@ -4662,7 +4674,7 @@ export class Store {
     const denied=new Set(this.workers.legacy?this.deniedQueued(sub.worker).map(d=>d.request_id):[]);
     const reservedId=this.admissionReservation(sub.worker)?.request_id;
     // rel91: a re-wake names only work this worker's claim would grant now (offerRefusals, judged in the chooser's order).
-    const rows=this.queuedRows().filter(row=>this.mayAct(sub.worker,row.request_id)&&!denied.has(row.request_id)&&!this.uncertainDeliveries(row.request_id));
+    const rows=this.queuedRows().filter(row=>this.mayAct(sub.worker,row.request_id)&&this.nativeToolVisible(row,sub.worker)&&!denied.has(row.request_id)&&!this.uncertainDeliveries(row.request_id));
     const refused=this.offerRefusals(rows.map(row=>({kind:'assignment',request_id:row.request_id})),sub.worker);
     return rows.filter(row=>{
       if(refused.has(row.request_id)) return false;
@@ -4808,7 +4820,7 @@ export class Store {
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:parseCapabilityRow(a.required_capabilities).required,...(parseCapabilityRow(a.required_capabilities).malformed?{required_capabilities_malformed:true}:{}),review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -5610,8 +5622,8 @@ export class Store {
     if(!workerNames.length) return false;
     const blocked=this.destinationBlockRecheck(), legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
     // W1-19: after the legacy cutover a queued legacy job is never granted, so it never wakes a worker (as listPending).
-    return this.db.prepare(`SELECT request_id,consumer,payload,target_worker,execution,delivery FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('assignments')} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
-      .iterate(...workerNames).some(row=>!(legacyClosed&&w1IsLegacyRow(row))&&!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
+    return this.db.prepare(`SELECT request_id,consumer,payload,target_worker,execution,delivery,required_capabilities FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('assignments')} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
+      .iterate(...workerNames).some(row=>!(legacyClosed&&w1IsLegacyRow(row))&&!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.nativeToolVisible(row,row.target_worker)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
   }
   // Wake bit: queued work, or an expired own claim ready for regrant.
   hasWakeFor(worker) {
@@ -5620,7 +5632,7 @@ export class Store {
     const assignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery,required_capabilities FROM assignments WHERE request_id=?');
     return this.idleClaims(worker).some(c=>{
       const row=assignment.get(c.request_id);
-      return !isReleaseProbeRow(row)&&!blocked(c.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker)&&this.w1MayRotate(c,worker);
+      return !isReleaseProbeRow(row)&&!blocked(c.request_id,row)&&this.nativeToolVisible(row,worker,claimGeneration(c))&&this.repositoryOfferReady(JSON.parse(row.payload),worker)&&this.w1MayRotate(c,worker);
     });
   }
   signalPendingCount(worker) {
@@ -5944,15 +5956,25 @@ export class Store {
   nativeToolStatus(worker,required,connection=undefined) {
     return this.nativeToolAdmission.status(worker,required,connection);
   }
+  noteMalformedCapabilityRow(a) {
+    const key=`${a?.request_id??''}\0${typeof a?.required_capabilities==='string'?a.required_capabilities:JSON.stringify(a?.required_capabilities)??''}`;
+    if(this.malformedCapabilityRowsLogged.has(key))return;
+    this.malformedCapabilityRowsLogged.add(key);
+    try { this.onMalformedRequiredCapabilities?.(a?.request_id??null); } catch { /* diagnostic only */ }
+  }
+  // Only a public-tool requirement fails closed. A malformed row naming no
+  // public tool stays visible (logged, and shown separately to the owner); a
+  // malformed row naming one is hidden until the row is repaired, as is a
+  // well-formed requirement without current verified proof for this worker
+  // and generation (undefined generation: the current route, as at submit).
   nativeToolVisible(a,worker,generation=undefined) {
     if(!a?.required_capabilities)return true;
-    try {
-      const required=JSON.parse(a.required_capabilities);
-      if(!publicToolRequirements(required).length)return true;
-      if(a.target_worker!==worker||generation===null||generation===false)return false;
-      this.nativeToolAdmission.assert(worker,required,generation);
-      return true;
-    } catch {return false;}
+    const row=parseCapabilityRow(a.required_capabilities);
+    if(row.malformed)this.noteMalformedCapabilityRow(a);
+    if(!row.publicTools.length)return true;
+    if(row.malformed||a.target_worker!==worker||generation===null||generation===false)return false;
+    try { this.nativeToolAdmission.assert(worker,row.required,generation); return true; }
+    catch { return false; }
   }
   pendingVisible(a,worker,batch) {
     return !isReleaseProbeRow(a)&&this.mayAct(worker,a.request_id)&&this.protocolListingLive(a.request_id)&&this.repositoryOfferReady(JSON.parse(a.payload),worker)&&(!batch||!this.isProtocolJob(a.request_id)&&!this.pullQueue.row(a.request_id));
@@ -6630,7 +6652,10 @@ export class Store {
       if(batchMode!=='retry') {this.touchHeldClaim(id,old.claim_id,subject,worker);this.markNotesSeen(id,subject,worker);}
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationClaimFields(id)};
     }
-    const required=a.required_capabilities?JSON.parse(a.required_capabilities):null;
+    const capabilityRow=parseCapabilityRow(a.required_capabilities);
+    if(capabilityRow.malformed)this.noteMalformedCapabilityRow(a);
+    if(capabilityRow.malformed&&capabilityRow.publicTools.length)throw requiredToolRefusal(capabilityRow.publicTools);
+    const required=a.required_capabilities?capabilityRow.required:null;
     this.nativeToolAdmission.assert(worker,required,commitGeneration(subject,connectionId));
     if(takeover&&this.leaseExpired(old)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until));
     // W4: every new grant (claim, finish refill, policy acquire, handoff launch) checks drain health and this job's envelope.
@@ -8105,6 +8130,14 @@ export class Store {
       if(this.isReleaseProbeId(row.request_id)||named!==row.request_id&&this.isReleaseProbeId(named)){
         this.db.prepare("UPDATE notifications SET state='suppressed',last_error='explicit release diagnostic' WHERE id=?").run(id);
         return null;
+      }
+      // Proof may have expired since the wake was queued: hold the send
+      // unsuppressed until the named work is visible again, so a fresh
+      // verification still wakes the worker exactly once.
+      const wakeSub=this.db.prepare('SELECT worker FROM subscriptions WHERE id=?').get(row.subscription_id);
+      for(const wakeId of new Set([row.request_id,named])) {
+        const wakeRow=wakeId?this.db.prepare('SELECT request_id,target_worker,required_capabilities FROM assignments WHERE request_id=?').get(wakeId):null;
+        if(wakeRow&&wakeSub&&!this.nativeToolVisible(wakeRow,wakeSub.worker))return null;
       }
       if(!this.workerWakeSourceReady(row)) return null;
       const blocked=this.db.prepare(`SELECT 1 FROM pr_claim_blocks

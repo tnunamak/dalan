@@ -4,6 +4,23 @@ export const PUBLIC_TOOL_REQUIREMENTS=Object.freeze(['web_search','web_fetch']);
 const names=new Set(PUBLIC_TOOL_REQUIREMENTS);
 export const publicToolRequirements=required=>(required??[]).filter(name=>names.has(name));
 
+// A stored required_capabilities row, read defensively. Well-formed rows are a
+// JSON list of strings. Anything else is malformed: the public tools it still
+// names (as entries, or in the raw text) are reported so callers can fail
+// closed for those alone, while a malformed row naming no public tool never
+// hides or refuses a job by itself. Malformed is shown/logged separately.
+export function parseCapabilityRow(raw) {
+  if(raw===null||raw===undefined||raw==='')return {required:[],malformed:false,publicTools:[]};
+  let value=raw;
+  if(typeof raw==='string'){try{value=JSON.parse(raw);}catch{value=undefined;}}
+  if(Array.isArray(value)&&value.every(name=>typeof name==='string'))
+    return {required:value,malformed:false,publicTools:publicToolRequirements(value)};
+  const entries=Array.isArray(value)?value.filter(name=>typeof name==='string'):[];
+  const text=typeof raw==='string'?raw:JSON.stringify(raw)??'';
+  const publicTools=PUBLIC_TOOL_REQUIREMENTS.filter(name=>entries.includes(name)||text.includes(name));
+  return {required:[...new Set([...entries,...publicTools])],malformed:true,publicTools};
+}
+
 export function createToolProof({now=Date.now, issuer=null, nonce, ttlMs=900_000}={}) {
   const records=new Map(), challenges=new Map();
   let sequence=0;
@@ -68,6 +85,16 @@ export function requiredToolRefusal(capabilities) {
 
 // Installed code supplies no issuer and no route resolver. An inert harness may
 // inject both for local verification. Caller arguments are never proof inputs.
+//
+// The connection argument names whose proof counts, one contract everywhere:
+// - undefined (submit, owner status, wake): the worker's CURRENT route only.
+//   routeFor(worker, undefined) must return that current route or null, never
+//   another generation's route, so a job whose only proof belongs to a stale
+//   generation is refused at submit instead of queueing unclaimable, and the
+//   owner status shows the same current-route verdict a claim would meet.
+// - a generation key (list, claim, queued get, batch room): that exact
+//   connection's route only; another generation's proof does not count.
+// - null or false: no verified principal, so no route and no proof.
 export function createNativeToolAdmission({proof=createToolProof(),routeFor=()=>null,declaredFor=()=>[]}={}) {
   const status=(worker,required,connection=undefined)=>{
     const tools=publicToolRequirements(required);

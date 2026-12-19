@@ -4,6 +4,7 @@ import {parseRequiredCapabilities} from './execution.mjs';
 import {createNativeToolAdmission, createToolProof} from './native-tool-proof.mjs';
 import {Store} from './store.mjs';
 import {parseWorkers} from './workers.mjs';
+import {withConsumer} from './test-support/fixture-consumer.mjs';
 
 const plain=id=>({schema_version:1,request_id:id,brief:'A synthetic read job.',inputs:[],expected_output:'short report',execution_scope:'read-only'});
 const owner='fixture-owner';
@@ -13,18 +14,27 @@ const base=Date.parse('2026-09-18T12:00:00Z');
 const profile=parseWorkers({default_execution:'none',workers:{dot:{capabilities:both},older:{}}},{builtin:true});
 const generationKey='subject:local-principal';
 
-function fixture(t, issuer=true) {
+function fixture(t, issuer=true, extraOptions={}) {
   let now=base, generation=1, nonce=0;
   const route=()=>({id:'dot',realm:'fixture-realm',generation,adapterRevision:'fixture-adapter',catalogRevision:'fixture-catalog'});
   const proof=createToolProof({now:()=>now,ttlMs:100,nonce:()=>String(++nonce),
     issuer:issuer?async challenge=>({...challenge,markerVerified:true,origin}):null});
+  // Strict resolver, the contract in native-tool-proof.mjs: undefined is the
+  // current route only (submit/owner/wake), generationKey is that exact
+  // credential's route (list/claim), anything else has no route. A lax
+  // resolver returning a stale generation for undefined would mask a submit
+  // that queues a job no claim can grant.
   const nativeToolAdmission=createNativeToolAdmission({proof,declaredFor:worker=>profile.workers.get(worker)?.capabilities,
     routeFor:(worker,key)=>worker==='dot'&&(key===undefined||key===generationKey)?route():null});
-  const store=new Store(':memory:',{now:()=>now,workers:profile,nativeToolAdmission});
+  const malformedLogged=[];
+  const store=new Store(':memory:',{now:()=>now,workers:profile,nativeToolAdmission,
+    onMalformedRequiredCapabilities:id=>malformedLogged.push(id),...extraOptions});
   t.after(()=>store.db.close());
+  // Every fixture submit names its consumer, as a product submit does; since
+  // the 0.9.84 cutover a consumerless submit is refused consumer_required.
   const submit=(id,required=null,worker='dot',payload=plain(id))=>
-    store.submit(payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,worker,'none','none',required);
-  return {store,proof,route,submit,advance:ms=>{now+=ms;},rotate:()=>{generation++;},
+    store.submit(...withConsumer(Store,[payload,{mode:'none'},null,owner,false,null,'normal',null,payload,null,worker,'none','none',required],'owner-digest'));
+  return {store,proof,route,submit,malformedLogged,advance:ms=>{now+=ms;},rotate:()=>{generation++;},
     verify:tool=>proof.observe(route(),tool,both)};
 }
 
@@ -88,4 +98,78 @@ test('a provider generation change discards old proof without moving an existing
   assert.equal(f.store.get('rotated_read_tool').claim,undefined);
   await f.verify(fetch);
   assert.equal(f.store.claim('rotated_read_tool','fixture-worker','local-principal',1,null,'dot').assignment.request_id,'rotated_read_tool');
+});
+
+test('undefined connection is the current route only: stale-generation proof refuses submit, another credential cannot claim',async t=>{
+  const f=fixture(t);
+  await f.verify(search);
+  // Submit (undefined) and owner status judge the current verified route.
+  assert.deepEqual(f.store.nativeToolStatus('dot',[search]).map(x=>x.state),['verified_until']);
+  f.submit('current_route_job',[search]);
+  // Claim/list judge the exact generation: another credential sees no proof.
+  assert.deepEqual(f.store.listPending('dot',{generation:'subject:other-principal'}),[]);
+  assert.throws(()=>f.store.claim('current_route_job','fixture-worker','other-principal',1,null,'dot'),{code:'required_tool_unavailable'});
+  assert.equal(f.store.get('current_route_job').status,'queued');
+  // After a generation change the only proof is stale: submit refuses rather
+  // than queueing a job no claim could grant, and owner status agrees.
+  f.rotate();
+  assert.deepEqual(f.store.nativeToolStatus('dot',[search]),[{capability:search,state:'unverified'}]);
+  assert.throws(()=>f.submit('stale_route_job',[search]),{code:'required_tool_unavailable',required_tools:[search]});
+  assert.equal(f.store.hasAssignment('stale_route_job'),false);
+  // Null/false connections never resolve a route.
+  assert.deepEqual(f.store.nativeToolStatus('dot',[search],null),[{capability:search,state:'unverified'}]);
+  assert.deepEqual(f.store.nativeToolStatus('dot',[search],false),[{capability:search,state:'unverified'}]);
+});
+
+test('wake surfaces do not wake a worker for a job it cannot see',async t=>{
+  const f=fixture(t,true,{connectionIsLive:()=>true});
+  await f.verify(search);
+  f.submit('wake_tool_job',[search]);
+  assert.equal(f.store.hasQueuedFor(['dot']),true);
+  assert.equal(f.store.hasWakeFor('dot'),true);
+  f.store.subscribe('fixture-sub','http://127.0.0.1/hook','fixture-signing-value',new Date(base+3600_000).toISOString(),'local-principal','dot',{builtin:true,issuer:'fixture',connection_id:'fixture-connection',connection:{worker:'dot'}});
+  const wakes=()=>f.store.db.prepare("SELECT count(*) n FROM notifications WHERE request_id='wake_tool_job'").get().n;
+  const before=wakes();
+  // Proof expires: list hides the job, and every wake path goes quiet too.
+  f.advance(100);
+  assert.deepEqual(f.store.listPending('dot',{generation:generationKey}),[]);
+  assert.equal(f.store.hasQueuedFor(['dot']),false);
+  assert.equal(f.store.hasWakeFor('dot'),false);
+  assert.equal(f.store.queueEvent('wake_tool_job',{id:'fixture-sub'},true),null);
+  const pendingWake=f.store.db.prepare("SELECT id,state FROM notifications WHERE request_id='wake_tool_job' ORDER BY rowid DESC LIMIT 1").get();
+  assert.equal(f.store.startAttempt(pendingWake.id,null),null,'a wake queued while verified is held once proof expires');
+  assert.equal(f.store.db.prepare('SELECT state FROM notifications WHERE id=?').get(pendingWake.id).state,'pending');
+  assert.deepEqual(f.store.rewakeCandidates('fixture-sub').map(row=>row.request_id),[]);
+  assert.equal(wakes(),before);
+  // Fresh proof wakes again through the same paths.
+  await f.verify(search);
+  assert.equal(f.store.hasQueuedFor(['dot']),true);
+  assert.ok(f.store.startAttempt(pendingWake.id,null),'the held wake sends once proof is fresh again');
+  f.store.db.prepare("UPDATE notifications SET state='delivered' WHERE request_id='wake_tool_job'").run();
+  assert.ok(f.store.queueEvent('wake_tool_job',{id:'fixture-sub'},true));
+});
+
+test('malformed capability rows are logged and shown separately; only public-tool rows fail closed',async t=>{
+  const f=fixture(t);
+  await f.verify(search);
+  f.submit('malformed_plain_job',null);
+  f.submit('malformed_tool_job',[search]);
+  const corrupt=(id,value)=>f.store.db.prepare('UPDATE assignments SET required_capabilities=? WHERE request_id=?').run(value,id);
+  corrupt('malformed_plain_job','{"legacy":true}');
+  corrupt('malformed_tool_job','["web_search",');
+  // Non-tool malformed row: visible, claimable, logged once, shown separately.
+  assert.ok(f.store.listPending('dot',{generation:generationKey}).some(row=>row.request_id==='malformed_plain_job'));
+  assert.equal(f.store.hasQueuedFor(['dot']),true,'the plain malformed job still wakes its worker');
+  const plainRead=f.store.get('malformed_plain_job');
+  assert.equal(plainRead.required_capabilities_malformed,true);
+  assert.deepEqual(plainRead.required_capabilities,[]);
+  assert.equal(f.store.claim('malformed_plain_job','fixture-worker','local-principal',1,null,'dot').assignment.request_id,'malformed_plain_job');
+  // Public-tool malformed row: hidden and refused even with verified proof.
+  assert.ok(!f.store.listPending('dot',{generation:generationKey}).some(row=>row.request_id==='malformed_tool_job'));
+  assert.throws(()=>f.store.claim('malformed_tool_job','fixture-worker','local-principal',1,null,'dot'),{code:'required_tool_unavailable',required_tools:[search]});
+  const toolRead=f.store.get('malformed_tool_job');
+  assert.equal(toolRead.required_capabilities_malformed,true);
+  assert.deepEqual(toolRead.required_capabilities,[search]);
+  assert.equal(toolRead.status,'queued');
+  assert.deepEqual([...f.malformedLogged].sort(),['malformed_plain_job','malformed_tool_job']);
 });

@@ -145,7 +145,11 @@ import { witnessRootFor } from './restore-witness.mjs';
 import { ISSUE_TRANSPORT_SESSIONS, endTransportSession, grantTransportSession, issueTransportSession, observeTransportSession } from './transport-sessions.mjs';
 import { workContinuity } from './work-recovery.mjs';
 
-export async function main({protocolServiceAdapters,loopbackOnly=false}={}) {
+// nativeToolAdmission is an injection seam for inert fixture harnesses only:
+// the direct entry passes none, so installed code keeps the issuerless,
+// resolverless admission (no public-tool job is admitted) until a real
+// issuer and current-route resolver exist.
+export async function main({protocolServiceAdapters,nativeToolAdmission,loopbackOnly=false}={}) {
 if(typeof loopbackOnly!=='boolean')throw new Error('loopbackOnly must be boolean');
 process.umask(0o077);
 const home = os.homedir();
@@ -290,7 +294,7 @@ const pinOffers=createPinOfferReadiness();
 const store = new Store(path.join(dataDir, 'bridge.db'),{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
-  workers,destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,admitPolicyWorker,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
+  workers,...(nativeToolAdmission?{nativeToolAdmission}:{}),onMalformedRequiredCapabilities:request_id=>log({kind:'malformed_required_capabilities',request_id}),destinationProfile:currentRepoPolicy,admitClaimCapabilities:admitWorkerAdapter,admitPolicyWorker,allowedDotSubjects:externalOauth?externalOauth.OAUTH_ALLOWED_SUBJECTS.split(','):['local-principal'],
   limits:redeliveryLimits,admissionOpen:()=>!quiescing(),repositoryReady:pinOffers.verify,repositoryOfferReady:pinOffers.ready,batchWorkerWakes:batchClaimProfile,
   readOwnerVerificationConfig:ownerChecks,readBaseAdvance:repo=>baseAdvanceOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),readPrBase:repo=>prBaseOf(loadStewardPolicy(path.join(configDir,'steward.json')))(repo),upgradeSnapshot:{configDir,witnessDir:witnessRootFor(home,{adopt:true})},
   onVerificationConfigWarning:(request_id,reason)=>log({kind:'optional_verification_plan_unavailable',request_id,reason}),
@@ -2412,9 +2416,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
       const row=store.get(requestId);
       if(row.status==='queued'){
-        if(publicToolRequirements(row.required_capabilities).length&&!store.nativeToolVisible({
+        if(publicToolRequirements(row.required_capabilities).length&&(row.required_capabilities_malformed||!store.nativeToolVisible({
           target_worker:row.target_worker,required_capabilities:JSON.stringify(row.required_capabilities),
-        },worker,pollGeneration(principal)))throw new Error('assignment not found');
+        },worker,pollGeneration(principal))))throw new Error('assignment not found');
         store.requireRepositoryReady(row.assignment,worker);
       }
       store.markNotesSeenByHolder(requestId,subject,worker,connectionId);
@@ -3561,8 +3565,12 @@ const adminServer=http.createServer(async(req,res)=>{
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorPeek);
       if(got.status==='queued'&&publicToolRequirements(got.required_capabilities).length){
+        // Owner status judges the current route (undefined connection), the
+        // same verdict submit used; list and claim judge their exact
+        // generation. A malformed row stays shown separately via
+        // required_capabilities_malformed, never folded into the tool states.
         got.required_tool_status=store.nativeToolStatus(got.target_worker,got.required_capabilities);
-        if(got.required_tool_status.some(tool=>tool.state!=='verified_until'))got.required_tool_reason='required_tool_unavailable';
+        if(got.required_tool_status.some(tool=>tool.state!=='verified_until'||got.required_capabilities_malformed))got.required_tool_reason='required_tool_unavailable';
       }
       got.status=requesterStatus(got.status,requestId);
       if(!operatorPeek) {
