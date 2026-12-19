@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {ownerReceiptCapability,signOwnerOccurrence} from './owner-receipt-envelope.mjs';
 
 export const cloudEventWakeProfile='owner-cloudevents-v1';
 const types=Object.freeze({
@@ -28,12 +29,16 @@ export function ownerWakeEnvelope({bridge_scope,event}){
   return {specversion:'1.0',id,source,type,time:at,datacontenttype:'application/json',data:{job_id,sequence:seq}};
 }
 
-export function serializeOwnerWake({profile,legacyBody,bridge_scope,event}){
+export function serializeOwnerWake({profile,legacyBody,bridge_scope,event,receiptCapability,route,effect,now}){
+  if(receiptCapability!==undefined&&receiptCapability!==ownerReceiptCapability)throw Error('unsupported_owner_receipt_capability');
   if(profile==='legacy'){
+    if(receiptCapability!==undefined)throw Error('unsupported_owner_receipt_capability');
     if(typeof legacyBody!=='string')throw Error('legacy_wake_requires_exact_stored_utf8_text');
     return {contentType:'application/json',body:legacyBody};
   }
   if(profile!==cloudEventWakeProfile)throw Error('unsupported_owner_wake_profile');
   const envelope=ownerWakeEnvelope({bridge_scope,event});
+  if(receiptCapability===ownerReceiptCapability)return {contentType:'application/cloudevents+json',deliveryId:envelope.id,
+    ...signOwnerOccurrence({route,effect,occurrence:envelope,now})};
   return {contentType:'application/cloudevents+json',body:JSON.stringify(envelope),deliveryId:envelope.id};
 }

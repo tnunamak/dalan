@@ -690,6 +690,7 @@
   "node --test scripts/w2-installation-test.mjs",
   "node --test scripts/w2-wake-runner-test.mjs",
   "node --test scripts/w2-host-receipt-test.mjs",
+  "node --test src/owner-receipt-envelope.test.mjs",
   "node --test scripts/w2-wake-service-test.mjs",
   "node scripts/tuning-oracle-test.mjs",
   "node --test scripts/route-qualification-test.mjs",

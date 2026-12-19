@@ -8,7 +8,7 @@ import {test} from 'node:test';
 import {Store} from '../src/store.mjs';
 import {migrateOwnerUseReceipts} from '../src/owner-use.mjs';
 import {createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
-import {authMessage,authenticateInstallation,generateReceiptKeyPair,ISOLATION,migrateW2Installation,pairInstallation} from '../src/w2-installation.mjs';
+import {authMessage,authenticateInstallation,depairInstallation,generateReceiptKeyPair,ISOLATION,migrateW2Installation,pairInstallation} from '../src/w2-installation.mjs';
 import {migrateW2OwnerPolicy,sealOwnerPolicy} from '../src/w2-owner-policy.mjs';
 import {createResumeDestination,promptFor,resultDigest} from '../src/destinations/resume.mjs';
 import {fakeRunner,signed} from './w2-fake-runner.mjs';
@@ -548,4 +548,52 @@ test('scope revoked between authenticated reservation and fake host acceptance s
   assert.equal(w.row(w.keyFor('req1')).reason,'preaccept_rejected:binding_changed');
   assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_acceptances').get().n,0);
   assert.equal(runner.calls.ownerTurns,0);
+});
+
+test('revoked owner route does not query a paired runner or accept a late old receipt',async t=>{
+  const w=world(t);
+  await deliver(w,fakeRunner(w,{dieAt:'after-accept'}));
+  const row=w.row(w.keyFor('req1'));
+  w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:ROUTE,enabled:false,maxUnitCost:1}));
+  const late=fakeRunner(w,{queryStage:'turn_started'});
+  const answer=await readBack({store:w.store,effects:w.effects,command:{argv:['fixture'],tail:[]},row,
+    queryId:'qid-0000001',talk:late.talk,now:()=>w.clock.now,wallNow:w.wall});
+  assert.deepEqual(answer,{ok:false,reason:'binding_revoked'});
+  assert.equal(late.calls.queries,0);
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_receipts').get().n,0);
+});
+
+test('binding change during local query does not promote old start evidence',async t=>{
+  const w=world(t);
+  await deliver(w,fakeRunner(w,{dieAt:'after-accept'}));
+  const row=w.row(w.keyFor('req1'));
+  const late=fakeRunner(w,{queryStage:'turn_started'});
+  const result=await readBack({store:w.store,effects:w.effects,command:{argv:['fixture'],tail:[]},row,queryId:'qid-0000002',
+    talk:async(...args)=>{
+      const answer=await late.talk(...args);
+      w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:ROUTE,enabled:false,maxUnitCost:1}));
+      return answer;
+    },now:()=>w.clock.now,wallNow:w.wall});
+  assert.equal(late.calls.queries,1);
+  assert.deepEqual(result,{ok:false,reason:'binding_revoked'});
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_receipts').get().n,0);
+});
+
+
+test('de-pair fences native readback before invocation and local answers cannot outlive the query',async t=>{
+  const w=world(t);
+  await deliver(w,fakeRunner(w,{dieAt:'after-accept'}));
+  const row=w.row(w.keyFor('req1'));
+  const late=fakeRunner(w,{queryStage:'turn_started'});
+  const read=async talk=>readBack({store:w.store,effects:w.effects,command:{argv:['fixture'],tail:[]},row,queryId:'qid-0000003',
+    talk,now:()=>w.clock.now,wallNow:w.wall});
+  assert.deepEqual(await read(async(...args)=>{
+    const answer=await late.talk(...args);
+    w.clock.now+=60000;
+    return answer;
+  }),{ok:false,reason:'query_expired'});
+  w.tx(()=>depairInstallation(w.db,{installationId:w.installation.installationId,now:w.wall()}));
+  assert.deepEqual(await read(late.talk),{ok:false,reason:'installation_revoked'});
+  assert.equal(late.calls.queries,1);
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_receipts').get().n,0);
 });
