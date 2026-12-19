@@ -1,3 +1,4 @@
+import { questionReminderInterval } from './w2-question-park.mjs';
 import {checkFinishResult,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
 import {implementationSubmissionWarnings} from './implementation-patch-guidance.mjs';
 import {skippedCheckActivity} from './check-response.mjs';
@@ -1251,7 +1252,8 @@ function waitSummary(requestId, attention=null) {
   const report = status==='finished' ? row.report : null;
   const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL,refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,...failure,status});
-  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId,report):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  const waiting=store.waitingOnOwnerAnswer(requestId);
+  return {status,request_id:requestId,timing:row.timing,...(waiting?{waiting_on_answer:waiting}:{}),...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),blocker_text:note,artifact_ids:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId,report):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -3540,6 +3542,10 @@ const adminServer=http.createServer(async(req,res)=>{
       const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorPeek);
       got.status=requesterStatus(got.status,requestId);
       if(!operatorPeek) {
+        const waiting=store.waitingOnOwnerAnswer(requestId);
+        if(waiting) got.waiting_on_answer=waiting;
+      }
+      if(!operatorPeek) {
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
         if(recovery) got.w2_return=recovery;
       }
@@ -4359,6 +4365,8 @@ function sweepRetention() {
   if(r.expired.length||r.failed.length||r.pruned.length||kept.length)
     log({kind:'retention_sweep',expired:r.expired.length,pruned:r.pruned.length,failed:r.failed.slice(0,20),kept:kept.slice(0,20)});
 }
+const questionReminderMs=questionReminderInterval(process.env.DALAN_QUESTION_REMINDER_MINUTES);
+let nextQuestionReminderSweep=-Infinity;
 function maintain() {
   // The drain grants no new right, so it keeps running while the bridge seals (v3:333); once sealed the database is
   // read-only for the restart snapshot, and the drain resumes after the restart.
@@ -4375,6 +4383,10 @@ function maintain() {
       } catch(error) { log({kind:'facade_withdrawal_error',request_id:requestId,reason:error.message}); }
     }
     sweepExpired();
+    if (performance.now()>=nextQuestionReminderSweep) {
+      nextQuestionReminderSweep=performance.now()+5_000;
+      store.sweepQuestionReminders(questionReminderMs);
+    }
     for(const requestId of store.sweepPrClaimMismatches()) notifyStalePrCancellation(requestId);
     sweepSkipped();
     sweepStaleLeases();

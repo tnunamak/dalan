@@ -8,7 +8,7 @@ import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
 export function formatGetSummary(job, { id, cli }) {
   const state = job.status ?? 'unknown';
   const report = job.report ?? null;
-  const lines = [`Job ${id}: ${state}`];
+  const lines = [`Job ${id}: ${job.waiting_on_answer?.message ?? state}`];
   if (job.revised_by?.request_id) lines.push(`Correction: ${job.revised_by.request_id}`);
   if (job.target_worker) lines.push(`Worker: ${job.target_worker}`);
   if (job.timing?.first_substantive_at) lines.push(`Work started: ${job.timing.first_substantive_at}`);
@@ -32,7 +32,7 @@ export function formatGetSummary(job, { id, cli }) {
   if (report?.retention?.retain_until) lines.push('', `Result kept until: ${report.retention.retain_until} (${report.retention.days}-day floor after completion)`);
   // BLOCKED: and QUESTION: progress notes are how a worker asks the owner for something; a running job shows them.
   const asks = state === 'finished' || state === 'cancelled' ? [] : (job.progress ?? []).map(p => p?.note).filter(n => typeof n === 'string' && /^\s*(?:BLOCKED:|QUESTION:)/i.test(n));
-  if (asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);
+  if (!job.waiting_on_answer && asks.length) lines.push('', 'Worker asks or is blocked:', ...asks.slice(-3).map(n => `  ${n.trim()}`), `Answer with: ${cli} note ${id} "TEXT"`);
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const artifacts = (job.artifacts?.length ?? 0) || (job.artifact_ids?.length ?? 0), checks = job.checks?.length ?? 0;
   if (artifacts || checks) lines.push('', `Evidence: ${[artifacts && count(artifacts, 'artifact'), checks && count(checks, 'check')].filter(Boolean).join(', ')}`);
@@ -41,6 +41,8 @@ export function formatGetSummary(job, { id, cli }) {
   const partial = partialPatch(job);
   if (partial) lines.push('', `Partial patch: ${partial.size} bytes (the build is still blocked; review before applying).`);
   const next = correctionAction(job, cli) ?? (partial ? `${cli} apply ${id} --dir CHECKOUT` : state === 'finished' ? (hasSuccessfulReport(job) ? `${cli} decide ${id} accepted` : null)
+    : job.waiting_on_answer ? (job.waiting_on_answer.human_only ? 'A human must take the required operator action.'
+      : `${cli} answer ${id} ${job.waiting_on_answer.question_id} "TEXT"`)
     : state === 'cancelled' ? null
     : `${cli} wait ${id} --timeout 3600, then ${cli} get ${id}`);
   if (next) lines.push('', `Next: ${next}`);

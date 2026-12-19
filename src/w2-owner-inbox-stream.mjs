@@ -39,6 +39,8 @@ function classify(store,row) {
   if(!store.hasAssignment(id)&&!store.pullQueue.row(id)) return {...base,kind,visible:false,gap:'job_expired'};
   // The owner's check is still open: the result is not terminal. Hold the event: it is recorded as held and listed.
   if(store.verificationSettling(id)) return {...base,kind,visible:false,held:OWNER_INBOX_HELD};
+  if (row.reason?.startsWith('question:reminder:') &&
+    store.waitingOnOwnerAnswer(id)?.question_id!==row.reason.slice('question:reminder:'.length)) return {...base,kind,visible:false};
   let item;
   try {
     const w2=readW2Return(store.db,id,{at:store.nowMs(),now:()=>store.nowMs()});
@@ -75,7 +77,7 @@ export function ownerInboxStream(store,caller={}) {
   const {installation,generation}=inboxScopeFor({db:store.db,installationId:caller.installationId??null});
   const scope={owner:OWNER_INBOX_OWNER,installation,stream:streamRef(generation),filter:'*'};
   const sql=`SELECT seq,request_id,kind,reason FROM continuing_events
-      WHERE seq>? AND (kind IN ('completed','cancelled','blocked','result_expiring') OR reason GLOB 'question:ask:*') ORDER BY seq LIMIT ?`;
+      WHERE seq>? AND (kind IN ('completed','cancelled','blocked','result_expiring') OR reason GLOB 'question:ask:*' OR reason GLOB 'question:reminder:*') ORDER BY seq LIMIT ?`;
   const positions=createW2InboxPositions({db:store.db,authorize:bound=>bound.owner===scope.owner&&bound.installation===scope.installation&&bound.stream===scope.stream&&bound.filter===scope.filter,now:()=>store.nowMs(),
     // A held event comes back through its stored sequence: classify it again against the current state of its job.
     recheck:(_,{sequence,eventId,requestId})=>{

@@ -20,8 +20,8 @@ const mapped=(row,id)=>{
   }
   const a=artifactReason.exec(row.reason??'');
   if(row.kind==='artifact_ready'&&a)return {kind:'artifact_ready',artifact_id:a[1],request_id:id,revision:a[4]==='-'?null:Number(a[4]),sha256:a[2],size:Number(a[3])};
-  const q=/^question:(ask|answer|consume|decline|retire):([\w.:-]{1,128})$/.exec(row.reason??'');
-  if(q)return {kind:{ask:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined',retire:'question_retired'}[q[1]],question_id:q[2]};
+  const q=/^question:(ask|answer|consume|decline|retire|reminder):([\w.:-]{1,128})$/.exec(row.reason??'');
+  if(q)return {kind:{ask:'question_open',reminder:'question_open',answer:'question_answered',consume:'question_consumed',decline:'question_declined',retire:'question_retired'}[q[1]],question_id:q[2]};
   // A result still unread this long before its kept-until time. reason holds the window; nothing here says it was delivered.
   // The notice names the fetch that still works before the bytes expire: the existing result read, nothing new (v3:379).
   if(row.kind==='result_expiring')return {kind:'result_expiring',expires_within:row.reason==='24h'?'24h':'7d',

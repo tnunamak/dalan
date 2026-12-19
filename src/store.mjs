@@ -2755,7 +2755,8 @@ export class Store {
       .all(subagentId,after,limit+1);
     const work=rows.slice(0,limit).map(({request_id})=>{
       const item=this.get(request_id), report=item.report;
-      return {request_id,selected_worker:item.target_worker,status:item.status,created_at:item.created_at,delivery_mode:item.delivery_mode,return_mode:w2ReturnRecord(this.db,request_id)?.mode??null,follows:item.follows??null,
+      const waiting=this.waitingOnOwnerAnswer(request_id);
+      return {request_id,selected_worker:item.target_worker,status:item.status,...(waiting?{waiting_on_answer:waiting}:{}),created_at:item.created_at,delivery_mode:item.delivery_mode,return_mode:w2ReturnRecord(this.db,request_id)?.mode??null,follows:item.follows??null,
         revises:item.revises??null,report:report?{receipt_id:report.receipt_id,outcome:report.outcome,
           summary:report.summary,result:report.result,created_at:report.created_at}:null};
     });
@@ -7390,10 +7391,55 @@ export class Store {
     const parked=parks?parkQuestionInTransaction(this,claim,question):null;
     return {recorded:true,blocker_forwarded:isBlocker,...(question?{question_id:question.questionId,duplicate:false}:{}),...(parked?{parked}:{})};
   }
+  // Owner-only projection. An unanswered park is independent of the old lease and the queued wire state.
+  waitingOnOwnerAnswer(id) {
+    const job = this.db.prepare(`SELECT status FROM assignments a WHERE a.request_id=?
+      AND NOT EXISTS (SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)`).get(id);
+    if (!['queued','claimed'].includes(job?.status)) return null;
+    const questions = this.db.prepare(`SELECT q.*,p.state AS park_state,p.parked_at,p.expires_ms
+      FROM job_questions q LEFT JOIN question_parks p USING(request_id,question_id)
+      WHERE q.request_id=? AND q.answered_at IS NULL AND NOT EXISTS
+        (SELECT 1 FROM continuing_question_declines d WHERE d.request_id=q.request_id AND d.question_id=q.question_id)
+      ORDER BY q.rowid`).all(id);
+    for (const q of questions) {
+      if (q.park_state !== null) {
+        if (q.park_state !== 'parked' || q.expires_ms <= this.nowMs()) continue;
+      } else {
+        if (job.status !== 'claimed') continue;
+        try { this.assertQuestionGrant(id,q); } catch { continue; }
+      }
+      const since=q.parked_at??q.asked_at;
+      return {question_id:q.question_id,since, ...(q.purpose!=='clarification'?{human_only:true}:{}),
+        message:`waiting on your answer since ${since} (question ${q.question_id})`};
+    }
+    return null;
+  }
+  sweepQuestionReminders(intervalMs) {
+    return this.inTransaction(() => {
+      const now=this.nowMs(), at=iso(now);
+      const due=this.db.prepare(`SELECT p.* FROM question_parks p JOIN job_questions q USING(request_id,question_id)
+        JOIN assignments a USING(request_id) WHERE p.state='parked' AND p.respondent='parent_agent'
+        AND p.expires_ms>? AND p.reminder_next_ms<=? AND p.parked_at<=? AND q.answered_at IS NULL
+        AND a.status IN ('queued','claimed') AND NOT EXISTS (SELECT 1 FROM facade_withdrawals f WHERE f.request_id=p.request_id)
+        ORDER BY p.reminder_next_ms,p.parked_at,p.request_id LIMIT 32`).all(now,now,iso(now-intervalMs));
+      for (const park of due) {
+        const {request_id:id,question_id:qid}=park;
+        const wait=intervalMs*2**Math.min(park.reminder_count,3);
+        this.db.prepare(`UPDATE question_parks SET reminder_count=reminder_count+1,reminder_next_ms=?
+          WHERE request_id=? AND question_id=?`).run(now+wait,id,qid);
+        continuingEvent(this.db,id,'question_open',at,park,`question:reminder:${qid}`);
+        // Pending / held / uncertain notices retain their existing retry policy. Do not stack new wakes behind them.
+        const pending=this.db.prepare(`SELECT 1 FROM notifications WHERE request_id=? AND state IN ('pending','failed','waiting','sending','quiet','uncertain','uncertain_terminal')
+          AND CASE WHEN json_valid(body) THEN json_extract(body,'$.question_reminder')=1 AND json_extract(body,'$.question_id')=? END`).get(id,qid);
+        if (!pending) this.enqueueProgressBlocker(id,park.claim_id,park,`Question ${qid} on job ${id} has been waiting since ${park.parked_at}. Read it with dalan questions ${id} --json.`,{questionId:qid,reminder:true});
+      }
+      return due.length;
+    });
+  }
   enqueueProgressBlocker(id,claimId,claim,note,question) {
     if(!this.db.isTransaction) throw new Error('blocker notification requires a transaction');
     const ownerNoteSeq=this.db.prepare('SELECT COALESCE(max(sequence),0) sequence FROM owner_notes WHERE request_id=?').get(id).sequence;
-    const body=JSON.stringify({note,epoch:claim.epoch,owner_note_seq:ownerNoteSeq,...(question?{question_id:question.questionId,...(question.purpose&&question.purpose!=='clarification'?{purpose:question.purpose}:{})}:{})});
+    const body=JSON.stringify({note,epoch:claim.epoch,owner_note_seq:ownerNoteSeq,...(question?{question_id:question.questionId,...(question.reminder?{question_reminder:true}:{}),...(question.purpose&&question.purpose!=='clarification'?{purpose:question.purpose}:{})}:{})});
     // Legacy bodies have no generation fields. Preserve them only before any later answer/claim boundary;
     // equal timestamps at a boundary cannot prove the original generation, so do not suppress a fresh question.
     // Owner notes have no shared sequence with notifications; table-local rowids or a delivered-ID set cannot
@@ -8041,14 +8087,15 @@ export class Store {
       let current=false;
       // A parked question (v3 W2.3) stays current while its park waits for the answer, though the asking run's claim is over.
       const park=question?parkFor(this.db,row.request_id,body.question_id):null;
-      if(park) current=question.answered_at===null&&park.state==='parked'&&park.expires_ms>this.nowMs();
+      if(park) current=question.answered_at===null&&park.state==='parked'&&park.epoch===body.epoch&&park.expires_ms>this.nowMs()
+        &&(!body.question_reminder||this.waitingOnOwnerAnswer(row.request_id)?.question_id===body.question_id);
       else if(question&&question.answered_at===null&&question.epoch===body.epoch) try{this.assertQuestionGrant(row.request_id,question);current=true;}catch{}
-      if(!current) return this.db.prepare("UPDATE notifications SET state='suppressed',last_error='structured question no longer current' WHERE id=? AND state IN ('pending','failed','waiting')").run(row.id).changes===1;
+      if(!current) return this.db.prepare("UPDATE notifications SET state='suppressed',last_error='structured question no longer current' WHERE id=? AND state IN ('pending','failed','waiting','quiet')").run(row.id).changes===1;
       return false;
     }
     const claim=this.db.prepare('SELECT epoch FROM claims WHERE request_id=?').get(row.request_id);
     if(!claim||body.epoch>=claim.epoch) return false;
-    return this.db.prepare("UPDATE notifications SET state='suppressed',last_error='claim epoch superseded question' WHERE id=? AND state IN ('pending','failed','waiting')").run(row.id).changes===1;
+    return this.db.prepare("UPDATE notifications SET state='suppressed',last_error='claim epoch superseded question' WHERE id=? AND state IN ('pending','failed','waiting','quiet')").run(row.id).changes===1;
   }
   startAttempt(id,argv) { return this.transaction(() => {
     const row=this.db.prepare('SELECT * FROM notifications WHERE id=?').get(id);
@@ -8149,6 +8196,7 @@ export class Store {
       delivery_unknown:(n=>n?deliveryUnknown(n.state,n.uncertain_reason):null)(one("SELECT state,uncertain_reason FROM notifications WHERE request_id=? AND kind='t3' AND state IN ('uncertain','uncertain_terminal') ORDER BY created_at DESC LIMIT 1",id)),
       cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancelled_by_owner:cancelActor==='owner',read:a.owner_read_at!==null,
       ...this.failureFields(id),
+      waiting_on_answer:this.waitingOnOwnerAnswer(id),
       unanswered_blocker:lastBlocker&&(lastAnswer===null||lastBlocker.created_at>lastAnswer)?{text:lastBlocker.note,at:lastBlocker.created_at}:null,
       // A job with a newer revision keeps its result for reading; the bridge does not send it to the parent (v3 T6).
       superseded_by:this.newerRevision(id)?.request_id??null,

@@ -6,7 +6,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.mjs';
-import { QUESTION_PARK_MAX_MS, clarificationsUsed } from '../src/w2-question-park.mjs';
+import { QUESTION_PARK_MAX_MS, clarificationsUsed, questionReminderInterval } from '../src/w2-question-park.mjs';
+import { inboxItem } from '../src/inbox.mjs';
+import { formatGetSummary } from '../src/get-summary.mjs';
+import { ownerInboxStream } from '../src/w2-owner-inbox-stream.mjs';
+import { messageFor } from '../src/destinations/t3.mjs';
 
 const HOUR = 3_600_000;
 const home = mkdtempSync(join(tmpdir(), 'dalan-w2b-park-'));
@@ -257,4 +261,81 @@ test('M-249: a question-park terminal report passes its own reason to onSystemTe
   assert.equal(seen[0].id, 'reason1');
   assert.match(seen[0].receipt, /^report_/);
   assert.equal(seen[0].reason, 'question_unanswered');
+});
+
+test('a requeued job still says which question is waiting and how the requester can answer', () => {
+  const {store}=open(), job='project-waiting';
+  submit(store,job);
+  const first=claim(store,job);
+  ask(store,job,first,'q-status');
+  store.sweepStaleLeases(20);
+  const row=store.get(job);
+  assert.equal(row.status,'queued');
+  const inbox=store.ownerInbox(job);
+  const waiting=inbox.waiting_on_answer;
+  assert.deepEqual(waiting,{question_id:'q-status',since:park(store,job).parked_at,
+    message:`waiting on your answer since ${park(store,job).parked_at} (question q-status)`});
+  const item=inboxItem({request_id:job,status:'queued',inbox});
+  assert.equal(item.status,'waiting_on_answer');
+  assert.match(item.next[1],/answer project-waiting q-status/);
+  assert.match(formatGetSummary({...row,waiting_on_answer:waiting},{id:job,cli:'dalan'}),/waiting on your answer since .*q-status/);
+  answer(store,job,'q-status','Continue');
+  assert.equal(store.waitingOnOwnerAnswer(job),null);
+});
+
+test('one requester inbox event and one original T3 outbox route per due interval, stop on answer', () => {
+  const {store,clock}=open(), job='t3-question-wait', q='q-notice';
+  store.submit(payload(job),{mode:'t3',threadId:'11111111-1111-4111-8111-111111111111'},'', 'owner');
+  ask(store,job,claim(store,job),q);
+  store.sweepStaleLeases(20);
+  const interval=questionReminderInterval();
+  assert.equal(interval,600_000);
+  assert.equal(questionReminderInterval('3'),180_000);
+  const notice=()=>store.db.prepare('SELECT * FROM notifications WHERE request_id=? AND json_extract(body,\'$.question_reminder\')=1 ORDER BY rowid').all(job);
+  const stream=()=>ownerInboxStream(store).read();
+  const events=()=>store.db.prepare("SELECT seq FROM continuing_events WHERE request_id=? AND reason=? ORDER BY seq").all(job,`question:reminder:${q}`);
+  clock.t=interval-1;
+  assert.equal(store.sweepQuestionReminders(interval),0);
+  clock.t++;
+  assert.equal(store.sweepQuestionReminders(interval),1);
+  assert.equal(events().length,1);
+  assert.equal(notice().length,1);
+  const [first]=notice();
+  assert.equal(first.kind,'blocker');
+  const text=messageFor(first,{});
+  assert.match(text,/dalan answer t3-question-wait q-notice/);
+  assert.doesNotMatch(text,/Which option/,'the delayed wake does not repeat worker text');
+  assert.ok(stream().events.some(e=>e.sequence===events()[0].seq&&e.kind==='question_open'));
+  store.db.prepare("UPDATE notifications SET state='delivered' WHERE id=?").run(first.id);
+  clock.t=2*interval-1;
+  assert.equal(store.sweepQuestionReminders(interval),0);
+  clock.t++;
+  assert.equal(store.sweepQuestionReminders(interval),1);
+  assert.equal(notice().length,2);
+  clock.t=3*interval;
+  assert.equal(store.sweepQuestionReminders(interval),0,'the second delay doubles');
+  answer(store,job,q,'Continue');
+  assert.equal(store.startAttempt(notice()[1].id,null),null,'a previously due wake cannot begin after the answer');
+  assert.ok(!stream().events.some(e=>events().some(row=>row.seq===e.sequence)));
+  clock.t=10*interval;
+  assert.equal(store.sweepQuestionReminders(interval),0);
+});
+
+test('an inbox-only question gets a reminder without changing route; a held reminder does not pile up', () => {
+  const {store,clock}=open(), job='poll-question';
+  submit(store,job);
+  ask(store,job,claim(store,job),'q-poll');
+  store.sweepStaleLeases(20);
+  const interval=questionReminderInterval();
+  clock.t=interval;
+  assert.equal(store.sweepQuestionReminders(interval),1);
+  const notices=()=>store.db.prepare("SELECT kind FROM notifications WHERE request_id=? AND json_extract(body,'$.question_reminder')=1").all(job);
+  assert.deepEqual(notices().map(row=>row.kind),['wait'],'no outbound wake for inbox-only delivery');
+  clock.t=2*interval;
+  assert.equal(store.sweepQuestionReminders(interval),1);
+  assert.equal(notices().length,1);
+  assert.equal(store.ownerInbox(job).waiting_on_answer.question_id,'q-poll');
+  store.cancel(job);
+  clock.t=10*interval;
+  assert.equal(store.sweepQuestionReminders(interval),0);
 });
