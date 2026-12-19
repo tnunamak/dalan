@@ -315,3 +315,33 @@ test('withdrawing correction retires the original question but stop-unproved sti
   assert.equal(store.stopUnprovedHold(id, first.claim_id).epoch, first.epoch);
   assert.equal(store.get(id).compute_stopped, false);
 });
+
+test('an unresolved legacy question is held across lease expiry and requeue', () => {
+  const { store, clock } = open();
+  const id = 'legacy-continuing-question';
+  try {
+    submit(store, id);
+    const grant = claim(store, id);
+    // Historic data: the continuing question existed before a park record
+    // was mandatory. Do not create a successor or any outbound action.
+    const askedAt = store.stamp();
+    store.db.prepare(`INSERT INTO job_questions
+      (request_id,question_id,claim_id,epoch,worker,subject,text,asked_at)
+      VALUES(?,?,?,?,?,?,?,?)`).run(id,'legacy-q',grant.claim_id,grant.epoch,
+        'dot','local-principal','Fixture question',askedAt);
+    assert.equal(park(store,id), undefined);
+    assert.equal(store.correctionWaitingForQuestion(id,'claimed'),true);
+    clock.t += 24 * HOUR;
+    const expired=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
+    assert.equal(store.leaseExpired(expired),true);
+    assert.equal(store.correctionWaitingForQuestion(id,'claimed'),true);
+    assert.ok([...store.sweepStaleLeases(20)].includes(id));
+    assert.equal(store.get(id).status,'queued');
+    assert.equal(store.correctionWaitingForQuestion(id,'queued'),true);
+    assert.equal(store.correctionWaitingForQuestion(id,'cancelled'),false);
+    store.db.prepare('INSERT INTO continuing_question_declines VALUES(?,?,?,?)').run(id,'legacy-q',grant.epoch+1,store.stamp());
+    assert.equal(store.correctionWaitingForQuestion(id,'queued'),true,'another epoch cannot retire this question');
+    store.db.prepare('UPDATE continuing_question_declines SET epoch=? WHERE request_id=? AND question_id=?').run(grant.epoch,id,'legacy-q');
+    assert.equal(store.correctionWaitingForQuestion(id,'queued'),false,'exact decline proves disposition');
+  } finally { store.db.close(); }
+});
