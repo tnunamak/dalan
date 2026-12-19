@@ -103,7 +103,9 @@ function poolCharges(store,pool,stops=null) {
   // W1-05 (v3 W1.1: "migration/legacy claims ... count"): a claim written before claims.worker existed carries the column default
   // 'unknown'. It is still a held seat, so it counts against the pool its job targets (the default, first configured
   // pool when no target is recorded: NULL or the empty migration default), with the same lease rule as a live claim.
-  for(const claim of store.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE a.status='claimed' AND c.state='active' AND c.worker='unknown' AND (a.target_worker=? OR (? AND (a.target_worker IS NULL OR a.target_worker='')))").all(pool,pool===store.workers.workers.keys().next().value?1:0))
+  // CROSS JOIN keeps the open assignments as the driving table: the planner would otherwise start from claims through the
+  // (worker,state) returning-poll index, a low-cardinality equality that reads the claim history.
+  for(const claim of store.db.prepare("SELECT c.* FROM assignments a CROSS JOIN claims c ON c.request_id=a.request_id WHERE a.status='claimed' AND c.state='active' AND c.worker='unknown' AND (a.target_worker=? OR (? AND (a.target_worker IS NULL OR a.target_worker='')))").all(pool,pool===store.workers.workers.keys().next().value?1:0))
     if(!store.leaseExpired(claim)||!store.expiredEpochReleasable(claim)) charged.set(claim.request_id,claim.subject);
   const subjectOf=store.db.prepare('SELECT subject FROM claims WHERE request_id=?');
   for(const {request_id} of stops??store.chargesWithoutStopProof(pool))
