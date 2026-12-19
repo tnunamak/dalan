@@ -2090,11 +2090,77 @@ test('pre-existing exact branch and draft with no ledger operation settles from 
   const named=encodePublicationRef(fields), branch=named.ref.slice('refs/heads/'.length);
   w.materializeImpl=async ({recordPrepared})=>{
     recordPrepared({operation:id+'~1',repo:REPO,branch,head,base:'main',base_oid:base,generation:1,intent_sha256:named.sha256,selected_effect:'draft'});
-    return {pr_url:'https://github.com/'+REPO+'/pull/7',verified_head_sha:head,branch};
+    return {pr_url:'https://github.com/'+REPO+'/pull/7',verified_head_sha:head,branch,target_base:'main'};
   };
   w.ops.readPublicationReceipt=async ()=>null;
   const result=await w.pass();
   assert.equal(result.counts.published,1);
   assert.equal(w.record.get('publish:'+id).state,'done');
   assert.equal(w.record.isPushed(REPO,7,head),true);
+});
+
+async function preexistingResult(id, selected, result, receipt=null) {
+  const w=world({repos:{[REPO]:repoEntry()}}), job=w.addJob(finishedJob(id));
+  const head=sha(id), base=job.assignment.inputs[0].base_sha;
+  const fields=['acme','github.com','acme','widget','acme','widget','refs/heads/main',base,id,1,head];
+  const named=encodePublicationRef(fields), branch=named.ref.slice('refs/heads/'.length);
+  w.materializeImpl=async ({recordPrepared})=>{
+    recordPrepared({operation:id+'~1',repo:REPO,branch,head,base:'main',base_oid:base,generation:1,intent_sha256:named.sha256,selected_effect:selected});
+    return {verified_head_sha:head,branch,target_base:'main',...result};
+  };
+  w.ops.readPublicationReceipt=async ()=>typeof receipt==='function'?receipt({head,base,fields,named,branch}):receipt;
+  return {w,head,base,fields,named,branch};
+}
+
+test('pre-existing exact branch-only result settles done with no pull request',async ()=>{
+  const id='job-preexisting-branch-only';
+  const {w,head,branch}=await preexistingResult(id,'branch',{published:true,pr_url:null});
+  const result=await w.pass();
+  assert.equal(result.counts.published,1);
+  const row=w.record.get('publish:'+id);
+  assert.equal(row.state,'done');
+  assert.deepEqual(JSON.parse(row.detail),{url:null,pr:null,repo:REPO,branch,base:'main',head});
+});
+
+test('verified materialize result that does not match the frozen selected effect or base never settles done',async ()=>{
+  const cases=[
+    ['job-mismatch-draft-branch-only','draft',{published:true,pr_url:null}],
+    ['job-mismatch-branch-pr','branch',{published:true,pr_url:'https://github.com/'+REPO+'/pull/7'}],
+    ['job-mismatch-draft-base','draft',{pr_url:'https://github.com/'+REPO+'/pull/7',target_base:'other'}],
+    ['job-mismatch-branch-base','branch',{published:true,pr_url:null,target_base:'other'}],
+  ];
+  for(const [id,selected,result] of cases){
+    const {w}=await preexistingResult(id,selected,result);
+    const pass=await w.pass();
+    assert.equal(pass.counts.published,0,id);
+    assert.notEqual(w.record.get('publish:'+id).state,'done',id);
+  }
+});
+
+test('verified materialize result does not bypass a present publication receipt',async ()=>{
+  const id='job-receipt-not-bypassed';
+  const {w}=await preexistingResult(id,'draft',
+    {pr_url:'https://github.com/'+REPO+'/pull/7'},
+    ({head,base,fields,named})=>({op_id:id+'~1',request_id:id,repo:REPO,branch_ref:named.ref,commit_oid:head,stage:'observed_branch',
+     terminal:'published',generation:1,intent_sha256:named.sha256,intent_fields:fields,pr_url:null,
+     binding:{effect:{selected:'draft'},repo_name_at_reserve:REPO,base:{ref:'refs/heads/main',oid:base}}}));
+  const result=await w.pass();
+  assert.equal(result.counts.published,0);
+  assert.equal(w.record.get('publish:'+id).state,'terminal');
+  assert.ok(result.actions.some(row=>row.result.includes('original_draft_not_confirmed')));
+});
+
+test('legacy receipt with inconsistent stage and pull request url is a mismatch, never terminalled as a draft',async ()=>{
+  const id='job-legacy-inconsistent';
+  const {w,receipt}=await retainedPublication(id,{stage:'observed_branch'});
+  receipt.binding=null;
+  receipt.pr_url='https://github.com/'+REPO+'/pull/1';
+  const checkpoint=JSON.parse(w.record.get('publication_prepared:'+id).detail);
+  delete checkpoint.selected_effect;
+  w.record.note('publication_prepared:'+id,id,'publication_prepared',JSON.stringify(checkpoint));
+  const result=await w.pass();
+  assert.equal(result.counts.published,0);
+  assert.equal(result.counts.needs_owner,1);
+  assert.notEqual(w.record.get('publish:'+id).state,'terminal');
+  assert.ok(result.actions.some(row=>row.result.includes('publication_receipt_mismatch')));
 });

@@ -149,7 +149,16 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     let got;
     try { got=await ops.getJob(id); } catch { return owner('publication_patch_unverified'); }
     const art=got?.report?.workspace_evidence?.patch_artifact, input=got?.assignment?.inputs?.[0];
-    const fields=receipt.intent_fields, binding=receipt.binding, selected=binding?.effect?.selected??prepared.selected_effect??(receipt.stage==='observed_draft'||receipt.pr_url?'draft':'branch');
+    const fields=receipt.intent_fields, binding=receipt.binding;
+    // A legacy receipt with no recorded selection is read from its stage alone, and only when the pull request
+    // URL agrees with that stage: an observed branch carrying a URL (or an observed draft without its exact
+    // URL) is inconsistent evidence, never a draft to terminal.
+    const inferred=(receipt.stage==='observed_draft'||receipt.stage==='reserved_draft')
+      ? (!receipt.pr_url||exactPr(receipt.pr_url,prepared.repo)?'draft':null)
+      : (receipt.stage==='observed_branch'||receipt.stage==='reserved_branch')
+        ? (!receipt.pr_url?'branch':null)
+        : (exactPr(receipt.pr_url,prepared.repo)?'draft':!receipt.pr_url?'branch':null);
+    const selected=binding?.effect?.selected??prepared.selected_effect??inferred;
     let named;
     try { named=encodePublicationRef(fields); } catch {}
     const exact=got?.request_id===id && typeof art?.sha256==='string' && /^[a-f0-9]{64}$/.test(art.sha256) &&
@@ -246,11 +255,23 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const frozen=record.get(preparedKey);
     if (frozen) {
       const prepared=parse(frozen.detail);
+      // The result may settle this publication only when it is exactly the frozen one: same head, branch and
+      // repository, the frozen selected effect (a draft result carries its exact pull request URL, a branch
+      // result carries none), and the frozen base. Anything else is reconciled from the receipt, never done.
       const verified=result?.verified_head_sha===prepared.head && result?.branch===prepared.branch &&
-        ((result.pr_url&&exactPr(result.pr_url,entry.name))||(result.published&&!result.pr_url));
+        typeof prepared.repo==='string' && prepared.repo.toLowerCase()===entry.name.toLowerCase() &&
+        result?.target_base===prepared.base &&
+        (prepared.base_oid==null||prepared.base_oid===input.base_sha) &&
+        ((prepared.selected_effect==='draft'&&result.pr_url&&exactPr(result.pr_url,prepared.repo))||
+         (prepared.selected_effect==='branch'&&result.published&&!result.pr_url));
       if (!verified) return recoverPrepared(id);
-      // Exact branch/draft already existed with no ledger operation: materialize verified it, so settle from that result
-      // instead of waiting forever for a receipt that will never be reserved.
+      // Even an exact result does not bypass a ledger receipt: settle from the result only when the receipt
+      // readback is null (the pre-existing publication with no ledger operation, whose receipt will never be
+      // reserved). A present receipt, or a readback that cannot be read, goes through reconciliation.
+      let receipt;
+      try { receipt=await ops.readPublicationReceipt?.(id,prepared.operation); }
+      catch { return recoverPrepared(id); }
+      if (receipt!==null) return recoverPrepared(id);
     }
     if (result?.pr_url) {
       const pr = pullNumber(result.pr_url);
