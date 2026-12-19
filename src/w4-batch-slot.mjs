@@ -37,18 +37,20 @@ export function reserveBatchSlotsInTransaction(store, digest, slots) {
     const relationship = job?.relationship
       ?? db.prepare('SELECT relationship_id FROM assignments WHERE request_id=?').get(slot.request_id)?.relationship_id ?? 'direct';
     relationships.set(slot.slot, relationship);
-    if (job?.state === 'open') admitted++;
-    // Existing open jobs already paid the relationship charge; legacy rows without one still pay.
-    if (relationship !== 'direct' && job?.state !== 'open') wanted.set(relationship, (wanted.get(relationship) ?? 0) + 1);
+    const isAdmitted = job?.state === 'open' || job?.state === 'isolated';
+    if (isAdmitted) admitted++;
+    // An admitted job's slot is its claim, paid by its base unit; a slot for a job not yet
+    // admitted (legacy row without an open envelope) still pays the relationship charge.
+    if (relationship !== 'direct' && !isAdmitted) wanted.set(relationship, (wanted.get(relationship) ?? 0) + 1);
   }
-  // A batch of one already admitted job is a single claim by another route: its slot needs no
-  // room beyond what admission already charged (at capacity 3 the job's weighted occupancy is
-  // the whole capacity). A larger batch still needs one tenant unit per planned slot, so batch
-  // slots keep their existing tenant charge beyond the single-claim case.
-  const needed = pending.length === 1 && admitted === 1 ? 0 : pending.length;
+  // Each admitted job's slot is its claim, paid by its base unit, so it needs no tenant room
+  // beyond what admission already charged (at capacity 3 one job's weighted occupancy is the
+  // whole capacity and its batch claim still succeeds). Only slots for jobs not yet admitted
+  // need a tenant unit each.
+  const needed = pending.length - admitted;
   const own = store.settlement.weightedOccupancy();
   if (own + needed > cfg.capacity) {
-    throw refuseFull(`This batch needs ${pending.length} settlement slots, and the bridge has ${Math.max(0, cfg.capacity - own)} of ${cfg.capacity} free. No slot was reserved.`, { scope: 'tenant' });
+    throw refuseFull(`This batch needs ${needed} settlement slots, and the bridge has ${Math.max(0, cfg.capacity - own)} of ${cfg.capacity} free. No slot was reserved.`, { scope: 'tenant' });
   }
   for (const [relationship, count] of wanted) {
     const held = store.settlement.weightedOccupancy(relationship);

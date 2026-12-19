@@ -20,7 +20,9 @@ export function diskHome(prefix, { requireDisk = false } = {}) {
   const base = os.tmpdir();
   if (requireDisk && fs.statfsSync(base).type === TMPFS_MAGIC)
     throw new Error(`${base} is RAM-backed (tmpfs); set TMPDIR to a disk-backed directory for the ${prefix} fixture`);
-  const home = fs.mkdtempSync(path.join(base, prefix));
+  // Canonicalize: where the temp dir is a symlink (the bridge check sandbox mounts it under another prefix), the bridge
+  // records the resolved database path in the spy log, so the test must name the same file the spy saw.
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(base, prefix)));
   process.on('exit', () => fs.rmSync(home, { recursive: true, force: true }));
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => process.exit(1));
   return home;

@@ -36,24 +36,30 @@ const claims = store => store.db.prepare('SELECT request_id, acquisition_id FROM
 
 test('RejectedBatchLeavesNoReservations: a batch the bridge cannot hold whole is refused with no plan, slot, claim or grant', async () => {
   const ids = ['b1', 'b2', 'b3'];
-  for (const [settlement, scope] of [[{ capacity: 10 }, 'tenant']]) {
-    const { store } = fixture(ids, settlement);
-    let granted = 0;
-    await assert.rejects(store.claimBatch(batch('too-big'), () => { granted++; }), error => {
-      assert.equal(error.code, 'settlement_capacity_full');
-      assert.equal(error.scope, scope);
-      assert.match(error.message, /needs 3 settlement slots.*No slot was reserved/);
-      return true;
-    });
-    assert.equal(granted, 0, 'no grant was attempted');
-    assert.deepEqual(slots(store), []);
-    assert.deepEqual(plans(store), [], 'no slot plan was written');
-    assert.deepEqual(claims(store), []);
-    // Each admitted job holds 3 units (itself plus 2 reserved transitions, M-514): 3 jobs hold 9 of 10, so one slot fits; a smaller batch is admitted whole.
-    const reply = await store.claimBatch(batch('fits', 1), take(store));
-    assert.equal(reply.claims.length, 1);
-    store.db.close();
-  }
+  const { store } = fixture(ids, { capacity: 10 });
+  try {
+    // Each admitted job holds 3 units (itself plus 2 reserved transitions, M-514): 3 jobs hold
+    // 9 of 10. Their batch slots are their claims, paid by each base unit, so claiming all
+    // three in one batch needs no further room and succeeds whole.
+    const reply = await store.claimBatch(batch('admitted-whole'), take(store));
+    assert.equal(reply.claims.length, 3);
+    // Slots for jobs not yet admitted follow normal admission: three such slots need 3 units
+    // beyond the 9 held, so the reservation is refused whole and leaves no envelope behind.
+    assert.throws(
+      () => store.transaction(() => reserveBatchSlotsInTransaction(store, 'too-big',
+        [0, 1, 2].map(slot => ({ slot, request_id: `unadmitted-${slot}`, status: 'pending' })))),
+      error => {
+        assert.equal(error.code, 'settlement_capacity_full');
+        assert.equal(error.scope, 'tenant');
+        assert.match(error.message, /needs 3 settlement slots.*No slot was reserved/);
+        return true;
+      });
+    assert.equal(slots(store).filter(row => row.state === 'open').length, 0, 'no slot was left reserved');
+    // One unadmitted slot fits in the one free unit.
+    store.transaction(() => reserveBatchSlotsInTransaction(store, 'fits',
+      [{ slot: 0, request_id: 'unadmitted-0', status: 'pending' }]));
+    assert.equal(store.settlement.weightedOccupancy(), 10);
+  } finally { store.db.close(); }
 });
 
 test('an admitted batch reserves one slot per planned job, an exact replay keeps them, and sealing ends each with its decision', async () => {
@@ -323,16 +329,45 @@ test('a batch claim of the one admitted job succeeds at settlement_capacity 3', 
   } finally { store.db.close(); }
 });
 
-test('concurrent batch slots for one admitted job stay within its envelope at capacity 3', () => {
+test('batch slots for an admitted job take neither occupancy nor reserved room at capacity 3', () => {
+  // Rule: an admitted job weighs 1 base unit plus 2 reserved for its clarification and
+  // effect-reconcile transitions. A batch slot for that job is its claim, paid by the base
+  // unit, so any number of open slots leave both reserved units for the transitions.
   const { store } = fixture(['only-concurrent'], { capacity: 3 });
   try {
-    for (const digest of ['concurrent-a', 'concurrent-b']) {
+    for (const digest of ['concurrent-a', 'concurrent-b', 'concurrent-c']) {
       store.transaction(() => reserveBatchSlotsInTransaction(store, digest, [{ slot: 0, request_id: 'only-concurrent', status: 'pending' }]));
-      assert.ok(store.settlement.weightedOccupancy() <= 3, 'each open slot counts against the job envelope');
+      assert.equal(store.settlement.weightedOccupancy(), 3, 'each open slot is paid by the base unit');
     }
-    assert.throws(
-      () => store.transaction(() => reserveBatchSlotsInTransaction(store, 'concurrent-c', [{ slot: 0, request_id: 'only-concurrent', status: 'pending' }])),
-      error => error.code === 'settlement_capacity_full');
-    assert.ok(store.settlement.weightedOccupancy() <= 3);
+    const dueMs = store.nowMs() + 30 * 60_000;
+    const clarification = store.transaction(() => store.settlement.reserveObligationInTransaction(
+      { kind: 'clarification', obligationId: 'only-concurrent:q1', requestId: 'only-concurrent', dueMs }));
+    assert.equal(clarification.state, 'open', 'clarification still has its reserved unit with slots open');
+    const reconcile = store.transaction(() => store.settlement.reserveObligationInTransaction(
+      { kind: 'effect_reconcile', obligationId: 'only-concurrent:r1', requestId: 'only-concurrent', dueMs }));
+    assert.equal(reconcile.state, 'open', 'effect reconcile still has its reserved unit with slots open');
+    assert.equal(store.settlement.weightedOccupancy(), 3, 'occupancy never exceeds capacity');
+    assert.equal(Object.hasOwn(store.settlement.status(), 'over_capacity'), false);
+  } finally { store.db.close(); }
+});
+
+test('batch slots for one relationship do not use another relationship reserve', () => {
+  const { store } = fixture([], { capacity: 6, relationshipCapacity: 3 });
+  try {
+    enrollForCapacity(store);
+    admitRelationship(store, 'rel-a-job', 'relation_a');
+    admitRelationship(store, 'rel-b-job', 'relation_b');
+    assert.equal(store.settlement.weightedOccupancy('relation_a'), 3);
+    assert.equal(store.settlement.weightedOccupancy('relation_b'), 3);
+    for (const digest of ['rel-a-slot-1', 'rel-a-slot-2'])
+      store.transaction(() => reserveBatchSlotsInTransaction(store, digest, [{ slot: 0, request_id: 'rel-a-job', status: 'pending' }]));
+    assert.equal(store.settlement.weightedOccupancy('relation_a'), 3, 'slots are paid by the base unit');
+    assert.equal(store.settlement.weightedOccupancy('relation_b'), 3, "the other relationship's reserve is untouched");
+    assert.equal(store.settlement.weightedOccupancy(), 6);
+    const dueMs = store.nowMs() + 30 * 60_000;
+    for (const [kind, obligationId] of [['clarification', 'rel-b-job:q1'], ['effect_reconcile', 'rel-b-job:r1']])
+      assert.equal(store.transaction(() => store.settlement.reserveObligationInTransaction(
+        { kind, obligationId, requestId: 'rel-b-job', dueMs })).state, 'open');
+    assert.equal(store.settlement.weightedOccupancy(), 6);
   } finally { store.db.close(); }
 });

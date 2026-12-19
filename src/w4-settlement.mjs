@@ -31,10 +31,10 @@ export const SETTLEMENT_KINDS = Object.freeze(['job', 'clarification', 'proposal
 // M-514 (v3:327): each admitted job reserves room for its possible blocked transitions (one clarification and one
 // uncertain-effect reconcile) against the same capacity bound, so admission is refused instead of a later transition.
 export const RESERVED_TRANSITIONS_PER_JOB = 2;
-// A batch slot for an admitted job also counts against that job's reserved room (below), so opening
-// it leaves weighted occupancy unchanged instead of pushing it past capacity or into another
-// relationship's reserve. A slot with no admitted job envelope consumes no job's room and counts whole.
-const RESERVED_TRANSITION_KINDS = "('clarification','effect_reconcile','batch_slot')";
+// A batch slot for an admitted job is that job's claim, which its base unit already pays for: it
+// takes neither new occupancy nor any of the two reserved units, so the reserve still guarantees
+// both transitions. A slot for a job not yet admitted follows normal admission and counts whole.
+const RESERVED_TRANSITION_KINDS = "('clarification','effect_reconcile')";
 // Typed ends named by v3 W4 (lines 224, 237) plus the normal job ends.
 export const SETTLEMENT_OUTCOMES = Object.freeze(['completed', 'failed', 'blocked', 'finished', 'cancelled', 'expired',
   'capacity_timeout', 'budget_exhausted', 'no_eligible_executor', 'execution_unknown', 'effect_uncertain_terminal',
@@ -175,11 +175,16 @@ export function createSettlement(store, options = {}) {
   // Opening a reserved-kind obligation for that job consumes room, leaving the weighted total unchanged.
   const occupancy = (relationship = null) => {
     const rel = relationship === null ? '' : ' AND relationship=?';
+    // Weighted = open/isolated envelopes, minus batch slots of admitted jobs (their base unit
+    // already pays for the claim), plus each open job's still-unused reserved transition room.
+    const params = relationship === null ? [LOCAL_TENANT, LOCAL_TENANT, LOCAL_TENANT]
+      : [LOCAL_TENANT, relationship, LOCAL_TENANT, relationship, LOCAL_TENANT, relationship];
     return db.prepare(`SELECT count(*) n, sum(state='isolated') isolated,
-      count(*) + coalesce((SELECT sum(max(0, ${RESERVED_TRANSITIONS_PER_JOB} - (SELECT count(*) FROM settlement_envelopes t
+      count(*) - (SELECT count(*) FROM settlement_envelopes s WHERE s.tenant=? AND s.kind='batch_slot' AND s.state IN ('open','isolated')${rel.replace('relationship','s.relationship')} AND EXISTS(SELECT 1 FROM settlement_envelopes j2 WHERE j2.kind='job' AND j2.request_id=s.request_id AND j2.state IN ('open','isolated')))
+      + coalesce((SELECT sum(max(0, ${RESERVED_TRANSITIONS_PER_JOB} - (SELECT count(*) FROM settlement_envelopes t
         WHERE t.request_id=j.request_id AND t.kind IN ${RESERVED_TRANSITION_KINDS} AND t.state IN ('open','isolated'))))
         FROM settlement_envelopes j WHERE j.tenant=? AND j.kind='job' AND j.state IN ('open','isolated')${rel.replace('relationship','j.relationship')}),0) weighted
-      FROM settlement_envelopes WHERE tenant=? AND state IN ('open','isolated')${rel}`).get(...(relationship===null?[LOCAL_TENANT,LOCAL_TENANT]:[LOCAL_TENANT,relationship,LOCAL_TENANT,relationship]));
+      FROM settlement_envelopes WHERE tenant=? AND state IN ('open','isolated')${rel}`).get(...params);
   };
 
   function insert(fields, dueSource) {
@@ -446,14 +451,14 @@ export function createSettlement(store, options = {}) {
         due = Math.min(dueMs, job?.due_ms ?? Infinity);
         // v3 W4.1: once d is proved reached, no new row enters ahead of the target.
         if (deadlineGate(due, 'admits no new obligation until it is')) throw typed('deadline_unverified', `The ${kind} ${obligationId} would be due before the bridge can record it.`);
-        // A clarification, reconcile or batch slot of an admitted job uses room reserved at
-        // admission (weighted occupancy counts it against the job's envelope); only excess
-        // obligations charge anew, so concurrent batch slots for one job are bounded by the
-        // reserved room plus whatever capacity actually remains. At capacity 3 (one job plus
-        // its 2 reserved transitions) the slot needs no fourth unit.
-        const reservedUsed = job && (kind === 'clarification' || kind === 'effect_reconcile' || (kind === 'batch_slot' && (job.state === 'open' || job.state === 'isolated')))
+        // A batch slot of an admitted job is its claim, paid by the job's base unit: it charges
+        // neither new occupancy nor a reserved unit. A clarification or reconcile of an admitted
+        // job uses room reserved at admission; only excess obligations charge anew. A slot for a
+        // job not yet admitted (no open/isolated job envelope) charges normally.
+        const admittedSlot = kind === 'batch_slot' && job && (job.state === 'open' || job.state === 'isolated');
+        const reservedUsed = job && (kind === 'clarification' || kind === 'effect_reconcile')
           ? db.prepare(`SELECT count(*) n FROM settlement_envelopes WHERE request_id=? AND kind IN ${RESERVED_TRANSITION_KINDS} AND state IN ('open','isolated')`).get(requestId).n : Infinity;
-        if (reservedUsed >= RESERVED_TRANSITIONS_PER_JOB) charge(job?.relationship ?? relationship, 1);
+        if (!admittedSlot && reservedUsed >= RESERVED_TRANSITIONS_PER_JOB) charge(job?.relationship ?? relationship, 1);
       }
       const e = insert({ kind, obligation_id: obligationId, request_id: requestId, owner_hash: job?.owner_hash ?? ownerHash,
         relationship: job?.relationship ?? relationship, due_ms: due }, backfill ? 'backfill' : 'admission');
