@@ -1101,9 +1101,15 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     }
     const tip = seen.find(cols=>cols[1]===ref)?.[0];
     checkTarget('push');
+    // The head is known now: the body names it, and the binding below (also the one a held draft intent is compared with) names the body.
+    description=buildDescription(moved?[movedBaseLine(moved)]:null,preparedHead);
+    scanPublicationText(Buffer.from(description),budget);
     // The binding of this publication (W3-10, W3-29, W3-38): what the intent was read against, once, under the publisher login. The ledger
     // keeps it with the intent, and a later reserve of the same publication (the draft, or a run after a crash) must still match it.
-    if(ledger) intent.binding={...buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch}),effect:{declared:declaredEffect,selected:selectedEffect},sealed_patch_sha256:sha256};
+    if(ledger) intent.binding={...buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch,
+      outgoing:{commit:preparedHead,tree:preparedTree,parent:baseSha,ref,closure_sha256,
+        scope_sha256:createHash('sha256').update(JSON.stringify([got?.assignment?.execution_scope??null,got?.assignment?.scope_paths??null,[...files].sort()])).digest('hex'),
+        draft_sha256:createHash('sha256').update(JSON.stringify([title,description])).digest('hex')}}),effect:{declared:declaredEffect,selected:selectedEffect},sealed_patch_sha256:sha256,prepared_object:preparedObject};
     const draftFenceError=detail=>Object.assign(publicationError('authority','materialize: '+detail),
       {local_code:'draft_route_unfenced'});
     const checkDraftIntent=async()=>{
@@ -1126,15 +1132,6 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         throw publicationError('identity','materialize existing branch does not identify the exact prepared commit');
       }
     }
-    // The head is known now: the body names it.
-    description=buildDescription(moved?[movedBaseLine(moved)]:null,preparedHead);
-    scanPublicationText(Buffer.from(description),budget);
-    // The binding of this publication (W3-10, W3-29, W3-38): what the intent was read against, once, under the publisher login. The ledger
-    // keeps it with the intent, and a later reserve of the same publication (the draft, or a run after a crash) must still match it.
-    if(ledger) intent.binding={...buildPublicationBinding({repo,baseRef:'refs/heads/'+targetBase,baseOid:baseSha,target,policyRevision,baseAdvance,qualification,publisher,outgoingDigest,scanEpoch,
-      outgoing:{commit:preparedHead,tree:preparedTree,parent:baseSha,ref,closure_sha256,
-        scope_sha256:createHash('sha256').update(JSON.stringify([got?.assignment?.execution_scope??null,got?.assignment?.scope_paths??null,[...files].sort()])).digest('hex'),
-        draft_sha256:createHash('sha256').update(JSON.stringify([title,description])).digest('hex')}}),effect:{declared:declaredEffect,selected:selectedEffect},sealed_patch_sha256:sha256,prepared_object:preparedObject};
     await recheck('push');
     assertW4([...(intent?[intent.binding?.repo_name_at_reserve]:[]),refFields[2]+'/'+refFields[3],refFields[4]+'/'+refFields[5]]);
     checkTarget('push');
