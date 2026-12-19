@@ -186,25 +186,72 @@ export function materializedBlobsAreText(raw, oids) {
     const size=Number(header[2]), next=end+1+size;
     if(next>=raw.length||raw[next]!==10) return false;
     const bytes=raw.subarray(end+1,next), decoded=bytes.toString('utf8');
+    if(/%PDF-[0-9]+\.[0-9]+/.test(decoded.slice(0,1024))) return false;
     if(!Buffer.from(decoded).equals(bytes)||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(decoded)) return false;
     at=next+1;
   }
   return at===raw.length;
 }
 
+// Require an exact, warning-free record for every path from each frozen tree.
+// In particular, never substitute the checkout's attribute view if Git cannot
+// resolve an ancestor or the installed Git predates pinned attribute reads.
+function allowFrozenAttributes(raw,paths) {
+  if(!Buffer.isBuffer(raw)||raw.at(-1)!==0) return false;
+  const text=raw.toString('utf8');
+  if(!Buffer.from(text).equals(raw)) return false;
+  const fields=text.slice(0,-1).split('\0');
+  if(fields.length!==paths.length*9) return false;
+  let at=0;
+  for(const path of paths) for(const key of ['binary','diff','text']) {
+    if(fields[at++]!==path || fields[at++]!==key) return false;
+    const value=fields[at++];
+    const benign=key==='binary'?['unspecified','unset']:key==='diff'?['unspecified','set']:['unspecified','set','auto'];
+    if(!benign.includes(value)) return false;
+  }
+  return true;
+}
+function allNumstatText(raw,paths) {
+  if(!Buffer.isBuffer(raw)||raw.at(-1)!==0) return false;
+  const text=raw.toString('utf8');
+  if(!Buffer.from(text).equals(raw)) return false;
+  const expected=new Set(paths);
+  for(const line of text.slice(0,-1).split('\0')) {
+    const match=/^\d+\t\d+\t(.+)$/.exec(line);
+    if(!match||!expected.delete(match[1])) return false;
+  }
+  return expected.size===0;
+}
+
 export function captureMaterializedChanges(directory,base,tree,planRevision,run=spawnSync) {
   if(typeof planRevision!=='string'||!/^[-A-Za-z0-9_.:]{1,128}$/.test(planRevision)) return null;
   try {
-    const options={cwd:directory,timeout:1500,maxBuffer:1024*1024,
+    if(!sha1(base)||!sha1(tree)) return null;
+    const deadline=performance.now()+3000;
+    const options={cwd:directory,maxBuffer:1024*1024,
       env:gitEnv({PATH:process.env.PATH??'/usr/bin:/bin',GIT_TERMINAL_PROMPT:'0'})};
-    const git=(args,extra)=>run('git',['-c','protocol.allow=never','-c','core.autocrlf=false',...args],{...options,...extra});
-    const result=git(['diff-tree','--raw','--no-renames','--no-commit-id','--no-abbrev','-r','-z',base,tree,'--']);
-    const oids=new Set();
-    const changes=result.status===0&&!result.error?parseMaterializedChangeList(result.stdout,oids):null;
+    const git=(args,{input}={})=>{
+      const remaining=Math.floor(deadline-performance.now());
+      if(remaining<=0)return null;
+      const result=run('git',['-c','protocol.allow=never','-c','core.autocrlf=false',...args],
+        {...options,input,timeout:Math.min(1500,remaining),killSignal:'SIGKILL'});
+      return result.status===0&&!result.error&&!result.stderr?.length&&performance.now()<=deadline?result.stdout:null;
+    };
+    const raw=git(['diff-tree','--raw','--no-renames','--no-commit-id','--no-abbrev','-r','-z',base,tree,'--']);
+    const oids=new Set(), changes=parseMaterializedChangeList(raw,oids);
     if(!changes || changes.some(change=>change.kind==='unsupported')) return changes;
+    const paths=changes.map(change=>change.path);
+    if(paths.some(path=>path.split('/').some(part=>part==='.'||part==='..'||!(/^[A-Za-z0-9_.@+-]+$/).test(part))))return null;
     const blobs=git(['cat-file','--batch'],{input:[...oids].join('\n')+'\n'});
-    // Missing, binary, malformed or oversized proof all keep full routing.
-    return blobs.status===0&&!blobs.error&&materializedBlobsAreText(blobs.stdout,oids)?changes:null;
+    if(!materializedBlobsAreText(blobs,oids)) return null;
+    for(const source of new Set([base,tree])) {
+      const attrs=git(['check-attr','--source='+source,'-z','--stdin','binary','diff','text'],{input:paths.join('\0')+'\0'});
+      if(!allowFrozenAttributes(attrs,paths))return null;
+      const stats=git(['--attr-source='+source,'diff-tree','--numstat','--no-textconv','--no-ext-diff',
+        '--no-renames','--no-commit-id','-r','-z',base,tree,'--']);
+      if(!allNumstatText(stats,paths))return null;
+    }
+    return changes;
   } catch { return null; }
 }
 
