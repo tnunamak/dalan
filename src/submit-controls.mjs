@@ -2,6 +2,7 @@
 // permission; the bridge still decides routing, scope and authority.
 import { EXECUTIONS } from './execution.mjs';
 import { PUBLICATION_INTENTS } from './delegated-frozen-requirements.mjs';
+import { submitCliSyntaxIssue } from './submit-cli-options.mjs';
 
 export const INVALID_SUBMIT_CONTROLS='invalid_submit_controls';
 export const SUBMIT_SCOPES=Object.freeze(['read-only','implementation']);
@@ -51,30 +52,8 @@ export function validateMcpSubmitControls(args,{preview=args.dry_run===true}={})
     ...(args.priority_class==='background'?{background:true}:{})},{preview});
 }
 
-const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--consumer-waits','--native-tasks','--allow-main','--exclude-sensitive','--pass-result','--worker-push'];
-const SUBMIT_VALUES=['--publication','--base','--consumer','--action','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
-export const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
-export function submitCliOptions(args) {
-  const parsed=new Map(),unknown=[];
-  for(let i=0;i<args.length;i++) {
-    const token=args[i], isValue=SUBMIT_VALUES.includes(token);
-    if(!isValue&&!SUBMIT_FLAGS.includes(token)) { if(token.startsWith('-'))unknown.push(token); continue; }
-    const found=parsed.get(token)??[];
-    // Preview is a safety control, never a value for a preceding bare option.
-    const candidate=args[i+1];
-    found.push(isValue?(candidate===undefined||candidate==='--dry-run'?undefined:args[++i]):true);
-    parsed.set(token,found);
-  }
-  return {has:flag=>parsed.has(flag),value:flag=>parsed.has(flag)?parsed.get(flag)[0]:null,
-    values:flag=>parsed.get(flag)??[],unknown};
-}
-
+export { SUBMIT_OPTIONS, submitCliOptions } from './submit-cli-options.mjs';
 export function validateSubmitCliEarly(options) {
-  for(const flag of SUBMIT_VALUES)
-    if(options.values(flag).includes(undefined))throw invalid(flag,'requires a value');
-  for(const raw of options.values('--timeout')) {
-    const timeout=Number(raw);
-    if(!Number.isInteger(timeout)||timeout<1||timeout>3600)
-      throw invalid('--timeout','must be an integer from 1 to 3600 seconds');
-  }
+  const problem=submitCliSyntaxIssue(options);
+  if(problem)throw invalid(problem.option,problem.message);
 }

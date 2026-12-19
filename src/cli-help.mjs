@@ -2,6 +2,7 @@
 // requests before it loads the rest of the CLI.
 import { docsUrl } from './docs-url.mjs';
 import { requesterClientIds } from './requester-client-profile.mjs';
+import { submitCliOptions, submitCliSyntaxIssue } from './submit-cli-options.mjs';
 
 // Order matters: it is the order of the help screens. `group` is where a command shows on the short screen;
 // commands without a group only appear under `dalan help --all`, and internal maintenance commands only under
@@ -284,6 +285,12 @@ const FREE_TEXT = new Map([
 ]);
 
 function wantsHelp(command, rest, freeTextCommandHelp) {
+  if (command.name === 'submit') {
+    const options = submitCliOptions(rest);
+    if (!options.has('--help') && !options.has('-h')) return false;
+    // Let the submit command provide the existing typed usage refusal.
+    return submitCliSyntaxIssue(options)===null;
+  }
   if (!rest.includes('--help') && !rest.includes('-h')) return false;
   const freeText = FREE_TEXT.get(command.name);
   if (freeText && !freeTextCommandHelp) return false;

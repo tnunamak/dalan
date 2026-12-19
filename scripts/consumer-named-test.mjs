@@ -758,12 +758,50 @@ test('submit admission control validation is closed and does not guess at route 
 });
 
 test('submit CLI option-shaped data does not act as an admission flag',async()=>{
-  const {submitCliOptions}=await import('../src/submit-controls.mjs');
-  const p=submitCliOptions(['--objective-key','--background','--brief','fixture','--wait']);
-  assert.equal(p.value('--objective-key'),'--background');
-  assert.equal(p.has('--background'),false);
-  assert.equal(p.has('--wait'),true);
-  assert.deepEqual(p.values('--tool'),[]);
+  const {submitCliOptions,validateSubmitCliEarly}=await import('../src/submit-controls.mjs');
+  const named=submitCliOptions(['--objective-key','--background','--brief','fixture','--wait']);
+  assert.equal(named.has('--background'),true);
+  assert.throws(()=>validateSubmitCliEarly(named),error=>error.code==='invalid_submit_controls'&&error.reasons[0].field==='--objective-key');
+  const parsed=submitCliOptions(['--brief=--background','--wait','--tool=first','--tool','second']);
+  assert.equal(parsed.value('--brief'),'--background');
+  assert.equal(parsed.has('--background'),false);
+  assert.equal(parsed.has('--wait'),true);
+  assert.deepEqual(parsed.values('--tool'),['first','second']);
+  assert.doesNotThrow(()=>validateSubmitCliEarly(parsed));
+});
+
+test('submit parser owns help and request dispatch before input or an effect',async()=>{
+  const {submitCliOptions,validateSubmitCliEarly}=await import('../src/submit-controls.mjs');
+  const {resolveHelp}=await import('../src/cli-help.mjs');
+  const source=fs.readFileSync(path.join(repo,'bin/dot-worker.mjs'),'utf8');
+  const at=source.indexOf("    case 'submit': {")+"    case 'submit': {".length;
+  const early=source.slice(at,source.indexOf('      let activeW2=null;',at));
+  const enter=new Function('submitOptions','validateSubmitCliEarly',early);
+  const touched=[];
+  const sink=argv=>{
+    const parsed=submitCliOptions(argv);
+    enter(parsed,validateSubmitCliEarly);
+    touched.push({json:parsed.has('--json'),preview:parsed.has('--dry-run'),file:parsed.value('--file'),brief:parsed.value('--brief')});
+  };
+  for(const option of ['--brief','--objective-key','--timeout','--file']) for(const next of ['--json','--background','--dry-run','--timeout=3','--help','-h']) {
+    const args=[option,next];
+    assert.equal(resolveHelp(['submit',...args]),null);
+    assert.throws(()=>sink(args),error=>error.code==='invalid_submit_controls'&&error.reasons[0].field===option);
+  }
+  for(const timeout of ['1e2','0x10','+20',' 20','0','3601'])
+    assert.throws(()=>sink(['--brief','fixture','--timeout='+timeout]),{code:'invalid_submit_controls'});
+  assert.deepEqual(touched,[]);
+  sink(['--file=fixture=second.json','--dry-run','--json','--timeout=3600']);
+  sink(['--brief=--dry-run']);
+  sink(['--brief=--help']);
+  assert.deepEqual(touched,[
+    {json:true,preview:true,file:'fixture=second.json',brief:null},
+    {json:false,preview:false,file:null,brief:'--dry-run'},
+    {json:false,preview:false,file:null,brief:'--help'},
+  ]);
+  assert.equal(resolveHelp(['submit','--brief=--help']),null);
+  assert.equal(resolveHelp(['submit','--help']).code,0);
+  assert.equal(source.includes('SUBMIT_OPTIONS.includes(briefText)'),false);
 });
 
 test('submit admission CLI and MCP entry validators use the same owned control refusal',async()=>{
@@ -778,7 +816,7 @@ test('submit admission CLI and MCP entry validators use the same owned control r
   };
   assert.throws(()=>runCli(['--dry-run','--queue-anyway']),{code:controls.INVALID_SUBMIT_CONTROLS});
   assert.throws(()=>runCli(['--publication','unavailable']),{code:controls.INVALID_SUBMIT_CONTROLS});
-  assert.doesNotThrow(()=>runCli(['--objective-key','--background','--caller-waiting']));
+  assert.doesNotThrow(()=>runCli(['--brief=--background','--caller-waiting']));
   const mcp=between(source('src/mcp-stdio.mjs'),'function validate(tool, args)','// Run `dalan <args>');
   const checkMcp=new Function('fail','validateMcpSubmitControls',mcp+'return validate;')(message=>new Error(message),controls.validateMcpSubmitControls);
   const tool={name:'dalan_submit',inputSchema:{properties:{assignment:{type:'object'},priority_class:{type:'string'},
