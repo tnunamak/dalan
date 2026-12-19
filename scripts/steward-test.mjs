@@ -1983,3 +1983,52 @@ test('a kept fix that cannot be built names the real publisher problem (R-127)',
   fs.writeFileSync(file, JSON.stringify({ ...good, custody: undefined }), { mode: 0o600 });
   await assert.rejects(ops().buildFix(args), error => /publisher_attestation_invalid: publisher\.json fails on custody/.test(error.message) && !/no usable commit identity/.test(error.message));
 });
+
+test('a receipt-local EIO reports a typed cooldown while siblings and durable cursor continue',async ()=>{
+  const {directory,ids}=receiptHome(505);
+  const damaged=ids.at(-1), good=ids.at(-2), file=ownerReceiptFile(directory,damaged), name=path.basename(file);
+  const policy=policyOf({[REPO]:repoEntry()}), record=openRecord(scratch('local-io'));
+  const reports=[];
+  const ops=createStewardOps({home:directory,receipts:directory,receiptFor:()=>({token:'fixture'}),request:async(route,method,payload)=>{
+    if(route==='/owner-states') return {states:payload.items.map(({id})=>({request_id:id,status:id===good?'finished':'claimed'}))};
+    return finishedJob(new URL(route,'http://fixture').searchParams.get('id'));
+  }},{policy});
+  ops.listPulls=async()=>[];
+  ops.materialize=async({id})=>{reports.push(id);return {published:true,pr_url:`https://github.com/${REPO}/pull/1`,verified_head_sha:sha(id)};};
+  let elapsed=0, failedOpens=0;
+  const now=()=>new Date(Date.parse('2026-12-14T00:00:00Z')+elapsed);
+  const open=fs.openSync;
+  fs.openSync=(candidate,...args)=>{
+    if(candidate===file){failedOpens++;throw Object.assign(new Error('fixture receipt EIO; do not include the path'),{code:'EIO'});}
+    return open(candidate,...args);
+  };
+  try {
+    const result=await runStewardPass({policy,record,ops,now});
+    assert.deepEqual(result.errors.filter(x=>x.object===name).map(x=>[x.code,x.reason]),[['receipt_unreadable','receipt_file_io']]);
+    assert.deepEqual(reports,[good]);
+    assert.ok(JSON.parse(record.get('steward:receipt-scan-cursor').detail).name);
+    assert.equal(JSON.parse(record.get('observe-publish-file:'+name).detail).reason,'receipt_file_io');
+    assert.equal(failedOpens,1);
+    elapsed=10*60_000;
+    assert.equal((await runStewardPass({policy,record,ops,now})).errors.some(x=>x.object===name),false);
+    assert.equal(failedOpens,1);
+    elapsed=16*60_000;
+    assert.equal((await runStewardPass({policy,record,ops,now})).errors.find(x=>x.object===name)?.reason,'receipt_file_io');
+    assert.equal(failedOpens,2);
+  } finally {fs.openSync=open;record.close();}
+});
+
+test('directory EIO is a hard stop, not a typed receipt observation',()=>{
+  const {directory}=receiptHome(3);
+  const read=fs.readdirSync;
+  fs.readdirSync=(candidate,...args)=>{
+    if(candidate===directory)throw Object.assign(new Error('fixture directory error'),{code:'EIO'});
+    return read(candidate,...args);
+  };
+  try {
+    assert.throws(()=>scanOwnerReceipts(directory,{cursor:null,limit:2,
+      onUnreadable:()=>assert.fail('the directory is not one bad receipt'),
+      onCursor:()=>assert.fail('failed discovery cannot advance a receipt cursor'),
+    }),{code:'EIO'});
+  } finally {fs.readdirSync=read;}
+});

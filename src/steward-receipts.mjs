@@ -9,6 +9,8 @@ import { readReceiptHeader } from './recent-requester-jobs.mjs';
 
 const receiptName = /^[a-f0-9]{64}\.json$/;
 export const OWNER_STATES_BATCH = 500;
+const FILE_IO_ERRORS = new Set(['EIO', 'ESTALE']);
+const receiptFileIO = () => ({ code: 'receipt_unreadable', reason: 'receipt_file_io' });
 
 // Receipts whose IDs are not in `settled`, as [{id, capability}], newest submission first.
 export function scanOwnerReceipts(directory, { settled = new Set(), limit = Infinity, skipNames = new Set(), onUnreadable = () => {}, cursor, onCursor = () => {} } = {}) {
@@ -25,7 +27,7 @@ export function scanOwnerReceipts(directory, { settled = new Set(), limit = Infi
     let stat;
     try { stat = fs.lstatSync(file); }
     catch (error) {
-      if (error.code !== 'ENOENT') headers.push({ file, name, time: -Infinity, readable: false });
+      if (error.code !== 'ENOENT') headers.push({ file, name, time: -Infinity, readable: false, diagnostic: FILE_IO_ERRORS.has(error.code) ? receiptFileIO() : undefined });
       continue;
     }
     const readable = stat.isFile() && stat.uid === uid && (stat.mode & 0o777) === 0o600;
@@ -50,9 +52,18 @@ export function scanOwnerReceipts(directory, { settled = new Set(), limit = Infi
     }
   }
   const found = [];
-  for (const { file, name, readable } of chosen) {
-    if (!readable) { onUnreadable(name); continue; }
-    const proof = readReceiptHeader(directory, file, uid);
+  for (const { file, name, readable, diagnostic } of chosen) {
+    if (!readable) { onUnreadable(name,diagnostic); continue; }
+    let proof;
+    try { proof = readReceiptHeader(directory, file, uid); }
+    catch (error) {
+      // A fault reading this exact receipt cannot authorize it, and must
+      // not discard every other receipt. Directory and process-wide errors
+      // still stop the scan; do not turn them into per-file cooldowns.
+      if (!FILE_IO_ERRORS.has(error?.code)) throw error;
+      onUnreadable(name,receiptFileIO());
+      continue;
+    }
     if (proof) found.push({ id: proof.id, capability: proof.capability });
     else onUnreadable(name);
   }

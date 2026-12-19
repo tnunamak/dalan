@@ -105,11 +105,11 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     ));
     const skipNames = new Set(record.byAction('publish_receipt_observation')
       .filter(row => Date.parse(parse(row.detail).retry_at) > at).map(row => row.object));
-    const onUnreadable = name => {
-      errors.push({ object: name, message: 'its receipt could not be read as a private owner file' });
+    const onUnreadable = (name,diagnostic) => {
+      errors.push({ object: name, message: 'its receipt could not be read as a private owner file', ...diagnostic });
       write(() => record.note(
         `observe-publish-file:${name}`, name, 'publish_receipt_observation',
-        JSON.stringify({ retry_at: new Date(at + 15 * 60 * 1000).toISOString() }),
+        JSON.stringify({ retry_at: new Date(at + 15 * 60 * 1000).toISOString(), ...(diagnostic?.reason ? { reason: diagnostic.reason } : {}) }),
       ));
     };
     const cursor = parse(record.get('steward:receipt-scan-cursor')?.detail).name ?? null;
