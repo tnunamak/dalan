@@ -14,7 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
 import { ownerAttention, bindOwnerAttention } from '../src/owner-attention.mjs';
 import { migrateW2Effects, createW2Effects } from '../src/w2-effects.mjs';
-import { sendWebhook, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from '../src/webhooks.mjs';
+import { sendWebhook, webhookFailureState, webhookResponseDisposition, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from '../src/webhooks.mjs';
 
 process.env.DALAN_ALLOW_PRIVATE_WEBHOOKS = '1';
 const secret = 'whsec_' + Buffer.alloc(32, 7).toString('base64');
@@ -79,6 +79,29 @@ try {
     return store.db.prepare('SELECT state,next_at,last_error FROM notifications WHERE id=?').get(eventId);
   };
   const sub = subscribe('sub_hostname', `https://${name}/h`);
+  // Status-only fixture: no callback sends, endpoint probes, or HTTP body.
+  for (const [status, expected] of [
+    [202,'delivered'], [301,'suppressed'], [308,'suppressed'], [405,'suppressed'],
+    [302,'failed'], [303,'failed'], [307,'failed'], [404,'failed'],
+    [410,'suppressed'], [413,'suppressed'], [429,'failed'], [503,'failed'],
+  ]) {
+    const id = `route-status-${status}`;
+    store.submit(payload(id), { mode: 'none' }, null, 'owner');
+    const notice = store.queueEvent(id, sub, false, null, 'owner_note');
+    const started = store.startAttempt(notice, null);
+    assert.ok(started, 'the original event has an attempt');
+    const {state,reason} = webhookResponseDisposition(status);
+    assert.equal(state, expected, `HTTP ${status} disposition`);
+    if ([301,308,405].includes(status)) assert.match(reason, /callback.*inbox only/);
+    store.finishAttempt(notice, started.attempt_id, state, reason);
+    store.db.prepare('UPDATE notifications SET next_at=0 WHERE id=?').run(notice);
+    assert.equal(store.due().some(row => row.id === notice), expected === 'failed', `HTTP ${status} retry eligibility`);
+    const persisted = store.db.prepare('SELECT id,state,last_error FROM notifications WHERE id=?').get(notice);
+    assert.deepEqual({ ...persisted }, {id:notice,state:expected,last_error:reason});
+    // Suppressing this notice does not disable the subscription or consume the next fixture's queue slot.
+    assert.ok(store.subscriptionActive(sub));
+    store.db.prepare('UPDATE notifications SET next_at=? WHERE id=?').run(Date.now()+60_000,notice);
+  }
   const retry = attempt('req_expired', sub, expiredError);
   assert.equal(retry.state, 'failed');
   assert.ok(retry.next_at > Date.now() - 1, 'a backoff is scheduled');

@@ -72,7 +72,7 @@ import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
 import { Store, SUPPORTED_SCHEMA_VERSION, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
-import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
+import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, webhookResponseDisposition, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
 import { workerWakeBodyRefusal } from './webhook-events.mjs';
 import { stewardHealth, stewardStatus } from './steward-health.mjs';
 import { baseAdvanceOf, loadStewardPolicy, prBaseOf } from './steward-policy.mjs';
@@ -4760,11 +4760,11 @@ async function drain() {
                   }
                 }catch {}
               }
+              const disposition=webhookResponseDisposition(response.status);
               phaseTrace.wake({item,worker:sub.worker,attemptAt:sentAt,ackMs,status:response.status,pickup,
-                state:response.status>=200&&response.status<300?'delivered':'failed'});
+                state:disposition.state==='delivered'?'delivered':'failed'});
               store.eventResult(sub.id,response.status);
-              state=response.status>=200&&response.status<300?'delivered':response.status===410||response.status===413?'suppressed':'failed';
-              reason=state==='delivered'?'':`HTTP ${response.status}`;
+              ({state,reason}=disposition);
               if(item.message_id) log({kind:'message_event',message_id:item.message_id,event_id:item.id,state,http_status:response.status});
             }
           }

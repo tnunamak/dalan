@@ -38,8 +38,20 @@ export function httpsIpLiteral(raw) {
 }
 export const HTTPS_IP_LITERAL_REASON = 'unsupported: https IP literal cannot be name-bound; re-subscribe with a hostname';
 
-// The delivery state a failed send ends in: only an unqualified transport is terminal.
+// A thrown transport error has different acceptance evidence than a returned HTTP status.
 export const webhookFailureState = error => error?.code === WEBHOOK_TRANSPORT_UNSUPPORTED ? 'suppressed' : 'failed';
+
+// The configured origin is never redirected. A permanent route refusal holds this
+// notice in the inbox; it neither establishes acceptance nor retires the subscription.
+// Temporary redirects and missing routes can clear during a receiver rollout.
+export function webhookResponseDisposition(status) {
+  if (status >= 200 && status < 300) return {state:'delivered',reason:''};
+  if (status === 301 || status === 308)
+    return {state:'suppressed',reason:`HTTP ${status}: permanent callback redirect; configure the final callback URL for future notices; inbox only`};
+  if (status === 405)
+    return {state:'suppressed',reason:'HTTP 405: callback does not accept POST; repair the callback route for future notices; inbox only'};
+  return {state:status === 410 || status === 413 ? 'suppressed' : 'failed',reason:`HTTP ${status}`};
+}
 
 async function destination(raw) {
   let url;
