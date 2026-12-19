@@ -39,7 +39,10 @@ try {
     recordedResumeFixture(db,{now,qualified:false});
     assert.equal(await readback(),'transport','a stored receipt without current qualification remains notification only');
     assert.equal(db.prepare('SELECT count(*) AS n FROM w2_route_certificates').get().n,0);
-    qualifyResumeReadbackFixture(db,now);
+    const servingReleaseId=(await status()).worker_instruction_release.release_id;
+    assert.equal(typeof servingReleaseId,'string');
+    assert.notEqual(servingReleaseId,'unknown');
+    qualifyResumeReadbackFixture(db,now,{servingReleaseId});
   } finally { db.close(); }
   assert.equal(await readback(),'turn','the current qualified, scoped turn receipt makes /status show turn readback');
   console.log('PASS /status shows resume as turn readback once a turn_started receipt exists');
