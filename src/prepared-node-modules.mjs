@@ -327,21 +327,29 @@ export function prepareInChild({ root, key, base, flags, timeoutMs = 600000, env
   if (running) return running;
   const cli = fileURLToPath(new URL('../bin/dot-worker.mjs', import.meta.url));
   const childEnv = Object.fromEntries(Object.entries(env).filter(([name]) => /^(PATH|HOME|LANG|TMPDIR|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|(npm|pnpm)_config_.*|GOPROXY|GOSUMDB|(https?|no)_proxy)$/i.test(name)));
+  // Own process group: npm runs under the CLI's synchronous spawn, so killing the CLI alone would leave npm installing.
+  // Retention runs in the bridge after publication, with live checks visible there.
+  let child;
+  try {
+    child = spawn(process.execPath, [cli, 'prepare-deps', root, '--json', ...flags], { env: {...childEnv,DALAN_INTERNAL_BRIDGE_PREPARE:'1'}, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (error) {
+    // No ChildProcess was created; there is no custody slot to hold.
+    return Promise.reject(error);
+  }
   const done = new Promise((resolve, reject) => {
-    // Own process group: npm runs under the CLI's synchronous spawn, so killing the CLI alone would leave npm installing.
-    // Retention runs in the bridge after publication, with live checks visible there.
-    const child = spawn(process.execPath, [cli, 'prepare-deps', root, '--json', ...flags], { env: {...childEnv,DALAN_INTERNAL_BRIDGE_PREPARE:'1'}, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '', timedOut = false, closed = false, cleanupDeadline;
     const timeoutFailure = () => failure('dependencies_install_failed', `automatic preparation failed (timed out after ${Math.round(timeoutMs / 1000)} s)`);
     child.stdout.on('data', chunk => { if (out.length < 1 << 20) out += chunk; });
     child.stderr.on('data', chunk => { if (err.length < 1 << 16) err += chunk; });
     const timer = setTimeout(() => {
       timedOut = true;
-      try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+      if (Number.isSafeInteger(child.pid) && child.pid > 0) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+      }
       if (!closed) cleanupDeadline = setTimeout(() => reject(timeoutFailure()), STOP_CLEANUP_GRACE_MS);
     }, timeoutMs);
     child.on('error', error => { if (timedOut) return; clearTimeout(timer); reject(failure('dependencies_install_failed', `automatic preparation could not start: ${error.message}`)); });
-    child.on('close', code => {
+    child.once('close', code => {
       closed = true;
       clearTimeout(timer);
       clearTimeout(cleanupDeadline);
@@ -349,11 +357,14 @@ export function prepareInChild({ root, key, base, flags, timeoutMs = 600000, env
       if (Number.isInteger(child.pid)) for (const name of listStages(base, child.pid)) {
         try { thawTree(path.join(base, name)); fs.rmSync(path.join(base, name), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
       }
+      // A deadline settles the caller, not custody of the child and its stage.
+      // Keep duplicate calls pinned to this same attempt until close is observed.
+      if (inFlight.get(key) === done) inFlight.delete(key);
       if (timedOut) return reject(timeoutFailure());
       if (code !== 0) return reject(failure('dependencies_install_failed', `automatic preparation failed (exit ${code}): ${err.trim().split('\n').slice(-3).join(' ').slice(0, 300)}`));
       try { resolve(JSON.parse(out)); } catch { reject(failure('dependencies_install_failed', 'automatic preparation printed no result')); }
     });
-  }).finally(() => inFlight.delete(key));
+  });
   inFlight.set(key, done);
   return done;
 }

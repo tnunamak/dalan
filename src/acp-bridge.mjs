@@ -688,11 +688,10 @@ function sanitizeFinding(f) {
 // (the running node's directory plus the system directories) so the host PATH text and entries are not inherited.
 const checkerPath = () => [path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter);
 const checkerEnv = home => ({ PATH: checkerPath(), HOME: home, TMPDIR: home, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', TZ: 'UTC' });
-// Containment guarantee (not a sandbox): on timeout or completion the checker's process group is killed, and so is
-// every descendant still linked to it by parent pid at that moment, even one that started its own session. A
-// descendant that was already orphaned (its parent exited first), or that forks during the kill, can escape. There is
-// no sound containment without a sandbox or cgroup, so the checker also runs only when the host-check policy allows
-// unsandboxed host execution, and it must be a trusted local data-only command, not a security boundary.
+// Best-effort stop requests (not a sandbox): an already orphaned or reparented
+// descendant can outlive the checker. A process snapshot or the child's close
+// event cannot certify whole-tree stop. Host-check policy still gates this
+// trusted local checker; this is not a containment boundary.
 function descendantPids(rootPid) {
   const rows = execFileSync('ps', ['-eo', 'pid=,ppid='], { encoding: 'utf8', timeout: 2000 }).trim().split('\n').map(l => l.trim().split(/\s+/).map(Number));
   const kids = new Map();
@@ -715,47 +714,71 @@ export function runBuildProseCheck(repo, patch, env = process.env, { refusal = h
   const prose = addedProse(Buffer.from(patch).toString('utf8'));
   return new Promise(resolve => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'prose-check-'));
-    const child = spawn(command, ['check', '--stdin', '--kind', 'doc', '--json'], { env: checkerEnv(home), stdio: ['pipe', 'pipe', 'pipe'], detached: true });
-    const killTree = () => {
+    let child;
+    try {child=spawn(command,['check','--stdin','--kind','doc','--json'],{env:checkerEnv(home),stdio:['pipe','pipe','pipe'],detached:true});}
+    catch(error) {
+      resolve(retainedProseHome(home,{status:'ERROR',detail:clip(error.message,300)},'launch_unconfirmed'));
+      return;
+    }
+    let started=Number.isSafeInteger(child.pid)&&child.pid>0;
+    child.once('spawn',()=>{started=true;});
+    const requestStop = () => {
+      if(!Number.isSafeInteger(child.pid)||child.pid<=0)return null;
       let tracked;
       try { tracked = descendants(child.pid); } catch { tracked = null; }
-      try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+      try { process.kill(-child.pid, 'SIGKILL'); }
+      catch { try {child.kill('SIGKILL');} catch {} }
       for (const pid of tracked ?? []) { try { process.kill(pid, 'SIGKILL'); } catch {} }
-      return tracked !== null;
+      return tracked?.length??null;
     };
-    let stdout = '', stderr = '', settled = false;
-    const finish = result => {
-      if (settled) return;
-      settled = true; clearTimeout(timer);
-      if (killTree()) fs.rmSync(home, { recursive: true, force: true });
-      else result = { ...result, status: 'ERROR', detail: `process inspection failed; temporary files retained at ${home}`, cleanupHome: home };
+    let stdout='',stderr='',settled=false,timer;
+    const finish=(result,{notStarted=false,completed=false}={})=>{
+      if(settled)return;
+      settled=true;clearTimeout(timer);
+      const observed=notStarted?null:requestStop();
+      // Preserve the existing housekeeping for an ordinary checker result
+      // with no observed descendants. This does not certify whole-tree stop.
+      // A timeout, signalled/invalid completion, or observed descendants are
+      // different: an inspection and stop request cannot authorize deletion.
+      if(notStarted||completed&&observed===0) {
+        try {fs.rmSync(home,{recursive:true,force:true});}
+        catch {result=retainedProseHome(home,result,'home_removal_unconfirmed');}
+      } else result=retainedProseHome(home,result,observed===null?'process_inspection_unconfirmed':'stop_unconfirmed');
       resolve(result);
     };
-    const timer = setTimeout(() => finish({ status: 'ERROR', detail: 'timed out' }), timeoutMs);
-    child.stdout.setEncoding('utf8').on('data', chunk => { if (stdout.length < 256000) stdout += chunk; });
-    child.stderr.setEncoding('utf8').on('data', chunk => { if (stderr.length < 4000) stderr += chunk; });
-    child.on('error', error => finish({ status: 'ERROR', detail: error.code === 'ENOENT' ? 'command not found' : clip(error.message, 300) }));
-    child.on('close', code => {
+    timer=setTimeout(()=>finish({status:'ERROR',detail:'timed out'}),timeoutMs);
+    child.stdout.setEncoding('utf8').on('data',chunk=>{if(stdout.length<256000)stdout+=chunk;});
+    child.stderr.setEncoding('utf8').on('data',chunk=>{if(stderr.length<4000)stderr+=chunk;});
+    child.on('error',error=>finish({status:'ERROR',detail:error.code==='ENOENT'?'command not found':clip(error.message,300)},{
+      notStarted:!started&&child.pid===undefined&&['ENOENT','EACCES'].includes(error.code),
+    }));
+    child.on('close', (code, signal) => {
       let result;
       try { result = JSON.parse(stdout); }
       catch { finish({ status: 'ERROR', detail: `invalid JSON output${stderr.trim() ? ' (checker stderr withheld: the shared redactor does not recognize every opaque credential shape)' : ''}` }); return; }
-      const findings = Array.isArray(result.findings) ? result.findings : [];
-      finish({ status: code === 0 ? 'PASS' : 'FAIL', findings: findings.slice(0, 3).map(sanitizeFinding), detail: code === 0 ? null : `exit ${code}` });
+      const findings = Array.isArray(result?.findings) ? result.findings : [];
+      finish({ status: code === 0 ? 'PASS' : 'FAIL', findings: findings.slice(0, 3).map(sanitizeFinding), detail: code === 0 ? null : `exit ${code}` },{completed:Number.isInteger(code)&&signal==null});
     });
     child.stdin.on('error', () => {});
     child.stdin.end(prose);
   });
 }
+function retainedProseHome(home,result,reason) {
+  return {...result,cleanup:{state:'unknown',reason,home_retained:reason==='home_removal_unconfirmed'?null:true},cleanupHome:home};
+}
 function proseCheckText(verdict) {
   if (!verdict) return null;
-  if (verdict.status === 'ERROR') return `prose check: ERROR (${verdict.detail})`;
+  const custody=verdict.cleanup?.state==='unknown'?(verdict.cleanup.home_retained
+    ?'; checker home retained; verify whole-tree stop before cleanup'
+    :'; checker home cleanup unconfirmed'):'';
+  if (verdict.status === 'ERROR') return `prose check: ERROR (${verdict.detail})${custody}`;
   const findings = verdict.findings?.length
     ? `; top findings: ${verdict.findings.map(sanitizeFinding).map(f => {
       const detail = f.text ?? f.message ?? f.description ?? f.suggestion;
       return `${f.severity ?? 'medium'} ${f.rule ?? f.type ?? 'finding'}${detail ? `: ${clip(detail, 240)}` : ''}`;
     }).join(' | ')}`
     : '; no findings';
-  return `prose check: ${verdict.status}${verdict.detail ? ` (${verdict.detail})` : ''}${findings}`;
+  return `prose check: ${verdict.status}${verdict.detail ? ` (${verdict.detail})` : ''}${findings}${custody}`;
 }
 function diffstat(patch) {
   const files = new Map();

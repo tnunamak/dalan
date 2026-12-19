@@ -8,11 +8,14 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { prepareInChild } from '../src/prepared-node-modules.mjs';
 
-test('preparation deadline rejects even when close never fires', async t => {
+test('preparation timeout settles callers but holds custody until close', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const base = mkdtempSync(join(tmpdir(), 'dalan-prepare-deadline-'));
   const children = [];
   const signals = [];
+  let startFailure = false;
   const spawn = t.mock.method(childProcess, 'spawn', () => {
+    if (startFailure) throw new Error('fixture synchronous spawn refusal');
     const child = Object.assign(new EventEmitter(), {
       pid: 10000 + children.length,
       stdout: new EventEmitter(),
@@ -23,32 +26,49 @@ test('preparation deadline rejects even when close never fires', async t => {
   });
   const kill = t.mock.method(process, 'kill', (...args) => { signals.push(args); return true; });
   syncBuiltinESMExports();
-  let sentinel;
   try {
     const options = { root: base, base, key: 'fixture', flags: [], timeoutMs: 5, env: {} };
     const timeout = { code: 'dependencies_install_failed', message: /timed out/ };
-    const watchdog = new Promise((_, reject) => {
-      sentinel = setTimeout(() => reject(new Error('fixture deadline did not settle')), 300);
-    });
     const first = prepareInChild(options);
     assert.strictEqual(prepareInChild(options), first, 'concurrent callers join before deadline');
     const oldStage = join(base, '.stage-10000-fixture');
     mkdirSync(oldStage);
-    await assert.rejects(Promise.race([first, watchdog]), timeout);
+    const rejected = assert.rejects(first, timeout);
+    t.mock.timers.tick(5);
+    assert.deepEqual(signals, [[-10000, 'SIGKILL']]);
+    t.mock.timers.tick(100);
+    await rejected;
     assert.equal(existsSync(oldStage), true, 'timeout must not clean a live child stage');
     assert.deepEqual(signals, [[-10000, 'SIGKILL']]);
-    const retry = prepareInChild(options);
-    assert.notStrictEqual(retry, first);
-    assert.equal(children.length, 2);
+    assert.strictEqual(prepareInChild(options), first, 'late callers receive the original timeout, not a new child');
+    assert.equal(children.length, 1);
+    const other = prepareInChild({ ...options, key: 'unrelated' });
     const nextStage = join(base, '.stage-10001-fixture');
     mkdirSync(nextStage);
     children[0].emit('close', null);
     assert.equal(existsSync(oldStage), false, 'late close cleans only its stage');
     assert.equal(existsSync(nextStage), true);
-    await assert.rejects(Promise.race([retry, watchdog]), timeout);
+    const retry = prepareInChild(options);
+    assert.notStrictEqual(retry, first);
+    assert.equal(children.length, 3);
+    children[2].stdout.emit('data', '{"qualified":true}');
+    children[2].emit('close', 0);
+    assert.deepEqual(await retry, {qualified:true});
+    const otherRejected = assert.rejects(other, timeout);
+    t.mock.timers.tick(5);
+    t.mock.timers.tick(100);
+    await otherRejected;
+    children[1].emit('close', null);
     assert.deepEqual(signals, [[-10000, 'SIGKILL'], [-10001, 'SIGKILL']]);
+    startFailure = true;
+    await assert.rejects(prepareInChild(options), /fixture synchronous spawn refusal/);
+    startFailure = false;
+    const recovered = prepareInChild(options);
+    children[3].stdout.emit('data', '{}');
+    children[3].emit('close', 0);
+    assert.deepEqual(await recovered, {}, 'no custody is held after a synchronous spawn refusal');
+
   } finally {
-    clearTimeout(sentinel);
     spawn.mock.restore();
     kill.mock.restore();
     syncBuiltinESMExports();

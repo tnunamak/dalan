@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// The optional prose checker runs worker patch prose: it must get a scrubbed environment, die with its whole process
-// tree on timeout, obey the host-check policy, and never leak secret-shaped stderr into the result text.
+// The optional prose checker has a scrubbed environment, requests stop on timeout, obeys the host-check policy,
+// and never leaks secret-shaped stderr into the result text. Its output does not prove all descendants stopped.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -74,7 +74,9 @@ const pidFile = path.join(root, 'grandchild.pid');
 const hang = script('hang.mjs', `import {spawn} from 'node:child_process';import fs from 'node:fs';
 const g=spawn('sleep',['300'],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(pidFile)},String(g.pid));setInterval(()=>{},1000);`);
 const timedOut = await runBuildProseCheck('acme/x', patch, { ...baseEnv, DALAN_ACP_PROSE_CHECK: hang }, { refusal: allow, timeoutMs: 1500 });
-assert.deepEqual(timedOut, { status: 'ERROR', detail: 'timed out' });
+assert.equal(timedOut.status,'ERROR');
+assert.equal(timedOut.detail,'timed out');
+assert.equal(timedOut.cleanup?.state,'unknown');
 const gpid = Number(fs.readFileSync(pidFile, 'utf8'));
 await assertStopped(gpid, 'grandchild survived the timeout');
 
@@ -139,7 +141,7 @@ for (const label of ['rule', 'type']) {
   assert.ok(!buildResultText({ request_id: 'r1' }, 'done', null, v).includes(ghToken.slice(0, 8)), `${label} leaked a token`);
 }
 
-// (5) controlled environment: throwaway HOME/TMPDIR (existing while running, removed after), fixed PATH.
+// (5) controlled environment: throwaway HOME/TMPDIR (existing while running, ordinary completion cleans up), fixed PATH.
 const envFile = script('env.mjs', `import fs from 'node:fs';process.stdin.resume();process.stdin.on('end',()=>{process.stdout.write(JSON.stringify({findings:[{text:JSON.stringify({home:process.env.HOME,tmp:process.env.TMPDIR,path:process.env.PATH,keys:Object.keys(process.env).sort(),homeExists:fs.existsSync(process.env.HOME)})}]}));});`);
 const hostPath = '/nonexistent-host-dir/bin:' + process.env.PATH;
 const ev = await runBuildProseCheck('acme/x', patch, { ...baseEnv, PATH: hostPath, DALAN_ACP_PROSE_CHECK: envFile }, { refusal: allow });
@@ -148,7 +150,8 @@ assert.notEqual(info.home, os.homedir());
 assert.ok(info.home.startsWith(path.join(os.tmpdir(), 'prose-check-')), `HOME not a throwaway dir: ${info.home}`);
 assert.equal(info.tmp, info.home);
 assert.equal(info.homeExists, true);
-assert.equal(fs.existsSync(info.home), false, 'throwaway HOME not removed');
+assert.equal(fs.existsSync(info.home),false,'ordinary completion keeps its existing housekeeping');
+assert.equal(ev.cleanup,undefined,'ordinary housekeeping does not attest whole-tree stop');
 assert.deepEqual(info.path.split(path.delimiter), [path.dirname(process.execPath), '/usr/bin', '/bin']);
 assert.ok(!info.path.includes('nonexistent-host-dir'), 'host PATH inherited');
 // macOS adds __CF_USER_TEXT_ENCODING to every process it launches; it is not inherited from the host environment.
@@ -161,7 +164,9 @@ const dPid = path.join(root, 'detached.pid');
 const detached = script('detached.mjs', `import {spawn} from 'node:child_process';import fs from 'node:fs';
 const g=spawn('sleep',['300'],{detached:true,stdio:'ignore'});fs.writeFileSync(${JSON.stringify(dPid)},String(g.pid));setInterval(()=>{},1000);`);
 const dt = await runBuildProseCheck('acme/x', patch, { ...baseEnv, DALAN_ACP_PROSE_CHECK: detached }, { refusal: allow, timeoutMs: 1500 });
-assert.deepEqual(dt, { status: 'ERROR', detail: 'timed out' });
+assert.equal(dt.status,'ERROR');
+assert.equal(dt.detail,'timed out');
+assert.equal(dt.cleanup?.state,'unknown');
 const dp = Number(fs.readFileSync(dPid, 'utf8'));
 await assertStopped(dp, 'detached grandchild with a live parent survived the timeout');
 assert.deepEqual(await runBuildProseCheck('acme/x', patch, { DALAN_ACP_PROSE_CHECK_OWNERS: 'bad owner', DALAN_ACP_PROSE_CHECK: spy }, { refusal: allow }), { status: 'ERROR', detail: 'invalid DALAN_ACP_PROSE_CHECK_OWNERS' });
