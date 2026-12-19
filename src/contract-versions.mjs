@@ -7,12 +7,14 @@ export const DALAN_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json
 // The continuing work operations (offer, inspect/recover, answer, correct, follow-up, withdraw, fetch result, record use) share
 // one receipt contract and one version. A receipt carries it so a client can tell which contract produced it.
 export const WORK_CONTRACT_VERSION = 1;
+// Server-authored admission record (verdict/policy/scope diff stored with the job); additive, no schema bump.
+export const ADMISSION_RECORD_VERSION = 1;
 export const ASSIGNMENT_VERSION_REFUSAL = 'assignment_version_unsupported';
 
 export const isSupportedAssignmentVersion = version => SUPPORTED_ASSIGNMENT_VERSIONS.includes(version);
 
 // What a client can read before it submits: dalan_status, GET /status, `dalan --version --json`.
-export const contractDiscovery = () => ({ supported_assignment_versions: [...SUPPORTED_ASSIGNMENT_VERSIONS], version: DALAN_VERSION });
+export const contractDiscovery = () => ({ supported_assignment_versions: [...SUPPORTED_ASSIGNMENT_VERSIONS], admission_record_version: ADMISSION_RECORD_VERSION, version: DALAN_VERSION });
 
 // The refusal body. `sent_version` is echoed only when it is a safe integer, so a hostile value never reaches a log or a reply.
 export function assignmentVersionRefusal(sent) {

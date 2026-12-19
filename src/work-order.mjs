@@ -320,6 +320,9 @@ export async function compileWorkOrder(request, deps) {
     } : null,
     valid_until: requested ? { value: requested, source: 'requester' } : dv ? { value: dv.valid_until, source: dv.source??(dv.valid_until?'queue_p90':'insufficient_history'), window_ms: dv.window_ms??null, p90_ms: dv.p90_ms, samples: dv.samples, min_samples: dv.min_samples??null, factor: dv.factor, floor_ms: dv.floor_ms, cap_ms: dv.cap_ms, worker: dv.worker, kind: dv.kind, window_days: dv.window_days, expired_lower_bounds: dv.expired_lower_bounds } : { value: null, source: invalidOrder ? 'suppressed_invalid_order' : request.priority === 'background' ? 'suppressed_background' : state?.paused ? 'suppressed_paused' : state?.worker_break ? 'suppressed_usage_break' : 'insufficient_history' },
     warnings,
+    // Pure admission draft: only the submit route persists it (dry-run writes nothing). Requested scope is
+    // the pre-render assignment; effective is expanded ?? payload, shaped like normalized_scope.
+    admission: admissionDraft(request, payload, effective, verdict, reasons, deps, now),
     ...(readiness ? { check_readiness: readiness } : {}),
     ...(verdict === 'defer' ? { retry_after_seconds: retryAfter ?? 300 } : {}),
   };
@@ -333,6 +336,35 @@ export async function compileWorkOrder(request, deps) {
   return result;
 }
 
+const REWRITE_RULES = Object.freeze(['path_normalized','sensitive_excluded','scope_defaulted_to_repository','scope_narrowed','brief_allowlist_appended']);
+function admissionDraft(request, payload, effective, verdict, reasons, deps, now) {
+  const req=request.assignment??{};
+  const shaped=v=>safeRepositoryPaths(v);
+  const requested={scope_paths:shaped(req.scope_paths).paths,output_paths:shaped(req.output_paths).paths,read_paths:shaped(req.read_paths).paths};
+  const eff={scope_paths:shaped(effective?.scope_paths).paths,output_paths:shaped(effective?.output_paths).paths,scope_excluded:shaped(effective?.scope_excluded).paths};
+  const reqSet=new Set([...requested.scope_paths,...requested.output_paths]);
+  const effSet=new Set([...eff.scope_paths,...eff.output_paths]);
+  const excluded=new Set(eff.scope_excluded);
+  const added=[...effSet].filter(p=>!reqSet.has(p)).slice(0,100);
+  const removed=[...reqSet].filter(p=>!effSet.has(p)).slice(0,100)
+    .map(p=>({path:p,rule:excluded.has(p)?'sensitive_excluded':'scope_narrowed'}));
+  const rewritten=[];
+  if(req.scope_paths===undefined&&req.read_paths===undefined&&eff.scope_paths.length)
+    rewritten.push({from:null,to:eff.scope_paths[0],rule:'scope_defaulted_to_repository'});
+  for(const p of added) if(!rewritten.some(r=>r.to===p)) rewritten.push({from:null,to:p,rule:'scope_narrowed'});
+  const policy=deps.policy??null;
+  return {verdict,disposition:['admissible','defer'].includes(verdict)?'stored':'not_stored',
+    reasons:reasons.map(r=>({verdict:r.verdict,...publicReason(r)})),
+    requested_scope:requested,effective_scope:eff,
+    scope_diff:{requested,effective:eff,added,removed:removed.map(r=>r.path),rewritten,
+      unchanged_count:[...reqSet].filter(p=>effSet.has(p)).length,
+      omitted:{requested:shaped(req.scope_paths).omitted+shaped(req.output_paths).omitted,
+        effective:shaped(effective?.scope_paths).omitted+shaped(effective?.output_paths).omitted}},
+    policy_version:policy?.version??null,policy_digest:policy?.digest??null,
+    assignment_schema_version:Number.isSafeInteger(req.schema_version)?req.schema_version:null,
+    evaluated_at:new Date(now()).toISOString()};
+}
+export { REWRITE_RULES };
 // Text for a human: `dalan submit` prints this on stderr when the verdict is not admissible.
 export function formatVerdict(order) {
   const lines = [`verdict: ${order.verdict}`];
@@ -344,6 +376,7 @@ export function formatVerdict(order) {
   const b = order.bytes;
   const a = b?.after_expansion;
   if (b) lines.push(`  bytes: brief ${fmt(b.brief)}${a ? ` -> ${fmt(a.brief)} after expansion` : ''} (limit ${fmt(b.limits.brief)}); instructions ${fmt(b.instructions)}${a ? ` -> ${fmt(a.instructions)}` : ''} (limit ${fmt(b.limits.instructions)})`);
+  const d=order.admission?.scope_diff; if(d&&(d.added.length||d.removed.length)) lines.push(`  scope diff: +${d.added.length} -${d.removed.length} (${d.unchanged_count} unchanged)`);
   if (order.retry_after_seconds) lines.push(`  retry after about ${order.retry_after_seconds}s`);
   if (order.valid_until?.value) lines.push(`  valid_until: ${order.valid_until.value} (${order.valid_until.source})`);
   else if(order.valid_until?.source==='insufficient_history') lines.push(`  valid_until: no default (${order.valid_until.samples??'unknown'}/${order.valid_until.min_samples??'?'} queue samples; insufficient history)`);

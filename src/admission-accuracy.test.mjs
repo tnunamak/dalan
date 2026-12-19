@@ -153,7 +153,7 @@ test('R-099 the evidence-table rebuild is atomic and a leftover _next table cann
   setupAdmissionAccuracy(db);
   assert.deepEqual(db.prepare('SELECT request_id,queued_start_p50_ms FROM submit_admission_evidence').all().map(r=>({...r})),[{request_id:'a',queued_start_p50_ms:100}]);
   assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='submit_admission_evidence_next'").get().n,0);
-  assert.doesNotThrow(()=>db.prepare("INSERT INTO submit_admission_evidence VALUES('b','x','later',NULL)").run(),'the rebuilt table has no start CHECK');
+  assert.doesNotThrow(()=>db.prepare("INSERT INTO submit_admission_evidence(request_id,at,start,queued_start_p50_ms) VALUES('b','x','later',NULL)").run(),'the rebuilt table has no start CHECK');
   // A failure part-way keeps the old table and every row, and leaves no savepoint open.
   const bad=new DatabaseSync(':memory:');
   bad.exec(`CREATE TABLE submit_admission_evidence(
@@ -177,4 +177,30 @@ test('recovers forecasts left after a legacy migration dropped the old table',()
     assert.equal(db.prepare("SELECT queued_start_p50_ms FROM submit_admission_evidence WHERE request_id='fixture'").get()?.queued_start_p50_ms,123);
     assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='submit_admission_evidence_next'").get(),undefined);
   } finally { db.close(); }
+});
+
+test('admission record: backfill unknown, attempt row, owner/worker read, digest identity', async () => {
+  const { readAdmissionRecord } = await import('./admission-accuracy.mjs');
+  const { policyDigest } = await import('./submission-policy.mjs');
+  const db=new DatabaseSync(':memory:');
+  db.exec("CREATE TABLE assignments(request_id TEXT PRIMARY KEY, created_at TEXT, target_worker TEXT, status TEXT, cancelled_at TEXT)");
+  db.prepare("INSERT INTO assignments VALUES('old','2026-01-01T00:00:00Z','dot','queued',NULL)").run();
+  setupAdmissionAccuracy(db); setupAdmissionAccuracy(db); // idempotent
+  const backfilled=readAdmissionRecord(db,'old');
+  assert.equal(backfilled.verdict,'unknown'); assert.equal(backfilled.scope_diff,null);
+  assert.equal(backfilled.reasons[0].code,'unknown_pre_record');
+  const digest=policyDigest({sensitive_paths:['a'],exceptions:[],sandbox_source_exemptions:[]});
+  assert.equal(digest,policyDigest({sandbox_source_exemptions:[],exceptions:[],sensitive_paths:['a']}));
+  assert.notEqual(digest,policyDigest({sensitive_paths:['a'],exceptions:[{id:'x'}],sandbox_source_exemptions:[]}));
+  recordSubmitAdmission(db,'attempt1',null,{verdict:'reject',disposition:'not_stored',
+    reasons:[{verdict:'reject',code:'sensitive_path',field:'scope_paths',message:'m',fix:'f'}],
+    policy_version:1,policy_digest:digest,assignment_schema_version:2,evaluated_at:'2026-01-02T00:00:00Z',
+    scope_diff:{requested:{scope_paths:['secret/x']},effective:{scope_paths:[],scope_excluded:['secret/x']},
+      added:[],removed:['secret/x'],rewritten:[],unchanged_count:0,omitted:{requested:0,effective:0}}});
+  const owner=readAdmissionRecord(db,'attempt1');
+  assert.equal(owner.verdict,'reject'); assert.equal(owner.policy_digest,digest);
+  assert.deepEqual(owner.scope_diff.removed,['secret/x']);
+  const worker=readAdmissionRecord(db,'attempt1',{worker:true});
+  assert.equal(worker.policy_digest,undefined); assert.equal(JSON.stringify(worker).includes('secret/x'),false);
+  assert.throws(()=>recordSubmitAdmission(db,'attempt1',null,{verdict:'admissible',disposition:'stored',reasons:[]}));
 });

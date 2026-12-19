@@ -3,6 +3,7 @@ import { serviceHomeFor } from './default-home.mjs';
 import { secretContent, secretContentRule, hasSecretContent, hasCredentialHints, registerSecret, registeredSecrets } from './redaction.mjs';
 import {gitEnv} from './git-env.mjs';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -136,7 +137,16 @@ export function renderAssignment(assignment) {
   requesterBriefByRenderedAssignment.set(rendered,requesterBrief);
   return rendered;
 }
-function loadPolicy() {
+// Canonical digest of the loaded, normalized policy: the auditable policy identity (file version is constant 1).
+// Key order in the file cannot change it; raw policy is never stored or exposed.
+export function policyDigest(policy) {
+  const canonical=value=>Array.isArray(value)?value.map(canonical)
+    :value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])])):value;
+  const body=canonical({sensitive_paths:policy?.sensitive_paths??[],exceptions:policy?.exceptions??[],
+    sandbox_source_exemptions:policy?.sandbox_source_exemptions??[]});
+  return 'sha256:'+createHash('sha256').update(JSON.stringify(body)).digest('hex');
+}
+export function loadPolicy() {
   const policyName='.config/dot-bridge/submission-policy.json';
   const serviceHome=serviceHomeFor(process.env);
   const file=defaultPath(serviceHome,policyName);
@@ -169,7 +179,7 @@ function loadPolicy() {
   } catch { throw unreadable(); }
   if(!entry) {
     if(legacyEntry) throw legacyLocation();
-    return {version:1,sensitive_paths:[],exceptions:[],sandbox_source_exemptions:[]};
+    const empty={version:1,sensitive_paths:[],exceptions:[],sandbox_source_exemptions:[]}; return {...empty,digest:policyDigest(empty)};
   }
   if(resolvedLegacy&&resolved===resolvedLegacy) throw legacyLocation();
   const relative=path.relative(canonicalHome,resolved);
@@ -199,7 +209,7 @@ function loadPolicy() {
     if(normalized!==e.path||e.path.length>256||e.path.split('/').some(part=>!part||part==='.'||part==='..'||part==='.git')||!isSourceExemptionPath(e.path)) throw new Error('invalid sandbox source exemption path');
     return {github_repo:e.github_repo,path:e.path,blob_sha:e.blob_sha,reason:e.reason};
   });
-  return {version:1,sensitive_paths:(p.sensitive_paths||[]).map(s=>paths([s],'sensitive_paths')[0]),exceptions:(p.exceptions||[]).map(e=>({...e,path:paths([e.path],'exception path')[0]})),sandbox_source_exemptions:sourceExemptions};
+  const loaded={version:1,sensitive_paths:(p.sensitive_paths||[]).map(s=>paths([s],'sensitive_paths')[0]),exceptions:(p.exceptions||[]).map(e=>({...e,path:paths([e.path],'exception path')[0]})),sandbox_source_exemptions:sourceExemptions}; return {...loaded,digest:policyDigest(loaded)};
 }
 // Known secret locations and file formats. A word in an ordinary source or
 // documentation filename is not evidence of a secret.

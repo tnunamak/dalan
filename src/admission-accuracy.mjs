@@ -1,4 +1,5 @@
 import { collectWorkTiming, WORK_TIMING_TYPES } from './work-timing.mjs';
+import { ADMISSION_RECORD_VERSION, DALAN_VERSION } from './contract-versions.mjs';
 
 const FIVE_MINUTES_MS = 5 * 60_000;
 const median = times => { if (!times.length) return null; const sorted=[...times].sort((a,b) => a-b), mid=sorted.length>>1;
@@ -8,11 +9,27 @@ const elapsed = (from, to) => Number.isFinite(to) ? Math.max(0, to - from) : nul
 
 // No foreign key and no CHECK on start: a table-rebuild migration's DROP TABLE assignments must not
 // cascade-delete forecast evidence, and a start value this build does not know must not fail a submit.
+// Admission-record columns are all nullable: NULL scope_diff_json means 'not recorded' (backfilled),
+// never an empty diff. No FK, so clarify/reject attempt rows (no assignment) can be stored.
+export const ADMISSION_RECORD_COLUMNS = Object.freeze({
+  record_version:'INTEGER', verdict:'TEXT', disposition:'TEXT', reasons_json:'TEXT',
+  policy_version:'INTEGER', policy_digest:'TEXT', dalan_version:'TEXT',
+  assignment_schema_version:'INTEGER', evaluated_at:'TEXT', scope_diff_json:'TEXT'});
+const RECORD_DDL = Object.entries(ADMISSION_RECORD_COLUMNS).map(([n,t])=>`, ${n} ${t}`).join('');
 const EVIDENCE_TABLE = name => `CREATE TABLE ${name}(
     request_id TEXT PRIMARY KEY,
     at TEXT NOT NULL, start TEXT NOT NULL,
-    queued_start_p50_ms INTEGER CHECK(queued_start_p50_ms >= 0)
+    queued_start_p50_ms INTEGER CHECK(queued_start_p50_ms >= 0)${RECORD_DDL}
   )`;
+function migrateAdmissionRecord(db) {
+  const cols=new Set(db.prepare('PRAGMA table_info(submit_admission_evidence)').all().map(c=>c.name));
+  for(const [name,type] of Object.entries(ADMISSION_RECORD_COLUMNS))
+    if(!cols.has(name)) db.exec(`ALTER TABLE submit_admission_evidence ADD COLUMN ${name} ${type}`);
+  // Backfill pre-record jobs as unknown with NULL diff; idempotent, never rewrites an existing record.
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments'").get())
+    db.exec(`INSERT OR IGNORE INTO submit_admission_evidence(request_id,at,start,queued_start_p50_ms,record_version,verdict)
+      SELECT request_id,COALESCE(created_at,''),'unknown',NULL,${ADMISSION_RECORD_VERSION},'unknown' FROM assignments`);
+}
 export function setupAdmissionAccuracy(db) {
   const existing = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='submit_admission_evidence'").get();
   if (!existing) {
@@ -20,16 +37,17 @@ export function setupAdmissionAccuracy(db) {
     const interrupted=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='submit_admission_evidence_next'").get();
     if(interrupted) db.exec('ALTER TABLE submit_admission_evidence_next RENAME TO submit_admission_evidence');
     else db.exec(EVIDENCE_TABLE('submit_admission_evidence'));
+    migrateAdmissionRecord(db);
     return;
   }
-  if (!/REFERENCES|CHECK\s*\(\s*start/i.test(existing.sql ?? '')) return;
+  if (!/REFERENCES|CHECK\s*\(\s*start/i.test(existing.sql ?? '')) { migrateAdmissionRecord(db); return; }
   // Migrate a pre-fix table in place, keeping every recorded forecast. One savepoint (R-099): a crash or error between the steps leaves
   // the old table untouched, and a leftover _next table from an earlier attempt is dropped first, so the bridge always starts.
   db.exec('SAVEPOINT admission_evidence_rebuild');
   try {
     db.exec(`DROP TABLE IF EXISTS submit_admission_evidence_next;
       ${EVIDENCE_TABLE('submit_admission_evidence_next')};
-      INSERT INTO submit_admission_evidence_next SELECT request_id,at,start,queued_start_p50_ms FROM submit_admission_evidence;
+      INSERT INTO submit_admission_evidence_next(request_id,at,start,queued_start_p50_ms) SELECT request_id,at,start,queued_start_p50_ms FROM submit_admission_evidence;
       DROP TABLE submit_admission_evidence;
       ALTER TABLE submit_admission_evidence_next RENAME TO submit_admission_evidence;`);
   } catch (error) {
@@ -37,14 +55,55 @@ export function setupAdmissionAccuracy(db) {
     throw error;
   }
   db.exec('RELEASE admission_evidence_rebuild');
+  migrateAdmissionRecord(db);
 }
 
-export function recordSubmitAdmission(db, requestId, forecast) {
-  const p50 = forecast.latency?.started?.p50_ms;
-  db.prepare('INSERT INTO submit_admission_evidence VALUES(?,?,?,?)')
-    .run(requestId,forecast.at,typeof forecast.start==='string'&&forecast.start?forecast.start:'unknown',
-      forecast.start==='queued' && forecast.latency?.started?.insufficient_history===false &&
-      Number.isSafeInteger(p50) && p50>=0 ? p50 : null);
+// One INSERT for forecast + admission record, in the caller's transaction. `admission` is the compiler
+// draft {verdict,disposition,reasons,policy_version,policy_digest,assignment_schema_version,evaluated_at,scope_diff};
+// attempt rows (clarify/reject) pass forecast=null. Records are immutable: a duplicate request_id throws
+// on the PRIMARY KEY and the caller returns the original record (idempotent retry).
+export function recordSubmitAdmission(db, requestId, forecast, admission=null) {
+  const p50 = forecast?.latency?.started?.p50_ms;
+  const a=admission??{};
+  const info=db.prepare(`INSERT INTO submit_admission_evidence(request_id,at,start,queued_start_p50_ms,record_version,verdict,
+      disposition,reasons_json,policy_version,policy_digest,dalan_version,assignment_schema_version,evaluated_at,scope_diff_json)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(request_id) DO UPDATE SET at=excluded.at,start=excluded.start,
+      queued_start_p50_ms=excluded.queued_start_p50_ms,record_version=excluded.record_version,
+      verdict=excluded.verdict,disposition=excluded.disposition,reasons_json=excluded.reasons_json,
+      policy_version=excluded.policy_version,policy_digest=excluded.policy_digest,
+      dalan_version=excluded.dalan_version,assignment_schema_version=excluded.assignment_schema_version,
+      evaluated_at=excluded.evaluated_at,scope_diff_json=excluded.scope_diff_json
+    WHERE submit_admission_evidence.verdict IS NULL OR submit_admission_evidence.verdict='unknown'`)
+    .run(requestId,forecast?.at??a.evaluated_at??new Date().toISOString(),
+      typeof forecast?.start==='string'&&forecast.start?forecast.start:'unknown',
+      forecast?.start==='queued' && forecast.latency?.started?.insufficient_history===false &&
+      Number.isSafeInteger(p50) && p50>=0 ? p50 : null,
+      admission?ADMISSION_RECORD_VERSION:null, a.verdict??null, a.disposition??null,
+      admission?JSON.stringify(a.reasons??[]):null, a.policy_version??null, a.policy_digest??null,
+      admission?DALAN_VERSION:null, a.assignment_schema_version??null, a.evaluated_at??null,
+      a.scope_diff==null?null:JSON.stringify(a.scope_diff));
+  if(!info.changes) throw Object.assign(new Error('admission record already recorded for '+requestId),{code:'admission_record_exists'});
+}
+// Owner view is the full record; worker view omits removed paths, reasons and the policy digest.
+export function readAdmissionRecord(db, requestId, {worker=false}={}) {
+  const has=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='submit_admission_evidence'").get();
+  const row=has?db.prepare('SELECT * FROM submit_admission_evidence WHERE request_id=?').get(requestId):null;
+  if(!row||row.verdict==null||row.verdict==='unknown')
+    return {record_version:ADMISSION_RECORD_VERSION,verdict:'unknown',disposition:row?.disposition??null,
+      reasons:[{verdict:'unknown',code:'unknown_pre_record',field:null,
+        message:'admission was not recorded for this job (submitted before the admission record)',fix:null}],
+      policy_version:null,policy_digest:null,dalan_version:null,assignment_schema_version:null,
+      evaluated_at:null,scope_diff:null};
+  const parse=(v,f)=>{try{return v==null?f:JSON.parse(v);}catch{return f;}};
+  const scopeDiff=parse(row.scope_diff_json,null);
+  if(worker) return {record_version:row.record_version??ADMISSION_RECORD_VERSION,verdict:row.verdict,
+    disposition:row.disposition,evaluated_at:row.evaluated_at,
+    effective_scope:scopeDiff?.effective?{scope_paths:scopeDiff.effective.scope_paths??[],output_paths:scopeDiff.effective.output_paths??[]}:null};
+  return {record_version:row.record_version??ADMISSION_RECORD_VERSION,verdict:row.verdict,
+    disposition:row.disposition,reasons:parse(row.reasons_json,[]),policy_version:row.policy_version,
+    policy_digest:row.policy_digest,dalan_version:row.dalan_version,
+    assignment_schema_version:row.assignment_schema_version,evaluated_at:row.evaluated_at,scope_diff:scopeDiff};
 }
 
 export function readAdmissionAccuracy(db, {worker=null, since, now=Date.now()}) {
