@@ -6814,6 +6814,23 @@ export class Store {
     const handoffExcluded=handoffExclusions===null?null:a=>a.request_id===reservedId||this.handoffLapsed(a.request_id,worker);
     // rel91: with W1 live the signal count judges its rows in the chooser's order too, the order claims are granted in.
     const arrange=rows=>signalCount&&!w1Live()?rows:this.w1Arrange(rows,{fillerOpen:filler>0,reservedId:handoffExcluded?null:reservedId??null,excluded:handoffExcluded});
+    if(stream&&!w1Live()) {
+      // With no active fairness chooser, SQL already gives the exact reservation/list order.
+      // Do not pre-limit SQL: hidden or blocked rows must not hide a later claimable row.
+      // This bounds JS materialization only. SQL's sort and traversal can still do work.
+      const ready=[];
+      if(batchReadyLimit<=0)return ready;
+      for(const row of query.iterate(...bindings)) {
+        if(!visible(row))continue;
+        const candidate=classify(row);
+        if(candidate.blocked||candidate.reserve_hold!==1&&!(filler-- > 0))continue;
+        const item=display(candidate);
+        if(this.offerRefusals([item],worker,{batch:true},blocked).has(item.request_id))continue;
+        ready.push(item);
+        if(ready.length>=batchReadyLimit)break;
+      }
+      return ready;
+    }
     if(stream) {
       const taken=[];
       let refused=new Map(), checkedCount=0, recheckAt=Math.max(1,batchReadyLimit);

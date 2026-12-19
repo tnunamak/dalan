@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 // These fixtures model a qualified route (w1QualifiedReservationWidth 8) so multi-slot batch rules stay covered; the
 // unqualified width-1 default (W1-03, Amendment 6) is tested in 'an unqualified route reserves one seat per batch poll'.
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -40,6 +40,42 @@ const take=(store,opts=options)=>(id,acquisition_id,mode)=>
   store.claim(id,claimant,subject,8,null,worker,acquisition_id,opts.leaseMs,undefined,opts.connectionId,mode);
 const impossible=()=>assert.fail('no callback may create more claims');
 const noGrant=(slot,reason,request_id)=>({slot,...(request_id?{request_id}:{}),status:'not_granted',reason});
+
+test('non-W1 bounded ready prefix scans past excluded rows in SQL order without materializing the tail',()=>{
+  const source=readFileSync(new URL('./store.mjs',import.meta.url),'utf8');
+  const start=source.indexOf("  listPending(worker='dot',"),end=source.indexOf('  pendingResumeOffers(',start);
+  const Stub=Function('PENDING_COLUMNS','PARKED_SQL','live','listOrder','w1LegacyAdmissionClosed',
+    'w1Live','withoutRequesterLocalContext','triageFields','return class {\n'+source.slice(start,end)+'\n}')(
+    'fixture',()=> '0',()=> '1',()=> 'fixture_order',()=>false,()=>false,x=>x,()=>({}));
+  const polled=[];
+  const store=new Stub();
+  const rows=['reserved','hidden','blocked','ready','unvisited'].map(id=>({
+    request_id:id,payload:'{"brief":"ordinary fixture"}',created_at:'2026-12-19',reserve_hold:id==='reserved'?1:0,
+  }));
+  store.destinationBlockRecheck=()=>()=>false;
+  store.admissionReservation=()=>({request_id:'reserved'});
+  store.activeCallerReserve=()=>0;
+  store.nowMs=()=>0;
+  store.workers={legacy:false};
+  store.orderStamp=()=>null;
+  store.w1Visible=row=>row.request_id!=='hidden';
+  store.queuedOfferUncertain=()=>false;
+  store.pendingBlocked=row=>row.request_id==='blocked';
+  store.offerRefusals=()=>new Map();
+  store.db={prepare(sql) {
+    if(!sql.includes('FROM assignments'))return {};
+    assert.match(sql,/ORDER BY CASE WHEN request_id=\? THEN 0 ELSE 1 END,fixture_order/);
+    return {
+      all:()=>assert.fail('bounded non-W1 ready scan must not materialize queued rows'),
+      *iterate(...bindings){
+        assert.deepEqual(bindings,['dot','reserved']);
+        for(const row of rows){polled.push(row.request_id);yield row;}
+      },
+    };
+  }};
+  assert.deepEqual(store.listPending('dot',{batch:true,batchReadyLimit:2}).map(x=>x.request_id),['reserved','ready']);
+  assert.deepEqual(polled,['reserved','hidden','blocked','ready']);
+});
 
 test('substantive progress renews the lease and an exact repeat does not',t=>{
   const a='only_progress_fixture',b='recent_work_fixture';
