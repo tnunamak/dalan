@@ -38,7 +38,7 @@ try {
 
   store=new Store(file);
   const upgraded=snapshot(store.db);
-  assert.equal(upgraded.version,90,'schema 69 must advance to 90 in one open');
+  assert.equal(upgraded.version,91,'schema 69 must advance to 91 in one open');
   assert.deepEqual(upgraded.tables.relationships,[],'new relationships table must be empty');
   assert.ok(upgraded.schema.find(row=>row.type==='table'&&row.name==='relationships'));
   assert.ok(store.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='relationship_id'").get());
@@ -61,6 +61,6 @@ try {
 
   store.db.close();store=null;
   store=new Store(file);
-  assert.deepEqual(snapshot(store.db),upgraded,'reopening schema 90 must change nothing');
-  console.log('MIGRATION: 69 -> 90; 1 C3-scoped grant preserved; reopen 90 unchanged');
+  assert.deepEqual(snapshot(store.db),upgraded,'reopening schema 91 must change nothing');
+  console.log('MIGRATION: 69 -> 91; 1 C3-scoped grant preserved; reopen 91 unchanged');
 } finally {store?.db.close();fs.rmSync(home,{recursive:true,force:true});}

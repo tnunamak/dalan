@@ -204,7 +204,7 @@ test('R-135: a database already at schema 88 is copied before this wave rebuilds
   db.exec('PRAGMA user_version=88');
   db.close();
   const upgraded = new Store(file, { allowDefaultHomeMigration: true });
-  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 90);
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, SUPPORTED_SCHEMA_VERSION);
   upgraded.db.close();
   const copies = fs.readdirSync(dir).filter(name => name.endsWith('.bak'));
   assert.equal(copies.length, 1);
@@ -227,4 +227,67 @@ test('restore-check warns when the archive schema differs from this install', ()
   const older = run(30);
   assert.match(older.stderr, /archive is from an older Dalan.*upgraded.*pre-upgrade copy/);
   fs.rmSync(dir, { recursive: true });
+});
+
+test('schema 91 seals a schema-90 copy and commits the compatibility fence with the migration', t => {
+  const dir = tmp(), file = path.join(dir, 'bridge.db');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const existing = new Store(file);
+  existing.db.exec("CREATE TABLE fixture_data(value TEXT); INSERT INTO fixture_data VALUES ('retained'); PRAGMA user_version=90;");
+  existing.db.close();
+  const version = () => {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { return db.prepare('PRAGMA user_version').get().user_version; }
+    finally { db.close(); }
+  };
+
+  const transaction = Store.prototype.transaction;
+  Store.prototype.transaction = function failMigrationAtCommit(fn) {
+    return transaction.call(this, () => {
+      const result = fn();
+      if (this.db.prepare('PRAGMA user_version').get().user_version === 91)
+        throw new Error('fixture stops before the schema-91 commit');
+      return result;
+    });
+  };
+  try { assert.throws(() => new Store(file), /fixture stops before the schema-91 commit/); }
+  finally { Store.prototype.transaction = transaction; }
+
+  assert.equal(version(), 90, 'the compatibility fence rolls back with the migration');
+  const copies = fs.readdirSync(dir).filter(name => name.startsWith('bridge.db.pre-v90-'));
+  assert.equal(copies.length, 1);
+  const backup = path.join(dir, copies[0]);
+  assert.ok(isSealed(backup));
+  assert.equal(readSealedHeader(backup).header.schema, 90);
+
+  const upgraded = new Store(file);
+  try {
+    assert.equal(version(), 91);
+    assert.equal(upgraded.db.prepare('SELECT value FROM fixture_data').get().value, 'retained');
+  } finally { upgraded.db.close(); }
+  // Reopening at the current version does not create another pre-upgrade copy.
+  const after = fs.readdirSync(dir).filter(name => name.endsWith('.bak'));
+  new Store(file).db.close();
+  assert.deepEqual(fs.readdirSync(dir).filter(name => name.endsWith('.bak')), after);
+});
+
+test('a future schema refuses a fresh Store open with a typed, actionable error before bootstrap', t => {
+  const dir = tmp(), file = path.join(dir, 'bridge.db');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const db = new DatabaseSync(file);
+  db.exec('PRAGMA user_version=92;');
+  db.close();
+  assert.throws(() => new Store(file), error => {
+    assert.equal(error.code, 'unsupported_schema_version');
+    assert.equal(error.foundVersion, 92);
+    assert.equal(error.supportedVersion, 91);
+    assert.match(error.message, /schema version 92 is newer than supported version 91/);
+    assert.match(error.message, /Do not reset user_version/);
+    return true;
+  });
+  const check = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 92);
+    assert.equal(check.prepare("SELECT name FROM sqlite_schema WHERE name='assignments'").get(), undefined);
+  } finally { check.close(); }
 });

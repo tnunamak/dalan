@@ -144,7 +144,7 @@ function scopePathsOrNull(paths) {
   try { return JSON.parse(paths); } catch { return null; }
 }
 
-export const SUPPORTED_SCHEMA_VERSION = 90;
+export const SUPPORTED_SCHEMA_VERSION = 91;
 const ADMISSION_RESERVATION_MS = 15_000;
 // W1-20 v3-silent: a held-job notice the owner channel did not take is retried after ten minutes (src/alerts.mjs).
 const HELD_NOTICE_RETRY_MS = 600_000;
@@ -200,7 +200,9 @@ function validateQuestion(questionId,text) {
 }
 
 function unsupportedSchemaVersion(found,filename) {
-  return new Error(`database schema version ${found} is newer than supported version ${SUPPORTED_SCHEMA_VERSION}, so this Dalan cannot open it. ${schemaRefusalFix(filename,SUPPORTED_SCHEMA_VERSION)} Do not reset user_version.`);
+  return Object.assign(new Error(`database schema version ${found} is newer than supported version ${SUPPORTED_SCHEMA_VERSION}, so this Dalan cannot open it. ${schemaRefusalFix(filename,SUPPORTED_SCHEMA_VERSION)} Do not reset user_version.`), {
+    code: 'unsupported_schema_version', foundVersion: found, supportedVersion: SUPPORTED_SCHEMA_VERSION,
+  });
 }
 
 // Owner decisions on a finished result, in the words the CLI takes. 'stale' is only ever written by the sweep.
@@ -1903,6 +1905,9 @@ export class Store {
           BEGIN SELECT RAISE(ABORT,'subscription storage requires encryption'); END`);
       }
       installStoreWitness(this.db);
+      // New opens by schema-90 builds must refuse once the enforcement migration commits.
+      // This is an open-time compatibility fence, not revocation of an already-open handle.
+      if(version<91) this.db.exec('PRAGMA user_version=91;');
     });
   }
   sealSubscription(id, field, value) { return this.subscriptionCodec.seal(value, `subscriptions:${id}:${field}`); }
