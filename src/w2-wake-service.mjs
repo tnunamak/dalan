@@ -351,6 +351,8 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     let requestId, eventId;
     try { [requestId,eventId]=JSON.parse(effectId); } catch { return {state:'held',reason:'inbox_only:effect_invalid'}; }
     if(typeof claim!=='function'||typeof route!=='string') return {state:'held',reason:'inbox_only:claim_unavailable'};
+    if(route.startsWith('resume:')&&route!==`resume:${harness}:${sessionId}`)
+      return {state:'held',reason:'inbox_only:session_identity_unverified'};
     const accountRefusal=()=>{
       try { checkHarnessAccount({harness,effectId}); return null; }
       catch(error) { return typed(error.code??'harness_account_unqualified'); }

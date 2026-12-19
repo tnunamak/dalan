@@ -322,14 +322,51 @@ export function settleOverdueVerifications(db,{nowMs,maxOpenMs=VERIFICATION_OPEN
   return settled;
 }
 
+// The saved verdict is not itself evidence. Recovery may only promote a
+// settled owner pass joined to the original sealed bytes and owner run receipts.
+function settledPassMatches({leg,candidate,receiptBody,receipt,requestId}) {
+  const plan=receiptBody?.plan, bound=receiptBody?.candidate;
+  const body=leg.receipt, verification=body.verification, runs=body.receipts;
+  const digest=value=>typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
+  if(leg.state!=='done'||body.state!=='passed'||candidate?.state!=='materialized'||
+     candidate.request_id!==requestId||candidate.report_id!==receipt||
+     !bound?.artifact_id||candidate.artifact_id!==bound.artifact_id||
+     !digest(bound.sha256)||candidate.patch_sha256!==bound.sha256||
+     !digest(candidate.tree_digest)||!digest(candidate.execution_input_sha256)||
+     !plan?.id||verification.plan?.id!==plan.id||verification.plan.version!==plan.version||
+     !Array.isArray(plan.checks)||!Array.isArray(plan.acceptance)||!Array.isArray(runs)||
+     !Array.isArray(verification.checks)||!Array.isArray(verification.acceptance)) return false;
+  const exactList=(observed,expected)=>observed.length===expected.length&&
+    expected.every(id=>observed.filter(check=>check?.check_id===id).length===1);
+  if(!exactList(verification.checks,plan.checks)||!exactList(verification.acceptance,plan.acceptance)) return false;
+  const required=new Set([...plan.checks,...plan.acceptance]);
+  const checks=[...verification.checks,...verification.acceptance];
+  return required.size>0&&[...required].every(checkId=>{
+    const matching=checks.filter(check=>check?.check_id===checkId);
+    const runId=matching[0]?.check_run_id;
+    // A check can be in both the default and acceptance lists. It must
+    // name the same run in both places, not manufacture a second check.
+    const count=Number(plan.checks.includes(checkId))+Number(plan.acceptance.includes(checkId));
+    if(matching.length!==count||typeof runId!=='string'||!runId||
+       !matching.every(check=>check.state==='passed'&&check.check_run_id===runId)) return false;
+    const exact=runs.filter(run=>run?.run_id===runId);
+    const run=exact[0];
+    return exact.length===1&&run.request_id===requestId&&run.report_id===receipt&&run.check_id===checkId&&
+      run.plan_id===plan.id&&run.plan_version===plan.version&&run.state==='passed'&&run.exit_code===0&&
+      run.candidate_tree_digest===candidate.tree_digest&&run.start_tree_digest===candidate.tree_digest&&
+      run.end_tree_digest===candidate.tree_digest&&run.execution_input_sha256===candidate.execution_input_sha256&&
+      run.immutable_input_snapshot==='verified';
+  });
+}
+
 export function readDelegatedResult(db,receipt) {
-  const row=db.prepare('SELECT fields FROM delegated_results WHERE report_id=?').get(receipt);
+  const row=db.prepare('SELECT request_id,fields FROM delegated_results WHERE report_id=?').get(receipt);
   if(!row) return null;
   const fields=JSON.parse(row.fields);
   delete fields._busy_finish_replay;
   fields.verification=withCheckEvidence(fields.verification);
   const obligations=db.prepare(`SELECT kind,state,operation_id,receipt,created_at,updated_at
-    FROM delegated_result_obligations WHERE report_id=? ORDER BY kind`).all(receipt)
+    FROM delegated_result_obligations WHERE report_id=? AND request_id=? ORDER BY kind`).all(receipt,row.request_id)
     // Old stores wrote no-op rows; do not expose them as success or refusal.
     .filter(({kind,operation_id})=>!(kind==='verification'&&fields.verification.state==='not_run'&&operation_id!==receipt+':verification')&&
       !(kind==='landing'&&fields.landing.state==='not_requested'))
@@ -342,7 +379,7 @@ export function readDelegatedResult(db,receipt) {
     fields.completion=pending.length?{state:'provisional',pending}:{state:'terminal'};
     if(landing.state!=='done')fields.not_applied=[{result_id:receipt,reason:fields.landing.reason}];
   }
-  const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=?').get(receipt);
+  const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=? AND request_id=?').get(receipt,row.request_id);
   if(fields.candidate?.state==='materialized') {
     const {materialized_path,...publicCandidate}=fields.candidate;
     fields.candidate=publicCandidate;
@@ -355,8 +392,20 @@ export function readDelegatedResult(db,receipt) {
     state!=='open'&&body?.verification&&typeof body.verification==='object'&&!Array.isArray(body.verification)&&
     ['passed','failed','not_run'].includes(body.verification.state));
   if(leg) {
-    fields.verification=withCheckEvidence(leg.receipt.verification);
-    if(receiptBody&&Array.isArray(leg.receipt.receipts)) receiptBody.e5_check_runs=leg.receipt.receipts;
+    if(leg.receipt.verification.state==='passed'&&!settledPassMatches({
+      leg,candidate:fields.candidate,receiptBody,receipt,requestId:row.request_id
+    })) {
+      const reason='verification_receipt_mismatch';
+      fields.verification={state:'not_run',reason,plan:null,checks:[],acceptance:[]};
+      // Do not let a contradictory pass leak through the alternative
+      // evidence list. The original durable records remain unchanged.
+      leg.state='unresolved';
+      leg.receipt={state:'not_run',reason};
+      if(receiptBody) delete receiptBody.e5_check_runs;
+    } else {
+      fields.verification=withCheckEvidence(leg.receipt.verification);
+      if(receiptBody&&Array.isArray(leg.receipt.receipts)) receiptBody.e5_check_runs=leg.receipt.receipts;
+    }
   }
   return {...fields,obligations,...(receiptBody?{receipts:receiptBody}:{})};
 }

@@ -524,6 +524,7 @@
   "node --test scripts/continuing-attachment-wire.test.mjs",
   "node --test scripts/continuing-checkpoint-journey.test.mjs",
   "node --test scripts/continuity-label.test.mjs",
+  "node --test scripts/harness-resume-identity-431.test.mjs",
   "node --test scripts/continuing-requester-cli.test.mjs",
   "node --test scripts/cli-forecast-preview.test.mjs",
   "node --test src/admission-accuracy.test.mjs",
