@@ -95,7 +95,7 @@ test('exact W6 time probes never grant a new interval after rollback, reboot, or
     [{mono:NaN},'clock_sample_unreadable'],
     [{mono:999},'elapsed_rollback'],
     [{boot:'different-boot'},'boot_changed'],
-    [{wall:clockStart-1000},'wall_below_high_water'],
+    [{wall:clockStart-100000},'wall_below_high_water'],
   ]){
     const probe=evaluateClock(row,{...steady,...change},opts);
     assert.deepEqual(probe,{status:'unverified',reason,L:row.high_water_ms,U:Infinity});

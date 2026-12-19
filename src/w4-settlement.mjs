@@ -8,7 +8,7 @@
 // N_i is the bridge's settlement capacity. Relationship caps N_i,r apply per worker relationship.
 import { createHash, randomUUID } from 'node:crypto';
 import { createW4ServiceReference } from './w4-service-health.mjs';
-import { createSettlementClock } from './w4-clock.mjs';
+import { createSettlementClock, W4_CLOCK_MAX_GROWTH_MS } from './w4-clock.mjs';
 import { createDrainMeter } from './w4-drain-meter.mjs';
 import { refusalText } from './requester-advice.mjs';
 import { createRecoveryCatchup, RECOVERY_REASON } from './w4-restore.mjs';
@@ -184,10 +184,19 @@ export function createSettlement(store, options = {}) {
   const meter = createDrainMeter(() => store.nowMs());
   const clock = createSettlementClock(store, { uncertaintyMs: cfg.clockUncertaintyMs, elapsedWitness: cfg.elapsedWitness !== false });
   // A reopened Store must honor its prior authority even before the first scheduled drain.
+  // Work accepted by a prior Store must not be re-dated from an unverified wall on reopen. The
+  // explicitly injected wall-only library fixture has no witness and remains opt-out before a drain.
+  if (cfg.elapsedWitness !== false && !clock.hasAnchor() && (
+    db.prepare("SELECT 1 FROM settlement_envelopes WHERE state IN ('open','isolated') LIMIT 1").get() ||
+    db.prepare("SELECT 1 FROM assignments WHERE status IN ('queued','claimed') LIMIT 1").get())) {
+    clock.holdMissingAnchor(db.prepare('SELECT cutoff_ms FROM settlement_service WHERE id=1').get().cutoff_ms);
+  }
   const reopenedAuthority = clock.hasAnchor();
   const clockRequired = () => armed || reopenedAuthority;
   const opening = reopenedAuthority ? clock.read().L : store.nowMs();
-  const recovery = createRecoveryCatchup({ db, tenant: LOCAL_TENANT, openedMs: Math.floor(opening), budget: cfg.budget, intervalMs: cfg.intervalMs, uncertaintyMs: cfg.clockUncertaintyMs });
+  const openingCutoff = Number.isFinite(opening) ? Math.floor(opening)
+    : db.prepare('SELECT cutoff_ms FROM settlement_service WHERE id=1').get().cutoff_ms;
+  const recovery = createRecoveryCatchup({ db, tenant: LOCAL_TENANT, openedMs: openingCutoff, openedTickMs: tick(), budget: cfg.budget, intervalMs: cfg.intervalMs, uncertaintyMs: cfg.clockUncertaintyMs });
   const row = id => db.prepare("SELECT * FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(id);
   const kindHandlers = new Map(), jobDeadlineHooks = [];
   const meta = () => db.prepare('SELECT * FROM settlement_service WHERE id=1').get();
@@ -370,7 +379,7 @@ export function createSettlement(store, options = {}) {
     if (clock.versionPaused()) {
       throw typed('settlement_version_unverified', `The bridge found settlement records from a newer Dalan version and paused new ${what} intake until the operator reconciles them.`);
     }
-    const held = recovery.held(store.nowMs());
+    const held = recovery.held(tick());
     if (held) throw typed('settlement_service_unverified', `The bridge is settling ${held.remaining} deadlines that came due while it was stopped, oldest first, and admits no new ${what} until they are settled (expected within ${Math.ceil(held.bound_ms / 1000)} s).`,
       { reason: RECOVERY_REASON });
   }
@@ -555,7 +564,7 @@ export function createSettlement(store, options = {}) {
     drain() {
       if (lastDrainTick !== null && tick() - lastDrainTick < cfg.intervalMs) return { status: 'not_due', ended: [] };
       armed = true;
-      recovery.arm(store.nowMs());
+      recovery.arm(tick());
       lastAttemptTick = tick();
       const startTick = lastAttemptTick;
       // v3 W4.1: a version-unverified profile pauses its normal drain until the operator reconciles it.
@@ -776,16 +785,21 @@ export function createSettlement(store, options = {}) {
       // intake open while every submit is being refused.
       const intake = g.status === 'held' ? 'settlement_service_unverified'
         : clock.versionPaused() ? 'settlement_version_unverified'
-        : recovery.held(store.nowMs()) ? RECOVERY_REASON
+        : clockRequired() && clock.read().status !== 'verified' ? 'clock_unverified'
+        : recovery.held(tick()) ? RECOVERY_REASON
         : own.weighted + 1 + RESERVED_TRANSITIONS_PER_JOB > cfg.capacity ? 'closed_until_capacity' : 'open';
       return { capacity: cfg.capacity, open: own.n - (own.isolated ?? 0), isolated: own.isolated ?? 0,
         ...(own.weighted > cfg.capacity ? { over_capacity: own.weighted - cfg.capacity } : {}),
         intake, ...clock.status(),
         next_due_at: oldest == null ? null : new Date(oldest).toISOString(), opportunity: m.opportunity_seq,
         service: g.status === 'held' ? `held:${g.reason}` : g.status, ...(lastError ? { last_error: lastError } : {}),
-        ...(recovery.status(store.nowMs()) ? { recovery: recovery.status(store.nowMs()) } : {}),
+        ...(recovery.status(tick()) ? { recovery: recovery.status(tick()) } : {}),
         ...(lastAttemptTick === null ? {} : { last_attempt_ms_ago: tick() - lastAttemptTick }),
-        drain_bound: meter.view({ capacity: cfg.capacity, budget: cfg.budget, clockUncertaintyMs: cfg.clockUncertaintyMs }) };
+        // A qualified widened interval can lag true time by its whole maximum width. The meter
+        // still labels this a configured/sample bound, not proof of observed on-time settlement.
+        drain_bound: meter.view({ capacity: cfg.capacity, budget: cfg.budget,
+          clockUncertaintyMs: cfg.elapsedWitness === false ? cfg.clockUncertaintyMs
+            : 2 * (cfg.clockUncertaintyMs + W4_CLOCK_MAX_GROWTH_MS) }) };
     },
     unalertedFaults() {
       return db.prepare('SELECT kind,obligation_id,request_id,incident_id,repair_class,at FROM settlement_faults WHERE alerted_at IS NULL ORDER BY seq LIMIT 20').all();

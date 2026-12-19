@@ -58,14 +58,14 @@ export function carryLiveHighWater(staged, live) {
 // construction and records the backlog, so held() names the remaining backlog from open -- before the first drain -- until the drain
 // has settled every envelope that was due at open. The drain already serves the oldest (due_ms, seq) first, so these are the reserved
 // turns; no new work is admitted ahead of them. The expected bound is the clock-uncertainty cutoff lag S (`uncertaintyMs`, as in the
-// drain meter), plus one clock requalify window (after a boot change -- every restart on a host with no boot id -- the authority
-// clock is frozen for W4_CLOCK_REQUALIFY_MS and the backlog cannot settle), plus one drain round per `budget` envelopes; status()
-// reports the measured catch-up time and any miss against that bound instead of restarting the stopwatch.
-export function createRecoveryCatchup({ db, tenant, openedMs, budget, intervalMs, uncertaintyMs = 2_000, requalifyMs = W4_CLOCK_REQUALIFY_MS }) {
+// drain meter), plus the configured clock requalification allowance and one round per `budget` envelopes.
+// This is a measurement, not a deadline for operator attestation after an unknown boot or clock.
+// The opening cutoff and elapsed observation have different clocks: never subtract a UTC cutoff from a monotonic tick.
+export function createRecoveryCatchup({ db, tenant, openedMs, openedTickMs = openedMs, budget, intervalMs, uncertaintyMs = 2_000, requalifyMs = W4_CLOCK_REQUALIFY_MS }) {
   const remaining = () => hasTable(db, 'settlement_envelopes')
     ? db.prepare("SELECT count(*) n, min(due_ms) oldest FROM settlement_envelopes WHERE tenant=? AND state='open' AND due_ms<=?").get(tenant, openedMs)
     : { n: 0, oldest: null };
-  let armedAt = openedMs, backlog = remaining().n, caughtUpAt = backlog === 0 ? openedMs : null;
+  let armedAt = openedTickMs, backlog = remaining().n, caughtUpAt = backlog === 0 ? openedTickMs : null;
   const boundMs = () => uncertaintyMs + requalifyMs + Math.ceil(backlog / budget) * intervalMs;
   return {
     arm(nowMs) {

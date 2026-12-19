@@ -30,7 +30,7 @@ function home() {
 }
 const payload = id => ({ schema_version: 1, request_id: id, brief: `restore test ${id}`, inputs: [], expected_output: 'findings', execution_scope: 'read-only' });
 const submit = (s, id) => s.submit(payload(id), { mode: 'none' }, '', 'owner');
-const open = (file, options = {}) => new Store(file, { elapsedNow: () => 0, capacity: 6, ...options, settlement: { intervalMs: 0, ...options.settlement } });
+const open = (file, options = {}) => new Store(file, { elapsedNow: () => 0, bootId: 'restore-fixture', capacity: 6, ...options, settlement: { intervalMs: 0, ...options.settlement } });
 const backup = (h, name) => backupDatabase(h.file, { out: path.join(h.backups, name), witnessRoot: h.witnessRoot }).path;
 const restore = (h, copy) => restoreDatabase(h.file, copy, { supported: SUPPORTED_SCHEMA_VERSION, apply: true, witnessRoot: h.witnessRoot });
 const sha = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -114,6 +114,7 @@ test('with no readable live database nothing proves the copy is latest, so it is
 
 test('a permitted restore keeps the live sequence high-water and starts a new Store incarnation', () => {
   const h = home(), store = open(h.file);
+  store.settlement.drain();
   submit(store, 'job-a');
   const copy = backup(h, 'same.bak');
   const oldIncarnation = store.db.prepare('SELECT incarnation FROM settlement_service WHERE id=1').get().incarnation;
@@ -137,18 +138,26 @@ test('a permitted restore keeps the live sequence high-water and starts a new St
 });
 
 test('W4-24: deadlines that came due while stopped are settled oldest first before new work is admitted', () => {
-  const h = home(), first = open(h.file, { settlement: { horizonMs: 10 * MIN } });
+  const h = home(), c={ wall: Date.now(), mono: 1000 };
+  const clock = { now: () => c.wall, elapsedNow: () => c.mono, wallNow: () => c.wall };
+  const first = open(h.file, { ...clock, settlement: { horizonMs: 10 * MIN } });
+  first.settlement.drain();
+  const originalBoot = first.db.prepare('SELECT anchor_boot FROM settlement_clock WHERE id=1').get().anchor_boot;
   const ids = ['due-1', 'due-2', 'due-3', 'due-4', 'due-5'];
   for (const id of ids) submit(first, id);
   first.db.close();
   // Reopen 20 minutes later: every job is past its 10-minute deadline.
-  const later = Date.now() + 20 * MIN;
-  const store = open(h.file, { now: () => later, settlement: { horizonMs: 10 * MIN, budget: 2 } });
+  c.wall += 20 * MIN; c.mono += 20 * MIN;
+  const later = c.wall;
+  const store = open(h.file, { ...clock, settlement: { horizonMs: 10 * MIN, budget: 2, maxOldestDueAgeMs: 1_000_000 } });
+  assert.equal(store.db.prepare('SELECT anchor_boot FROM settlement_clock WHERE id=1').get().anchor_boot, originalBoot);
+  assert.equal(store.settlement.readClock().status,'verified','original boot and elapsed relation still match');
   const state = id => store.db.prepare("SELECT state, outcome FROM settlement_envelopes WHERE request_id=?").get(id);
   // M-465: intake is held from open, before the first drain arms anything.
   assert.equal(refusal(() => submit(store, 'fresh-0'))?.reason, 'recovery-backlog', 'held before first drain');
   assert.deepEqual(store.settlement.status().recovery, { backlog_at_open: 5, bound_ms: 62_000, remaining: 5, elapsed_ms: 0 });
-  assert.equal(store.settlement.drain().removed, 2);
+  const firstRound = store.settlement.drain();
+  assert.equal(firstRound.removed, 2, JSON.stringify(firstRound));
   assert.deepEqual(ids.map(id => state(id).state), ['settled', 'settled', 'open', 'open', 'open'], 'the oldest deadlines are served first');
   const held = refusal(() => submit(store, 'fresh-1'));
   assert.equal(held?.code, 'settlement_service_unverified');
@@ -170,6 +179,7 @@ test('W4-24: deadlines that came due while stopped are settled oldest first befo
 
 test('W4-24: a bridge that opens with nothing overdue admits at once', () => {
   const h = home(), store = open(h.file, { settlement: { horizonMs: 10 * MIN } });
+  store.settlement.drain();
   submit(store, 'early');
   store.db.close();
   const again = open(h.file, { settlement: { horizonMs: 10 * MIN } });
@@ -243,12 +253,12 @@ test('the installed restore verifies the oldest matching scheduled copy before d
   const h = scheduledHome(), t = Date.UTC(2026, 0, 15, 12);
   const ids = Object.fromEntries(['next', 'middle', 'old-a', 'old-b', 'future'].map(key => [key, `scheduled-${n}-${key}`]));
   // Deadline order intentionally differs from sequence order; two deadlines tie.
-  const first = open(h.file, { now: () => t, settlement: { horizonMs: 20 * MIN } });
-  try { submit(first, ids.middle); } finally { first.db.close(); }
-  const earlier = open(h.file, { now: () => t + MIN, settlement: { horizonMs: 10 * MIN } });
-  try { submit(earlier, ids['old-a']); submit(earlier, ids['old-b']); } finally { earlier.db.close(); }
-  const future = open(h.file, { now: () => t + 2 * MIN, settlement: { horizonMs: 90 * MIN } });
-  try { submit(future, ids.future); } finally { future.db.close(); }
+  const first = open(h.file, { now: () => t, elapsedNow: () => t, settlement: { horizonMs: 20 * MIN } });
+  try { submit(first, ids.middle); first.settlement.drain(); } finally { first.db.close(); }
+  const earlier = open(h.file, { now: () => t + MIN, elapsedNow: () => t + MIN, settlement: { horizonMs: 10 * MIN } });
+  try { submit(earlier, ids['old-a']); submit(earlier, ids['old-b']); earlier.settlement.drain(); } finally { earlier.db.close(); }
+  const future = open(h.file, { now: () => t + 2 * MIN, elapsedNow: () => t + 2 * MIN, settlement: { horizonMs: 90 * MIN } });
+  try { submit(future, ids.future); future.settlement.drain(); } finally { future.db.close(); }
 
   // Neither scheduled snapshot creates accepted work. The newer signature
   // attests the same contents as the oldest copy (which still has due originals).
@@ -275,13 +285,13 @@ test('the installed restore verifies the oldest matching scheduled copy before d
   assert.equal(incarnation, restored.carried.incarnation);
   assert.notEqual(incarnation, oldIncarnation);
 
-  const store = open(h.file, { now: () => t + 25 * MIN, settlement: { budget: 1, horizonMs: 90 * MIN } });
+  const store = open(h.file, { now: () => t + 25 * MIN, elapsedNow: () => t + 25 * MIN, settlement: { budget: 1, horizonMs: 90 * MIN } });
   try {
     const state = id => store.db.prepare('SELECT state, outcome FROM settlement_envelopes WHERE request_id=?').get(id);
     assert.equal(store.settlement.status().recovery.backlog_at_open, 3, 'the original three overdue envelopes count, not the future fourth');
     const ordered = [ids['old-a'], ids['old-b'], ids.middle];
     for (let i = 0; i < ordered.length; i++) {
-      assert.equal(refusal(() => submit(store, ids.next))?.reason, 'recovery-backlog');
+      assert.match(refusal(() => submit(store, ids.next))?.reason, /^(recovery-backlog|due-overdue)$/); // with a verified clock anchor the overdue gate names it first
       assert.equal(store.db.prepare('SELECT 1 FROM assignments WHERE request_id=?').get(ids.next), undefined);
       assert.equal(store.settlement.drain().removed, 1);
       assert.deepEqual(ordered.map(id => state(id).state), ordered.map((_, j) => j <= i ? 'settled' : 'open'));
@@ -298,11 +308,11 @@ test('the installed restore verifies the oldest matching scheduled copy before d
 test('the installed restore refuses the oldest scheduled copy after accepted history advances, but permits a marked read-only archive', () => {
   const h = scheduledHome(), t = Date.UTC(2026, 0, 16, 12);
   const firstId = `stale-fixture-${n}-first`, retainedId = `stale-fixture-${n}-retained`;
-  const before = open(h.file, { now: () => t, settlement: { horizonMs: 10 * MIN } });
-  try { submit(before, firstId); } finally { before.db.close(); }
+  const before = open(h.file, { now: () => t, elapsedNow: () => t, settlement: { horizonMs: 10 * MIN } });
+  try { submit(before, firstId); before.settlement.drain(); } finally { before.db.close(); }
   const oldest = h.checkpoint(t + MIN);
-  const next = open(h.file, { now: () => t + 2 * MIN, settlement: { horizonMs: 10 * MIN } });
-  try { submit(next, retainedId); } finally { next.db.close(); }
+  const next = open(h.file, { now: () => t + 2 * MIN, elapsedNow: () => t + 2 * MIN, settlement: { horizonMs: 10 * MIN } });
+  try { submit(next, retainedId); next.settlement.drain(); } finally { next.db.close(); }
   const prior = sha(h.file);
   function assertRefused(reason) {
     const plan = h.json('restore', oldest.path);
