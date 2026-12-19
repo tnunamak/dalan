@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { managedUpdatePreCopies, retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
+import { retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
@@ -9,7 +9,7 @@ import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
 import { autoUpdateUnits, UPDATE_TIMEOUT_MINUTES } from './service-auto-update.mjs';
-import { pendingUpdate, keptUpdates, updaterRunning } from './service-update-gate.mjs';
+import { pendingUpdate, keptUpdates, updaterRunning, validBackupMigration } from './service-update-gate.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
@@ -485,8 +485,41 @@ function discardJournal(home, tx) {
   fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
   fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true });
 }
+// A committed update whose retention gate did not complete keeps its fallback outside the
+// one writable transaction slot. The next update cannot overwrite it and this is not a restore.
+export function archiveCommittedUpdateFallback(home) {
+  const active=path.join(home,'update-backup'), journal=path.join(home,'update-transaction.json');
+  const existing=fs.lstatSync(active,{throwIfNoEntry:false});
+  if(!existing) {
+    fs.rmSync(journal,{force:true}); // The snapshot and its metadata already moved.
+    return null;
+  }
+  if(!existing.isDirectory()||existing.isSymbolicLink())throw new Error('the transaction fallback is not a private directory');
+  const suffix=new Date().toISOString().replace(/[-:.]/g,'').slice(0,15);
+  let kept;
+  for(let n=process.pid;;n++) {
+    kept=path.join(home,`update-backup.kept-${suffix}-${n}`);
+    try {fs.mkdirSync(kept,{mode:0o700});break;}
+    catch(error){if(error.code!=='EEXIST')throw error;}
+  }
+  // Preserve the exact committed marker before moving the data. A crash before moving
+  // the data leaves the active journal/fallback intact; a crash after leaves a complete archive.
+  const savedJournal=path.join(kept,'update-transaction.json');
+  const journalInfo=fs.lstatSync(journal);
+  if(!journalInfo.isFile()||(journalInfo.mode&0o777)!==0o600)
+    throw new Error('the committed transaction marker is not a private file');
+  fs.linkSync(journal,savedJournal);
+  fs.renameSync(active,path.join(kept,'update-backup'));
+  fs.unlinkSync(journal);
+  return kept;
+}
+
 function restoreFromJournal(home, tx) {
   if (tx.phase === 'committed') {
+    if(Object.hasOwn(tx,'backup_migration')) {
+      const kept=archiveCommittedUpdateFallback(home);
+      return kept?'Retention was not confirmed; transaction fallback kept at '+kept:null;
+    }
     fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
     try { fs.rmSync(path.dirname(tx.snapshot), { recursive: true, force: true }); }
     catch { return 'backup cleanup failed after recovering a committed update'; }
@@ -770,13 +803,15 @@ export async function updateService({ home, check = false, yes = false, retry = 
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
     const unitFile = receipt.unit && receipt.platform !== 'darwin' ? unitPath(receipt, home) : null;
     const txDir = path.join(home, 'update-backup'); privateDir(txDir);
-    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, ...(validMigrationEffect(rehearsal?.migrated) ? { migration_effect: rehearsal.migrated } : {}) };
+    const plan={update_id:randomUUID().replaceAll('-',''),schema_from:rehearsal?.schema_from,schema_to:rehearsal?.schema_to};
+    const backupMigration=rehearsal?.ok===true&&validBackupMigration(plan)&&
+      (!Number.isSafeInteger(liveAgain.schema_version)||liveAgain.schema_version===plan.schema_from)?plan:null;
+
+    const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, backup_migration:backupMigration, ...(validMigrationEffect(rehearsal?.migrated) ? { migration_effect: rehearsal.migrated } : {}) };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
     let stopRequested=false, drain, carried;
     const backupDb=defaultPath(home,'.local/share/dot-bridge','bridge.db');
-    let earlierPre;
-    try{earlierPre=managedUpdatePreCopies(backupDb);}catch{/* preserve by default when the boundary is unavailable */}
     try {
       // Older bridges still use the complete process stop as their snapshot barrier.
       if(liveAgain.restart_drain===true) {
@@ -832,20 +867,27 @@ export async function updateService({ home, check = false, yes = false, retry = 
       result = { outcome: 'updated', previous_version: oldVersion, version: r.version, ...(rehearsal ? { migration_rehearsal: publicRehearsal } : {}), ...(drain ? { drain } : {}), ...(carried ? { carried_uncertain: carried } : {}), ...(legacy ? { adopted_legacy_server: true } : {}) };
       const cleanupWarnings = [];
       clearFailedReleaseMarker(home, cleanupWarnings);
-      try { fs.rmSync(path.join(home, 'update-transaction.json'), { force: true }); } catch { cleanupWarnings.push('transaction marker cleanup failed'); }
-      let postCopyFailed=false;
       try {
-        if(fs.existsSync(backupDb)) {
+        if(fs.existsSync(backupDb)||backupMigration!==null) {
           const backupRetention=retainVerifiedUpdateBackup(backupDb,{
-            commit:{phase:tx.phase,healthVerified:true,restartVerified:true},earlierPre,
+            commit:{phase:tx.phase,healthVerified:true,restartVerified:true},migration:backupMigration,
             witnessRoot:witnessRootFor(home,{adopt:true}),configRoot:defaultPath(home,'.config/dot-bridge')});
-          if(backupRetention) { result.backup_retention=backupRetention; cleanupWarnings.push(...(backupRetention.warnings??[])); }
+          if(!backupRetention)throw Object.assign(new Error('the updated Store could not be verified for retention'),{code:'update_post_backup_unverified'});
+          result.backup_retention=backupRetention;
+          cleanupWarnings.push(...(backupRetention.warnings??[]));
         }
+        fs.rmSync(path.join(home,'update-transaction.json'),{force:true});
+        fs.rmSync(txDir,{recursive:true,force:true});
       } catch(error) {
-        postCopyFailed=true;
-        cleanupWarnings.push('Post-update backup or retention failed: previous database copies and the update snapshot were preserved ('+error.message+').');
+        result.backup_retention_code=error.code??'update_backup_retention_unavailable';
+        cleanupWarnings.push('Post-update backup cleanup was not confirmed: '+error.message+'.');
+        try {
+          if(fs.existsSync(path.join(home,'update-transaction.json'))) {
+            const kept=archiveCommittedUpdateFallback(home);
+            if(kept){result.kept=kept;cleanupWarnings.push('The transaction fallback is kept in '+kept+'.');}
+          }
+        } catch { cleanupWarnings.push('The committed journal is retained for recovery; do not replace its transaction fallback.'); }
       }
-      if(!postCopyFailed)try { fs.rmSync(txDir, { recursive: true, force: true }); } catch { cleanupWarnings.push('backup cleanup failed'); }
       try { pruneVersions(home, r.version, oldVersion, receipt.repo); } catch { cleanupWarnings.push('version pruning failed'); }
       if (cleanupWarnings.length) result.cleanup_warning = cleanupWarnings.join('; ');
     } catch (error) {
@@ -942,7 +984,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
 const UPDATE_RESULT_FIELDS = [
   'outcome', 'current_version', 'latest_version', 'candidate_version', 'failed_version',
   'previous_version', 'version', 'connector_refresh_required', 'adopted_legacy_server',
-  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'backup_retention', 'drain', 'carried_uncertain', 'rollback_receipt', 'kept', 'timestamp',
+  'cleanup_warning', 'error', 'phase', 'message', 'migration_rehearsal', 'backup_retention', 'backup_retention_code', 'drain', 'carried_uncertain', 'rollback_receipt', 'kept', 'timestamp',
 ];
 
 export function serviceStatus({ home }) {
@@ -985,5 +1027,9 @@ function pendingUpdateStatus(home, receipt) {
 }
 function keptRemedy(home, kept) {
   const saved = path.join(kept, 'update-backup', 'snapshot', path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db')));
+  try {
+    const found=JSON.parse(fs.readFileSync(path.join(kept,'update-transaction.json'),'utf8'));
+    if(found.phase==='committed')return `The update committed, but backup retention was not confirmed. The transaction fallback was kept without restoring anything. Keep it until you have a verified replacement; to inspect the old database without replacing anything, run \`dalan restore ${saved} --archive OUT\`.`;
+  } catch { /* no verified retained phase */ }
   return `An update could not be undone because your data holds jobs, claims or results newer than the copy saved before it, or could not be read to check; that copy is kept here. Fix forward: run \`dalan service update\` once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\` (OUT: a new file path outside the bridge data folder).`;
 }

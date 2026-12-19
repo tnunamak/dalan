@@ -101,6 +101,24 @@ export function pendingUpdate(home, now = Date.now()) {
   if (info.isFile()) { try { const value = JSON.parse(fs.readFileSync(path.join(home, JOURNAL), 'utf8'))?.phase; if (PHASES.has(value)) phase = value; } catch { /* reported as unreadable */ } }
   return { phase, since: info.mtime.toISOString(), age_s: Math.max(0, Math.round((now - info.mtimeMs) / 1000)) };
 }
+// Private journal evidence, not a public status or a substitute for the actual migration.
+export const validBackupMigration = value => /^[a-f0-9]{32}$/.test(value?.update_id??'')&&
+  Number.isSafeInteger(value.schema_from)&&value.schema_from>0&&
+  Number.isSafeInteger(value.schema_to)&&value.schema_to>=value.schema_from;
+export function pendingBackupMigration(home) {
+  const file=path.join(home,JOURNAL);
+  let fd;
+  try {
+    fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    const st=fs.fstatSync(fd);
+    if(!st.isFile()||(st.mode&0o777)!==0o600||st.uid!==process.getuid()||st.size>256*1024)return null;
+    const tx=JSON.parse(fs.readFileSync(fd,'utf8'));
+    return tx.phase==='switched'&&typeof tx.home==='string'&&real(tx.home)===real(home)&&validBackupMigration(tx.backup_migration)
+      ?tx.backup_migration:null;
+  } catch {return null;}
+  finally {if(fd!==undefined)fs.closeSync(fd);}
+}
+
 // Folders a refused rollback kept (the journal and the saved copy), oldest first.
 export function keptUpdates(home) {
   try { return fs.readdirSync(home).filter(name => KEPT.test(name)).sort().map(name => path.join(home, name)); } catch { return []; }

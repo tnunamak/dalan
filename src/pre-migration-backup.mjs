@@ -6,7 +6,7 @@ import { defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitn
 
 const KEEP = 3;
 export const stampOf = ms => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
-export const PRE_UPGRADE_SUFFIX = /\.(?:update-)?pre-v(\d+)-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
+export const PRE_UPGRADE_SUFFIX = /\.(?:update-)?pre-v(\d+)-(\d{8}T\d{6}Z)(?:-(\d+))?(?:-u[a-f0-9]{32})?\.bak$/;
 
 // Overwrite a plain scratch copy in 1 MiB chunks, without following a link, then remove it. The removal runs even when the overwrite fails
 // (a full or copy-on-write disk), so no plain copy is left behind. Shared by the pre-upgrade copy and `dalan backup` (db-backup.mjs).
@@ -66,12 +66,15 @@ export function sweepStaleScratch(filename, { now = Date.now() } = {}) {
 // The copy is made with VACUUM INTO into a private scratch file in the same folder, checked (integrity_check and the history digest), sealed, and the
 // scratch file is overwritten and removed. A witness checkpoint of the same state is then recorded outside the home. When any step fails the caller
 // must not migrate, so this throws a message that names the path and the likely cause. Only the 3 newest copies are kept.
-export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now(), key = null, witnessRoot, configRoot = null, managedUpdate = false } = {}) {
+export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now(), key = null, witnessRoot, configRoot = null, managedUpdate = false, updateBackupId = null } = {}) {
   if (!key) throw ownerKeyRequired('no storage key was given for the pre-upgrade copy.');
   const dir = path.dirname(filename), base = path.basename(filename), stamp = stampOf(now);
   const prefix=managedUpdate?"update-pre-v":"pre-v";
-  let dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}.bak`);
-  for (let n = 1; fs.lstatSync(dest,{throwIfNoEntry:false}); n++) dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}-${n}.bak`);
+  // The witness already binds the exact filename. A transaction-bound name lets
+  // retention distinguish this migration's copy from a different managed update.
+  const tag=managedUpdate&&/^[a-f0-9]{32}$/.test(updateBackupId??'')?'-u'+updateBackupId:'';
+  let dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}${tag}.bak`);
+  for (let n = 1; fs.lstatSync(dest,{throwIfNoEntry:false}); n++) dest = path.join(dir, `${base}.${prefix}${oldVersion}-${stamp}-${n}${tag}.bak`);
   const scratch = path.join(dir, `.${base}.sealing-${process.pid}-${now}`);
   try {
     // SQLite accepts an empty target file, so the copy never exists with wider permissions than 0600.
