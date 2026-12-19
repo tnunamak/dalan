@@ -179,14 +179,17 @@ test('claimant readiness excludes another generation held job; unscoped counts s
     f.progress(c, done);
     f.release(c);
   });
-  // The other generation cannot claim 'held' (handback_held), so its views count only 'open'.
+  // Without W1 the other generation cannot claim 'held' (handback_held), so its views count only 'open'.
+  // Under live W1 no handback hold is ever placed (see the W1 reservation test above), so 'held' is an ordinary
+  // open job there and every generation, scoped or not, sees both jobs.
+  const expected = w1Live() ? 2 : 1;
   const room2 = f.store.batchClaimRoom('subject-1', 'dot', 6, 6, 'fixture-generation-2');
-  assert.deepEqual(room2.ready.map(r => r.request_id), ['open']);
-  assert.equal(room2.ready_queued, 1);
-  assert.equal(f.store.laneState('subject-1', 'dot', 6, 6, 'fixture-generation-2').queued, 1);
-  assert.equal(f.store.listPending('dot', { batch: true, signalCount: true, generation: 'fixture-generation-2' }), 1);
+  assert.deepEqual(room2.ready.map(r => r.request_id).sort(), w1Live() ? ['held', 'open'] : ['open']);
+  assert.equal(room2.ready_queued, expected);
+  assert.equal(f.store.laneState('subject-1', 'dot', 6, 6, 'fixture-generation-2').queued, expected);
+  assert.equal(f.store.listPending('dot', { batch: true, signalCount: true, generation: 'fixture-generation-2' }), expected);
   // An unattributed claimant (hintGeneration false) is offered no held job either, and must not throw.
-  assert.equal(f.store.laneState('subject-1', 'dot', 6, 6, false).queued, 1);
+  assert.equal(f.store.laneState('subject-1', 'dot', 6, 6, false).queued, expected);
   // The holding generation still sees both, and the unscoped (global) count is the gross total.
   assert.equal(f.store.batchClaimRoom('subject-1', 'dot', 6, 6, 'fixture-generation-1').ready_queued, 2);
   assert.equal(f.store.batchClaimRoom('subject-1', 'dot', 6, 6).ready_queued, 2);
