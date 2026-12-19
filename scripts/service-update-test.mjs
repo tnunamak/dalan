@@ -13,7 +13,7 @@ import { updateWindowOpen } from '../src/service-update-gate.mjs';
 import { readServiceReadiness, formatServiceReadiness } from '../src/service-readiness.mjs';
 import { serviceRestartCommand } from '../src/service.mjs';
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-update-test-'));
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dalan-update-test-')));
 const release = { name: '@tnunamak/dalan', version: '0.7.0', dist: { integrity: 'sha512-test' } };
 function fixture(overrides = {}) {
   const home = path.join(tmp, Math.random().toString(16).slice(2));
@@ -38,6 +38,52 @@ function fixture(overrides = {}) {
   };
   return { home, events, seams, repo };
 }
+test('legacy issuer omission uses the stable configured generation without accepting a changed candidate', async () => {
+  for (const nextIssuer of ['fixture-issuer', 'different-issuer', undefined]) {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.home, '.config/dot-bridge/as-jwks.json'),
+      JSON.stringify({ signing_kid: 'fixture-issuer' }), { mode: 0o600 });
+    const probe = f.seams.probeService;
+    f.seams.probeService = async home => {
+      const value = await probe(home);
+      return value.version === '0.7.0' ? { ...value, issuer_generation: nextIssuer } : value;
+    };
+    f.seams.rehearseMigration = async () => undefined;
+    if (nextIssuer === 'fixture-issuer') {
+      assert.equal((await updateService({ home: f.home }, f.seams)).outcome, 'updated');
+      assert.ok(f.events.includes('stop'));
+    } else {
+      await assert.rejects(updateService({ home: f.home }, f.seams), /issuer key generation/);
+      assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
+    }
+  }
+});
+
+test('legacy issuer omissions do not excuse an observed mismatch or unverified persisted config', async () => {
+  for (const reported of ['different-issuer', undefined]) {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.home, '.config/dot-bridge/as-jwks.json'),
+      JSON.stringify(reported ? { signing_kid: 'fixture-issuer' } : {}), { mode: 0o600 });
+    const probe = f.seams.probeService;
+    f.seams.probeService = async home => ({ ...await probe(home), issuer_generation: reported });
+    f.seams.rehearseMigration = async () => undefined;
+    await assert.rejects(updateService({ home: f.home }, f.seams), { code: 'update_incompatible', reason: 'issuer' });
+    assert.deepEqual(f.events, ['install']);
+  }
+});
+
+test('legacy issuer omission does not permit changed config during rehearsal', async () => {
+  const f = fixture();
+  const issuerFile = path.join(f.home, '.config/dot-bridge/as-jwks.json');
+  fs.writeFileSync(issuerFile, JSON.stringify({ signing_kid: 'fixture-issuer' }), { mode: 0o600 });
+  f.seams.rehearseMigration = async () => {
+    fs.writeFileSync(issuerFile, JSON.stringify({ signing_kid: 'different-issuer' }));
+    return undefined;
+  };
+  await assert.rejects(updateService({ home: f.home }, f.seams), { code: 'update_incompatible', reason: 'config' });
+  assert.deepEqual(f.events, ['install']);
+});
+
 test('the updater seals a modern bridge before stopping it and copying state', async () => {
   const f=fixture();
   const probe=f.seams.probeService;
