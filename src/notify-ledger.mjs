@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const META_KEY='dot-bridge/idempotencyKey';
+const ATTEMPT_ID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 // Validate before argument auditing; metadata never enters argument summaries.
 export function notifyKey(meta) {
@@ -41,16 +42,21 @@ export class NotifyLedger {
       if(this.db.prepare('PRAGMA integrity_check').get().integrity_check!=='ok') throw new Error('integrity check failed');
     } catch(error) { this.db.close(); throw new Error('notification ledger unavailable',{cause:error}); }
   }
-  pending() { return this.db.prepare("SELECT key_sha256,sent_at FROM sent WHERE state='pending' ORDER BY sent_at,key_sha256").all().map(row=>({key_sha256:row.key_sha256,reserved_at:row.sent_at})); }
-  reconcile({key_sha256,outcome,evidence}) {
-    if(typeof key_sha256!=='string'||!/^[a-f0-9]{64}$/.test(key_sha256)||!['sent','unsent'].includes(outcome)||typeof evidence!=='string'||!evidence.trim()||evidence.length>2000) throw new Error('invalid notification reconciliation');
+  pending() { return this.db.prepare("SELECT key_sha256,sent_at,attempt_id FROM sent WHERE state='pending' ORDER BY sent_at,key_sha256").all()
+    .map(row=>({key_sha256:row.key_sha256,reserved_at:row.sent_at,attempt_id:row.attempt_id})); }
+  reconcile({key_sha256,attempt_id,outcome,evidence}) {
+    // Explicit null is an observation of a legacy reservation, not a wildcard.
+    // Only migrated pending rows lack an ID; every new attempt has its own.
+    if(typeof key_sha256!=='string'||!/^[a-f0-9]{64}$/.test(key_sha256)||
+      (attempt_id!==null&&(typeof attempt_id!=='string'||!ATTEMPT_ID.test(attempt_id)))||
+      !['sent','unsent'].includes(outcome)||typeof evidence!=='string'||!evidence.trim()||evidence.length>2000) throw new Error('invalid notification reconciliation');
     if(this.inFlight.has(key_sha256)) throw new Error('notification still in flight');
     const evidenceHash=createHash('sha256').update(evidence.trim()).digest('hex');
     const result=outcome==='sent'
-      ? this.db.prepare("UPDATE sent SET state='delivered',result_json=?,sent_at=?,reconcile_evidence=? WHERE key_sha256=? AND state='pending'").run(JSON.stringify({notified:true}),Date.now(),evidenceHash,key_sha256)
-      : this.db.prepare("UPDATE sent SET state='retryable',result_json='{}',reconcile_evidence=? WHERE key_sha256=? AND state='pending'").run(evidenceHash,key_sha256);
-    if(result.changes!==1) throw new Error('notification is not pending');
-    return {key_sha256,outcome,state:outcome==='sent'?'delivered':'retryable'};
+      ? this.db.prepare("UPDATE sent SET state='delivered',result_json=?,sent_at=?,reconcile_evidence=? WHERE key_sha256=? AND state='pending' AND attempt_id IS ?").run(JSON.stringify({notified:true}),Date.now(),evidenceHash,key_sha256,attempt_id)
+      : this.db.prepare("UPDATE sent SET state='retryable',result_json='{}',reconcile_evidence=? WHERE key_sha256=? AND state='pending' AND attempt_id IS ?").run(evidenceHash,key_sha256,attempt_id);
+    if(result.changes!==1) throw new Error('notification pending attempt changed; read pending notifications and verify evidence again');
+    return {key_sha256,attempt_id,outcome,state:outcome==='sent'?'delivered':'retryable'};
   }
   async send(worker,text,key,publish) {
     const hash=createHash('sha256').update(JSON.stringify([worker,key===undefined?'payload':'caller',key===undefined?text:key])).digest('hex');

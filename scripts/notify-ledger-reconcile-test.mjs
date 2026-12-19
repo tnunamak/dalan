@@ -41,7 +41,7 @@ try {
       assert.equal(pending.length,1,`${mode} leaves one durable reservation`);
       if(mode==='crash-after-accept') assert.equal(fs.readFileSync(accepted,'utf8'),pending[0].key_sha256);
       const outcome=mode==='crash-after-accept'?'sent':'unsent';
-      assert.equal(ledger.reconcile({key_sha256:pending[0].key_sha256,outcome,evidence:`receiver checked ${mode}`}).outcome,outcome);
+      assert.equal(ledger.reconcile({key_sha256:pending[0].key_sha256,attempt_id:pending[0].attempt_id,outcome,evidence:`receiver checked ${mode}`}).outcome,outcome);
       let publishes=0;
       assert.deepEqual(await ledger.send('worker','message',mode,async key=>{
         publishes++;

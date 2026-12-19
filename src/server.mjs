@@ -4344,7 +4344,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/notify-reconcile'&&req.method==='POST') {
       adminOperator(req);
-      const result=notifyLedger.reconcile({key_sha256:body.key_sha256,outcome:body.outcome,evidence:body.evidence});
+      const result=notifyLedger.reconcile({key_sha256:body.key_sha256,attempt_id:body.attempt_id,outcome:body.outcome,evidence:body.evidence});
       log({kind:'notification_reconciled',key_sha256:result.key_sha256,outcome:result.outcome});
       return json(res,200,result);
     }

@@ -184,8 +184,8 @@ test('the original notify callback cannot settle a successor reservation with th
   const original=new NotifyLedger(file), other=new NotifyLedger(file);
   t.after(()=>{original.close();other.close();fs.rmSync(dir,{recursive:true,force:true});});
   t.mock.method(Date,'now',()=>12345);
-  assert.deepEqual(original.pending(),[{key_sha256:legacyKey,reserved_at:7}]);
-  other.reconcile({key_sha256:legacyKey,outcome:'sent',evidence:'synthetic legacy fixture observation'});
+  assert.deepEqual(original.pending(),[{key_sha256:legacyKey,reserved_at:7,attempt_id:null}]);
+  other.reconcile({key_sha256:legacyKey,attempt_id:null,outcome:'sent',evidence:'synthetic legacy fixture observation'});
   assert.deepEqual(await original.send('fixture-worker','synthetic','old-key',()=>assert.fail('must replay the migrated result')),{notified:true});
   const entered=pause(), release=pause(), enteredNext=pause(), releaseNext=pause();
   let hash;
@@ -195,16 +195,50 @@ test('the original notify callback cannot settle a successor reservation with th
   await entered.done;
   const durable=other.pending()[0];
   assert.equal(durable.key_sha256,hash);
-  other.reconcile({key_sha256:hash,outcome:'unsent',evidence:'synthetic fixture observation'});
+  other.reconcile({key_sha256:hash,attempt_id:durable.attempt_id,outcome:'unsent',evidence:'synthetic fixture observation'});
   const successor=other.send('fixture-worker','synthetic','same-key',async key=>{
     assert.equal(key,hash);enteredNext.resolve();await releaseNext.done;return true;
   });
   await enteredNext.done;
+  const current=other.pending()[0];
+  assert.notEqual(current.attempt_id,durable.attempt_id);
   release.resolve();
   try {
     await assert.rejects(first,{code:'notification_attempt_conflict',notifyOutcome:'uncertain'});
-    assert.deepEqual(other.pending(),[durable],'the late result must not settle the successor');
+    assert.deepEqual(other.pending(),[current],'the late result must not settle the successor');
   } finally { releaseNext.resolve(); await successor.catch(()=>{}); }
   assert.deepEqual(await successor,{notified:true});
   assert.deepEqual(await original.send('fixture-worker','synthetic','same-key',()=>assert.fail('must replay durable result')),{notified:true});
+});
+
+test('operator readback settles only the observed pending attempt at the same timestamp',async t=>{
+  const fs=await import('node:fs'), os=await import('node:os'), path=await import('node:path');
+  const {NotifyLedger}=await import('../src/notify-ledger.mjs');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'notify-operator-fixture-'));
+  const file=path.join(dir,'notify.db');
+  const sender=new NotifyLedger(file), operator=new NotifyLedger(file);
+  t.after(()=>{sender.close();operator.close();fs.rmSync(dir,{recursive:true,force:true});});
+  t.mock.method(Date,'now',()=>12345);
+  const noProof=()=>{throw new Error('synthetic unknown')};
+  const send=()=>sender.send('fixture-worker','synthetic','operator-key',noProof);
+  await assert.rejects(send(),/synthetic unknown/);
+  const first=operator.pending()[0];
+  // Read the authoritative IDs on both revisions even on the old implementation,
+  // so the red assertion isolates the settlement predicate, not projection.
+  const stored=()=>operator.db.prepare('SELECT attempt_id,state,sent_at FROM sent WHERE key_sha256=?').get(first.key_sha256);
+  const before=stored();
+  operator.reconcile({key_sha256:first.key_sha256,attempt_id:before.attempt_id,outcome:'unsent',evidence:'fixture first observation'});
+  await assert.rejects(send(),/synthetic unknown/);
+  const successor=stored();
+  assert.notEqual(successor.attempt_id,before.attempt_id);
+  assert.equal(successor.sent_at,before.sent_at);
+  assert.throws(()=>operator.reconcile({key_sha256:first.key_sha256,attempt_id:before.attempt_id,
+    outcome:'unsent',evidence:'fixture old observation'}),/pending attempt changed/);
+  assert.throws(()=>operator.reconcile({key_sha256:first.key_sha256,outcome:'sent',evidence:'fixture missing attempt'}),/invalid notification reconciliation/);
+  assert.throws(()=>operator.reconcile({key_sha256:first.key_sha256,attempt_id:null,outcome:'unsent',evidence:'fixture legacy observation'}),/pending attempt changed/);
+  assert.deepEqual(stored(),successor);
+  const current=operator.pending()[0];
+  assert.equal(current.attempt_id,successor.attempt_id);
+  assert.equal(operator.reconcile({...current,outcome:'sent',evidence:'fixture exact observation'}).state,'delivered');
+  assert.deepEqual(await sender.send('fixture-worker','synthetic','operator-key',()=>assert.fail('must replay result')),{notified:true});
 });

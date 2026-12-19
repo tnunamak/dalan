@@ -40,7 +40,7 @@ try {
   assert.equal(listed.status,200);
   assert.equal(listed.body.notifications.length,1);
   const pending=listed.body.notifications[0];
-  const reconciled=await admin('/notify-reconcile',{key_sha256:pending.key_sha256,outcome:'sent',evidence:'receiver confirms this idempotency key was accepted'},{'x-operator-key':operatorKey});
+  const reconciled=await admin('/notify-reconcile',{key_sha256:pending.key_sha256,attempt_id:pending.attempt_id,outcome:'sent',evidence:'receiver confirms this idempotency key was accepted'},{'x-operator-key':operatorKey});
   assert.equal(reconciled.status,200,JSON.stringify(reconciled));
   assert.equal(reconciled.body.state,'delivered');
   assert.deepEqual(await ledger.send('worker','body','admin-reconcile',async()=>{publishes++;}),{notified:true});
