@@ -31,13 +31,15 @@ export const COMMANDS = [
       'With --route NAME, asks Gozar for the route with that name. Afterwards `dalan try --public` uses the saved route.', `With --client NAME (${requesterClientIds().join(', ')}), prints the MCP entry that registers \`dalan mcp\` with that agent on this computer, without reading or changing any settings or route.`,
       'Add --write to merge only the dalan entry into the client\'s own settings file, keeping every other server and setting. A file that is not plain JSON is refused and left as it is; Codex CLI uses TOML, so its entry is print-only. Running it again changes nothing.',
       '  --path FILE         with --write, merge into this file instead of the client\'s default one', '  --command DALAN     absolute path to the dalan program, when the client cannot find it on its PATH', '  --home DIR          absolute path of the running bridge home, for a trial or a bridge you started by hand', `Limits and features of each client: ${docsUrl('docs/clients/README.md')}`, '', 'Example: dalan setup', 'Example: dalan setup --client cursor --write'] },
-  { name: 'service', group: 'operator', summary: 'Install, update or inspect a long-running bridge service', usage: 'dalan service install|migrate-workers|update|auto-update|workspace|steward|status [options]',
+  { name: 'service', group: 'operator', summary: 'Install, update, recover or remove a long-running bridge service', usage: 'dalan service install|migrate-workers|update|recover|uninstall|auto-update|workspace|steward|status [options]',
     detail: ['Install the bridge as a background service that starts on its own, and publish it through a Gozar route.', '',
       'Install: dalan service install --worker NAME [--accept-same-uid] [--route NAME] [--home DIR] [--enable-workspace] [--enable-t3] [--auto-update|--no-auto-update] [--write-units-only]',
       'With --route alone, Gozar supplies the public address and Dalan picks a loopback port. To use an HTTPS origin you already run, pass --public-url https://HOST --port N --target HOST:PORT instead, with optional [--lan-port N] [--verify-cmd COMMAND]. Dalan does not contact a route service for your own address; make sure it reaches the loopback port, or add --gozar to have Gozar register and check it.',
       'New installs leave automatic updates off unless you pass --auto-update. An enabled timer checks daily. Existing preferences are preserved.',
-      'Update: dalan service update [--check|--yes] [--retry] [--home DIR] [--json]. --check only reports availability. --retry tries a release again after a rollback.',
-      'Updates install side by side, check every worker catalog, then restart and health-check the bridge. Failures attempt to restore the previous install and saved state; a failed rollback is reported.',
+      'Update: dalan service update [--check|--yes] [--retry] [--rehearsal-timeout-seconds N] [--home DIR] [--json]. --check only reports availability. --retry tries a release again after an update failure.',
+      'Updates install side by side, check every worker catalog, then restart and health-check the bridge. Rollback is not guaranteed. If restoring the previous state cannot be verified without losing newer work, Dalan can keep the updated state and save the earlier copy for inspection.',
+      'Recover: dalan service recover [--home DIR] [--quiet]. Use dalan service status first for an interrupted update. Recovery can finish the update, restore the previous state when safe, or stay on hold. Keep the journal and saved copy if it is held; follow the reported next step. --quiet is for automatic pre-start recovery.',
+      'Uninstall: dalan service uninstall [--home DIR] [--revoke workers|requesters ...]. Pending update recovery blocks uninstall. Dalan asks before stopping a saved public route and requires confirmation before removing local service definitions. It moves the home aside with its data and secrets; it does not erase them. Worker and requester grants remain unless you name the roles to revoke.',
       'Changed tool descriptors stage without switching. Refresh the hosted connectors when you explicitly switch with --yes. The timer never supplies --yes.',
       'Repository tools: dalan service workspace on|off [--home DIR] changes the setting later and keeps your home, workers, grants and jobs. Refresh each hosted connector afterwards.',
       'Automatic updates: dalan service auto-update on|off [--home DIR]. Status: dalan service status [--home DIR] [--json] shows the last result.',
@@ -172,8 +174,8 @@ export const COMMANDS = [
   { name: 'quiesce', summary: 'Drain new work and seal mutations for restart', usage: 'dalan quiesce on|off|status|drain|seal [--json]',
     detail: ['drain stops new offers and claims while workers can progress, ask and consume answers, renew, or finish work they hold. seal stops further changes, including worker reads that would update the lease. Wait for status to report phase sealed before stopping the bridge and copying state.', '', 'on selects the legacy freeze. off reopens the gate. A restart also reopens the gate.'] },
   { name: 'artifact', summary: 'Download a job artifact', usage: 'dalan artifact ID --output PATH' },
-  { name: 'delete', summary: 'Delete a finished or cancelled job and its stored result', usage: 'dalan delete ID',
-    detail: ['Only the owner can delete a job. The result text and every artifact are removed at once, even inside the 30 day retention floor, and a note that the job was deleted stays.', '', 'After this, dalan get, dalan artifact and dalan_result answer with the typed refusal "deleted", never an empty result. A job that is still queued or running must be cancelled first.', 'Example: dalan delete REQUEST_ID'] },
+  { name: 'delete', summary: 'Remove a finished or cancelled job’s result from Dalan', usage: 'dalan delete ID',
+    detail: ['Only the owner can delete a job. A successful delete makes the stored result and its artifacts unavailable through Dalan, even inside the 30 day retention floor. A deletion record stays. Removing files from disk is separate and may still be pending; a deletion receipt does not confirm that every file was removed.', '', 'After this, dalan get, dalan artifact and dalan_result answer with the typed refusal "deleted", never an empty result. A job that is still queued or running must be cancelled first.', 'Example: dalan delete REQUEST_ID'] },
   { name: 'cancel', summary: 'Cancel a job', usage: 'dalan cancel ID [--reason TEXT]',
     detail: ['Withdraws a job.', '', 'Scope controlled: the job. Its authority is withdrawn, so a result sent after this is kept as audit evidence and is not accepted.', 'Not controlled: worker compute. A worker that already holds the job may still run and report late. Nothing here proves it stopped (compute_stopped stays false until a stop is verified).', '',
       'The output carries a scope block that states both, and the lifecycle log records a withdraw_work event with the job as its scope.', 'Example: dalan cancel REQUEST_ID --reason "no longer needed"'] },
@@ -321,6 +323,8 @@ export function resolveHelp(argv, { freeTextCommandHelp = false } = {}) {
   }
   const definition = find(command);
   if (!definition) return unknown(command, rest.includes('--json'));
+  if (command === 'service' && (!rest.length || rest.length === 1 && rest[0] === 'help'))
+    return { stream: 'stdout', code: 0, text: commandHelp(command) };
   if (wantsHelp(definition, rest, freeTextCommandHelp)) return { stream: 'stdout', code: 0, text: commandHelp(command) };
   return null;
 }
