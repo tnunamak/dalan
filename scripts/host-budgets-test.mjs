@@ -383,7 +383,9 @@ async function withFakeHostAdmission(attempts, waitMs, run) {
     return child;
   };
   syncBuiltinESMExports();
-  try { await run((options = {}) => runHostBudget({dir:home,budgets,enabled:true,phases:[{name:'check',argv:['/usr/bin/true']}],...options}), units); }
+  // The checkout is a folder of its own: a later test in this file points HOME at `home`, and a checkout that is the owner home is refused.
+  const checkout = fs.mkdtempSync(path.join(home, 'admission-'));
+  try { await run((options = {}) => runHostBudget({dir:checkout,budgets,enabled:true,phases:[{name:'check',argv:['/usr/bin/true']}],...options}), units); }
   finally {
     childProcess.spawn = spawnBefore; syncBuiltinESMExports();
     if (waitBefore === undefined) delete process.env.HOST_CHECK_BUSY_WAIT_MS; else process.env.HOST_CHECK_BUSY_WAIT_MS = waitBefore;
