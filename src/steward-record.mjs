@@ -63,10 +63,18 @@ export function openRecord(dir, { now = () => new Date(), dryRun = false, readOn
     // Write the intent before the effect. A payload, once stored, is kept as first written: a retry resends those bytes. A row in
     // `retry` becomes an intent again and counts the attempt. So does a row still in `intent`: its earlier attempt never settled
     // (the pass died), and a loop of such deaths must reach the same caps as a loop of errors. A settled row stays as it is.
+    // Carry the legacy scope charge time into the intent atomically, before changing its only timestamp.
     begin({ key, object, action, input, payload = null }) {
       const at = stamp();
       db.prepare(`INSERT INTO actions(key,object,action,input_sha,state,detail,payload,attempts,created_at,updated_at) VALUES(?,?,?,?,'intent',NULL,?,1,?,?)
-        ON CONFLICT(key) DO UPDATE SET state='intent', attempts=attempts+1, payload=COALESCE(actions.payload, excluded.payload), updated_at=excluded.updated_at WHERE state IN ('retry','intent')`)
+        ON CONFLICT(key) DO UPDATE SET state='intent', attempts=attempts+1, payload=COALESCE(actions.payload, excluded.payload),
+          detail=CASE WHEN actions.action='apply_fix' AND actions.state='retry' AND json_valid(actions.detail) THEN
+            CASE WHEN json_extract(actions.detail,'$.reason')='steward_fix_scope_retry'
+              AND json_type(actions.detail,'$.scope_retries')='integer' AND json_extract(actions.detail,'$.scope_retries')>0
+              AND COALESCE(json_type(actions.detail,'$.scope_retry_at'),'null') NOT IN ('integer','real')
+              THEN json_set(actions.detail,'$.scope_retry_at',CAST(round(unixepoch(actions.updated_at,'subsec')*1000) AS INTEGER))
+              ELSE actions.detail END ELSE actions.detail END,
+          updated_at=excluded.updated_at WHERE state IN ('retry','intent')`)
         .run(key, object, action, input === undefined ? null : sha256(input), payload, at, at);
       return get(key);
     },

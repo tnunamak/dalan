@@ -2111,3 +2111,33 @@ test('recoverable scope settlement and its attempt reset are atomic', async () =
     assert.equal(JSON.parse(retried.detail).scope_retries,1);
   } finally {db.close();}
 });
+
+test('legacy scope retry keeps its settlement time across an interrupted intent', async () => {
+  for (const elapsed of [3599999, 3600000]) {
+    const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) }, start: '2026-12-14T00:00:00.123Z' });
+    const head = await publishAndWatch(w, 'job-legacy-scope-clock', { checks: [check('unit')] });
+    await w.pass();
+    const fixId = jobId('fix', head), key = `apply:${fixId}`;
+    const intent = { key, object: REPO + '#1', action: 'apply_fix', input: fixId };
+    w.finishFix(fixId, head);
+    const settledAt = w.clock.getTime();
+    w.record.begin(intent);
+    w.record.settle(key, 'retry', JSON.stringify({ reason: 'steward_fix_scope_retry', scope_retries: 1, apply_errors: 3 }), { resetAttempts: true });
+    w.advance(900000);
+    const interrupted = w.record.begin(intent);
+    assert.equal(interrupted.state, 'intent');
+    assert.equal(Date.parse(interrupted.updated_at), settledAt + 900000);
+    w.record.close();
+    w.record = openRecord(w.dir, { now: () => w.clock });
+    w.advance(elapsed - 900000);
+    w.ops.buildFix = async () => { throw Object.assign(new Error('fixture scope read'), { local_code: 'steward_fix_scope_retry' }); };
+    await w.pass();
+    const row = w.record.get(key), detail = JSON.parse(row.detail);
+    const charged = elapsed === 3600000;
+    assert.equal(row.state, 'retry');
+    assert.equal(row.attempts, 0);
+    assert.deepEqual([detail.scope_retries, detail.scope_retry_at, detail.apply_errors],
+      [charged ? 2 : 1, charged ? settledAt + elapsed : settledAt, 3]);
+    w.record.close();
+  }
+});

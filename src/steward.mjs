@@ -270,11 +270,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied: the pass was interrupted ${intent.attempts - 1} times`);
         continue;
       }
-      // begin() preserves detail: an intent left by an interrupted pass still carries the last settled budgets.
-      const prior = ['retry','intent'].includes(applied?.state) ? parse(applied.detail) : {};
+      // begin() preserves the settled budgets and captures a legacy retry's timing before replacing updated_at.
+      const prior = parse(intent.detail);
       const scopeRetries = Number.isSafeInteger(prior.scope_retries) ? prior.scope_retries : 0;
       const previousScopeAt = Number.isFinite(prior.scope_retry_at) ? prior.scope_retry_at :
-        prior.reason === 'steward_fix_scope_retry' && scopeRetries > 0 ? Date.parse(applied.updated_at) : null;
+        // Old intents whose settlement time was already lost cannot safely charge again yet.
+        prior.reason === 'steward_fix_scope_retry' && scopeRetries > 0 ? now().getTime() : null;
       const applyErrors = Number.isSafeInteger(prior.apply_errors) ? prior.apply_errors :
         prior.reason === 'error' ? Math.max(0, intent.attempts - 1) : 0;
       const retryCounts = { scope_retries: scopeRetries, scope_retry_at: previousScopeAt, apply_errors: applyErrors };
