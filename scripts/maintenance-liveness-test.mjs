@@ -40,6 +40,8 @@ function seed(home,{paused=false,webhookUrl=null,expireQueued=true,expireLease=t
     // Clear the same-boot monotonic deadline too; otherwise it, not the wall-clock deadline, decides expiry.
     store.db.prepare("UPDATE claims SET lease_deadline_at=?,lease_boot_id=NULL,lease_deadline_monotonic_ms=NULL WHERE request_id='claimed_lease'").run(new Date(Date.now()-1000).toISOString());
   }
+  // Like a bridge that ran before this restart, the fixture leaves its settlement clock anchored; open work with no anchor holds release.
+  store.settlement.drain();
   store.db.close();
   return {dbPath};
 }
