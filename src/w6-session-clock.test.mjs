@@ -24,6 +24,8 @@ test('an observed session that ends before a fresh grant cannot start it',()=>{
     assert.throws(()=>grantTransportSession.run(ended,()=>s.claim('t10_late','fixture-worker','local-principal',4)),
       error=>error.code==='transport_session_ended');
     assert.equal(s.get('t10_late').status,'queued');
+    // The fair service order grants the oldest queued job first: withdraw the refused older job so the next session's grant is for the job that is next.
+    s.cancel('t10_late','withdrawn');
     assert.ok(grantTransportSession.run(other,()=>s.claim('t10_other','fixture-worker','local-principal',4)).claim_id);
     assert.equal(s.get('t10_other').claim.transport_session_id,other);
   } finally { s.db.close(); }
