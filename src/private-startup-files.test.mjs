@@ -200,3 +200,29 @@ test('managed startup never creates absent records and refuses linked or oversiz
     assert.equal(fs.statSync(file).size,limit+1);
   }
 });
+
+test('serving owner binding never repairs existing modes while explicit installer read still can',t=>{
+  const f=managedFixture(t);
+  const file=path.join(f.data,'service-owner-binding');
+  const bind=()=>binding.bindManagedServiceOwner(f.home,f.config,f.data,f.key,f.receipt);
+  assert.equal(fs.existsSync(file),false);
+  assert.equal(bind(),f.receipt.install_owner_sha256,'the explicitly pinned first bind still creates');
+  assert.equal(mode(file),0o600);
+  const contents=fs.readFileSync(file,'utf8');
+  fs.chmodSync(file,0o644);
+  assert.throws(bind,held);
+  assert.equal(mode(file),0o644);
+  assert.equal(fs.readFileSync(file,'utf8'),contents);
+  assert.equal(binding.readStoredServiceOwner(f.data),f.receipt.install_owner_sha256,'installer compatibility explicitly repairs');
+  assert.equal(mode(file),0o600);
+  assert.equal(bind(),f.receipt.install_owner_sha256);
+});
+
+test('serving owner binding applies the existing descriptor size fence without rewriting bytes',t=>{
+  const f=managedFixture(t);
+  const file=path.join(f.data,'service-owner-binding');
+  const original=Buffer.alloc(129,120);
+  fs.writeFileSync(file,original,{mode:0o600});
+  assert.throws(()=>binding.bindManagedServiceOwner(f.home,f.config,f.data,f.key,f.receipt),held);
+  assert.deepEqual(fs.readFileSync(file),original);
+});

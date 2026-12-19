@@ -72,7 +72,9 @@ export function assertManagedServicePin(receipt) {
   if(typeof receipt.install_owner_sha256!=='string'||!/^[a-f0-9]{64}$/.test(receipt.install_owner_sha256))throw mismatch();
 }
 const ownerRecord=data=>path.join(data,'service-owner-binding');
-export const readStoredServiceOwner=(data,options)=>readPrivate(ownerRecord(data),128,options);
+export const readStoredServiceOwner=(data,options)=>options?.startup
+  ? readServingRecord(ownerRecord(data),128)
+  : readPrivate(ownerRecord(data),128,options);
 // Serving startup never uses compatibility repair for either of these inputs.
 function readServingRecord(file,max) {
   try { return readStartupCredential(file,max)?.trim()??null; }
@@ -147,11 +149,15 @@ export function bindManagedServiceOwner(home,config,data,key,receipt) {
   const owner=verifyManagedServiceOwner(home,config,key,receipt);
   const canonical=managedServiceDataPath(home,data,receipt,{create:true});
   const file=ownerRecord(canonical);
-  if(readPrivate(file,128)===null) {
+  let recorded=readStoredServiceOwner(canonical,{startup:true});
+  if(recorded===null) {
+    // Preserve explicit first binding under the home lock. A concurrent
+    // existing record is never repaired or used without strict readback.
     try { writeAtomic(file,owner+'\n',{createOnly:true}); }
     catch(error) { if(error.code!=='EEXIST')throw error; }
+    recorded=readStoredServiceOwner(canonical,{startup:true});
   }
-  if(readPrivate(file,128)!==owner)throw mismatch();
+  if(recorded!==owner)throw mismatch();
   return owner;
 }
 
