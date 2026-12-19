@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Store } from '../src/store.mjs';
+import { ownerIssuerFingerprint } from '../src/w1-retirement.mjs';
 import { DEFAULT_REQUESTER_ALLOWANCE, assertRequesterAllowance, isTextJob, loadRequesterAllowance, migrateRequesterAllowance, recordRequesterJob, describeRequesterAllowance } from '../src/requester-allowance.mjs';
 
 const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? path.join(os.homedir(), '.tmp'), 'requester-allowance-'));
@@ -51,7 +53,29 @@ try {
   assert.match(describeRequesterAllowance(path.join(dir,'absent.json')), /shared by all requesters without the owner key/, 'M-221: status says shared');
   const serverSrc=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
   assert.match(serverSrc,/body\.w2_return!==undefined[^\n]*assertW2OrdinarySubmission\(body\)/, 'M-137: legacy submit with w2_return runs ordinary gate');
-  assert.match(serverSrc,/DELETE FROM requester_allowance_events WHERE request_id=\?/, 'M-259: failed submit event deleted');
+  // M-259: failed admission is rolled back, not repaired by a later delete.
+  const store = new Store(':memory:', { now: () => T, ownerIssuer: ownerIssuerFingerprint('fixture-operator-key') });
+  try {
+    const tail = Array(25).fill(undefined);
+    tail[24] = 'owner-digest';
+    const payload = { schema_version: 1, request_id: 'allowance-rollback-fixture', brief: 'Check atomic allowance admission.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' };
+    const submit = () => store.submitWithRequesterAllowance(A, payload, { mode: 'none' }, null, 'owner', ...tail);
+    const count = (table, where = '1') => store.db.prepare(`SELECT count(*) n FROM ${table} WHERE ${where}`).get().n;
+    const bind = store.w1ConfigWitness.bind;
+    store.w1ConfigWitness.bind = () => { throw new Error('fixture binding refused'); };
+    try {
+      assert.throws(submit, /fixture binding refused/);
+    } finally {
+      store.w1ConfigWitness.bind = bind;
+    }
+    assert.equal(store.hasAssignment(payload.request_id), false);
+    assert.equal(count('requester_allowance_events'), 0);
+    assert.equal(count('w1_config_generations', "source='requester_allowance'"), 0);
+    submit();
+    submit(); // exact retry must not record another allowance event or edge
+    assert.equal(count('requester_allowance_events'), 1);
+    assert.equal(count('w1_config_effect_edges', "kind='requester_admission'"), 1);
+  } finally { store.db.close(); }
   assert.equal(live.verdict, 'reject');
   assert.equal(codeOf(null, T + 1000), null, 'the owner lifted the cap');
   assert.equal(codeOf({ ...A, maxLive: 5 }, T + 1000), null, 'the owner approved more live jobs');
