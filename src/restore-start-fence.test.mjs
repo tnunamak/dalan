@@ -296,3 +296,52 @@ test('an external link recorded in the saved tree is not a local snapshot of the
   assert.equal(fs.readlinkSync(saved),external);
   assert.deepEqual(JSON.parse(fs.readFileSync(journal,'utf8')),tx);
 });
+
+test('restore writer fence trusts only typed SQLite errors and holds the private stage on failure',()=>{
+  const source=fs.readFileSync(new URL('./db-backup.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('function takeFence('),end=source.indexOf('// The copy as a plain file',start);
+  assert(start>=0&&end>start);
+  const compile=new Function('acquireSubscriptionStorage','present','withBridgeDatabaseNamespace','assertManagedRestoreCoverage',
+    'openExistingBridgeDatabase','restoreRecoveryRequired','fail',source.slice(start,end)+
+    '\nreturn {takeFence, takeFenceOrHoldStage:typeof takeFenceOrHoldStage==="function"?takeFenceOrHoldStage:null};');
+  const fixture=(phase,error)=>{
+    const calls=[];
+    const failIf=point=>{calls.push(point);if(phase===point)throw error;};
+    const api=compile(()=>{failIf('acquire');return {release:()=>calls.push('release')};},()=>({isFile:()=>true}),
+      (_file,fn)=>fn(),()=>{},()=>{
+        failIf('open');
+        return {exec(sql){failIf(sql.startsWith('PRAGMA')?'pragma':sql==='BEGIN IMMEDIATE'?'begin':'rollback');},
+          close:()=>calls.push('close')};
+      },()=>Object.assign(new Error('fixture recovery hold'),{code:'restore_recovery_required'}),
+      (code,message)=>Object.assign(new Error(message),{code}));
+    return {...api,calls};
+  };
+  const typed=errcode=>Object.assign(new Error('opaque fixture detail'),{errcode});
+  const codes=[
+    ['open',typed(14),'restore_fence_unavailable'],
+    ['pragma',typed(13),'restore_fence_unavailable'],
+    ['begin',typed(6),'restore_fence_busy'],
+    ['begin',typed(261),'restore_fence_busy'], // SQLITE_BUSY extended result
+    ['begin',typed(262),'restore_fence_busy'], // SQLITE_LOCKED extended result
+    ['begin',new Error('opaque fixture locked prose'),'restore_fence_unavailable'],
+    ['acquire',new Error('opaque fixture detail'),'restore_fence_unavailable'],
+  ];
+  for(const [phase,error,code] of codes) {
+    const f=fixture(phase,error);
+    assert.throws(()=>f.takeFence('/fixture/bridge.db',10),e=>e.code===code&&!e.message.includes('opaque fixture'));
+    const hold=fixture(phase,error);
+    let retained=false;
+    assert.equal(typeof hold.takeFenceOrHoldStage,'function');
+    assert.throws(()=>hold.takeFenceOrHoldStage(()=>hold.takeFence('/fixture/bridge.db',10),()=>{retained=true;}),
+      e=>e.code===code&&/staged copy was retained/.test(e.message));
+    assert.equal(retained,true);
+    assert.equal(hold.calls.filter(value=>value==='release').length,phase==='acquire'?0:1);
+    assert.equal(hold.calls.filter(value=>value==='close').length,['begin','pragma'].includes(phase)?1:0);
+  }
+  const good=fixture(null,null);
+  const fence=good.takeFenceOrHoldStage(()=>good.takeFence('/fixture/bridge.db',10),()=>assert.fail('valid fence must not retain stage'));
+  assert.deepEqual(good.calls,['acquire','open','pragma','begin']);
+  fence.release();
+  assert.deepEqual(good.calls.slice(-3),['rollback','close','release']);
+  assert.match(source,/takeFenceOrHoldStage\(\(\)=>takeFence\(dbFile, fenceWaitMs, managedHome\),\(\)=>\{keepStage=true;\}\)/);
+});
