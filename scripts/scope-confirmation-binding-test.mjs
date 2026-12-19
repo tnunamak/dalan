@@ -81,3 +81,50 @@ test('a verified exact owner decline remains terminal for that held preview',()=
   assert.throws(()=>settleConfirmation(db,{...commit,evidence:{...evidence,proof:scope.scopeConfirmationProof(secret,preview,'confirm')}}),
     {code:'confirmation_stale'});
 });
+
+test('only the authenticated review exposes concrete task details for the exact held revision',()=>{
+  const {db,hold,preview,commit}=fixture();
+  const headers=entryRouteHeader(secret,'cli',commit.requestId);
+  assert.equal(preview.snapshot.task,undefined);
+  assert.equal(scope.currentConfirmation(db,commit.requestId,nowMs).snapshot.task,undefined);
+  assert.throws(()=>scope.reviewConfirmation(db,{...commit,operatorAuthenticated:false,headers,secret}),{code:'human_confirmation_required'});
+  assert.throws(()=>scope.reviewConfirmation(db,{...commit,operatorAuthenticated:true,headers:{},secret}),{code:'human_confirmation_required'});
+  assert.throws(()=>scope.reviewConfirmation(db,{...commit,operatorAuthenticated:true,headers:entryRouteHeader(secret,'cli','other-job'),secret}),{code:'human_confirmation_required'});
+  const held=scope.reviewConfirmation(db,{...commit,operatorAuthenticated:true,headers,secret});
+  assert.equal(held.revision,preview.revision);
+  assert.equal(held.snapshot.task.brief,'inert label');
+  assert.deepEqual(held.snapshot.task.inputs,[{github_repo:'example/fixture'}]);
+  const changed=scopeSnapshot({payload:{request_id:commit.requestId,brief:'different inert label',inputs:[],execution_scope:'read-only'},
+    worker:'sample-worker',delivery:'none',disclosure:null,execution:'none',exceeds:['repo']});
+  assert.notEqual(changed.revision,held.revision);
+  assert.equal(JSON.stringify(requireConfirmation(db,{...hold,snapshot:changed}).error.confirmation).includes('different inert label'),false);
+});
+
+test('the terminal view shows declared details and never interprets requester terminal controls',()=>{
+  const payload={request_id:'read-fixture',brief:'first\nsecond\x1b[2J',inputs:[{github_repo:'example/fixture'}],expected_output:'One summary',execution_scope:'read-only'};
+  const snapshot=scopeSnapshot({payload,worker:'sample-worker',delivery:'none',execution:'none',exceeds:['repo'],
+    disclosure:{revision:'sample revision',declaration:{provider:'Example storage',data_categories:['source samples'],retention:'one day'}}});
+  const held={request_id:payload.request_id,revision:snapshot.revision,snapshot,expires_at:'2030-04-12T00:00:00Z'};
+  const output=scope.renderScopeConfirmation(held);
+  assert.match(output,/first.*second/);
+  assert.doesNotMatch(output,/\x1b/);
+  assert.match(output,/Example storage/);
+  assert.match(output,/source samples/);
+  assert.match(output,/one day/);
+  assert.match(output,/cost ceiling\s+"not established/);
+  assert.throws(()=>scope.renderScopeConfirmation({...held,snapshot:{}}),{code:'confirmation_stale'});
+});
+
+test('an older digest-only preview can be declined but cannot authorize new work',()=>{
+  const {db,hold,commit}=fixture();
+  const {task,...legacy}=hold.snapshot;
+  const requestId='legacy-fixture';
+  const revision='legacy digest';
+  const preview=requireConfirmation(db,{...hold,snapshot:{...legacy,operation_id:requestId,revision}}).error.confirmation;
+  const old={...commit,requestId,revision};
+  assert.throws(()=>settleConfirmation(db,{...old,evidence:{role:'owner',secret,proof:scope.scopeConfirmationProof(secret,preview,'confirm')}}),
+    {code:'confirmation_stale'});
+  assert.equal(scope.currentConfirmation(db,requestId,nowMs).state,'pending');
+  assert.equal(settleConfirmation(db,{...old,decision:'decline',evidence:{role:'owner',secret,
+    proof:scope.scopeConfirmationProof(secret,preview,'decline')}}).state,'declined');
+});
