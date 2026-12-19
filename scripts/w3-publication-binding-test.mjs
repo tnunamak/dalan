@@ -56,7 +56,12 @@ function fixture(root) {
       const sha=spawnSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+p.head],{encoding:'utf8'}).stdout.trim();
       console.log(['${REPO}',sha,p.head,'${REPO}',p.base??'main',p.state,'true'].join(' ')); process.exit(0); }
     ${ghTargetStub()}
-    if(a[0]==='auth') process.exit(0);
+    if(a[0]==='auth') {
+      const target=JSON.parse(fs.readFileSync(${JSON.stringify(targetFile)},'utf8'));
+      console.log('Logged in to github.com account '+target.user);
+      if(target.secondLogin) console.log('Logged in to github.com account fixture-secondary');
+      process.exit(0);
+    }
     if(a[0]==='repo') { console.log(fs.existsSync(${JSON.stringify(defaultFile)})?fs.readFileSync(${JSON.stringify(defaultFile)},'utf8').trim():'main'); process.exit(0); }
     if(a[0]==='pr'&&a[1]==='list'){ const head=a[a.indexOf('--head')+1];
       for(const p of prs()) if(p.head===head) console.log('https://github.com/${REPO}/pull/'+p.n); process.exit(0); }
@@ -311,4 +316,32 @@ test('R-204: a malformed observation or reference does not pass publication repl
   assert.equal(valid({...op,branch_ref:null}),false);
   assert.equal(valid({...op,commit_oid:0}),false);
   assert.equal(valid(op),true);
+});
+
+withFixture('draft stops when a second publisher login is observed after branch dispatch', async f => {
+  const row = f.makeRow('fixture_late_login_r091');
+  const error = await f.publish(row, { ledger:f.ledger, steps:[
+    () => {}, () => f.setTarget({ user:'fixture', secondLogin:true }),
+  ] }).then(() => assert.fail('second login should refuse the draft'), e => e);
+  assert.equal(error.local_code, 'draft_route_unfenced');
+  assert.equal(f.pushes(), 1);
+  assert.equal(f.creates(), 0);
+  const [op] = f.store.publication.forRequest(row.request_id);
+  assert.match(op.branch_ref, /^refs\/heads\/dalan\/v1\//);
+  assert.equal(op.stage, 'observed_branch');
+});
+
+withFixture('a reserved ref previously published by the fixture is not attributed by an unrelated empty Store', async f => {
+  const row = f.makeRow('fixture_missing_intent_r091');
+  const result = await f.publish(row, {ledger:f.ledger});
+  assert.ok(result.published);
+  const [published] = f.store.publication.forRequest(row.request_id);
+  assert.match(published.branch_ref, /^refs\/heads\/dalan\/v1\//);
+  assert.equal(published.stage, 'observed_draft');
+  const empty = new Store(path.join(f.root,'another-disposable-store.db'));
+  try {
+    const refus = await f.writes('ref without a matching intent', () => f.publish(row, {ledger:ledgerOver(empty)}));
+    assert.equal(refus.local_code, 'draft_route_unfenced');
+    assert.deepEqual(empty.publication.forRequest(row.request_id),[]);
+  } finally { empty.db.close(); }
 });
