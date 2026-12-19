@@ -43,14 +43,14 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
       ? [`Warning: the witness folder ${chosenWitness} is inside the bridge home ${bridgeHome}, where a restore can overwrite it. Point DALAN_WITNESS_DIR at a folder outside the home.`] : [];
     const note = `This is the bridge database only, encrypted to this bridge's storage key (bridge.db.secrets/storage.key). Keep that key backed up apart from the copy: the copy cannot be opened without it. Keys, receipts and artifacts are not in it; see docs/operations.md#backups for the full set. A witness checkpoint of this state was recorded in ${chosenWitness} (generation ${copy.witness_generation}); a restore needs it.`;
     return json ? { result: { ...copy, note, ...(warnings.length ? { warnings } : {}) }, plain: false }
-      : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}\n${note}${warnings.map(line => `\n${line}`).join('')}`, plain: true };
+      : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}${copy.created_by_release ? ` (made by Dalan ${copy.created_by_release})` : ''}\n${note}${warnings.map(line => `\n${line}`).join('')}`, plain: true };
   }
   const opts = parse('restore', args, { flags: ['--json', '--list', '--yes'], values: ['--dir', '--archive'] });
   if (opts.flags.has('--list')) {
     if (opts.positional.length || opts.flags.has('--yes') || opts.values['--archive']) throw new Error(usage.restore);
     const copies = listCopies(dbFile, SUPPORTED_SCHEMA_VERSION, { extraDirs: opts.values['--dir'] ? [path.resolve(opts.values['--dir'])] : [] });
     if (json) return { result: { supported_schema: SUPPORTED_SCHEMA_VERSION, copies }, plain: false };
-    const lines = copies.map(copy => `${copy.openable ? 'ok  ' : 'NO  '} ${copy.at}  schema ${copy.schema ?? '?'}  ${mb(copy.size).padStart(9)}  ${copy.kind}${copy.encrypted ? ' (encrypted)' : ''}  ${copy.path}${copy.problem ? `  (${copy.problem})` : ''}`);
+    const lines = copies.map(copy => `${copy.openable ? 'ok  ' : 'NO  '} ${copy.at}  schema ${copy.schema ?? '?'}${copy.created_by_release ? ` (Dalan ${copy.created_by_release})` : ''}  ${mb(copy.size).padStart(9)}  ${copy.kind}${copy.encrypted ? ' (encrypted)' : ''}  ${copy.path}${copy.problem ? `  (${copy.problem})` : ''}`);
     return { result: copies.length ? [`This Dalan opens schema ${SUPPORTED_SCHEMA_VERSION} and older. Newest first; "ok" means this Dalan can open the schema; restore also checks integrity. Restore with: dalan restore FILE`, ...lines].join('\n')
       : `no pre-upgrade copies or backups beside ${dbFile}. Make one with: dalan backup`, plain: true };
   }

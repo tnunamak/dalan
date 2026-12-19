@@ -14,7 +14,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
 import { backupDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
-import { isSealed, openSealed, readOwnerKey, snapshotKey } from '../src/upgrade-snapshot.mjs';
+import { isSealed, openSealed, readOwnerKey, readSealedHeader, snapshotKey } from '../src/upgrade-snapshot.mjs';
 import { historyState, homeIdOf, latestWitness, writeWitness } from '../src/restore-witness.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
@@ -148,6 +148,10 @@ test('upgrade, refusal by older code, restore the sealed pre-upgrade copy, origi
   assert.equal(list.copies[0].schema, 70, 'the copy holds the database as it was before the upgrade');
   assert.equal(list.copies[0].openable, true);
   assert.equal(list.copies[0].encrypted, true);
+  // The copy records which release made it beside its schema, so the owner can tell which Dalan matches a schema without guessing.
+  const release = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version;
+  assert.equal(list.copies[0].created_by_release, release);
+  assert.equal(readSealedHeader(path.join(data, copies[0])).header.created_by_release, release);
   // Without --yes: a plan only, and it says the witness matches.
   const plan = await cli(home, 'restore', path.join(data, copies[0]));
   assert.equal(plan.status, 0, plan.stderr);

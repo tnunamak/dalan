@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { PRE_UPGRADE_SUFFIX, discardScratch, stampOf } from './pre-migration-backup.mjs';
-import { isSealed, openSealed, readOwnerKey, readSealedHeader, sealFile, snapshotKey } from './upgrade-snapshot.mjs';
+import { createdByRelease, isSealed, openSealed, readOwnerKey, readSealedHeader, sealFile, snapshotKey } from './upgrade-snapshot.mjs';
 import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness } from './restore-witness.mjs';
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
@@ -24,7 +24,7 @@ export function inspectDatabase(file, { integrity = false } = {}) {
   let db;
   try {
     const sealed = readSealedHeader(file);
-    if (sealed) return { schema: sealed.header.schema, has_jobs_table: true, size: fs.statSync(file).size, encrypted: true };
+    if (sealed) return { schema: sealed.header.schema, ...(typeof sealed.header.created_by_release === 'string' ? { created_by_release: sealed.header.created_by_release } : {}), has_jobs_table: true, size: fs.statSync(file).size, encrypted: true };
     db = new DatabaseSync(file, { readOnly: true });
     const schema = db.prepare('PRAGMA user_version').get().user_version;
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
@@ -76,7 +76,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     if (info.error || info.integrity !== 'ok') throw fail('backup_failed', `the copy for ${dest} did not pass its own check (${info.error ?? info.integrity}); nothing was kept. Try again.`);
     state = historyState(scratch);
     issuer = issuerGeneration(configRoot);
-    try { sealFile(scratch, dest, key, { kind: 'backup', schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
+    try { sealFile(scratch, dest, key, { kind: 'backup', schema: info.schema, created_by_release: createdByRelease(), created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
     catch (error) {
       // sealFile creates `dest` exclusively: EEXIST means another file (another backup made at the same moment) took the name, and it is not ours to remove.
       if (error.code !== 'EEXIST') { try { fs.unlinkSync(dest); } catch { /* nothing was created */ } }
@@ -89,7 +89,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
   let witness;
   try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile, { adopt: true }), homeIdOf(dbFile), { kind: 'backup', state, issuer, copy: path.basename(dest) }); }
   catch (error) { try { fs.unlinkSync(dest); } catch { /* ignore */ } throw fail(error.code ?? 'backup_failed', `${error.message} The copy at ${dest} was removed.`); }
-  return { path: dest, size: fs.statSync(dest).size, schema: info.schema, encrypted: true, witness_generation: witness.witness_generation };
+  return { path: dest, size: fs.statSync(dest).size, schema: info.schema, created_by_release: createdByRelease(), encrypted: true, witness_generation: witness.witness_generation };
 }
 
 // Pre-upgrade copies and manual backups beside the database (and in `extraDirs`), newest first.
@@ -112,7 +112,7 @@ export function listCopies(dbFile, supported, { extraDirs = [] } = {}) {
       if (anyName && !readable) continue;
       const at = match ? isoOfStamp(match[pre ? 2 : 1]) : stat.mtime.toISOString().replace(/\.\d+Z$/, 'Z');
       entries.push({ path: file, kind: pre ? 'pre-upgrade' : 'backup', at, seq: Number(match?.[pre ? 3 : 2] ?? 0),
-        size: stat.size, schema: info.error ? null : info.schema, ...(info.encrypted ? { encrypted: true } : {}),
+        size: stat.size, schema: info.error ? null : info.schema, ...(info.created_by_release ? { created_by_release: info.created_by_release } : {}), ...(info.encrypted ? { encrypted: true } : {}),
         openable: readable && !info.archive && info.schema <= supported,
         ...(!readable ? { problem: 'not a readable Dalan database' } : info.archive ? { problem: 'read-only archive, not restorable' } : info.schema > supported ? { problem: `schema ${info.schema} is newer than this Dalan supports (${supported})` } : {}) });
     }

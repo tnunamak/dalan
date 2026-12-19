@@ -29,6 +29,18 @@ export function readOwnerKey(dbFile) {
 
 // A separate key for this one purpose, so the storage key itself never encrypts a second kind of data.
 export const snapshotKey = storageKey => Buffer.from(hkdfSync('sha256', storageKey, Buffer.alloc(0), INFO, 32));
+// The release that made a sealed copy, from this install's package.json, so a copy records the schema->release pair an owner needs to go
+// back: `dalan restore --list` can name the release beside the schema instead of leaving the owner to guess which release matches it.
+// Null when the version cannot be read (a copy is still made; older copies simply have no such field and list without it).
+let cachedRelease;
+export function createdByRelease() {
+  if (cachedRelease !== undefined) return cachedRelease;
+  try {
+    const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+    cachedRelease = typeof version === 'string' && /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(version) ? version : null;
+  } catch { cachedRelease = null; }
+  return cachedRelease;
+}
 const keyId = key => createHash('sha256').update('key id\n').update(key).digest('hex').slice(0, 16);
 
 const corrupt = file => Object.assign(new Error(`restore_unreadable: ${file} is a sealed copy that failed its authentication check (it was changed, cut short or is damaged); nothing was changed. Try an older copy: dalan restore --list`), { code: 'restore_unreadable' });
