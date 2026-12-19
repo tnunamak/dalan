@@ -74,20 +74,36 @@ const journal = path.join(home, 'update-transaction.json');
 const writeJournal = phase => fs.writeFileSync(journal, JSON.stringify({ home, phase }), { mode: 0o600 });
 writeJournal('switched');
 const socket = path.join(home, '.local', 'share', 'dot-bridge', 'admin.sock');
-// A request timeout alone only emits 'timeout'; the request must be destroyed or a silent peer
-// (accepted connection, no answer) hangs the await forever and the startup loop never re-checks its guard.
+// A socket timeout measures inactivity, not the time spent waiting for a whole response.
 function boundedRequest(options, body, timeoutMs) {
   const budget = Math.max(1, Math.ceil(timeoutMs));
   return new Promise((resolve, reject) => {
-    const req = http.request({ ...options, timeout: budget }, res => {
-      let text = ''; res.on('data', d => text += d); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text }));
+    let settled = false;
+    let timer;
+    const settle = (error, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const req = http.request(options, res => {
+      let text = '';
+      res.on('data', d => text += d);
+      res.on('error', settle);
+      res.on('end', () => settle(null, { status: res.statusCode, headers: res.headers, text }));
     });
-    req.on('timeout', () => req.destroy(new Error(`request deadline exceeded after ${budget}ms`)));
-    req.on('error', reject); req.end(body);
+    req.on('error', settle);
+    timer = setTimeout(() => {
+      const error = new Error(`request deadline exceeded after ${budget}ms`);
+      req.destroy(error);
+      settle(error);
+    }, budget);
+    req.end(body);
   });
 }
-const admin = (method, route, body, timeoutMs = 4000) => boundedRequest(
-  { socketPath: socket, path: route, method, headers: { 'x-operator-key': 'gate-operator-key', 'content-type': 'application/json' } },
+const admin = (method, route, body, timeoutMs = 4000, signal) => boundedRequest(
+  { socketPath: socket, path: route, method, signal, headers: { 'x-operator-key': 'gate-operator-key', 'content-type': 'application/json' } },
   body ? JSON.stringify(body) : undefined, timeoutMs);
 const pub = async (port, method, route, timeoutMs = 4000) => {
   const { status, headers } = await boundedRequest(
@@ -95,66 +111,122 @@ const pub = async (port, method, route, timeoutMs = 4000) => {
     method === 'POST' ? '{}' : undefined, timeoutMs);
   return { status, headers };
 };
-// Poll attempt(remainingMs) until it returns a value, the child exits, or the monotonic budget runs out.
-// Each attempt gets the whole remaining budget as its request timeout, so a silent open request is
-// destroyed at the deadline and reported as a deadline failure instead of hanging past the guard.
+// Poll within one monotonic budget; abort the outstanding request if the child exits.
 async function waitForServiceCheck(attempt, { child: watched, budgetMs = 120000, stderr: readStderr = () => '' } = {}) {
   const deadline = performance.now() + budgetMs;
-  for (;;) {
-    if (watched && watched.exitCode !== null) throw new Error(`server exited (code ${watched.exitCode}): ${readStderr()}`);
-    if (watched && watched.signalCode !== null) throw new Error(`server exited by signal ${watched.signalCode} (no exit code): ${readStderr()}`);
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) throw new Error(`server did not start within ${budgetMs}ms deadline: ${readStderr()}`);
-    try {
-      const value = await attempt(remaining);
-      if (value) return value;
-    } catch (error) {
-      if (performance.now() >= deadline) throw new Error(`server did not start within ${budgetMs}ms deadline (${error.message}): ${readStderr()}`);
-      // Not listening yet; keep polling until the budget runs out.
-    }
-    const left = deadline - performance.now();
-    if (left > 0) await new Promise(resolve => setTimeout(resolve, Math.min(50, left)));
-  }
-}
-// Regression: a server that accepts the connection and never answers must make the wait fail
-// within its budget (before the fix the awaited request hung and the loop never regained control),
-// and a child killed by a signal only must fail promptly instead of waiting out the guard.
-async function assertStartupDeadlines() {
-  const silent = http.createServer(() => { /* accept and never answer */ });
-  await new Promise(resolve => silent.listen(0, '127.0.0.1', resolve));
+  const controller = new AbortController();
+  let stopped;
+  let wake;
+  const exit = new Promise(resolve => { wake = resolve; });
+  const onExit = (code, signal) => {
+    if (stopped) return;
+    stopped = new Error(signal ? `server exited by signal ${signal} (no exit code): ${readStderr()}`
+      : `server exited (code ${code}): ${readStderr()}`);
+    controller.abort(stopped);
+    wake();
+  };
+  watched?.once('exit', onExit);
+  const expired = error => new Error(`server did not start within ${budgetMs}ms deadline${error?` (${error.message})`:''}: ${readStderr()}`);
   try {
-    const started = performance.now();
-    const wait = waitForServiceCheck(
-      remaining => boundedRequest({ host: '127.0.0.1', port: silent.address().port, path: '/service-check', method: 'GET' }, undefined, remaining),
-      { budgetMs: 300 });
-    const guard = new Promise((_, reject) => setTimeout(() => reject(new Error('silent-server wait hung past its budget')), 2000));
-    await assert.rejects(Promise.race([wait, guard]), /did not start within 300ms deadline/);
-    assert.ok(performance.now() - started < 2000, 'silent-server wait must fail within its budget');
+    if (watched && (watched.exitCode !== null || watched.signalCode !== null)) onExit(watched.exitCode, watched.signalCode);
+    for (;;) {
+      if (stopped) throw stopped;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw expired();
+      let value;
+      try { value = await Promise.race([attempt(remaining, controller.signal), exit]); }
+      catch (error) {
+        if (stopped) throw stopped;
+        if (performance.now() >= deadline) throw expired(error);
+        // Not listening yet; keep polling until the budget runs out.
+      }
+      if (stopped) throw stopped;
+      const left = deadline - performance.now();
+      if (left <= 0) throw expired();
+      if (value) return value;
+      let timer;
+      try { await Promise.race([new Promise(resolve => { timer=setTimeout(resolve, Math.min(50, left)); }), exit]); }
+      finally { clearTimeout(timer); }
+    }
   } finally {
-    silent.closeAllConnections?.();
-    await new Promise(resolve => silent.close(resolve));
+    watched?.off('exit', onExit);
   }
-  const signalled = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
-  signalled.kill('SIGTERM');
-  await new Promise(resolve => signalled.once('exit', resolve));
-  assert.equal(signalled.exitCode, null);
-  assert.equal(signalled.signalCode, 'SIGTERM');
-  const started = performance.now();
-  await assert.rejects(
-    waitForServiceCheck(async () => null, { child: signalled, budgetMs: 60000 }),
-    /server exited by signal SIGTERM \(no exit code\)/);
-  assert.ok(performance.now() - started < 2000, 'signal-only exit must fail promptly, not wait out the guard');
 }
-await assertStartupDeadlines();
+async function withTestServer(handler, run) {
+  const server = http.createServer(handler);
+  await new Promise((resolve,reject) => {
+    server.once('error',reject);
+    server.listen(0,'127.0.0.1',() => { server.off('error',reject); resolve(); });
+  });
+  try { return await run(server.address().port); }
+  finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+async function withGuard(promise, description) {
+  let timer;
+  try {
+    return await Promise.race([promise,new Promise((_,reject) => {
+      timer=setTimeout(() => reject(new Error(description)),1800);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+// The guard must survive both quiet sockets and indefinitely active, unfinished responses.
+async function assertStartupDeadlines() {
+  await withTestServer(() => {}, async port => {
+    const wait=waitForServiceCheck(
+      (remaining,signal) => boundedRequest({host:'127.0.0.1',port,path:'/service-check',signal},undefined,remaining),
+      {budgetMs:300});
+    await assert.rejects(withGuard(wait,'silent-server wait hung past its budget'),/did not start within 300ms deadline/);
+  });
+  await withTestServer((_req,res) => {
+    res.writeHead(200);
+    res.write('.');
+    let count=0;
+    const trickle=setInterval(() => {
+      if (++count===25) { clearInterval(trickle); res.end('.'); }
+      else res.write('.');
+    },100);
+    res.on('close',() => clearInterval(trickle));
+  },async port => {
+    const wait=waitForServiceCheck(
+      (remaining,signal) => boundedRequest({host:'127.0.0.1',port,path:'/service-check',signal},undefined,remaining),
+      {budgetMs:300});
+    await assert.rejects(withGuard(wait,'trickling peer held the request past the absolute budget'),/did not start within 300ms deadline/);
+  });
+  const signalled=spawn(process.execPath,['-e','setInterval(() => {}, 1000)'],{stdio:'ignore'});
+  const exited=new Promise(resolve => signalled.once('exit',resolve));
+  let receivedRequest=false;
+  try {
+    await withTestServer(() => {
+      receivedRequest=true;
+      signalled.kill('SIGTERM');
+      // Deliberately leave the response open: this server is not owned by the watched child.
+    },async port => {
+      const wait=waitForServiceCheck(
+        (remaining,signal) => boundedRequest({host:'127.0.0.1',port,path:'/service-check',signal},undefined,remaining),
+        {child:signalled,budgetMs:5000});
+      await assert.rejects(withGuard(wait,'in-flight socket hid the child exit'),/server exited by signal SIGTERM \(no exit code\)/);
+      assert.ok(receivedRequest,'signal is sent only once the request arrives');
+    });
+    await exited;
+    assert.equal(signalled.exitCode,null);
+    assert.equal(signalled.signalCode,'SIGTERM');
+  } finally {
+    if (signalled.exitCode===null&&signalled.signalCode===null) { signalled.kill('SIGKILL'); await exited; }
+  }
+}
 let child, stderr = '';
 try {
+  await assertStartupDeadlines();
   child = spawn(process.execPath, [path.join(repo, 'src/server.mjs')], { cwd: repo, env: { PATH: process.env.PATH, HOME: home, NODE_ENV: 'production', DALAN_AUTH_MODE: 'builtin', DALAN_BIND_HOST: '127.0.0.1', DALAN_PORT: '0', DALAN_CATALOG_PROFILE: 'stable' }, stdio: ['ignore', 'ignore', 'pipe'] });
   child.stderr.on('data', d => { stderr = (stderr + d).slice(-2000); });
   // Poll until the admin socket answers. The guard is generous because a loaded runner can take far longer than 10 s to start
   // the server; a server that exits (by code or by signal only) fails at once, and each request gets the
   // remaining monotonic budget as its timeout so a silent open request cannot hang past the guard.
-  const check = await waitForServiceCheck(async remaining => {
-    const r = await admin('GET', '/service-check', undefined, remaining);
+  const check = await waitForServiceCheck(async (remaining,signal) => {
+    const r = await admin('GET', '/service-check', undefined, remaining, signal);
     return r.status === 200 ? JSON.parse(r.text) : null;
   }, { child, budgetMs: 120000, stderr: () => stderr });
   // Inside the window: the self-check read stays available; every mutating entry is refused with a retryable status.
