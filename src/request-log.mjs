@@ -10,6 +10,26 @@ function positiveInteger(value, name) {
   return n;
 }
 
+function refusal() {
+  return Object.assign(new Error('request log requires an owner-private file and directory'), { code: 'request_log_private_path_required' });
+}
+
+function requireOwnerPrivate(stat, isDirectory = false) {
+  if (!(isDirectory ? stat.isDirectory() : stat.isFile()) || (stat.mode & 0o077) !== 0 ||
+      (typeof process.getuid === 'function' && stat.uid !== process.getuid())) throw refusal();
+  return stat;
+}
+
+function requirePrivateLogDirectory(file) {
+  requireOwnerPrivate(fs.lstatSync(path.dirname(file)), true);
+}
+
+function openPrivateLog(file, flags) {
+  const fd = fs.openSync(file, flags | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
+  try { return { fd, stat: requireOwnerPrivate(fs.fstatSync(fd)) }; }
+  catch (error) { try { fs.closeSync(fd); } catch {} throw error; }
+}
+
 // One writer per bridge. Rotation and the complete append run synchronously, so no other
 // log call can interleave them. No open descriptor survives a rename.
 export function createRequestLog(file, {
@@ -20,13 +40,19 @@ export function createRequestLog(file, {
   maxBytes = positiveInteger(maxBytes, 'DALAN_LOG_MAX_BYTES');
   keep = positiveInteger(keep, 'DALAN_LOG_KEEP');
   let bytes = 0;
-  try { bytes = fs.statSync(file).size; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  try {
+    requirePrivateLogDirectory(file);
+    bytes = requireOwnerPrivate(fs.lstatSync(file)).size;
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
   return entry => {
+    requirePrivateLogDirectory(file);
     const line = JSON.stringify(redactLogEntry({ at: new Date().toISOString(), ...entry })) + '\n';
     // The crossing line stays whole; the next append starts a fresh file. This also
     // rotates an oversized existing log on the first write after a restart.
     if (bytes > maxBytes) {
-      for (const generation of listGenerations(file)) {
+      const generations = listGenerations(file);
+      for (const name of generations) requireOwnerPrivate(fs.lstatSync(name));
+      for (const generation of generations) {
         if (generation === file) continue;
         const n = Number(generation.slice(file.length + 1));
         if (n >= keep) fs.unlinkSync(generation);
@@ -35,7 +61,8 @@ export function createRequestLog(file, {
       fs.renameSync(file, `${file}.1`);
       bytes = 0;
     }
-    fs.appendFileSync(file, line, { mode: 0o600 });
+    const { fd } = openPrivateLog(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT);
+    try { fs.appendFileSync(fd, line); } finally { fs.closeSync(fd); }
     bytes += Buffer.byteLength(line);
   };
 }
@@ -59,14 +86,11 @@ function openSnapshot(file, missingOk) {
     try {
       const files = listGenerations(file);
       if (!files.length && !missingOk) files.push(file); // preserve ENOENT for CLI typos
-      for (const name of files) {
-        const fd = fs.openSync(name, 'r');
-        opened.push({ fd, name });
-        opened.at(-1).stat = fs.fstatSync(fd);
-      }
+      if (files.length) requirePrivateLogDirectory(file);
+      for (const name of files) opened.push({ name, ...openPrivateLog(name, fs.constants.O_RDONLY) });
       const current = listGenerations(file);
       const stable = current.length === files.length && current.every((name, i) => name === files[i]) && opened.every(({ name, stat }) => {
-        const now = fs.statSync(name);
+        const now = requireOwnerPrivate(fs.lstatSync(name));
         return now.dev === stat.dev && now.ino === stat.ino;
       });
       if (stable) return opened;
