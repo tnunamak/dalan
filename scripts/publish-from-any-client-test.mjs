@@ -59,10 +59,10 @@ try {
     const alias=process.argv.at(-1);
     console.log('hostname '+(alias!=='work-gh'?alias:fs.existsSync(${JSON.stringify(aliasHost)})?fs.readFileSync(${JSON.stringify(aliasHost)},'utf8'):'github.com'));`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs'),{execFileSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
-    if(a[0]==='auth') { if(fs.existsSync(${JSON.stringify(path.join(root, 'signed-out'))})) { console.error('You are not logged into any GitHub hosts. To log in, run: gh auth login'); process.exit(1); } process.exit(0); }
+    if(a[0]==='auth') { if(fs.existsSync(${JSON.stringify(path.join(root, 'signed-out'))})) { console.error('You are not logged into any GitHub hosts. To log in, run: gh auth login'); process.exit(1); } console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(a[0]==='repo') console.log('main');
     else if(a[1]==='create') { fs.writeFileSync(${JSON.stringify(path.join(root, 'pull'))},a[a.indexOf('--head')+1]); console.log('https://github.com/example-owner/example-repo/pull/1'); }
-    else if(a[1]==='list') console.log('https://github.com/example-owner/example-repo/pull/1');
+    else if(a[1]==='list') { const made=${JSON.stringify(path.join(root, 'pull'))}; if(fs.existsSync(made)&&fs.readFileSync(made,'utf8')===a[a.indexOf('--head')+1]) console.log('https://github.com/example-owner/example-repo/pull/1'); }
     else if(a[0]==='api') {
       const head=fs.readFileSync(${JSON.stringify(path.join(root, 'pull'))},'utf8');
       const sha=execFileSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+head],{encoding:'utf8'}).trim();
@@ -77,7 +77,7 @@ try {
   const row = id => exactChecks({ request_id: id, status: 'finished', publication_authority: authority,
     assignment: { execution_scope: 'implementation', scope_paths: ['a.txt'], title: 'Change a', inputs: [{ github_repo: repoName, base_sha: base }] },
     report: { delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, outcome: 'completed', summary: 'Changed a.txt', created_at: '2026-12-14T00:00:00.000Z', receipt_id: 'receipt_fixture', workspace_evidence: { patch_artifact: { artifact_id: 'artifact-test', size: patch.length, sha256: createHash('sha256').update(patch).digest('hex') } } } });
-  const publish = (id, dir = work) => { const got = row(id); return fixtureMaterialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got, ledger: testLedger() }, patch); };
+  const publish = (id, dir = work, ledger = testLedger()) => { const got = row(id); return fixtureMaterialize({ id, got, dir, grantFile, download: async () => patch, recheck: async () => got, ledger }, patch); };
 
   // gh is not installed, then not signed in.
   const realGh = process.env.DALAN_GH;
@@ -120,7 +120,8 @@ try {
   fs.unlinkSync(path.join(root, 'push-denied'));
 
   // The literal repository hint allows the exact fake publication path.
-  const done = await publish('anyclient_alias_ok');
+  const sharedLedger = testLedger();
+  const done = await publish('anyclient_alias_ok', work, sharedLedger);
   assert.equal(done.published, true); assert.match(done.pr_url, /\/pull\/1$/);
   // One audit line with the sealed patch digest and the draft; a second call returns the same draft and adds no line.
   const auditFile = path.join(path.dirname(grantFile), 'materialize-audit.jsonl');
@@ -128,7 +129,10 @@ try {
   assert.deepEqual(lines().map(({ request_id, repo, patch_sha256, pr_url }) => ({ request_id, repo, patch_sha256, pr_url })),
     [{ request_id: 'anyclient_alias_ok', repo: repoName, patch_sha256: createHash('sha256').update(patch).digest('hex'), pr_url: done.pr_url }]);
   assert.equal(fs.statSync(auditFile).mode & 0o777, 0o600);
-  const again = await publish('anyclient_alias_ok');
+  // A replay is recognised by the Store that holds the draft (r091-wide-draft-login-mutants); a Store that never held it adopts nothing.
+  const unheld = await publish('anyclient_alias_ok').then(() => assert.fail('a pull request with no matching Store draft is not adopted'), e => e);
+  assert.equal(unheld.local_code, 'draft_route_unfenced');
+  const again = await publish('anyclient_alias_ok', work, sharedLedger);
   assert.equal(again.pr_url, done.pr_url, 'a second publish returns the first draft');
   assert.equal(lines().length, 1, 'a replay adds no audit line');
 
