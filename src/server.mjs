@@ -1595,7 +1595,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
   const immediate=store.get(requestId);
   if(resultReady(immediate,requestId)) return terminalWaitReply(res,requestId,consume);
   if(waiters.has(requestId))return attachTerminalWaiter(req,res,requestId,timeoutMs,consume);
-  const queueBlocker=queuedRepositoryBlocker(immediate);
+  const queueBlocker=queuedRepositoryBlocker(immediate,req.headers['x-owner-capability']);
   if(queueBlocker) return json(res,200,{status:'blocker',report_summary:null,blocker_text:queueBlocker.message,artifact_ids:[],queue_blocker:queueBlocker,request_id:requestId,...store.continuingAttribution(requestId)});
   // `none` has no fallback delivery channel, so a newly attached waiter must
   // also observe attention recorded before it attached.
@@ -1628,7 +1628,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
       if(resultReady(row,requestId)) {
         return terminalWaitReply(res,requestId,consume);
       }
-      blocker=queuedRepositoryBlocker(row);
+      blocker=queuedRepositoryBlocker(row,req.headers['x-owner-capability']);
       const workerBreak=!blocker&&activeBreakWait(row);
       if(workerBreak) return json(res,200,workerBreak);
     } catch { /* the request may have expired while waiting */ }
@@ -2145,8 +2145,12 @@ function holdsLiveGrant(worker,requestId,claimant,subject,acquisitionId) {
   const held=store.db.prepare("SELECT * FROM claims WHERE request_id=? AND state='active'").get(requestId);
   return held?.worker===worker&&store.isExactClaimRetry(held,claimant,subject,acquisitionId??null);
 }
-function queuedRepositoryBlocker(row) {
-  if(row.status!=='queued'||row.work_order_id&&!row.target_worker) return null;
+function ownerPolicyQueueBlocker(requestId,capability) {
+  return store.pullQueue.ownerQueueBlocker(requestId,capability,admitPolicyWorker);
+}
+function queuedRepositoryBlocker(row,capability=null) {
+  if(row.status!=='queued') return null;
+  if(row.work_order_id&&!row.target_worker) return capability?ownerPolicyQueueBlocker(row.request_id,capability):null;
   const repo=row.assignment?.inputs?.find(input=>input?.github_repo!==undefined)?.github_repo;
   if(!repo) return null;
   const worker=row.target_worker??'dot';
@@ -2178,12 +2182,21 @@ function admitWorkerAdapter(worker,execution,required) {
     &&toolRegistry.hasWorkerTools(worker,questionDefinitions,{kind:'worker_question'});
   admitAdapterCapabilities(adapter,capabilities,catalogProfile,{registryQuestions});
 }
-function admitPolicyWorker(worker,assignment,execution,approvedRevision) {
-  assertTarget(repoPolicyFor(assignment),worker);
-  assertRepoAllowed(worker,assignment);
-  const snapshot=store.destinationSnapshot(worker,execution,assignment);
-  if((snapshot?.revision??null)!==(approvedRevision??null)||snapshot&&!snapshot.policy.allowed||snapshot?.connections_digest==='sha256:'+createHash('sha256').update('[]').digest('hex')) throw new Error('policy destination approval changed or unavailable');
-  store.requireRepositoryReady(assignment,worker);
+function admitPolicyWorker(worker,assignment,execution,approvedRevision,diagnose=null) {
+  let cause='worker_policy_unavailable';
+  try {
+    assertTarget(repoPolicyFor(assignment),worker);
+    cause='repository_unavailable';
+    assertRepoAllowed(worker,assignment);
+    cause='destination_unavailable';
+    const snapshot=store.destinationSnapshot(worker,execution,assignment);
+    if((snapshot?.revision??null)!==(approvedRevision??null)||snapshot&&!snapshot.policy.allowed||snapshot?.connections_digest==='sha256:'+createHash('sha256').update('[]').digest('hex')) throw new Error('policy destination approval changed or unavailable');
+    cause='repository_not_ready';
+    store.requireRepositoryReady(assignment,worker);
+  } catch(error) {
+    diagnose?.(cause==='repository_not_ready'&&error?.pinnedSourceUnavailable!==true?'unknown':cause);
+    throw error;
+  }
 }
 const policyPage=(worker,cursor=null)=>store.pullQueue.list(worker,admitPolicyWorker,cursor);
 async function submitPolicy(body,req,dryRun) {
@@ -3884,6 +3897,10 @@ const adminServer=http.createServer(async(req,res)=>{
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=projectedOwnerRead(withAvailableChecks(row),!operatorPeek);
+      if(!operatorPeek&&row.status==='queued'&&row.work_order_id&&!row.target_worker) {
+        const blocker=ownerPolicyQueueBlocker(requestId,req.headers['x-owner-capability']);
+        if(blocker)got.queue_blocker=blocker;
+      }
       got.status=requesterStatus(got.status,requestId);
       if(got.status==='finished') Object.assign(got,verificationFields(requestId));
       if(!operatorPeek) {
