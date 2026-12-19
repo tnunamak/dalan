@@ -111,8 +111,11 @@ test('frozen source facts, fake manager limits, masked output, purged receipt an
   assert.equal(old.manifest.sources.pinned.measured.tree_sha,fixtureTree);
   assert.deepEqual(old.manifest.files.map(row=>row.path),['receipt.txt']);
   await f.end(blocked.run_id);
+  assert.equal(f.lent.row(blocked.run_id).state,'succeeded','queued same-resource run reaches terminal after the first run');
   assert.ok(f.lent.purge({force:true}).includes(id));
   assert.equal(tools.owner.get(id).bytes,'purged');
+  assert.equal(fs.existsSync(path.join(done.dir,'out','receipt.txt')),false,'purge removes the output bytes');
+  assert.equal(fs.existsSync(log),false,'purge removes the run log');
   assert.deepEqual(tools.owner.get(id).manifest,old.manifest);
   assert.deepEqual(fs.readFileSync(path.join(done.dir,'manifest.json')),manifest);
 
