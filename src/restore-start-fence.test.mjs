@@ -332,9 +332,11 @@ test('restore writer fence trusts only typed SQLite errors and holds the private
     const hold=fixture(phase,error);
     let retained=false;
     assert.equal(typeof hold.takeFenceOrHoldStage,'function');
+    // A clear busy answer changed nothing, so its staged copy is discarded; only an unrecognised failure keeps the stage.
+    const keeps=code==='restore_fence_unavailable';
     assert.throws(()=>hold.takeFenceOrHoldStage(()=>hold.takeFence('/fixture/bridge.db',10),()=>{retained=true;}),
-      e=>e.code===code&&/staged copy was retained/.test(e.message));
-    assert.equal(retained,true);
+      e=>e.code===code&&/staged copy was retained/.test(e.message)===keeps);
+    assert.equal(retained,keeps);
     assert.equal(hold.calls.filter(value=>value==='release').length,phase==='acquire'?0:1);
     assert.equal(hold.calls.filter(value=>value==='close').length,['begin','pragma'].includes(phase)?1:0);
   }

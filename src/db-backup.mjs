@@ -185,7 +185,7 @@ function takeFence(dbFile, waitMs, managedHome) {
     // Neither a text diagnostic nor an unknown error proves a writer fence.
     const primary=Number.isInteger(error?.errcode)&&error.errcode>=0&&error.errcode<=0x7fffffff?error.errcode&0xff:null;
     if(primary===5||primary===6)
-      throw fail('restore_fence_busy','restore_fence_busy: SQLite reported the Store is busy or locked. The current Store was not replaced. Stop writers before the owner reconciles the staged copy.');
+      throw fail('restore_fence_busy',`restore_fence_busy: another process is writing to ${dbFile}, so nothing was changed. Stop the Dalan service and any other program using this home, then run this command again.`);
     throw fail('restore_fence_unavailable','restore_fence_unavailable: Dalan could not acquire the SQLite writer fence. The current Store was not replaced. Have the owner verify the current Store and staged copy.');
   }
   return { release() { try { live.exec('ROLLBACK'); } catch { /* ignore */ } try { live.close(); } catch { /* ignore */ } storage.release(); } };
@@ -194,6 +194,8 @@ function takeFence(dbFile, waitMs, managedHome) {
 function takeFenceOrHoldStage(acquire,hold) {
   try { return acquire(); }
   catch(error) {
+    // A clear busy answer changed nothing, so the staged copy is discarded as before; only an unrecognised failure keeps it.
+    if(error?.code!=='restore_fence_unavailable')throw error;
     hold();
     error.message+=' The private staged copy was retained for owner reconciliation; it is not an approved restore.';
     throw error;
