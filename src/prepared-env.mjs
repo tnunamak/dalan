@@ -172,7 +172,8 @@ function mountedNodeIdentity(nodePath) {
 export function resolveToolchain(commands, { cwd = process.cwd(), env = process.env, nodePath = process.execPath, preparedSetup = false } = {}) {
   const binds = [], pathDirs = [], identity = [], missing = [], unsupported = [];
   const seenRoots = new Set(), seenNames = new Set(), selected = new Map();
-  const requested = commands.flatMap(name => {
+  // The guest exposes npm to all prepared setups, including opaque shell wrappers.
+  const requested = (preparedSetup ? [...commands, 'npm'] : commands).flatMap(name => {
     if(typeof name!=='string') return [name];
     const prerequisite=PREREQUISITES[path.basename(name)];
     return typeof prerequisite==='string'?[name,prerequisite]:[name];
