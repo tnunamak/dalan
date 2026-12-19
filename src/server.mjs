@@ -1,3 +1,4 @@
+import {assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
@@ -183,6 +184,7 @@ const selectedDataDir = defaultPath(home,'.local/share/dot-bridge');
 const managedLaunch=path.resolve(process.argv[1]??'')===path.join(home,'current','src','server.mjs');
 // Inspect the resolved destination before the existing storage check or any writes.
 const {receipt:managedInstall,data:dataDir}=inspectManagedServiceStartup(home,configDir,selectedDataDir,{managedLaunch});
+const bridgeDb=path.join(dataDir,'bridge.db');
 const stateDir = defaultPath(home,'.local/state/dot-bridge');
 // Clients derive short socket names from the configured path, not its symlink target.
 const socket=adminSocketPath(selectedDataDir);
@@ -315,8 +317,12 @@ let restartPhase='open';
 const quiescing=()=>restartPhase!=='open';
 const sealing=()=>restartPhase==='sealing'||restartPhase==='sealed';
 const pinOffers=createPinOfferReadiness();
-const bridgeDb=path.join(dataDir,'bridge.db');
 const bridgeWitness=witnessRootFor(home,{adopt:true});
+// Placed after the start-up checks that can refuse (authentication, worker configuration) so a refused start creates nothing.
+// A home with no database and no sign of earlier use is a first start and creates its database under the namespace lock;
+// a missing database beside other initialized files or restore leftovers refuses. A managed install never creates one here.
+if(!managedInstall)provisionEmptyBridgeDatabase(bridgeDb);
+assertBridgeDatabaseOpen(bridgeDb);
 const store = new Store(bridgeDb,{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
   onConfigError:error=>log({kind:'destination_configuration_error',reason:inspect(error,CONFIG_ERROR_INSPECT)}),
@@ -327,7 +333,7 @@ const store = new Store(bridgeDb,{
   ...(process.env.CONFORMANCE_CLOCK_FILE?{elapsedNow:Date.now,bootId:'conformance-clock'}:{}),
   skipExpireMs:(h=>Number.isFinite(h)&&h>0?h*3600000:undefined)(Number(readEnv('DALAN_SKIP_EXPIRE_HOURS'))),
   // Intentional service startup opts past Store's accidental-migration footgun guard.
-  deferSubscriptionRetirement:true,markProfileModeSeen:!legacyProfile,allowDefaultHomeMigration:true,
+  deferSubscriptionRetirement:true,markProfileModeSeen:!legacyProfile,allowDefaultHomeMigration:true,existingDatabaseOnly:true,
   ownerSecretFile:process.env.DOT_ACP_SECRET_FILE||path.join(configDir,'acp-secret'),
   // M-347: a W1 retirement decision carries the owner issuer derived from the operator key (the one-owner bridge's owner proof).
   ownerIssuer:ownerIssuerFingerprint(operatorKey)

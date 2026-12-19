@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {assertBridgeDatabaseOpen,openBridgeDatabase,provisionEmptyBridgeDatabase} from '../src/restore-start-fence.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
@@ -155,17 +156,15 @@ function supportStatus(status, { unavailable = false, now = Date.now() } = {}) {
 // Add or remove a worker name in workers.json. A running service reads the names once at start, so the reply names the one
 // restart command that makes it take effect; `remove` also revokes the worker's connect client when the service answers.
 async function workerAddRemove({action,name,file,root,request,operator}) {
-  const dbFile=path.join(root,'bridge.db'),haveDb=fs.existsSync(dbFile);
+  const dbFile=path.join(root,'bridge.db');
   let revoked=false,fenced=[],held=[],fenceStatus='unconfirmed';
   if(action==='add') {
-    if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
-    if(haveDb) {
-      const db=new DatabaseSync(dbFile);
-      try {
-        db.exec('PRAGMA busy_timeout=5000');
-        if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
-      } finally { db.close(); }
-    }
+    const db=openBridgeDatabase(dbFile);
+    try {
+      if(!addWorker(file,name)) throw new Error(`worker "${name}" already exists; list workers with dalan worker list`);
+      db.exec('PRAGMA busy_timeout=5000');
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
+    } finally { db.close(); }
   } else {
     // Removing a worker never waits for its claimed jobs: revoking authority does not depend on settling the work (v3 W6.1).
     removeWorker(file,name);
@@ -924,8 +923,9 @@ async function main() {
       }
       if(!['allow','deny'].includes(action)||!name||!repo||extra.length) throw new Error('usage: dalan worker allow|deny NAME OWNER/REPO [--json] | worker push NAME on|off [--json]');
       // Enroll first: a database failure must not leave newly granted repository authority without a relationship.
-      if(action==='allow'&&fs.existsSync(path.join(root,'bridge.db'))) {
-        const db=new DatabaseSync(path.join(root,'bridge.db'));
+      const workerDb=path.join(root,'bridge.db');
+      if(action==='allow') {
+        const db=openBridgeDatabase(workerDb);
         try {
           db.exec('PRAGMA busy_timeout=5000');
           if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relationships'").get()) ensureWorkerRelationship(db,name);
@@ -1888,7 +1888,9 @@ async function main() {
       if(profiled&&!legacy&&(!name||name.startsWith('--'))) throw new Error(`init needs --worker NAME to create the first worker profile (or --legacy for an older single-worker host); ${usage}`);
       const config=defaultPath(home,'.config/dot-bridge'), workersFile=path.join(config,'workers.json');
       if(profiled&&!legacy) { parseWorkers({workers:{[name]:{}}},{builtin:true}); if(fs.existsSync(workersFile)) throw new Error(`${workersFile} already exists; init does not overwrite a worker profile`); }
+      assertBridgeDatabaseOpen(path.join(root,'bridge.db'),{allowPristine:true});
       result=initAsFiles(config,{publicUrl,loopback:readEnv('DALAN_LOOPBACK')==='1',allowHttp:process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1'});
+      provisionEmptyBridgeDatabase(path.join(root,'bridge.db'));
       if(profiled&&!legacy) result={...result,workers_profile:{file:writeGenericProfile(workersFile,name,{workspaceAllowed:args.includes('--enable-workspace')}),worker:name,default_execution:'none'}};
       else if(profiled) { writeLegacyMarker(config); result={...result,workers_profile:null,legacy_profile:path.join(config,'legacy-profile')}; console.error('dalan: --legacy wrote no workers.json; it wrote a legacy-profile marker so the server starts in legacy mode. Legacy mode (implicit default worker, t3 capability, host execution) is for older single-worker hosts; new hosts should use --worker NAME.'); }
       break;

@@ -119,6 +119,13 @@ test('with no readable live database nothing proves the copy is latest, so it is
     if (damage === 'missing') fs.rmSync(h.file);
     else fs.writeFileSync(h.file, 'not a database');
     const error = refusal(() => restore(h, copy));
+    // Row r091-restore-fail-closed-start: a missing live database may be the mark of an interrupted restore, so it refuses
+    // as restore_recovery_required before any copy is put in place; a damaged file still reports restore_unverified.
+    if (damage === 'missing') {
+      assert.equal(error?.code, 'restore_recovery_required', damage);
+      assert.equal(fs.existsSync(h.file), false, 'nothing was put in place');
+      continue;
+    }
     assert.equal(error?.code, 'restore_unverified', damage);
     assert.equal(error.reason, 'live_state_unreadable', damage);
     if (damage === 'missing') assert.equal(fs.existsSync(h.file), false, 'nothing was put in place');

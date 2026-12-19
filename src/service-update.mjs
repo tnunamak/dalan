@@ -1,3 +1,4 @@
+import {activateRestoredTree,assertRestoreTreeClear,present,withRestoreTreeNamespace} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import { retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
 import path from 'node:path';
@@ -147,33 +148,24 @@ function copyTree(src, dst) {
   } else { fs.copyFileSync(src, dst); fs.chmodSync(dst, st.mode & 0o777); }
 }
 export function replaceTree(src, dst, { copy = copyTree } = {}) {
-  if (!fs.existsSync(src)) {
+  assertRestoreTreeClear(dst);
+  return withRestoreTreeNamespace(dst,()=>replaceTreeUnderNamespace(src,dst,copy));
+}
+function replaceTreeUnderNamespace(src,dst,copy) {
+  assertRestoreTreeClear(dst);
+  if (!present(src)) {
     fs.rmSync(dst, { recursive: true, force: true });
     return;
   }
   const staging = dst + '.restore-' + process.pid;
-  fs.rmSync(staging, { recursive: true, force: true });
   try {
     copy(src, staging);
   } catch (error) {
     fs.rmSync(staging, { recursive: true, force: true });
     throw error;
   }
-  // Keep the existing destination until the replacement is ready and recover it if activation fails.
   const aside=dst+'.previous-'+randomUUID();
-  let moved=false;
-  try {
-    if(fs.lstatSync(dst,{throwIfNoEntry:false})) { fs.renameSync(dst,aside); moved=true; }
-    fs.renameSync(staging,dst);
-  } catch (error) {
-    if(moved) {
-      try { fs.renameSync(aside,dst); }
-      catch(rollbackError) { throw new AggregateError([error,rollbackError], 'restore activation and rollback failed; previous directory retained at '+aside); }
-    }
-    fs.rmSync(staging,{recursive:true,force:true});
-    throw error;
-  }
-  if(moved) fs.rmSync(aside,{recursive:true,force:true});
+  if(activateRestoredTree({destination:dst,aside,staging}))fs.rmSync(aside,{recursive:true,force:true});
 }
 const SNAPSHOT_ROOTS = ['.config', '.local'];
 function snapshotInventory(root, roots) {
@@ -506,6 +498,7 @@ function keepForward(home, tx, refusal, state = '') {
 function restoreFiles(home, tx) {
   validateSnapshot(tx);
   refuseRollbackPastNewRows(home, tx);
+  for(const item of ['.config','.local'])assertRestoreTreeClear(path.join(home,item));
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
   select(home, tx.oldRepo);

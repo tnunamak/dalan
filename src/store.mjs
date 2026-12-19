@@ -1,3 +1,4 @@
+import {openBridgeDatabase} from './restore-start-fence.mjs';
 import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { REVIEW_MARK } from './review-cohort.mjs';
@@ -708,9 +709,11 @@ export class Store {
     this.batchWorkerWakes=options.batchWorkerWakes===true;
     this.stamp=()=>new Date(this.nowMs()).toISOString();
     this.startedMs=this.nowMs();
-    refuseDefaultHomeMigration(file,options.allowDefaultHomeMigration===true);
-    this.db = new DatabaseSync(file);
     this.dbPath=databasePath(file);
+    this.db=this.dbPath?openBridgeDatabase(this.dbPath,{
+      allowPristine:options.existingDatabaseOnly!==true&&(options.allowDefaultHomeMigration===true||!isDefaultHomeDatabase(file)),
+      beforeOpen:()=>refuseDefaultHomeMigration(file,options.allowDefaultHomeMigration===true),
+    }):new DatabaseSync(file);
     let storage;
     try {
       // v3 W1.3: the connection-local witness the protected-write triggers call (src/w1-store-witness.mjs).
