@@ -535,7 +535,9 @@ export function createSettlement(store, options = {}) {
           const step = m.opportunity_seq + 1;
           // The cutoff is the authority clock's protected lower bound L: a row is ended only once its deadline is proved
           // reached. Retry backoff is scheduled on the bridge's elapsed time (now), never on the authority clock.
-          const cutoff = Math.max(Math.floor(clock.advanceInTransaction().L), m.cutoff_ms);
+          const interval = clock.advanceInTransaction();
+          if (interval.reason === 'clock_sample_unreadable') return { clockUnreadable:true };
+          const cutoff = Math.max(Math.floor(interval.L), m.cutoff_ms);
           const now = store.nowMs();
           // W4-22 measurement: the oldest proved-due row (retry backoff included) and each removed row's lateness.
           const oldestDue = db.prepare("SELECT min(due_ms) due FROM settlement_envelopes WHERE tenant=? AND state='open' AND due_ms<=?").get(LOCAL_TENANT, cutoff).due;
@@ -562,6 +564,10 @@ export function createSettlement(store, options = {}) {
       } catch (error) {
         lastError = String(error?.message ?? error).slice(0, 200);
         return { status: 'unverified', reason: lastError, ended: [] };
+      }
+      if (receipt.clockUnreadable) {
+        lastError = 'clock_sample_unreadable';
+        return { status:'unverified', reason:lastError, ended:[] };
       }
       if (receipt.paused) { lastError = 'settlement_version_unverified'; return { status: 'paused', reason: lastError, ended }; }
       // An independent read of the due index after commit is the witness for the round.

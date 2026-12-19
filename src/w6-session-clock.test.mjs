@@ -77,7 +77,10 @@ test('an armed Store with a bad time sample refuses fresh authority without movi
     c.mono=NaN;
     assert.equal(s.settlement.readClock().reason,'clock_sample_unreadable');
     assert.throws(()=>s.claim('w6_unreadable_clock','fixture-worker','local-principal',4),error=>error.code==='clock_unverified');
-    assert.deepEqual(s.db.prepare('SELECT * FROM settlement_clock WHERE id=1').get(),before);
+    const after=s.db.prepare('SELECT * FROM settlement_clock WHERE id=1').get();
+    assert.equal(after.state,'unverified');
+    for (const field of ['anchor_boot','anchor_wall_ms','anchor_mono_ms','anchor_susp_ms','high_water_ms'])
+      assert.equal(after[field],before[field],field);
     assert.equal(s.db.prepare("SELECT status FROM assignments WHERE request_id='w6_unreadable_clock'").get().status,'queued');
     assert.equal(s.db.prepare("SELECT 1 FROM claims WHERE request_id='w6_unreadable_clock'").get(),undefined);
   } finally { s.db.close(); }
@@ -98,4 +101,47 @@ test('exact W6 time probes never grant a new interval after rollback, reboot, or
     assert.deepEqual(probe,{status:'unverified',reason,L:row.high_water_ms,U:Infinity});
   }
   assert.equal(evaluateClock(row,steady,opts).status,'verified');
+});
+
+test('an unreadable sample survives a refused grant and restart until the exact due cohort drains',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'dalan-w6-clock-'));
+  const c={time:clockStart,wall:clockStart,mono:1_000};
+  const open=()=>new Store(join(dir,'clock.db'),{
+    now:()=>c.time,wallNow:()=>c.wall,elapsedNow:()=>c.mono,bootId:'fixture',
+    settlement:{intervalMs:0,budget:1,horizonMs:10_000,clockUncertaintyMs:0,
+      maxDrainAgeMs:1_000_000,maxOldestDueAgeMs:1_000_000},
+  });
+  const move=ms=>{c.time+=ms;c.wall=c.time;c.mono+=ms;};
+  let s=open();
+  const row=()=>s.db.prepare('SELECT * FROM settlement_clock WHERE id=1').get();
+  const incidents=()=>s.db.prepare("SELECT * FROM settlement_incidents WHERE kind='clock'").all();
+  try {
+    s.settlement.drain();
+    add(s,'old-one');add(s,'old-two');
+    move(5_000);
+    add(s,'spare');
+    const before=row();
+    c.wall=NaN;
+    assert.throws(()=>s.claim('spare','fixture-worker','local-principal',4),{code:'clock_unverified'});
+    const failed=row();
+    assert.equal(failed.state,'unverified');
+    for(const field of ['anchor_boot','anchor_wall_ms','anchor_mono_ms','anchor_susp_ms','high_water_ms'])
+      assert.equal(failed[field],before[field],field);
+    assert.deepEqual(s.settlement.readClock(),{status:'unverified',reason:'clock_sample_unreadable',L:before.high_water_ms,U:Infinity});
+    assert.equal(incidents().length,1,'repeated observations refer to one incident');
+    assert.equal(incidents()[0].opened_mono_ms,null);
+    assert.deepEqual(s.settlement.drain(),{status:'unverified',reason:'clock_sample_unreadable',ended:[]});
+    assert.throws(()=>s.settlement.attestClock('fixture-owner'),{code:'clock_unverified'});
+    assert.equal(incidents().length,1);
+    s.db.close();move(6_000);s=open();
+    assert.equal(s.settlement.readClock().status,'unverified','a plausible sample alone must not reopen authority');
+    assert.equal(s.settlement.drain().ended.length,1);
+    assert.equal(row().state,'draining');
+    assert.throws(()=>s.claim('spare','fixture-worker','local-principal',4),{code:'clock_unverified'});
+    assert.equal(s.settlement.drain().ended.length,1);
+    assert.equal(row().state,'verified');
+    assert.equal(incidents().length,1);
+    assert.ok(incidents()[0].closed_at);
+    assert.ok(s.claim('spare','fixture-worker','local-principal',4).claim_id);
+  } finally { try {s.db.close();} finally {rmSync(dir,{recursive:true,force:true});} }
 });

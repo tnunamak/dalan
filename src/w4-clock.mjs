@@ -129,7 +129,11 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
   const processBoot = `proc:${randomUUID()}`;
   const k = { uncertaintyMs, stepMs: W4_CLOCK_STEP_MS, driftPpm: W4_CLOCK_DRIFT_PPM, witness: elapsedWitness };
   const suspendNow = store.suspendNow ?? null;
-  const sample = () => ({ wall: Math.floor(store.wallClockNow()), mono: store.monotonicNow(), susp: suspendNow ? suspendNow() : NaN, boot: store.leaseBootId ?? processBoot });
+  const sample = () => {
+    const boot = store.leaseBootId ?? processBoot;
+    try { return { wall: Math.floor(store.wallClockNow()), mono: store.monotonicNow(), susp: suspendNow ? suspendNow() : NaN, boot }; }
+    catch { return { wall: NaN, mono: NaN, susp: NaN, boot }; }
+  };
   const susp = s => Number.isFinite(s.susp) ? s.susp : null;
   const get = () => db.prepare('SELECT * FROM settlement_clock WHERE id=1').get();
   const profile = () => db.prepare('SELECT * FROM settlement_profile WHERE id=1').get();
@@ -143,10 +147,37 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
   }
   const closeIncident = id => { if (id) db.prepare('UPDATE settlement_incidents SET closed_at=? WHERE incident_id=? AND closed_at IS NULL').run(store.stamp(), id); };
 
+  // Failed samples cannot date an incident. Record the last proved lower bound as its earliest
+  // possible time, with no elapsed monitor. Never fabricate an incident/anchor on a new Store.
+  let unreadablePending = false;
+  function persistUnreadable() {
+    const row = get();
+    if (!row) { unreadablePending = false; return; }
+    if (db.isTransaction) {
+      // A refused grant rolls back the caller's writes. Keep this observed clock fault independently.
+      store.afterRollback(() => { if (unreadablePending) store.inTransaction(persistUnreadable); });
+      store.afterCommit(() => { unreadablePending = false; });
+    }
+    if (row.state !== 'unverified' || row.reason !== 'clock_sample_unreadable') {
+      const at = new Date(row.high_water_ms).toISOString();
+      const incident = row.incident_id ?? `inc_${randomUUID()}`;
+      db.prepare(`INSERT OR IGNORE INTO settlement_incidents(incident_id,kind,detail,opened_at)
+        VALUES(?,'clock','clock_sample_unreadable',?)`).run(incident,at);
+      db.prepare(`UPDATE settlement_clock SET state='unverified',reason='clock_sample_unreadable',since=?,
+        steady_boot=NULL,steady_wall_ms=NULL,steady_mono_ms=NULL,restored_cutoff_ms=NULL,incident_id=? WHERE id=1`)
+        .run(row.state === 'unverified' ? row.since : at,incident);
+    }
+  }
+
   // The persisted state combined with a live sample: a live break refuses at once even before a drain round records it.
   function read() {
-    const row = get(), s = sample();
-    const v = evaluateClock(row, s, k);
+    let row = get();
+    const s = sample(), v = evaluateClock(row, s, k);
+    if (row && v.reason === 'clock_sample_unreadable') unreadablePending = true;
+    if (unreadablePending) {
+      try { store.inTransaction(persistUnreadable); row = get(); }
+      catch { return { status:'unverified', reason:'clock_sample_unreadable', L:row?.high_water_ms??-Infinity,U:Infinity }; }
+    }
     if (v.status === 'unverified') return v;
     if (row && row.state !== 'verified') {
       // Persisted unverified with a live sample that again fits the anchor: still frozen until the drain records it.
@@ -157,8 +188,10 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
 
   // Once per drain round, inside its transaction: record transitions, advance the high-water, return the interval.
   function advanceInTransaction() {
-    const row = get(), s = sample();
-    const v = evaluateClock(row, s, k);
+    let row = get();
+    const s = sample(), v = evaluateClock(row, s, k);
+    if (row && v.reason === 'clock_sample_unreadable') unreadablePending = true;
+    if (unreadablePending) { persistUnreadable(); row = get(); }
     if (v.reason === 'clock_sample_unreadable') return v;
     const now = store.stamp();
     if (!row) {
@@ -257,7 +290,13 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
     attest(by = 'operator') {
       return store.transaction(() => {
         const row = get(), s = sample();
-        if (!row || row.state === 'verified') return { status: row ? 'verified' : 'unarmed' };
+        if (!row) return { status:'unarmed' };
+        if (evaluateClock(row, s, k).reason === 'clock_sample_unreadable') {
+          unreadablePending = true;
+          persistUnreadable();
+          throw Object.assign(new Error('Cannot attest an unreadable clock sample.'), { code:'clock_unverified' });
+        }
+        if (row.state === 'verified') return { status:'verified' };
         if (s.wall + uncertaintyMs < row.high_water_ms) {
           throw Object.assign(new Error(refusalText('clock_unverified', `Wall time ${new Date(s.wall).toISOString()} is below the protected high-water ${new Date(row.high_water_ms).toISOString()}; the bridge never moves trusted time back. Correct the host clock first.`)), { code: 'clock_unverified' });
         }
@@ -319,7 +358,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
       // reminder/escalation. Select every incident with a stage still pending; age decides due-ness below.
       for (const r of db.prepare(`SELECT * FROM settlement_incidents WHERE closed_at IS NULL AND acked_at IS NULL
         AND (escalated_at IS NULL OR (kind <> 'fault' AND noticed_at IS NULL)) ORDER BY opened_at`).all()) {
-        const verified = elapsedWitness && r.opened_boot === s.boot && Number.isFinite(r.opened_mono_ms);
+        const verified = elapsedWitness && r.opened_boot === s.boot && Number.isFinite(r.opened_mono_ms) && Number.isFinite(s.mono);
         const age = verified ? s.mono - r.opened_mono_ms : null;
         const missing = r.kind === 'clock' ? 'clock_monitor_unverified' : 'settlement_monitor_unverified';
         if (r.kind !== 'fault' && !r.noticed_at) out.push({ ...r, stage: 'notice', monitor: verified ? 'verified' : missing });
@@ -338,7 +377,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
     status() {
       const row = get(), v = read(), p = profile(), s = sample();
       const incidents = db.prepare('SELECT * FROM settlement_incidents WHERE closed_at IS NULL ORDER BY opened_at LIMIT 20').all().map(r => {
-        const verified = elapsedWitness && r.opened_boot === s.boot && Number.isFinite(r.opened_mono_ms);
+        const verified = elapsedWitness && r.opened_boot === s.boot && Number.isFinite(r.opened_mono_ms) && Number.isFinite(s.mono);
         return { incident_id: r.incident_id, kind: r.kind, opened_at: r.opened_at, acknowledged: !!r.acked_at,
           escalated: !!r.escalated_at, monitor: verified ? 'verified' : r.kind === 'clock' ? 'clock_monitor_unverified' : 'settlement_monitor_unverified',
           ...(verified ? { age_ms: Math.round(s.mono - r.opened_mono_ms) } : {}) };
@@ -349,7 +388,7 @@ export function createSettlementClock(store, { uncertaintyMs, elapsedWitness = t
           lower: Number.isFinite(v.L) ? new Date(Math.floor(v.L)).toISOString() : null,
           upper: Number.isFinite(v.U) ? new Date(Math.ceil(v.U)).toISOString() : null,
           high_water: row ? new Date(row.high_water_ms).toISOString() : null,
-          monitor: elapsedWitness ? 'verified' : 'clock_monitor_unverified',
+          monitor: elapsedWitness && Number.isFinite(s.mono) ? 'verified' : 'clock_monitor_unverified',
           // R-068: what protects the CURRENT anchor, not only whether the platform has the clock. The platform field says
           // the provider exists; step_witness is suspend_inclusive only when the anchor and this sample both carry a
           // reading. An anchor written before the column, or without a reading, steps down to the fallback; an
