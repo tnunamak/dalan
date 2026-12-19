@@ -134,6 +134,9 @@ try {
     for (const [id, p] of [['art_crashleftover01', inside], ['art_crashoutside001', outside], ['art_crashsymlink001', viaLink]])
       s.db.prepare('INSERT INTO job_deleted_artifacts(artifact_id,request_id,path) VALUES(?,?,?)').run(id, crashed.id, p);
   });
+  const replay = h.inspect(s => s.deleteJob(crashed.id,crashed.owner));
+  assert.equal(replay.replayed,true);
+  assert.equal(replay.files_not_removed,3,'logical deletion does not certify physical cleanup');
   const retried = h.inspect(s => s.retryDeletedFileUnlinks(root));
   assert.ok(!fs.existsSync(inside), 'the leftover file inside the root is removed');
   assert.ok(fs.existsSync(outside), 'a tombstone path outside the root is never touched');

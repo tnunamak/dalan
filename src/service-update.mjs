@@ -541,6 +541,19 @@ function finishForwardRetention(home,tx,refusal,state='') {
   refusal.kept=kept;
   return refusal;
 }
+export function restoreRequesterIntegrations(home, plan, restore = switchRequesterPlugins) {
+  if(!plan?.length) return null;
+  try {
+    const skipped=restore(home,plan,{rollback:true});
+    if(!Array.isArray(skipped)) return {state:'unconfirmed',code:'requester_restore_unconfirmed'};
+    return skipped.length
+      ? {state:'unconfirmed',code:'requester_restore_unconfirmed',skipped_count:skipped.length}
+      : {state:'restored'};
+  } catch {
+    return {state:'unconfirmed',code:'requester_restore_unconfirmed'};
+  }
+}
+
 // Put the old package, unit and saved state back on disk. Touches no service and probes nothing.
 function restoreFiles(home, tx) {
   validateSnapshot(tx);
@@ -549,8 +562,7 @@ function restoreFiles(home, tx) {
   const witness = witnessRootFor(home, { adopt: true }), parked = path.join(path.dirname(tx.snapshot), 'witness-kept');
   refuseWitnessAtReplacedRoot(home, witness);
   select(home, tx.oldRepo);
-  try { switchRequesterPlugins(home, tx.requester_plugins, { rollback: true }); }
-  catch { console.error('dalan: could not restore requester marketplace pointers; check dalan status'); }
+  const requesterIntegrations=restoreRequesterIntegrations(home,tx.requester_plugins);
   if (tx.unitFile && tx.oldUnit != null) atomic(tx.unitFile, tx.oldUnit);
   // The witness checkpoints are not part of the saved state (v3 line 791, Amendment 11 item 3). When DALAN_WITNESS_DIR, or a home that is the account's
   // own home, puts them inside `.local` or `.config`, putting back the saved `.config` or `.local` would delete every checkpoint written since the snapshot: the tail deletion the
@@ -563,6 +575,7 @@ function restoreFiles(home, tx) {
     if (keep) { fs.rmSync(witness, { recursive: true, force: true }); fs.mkdirSync(path.dirname(witness), { recursive: true, mode: 0o700 }); fs.renameSync(parked, witness); }
   }
   rebindRestoredServiceHome(home, defaultPath(home, '.config/dot-bridge'), defaultPath(home, '.local/share/dot-bridge'));
+  return requesterIntegrations;
 }
 function discardJournal(home, tx) {
   fs.rmSync(path.join(home, 'update-transaction.json'), { force: true });
@@ -607,7 +620,9 @@ function restoreFromJournal(home, tx) {
     validateSnapshot(tx);
     const refusal = rollbackRefusal(home, tx);
     if (refusal) return { forward: keepForward(home, tx, refusal, 'The service starts on the release selected now.') };
-    restoreFiles(home, tx);
+    const requester=restoreFiles(home, tx);
+    discardJournal(home, tx);
+    return requester?.state==='unconfirmed' ? 'Requester integrations could not be fully restored; check dalan service status.' : undefined;
   }
   discardJournal(home, tx);
 }
@@ -654,11 +669,12 @@ export function recoverService({ home, automatic = false }) {
 
 // What the owner can rely on after a rollback, read back from the running old service and the disk rather than assumed.
 // databaseRestored is true (restored and observed), false (nothing was restored) or null (a restore began and its end was not observed).
-function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain, restoreNote }) {
+function rollbackReceipt({ home, repo, receipt, live, databaseRestored, drain, restoreNote, requesterIntegrations }) {
   let packageVersion = null, currentLink = null;
   try { packageVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version; } catch { /* reported as null */ }
   try { currentLink = fs.realpathSync(path.join(home, 'current')); } catch { /* reported as null */ }
   return {
+    ...(requesterIntegrations && { requester_integrations:requesterIntegrations }),
     serving: live ? { version: live.version, schema_version: live.schema_version ?? null, issuer_generation: live.issuer_generation ?? null } : null,
     artifact: { repo, release_integrity: receipt?.release_integrity ?? null },
     executable: { package_version: packageVersion, current_link: currentLink },
@@ -698,7 +714,8 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     }
     // The old release is about to serve again: the fence must name it before it starts.
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, fence_release: tx.oldVersion }));
-    try { restoreFiles(home, tx); }
+    let requesterIntegrations;
+    try { requesterIntegrations=restoreFiles(home, tx); }
     catch (error) {
       outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: null, restoreNote: `restoring the saved copy failed part way (${String(error.message).slice(0, 200)}); the state of the database is unknown` });
       throw error;
@@ -706,7 +723,7 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     await control(oldReceipt, 'daemon-reload'); await control(oldReceipt, 'restart');
     const live = await probeReady(probe, home, { ...oldReceipt, repo: tx.oldRepo }, healthTimeoutMs);
     if (tx.oldCatalogs && (live.version !== tx.oldVersion || hasCatalogs(tx.oldCatalogs) && !catalogsEqual({ catalogs: tx.oldCatalogs }, live, Object.keys(tx.oldCatalogs)))) fail('interrupted update recovery restored selection but old service health failed');
-    outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: true });
+    outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live, databaseRestored: true, requesterIntegrations });
   }
   discardJournal(home, tx);
 }
@@ -1118,7 +1135,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         uncertain.updateOutcome = 'commit_uncertain';
         throw uncertain;
       }
-      let rollbackError, databaseRestored = false, readback, restoreNote;
+      let rollbackError, databaseRestored = false, readback, restoreNote, requesterIntegrations;
       try {
         if (tx.phase === 'switched') {
           assertRollbackDataCovered(home,tx);
@@ -1139,7 +1156,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
         if (tx.phase === 'switched') { tx.fence_release = oldVersion; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); }
         if (tx.phase === 'switched') {
           databaseRestored = null; // a restore that throws part way leaves the database in an unknown state, never "not restored"
-          try { restoreFiles(home, tx); }
+          try { requesterIntegrations=restoreFiles(home, tx); }
           catch (restoreError) {
             // The live database became unreadable or newer after the refusal checks above: restoreFiles refuses before
             // touching anything, so this is the same forward repair as a refusal there, not a failed rollback. The fence
@@ -1164,17 +1181,17 @@ export async function updateService({ home, check = false, yes = false, retry = 
       } catch (e) { rollbackError = e; }
       if (rollbackError) {
         if([uncoveredDataCode,'restore_recovery_required',UPDATE_CLEANUP_UNCONFIRMED].includes(rollbackError.code)) {
-          rollbackError.rollback_receipt=rollbackReceipt({home,repo:oldRepo,receipt,live:readback,databaseRestored,drain,restoreNote});
+          rollbackError.rollback_receipt=rollbackReceipt({home,repo:oldRepo,receipt,live:readback,databaseRestored,drain,restoreNote,requesterIntegrations});
           throw rollbackError;
         }
         const e = new Error(`update failed: ${error.message}; rollback failed: ${rollbackError.message}`);
         // A refused rollback that closed the update as a forward repair has its own outcome; the record keeps its words and the kept copy.
         if (KEPT_FORWARD.has(rollbackError.code) && rollbackError.kept) Object.assign(e, { updateOutcome: rollbackError.code, detail: rollbackError.message, kept: rollbackError.kept });
         else e.updateOutcome = 'rollback_failed';
-        e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e;
+        e.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote, requesterIntegrations }); if (drain) e.drain = drain; if (carried) e.carried_uncertain = carried; throw e;
       }
       error.updateOutcome = error.cutoverOutcome ?? 'rolled_back';
-      error.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote });
+      error.rollback_receipt = rollbackReceipt({ home, repo: oldRepo, receipt, live: readback, databaseRestored, drain, restoreNote, requesterIntegrations });
       throw error;
     }
     return result;

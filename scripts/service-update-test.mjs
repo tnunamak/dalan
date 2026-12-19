@@ -7,7 +7,7 @@ import { acquireUpdateLock } from '../src/service-update-lock.mjs';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { probeCandidate } from '../src/service-update-runtime.mjs';
-import { updateService, serviceStatus, recoverService, snapshotMarker, replaceTree, LIVE_PROBE_TIMEOUT_MS, switchHealthWindow, MAX_SWITCH_HEALTH_WINDOW_MS, HEALTH_PROBE_ATTEMPT_TIMEOUT_MS } from '../src/service-update.mjs';
+import { updateService, serviceStatus, recoverService, snapshotMarker, replaceTree, LIVE_PROBE_TIMEOUT_MS, switchHealthWindow, MAX_SWITCH_HEALTH_WINDOW_MS, HEALTH_PROBE_ATTEMPT_TIMEOUT_MS, restoreRequesterIntegrations } from '../src/service-update.mjs';
 import * as updateModule from '../src/service-update.mjs';
 import { updateWindowOpen } from '../src/service-update-gate.mjs';
 import { readServiceReadiness, formatServiceReadiness } from '../src/service-readiness.mjs';
@@ -1012,4 +1012,16 @@ test('update reports an enrolled requester marketplace skipped after the owner e
   assert.match(r.cleanup_warning,/requester integration refresh skipped: codex\/dalan-local \(registration_changed\)/);
   assert.equal(serviceStatus({home:f.home}).last_result.cleanup_warning,r.cleanup_warning);
   assert.equal(fs.readFileSync(config,'utf8'),edited);
+});
+
+test('requester integration rollback reports skipped registrations without leaking diagnostics',()=>{
+  const plan=[{fixture:true}];
+  assert.deepEqual(restoreRequesterIntegrations('/fixture',plan,(_home,p,{rollback})=>{
+    assert.equal(p,plan);assert.equal(rollback,true);return [];
+  }),{state:'restored'});
+  assert.deepEqual(restoreRequesterIntegrations('/fixture',plan,()=>[{reason:'registration_changed'}]),
+    {state:'unconfirmed',code:'requester_restore_unconfirmed',skipped_count:1});
+  assert.deepEqual(restoreRequesterIntegrations('/fixture',plan,()=>{throw Error('fixture private detail');}),
+    {state:'unconfirmed',code:'requester_restore_unconfirmed'});
+  assert.equal(restoreRequesterIntegrations('/fixture',[],()=>assert.fail('no integrations planned')),null);
 });

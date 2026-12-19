@@ -3217,7 +3217,10 @@ export class Store {
     const row=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
     if(!row)throw Object.assign(new Error('only a stored job can be deleted'),{code:'delete_not_stored'});
     const prior=jobDeletion(this.db,id);
-    if(prior)return {request_id:id,deleted:true,deleted_at:prior.deleted_at,replayed:true};
+    if(prior){
+      const pending=this.db.prepare('SELECT count(*) n FROM job_deleted_artifacts WHERE request_id=? AND path IS NOT NULL').get(id).n;
+      return {request_id:id,deleted:true,deleted_at:prior.deleted_at,replayed:true,...(pending?{files_not_removed:pending}:{})};
+    }
     if(!['finished','cancelled'].includes(row.status))
       throw Object.assign(new Error(`job ${id} is ${row.status}; cancel it first, then delete it`),{code:'delete_not_terminal'});
     const at=this.stamp();
