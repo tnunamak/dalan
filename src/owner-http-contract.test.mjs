@@ -297,3 +297,50 @@ test('owner body reader refusals keep status and definite no-effect without echo
   assert(def.properties.status.enum.includes(413));
   assert(def.allOf[0].then.properties.status.enum.includes(413));
 });
+
+test('the owner HTTP handler projects typed receive refusals before admission',async()=>{
+  const source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
+  function section(begin,end) {
+    const start=source.indexOf(begin), stop=source.indexOf(end,start);
+    assert.ok(start>=0&&stop>start,'registered fixture must still reach the production handler');
+    return source.slice(start,stop);
+  }
+  // Capture the genuine handler without binding a socket. Inject only the receiver's
+  // already-classified result; this fixture sends no body and never creates receive load.
+  const admin=section('const adminServer=createReceiveHttpServer(async(req,res)=>{','\n});\n\nlet reconciliationFlight=')+'\n});';
+  const write=section('function json(res, status, value, eventStream = null)','\nconst readPublicBody=');
+  const make=Function('createReceiveHttpServer','readAdminBody','ownerOperation','bindOwnerProblemResponse',
+    'bodyReceiveRefusal','tryWriteOwnerProblem','isProblemCandidate','recordMcpResponse','redactOutput',
+    write+'\n'+admin+'\nreturn adminServer;');
+  for(const [code,status,type] of [
+    ['body_too_large',413,'urn:dalan:owner-problem:owner-body-too-large'],
+    ['body_receive_busy',503,'urn:dalan:owner-problem:owner-work-not-attempted'],
+  ]){
+    let reads=0, wireStatus, wireHeaders, wireBody;
+    const headers=new Map();
+    const req={url:'/owner/v1/job/submit',method:'POST',headers:{}};
+    const res={
+      setHeader:(name,value)=>headers.set(name.toLowerCase(),value),
+      writeHead:(value,fields)=>{wireStatus=value;wireHeaders=fields;res.headersSent=true;},
+      end:body=>{wireBody=body;},
+    };
+    const handler=make(callback=>callback,async request=>{
+      assert.equal(request,req);
+      reads++;
+      throw Object.assign(new Error('synthetic receiver message'),{code});
+    },ownerOperation,bindOwnerProblemResponse,bodyReceiveRefusal,tryWriteOwnerProblem,
+    ()=>false,()=>{},value=>value);
+    await handler(req,res);
+    assert.equal(reads,1);
+    assert.equal(headers.get('connection'),'close');
+    assert.equal(wireStatus,status);
+    assert.equal(wireHeaders['content-type'],'application/problem+json');
+    assert.equal(wireHeaders['cache-control'],'no-store');
+    const problem=JSON.parse(wireBody);
+    assert.deepEqual(Object.keys(problem).sort(),['detail','request_certainty','status','title','type']);
+    assert.equal(problem.status,status);
+    assert.equal(problem.type,type);
+    assert.equal(problem.request_certainty,'declined');
+    assert.doesNotMatch(wireBody,/synthetic receiver message/);
+  }
+});
