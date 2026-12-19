@@ -9,12 +9,16 @@ An existing managed install that updates from 0.9.90 now keeps serving. 0.9.91 r
 ### Before you update
 
 - **Skip 0.9.91 for a managed install.** Update from 0.9.90 straight to 0.9.92. You no longer need to run `dalan service install` first to record the owner pin: the first start that can prove the home records it. If you already ran it, nothing changes.
-- **Restart once after the update, then check the pin.** The 0.9.90 updater writes back its own copy of the install record after the new release starts, which removes the pin that start recorded. The next start records it again, so after one restart `service-install.json` carries `install_owner_sha256`. The bridge serves either way.
+- **If the install had no pin, restart once after the update, then check it.** The 0.9.90 updater writes back its own copy of the install record after the new release starts, which removes the pin that start recorded. The next start records it again, so after one restart `service-install.json` carries `install_owner_sha256`. The bridge serves either way.
 
 ### Changes
 
-- **Owner pin.** A managed start records the owner pin when the install record has none and the home, its config folder, its data folder and its existing operator key prove it. It never creates the operator key. A stored owner record that a different key or home wrote still refuses with `service_owner_pin_required`, and a recorded pin that does not match still refuses with `service_owner_binding_mismatch`. `dalan service status` and `dalan doctor` only report that the pin will be recorded; they write nothing.
+- **Owner pin.** A managed start records the owner pin when the install record has none and the home, its config folder, its data folder and its existing operator key prove it. It never creates the operator key. A stored owner record that a different key or home wrote still refuses with `service_owner_pin_required`, and a recorded pin that does not match still refuses with `service_owner_binding_mismatch`. `dalan service status` and `dalan doctor` never record the pin; only the service start does.
 - **Start-up recovery.** New Linux service units allow 20 minutes to start, so the recovery that runs before the bridge can finish on a large database instead of being stopped after systemd's default 90 seconds. An existing unit keeps its timeout until `dalan service install` writes it again; on a large database add a drop-in with `TimeoutStartSec=20min`.
+
+### Known issue
+
+- **A retry after a rolled-back update can refuse to start.** If an update from 0.9.90 to 0.9.92 fails its health check and the 0.9.90 updater rolls back by restoring copies of the config and data folders, the install keeps serving 0.9.90, and the updater does not try 0.9.92 again on its own. A later `dalan service update --retry` then fails its health check with `service_owner_pin_required`, because the restored config folder no longer matches the identity the install record holds, and rolls back again. Stay on 0.9.90 and report it; 0.9.93 handles this case.
 
 ## 0.9.91
 

@@ -207,15 +207,15 @@
     }
   ],
   "reviewer_verdict": {
-    "reviewer": "independent per-change reviews of every 0.9.92 change, each 0 P1 at its landed head",
-    "review_id": "h0911-review,hf092-review-dropped-pin",
-    "head_sha": "6418bffc42102ec2078ee0a700cdfe5637236892",
+    "reviewer": "independent reviews of every 0.9.92 change and of the release head. The final-head review reported one P1 (a retry after a folder-copy rollback refuses to start); the release owner rates it P2 because the 0.9.90 updater never retries a rolled-back release on its own and the install keeps serving 0.9.90. It is listed as a known issue and fixed in 0.9.93.",
+    "review_id": "h0911-review,hf092-review-dropped-pin,rel92-final-head-review",
+    "head_sha": "38e2e94cc81f5fadd2a1c96b2737d8c0d44219b4",
     "p1_count": 0
   },
   "serving_identity": {
     "version": "0.9.92",
     "release_id": "v0.9.92",
-    "commit": "6418bffc42102ec2078ee0a700cdfe5637236892"
+    "commit": "38e2e94cc81f5fadd2a1c96b2737d8c0d44219b4"
   },
   "rollback_proof": {
     "status": "not_observed",
