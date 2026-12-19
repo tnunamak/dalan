@@ -50,13 +50,15 @@ export function gradeRun(db,{start,claudePrefix,codexPrefix}) {
     const delivery=select(['delegated_result_obligations','notifications'],`
       SELECT n.id,n.state FROM delegated_result_obligations o JOIN notifications n ON n.id=o.operation_id AND n.request_id=o.request_id
       WHERE o.report_id=? AND o.request_id=? AND o.kind='delivery'`,idOfReport,id)[0];
-    const continued=select(['w2_effects','w2_bindings','w2_host_receipts','w2_job_chain','assignments'],`
-      SELECT e.effect_key,h.receipt_id,h.observed_at_ms,a.request_id AS next_request_id
+    const continued=select(['w2_effects','w2_bindings','w2_host_receipts','w2_job_chain','assignments','w2_resume_fetch_watch'],`
+      SELECT e.effect_key,h.receipt_id,h.observed_at_ms,w.fetched_ms,a.request_id AS next_request_id
       FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
       JOIN w2_host_receipts h ON h.effect_key=e.effect_key AND h.installation_id=e.installation_id AND h.incarnation=e.incarnation
+      JOIN w2_resume_fetch_watch w ON w.effect_key=e.effect_key AND w.request_id=e.request_id AND w.installation_id=e.installation_id
       JOIN w2_job_chain ch ON ch.parent_id=e.request_id JOIN assignments a ON a.request_id=ch.request_id
       WHERE e.request_id=? AND e.event_id=? AND e.action_kind='continue' AND e.state IN ('turn_started','used')
       AND h.stage='turn_started' AND b.route=? AND a.consumer=? AND h.observed_at_ms>=? AND ch.at_ms>h.observed_at_ms
+      AND w.missed_ms IS NULL AND w.fetched_ms>=e.reserved_ms AND w.fetched_ms<=w.deadline_ms AND w.fetched_ms<ch.at_ms
       AND julianday(a.created_at)>julianday(?) ORDER BY h.observed_at_ms,ch.at_ms LIMIT 1`,id,delivery?.id??'',j.consumer.replace(/^session:/,'resume:'),j.consumer,time(report?.created_at)||Number.MAX_SAFE_INTEGER,report?.created_at??null)[0];
     const wake=continued&&j.consumer.startsWith('session:')&&delivery?.state==='delivered'
       ?pass({delivery,...continued}):partial({delivery:delivery??null,reason:'result_bound_work_continuation_not_proved'});
