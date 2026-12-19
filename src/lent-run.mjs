@@ -311,7 +311,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   const advance = () => serial(async () => {
     // One scan: a resource held by a running or earlier-queued run stays blocked for every later run in the same scan.
     const blocked = heldResources();
-    for (const next of db.prepare("SELECT id,worker,resources FROM lent_runs WHERE state='queued' ORDER BY created_at, rowid").all()) {
+    for (const next of db.prepare("SELECT id,worker,resources,cancel_requested_at FROM lent_runs WHERE state='queued' ORDER BY created_at, rowid").all()) {
+      if (next.cancel_requested_at || !pending.has(next.id)) continue;
       const needs = JSON.parse(next.resources);
       const skip = needs.some(n => blocked.has(n));
       for (const n of needs) blocked.add(n);
@@ -424,25 +425,36 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   function finish(id, state, fields) {
     const current = row(id);
     if (!current || TERMINAL.has(current.state)) return;
-    // A real terminal transition is the last evidence. The ordinary silence window resumes from here.
-    recordClaimWork(current, { managerActive: !!fields.ended_at && state !== 'lost' });
     const done = { ...current, ...fields };
-    withRunDirectory(current, (fd, identity) => {
-      // Freeze all observations before exposing the terminal row. Replay never inspects mutable logs or outputs.
-      const output = regularDigest(heldPath(fd, 'out.log'));
-      const manifest = { run_id: id, worker: done.worker, request_id: done.request_id, tool: done.tool, args_digest: done.args_digest, argv_digest: sha256(done.argv),
-        environment: done.env_name, environment_version: done.env_version, isolation: done.isolation ? JSON.parse(done.isolation) : { ...DEFAULT_ISOLATION }, sources: JSON.parse(done.sources), state, cause: done.cause, exit_code: done.exit_code, signal: done.signal,
-        started_at: done.started_at, ended_at: done.ended_at, captured_at: iso(now()),
-        out_log_bytes: output?.bytes ?? 0, out_log_sha256: output === undefined ? sha256('') : output?.sha256 ?? null,
-        files: listOutFiles(null, { runFd: fd, max: 500, hashCap: RETENTION.perRunBytes }) };
-      const keys = Object.keys(fields);
-      const written = db.prepare(`UPDATE lent_runs SET state=?,manifest_pending=?,manifest_dir_identity=?${keys.map(k => `,${k}=?`).join('')}
-        WHERE id=? AND state=? AND manifest_pending IS NULL AND manifest_sha256 IS NULL`)
-        .run(state, JSON.stringify(manifest, null, 1), identity, ...keys.map(k => fields[k]), id, current.state);
-      if (!written.changes) return;
-      // The checkout is not evidence; remove only the known checkout inside the held directory.
-      try { fs.rmSync(heldPath(fd, 'src'), { recursive: true, force: true }); } catch { /* best effort */ }
-    });
+    let frozen = null;
+    try {
+      frozen = withRunDirectory(current, (fd, identity) => {
+        // Capture once. Replay never inspects mutable logs or output.
+        const output = regularDigest(heldPath(fd, 'out.log'));
+        const manifest = { run_id: id, worker: done.worker, request_id: done.request_id, tool: done.tool, args_digest: done.args_digest, argv_digest: sha256(done.argv),
+          environment: done.env_name, environment_version: done.env_version, isolation: done.isolation ? JSON.parse(done.isolation) : { ...DEFAULT_ISOLATION }, sources: JSON.parse(done.sources), state, cause: done.cause, exit_code: done.exit_code, signal: done.signal,
+          started_at: done.started_at, ended_at: done.ended_at, captured_at: iso(now()),
+          out_log_bytes: output?.bytes ?? 0, out_log_sha256: output === undefined ? sha256('') : output?.sha256 ?? null,
+          files: listOutFiles(null, { runFd: fd, max: 500, hashCap: RETENTION.perRunBytes }) };
+        return { text: JSON.stringify(manifest, null, 1), identity };
+      });
+    } catch {
+      log({ kind: 'lent_manifest_capture_unavailable', run_id: id });
+    }
+    // A proven terminal state must not depend on file availability. A failed
+    // SQL commit is different: it may be retried, and was not terminal.
+    const keys = Object.keys(fields);
+    const written = db.prepare(`UPDATE lent_runs SET state=?,manifest_pending=?,manifest_dir_identity=?${keys.map(k => `,${k}=?`).join('')}
+      WHERE id=? AND state=? AND manifest_pending IS NULL AND manifest_sha256 IS NULL`)
+      .run(state, frozen?.text ?? null, frozen?.identity ?? current.manifest_dir_identity, ...keys.map(k => fields[k]), id, current.state);
+    if (!written.changes) return;
+    recordClaimWork(current, { managerActive: !!fields.ended_at && state !== 'lost' });
+    if (frozen) {
+      // The checkout is not evidence. Rebind to the captured directory, never
+      // to a replacement that appeared after the terminal write.
+      try { withRunDirectory({ ...current, manifest_dir_identity: frozen.identity }, fd =>
+        fs.rmSync(heldPath(fd, 'src'), { recursive: true, force: true })); } catch { /* best effort */ }
+    }
     publishManifest(row(id));
     advance().catch(() => {});
   }
@@ -523,27 +535,43 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     if (loaded && !activeNow && r.unit) await systemd.resetFailed(r.unit);
     return row(id);
   }
+  function reconcileUnstarted() {
+    for (const r of db.prepare("SELECT id,state,cancel_requested_at FROM lent_runs WHERE state IN ('queued','preparing')").all()) {
+      if (launching.has(r.id) || (r.state === 'queued' && !r.cancel_requested_at && pending.has(r.id))) continue;
+      try {
+        finish(r.id, r.cancel_requested_at ? 'cancelled' : 'failed', {
+          cause: r.cancel_requested_at ? (r.state === 'queued' ? 'cancelled_while_queued' : 'cancelled_before_launch') : 'restarted_before_launch',
+          ended_at: iso(now()),
+        });
+      } catch (error) {
+        log({ kind: 'lent_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) });
+      }
+    }
+  }
   async function reconcileAll() {
     for (const r of db.prepare('SELECT * FROM lent_runs WHERE manifest_pending IS NOT NULL AND manifest_sha256 IS NULL').all()) publishManifest(r);
+    reconcileUnstarted();
     for (const r of db.prepare(`SELECT id FROM lent_runs WHERE state IN ('starting','working','stopping')`).all()) {
       try { await reconcile(r.id); } catch (error) { log({ kind: 'lent_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
     }
     await advance();
   }
-  // After a restart a `preparing` row never launched (intent is written at `starting`), so it goes back to the queue. Its
-  // frozen sources lived in memory, so it is failed instead when they are gone.
-  async function recover() {
-    for (const r of db.prepare("SELECT id FROM lent_runs WHERE state='preparing'").all()) finish(r.id, 'failed', { cause: 'restarted_before_launch', ended_at: iso(now()) });
-    for (const r of db.prepare("SELECT id FROM lent_runs WHERE state='queued'").all()) if (!pending.has(r.id)) finish(r.id, 'failed', { cause: 'restarted_before_launch', ended_at: iso(now()) });
-    await reconcileAll();
-  }
+  // Lost in-memory preparations cannot be launched again after restart.
+  // Reconcile them one at a time, preserving any durable cancellation.
+  async function recover() { await reconcileAll(); }
 
   // ---- cancel ------------------------------------------------------------------------------------------------------------
   async function cancel(id, { worker } = {}) {
     const r = row(id);
     if (!r || (worker !== undefined && r.worker !== worker)) throw new LentError('run_not_found', 'no such run');
     if (TERMINAL.has(r.state)) throw new LentError('already_terminal', `run is already ${r.state}`);
-    if (r.state === 'queued') { finish(id, 'cancelled', { cause: 'cancelled_while_queued', cancel_requested_at: iso(now()), ended_at: iso(now()) }); pending.delete(id); return row(id); }
+    if (r.state === 'queued') {
+      const result = db.prepare("UPDATE lent_runs SET cancel_requested_at=COALESCE(cancel_requested_at,?) WHERE id=? AND state='queued'").run(iso(now()), id);
+      if (!result.changes) throw new LentError('run_state_changed', 'run changed while recording cancellation; read the current state');
+      pending.delete(id);
+      finish(id, 'cancelled', { cause: 'cancelled_while_queued', ended_at: iso(now()) });
+      return row(id);
+    }
     db.prepare('UPDATE lent_runs SET cancel_requested_at=COALESCE(cancel_requested_at,?) WHERE id=?').run(iso(now()), id);
     if (r.state === 'working' || r.state === 'starting') setState(id, 'stopping');
     if (r.unit) await systemd.stop(r.unit);
@@ -556,7 +584,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   const dirBytes = dir => { let n = 0; const walk = d => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.isFile()) n += fs.statSync(p).size; } }; try { walk(dir); } catch { /* gone */ } return n; };
   function purge({ force = false } = {}) {
     const t = now(), purged = [];
-    const terminal = db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL AND manifest_pending IS NULL ORDER BY ended_at").all();
+    const terminal = db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL AND manifest_pending IS NULL AND (manifest_sha256 IS NOT NULL OR manifest_dir_identity IS NULL) ORDER BY ended_at").all();
     let total = terminal.reduce((n, r) => n + dirBytes(r.dir), 0);
     for (const r of terminal) {
       const size = dirBytes(r.dir);
@@ -566,9 +594,12 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
         total -= size; purged.push(r.id);
       }
     }
-    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity FROM lent_runs WHERE ended_at IS NOT NULL AND ended_at < ?").all(iso(t - RETENTION.rowMs))) {
-      if (r.manifest_pending === null) fs.rmSync(r.dir, { recursive: true, force: true });
-      else {
+    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_sha256 FROM lent_runs WHERE ended_at IS NOT NULL AND ended_at < ?").all(iso(t - RETENTION.rowMs))) {
+      if (r.manifest_pending === null) {
+        // A bound row with no captured evidence may point to a replaced or
+        // unreadable directory. Expire the row, but leave those files alone.
+        if (r.manifest_sha256 !== null || r.manifest_dir_identity === null) fs.rmSync(r.dir, { recursive: true, force: true });
+      } else {
         // Expire the pending receipt only at the existing row deadline. Never clean a path we could not open and bind.
         try {
           withRunDirectory(r, fd => {

@@ -42,8 +42,8 @@ function fixture(t) {
       open();
       await lent.recover();
     },
-    start: () => lent.start({ worker: 'fixture-worker', requestId: 'fixture-request', tool: 'fixture',
-      schemaHash: 'fixture-format', key: 'fixture-key', argsDigest: 'fixture-args', argv: ['never-executed'], envName: 'fixture' }).run_id,
+    start: (key = 'fixture-key') => lent.start({ worker: 'fixture-worker', requestId: 'fixture-request', tool: 'fixture',
+      schemaHash: 'fixture-format', key, argsDigest: 'fixture-args', argv: ['never-executed'], envName: 'fixture' }).run_id,
   };
 }
 
@@ -141,4 +141,49 @@ test('a planted manifest directory is not traversed during publication', async t
   assert.equal(f.tools.owner.get(id).manifest_status, 'available');
   assert.equal(fs.readFileSync(outside, 'utf8'), 'unchanged');
   assert.ok(fs.readdirSync(dir).some(name => name.startsWith('.manifest-obstruction-')));
+});
+
+test('queued cancellation remains terminal if its evidence directory is gone', async t => {
+  const f = fixture(t), id = f.start();
+  fs.rmSync(f.lent.runDir(id), {recursive:true,force:true});
+  const row = await f.lent.cancel(id);
+  assert.equal(row.state, 'cancelled');
+  assert.ok(row.cancel_requested_at);
+  assert.equal(f.tools.owner.get(id).manifest_status, 'unavailable');
+  assert.equal(row.manifest_pending, null);
+  assert.equal(row.manifest_sha256, null);
+});
+
+test('restart preserves pre-capture cancellation and isolates a failed terminal write', async t => {
+  const f = fixture(t), cancelled = f.start('cancel-cut'), missing = f.start('missing'), later = f.start('later');
+  // This abort is after the cancellation decision and before its terminal commit.
+  f.db.exec(`CREATE TRIGGER fixture_before_terminal BEFORE UPDATE OF state ON lent_runs
+    WHEN OLD.id='${cancelled}' AND NEW.state IN ('cancelled','failed')
+    BEGIN SELECT RAISE(ABORT, 'fixture terminal cut'); END;`);
+  fs.rmSync(f.lent.runDir(cancelled), {recursive:true,force:true});
+  await assert.rejects(f.lent.cancel(cancelled), /fixture terminal cut/);
+  assert.ok(f.lent.row(cancelled).cancel_requested_at);
+  // Hold the unstarted fixture rows at the restart boundary; no supervisor may run.
+  for (const id of [missing,later]) f.db.prepare("UPDATE lent_runs SET state='preparing' WHERE id=?").run(id);
+  fs.rmSync(f.lent.runDir(missing), {recursive:true,force:true});
+  let timerStarted = false;
+  await f.reopen().then(() => { f.lent.startTimer(); timerStarted = true; });
+  f.lent.stopTimer();
+  assert.equal(timerStarted, true);
+  assert.equal(f.lent.row(cancelled).state, 'queued');
+  assert.equal(f.lent.row(missing).state, 'failed');
+  assert.equal(f.tools.owner.get(missing).manifest_status, 'unavailable');
+  assert.equal(f.lent.row(later).state, 'failed');
+  assert.equal(f.tools.owner.get(later).manifest_status, 'available');
+  f.db.exec('DROP TRIGGER fixture_before_terminal');
+  await f.lent.reconcileAll();
+  assert.equal(f.lent.row(cancelled).state, 'cancelled');
+  assert.equal(f.tools.owner.get(cancelled).manifest_status, 'unavailable');
+  // Restoring a different directory at the old name does not make it ours to clear.
+  fs.mkdirSync(f.lent.runDir(cancelled));
+  const sentinel=path.join(f.lent.runDir(cancelled),'fixture-sentinel');
+  fs.writeFileSync(sentinel,'unchanged');
+  f.time(RETENTION.rowMs+1);
+  f.lent.purge({ force:true });
+  assert.equal(fs.readFileSync(sentinel,'utf8'),'unchanged');
 });
