@@ -118,6 +118,27 @@ try {
   assert.throws(() => appendBroad(row(1)), { code: 'request_log_private_path_required' });
   assert.equal(fs.readFileSync(broad, 'utf8'), 'fixture\n');
 
+  // Reopen records written before the permission check at a separately configured state path.
+  const custom = file('custom state');
+  fs.mkdirSync(custom, { mode: 0o700 });
+  const legacy = path.join(custom, 'legacy.jsonl');
+  const old = 'legacy generation\n', current = 'legacy active\n';
+  fs.writeFileSync(`${legacy}.1`, old, { mode: 0o600 });
+  fs.writeFileSync(legacy, current, { mode: 0o600 });
+  const reopen = createRequestLog(legacy, { maxBytes: 1, keep: 2 });
+  assert.deepEqual([...readLines(legacy)], ['legacy generation', 'legacy active']);
+  fs.chmodSync(custom, 0o755);
+  assert.throws(() => [...readLines(legacy)], { code: 'request_log_private_path_required' });
+  assert.throws(() => createRequestLog(legacy), { code: 'request_log_private_path_required' });
+  assert.throws(() => reopen(row(12)), { code: 'request_log_private_path_required' });
+  assert.equal(fs.readFileSync(`${legacy}.1`, 'utf8'), old);
+  assert.equal(fs.readFileSync(legacy, 'utf8'), current);
+  fs.chmodSync(custom, 0o700);
+  reopen(row(12));
+  assert.deepEqual(listGenerations(legacy), [`${legacy}.2`, `${legacy}.1`, legacy]);
+  const [oldRecord, activeRecord, added] = [...readLines(legacy)];
+  assert.deepEqual([oldRecord, activeRecord, JSON.parse(added)], ['legacy generation', 'legacy active', row(12)]);
+
   const live = file('live.jsonl'), write = createRequestLog(live, { maxBytes: 1, keep: 1 });
   write(row(0)); write(row(1));
   const reader = readLines(live);
