@@ -141,3 +141,71 @@ test('a killed managed check loses temporary scratch without losing a qualifying
     assert.equal(restoreDatabase(h.dbFile,proof.file,h).witness.ok,true);
   }
 });
+
+test('a pre-created recovery work folder with mode 0755 is repaired and then verifies', t=>{
+  const h=setup(t);
+  const managed=path.join(h.data,'.service-recovery-work');
+  fs.mkdirSync(path.join(managed,'candidate'),{recursive:true});
+  fs.chmodSync(managed,0o755); fs.chmodSync(path.join(managed,'candidate'),0o755);
+  const proof=verifyServiceRecoveryPoint(h);
+  assert.equal(fs.lstatSync(managed).mode&0o777,0o700);
+  assert.equal(fs.lstatSync(path.join(managed,'candidate')).mode&0o777,0o700);
+  assert.equal(restoreDatabase(h.dbFile,proof.file,h).witness.ok,true);
+  assert.equal(listCopies(h.dbFile,supported).length,1);
+});
+
+test('stale staged entries the service wrote are cleared, and a foreign staged entry names its path', t=>{
+  const h=setup(t);
+  const staged=path.join(h.data,'.service-recovery-work','candidate');
+  fs.mkdirSync(staged,{recursive:true,mode:0o700});
+  for(const stamp of ['20200101-000000','20200102-000000'])
+    fs.writeFileSync(path.join(staged,`bridge.db.backup-${stamp}.bak`),'stale incomplete fixture',{mode:0o600});
+  const proof=verifyServiceRecoveryPoint(h);
+  assert.deepEqual(fs.readdirSync(staged),[]);
+  assert.equal(restoreDatabase(h.dbFile,proof.file,h).witness.ok,true);
+
+  const h2=setup(t);
+  const staged2=path.join(h2.data,'.service-recovery-work','candidate');
+  fs.mkdirSync(staged2,{recursive:true,mode:0o700});
+  const foreign=path.join(staged2,'not-a-backup.txt');
+  fs.writeFileSync(foreign,'foreign fixture',{mode:0o600});
+  assert.throws(()=>verifyServiceRecoveryPoint(h2),
+    error=>error.code==='recovery_point_unverified'&&error.message.includes(foreign)&&/remove/i.test(error.message));
+  assert.equal(fs.existsSync(foreign),true,'a foreign entry is named, never deleted');
+});
+
+test('a published copy that fails the post-publish recheck is kept with a recorded reason and not duplicated', t=>{
+  const h=setup(t);
+  let previews=0;
+  assert.throws(()=>verifyServiceRecoveryPoint(h,{preview:(db,file,options)=>{
+    previews++;
+    // The staged candidate certifies; the published path then fails its recheck.
+    if(previews>1)return {witness:{ok:false,generation:0}};
+    return restoreDatabase(db,file,options);
+  }}),error=>error.code==='recovery_point_unverified'&&/kept/.test(error.message));
+  const copies=listCopies(h.dbFile,supported);
+  assert.equal(copies.length,1,'the published copy is kept, not deleted');
+  const note=JSON.parse(fs.readFileSync(path.join(h.data,'.service-recovery-work','last-publish-note.json'),'utf8'));
+  assert.equal(note.file,path.basename(copies[0].path));
+  assert.match(note.reason,/recheck/);
+  const proof=verifyServiceRecoveryPoint(h,{backup:()=>assert.fail('the kept copy must be reused')});
+  assert.equal(proof.file,copies[0].path);
+  assert.equal(listCopies(h.dbFile,supported).length,1,'repeated checks do not accumulate copies');
+});
+
+test('publishing content identical to an existing copy reuses it instead of adding another', t=>{
+  const h=setup(t);
+  const first=verifyServiceRecoveryPoint(h);
+  let raced=false;
+  const proof=verifyServiceRecoveryPoint(h,{
+    // Live state moved while the retained copy was first rechecked, so the
+    // check stages a candidate whose bytes match the copy already published.
+    preview:(db,file,options)=>{
+      if(file===first.file&&!raced){raced=true;return {witness:{ok:false,generation:0}};}
+      return restoreDatabase(db,file,options);
+    },
+    backup:(db,{out})=>{fs.copyFileSync(first.file,out);fs.chmodSync(out,0o600);return {path:out};}
+  });
+  assert.equal(proof.file,first.file);
+  assert.equal(listCopies(h.dbFile,supported).length,1,'identical content must not accumulate a second copy');
+});
