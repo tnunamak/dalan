@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { defaultPath, ownerReceiptFile } from '../src/paths.mjs';
+import { defaultPath, ownerReceiptFile, workspaceRoot } from '../src/paths.mjs';
 import { buildInbox } from '../src/inbox.mjs';
 import * as journal from '../src/w2-return-journal.mjs';
 import { harness } from './fault-cancel-finish-e2e.mjs';
@@ -32,7 +32,9 @@ try {
       .run(receipt, f.id, JSON.stringify({reason: 'synthetic reason'}));
   });
   const bytes = Buffer.from('artifact bytes');
-  const file = path.join(dir, 'art_deletefixture01');
+  const artifactDir=path.join(workspaceRoot(h.home),'artifacts');
+  fs.mkdirSync(artifactDir,{recursive:true,mode:0o700});
+  const file = path.join(artifactDir, 'art_deletefixture01');
   fs.writeFileSync(file, bytes);
   h.inspect(s => s.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at,retention_until) VALUES(?,?,?,?,?,?,?,1,?,?)")
     .run('art_deletefixture01', f.id, claim.claim_id, 'check-output', file, bytes.length, createHash('sha256').update(bytes).digest('hex'), new Date().toISOString(), new Date(Date.now() + 30 * 86400000).toISOString()));
@@ -56,6 +58,7 @@ try {
   const done = await h.admin('/delete', { id: f.id }, auth(f));
   assert.equal(done.status, 200, JSON.stringify(done));
   assert.equal(done.body.deleted, true);
+  assert.equal(done.body.artifact_cleanup, 'confirmed');
   assert.ok(!fs.existsSync(file), 'the artifact bytes are gone from disk');
   assert.equal(row('SELECT count(*) n FROM artifacts WHERE request_id=?', f.id).n, 0);
   const report = row('SELECT summary,result FROM reports WHERE request_id=?', f.id);

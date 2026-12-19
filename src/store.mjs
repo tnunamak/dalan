@@ -3212,27 +3212,31 @@ export class Store {
   }
   // v3 Amendment 5 item 2 (W2a-61): the owner deletes a finished or cancelled job. Bytes go at once, whatever the retention.
   // Owner revocation must call removeJobBytesInTransaction/unlinkJobBytes (src/job-delete.mjs) too: one place takes the bytes.
-  deleteJob(id,ownerToken) {
+  deleteJob(id,ownerToken,{artifactRoot=null}={}) {
     this.owner(id,ownerToken,{deleted:true});
     const row=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id);
     if(!row)throw Object.assign(new Error('only a stored job can be deleted'),{code:'delete_not_stored'});
     const prior=jobDeletion(this.db,id);
-    if(prior)return {request_id:id,deleted:true,deleted_at:prior.deleted_at,replayed:true};
+    if(prior)return this.deletedJobCleanup(id,prior.deleted_at,true,artifactRoot);
     if(!['finished','cancelled'].includes(row.status))
       throw Object.assign(new Error(`job ${id} is ${row.status}; cancel it first, then delete it`),{code:'delete_not_terminal'});
     const at=this.stamp();
-    const ids=this.transaction(()=>{
+    this.transaction(()=>{
       this.db.prepare('INSERT INTO job_deletions(request_id,deleted_at,status_before) VALUES(?,?,?)').run(id,at,row.status);
-      const removed=removeJobBytesInTransaction(this.db,id);
+      removeJobBytesInTransaction(this.db,id);
       // Taken out of the owner's unread and undecided work: the inbox reads these two records, so it drops the job on its own.
       this.consumeOnce(id,'deleted');
       // A real decision (accepted, applied, rejected) stays the job's decision; only an undecided job is marked stale.
       if(!this.db.prepare('SELECT 1 FROM decisions WHERE request_id=? LIMIT 1').get(id))
         this.db.prepare("INSERT INTO decisions(request_id,decision,note,actor,via,at,actor_kind,result_digest) VALUES(?,'stale','deleted by owner','system','delete',?,'policy',NULL)").run(id,at);
-      return removed;
     });
-    const failed=unlinkTombstonedFiles(this.db,{ids}).failed;
-    return {request_id:id,deleted:true,deleted_at:at,replayed:false,...(failed.length?{files_not_removed:failed.length}:{})};
+    return this.deletedJobCleanup(id,at,false,artifactRoot);
+  }
+  deletedJobCleanup(id,at,replayed,root) {
+    const {failed,refused}=unlinkTombstonedFiles(this.db,{requestId:id,root});
+    const pending=failed.length+refused.length;
+    return {request_id:id,deleted:true,deleted_at:at,replayed,
+      artifact_cleanup:pending?'pending':'confirmed',...(pending?{files_not_removed:pending}:{})};
   }
   // Retry the unlink of tombstoned files a crash left behind. Only files inside `root` (the artifact directory) are removed.
   retryDeletedFileUnlinks(root) { return unlinkTombstonedFiles(this.db,{root}); }

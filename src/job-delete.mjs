@@ -49,7 +49,7 @@ export function migrateDeletedCandidateCleanup(db) {
 export const jobDeletion=(db,id)=>db.prepare('SELECT request_id,deleted_at FROM job_deletions WHERE request_id=?').get(id)??null;
 export const deletedArtifactJob=(db,artifactId)=>db.prepare('SELECT request_id FROM job_deleted_artifacts WHERE artifact_id=?').get(artifactId)?.request_id??null;
 
-export const deletedError=id=>Object.assign(new Error(`job ${id} was deleted by its owner; its result and artifacts are gone`),{code:'deleted'});
+export const deletedError=id=>Object.assign(new Error(`job ${id} was deleted by its owner; its result and artifacts are no longer available`),{code:'deleted'});
 
 /** Inside the caller's transaction: forget every stored result byte of the job (the report text, the artifact rows, the queued
  *  notification text) and return the artifact ids; their file paths are in the tombstone for unlinkTombstonedFiles to remove once the transaction commits. */
@@ -84,24 +84,35 @@ const syncDir=dir=>{ const fd=fs.openSync(dir,'r'); try { fs.fsyncSync(fd); } fi
 const inside=(root,file)=>{ const rel=path.relative(root,file); return rel!==''&&!rel.startsWith('..')&&!path.isAbsolute(rel); };
 
 /** Unlink tombstoned files, then fsync each directory touched and clear the tombstone paths that are gone. With `root`, a path
- *  outside it (lexically, or through a symlinked directory) is never touched and stays listed as refused. The files go after the
+ *  outside it (lexically, or through a symlinked directory) is never touched and stays listed as refused. No verified root permits no cleanup. The files go after the
  *  commit, so a crash in between leaves the tombstone path for this retry. A file that cannot be removed is reported. */
-export function unlinkTombstonedFiles(db,{root=null,rm=fs.rmSync,sync=syncDir,ids=null}={}) {
-  const rows=db.prepare('SELECT artifact_id,path FROM job_deleted_artifacts WHERE path IS NOT NULL').all().filter(r=>!ids||ids.includes(r.artifact_id));
-  const realRoot=root?(()=>{ try { return fs.realpathSync(root); } catch { return path.resolve(root); } })():null;
-  const result={removed:0,failed:[],refused:[]}, dirs=new Set(), done=[];
-  for(const row of rows) {
-    const file=path.resolve(row.path);
-    if(root) {
-      let parent; try { parent=fs.realpathSync(path.dirname(file)); } catch(error) { if(error.code!=='ENOENT')throw error; parent=null; }
-      if(!inside(path.resolve(root),file)||parent!==null&&!inside(realRoot,path.join(parent,path.basename(file)))) { result.refused.push(row.path); continue; }
-    }
-    try { rm(file,{force:true}); } catch(error) { result.failed.push({path:row.path,code:error.code??null}); continue; }
-    dirs.add(path.dirname(file)); done.push(row.artifact_id); result.removed++;
-  }
-  for(const dir of dirs) try { sync(dir); } catch(error) { if(error.code!=='ENOENT')result.failed.push({path:dir,code:error.code??null}); }
+export function unlinkTombstonedFiles(db,{root=null,rm=fs.rmSync,sync=syncDir,realpath=fs.realpathSync,requestId=null}={}) {
+  const rows=db.prepare('SELECT artifact_id,path FROM job_deleted_artifacts WHERE path IS NOT NULL AND (? IS NULL OR request_id=?)').all(requestId,requestId);
+  const result={removed:0,failed:[],refused:[]}, byDir=new Map();
+  let realRoot;
+  try { if(root!==null)realRoot=realpath(root); } catch { /* absent or unreadable root is not proof of custody */ }
   const clear=db.prepare('UPDATE job_deleted_artifacts SET path=NULL WHERE artifact_id=?');
-  for(const id of done)clear.run(id);
+  for(const row of rows) {
+    const file=path.resolve(row.path), dir=path.dirname(file);
+    if(!realRoot||!inside(path.resolve(root),file)) { result.refused.push(row.path); continue; }
+    let parent;
+    try { parent=realpath(dir); }
+    catch(error) { result.failed.push({path:row.path,code:error.code??null}); continue; }
+    if(!inside(realRoot,path.join(parent,path.basename(file)))) { result.refused.push(row.path); continue; }
+    try { rm(file,{force:true}); }
+    catch(error) { result.failed.push({path:row.path,code:error.code??null}); continue; }
+    (byDir.get(dir)??byDir.set(dir,[]).get(dir)).push(row);
+  }
+  for(const [dir,pending] of byDir) {
+    // A successful unlink or “already absent” is not durable until its
+    // namespace is synced. Retain every affected tombstone on any failure.
+    try { sync(dir); }
+    catch(error) {
+      for(const row of pending)result.failed.push({path:row.path,code:error.code??null});
+      continue;
+    }
+    for(const row of pending) { clear.run(row.artifact_id); result.removed++; }
+  }
   return result;
 }
 

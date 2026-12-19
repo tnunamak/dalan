@@ -4498,11 +4498,13 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(url.pathname==='/delete'&&req.method==='POST') {
       const requestId=id(body.id);
-      const deleted=store.deleteJob(requestId,req.headers['x-owner-capability']);
+      const deleted=store.deleteJob(requestId,req.headers['x-owner-capability'],{artifactRoot:path.join(workspaceRoot(home),'artifacts')});
       // The delete transaction recorded the candidate directory (job_deleted_candidates). Complete that record now; a crash
       // before this line leaves it pending for startup and the next orphan sweep. A replay completes a record left pending.
       workspace?.completeDeletedCandidates({requestId});
-      return json(res,200,deleted);
+      const candidate=store.db.prepare('SELECT state,outcome FROM job_deleted_candidates WHERE request_id=?').get(requestId);
+      const candidate_cleanup=candidate?.state==='pending'?'pending':candidate?.outcome==='identity_changed'?'identity_changed':candidate?'confirmed':'not_applicable';
+      return json(res,200,{...deleted,candidate_cleanup});
     }
     if(url.pathname==='/cancel-if-queued'&&req.method==='POST') {
       const requestId=id(body.id); cancelOwner(req,requestId);
