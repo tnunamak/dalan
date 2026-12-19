@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from '../src/store.mjs';
-import { createToolRegistry, LIMITS, RegistryError } from '../src/tool-registry.mjs';
+import * as registryModule from '../src/tool-registry.mjs';
+
+const { createToolRegistry, LIMITS, RegistryError } = registryModule;
 
 function fixture(t, { toolClass = 'write', registryOptions = {}, run } = {}) {
   const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'registry-boundaries-'));
@@ -103,4 +105,46 @@ test('the bare registry ignores a wall-clock step while a read holds its lease',
     await assert.rejects(f.registry.callTool(f.request), { code: 'in_progress' });
     assert.equal(runs, 1);
   } finally { release(); await first; }
+});
+
+const mcpError = error => registryModule.registryMcpErrorResult?.(error) ?? {
+  content: [{ type: 'text', text: `${error.code}: ${error.message}` }], isError: true,
+};
+const registryFailure = async action => {
+  try { await action(); } catch (error) { return mcpError(error); }
+  assert.fail('expected registry refusal');
+};
+
+test('registry MCP result types safe actionable refusals and only genuine bounded limiter hints', async t => {
+  const f = fixture(t, { registryOptions: { admissionPerMinute: 3, callsPerMinute: 1, now: () => 123456789 }, run: () => ({ ok: true }) });
+  await f.registry.callTool(f.request);
+  const conflict = await registryFailure(() => f.registry.callTool({ ...f.request, args: { private: 'fixture caller value' } }));
+  const toolLimit = await registryFailure(() => f.registry.callTool({ ...f.request, idempotency_key: 'another-key' }));
+  const admissionLimit = await registryFailure(() => f.registry.callTool({ ...f.request, tool: 'unregistered' }));
+  assert.deepEqual(conflict.structuredContent, { code: 'idempotency_conflict' });
+  for (const limited of [toolLimit, admissionLimit]) {
+    assert.equal(limited.isError, true);
+    assert.deepEqual(limited.structuredContent, { code: 'rate_limited', retry_after_seconds: 60 });
+  }
+
+  const lookalike = Object.assign(new RegistryError('rate_limited', 'fixture private message retry_after 15 s'), { retry_after_seconds: 15 });
+  const safe = mcpError(lookalike);
+  assert.deepEqual(safe.structuredContent, { code: 'rate_limited' });
+  assert.doesNotMatch(JSON.stringify(safe), /private message|15/);
+  const stale = mcpError(new RegistryError('stale_registry', 'fixture private message'));
+  assert.deepEqual(stale.structuredContent, { code: 'stale_registry' });
+  assert.match(stale.content[0].text, /call list_tools again/);
+});
+
+test('registry MCP projections never distinguish private missing and unavailable results', async t => {
+  const f = fixture(t, { run: () => { throw new RegistryError('file_not_found', 'fixture private path'); } });
+  const unknown = await registryFailure(() => f.registry.callTool({ ...f.request, tool: 'unregistered' }));
+  const missing = await registryFailure(() => f.registry.callTool(f.request));
+  f.registry.revoke('example', 'dot');
+  const ungranted = await registryFailure(() => f.registry.callTool(f.request));
+  assert.deepEqual(unknown, missing);
+  assert.deepEqual(unknown, ungranted);
+  assert.equal(unknown.structuredContent, undefined);
+  assert.doesNotMatch(JSON.stringify(unknown), /private path|unregistered|file_not_found/);
+  assert.deepEqual(mcpError(new RegistryError('unrecognized_private_fixture', 'fixture private message')), unknown);
 });

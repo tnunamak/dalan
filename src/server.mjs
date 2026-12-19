@@ -140,7 +140,7 @@ import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
-import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
+import { createToolRegistry, createT3PostHandler, RegistryError, registryMcpErrorResult } from './tool-registry.mjs';
 import { assertReachableWithDisposition, selectReachabilityDisposition } from './reachability-disposition.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion, workContractDiscovery } from './contract-versions.mjs';
 import { admissionConsumer as consumerAtAdmission, admissionAction, assertConsumerReachable, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
@@ -2519,8 +2519,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       // W1-20: the Store commits the disclosure mark before the tool is used (the live grant may expire or be revoked afterwards).
       store.markWorkerExposure(worker,name);
       // The registry owns policy: grants, class match, argument validation, rate limits and audit.
-      try { return (await toolRegistry.callTool({worker,tool:a.tool,class:name==='call_tool_read'?'read':'write',args:a.arguments,schema_hash:a.schema_hash,idempotency_key:a.idempotency_key,context:principal})).result; }
-      catch(e) { if(e instanceof RegistryError&&!['worker_authority_revoked','worker_authority_unconfirmed'].includes(e.code)) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
+      return (await toolRegistry.callTool({worker,tool:a.tool,class:name==='call_tool_read'?'read':'write',args:a.arguments,schema_hash:a.schema_hash,idempotency_key:a.idempotency_key,context:principal})).result;
     }
     case 'list_pending': {
       const generation=requirePollGeneration(pollGeneration(principal));
@@ -2989,6 +2988,10 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         return {content:[{type:'text',text:JSON.stringify(redactOutput(result))}],isError:false};
       } catch(e) {
         traceBridge('refuse',p.arguments?.request_id,p.name);
+        if(p.name==='call_tool_read'||p.name==='call_tool_write'){
+          const registryRefusal=registryMcpErrorResult(e);
+          if(registryRefusal) return registryRefusal;
+        }
         // v3 W1.2: a refused call from a fenced epoch is stored, so the fence can be shown from the bridge's own records.
         try { const refusal=JSON.parse(e.message); if(refusal?.request_id===p.arguments?.request_id) store.recordFencedCallRefusal({request_id:refusal.request_id,claim_id:p.arguments?.claim_id,worker:principal.worker,tool:p.name,error:refusal.error}); } catch {}
         // An actionable finish-input refusal is domain data, not a connector error.

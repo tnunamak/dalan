@@ -13,6 +13,48 @@ export class RegistryError extends Error {
 }
 const refuse = (code, message) => { throw new RegistryError(code, message); };
 
+// Only the registry's local rolling-window limiters can supply a machine-readable delay.
+const limiterSeconds = new WeakMap();
+function rateLimitError(seconds) {
+  const error = new RegistryError('rate_limited', `too many calls; retry_after ${seconds} s`);
+  if (Number.isInteger(seconds) && seconds >= 1 && seconds <= 60) limiterSeconds.set(error, seconds);
+  return error;
+}
+
+const mcpGuidance = new Map([
+  ['rate_limited', 'too many calls; retry later'],
+  ['idempotency_conflict', 'the key already belongs to a different call or authority; do not retry with a new key until you check the earlier outcome'],
+  ['stale_registry', 'call list_tools again'],
+  ['wrong_class', 'use the call tool that matches the class listed by list_tools'],
+  ['invalid_arguments', 'check the tool schema and idempotency_key requirements'],
+  ['in_progress', 'an earlier call is in progress; retry later with the same idempotency_key'],
+  ['outcome_uncertain', 'an earlier write may have taken effect; check its destination before using a new key'],
+  ['already_dispatched', 'the original effect was acknowledged; check its destination'],
+  ['t3_send_not_attempted', 'the original send was refused before dispatch; renew exact owner approval before retrying the same request'],
+  ['read_only_not_enforced', 'this declaration cannot run; ask the owner for an approved snapshot'],
+  ['owner_notes_pending', 'read the owner notes with get, then retry with the same idempotency_key'],
+  ['worker_authority_revoked', 'worker authority was revoked'],
+  ['worker_authority_unconfirmed', 'worker authority could not be confirmed'],
+]);
+
+// The MCP call-result boundary emits only fixed guidance and allowlisted data, never the
+// handler's message or extra fields. Private absence and unavailability are indistinguishable.
+export function registryMcpErrorResult(error) {
+  if (!(error instanceof RegistryError)) return null;
+  const code = error.code;
+  const guidance = mcpGuidance.get(code);
+  if (guidance === undefined) {
+    return { content: [{ type: 'text', text: 'tool_unavailable: tool unavailable' }], isError: true };
+  }
+  const retry = code === 'rate_limited' ? limiterSeconds.get(error) : undefined;
+  return {
+    content: [{ type: 'text', text: retry === undefined ? `${code}: ${guidance}` : `${code}: too many calls; retry_after ${retry} s` }],
+    structuredContent: { code, ...(retry === undefined ? {} : { retry_after_seconds: retry }) },
+    isError: true,
+  };
+}
+
+
 const NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const WORKER = /^[a-z][a-z0-9_-]{0,31}$/;
 const T3_STANDING_MAX_MS=24*60*60_000;
@@ -415,7 +457,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
   async function callTool({ worker, tool, class: callClass, args, schema_hash: pinnedHash, idempotency_key: key, context = null }) {
     const name = workerName(worker);
     const admitWait = admit(name);
-    if (admitWait) throw new RegistryError('rate_limited', `too many calls; retry_after ${admitWait} s`);
+    if (admitWait) throw rateLimitError(admitWait);
     let digest = null;
     try { digest = sha256(canonical(args ?? null)); } catch { /* an unserializable argument has no digest */ }
     const row = typeof tool === 'string' ? getTool(tool) : null;
@@ -536,7 +578,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
     }
     if (!impl?.authorizeReplay) assertArguments();
     const rateWait = rateLimited(`${row.name}\0${name}`);
-    if (rateWait) done('rate_limited', new RegistryError('rate_limited', `too many calls; retry_after ${rateWait} s`));
+    if (rateWait) done('rate_limited', rateLimitError(rateWait));
     // Every write below is bound to this call's own lease, so a first attempt that wakes up after a takeover cannot
     // overwrite or delete the taker's row.
     const lease = iso(now() + leaseMs(impl));
