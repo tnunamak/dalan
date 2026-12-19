@@ -13,7 +13,7 @@ import { adviceFor } from './requester-advice.mjs';
 import { writableScope, patchEditedFiles } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
 import { PUBLICATION_LOG, recordPublication } from './forge-verification.mjs';
-import { hasDraftDispatchEvidence, publicationOperationId } from './publication-operations.mjs';
+import { hasDraftDispatchEvidence, hasLegacyTerminalDraftHistory, publicationOperationId } from './publication-operations.mjs';
 import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
@@ -1082,11 +1082,12 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       }
       return held;
     };
+    let legacyDraftReadback=false;
     if(tip) {
       branchState = 'observed';
       initialBranchReadback = tip===preparedHead ? 'exact_prepared_head' : 'different_head';
-      if(draft) await checkDraftIntent();
-      if(ledger) await evidence('observe',{kind:'branch_head',head:tip});
+      if(draft) legacyDraftReadback=hasLegacyTerminalDraftHistory(await checkDraftIntent());
+      if(ledger&&!legacyDraftReadback) await evidence('observe',{kind:'branch_head',head:tip});
       // An equivalent tree is not proof of the prepared commit or a prior dispatch receipt.
       if(tip!==preparedHead) {
         throw publicationError('identity','materialize existing branch does not identify the exact prepared commit');
@@ -1172,7 +1173,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         Array.isArray(held.observations) && !held.observations.some(o=>o.stage==='draft');
       if(tip&&!draftNeverClaimed) {
         // A branch-only proof cannot attribute a draft, even after the operation reaches a terminal.
-        if(!hasDraftDispatchEvidence(held)) throw draftFenceError('no matching Store draft dispatch; no draft is adopted or opened');
+        if(!hasDraftDispatchEvidence(held) && !(legacyDraftReadback && hasLegacyTerminalDraftHistory(held))) throw draftFenceError('no matching Store draft dispatch; no draft is adopted or opened');
         // Observation does not authorize a fresh effect. Only reconcile the
         // exact original draft, retaining an already recorded URL binding.
         pr_url=findDraft();
@@ -1212,12 +1213,12 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         // A parsed pull request at this ref with another head or base contradicts the intent and ends its lineage (W3-43).
         const contradicts = draftReadback==='different_identity_or_state' &&
           (headSha!==expectedHead || baseRef!==targetBase || baseRepo.toLowerCase()!==repo.toLowerCase());
-        if(ledger) await evidence('observe',{kind:'draft',exact:false,state:prState,
+        if(ledger&&!legacyDraftReadback) await evidence('observe',{kind:'draft',exact:false,state:prState,
           ...(contradicts?{contradicts:true,pr_url,head:headSha,base:baseRef}:{})});
         throw publicationError('identity','draft identity or state changed; publication not verified');
       }
       draftReadback = 'exact_open_draft';
-      if(ledger) {
+      if(ledger&&!legacyDraftReadback) {
         const observed=await evidence('observe',{kind:'draft',exact:true,pr_url,state:'open'});
         if(observed?.op?.pr_url!==pr_url || !hasDraftDispatchEvidence(observed.op))
           throw draftFenceError('Store did not confirm the original draft dispatch and exact readback');
@@ -1235,13 +1236,13 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     if(remoteRef===ref && extra.length===0 && /^[a-f0-9]{40}$/.test(head)) {
       finalBranchReadback = head===expectedHead ? 'exact_prepared_head' : 'different_head';
     }
-    if(ledger) await evidence('observe',{kind:'branch_head',head:remoteRef===ref&&extra.length===0&&/^[a-f0-9]{40}$/.test(head??'')?head:null});
+    if(ledger&&!legacyDraftReadback) await evidence('observe',{kind:'branch_head',head:remoteRef===ref&&extra.length===0&&/^[a-f0-9]{40}$/.test(head??'')?head:null});
     if(head!==expectedHead || remoteRef!==ref || extra.length) {
       throw publicationError('identity','materialize published head changed; draft may exist, publication not verified');
     }
     budget.remaining();
     // M-024: a record that refuses to end the publication is not silence: the result says so, and the bridge sweep ends it at its bound.
-    if(ledger) {
+    if(ledger&&!legacyDraftReadback) {
       const completed=await evidence('complete',{});
       if(completed&&completed.ok!==true) warnings.push('the publication record did not record this publication as published ('+String(completed.code??'no reply').slice(0,60)+'); it ends by its reconciliation bound');
     }
