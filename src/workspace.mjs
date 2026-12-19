@@ -1713,7 +1713,7 @@ export class Workspace {
   }
   // Catalog data is response enrichment; keep it from discarding a committed claim or finish snapshot.
   // run_check uses the strict reader, so an invalid host check definition still cannot run.
-  availableChecksResponse(assignment,dir=null,execution='host',worker='dot') {
+  availableChecksResponse(assignment,dir=null,execution='host',worker='dot',{declareCheckIds}={}) {
     try {
       const repo=assignment.inputs[0].github_repo;
       const invalidOwnerChecks=new Map();
@@ -1721,11 +1721,14 @@ export class Workspace {
       const invalidEntries=[...invalidOwnerChecks].map(([id,entry])=>[id,entry.reason]);
       const errors=invalidEntries.length?{available_check_errors:Object.fromEntries(invalidEntries)}:{};
       const unavailable=invalidEntries.map(([id])=>[id,{runnable:false,reason:'owner_check_invalid'}]);
-      if(execution!=='host') return {...errors,available_checks:declared,
-        available_check_runnable:Object.fromEntries([...declared.map(id=>[id,{runnable:false,reason:'host_execution_unavailable'}]),...unavailable]),
-        host_check_availability:{execution,cause:'job_execution_mode',
-          worker_action:'If you can edit, return the workspace_result patch and say which tests ran.',
-          owner_action:'Verify the sealed patch in an authorized checkout, or submit a new job with host execution.'}};
+      if(execution!=='host') {
+        declareCheckIds?.([...declared,...invalidOwnerChecks.keys()]);
+        return {...errors,available_checks:declared,
+          available_check_runnable:Object.fromEntries([...declared.map(id=>[id,{runnable:false,reason:'host_execution_unavailable'}]),...unavailable]),
+          host_check_availability:{execution,cause:'job_execution_mode',
+            worker_action:'If you can edit, return the workspace_result patch and say which tests ran.',
+            owner_action:'Verify the sealed patch in an authorized checkout, or submit a new job with host execution.'}};
+      }
       const namedRequested=assignment.execution_scope==='implementation'&&Array.isArray(assignment.checks)&&assignment.checks.length>0;
       const invalidDefault=invalidOwnerChecks.get('default')?.reason;
       const defaultSpec=namedRequested&&!invalidDefault?(dir?detectCheck(repo,dir):this.checkMetadataFor(assignment,worker)?.default):null;
@@ -1760,6 +1763,9 @@ export class Workspace {
       const available_check_runnable=Object.fromEntries([...unavailable,...[...ownerRefusals,...namedRefusals].map(([id,refusal])=>[
         id,{runnable:!refusal,reason:refusal?(noHostCode??refusalCode(refusal)):null},
       ])]);
+      // The private worker projection needs independent declaration evidence:
+      // neither the returned metadata's keys nor the runnable list prove it.
+      declareCheckIds?.([...ownerIds,...namedRefusals.keys(),...invalidOwnerChecks.keys()]);
       return {...errors,available_checks:available,available_check_runnable,...(available.length?{available_check_details:details,check_guidance:guidance}:{}),
         host_execution_available:runnable,host_execution_unavailable_reason:reason,
         host_check_availability:{execution,cause:runnable?'ready':noHost&&readinessRefusal&&!baseRefusal?'host_readiness':'check_policy_or_configuration',

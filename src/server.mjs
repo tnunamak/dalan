@@ -796,7 +796,7 @@ function hasWorkspaceFinishEvidence(requestId) {
     EXISTS(SELECT 1 FROM check_runs WHERE request_id=?) OR
     EXISTS(SELECT 1 FROM artifacts WHERE request_id=?) AS present`).get(requestId,requestId,requestId,requestId).present;
 }
-function withAvailableChecks(response,workerSurface=false,worker='dot',subject=null,workspaceAllowed=null,connectionId=null) {
+function withAvailableChecks(response,workerSurface=false,worker='dot',subject=null,workspaceAllowed=null,connectionId=null,declareCheckIds) {
   response=withoutT3(response);
   const artifacts=store.sealedUploads(response.request_id,{clientIds:workerSurface});
   // origin_claim_id is a claim capability: worker replies never carry it, and the owner surface keeps it.
@@ -827,7 +827,7 @@ function withAvailableChecks(response,workerSurface=false,worker='dot',subject=n
   if(workerSurface&&!workspaceAllowed) return enriched;
   const target=store.db.prepare('SELECT target_worker FROM assignments WHERE request_id=?').get(response.request_id)?.target_worker??worker;
   if(!mayPrepareCheckMetadata(response,target,subject)) return {...enriched,available_checks:[],available_checks_error:'repository_policy_denied'};
-  return {...enriched,...workspace.availableChecksResponse(response.assignment,null,execution,target)};
+  return {...enriched,...workspace.availableChecksResponse(response.assignment,null,execution,target,{declareCheckIds})};
 }
 // Worker-written text in an owner read is masked on the way out. The database keeps the exact text, so a retried finish
 // with the same body stays the same finish.
@@ -2405,8 +2405,8 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   const isPolicyGet=policyRow&&name==='get'&&!store.hasAssignment(a.request_id);
   if(isPolicyPage||isPolicyClaim||isPolicyGet) {
     validate(name,a);if(oauth)needScope(principal,scopeFor(name));
-    sweepExpired();
     if(name==='get')return a.request_id.startsWith(PULL_PAGE_PREFIX)?{policy_work:policyPage(worker,a.request_id)}:store.pullQueue.get(a.request_id,worker,admitPolicyWorker);
+    sweepExpired();
     const offered=policyRow.child_request_id?null:store.pullQueue.get(a.request_id,worker,admitPolicyWorker);
     const preflight=offered?await preflightPR(offered.assignment):null;
     const workspaceAllowed=workspaceEnabled&&offered?.assignment?.execution_scope==='implementation'
@@ -2435,7 +2435,9 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
   const strictJob=typeof a.request_id==='string'&&store.isProtocolJob(a.request_id);
   if(strictJob&&catalogProfile!=='protocol-v0') throw new Error('protocol jobs require DALAN_CATALOG_PROFILE=protocol-v0');
   if(strictJob)store.assertProtocolAvailable(a.request_id);
-  sweepExpired();
+  // Periodic maintenance and the existing action paths sweep expiry. A worker
+  // status read must not retire anyone's work or emit expiry handoffs.
+  if(name!=='get')sweepExpired();
   if(name==='claim'||name==='list_pending')store.sweepStaleLeases(20,{handoffsOnly:true,worker});
   // Strict commands validate authority, replay and revision in their transaction.
   // The legacy implicit touch would mutate activity before a rejected CAS.
@@ -2585,13 +2587,13 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(!store.hasAssignment(requestId)) return {kind:'message',message:store.getMessage(requestId,worker)};
       const status=store.workerStatusRow(requestId);
       if(status.status==='queued') store.requireRepositoryReady(status.assignment,worker);
-      const projected=projectWorkerStatus(store,status,{claimId:a.claim_id,subject,worker,connectionId},grant=>{
+      const projected=projectWorkerStatus(store,status,{claimId:a.claim_id,subject,worker,connectionId},(grant,declareCheckIds)=>{
         const touched=!strictJob&&a.claim_id?store.touchClaim(requestId,grant.claim_id,subject,worker,connectionId):false;
         const row=store.get(requestId);
         const recovery=store.workerRecovery(requestId,grant.claim_id,subject,worker,connectionId);
         const pendingCheck=store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND status='running' AND claim_id=? ORDER BY started_at DESC LIMIT 1").get(requestId,grant.claim_id);
         const inputView=store.requesterTextForWorker(row,{worker,subject,connection:connectionId,claim_id:grant.claim_id});
-        return {...withAvailableChecks(inputView,true,worker,subject,null,connectionId),
+        return {...withAvailableChecks(inputView,true,worker,subject,null,connectionId,declareCheckIds),
           holds_your_slot:true,uses_your_lane:true,...(recovery?{recovery}:{}),
           ...(!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),
           ...store.workerGetHeartbeat(row,worker,subject,grant.claim_id),
@@ -2915,6 +2917,9 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         if(!sealing()&&compatibleReleaseReply(result,signal?.aborted)){
           const work=['read_file','apply_patch','run_check'].includes(p.name)&&typeof p.arguments?.claim_id==='string'&&
             typeof p.arguments?.request_id==='string'&&result?.isError!==true&&result?.error==null&&result?.ok!==false;
+          // Keep release-instruction delivery/acknowledgment on the exact
+          // authenticated connection. This transport receipt can write even for
+          // get; it does not meter the call or mutate the assignment or lease.
           if(!incompatible)workerRelease.observed(principal,claimed,{worked:work});
           if(['list_pending','claim','get'].includes(p.name)){
             const instructions=workerRelease.pending(principal,{tool:p.name});

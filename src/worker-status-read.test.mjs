@@ -118,3 +118,73 @@ test('status-only tool wrapper cannot update the current grant diagnostics throu
   assert.equal(reply.holds_your_slot,false);
   assert.deepEqual(get(),before);
 });
+
+test('generic, policy and legacy GET dispatch do not run expiry maintenance',async()=>{
+  const source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('  const worker=principal.worker;',source.indexOf('async function dispatchTool('));
+  const end=source.indexOf('  const touchedLease=',start);
+  assert.ok(start>=0&&end>start);
+  let sweeps=0;
+  const store={pullQueue:{row:id=>id==='fixture-policy'?{}:null,get:()=>({policy:true})},
+    hasAssignment:()=>false,mayAct:()=>true,isProtocolJob:id=>id==='fixture-native',
+    assertProtocolAvailable:()=>{},sweepStaleLeases:()=>{}};
+  const entry=new Function('store','PULL_PAGE_PREFIX','validate','oauth','sweepExpired','policyPage',
+    'admitPolicyWorker','absentId','repairArguments','disabled','catalogProfile',
+    'return async(name,a,principal,registryDefinition)=>{'+source.slice(start,end)+'\nreturn {strictJob};}')(
+    store,'page:',()=>{},false,()=>{sweeps++;},()=>({page:true}),()=>{},'absent',(_,args)=>({args}),
+    new Set(),'protocol-v0');
+  for(const request_id of ['fixture-native','fixture-legacy','fixture-policy','page:fixture'])
+    await entry('get',{request_id},{worker,subject});
+  assert.equal(sweeps,0,'reading a status must not sweep another job');
+  await entry('claim',{request_id:'fixture-legacy'},{worker,subject});
+  assert.equal(sweeps,1,'the existing action still performs its maintenance');
+});
+
+test('only the exact holder sees bounded unavailable diagnostics for declared check IDs',t=>{
+  const f=fixture(t), privateReason='SYNTHETIC_PRIVATE_CHECK_REASON';
+  const cards=Array.from({length:80},(_,i)=>'case-'+i);
+  const build=(_grant,declare)=>{
+    declare?.(['ready','blocked','invalid','future','/invalid/private',...cards]);
+    return {...f.row,available_checks:['ready','blocked'],
+      available_check_errors:{invalid:privateReason,unlisted:privateReason},
+      available_check_details:{ready:'existing public descriptor',blocked:privateReason,invalid:privateReason},
+      available_check_runnable:{ready:{runnable:true},blocked:{runnable:false,reason:'dependencies_unsupported'},
+        invalid:{runnable:false,reason:'owner_check_invalid'},future:{runnable:false,reason:privateReason},
+        unlisted:{runnable:false,reason:'owner_check_invalid'},'/invalid/private':{runnable:false,reason:'owner_check_invalid'},
+        ...Object.fromEntries(cards.map(id=>[id,{runnable:false,reason:'host_execution_unavailable'}]))},
+      available_checks_error:privateReason,host_execution_unavailable_reason:privateReason};
+  };
+  const got=projectWorkerStatus(f.store,f.row,f.authority,build);
+  assert.deepEqual(got.available_check_runnable.blocked,{runnable:false,reason:'dependencies_unsupported'});
+  assert.deepEqual(got.available_check_runnable.invalid,{runnable:false,reason:'owner_check_invalid'});
+  assert.deepEqual(got.available_check_runnable.future,{runnable:false,reason:'check_unavailable'});
+  assert.deepEqual(got.available_check_errors,{invalid:'owner_check_invalid'});
+  assert.equal(got.available_check_runnable.unlisted,undefined);
+  assert.equal(Object.keys(got.available_check_runnable).length,65);
+  assert.deepEqual(got.available_check_details,{ready:'existing public descriptor'});
+  assert.equal(got.available_checks_error,'check_unavailable');
+  assert.doesNotMatch(JSON.stringify(got),new RegExp(privateReason+'|invalid/private'));
+  const closed=projectWorkerStatus(f.store,f.row,{...f.authority,connectionId:'pair-other'},()=>assert.fail('private diagnostics not requested'));
+  assert.equal(closed.available_check_runnable,undefined);
+});
+
+
+test('workspace declaration provenance reaches exact-holder diagnostics without host execution',async t=>{
+  const {Workspace}=await import('./workspace.mjs');
+  const f=fixture(t), workspace=Object.create(Workspace.prototype);
+  const privateReason='SYNTHETIC_INVALID_OWNER_CHECK_SETTING';
+  workspace.availableChecksFor=(_assignment,_worker,invalid)=>{
+    invalid.set('owner-invalid',{reason:privateReason});
+    return ['configured'];
+  };
+  const assignment={...f.row.assignment,inputs:[{github_repo:'fixture/repo'}]};
+  const got=projectWorkerStatus(f.store,f.row,f.authority,(_grant,declareCheckIds)=>({
+    ...f.row,...workspace.availableChecksResponse(assignment,null,'none',worker,{declareCheckIds}),
+  }));
+  assert.deepEqual(got.available_check_runnable,{
+    configured:{runnable:false,reason:'host_execution_unavailable'},
+    'owner-invalid':{runnable:false,reason:'owner_check_invalid'},
+  });
+  assert.deepEqual(got.available_check_errors,{'owner-invalid':'owner_check_invalid'});
+  assert.doesNotMatch(JSON.stringify(got),new RegExp(privateReason));
+});

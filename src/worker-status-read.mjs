@@ -45,7 +45,21 @@ const run=shape('run_id tool state run_state started_at ended_at argv_digest out
   files:listOf(shape('path size sha256')),
 });
 const statusFields='request_id status target_worker execution review created_at valid_until cancellation_requested authority_revoked';
-function holderResponse(response,questions) {
+const unavailableDiagnosticLimit=64;
+const declaredCheckId=id=>typeof id==='string'&&id.trim()===id&&
+  /^(?:[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,79}|named\/[1-8])$/.test(id);
+const unavailableReasons=new Set([
+  'host_execution_unavailable','dependencies_unsupported','owner_check_invalid',
+  'pinned_source_unavailable','workspace_policy_unavailable','repository_policy_denied',
+  'scope_paths_read_isolation_unavailable','resource_limits_unavailable','sensitive_policy_unavailable',
+  'host_check_not_allowlisted','host_check_owner_definition_unavailable','host_check_owner_definition_required',
+  'host_budget_missing','invalid_named_check','host_check_definition_changed','named_check_default_missing',
+]);
+const fixedUnavailableCode=value=>{
+  const code=typeof value==='string'?/^([a-z_]{1,80})(?::|$)/.exec(value.slice(0,81))?.[1]:null;
+  return unavailableReasons.has(code)?code:'check_unavailable';
+};
+function holderResponse(response,questions,declared) {
   const out=pick(response,`${statusFields} blocked_reason holds_your_slot uses_your_lane progress_due_at checks_pending check_run_id reason guidance available_checks_error check_guidance host_execution_available host_execution_unavailable_reason tool_guidance pinned_input_error pinned_input_fix`,{
     assignment,claim,owner_notes:listOf(shape('id at text')),progress:listOf(shape('at created_at note blocker worker')),recovery,
     claim_lease:shape('mode renewed epoch lease_expires_at guidance'),question_limit:shape('limit used remaining'),
@@ -56,15 +70,28 @@ function holderResponse(response,questions) {
     pinned_input_limit:shape('unit maximum observed'),
     pinned_input_bundle:shape('sha256 pin encoding size offset next_offset data_base64'),
   });
-  // Dynamic keys identify advertised checks only; never copy arbitrary map entries.
-  const checkIds=new Set(out.available_checks??[]);
-  for(const field of ['available_check_details','available_check_errors','available_check_runnable']) {
-    if(!object(response[field]))continue;
-    const checked=Object.entries(response[field]).filter(([id])=>checkIds.has(id));
-    out[field]=Object.fromEntries(checked.flatMap(([id,value])=>field==='available_check_runnable'
-      ?object(value)?[[id,pick(value,'runnable reason')]]:[]
-      :typeof value==='string'?[[id,value]]:[]));
+  // Only explicitly declared IDs can carry unavailable diagnostics. Runnable
+  // descriptions retain their existing shape; unavailable checks get no metadata.
+  for(const field of ['available_checks_error','host_execution_unavailable_reason'])
+    if(out[field]!=null)out[field]=fixedUnavailableCode(out[field]);
+  const available=new Set((out.available_checks??[]).filter(id=>typeof id==='string'));
+  const runnable=object(response.available_check_runnable)?response.available_check_runnable:{};
+  const notRunnable=[];
+  for(const id of declared) {
+    if(notRunnable.length>=unavailableDiagnosticLimit)break;
+    if(Object.hasOwn(runnable,id)&&runnable[id]?.runnable===false)
+      notRunnable.push([id,{runnable:false,reason:fixedUnavailableCode(runnable[id].reason)}]);
   }
+  if(object(response.available_check_runnable))out.available_check_runnable=Object.fromEntries([
+    ...[...available].filter(id=>Object.hasOwn(runnable,id)&&runnable[id]?.runnable===true)
+      .map(id=>[id,{runnable:true,...(Object.hasOwn(runnable[id],'reason')?{reason:null}:{})}]),
+    ...notRunnable,
+  ]);
+  if(object(response.available_check_details))out.available_check_details=Object.fromEntries(
+    [...available].filter(id=>runnable[id]?.runnable===true&&Object.hasOwn(response.available_check_details,id)&&
+      typeof response.available_check_details[id]==='string').map(id=>[id,response.available_check_details[id]]));
+  if(object(response.available_check_errors))out.available_check_errors=Object.fromEntries(notRunnable
+    .filter(([id])=>Object.hasOwn(response.available_check_errors,id)).map(([id,{reason}])=>[id,reason]));
   if(questions.length)out.questions=listOf(question)(questions);
   return {...out,report:null};
 }
@@ -83,5 +110,7 @@ export function projectWorkerStatus(store,row,authority,buildPrivate) {
   const {subject,worker,connectionId}=authority;
   if(!store.markNotesSeenByHolder(row.request_id,subject,worker,connectionId,grant.claim_id))
     return statusOnly(row);
-  return holderResponse(buildPrivate(grant),store.questions(row.request_id));
+  const declared=new Set();
+  const response=buildPrivate(grant,ids=>{for(const id of ids)if(declaredCheckId(id))declared.add(id);});
+  return holderResponse(response,store.questions(row.request_id),declared);
 }
