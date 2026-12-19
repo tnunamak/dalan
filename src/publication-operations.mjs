@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { continuingEvent } from './continuing-events.mjs';
 import { bindingMismatch } from './publication-binding.mjs';
-import { migrateForgeObservations, readForgeObservations, recordForgeObservationInTransaction } from './forge-observation-store.mjs';
+import { migrateForgeObservations, readForgeObservations, recordForgeObservationInTransaction, summarizeForgeFleet } from './forge-observation-store.mjs';
 
 // v3 W3.3/W3.4: one durable row per publication. The row holds the immutable intent, the branch and optional draft stages, one dispatch
 // claim at a time, two never-reset deadlines and an append-only list of observations. The Store is the only clock and the only writer;
@@ -309,6 +309,17 @@ export function createPublicationOperations({ db, clock, transaction, readSealed
       assertForgeOwner(requestId,ownerCapability);
       const binding=currentForgeBinding(requestId);
       return {binding,...readForgeObservations(db,binding)};
+    }),
+    // Only the operator route exposes these aggregate counts. Hold a
+    // consistent read of both the report sample and current publication.
+    forgeFleetStatus: () => transaction(() => {
+      const limit=1000;
+      const rows=db.prepare(`SELECT a.request_id,json_extract(dr.fields,'$.verification.state') verification_state,
+        json_extract(dr.fields,'$.verification.reason') verification_reason
+        FROM reports r JOIN assignments a USING(request_id) LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id
+        WHERE a.status='finished' AND r.outcome='completed' AND r.late=0
+        ORDER BY r.created_at DESC,a.request_id DESC LIMIT ?`).all(limit+1);
+      return summarizeForgeFleet(rows,id=>readForgeObservations(db,currentForgeBinding(id)).current,{limit});
     }),
     forRequest: requestId => db.prepare('SELECT op_id FROM publication_operations WHERE request_id=? ORDER BY generation').all(requestId)
       .map(row => get(row.op_id)).map(view),

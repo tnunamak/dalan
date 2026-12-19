@@ -9,8 +9,8 @@ const checkFields=new Set(['name','kind','conclusion','url','state']);
 const sha40=/^[0-9a-f]{40}$/, sha64=/^[0-9a-f]{64}$/;
 const repoFormat=/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const reasons={
-  passed:new Set([null]),
-  failed:new Set([null]),
+  passed:new Set([null,'forge_rerun']),
+  failed:new Set([null,'forge_rerun']),
   pending:new Set([null,'forge_ci_pending']),
   none:new Set(['forge_ci_none']),
   unreadable:new Set(['forge_ci_unreadable']),

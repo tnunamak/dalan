@@ -3791,6 +3791,13 @@ const adminServer=http.createServer(async(req,res)=>{
     // after a positive reply from /publication/reserve.
     // Opt-in on the owner Unix socket only; do not advertise a worker tool
     // or change existing owner/worker result projections.
+    if(url.pathname==='/publication/forge-status'&&req.method==='GET') {
+      res.setHeader('Cache-Control','no-store');
+      if(readEnv('DALAN_ENABLE_FORGE_OBSERVATION_RECORD')!=='1')
+        return json(res,404,{error:'forge_observation_route_unavailable',code:'forge_observation_route_unavailable'});
+      adminOperator(req);
+      return json(res,200,store.publication.forgeFleetStatus());
+    }
     if(url.pathname==='/publication/forge-evidence'&&['GET','POST'].includes(req.method)) {
       res.setHeader('Cache-Control','no-store');
       if(readEnv('DALAN_ENABLE_FORGE_OBSERVATION_RECORD')!=='1')

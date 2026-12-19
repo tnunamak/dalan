@@ -87,3 +87,60 @@ test('stored observations use the forge label, and bridge evidence remains decis
   assert.equal(obs.state,'passed');assert.equal(obs.head_sha,proof.head_sha);assert.equal(obs.label,undefined);
   assert.equal(observationFromVerdict({...proof,head_sha:'e'.repeat(40)},verdict,clock),null);
 });
+
+test("a newer explicit same-head rerun appends without rewriting history",t=>{
+  const f=setup(t);
+  const original=f.record();
+  const rerun={state:"failed",time:2,payload:{reason:"forge_rerun"}};
+  assert.throws(()=>f.record({state:"failed",time:1}),{code:"forge_observation_conflict"});
+  const redirected=f.record(rerun);
+  assert.equal(redirected.reason,"forge_rerun");
+  assert.deepEqual(f.record(rerun),{...redirected,duplicate:true});
+  assert.equal(f.read().current.state,"failed");
+  assert.deepEqual(f.db.prepare("SELECT state,reason FROM forge_observations ORDER BY seq").all().map(x=>[x.state,x.reason]),[["passed",null],["failed","forge_rerun"]]);
+  const stale=f.record({state:"passed",time:1,payload:{reason:"forge_rerun"}});
+  assert.equal(stale.reason,"forge_observation_stale_observation");
+  assert.equal(f.read().current.state,"failed");
+  assert.throws(()=>f.record({state:"passed",time:2,payload:{reason:"forge_rerun"}}),{code:"forge_observation_conflict"});
+  assert.equal(f.record().recorded_at,original.recorded_at);
+  assert.equal(f.read().current.state,"failed");
+  f.record({state:"unreadable",time:3});
+  assert.equal(f.read().current.state,"failed");
+});
+
+test('owner get/wait seam uses only the current authenticated exact binding and preserves fallback',async t=>{
+  const {resolveOwnerJobVerification}=await import('../src/forge-verification.mjs');
+  const f=setup(t);f.record();
+  const job={request_id:base.request_id,status:'finished',assignment:{inputs:[{github_repo:base.repo}]},
+    report:{workspace_evidence:{patch_artifact:{sha256:base.patch_sha256}}}};
+  const current=f.read().current;
+  let requests=0,fallbacks=0;
+  const fallback=()=>{fallbacks++;return {label:'legacy'};};
+  const readOwnerEvidence=async id=>{assert.equal(id,job.request_id);requests++;return {binding:proof,current};};
+  const checked=await resolveOwnerJobVerification(job,{readOwnerEvidence,fallback});
+  assert.equal(checked.label,'forge_ci');assert.equal(checked.state,'passed');
+  assert.equal(requests,1);assert.equal(fallbacks,0);
+  assert.equal((await resolveOwnerJobVerification(job,{fallback})).label,'legacy');
+  assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>({binding:{...proof,request_id:'other'},current}),fallback})).label,'legacy');
+  assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>({binding:{...proof,head_sha:'d'.repeat(40)},current}),fallback})).label,'legacy');
+  assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>{throw Error('fixture route off');},fallback})).label,'legacy');
+  assert.equal((await resolveOwnerJobVerification({...job,status:'claimed'},{readOwnerEvidence,fallback})).label,'legacy');
+  assert.equal(requests,1);assert.equal(fallbacks,5);
+});
+
+test('bounded fleet counters keep forge, bridge, and not-run distinct',async t=>{
+  const {summarizeForgeFleet}=await import('../src/forge-observation-store.mjs');
+  const f=setup(t);f.record();
+  const replacement={...proof,generation:2,head_sha:'d'.repeat(40)};
+  const rows=[
+    {request_id:'both',verification_state:'failed'},{request_id:'forge'},{request_id:'superseded'},
+    {request_id:'pending'},{request_id:'bridge-pending',verification_state:'not_run',verification_reason:'verification_pending'},
+    {request_id:'none'},{request_id:'not-sampled',verification_state:'passed'},
+  ];
+  const counts=summarizeForgeFleet(rows,id=>({
+    both:f.read().current,forge:{state:'failed'},superseded:f.read(replacement).current,
+    pending:{state:'pending'},none:{state:'none'},
+  })[id],{limit:6});
+  assert.deepEqual(counts,{scope:'recent_finished_completed',limit:6,truncated:true,sampled:6,
+    bridge_verified:{passed:0,failed:1},forge_ci:{passed:1,failed:1,pending:1},not_run:2});
+});

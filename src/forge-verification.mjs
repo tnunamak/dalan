@@ -275,6 +275,20 @@ export function verificationEvidence(job, { forge = null, repo = jobRepo(job), p
     evidence };
 }
 
+// A guarded owner read is optional. Never treat evidence from the job report
+// itself as persisted forge evidence, and never require a new route for old bridges.
+export async function resolveOwnerJobVerification(job,{readOwnerEvidence, fallback=readJobVerification}={}) {
+  if(job?.status==='finished'&&jobPatchSha256(job)&&jobRepo(job)&&typeof readOwnerEvidence==='function') {
+    try {
+      const {binding,current}=await readOwnerEvidence(job.request_id)??{};
+      if(binding?.job_status==='finished'&&binding.request_id===job.request_id&&current&&
+         ['repo','patch_sha256','head_sha','pr_url'].every(key=>binding[key]===current[key])&&storedForgeEntry(current,job))
+        return verificationEvidence(job,{recordedForge:current});
+    } catch { /* A disabled, inaccessible, or old route cannot cost the requester its result. */ }
+  }
+  return fallback(job);
+}
+
 /** CLI entry: bind to the local publication record, read the forge for that SHA, and answer. Never throws. */
 export function readJobVerification(job, options = {}) {
   try { return answerJob(job, options); }
