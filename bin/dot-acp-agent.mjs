@@ -293,15 +293,8 @@ async function acquire(s, parsed, ctl) {
   let submitRetries = 0;
   let previewRetries = 0;
   let priorSubmitUncertain = false;
-  let conflictExhausted = false;
-  let definitiveConflictRid = null;
+  let conflictReadbackOnly = false;
   const preparedByAttempt=new Map();
-  const clearDefinitiveConflict = rid => {
-    if (currentTurn(s, ctl) && ctl.pending?.rid === rid && ctl.pending.submission_pending) {
-      ctl.pending = null;
-      publishPending(s, ctl);
-    }
-  };
   for (let attempt = parsed.legacyAttempt ?? 1; attempt <= MAX_ATTEMPTS; attempt++) {
     ctl.abort.signal.throwIfAborted();
     const rid = attemptId(parsed.requestRoot, attempt);
@@ -309,8 +302,6 @@ async function acquire(s, parsed, ctl) {
     if (row) {
       const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? '',row.assignment ?? undefined));
       if (storedHash !== briefHash) {
-        // A definite conflict plus the competing, owner-readable row means this intent cannot attach.
-        if (definitiveConflictRid === rid && !priorSubmitUncertain) clearDefinitiveConflict(rid);
         throw new Refusal(`token ${parsed.requestRoot} was already used with a different brief`);
       }
       assertReadIntent(readIntent,row.assignment);
@@ -328,10 +319,9 @@ async function acquire(s, parsed, ctl) {
         assertNativeBinding(s,expected,row,ctl.followup?.prior??null);
       if (ctl.correction && row.revises?.request_id !== ctl.correction.prior.rid) throw new Refusal('the stored work does not match the requested correction');
       if (ctl.correction && row.status === 'cancelled') throw new Refusal(`correction ${rid} was withdrawn; no new work was submitted`);
-      if (row.status === 'cancelled' && !conflictExhausted) continue;
       if (row.status === 'cancelled') {
-        clearDefinitiveConflict(rid);
-        throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
+        if(conflictReadbackOnly) throw unconfirmedSubmit();
+        continue;
       }
       return { root: parsed.requestRoot, rid, attempt, briefHash, admission: attachedAdmission(row),
         ...(row.revises?.request_id ? { revises: row.revises.request_id } : {}),
@@ -339,12 +329,8 @@ async function acquire(s, parsed, ctl) {
         repositoryContext: storedRepositoryContext(row.assignment, preparedByAttempt.get(rid)?.repositoryContext),
         validUntil: row.assignment.valid_until ?? null, notes: [], startedAt: Date.now() };
     }
-    // On the last conflict still reread once: the same brief may already exist.
-    if (conflictExhausted) {
-      if(priorSubmitUncertain) throw unconfirmedSubmit();
-      clearDefinitiveConflict(rid);
-      throw new Refusal('request conflict persisted after the submit retry budget', 'adapter_error');
-    }
+    // An untyped conflict can prompt exact readback, not authorize another submit.
+    if (conflictReadbackOnly) throw unconfirmedSubmit();
     const status = ctl.initialStatus??await call('/status', null);
     ctl.initialStatus=null;
     const target = CONFIGURED_WORKER ?? resolveAcpDefaultWorker(status);
@@ -445,9 +431,7 @@ async function acquire(s, parsed, ctl) {
     }
     catch (e) {
       if (e.kind === 'http' && e.http_status === 409 && e.message === 'request_id conflict') {
-        if (!priorSubmitUncertain) definitiveConflictRid = rid;
-        if (priorSubmitUncertain || submitRetries >= SUBMIT_RETRIES) conflictExhausted = true;
-        else submitRetries++;
+        conflictReadbackOnly = true;
         attempt--; continue;
       }
       const selection=nativeSelectionDisposition(e,{priorSubmitUncertain});

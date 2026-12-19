@@ -11,8 +11,8 @@ export const transient = e => e.retryable !== false && (e.kind === 'transport' |
 
 const restartConnectCodes = new Set(['ECONNREFUSED', 'ENOENT']);
 const failedConnectCodes = new Set([...restartConnectCodes, 'EACCES', 'EPERM']);
-const declinedQuiescing = (status, value) =>
-  status === 503 && value.code === 'bridge_quiescing' && value.request_certainty === 'declined';
+const quiescingReply = (status, value) => status === 503 && value.code === 'bridge_quiescing';
+const declinedQuiescing = (status, value) => quiescingReply(status, value) && value.request_certainty === 'declined';
 export const retryableAdminMutationRefusal = e => e?.retryable !== false &&
   ((e?.kind === 'transport' && e.request_certainty === 'not_sent' && restartConnectCodes.has(e.code)) ||
    (e?.kind === 'http' && declinedQuiescing(e.http_status, e)));
@@ -111,6 +111,9 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
           const successorRefusal=url.pathname==='/submit'&&res.statusCode===409&&value.code===SUCCESSOR_CAPACITY_FULL&&
             value.request_certainty==='declined'?safeSuccessorCapacityRefusal(value.successor_refusal):null;
           const quiescing = declinedQuiescing(res.statusCode, value);
+          // Sealed reads use the same closed 503 code without a mutation
+          // decline. Preserve the code for reads, never as write evidence.
+          const quiescingRead = method === 'GET' && quiescingReply(res.statusCode, value);
           const recoveryDeclined = url.pathname==='/submit' && res.statusCode===503 &&
             value.code==='recovery_point_unverified' && value.request_certainty==='declined';
           // Unknown 5xx outcomes may follow a committed mutation. A diagnostic
@@ -121,7 +124,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{},
             value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
             ['unconfirmed','declined'].includes(certainty)?{request_certainty:certainty}:{},
-            quiescing?{code:'bridge_quiescing',...(value.retryable===false?{retryable:false}:{})}:{},
+            quiescing||quiescingRead?{code:'bridge_quiescing',...(value.retryable===false?{retryable:false}:{})}:{},
             isContinuingSelectionCode(value.code)?{code:value.code,...(typeof value.detail==='string'?{detail:value.detail.slice(0,400)}:{}),...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
             value.code==='subagent_offer_unresolved'&&url.pathname==='/submit'&&res.statusCode===409&&certainty==='declined'&&typeof value.unresolved_request_id==='string'?{code:value.code,unresolved_request_id:value.unresolved_request_id.slice(0,128),remedies:['wait','stop','overlap']}:{},
             ((value.code==='unknown_request'&&res.statusCode===404)||(value.code==='owner_unattributable'&&res.statusCode===400)||
@@ -150,7 +153,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
 // A bridge restart closes the admin socket for about two minutes and, just before it, answers writes with bridge_quiescing.
 // Neither sent anything the bridge acted on, so the call is safe to repeat: a refused connect (the socket is gone or not yet
 // listening) and a bridge_quiescing answer are retried until the budget (DOT_ACP_RESTART_RETRY_MS, default 150 s) is spent.
-// A read (GET) is also retried after a deadline, since repeating a read changes nothing. A write that timed out after it was
+// A read (GET) is also retried after a deadline or a typed quiescing response without a decline. A write that timed out after it was
 // sent is not repeated here: whether it landed is the caller's own idempotency question (request_id conflict handling).
 export async function adminRequestThroughRestart(socket, route, options = {}, { now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), request = adminRequest } = {}) {
   const budgetMs = Number.isFinite(Number(process.env.DOT_ACP_RESTART_RETRY_MS)) ? Number(process.env.DOT_ACP_RESTART_RETRY_MS) : 150000;
@@ -160,7 +163,8 @@ export async function adminRequestThroughRestart(socket, route, options = {}, { 
   for (;;) {
     try { return await request(socket, route, options); }
     catch (e) {
-      const retry = retryableAdminMutationRefusal(e) || (read && e.kind === 'transport' && e.retryable !== false);
+      const retry = retryableAdminMutationRefusal(e) || (read && e.retryable !== false &&
+        (e.kind === 'transport' || (e.kind === 'http' && quiescingReply(e.http_status, e))));
       if (!retry || options.signal?.aborted || now() + stepMs > until) throw e;
       await sleep(stepMs);
     }

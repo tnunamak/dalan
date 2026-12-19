@@ -176,3 +176,84 @@ test('fake admin: a GET still retries a transport failure after connection', asy
   assert.deepEqual(await transport.call('GET'), { ok:true });
   assert.equal(transport.count(), 2);
 });
+
+test('fake admin: official sealed GET response retries without a mutation decline', async t => {
+  const transport = scriptedAdmin(t, [
+    {connected:true,status:503,body:{code:'bridge_quiescing',error:paused,retryable:true}},
+    success,
+  ]);
+  assert.deepEqual(await transport.call('GET'),{ok:true});
+  assert.equal(transport.count(),2);
+});
+
+test('fake admin: official quiescing GET honors a nonretryable reply', async t => {
+  const transport = scriptedAdmin(t, [
+    {connected:true,status:503,body:{code:'bridge_quiescing',error:paused,retryable:false}},
+    success,
+  ]);
+  await assert.rejects(transport.call('GET'),{http_status:503});
+  assert.equal(transport.count(),1);
+});
+
+test('fake admin: quiescing text alone does not earn a GET retry', async t => {
+  const transport = scriptedAdmin(t, [
+    {connected:true,status:503,body:{error:paused,retryable:true}},
+    success,
+  ]);
+  await assert.rejects(transport.call('GET'),{http_status:503});
+  assert.equal(transport.count(),1);
+});
+
+async function fixtureConflict(reconciledRow) {
+  const source=fs.readFileSync(new URL('../bin/dot-acp-agent.mjs',import.meta.url),'utf8');
+  const start=source.indexOf('async function acquire('), end=source.indexOf('async function resultText(',start);
+  assert.ok(start>=0&&end>start);
+  const requests=[], reads=[];
+  const ctl={abort:new AbortController()};
+  // Execute only acquisition with fake reads, request sink, and memory-only persisted intent.
+  // Importing the actual ACP entry point would start an adapter.
+  const deps={
+    explicitReadIntent:()=>null, sha256:x=>x, MAX_ATTEMPTS:6, SUBMIT_RETRIES:2,
+    attemptId:(root,attempt)=>attempt===1?root:root+'_r'+attempt,
+    readRow:async id=>{reads.push(id);return reads.length===1?null:reconciledRow;},
+    CONFIGURED_WORKER:'dot',WORKER:'dot',bridgeRefusal:()=>null,IN_FLIGHT_CAP:2,VALID_MS:60_000,
+    prepareAssignmentWithContext:async ()=>({assignment:{inputs:[]}}),
+    tokenFor:()=> 'fixture-token',
+    call:async (route,_id,opts)=>{
+      requests.push(route);
+      if(route==='/status')return {default_worker:'dot'};
+      if(route==='/submit-preview')return {verdict:'admissible'};
+      assert.equal(route,'/submit');
+      assert.equal(opts.payload.owner_token,'fixture-token');
+      throw Object.assign(new Error('request_id conflict'),{kind:'http',http_status:409});
+    },
+    SUBMIT_DEADLINE_MS:1000,currentTurn:()=>true,publishPending:()=>{},
+    withoutNote:x=>x,assertReadIntent:()=>{},isKeyedWithdrawal:()=>false,
+    attachedAdmission:row=>row.status,storedRepositoryContext:()=>null,
+    unconfirmedSubmit:()=>Object.assign(new Error('unconfirmed'),{code:'owner_result_unconfirmed'}),
+    Refusal:Error,
+  };
+  const acquire=new Function(...Object.keys(deps),`${source.slice(start,end)}; return acquire;`)(...Object.values(deps));
+  try {return {result:await acquire({}, {root:true,requestRoot:'fixture-rid',brief:'fixture'},ctl),requests,reads,ctl};}
+  catch(error) {return {error,requests,reads,ctl};}
+}
+
+test('fake admin: untyped conflict reads back only the exact admission without sending again', async () => {
+  const absent=await fixtureConflict(null);
+  assert.deepEqual(absent.requests,['/status','/submit-preview','/submit']);
+  assert.deepEqual(absent.reads,['fixture-rid','fixture-rid']);
+  assert.equal(absent.error?.code,'owner_result_unconfirmed');
+  assert.equal(absent.ctl.pending?.rid,'fixture-rid');
+  assert.equal(absent.ctl.pending?.submission_pending,true);
+
+  const matching=await fixtureConflict({status:'queued',assignment:{brief:'fixture'}});
+  assert.deepEqual(matching.requests,['/status','/submit-preview','/submit']);
+  assert.deepEqual(matching.reads,['fixture-rid','fixture-rid']);
+  assert.equal(matching.result?.rid,'fixture-rid');
+  assert.equal(matching.result?.admission,'queued');
+
+  const competing=await fixtureConflict({status:'queued',assignment:{brief:'other'}});
+  assert.deepEqual(competing.requests,['/status','/submit-preview','/submit']);
+  assert.deepEqual(competing.reads,['fixture-rid','fixture-rid']);
+  assert.match(competing.error?.message,/different brief/);
+});
