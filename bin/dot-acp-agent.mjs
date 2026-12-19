@@ -2,7 +2,6 @@
 // Stdio ACP agent (v1) that fronts the dot-bridge for T3 Code's acpRegistry "local" driver.
 // One process per T3 thread. stdout carries only protocol frames; every log line goes to stderr.
 // Shared ACP support lives in integrations/t3/acp-kit/.
-import { isRequesterResultChecking } from '../src/requester-result-view.mjs';
 import { safeRequesterAdvice, requesterErrorFields, nativeSelectionDisposition } from '../src/requester-advice.mjs';
 import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import { Readable, Writable } from 'node:stream';
@@ -18,7 +17,7 @@ import { detectPresentPatches } from '../src/patch-apply.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import {
   buildExecution, paths, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal, resolveAcpDefaultWorker,
-  prepareAssignmentWithContext, correctionRepositoryContext, explicitReadIntent, nativeContinuingHandle, parseNativeFollow, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, readAcpOwnerResult, requireAcpOwnerResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
+  prepareAssignmentWithContext, correctionRepositoryContext, explicitReadIntent, nativeContinuingHandle, parseNativeFollow, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
 } from '../src/acp-bridge.mjs';
 
 // ACP hosts may reflow the reserved continuation command.
@@ -150,7 +149,8 @@ async function bridgeRefusesFreshIds(signal) {
 // With readers, the read also takes a finished result in for whichever of those names the job stores as its consumer.
 async function readRow(rid, signal, admission = false, matchingWorkerOnly = false, readers = null) {
   try {
-    const row=await readAcpOwnerResult(call,rid,{signal,admission,readers});
+    const receive = readers ? `&receive=recover&reader=${encodeURIComponent(readers.join(','))}` : '';
+    const row = await call(`/get?id=${encodeURIComponent(rid)}&peek=1${admission ? '&admission=1' : ''}${receive}`, rid, { signal });
     if (WORKER !== null && row.target_worker !== WORKER && matchingWorkerOnly) return null;
     if (WORKER !== null && row.target_worker !== WORKER) throw new Refusal(`request ${rid} belongs to a different worker`, 'adapter_error');
     return row;
@@ -190,7 +190,7 @@ function assertNativeBinding(s,continuing,row,follow=null) {
 function decisionMembership(row) {
   const assignment=row.assignment;
   return {rid:row.request_id,worker:row.target_worker,handle:row.subagent_id??null,
-    briefHash:assignment.acp_brief_hash??sha256(withoutNote(assignment.brief??'',assignment)),
+    briefHash:assignment.acp_brief_hash??sha256(withoutNote(assignment.brief??'')),
     pinHash:sha256(JSON.stringify([assignment.inputs??[],assignment.scope_paths??[],assignment.read_paths??[]]))};
 }
 function assertDecisionMembership(attachment,row) {
@@ -207,14 +207,13 @@ const attachedAdmission = row => ({
   ...(row.status === 'queued' ? row.admission : {}),
   status: row.status,
   execution: row.execution ?? row.admission?.execution,
-  preparation: row.admission_w5?.preparation ?? row.admission?.w5?.preparation,
   submission_warnings: row.submission_warnings ?? row.admission?.submission_warnings,
 });
 
 function assertReadIntent(intent,assignment) {
   if(!intent) return;
   const input=assignment.inputs?.[0], paths=assignment.scope_paths;
-  const original=explicitReadIntent(withoutNote(assignment.brief,assignment));
+  const original=explicitReadIntent(withoutNote(assignment.brief));
   if(!original||original.repo.toLowerCase()!==intent.repo.toLowerCase()||original.sha!==intent.sha||
       original.scope.length!==intent.scope.length||!original.scope.every(file=>intent.scope.includes(file))||
       input?.github_repo?.toLowerCase()!==intent.repo.toLowerCase()||input.base_sha!==intent.sha||input.head_sha!==intent.sha||
@@ -279,7 +278,7 @@ async function acquire(s, parsed, ctl) {
       const legacyRid=attemptId(parsed.legacyRequestRoot,attempt);
       const legacy = await readRow(legacyRid, undefined, true, true);
       if(isKeyedWithdrawal(legacy,legacyRid)) {
-        const storedHash=legacy.assignment.acp_brief_hash??sha256(withoutNote(legacy.assignment.brief??'',legacy.assignment));
+        const storedHash=legacy.assignment.acp_brief_hash??sha256(withoutNote(legacy.assignment.brief??''));
         if(storedHash!==sha256(parsed.brief))throw new Refusal('The withdrawn work does not match the original brief.');
         assertReadIntent(readIntent,legacy.assignment);
         throw withdrawalRefusal(legacyRid);
@@ -306,7 +305,7 @@ async function acquire(s, parsed, ctl) {
     const rid = attemptId(parsed.requestRoot, attempt);
     const row = await readRow(rid, undefined, true);
     if (row) {
-      const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? '',row.assignment ?? undefined));
+      const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== briefHash) {
         // A definite conflict plus the competing, owner-readable row means this intent cannot attach.
         if (definitiveConflictRid === rid && !priorSubmitUncertain) clearDefinitiveConflict(rid);
@@ -490,7 +489,6 @@ async function acquire(s, parsed, ctl) {
 }
 
 async function resultText(row, s, observeOnly = false) {
-  if (isRequesterResultChecking(row)) return 'Result is still checking.';
   const r = row.report;
   if (r?.outcome === 'refused_by_provider') {
     const text = `[worker outcome: refused_by_provider]\n${r.result ?? r.summary ?? ''}`;
@@ -499,7 +497,7 @@ async function resultText(row, s, observeOnly = false) {
   }
   let text = (r?.result || r?.summary || '').trim() || '(the worker finished without a result)';
   if (r && r.outcome !== 'completed') text = `[worker outcome: ${r.outcome}]\n${text}`;
-  if (observeOnly || !isBuild(withoutNote(row.assignment?.brief ?? '',row.assignment ?? undefined))) {
+  if (observeOnly || !isBuild(withoutNote(row.assignment?.brief ?? ''))) {
     const evidence = workerRunEvidenceLines(row);
     return [text, ...(evidence.length ? [evidence.join('\n')] : []), decideHint(row.request_id)].join('\n\n');
   }
@@ -518,7 +516,7 @@ async function resultText(row, s, observeOnly = false) {
 const MAX_TRACKED_BUILDS = 5;
 function trackBuild(s, row) {
   const art = row.report?.workspace_evidence?.patch_artifact;
-  if (!isBuild(withoutNote(row.assignment?.brief ?? '',row.assignment ?? undefined)) || !art?.artifact_id || !art.size) return;
+  if (!isBuild(withoutNote(row.assignment?.brief ?? '')) || !art?.artifact_id || !art.size) return;
   s.builds = [...(s.builds ?? []).filter(b => b.rid !== row.request_id), { rid: row.request_id, artifact_id: art.artifact_id, observed: false }].slice(-MAX_TRACKED_BUILDS);
 }
 async function reportPresentPatches(s, queue) {
@@ -563,7 +561,7 @@ function storedRepositoryContext(assignment, preparedContext) {
 }
 
 function admissionText(admission, attached) {
-  const {start, status, execution, ahead, latency, worker_state, until, until_source, duration_ms, track_record, submission_warnings, reserved_until, preparation} = admission ?? {};
+  const {start, status, execution, ahead, latency, worker_state, until, until_source, duration_ms, track_record, submission_warnings, reserved_until} = admission ?? {};
   const count = value => Number.isSafeInteger(value) && value >= 0;
   const duration = ms => ms < 1000 ? `${ms} ms` : ms < 60000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`;
   const counts = (record, keys) => keys.filter(key => count(record?.[key])).map(key => `${key.replaceAll('_', ' ')} ${record[key]}`);
@@ -573,10 +571,6 @@ function admissionText(admission, attached) {
     start === 'now' && Date.parse(reserved_until)>Date.now() ? 'slot reserved' :
     status === 'queued' || ['queued','now'].includes(start) ? 'queued' : attached ? 'attached' : 'queued'];
   if (['host', 'worker', 'none'].includes(execution)) line.push(`execution ${execution}`);
-  if(preparation?.state==='ready')line.push('pinned check prerequisites observed at admission; not yet run');
-  if(preparation?.state==='not_preparable')line.push(preparation.reason==='host_execution_not_selected'?
-    'owner-host check not selected; result not independently verified':
-    'check preparation could not be confirmed at admission; result not independently verified');
   if (count(ahead?.count)) {
     const age = count(ahead.oldest_age_ms) ? ` (oldest ${duration(ahead.oldest_age_ms)})` : '';
     line.push(`${ahead.count} ${ahead.count === 1 ? 'job' : 'jobs'} ahead${age}`);
@@ -688,7 +682,7 @@ async function runTurn(s, ctl, text, say, client) {
     } else if(ctl.pending.continuing||row.subagent_id)assertNativeBinding(s,ctl.pending.continuing,row,ctl.pending.follows??null);
     assertReadIntent(incomingRead,row.assignment);
     if (ctl.pending.submission_pending) {
-      const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? '',row.assignment ?? undefined));
+      const storedHash = row.assignment.acp_brief_hash ?? sha256(withoutNote(row.assignment.brief ?? ''));
       if (storedHash !== ctl.pending.briefHash) throw new Refusal(`request ${ctl.pending.rid} resolved to a different brief`);
       if (ctl.pending.revises && row.revises?.request_id !== ctl.pending.revises) throw new Refusal('the stored work does not match the requested correction');
       delete ctl.pending.submission_pending;
@@ -703,7 +697,7 @@ async function runTurn(s, ctl, text, say, client) {
     ctl.pending.admission = attachedAdmission(row);
     ctl.pending.revises ??= row.revises?.request_id;
     ctl.pending.repositoryContext = storedRepositoryContext(row.assignment, ctl.pending.repositoryContext);
-    parsed = { brief: withoutNote(row.assignment.brief,row.assignment), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
+    parsed = { brief: withoutNote(row.assignment.brief), priority: ctl.pending.priority ?? 'normal', requirements: ctl.pending.requirements ?? [], requestRoot: ctl.pending.root };
     if(ctl.pending.follows&&!ctl.followup)ctl.followup={prior:ctl.pending.follows};
     if(correction&&!correctionRetry) {
       const rawDelta=correction[2].trim();
@@ -855,10 +849,6 @@ async function waitLoop(s, ctl, say, client) {
     }
     if (ctl.cancelled) return { cancelled: true };
     if (r.status === 'progress' || r.status === 'ack_message') { await say('agent_message_chunk', `${r.note ?? r.message?.text ?? r.text ?? r.status}\n\n`); continue; }
-    if (isRequesterResultChecking(row)) {
-      await sleep(Math.min(1000, HEARTBEAT_MS), ctl.abort.signal);
-      continue; // A stale wait reply or blocker is not actionable while the exact row is checking.
-    }
     await relayProgress(s, ctl, say, row);
     if (ctl.cancelled) return { cancelled: true };
     if (['finished', 'cancelled'].includes(row.status)) r = {status:row.status};
@@ -906,7 +896,6 @@ async function waitLoop(s, ctl, say, client) {
 
 
     if (r.status === 'finished') {
-      if(r.receipt_id!=null) requireAcpOwnerResult(row,ctl.pending.rid,r.receipt_id);
       const builtReceiptId = row.report?.receipt_id ?? null;
       let advice=safeRequesterAdvice(row.requester_advice);
       let text = (await resultText(row, s, !!ctl.pending.decisionAttachment?.handle))
@@ -923,10 +912,6 @@ async function waitLoop(s, ctl, say, client) {
       }
       // takeIn re-reads the row: if the report changed since the text was built, rebuild it
       // (advice included) so the terminal ids below identify the text actually delivered.
-      if (isRequesterResultChecking(row)) continue;
-      // takeIn may fill an absent legacy receipt, but cannot replace a receipt
-      // already observed for this work with some other terminal result.
-      if(builtReceiptId!==null)requireAcpOwnerResult(row,ctl.pending.rid,builtReceiptId);
       if ((row.report?.receipt_id ?? null) !== builtReceiptId) {
         advice=safeRequesterAdvice(row.requester_advice);
         text = (await resultText(row, s, !!ctl.pending.decisionAttachment?.handle))
