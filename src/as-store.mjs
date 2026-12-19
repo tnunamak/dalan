@@ -37,8 +37,11 @@ export function openAsValue(key, value, context) {
   } catch { throw new Error('as: encrypted storage is damaged or its key is invalid'); }
 }
 export class AsStore {
-  constructor(file, { now = Date.now, limits = { registrations: 5, interactions: 5 }, managedOwner = null, privateInviteRecipient = null, verifyPrivateDelivery = null } = {}) {
+  constructor(file, { now = Date.now, limits = { registrations: 5, interactions: 5 }, managedOwner = null, privateInviteRecipient = null, verifyPrivateDelivery = null, assertClock = () => {} } = {}) {
     this.now = now;
+    // Current clock proof for fresh authority, checked inside the exact commit below. The default matches createAs:
+    // a store built without a clock view is verified; the running bridge always passes its W4 assertClock.
+    this.assertClock = assertClock;
     this.file = file;
     this.limits = limits;
     this.managedOwner=managedOwner;
@@ -551,6 +554,9 @@ export class AsStore {
   // One transaction: the pairing becomes approved, the connection row appears, and (with replace) the old connection ends.
   commitApproval({ code, worker, grantId, snapshot, replace, plan }) {
     return this.tx(() => {
+      // The approval checked the clock before awaiting the client lookup and grant save; that proof is stale by now.
+      // Require a current proof in this exact commit, before raw time or expiry is trusted for the new connection.
+      this.assertClock('approves no pairing');
       const now = this.now();
       const reserved = this.db.prepare("SELECT * FROM pairings WHERE code=? AND state='approving'").get(code);
       if (!reserved) throw new Error('pairing is no longer being approved');

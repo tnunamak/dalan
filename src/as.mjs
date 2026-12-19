@@ -78,7 +78,7 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
   owner.pruneKeys(now());
   const keys = loadKeys(dir); // missing, damaged or non-working keys stop the start
   const files = asFiles(dir);
-  const store = new AsStore(files.db, { now, limits: config.limits, managedOwner });
+  const store = new AsStore(files.db, { now, limits: config.limits, managedOwner, assertClock });
   const publicUrl = new URL(config.public_url);
   const resourceUrl = new URL(resource);
   const issuer = builtinIssuer(publicUrl,resourceUrl);
@@ -600,9 +600,9 @@ function createOwnedAs({ dir, resource, managedOwner = null, allowHttp = false, 
         grantId = await grant.save();
         committed = store.commitApproval({ code: pairing.code, worker, grantId, snapshot: pairing, replace, plan });
       } catch (error) {
-        // Nothing committed. A plan that changed while the grant was saved puts the pairing back as pending, so the owner can
-        // read the new preview and approve that; any other failure ends this pairing.
-        if (error?.code === 'pairing_plan_changed') store.releasePairing(pairing.code); else store.failPairing(pairing.code);
+        // Nothing committed. A plan that changed, or a clock that stopped being verified, while the grant was saved puts
+        // the pairing back as pending, so the owner can approve again once the preview/clock is right; any other failure ends it.
+        if (error?.code === 'pairing_plan_changed' || error?.code === 'clock_unverified') store.releasePairing(pairing.code); else store.failPairing(pairing.code);
         if (grantId) { try { store.revokeGrant(grantId, 'approval_failed'); } catch { /* the grant has no connection row; deleting its rows is enough */ } }
         throw error;
       }
