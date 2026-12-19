@@ -145,6 +145,7 @@ const typed = (code, detail, extra = {}) =>
 export function limitsSettlement(limits = {}) {
   const out = {};
   if (limits.settlementCapacity !== undefined) out.capacity = limits.settlementCapacity;
+  if (limits.settlementRelationshipCapacity !== undefined) out.relationshipCapacity = limits.settlementRelationshipCapacity;
   if (limits.settlementHorizonMs !== undefined) out.horizonMs = limits.settlementHorizonMs;
   return out;
 }

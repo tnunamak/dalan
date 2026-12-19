@@ -34,9 +34,11 @@ export function reserveBatchSlotsInTransaction(store, digest, slots) {
     throw refuseFull(`This batch needs ${pending.length} settlement slots, and the bridge has ${Math.max(0, cfg.capacity - own)} of ${cfg.capacity} free. No slot was reserved.`, { scope: 'tenant' });
   }
   const capR = Math.min(cfg.relationshipCapacity ?? cfg.capacity, cfg.capacity), wanted = new Map();
+  const relationships = new Map();
   for (const slot of pending) {
     const relationship = db.prepare("SELECT relationship FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(slot.request_id)?.relationship
       ?? db.prepare('SELECT relationship_id FROM assignments WHERE request_id=?').get(slot.request_id)?.relationship_id ?? 'direct';
+    relationships.set(slot.slot, relationship);
     wanted.set(relationship, (wanted.get(relationship) ?? 0) + 1);
   }
   for (const [relationship, count] of wanted) {
@@ -45,7 +47,7 @@ export function reserveBatchSlotsInTransaction(store, digest, slots) {
   }
   const due = (store.settlement.admissionWall ? store.settlement.admissionWall('admits no new batch slot until it is') : store.nowMs()) + BATCH_SLOT_DECISION_MS;
   return pending.map(slot => store.settlement.reserveObligationInTransaction({
-    kind: 'batch_slot', obligationId: slotObligation(digest, slot.slot), requestId: slot.request_id, dueMs: due }));
+    kind: 'batch_slot', obligationId: slotObligation(digest, slot.slot), requestId: slot.request_id, dueMs: due, relationship: relationships.get(slot.slot) }));
 }
 
 const outcomeOf = slot => slot?.status === 'granted' ? 'finished' : 'cancelled';

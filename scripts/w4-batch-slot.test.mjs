@@ -160,3 +160,35 @@ test('limits.json refuses a settlement_capacity too small to admit one job, nami
     store.db.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('owner limits reserve room for a second relationship across ordinary and batch intake',async()=>{
+  const file=path.join(root,'relationship-limits.json');
+  const load = cap => {
+    writeFileSync(file,JSON.stringify({settlement_capacity:20,settlement_relationship_capacity:cap}),{mode:0o600});
+    return loadRedeliveryLimits(file);
+  };
+  const store=new Store(path.join(root,`rel${++n}.db`),{now:()=>start,limits:load(10)});
+  try{
+    store.setRouteWidth(worker,3,{evidence:'fixture: batch relationship capacity',expectedGeneration:0,actor:'operator'});
+    const relation=store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES(?,'[]',?,'service_native','new_work','none',?)");
+    relation.run('relation_a','dot',new Date(start).toISOString());
+    relation.run('relation_b','bee',new Date(start).toISOString());
+    const admit=(id,relationship)=>{
+      const args=[{schema_version:1,request_id:id,brief:'Relationship capacity fixture.',inputs:[],expected_output:'Result',execution_scope:'read-only'},{mode:'none'},null,'owner'];
+      args[10]=relationship==='relation_a'?'dot':'bee';
+      args[20]=relationship;
+      return store.submit(...args);
+    };
+    for(const id of ['rela01','rela02','rela03']) admit(id,'relation_a');
+    const refused=e=>e.code==='settlement_capacity_full'&&e.scope==='relationship';
+    assert.throws(()=>admit('rela04','relation_a'),refused);
+    assert.equal(store.hasAssignment('rela04'),false);
+    await assert.rejects(store.claimBatch(batch('relation-a-too-big',2),()=>assert.fail('no grant may begin')),refused);
+    assert.deepEqual(slots(store),[]);
+    assert.deepEqual(plans(store),[]);
+    assert.deepEqual(claims(store),[]);
+    admit('relb01','relation_b');
+    assert.equal(store.hasAssignment('relb01'),true);
+    assert.throws(()=>load(20),/settlement_relationship_capacity/);
+  } finally { store.db.close(); }
+});
