@@ -92,7 +92,7 @@ test('the sweep keeps bytes a W2 terminal row promises and a fresh staging file,
   store.db.exec('DROP TRIGGER IF EXISTS w2_return_terminal_no_direct_delete;DROP TRIGGER IF EXISTS w2_return_terminal_no_update;DROP TRIGGER IF EXISTS w2_return_binding_no_direct_delete');
   store.db.prepare('DELETE FROM w2_return_terminal WHERE request_id=?').run(id);store.db.prepare('DELETE FROM w2_return_binding WHERE request_id=?').run(id);
   store.db.prepare("INSERT INTO w2_return_binding(request_id,seconds,minimum_seconds) VALUES(?,?,?)").run(id,3600,3600);
-  store.db.prepare("INSERT INTO w2_return_terminal VALUES(?,?,?,?,?,?,?,?)").run(id,'rcpt','completed',1,kept.artifact_id,kept.size,kept.sha256,Date.now()+HOUR);
+  store.db.prepare("INSERT INTO w2_return_terminal VALUES(?,?,?,?,?,?,?,?)").run(id,'rcpt','completed',1,kept.artifact_id,kept.size,kept.sha256,now+HOUR);
   store.db.prepare("UPDATE artifacts SET retention_until='2020-01-01T00:00:00.000Z' WHERE request_id=?").run(id);
   const fresh=path.join(dir,`${ARTIFACT_STAGING_PREFIX}art_freshstaging1-0123abcd`);
   const stale=path.join(dir,`${ARTIFACT_STAGING_PREFIX}art_stalestaging1-0123abcd`);
@@ -108,7 +108,67 @@ test('the sweep keeps bytes a W2 terminal row promises and a fresh staging file,
   assert.ok(!fs.existsSync(path.join(dir,gone.artifact_id)),'unreferenced expired bytes are removed');
   assert.equal(store.db.prepare('SELECT 1 FROM artifacts WHERE id=?').get(gone.artifact_id),undefined);
   // once the W2 promise lapses the same artifact is collectable
-  store.db.prepare('UPDATE w2_return_terminal SET expires_ms=? WHERE request_id=?').run(Date.now()-1,id);
+  store.db.prepare('UPDATE w2_return_terminal SET expires_ms=? WHERE request_id=?').run(now-1,id);
   await ws.sweepExpired(()=>{});
   assert.ok(!fs.existsSync(path.join(dir,kept.artifact_id)),'lapsed promise releases the bytes');
+});
+
+test('artifact retirement uses Store time and respects W2 and W4 holds until physical removal', async()=>{
+  // Use real SQLite statements and model only the filesystem. This fixture never removes a host file.
+  const {DatabaseSync}=await import('node:sqlite');
+  const source=fs.readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
+  const retention=source.slice(source.indexOf('  retention(requestId)'),source.indexOf('  // Single-flight:'));
+  const sweep=source.slice(source.indexOf('  async sweepExpired(log)'),source.indexOf('  // A CLI prune pass'));
+  const build=new Function('fs','path','artifacts','Date','workspaceArtifactSnapshot','workspaceArtifactIdentity',
+    'syncArtifactDirectories','yieldLoop','minFreeBytes','ARTIFACT_RETENTION_MS',
+    'return class SweepFixture {\n'+retention+sweep+'\n};');
+  const db=new DatabaseSync(':memory:'), logical=Date.parse('2026-01-01T00:00:00Z'), hour=3_600_000;
+  let ms=logical;
+  const wall=logical+5*hour, dir='/fixture/artifacts';
+  const Clock=class extends Date {constructor(...args){super(...(args.length?args:[wall]));}static now(){return wall;}};
+  const files=new Set(), removed=[];
+  const filesystem={promises:{readdir:async()=>[]},unlinkSync:file=>{assert(files.delete(file));removed.push(path.basename(file));}};
+  const stat=(_id,file)=>files.has(file)?{identity:'fixture-generation',size:1n,modifiedNs:0n}:null;
+  const Fixture=build(filesystem,path,dir,Clock,stat,(id,file)=>stat(id,file)?.identity??null,()=>{},async()=>{},()=>0,24*hour);
+  db.exec(`
+    CREATE TABLE artifacts(id TEXT PRIMARY KEY,path TEXT,request_id TEXT,kind TEXT,sealed INTEGER,size INTEGER,claim_id TEXT,retention_until TEXT);
+    CREATE TABLE workspace_upload_stage_owners(artifact_id TEXT,principal TEXT);
+    CREATE TABLE claims(request_id TEXT,claim_id TEXT,subject TEXT,state TEXT);
+    CREATE TABLE assignments(request_id TEXT,status TEXT,cancelled_at TEXT,payload TEXT);
+    CREATE TABLE reports(request_id TEXT,created_at TEXT);
+    CREATE TABLE workspaces(request_id TEXT,path TEXT,fetched_at TEXT);
+    CREATE TABLE w2_return_terminal(artifact_id TEXT,expires_ms INTEGER);
+    CREATE TABLE job_input_bindings(input_id TEXT,hold_until_ms INTEGER);
+    CREATE TABLE workspace_artifact_retirements(artifact_id TEXT PRIMARY KEY,path TEXT,file_identity TEXT);
+    CREATE TABLE workspace_upload_retirement_charges(artifact_id TEXT,path TEXT,file_identity TEXT,request_id TEXT,principal TEXT,byte_charge INTEGER);
+    CREATE TABLE workspace_orphan_retirement_charges(artifact_id TEXT,path TEXT,file_identity TEXT,byte_charge INTEGER);
+  `);
+  const indexed=(id,until)=>{
+    const file=path.join(dir,id);files.add(file);
+    db.prepare("INSERT INTO artifacts VALUES(?,?,'job','check-output',1,1,'claim',?)").run(id,file,new Date(until).toISOString());
+  };
+  const retired=id=>{
+    const file=path.join(dir,id);files.add(file);
+    db.prepare("INSERT INTO workspace_artifact_retirements VALUES(?,?,'fixture-generation')").run(id,file);
+  };
+  const no=async()=>0, fixture=Object.assign(new Fixture(),{store:{db,nowMs:()=>ms,transaction(fn){
+    db.exec('BEGIN IMMEDIATE');try{const value=fn();db.exec('COMMIT');return value;}
+    catch(error){db.exec('ROLLBACK');throw error;}
+  }},freeBytes:async()=>1,sweepMaterializedOrphans:no,sweepOrphanCaches:no,sweepSharedCaches:no,sweepMirrors:no,sweepPreparedTombstones:()=>0});
+  const fresh='art_future_fixture', held2='art_indexed_w2_fixture', held4='art_indexed_w4_fixture',
+    replay2='art_replay_w2_fixture',replay4='art_replay_w4_fixture',plain='art_expired_fixture';
+  try {
+    indexed(fresh,logical+hour);indexed(held2,logical-1);indexed(held4,logical-1);indexed(plain,logical-1);
+    retired(replay2);retired(replay4);
+    for(const id of [held2,replay2]) db.prepare('INSERT INTO w2_return_terminal VALUES(?,?)').run(id,logical+hour);
+    for(const id of [held4,replay4]) db.prepare('INSERT INTO job_input_bindings VALUES(?,?)').run(id,logical+hour);
+    const expect=async(list)=>{
+      const errors=[];await fixture.sweepExpired(err=>errors.push(err));assert.deepEqual(errors,[]);
+      assert.deepEqual([...removed].sort(),[...list].sort());
+    };
+    await expect([plain]);
+    assert.equal(fixture.retention('job'),new Date(logical+24*hour).toISOString());
+    ms+=hour;
+    await expect([plain,fresh,held2,held4,replay2,replay4]);
+  } finally {db.close();}
 });
