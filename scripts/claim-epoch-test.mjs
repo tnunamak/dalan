@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.mjs';
+import { pollGeneration } from '../src/w4-returning-poll.mjs';
 import { openWitnessedDb } from '../src/test-support/witnessed-db.mjs';
 
 // These cases cover the plain claim contract; the resume wake (idle own claims rotate on claim) is covered by resume-wake-test.
@@ -382,7 +383,7 @@ try {
     assert.equal(events(),1,'abandon did not queue an availability event');
     assert.ok(s.listPending().some(x=>x.request_id==='req_ab'),'abandoned assignment missing from list_pending');
     assert.deepEqual(s.claims(),[],'abandoned claim listed as active');
-    assert.equal(s.attention('subject_a').length,0);
+    assert.equal(s.attention('subject_a','dot',pollGeneration({subject:'subject_a'})).length,0);
     assert.throws(()=>s.progress('req_ab',c1.claim_id,'stale','subject_a'),/^Error: invalid claim$/);
     assert.throws(()=>s.finish('req_ab',c1.claim_id,'completed','stale','stale','subject_a'),/^Error: invalid claim$/);
     assert.throws(()=>s.resume('req_ab','subject_a'),/no active claim for this subject/);

@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { Store } from '../src/store.mjs';
+import { dropReturningPollObjects } from '../src/test-support/pre-worker-fixture.mjs';
 
 const home=await mkdtemp(join(tmpdir(),'dalan-bridge-expiry-requeue-'));
 const assert=(ok,message)=>{if(!ok) throw new Error(message);};
@@ -317,7 +318,7 @@ try {
       reports:s.db.prepare('SELECT * FROM reports ORDER BY request_id').all(),
     });
     const before=snapshot();
-    s.db.exec('DROP TRIGGER IF EXISTS w1_assignments_service_sequence_forward; DROP TABLE policy_work_orders; DROP TABLE destination_blocks; DROP TABLE destination_approvals; ALTER TABLE claims DROP COLUMN connection_id; ALTER TABLE claims DROP COLUMN destination_revision; ALTER TABLE assignments DROP COLUMN expiry_requeues; PRAGMA user_version=58;');s.db.close();
+    dropReturningPollObjects(s.db);s.db.exec('DROP TRIGGER IF EXISTS w1_assignments_service_sequence_forward; DROP TABLE policy_work_orders; DROP TABLE destination_blocks; DROP TABLE destination_approvals; ALTER TABLE claims DROP COLUMN connection_id; ALTER TABLE claims DROP COLUMN destination_revision; ALTER TABLE assignments DROP COLUMN expiry_requeues; PRAGMA user_version=58;');s.db.close();
     s=new Store(file,{now:()=>now,limits});
     assert(s.db.prepare('PRAGMA user_version').get().user_version===89,'F6 expected schema 90');
     deepStrictEqual(snapshot(),before);

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { dropReturningPollObjects } from '../src/test-support/pre-worker-fixture.mjs';
 import { spawnSync } from 'node:child_process';
 import {pathToFileURL} from 'node:url';
 import {recoverService,snapshotMarker} from '../src/service-update.mjs';
@@ -114,7 +115,7 @@ try {
     const id = 'req_v60';
     old.submit({ schema_version: 1, request_id: id, brief: 'v60 fixture', inputs: [], expected_output: 'report', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
     old.claim(id, 'dot', 'owner', 6);
-    old.db.exec('DROP TRIGGER IF EXISTS w1_assignments_service_sequence_forward; DROP TABLE policy_work_orders; ALTER TABLE claims DROP COLUMN connection_id; PRAGMA user_version=60;');
+    dropReturningPollObjects(old.db);old.db.exec('DROP TRIGGER IF EXISTS w1_assignments_service_sequence_forward; DROP TABLE policy_work_orders; ALTER TABLE claims DROP COLUMN connection_id; PRAGMA user_version=60;');
     if (column) old.db.exec('ALTER TABLE claims ADD COLUMN connection_id TEXT;');
     old.db.close();
     const migrated61 = new Store(file60);

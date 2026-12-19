@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Store, loadRedeliveryLimits } from '../src/store.mjs';
+import { pollGeneration } from '../src/w4-returning-poll.mjs';
 import { checkAlerts, publishAlert, redactNote } from '../src/alerts.mjs';
 
 const repo=resolve(new URL('..',import.meta.url).pathname),home=await mkdtemp(join(tmpdir(),'dalan-bridge-liveness-'));
@@ -144,16 +145,16 @@ try {
     const acquisitionId='owner-note-run';
     const claim=s.claim('req_n','dot','local-principal',2,null,'dot',acquisitionId);
     assert(claim.guidance.includes('BLOCKED:')&&s.claim('req_n','dot','local-principal',2,null,'dot',acquisitionId).guidance,'claim guidance missing');
-    assert(s.attention('local-principal').length===0,'attention before any note');
+    assert(s.attention('local-principal','dot',pollGeneration({subject:'local-principal'})).length===0,'attention before any note');
     s.note('req_n','first');s.note('req_n','second');
-    assert(JSON.stringify(s.attention('local-principal'))===JSON.stringify([{request_id:'req_n',note_count:2}]),'attention missing');
-    assert(s.attention('someone-else').length===0,'attention leaked to another subject');
+    assert(JSON.stringify(s.attention('local-principal','dot',pollGeneration({subject:'local-principal'})))===JSON.stringify([{request_id:'req_n',note_count:2}]),'attention missing');
+    assert(s.attention('someone-else','dot',pollGeneration({subject:'someone-else'})).length===0,'attention leaked to another subject');
     s.markNotesSeen('req_n','local-principal');
-    assert(s.attention('local-principal').length===0,'attention not cleared by get');
+    assert(s.attention('local-principal','dot',pollGeneration({subject:'local-principal'})).length===0,'attention not cleared by get');
     s.note('req_n','third');
-    assert(s.attention('local-principal')[0].note_count===1,'attention after get');
+    assert(s.attention('local-principal','dot',pollGeneration({subject:'local-principal'}))[0].note_count===1,'attention after get');
     s.claim('req_n','dot','local-principal',2,null,'dot',acquisitionId);
-    assert(s.attention('local-principal').length===0,'attention not cleared by duplicate claim');
+    assert(s.attention('local-principal','dot',pollGeneration({subject:'local-principal'})).length===0,'attention not cleared by duplicate claim');
     s.db.close();
   }
   log('owner-note attention for claimed assignments');
