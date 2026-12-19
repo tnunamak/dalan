@@ -4,6 +4,13 @@ import { gunzipSync } from 'node:zlib';
 const artifactName=/^art_[-\w]{8,128}$/;
 const sha=b=>createHash('sha256').update(b).digest('hex');
 
+export function assertReportPatchDigest(bytes,expected) {
+  if(typeof expected!=='string'||!/^[a-f0-9]{64}$/.test(expected))
+    throw Object.assign(new Error('Not applied: the result has no valid recorded patch digest.'),{code:'patch_digest_unavailable'});
+  if(sha(bytes)!==expected)
+    throw Object.assign(new Error('Not applied: patch sha256 does not match the recorded evidence.'),{code:'patch_digest_mismatch'});
+}
+
 // One derivation for legacy client upload aliases and the owner's global download ID.
 export const uploadedArtifactId=(requestId,claimId,name)=>
   'art_'+sha(Buffer.from(JSON.stringify([requestId,claimId,name]))).slice(0,48);

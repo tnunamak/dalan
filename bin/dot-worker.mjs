@@ -1761,6 +1761,9 @@ async function main() {
           if(!selected) throw new Error('this result has no patch artifact (nothing to apply)');
           ({artifact:art,patch}=selected);
         }
+        // Check the sealed result, not just transport integrity, before either apply path.
+        const {assertReportPatchDigest}=await import('../src/uploaded-apply-patch.mjs');
+        assertReportPatchDigest(patch,art.sha256);
         const patchArgs={dir,patch,sha256:art.sha256,baseSha:ev?.base_sha??got.assignment?.inputs?.[0]?.base_sha};
         // Two phases, so the bridge never records an effect before it happens, and a fencing token so that only the run that
         // reserved last can write or confirm. Every run reserves, fresh or resumed: the bridge's stale check and the new token
@@ -1773,12 +1776,10 @@ async function main() {
           // An already-present tree is confirmed without applyPatch, so verify the digest and the base here first: a patch whose bytes
           // do not match the recorded digest, or whose base is not in this checkout, is never confirmed. This runs only on this path,
           // and not for a job already known to be revised, which gets the bridge's stale_revision refusal and its undo steps below; every
-          // other open apply still reaches applyPatch's own checks and the partly-changed recovery steps (R-202). With no recorded digest
-          // there is nothing to compare.
+          // other open apply still reaches applyPatch's own checks and the partly-changed recovery steps (R-202).
           let recheckedCorrection;
           if(!got.revised_by) {
             const stuck=`The reservation is still open; to give up without applying run: dalan apply ${id} --release (it changes no file).`;
-            if(art.sha256&&createHash('sha256').update(patch).digest('hex')!==art.sha256) throw new Error(`not applied: patch sha256 does not match the recorded digest\n${stuck}`);
             const {baseProblem}=await import('../src/patch-apply.mjs');
             const problem=patchArgs.baseSha?baseProblem(dir,patchArgs.baseSha):'no base commit is recorded for this result';
             if(problem) {

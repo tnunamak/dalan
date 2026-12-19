@@ -152,3 +152,13 @@ test('R-098 a completed finish is refused when the uploaded patch did not apply 
   assert.equal(uploadedPatchRefusal('completed',{adopted:true,artifact_id:'a'}),null);
   assert.equal(uploadedPatchRefusal('completed',null),null);
 });
+
+test('local apply requires the immutable result digest before acting on fixture bytes',async()=>{
+  const {assertReportPatchDigest}=await import('./uploaded-apply-patch.mjs');
+  const bytes=Buffer.from('ordinary fixture bytes');
+  const expected=createHash('sha256').update(bytes).digest('hex');
+  for(const value of [undefined,'','not-a-digest',expected.toUpperCase()])
+    assert.throws(()=>assertReportPatchDigest(bytes,value),{code:'patch_digest_unavailable'});
+  assert.throws(()=>assertReportPatchDigest(Buffer.from('different fixture bytes'),expected),{code:'patch_digest_mismatch'});
+  assert.doesNotThrow(()=>assertReportPatchDigest(bytes,expected));
+});
