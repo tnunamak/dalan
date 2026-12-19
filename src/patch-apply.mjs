@@ -13,7 +13,7 @@ import { adviceFor } from './requester-advice.mjs';
 import { writableScope, patchEditedFiles } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
 import { PUBLICATION_LOG, recordPublication } from './forge-verification.mjs';
-import { publicationOperationId } from './publication-operations.mjs';
+import { hasDraftDispatchEvidence, publicationOperationId } from './publication-operations.mjs';
 import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
@@ -38,12 +38,16 @@ export const movedBaseLine = moved => 'Base advanced since verification: this is
 // A draft pull request needs a qualified, fenced route (v3:447, v3:476). Amendment to v3:476 (Lead, 12-14): on a one-owner host the
 // GitHub route is qualified and fenced when takeover is disabled: one owner service, one gh login. Dalan has no second publisher
 // service and no publisher takeover, so a github.com repository qualifies here; the publish itself then refuses a draft when gh holds
-// more than one github.com login (ghLoginCount below). Any other route stays unqualified, and draft: true publishes the branch only.
+// anything other than one positively identified github.com login. Other
+// routes stay unqualified and an optional draft falls back to branch only.
 export const DRAFT_ROUTE = 'github_one_owner_one_login';
 // The route record (qualification/publication-routes/github-create-once.json) decides: a draft needs a fenced route.
 export const draftRouteQualified = (repo, {recordFile} = {}) => typeof repo === 'string' && materializeRepo.test(repo) && publicationRouteQualified(repo, {recordFile}).fenced === true;
-// The number of github.com accounts `gh auth status` lists. Older gh prints no account lines for its one login: that counts as one.
-export const ghLoginCount = text => Math.max(1, (String(text ?? '').match(/Logged in to github\.com (?:account|as) /g) ?? []).length);
+export function ghLoginCount(text) {
+  const lines = String(text ?? '').split(/\r?\n/).filter(line => /Logged in to github\.com\b/.test(line));
+  const account = /^\s*(?:[✓✔]\s+)?Logged in to github\.com (?:account|as) [A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?: \([^)\r\n]+\))?\s*$/;
+  return lines.every(line => account.test(line)) ? lines.length : 0;
+}
 
 const git = (dir, args, input, env, encoding = 'utf8', timeout) => spawnSync((env ?? process.env).DALAN_GIT || 'git',
   ['-C', dir, ...args], { input, encoding, maxBuffer: 64 * 1024 * 1024, env, timeout, killSignal: timeout ? 'SIGKILL' : undefined });
@@ -698,8 +702,9 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
   if(!BASE_ADVANCE.includes(baseAdvance)) throw new Error('materialize: base_advance must be allow_same_ref, archive_only or refuse');
   let description=buildDescription(null);
   for(const field of [title,introduction,description]) scanPublicationText(Buffer.from(field),budget);
-  const run = (program, cwd, args, label, cleanup, env) => {
+  const run = (program, cwd, args, label, cleanup, env, onStarted) => {
     const r = spawnSync(program, args, {cwd, ...(env?{env}:{}), encoding:'utf8', maxBuffer:1024*1024, timeout:Math.min(10000,budget.remaining(cleanup)), killSignal:'SIGKILL'});
+    if(r.pid > 0) onStarted?.();
     if(r.error?.code==='ETIMEDOUT') throw publicationError('deadline','materialize: '+label+' could not run (timed out)',r.error);
     if(r.error || r.status!==0) {
       // Say what git or gh said. Redact first, so a cut cannot split a secret.
@@ -723,7 +728,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     return {...privateEnv,...env};
   };
   const ghRepo = 'github.com/' + repo;
-  const ghCmd = (args, label) => run(process.env.DALAN_GH || 'gh',dir,args,label,undefined,publisherGhEnv(publisher));
+  const ghCmd = (args, label, onStarted) => run(process.env.DALAN_GH || 'gh',dir,args,label,undefined,publisherGhEnv(publisher),onStarted);
   // The target as Dalan first read it, and each later read of it (v3:445, v3:471, v3:574). Before the push a bad read refuses with nothing
   // written; after it, the branch exists and only the draft is withheld.
   let target=null;
@@ -807,10 +812,10 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
   };
   {
     const loginCount=readLoginCount();
-    // v3:476 amendment: a draft needs one owner service and ONE gh login. With several, publish the branch only (or refuse a required draft).
-    if(draft && loginCount>1) {
-      if(requireDraft) throw prerequisiteError('draft_route_unfenced','gh holds more than one github.com login, so the draft route is not fenced (v3:476); nothing pushed',
-        'sign gh out of every github.com account but the owner\'s (gh auth logout --hostname github.com --user <other>), or publish the branch only');
+    // v3:476 amendment: a draft needs one owner service and ONE gh login. Without that proof, publish the branch only (or refuse a required draft).
+    if(draft && loginCount!==1) {
+      if(requireDraft) throw prerequisiteError('draft_route_unfenced','gh did not prove exactly one github.com login, so the draft route is not fenced (v3:476); nothing pushed',
+        'verify the dedicated gh configuration reports only the owner\'s github.com account, or publish the branch only');
       draft=false; draftRefused='draft_route_unfenced';
     }
     publisherIdentity();
@@ -1160,29 +1165,31 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       checkTarget('pr');
       requireCurrentScan();
       draftReadback = 'unconfirmed';
-      if(readLoginCount()>1) throw draftFenceError('more than one github.com publisher login is visible; no draft is adopted or opened');
+      if(readLoginCount()!==1) throw draftFenceError('exactly one github.com publisher login was not confirmed; no draft is adopted or opened');
       const held=await checkDraftIntent();
       adoptAs=held.binding.publisher.principal;
       const draftNeverClaimed=held.terminal===null && held.stage==='observed_branch' &&
         Array.isArray(held.observations) && !held.observations.some(o=>o.stage==='draft');
       if(tip&&!draftNeverClaimed) {
         // A branch-only proof cannot attribute a draft, even after the operation reaches a terminal.
-        const draftDispatchRecorded=['reserved_draft','dispatched_draft','observed_draft'].includes(held.stage) ||
-          (held.stage==='dispatch_uncertain' && held.uncertain_stage==='draft');
-        if(!draftDispatchRecorded) throw draftFenceError('no matching Store draft dispatch; no draft is adopted or opened');
-        // Observation does not authorize a fresh effect. Only reconcile an already visible draft.
+        if(!hasDraftDispatchEvidence(held)) throw draftFenceError('no matching Store draft dispatch; no draft is adopted or opened');
+        // Observation does not authorize a fresh effect. Only reconcile the
+        // exact original draft, retaining an already recorded URL binding.
         pr_url=findDraft();
+        if(held.pr_url && held.pr_url!==pr_url) throw draftFenceError('draft readback does not match the original Store pull request');
       } else {
         if(listDrafts(undefined,true).length) throw draftFenceError('a pull request already exists without a matching Store draft dispatch; no draft is adopted or opened');
         const claim=await reserveWrite('draft');
         await recheckClaim('draft',claim);
-        draftAttempted = true;
+        let createStarted = false;
         try {
           pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
-            '--title',title,'--body',description],'open draft pull request');
+            '--title',title,'--body',description],'open draft pull request',()=>{ createStarted=true; draftAttempted=true; });
+          draftAttempted=true;
           if(ledger) await evidence('settle',{claim,outcome:'sent'});
         } catch(error) {
           // A lost create reply is evidence only: look up, never repeat the create.
+          if(!createStarted) throw error;
           if(ledger) await evidence('settle',{claim,outcome:'unknown'});
           pr_url=findDraft(error);
         }
@@ -1210,7 +1217,11 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         throw publicationError('identity','draft identity or state changed; publication not verified');
       }
       draftReadback = 'exact_open_draft';
-      if(ledger) await evidence('observe',{kind:'draft',exact:true,pr_url,state:'open'});
+      if(ledger) {
+        const observed=await evidence('observe',{kind:'draft',exact:true,pr_url,state:'open'});
+        if(observed?.op?.pr_url!==pr_url || !hasDraftDispatchEvidence(observed.op))
+          throw draftFenceError('Store did not confirm the original draft dispatch and exact readback');
+      }
       }
     } catch(error) {
       throw Object.assign(new Error('materialize branch '+branch+' exists; draft pull request not confirmed. '+error.message,

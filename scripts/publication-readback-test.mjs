@@ -54,7 +54,7 @@ try {
       const sha=p.sha??spawnSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+p.head],{encoding:'utf8'}).stdout.trim();
       console.log(['example-owner/example-repo',sha,p.head,'example-owner/example-repo','main',p.state,'true'].join(' ')); process.exit(0); }
     ${ghTargetStub()}
-    if(a[0]==='auth') process.exit(0);
+    if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(a[0]==='repo') { console.log('main'); process.exit(0); }
     if(a[0]==='pr'&&a[1]==='list'){ const state=a[a.indexOf('--state')+1]; const head=a[a.indexOf('--head')+1];
       for(const p of prs()) if(p.head===head&&(state==='all'||state===p.state)) console.log('https://github.com/${REPO}/pull/'+p.n); process.exit(0); }
