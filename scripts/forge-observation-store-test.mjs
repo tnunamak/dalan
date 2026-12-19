@@ -126,7 +126,7 @@ test('owner get/wait seam uses only the current authenticated exact binding and 
   assert.equal((await resolveOwnerJobVerification(job,{fallback})).label,'legacy');
   assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>({generation_fence:1,binding:{...proof,request_id:'other'},current}),fallback})).label,'not_run');
   assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>({generation_fence:1,binding:{...proof,head_sha:'d'.repeat(40)},current}),fallback})).label,'not_run');
-  assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>{throw Object.assign(Error('fixture route off'),{http_status:404});},fallback})).label,'legacy');
+  assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>{throw Object.assign(Error('fixture route off'),{http_status:404,code:'forge_observation_route_unavailable'});},fallback})).label,'legacy');
   assert.equal((await resolveOwnerJobVerification({...job,status:'claimed'},{readOwnerEvidence,fallback})).label,'legacy');
   assert.equal(requests,1);assert.equal(fallbacks,3);
 });
@@ -190,7 +190,7 @@ test('owner workflow opts into exactly the sealed draft; records, reads, and fol
   const before=posts.length;
   assert.equal((await workflow.recordDraft(draft)).observation_not_recorded,true);
   version=undefined;
-  assert.equal((await workflow.follow()).reason,'forge_observation_route_unavailable');
+  assert.equal((await workflow.follow()).reason,'forge_observation_response_invalid');
   version=2;
   await assert.rejects(workflow.record(),{code:'forge_observation_version_unsupported'});
   assert.equal((await workflow.follow()).reason,'forge_observation_version_unsupported');
@@ -250,7 +250,50 @@ test('fenced empty or denied reads never select legacy local evidence',async()=>
   assert.equal((await read(async()=>({generation_fence:2,binding:null,current:null}))).label,'not_run');
   assert.equal(fallbackCalls,0);
   assert.equal((await read(undefined)).label,'fixture-legacy');
-  assert.equal((await read(async()=>({binding:null,current:null}))).label,'fixture-legacy');
-  assert.equal((await read(async()=>{throw Object.assign(new Error('route unavailable'),{http_status:404});})).label,'fixture-legacy');
-  assert.equal(fallbackCalls,3);
+  assert.equal((await read(async()=>{throw Object.assign(new Error('route unavailable'),{
+    http_status:404,code:'forge_observation_route_unavailable'});})).label,'fixture-legacy');
+  assert.equal(fallbackCalls,2);
+});
+
+const fallbackFixtureJob={request_id:'fixture-job',status:'finished',assignment:{inputs:[{github_repo:'fixture/repo'}]},
+  report:{workspace_evidence:{patch_artifact:{sha256:'a'.repeat(64)}}}};
+for(const [name,get,expected] of [
+  ['generic 404',async()=>{throw Object.assign(Error('not found'),{http_status:404});},undefined],
+  ['marker on wrong status',async()=>{throw Object.assign(Error('not found'),{http_status:409,code:'forge_observation_route_unavailable'});},'forge_observation_route_unavailable'],
+  ['null success',async()=>null,'forge_observation_response_invalid'],
+  ['unmarked success',async()=>({binding:null,current:null}),'forge_observation_response_invalid'],
+]) {
+  test('owner get never falls back on '+name,async()=>{
+    let fallbacks=0;
+    const result=await resolveFencedOwnerVerification(fallbackFixtureJob,{readOwnerEvidence:get,
+      fallback:()=>{fallbacks++;return {label:'unexpected legacy'};}});
+    assert.equal(fallbacks,0);
+    assert.equal(result.label,'not_run');
+    assert.ok(result.reasons.some(entry=>entry.reason==='forge_ci_unreadable'));
+  });
+  test('owner record refuses '+name+' before observing or posting',async()=>{
+    const unreachable=()=>assert.fail('must neither read forge nor write a receipt');
+    const workflow=(await import('../src/forge-owner-workflow.mjs')).ownerForgeWorkflow({
+      job:fallbackFixtureJob,get,post:unreachable,readChecks:unreachable});
+    await assert.rejects(workflow.record(),error=>error.code===expected);
+  });
+}
+
+test('only the exact disabled-route HTTP marker survives normalization and permits compatibility',async()=>{
+  const {forgeObservationHttpErrorFields}=await import('../src/forge-verification.mjs');
+  const {ownerForgeWorkflow}=await import('../src/forge-owner-workflow.mjs');
+  const marker='forge_observation_route_unavailable';
+  const transportError=(status,body)=>Object.assign(new Error(body.error??'fixture HTTP error'),{
+    http_status:status,...forgeObservationHttpErrorFields(status,body)});
+  const marked=transportError(404,{error:marker,code:marker});
+  assert.equal(marked.code,marker);
+  assert.equal(transportError(404,{error:marker}).code,undefined,'untyped body text is not authority');
+  assert.equal(transportError(409,{error:marker,code:marker}).code,undefined);
+  const get=async()=>{throw marked;};
+  const fallback=()=>({label:'fixture legacy'});
+  assert.equal((await resolveFencedOwnerVerification(fallbackFixtureJob,{readOwnerEvidence:get,fallback})).label,'fixture legacy');
+  const unreachable=()=>assert.fail('must neither read forge nor write a receipt');
+  const workflow=ownerForgeWorkflow({job:fallbackFixtureJob,get,post:unreachable,readChecks:unreachable});
+  await assert.rejects(workflow.record(),error=>error===marked);
+  assert.equal((await workflow.follow()).reason,marker);
 });

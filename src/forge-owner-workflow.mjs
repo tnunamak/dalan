@@ -17,11 +17,9 @@ export function ownerForgeWorkflow({job,get,post,readChecks,now=Date.now,poll=fo
     try {evidence=await get(job.request_id,{signal});}
     catch(error) {
       signal?.throwIfAborted();
-      if(error?.http_status===404 || error?.code==='forge_observation_route_unavailable')
-        throw refused('forge_observation_route_unavailable');
       throw error;
     }
-    if(!evidence||!Object.hasOwn(evidence,'generation_fence'))throw refused('forge_observation_route_unavailable');
+    if(!evidence||!Object.hasOwn(evidence,'generation_fence'))throw refused('forge_observation_response_invalid');
     if(evidence.generation_fence!==1)throw refused('forge_observation_version_unsupported');
     return {binding:bindingFor(job,evidence?.binding),current:evidence?.current??null};
   };

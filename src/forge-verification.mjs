@@ -292,8 +292,12 @@ export function verificationEvidence(job, { forge = null, repo = jobRepo(job), p
 // Legacy local evidence is permitted only when the bridge lacks this read
 // capability. A negotiated negative answer or a denied/uncertain read is not
 // permission to use an unrelated local publication as the current one.
+const forgeRouteUnavailable='forge_observation_route_unavailable';
+export function forgeObservationHttpErrorFields(status,value) {
+  return status===404&&value?.code===forgeRouteUnavailable?{code:forgeRouteUnavailable}:{};
+}
 export function forgeObservationRouteMissing(error) {
-  return error?.http_status===404||error?.code==='forge_observation_route_unavailable';
+  return error?.http_status===404&&error?.code===forgeRouteUnavailable;
 }
 export async function resolveOwnerJobVerification(job,{readOwnerEvidence, fallback=readJobVerification}={}) {
   if(job?.status!=='finished'||!jobPatchSha256(job)||!jobRepo(job)||typeof readOwnerEvidence!=='function')return fallback(job);
@@ -303,8 +307,7 @@ export async function resolveOwnerJobVerification(job,{readOwnerEvidence, fallba
     if(forgeObservationRouteMissing(error))return fallback(job);
     return verificationEvidence(job,{forge:{reason:'forge_ci_unreadable'}});
   }
-  if(!reply||!Object.hasOwn(reply,'generation_fence'))return fallback(job);
-  if(reply.generation_fence!==1)return verificationEvidence(job,{forge:{reason:'forge_ci_unreadable'}});
+  if(reply?.generation_fence!==1)return verificationEvidence(job,{forge:{reason:'forge_ci_unreadable'}});
   const {binding,current}=reply;
   if(!binding)return verificationEvidence(job,{forge:{reason:'not_published'}});
   if(binding.job_status==='finished'&&binding.request_id===job.request_id&&current&&
