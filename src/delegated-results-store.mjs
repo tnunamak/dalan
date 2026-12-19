@@ -69,6 +69,31 @@ export function migrateDelegatedResults(db) {
   `);
 }
 
+// A durable dispatch fence, separate from the owner's final disposition.
+export function migrateDelegatedVerificationAttempts(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS delegated_verification_attempts (
+      report_id TEXT PRIMARY KEY REFERENCES delegated_results(report_id) ON DELETE CASCADE,
+      request_id TEXT NOT NULL,
+      operation_id TEXT NOT NULL UNIQUE REFERENCES delegated_result_obligations(operation_id) ON DELETE CASCADE,
+      attempt_id TEXT NOT NULL UNIQUE,
+      binding TEXT NOT NULL CHECK(json_valid(binding)),
+      reserved_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS delegated_verification_attempt_runs (
+      attempt_id TEXT NOT NULL REFERENCES delegated_verification_attempts(attempt_id) ON DELETE CASCADE,
+      check_id TEXT NOT NULL,
+      run_id TEXT NOT NULL UNIQUE,
+      reserved_at TEXT NOT NULL,
+      PRIMARY KEY(attempt_id,check_id)
+    );
+    CREATE TRIGGER IF NOT EXISTS delegated_verification_attempt_immutable
+      BEFORE UPDATE ON delegated_verification_attempts BEGIN SELECT RAISE(ABORT, 'verification_attempt_immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS delegated_verification_run_immutable
+      BEFORE UPDATE ON delegated_verification_attempt_runs BEGIN SELECT RAISE(ABORT, 'verification_run_immutable'); END;
+  `);
+}
+
 // Install on existing stores too. Keep legacy quarantine readable as refusal,
 // and reject only a transition for a notification bound to a result. An
 // unrelated notification type may grow its own state without this projection.

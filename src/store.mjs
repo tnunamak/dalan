@@ -82,7 +82,7 @@ import {migrateJobDeletion,jobDeletion,deletedError,removeJobBytesInTransaction,
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
-import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult, readPrivateFinishReplay } from './delegated-results-store.mjs';
+import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResults, migrateDelegatedVerificationAttempts, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult, readPrivateFinishReplay } from './delegated-results-store.mjs';
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
@@ -1600,6 +1600,7 @@ export class Store {
       // Additive registry retention rules also apply to databases already at schema 82.
       // Optional per-grant expiry: NULL keeps a grant open-ended, so existing grants never end.
       if(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_grants'").get()&&!this.db.prepare("SELECT 1 FROM pragma_table_info('tool_grants') WHERE name='expires_at'").get()) this.db.exec('ALTER TABLE tool_grants ADD COLUMN expires_at TEXT');
+      migrateDelegatedVerificationAttempts(this.db);
       migrateFrozenPublication(this.db);
       migratePublicationBinding(this.db);
       migrateLentSnapshotRetention(this.db);

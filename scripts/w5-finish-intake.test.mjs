@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -68,6 +69,63 @@ function storage(t,cut=null) {
     catch(error){for(const fn of rollbacks)fn();throw error;}
   }, view:()=>({row, restartHasBytes:linked&&fileSynced&&folderSynced&&rootSynced, stages, openDescriptors:fds.size})};
 }
+
+test('one durable verification launch across two real Store connections and interrupted readback', async t => {
+  const tmp=fs.mkdtempSync(join(os.tmpdir(),'w5-attempt-fixture-'));
+  const requestId='fixture-attempt-job', reportId='fixture-attempt-report';
+  const sha='8'.repeat(64), input='7'.repeat(64);
+  const opts={now:()=>Date.parse(STAMP)};
+  const file=join(tmp,'work.sqlite');
+  const first=new Store(file,opts), second=new Store(file,opts);
+  t.after(()=>{second.db.close();first.db.close();fs.rmSync(tmp,{recursive:true,force:true});});
+  first.db.prepare(`INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,consumer)
+    VALUES(?,'{}','fixture','','','finished',?,'owner-digest')`).run(requestId,STAMP);
+  first.db.prepare(`INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at)
+    VALUES(?,'fixture-claim','completed','fixture','fixture',?,?)`).run(requestId,reportId,STAMP);
+  const candidate={state:'materialized',request_id:requestId,report_id:reportId,base_sha:BASE,
+    patch_sha256:DIFF,tree_digest:sha,execution_input_sha256:input,materialized_path:'/fixture/w5-immutable-candidate'};
+  first.db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)')
+    .run(reportId,requestId,JSON.stringify({candidate,verification:{state:'not_run',reason:'verification_pending'}}));
+  first.db.prepare(`INSERT INTO delegated_result_obligations(report_id,request_id,kind,state,operation_id,created_at,updated_at)
+    VALUES(?,?,'verification','open',?,?,?)`).run(reportId,requestId,reportId+':verification',STAMP,STAMP);
+  const frozen={plan:{id:'fixture-plan',version:1,checks:['unit']},acceptance:[]};
+  const options={requestId,reportId,readRequirements:()=>frozen,stillPermitted:()=>true,readTreeDigest:()=>sha};
+  let issued, settle, runs=0;
+  const issuedPromise=new Promise(r=>{issued=r;});
+  const released=new Promise(r=>{settle=r;});
+  const exited={state:'exited',exit_code:0,execution_input_sha256:input,output:'ℹ tests 1\nℹ pass 1\nℹ fail 0'};
+  const run=scheduleCommittedVerification(first,{...options,runCheck:async ({run_id})=>{
+    runs++;
+    issued(run_id);
+    await released;
+    return exited;
+  }});
+  try {
+    const runId=await Promise.race([
+      issuedPromise, run.then(()=>{throw new Error('dispatch never entered');}),
+    ]);
+    const duplicate=await scheduleCommittedVerification(second,{...options,runCheck:async ()=>{
+      runs++;
+      return exited;
+    }});
+    assert.equal(runs,1,'a second Store may not dispatch an already reserved verifier');
+    assert.equal(duplicate,null);
+    const attempt=second.db.prepare('SELECT * FROM delegated_verification_attempts WHERE report_id=?').get(reportId);
+    const actual=second.db.prepare('SELECT run_id FROM delegated_verification_attempt_runs WHERE attempt_id=? AND check_id=?').get(attempt.attempt_id,'unit');
+    assert.equal(actual.run_id,runId,'durable ID is visible to another Store before the host returns');
+    assert.throws(()=>second.db.prepare('UPDATE delegated_verification_attempt_runs SET run_id=? WHERE attempt_id=?').run('other',attempt.attempt_id),/verification_run_immutable/);
+    const workspace={store:second,finishVerificationNotRun:Workspace.prototype.finishVerificationNotRun};
+    Workspace.prototype.recoverUnmaterializedVerification.call(workspace);
+    const obligation=()=>second.db.prepare("SELECT state,receipt FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(reportId);
+    assert.equal(obligation().state,'unresolved');
+    assert.equal(JSON.parse(obligation().receipt).reason,'verification_interrupted_unconfirmed');
+    assert.equal(await scheduleCommittedVerification(second,{...options,runCheck:()=>assert.fail('restart must never relaunch')}),null);
+    settle();
+    assert.equal(await run,null,'the late fake exit does not overwrite the recovery disposition');
+    assert.equal(obligation().state,'unresolved');
+  } finally {settle();await run;}
+});
+
 
 test('SealGcPowerCut: a sealed snapshot row follows the file and directory barriers',t=>{
   const f=storage(t);

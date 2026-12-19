@@ -77,7 +77,7 @@ export function parseTestSummary(output) {
  * The injected runner must isolate source-derived outputs and return only after
  * the process has stopped. A pre/post digest does not replace workspace isolation.
  */
-export async function verifyMaterializedCandidate({frozen, candidate, stillPermitted, readTreeDigest, runCheck} = {}) {
+export async function verifyMaterializedCandidate({frozen, candidate, stillPermitted, readTreeDigest, runCheck, reserveRunId = () => randomUUID()} = {}) {
   const { plan, acceptance } = frozen ?? {};
   const planInput = plan == null ? null : {
     id: plan.id,
@@ -155,7 +155,11 @@ export async function verifyMaterializedCandidate({frozen, candidate, stillPermi
       continue;
     }
 
-    const run_id = randomUUID();
+    const run_id = reserveRunId(check_id);
+    if (!run_id) {
+      comments.set(check_id, 'verification_interrupted_unconfirmed');
+      continue;
+    }
     const started_at = new Date().toISOString();
     let output;
     try {

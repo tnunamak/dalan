@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readPrivateMaterializedCandidate, verificationObligationState } from './delegated-results-store.mjs';
 import { verifyMaterializedCandidate } from './delegated-candidate-verifier.mjs';
 
@@ -33,12 +34,42 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
       WHERE o.report_id=? AND o.request_id=? AND o.operation_id=? AND o.kind='verification'
         AND o.state='open' AND r.late=0 AND json_extract(dr.fields,'$.candidate.tree_digest')=?`)
       .get(reportId,requestId,operationId,candidate.tree_digest);
-    if(!pending()) return null;
+    const sameCandidate=()=> {
+      const exact=privateCandidate();
+      return exact?.report_id===reportId && exact.tree_digest===candidate.tree_digest &&
+        exact.materialized_path===candidate.materialized_path && exact.patch_sha256===candidate.patch_sha256 &&
+        exact.base_sha===candidate.base_sha && exact.execution_input_sha256===candidate.execution_input_sha256;
+    };
+    const binding=JSON.stringify({base_sha:candidate.base_sha,patch_sha256:candidate.patch_sha256,
+      tree_digest:candidate.tree_digest,execution_input_sha256:candidate.execution_input_sha256,
+      plan:frozen.plan,acceptance:frozen.acceptance,definitions:frozen.checkDigests});
+    const attemptId=randomUUID();
+    const seized=store.transaction(()=>{
+      if(!pending()||!sameCandidate()) return false;
+      return db.prepare(`INSERT INTO delegated_verification_attempts
+        (report_id,request_id,operation_id,attempt_id,binding,reserved_at)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(operation_id) DO NOTHING`)
+        .run(reportId,requestId,operationId,attemptId,binding,now()).changes===1;
+    });
+    // A prior reservation is not proof that dispatch happened or stopped.
+    // Leave it to the existing interrupted/indeterminate recovery path.
+    if(!seized) return null;
+    const ownsAttempt=()=>Boolean(db.prepare(`SELECT 1 FROM delegated_verification_attempts
+      WHERE report_id=? AND request_id=? AND operation_id=? AND attempt_id=? AND binding=?`)
+      .get(reportId,requestId,operationId,attemptId,binding));
+    const reserveRunId=checkId=>store.transaction(()=>{
+      if(!ownsAttempt()||!pending()||!sameCandidate()) return null;
+      const runId=randomUUID();
+      const added=db.prepare(`INSERT INTO delegated_verification_attempt_runs
+        (attempt_id,check_id,run_id,reserved_at) VALUES(?,?,?,?)
+        ON CONFLICT(attempt_id,check_id) DO NOTHING`).run(attemptId,checkId,runId,now()).changes;
+      return added===1?runId:null;
+    });
 
     const absent=new Map();
-    // A process crash leaves the open row intact. No failure is invented.
+    // A process crash leaves the attempt and each reserved run ID intact.
     // All runner observations are bound by the existing verifier.
-    const result=await verifyMaterializedCandidate({frozen,candidate,stillPermitted,readTreeDigest,
+    const result=await verifyMaterializedCandidate({frozen,candidate,stillPermitted,readTreeDigest,reserveRunId,
       runCheck:async spec=>{
         const answer=await runCheck(spec);
         if(answer?.state==='not_run'&&typedReasons.has(answer.reason)) absent.set(spec.check_id,answer.reason);
@@ -64,9 +95,7 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
       if(check&&dependencies.has(check.check_id)) check.dependencies=dependencies.get(check.check_id);
 
     return store.transaction(()=>{
-      const exact=privateCandidate();
-      if(!exact||exact.report_id!==reportId||exact.tree_digest!==candidate.tree_digest||
-        exact.materialized_path!==candidate.materialized_path) return null;
+      if(!ownsAttempt()||!sameCandidate()) return null;
       // An earlier selector can lose permission while a later one is awaited.
       // Recheck current owner authority synchronously inside settlement before
       // consuming observed exits; a missing observation is not permission.
