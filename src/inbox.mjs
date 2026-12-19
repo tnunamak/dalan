@@ -6,6 +6,8 @@ import path from 'node:path';
 import { terminalSafeLine } from './terminal-safe.mjs';
 // How many unrecognised receipt IDs the plain-text inbox names; the JSON form lists all of them.
 export const UNKNOWN_IDS_SHOWN=5;
+export const OLDER_UNREAD_CONTINUATION=Object.freeze({checked:false,next:'dalan inbox --all --since all',
+    note:'Older unread results outside this window were not checked and may exist; run the next command, or dalan_inbox with since all, to list them. Nothing was marked read.'});
 export const inboxGroups=['finished_unread','question','undecided','cancelled_unread','held_wake'];
 export const decideWords='accepted|applied|useful_no_change|useful_negative|not_useful';
 const firstLine=text=>{ const line=String(text).split('\n').find(l=>l.trim())?.trim()??''; return line.length>100?line.slice(0,97)+'...':line; };
@@ -73,8 +75,7 @@ export function buildInbox(states,scope,{cutoff=null,streamIds=new Set()}={}) {
   const delivered_t3=states.filter(s=>!s.error&&s.status==='finished'&&s.inbox&&!s.inbox.consumed&&s.inbox.delivered_t3).length;
   const unknown=states.filter(s=>s.error).map(s=>s.request_id);
   const counts=Object.fromEntries(inboxGroups.map(g=>[g,items.filter(i=>i.group===g).length]));
-  const older_unread_continuation=cutoff===null?null:{checked:false,next:'dalan inbox --all --since all',
-    note:'Older unread results outside this window were not checked and may exist; run the next command, or dalan_inbox with since all, to list them. Nothing was marked read.'};
+  const older_unread_continuation=cutoff===null?null:OLDER_UNREAD_CONTINUATION;
   return {scope,total:items.length,counts,hidden_older,delivered_t3,items,
     ...(older_unread_continuation?{older_unread_continuation}:{}),...(unknown.length?{unknown}:{})};
 }

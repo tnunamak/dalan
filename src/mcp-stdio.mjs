@@ -16,6 +16,7 @@ import path from 'node:path';
 import { redactLogEntry, redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { recordClaimInternalError } from './claim-internal-error.mjs';
+import { OLDER_UNREAD_CONTINUATION } from './inbox.mjs';
 import { encodeRequesterResult } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
@@ -392,6 +393,35 @@ const asResult = ({ isError, value, message, allowOwnerExact=false, ownerHistory
   return { content: [{ type: 'text', text }], ...(structured && typeof structured === 'object' ? { structuredContent: structured } : {}), ...(isError ? { isError: true } : {}) };
 };
 
+// Reserve the unread continuation before selecting rows. Generic byte
+// truncation can hide it and turn the entire result into unstructured text.
+function inboxResult(value) {
+  if (!Array.isArray(value?.items) || value.older_unread_continuation?.checked !== false ||
+      Buffer.byteLength(encodeRequesterResult(value)) <= RESULT_CAP_BYTES) return asResult({value});
+  const rows = value.items;
+  const header = {
+    ...(value.scope === 'all' ? {scope:'all'} : {}),
+    ...(Number.isSafeInteger(value.total) && value.total >= 0 ? {total:value.total} : {}),
+    inbox_truncated:true,
+    omitted_items:rows.length,
+    older_unread_continuation:OLDER_UNREAD_CONTINUATION,
+    ...(value.partial_read || value.inbox_recent_more || value.inbox_more || value.inbox_stream_error
+      ? {inbox_read_incomplete:true} : {}),
+  };
+  const items = [];
+  let used = Buffer.byteLength(encodeRequesterResult({...header,items}));
+  for (const row of rows) {
+    if (!isRecord(row)) break;
+    const bytes = Buffer.byteLength(encodeRequesterResult(row)) + (items.length ? 1 : 0);
+    if (used + bytes > RESULT_CAP_BYTES) break;
+    used += bytes;
+    items.push(row);
+  }
+  const bounded = {...header,omitted_items:rows.length-items.length,items};
+  return asResult({value:Buffer.byteLength(encodeRequesterResult(bounded))<=RESULT_CAP_BYTES
+    ?bounded:{...header,items:[]}});
+}
+
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 const claimDurationProjection = value => pick(value, ['source', 'n', 'min_samples', 'p50_ms']);
 const sessionLengthProjection = value => pick(value, ['source', 'n', 'min_samples', 'window_days', 'p50_ms']);
@@ -586,7 +616,7 @@ const handlers = {
   async dalan_inbox(args) {
     const run=await runCli(['inbox','--all','--since',args.since??'7d']);
     const value=run.code===0||run.code===1?parseJson(run.stdout):undefined;
-    return value!==undefined?asResult({value}):asResult(cliError(run,'inbox'));
+    return value!==undefined?inboxResult(value):asResult(cliError(run,'inbox'));
   },
   dalan_cancel: args => ownerTransition('cancel', args.request_id, '--reason', args.reason),
   dalan_tell: args => cliMutation('tell', [...messageWorkerFlags(args.worker),
