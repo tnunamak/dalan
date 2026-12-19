@@ -4,7 +4,8 @@
 // scripts/publish-dalan.sh runs before publication, calls it on the release notes.
 import fs from 'node:fs';
 import path from 'node:path';
-import {canonicalDigest} from '../comparison-freeze.mjs';
+import {canonicalDigest,loadManifest} from '../comparison-freeze.mjs';
+import {comparisonResult} from '../comparison-analyze.mjs';
 
 export const comparisonsDir = 'qualification/comparison';
 export const claimRefusal = 'v3:201: a capacity or usefulness claim needs a passed comparison under qualification/comparison/';
@@ -44,19 +45,38 @@ function claimIn(sentence) {
   return null;
 }
 
-// A citation is valid when it names a comparison result under qualification/comparison/ (the file that
-// scripts/comparison-analyze.mjs --out writes) whose verdict is progress_supported and whose manifest_digest equals the
-// canonical digest of qualification/comparison/manifest.json.
+// A result certifies a reproducible calculation, not a self-reported
+// verdict. Require the frozen plan and the exact receipt bundle it used.
 export function comparisonProblem(root, cited) {
   const m = /^qualification\/comparison\/([A-Za-z0-9][\w.-]*\.json)$/.exec(cited);
   if (!m) return `${cited} is not a .json file directly under ${comparisonsDir}/`;
+  const dir=path.join(root,comparisonsDir);
+  const read=name=>{
+    const file=path.join(dir,name);
+    if(!fs.lstatSync(file).isFile()) throw new Error('expected a local regular file');
+    return JSON.parse(fs.readFileSync(file,'utf8'));
+  };
   let result;
-  try { result = JSON.parse(fs.readFileSync(path.join(root, comparisonsDir, m[1]), 'utf8')); } catch (error) { return `${cited} cannot be read as JSON: ${error.code ?? error.message}`; }
+  try { result=read(m[1]); } catch (error) { return `${cited} cannot be read as JSON: ${error.code ?? error.message}`; }
   if (result?.verdict !== 'progress_supported') return `${cited} has verdict ${JSON.stringify(result?.verdict)}, not progress_supported`;
-  let digest;
-  try { digest = canonicalDigest(JSON.parse(fs.readFileSync(path.join(root, comparisonsDir, 'manifest.json'), 'utf8'))); }
-  catch (error) { return `${cited} cannot be checked: ${comparisonsDir}/manifest.json is missing or unreadable (${error.code ?? error.message})`; }
-  return result.manifest_digest === digest ? null : `${cited} has a manifest_digest that does not match ${comparisonsDir}/manifest.json`;
+  let manifest;
+  try {
+    const manifestFile=path.join(dir,'manifest.json');
+    if(!fs.lstatSync(manifestFile).isFile()) throw new Error('expected a local regular file');
+    manifest=loadManifest(manifestFile);
+  } catch (error) { return `${cited} cannot be checked: ${comparisonsDir}/manifest.json is missing, unreadable or invalid (${error.code ?? error.message})`; }
+  if (result.manifest_digest!==canonicalDigest(manifest)) return `${cited} has a manifest_digest that does not match ${comparisonsDir}/manifest.json`;
+  const name=result.evidence_file;
+  if (typeof name!=='string'||!(/^[A-Za-z0-9][\w.-]*\.json$/).test(name)||name===m[1]||name==='manifest.json')
+    return `${cited} does not name a separate comparison evidence bundle`;
+  try {
+    const input=read(name);
+    if (canonicalDigest(input)!==result.evidence_digest) return `${cited} has an evidence digest that does not match ${name}`;
+    const {report,seal}=comparisonResult(manifest,input,result.manifest_digest,name);
+    if (report.verdict!=='progress_supported') return `${cited} does not pass reanalysis: ${report.failed_conditions.join(', ')}`;
+    if (canonicalDigest(seal)!==canonicalDigest(result)) return `${cited} gate report does not match reanalysis`;
+  } catch (error) { return `${cited} cannot verify comparison receipts: ${error.code ?? error.message}`; }
+  return null;
 }
 
 // Units are list items and paragraphs. A comparison cited in a unit covers the claims in that unit only.

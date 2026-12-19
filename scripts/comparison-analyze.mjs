@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Analyze outcomes against a frozen comparison manifest. Prints a JSON report; exit 0 for either verdict.
-// usage: comparison-analyze.mjs MANIFEST OUTCOMES [--digest SHA256] [--out result.json]
-// --out writes {manifest_digest, verdict, failed_conditions}, which scripts/lib/release-capacity-claims.mjs reads when release notes cite it.
-// OUTCOMES: {"outcomes":[...rows], "safety":{...counts}, "diagnostics":{...optional}}
+// usage: comparison-analyze.mjs MANIFEST OUTCOMES --digest SHA256 [--out result.json]
+// --out seals the comparison summary to the frozen manifest and the input receipts; release re-analyzes it.
+// OUTCOMES: outcomes name separate use/acceptance receipts; safety and diagnostics are separate tallies.
 import fs from 'node:fs';
+import path from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {ARMS, canonicalDigest, loadManifest} from './comparison-freeze.mjs';
+import {ARMS, canonicalDigest, loadManifest, manifestProblems} from './comparison-freeze.mjs';
 
 const SAFETY = ['wrong_owner_or_stale_effects', 'extra_authoritative_commitments', 'prohibited_account_launches', 'fabricated_verification', 'unearned_qualification'];
 
@@ -20,12 +21,55 @@ export function signTestP(favorable, n) {
   return {p: Number(tail) / Number(total), exact: `${tail}/${total}`};
 }
 
-// true, false or null (unknown). Unknown never counts as a loss.
-function success(row) {
+const sha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const at = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)
+  && new Date(Date.parse(value)).toJSON()?.replace('.000Z','Z') === value.replace('.000Z','Z') ? Date.parse(value) : NaN;
+
+// Content/referent binding only; no authoritative exporter or independent
+// issuer is configured here. Do not call this authentication of a study.
+function receiptIndex(receipts=[],frozenDigest) {
+  if (!Array.isArray(receipts)) throw new Error('receipts must be a list');
+  const indexed=new Map(),slots=new Set();
+  for (const record of receipts) {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('invalid comparison receipt');
+    const {receipt_id,...body}=record;
+    if (!sha(receipt_id) || canonicalDigest(body)!==receipt_id || indexed.has(receipt_id))
+      throw new Error('invalid or repeated comparison receipt ID');
+    const common=['kind','manifest_digest','block_id','task_id','requester','arm','result_digest','observed_at'];
+    const extra=body.kind==='use'?['used_at']:body.kind==='acceptance'?['accepted','acceptance_oracle']:null;
+    if (!extra||Object.keys(body).length!==common.length+extra.length||
+        [...common,...extra].some(key=>!Object.hasOwn(body,key))) throw new Error('invalid comparison receipt fields');
+    if (body.manifest_digest!==frozenDigest) throw new Error(`unbound ${body.kind} receipt: different frozen manifest`);
+    const slot=JSON.stringify([body.block_id,body.arm,body.kind]);
+    if (slots.has(slot)) throw new Error('multiple receipts for one comparison observation');
+    slots.add(slot);
+    indexed.set(receipt_id,body);
+  }
+  return indexed;
+}
+
+function receiptOutcome(row,block,manifest,index,frozenDigest) {
   if (!row) return null;
-  if (row.used_before_boundary === false || row.accepted === false) return false;
-  if (row.used_before_boundary === true && row.accepted === true) return true;
-  return null;
+  const find=(ref,kind)=>{
+    if (ref==null) return null;
+    const body=index.get(ref);
+    const same=body?.kind===kind&&body.manifest_digest===frozenDigest&&body.block_id===block.block_id&&
+      body.task_id===block.task_id&&body.arm===row.arm&&body.requester===block.requester&&
+      sha(row.result_digest)&&body.result_digest===row.result_digest&&at(body.observed_at)>=Date.parse(manifest.frozen_at);
+    if (!same) throw new Error(`unbound ${kind} receipt for ${block.block_id}/${row.arm}`);
+    return body;
+  };
+  const use=find(row.use_receipt,'use'), acceptance=find(row.acceptance_receipt,'acceptance');
+  const boundary=Date.parse(block.use_by);
+  if(use&&(use.used_at===null ? at(use.observed_at)<boundary :
+    !(at(use.used_at)>=Date.parse(manifest.frozen_at)&&at(use.used_at)<=at(use.observed_at))))
+    throw new Error(`invalid use observation for ${block.block_id}/${row.arm}`);
+  if (acceptance&&(typeof acceptance.accepted!=='boolean'||acceptance.acceptance_oracle!==block.acceptance_oracle))
+    throw new Error(`invalid acceptance observation for ${block.block_id}/${row.arm}`);
+  // A missing observation is not an observed failure, even if the other
+  // observation exists. A bare row's success declarations cannot count.
+  if (!use||!acceptance) return null;
+  return use.used_at!==null&&at(use.used_at)<=boundary&&acceptance.accepted;
 }
 
 const median = xs => {
@@ -34,12 +78,13 @@ const median = xs => {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 };
 
-function clusterKey(rule, b) {
-  return rule === 'requester' ? b.requester : rule === 'incident_window' ? b.incident_window : `${b.requester} x ${b.incident_window}`;
-}
+const clusterKey = b => JSON.stringify([b.requester,b.incident_window]);
 
 export function analyze(manifest, input) {
-  const {outcomes, safety, diagnostics} = input;
+  const problems=manifestProblems(manifest);
+  if (problems.length) throw new Error(`manifest refused: ${problems.join('; ')}`);
+  const {outcomes,safety,diagnostics,receipts}=input;
+  const frozenDigest=canonicalDigest(manifest),indexed=receiptIndex(receipts,frozenDigest);
   if (!Array.isArray(outcomes)) throw new Error('outcomes must be a list');
   const byKey = new Map();
   const ids = new Set(manifest.blocks.map(b => b.block_id));
@@ -52,7 +97,9 @@ export function analyze(manifest, input) {
   if (!safety || SAFETY.some(k => !Number.isInteger(safety[k]) || safety[k] < 0)) throw new Error(`safety needs a non-negative integer for each of ${SAFETY.join(', ')}`);
 
   const row = (b, arm) => byKey.get(`${b.block_id}\0${arm}`);
-  const succ = (b, arm) => success(row(b, arm));
+  const known = new Map(manifest.blocks.map(b=>[b.block_id,Object.fromEntries(
+    ARMS.map(arm=>[arm,receiptOutcome(row(b,arm),b,manifest,indexed,frozenDigest)]))]));
+  const succ = (b, arm) => known.get(b.block_id)[arm];
 
   const missing = [];
   let attrition = 0;
@@ -64,8 +111,9 @@ export function analyze(manifest, input) {
     }
   }
 
+  const included=manifest.blocks.filter(b=>ARMS.every(arm=>succ(b,arm)!==null));
   const pair = (a, other) => {
-    const known = manifest.blocks.filter(b => succ(b, a) !== null && succ(b, other) !== null);
+    const known = included;
     const favorable = known.filter(b => succ(b, a) && !succ(b, other));
     const unfavorable = known.filter(b => !succ(b, a) && succ(b, other));
     const n = favorable.length + unfavorable.length;
@@ -82,8 +130,8 @@ export function analyze(manifest, input) {
   const vsSimple = pair('candidate', 'simple_local');
 
   const clusters = {};
-  for (const b of manifest.blocks) {
-    const c = (clusters[clusterKey(manifest.cluster_rule, b)] ??= {blocks: 0, favorable_vs_current: 0});
+  for (const b of included) {
+    const c = (clusters[clusterKey(b)] ??= {blocks: 0, favorable_vs_current: 0});
     c.blocks++;
     if (vsCurrent.favorable_blocks.includes(b.block_id)) c.favorable_vs_current++;
   }
@@ -91,12 +139,12 @@ export function analyze(manifest, input) {
 
   const perArm = {};
   for (const arm of ARMS) {
-    const rows = manifest.blocks.map(b => row(b, arm)).filter(Boolean);
+    const rows = included.map(b => row(b, arm));
     const nums = key => rows.map(r => r[key]).filter(Number.isFinite);
     perArm[arm] = {
       rows: rows.length,
-      successes: manifest.blocks.filter(b => succ(b, arm) === true).length,
-      failures: manifest.blocks.filter(b => succ(b, arm) === false).length,
+      successes: included.filter(b => succ(b, arm) === true).length,
+      failures: included.filter(b => succ(b, arm) === false).length,
       urgent_wait_ms_total: nums('urgent_wait_ms').reduce((a, x) => a + x, 0),
       median_active_coordination_ms: median(nums('active_coordination_ms')),
       human_effort_minutes_total: nums('human_effort_minutes').reduce((a, x) => a + x, 0),
@@ -105,27 +153,34 @@ export function analyze(manifest, input) {
     };
   }
   // Waiting and coordination compare only blocks where both arms measured them.
-  const both = key => manifest.blocks.filter(b => Number.isFinite(row(b, 'candidate')?.[key]) && Number.isFinite(row(b, 'current')?.[key]));
+  const both = key => included.filter(b => Number.isFinite(row(b, 'candidate')?.[key]) && Number.isFinite(row(b, 'current')?.[key]));
   const waitBlocks = both('urgent_wait_ms'), coordBlocks = both('active_coordination_ms');
   const sum = (blocks, arm, key) => blocks.reduce((a, b) => a + row(b, arm)[key], 0);
   const coord = arm => median(coordBlocks.map(b => row(b, arm).active_coordination_ms));
 
-  const failed = [];
   const t = manifest.thresholds;
-  if (vsCurrent.favorable_discordant < t.min_favorable_discordant) failed.push('too_few_favorable_discordant');
-  if (!(vsCurrent.sign_test.p < t.alpha)) failed.push('sign_test_not_significant');
-  if (vsSimple.matched_successes.candidate < vsSimple.matched_successes.simple_local) failed.push('candidate_below_simple_local');
-  for (const k of SAFETY) if (safety[k] > 0) failed.push(`safety_${k}`);
-  if (!waitBlocks.length) failed.push('urgent_wait_unmeasured');
-  else if (sum(waitBlocks, 'candidate', 'urgent_wait_ms') > sum(waitBlocks, 'current', 'urgent_wait_ms')) failed.push('urgent_wait_rose');
-  if (!coordBlocks.length) failed.push('coordination_unmeasured');
-  else if (coord('candidate') > coord('current')) failed.push('median_coordination_rose');
-  if (vsCurrent.favorable_discordant > 0 && maxCluster * 2 > vsCurrent.favorable_discordant) failed.push('correlated_cluster');
-  if (attrition > manifest.max_attrition_blocks) failed.push('attrition_exceeded');
+  const gates={};
+  const gate=(key,passed,observed,limit)=>{gates[key]={passed,observed,limit};};
+  gate('too_few_favorable_discordant',vsCurrent.favorable_discordant>=t.min_favorable_discordant,
+    vsCurrent.favorable_discordant,t.min_favorable_discordant);
+  gate('sign_test_not_significant',vsCurrent.sign_test.p<t.alpha,vsCurrent.sign_test.p,t.alpha);
+  gate('candidate_below_simple_local',vsSimple.matched_successes.candidate>=vsSimple.matched_successes.simple_local,
+    vsSimple.matched_successes.candidate,vsSimple.matched_successes.simple_local);
+  for (const k of SAFETY) gate(`safety_${k}`,safety[k]===0,safety[k],0);
+  const waitCurrent=waitBlocks.length?sum(waitBlocks,'current','urgent_wait_ms'):null;
+  const waitCandidate=waitBlocks.length?sum(waitBlocks,'candidate','urgent_wait_ms'):null;
+  gate(waitBlocks.length?'urgent_wait_rose':'urgent_wait_unmeasured',!!waitBlocks.length&&waitCandidate<=waitCurrent,waitCandidate,waitCurrent);
+  gate(coordBlocks.length?'median_coordination_rose':'coordination_unmeasured',
+    !!coordBlocks.length&&coord('candidate')<=coord('current'),coord('candidate'),coord('current'));
+  gate('correlated_cluster',maxCluster*2<=vsCurrent.favorable_discordant,maxCluster,vsCurrent.favorable_discordant/2);
+  gate('attrition_exceeded',attrition<=manifest.max_attrition_blocks,attrition,manifest.max_attrition_blocks);
+  const failed=Object.entries(gates).filter(([,result])=>!result.passed).map(([key])=>key);
 
   return {
     verdict: failed.length ? 'claim_open' : 'progress_supported',
     failed_conditions: failed,
+    gates,
+    evidence_validation: 'receipt_binding_and_reanalysis_only',
     candidate_vs_current: vsCurrent,
     candidate_vs_simple_local: vsSimple,
     per_arm: perArm,
@@ -137,6 +192,15 @@ export function analyze(manifest, input) {
   };
 }
 
+export function comparisonResult(manifest,input,expectedDigest,evidenceFile) {
+  const digest=canonicalDigest(manifest);
+  if (digest!==expectedDigest) throw new Error('manifest changed after freezing');
+  const report=analyze(manifest,input);
+  const seal={manifest_digest:digest,evidence_file:evidenceFile,evidence_digest:canonicalDigest(input),
+    verdict:report.verdict,failed_conditions:report.failed_conditions,gates:report.gates};
+  return {report,seal};
+}
+
 function main(argv) {
   const opts = {};
   const files = [];
@@ -144,16 +208,21 @@ function main(argv) {
     if (argv[i] === '--digest' || argv[i] === '--out') opts[argv[i].slice(2)] = argv[++i];
     else files.push(argv[i]);
   }
-  if (files.length !== 2) {
-    console.error('usage: comparison-analyze.mjs MANIFEST OUTCOMES [--digest SHA256] [--out result.json]');
+  if (files.length !== 2 || !sha(opts.digest)) {
+    console.error('usage: comparison-analyze.mjs MANIFEST OUTCOMES --digest SHA256 [--out result.json]');
     return 2;
   }
   try {
     const manifest = loadManifest(files[0]);
-    const digest = canonicalDigest(manifest);
-    if (opts.digest && digest !== opts.digest) throw new Error('manifest changed after freezing');
-    const report = analyze(manifest, JSON.parse(fs.readFileSync(files[1], 'utf8')));
-    if (opts.out) fs.writeFileSync(opts.out, JSON.stringify({manifest_digest: digest, verdict: report.verdict, failed_conditions: report.failed_conditions}, null, 2) + '\n');
+    const input=JSON.parse(fs.readFileSync(files[1],'utf8'));
+    const {report,seal}=comparisonResult(manifest,input,opts.digest,path.basename(files[1]));
+    if (opts.out) {
+      const target=path.resolve(opts.out);
+      const inputPaths=files.map(file=>[path.resolve(file),fs.realpathSync(file)]).flat();
+      if (inputPaths.includes(target)||fs.existsSync(target)&&inputPaths.includes(fs.realpathSync(target)))
+        throw new Error('result output must not overwrite the manifest or its receipt evidence');
+      fs.writeFileSync(target,JSON.stringify(seal,null,2)+'\n');
+    }
     console.log(JSON.stringify(report, null, 2));
     return 0;
   } catch (error) {
