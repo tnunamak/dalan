@@ -29,10 +29,16 @@ function readLog(file) {
 // One line per confirmed draft: the binding from job and sealed patch to the head SHA Dalan verified on the forge.
 // A publication on a base that moved also records where the base was, where it was at publication and how far behind (v3:479 receipt);
 // the head is still the original verified commit. archive_only marks it stale.
-export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha, generation, visibility, base_moved, stale }, now = new Date()) {
+export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha, generation, visibility, base_moved, stale, approval }, now = new Date()) {
   const log = path.join(path.dirname(grantFile), PUBLICATION_LOG);
   if (readLog(log).some(row => row?.request_id === request_id && row.pr_url === pr_url && row.head_sha === head_sha)) return;
-  fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha, ...(Number.isSafeInteger(generation) ? { generation } : {}), ...(['public', 'private', 'internal'].includes(visibility) ? { visibility } : {}), ...(base_moved ? { base_moved, ...(stale === true ? { stale: true } : {}) } : {}) }) + '\n', { mode: 0o600 });
+  const boundApproval = approval && approval.head_sha === head_sha && approval.patch_sha256 === patch_sha256 && sha40.test(approval.base_sha ?? '') &&
+    ['per_pr', 'standing'].includes(approval.kind) && (approval.approved_head_sha == null || approval.approved_head_sha === head_sha)
+    ? { kind: approval.kind, patch_sha256, base_sha: approval.base_sha, head_sha, approved_head_sha: approval.approved_head_sha ?? null,
+        destination_gate: approval.destination_gate?.state === 'on' && approval.destination_gate?.opt_out === false
+          ? { state: 'on', opt_out: false, destinations: Array.isArray(approval.destination_gate.destinations) ? approval.destination_gate.destinations.filter(d => repoPattern.test(d ?? '')) : [] } : null }
+    : null;
+  fs.appendFileSync(log, JSON.stringify({ at: now.toISOString(), request_id, repo, patch_sha256, branch, pr_url, head_sha, ...(Number.isSafeInteger(generation) ? { generation } : {}), ...(['public', 'private', 'internal'].includes(visibility) ? { visibility } : {}), ...(base_moved ? { base_moved, ...(stale === true ? { stale: true } : {}) } : {}), ...(boundApproval ? { approval: boundApproval } : {}) }) + '\n', { mode: 0o600 });
 }
 
 // M-140: the generation of a publication is the ledger's (publication-operations.mjs), never counted from this log; a record here only

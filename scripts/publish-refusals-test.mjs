@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { materialize, publicationBudget, publicationReasonHelp, REFUSED_BEFORE_WRITE, verifyDisclosedObjects, w4DisclosureGate } from '../src/patch-apply.mjs';
+import { materialize, publicationBudget, publicationReasonHelp, REFUSED_BEFORE_WRITE, verifyDisclosedObjects, w4DisclosureGate, approvedHeadProblem } from '../src/patch-apply.mjs';
 import { gitEnv } from '../src/git-env.mjs';
 import { evaluateFrozenAdmission, freezePublication, publicFrozenRequirements, requirePublicationTarget } from '../src/delegated-frozen-requirements.mjs';
 import { publicationBase } from '../src/publication-binding.mjs';
@@ -188,7 +188,13 @@ try {
   // gate reads the real destinations (the publisher push URL, the PR base/head repository, the binding/intent repositories),
   // computed inside materialize; any other one is w4_class_missing, zero writes. A checkout remote is not a destination:
   // an extra remote naming another repository does not refuse a publish whose one matching push URL is this repository.
-  assert.deepEqual(w4DisclosureGate({}, { inputRepo: 'example-owner/example-repo', destinations: ['EXAMPLE-owner/example-repo'] }), { label: 'no W4 record' });
+  assert.deepEqual(w4DisclosureGate({}, { inputRepo: 'example-owner/example-repo', destinations: ['EXAMPLE-owner/example-repo'] }),
+    { label: 'no W4 record', gate: 'on', opt_out: false, destinations: ['EXAMPLE-owner/example-repo'] }, 'destination gate is on by default, with an explicit no-opt-out receipt');
+  // Head-bound approval: no named head keeps older approvals working; a moved head refuses; garbage never binds.
+  assert.equal(approvedHeadProblem(null, 'a'.repeat(40)), null);
+  assert.equal(approvedHeadProblem('a'.repeat(40), 'a'.repeat(40)), null);
+  assert.equal(approvedHeadProblem('a'.repeat(40), 'b'.repeat(40)), 'approved_head_moved');
+  assert.equal(approvedHeadProblem('main', 'a'.repeat(40)), 'approved_head_invalid');
   for (const destinations of [[], ['someone-else/example-repo'], ['example-owner/example-repo', 'example-owner/other-repo'], [undefined]]) {
     assert.deepEqual(w4DisclosureGate({}, { inputRepo: 'example-owner/example-repo', destinations }), { refusal: 'w4_class_missing' }, JSON.stringify(destinations));
   }

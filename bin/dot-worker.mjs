@@ -1631,22 +1631,22 @@ async function main() {
     }
     case 'materialize': {
       const id=args[0], flags=args.slice(1), parsed=new Map();
-      const usage='usage: dalan materialize ID [--dir PATH] [--base BRANCH] [--approve | --standing-only] [--require-draft | --branch-only] [--new-operation] [--dry-run] [--json]';
+      const usage='usage: dalan materialize ID [--dir PATH] [--base BRANCH] [--approve [--approve-head HEAD_SHA] | --standing-only] [--require-draft | --branch-only] [--new-operation] [--dry-run] [--json]';
       for(let i=0;i<flags.length;i++) {
         const flag=flags[i];
-        if(!['--dir','--base','--approve','--standing-only','--require-draft','--branch-only','--new-operation','--dry-run','--json'].includes(flag) || parsed.has(flag)) throw new Error(usage);
-        const value=['--dir','--base'].includes(flag) ? flags[++i] : true;
-        if(!value || (['--dir','--base'].includes(flag) && value.startsWith('--'))) throw new Error(usage);
+        if(!['--dir','--base','--approve','--approve-head','--standing-only','--require-draft','--branch-only','--new-operation','--dry-run','--json'].includes(flag) || parsed.has(flag)) throw new Error(usage);
+        const value=['--dir','--base','--approve-head'].includes(flag) ? flags[++i] : true;
+        if(!value || (['--dir','--base','--approve-head'].includes(flag) && value.startsWith('--'))) throw new Error(usage);
         parsed.set(flag,value);
       }
       // A dry run publishes nothing, so it never starts the new operation this flag asks for (R-205).
       if(parsed.has('--new-operation')&&parsed.has('--dry-run')) throw Object.assign(new Error('--new-operation cannot be combined with --dry-run: a dry run publishes nothing, so it cannot start a new operation'),{fix:['run the dry run without --new-operation to preview, then run the real command with --new-operation']});
       if(!/^[-\w]{8,128}$/.test(id??'') || (parsed.has('--dry-run') || parsed.has('--standing-only')) && parsed.has('--approve') ||
-         parsed.has('--require-draft') && parsed.has('--branch-only')) throw new Error(usage);
+         parsed.has('--require-draft') && parsed.has('--branch-only') || parsed.has('--approve-head') && (!parsed.has('--approve') || !/^[a-f0-9]{40}$/.test(parsed.get('--approve-head')))) throw new Error(usage);
       readMaterializeGrant(defaultPath(home,'.config/dot-bridge/materialize.json'));
       const headers={'x-owner-capability':receipt(id).token};
       result=await materialize({id, got:await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers), grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
-        dir:path.resolve(parsed.get('--dir')||process.cwd()), dryRun:parsed.has('--dry-run'), approve:parsed.has('--approve'),
+        dir:path.resolve(parsed.get('--dir')||process.cwd()), dryRun:parsed.has('--dry-run'), approve:parsed.has('--approve'), approvedHeadSha:parsed.get('--approve-head')??null,
         standingOnly:parsed.has('--standing-only'), prBase:parsed.get('--base')??null,
         ledger:publicationLedgerOver((route,payload)=>request(route,'POST',payload,headers)), requireDraft:parsed.has('--require-draft'), branchOnly:parsed.has('--branch-only'), newOperation:parsed.has('--new-operation'),
         recheck:()=>request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers),

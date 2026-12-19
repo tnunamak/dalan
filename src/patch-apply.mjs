@@ -145,6 +145,7 @@ const reasonHelp = {
   earlier_publication_differs: ['an earlier publication of this job holds another commit on the same base, so no second branch was started and nothing was pushed', id => 'to publish a separate branch anyway, run dalan materialize ' + id + ' --dir DIR --new-operation; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   earlier_publication_unresolved: ['an earlier publication of this job is still running, ended without a confirmed result, or ended in a conflict, so a later selection was not started and nothing was pushed', id => 'read it with dalan publication show ' + id + '~N (N is the generation the refusal names); settle an unconfirmed one with dalan publication resolve ' + id + '~N accept_observed|proved_nonapplication|abandon_with_tombstone --reason TEXT; then run dalan materialize ' + id + ' --dir DIR --new-operation for a separate branch'],
   earlier_publication_scan_exceeded: ['this job already has more earlier publication generations than one materialize run may scan, so the next free generation was not looked for and nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
+  approved_head_moved: ['the head this publication would publish is not the head that was approved, so nothing was pushed', id => 'review the current head, then approve that exact head: dalan materialize ' + id + ' --dir DIR --approve --approve-head HEAD_SHA'],
   base_moved_archive_only: ['the branch moved after the worker made this change and this repository\'s base_advance is archive_only, which never opens a draft', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only, or set base_advance to allow_same_ref'],
 };
 // One line: the meaning and the fix for a closed reason code, or '' for a code with no entry.
@@ -271,17 +272,29 @@ export function checkReceiptProblem(got,{id,sha256,baseSha}) {
 export function w4DisclosureGate(got,{inputRepo,destinations}) {
   if(got?.report?.delegated_result?.disclosure!==undefined) return {refusal:'w4_class_missing'};
   const ok=Array.isArray(destinations)&&destinations.length>0&&destinations.every(d=>typeof d==='string'&&d.toLowerCase()===String(inputRepo).toLowerCase());
-  return ok?{label:'no W4 record'}:{refusal:'w4_class_missing'};
+  // The destination gate is on by default on every publication path through materialize; there is no silent
+  // per-worker off switch. The receipt says so explicitly, including that no opt-out was taken.
+  return ok?{label:'no W4 record',gate:'on',opt_out:false,destinations:[...destinations]}:{refusal:'w4_class_missing'};
+}
+
+// An approval may name the exact head it approved. A prepared head that is not that head is a different
+// publication from the one approved: refuse before any write and require a fresh approval of the new head.
+// No named head keeps the older patch-digest approval working unchanged.
+export function approvedHeadProblem(approvedHeadSha,preparedHeadSha) {
+  if(approvedHeadSha==null) return null;
+  if(!/^[a-f0-9]{40}$/.test(approvedHeadSha)) return 'approved_head_invalid';
+  return approvedHeadSha===preparedHeadSha?null:'approved_head_moved';
 }
 
 // Shared owner-side publication path. Approval and formatting belong to the caller.
 export const OWNER_BRANCH_ONLY_NOTE='owner chose branch-only; the requester asked for a draft';
 export async function materialize({id, got, dir, grantFile, download, recheck,
-  dryRun=false, approve=false, standingOnly=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null, fetchBase=undefined, quietFetch=undefined}) {
+  dryRun=false, approve=false, approvedHeadSha=null, standingOnly=false, prBase=null, defaultPrBase=null, requireDraft=false, branchOnly=false, newOperation=false, timeoutMs=30000, routeQualified=undefined, routeRecordFile=undefined, ledger=null, fetchBase=undefined, quietFetch=undefined}) {
   // R-006: these two options were removed when the base fetch moved into Dalan's private repository (it always fetches there and never writes the
   // checkout's FETCH_HEAD). A caller that still passes one must hear that it does nothing, not have it silently ignored.
   if(fetchBase!==undefined||quietFetch!==undefined) throw new TypeError('materialize: fetchBase and quietFetch are no longer options; the base is always fetched into the private repository and the checkout is left alone');
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
+  if(approvedHeadSha!==null&&!/^[a-f0-9]{40}$/.test(approvedHeadSha)) throw new TypeError('materialize: approvedHeadSha must be one 40-character head SHA');
   if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   if(defaultPrBase!==null&&!validPrBase(defaultPrBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   const grant=readMaterializeGrant(grantFile);
@@ -380,7 +393,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   // before any write and again in the recheck before the push and before the draft (R-05).
   const w4=couldWrite?w4DisclosureGate(got,{inputRepo:repo,destinations:[repo]}):null;
   if(w4?.refusal) return refused(result,decision,w4.refusal);
-  if(w4) result.disclosure=w4.label;
+  if(w4) { result.disclosure=w4.label; result.destination_gate={state:w4.gate,opt_out:w4.opt_out,destinations:w4.destinations,label:w4.label}; }
   // A request that needs a draft pull request and cannot get one stops here, before any write, unless the owner chose branch-only.
   if(requireDraft && !branchOnly && (decision.push || decision.needs_approval && approve) && !decision.draft_pr) {
     if(decision.draft_refused) throw grantError('draft_route_unfenced','this request needs a draft pull request, and no publication route is qualified for drafts yet (publish the branch only)');
@@ -434,7 +447,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       const startRoute=publicationRouteReceipt(repo,{recordFile:routeRecordFile});
       Object.assign(result,await materializePatch({got,publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
         repo,branch:decision.branch,ownerNarrowing,declaredEffect:intent,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
-        qualification:startRoute,newOperation,budget,
+        qualification:startRoute,newOperation,budget,approvedHeadSha,
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
@@ -472,11 +485,12 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
         }}));
     }
     result.published=!!(result.pr_url||result.verified_head_sha);
+    if(result.verified_head_sha) result.approval={kind:approve?'per_pr':'standing',patch_sha256:art.sha256,base_sha,head_sha:result.verified_head_sha,approved_head_sha:approvedHeadSha,destination_gate:result.destination_gate??null};
     if(result.verified_head_sha) {
       // The binding later reads of the forge's checks use: this job's sealed patch became this exact head SHA.
       // A failed write is reported, never hidden, and never undoes the draft.
       try { recordPublication(grantFile,{request_id:id,repo,patch_sha256:art.sha256,branch:result.branch,pr_url:result.pr_url,head_sha:result.verified_head_sha,generation:result.generation,visibility:result.visibility,
-        ...(result.base_moved?{base_moved:result.base_moved,...(result.stale?{stale:true}:{})}:{})}); }
+        ...(result.base_moved?{base_moved:result.base_moved,...(result.stale?{stale:true}:{})}:{}),approval:result.approval??null}); }
       catch(error) { result.audit_error='could not write '+PUBLICATION_LOG+': '+error.message; }
     }
     return result;
@@ -680,7 +694,7 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
   return createHash('sha256').update(read.stdout).digest('hex');
 }
 
-async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, prBase, baseAdvance, policyRevision=null, qualification=null, newOperation=false, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup}) {
+async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, prBase, baseAdvance, policyRevision=null, qualification=null, newOperation=false, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup, approvedHeadSha=null}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   // `branch` arrives as the legacy name dalan/<request id>; the branch published is named below, once the commit it holds exists.
   const legacyBranch = branch;
@@ -962,6 +976,11 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     return {preparedHead,preparedTree,outgoingDigest};
     };
     const {preparedHead,outgoingDigest}=prepare(baseSha);
+    // Head-bound approval: checked on the exact prepared head, before the ledger reserve and any push.
+    if(approvedHeadProblem(approvedHeadSha,preparedHead)) {
+      throw prerequisiteError('approved_head_moved','the prepared head '+preparedHead+' is not the approved head '+approvedHeadSha+'; nothing pushed',
+        'review the current head, then approve that exact head: dalan materialize '+(got?.request_id??'ID')+' --dir DIR --approve --approve-head '+preparedHead);
+    }
     // A moved base keeps the original verified commit (v3:479 allow_same_ref: "It is not a rebase"). archive_only keeps it too, as a
     // branch only, recorded stale; a request that needs a draft is refused before any write rather than turned into that archive.
     let stale=false;
