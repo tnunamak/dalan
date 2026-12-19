@@ -8,6 +8,7 @@ import path from 'node:path';
 import { ghEnv } from './gh-env.mjs';
 import { FORGE_OBSERVATION_CONTRACT_VERSION } from './contract-versions.mjs';
 import { redactSinkText } from './redaction.mjs';
+import { normalizeForgeObservation } from './forge-observation.mjs';
 
 // Same file and line format as the materialize audit log of PR #945, so both write one record.
 export const PUBLICATION_LOG = 'materialize-audit.jsonl';
@@ -299,6 +300,48 @@ export function forgeObservationHttpErrorFields(status,value) {
 export function forgeObservationRouteMissing(error) {
   return error?.http_status===404&&error?.code===forgeRouteUnavailable;
 }
+const recordObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const canonicalTime = value => typeof value === 'string' && Number.isFinite(Date.parse(value))
+  && new Date(Date.parse(value)).toISOString() === value;
+const invalidOwnerReply = (code='forge_observation_response_invalid') =>
+  Object.assign(new Error(code), {code});
+
+// Validate the fenced projection before showing evidence or observing CI.
+export function decodeOwnerForgeEvidence(reply,job) {
+  if(!recordObject(reply)||!Object.hasOwn(reply,'generation_fence'))throw invalidOwnerReply();
+  if(reply.generation_fence!==1)throw invalidOwnerReply('forge_observation_version_unsupported');
+  const {binding,current}=reply;
+  const lastAttempt=Object.hasOwn(reply,'last_attempt')?reply.last_attempt:null;
+  if(binding===null&&current===null&&lastAttempt===null)return {binding:null,current:null};
+  const repo=jobRepo(job),patch=jobPatchSha256(job);
+  if(!recordObject(binding)||job?.status!=='finished'||binding.job_status!=='finished'||
+    typeof job.request_id!=='string'||!job.request_id||binding.request_id!==job.request_id||
+    !repo||binding.repo!==repo||!patch||binding.patch_sha256!==patch||
+    typeof binding.head_sha!=='string'||!sha40.test(binding.head_sha)||
+    typeof binding.pr_url!=='string'||!binding.pr_url.startsWith('https://github.com/'+repo+'/pull/')||
+    prNumber(binding.pr_url,repo)===null||typeof binding.branch!=='string'||!binding.branch.trim()||
+    !Number.isSafeInteger(binding.generation)||binding.generation<1||!canonicalTime(binding.published_at))
+    throw invalidOwnerReply();
+  const decodeRow = row => {
+    if(row===null)return null;
+    if(!recordObject(row)||!canonicalTime(row.recorded_at)||!canonicalTime(row.observed_at)||
+      !Object.hasOwn(row,'reason')||(row.reason!==null&&typeof row.reason!=='string')||
+      !['repo','patch_sha256','head_sha','pr_url'].every(key=>row[key]===binding[key]))
+      throw invalidOwnerReply();
+    try {
+      const {state,checks,reason,observed_at}=normalizeForgeObservation({
+        contract_version:FORGE_OBSERVATION_CONTRACT_VERSION,request_id:binding.request_id,
+        patch_sha256:row.patch_sha256,repo:row.repo,head_sha:row.head_sha,pr_url:row.pr_url,
+        state:row.state,checks:row.checks,reason:row.reason,observed_at:row.observed_at},
+      binding,Date.parse(row.recorded_at));
+      return {state,checks,reason,observed_at,recorded_at:row.recorded_at,
+        patch_sha256:row.patch_sha256,repo:row.repo,head_sha:row.head_sha,pr_url:row.pr_url};
+    } catch { throw invalidOwnerReply(); }
+  };
+  if(decodeRow(lastAttempt)!==null&&current===null)throw invalidOwnerReply();
+  return {binding,current:decodeRow(current)};
+}
+
 export async function resolveOwnerJobVerification(job,{readOwnerEvidence, fallback=readJobVerification}={}) {
   if(job?.status!=='finished'||!jobPatchSha256(job)||!jobRepo(job)||typeof readOwnerEvidence!=='function')return fallback(job);
   let reply;
@@ -307,13 +350,13 @@ export async function resolveOwnerJobVerification(job,{readOwnerEvidence, fallba
     if(forgeObservationRouteMissing(error))return fallback(job);
     return verificationEvidence(job,{forge:{reason:'forge_ci_unreadable'}});
   }
-  if(reply?.generation_fence!==1)return verificationEvidence(job,{forge:{reason:'forge_ci_unreadable'}});
-  const {binding,current}=reply;
-  if(!binding)return verificationEvidence(job,{forge:{reason:'not_published'}});
-  if(binding.job_status==='finished'&&binding.request_id===job.request_id&&current&&
-     ['repo','patch_sha256','head_sha','pr_url'].every(key=>binding[key]===current[key])&&storedForgeEntry(current,job))
+  try {
+    const {binding,current}=decodeOwnerForgeEvidence(reply,job);
+    if(binding===null)return verificationEvidence(job,{forge:{reason:'not_published'}});
     return verificationEvidence(job,{recordedForge:current});
-  return verificationEvidence(job);
+  } catch {
+    return verificationEvidence(job,{forge:{reason:'forge_ci_unreadable'}});
+  }
 }
 
 /** CLI entry: bind to the local publication record, read the forge for that SHA, and answer. Never throws. */

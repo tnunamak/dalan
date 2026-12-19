@@ -297,3 +297,96 @@ test('only the exact disabled-route HTTP marker survives normalization and permi
   await assert.rejects(workflow.record(),error=>error===marked);
   assert.equal((await workflow.follow()).reason,marker);
 });
+
+
+// All adapters are inert; a bogus reply must not reach even a fake CI or receipt write.
+const decoderJob={request_id:base.request_id,status:'finished',assignment:{inputs:[{github_repo:base.repo}]},
+  report:{workspace_evidence:{patch_artifact:{sha256:base.patch_sha256}}}};
+const goodRow={...base,state:'passed',reason:null,observed_at:new Date(clock).toISOString(),
+  recorded_at:new Date(clock).toISOString(),
+  checks:[{name:'unit',kind:'check_run',conclusion:'success',url:null,state:'passed'}]};
+const marked=(binding,current)=>({generation_fence:1,binding,current,last_attempt:null});
+
+test('strict marked get rejects malformed current and mismatched generation metadata without fallback',async()=>{
+  for(const reply of [
+    marked(proof,{...goodRow,checks:{}}),marked(proof,{...goodRow,checks:[]}),
+    marked(proof,{...goodRow,head_sha:'d'.repeat(40)}),
+    marked({...proof,generation:0},goodRow),marked(null,goodRow),marked(proof,undefined),
+    {...marked(proof,goodRow),last_attempt:{...goodRow,recorded_at:'invalid'}},
+  ]){
+    const view=await resolveFencedOwnerVerification(decoderJob,{readOwnerEvidence:async()=>reply,
+      fallback:()=>assert.fail('must not read legacy evidence')});
+    assert.equal(view.label,'not_run');
+    assert.ok(view.reasons.some(r=>r.reason==='forge_ci_unreadable'));
+  }
+});
+
+test('strict marked record and draft refuse a malformed current before observing or writing',async()=>{
+  const {ownerForgeWorkflow}=await import('../src/forge-owner-workflow.mjs');
+  const effects=[];
+  const workflow=ownerForgeWorkflow({job:decoderJob,now:()=>clock,
+    get:async()=>marked(proof,{...goodRow,checks:[{...goodRow.checks[0],state:'pending'}]}),
+    post:async()=>effects.push('post'),readChecks:async()=>effects.push('observe')});
+  const capture=async f=>{try{return await f();}catch(error){return error.code;}};
+  const record=await capture(()=>workflow.record());
+  const draft=await workflow.recordDraft({published:true,pr_url:proof.pr_url,verified_head_sha:proof.head_sha,
+    branch:proof.branch,generation:proof.generation});
+  assert.deepEqual({record,draft,effects},{record:'forge_observation_response_invalid',
+    draft:{observation_not_recorded:true},effects:[]});
+});
+
+test('strict marked follow rejects malformed binding and current before effects',async()=>{
+  const {ownerForgeWorkflow}=await import('../src/forge-owner-workflow.mjs');
+  for(const reply of [marked(proof,{...goodRow,checks:{}}),marked({...proof,branch:''},null)]){
+    let elapsed=0;
+    const effects=[];
+    const workflow=ownerForgeWorkflow({job:decoderJob,now:()=>clock,get:async()=>reply,
+      post:async()=>effects.push('post'),readChecks:async()=>effects.push('observe')});
+    const view=await workflow.follow({timeoutMs:1,now:()=>elapsed,sleep:async ms=>{elapsed+=ms;}});
+    assert.deepEqual([view.reason,effects],['forge_observation_response_invalid',[]]);
+  }
+});
+
+test('follow deadline distinguishes unconfirmed latest read from qualified absence',async()=>{
+  const {ownerForgeWorkflow}=await import('../src/forge-owner-workflow.mjs');
+  const disabled='forge_observation_route_unavailable';
+  const fail=(http_status,code)=>()=>{throw Object.assign(Error('inert HTTP refusal'),{http_status,code});};
+  const empty=()=>marked(null,null);
+  for(const [reads,expected] of [
+    [[fail(404)],'forge_ci_unreadable'],[[fail(503)],'forge_ci_unreadable'],
+    [[fail(409,disabled)],'forge_ci_unreadable'],[[empty,fail(404)],'forge_ci_unreadable'],
+    [[fail(404),empty],'not_published'],[[empty],'not_published'],[[fail(404,disabled)],disabled],
+  ]){
+    let elapsed=0,read=0;
+    const noEffects=()=>assert.fail('must not observe or write');
+    const workflow=ownerForgeWorkflow({job:decoderJob,get:async()=>reads[Math.min(read++,reads.length-1)](),
+      post:noEffects,readChecks:noEffects});
+    const view=await workflow.follow({timeoutMs:16000,random:()=>.5,now:()=>elapsed,sleep:async ms=>{elapsed+=ms;}});
+    assert.equal(view.reason,expected);
+  }
+});
+
+test('follow does not report disabled on an exact marker delivered with the wrong status',async()=>{
+  const {ownerForgeWorkflow}=await import('../src/forge-owner-workflow.mjs');
+  let elapsed=0;
+  const get=async()=>{throw Object.assign(Error('inert HTTP conflict'),{
+    http_status:409,code:'forge_observation_route_unavailable'});};
+  const noEffects=()=>assert.fail('must not observe or write');
+  const workflow=ownerForgeWorkflow({job:decoderJob,get,post:noEffects,readChecks:noEffects});
+  assert.equal((await workflow.follow({timeoutMs:1,now:()=>elapsed,sleep:async ms=>{elapsed+=ms;}})).reason,
+    'forge_ci_unreadable');
+});
+
+test('follow timeout after an earlier qualified absence cannot use that stale absence',async()=>{
+  const {ownerForgeWorkflow}=await import('../src/forge-owner-workflow.mjs');
+  let elapsed=0,reads=0;
+  const noEffects=()=>assert.fail('must not observe or write');
+  const workflow=ownerForgeWorkflow({job:decoderJob,get:async()=>{
+    if(++reads===1)return marked(null,null);
+    elapsed=16_000;
+    throw new DOMException('inert adapter timed out','TimeoutError');
+  },post:noEffects,readChecks:noEffects});
+  assert.equal((await workflow.follow({timeoutMs:16_000,random:()=>.5,now:()=>elapsed,
+    sleep:async ms=>{elapsed+=ms;}})).reason,'forge_ci_unreadable');
+  assert.equal(reads,2);
+});

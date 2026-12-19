@@ -1,14 +1,9 @@
 import { followForgeChecks } from './forge-follow.mjs';
-import { forgeVerdict, jobPatchSha256, jobRepo, observationFromVerdict, prNumber, verificationEvidence } from './forge-verification.mjs';
+import { decodeOwnerForgeEvidence, forgeVerdict, observationFromVerdict, verificationEvidence } from './forge-verification.mjs';
 
 const head=/^[a-f0-9]{40}$/;
 const same=(a,b)=>a&&b&&['request_id','patch_sha256','repo','head_sha','pr_url','branch','generation'].every(k=>a[k]===b[k]);
 const refused=code=>Object.assign(new Error(code),{code});
-const bindingFor=(job,b)=>job?.status==='finished'&&b?.job_status==='finished'&&
-  b.request_id===job.request_id&&jobPatchSha256(job)!==null&&b.patch_sha256===jobPatchSha256(job)&&
-  jobRepo(job)!==null&&b.repo===jobRepo(job)&&head.test(b.head_sha??'')&&prNumber(b.pr_url,b.repo)!==null&&
-  typeof b.branch==='string'&&Number.isSafeInteger(b.generation)&&b.generation>0&&Number.isFinite(Date.parse(b.published_at))?b:null;
-
 // Adapters are panel/CLI owner operations, never worker tools. The server
 // remains the authority for the sealed report, W3 head, and current binding.
 export function ownerForgeWorkflow({job,get,post,readChecks,now=Date.now,poll=followForgeChecks}) {
@@ -19,9 +14,7 @@ export function ownerForgeWorkflow({job,get,post,readChecks,now=Date.now,poll=fo
       signal?.throwIfAborted();
       throw error;
     }
-    if(!evidence||!Object.hasOwn(evidence,'generation_fence'))throw refused('forge_observation_response_invalid');
-    if(evidence.generation_fence!==1)throw refused('forge_observation_version_unsupported');
-    return {binding:bindingFor(job,evidence?.binding),current:evidence?.current??null};
+    return decodeOwnerForgeEvidence(evidence,job);
   };
   const observe=async(b,{signal}={})=>{
     let verdict;

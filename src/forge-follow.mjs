@@ -1,6 +1,7 @@
 // A foreground, opt-in follow. Adapters receive their remaining budget and
 // abort signal; they must not extend the budget or write after cancellation.
 import {setTimeout as sleepFor} from 'node:timers/promises';
+import {forgeObservationRouteMissing} from './forge-verification.mjs';
 export const FORGE_FOLLOW_DEFAULT_MS=30*60_000;
 export const FORGE_FOLLOW_MAX_MS=2*60*60_000;
 const PUBLICATION_WAIT_MS=10*60_000;
@@ -33,7 +34,7 @@ export async function followForgeChecks({
   if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>FORGE_FOLLOW_MAX_MS)
     throw new RangeError('forge follow timeout must be between 1 ms and 2 hours');
   const start=now(), deadline=start+timeoutMs, publicationDeadline=Math.min(deadline,start+PUBLICATION_WAIT_MS);
-  let active=null,last=null,delay=15000,unreadableCount=0,writeWarning=false,superseded=false;
+  let active=null,last=null,delay=15000,unreadableCount=0,writeWarning=false,superseded=false,qualifiedAbsent=false;
   const view=(state,reason)=>({state,reason,head_sha:active?.head_sha??null,pr_url:active?.pr_url??null,
     last_observation:last,observation_not_recorded:writeWarning,superseded});
   const check=()=>signal?.throwIfAborted();
@@ -41,13 +42,23 @@ export async function followForgeChecks({
   const isSame=(a,b)=>a&&b&&['request_id','patch_sha256','repo','head_sha','pr_url','branch','generation']
     .every(key=>a[key]===b[key]);
 
+  const unpublished=()=>view('not_run',qualifiedAbsent?'not_published':unreadable);
+  const typedReadFailure=error=>forgeObservationRouteMissing(error)||
+    ['forge_observation_response_invalid','forge_observation_version_unsupported'].includes(error?.code);
   for(;;){
     check();
-    if(now()>=deadline)return active?view('pending',timeout):view('not_run','not_published');
+    if(now()>=deadline)return active?view('pending',timeout):unpublished();
     let publication;
-    try{publication=await bounded(s=>readPublication({signal:s}),active?deadline:publicationDeadline);}
-    catch(error){check();if(['forge_observation_route_unavailable','forge_observation_response_invalid','forge_observation_version_unsupported'].includes(error?.code))return view('not_run',error.code);publication=null;}
-    if(!active&&!publication&&now()>=publicationDeadline)return view('not_run','not_published');
+    try {
+      publication=await bounded(s=>readPublication({signal:s}),active?deadline:publicationDeadline);
+      qualifiedAbsent=publication===null;
+    } catch(error) {
+      check();
+      if(typedReadFailure(error)){last=null;return view('not_run',error.code);}
+      qualifiedAbsent=false;
+      publication=null;
+    }
+    if(!active&&!publication&&now()>=publicationDeadline)return unpublished();
     if(publication&&!isSame(active,publication)){
       superseded ||= Boolean(active);
       active=publication;last=null;unreadableCount=0;delay=15000;
@@ -66,7 +77,8 @@ export async function followForgeChecks({
       if(now()>=deadline)return view('pending',timeout);
       if(terminal.has(seen.state)){
         let confirmed=null;
-        try{confirmed=await bounded(s=>readPublication({signal:s}));}catch{check();}
+        try{confirmed=await bounded(s=>readPublication({signal:s}));}
+        catch(error){check();if(typedReadFailure(error)){last=null;return view('not_run',error.code);}}
         if(now()>=deadline)return view('pending',timeout);
         if(isSame(active,confirmed))return view(seen.state,seen.reason??null);
         // A just-observed result is historical if the publication changed
