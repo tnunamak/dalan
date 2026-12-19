@@ -134,8 +134,9 @@ export function sealFile(plainFile,destFile,key,meta,{io=fs}={}) {
       let position=0,counter=0;
       do {
         const length=io.readSync(input,buffer,0,Math.min(CHUNK,size-position),position);
-        if(!Number.isSafeInteger(length)||length<0||length>Math.min(CHUNK,size-position)||length===0&&position<size)
-          throw snapshotIOError();
+        if(!Number.isSafeInteger(length)||length<0||length>Math.min(CHUNK,size-position))throw snapshotIOError();
+        if(length===0&&position<size)
+          throw new Error(`sealFile: ${plainFile} shrank during the read (ended before ${size} bytes, at ${position}); the sealed copy was not finished.`);
         position+=length;
         const final=position>=size;
         const cipher=createCipheriv('aes-256-gcm',key,ivOf(prefix,counter));
@@ -146,7 +147,9 @@ export function sealFile(plainFile,destFile,key,meta,{io=fs}={}) {
         counter+=1;
         if(final)break;
       } while(true);
-      if(!sameSnapshot(before,io.fstatSync(input)))throw snapshotIOError();
+      const after=io.fstatSync(input);
+      if(!sameSnapshot(before,after))
+        throw new Error(`sealFile: ${plainFile} changed during the read (size ${before.size} to ${after.size}); the sealed copy was not finished.`);
     } finally {io.closeSync(input);}
   },stage=>verifySealedFile(stage,key,{io}));
 }

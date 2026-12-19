@@ -35,15 +35,15 @@ test('a sealed copy round-trips at, below and above the chunk size and holds no 
 test('sealing stops with an error if the plain file shrinks during the read', () => {
   const dir = tmp(), plain = path.join(dir, 'p'), sealed = `${plain}.sealed`;
   fs.writeFileSync(plain, Buffer.alloc(10, 1));
-  const realReadSync = fs.readSync;
-  let zeroReads = 0;
-  // Simulate truncation after fstat: every read hits end-of-file before the recorded size. After a few
-  // empty reads, throw a sentinel so an unfixed loop fails this test instead of running forever.
-  fs.readSync = () => { zeroReads += 1; if (zeroReads > 5) throw new Error('sentinel: sealFile kept reading at end-of-file'); return 0; };
-  try {
-    assert.throws(() => sealFile(plain, sealed, KEY, { kind: 'pre-upgrade', schema: 1 }), /shrank|ended before/);
-    assert.equal(zeroReads, 1, 'stops at the first empty read');
-  } finally { fs.readSync = realReadSync; }
+  let zeroReads = 0, source = null;
+  // Simulate truncation after fstat: every read of the plain file hits end-of-file before the recorded size. After a few
+  // empty reads, throw a sentinel so an unfixed loop fails this test instead of running forever. Only reads of the plain
+  // file are cut: the writer's readback of its own output reads the real bytes.
+  const io = { ...fs,
+    openSync: (file, ...rest) => { const fd = fs.openSync(file, ...rest); if (file === plain) source = fd; return fd; },
+    readSync: (fd, ...rest) => { if (fd !== source) return fs.readSync(fd, ...rest); zeroReads += 1; if (zeroReads > 5) throw new Error('sentinel: sealFile kept reading at end-of-file'); return 0; } };
+  assert.throws(() => sealFile(plain, sealed, KEY, { kind: 'pre-upgrade', schema: 1 }, { io }), /shrank|ended before/);
+  assert.equal(zeroReads, 1, 'stops at the first empty read');
   assert.equal(fs.existsSync(sealed), false, 'a cut-short sealed copy is removed, not left readable as sealed');
   sealFile(plain, sealed, KEY, { kind: 'pre-upgrade', schema: 1 });
   openSealed(sealed, KEY, `${plain}.out`);
