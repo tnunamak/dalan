@@ -8,6 +8,7 @@ import {nativeContinuingHandle,parseNativeFollow,prepareAssignmentWithContext} f
 import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
 import {captureRequesterLocalContext,decodeRequesterLocalContext} from '../src/requester-local-context.mjs';
 import {materialize} from '../src/patch-apply.mjs';
+import {WORK_CONTRACT_VERSION} from '../src/contract-versions.mjs';
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const owner='inert-owner-receipt', old='fixture_portable_original';
@@ -61,7 +62,9 @@ test('portable owner operations preserve one work/handle identity without requir
       }
       if(endpoint==='/use'){
         assert.deepEqual(payload,{id:old,subagent_id:handle,use:'useful_no_change'});
-        return {request_id:old,subagent_id:handle,use:'useful_no_change',receipt_id:'fixture-use-receipt'};
+        // The exact receipt shape the requester route accepts (r091-harness-operation-contract): contract version, recorded time, duplicate flag.
+        return {request_id:old,subagent_id:handle,contract_version:WORK_CONTRACT_VERSION,use:'useful_no_change',duplicate:false,
+          recorded_at:'2026-12-18T00:00:00.000Z',receipt_id:'fixture-use-receipt'};
       }
       assert.fail('unexpected fixture owner operation '+endpoint);
     },
