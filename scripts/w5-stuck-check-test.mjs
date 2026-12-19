@@ -57,6 +57,26 @@ test('a check open past the limit settles as not run; a check inside the limit s
   } finally { store.db.close(); }
 });
 
+test('one tick settles at most 100 overdue checks: 101 due give 100 now and 1 next tick, and a check inside the limit is untouched', () => {
+  const store = new Store(path.join(tmp, 'limit.db'));
+  try {
+    const now = Date.parse('2026-12-18T12:00:00.000Z'), limit = results.VERIFICATION_OPEN_MAX_MS;
+    const due = Array.from({ length: 101 }, (_, i) => `w5-due-${String(i).padStart(3, '0')}`);
+    for (const id of [...due, 'w5-future']) finishedCheckedJob(store, id);
+    // Distinct opening times so the oldest are settled first: due-000 is the oldest, due-100 the newest of the due ones.
+    due.forEach((id, i) => openCheck(store.db, id, new Date(now - limit - 200_000 + i * 1000).toISOString()));
+    openCheck(store.db, 'w5-future', new Date(now - 1000).toISOString());
+    const first = store.transaction(() => results.settleOverdueVerifications(store.db, { nowMs: now }));
+    assert.equal(first.length, 100, 'the first tick settles 100');
+    assert.deepEqual(first, due.slice(0, 100), 'oldest first');
+    assert.equal(leg(store.db, due[100]).state, 'open', 'the 101st waits');
+    const second = store.transaction(() => results.settleOverdueVerifications(store.db, { nowMs: now }));
+    assert.deepEqual(second, [due[100]], 'the next tick settles the one left');
+    assert.equal(leg(store.db, 'w5-future').state, 'open', 'a check inside the limit is untouched');
+    assert.deepEqual(store.transaction(() => results.settleOverdueVerifications(store.db, { nowMs: now })), []);
+  } finally { store.db.close(); }
+});
+
 test('the running bridge ends a check that never reports, and the job then reads as finished', async () => {
   const id = 'w5-stuck-http';
   const home = path.join(tmp, 'home'), dir = path.join(home, '.local/share/dalan'), file = path.join(dir, 'bridge.db');
