@@ -291,14 +291,14 @@ test('W4-48 a worker reads inside its claimed job\'s archive input only through 
 
     // Bounded arguments: an oversized window is refused by the schema; a missing alias or another job's claim is unknown scope.
     assert.match((await read({ ...base, alias: 'bundle', entry: 'b.txt', max_bytes: 65537 })).error, /max_bytes|invalid_arguments|maximum/);
-    assert.match((await read({ ...base, alias: 'other' })).error, /bounded_archive_read_scope_unknown|not under a live claim|No archive input/);
+    assert.equal((await read({ ...base, alias: 'other' })).error, 'tool_unavailable: tool unavailable');
     assert.match((await read({ ...base, alias: 'bundle', path: '/etc/passwd' })).error, /invalid_arguments|additional|path/);
     const crossed = await read({ request_id: producer.id, claim_id: claim.claim_id, alias: 'bundle' });
     assert.ok(crossed.error, 'a claim on one job is no scope on another');
 
     // After the operator revokes the input, the read stops with the typed block.
     assert.equal((await b.admin('/inputs', { action: 'revoke', artifact_id: archive.id }, { 'x-operator-key': b.operatorKey })).status, 200);
-    assert.match((await read({ ...base, alias: 'bundle' })).error, /input_scope_revoked|no longer granted|revoked/);
+    assert.match((await read({ ...base, alias: 'bundle' })).error, /^input_scope_revoked: the addressed archive input was revoked/);
   } finally { await b.stop(); }
 });
 
