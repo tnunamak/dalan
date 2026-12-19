@@ -24,7 +24,7 @@ const T0=Date.UTC(2026,11,15,3,0,0); // 21:00 in Chicago
 const THREAD='thread-0001', ENV='env-1';
 const generation={threadId:THREAD,environmentId:ENV,runId:'r1',ordinal:1};
 
-function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,policy={timeZone:'UTC'},withWake=true,paired=true,realAck=false}={}) {
+function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,policy={timeZone:'UTC'},withWake=true,paired=true,realAck=false,legacyAck=false}={}) {
   const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
   for(const m of [migrateW2OwnerPolicy,migrateW2Installation,migrateW2Effects,migrateW2HostReceipt]) m(db);
   db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY, target_worker TEXT NOT NULL)');
@@ -60,7 +60,7 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   if(ackDir) t.after(()=>{diskAck.close();rmSync(ackDir,{recursive:true,force:true});});
   const reopenAck=()=>{ diskAck.close();diskAck=new AckLedger(ackFile); };
   const ackLedger=realAck?{
-    key:(...a)=>diskAck.key(...a),has:k=>diskAck.has(k),exactEffect:k=>diskAck.exactEffect(k),record:(...a)=>diskAck.record(...a),
+    key:(...a)=>diskAck.key(...a),has:k=>diskAck.has(k),exactEffect:k=>diskAck.exactEffect(k),hasExactLegacyAck:k=>diskAck.hasExactLegacyAck(k),record:(key,at,effect)=>diskAck.record(key,at,legacyAck?null:effect),
   }:{key:(...a)=>JSON.stringify(a),has:k=>acks.has(k),exactEffect:k=>acks.get(k),record:(k,_at,effectKey)=>acks.set(k,effectKey)};
   // `failSettle` makes the next N W2 settle writes throw, as a transient Store failure after T3 took the command.
   const gate=withWake?{...wake,settleThread:(...a)=>{ if(t3.failSettle>0) { t3.failSettle--; throw new Error('fixture: transient W2 write failure'); } return wake.settleThread(...a); }}:null;
@@ -311,6 +311,30 @@ test('restart recovers an exact durable T3 receipt without another send or chang
   assert.equal((await f.send(item)).state,'delivered');
   assert.equal(f.sends.length,1);
   assert.equal(JSON.stringify(f.rows.get(item.request_id).report),report);
+});
+
+test('a legacy durable ACK repairs only its exact T3 occurrence after restart, without another send', async t=>{
+  const f=fixture(t,{realAck:true,legacyAck:true}), item=f.job(), row=f.rows.get(item.request_id);
+  f.t3.failSettle=1;
+  assert.equal((await f.send(item)).state,'pending');
+  f.reopenAck();
+  f.tx(()=>reconcileAfterRestart(f.db,f.effects));
+  for(const [field,value] of [['revision',1],['thread_id','fixture-different-thread'],['request_id','fixture-different-request']]) {
+    const original=row[field]; row[field]=value;
+    await f.destination.reconcilePositiveAck(item,row);
+    assert.equal(f.effect(item).state,'uncertain',field);
+    row[field]=original;
+  }
+  await f.destination.reconcilePositiveAck({...item,id:'fixture-different-event'},row);
+  row.report.summary='A different summary';
+  await f.destination.reconcilePositiveAck(item,row);
+  assert.equal(f.effect(item).state,'uncertain','no repair from a different event or body');
+  row.report.summary='done';
+  assert.equal((await f.destination.reconcilePositiveAck(item,row)).state,'confirmed');
+  assert.equal(f.effect(item).state,'host_accepted');
+  assert.equal((await f.send(item)).state,'delivered');
+  assert.equal(f.sends.length,1);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM w2_effects').get().n,1);
 });
 
 // R-157: a watch or usage-break notice is sent with the same `threads send` as a result, so it starts a turn and takes the same gate.

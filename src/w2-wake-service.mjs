@@ -521,14 +521,18 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
   }
 
   /** An exact durable T3 ACK repairs transport acceptance, never turn start. No retry or new authority. */
-  function settleAcknowledgedThread({effectKey,requestId,eventId,threadId,revision,bodyDigest}) {
+  function settleAcknowledgedThread({effectKey,legacy=false,requestId,eventId,threadId,revision,bodyDigest}) {
     return tx(()=>{
-      const route=t3RouteOf(threadId), current=binding(route), row=effects.get(effectKey);
-      if(!row||!current||current.enabled!==1||row.owner_ref!==W2_OWNER||row.action_kind!=='continue'||
+      const route=t3RouteOf(threadId), current=binding(route);
+      // Legacy ACKs have no effect link or revision. Do not guess between competing revisions.
+      const prior=legacy&&effectKey==null?db.prepare(`SELECT * FROM w2_effects
+        WHERE owner_ref=? AND request_id=? AND event_id=? AND action_kind='continue' LIMIT 2`).all(W2_OWNER,requestId,eventId):[];
+      const row=effectKey?effects.get(effectKey):prior.length===1?prior[0]:null;
+      if(!row||!current||current.enabled!==1||row.owner_ref!==W2_OWNER||row.action_kind!=='continue'||row.caller!=='receiver'||
         row.binding_id!==current.binding_id||row.generation!==current.generation||row.request_id!==requestId||
         row.event_id!==eventId||row.revision!==revision||row.body_digest!==bodyDigest||
         !['sending','uncertain'].includes(row.state)) return {ok:true,repaired:false};
-      const repaired=effects.transition(effectKey,row.state,'host_accepted','host_accepted:t3_ack_replay');
+      const repaired=effects.transition(row.effect_key,row.state,'host_accepted','host_accepted:t3_ack_replay');
       return {ok:repaired,repaired};
     });
   }

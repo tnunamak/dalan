@@ -70,6 +70,11 @@ export class AckLedger {
       WHERE a.event_id=? AND a.binding_sha256=? AND a.body_sha256=?`)
       .get(key.eventId,key.bindingSha256,key.bodySha256)?.effect_key??null;
   }
+  hasExactLegacyAck(key) {
+    return !!this.db.prepare(`SELECT 1 FROM acknowledgments a LEFT JOIN acceptance_effects e USING(event_id,binding_sha256)
+      WHERE a.event_id=? AND a.binding_sha256=? AND a.body_sha256=? AND e.effect_key IS NULL`)
+      .get(key.eventId,key.bindingSha256,key.bodySha256);
+  }
   record(key,at=new Date().toISOString(),effectKey=null) {
     this.db.exec('BEGIN IMMEDIATE');
     try {

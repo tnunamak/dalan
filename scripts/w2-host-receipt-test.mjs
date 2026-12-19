@@ -346,6 +346,38 @@ test('after a bridge restart, sending is released as not accepted; host_accepted
   assert.equal(w.row(a.effectKey).state,'rejected_before_accept'); assert.deepEqual(pending,[b.effectKey]);
 });
 
+test('a rotated or disabled binding holds an accepted effect as typed uncertainty without readback', async t=>{
+  for(const restart of [true,false]) {
+    const w=world(t), runner=fakeRunner(w,{queryStage:'turn_started'}), key=w.keyFor('req1');
+    const interrupted={...runner,talk:async(command,args,handle)=>{
+      if(args[0]==='query')return {final:null};
+      await runner.talk(command,args,msg=>msg.op==='receipt'?null:handle(msg));
+      return {final:null};
+    }};
+    // Stop after acceptance, before its first query finishes; let restart or the direct
+    // readback path see an already-changed binding while the row is still host_accepted.
+    let release, accepted;
+    const blocked=new Promise(resolve=>{release=resolve;});
+    const reached=new Promise(resolve=>{accepted=resolve;});
+    const delivery=deliver(w,{...interrupted,talk:async(command,args,handle)=>{
+      if(args[0]==='query') {accepted(); await blocked; return {final:null};}
+      return interrupted.talk(command,args,handle);
+    }});
+    await reached;
+    const row=w.row(key);
+    assert.equal(row.state,'host_accepted');
+    w.tx(()=>w.effects.bind({owner:'owner',kind:'continue',route:ROUTE,enabled:restart,maxUnitCost:restart?2:1}));
+    try {
+      if(restart) assert.deepEqual(w.tx(()=>reconcileAfterRestart(w.db,w.effects)),[]);
+      else assert.deepEqual(await readBack({store:w.store,effects:w.effects,command:{},row,queryId:'changed-binding-query',
+        talk:()=>assert.fail('changed binding must not query'),now:()=>w.clock.now,wallNow:w.wall}),
+        {ok:false,reason:'receipt_binding_changed'});
+      assert.deepEqual([w.row(key).state,w.row(key).reason],['uncertain','uncertain:readback_receipt_binding_changed']);
+      assert.equal(runner.calls.ownerTurns,1);
+    } finally { release(); await delivery; }
+  }
+});
+
 test('restart queries an accepted resume whose reply and first readback were lost, never a second turn',async t=>{
   const w=world(t), runner=fakeRunner(w,{queryStage:'turn_started'});
   const key=w.keyFor('req1'), home='/fixture/readback-home', item={request_id:'req1',id:'evt1',kind:'t3'};
@@ -565,7 +597,9 @@ test('revoked owner route does not query a paired runner or accept a late old re
   const late=fakeRunner(w,{queryStage:'turn_started'});
   const answer=await readBack({store:w.store,effects:w.effects,command:{argv:['fixture'],tail:[]},row,
     queryId:'qid-0000001',talk:late.talk,now:()=>w.clock.now,wallNow:w.wall});
-  assert.deepEqual(answer,{ok:false,reason:'binding_revoked'});
+  // The accepted effect is held as typed uncertainty (fxl-doc-readback-restart), never queried or resent.
+  assert.deepEqual(answer,{ok:false,reason:'receipt_binding_changed'});
+  assert.equal(w.row(row.effect_key).state,'uncertain');
   assert.equal(late.calls.queries,0);
   assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_receipts').get().n,0);
 });
