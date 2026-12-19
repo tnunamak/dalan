@@ -86,7 +86,7 @@ import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResul
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
-import { evaluateFrozenAdmission, freezePublication, requirePublicationTarget, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPlanUnavailable, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
+import { evaluateFrozenAdmission, freezePublication, publicationScopeDigest, publicationSourceWitness, requirePublicationRoute, requirePublicationTarget, migrateFrozenPublication, migrateFrozenRequirements, publicFrozenRequirements, readFrozenPlanUnavailable, readFrozenPublication, readFrozenRequirements, recordFrozenPublication, recordFrozenRequirements } from './delegated-frozen-requirements.mjs';
 import {destinationVersion,validT3ThreadId} from './destinations/index.mjs';
 
 function deliveryColumns(value) {
@@ -2784,9 +2784,13 @@ export class Store {
   publicationTarget(requestId) {
     return readFrozenPublication(this.db,requestId)?.base_ref??null;
   }
+  requirePublicationAdmission(payload) {
+    requirePublicationTarget(payload,{ownerPrBase:this.ownerPrBaseAtAdmission(payload)});
+    requirePublicationRoute(payload);
+  }
   verificationRequirements(payload,execution,{warn=true}={}) {
     // M-509: a job that must be published and has no selected target is refused here, at admission and in its preview alike.
-    requirePublicationTarget(payload,{ownerPrBase:this.ownerPrBaseAtAdmission(payload)});
+    this.requirePublicationAdmission(payload);
     return evaluateFrozenAdmission(payload,{execution,readConfig:this.readOwnerVerificationConfig,
       onWarning:code=>{if(warn) {try {this.onVerificationConfigWarning(payload.request_id,code);}catch{}}}});
   }
@@ -2822,6 +2826,7 @@ export class Store {
     // A retry under an existing request_id returned above and keeps its admitted consumer.
     if((consumer==null||consumer===UNNAMED_LEGACY)&&w1LegacyAdmissionClosed(this.w1Release)) throw consumerRequiredError();
     admitInputKinds(payload); // W4: only typed inputs; an exact retry returned above (w4-route.mjs)
+    if(acceptedFrozenRequirements!==undefined) this.requirePublicationAdmission(payload); // Precomputed verification must not skip admission.
     identity=w2ReturnIntent(identity,w2Horizon);
     let relationship;
     if(inheritedOwnerHash) {
@@ -2888,8 +2893,7 @@ export class Store {
     recordFrozenPublication(this.db,id,{...publication,source:{version:1,work_id:id,owner_hash:ownerHash,
       relationship_id:relationship?.relationship_id??null,request_digest:payloadHash,revision:m.revision,
       repository:originalSource?{name:originalSource.github_repo,oid:originalSource.base_sha}:null,
-      scope_sha256:hash(JSON.stringify(canonical({execution_scope:payload.execution_scope,scope_paths:payload.scope_paths??[],
-        scope_text:payload.scope_text??null,output_paths:payload.output_paths??[]}))),
+      scope_sha256:publicationScopeDigest(payload),
       execution:execution??defaultExecution,delivery_mode:deliveryAdapter,disclosure:'not_qualified'}});
 
     // W5's part of the admission receipt (v3 line 612), from this same frozen snapshot.
@@ -4791,7 +4795,7 @@ export class Store {
     const lifecycle_events=events.map(({type,at,actor,reason})=>({type,at,actor,reason,
       ...(report?.delegated_result&&type.startsWith('check_')?{evidence_scope:HOST_CHECK_EVIDENCE_SCOPE}:{})}));
 
-    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
+    return {...this.destinationFields(id),...(this.pullQueue.row(id)?{work_order_id:this.pullQueue.row(id).work_order_id,child_request_id:id}:{}),request_id:id,timing,supersedes,superseded_by,revises,...(follows?{follows:{...follows}}:{}),revised_by:this.newerRevision(id),apply:this.applyState(id),target_worker:a.target_worker,assignment:JSON.parse(a.payload),delivery_mode:a.delivery,t3_muted:this.deliveryMuted(id),thread_id:a.thread_id||null,environment_id:a.environment_id||null,parent_generation:a.parent_generation??null,status:a.status,...(questionDeclined?{blocked_reason:'question_declined'}:{}),execution:a.execution,required_capabilities:a.required_capabilities?JSON.parse(a.required_capabilities):[],review:!!a.review,created_at:a.created_at,valid_until:a.valid_until??null,valid_until_source:a.valid_until_source??null,expiry_requeues:a.expiry_requeues??0,...this.failureFields(id),cancelled_at:a.cancelled_at,cancelled_reason:a.cancelled_reason??null,cancellation_requested:!!a.cancelled_at,authority_revoked:authorityRevoked,...this.sandboxStop(id,authorityRevoked),claim,progress,lifecycle_events,use_states:useStates(this.db,{id,status:a.status,report,events}),report:report??null,late_evidence,delivery,...(resultDelivery?{result_delivery:resultDelivery}:{}),consumer:a.consumer,action:a.action??null,consumption:consumptionOf(this.db,id),watch,owner_notes:this.ownerNoteReceipts(id),...this.workerRunsFor(id),...this.workerPublishedFor(id),...this.workerPushView(id),publication_authority:this.publicationAuthority(id),publication_source:this.publicationSource(id,a),worker_break_notices:this.breakNotices(id),claim_denied:this.claimDenial(id),skipped_by_worker:a.skipped_at?{at:a.skipped_at,listed_count:a.listed_count,passed_over:a.passed_over}:null,decision:this.latestDecision(id),pr_preflights:this.db.prepare("SELECT phase,evidence FROM pr_preflights WHERE request_id=? ORDER BY CASE phase WHEN 'submit' THEN 0 ELSE 1 END").all(id).map(row=>({phase:row.phase,...JSON.parse(row.evidence)}))};
   }
   // D9: store the worker's own run receipts in the report transaction.
   recordWorkerRuns(id,claimId,{runs,run_limit}) {
@@ -4827,6 +4831,10 @@ export class Store {
     if(!claim) return {worker_runs:[],worker_run_limit:null};
     return {worker_runs:this.db.prepare('SELECT command,exit_code,output_tail,created_at,kind FROM worker_runs WHERE request_id=? AND claim_id=? ORDER BY seq').all(id,claim).map(({kind,...row})=>({...row,source:'worker_reported',...(kind?{kind}:{})})),
       worker_run_limit:this.db.prepare('SELECT limit_text FROM worker_run_limits WHERE request_id=? AND claim_id=?').get(id,claim)?.limit_text??null};
+  }
+  publicationSource(id,a) {
+    return publicationSourceWitness(readFrozenPublication(this.db,id),JSON.parse(a.payload),
+      a.execution,a.delivery_adapter,a.relationship_id);
   }
   // D10: the work's current publication authority, read fresh at each effect. null when the work has no relationship.
   publicationAuthority(id) {

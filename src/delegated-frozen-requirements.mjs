@@ -112,6 +112,31 @@ export function freezePublication(assignment,{baseAdvance,ownerPrBase}={}) {
   const ownerBase=pinnedBaseRef(assignment)===undefined?owned:undefined;
   return {...(publication!==undefined?{publication}:{}),...(baseRef!==undefined?{base_ref:baseRef}:{}),...(ownerBase!==undefined?{owner_pr_base:ownerBase}:{}),base_advance:advance};
 }
+// No qualified whole route exists for an admitted publication leg in this build.
+export function requirePublicationRoute(assignment) {
+  const effect=publicationIntent(assignment);
+  if(effect!=='branch'&&effect!=='draft') return;
+  throw Object.assign(refuse('publication_route_unqualified',
+    `Publication ${effect} needs a qualified route; this job was not admitted. No branch or draft will be created.`),
+    {fix:'If a sealed patch is enough, explicitly resubmit with publication: patch_only (CLI: --publication patch_only).'});
+}
+export function publicationScopeDigest(assignment) {
+  return fingerprint({execution_scope:assignment.execution_scope,scope_paths:assignment.scope_paths??[],
+    scope_text:assignment.scope_text??null,output_paths:assignment.output_paths??[]});
+}
+// Owner readback exposes only an opaque binding, never the owner identifier or request digest.
+export function publicationSourceWitness(frozen, assignment, execution, deliveryAdapter, relationship) {
+  const source=frozen?.source, pin=assignment?.inputs?.length===1?assignment.inputs[0]:null;
+  if(source?.version!==1||!pin||source.work_id!==assignment.request_id||
+    source.repository?.name!==pin.github_repo||source.repository?.oid!==pin.base_sha||
+    source.scope_sha256!==publicationScopeDigest(assignment)||source.execution!==execution||
+    source.delivery_mode!==deliveryAdapter||source.relationship_id!==relationship||
+    source.disclosure!=='not_qualified') return null;
+  return {source_sha256:fingerprint({source,publication:frozen.publication??null,base_ref:frozen.base_ref??null,
+    owner_pr_base:frozen.owner_pr_base??null,base_advance:frozen.base_advance}),
+    scope_sha256:source.scope_sha256,delivery_adapter:source.delivery_mode,
+    operation:frozen.publication??null,base_ref:frozen.base_ref??null,base_advance:frozen.base_advance};
+}
 export function recordFrozenPublication(db, requestId, frozen) {
   if (!db.isTransaction) throw new Error('frozen publication requires the admission transaction');
   db.prepare('INSERT INTO frozen_publication(request_id,fields) VALUES(?,?)').run(requestId, JSON.stringify(frozen));
