@@ -18,7 +18,13 @@ const snapshot=async adapter=>{
     assert.equal(response.status,200);
     const reply=await response.json();assert(!reply.error,JSON.stringify(reply.error));return reply.result;
   };
-  return {discover:await call('server/discover'),initialize:await call('initialize',{protocolVersion:'2025-11-25'}),tools:await call('tools/list'),events:await call('events/list')};
+  const catalog={discover:await call('server/discover'),initialize:await call('initialize',{protocolVersion:'2025-11-25'}),tools:await call('tools/list'),events:await call('events/list')};
+  // An authenticated tools/list also names the bridge's current worker release (r091-harness-claim-freshness), and its schema digest
+  // differs by profile by design. The frozen catalog is everything else, so each snapshot keeps the release block aside, unenumerated.
+  const release=catalog.tools._meta?.['dev.dalan/worker-release'];
+  delete catalog.tools._meta;
+  Object.defineProperty(catalog,'release',{value:release,enumerable:false});
+  return catalog;
 };
 const adapters=[];
 async function start(profile){
@@ -41,6 +47,9 @@ try {
     // External issuers advertise the legacy scope names, matching the protected-resource metadata and challenge.
     tool.securitySchemes=[{type:'oauth2',scopes:[read?'dot-bridge.read':'dot-bridge.work']}];
   }
+  const {release}=stableCatalog;
+  assert(release&&release.version===version&&/^[a-f0-9]{64}$/.test(release.release_id)&&/^[a-f0-9]{64}$/.test(release.instructions_sha256)&&
+    /^[a-f0-9]{64}$/.test(release.schema_sha256)&&release.event_id==='release_'+release.release_id,'authenticated tools/list names the current worker release');
   assert.equal(encode(stableCatalog),encode(golden),'default OAuth catalog diverged from stable profile');
   const before=JSON.stringify(stable.q('SELECT * FROM job_questions'));
   for(const name of questionNames){

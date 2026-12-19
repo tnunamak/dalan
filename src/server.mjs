@@ -2949,7 +2949,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
     case 'ping': return {};
     // Modern catalogs are process-wide. A worker's capability controls tools/call authority, not its cached schemas.
     // legacy-v46 keeps its pinned per-worker surface for compatibility.
-    case 'tools/list': return {ttlMs:0,cacheScope:'private',...(!principal.local?{_meta:{[releaseMetadataKey]:workerRelease.metadata}}:{}),tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
+    case 'tools/list': return {ttlMs:0,cacheScope:'private',...(!principal.local&&catalogProfile!=='legacy-v46'?{_meta:{[releaseMetadataKey]:workerRelease.metadata}}:{}),tools:catalogProfile==='legacy-v46'?advertisedTools.filter(t=>!(t3Tools.has(t.name)||notifyTools.has(t.name))||hasCapability(workers,principal.worker,'t3')):advertisedTools};
     case 'tools/call': {
       if(sealing()) {
         const result=quiesceRpcRefusal();
