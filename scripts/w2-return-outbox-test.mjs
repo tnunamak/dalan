@@ -6,15 +6,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
-import {fakeRunner} from './w2-fake-runner.mjs';
+import {fakeRunner,fakeSupervisorEdition,fakeSupervisorProof} from './w2-fake-runner.mjs';
 
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-w2-outbox-'));
 process.env.HOME=home; // src/workspace.mjs reads HOME at import
 process.env.DOT_BRIDGE_MIN_FREE_BYTES='0';
 process.on('exit',()=>fs.rmSync(home,{recursive:true,force:true}));
 const {Store}=await import('../src/store.mjs');
-const {createW2Wake}=await import('../src/w2-wake-service.mjs');
-const {W24_PARTS,recordW24Receipt}=await import('../src/w2-route-qualification.mjs');
+const {createW2Wake,sessionFingerprint}=await import('../src/w2-wake-service.mjs');
+const {W24_PARTS}=await import('../src/w2-route-qualification.mjs');
 
 const T0=Date.now()-60000, MIN=60000, SESSION='11111111-2222-4333-8444-555555555555';
 const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:60*MIN};
@@ -29,9 +29,12 @@ function harness(t,capacity=10) {
   const runner=fakeRunner(w,{});
   const wake=createW2Wake({store,clock:()=>w.clock.now,talk:runner.talk,bridgeUid:1000,runnerFile:'/x',resumeCli:'/y',stateDir:dir,
     autoContinuationEnabled:true,resumeConfigs:()=>[{configDir:'/o/.claude',home:'/o',configExplicit:false}],checkResumeTools:()=>({ok:true,servers:['dalan']}),
+    observeSessionFingerprint:inst=>sessionFingerprint(inst,fakeSupervisorEdition),observeSupervisor:fakeSupervisorProof(sessionFingerprint),
     inspectSession:async id=>id===SESSION?{state:'active',record:{transcript_path:transcript,cwd:'/o/p',config_dir:'/o/.claude',home:'/o',config_explicit:false}}:{state:'unknown'}});
   // A W2.4 pass is recorded for every part (v3:60), or no session binding is qualified.
-  for(const part of W24_PARTS) recordW24Receipt(store.db,{part,evidenceRef:`fixture-w24-${part}`,now:T0});
+  const pair=wake.pair;
+  wake.pair=async options=>{const result=await pair(options);if(result.ok)for(const part of W24_PARTS)
+    assert.equal(wake.w24Record({part,evidenceRef:`fixture-w24-${part}`}).ok,true);return result;};
   const submit=id=>{
     store.submit({schema_version:1,request_id:id,brief:'outbox',inputs:[],expected_output:'one',execution_scope:'read-only'},{mode:'resume',address:`claude:${SESSION}`},'','owner');
     return store.claim(id,'worker-a','sub-a',capacity);

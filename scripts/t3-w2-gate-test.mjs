@@ -15,9 +15,9 @@ import {T3PreDispatchError} from '../src/t3-transport.mjs';
 import {W2_LIMITS,continuationCaps,createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {migrateW2HostReceipt,reconcileAfterRestart} from '../src/w2-host-receipt.mjs';
 import {generateReceiptKeyPair,migrateW2Installation,repairInstallation} from '../src/w2-installation.mjs';
-import {W24_PARTS,recordW24Receipt} from '../src/w2-route-qualification.mjs';
+import {W24_PARTS} from '../src/w2-route-qualification.mjs';
 import {migrateW2OwnerPolicy} from '../src/w2-owner-policy.mjs';
-import {CLARIFY_ROUTE,MASTER_ROUTE,createW2Wake} from '../src/w2-wake-service.mjs';
+import {CLARIFY_ROUTE,MASTER_ROUTE,createW2Wake,sessionFingerprint} from '../src/w2-wake-service.mjs';
 import {wakeCommand,wakeStatus} from '../src/wake-cli.mjs';
 
 const T0=Date.UTC(2026,11,15,3,0,0); // 21:00 in Chicago
@@ -38,11 +38,12 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   // and lets the route-record decision pass, so these tests reach the gates they name.
   const wake=createW2Wake({store,clock:()=>w.now,talk:async()=>assert.fail('a T3 start never talks to the wake runner'),
     runnerFile:'/x',resumeCli:'/y',stateDir:'/z',autoContinuationEnabled,servingReleaseId:'fixture-release',bridgeUid:1000,
+    observeSessionFingerprint:inst=>sessionFingerprint(inst,'fixture-supervisor-edition'),
     observeRouteFingerprint:inst=>({release:'fixture-release',protocol:'fixture-v1',permission:`installation:${inst.installationId}`}),
     routeDecide:({paired_route})=>paired_route!=='chatgpt-dots'?{qualified:false,reasons:['no fixture receipts'],receipt_refs:[]}:{qualified:true,reasons:[],receipt_refs:[{receipt_id:'fixture-r1',scenario:'submit',work_id:'req_fixture_1',attempt_id:'run_fixture_1',evidence_ref:'fixture-ref-1'}]}});
   if(paired) {
-    for(const part of W24_PARTS) recordW24Receipt(db,{part,evidenceRef:`fixture-w24-${part}`,now:T0});
     tx(()=>repairInstallation(db,{owner:'owner',harness:'claude',receiptPublicKeyPem:generateReceiptKeyPair().publicKeyPem,isolation:'isolated-account',osUid:996,now:T0}));
+    for(const route of [MASTER_ROUTE,CLARIFY_ROUTE])for(const part of W24_PARTS)assert.equal(wake.w24Record({route,part,evidenceRef:`fixture-${route}-${part}`}).ok,true);
   }
   if(policy) wake.policy(policy);
   if(wakeOn) tx(()=>{

@@ -56,3 +56,9 @@ export function fakeRunner(w,{owner='delivered',before={},dieAt=null,receiptKeys
   return {talk,calls};
 }
 
+
+export const fakeSupervisorEdition='fixture-supervisor-edition';
+export const fakeSupervisorProof=(sessionFingerprint,states={})=>async({sessionId,installation,stopGeneration,route,requestNonce})=>({
+  ...installation,sessionId,stopGeneration,route,requestNonce,release:sessionFingerprint(installation,fakeSupervisorEdition).release,
+  state:'stopped',durable:true,...states,
+});

@@ -29,7 +29,7 @@ const unavailable=(reason,fix,detail)=>Object.assign(new Error(reason===AUTO_CON
   ?`${AUTO_CONTINUATION_REFUSAL}: this release does not start a session by itself`:`${continuationUnavailableReason} (${reason}${typeof detail==='string'?`:${detail}`:''})`),
   {code:reason===AUTO_CONTINUATION_REFUSAL?AUTO_CONTINUATION_REFUSAL:reason==='route_unqualified'?'route_unqualified':CONTINUATION_UNAVAILABLE,
   fix:[...(fix?[fix]:[]),'read results with: dalan inbox --all (each finished job is kept there)']});
-const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_hours --evidence REF | dalan wake w24 status';
+const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_hours --evidence REF [--clarify] | dalan wake w24 status';
 /** `dalan wake policy` cap flags and the policy cap each sets (src/w2-owner-policy.mjs POLICY_CAP_FIELDS). */
 const CAP_FLAGS=Object.freeze({'--max-per-chain':'chain','--max-per-binding-24h':'binding24h','--max-per-owner-24h':'owner24h'});
 const POLICY_USAGE='usage: dalan wake policy [--zone IANA_ZONE] [--quiet HH:MM-HH:MM[,...]] [--presence-required | --no-presence-required] [--max-per-chain N] [--max-per-binding-24h N] [--max-per-owner-24h N]';
@@ -81,12 +81,12 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
     if(sub==='status'&&rest.length===1) return ask('w24','GET');
     const evidence=value('--evidence');
     if(sub!=='record'||!part||part.startsWith('--')||!evidence) throw new Error(W24_USAGE);
-    const result=await ask('w24','POST',{part,evidence_ref:evidence});
+    const result=await ask('w24','POST',{part,evidence_ref:evidence,...(rest.includes('--clarify')?{route:'harness:claude:clarify'}:{})});
     if(!result?.ok) throw Object.assign(new Error(`${result?.reason??'bridge_refused'}: ${result?.detail??'the bridge did not record the W2.4 pass'}`),{code:result?.reason??'bridge_refused'});
     return result;
   }
   if(action==='present') {
-    // Run by the Claude Code UserPromptSubmit hook: the owner typed, so they are present for five minutes. Never fails the prompt.
+    // Session hook only, not proof of human presence. Never fails the prompt.
     try { return await ask('present','POST',{surface:'user-prompt-hook'}); } catch { return {ok:false,reason:'bridge_unavailable'}; }
   }
   if(action==='record') {

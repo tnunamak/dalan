@@ -664,6 +664,6 @@ test('a changed observation cannot reuse a signed receipt ID',async t=>{
   const write=value=>w.tx(()=>recordReceipt(w.db,w.effects,signed(w.keys,kid,value),{now:w.clock.now,wallNow:w.wall(),expectedEffectKey:key}));
   assert.equal(write({...facts,stage:'receiver_stored'}).ok,true);
   assert.equal(write({...facts,stage:'receiver_stored'}).replayed,true);
-  assert.equal(write({...facts,stage:'turn_started',execution:{kind:'host_run',run_id:'fixture-run'}}).reason,'receipt_id_conflict');
+  assert.equal(write({...facts,stage:'turn_started',execution:{kind:'host_run',run_id:'fixture-run'}}).reason,'receipt_replay_mismatch');
   assert.equal(w.row(key).state,'uncertain');
 });
