@@ -50,7 +50,7 @@ export function routeWidth(store, worker) {
   const row = record(store, worker), limit = store.workerClaimLimit(worker), declared = declaredMaxJobs(store, worker);
   const bound = declared === null ? limit : Math.min(limit, declared);
   if (row?.width == null) return { worker, width: W1_UNQUALIFIED_RESERVATION_WIDTH, source: 'default', declared_max_jobs: declared, generation: row?.generation ?? 0 };
-  return { worker, width: Math.max(W1_UNQUALIFIED_RESERVATION_WIDTH, Math.min(row.width, bound)), source: 'record', recorded_width: row.width,
+  return { worker, width: Math.max(W1_UNQUALIFIED_RESERVATION_WIDTH, Math.min(row.width, bound)), source: 'record', recorded_width: row.width, live_connection_required: true,
     job_limit: limit, declared_max_jobs: declared, evidence: row.evidence, set_by: row.set_by, set_at: row.set_at, generation: row.generation };
 }
 

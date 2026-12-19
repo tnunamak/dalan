@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { Store } from './store.mjs';
-import { parseWorkers } from './workers.mjs';
+import { LEGACY_PROFILE, parseWorkers } from './workers.mjs';
 import { W1_UNQUALIFIED_RESERVATION_WIDTH, w1Domain } from './w1-chooser.mjs';
 import { createHash } from 'node:crypto';
 import { pollGeneration } from './w4-returning-poll.mjs';
@@ -34,9 +34,9 @@ function fixture(t, limits = {}, options = {}) {
   }
   let poll = 0;
   // One poll: the same call the worker claim tool makes with next=8, granting through the single-claim path.
-  const batch = async next => {
-    const { claims, acquisition_receipt } = await store.claimBatch({ next, available: 8, worker, subject, connectionId: null, claimant: 'pool-a-run', acquisitionId: `poll-${++poll}`, leaseMs: 3600000 },
-      (id, acquisitionId, mode) => store.claim(id, 'pool-a-run', subject, 8, null, worker, acquisitionId, 3600000, null, null, mode));
+  const batch = async (next,connectionId=null) => {
+    const { claims, acquisition_receipt } = await store.claimBatch({ next, available: 8, worker, subject, connectionId, claimant: 'pool-a-run', acquisitionId: `poll-${++poll}`, leaseMs: 3600000 },
+      (id, acquisitionId, mode) => store.claim(id, 'pool-a-run', subject, 8, null, worker, acquisitionId, 3600000, null, connectionId, mode));
     return { granted: claims.filter(c => c.claim_id).length, slots: acquisition_receipt?.slots ?? [] };
   };
   const refusal = fn => { try { fn(); } catch (error) { return JSON.parse(error.message).error; } return null; };
@@ -57,14 +57,15 @@ test('a route with no record gets exactly one seat per poll, and the advice widt
 
 test('a route with a record of N gets at most N seats per poll; removing it returns to one at the next poll', async t => {
   withW1(t, true);
-  const f = fixture(t);
+  const connectionId='seat-test-connection';
+  const f = fixture(t,{}, {destinationProfile:()=>LEGACY_PROFILE,connectionIsLive:id=>id===connectionId});
   const set = f.store.setRouteWidth(worker, 3, { evidence: 'measured: pool-a starts 3 jobs from one poll', expectedGeneration: 0, actor: 'operator' });
   assert.deepEqual([set.width, set.source, set.generation], [3, 'record', 1]);
-  assert.equal((await f.batch(8)).granted, 3);
-  assert.equal((await f.batch(2)).granted, 2, 'the worker may ask for fewer');
+  assert.equal((await f.batch(8,connectionId)).granted, 3);
+  assert.equal((await f.batch(2,connectionId)).granted, 2, 'the worker may ask for fewer');
   f.store.setRouteWidth(worker, null, { expectedGeneration: 1, actor: 'operator' });
   assert.equal(f.store.routeWidths().find(w => w.worker === worker).source, 'default');
-  assert.equal((await f.batch(8)).granted, 1);
+  assert.equal((await f.batch(8,connectionId)).granted, 1);
   const audit = f.store.db.prepare('SELECT generation,width,previous_width FROM w1_route_width_audit ORDER BY seq').all().map(r => ({ ...r }));
   assert.deepEqual(audit, [{ generation: 1, width: 3, previous_width: null }, { generation: 2, width: null, previous_width: 3 }]);
 });
@@ -79,7 +80,8 @@ test('a record above the job limit, without evidence, with a stale generation or
   assert.equal(write(4, { expectedGeneration: 2 }), 'generation_conflict');
   assert.equal(write(0), 'invalid_route_width');
   assert.equal(write(4), null);
-  assert.equal(f.store.reservationWidth(worker), 4);
+  assert.equal(f.store.routeWidths().find(w=>w.worker===worker).recorded_width,4);
+  assert.equal(f.store.reservationWidth(worker),1,'record does not qualify an unpaired caller');
   // The history is append-only and the record is never deleted.
   for (const sql of ['DELETE FROM w1_route_width_audit', "UPDATE w1_route_width_audit SET actor='x'", 'DELETE FROM w1_route_widths', 'UPDATE w1_route_widths SET width=8'])
     assert.throws(() => f.store.db.exec(sql), /append-only|retained|generation/);

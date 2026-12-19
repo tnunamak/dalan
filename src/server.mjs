@@ -1627,7 +1627,8 @@ function batchRoom(principal,freeSlots,handoffSlots) {
   const {free_lanes,ready,ready_queued,available,gap_wait_ms,unstarted_claim_limited}=store.batchClaimRoom(subject,worker,redeliveryLimits.laneCapacity,claimCapacity);
   const offer=describePullOffer({declared:freeSlots,advised:available,free:free_lanes,available,ready:ready.length,handoffSlots});
   // W1-03 (Amendment 6): one poll reserves at most the route's width, so the advice never asks for more than a batch grants.
-  const next=Math.min(offer.next,store.reservationWidth(worker)), evidence=offer.evidence;
+  const route=store.routeReservation(worker,subject,principal.builtin?(principal.connection_id??''):null);
+  const next=Math.min(offer.next,route.width), evidence=route.source==='disabled'?offer.evidence:{...offer.evidence,route_width:store.routeReservationView(route)};
   return {free_lanes,ready,ready_queued,available,desired:evidence.effective_worker_slots,next,evidence,gap_wait_ms,unstarted_claim_limited};
 }
 function compactPickupEntry(row) {
@@ -1865,8 +1866,10 @@ function handOffOnPoll(principal,connectionId,signal) {
 }
 
 // Returns {jobs}, {empty,waited_ms} or {} (no handoff: the caller keeps the old hint). Never throws: the finish is stored.
+// A finish hands over up to maxJobs claimed jobs, never more than the free lanes: the first claim is keyed handoff-<claim_id>,
+// the others handoff-<claim_id>-n<n>, so a repeated finish gets the same jobs back and takes no more.
 // A qualified exchange consumes at most one fresh seat. Extra historical slots are read only for exact old replays.
-async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJobs=maxJobs,idleLeaseMs,onlyWhenEmpty=false,recoverOnly=false,signal,exchange=null,verifiedExchange=false}) {
+async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJobs=maxJobs,widthTicket=null,idleLeaseMs,onlyWhenEmpty=false,recoverOnly=false,signal,exchange=null,verifiedExchange=false}) {
   const jobs=[]; // claimed so far: an error after a claim must still report it, or the job idles until its lease ends
   try {
     const {worker,subject}=principal;
@@ -1879,9 +1882,9 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
       row.connection_id===connectionId&&store.mayAct(worker,row.request_id)&&!store.leaseExpired(row)&&
       (!verifiedExchange||!signal?.aborted&&store.exactExchangeRun(row,currentTransportSession(),connectionId).ok)?handoffReplay(row,store):null;
     const acquisitionFor=n=>n===0?base:`${base}-n${n}`;
-    const claim=async(next,acquisition_id)=>{
+    const claim=async(next,acquisition_id,slot)=>{
       try {
-        const job=await tool('claim',{request_id:next,claimant:held.claimant,acquisition_id,lease_ms},principal,undefined,signal,null,null,startMs,runCap,verifiedExchange&&exchange?{key:exchange.finish_key,signal}:null);
+        const job=await tool('claim',{request_id:next,claimant:held.claimant,acquisition_id,lease_ms},principal,undefined,signal,null,null,startMs,runCap,verifiedExchange&&exchange?{key:exchange.finish_key,signal}:null,{ticket:widthTicket,slot});
         return job&&typeof job.error!=='string'&&job.claim_id?{...job,already_claimed:true}:null;
       } catch { return null; }
     };
@@ -1921,9 +1924,9 @@ async function runHandoff({principal,requestId,claimId,waitMs,maxJobs=1,maxNewJo
             const prior=replay(stuck);
             return {jobs,...(prior?{replays:[prior]}:{})};
           }
-          if(signal?.aborted||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))) return jobs.length?{jobs}:{};
+          if(signal?.aborted||(batchClaimProfile&&phaseTrace.handoffBackingOff(worker))||!store.routeReservationAllows(widthTicket,jobs.length,worker,subject,connectionId)) return jobs.length?{jobs}:{};
           tried.add(fresh[0].request_id);
-          const job=await claim(fresh[0].request_id,slot);
+          const job=await claim(fresh[0].request_id,slot,jobs.length);
           if(job) { jobs.push(job); if(jobs.length>=maxNewJobs) return {jobs}; }
           const left=freshRoom();
           if(left<=0) return jobs.length?{jobs}:{};
@@ -2017,11 +2020,12 @@ async function finishReply(reply,{principal,requestId,claimId,outcome,signal}) {
     const recoverOnly=reply.duplicate===true||!!exchange&&!exchangeOpen||(batchClaimProfile&&setting.maxJobs>1&&!workingBatch);
     // Poll refill can add the next job after a start. Preserve replay of earlier larger cohorts.
     // M-086: a finish grants no more fresh seats than the route's reservation width (1 unqualified).
-    const maxNewJobs=verifiedExchange?Math.min(1,setting.maxJobs,store.reservationWidth(principal.worker)):
-      setting.onPoll?1:Math.min(setting.maxJobs,store.reservationWidth(principal.worker));
-    const {jobs,replays,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,maxNewJobs,idleLeaseMs:setting.idleLeaseMs,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly,signal,exchange,verifiedExchange}),job=jobs?.[0];
+    const widthTicket=store.routeReservation(principal.worker,principal.subject,principal.builtin?(principal.connection_id??''):null);
+    const maxNewJobs=verifiedExchange?Math.min(1,setting.maxJobs,widthTicket.width):
+      setting.onPoll?1:Math.min(setting.maxJobs,widthTicket.width);
+    const {jobs,replays,empty,waited_ms}=await handOffNextJob({principal,requestId,claimId,waitMs:setting.waitMs,maxJobs:setting.maxJobs,maxNewJobs,widthTicket,idleLeaseMs:setting.idleLeaseMs,onlyWhenEmpty:setting.onlyWhenEmpty,recoverOnly,signal,exchange,verifiedExchange}),job=jobs?.[0];
     if(exchangeOpen) disposeFinishExchange(exchange,{job:job??replays?.[0],empty,principal,signal,verifiedExchange});
-    reply={...reply,...exchangeField(exchange)};
+    reply={...reply,...exchangeField(exchange),...(widthTicket.source==='disabled'?{}:{route_width:store.routeReservationView(widthTicket)})};
     log({kind:'finish_handoff',request_id:requestId,next_request_id:job?.request_id??null,jobs:jobs?.length??0,result:job?'claimed':empty?'empty':'none',waited_ms:waited_ms??0});
     const {next_queued,next_action,...rest}=reply;
     const recovered=replays?.length?{handoff_replays:replays}:{};
@@ -2234,7 +2238,7 @@ async function trackRestartEffect(run) {
 }
 
 // Record the call on the claim it names (one UPDATE); a thrown error or a structured {error} result is kept as the last tool error.
-async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null) {
+async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null,handoffReservation=null) {
   if(!registryDefinition&&!toolNames.has(name)) throw new Error('unknown tool');
   if(sealing()||(quiescing()&&toolAnnotations[name]?.readOnlyHint!==true&&
     !(restartPhase==='draining'&&drainingHeldTools.has(name)))) {
@@ -2251,7 +2255,7 @@ async function tool(name,a,principal,notifyMeta,signal,batchMode=null,registryDe
       !holdsLiveGrant(principal.worker,a.request_id,a.claimant,principal.subject,a.acquisition_id)) {
       assertRepoAllowed(principal.worker,store.get(a.request_id).assignment);
     }
-    const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode,registryDefinition,handoffStartMs,runCap,exchange);
+    const result=await dispatchTool(name,a,principal,notifyMeta,signal,batchMode,registryDefinition,handoffStartMs,runCap,exchange,handoffReservation);
     if(typeof result?.error==='string') error=redactNote(result.error);
     else error=skippedCheckActivity(name,result);
     const worked=(name==='read_file'&&typeof result?.text==='string'&&result.text.length>0)||
@@ -2312,7 +2316,7 @@ function withClaimErrorAdvice(result,args,principal,recovery) {
     structuredContent:{...result.structuredContent,...detail,...room,guidance}};
 }
 
-async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null) {
+async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,registryDefinition=null,handoffStartMs=null,runCap=null,exchange=null,handoffReservation=null) {
   const t3Audit=(t3Tools.has(name)||notifyTools.has(name))?await loadT3Audit():null;
   if(t3Audit) t3Audit.admitT3Audit(store.db,principal.worker,principal.subject);
   if(!registryDefinition) store.recordWorkerCall(principal.subject,toolNames.has(name)?name:'unknown',principal.worker,{completedPoll:name!=='list_pending'});
@@ -2547,7 +2551,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const idleLease=a.heartbeat_ms===undefined?a.lease_ms:Math.min(a.heartbeat_ms*3,a.lease_ms??store.limits.leaseMs);
         assertNewWorkOpen();
         mark('grant_transaction');
-        const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,idleLease,ctx,principal.builtin?(principal.connection_id??''):null,batchMode,a.run_timeout_ms,handoffStartMs,runCap,exchange);
+        const claimed=store.claim(requestId,claimant,subject,claimCapacity,preflight,worker,a.acquisition_id,idleLease,ctx,principal.builtin?(principal.connection_id??''):null,batchMode,a.run_timeout_ms,handoffStartMs,runCap,exchange,handoffReservation);
         mark('prepare_reply');
         const grant=store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(requestId);
         if(!retry) phaseTrace.claimed({requestId,worker,subject,claimId:claimed.claim_id,handoff:String(a.acquisition_id??'').startsWith(HANDOFF_ACQUISITION_PREFIX),
