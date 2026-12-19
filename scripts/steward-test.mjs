@@ -2041,3 +2041,41 @@ test('a persistently omitted owner-state item does not pin a legacy cohort', asy
   assert.ok(omissionErrors.length > 0 && omissionErrors.length < 8, 'omissions are visible without being reported every pass');
   assert.ok(omissionErrors.every(error => error.code === 'owner_state_omitted'));
 });
+
+test('invalid owner-state success frames stop all actions and preserve the cohort', async t => {
+  for (const [name, reply] of [
+    ['missing array', {}], ['null array', {states:null}],
+    ['unsolicited row', {states:[{request_id:'fixture-owned-other',status:'finished'}]}],
+    ['malformed row', {states:[{request_id:'fixture-cohort',status:null}]}],
+  ]) await t.test(name,async()=>{
+    const w=world({repos:{[REPO]:repoEntry({repair:repair()})}});
+    w.addJob(finishedJob('fixture-cohort'));
+    w.addJob(finishedJob('fixture-owned-other'));
+    const note = JSON.stringify({reason:'owner_state_error: not_owned',policy:'policy-1'});
+    w.record.note('ineligible:fixture-cohort','fixture-cohort','ineligible',note);
+    w.ops.scanReceipts=async()=>[{id:'fixture-cohort',capability:'fixture'}];
+    let repairs=0;
+    w.ops.listPulls=async()=>{repairs++; return [];};
+    w.ops.statuses=(items,options)=>ownerStatuses(async()=>reply,items,options);
+    const result=await w.pass();
+    assert.deepEqual(result.errors.map(error=>[error.object,error.code]),[['publish','owner_state_invalid_response']]);
+    assert.deepEqual(result.actions,[]);
+    assert.deepEqual(w.calls.getJob,[]);
+    assert.deepEqual(w.calls.materialize,[]);
+    assert.equal(repairs,0);
+    assert.equal(w.record.get('legacy-owner-denial-cursor'),null);
+    assert.equal(w.record.get('ineligible:fixture-cohort').detail,note);
+  });
+});
+
+test('a malformed later owner-state batch does not commit earlier observation callbacks', async()=>{
+  const items=Array.from({length:501},(_,i)=>({id:'fixture-'+i,capability:'fixture'}));
+  let calls=0;
+  const observed=[];
+  await assert.rejects(ownerStatuses(async()=>++calls===1?{states:[]}:{states:null},items,
+    {onOmitted:id=>observed.push(id)}),{code:'owner_state_invalid_response'});
+  assert.equal(calls,2);
+  assert.deepEqual(observed,[]);
+  assert.deepEqual(await ownerStatuses(async()=>({states:[]}),items.slice(0,1),{onOmitted:id=>observed.push(id)}),[]);
+  assert.deepEqual(observed,['fixture-0'],'a valid completed omission stays non-authorizing');
+});

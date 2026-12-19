@@ -5,6 +5,7 @@ import { excludeMatcher, repoPolicy } from './steward-policy.mjs';
 import { sha256 } from './steward-record.mjs';
 import { legacyRequestId } from './publication-ref.mjs';
 import { OWNER_DENIAL_CLASSIFICATION } from './owner-http-problems.mjs';
+import { OWNER_STATE_INVALID_RESPONSE } from './steward-receipts.mjs';
 
 const HOUR_MS = 3600 * 1000;
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
@@ -66,7 +67,10 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   const actions = [], errors = [], refused = [];
   const counts = { published: 0, fix_submitted: 0, fix_applied: 0, decided: 0, needs_owner: 0, waiting: 0 };
   const act = (object, action, key, result, count) => { actions.push({ object, action, key, result }); if (count) counts[count]++; };
-  const guard = async (object, work) => { try { await work(); } catch (error) { errors.push({ object, message: first(error?.message ?? error) }); } };
+  const guard = async (object, work) => { try { await work(); } catch (error) {
+    errors.push({ object, ...(error?.code === OWNER_STATE_INVALID_RESPONSE ? { code: error.code } : {}),
+      message: first(error?.message ?? error) });
+  } };
   const write = fn => { if (!dryRun) fn(); };
   const fingerprint = sha256(policy.policy_sha256 + (ops.grantFingerprint?.() ?? ''));
   const retryDue = row => {
@@ -110,15 +114,15 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const recheck = [...legacy.slice(start), ...legacy.slice(0, start)].slice(0, LEGACY_OWNER_DENIALS_PER_PASS);
     const recheckIds = new Set(recheck);
     for (const id of legacy) if (!recheckIds.has(id)) settled.add(id);
-    const scanned = new Set(), read = new Set(), pruned = new Set();
+    const scanned = new Set(), read = new Set(), pruned = new Set(), stewardJobs=[];
     for (const item of await ops.scanReceipts({ sinceMs, settled })) {
       scanned.add(item.id);
-      if (STEWARD_JOB.test(item.id)) { read.add(item.id); ineligible(item.id, 'steward_job'); continue; }
+      if (STEWARD_JOB.test(item.id)) { read.add(item.id); stewardJobs.push(item.id); continue; }
       candidates.push(item);
     }
     // If a cohort receipt is not found or readable in this scan, forget its denial row so it no longer
     // consumes a cohort slot. A later scan may find it again and apply the ordinary checks.
-    for (const id of recheck) if (!scanned.has(id)) { pruned.add(id); write(() => record.forget(`ineligible:${id}`)); }
+    for (const id of recheck) if (!scanned.has(id)) pruned.add(id);
     const options = {
       onOmitted: id => {
         if (!recheckIds.has(id)) return;
@@ -171,6 +175,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       },
     };
     const jobs = await ops.statuses(candidates, options);
+    for (const id of stewardJobs) ineligible(id, 'steward_job');
+    for (const id of pruned) write(() => record.forget(`ineligible:${id}`));
     for (const job of jobs) read.add(job.id);
     for (const job of jobs) {
       if (legacyIds.has(job.id)) write(() => record.forget(`ineligible:${job.id}`));
@@ -186,6 +192,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     for (const id of recheck) { if (!read.has(id) && !pruned.has(id)) break; cursor = id; }
     if (cursor) write(() => record.note(LEGACY_OWNER_DENIAL_CURSOR, 'owner-state', 'migration', cursor));
   });
+
+  if (errors.some(error => error.code === OWNER_STATE_INVALID_RESPONSE)) return { actions, errors, counts, refused };
 
   // A job that can never publish is written down once, so later passes do not fetch it again. `policyBound` reasons depend on
   // the policy file and are forgotten when it changes.
