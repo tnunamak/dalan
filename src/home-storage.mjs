@@ -63,6 +63,25 @@ function syncMarkers(dir, exists) {
   return [...found];
 }
 
+// Portable protocol rule for a future SDK-backed descriptor probe. This has no
+// production caller until the exact native helper and each shipped ABI qualify.
+export function classifyDarwinHelperResult(output, before, after) {
+  const unknown = { fstype:'unknown', supported:'unknown' };
+  const id = value => typeof value === 'bigint' && value >= 0n;
+  if (!id(before?.dev) || !id(before?.ino) || !id(after?.dev) || !id(after?.ino) ||
+      before.dev !== after.dev || before.ino !== after.ino) return unknown;
+  if (typeof output !== 'string' || output.length > 96) return unknown;
+  // v1 emits exactly one closed ASCII frame. Reject extra fields, duplicate
+  // keys and text diagnostics, rather than guessing what a different ABI meant.
+  const match = /^\{"version":1,"type":"([a-z0-9_]{1,31})","local":(true|false)\}\n?$/.exec(output);
+  if (!match || match[0].length !== output.length) return unknown;
+  const [, type, local] = match;
+  if (type === 'apfs' && local === 'true') return { fstype:'local', supported:true };
+  if (['nfs','smbfs','fuse','fusefs','macfuse','osxfuse'].includes(type) && local === 'false')
+    return { fstype:type, supported:false };
+  return unknown;
+}
+
 function observeType(dir, platform, statfs) {
   // statfs needs an existing path: use the nearest existing ancestor of a home that is not created yet.
   let at = path.resolve(dir), stat = null;

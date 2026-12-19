@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test, after } from 'node:test';
 import { observeHomeStorage, observeServiceHome, homeStorageRefusal, UNSUPPORTED_FS_MAGIC } from '../src/home-storage.mjs';
+import * as homeStorage from '../src/home-storage.mjs';
 import { installService } from '../src/service.mjs';
 import { updateService } from '../src/service-update.mjs';
 import { updateFixture } from '../src/test-support/service-update-fixture.mjs';
@@ -59,6 +60,24 @@ test('darwin with no usable type is unknown, never supported', () => {
   assert.equal(missing.supported, 'unknown');
   const marked = observeHomeStorage('/Users/u/Dropbox/dalan', { platform: 'darwin', statfs: () => ({}), exists: none });
   assert.equal(marked.supported, false);
+});
+
+test('the Darwin descriptor-helper record is classified conservatively without enabling production', () => {
+  const classify = (...args) => homeStorage.classifyDarwinHelperResult?.(...args);
+  const before = { dev:21n, ino:31n }, same = { ...before };
+  const record = (type, local) => JSON.stringify({version:1,type,local}) + '\n';
+  assert.deepEqual(classify(record('apfs',true),before,same), {fstype:'local',supported:true});
+  for (const type of ['nfs','smbfs','fusefs','macfuse'])
+    assert.deepEqual(classify(record(type,false),before,same), {fstype:type,supported:false});
+  const unknown = {fstype:'unknown',supported:'unknown'};
+  for (const output of [undefined, null, Buffer.from(record('apfs',true)), '', 'timeout', '{}',
+    record('apfs',false), record('nfs',true), record('smbfs',true), record('otherfs',true),
+    '{"version":2,"type":"apfs","local":true}', '{"version":1,"type":"apfs","local":"true"}',
+    '{"version":1,"type":"nfs","type":"apfs","local":true}', record('apfs',true)+'\n',
+    '{"version":1,"type":"apfs","local":true,"source":"private"}', 'x'.repeat(97)])
+    assert.deepEqual(classify(output,before,same), unknown);
+  for (const after of [{dev:22n,ino:31n},{dev:21n,ino:32n},{dev:21,ino:31},undefined])
+    assert.deepEqual(classify(record('apfs',true),before,after), unknown);
 });
 test('a home that does not exist yet is observed through its nearest existing ancestor', () => {
   const seen = [];
