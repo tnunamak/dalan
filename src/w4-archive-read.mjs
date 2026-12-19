@@ -14,11 +14,11 @@ export const ARCHIVE_MEDIA_TYPE = 'application/x-tar';
 export const ARCHIVE_LIMITS = Object.freeze({ maxEntries: 1024, maxEntryBytes: 8 * 1024 * 1024, maxReadBytes: 64 * 1024, maxNameBytes: 255 });
 
 // A normalized repository-relative name: NFC, '/'-separated, no empty, '.', '..' or '.git' segment, no leading '/',
-// no backslash or C0/C1 control character. Names are compared exactly; a name that normalization would change is refused.
+// no backslash, C0/C1 control character or leading BOM in any segment. Names are compared exactly; a name that normalization would change is refused.
 export function normalizedEntryName(name, maxBytes = 1024) {
   if (typeof name !== 'string' || !name || Buffer.byteLength(name) > maxBytes || name !== name.normalize('NFC') ||
       name.startsWith('/') || name.includes('\\') || /[\x00-\x1f\x7f-\x9f]/.test(name) ||
-      name.split('/').some(p => !p || p === '.' || p === '..' || p.toLowerCase() === '.git')) return null;
+      name.split('/').some(p => !p || p === '.' || p === '..' || p.toLowerCase() === '.git' || p.startsWith('\uFEFF'))) return null;
   return name;
 }
 
@@ -26,7 +26,7 @@ const fail = (code, detail) => { throw Object.assign(new Error(refusalText(code,
 const BLOCK = 512;
 const field = (h, at, len) => { const raw = h.subarray(at, at + len); const end = raw.indexOf(0); return raw.subarray(0, end < 0 ? len : end).toString('latin1'); };
 // Entry names are UTF-8; bytes that are not valid UTF-8 give null (a bad name), so NFC and control checks see real text.
-const utf8 = new TextDecoder('utf-8', { fatal: true });
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const nameField = (h, at, len) => { const raw = h.subarray(at, at + len); const end = raw.indexOf(0); try { return utf8.decode(raw.subarray(0, end < 0 ? len : end)); } catch { return null; } };
 const octal = (h, at, len) => { const s = field(h, at, len).trim(); return /^[0-7]+$/.test(s) ? parseInt(s, 8) : s === '' ? 0 : NaN; };
 
@@ -80,7 +80,7 @@ export function listTar(bytes, limits = ARCHIVE_LIMITS) {
 
 // The qualified reader: list, or read one bounded window of one named regular-file entry.
 export function readTar(bytes, { entry, offset = 0, max_bytes = ARCHIVE_LIMITS.maxReadBytes } = {}, limits = ARCHIVE_LIMITS) {
-  if ((entry !== undefined && typeof entry !== 'string') || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(max_bytes) || max_bytes < 1 || max_bytes > limits.maxReadBytes)
+  if ((entry !== undefined && normalizedEntryName(entry, limits.maxNameBytes) === null) || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(max_bytes) || max_bytes < 1 || max_bytes > limits.maxReadBytes)
     return { refused: 'arguments_out_of_bounds' };
   const listed = listTar(bytes, limits);
   if (listed.refused) return listed;
@@ -93,7 +93,7 @@ export function readTar(bytes, { entry, offset = 0, max_bytes = ARCHIVE_LIMITS.m
 
 // The reader's identity: the exact code of every function the reader runs, and its limits. The qualification record
 // pins it, so loosening any of them (name rules, field decoding, octal parsing) unqualifies the reader.
-export const readerSha256 = () => createHash('sha256').update([BOUNDED_ARCHIVE_READ, normalizedEntryName, field, nameField, octal,
+export const readerSha256 = () => createHash('sha256').update([BOUNDED_ARCHIVE_READ, normalizedEntryName, field, nameField, utf8.encoding, utf8.fatal, utf8.ignoreBOM, octal,
   listTar, readTar, JSON.stringify(ARCHIVE_LIMITS)].join('\n')).digest('hex');
 // The qualification record is a separate shipped file, written only by `node scripts/w4-archive-read.test.mjs --qualify`
 // after the refusal corpus passes. A missing or unreadable record, or one naming other reader code, refuses every read.
@@ -123,7 +123,7 @@ export function boundedArchiveRead({ store, request_id, alias, scopeHolds, entry
   if (!row || row.kind !== 'artifact_file' || row.media_type !== ARCHIVE_MEDIA_TYPE) fail('bounded_archive_read_scope_unknown', 'No archive input with that alias on this job.');
   const bytes = store.inputs.verifiedBytes(row, row.size);
   const out = readTar(bytes, { entry, offset, max_bytes });
-  if (out.refused === 'arguments_out_of_bounds') fail('invalid_arguments', 'Archive read arguments are out of bounds: entry must be a string, offset a non-negative integer, max_bytes within the read limit.');
+  if (out.refused === 'arguments_out_of_bounds') fail('invalid_arguments', 'Archive read arguments are out of bounds: entry must be a normalized name, offset a non-negative integer, max_bytes within the read limit.');
   if (out.refused) fail('input_unverified', `The archive read was refused (${out.refused}).`);
   return out.bytes ? { reader: BOUNDED_ARCHIVE_READ, ...out, bytes: undefined, data_base64: out.bytes.toString('base64') } : { reader: BOUNDED_ARCHIVE_READ, ...out };
 }
