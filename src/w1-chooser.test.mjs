@@ -183,6 +183,33 @@ test('caller_waiting orders no job: H stays FIFO by service sequence (Amendment 
   assert.ok(claim(store, 'H1').claim_id);
 });
 
+for (const live of [false, true]) for (const surface of ['list_pending', 'admission forecast']) {
+  test(`caller_waiting does not change cross-domain ${surface} (W1 ${live ? 'on' : 'off'})`, t => {
+    const saved = process.env.DALAN_W1_LIVE;
+    t.after(() => { if (saved === undefined) delete process.env.DALAN_W1_LIVE; else process.env.DALAN_W1_LIVE = saved; });
+    if (live) process.env.DALAN_W1_LIVE = '1'; else delete process.env.DALAN_W1_LIVE;
+    const { open, tick } = fixture(t);
+    const store = open();
+    submit(store, 'L-first', 'background');
+    submit(store, 'H-older');
+    submit(store, 'H-waiting');
+    // Same timestamp forces rowid to break the tie across separate fairness domains.
+    store.db.prepare("UPDATE assignments SET caller_waiting=1,required_capabilities=? WHERE request_id='H-waiting'").run('["fixture-profile"]');
+    assert.notEqual(store.w1DomainOf(store.db.prepare("SELECT * FROM assignments WHERE request_id='H-older'").get()).key,
+      store.w1DomainOf(store.db.prepare("SELECT * FROM assignments WHERE request_id='H-waiting'").get()).key);
+    if (surface === 'list_pending') {
+      const expected = ['H-older', 'H-waiting', 'L-first'];
+      assert.deepEqual(store.listPending().map(row => row.request_id), expected);
+      assert.deepEqual(store.queuedRows().map(row => row.request_id), expected);
+      return;
+    }
+    assert.equal(store.admissionAnswer(worker, 'read-only', 'normal', { excludeIds: ['H-waiting'] }).ahead.count, 1);
+    assert.equal(store.admissionAnswer(worker, 'read-only', 'normal', { excludeIds: ['H-older'] }).ahead.count, 0);
+    tick();
+    assert.equal(store.admissionAnswer(worker, 'read-only', 'normal', { callerWaiting: true }).ahead.count, 2);
+  });
+}
+
 test('legacy admission ends at the contract-v1 cutover; a held legacy claim keeps its rights (Amendment 6 W1-19)', t => {
   assert.equal(W1_LEGACY_ADMISSION_CUTOVER_RELEASE, '0.9.84');
   assert.equal(w1LegacyAdmissionClosed('0.9.80'), false);

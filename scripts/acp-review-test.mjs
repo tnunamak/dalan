@@ -856,8 +856,7 @@ registerCase(30, async () => fixture(async f => {
     assert.throws(() => store.submit(...waitingArgs('invalid_waiting', 'true')), /invalid caller_waiting/);
   } finally { store.db.close(); }
 }));
-// The W1 go-live switch (src/w1-chooser.mjs w1Live) decides claim order: off keeps main's order, on applies v3 W1.
-// Cases 31 and 34 assert both modes, so the switched-off path stays identical to main (1078975b).
+// Caller waiting never changes order, with or without the W1 chooser.
 const withW1 = async (on, run) => {
   const saved = process.env.DALAN_W1_LIVE;
   if(on) process.env.DALAN_W1_LIVE = '1'; else delete process.env.DALAN_W1_LIVE;
@@ -870,13 +869,11 @@ registerCase(31, async () => fixture(async f => {
       store.submit(...waitingArgs('older_backlog', false));
       store.submit(...waitingArgs('background_last', true, 'background'));
       store.submit(...waitingArgs('later_waiting'));
-      // Off (main): a waiting caller's job goes first. On, v3 W1-10 (Amendment 1): H is first in first out and
-      // caller_waiting orders no job. Background (L) is served last in both modes.
-      const expected = on ? ['older_backlog', 'later_waiting', 'background_last'] : ['later_waiting', 'older_backlog', 'background_last'];
+      const expected = ['older_backlog', 'later_waiting', 'background_last'];
       assert.deepEqual(store.listPending().map(x => x.request_id), expected, `W1 ${on ? 'on' : 'off'}`);
       assert.deepEqual(store.queuedRows().map(x => x.request_id), expected, `W1 ${on ? 'on' : 'off'}`);
-      assert.equal(store.admissionAnswer('dot', 'read-only', 'normal', {excludeIds:['later_waiting']}).ahead.count, on ? 1 : 0,
-        on ? 'the older normal job is ahead of the waiting one' : 'nothing is ahead of the waiting one');
+      assert.equal(store.admissionAnswer('dot', 'read-only', 'normal', {excludeIds:['later_waiting']}).ahead.count, 1,
+        'the older normal job is ahead of the waiting one');
       const claimed = await store.claimBatch({next:3,available:3,worker:'dot',subject:'local-principal',claimant:'test',acquisitionId:'waiting_order'},
         (id, acquisitionId, mode) => store.claim(id, 'test', 'local-principal', 3, null, 'dot', acquisitionId, undefined, undefined, null, mode));
       // Off: one poll starts every job it asked for. On, v3 W1-03: an unqualified route starts one new job per poll.
@@ -908,8 +905,7 @@ registerCase(34, async () => fixture(async f => {
       assert.equal(store.db.prepare('SELECT caller_waiting FROM assignments').get().caller_waiting, null);
       assert.equal(store.status().by_worker.dot.queued_waiting, 0);
       assert.equal(store.submit(...waitingArgs('migrated_waiting')).duplicate, false);
-      // Off (main): the new waiting job goes first. On, v3 W1-10: caller_waiting orders no job, so the older row stays first.
-      assert.deepEqual(store.listPending().map(x => x.request_id), on ? ['old_row', 'migrated_waiting'] : ['migrated_waiting', 'old_row'], `W1 ${on ? 'on' : 'off'}`);
+      assert.deepEqual(store.listPending().map(x => x.request_id), ['old_row', 'migrated_waiting'], `W1 ${on ? 'on' : 'off'}`);
     } finally { store.db.close(); }
   });
 }));
