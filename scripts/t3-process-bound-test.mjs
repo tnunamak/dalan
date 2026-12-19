@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { callT3, cliFailureWithUnconfirmedStop, preAcceptAuthRejection } from '../src/t3.mjs';
 import { createT3Destination } from '../src/destinations/t3.mjs';
+import { T3PreDispatchAuthError } from '../src/t3-transport.mjs';
 // The W2 gate is open in this fixture: these tests drive the T3 transport; scripts/t3-w2-gate-test.mjs drives the gate.
 const openT3Gate={claimThread:()=>({state:'sending',effectKey:'fixture'}),settleThread:()=>({ok:true})};
 
@@ -14,7 +15,11 @@ assert.equal(cleanup.code, failure.code);
 assert.equal(cleanup.t3ErrorCode, failure.t3ErrorCode);
 assert.equal(cleanup.exitCode, failure.exitCode);
 assert.match(cleanup.message, /invalid session credential; T3 process cleanup could not be confirmed/);
-assert.equal(preAcceptAuthRejection(failure), true);
+// Row r091-t3-dispatch-proof: text or a child-reported code that looks like an auth failure never proves a non-send.
+assert.equal(preAcceptAuthRejection(failure), false, 'auth-looking text is not proof the message was not sent');
+const typed = new T3PreDispatchAuthError('fixture refusal before dispatch');
+assert.equal(preAcceptAuthRejection(typed), true);
+assert.equal(preAcceptAuthRejection(cliFailureWithUnconfirmedStop(typed)), false, 'a typed refusal with unconfirmed cleanup must not retry');
 assert.equal(preAcceptAuthRejection(cleanup), false, 'uncertain cleanup must not enable a retry');
 assert.equal(cliFailureWithUnconfirmedStop().message, 'T3 process cleanup could not be confirmed.');
 

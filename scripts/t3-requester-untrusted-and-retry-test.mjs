@@ -58,8 +58,8 @@ await row('M-077: a typed failure before dispatch is retried as pending, then en
   assert.deepEqual(result,{state:'uncertain',reason:'T3 failed before dispatch for 8 attempts',sendStarted:true});
   ({result}=await send({callT3:async()=>{ throw new Error('T3 closed before dispatch response'); }}));
   assert.deepEqual(result,{state:'uncertain',reason:'T3 send unconfirmed',sendStarted:true},'an untyped failure may follow dispatch');
-  // The code also counts when Dalan's T3 command printed it, never when process cleanup is unconfirmed.
-  assert.equal(t3.preDispatchFailure({message:'T3 command exit 1',t3ErrorCode:'T3_PRE_DISPATCH'}),true);
+  // A child-reported code alone is not evidence for the stable-ID delivery path.
+  assert.equal(t3.preDispatchFailure({message:'T3 command exit 1',t3ErrorCode:'T3_PRE_DISPATCH'}),false);
   assert.equal(t3.preDispatchFailure(t3.cliFailureWithUnconfirmedStop(Object.assign(new Error('x'),{t3ErrorCode:'T3_PRE_DISPATCH'}))),false);
 });
 
@@ -74,16 +74,18 @@ await row('M-077: the transport types its failures before dispatch (no runtime, 
   try {
     const origin=`http://127.0.0.1:${server.address().port}`;
     await assert.rejects(transport.authenticatedRequest(origin,'token','/read'),error=>error.code==='T3_PRE_DISPATCH'&&error.status===500&&error.reason==='fixture');
-    // M-231: the 401 carries its own code, which t3-cli prints and the adapter matches.
+    // M-231: the pre-dispatch transport creates its own typed 401 error.
     await assert.rejects(transport.authenticatedRequest(origin,'token','/auth'),error=>error.code==='T3_PRE_DISPATCH_AUTH'&&t3.preAcceptAuthRejection(error));
   } finally { server.close(); }
 });
 
-await row('M-231: a pre-dispatch auth refusal reported by the T3 command is retried, not left uncertain',async()=>{
+await row('M-231: authenticated pre-dispatch transport refusal may retry; child reports stay uncertain',async()=>{
   const fromCli=Object.assign(new Error('T3 command exit 1: T3 rejected authentication before message dispatch'),{exitCode:1,t3ErrorCode:'T3_PRE_DISPATCH_AUTH'});
-  assert.equal(t3.preAcceptAuthRejection(fromCli),true);
+  assert.equal(t3.preAcceptAuthRejection(fromCli),false);
   const {result}=await send({callT3:async()=>{ throw fromCli; }});
-  assert.deepEqual(result,{state:'pending',reason:'pre-accept auth rejection (attempt 1/8), will retry',sendStarted:true});
+  assert.deepEqual(result,{state:'uncertain',reason:'T3 send unconfirmed',sendStarted:true});
+  assert.deepEqual((await send({callT3:async()=>{ throw new transport.T3PreDispatchAuthError('fixture before dispatch'); }})).result,
+    {state:'pending',reason:'pre-accept auth rejection (attempt 1/8), will retry',sendStarted:true});
   assert.equal(t3.preAcceptAuthRejection(Object.assign(new Error('T3 command exit 1'),{t3ErrorCode:'T3_ERROR'})),false);
 });
 
