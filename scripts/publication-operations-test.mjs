@@ -62,6 +62,12 @@ function fixture(root) {
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
     if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(a[0]==='repo') console.log('main');
+    else if(a[0]==='pr'&&a[1]==='list') {
+      // Honest lookup: one line for every pull request this fake created for the asked head, none otherwise.
+      const head=a[a.indexOf('--head')+1];
+      const made=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x)).filter(x=>x[0]==='gh'&&x[1]==='pr'&&x[2]==='create'&&x[x.indexOf('--head')+1]===head);
+      made.forEach((_,i)=>console.log('https://github.com/${REPO}/pull/'+(i+1)));
+    }
     else if(a[1]==='create') console.log('https://github.com/${REPO}/pull/'+(1+fs.readFileSync(${JSON.stringify(trace)},'utf8').split('\\n').filter(l=>l.startsWith('["gh","pr","create"')).length));
     else if(a[0]==='api') {
       const created=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').map(x=>JSON.parse(x)).filter(x=>x[0]==='gh'&&x[2]==='create').at(-1);
@@ -387,7 +393,10 @@ test('W3-43 a dispatch with no settle is uncertain and is read back read-only, n
       settle: async () => { throw new Error('process gone'); }, observe: async () => { throw new Error('process gone'); }, complete: async () => { throw new Error('process gone'); } };
     const first = await refused(f.publish(f.makeRow('ledger_crash_1'), { ledger: dying }));
     assert.ok(reserved); assert.equal(f.pushes(), 1); assert.equal(f.creates(), 0);
-    assert.equal(first.publicationCode, 'ledger_unconfirmed', 'the draft is not reserved, so it is not created');
+    // r091-wide-draft-login-mutants: with the Store unreachable after the push, the draft intent cannot be read back, so the draft route stays fenced
+    // before any draft claim is even attempted.
+    assert.equal(first.publicationCode, 'authority', 'the draft intent is not confirmed, so the draft is not created');
+    assert.equal(first.local_code, 'draft_route_unfenced');
     const [held] = store.publication.forRequest('ledger_crash_1');
     assert.equal(held.stage, 'reserved_branch');
     // The claim lapses: the stage is uncertain, and the next run only reads the remote.
@@ -848,7 +857,7 @@ test('W3-48 a process killed between the push and the settle can never lead to a
   const root = tmp('w3-48-'), clock = { t: Date.now() };
   try {
     const f = fixture(root);
-    const store = new Store(path.join(root, 'bridge.db'), { now: () => clock.t });
+    const store = fixturePublicationLedger(new Store(path.join(root, 'bridge.db'), { now: () => clock.t }), REPO);
     const killChild = row => {
       fs.writeFileSync(path.join(root, 'child.json'), JSON.stringify({ row, work: f.work, grantFile: f.grantFile, trace: f.trace, patch: f.patch.toString('base64') }));
       const r = spawnSync(process.execPath, [new URL(import.meta.url).pathname], { env: { ...process.env, W3_LEDGER_CHILD: root }, encoding: 'utf8', timeout: 120000 });
@@ -1273,7 +1282,8 @@ test('R-003 a dry run on a job with no named base names the same blocker the rea
 test('R-012/R-013/R-014 a new target follows a conflict, ends a row already past its bound first, and ignores another repository', async () => {
   const root = tmp('r012-'), clock = { t: Date.parse('2026-12-14T10:00:00Z') };
   try {
-    const store = openStore(root, clock);
+    // The stand-in class check admits both repositories this case reserves for; the other-repository rule is about ordering, not admission.
+    const store = fixturePublicationLedger(new Store(path.join(root, 'bridge.db'), { now: () => clock.t }), [REPO, 'example-owner/other-repo']);
     const link = id => ({ from: id + '~1', reason: 'owner_new_target', declared: 'draft', selected: 'draft' });
     const second = (id, extra) => store.publication.reserve({ stage: 'branch', ...intent(id, { generation: 2, head: sha(4), ...extra }), link: link(id) });
     // R-012: an earlier generation that ended in a conflict is settled for the owner's explicit new target.

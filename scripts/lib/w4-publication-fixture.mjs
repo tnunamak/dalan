@@ -59,8 +59,8 @@ export function fixtureMaterialize(args,body,{current=()=>true,objectSource=args
 
 // Legacy stage/race fixtures exercise the local ledger model using expressly fixed synthetic endpoints, not the serving Store gate.
 export function fixturePublicationLedger(store,repo) {
-  const allowedRepo=repo.toLowerCase();
+  const allowed=new Set([].concat(repo).map(name=>name.toLowerCase()));
   store.publicationLedger=createPublicationOperations({db:store.db,clock:()=>store.nowMs(),transaction:fn=>store.inTransaction(fn),
-    writeRefusal:input=>input?.repo?.toLowerCase()===allowedRepo&&Array.isArray(input.fields??input.intent_fields)?null:'w4_class_missing'});
+    writeRefusal:input=>allowed.has(input?.repo?.toLowerCase())&&Array.isArray(input.fields??input.intent_fields)?null:'w4_class_missing'});
   return store;
 }
