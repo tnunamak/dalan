@@ -49,6 +49,12 @@ function fixture(root) {
       const ref=args.at(-1).split(':').at(-1);
       spawnSync('git',['--git-dir',${JSON.stringify(bare)},'update-ref',ref,fs.readFileSync(${JSON.stringify(path.join(root, 'race'))},'utf8').trim()]);
     }
+    const headObservation=${JSON.stringify(path.join(root,'draft-head-observation'))};
+    if(args.includes('ls-remote')&&args.includes(${JSON.stringify(REMOTE)})&&args.at(-1).startsWith('refs/heads/dalan/v1/')&&fs.existsSync(headObservation)) {
+      const result=fs.readFileSync(headObservation,'utf8');
+      if(result==='unknown') { console.log('unreadable fixture observation'); process.exit(0); }
+      if(result==='changed') { console.log('9'.repeat(40)+' '+args.at(-1)); process.exit(0); }
+    }
     const r=spawnSync('git',args.map(a=>a===${JSON.stringify(REMOTE)}?${JSON.stringify(bare)}:a),{stdio:'inherit',env:{...process.env,...(args.includes(${JSON.stringify(REMOTE)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}});process.exit(r.status??1);`);
   executable(process.env.DALAN_GH, `const fs=require('node:fs'),{spawnSync}=require('node:child_process');const a=process.argv.slice(2);${ghTargetStub()}
     fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(['gh',...a])+'\\n');
@@ -1429,6 +1435,8 @@ test('B2 a granted draft loses dispatch after the linked branch-only choice but 
   assert.equal(narrower.ok,true);
   assert.equal(store.publication.check(check).code,'publication_effect_superseded');
   assert.equal(store.publication.show(first.op_id).stage,'reserved_draft','do not claim physical nonapplication or discard the old receipt');
+  // A reservation alone is not dispatch evidence (R-091): the old draft is attributable once its send is settled, even after the choice narrowed.
+  assert.equal(store.publication.settle({op_id:first.op_id,claim:draft.claim,outcome:'unknown'}).ok,true);
   const pr_url='https://github.com/example-owner/example-repo/pull/7';
   const readback=store.publication.observe({op_id:first.op_id,kind:'draft',exact:true,pr_url,state:'open'});
   assert.equal(readback.op.pr_url,pr_url);
@@ -1443,3 +1451,32 @@ test('B2 a granted draft loses dispatch after the linked branch-only choice but 
   const nextDraft=b2Draft(store,id,{generation:3,base:sha(4)});
   assert.equal(store.publication.check({op_id:next.op.op_id,claim:nextDraft.claim,epoch:nextDraft.epoch}).ok,true);
 }));
+
+for (const [at, observation, code, stage] of [
+  ['peek','changed','draft_head_changed',null],
+  ['draft-check','unknown','draft_head_unverified','reserved_draft'],
+]) test('draft creation requires a fresh exact head at '+at, async () => {
+  const root=tmp('r091-draft-head-'), clock={t:Date.parse('2026-12-14T10:00:00Z')};
+  const store=openStore(root,clock);
+  try {
+    const f=fixture(root), row=f.makeRow('fixture_draft_head_'+at);
+    const change=()=>fs.writeFileSync(path.join(root,'draft-head-observation'),observation);
+    let branchStage;
+    const ledger=ledgerOver(store,{trace:f.trace,hooks:{
+      peek:(_payload,reply)=>{if(at==='peek'){branchStage=reply.op?.stage;change();}},
+      check:(_payload,reply)=>{if(at==='draft-check'&&reply.op?.stage==='reserved_draft')change();},
+    }});
+    await assert.rejects(f.publish(row,{ledger}),error=>{
+      assert.equal(f.pushes(),1);
+      assert.equal(f.creates(),0);
+      assert.equal(error.local_code,code);
+      assert.equal(error.remote_effect.draft_attempted,false);
+      return true;
+    });
+    const [intent]=store.publication.forRequest(row.request_id);
+    if (at==='peek') assert.ok(['dispatched_branch','observed_branch'].includes(branchStage));
+    assert.equal(intent.stage,stage??branchStage);
+    const draftReservations=f.calls(/^\["ledger","reserve","draft"/);
+    assert.equal(draftReservations.length,at==='peek'?0:1);
+  } finally {store.db.close();fs.rmSync(root,{recursive:true,force:true});}
+});

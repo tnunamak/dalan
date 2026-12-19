@@ -755,21 +755,20 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
   const ghCmd = (args, label, onStarted) => run(ghBinary,temp,args,label,undefined,publisherGhEnv(publisher),onStarted);
   // The target as Dalan first read it, and each later read of it (v3:445, v3:471, v3:574). Before the push a bad read refuses with nothing
   // written; after it, the branch exists and only the draft is withheld.
-  let target=null, latestTarget=null;
-  const checkTarget=phase=>{
+  let target=null;
+  const checkTarget=(phase,requireExistingBranch=false)=>{
     let read;
     try { read=readPublicationTarget(ghCmd,{repo,branch}); }
     catch(error) {
       if(error.publicationCode) throw error;
       read={problem:{code:'namespace_unavailable',detail:String(error.message).slice(0,240)}};
     }
-    const problem=judgeTarget(read,{baseline:target,principal:publisher.attestation.principal,requireEnforceableAudience:true});
+    const problem=judgeTarget(read,{baseline:target,principal:publisher.attestation.principal,requireEnforceableAudience:true,requireExistingBranch});
     if(problem) {
       if(phase==='pr') throw Object.assign(publicationError('authority','materialize: '+problem.code+': '+problem.detail+'; the branch was pushed, so it exists, but no draft pull request was opened'),{local_code:problem.code});
       throw grantError(problem.code,problem.detail+'; nothing pushed');
     }
     target??=read;
-    latestTarget=read;
     return read;
   };
   // Require a real checkout, including when it is a linked worktree.
@@ -1262,15 +1261,29 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
         if(held?.pr_url && held.pr_url!==pr_url) throw draftFenceError('draft readback does not match the original Store pull request');
       } else {
         if(ledger&&listDrafts(undefined,true).length) throw draftFenceError('a pull request already exists without a matching Store draft dispatch; no draft is adopted or opened');
-        // Before reserving a new draft, the latest target read must show a readable existing
-        // non-protected branch; a branch recorded absent (create-once certification) is refused.
-        const draftProblem=latestTarget?judgeTarget(latestTarget,{baseline:target,principal:publisher.attestation.principal,requireExistingBranch:true})
-          :{code:'namespace_unavailable',detail:'the dalan/ branch was not read before reserving a draft'};
-        if(draftProblem) throw Object.assign(publicationError('authority','materialize: '+draftProblem.code+': '+draftProblem.detail+'; no draft pull request was reserved/opened'),{local_code:draftProblem.code});
+        const requireExactDraftHead=()=>{
+          // Bind the fresh read to the same repository/owner, readable branch
+          // and publisher as the original target. Then independently query
+          // the exact canonical HTTPS ref; a rules answer or old push receipt
+          // is not evidence of what the ref names now.
+          checkTarget('pr',true);
+          const refused=(code,detail,cause)=>Object.assign(publicationError('authority',
+            'materialize: '+detail+'; no draft pull request was opened',cause),{local_code:code});
+          let current;
+          try { current=headOf(gitCmd(worktree,['ls-remote','--heads',remote,ref],'read current draft head',undefined,true)); }
+          catch(error) { throw refused('draft_head_unverified','the approved draft branch head could not be read',error); }
+          if(current===null) throw refused('draft_head_unverified','the approved draft branch head could not be verified');
+          if(current!==expectedHead) throw refused('draft_head_changed','the draft branch no longer names the approved commit');
+        };
+        requireExactDraftHead();
         const expected=dispatchTuple('draft');
         refuseDispatch(publicationDispatchCapability(expected,provider),'draft');
         const claim=ledger?await reserveWrite('draft'):null;
         await checkDispatch('draft',expected,claim);
+        // Ledger awaits can outlive the first observation. No await between
+        // this independent check and create (not an atomic provider fence).
+        requireExactDraftHead();
+        requireCurrentScan();
         let createStarted = false;
         try {
           pr_url=ghCmd(['pr','create','--repo',ghRepo,'--draft','--base',targetBase,'--head',branch,
