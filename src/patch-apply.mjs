@@ -18,7 +18,8 @@ import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
 import { BASE_ADVANCE, LEGACY_BASE_ADVANCE, POLICY_REVISION_ID, buildPublicationBinding, grantRevision, publicationBase, publicationEffectChange, publicationEffectRefusals, sameRevision, validPrBase } from './publication-binding.mjs';
-export { BASE_ADVANCE, validPrBase };
+import { checkReceiptProblem } from './owner-check-receipt.mjs';
+export { checkReceiptProblem, BASE_ADVANCE, validPrBase };
 
 // What Dalan itself established at publication, by its closed reason codes only. The forge's CI on this draft is a separate check.
 export function publicationVerificationLine(verification) {
@@ -245,25 +246,6 @@ function publicationBudget(timeoutMs) {
 // run id, exit code), and the report names the sealed candidate (patch sha256, base, Git tree). Publication needs, for every check the
 // frozen plan names (and every frozen acceptance check), a receipt that is exactly this job's, this report's, this artifact's, this
 // base's and this candidate tree's, under the frozen plan id and version, from a run that passed. Anything else is not a receipt.
-export function checkReceiptProblem(got,{id,sha256,baseSha}) {
-  const result=got?.report?.delegated_result, verification=result?.verification, candidate=result?.candidate;
-  const receipts=result?.receipts?.e5_check_runs, plan=result?.requirements?.plan;
-  const hex=(value,length)=>typeof value==='string'&&new RegExp('^[a-f0-9]{'+length+'}$','u').test(value);
-  if(!Array.isArray(receipts)||!receipts.length||!plan||!Array.isArray(plan.checks)||!plan.checks.length) return 'check_receipt_absent';
-  if(candidate?.state!=='materialized'||candidate.request_id!==id||candidate.report_id!==got.report.receipt_id||
-     candidate.patch_sha256!==sha256||candidate.base_sha!==baseSha||!hex(candidate.git_tree,40)||!hex(candidate.tree_digest,64)) return 'check_receipt_absent';
-  if(verification?.plan?.id!==plan.id||verification.plan.version!==plan.version) return 'check_receipt_absent';
-  const rows=[...(verification.checks??[]),...(verification.acceptance??[])];
-  for(const checkId of [...plan.checks,...(result.requirements.acceptance??[])]) {
-    const row=rows.find(entry=>entry?.check_id===checkId);
-    const receipt=row?.state==='passed'?receipts.find(entry=>entry?.run_id===row.check_run_id):null;
-    if(!receipt || receipt.check_id!==checkId || receipt.request_id!==id || receipt.report_id!==candidate.report_id ||
-       receipt.plan_id!==plan.id || receipt.plan_version!==plan.version || receipt.candidate_tree_digest!==candidate.tree_digest ||
-       receipt.state!=='passed' || receipt.exit_code!==0) return 'check_receipt_absent';
-  }
-  return null;
-}
-
 // W3-19 (audit ruling R5; v3:463 "may refuse, never enlarge"): no job carries a W4 disclosure record on this build. Without one, the
 // only destination Dalan may reach is the pinned repository the job's input came from, and the result says so. Any other destination (a
 // fork, a mirror, another repository) is w4_class_missing. `destinations` are the real repositories the publish writes to or
