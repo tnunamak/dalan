@@ -81,7 +81,7 @@ import { ownerAttention, bindOwnerAttention } from './owner-attention.mjs';
 import { redactOutput, redactSinkText, redactLogEntry, registerSecret } from './redaction.mjs';
 import { isCrash, safeDiagnostic } from './diagnostic.mjs';
 import {ClaimRecoveryError,observeClaimFailure,runRecoverableClaim} from './claim-recovery.mjs';
-import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES, uploadedPatchRefusal } from './workspace.mjs';
+import { Workspace, NOT_IDENTIFIED, pinnedScopedSource, SCOPED_SOURCE_MAX_BYTES, WORKSPACE_UPLOAD_MAX_BYTES, uploadedPatchRefusal } from './workspace.mjs';
 import { captureOwnerReportArtifact } from './owner-report-artifact.mjs';
 import { ownerBuildRead, isExactOwnerArtifact } from './owner-report-return.mjs';
 import {normalizeW2Horizon} from './w2-artifact-retention.mjs';
@@ -1294,7 +1294,13 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
     // The finish helper already checked the summary and explicit-empty rule above.
     if(rule.type==='string'&&value===''&&argumentFixes[name]?.[field]&&!(finishMayBeEmpty&&field==='result')) throw refuse('invalid',field);
     if(rule.type==='string'&&(typeof value!=='string'||Buffer.byteLength(value)> (rule.maxLength||256*1024))) throw refuse('invalid',field);
-    if(rule.type==='integer'&&(!Number.isInteger(value)||(rule.minimum!==undefined&&value<rule.minimum)||(rule.maximum!==undefined&&value>rule.maximum))) throw refuse('invalid',field);
+    if(rule.type==='integer') {
+      // Positions and revisions travel as exact JS numbers. Keep profile schemas unchanged;
+      // upload offsets and declared size also cannot exceed the storage layer's artifact limit.
+      const uploadBytes=name==='artifact_chunk'&&(field==='offset'||field==='size');
+      const max=Math.min(rule.maximum??Number.MAX_SAFE_INTEGER,uploadBytes?WORKSPACE_UPLOAD_MAX_BYTES:Number.MAX_SAFE_INTEGER);
+      if(!Number.isSafeInteger(value)||(rule.minimum!==undefined&&value<rule.minimum)||value>max) throw refuse('invalid',field);
+    }
     if(rule.type==='boolean'&&typeof value!=='boolean') throw refuse('invalid',field);
     if(rule.type==='object'&&(!value||typeof value!=='object'||Array.isArray(value))) throw refuse('invalid',field);
     if(rule.type==='array'&&(!Array.isArray(value)||value.length<(rule.minItems??0)||value.length>rule.maxItems||value.some(x=>rule.items?.type==='object'?(!x||typeof x!=='object'||Array.isArray(x)):typeof x!=='string'))) throw refuse('invalid',field);

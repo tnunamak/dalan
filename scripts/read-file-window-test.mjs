@@ -11,6 +11,35 @@ const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-bridge-read-window-'));pr
 const {Store}=await import('../src/store.mjs'),{Workspace}=await import('../src/workspace.mjs');
 const run=(cmd,args,cwd)=>{const x=spawnSync(cmd,args,{cwd,encoding:'utf8'});if(x.status!==0)throw new Error(x.stderr||x.stdout);return x.stdout.trim();};
 const assert=(x,m)=>{if(!x)throw new Error(m);};
+// Exercise integer validation only: never dispatch a workspace request or upload bytes.
+{
+ const server=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+ const workspace=fs.readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
+ const start=server.indexOf('function validate(name,args,'),end=server.indexOf('// A waiter is only',start);
+ const bound=workspace.match(/^export const WORKSPACE_UPLOAD_MAX_BYTES=(\d+\*\d+\*\d+);$/m)?.[1];
+ const uploadMax=8*1024*1024;
+ if(bound!==undefined)assert(bound.split('*').map(Number).reduce((a,b)=>a*b,1)===uploadMax,'matches workspace upload ceiling');
+ const validate=Function('argumentFixes','WORKSPACE_UPLOAD_MAX_BYTES',server.slice(start,end)+'\nreturn validate;')({},uploadMax);
+ const field=(tool,key,rule,value)=>validate(tool,{[key]:value},{inputSchema:{properties:{[key]:{type:'integer',...rule}},required:[key]}});
+ const refuses=(tool,key,rule,value)=>{
+   let failure;
+   try{field(tool,key,rule,value);}catch(error){failure=error;}
+   assert(failure?.message==='invalid '+key,key+' must refuse an inexact or out-of-domain integer');
+ };
+ for(const [tool,key,minimum] of [['read_file','start_line',1],['progress','expected_revision',0],['release','epoch',1]]){
+   field(tool,key,{minimum},minimum);
+   field(tool,key,{minimum},Number.MAX_SAFE_INTEGER);
+   refuses(tool,key,{minimum},Number.MAX_SAFE_INTEGER+1);
+ }
+ for(const key of ['offset','size']){
+   field('artifact_chunk',key,{minimum:0},0);
+   field('artifact_chunk',key,{minimum:0},uploadMax);
+   refuses('artifact_chunk',key,{minimum:0},uploadMax+1);
+ }
+ field('read_file','max_lines',{minimum:1,maximum:200},200);
+ refuses('read_file','max_lines',{minimum:1,maximum:200},201);
+}
+
 try {
  const repo=path.join(home,'repo');fs.mkdirSync(repo);run('git',['init','-q'],repo);run('git',['config','user.email','test@example.com'],repo);run('git',['config','user.name','Test'],repo);
  fs.writeFileSync(path.join(repo,'leak.ts'),'seed\n');run('git',['add','.'],repo);run('git',['commit','-qm','base'],repo);const base=run('git',['rev-parse','HEAD'],repo);

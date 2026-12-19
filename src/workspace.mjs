@@ -71,10 +71,12 @@ function regularArtifactIdentity(info) {
     throw new Error('artifact retirement requires a regular file with an exact identity');
   return identity.join(':');
 }
+export const WORKSPACE_UPLOAD_MAX_BYTES=8*1024*1024;
+
 // Verify one bounded byte stream and keep that descriptor pinned through
 // the optional durability barriers and final pathname-generation comparison.
 function inspectWorkspaceUpload(row,{sync=false,expectedIdentity=null}={}) {
-  if(!Number.isSafeInteger(row.size)||row.size<0||row.size>8*1024*1024) throw new Error('artifact integrity failure');
+  if(!Number.isSafeInteger(row.size)||row.size<0||row.size>WORKSPACE_UPLOAD_MAX_BYTES) throw new Error('artifact integrity failure');
   const named=workspaceArtifactIdentity(row.id,row.path);
   if(named===null) throw new Error('artifact integrity failure');
   if(expectedIdentity!==null&&named!==expectedIdentity) throw new Error('artifact generation changed');
@@ -2995,14 +2997,14 @@ export class Workspace {
     if(actual<row.size) throw new Error('upload file truncated');
     if(actual>row.size) {
       const partial=actual-row.size;
-      if(row.size+bytes.length>8*1024*1024) throw new Error('artifact too large');
+      if(row.size+bytes.length>WORKSPACE_UPLOAD_MAX_BYTES) throw new Error('artifact too large');
       if(offset!==row.size||partial>bytes.length||!readAt(offset).subarray(0,partial).equals(bytes.subarray(0,partial))) throw new Error('interrupted upload differs; operator repair required');
       if(partial<bytes.length) {const fd=fs.openSync(row.path,'a');try{let written=partial;while(written<bytes.length)written+=fs.writeSync(fd,bytes,written,bytes.length-written);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
       this.store.db.prepare('UPDATE artifacts SET size=? WHERE id=?').run(row.size+bytes.length,row.id);
     } else if(offset<row.size) {
       if(offset+bytes.length>row.size||!readAt(offset).equals(bytes)) throw new Error('conflicting chunk retry');
     } else if(offset===row.size) {
-      if(row.size+bytes.length>8*1024*1024) throw new Error('artifact too large');
+      if(row.size+bytes.length>WORKSPACE_UPLOAD_MAX_BYTES) throw new Error('artifact too large');
       const fd=fs.openSync(row.path,'a');try{let written=0;while(written<bytes.length)written+=fs.writeSync(fd,bytes,written,bytes.length-written);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
       this.store.db.prepare('UPDATE artifacts SET size=? WHERE id=?').run(row.size+bytes.length,row.id);
     } else throw new Error('wrong upload offset');
