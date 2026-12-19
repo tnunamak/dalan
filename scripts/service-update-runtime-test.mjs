@@ -13,6 +13,7 @@ import { initAsFiles } from '../src/as-files.mjs';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import './update-probe-unsettled-scratch-test.mjs';
+import './service-update-probe-deadline-test.mjs';
 
 const unresponsiveChild = new EventEmitter();
 Object.assign(unresponsiveChild, { pid: 123, exitCode: null, signalCode: null, spawned: true, signals: [] });
