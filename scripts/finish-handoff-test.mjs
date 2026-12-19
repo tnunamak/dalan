@@ -190,9 +190,16 @@ const pass = message => console.log(`PASS ${message}`);
     const held = await b.claimNew('req_w1_width_initial');
     for (let i=0;i<4;i++) await b.submit(`req_w1_width_queue_${i}`);
     const result = await b.finish(held);
-    assert.equal(result.handoff_claims?.length ?? (result.next_job?1:0), 1, JSON.stringify(result).slice(0,500));
+    // With W1 live a finish grants a seat only to the exact verified bridge run (r091-v3-w1-exchange-scope). This local fixture
+    // presents no builtin transport run, so the finish grants none; the one-seat consumption of a verified run is pinned in
+    // src/w1-exchange-scope.test.mjs. What this fixture still pins: width 1 unrecorded, never more than one seat, nothing taken.
+    assert.equal(result.handoff_claims?.length ?? (result.next_job?1:0), 0, JSON.stringify(result).slice(0,500));
+    assert.deepEqual(result.route_width, { width: 1, source: 'default', generation: 0 });
+    assert.equal(result.finish_exchange?.disposition, 'held');
+    assert.equal(result.finish_exchange?.hold_reason, 'run_binding_unverified');
+    assert.equal((await b.queuedIds()).filter(id => id.startsWith('req_w1_width_queue_')).length, 4, 'no queued job was taken');
   } finally { await b.stop(); }
-  pass('M-086 unqualified route: max_jobs 8 finish grants one seat');
+  pass('M-086 unqualified route: max_jobs 8 finish grants at most one seat, and none without a verified run');
 }
 if (process.env.DALAN_WORKING_HANDOFF_FIXTURE === '1') process.exit(0);
 
@@ -259,8 +266,10 @@ if (process.env.DALAN_POLL_HANDOFF_FIXTURE === '1') process.exit(0);
   try {
     const held = await b.claimNew('req_exchange_domain_failed');
     const failed = await b.finish(held, { outcome: 'failed', summary: 'could not do it', result: 'blocked: could not do it' });
-    assert.equal(failed.finish_exchange?.disposition, 'open', 'the failed finish leaves its exchange open until ready_at');
-    
+    // With W1 live only the exact verified bridge run may open the exchange window (r091-v3-w1-exchange-scope). This local fixture
+    // presents no builtin transport run, so the exchange is held at once; the domain bound itself is pinned in src/w1-exchange.test.mjs.
+    assert.equal(failed.finish_exchange?.disposition, 'held', 'a finish without a verified run holds its exchange');
+    assert.equal(failed.finish_exchange?.hold_reason, 'run_binding_unverified');
     const other = await b.admin('/submit', { delivery: 'none', owner_token: 'synthetic-owner-capability', execution: 'worker', assignment: assignment('req_exchange_domain_other') });
     assert.equal(other.status, 200, JSON.stringify(other));
     await sleep(31000);
