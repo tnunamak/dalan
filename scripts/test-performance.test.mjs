@@ -205,6 +205,31 @@ test('fixture wait lint identifies resolving and rejecting timers regardless of 
   assert.match(checkFixturePerformance({[file]: source}, {}).join(''), /2 calls, 200 ms/);
 });
 
+test('fixture wait lint follows lexical binding for shadowed resolver names', () => {
+  const file = 'scripts/timer-resolver-shadow-test.mjs';
+  const source = `
+    await new Promise(resolve => {
+      setTimeout(resolve, 90);
+      const unrelated = resolve => resolve();
+      unrelated(() => {});
+    });
+    await new Promise(resolve => {
+      setTimeout(resolve, 110);
+      const unrelated = ({resolve}) => resolve();
+      unrelated({resolve: () => {}});
+    });
+    await new Promise(resolve => {
+      setTimeout(resolve, 120);
+      { const resolve = () => {}; resolve(); }
+    });
+    await new Promise(resolve => {
+      setTimeout(resolve, 100);
+      child.once('ready', resolve);
+    });
+  `;
+  assert.match(checkFixturePerformance({[file]: source}, {}).join(''), /3 calls, 320 ms/);
+});
+
 test('each optimized fixture rejects a regression to its former setup', () => {
   const cases = [
     ['dalan-try-test', "const again = startTry(['--home', home])", "const again = startTry(['--home', otherHome])", /one persisted trial home/],

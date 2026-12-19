@@ -39,6 +39,75 @@ function fixtureWaitCost(source, file) {
   const ancestors = function* (node) {
     for (let n=parents.get(node); n; n=parents.get(n)) yield n;
   };
+
+  // Lexical binding: an identifier only denotes a promise handler when no
+  // intervening scope binds the same name (nested parameter, destructured
+  // parameter, block declaration, catch/for binding, hoisted var, ...).
+  const patternNames = (pattern, out = new Set()) => {
+    if (!pattern) return out;
+    if (pattern.type === 'Identifier') out.add(pattern.name);
+    else if (pattern.type === 'ObjectPattern')
+      for (const prop of pattern.properties) patternNames(prop.type === 'RestElement' ? prop.argument : prop.value, out);
+    else if (pattern.type === 'ArrayPattern') for (const el of pattern.elements) patternNames(el, out);
+    else if (pattern.type === 'RestElement') patternNames(pattern.argument, out);
+    else if (pattern.type === 'AssignmentPattern') patternNames(pattern.left, out);
+    return out;
+  };
+  const declarationNames = (stmt, out = new Set()) => {
+    if (stmt?.type === 'VariableDeclaration') for (const d of stmt.declarations) patternNames(d.id, out);
+    else if ((stmt?.type === 'FunctionDeclaration' || stmt?.type === 'ClassDeclaration') && stmt.id) out.add(stmt.id.name);
+    return out;
+  };
+  function scopeBinds(scope, name) {
+    if (/Function/.test(scope.type)) {
+      if (scope.type === 'FunctionExpression' && scope.id?.name === name) return true;
+      if (scope.params.some(param => patternNames(param).has(name))) return true;
+      const stack = [scope.body];
+      while (stack.length) {
+        const n = stack.pop();
+        if (!n?.type || (n !== scope.body && /Function/.test(n.type))) continue;
+        if (n.type === 'VariableDeclaration' && n.kind === 'var' && declarationNames(n).has(name)) return true;
+        for (const value of Object.values(n)) {
+          if (Array.isArray(value)) for (const child of value) if (child?.type) stack.push(child);
+          else if (value?.type) stack.push(value);
+        }
+      }
+      return false;
+    }
+    if (scope.type === 'CatchClause') return patternNames(scope.param).has(name);
+    if (['ForStatement','ForInStatement','ForOfStatement'].includes(scope.type)) {
+      const decl = scope.init ?? scope.left;
+      return decl?.type === 'VariableDeclaration' && declarationNames(decl).has(name);
+    }
+    if (scope.type === 'BlockStatement' || scope.type === 'Program' || scope.type === 'StaticBlock')
+      return (scope.body ?? []).some(stmt => declarationNames(stmt).has(name));
+    if (scope.type === 'SwitchStatement')
+      return scope.cases.some(c => c.consequent.some(stmt => declarationNames(stmt).has(name)));
+    if (scope.type === 'ClassDeclaration' || scope.type === 'ClassExpression') return scope.id?.name === name;
+    return false;
+  }
+  const isReference = x => {
+    const parent = parents.get(x);
+    if (!parent) return false;
+    if (parent.type === 'MemberExpression' && parent.property === x && !parent.computed) return false;
+    if (['Property','MethodDefinition','PropertyDefinition'].includes(parent.type) &&
+        parent.key === x && !parent.computed && parent.value !== x) return false;
+    if (['LabeledStatement','BreakStatement','ContinueStatement'].includes(parent.type) && parent.label === x) return false;
+    if (parent.type === 'VariableDeclarator' && parent.id === x) return false;
+    if (/Function/.test(parent.type) && parent.id === x) return false;
+    if (/^(?:Import|Export)/.test(parent.type)) return false;
+    return true;
+  };
+  // True when identifier x resolves to the executor parameter `param`,
+  // i.e. no scope between x and the executor shadows the name.
+  const refersTo = (x, param, executor) => {
+    if (x?.type !== 'Identifier' || !param || x.name !== param.name || !isReference(x)) return false;
+    for (const scope of ancestors(x)) {
+      if (scope === executor) return true;
+      if (scopeBinds(scope, x.name)) return false;
+    }
+    return false;
+  };
   const method = (node, object, name) => node?.type === 'MemberExpression' && !node.computed &&
     node.object.name === object && node.property.name === name;
   const resolveCall = (node, names) => {
@@ -88,9 +157,9 @@ function fixtureWaitCost(source, file) {
   }
   const promised = n => n?.type === 'NewExpression' && n.callee.name === 'Promise';
   const calls = nodes.filter(n=>n.type==='CallExpression');
-  const insideResolver = (callback, name) => callback?.name === name ||
+  const insideResolver = (callback, param, executor) => refersTo(callback, param, executor) ||
     (callback && /Function/.test(callback.type) &&
-      calls.some(n=>n.callee.name===name && n.start>=callback.start && n.end<=callback.end));
+      calls.some(n=>refersTo(n.callee, param, executor) && n.start>=callback.start && n.end<=callback.end));
   const abort = n => n?.type==='CallExpression' && method(n.callee,'AbortSignal','timeout');
   // Do not treat a race whose only possible observations are timers as a guard.
   // Follow local aliases and promise chains so wrapping a delay in .then() or a
@@ -104,7 +173,7 @@ function fixtureWaitCost(source, file) {
       if (!executor || !/Function/.test(executor.type)) return false;
       const handlers=executor.params.slice(0,2).filter(p=>p.type==='Identifier');
       const uses=nodes.filter(x=>x.type==='Identifier' && x.start>=executor.body.start &&
-        x.end<=executor.body.end && handlers.some(p=>p.name===x.name));
+        x.end<=executor.body.end && handlers.some(p=>refersTo(x,p,executor)));
       return uses.length>0 && uses.every(x=>[...ancestors(x)].some(parent=>{
         if(parent.type!=='CallExpression')return false;
         const callback=parent.arguments[0];
@@ -165,8 +234,8 @@ function fixtureWaitCost(source, file) {
     if (n.callee.type === 'MemberExpression' && n.callee.property.name === 'addEventListener' &&
         n.arguments[0]?.value === 'abort') {
       const promise=[...ancestors(n)].find(promised);
-      const resolver=promise?.arguments[0]?.params?.[0]?.name;
-      if (resolver && !timedGuard(promise) && insideResolver(n.arguments[1],resolver)) signal=n.callee.object;
+      const executor=promise?.arguments[0], resolver=executor?.params?.[0];
+      if (resolver?.name && !timedGuard(promise) && insideResolver(n.arguments[1],resolver,executor)) signal=n.callee.object;
     }
     const timer=abort(signal) ? signal : bound(signal,bindings);
     if (!abort(timer) || windows.has(timer)) continue;
@@ -180,10 +249,11 @@ function fixtureWaitCost(source, file) {
         promiseTimers.has(n.callee.name) || parents.get(n)?.type==='AwaitExpression') continue;
     const promise=[...ancestors(n)].find(promised), callback=promise?.arguments[0];
     const resolver=callback?.params?.[0];
-    if (!resolver?.name || !insideResolver(n.arguments[0],resolver.name) || timedGuard(promise)) continue;
+    if (!resolver?.name || !insideResolver(n.arguments[0],resolver,callback) || timedGuard(promise)) continue;
     // A resolver outside this timer is a second exit path. Other resolver
     // references inside the one timer callback (e.g. a delayed mock read) are fine.
-    if (nodes.some(x => x.type==='Identifier' && x.name===resolver.name && x!==resolver &&
+    // Identifiers shadowed by a nested binding are not this resolver.
+    if (nodes.some(x => x!==resolver && refersTo(x,resolver,callback) &&
         x.start>=callback.start && x.end<=callback.end && (x.start<n.start || x.end>n.end))) continue;
     chargeAtCall(promise,n.arguments[1]);
   }
