@@ -369,10 +369,10 @@ test('batch slots for one relationship do not use another relationship reserve',
   } finally { store.db.close(); }
 });
 
-test('crash-then-finish at capacity 3: a job settling with an undecided slot never exceeds capacity', () => {
+test('an orphaned slot at capacity 3 settles unreconciled without overshoot', () => {
   const { store } = fixture(['crash-finish'], { capacity: 3 });
   try {
-    // Crash between planning and sealing: the slot stays open and undecided.
+    // An envelope with no matching plan is not evidence of a failed grant.
     store.transaction(() => reserveBatchSlotsInTransaction(store, 'crash-plan', [{ slot: 0, request_id: 'crash-finish', status: 'pending' }]));
     const dueMs = store.nowMs() + 30 * 60_000;
     for (const [kind, obligationId] of [['clarification', 'crash-finish:q1'], ['effect_reconcile', 'crash-finish:r1']])
@@ -380,8 +380,8 @@ test('crash-then-finish at capacity 3: a job settling with an undecided slot nev
     assert.equal(store.settlement.weightedOccupancy(), 3);
     // The job finishes (terminal write settles its envelope) while the slot is still undecided.
     store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id='crash-finish'").run();
-    assert.deepEqual(slots(store).map(row => [row.state, row.outcome]), [['settled', 'cancelled']],
-      'the undecided slot ends in the same transaction, never turning into a whole unit');
+    assert.deepEqual(slots(store).map(row => [row.state, row.outcome]), [['settled', 'batch_slot_unreconciled']],
+      'the orphaned slot ends in the same transaction without guessing whether it granted');
     assert.ok(store.settlement.weightedOccupancy() <= 3, `weighted ${store.settlement.weightedOccupancy()} of 3`);
     assert.equal(Object.hasOwn(store.settlement.status(), 'over_capacity'), false);
   } finally { store.db.close(); }
@@ -423,4 +423,49 @@ test('a refused claimBatch for unadmitted/legacy slots leaves no plan, slot, cla
     assert.deepEqual(slots(store), [], 'no slot left behind');
     assert.deepEqual(claims(store), [], 'no claim left behind');
   } finally { store.db.close(); }
+});
+
+for(const settleBy of ['finish','deadline']) test('durable batch grant survives restart and regrant before '+settleBy, async () => {
+  const {store:initial,open,clock}=fixture(['durable-slot-job'],{capacity:3,horizonMs:10*60_000});
+  const id='durable-slot-job';
+  const acquired=Promise.withResolvers();
+  // Stop before returning from the grant callback, i.e. after the real grant
+  // transaction committed but before the batch coordinator can seal its plan.
+  // The old database handle closes and this coordinator is never resumed.
+  initial.claimBatch(batch('before-restart',1),(rid,acquisition,mode)=>{
+    try {
+      const receipt=take(initial)(rid,acquisition,mode);
+      acquired.resolve({receipt,acquisition});
+      return new Promise(()=>{});
+    }catch(error){acquired.reject(error);throw error;}
+  }).catch(acquired.reject);
+  const {receipt,acquisition}=await acquired.promise;
+  assert.equal(JSON.parse(plans(initial)[0].value).settlement.sealed,false);
+  assert.equal(slots(initial)[0].state,'open');
+  assert.equal(initial.settlement.weightedOccupancy(),3);
+  initial.db.close();
+  clock.now+=61_000;
+  const s=open();
+  try {
+    const next=s.claim(id,'restart-grant',subject,8,null,worker,'after-restart',60_000);
+    assert.equal(next.epoch,receipt.epoch+1);
+    assert.notEqual(next.claim_id,receipt.claim_id);
+    assert.equal(claims(s)[0].acquisition_id,'after-restart');
+    assert.notEqual(claims(s)[0].acquisition_id,acquisition);
+    assert.equal(s.settlement.weightedOccupancy(),3);
+    if(settleBy==='finish') s.finish(id,next.claim_id,'completed','synthetic done','inert report');
+    else {
+      clock.now=start+10*60_000+10_000;
+      const result=s.settlement.drain();
+      assert.equal(result.status,'verified');
+    }
+    assert.deepEqual(slots(s).map(x=>[x.state,x.outcome]),[['settled','finished']]);
+    assert.ok(s.settlement.weightedOccupancy()<=3);
+    assert.equal(Object.hasOwn(s.settlement.status(),'over_capacity'),false);
+    const replay=await s.claimBatch(batch('before-restart',1),()=>assert.fail('historical replay must not grant again'));
+    assert.deepEqual(replay.claims,[]);
+    assert.equal(replay.acquisition_receipt.slots[0].claim_id,receipt.claim_id);
+    assert.equal(replay.acquisition_receipt.slots[0].epoch,receipt.epoch);
+    assert.equal(slots(s)[0].outcome,'finished');
+  } finally {s.db.close();}
 });

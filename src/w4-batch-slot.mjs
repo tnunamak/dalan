@@ -20,7 +20,6 @@ import { refusalText } from './requester-advice.mjs';
 export const BATCH_SLOT_DECISION_MS = 30 * 60_000;
 const PLAN_PREFIX = 'claim_batch_v1_';
 const slotObligation = (digest, slot) => `${digest}_${slot}`;
-const slotAcquisition = (digest, slot) => `batch_${digest}_${slot}`;
 
 const refuseFull = (detail, extra) => Object.assign(new Error(refusalText('settlement_capacity_full', detail)), { code: 'settlement_capacity_full', ...extra });
 
@@ -72,44 +71,73 @@ export function reserveBatchSlotsInTransaction(store, digest, slots) {
     kind: 'batch_slot', obligationId: slotObligation(digest, slot.slot), requestId: slot.request_id, dueMs: due, relationship: relationships.get(slot.slot) }));
 }
 
-const outcomeOf = slot => slot?.status === 'granted' ? 'finished' : 'cancelled';
+// Authoritative facts come from the exact slot receipt inside the plan that
+// markBatchGrant writes in the claim transaction. The current claims row
+// can rotate; its token can flag contradictory evidence, never prove a grant.
+export function batchSlotDecisionSql(obligation, request) {
+  const index=`substr(${obligation},66)`;
+  const currentContradiction=`EXISTS(SELECT 1 FROM claims WHERE request_id=${request}
+    AND acquisition_id='batch_'||${obligation})`;
+  return `(SELECT CASE WHEN count(*)<>1 OR max(json_extract(receipt,'$.request_id')) IS NOT ${request}
+    THEN 'unreconciled'
+    WHEN max(json_extract(receipt,'$.status'))='granted'
+      THEN CASE WHEN max(json_type(receipt,'$.claim_id'))='text' AND length(max(json_extract(receipt,'$.claim_id')))>0
+        AND max(json_type(receipt,'$.epoch'))='integer' AND max(json_extract(receipt,'$.epoch'))>0 THEN 'granted' ELSE 'unreconciled' END
+    WHEN ${currentContradiction} THEN 'unreconciled'
+    WHEN max(json_extract(receipt,'$.status'))='not_granted' THEN 'not_granted'
+    WHEN max(json_extract(receipt,'$.status'))='pending' AND max(sealed)='false' THEN 'pending'
+    ELSE 'unreconciled' END
+    FROM (SELECT CASE WHEN entry.type='object' THEN entry.value ELSE '{}' END receipt,
+        json_type(plan.body,'$.settlement.sealed') sealed
+      FROM (SELECT CASE WHEN json_valid(value) THEN value ELSE '{}' END body FROM bridge_state
+        WHERE key='claim_batch_v1_'||substr(${obligation},1,64) AND substr(${obligation},65,1)='_'
+        AND length(substr(${obligation},1,64))=64 AND substr(${obligation},1,64) NOT GLOB '*[^0-9a-f]*'
+        AND length(${index}) BETWEEN 1 AND 16 AND ${index} NOT GLOB '*[^0-9]*'
+        AND ${index}=printf('%d',CAST(${index} AS INTEGER))) plan
+      JOIN json_each(CASE WHEN json_type(plan.body,'$.settlement.slots')='array' THEN json_extract(plan.body,'$.settlement.slots') ELSE '[]' END) entry
+      WHERE json_type(CASE WHEN entry.type='object' THEN entry.value ELSE '{}' END,'$.slot')='integer'
+        AND json_extract(CASE WHEN entry.type='object' THEN entry.value ELSE '{}' END,'$.slot')=CAST(${index} AS INTEGER)))`;
+}
+
+export function terminalBatchSlotOutcomeSql(obligation, request) {
+  // A terminal job itself fences any still-pending slot. A deadline for a
+  // live job must first seal its plan instead (decideDueBatchSlot below).
+  return `CASE ${batchSlotDecisionSql(obligation,request)}
+    WHEN 'granted' THEN 'finished' WHEN 'not_granted' THEN 'cancelled' WHEN 'pending' THEN 'cancelled'
+    ELSE 'batch_slot_unreconciled' END`;
+}
+
+const decisionOf = (db,obligationId,requestId) => db.prepare(
+  `SELECT ${batchSlotDecisionSql('wanted.slot_id','wanted.job_id')} decision FROM (SELECT ? slot_id,? job_id) wanted`)
+  .get(obligationId,requestId)?.decision;
+const outcomeOf = decision => decision==='granted'?'finished':decision==='not_granted'?'cancelled':'batch_slot_unreconciled';
 
 // Called in the transaction that seals the plan. Envelopes that were never reserved (a plan made before this module) are skipped.
 export function settleBatchSlotsInTransaction(store, key, plan) {
   if (!plan?.settlement?.sealed || !key.startsWith(PLAN_PREFIX)) return;
   const digest = key.slice(PLAN_PREFIX.length);
-  for (const slot of plan.settlement.slots) if (slot.status !== 'pending') store.settlement.settleObligationInTransaction('batch_slot', slotObligation(digest, slot.slot), outcomeOf(slot));
+  for (const slot of plan.settlement.slots) if (slot?.status && slot.status !== 'pending' && typeof slot.request_id==='string') {
+    const obligation=slotObligation(digest,slot.slot);
+    store.settlement.settleObligationInTransaction('batch_slot',obligation,outcomeOf(decisionOf(store.db,obligation,slot.request_id??null)));
+  }
 }
 
 // The drain's decision for a due slot, inside the drain's per-row savepoint.
 export function decideDueBatchSlot(store, envelope) {
   const db = store.db;
-  const match = /^([0-9a-f]{64})_(\d+)$/.exec(envelope.obligation_id);
-  if (!match) return { outcome: 'batch_slot_unreconciled' };
-  const [, digest, index] = match, key = PLAN_PREFIX + digest;
-  let plan;
-  try { plan = JSON.parse(db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key)?.value ?? 'null'); } catch { plan = null; }
-  const matches = (plan?.settlement?.slots ?? []).filter(item => item.slot === Number(index));
-  const slot = matches.length === 1 ? matches[0] : null;
-  if (!slot || (slot.request_id ?? null) !== envelope.request_id) return { outcome: 'batch_slot_unreconciled' };
-  const claimed = !!db.prepare('SELECT 1 FROM claims WHERE request_id=? AND acquisition_id=?').get(envelope.request_id, slotAcquisition(digest, slot.slot));
-  if (slot.status === 'granted') return { outcome: 'finished' };
-  // A claim made under this slot's token that the plan does not record as granted: the record cannot prove either way.
-  if (claimed) return { outcome: 'batch_slot_unreconciled' };
-  if (slot.status === 'not_granted') return { outcome: 'cancelled' };
-  if (plan.settlement.sealed) return { outcome: 'batch_slot_unreconciled' };
-  // Pending, unsealed, and no claim under its token: seal the plan here. From this commit on no grant of this plan can commit.
-  plan.settlement.slots = plan.settlement.slots.map(item => {
-    if (item.status !== 'pending') return item;
-    // A pending sibling with a claim under its own token is not proved uncommitted by sealing: leave it
-    // pending (and its envelope open) so its own drain ends it batch_slot_unreconciled, not cancelled.
-    const siblingClaimed = !!db.prepare('SELECT 1 FROM claims WHERE request_id=? AND acquisition_id=?').get(item.request_id, slotAcquisition(digest, item.slot));
-    return siblingClaimed ? item : { ...item, status: 'not_granted', reason: 'settlement_deadline' };
-  });
-  plan.settlement.sealed = true;
-  db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan), key);
-  settleBatchSlotsInTransaction(store, key, plan);
-  return { outcome: 'cancelled' };
+  const decision=decisionOf(db,envelope.obligation_id,envelope.request_id);
+  if(decision!=='pending')return {outcome:outcomeOf(decision)};
+  const [,digest] = /^([0-9a-f]{64})_(\d+)$/.exec(envelope.obligation_id), key=PLAN_PREFIX+digest;
+  const plan=JSON.parse(db.prepare('SELECT value FROM bridge_state WHERE key=?').get(key).value);
+  // Seal inside the drain transaction before marking a pending slot cancelled.
+  // Contradictory sibling evidence stays pending and drains as unreconciled.
+  plan.settlement.slots=plan.settlement.slots.map(item=>
+    item?.status==='pending'&&decisionOf(db,slotObligation(digest,item.slot),item.request_id)==='pending'
+      ? {...item,status:'not_granted',reason:'settlement_deadline'}:item);
+  plan.settlement.sealed=true;
+  db.prepare('UPDATE bridge_state SET value=? WHERE key=?').run(JSON.stringify(plan),key);
+  settleBatchSlotsInTransaction(store,key,plan);
+  return {outcome:'cancelled'};
 }
 
 export function registerBatchSlots(store) {

@@ -1,3 +1,4 @@
+import { terminalBatchSlotOutcomeSql } from './w4-batch-slot.mjs';
 // W4.1 on the running bridge: every admitted job gets one settlement envelope in the transaction that admits it, and
 // the envelope reaches exactly one typed end. A normal end (finish, cancel, expiry) settles it in the same transaction
 // through a trigger; otherwise the deadline drain settles it at its original hard deadline. One bad job record is
@@ -89,13 +90,10 @@ BEGIN
       ELSE COALESCE((SELECT outcome FROM reports WHERE request_id=NEW.request_id AND late=0
         AND outcome IN ('completed','failed','blocked') ORDER BY created_at DESC LIMIT 1),'finished') END
   WHERE kind='job' AND request_id=NEW.request_id AND state='open';
-  -- A batch slot for this job was its claim, paid by the base unit that just settled: an undecided
-  -- slot (a crash between planning and sealing) ends here, in the same transaction, instead of
-  -- turning into a whole unit once the job envelope is settled. A claim under the slot's token
-  -- proves the grant committed; without one the slot never granted.
+  -- Settle the slot before it can escape the job's base-unit accounting.
+  -- Use the durable grant-plan receipt, even after the job was regranted.
   UPDATE settlement_envelopes SET state='settled', settled_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-    outcome=CASE WHEN EXISTS(SELECT 1 FROM claims WHERE request_id=NEW.request_id
-      AND acquisition_id='batch_'||settlement_envelopes.obligation_id) THEN 'finished' ELSE 'cancelled' END
+    outcome=${terminalBatchSlotOutcomeSql('settlement_envelopes.obligation_id','NEW.request_id')}
   WHERE kind='batch_slot' AND request_id=NEW.request_id AND state IN ('open','isolated');
 END;
 -- No foreign key: with foreign_keys=ON, a table-rebuild migration's DROP TABLE assignments would cascade-delete every
@@ -114,11 +112,10 @@ END;`;
 // and its terminal writes still settle envelopes through the trigger.
 export function migrateSettlement(db) {
   db.exec(schema);
-  // A database made before the terminal trigger also ended undecided batch slots keeps the old
-  // trigger under CREATE TRIGGER IF NOT EXISTS; replace it once, atomically, so a job settling
-  // there ends its slots in the same transaction too.
+  // CREATE TRIGGER IF NOT EXISTS retains an installed trigger. Replace the
+  // old form once, atomically, so an upgrade uses the durable slot plan too.
   const terminal = db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='settlement_terminal'").get();
-  if (terminal && !terminal.sql.includes('batch_slot')) {
+  if (terminal && !terminal.sql.includes('claim_batch_v1_')) {
     db.exec('SAVEPOINT migrate_settlement_terminal');
     try {
       db.exec('DROP TRIGGER settlement_terminal');
@@ -311,9 +308,8 @@ export function createSettlement(store, options = {}) {
     // terminal trigger does this on a status change; these paths settle the envelope without
     // one, or before one). A slot paid by the job's base unit must not become a whole unit.
     const settleSlots = () => db.prepare(`UPDATE settlement_envelopes SET state='settled',settled_at=?,
-      outcome=CASE WHEN EXISTS(SELECT 1 FROM claims WHERE request_id=? AND acquisition_id='batch_'||settlement_envelopes.obligation_id)
-        THEN 'finished' ELSE 'cancelled' END
-      WHERE kind='batch_slot' AND request_id=? AND state IN ('open','isolated')`).run(store.stamp(), e.request_id, e.request_id);
+      outcome=${terminalBatchSlotOutcomeSql('settlement_envelopes.obligation_id','settlement_envelopes.request_id')}
+      WHERE kind='batch_slot' AND request_id=? AND state IN ('open','isolated')`).run(store.stamp(), e.request_id);
     const custom = (a.status === 'queued' || a.status === 'claimed') ? jobDeadlineHooks.map(h => h(e, a)).find(Boolean) : null;
     if (custom) {
       settle(custom.outcome);
