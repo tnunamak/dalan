@@ -13,8 +13,8 @@ import { Worker } from 'node:worker_threads';
 import { createHash, createHmac } from 'node:crypto';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
-import { backupDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
-import { isSealed, openSealed, readOwnerKey, readSealedHeader, snapshotKey } from '../src/upgrade-snapshot.mjs';
+import { backupDatabase, inspectDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
+import { isSealed, openSealed, readOwnerKey, readSealedHeader, sealFile, snapshotKey } from '../src/upgrade-snapshot.mjs';
 import { historyState, homeIdOf, latestWitness, writeWitness } from '../src/restore-witness.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
@@ -121,7 +121,11 @@ test('backup waits for a short SQLite lock before checking the archive marker, s
 test('upgrade, refusal by older code, restore the sealed pre-upgrade copy, original jobs are back', async () => {
   const { home, data, db } = makeHome();
   addJobs(db, ['job-before-1', 'job-before-2']);
-  // An older database upgraded by this Dalan leaves a pre-upgrade copy.
+  // An older database upgraded by this Dalan leaves a pre-upgrade copy. Its schema was written by an
+  // older release, recorded in the database; the upgrading release only seals the copy.
+  const stamp = new DatabaseSync(db);
+  stamp.prepare("INSERT INTO bridge_state(key,value) VALUES('schema_written_by_release','0.9.70') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+  stamp.close();
   setVersion(db, 70);
   openStore(db).db.close();
   const copies = fs.readdirSync(data).filter(name => /\.pre-v70-.*\.bak$/.test(name));
@@ -148,14 +152,22 @@ test('upgrade, refusal by older code, restore the sealed pre-upgrade copy, origi
   assert.equal(list.copies[0].schema, 70, 'the copy holds the database as it was before the upgrade');
   assert.equal(list.copies[0].openable, true);
   assert.equal(list.copies[0].encrypted, true);
-  // The copy records which release made it beside its schema, so the owner can tell which Dalan matches a schema without guessing.
+  // The copy records both releases apart: the upgrading release that made it, and the older release
+  // that wrote schema 70. Only the second is a release the owner can go back to.
   const release = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version;
   assert.equal(list.copies[0].created_by_release, release);
+  assert.equal(list.copies[0].schema_release, '0.9.70');
   assert.equal(readSealedHeader(path.join(data, copies[0])).header.created_by_release, release);
+  assert.equal(readSealedHeader(path.join(data, copies[0])).header.schema_release, '0.9.70');
+  const plainList = await cli(home, 'restore', '--list');
+  assert.match(plainList.stdout, new RegExp(`schema 70 \\(made by Dalan ${release.replaceAll('.', '\\.')}; schema written by Dalan 0\\.9\\.70\\)`));
+  // The schema refusal names the same pair, so it never points the owner at the upgrading release.
+  assert.match((() => { try { openStore(db); } catch (error) { return error.message; } })(), /made by Dalan .*; schema written by Dalan 0\.9\.70/);
   // Without --yes: a plan only, and it says the witness matches.
   const plan = await cli(home, 'restore', path.join(data, copies[0]));
   assert.equal(plan.status, 0, plan.stderr);
   assert.match(plan.stdout, /No job in the current database is newer than the backup/);
+  assert.match(plan.stdout, /made by Dalan .*; schema written by Dalan 0\.9\.70/);
   assert.match(plan.stdout, /witness: checkpoint generation 1 .* matches this copy/);
   assert.match(plan.stdout, /Nothing was changed/);
   assert.deepEqual(asideFiles(data), []);
@@ -175,6 +187,124 @@ test('upgrade, refusal by older code, restore the sealed pre-upgrade copy, origi
   store.db.close();
   assert.deepEqual(jobIds(db), ['job-before-1', 'job-before-2']);
   assert.ok(fs.existsSync(path.join(data, copies[0])));
+});
+
+test('manual backup, list, restore and archive show maker and schema writer apart; crafted headers are never printed raw', async () => {
+  const { home, data, db } = makeHome();
+  addJobs(db, ['manual-1']);
+  const release = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version;
+  // The schema in this database was written by an older release; a plain reopen must not restamp it.
+  const setStamp = value => { const d = new DatabaseSync(db); d.prepare("INSERT INTO bridge_state(key,value) VALUES('schema_written_by_release',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(value); d.close(); };
+  setStamp('0.9.70');
+  openStore(db).db.close();
+  const readStamp = () => { const d = new DatabaseSync(db, { readOnly: true }); try { return d.prepare("SELECT value FROM bridge_state WHERE key='schema_written_by_release'").get()?.value; } finally { d.close(); } };
+  assert.equal(readStamp(), '0.9.70', 'a plain reopen does not claim this release wrote the schema');
+  // Plain-text backup CLI, its header, inspect and list all carry both releases.
+  const made = await cli(home, 'backup');
+  assert.equal(made.status, 0, made.stderr);
+  assert.match(made.stdout, new RegExp(`schema: ${SUPPORTED_SCHEMA_VERSION} \\(made by Dalan ${release.replaceAll('.', '\\.')}; schema written by Dalan 0\\.9\\.70\\)`));
+  const copy = made.stdout.match(/^backup written: (.+)$/m)[1];
+  assert.equal(readSealedHeader(copy).header.created_by_release, release);
+  assert.equal(readSealedHeader(copy).header.schema_release, '0.9.70');
+  const inspected = inspectDatabase(copy);
+  assert.equal(inspected.created_by_release, release);
+  assert.equal(inspected.schema_release, '0.9.70');
+  const listed = listCopies(db, SUPPORTED_SCHEMA_VERSION).find(entry => entry.path === copy);
+  assert.equal(listed.created_by_release, release);
+  assert.equal(listed.schema_release, '0.9.70');
+  const plainList = await cli(home, 'restore', '--list');
+  assert.match(plainList.stdout, /made by Dalan .*; schema written by Dalan 0\.9\.70/);
+  // The backupDatabase return value agrees with the header it wrote.
+  const second = backupDatabase(db, { out: path.join(data, 'second.bak'), witnessRoot: witnessDir(home) });
+  assert.equal(second.created_by_release, release);
+  assert.equal(second.schema_release, '0.9.70');
+  assert.equal(readSealedHeader(second.path).header.schema_release, '0.9.70');
+  // Restore plan (plain and --json) and archive carry both releases too.
+  const planJson = JSON.parse((await cli(home, 'restore', copy, '--json')).stdout);
+  assert.equal(planJson.backup.created_by_release, release);
+  assert.equal(planJson.backup.schema_release, '0.9.70');
+  const elsewhere = fs.mkdtempSync(path.join(scratch, 'archive-'));
+  const archived = await cli(home, 'restore', copy, '--archive', path.join(elsewhere, 'manual.db'));
+  assert.equal(archived.status, 0, archived.stderr);
+  assert.match(archived.stdout, /made by Dalan .*; schema written by Dalan 0\.9\.70/);
+  const archivePlan = restoreDatabase(db, copy, { supported: SUPPORTED_SCHEMA_VERSION, archive: path.join(elsewhere, 'manual2.db'), witnessRoot: witnessDir(home) });
+  assert.equal(archivePlan.backup.created_by_release, release);
+  assert.equal(archivePlan.backup.schema_release, '0.9.70');
+
+  // A crafted sealed header: the header is unauthenticated until the copy is opened, so an invalid
+  // release value is shown as unreadable and never interpolated into plain or JSON output.
+  const plainCopy = path.join(elsewhere, 'plain.db');
+  const vacuum = new DatabaseSync(db); vacuum.prepare('VACUUM INTO ?').run(plainCopy); vacuum.close();
+  const state = historyState(plainCopy);
+  const sealCrafted = (name, fields) => {
+    const dest = path.join(data, name);
+    sealFile(plainCopy, dest, snapshotKey(readOwnerKey(db)), { kind: 'backup', schema: SUPPORTED_SCHEMA_VERSION, ...fields, created_at: new Date().toISOString(), issuer_generation: null, high_water: state.high_water, history_digest: state.history_digest });
+    return dest;
+  };
+  const evil = '0.0.1\nok  FAKE-LINE \u001b[31mred';
+  const crafted = sealCrafted('bridge.db.backup-20990101T000000Z.bak', { created_by_release: evil, schema_release: { nested: evil } });
+  const craftedInfo = inspectDatabase(crafted);
+  assert.equal(craftedInfo.created_by_release, null);
+  assert.equal(craftedInfo.created_by_release_unreadable, true);
+  assert.equal(craftedInfo.schema_release, null);
+  assert.equal(craftedInfo.schema_release_unreadable, true);
+  const craftedListed = listCopies(db, SUPPORTED_SCHEMA_VERSION).find(entry => entry.path === crafted);
+  assert.equal(craftedListed.created_by_release, null);
+  assert.equal(craftedListed.created_by_release_unreadable, true);
+  for (const args of [['restore', '--list'], ['restore', '--list', '--json'], ['restore', crafted], ['restore', crafted, '--json']]) {
+    const run = await cli(home, ...args);
+    assert.equal(run.status, 0, run.stderr);
+    assert.ok(!run.stdout.includes('FAKE-LINE') && !run.stdout.includes('\u001b'), `crafted header not printed raw: ${args.join(' ')}`);
+  }
+  assert.match((await cli(home, 'restore', '--list')).stdout, /maker unreadable in the copy header; schema writer unreadable in the copy header/);
+  const craftedPlan = JSON.parse((await cli(home, 'restore', crafted, '--json')).stdout);
+  assert.equal(craftedPlan.backup.created_by_release, null);
+  assert.equal(craftedPlan.backup.created_by_release_unreadable, true);
+  assert.equal(craftedPlan.backup.schema_release_unreadable, true);
+  // Absent and null are "not recorded" (an older copy); non-string and malformed are unreadable.
+  for (const [name, fields, unreadable] of [
+    ['absent', {}, false],
+    ['nulls', { created_by_release: null, schema_release: null }, false],
+    ['numbers', { created_by_release: 42, schema_release: true }, true],
+    ['malformed', { created_by_release: 'v1.2', schema_release: '1.2' }, true],
+  ]) {
+    const file = sealCrafted(`bridge.db.backup-20990102T00000${name.length}Z.bak`, fields);
+    const info = inspectDatabase(file);
+    assert.equal(info.created_by_release, null, name);
+    assert.equal(info.schema_release, null, name);
+    assert.equal(info.created_by_release_unreadable ?? false, unreadable, name);
+    assert.equal(info.schema_release_unreadable ?? false, unreadable, name);
+  }
+  // An older sealed copy without either field still lists, plans and archives, saying not recorded.
+  const older = sealCrafted('bridge.db.backup-20990103T000000Z.bak', {});
+  const olderPlan = await cli(home, 'restore', older);
+  assert.equal(olderPlan.status, 0, olderPlan.stderr);
+  assert.match(olderPlan.stdout, /maker not recorded; schema writer not recorded/);
+  const olderArchive = await cli(home, 'restore', older, '--archive', path.join(elsewhere, 'older.db'));
+  assert.equal(olderArchive.status, 0, olderArchive.stderr);
+  assert.match(olderArchive.stdout, /maker not recorded; schema writer not recorded/);
+});
+
+test('a pre-upgrade copy of a database with no recorded schema writer says so, and the upgrade stamps the new writer', async () => {
+  const { home, data, db } = makeHome();
+  addJobs(db, ['unrecorded-1']);
+  const release = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version;
+  const d = new DatabaseSync(db);
+  d.prepare("DELETE FROM bridge_state WHERE key='schema_written_by_release'").run();
+  d.close();
+  setVersion(db, 70);
+  openStore(db).db.close();
+  const copy = path.join(data, fs.readdirSync(data).find(name => /\.pre-v70-.*\.bak$/.test(name)));
+  assert.equal(readSealedHeader(copy).header.created_by_release, release, 'the upgrading release sealed it');
+  assert.equal(readSealedHeader(copy).header.schema_release, null, 'no writer was recorded, and none is guessed');
+  const listed = listCopies(db, SUPPORTED_SCHEMA_VERSION).find(entry => entry.path === copy);
+  assert.equal(listed.schema_release, null);
+  assert.equal(listed.schema_release_unreadable, undefined);
+  assert.match((await cli(home, 'restore', '--list')).stdout, /schema 70 \(made by Dalan .*; schema writer not recorded\)/);
+  // After the upgrade the database records this release as the writer of the current schema.
+  const after = new DatabaseSync(db, { readOnly: true });
+  assert.equal(after.prepare("SELECT value FROM bridge_state WHERE key='schema_written_by_release'").get()?.value, release);
+  after.close();
 });
 
 test('restore refuses to go back past newer jobs, and the copy can still be read as an archive', async () => {
@@ -774,8 +904,12 @@ test('restore digest covers durable batch admission while ignoring pickup observ
     const batch='claim_batch_v1_'+'a'.repeat(64);
     put.run(batch,'{"settlement":{"sealed":false}}');
     put.run('pickup_scan','initial');
+    put.run('schema_written_by_release','0.9.70');
     const first=historyState(file);
     put.run('pickup_scan','later');
+    // An upgrade rewrites the schema-writer record itself; counting it would block restoring the
+    // pre-upgrade copy the upgrade just made.
+    put.run('schema_written_by_release','0.9.86');
     const observed=historyState(file);
     assert.equal(first.digest_version,4);
     assert.equal(first.fact_digest,observed.fact_digest);

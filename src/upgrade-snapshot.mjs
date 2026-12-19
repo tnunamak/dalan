@@ -29,17 +29,52 @@ export function readOwnerKey(dbFile) {
 
 // A separate key for this one purpose, so the storage key itself never encrypts a second kind of data.
 export const snapshotKey = storageKey => Buffer.from(hkdfSync('sha256', storageKey, Buffer.alloc(0), INFO, 32));
-// The release that made a sealed copy, from this install's package.json, so a copy records the schema->release pair an owner needs to go
-// back: `dalan restore --list` can name the release beside the schema instead of leaving the owner to guess which release matches it.
-// Null when the version cannot be read (a copy is still made; older copies simply have no such field and list without it).
+// Two different releases travel with a sealed copy, and they must never be conflated:
+// - `created_by_release`: the release that made (sealed) this copy. For a pre-upgrade copy that is the
+//   upgrading release, which by definition does not match the old schema inside the copy.
+// - `schema_release`: the release that wrote the schema inside the copy, recorded in the database itself
+//   (see stampSchemaRelease) when that schema was created or upgraded to. That is the release an owner
+//   installs to run the restored copy. It is null when no writer was recorded (a database from before
+//   this record existed); nothing may guess it from the copy's maker.
+// The sealed header is public and unauthenticated until the copy is opened, so a header value is only
+// ever shown after passing the same version rule the write side uses. A present-but-invalid value is
+// reported as unreadable, never printed raw; an absent or null value is simply not recorded.
+const RELEASE_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/;
+export const validRelease = value => typeof value === 'string' && RELEASE_PATTERN.test(value) ? value : null;
+// One release field of a header (or any record): { value } for a valid version, { value: null } when
+// absent/null (not recorded), { value: null, unreadable: true } when present but not a valid version.
+export function releaseField(record, name) {
+  const raw = record?.[name];
+  if (raw === undefined || raw === null) return { value: null };
+  const value = validRelease(raw);
+  return value ? { value } : { value: null, unreadable: true };
+}
+// The release that made a sealed copy, from this install's package.json. Null when the version cannot
+// be read (a copy is still made; its maker is then not recorded).
 let cachedRelease;
 export function createdByRelease() {
   if (cachedRelease !== undefined) return cachedRelease;
   try {
-    const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
-    cachedRelease = typeof version === 'string' && /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(version) ? version : null;
+    cachedRelease = validRelease(JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
   } catch { cachedRelease = null; }
   return cachedRelease;
+}
+// The schema-writer record inside the database. The Store stamps it only when it creates the schema or
+// upgrades it to a new schema number, never on a plain reopen, so it keeps naming the release that
+// wrote the schema the database currently holds. A database that predates the record has no row until
+// its next upgrade, and copies of it say the schema writer is not recorded.
+export const SCHEMA_RELEASE_KEY = 'schema_written_by_release';
+export function readSchemaRelease(db) {
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bridge_state'").get()) return { value: null };
+    const row = db.prepare('SELECT value FROM bridge_state WHERE key=?').get(SCHEMA_RELEASE_KEY);
+    return row ? releaseField({ schema_release: row.value }, 'schema_release') : { value: null };
+  } catch { return { value: null, unreadable: true }; }
+}
+export function stampSchemaRelease(db) {
+  const release = createdByRelease();
+  if (release) db.prepare('INSERT INTO bridge_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(SCHEMA_RELEASE_KEY, release);
+  else db.prepare('DELETE FROM bridge_state WHERE key=?').run(SCHEMA_RELEASE_KEY);
 }
 const keyId = key => createHash('sha256').update('key id\n').update(key).digest('hex').slice(0, 16);
 

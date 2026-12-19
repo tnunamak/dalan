@@ -29,7 +29,7 @@ import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinati
 import { TRUST, EXECUTIONS } from './execution.mjs';
 import { inferWorkerReport, observeTransition } from './failure-type.mjs';
 import { backupBeforeMigration, sweepStaleScratch } from './pre-migration-backup.mjs';
-import { ownerKeyRequired, snapshotKey } from './upgrade-snapshot.mjs';
+import { ownerKeyRequired, snapshotKey, stampSchemaRelease } from './upgrade-snapshot.mjs';
 import { archiveRefusal, isArchive } from './archive-marker.mjs';
 import { schemaRefusalFix } from './db-backup.mjs';
 import { ownerAccessError, refusalText } from './requester-advice.mjs';
@@ -1826,6 +1826,11 @@ export class Store {
           BEGIN SELECT RAISE(ABORT,'subscription storage requires encryption'); END`);
       }
       installStoreWitness(this.db);
+      // This open created the schema or upgraded it to the supported number: record this release as the
+      // one that wrote that schema, so a later pre-upgrade copy can name the release matching its old
+      // schema instead of only the upgrading release that sealed it. A plain reopen at the supported
+      // schema leaves the record alone (this release did not write that schema).
+      if(version<SUPPORTED_SCHEMA_VERSION) stampSchemaRelease(this.db);
     });
   }
   sealSubscription(id, field, value) { return this.subscriptionCodec.seal(value, `subscriptions:${id}:${field}`); }

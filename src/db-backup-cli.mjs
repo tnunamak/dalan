@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { backupDatabase, listCopies, restoreDatabase } from './db-backup.mjs';
+import { backupDatabase, listCopies, releaseSummary, restoreDatabase } from './db-backup.mjs';
 import { SUPPORTED_SCHEMA_VERSION } from './store.mjs';
 import { unitName } from './service.mjs';
 import { witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
@@ -43,14 +43,14 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
       ? [`Warning: the witness folder ${chosenWitness} is inside the bridge home ${bridgeHome}, where a restore can overwrite it. Point DALAN_WITNESS_DIR at a folder outside the home.`] : [];
     const note = `This is the bridge database only, encrypted to this bridge's storage key (bridge.db.secrets/storage.key). Keep that key backed up apart from the copy: the copy cannot be opened without it. Keys, receipts and artifacts are not in it; see docs/operations.md#backups for the full set. A witness checkpoint of this state was recorded in ${chosenWitness} (generation ${copy.witness_generation}); a restore needs it.`;
     return json ? { result: { ...copy, note, ...(warnings.length ? { warnings } : {}) }, plain: false }
-      : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema}${copy.created_by_release ? ` (made by Dalan ${copy.created_by_release})` : ''}\n${note}${warnings.map(line => `\n${line}`).join('')}`, plain: true };
+      : { result: `backup written: ${copy.path}\nsize: ${copy.size} bytes (${mb(copy.size)})\nschema: ${copy.schema} (${releaseSummary(copy)})\n${note}${warnings.map(line => `\n${line}`).join('')}`, plain: true };
   }
   const opts = parse('restore', args, { flags: ['--json', '--list', '--yes'], values: ['--dir', '--archive'] });
   if (opts.flags.has('--list')) {
     if (opts.positional.length || opts.flags.has('--yes') || opts.values['--archive']) throw new Error(usage.restore);
     const copies = listCopies(dbFile, SUPPORTED_SCHEMA_VERSION, { extraDirs: opts.values['--dir'] ? [path.resolve(opts.values['--dir'])] : [] });
     if (json) return { result: { supported_schema: SUPPORTED_SCHEMA_VERSION, copies }, plain: false };
-    const lines = copies.map(copy => `${copy.openable ? 'ok  ' : 'NO  '} ${copy.at}  schema ${copy.schema ?? '?'}${copy.created_by_release ? ` (Dalan ${copy.created_by_release})` : ''}  ${mb(copy.size).padStart(9)}  ${copy.kind}${copy.encrypted ? ' (encrypted)' : ''}  ${copy.path}${copy.problem ? `  (${copy.problem})` : ''}`);
+    const lines = copies.map(copy => `${copy.openable ? 'ok  ' : 'NO  '} ${copy.at}  schema ${copy.schema ?? '?'} (${releaseSummary(copy)})  ${mb(copy.size).padStart(9)}  ${copy.kind}${copy.encrypted ? ' (encrypted)' : ''}  ${copy.path}${copy.problem ? `  (${copy.problem})` : ''}`);
     return { result: copies.length ? [`This Dalan opens schema ${SUPPORTED_SCHEMA_VERSION} and older. Newest first; "ok" means this Dalan can open the schema; restore also checks integrity. Restore with: dalan restore FILE`, ...lines].join('\n')
       : `no pre-upgrade copies or backups beside ${dbFile}. Make one with: dalan backup`, plain: true };
   }
@@ -60,13 +60,13 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
   const plan = restoreDatabase(dbFile, target, { supported: SUPPORTED_SCHEMA_VERSION, apply: yes, archive: opts.values['--archive'] ?? null, isRunning, stopHelp: cmds.stop, startHelp: cmds.start, configRoot, witnessRoot: witnessRoot ?? witnessRootFor(bridgeHome, { dbFile }) });
   const witnessLimit = 'This single-location witness detects a missing newest checkpoint when its signed head remains, but cannot detect a rollback of the whole witness folder.';
   if (json) return { result: { ...plan, limits: [witnessLimit] }, plain: false };
-  if (plan.archived) return { result: `archive written: ${plan.archived} (read-only)\nschema ${plan.backup.schema}, ${plan.backup.jobs} jobs${plan.backup.encrypted ? ', opened from an encrypted copy' : ''}. It is not the current database and carries no authority; nothing in the bridge home changed.`, plain: true };
+  if (plan.archived) return { result: `archive written: ${plan.archived} (read-only)\nschema ${plan.backup.schema} (${releaseSummary(plan.backup)}), ${plan.backup.jobs} jobs${plan.backup.encrypted ? ', opened from an encrypted copy' : ''}. It is not the current database and carries no authority; nothing in the bridge home changed.`, plain: true };
   const lost = plan.jobs_not_in_backup;
   const lostLine = lost === null ? 'Jobs made after the backup cannot be counted here; they are not in the restored copy.'
     : lost === 0 ? 'No job in the current database is newer than the backup.'
     : `${lost} job${lost === 1 ? '' : 's'} in the current database ${lost === 1 ? 'is' : 'are'} newer than the backup and will not be in the restored copy. They stay in the kept database file.`;
   const lines = [
-    `${yes ? 'Restored' : 'Plan: restore'} ${plan.backup.path} (schema ${plan.backup.schema}, ${plan.backup.jobs} jobs, ${mb(plan.backup.size)})`,
+    `${yes ? 'Restored' : 'Plan: restore'} ${plan.backup.path} (schema ${plan.backup.schema}, ${releaseSummary(plan.backup)}, ${plan.backup.jobs} jobs, ${mb(plan.backup.size)})`,
     plan.current ? `current database: ${plan.current.path} (${plan.current.jobs ?? '?'} jobs)` : 'current database: none',
     lostLine,
     plan.witness.ok ? `witness: checkpoint generation ${plan.witness.generation} (${plan.witness.at}) matches this copy and the covered live history.` : `witness: NOT OK. ${plan.witness.message}`,
