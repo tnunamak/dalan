@@ -96,3 +96,53 @@ test('unknown process start does not attach old hook metadata', t=>{
   assert.equal(unknown.home,f.fresh);
   assert.equal(unknown.transcript_path,null);
 });
+
+test('a stale refresh cannot erase already-published evidence for the newest hook', t=>{
+  const f=fixture(t);
+  f.hook(f.old,1000);
+  f.beforeRefreshRename(()=>{
+    const latest=f.hook(f.fresh,2000);
+    assert.equal(latest.transcript_seen,false);
+    fs.writeFileSync(f.transcript(f.fresh),'{}\n');
+    assert.equal(f.refresh(f.fresh,3000).transcript_seen,true);
+    assert.equal(readRecords(f.dataDir)[0].transcript_seen,true);
+    fs.unlinkSync(f.transcript(f.fresh));
+  });
+  f.refresh(f.old,4000);
+  assert.equal(inspectClaudeSession({dataDir:f.dataDir,sessionId:SESSION,observe:()=> 'stopped'}).state,'deleted');
+});
+
+test('two refreshes of the same hook preserve monotonically observed transcript evidence', t=>{
+  const f=fixture(t);
+  f.hook(f.old,1000);
+  f.beforeRefreshRename(()=>{
+    fs.writeFileSync(f.transcript(f.old),'{}\n');
+    assert.equal(f.refresh(f.old,3000).transcript_seen,true);
+    assert.equal(readRecords(f.dataDir)[0].transcript_seen,true);
+    fs.unlinkSync(f.transcript(f.old));
+  });
+  f.refresh(f.old,4000);
+  assert.equal(inspectClaudeSession({dataDir:f.dataDir,sessionId:SESSION,observe:()=> 'stopped'}).state,'deleted');
+});
+
+test('positive evidence does not transfer to a replacement hook with the same session and config', t=>{
+  const f=fixture(t);
+  f.hook(f.old,1000);
+  fs.writeFileSync(f.transcript(f.old),'{}\n');
+  assert.equal(f.refresh(f.old,1500).transcript_seen,true);
+  fs.unlinkSync(f.transcript(f.old));
+  f.hook(f.old,2000);
+  assert.equal(readRecords(f.dataDir)[0].transcript_seen,false);
+  assert.equal(f.refresh(f.old,2500).transcript_seen,false);
+});
+
+test('environment-only positive evidence does not transfer to a reused PID', t=>{
+  const f=fixture(t);
+  fs.writeFileSync(f.transcript(f.old),'{}\n');
+  assert.equal(f.refresh(f.old,1000).transcript_seen,true);
+  fs.unlinkSync(f.transcript(f.old));
+  f.proc('101');
+  assert.equal(f.refresh(f.old,2000).transcript_seen,false);
+  assert.equal(readRecords(f.dataDir)[0].proc_start,'101');
+  assert.equal(readRecords(f.dataDir)[0].transcript_seen,false);
+});
