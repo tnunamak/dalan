@@ -1,6 +1,7 @@
 import { writeProblem } from './http-problems.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import {BACKUP_MIGRATION_JOURNAL_MAX_BYTES,readUpdateJournalFile} from './service-update-journal.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { acquireUpdateLock } from './service-update-lock.mjs';
@@ -26,13 +27,13 @@ const real = dir => { try { return fs.realpathSync(dir); } catch { return path.r
 // KeepAlive) starts it again, and the start runs `dalan service recover` first, under the lock. Only journals eligible for
 // recovery trigger this handoff; the managed pre-start stops without retry if recovery cannot reconcile a journal.
 export function updateWindowOpen(home = os.homedir(), { onAbandoned = exitForRecovery, now = Date.now } = {}) {
-  let text;
-  try { text = fs.readFileSync(path.join(home, JOURNAL), 'utf8'); }
+  let observed;
+  try { observed=readUpdateJournalFile(path.join(home,JOURNAL)); }
   catch (error) { return error.code === 'ENOENT' || error.code === 'ENOTDIR' ? false : true; }
   let journal;
-  try { journal = JSON.parse(text); } catch { return true; }
+  try { journal = JSON.parse(observed.text); } catch { return true; }
   if (journal === null || typeof journal !== 'object' || Array.isArray(journal) || !Object.hasOwn(journal, 'phase')) return true;
-  const held = automaticRecoveryHeld(home, text);
+  const held = automaticRecoveryHeld(home, observed);
   const open = held || journal.phase !== 'prepared' && journal.phase !== 'committed';
   if (!held && (journal.phase === 'prepared' || journal.phase === 'switched') && recoverable(home, journal)) handOnIfAbandoned(home, onAbandoned, now);
   return open;
@@ -66,7 +67,7 @@ function handOnIfAbandoned(home, onAbandoned, now) {
   // Holding the lock: no updater can start, and one that finished just now has removed or settled its journal.
   try {
     let phase, text, mtime;
-    try { const file = path.join(home, JOURNAL); text = fs.readFileSync(file, 'utf8'); mtime = fs.statSync(file).mtimeMs; phase = JSON.parse(text)?.phase; } catch { return; }
+    try { const observed=readUpdateJournalFile(path.join(home,JOURNAL)); text=observed.text; mtime=observed.stat.mtimeMs; phase=JSON.parse(text)?.phase; } catch { return; }
     if ((phase === 'prepared' || phase === 'switched') && markRecoveryAttempt(home, text, mtime)) onAbandoned(home, phase);
   } finally { release(); }
 }
@@ -96,21 +97,20 @@ function readAttempt(home) {
   const fileStat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!fileStat) return '';
   if (!fileStat.isFile() || (fileStat.mode & 0o777) !== 0o600 || fileStat.size > 80) throw new Error('invalid recovery attempt marker');
-  return fs.readFileSync(file, 'utf8').trim();
+  return readUpdateJournalFile(file,{maxBytes:80}).text.trim();
 }
-export function automaticRecoveryHeld(home, text) {
+export function automaticRecoveryHeld(home, observed) {
   try {
-    const file = path.join(home, JOURNAL), mtime = fs.statSync(file).mtimeMs;
-    return readAttempt(home) === `started:${attemptIdentity(text ?? fs.readFileSync(file, 'utf8'), mtime)}`;
+    const snapshot=observed??readUpdateJournalFile(path.join(home,JOURNAL));
+    return readAttempt(home) === `started:${attemptIdentity(snapshot.text,snapshot.stat.mtimeMs)}`;
   } catch { return true; }
 }
 // Called only while holding the update lock. An older gate mark is a handoff, not the pre-start attempt itself.
 export function beginAutomaticRecovery(home) {
   try {
     const journal = path.join(home, JOURNAL);
-    const info = fs.lstatSync(journal);
-    if (!info.isFile() || (info.mode & 0o777) !== 0o600) return false;
-    const identity = attemptIdentity(fs.readFileSync(journal, 'utf8'), info.mtimeMs);
+    const {text,stat}=readUpdateJournalFile(journal);
+    const identity=attemptIdentity(text,stat.mtimeMs);
     const started = `started:${identity}`;
     if (readAttempt(home) === started) return false;
     const file = attemptFile(home);
@@ -138,11 +138,16 @@ function exitForRecovery(home, phase) {
 // What the updater's journal says, for status and readiness: its phase and when it was last written; null when there is none.
 // Reads the journal's phase only.
 export function pendingUpdate(home, now = Date.now()) {
-  let info;
-  try { info = fs.lstatSync(path.join(home, JOURNAL)); }
-  catch (error) { return error.code === 'ENOENT' || error.code === 'ENOTDIR' ? null : { phase: 'unreadable', since: null, age_s: null }; }
-  let phase = 'unreadable';
-  if (info.isFile()) { try { const value = JSON.parse(fs.readFileSync(path.join(home, JOURNAL), 'utf8'))?.phase; if (PHASES.has(value)) phase = value; } catch { /* reported as unreadable */ } }
+  let info,phase='unreadable';
+  const file=path.join(home,JOURNAL);
+  try { info=fs.lstatSync(file); }
+  catch(error) {return error.code==='ENOENT'||error.code==='ENOTDIR'?null:{phase,since:null,age_s:null};}
+  try {
+    const observed=readUpdateJournalFile(file);
+    info=observed.stat;
+    const value=JSON.parse(observed.text)?.phase;
+    if(PHASES.has(value))phase=value;
+  } catch { /* report unreadable without exposing journal contents */ }
   return { phase, since: info.mtime.toISOString(), age_s: Math.max(0, Math.round((now - info.mtimeMs) / 1000)) };
 }
 // Private journal evidence, not a public status or a substitute for the actual migration.
@@ -151,16 +156,11 @@ export const validBackupMigration = value => /^[a-f0-9]{32}$/.test(value?.update
   Number.isSafeInteger(value.schema_to)&&value.schema_to>=value.schema_from;
 export function pendingBackupMigration(home) {
   const file=path.join(home,JOURNAL);
-  let fd;
   try {
-    fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
-    const st=fs.fstatSync(fd);
-    if(!st.isFile()||(st.mode&0o777)!==0o600||st.uid!==process.getuid()||st.size>256*1024)return null;
-    const tx=JSON.parse(fs.readFileSync(fd,'utf8'));
+    const tx=JSON.parse(readUpdateJournalFile(file,{maxBytes:BACKUP_MIGRATION_JOURNAL_MAX_BYTES}).text);
     return tx.phase==='switched'&&typeof tx.home==='string'&&real(tx.home)===real(home)&&validBackupMigration(tx.backup_migration)
       ?tx.backup_migration:null;
   } catch {return null;}
-  finally {if(fd!==undefined)fs.closeSync(fd);}
 }
 
 // Folders a refused rollback kept (the journal and the saved copy), oldest first.

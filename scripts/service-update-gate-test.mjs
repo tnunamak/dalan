@@ -9,6 +9,28 @@ import { initAsFiles } from '../src/as-files.mjs';
 import { refuseDuringUpdate, updateWindowOpen } from '../src/service-update-gate.mjs';
 
 
+import {encodeUpdateJournal,UPDATE_JOURNAL_MAX_BYTES} from '../src/service-update-journal.mjs';
+import {pendingUpdate} from '../src/service-update-gate.mjs';
+import {checkUpdateFence} from '../src/update-fence.mjs';
+
+const journalLimits = () => {
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-journal-limit-'));
+  const file=path.join(home,'update-transaction.json');
+  try {
+    const head={phase:'committed',note:'é'.repeat(UPDATE_JOURNAL_MAX_BYTES/2)};
+    assert.throws(()=>encodeUpdateJournal(head),/journal size limit/);
+    fs.writeFileSync(file,JSON.stringify(head),{mode:0o600});
+    assert.equal(updateWindowOpen(home),true,'oversized committed marker keeps gate held');
+    assert.equal(pendingUpdate(home).phase,'unreadable');
+    assert.throws(()=>checkUpdateFence({home,version:'1.0.0'}),/update_fence_unreadable/);
+    fs.writeFileSync(file,encodeUpdateJournal({phase:'committed'}),{mode:0o600});
+    assert.equal(updateWindowOpen(home),false,'a verified normal committed marker releases gate');
+    assert.equal(pendingUpdate(home).phase,'committed');
+    checkUpdateFence({home,version:'1.0.0'});
+  } finally {fs.rmSync(home,{recursive:true,force:true});}
+};
+journalLimits();
+
 function assertLocalJournalGate() {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-update-gate-fixture-'));
   const file=path.join(home,'update-transaction.json');

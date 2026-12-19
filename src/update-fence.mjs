@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import {readUpdateJournalFile} from './service-update-journal.mjs';
 import path from 'node:path';
 
 // While an update is in flight its journal names the one release allowed to serve. A server of any other release
@@ -9,7 +9,7 @@ import path from 'node:path';
 const PHASES = new Set(['prepared', 'switched', 'committed', 'forward_retaining']);
 export function checkUpdateFence({ home, version }) {
   let tx;
-  try { tx = JSON.parse(fs.readFileSync(path.join(home, 'update-transaction.json'), 'utf8')); }
+  try { tx = JSON.parse(readUpdateJournalFile(path.join(home,'update-transaction.json')).text); }
   catch (error) { if (error?.code === 'ENOENT') return; throw new Error('update_fence_unreadable: run dalan service recover'); }
   if (!tx || typeof tx !== 'object' || Array.isArray(tx)) throw new Error('update_fence_unreadable: run dalan service recover');
   if(tx.phase==='forward_retaining'&&(typeof tx.fence_release!=='string'||!tx.fence_release))

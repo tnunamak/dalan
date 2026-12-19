@@ -1,5 +1,6 @@
 import {assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,retainUpdateFallback,restoreRecoveryRequired,UPDATE_CLEANUP_UNCONFIRMED,withRestoreTreeNamespace} from './restore-start-fence.mjs';
 import fs from 'node:fs';
+import {encodeUpdateJournal,readUpdateJournalFile} from './service-update-journal.mjs';
 import { retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
 import path from 'node:path';
 import os from 'node:os';
@@ -344,35 +345,10 @@ async function probeReady(probe, home, receipt, healthTimeoutMs = HEALTH_TIMEOUT
   }
   throw new Error(`service health check timed out after ${healthTimeoutMs}ms${error ? `: ${error.message}` : ''}`);
 }
-const UPDATE_JOURNAL_MAX_BYTES = 8 * 1024 * 1024;
-function readUpdateJournalBytes(file, expected, io = fs) {
-  const same = stat => stat.isFile() && !stat.isSymbolicLink() && (stat.mode & 0o7777) === 0o600 &&
-    (typeof process.getuid !== 'function' || stat.uid === process.getuid()) &&
-    stat.dev === expected.dev && stat.ino === expected.ino && stat.size === expected.size &&
-    stat.ctimeMs === expected.ctimeMs && stat.mtimeMs === expected.mtimeMs;
-  if(!Number.isSafeInteger(expected.size) || expected.size < 0 || expected.size > UPDATE_JOURNAL_MAX_BYTES)
-    fail('update transaction exceeds the recovery read limit');
-  const fd = io.openSync(file, io.constants.O_RDONLY | io.constants.O_NOFOLLOW | io.constants.O_NONBLOCK);
-  try {
-    if(!same(io.fstatSync(fd))) fail('update transaction must be the same private regular file');
-    const bytes=Buffer.alloc(expected.size);
-    for(let offset=0;offset<bytes.length;) {
-      const count=io.readSync(fd,bytes,offset,bytes.length-offset,offset);
-      if(count<=0) fail('update transaction changed while being read');
-      offset+=count;
-    }
-    if(!same(io.fstatSync(fd))||!same(io.lstatSync(file))) fail('update transaction changed while being read');
-    return new TextDecoder('utf-8',{fatal:true}).decode(bytes);
-  } finally {io.closeSync(fd);}
-}
-
 function readJournal(home) {
   const file = path.join(home, 'update-transaction.json');
-  let txStat;
-  try { txStat = fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-  if (!txStat.isFile() || txStat.isSymbolicLink() || (txStat.mode & 0o777) !== 0o600) fail('update transaction must be a private regular file');
-  let tx;
-  const text = readUpdateJournalBytes(file, txStat);
+  let text,tx;
+  try { ({text}=readUpdateJournalFile(file)); } catch (error) { if(error.code==='ENOENT')return null; throw error; }
   try { tx = JSON.parse(text); } catch { fail('update transaction is invalid JSON'); }
   const oldReceipt = tx?.oldReceipt;
   if (!sameHome(tx.home, home) || !oldReceipt || !sameHome(oldReceipt.home, home) || oldReceipt.schema_version !== 1 || !oldReceipt.unit ||
@@ -541,7 +517,7 @@ function keepForward(home,tx,refusal,state='') {
       active.tx.candidate!==tx.candidate||!KEPT_FORWARD.has(refusal.code))throw restoreRecoveryRequired();
   const candidateVersion=forwardCandidateVersion(home,active.tx);
   const retaining={...active.tx,phase:'forward_retaining',forward_refusal:refusal.code,fence_release:candidateVersion};
-  try { atomic(active.file,JSON.stringify(retaining)); }
+  try { atomic(active.file,encodeUpdateJournal(retaining)); }
   catch(error) {throw restoreRecoveryRequired(error);}
   // Do not retry rollback if retention is interrupted, even if the original
   // refusal reason (for example an unobservable database) later clears.
@@ -720,7 +696,7 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
       return forward.message;
     }
     // The old release is about to serve again: the fence must name it before it starts.
-    atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, fence_release: tx.oldVersion }));
+    atomic(path.join(home, 'update-transaction.json'), encodeUpdateJournal({ ...tx, fence_release: tx.oldVersion }));
     try { restoreFiles(home, tx); }
     catch (error) {
       outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: null, restoreNote: `restoring the saved copy failed part way (${String(error.message).slice(0, 200)}); the state of the database is unknown` });
@@ -1033,7 +1009,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
 
     const tx = { home, oldRepo, candidate, snapshot: path.join(txDir, 'snapshot'), unitFile, oldUnit: unitFile && fs.existsSync(unitFile) ? fs.readFileSync(unitFile, 'utf8') : null, oldCatalogs: base.catalogs ?? {}, oldVersion, oldReceipt: { ...receipt }, phase: 'prepared', fence_release: oldVersion, candidate_integrity: r.dist.integrity, backup_migration:backupMigration, ...(requesterPlugins.length ? { requester_plugins: requesterPlugins } : {}), ...(validMigrationEffect(rehearsal?.migrated) ? { migration_effect: rehearsal.migrated } : {}) };
     if (unitFile && tx.oldUnit == null) fail(`service unit is missing: ${unitFile}`);
-    atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
+    atomic(path.join(home, 'update-transaction.json'), encodeUpdateJournal(tx));
     let stopRequested=false, drain, carried;
     const backupDb=defaultPath(home,'.local/share/dot-bridge','bridge.db');
     try {
@@ -1055,7 +1031,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
       // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.
       const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, now() - snapshotStarted);
       if (deadline - now() < afterSnapshot) throw outOfTime(deadline - now(), afterSnapshot, `Release ${oldVersion} is started again; nothing was switched.`);
-      tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
+      tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), encodeUpdateJournal(tx));
       // The old service has stopped and the saved copy holds the files as they were, so a rollback puts them back too.
       let configMigrations = [];
       if (configPlan.length) { phase = 'config_migrations'; configMigrations = applyConfigMigrations({ home, fromVersion: oldVersion, toVersion: r.version, now: now() }); phase = 'switch'; }
@@ -1079,10 +1055,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
       atomic(receiptFile, JSON.stringify(receipt));
       fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
       const committedTx = { ...tx, phase: 'committed' };
-      try { atomic(path.join(home, 'update-transaction.json'), JSON.stringify(committedTx)); }
+      try { atomic(path.join(home, 'update-transaction.json'), encodeUpdateJournal(committedTx)); }
       catch (error) {
         let journal;
-        try { journal = JSON.parse(fs.readFileSync(path.join(home, 'update-transaction.json'), 'utf8')); }
+        try { journal = JSON.parse(readUpdateJournalFile(path.join(home, 'update-transaction.json')).text); }
         catch { error.preserveCandidate = true; throw error; }
         if (journal.phase === 'committed' && sameHome(journal.home, home)) {
           tx.phase = 'committed';
@@ -1159,7 +1135,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
           }
         }
         // The old release is about to serve again: the fence must name it before it starts.
-        if (tx.phase === 'switched') { tx.fence_release = oldVersion; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx)); }
+        if (tx.phase === 'switched') { tx.fence_release = oldVersion; atomic(path.join(home, 'update-transaction.json'), encodeUpdateJournal(tx)); }
         if (tx.phase === 'switched') {
           databaseRestored = null; // a restore that throws part way leaves the database in an unknown state, never "not restored"
           try { restoreFiles(home, tx); }
@@ -1170,7 +1146,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
             if (KEPT_FORWARD.has(restoreError.code)) {
               databaseRestored = false;
               // The candidate is about to restart; a failed fence change is a hold, not forward custody.
-              try { tx.fence_release=r.version;atomic(path.join(home,'update-transaction.json'),JSON.stringify(tx)); }
+              try { tx.fence_release=r.version;atomic(path.join(home,'update-transaction.json'),encodeUpdateJournal(tx)); }
               catch(error) {throw restoreRecoveryRequired(error);}
               try { await control(receipt, 'restart'); } catch { /* the state sentence says whether it runs */ }
               throw keepForward(home, tx, restoreError, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }));
@@ -1284,7 +1260,7 @@ function keptRemedy(home, kept) {
     if(!marker.isFile()||!fs.lstatSync(path.join(kept,'update-backup','snapshot'),{throwIfNoEntry:false})?.isDirectory()||
         active&&marker.dev===active.dev&&marker.ino===active.ino)
       return 'Update fallback custody is not yet confirmed. Keep the journal and all copies unchanged.';
-    const found=JSON.parse(fs.readFileSync(savedJournal,'utf8'));
+    const found=JSON.parse(readUpdateJournalFile(savedJournal).text);
     if(found.phase==='committed')return `The update committed, but backup retention was not confirmed. The transaction fallback was kept without restoring anything. Keep it until you have a verified replacement; to inspect the old database without replacing anything, run \`dalan restore ${saved} --archive OUT\`.`;
   } catch { return 'Update fallback custody is not yet confirmed. Keep the journal and all copies unchanged.'; }
   return `An update could not be undone because your data holds jobs, claims or results newer than the copy saved before it, or could not be read to check; that copy is kept here. Fix forward: run \`dalan service update\` once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\` (OUT: a new file path outside the bridge data folder).`;
