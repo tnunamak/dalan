@@ -47,12 +47,15 @@ test('the explicitly selected frozen cohort never claims live coverage',()=>fixt
 test('only a matching delivered event and matching owner plan run prove those stages',()=>fixture((s,id,rid)=>{
   const sha=c=>c.repeat(64), oid=c=>c.repeat(40);
   const check_id='fixture.check', run_id='fixture.run', base_sha=oid('d'), patch_sha256=sha('e');
-  const candidate={state:'materialized',request_id:id,report_id:rid,base_sha,patch_sha256,git_tree:oid('a'),tree_digest:sha('b')};
+  const candidate={state:'materialized',epoch:1,request_id:id,report_id:rid,base_sha,patch_sha256,git_tree:oid('a'),tree_digest:sha('b'),
+    execution_input_sha256:sha('f'),artifact_id:'art_fixture_patch'};
   const plan={id:'fixture.plan',version:2,checks:[check_id]};
   const receipt={request_id:id,report_id:rid,plan_id:plan.id,plan_version:plan.version,candidate_tree_digest:candidate.tree_digest,
+    candidate_epoch:candidate.epoch,start_tree_digest:candidate.tree_digest,end_tree_digest:candidate.tree_digest,
+    execution_input_sha256:candidate.execution_input_sha256,immutable_input_snapshot:'verified',
     check_id,run_id,state:'passed',exit_code:0,test_count:{tests:2,pass:2,fail:0,skipped:0},toolchain:{node:'fixture'},output_sha256:sha('c')};
-  const report={receipt_id:rid,workspace_evidence:{base_sha,patch_artifact:{sha256:patch_sha256}},delegated_result:{candidate,
-    requirements:{plan},verification:{state:'passed',plan,checks:[{check_id,check_run_id:run_id,state:'passed'}]},
+  const report={receipt_id:rid,workspace_evidence:{base_sha,patch_artifact:{sha256:patch_sha256,artifact_id:candidate.artifact_id}},delegated_result:{candidate,
+    requirements:{plan},verification:{state:'passed',plan,checks:[{check_id,check_run_id:run_id,state:'passed',issuer:{kind:'owner_host_check'}}]},
     receipts:{e5_check_runs:[receipt]}}};
   const delivery={report_receipt_id:rid,delivery_state:'delivered',event_id:'fixture_event',acknowledgment:'not_observed'};
   const read=()=>outcomeStages(s.db,{id,report,consumer:'owner-digest',delivery,digest:patch_sha256});
