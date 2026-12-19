@@ -281,15 +281,15 @@ await row('watch on finished / superseded request → suppressed "request resolv
     assert.deepEqual(result,{state:'suppressed',reason:'request resolved',sendStarted:false}); assert.equal(seen.inspects.length,0); expectNoSend(seen);
   }
 });
-await row('dry run → delivered, t3_dry_run log with event ID and state, no inspect or send',async()=>{
+await row('dry run → no delivery credit, logging, inspection or send',async()=>{
   for(const kind of ['t3','blocker']) {
     const {result,seen}=await run({kind,dryRun:true});
-    assert.deepEqual(result,{state:'delivered',reason:'',sendStarted:false});
-    assert.deepEqual(seen.logs,[{kind:'t3_dry_run',event_id:items[kind].id,state:'delivered'}]);
+    assert.deepEqual(result,{state:'dry_run',reason:'T3 dry run; no dispatch attempted',sendStarted:false});
+    assert.deepEqual(seen.logs,[]);
     assert.equal(seen.inspects.length,0); expectNoSend(seen);
   }
 });
-await row('dry run + crash hook → exit(72)',async()=>{ const {seen}=await run({dryRun:true,crash:true}); assert.deepEqual(seen.exits,[72]); });
+await row('dry run never reaches the post-send crash hook',async()=>{ const {seen}=await run({dryRun:true,crash:true}); assert.deepEqual(seen.exits,[]); });
 await row('quiet after first inspect → quietDelivery + notify, pending, one inspect',async()=>{
   for(const reason of ['assignment delivery muted','protected T3 destination','delivery policy unavailable: boom']) {
     const {result,seen}=await run({quiet:[reason]});

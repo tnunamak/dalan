@@ -58,13 +58,13 @@ test('permanently malformed stored messages are suppressed before a send', async
   assert.ok(logs.every(entry => entry.reason === 'invalid stored delivery body'));
 });
 
-test('dry-run logs, send failures, and reconciliation omit private text', async () => {
+test('dry-run and reconciliation do not dispatch or disclose private text', async () => {
   const logs = [];
   const argv = ['fixture-thread'];
   const store = { get: () => row, paused: () => false };
   const dry = createT3Destination({ w2Wake: openT3Gate, store, env: { DALAN_T3_DRY_RUN: '1' }, callT3: noSend, log: entry => logs.push(entry) });
-  assert.equal((await dry.send(blocker, { started, argv })).state, 'delivered');
-  assert.deepEqual(logs, [{ kind: 't3_dry_run', event_id: blocker.id, state: 'delivered' }]);
+  assert.equal((await dry.send(blocker, { started, argv })).state, 'dry_run');
+  assert.deepEqual(logs, []);
 
   const backendFailure = async () => { throw new Error('private fixture diagnostic'); };
   const destination = createT3Destination({ w2Wake: openT3Gate, store, env: {}, quiet: () => null, inspectThread: async () => ({ state: 'active' }),

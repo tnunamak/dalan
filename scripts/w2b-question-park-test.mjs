@@ -11,6 +11,7 @@ import { inboxItem } from '../src/inbox.mjs';
 import { formatGetSummary } from '../src/get-summary.mjs';
 import { ownerInboxStream } from '../src/w2-owner-inbox-stream.mjs';
 import { createT3Destination, messageFor } from '../src/destinations/t3.mjs';
+import {prepareOutboxAttempt} from '../src/delivery.mjs';
 import {createResumeDestination} from '../src/destinations/resume.mjs';
 import {ownerNoticeRoute,bridgeMayQueueOwnerWake} from '../src/owner-notice-route.mjs';
 
@@ -453,7 +454,7 @@ function t3Trace(store,{duringInspect=()=>{},dispatch=()=>undefined}={}){
   const trace=[], keys=new Set();
   const adapter=createT3Destination({store,env:{},quiet:()=>null,mainThreadIds:()=>[],
     inspectThread:async()=>{trace.push('inspect');duringInspect();return {state:'active',generation:TRACE_GENERATION};},
-    callT3:async()=>{trace.push('dispatch');return dispatch();},
+    callT3:async(...args)=>{trace.push('dispatch');return dispatch(...args);},
     w2Wake:{claimThread:()=>{trace.push('reserve');return {state:'sending',effectKey:'fake-effect'};},
       settleThread:(_key,outcome)=>{trace.push(outcome);return {ok:true};}},
     ackLedger:{key:(...args)=>JSON.stringify(args),has:key=>keys.has(key),record:key=>{trace.push('ack');keys.add(key);}}});
@@ -564,4 +565,90 @@ test('wake outbox: the deferred resume claim rechecks a question answered while 
   assert.equal(noticeState(store,item.id),'suppressed');
   assert.equal(keys.size,0);
   assert.equal(store.db.prepare('SELECT count(*) n FROM w2_effects WHERE request_id=?').get(id).n,0);
+});
+
+test('final T3 send cut rejects a question answered during transport setup, but sends a current one',async t=>{
+  const {dispatchWithSession,resultDeliveryIds}=await import('../src/t3-transport.mjs');
+  const prior={fetch:globalThis.fetch,WebSocket:globalThis.WebSocket};
+  t.after(()=>{Object.assign(globalThis,prior);});
+  for(const timing of ['ticket','open','current']){
+    const {store}=open(); t.after(()=>store.db.close());
+    const id='final-cut-'+timing, q='final-question';
+    traceSubmit(store,id); ask(store,id,claim(store,id),q);
+    const item=noticeFor(store,id,'blocker'); assert.ok(item);
+    const started=store.startAttempt(item.id,null); assert.ok(started);
+    const wire=[];
+    const resolveQuestion=()=>{
+      answer(store,id,q,'answered before the first command byte');
+      wire.push('answered');
+    };
+    globalThis.fetch=async url=>{
+      assert.equal(url.origin,'http://fixture.invalid');
+      if(url.pathname==='/api/auth/websocket-ticket'){
+        wire.push('ticket');
+        await Promise.resolve();
+        if(timing==='ticket')resolveQuestion();
+        return {ok:true,json:async()=>({ticket:'fixture-ticket'})};
+      }
+      assert.equal(url.pathname,`/api/orchestration/threads/${TRACE_THREAD}`);
+      wire.push('thread');
+      return {ok:true,json:async()=>({projection:{thread:{id:TRACE_THREAD},runs:[]}})};
+    };
+    globalThis.WebSocket=class {
+      constructor(url){
+        assert.equal(url.hostname,'fixture.invalid');
+        this.listeners=new Map();
+        queueMicrotask(()=>{if(timing==='open')resolveQuestion();this.listeners.get('open')();});
+      }
+      addEventListener(name,fn){this.listeners.set(name,fn);}
+      close(){}
+      send(frame){
+        assert.match(JSON.parse(frame).payload.text,/final-question/);
+        wire.push('command');
+        queueMicrotask(()=>this.listeners.get('message')({data:JSON.stringify({_tag:'Exit',requestId:'1',exit:{_tag:'Success',value:{}}})}));
+      }
+    };
+    const f=t3Trace(store,{dispatch:(_argv,message,{resultDelivery})=>
+      dispatchWithSession('http://fixture.invalid','fake-only-token',TRACE_THREAD,message,resultDeliveryIds(id,item.id),
+        resultDelivery.transportOptions??{})});
+    const sent=await f.adapter.send(item,{started});
+    store.finishAttempt(item.id,started.attempt_id,sent.state,sent.reason);
+    if(timing==='current'){
+      assert.deepEqual(wire,['thread','ticket','command']);
+      assert.deepEqual(f.trace,['inspect','inspect','reserve','dispatch','ack','accepted']);
+      assert.equal(noticeState(store,item.id),'delivered');
+    } else {
+      assert.deepEqual(wire,['thread','ticket','answered']);
+      assert.deepEqual(f.trace,['inspect','inspect','reserve','dispatch','rejected']);
+      assert.equal(sent.sendStarted,false);
+      assert.equal(f.keys.size,0);
+      assert.equal(noticeState(store,item.id),'suppressed');
+      assert.equal(store.ownerInbox(id).delivered_t3,false);
+    }
+  }
+});
+
+test('T3 dry-run cannot reserve or settle a durable notice, and it stays recoverable',async t=>{
+  const {store}=open(); t.after(()=>store.db.close());
+  const id='dry-run-no-credit'; traceSubmit(store,id);
+  const c=claim(store,id); store.finish(id,c.claim_id,'completed','original fixture result','retained body');
+  const item=noticeFor(store,id,'t3'); assert.ok(item);
+  const persisted=()=>store.db.prepare('SELECT * FROM notifications WHERE id=?').get(item.id);
+  const snapshot=persisted();
+  const noEffect=async()=>assert.fail('dry run touched dispatch or ACK');
+  const destination=createT3Destination({store,env:{DALAN_T3_DRY_RUN:'1'},quiet:()=>null,mainThreadIds:()=>[],
+    callT3:noEffect,inspectThread:noEffect,ackLedger:{record:noEffect,has:noEffect,key:noEffect}});
+  const attempt=prepareOutboxAttempt({store,destination,item,row:store.get(id),shouldPause:()=>false,notify:noEffect});
+  const sent=await destination.send(item,{started:attempt.started??{attempt_id:'fake-unreserved'}});
+  store.finishAttempt(item.id,attempt.started?.attempt_id??null,sent.state,sent.reason);
+  assert.equal(attempt.state,'dry_run');
+  assert.equal(sent.state,'dry_run');
+  assert.equal(sent.sendStarted,false);
+  assert.deepEqual(persisted(),snapshot,'state, attempt counter, timestamp, and receipt are untouched');
+  assert.equal(store.ownerInbox(id).delivered_t3,false);
+  assert.equal(store.get(id).report.summary,'original fixture result');
+  store.holdDelivery(item.id,'fixture hold');
+  const held=persisted();
+  assert.deepEqual(await destination.releaseHeld(),[]);
+  assert.deepEqual(persisted(),held,'held delivery is not retired or promoted during dry run');
 });

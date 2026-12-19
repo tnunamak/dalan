@@ -111,7 +111,7 @@ export function dispatchMode(projection) {
   return { type: 'start_immediately' };
 }
 
-export function rpcRequest(url, tag, payload) {
+export function rpcRequest(url, tag, payload, beforeSend = null) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url);
     socket.binaryType = 'arraybuffer';
@@ -125,7 +125,18 @@ export function rpcRequest(url, tag, payload) {
       socket.close();
       error ? reject(error) : resolve(value);
     };
-    socket.addEventListener('open', () => socket.send(JSON.stringify({ _tag: 'Request', id: requestId, tag, payload, headers: [] })));
+    socket.addEventListener('open', () => {
+      if(done) return;
+      // The ticket and connection are already ready. Keep the exact local
+      // notice check synchronous with the first outbound command byte.
+      if(beforeSend!==null){
+        let allowed=false;
+        try { allowed=beforeSend()===true; } catch {}
+        if(!allowed) return finish(Object.assign(new Error('T3 notice no longer current before dispatch'),
+          {code:'T3_DISPATCH_FENCE_REFUSED'}));
+      }
+      socket.send(JSON.stringify({ _tag: 'Request', id: requestId, tag, payload, headers: [] }));
+    });
     socket.addEventListener('message', event => {
       try {
         const messages = JSON.parse(typeof event.data === 'string' ? event.data : new TextDecoder().decode(event.data));
@@ -158,7 +169,7 @@ export async function dispatchWithSession(origin, token, threadId, message, ids,
     text: message, attachments: [], createdBy: 'user', creationSource: 'web',
     dispatchMode: options.dispatchMode ?? dispatchMode(projection),
   };
-  return rpcRequest(wsUrl, 'orchestration.dispatchCommand', command);
+  return rpcRequest(wsUrl, 'orchestration.dispatchCommand', command, options.beforeSend??null);
 }
 
 export async function dispatchT3Result(threadId, environmentId, jobId, effectId, message, options = {}) {

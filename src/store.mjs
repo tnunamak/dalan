@@ -8507,18 +8507,21 @@ export class Store {
     this.suppressFinishedQuestions(row?.request_id??null);
   }); }
   // `retryInMs`: a destination's own earliest next try (the W2 ledger's backoff for a T3 start); the row waits at least that long.
-  finishAttempt(id,attemptId,state,reason='',{retryInMs=0}={}) { return this.transaction(() => {
-    const row=this.db.prepare('SELECT kind,request_id,attempts,subscription_id,wake_kind,attempt_started_at FROM notifications WHERE id=?').get(id);
-    const wait=Math.max(Math.min(60000,1000*2**Math.min(row.attempts,6)),Number.isSafeInteger(retryInMs)&&retryInMs>0?retryInMs:0);
-    const changed=this.db.prepare('UPDATE notifications SET state=?,last_error=?,uncertain_reason=?,next_at=? WHERE id=? AND attempt_id=? AND state=\'sending\'').run(state,reason,state==='uncertain'?reason:null,Date.now()+wait,id,attemptId).changes;
-    if(changed&&state==='delivered'&&row.kind==='event'&&['submit','rewake'].includes(row.wake_kind)) {
-      const worker=this.db.prepare('SELECT worker FROM subscriptions WHERE id=?').get(row.subscription_id)?.worker;
-      if(worker) this.openPickupDeadlines(worker,id);
-    }
-    if(changed&&state==='uncertain') openNoticeReconcile(this,id);
-    // Webhook events are not a destination and write no lifecycle event.
-    if(changed&&row.request_id&&['t3','blocker','watch'].includes(row.kind)&&(state==='delivered'||state==='uncertain')) this.lifecycle(row.request_id,state==='delivered'?'delivery_sent':'delivery_uncertain','system',row.kind);
-  }); }
+  finishAttempt(id,attemptId,state,reason='',{retryInMs=0}={}) {
+    if(state==='dry_run') return false;
+    return this.transaction(() => {
+      const row=this.db.prepare('SELECT kind,request_id,attempts,subscription_id,wake_kind,attempt_started_at FROM notifications WHERE id=?').get(id);
+      const wait=Math.max(Math.min(60000,1000*2**Math.min(row.attempts,6)),Number.isSafeInteger(retryInMs)&&retryInMs>0?retryInMs:0);
+      const changed=this.db.prepare('UPDATE notifications SET state=?,last_error=?,uncertain_reason=?,next_at=? WHERE id=? AND attempt_id=? AND state=\'sending\'').run(state,reason,state==='uncertain'?reason:null,Date.now()+wait,id,attemptId).changes;
+      if(changed&&state==='delivered'&&row.kind==='event'&&['submit','rewake'].includes(row.wake_kind)) {
+        const worker=this.db.prepare('SELECT worker FROM subscriptions WHERE id=?').get(row.subscription_id)?.worker;
+        if(worker) this.openPickupDeadlines(worker,id);
+      }
+      if(changed&&state==='uncertain') openNoticeReconcile(this,id);
+      // Webhook events are not a destination and write no lifecycle event.
+      if(changed&&row.request_id&&['t3','blocker','watch'].includes(row.kind)&&(state==='delivered'||state==='uncertain')) this.lifecycle(row.request_id,state==='delivered'?'delivery_sent':'delivery_uncertain','system',row.kind);
+    });
+  }
   recoverSends() { return this.transaction(() => {
     const rows=this.db.prepare("SELECT id,kind,request_id,subscription_id,wake_kind FROM notifications WHERE state='sending'").all();
     for (const row of rows) {

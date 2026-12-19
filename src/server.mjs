@@ -81,7 +81,7 @@ import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance, recordRequesterJob } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
-import { parseDelivery } from './delivery.mjs';
+import { parseDelivery, prepareOutboxAttempt } from './delivery.mjs';
 import { createDestinations, maxT3ThreadIdLength, routeQualifications } from './destinations/index.mjs';
 import { callerRoutes } from './caller-route-status.mjs';
 import { AckLedger } from './ack-ledger.mjs';
@@ -4247,6 +4247,7 @@ async function reconcileTick() {
         } else outcome={state:'ambiguous',reason:'target webhook subscription is no longer active or authorized'};
       } else {
         const destination=row&&await destinations.for(row.delivery_mode);
+        if(destination?.isDryRun?.()) continue;
         if(typeof destination?.reconcilePositiveAck==='function') outcome=await destination.reconcilePositiveAck(item,row);
       }
       const changed=store.reconciled(item.id,outcome.state==='confirmed'?'delivered':'uncertain',outcome.reason||'positive acknowledgment found',reconciliationFence(item,row));
@@ -4274,14 +4275,11 @@ async function drain() {
           continue;
         }
       }
-      if(row) {
-        const reason=destination.quietReason(row);
-        if(reason) { store.quietDelivery(item.id,reason); notifyAttachedWaiter(item.request_id); continue; }
-      }
-      const argv=row?destination.argv(item,row):null;
-      // Destination selection can await across the admin toggle.
-      if(quiescing()||store.paused()) break;
-      const started=store.startAttempt(item.id,argv); if(!started) continue;
+      const attempt=prepareOutboxAttempt({store,destination,item,row,
+        shouldPause:()=>quiescing()||store.paused(),notify:notifyAttachedWaiter});
+      if(attempt.state==='paused') break;
+      if(attempt.state!=='started') continue;
+      const {started,argv}=attempt;
       if(crashAt('after_attempt_commit',item.request_id)) process.exit(71);
       let state='failed',reason='',retryInMs=0;
       // The adapter settles every failure it can classify. Anything it rethrows (a failed log write inside its

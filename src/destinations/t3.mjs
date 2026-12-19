@@ -94,8 +94,11 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
   // Recheck at each asynchronous inspection cut: a pending result still exists when
   // its question is answered, while a break can become moot without ending the request.
   const moot=item=>(item.kind==='break'&&store.breakNoticeMoot(item))||Boolean(store.ownerQuestionNoticeRefusal?.(item));
+  const isDryRun=()=>readEnv('DALAN_T3_DRY_RUN',env)==='1';
+  const dryRunOutcome=()=>({state:'dry_run',reason:'T3 dry run; no dispatch attempted',sendStarted:false});
   return {
     name:'t3',
+    isDryRun,
     quietReason:quiet,
     admit(delivery,{allowMain=false}={}) { if(mainThreadIds().includes(delivery.threadId)&&allowMain!==true) throw new Error('protected T3 destination'); },
     async validate(delivery) {
@@ -115,6 +118,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
     argv:(item,row)=>t3.sendArgs(row.thread_id,item.kind),
     // A quieted item reports 'pending', but finishAttempt is then a no-op: quietDelivery already moved it out of 'sending'.
     async send(item,{started}) {
+      if(isDryRun()) return dryRunOutcome();
       // retryInMs: when the W2 ledger scheduled the next try of a T3 start, the earliest it may run (drain waits at least that long).
       let state='failed',reason='',sendStarted=false,retryInMs;
       try {
@@ -124,7 +128,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
           const body=deliveryBody(item);
           if(moot(item)) return {state:'suppressed',reason:'request resolved',sendStarted};
           const message=messageFor(item,row,body);
-          if(readEnv('DALAN_T3_DRY_RUN',env)==='1') { state='delivered'; log({kind:'t3_dry_run',event_id:item.id,state}); }
+          if(isDryRun()) return dryRunOutcome();
           else {
             const target=await inspectThread(row.thread_id,row.environment_id);
             const current=store.get(item.request_id);
@@ -176,7 +180,9 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                 const settle=(outcome,options)=>{ try { return claimed?w2Wake.settleThread(claimed.effectKey,outcome,options):{ok:true,retry:true}; } catch { return {ok:false,reason:'inbox_only:ledger_unavailable'}; } };
                 try {
                     // Results and worker questions both send under IDs derived from the job and notification, so T3 replays a repeat.
-                    const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id}:undefined;
+                    const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id,
+                      ...(item.kind==='blocker'&&body.question_id!==undefined?
+                        {transportOptions:{beforeSend:()=>!store.ownerQuestionNoticeRefusal?.(item)}}:{})}:undefined;
                     await callT3(t3.sendArgs(final.thread_id),finalMessage,resultDelivery?{resultDelivery}:undefined);
                     // The acknowledgment is durable first: T3 has the turn, so a W2 write that fails now is repaired on replay, never resent.
                     if(ack) ackLedger.record(ack);
@@ -186,6 +192,10 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                     else { state='uncertain'; reason='T3 send unconfirmed'; }
                 }
                 catch(error) {
+                  if(error?.code==='T3_DISPATCH_FENCE_REFUSED'){
+                    settle('rejected',{retry:false});
+                    return {state:'suppressed',reason:'request resolved before transport send',sendStarted:false};
+                  }
                   const attempt=started.attempts+1;
                   // A typed refusal before dispatch sent nothing: the ledger records it as rejected before accept, and a retry
                   // is allowed only while both this destination's bound and the ledger's (attempts, backoff, window) allow it.
@@ -227,6 +237,7 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
     // Each call looks at one page of held rows and the next call starts after it, wrapping to the oldest at the end. A fixed
     // oldest-first page would never reach the 21st wake while the first 20 parents stay held.
     async releaseHeld({limit=20}={}) {
+      if(isDryRun()) return [];
       const released=[], seen=new Map();
       let page=store.heldDeliveries(limit,heldCursor);
       if(page.length<limit&&heldCursor) page=page.concat(store.heldDeliveries(limit-page.length).filter(row=>!page.some(p=>p.id===row.id)));
