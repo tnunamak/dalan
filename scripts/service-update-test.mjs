@@ -912,3 +912,31 @@ test('a refusal first seen by restoreFiles closes as forward repair, not rollbac
   assert.equal(status.last_result.outcome, 'rollback_unverified');
   assert.equal(status.last_result.kept, error.kept);
 });
+
+test('update reports an enrolled requester marketplace skipped after the owner edits its registration', async () => {
+  const f=fixture();
+  const old=path.join(f.home,'requester-integrations-0.6.0','codex');
+  const write=(file,body)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,body,{mode:0o600});};
+  write(path.join(old,'.agents/plugins/marketplace.json'),JSON.stringify({name:'dalan-local',plugins:[{name:'dalan',source:{source:'local',path:'./dalan'}}]}));
+  write(path.join(old,'dalan/.codex-plugin/plugin.json'),JSON.stringify({name:'dalan',version:'0.6.0'}));
+  const config=path.join(f.home,'.codex/config.toml');
+  const registration=`[marketplaces.dalan-local]\nsource_type = "local"\nsource = ${JSON.stringify(old)}\n`;
+  write(config,registration);
+  const edited=registration.replace(old,old+'-owner-edit');
+  const {installRelease,controlService}=f.seams;
+  f.seams.installRelease=async (...args)=>{
+    const repo=await installRelease(...args);
+    write(path.join(repo,'integrations/harnesses/codex/generate.mjs'),
+      'export const codexFiles=()=>({".codex-plugin/plugin.json":JSON.stringify({name:"dalan"})});');
+    return repo;
+  };
+  f.seams.controlService=async (...args)=>{
+    if(args[1]==='stop') write(config,edited);
+    await controlService(...args);
+  };
+  const r=await updateService({home:f.home},f.seams);
+  assert.equal(r.outcome,'updated');
+  assert.match(r.cleanup_warning,/requester integration refresh skipped: codex\/dalan-local \(registration_changed\)/);
+  assert.equal(serviceStatus({home:f.home}).last_result.cleanup_warning,r.cleanup_warning);
+  assert.equal(fs.readFileSync(config,'utf8'),edited);
+});

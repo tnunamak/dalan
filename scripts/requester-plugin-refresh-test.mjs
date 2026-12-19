@@ -72,3 +72,23 @@ test('an unrelated or unconfigured marketplace is never enrolled or rewritten',f
   assert.equal(fs.readFileSync(codex,'utf8'),before);
   assert.deepEqual(requesterPluginStatus(home,'0.9.91').codex,{marketplace_version:null,installed_version:null,matches_bridge:null});
 }));
+
+test('each failed revalidation reports its plan without rewriting that registration',fixture(async({home,claude,codex})=>{
+  const first=await prepareRequesterPlugins({home,candidate,version:'0.9.91'});
+  const claudePlan=first.find(({h})=>h==='claude_code');
+  const codexPlan=first.find(({h})=>h==='codex');
+  const edits=fs.readFileSync(codex,'utf8').replace(codexPlan.old.source,codexPlan.old.source+'-owner-edit');
+  fs.writeFileSync(codex,edits);
+  fs.rmSync(path.join(claudePlan.next.source,'.claude-plugin/marketplace.json'));
+  const untouched=fs.readFileSync(claude,'utf8');
+  assert.deepEqual(switchRequesterPlugins(home,first),[
+    {h:'claude_code',name:'dalan-local',reason:'marketplace_unverified'},
+    {h:'codex',name:'dalan-local',reason:'registration_changed'},
+  ]);
+  assert.equal(fs.readFileSync(claude,'utf8'),untouched);
+  assert.equal(fs.readFileSync(codex,'utf8'),edits);
+  fs.rmSync(codex);
+  assert.deepEqual(switchRequesterPlugins(home,[codexPlan]),[
+    {h:'codex',name:'dalan-local',reason:'registration_unavailable'},
+  ]);
+}));

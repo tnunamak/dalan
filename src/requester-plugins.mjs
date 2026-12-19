@@ -168,17 +168,25 @@ export async function prepareRequesterPlugins({home,candidate,version}) {
 const same=(a,b)=>a.source===b.source&&a.install===b.install;
 // Plans journal just enrollment pointers, never settings files, credentials, or policy.
 export function switchRequesterPlugins(home,plan,{rollback=false}={}) {
+  const skipped=[];
   for(const {h,name,old,next} of plan??[]) {
-    if(!Object.hasOwn(manifests,h)||!marketOK(name)||!sourcePath(home,old?.source)||!sourcePath(home,next?.source)||
-      (h==='claude_code'&&(!inside(home,old.install)||next.install!==next.source))) continue;
+    const identified=Object.hasOwn(manifests,h)&&marketOK(name);
+    const skip=reason=>skipped.push({...(identified?{h,name}:{}),reason});
+    if(!identified||!sourcePath(home,old?.source)||!sourcePath(home,next?.source)||
+      (h==='claude_code'&&(!inside(home,old.install)||next.install!==next.source))) {
+      skip('invalid_plan'); continue;
+    }
     const [from,to]=rollback?[next,old]:[old,next];
     const file=fileFor(home,h), raw=readSmall(file), row=entries(h,raw).find(entry=>entry.name===name);
     // Do not clobber a registration changed by the harness or the owner during a switch or rollback.
-    if(!row||!same(row,from)||!marketAt(home,h,to.source,name)) continue;
+    if(!row) { skip('registration_unavailable'); continue; }
+    if(!same(row,from)) { skip('registration_changed'); continue; }
+    if(!marketAt(home,h,to.source,name)) { skip('marketplace_unverified'); continue; }
     const updated=row.rewrite(to), current=readSmall(file);
-    if(raw!==current) continue;
+    if(raw!==current) { skip('registration_changed'); continue; }
     writeAtomic(file,updated,{mode:fs.lstatSync(file).mode&0o777});
   }
+  return skipped;
 }
 export function pruneRequesterPlugins(home,version,previous,plan=[]) {
   const treeRoot=root(home);
