@@ -8,8 +8,12 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as bridge from '../src/acp-bridge.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
+import { fixtureMaterialize } from './lib/w4-publication-fixture.mjs';
 import { testLedger } from './lib/test-ledger.mjs';
 import { bindCheckReceipts } from './lib/check-receipt-fixture.mjs';
+// The publication step runs behind the stand-in class check the other publication suites use; no installed issuer exists in this build.
+const materializeBuildResult=(row,text,patch,proseCheck,options)=>bridge.materializeBuildResult(row,text,patch,proseCheck,options,
+  {materializeResult:args=>fixtureMaterialize(args,patch)});
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'acp-materialize-'));
 const saved={...process.env};
 const work=path.join(root,'work'), bare=path.join(root,'remote.git');
@@ -50,13 +54,18 @@ try {
     fs.appendFileSync(${JSON.stringify(forgeTrace)},JSON.stringify(a)+'\\n');
     if(a[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(a[0]==='repo') console.log('main');
+    else if(a[1]==='list') {
+      // Honest lookup, also while creates fail: the draft this fake created for the asked head, none before that.
+      const made=fs.existsSync(${JSON.stringify(pull)})?JSON.parse(fs.readFileSync(${JSON.stringify(pull)},'utf8')):null;
+      if(made&&made.head===a[a.indexOf('--head')+1]) console.log('https://github.com/example-owner/example-repo/pull/1');
+    }
     else if(fs.existsSync(${JSON.stringify(fail)})) process.exit(17);
     else if(a[1]==='create') {
       const marker=${JSON.stringify(path.join(root,'created-'))}+a[a.indexOf('--head')+1].replaceAll('/','_');
       if(fs.existsSync(marker)) process.exit(1);
       fs.writeFileSync(${JSON.stringify(pull)},JSON.stringify({head:a[a.indexOf('--head')+1],base:a[a.indexOf('--base')+1],body:a[a.indexOf('--body')+1]}));
       fs.writeFileSync(marker,'created');console.log('https://github.com/example-owner/example-repo/pull/1');
-    } else if(a[1]==='list') console.log('https://github.com/example-owner/example-repo/pull/1');
+    }
     else if(a[0]==='api' && a[1]==='repos/example-owner/example-repo/pulls/1') {
       const pull=JSON.parse(fs.readFileSync(${JSON.stringify(pull)},'utf8'));
       const sha=execFileSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+pull.head],{encoding:'utf8'}).trim();
@@ -70,11 +79,12 @@ try {
     worker_runs:[{command:'node --check a.mjs',exit_code:0}],report:{delegated_result:{requirements:{publication:'draft',pr_base:'main'},verification:{state:'passed',checks:[{check_id:'unit',state:'passed'}]}},outcome:'completed',receipt_id:'receipt_fixture',created_at:reportTime,summary:'Changed a.txt',workspace_evidence:{patch_artifact:{artifact_id:'artifact-test',size:patch.length,sha256:createHash('sha256').update(patch).digest('hex')}}}};
   const exactChecks=value=>bindCheckReceipts(value,{tree:candidateTree});
   const row=exactChecks(rawRow);
-  const answer=async(r=row,cwd=work)=>bridge.materializeBuildResult
-    ? bridge.materializeBuildResult(r,'Changed a.txt',patch,null,{ledger:testLedger(),cwd,getCurrent:async()=>r})
+  const answer=async(r=row,cwd=work,ledger=testLedger())=>bridge.materializeBuildResult
+    ? materializeBuildResult(r,'Changed a.txt',patch,null,{ledger,cwd,getCurrent:async()=>r})
     : bridge.buildResultText(r,'Changed a.txt',patch);
   setGrant();
-  const published=await answer();
+  const heldLedger=testLedger();
+  const published=await answer(row,work,heldLedger);
   assert.ok(/Branch: dalan\/v1\/[0-9a-f]{40}/.test(published),'standing grant must add Branch line to the build answer');
   const publishedBranch=published.match(/Branch: (dalan\/v1\/[0-9a-f]{40})/)[1];
   assert.ok(published.includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
@@ -100,7 +110,11 @@ try {
   const createCount=()=>fs.readFileSync(forgeTrace,'utf8').split('\n').filter(line=>line.startsWith('["pr","create",')).length;
   const count=pushCount(), priorCreates=createCount();
   process.env.GIT_AUTHOR_DATE=process.env.GIT_COMMITTER_DATE='1800000000 +0000';
-  assert.ok((await answer()).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
+  // A Store that never held this draft adopts nothing, even though the pull request exists (r091-wide-draft-login-mutants).
+  const unheld=await answer();
+  assert.ok(!unheld.includes('Draft PR:')&&unheld.includes('Publication unverified'),'a Store with no draft intent adopts no pull request');
+  assert.equal(createCount(),priorCreates,'and creates no second one');
+  assert.ok((await answer(row,work,heldLedger)).includes('Draft PR: https://github.com/example-owner/example-repo/pull/1'));
   assert.equal(pushCount(),count,'second call pushes nothing');
   assert.equal(createCount(),priorCreates,'exact existing branch only reads back the original draft');
   assert.equal(git(root,'--git-dir='+bare,'rev-parse','refs/heads/'+publishedBranch),tip);
@@ -131,7 +145,7 @@ try {
   const badCheckout=await answer(row,root);
   assert.match(badCheckout,/Not published: could not verify publication/);
   assert.doesNotMatch(badCheckout,/verify checkout failed/);
-  const noDirectory=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{ledger:testLedger(),getCurrent:async()=>row});
+  const noDirectory=await materializeBuildResult(row,'Changed a.txt',patch,null,{ledger:testLedger(),getCurrent:async()=>row});
   assert.match(noDirectory,/Not published: could not verify publication/);
   assert.doesNotMatch(noDirectory,/materialize requires a checkout directory/);
   // Ambiguous push remotes and stale publication authority must fail without losing evidence.
@@ -140,7 +154,7 @@ try {
   assert.match(ambiguous,/Not published: could not verify publication/);
   assert.doesNotMatch(ambiguous,/matching GitHub push URL/);
   git(work,'remote','remove','duplicate');
-  const stale=await bridge.materializeBuildResult(row,'Changed a.txt',patch,null,{ledger:testLedger(),cwd:work,getCurrent:async()=>({...row,revised_by:'new'})});
+  const stale=await materializeBuildResult(row,'Changed a.txt',patch,null,{ledger:heldLedger,cwd:work,getCurrent:async()=>({...row,revised_by:'new'})});
   assert.match(stale,/Publication unverified: sealed publication inputs changed/);
   assert.ok(stale.includes('Readback found the prepared commit: '+publishedBranch));
   assert.doesNotMatch(stale,/push only|dalan apply|Published head SHA/);
@@ -165,12 +179,13 @@ try {
   fs.mkdirSync(path.dirname(currentGrant),{recursive:true});
   installFixturePublisher(currentGrant);
   fs.writeFileSync(currentGrant,JSON.stringify({policy_revision:'fixture-1',mode:'standing',draft:true,grant:['org:example-owner']}),{mode:0o600});
-  const migrated=await answer(exactChecks({...rawRow,request_id:'materialize_acp_newroot'}));
+  const migratedLedger=testLedger();
+  const migrated=await answer(exactChecks({...rawRow,request_id:'materialize_acp_newroot'}),work,migratedLedger);
   assert.match(migrated,/Branch: dalan\/v1\/[0-9a-f]{40}/);
   assert.match(migrated,/Published head SHA: [a-f0-9]{40}/);
 
   const priorPushes=pushCount();
-  assert.match(await answer(exactChecks({...rawRow,request_id:'materialize_acp_newroot'})),/Draft PR:/);
+  assert.match(await answer(exactChecks({...rawRow,request_id:'materialize_acp_newroot'}),work,migratedLedger),/Draft PR:/);
   assert.equal(pushCount(),priorPushes,'migrated-root replay returns the original draft without repushing');
   for (const outcome of ['failed','blocked','refused_by_provider']) {
     const retained=await answer({...row,request_id:'materialize_'+outcome,
