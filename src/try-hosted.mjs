@@ -17,7 +17,7 @@ import { PAIRING_MINUTES, writeAtomic } from './as-files.mjs';
 import { verifyPublicReady, watchPublicIdentity } from './try-exposure.mjs';
 import { RouteError, closeExactRoute, observeRetainedRoute, routeNotDispatched, monitorRoute, waitForPublication, resolveRouteWord, buildQuery, describeCandidate, describeDisclosure, ensureDurableRoute, explainRouteError, gozarHomeFor, resolveGozar, startSessionRoute } from './gozar-routes.mjs';
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
-import { readRouteSetting } from './route-setting.mjs';
+import { readRouteSettingForAllocation } from './route-setting.mjs';
 import { childRegistry, registerChild, sweepChildren } from './child-registry.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
@@ -125,7 +125,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   const { prepareHome, portFree, socketAnswers, choosePort, shellQuote, commandLine, parsePending, describeAttempt, MARKER, DIAGNOSE_AFTER_MS, DIAGNOSE_EVERY_MS, DIAGNOSE_LIMIT, POLL_MS, repo } = helpers;
   const say = line => out.write(`${terminalSafe(line)}\n`);
   // With no --route, a route saved by `dalan setup` is used as a durable route; an explicit --route name is a session route for this trial.
-  const saved = options.route === undefined ? readRouteSetting(env) : null;
+  const saved = options.route === undefined ? readRouteSettingForAllocation(env) : null;
   const durable = saved !== null && saved.routeId !== null;
   const realHome = fs.realpathSync(os.homedir());
   let stableAddress = durable; // a session route learns its stability from Gozar once it exists

@@ -22,6 +22,7 @@ import {OVERLAP_REASON,SUBAGENT_OFFER_REMEDIES,SUBAGENT_OFFER_UNRESOLVED,attempt
 import {migrateWorkRecovery,isRecoveryCheckpoint,saveWorkCheckpoint,recordWorkCheckpointProjection,projectWorkRecovery,workContinuity} from './work-recovery.mjs';
 import {PullQueue,migratePullQueue,migrateW1PullOrders,orderTurnError,PULL_PAGE_PREFIX} from './pull-queue.mjs';
 import { defaultPath } from './paths.mjs';
+import { readLimitsPolicy, validateLimitsWorkers } from './limits.mjs';
 import { readEnv } from './env.mjs';
 import { validateOwnerNote } from './submission-policy.mjs';
 import { artifactSecretRule, hasCredentialFieldText, hasSecretContent, redactOutput } from './redaction.mjs';
@@ -388,10 +389,9 @@ export const matchesDenial=text=>denialPattern.test(text);
 const capacityHoldMaxMs=30*60000;
 const claimDenial=/\b(?:denied|rejected|refused|not approved)\b/i;
 
-export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-bridge/limits.json')) {
-  if(!fs.existsSync(file)) return {...defaultRedeliveryLimits};
-  if((fs.statSync(file).mode&0o777)!==0o600) throw new Error('limits policy must be mode 0600');
-  const value=JSON.parse(fs.readFileSync(file,'utf8'));
+export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-bridge/limits.json'), { workerNames } = {}) {
+  const value=readLimitsPolicy(file);
+  if(value===null) return {...defaultRedeliveryLimits};
   // Legacy keys, still validated so existing files load. Neither drives re-wake any more: the interval only sets the
   // alive_not_claiming status threshold (2x interval); max_count is ignored.
   const intervalMs=value.assignment_reannounce_interval_ms??defaultRedeliveryLimits.intervalMs;
@@ -537,6 +537,7 @@ export function loadRedeliveryLimits(file=defaultPath(os.homedir(),'.config/dot-
     throw Object.assign(new Error(`invalid settlement_capacity: ${settlementCapacity} is below the minimum of ${minSettlementCapacity}. Each job holds 1 slot for itself and ${RESERVED_TRANSITIONS_PER_JOB} reserved for its blocked transitions, so a smaller capacity would refuse every submit as settlement_capacity_full.`), { code: 'invalid_settlement_capacity' });
   const settlementHorizonMs=value.settlement_horizon_ms;
   if(settlementHorizonMs!==undefined&&(!Number.isSafeInteger(settlementHorizonMs)||settlementHorizonMs<3600000||settlementHorizonMs>2592000000)) throw new Error('invalid settlement_horizon_ms');
+  validateLimitsWorkers(value, workerNames);
   return {...(value.dot_liveness_ladder===undefined?{}:{dotLivenessLadder:dotLivenessPolicy(value.dot_liveness_ladder)}),...(Object.keys(heldRunRetirement).length?{heldRunRetirement}:{}),...(Object.keys(providerPhysicalCeiling).length?{providerPhysicalCeiling}:{}),...(settlementCapacity===undefined?{}:{settlementCapacity}),...(settlementHorizonMs===undefined?{}:{settlementHorizonMs}),dispatchBoundMs,startBoundMs,ownerThreadId,intervalMs,maxCount,silenceMs,claimIdleWarningMs,leaseMs,recentClaimWorkMs,maxUnstartedClaims,workerClaimLeaseMs,...(Object.keys(workerClaimSilenceMs).length?{workerClaimSilenceMs}:{}),...(Object.keys(workerRunCapMs).length?{workerRunCapMs}:{}),...(Object.keys(workerHandbackHoldMs).length?{workerHandbackHoldMs}:{}),...(maxClaimExpiriesPerJob===null?{}:{maxClaimExpiriesPerJob}),...(fairRequeue?{fairRequeue}:{}),...(Object.keys(workerHeartbeatMs).length?{workerHeartbeatMs}:{}),workerPostStartHoldMs,workerStartWindowMs,workerClaimHint,...(Object.keys(workerMaxClaims).length?{workerMaxClaims}:{}),...(Object.keys(workerCallerReserve).length?{workerCallerReserve}:{}),workerClaimMinGapMs,laneCapacity,rewakeMs,rewakeWindowMs,rewakeStaleMs,breakSilenceMs,breakProbeMs,maxClaimsPerHour,maxToolCallsPerHour,maxToolCallsPer24h,maxResponseBytesPer24h,maxResponseBytesPerHour};
 }
 

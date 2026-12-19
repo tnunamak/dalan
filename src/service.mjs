@@ -19,7 +19,7 @@ import { parseArgs } from '../scripts/live-trial/common.mjs';
 import { buildQuery, closeExactRoute, ensureDurableRoute, explainRouteError, describeCandidate, describeDisclosure, gozarHomeFor, isPublished, requireExternalRoute, resolveGozar, resolveRouteWord, observeRetainedRoute, routeFailure, routeNotDispatched } from './gozar-routes.mjs';
 import { routeCustodyPath } from './route-custody.mjs';
 import { muteableTerminal, runRouteSetup } from './route-setup.mjs';
-import { readRouteSetting } from './route-setting.mjs';
+import { readRouteSettingForAllocation } from './route-setting.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { MANIFEST_SCHEMA, managedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
@@ -578,7 +578,7 @@ async function installServiceLocked(o, seams) {
   if (storageRefusal) fail(storageRefusal);
   const storageFields = { storage_class: storage.supported === true ? 'local-unsynced' : 'unobserved', storage_observation: storageObservationRecord(storage) };
   // A public route is allocated after the preflight checks pass. Later writes or startup can still fail.
-  const saved = !o.writeUnitsOnly && o.auto && o.route === undefined ? readRouteSetting(env) : null;
+  const saved = !o.writeUnitsOnly && o.auto && o.route === undefined ? readRouteSettingForAllocation(env) : null;
   const external = !o.auto;
   const pendingPath = o.writeUnitsOnly ? null : pendingInstallPath(env, o.home);
   const persisted = o.auto ? readReceipt(o.home) : null;

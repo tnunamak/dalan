@@ -1,6 +1,13 @@
 // W2.1 owner policy for automatic continuation: the owner's IANA time zone, wall-clock quiet intervals and required presence,
 // sealed per policy generation (docs/design/target-architecture-v3.md:360). Inbox delivery never reads this; only a start.
 
+export function parseOwnerPolicyUpdate(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      Object.keys(body).some(key => !['time_zone','quiet','presence_required','caps'].includes(key))) return null;
+  return {timeZone:body.time_zone,quiet:body.quiet,presenceRequired:body.presence_required,
+    ...(body.caps===undefined?{}:{caps:body.caps})};
+}
+
 /** Presence is a positive indication from a human interaction surface and expires after at most five minutes (v3:360). */
 export const PRESENCE_TTL_MS=5*60*1000;
 export const MAX_QUIET_INTERVALS=8;

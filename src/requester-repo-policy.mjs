@@ -20,7 +20,11 @@ export function buildRepositoryPolicy(repo, env) {
   const exclude = cfg?.repo_selection?.exclude, terms = cfg?.deny_path_terms;
   const malformed = {reason:'[dot-build] refused: the repo exclusion config is malformed'};
   const validTerms = value => Array.isArray(value) && value.every(x => typeof x === 'string' && x);
-  if (!validTerms(exclude) || !validTerms(terms)) return malformed;
+  // The shared legacy producer may contain unrelated settings, but the repo
+  // selection object and deny-path key family belong to this reader.
+  if (Object.keys(cfg?.repo_selection ?? {}).some(key => key !== 'exclude') ||
+      Object.keys(cfg ?? {}).some(key => key.startsWith('deny_path_') && key !== 'deny_path_terms' && key !== 'deny_path_terms_by_repo') ||
+      !validTerms(exclude) || !validTerms(terms)) return malformed;
   const byRepo = new Map();
   if (Object.hasOwn(cfg, 'deny_path_terms_by_repo')) {
     const configured = cfg.deny_path_terms_by_repo;

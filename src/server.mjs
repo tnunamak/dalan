@@ -54,6 +54,7 @@ import { recordedClaudeConfigs } from './w2-resume-permissions.mjs';
 import { noteResumeFetch, sweepResumeFetch } from './w2-host-receipt.mjs';
 import { W2_OWNER } from './w2-effects.mjs';
 import { createW2Wake } from './w2-wake-service.mjs';
+import { parseOwnerPolicyUpdate } from './w2-owner-policy.mjs';
 import { createBuiltinHttpServer } from './builtin-http.mjs';
 import { createProtocolOwnerWaiters, materializeProtocolWaiters } from './protocol-owner-waiters.mjs';
 import {createProtocolServices} from './protocol-services.mjs';
@@ -254,7 +255,7 @@ registerSecret(secret);registerSecret(operatorKey);
 const externalOauth=builtinMode?null:authConfig();
 const workersFile=readEnv('DALAN_WORKERS_FILE')||path.join(configDir,'workers.json');
 const workers=loadWorkers(workersFile,{builtin:builtinMode,auditGrants:true}),legacyProfile=workers.legacy===true;
-const redeliveryLimits=loadRedeliveryLimits();
+const redeliveryLimits=loadRedeliveryLimits(undefined,{workerNames:workers.workers.keys()});
 const asConfig=builtinMode?loadAsConfig(configDir,{loopback,allowHttp:process.env.NODE_ENV!=='production'&&readEnv('DALAN_TEST_OAUTH')==='1'}):null;
 if(builtinMode) loadKeys(configDir);
 const oauth= builtinMode ? {builtin:true,OAUTH_AUDIENCE:new URL(`/${secret}/mcp`,asConfig.public_url).href,OAUTH_CHALLENGE_SCOPE:'dalan.read dalan.work'} : externalOauth;
@@ -4408,8 +4409,11 @@ const adminServer=http.createServer(async(req,res)=>{
       if(action==='w24') return json(res,200,w2Wake.w24Record({part:body.part,evidenceRef:body.evidence_ref,route:body.route}));
       if(action==='pair') return json(res,200,await w2Wake.pair({isolation:body.isolation}));
       if(action==='depair') return json(res,200,w2Wake.depair());
-      if(action==='policy') return json(res,200,w2Wake.policy({timeZone:body.time_zone,quiet:body.quiet,presenceRequired:body.presence_required,
-        ...(body.caps===undefined?{}:{caps:body.caps})}));
+      if(action==='policy') {
+        const update=parseOwnerPolicyUpdate(body);
+        if(update===null) return json(res,400,{ok:false,reason:'invalid_policy_fields'});
+        return json(res,200,w2Wake.policy(update));
+      }
       if(action==='present') return json(res,200,w2Wake.present({surface:body.surface}));
       if(action==='on') return json(res,200,w2Wake.on({clarify:body.clarify===true}));
       if(action==='off') return json(res,200,w2Wake.off());

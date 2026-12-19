@@ -33,6 +33,18 @@ export function validateSetting(value) {
   return value;
 }
 
+// Allocation cannot treat corrupt or unsupported configuration as a first run.
+export function readRouteSettingForAllocation(env = process.env) {
+  const found = inspectRouteSetting(env);
+  if (found.state === 'current') return found.setting;
+  if (found.state === 'none') {
+    // A dangling saved link is a broken setting, not a first run.
+    try { fs.lstatSync(routeSettingPath(env)); }
+    catch (error) { if (error.code === 'ENOENT') return null; }
+  }
+  throw Object.assign(new Error('The saved route cannot be used. Review it with dalan setup, or select a route explicitly.'), {code:'route_setting_unavailable'});
+}
+
 // What the file holds: { state: 'none' } (no file), { state: 'current', setting } (version 2) or { state: 'legacy' | 'unreadable' }.
 // A legacy file is any file that is not version 2 (the 0.6 shape had no version). It is never edited in place.
 export function inspectRouteSetting(env = process.env) {
