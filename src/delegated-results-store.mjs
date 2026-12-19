@@ -48,6 +48,12 @@ export function migrateDelegatedResults(db) {
     );
     -- The overdue-check timer asks for open verification rows by age; without this it walks every obligation ever written.
     CREATE INDEX IF NOT EXISTS delegated_result_open_verification ON delegated_result_obligations(created_at) WHERE kind='verification' AND state='open';
+    CREATE TABLE IF NOT EXISTS delegated_landing_corrections (
+      report_id TEXT PRIMARY KEY REFERENCES delegated_results(report_id) ON DELETE CASCADE,
+      operation_id TEXT NOT NULL REFERENCES publication_operations(op_id),
+      revision INTEGER NOT NULL,
+      observed_at TEXT NOT NULL
+    );
     -- The legacy notification owns delivery. Observe its exact terminal-report
     -- event, not other events on the request. No new effects are dispatched.
     CREATE TRIGGER IF NOT EXISTS delegated_result_delivery_state
@@ -212,6 +218,44 @@ export function settleDelegatedLanding(db,{at,requestId=null,readProof=null}) {
       WHERE report_id=? AND request_id=? AND operation_id=? AND kind='landing' AND state='unresolved'`)
       .run(state,at,row.report_id,row.request_id,row.operation_id);
   }
+}
+
+// W3 already records the monotone observation and the original W2 notice in
+// one transaction. Link that existing revision once. Never call W3 observe
+// again, manufacture a receipt, emit a second notice or change the terminal.
+export function linkLateDelegatedLanding(db,{requestId,at,readProof}) {
+  if(!db.isTransaction)throw new Error('delegated landing correction requires a transaction');
+  const now=Date.parse(at);
+  if(!Number.isFinite(now)||typeof readProof!=='function')return;
+  const row=db.prepare(`SELECT l.report_id,l.operation_id,l.receipt
+    FROM delegated_result_obligations l JOIN reports r ON r.receipt_id=l.report_id AND r.request_id=l.request_id
+    WHERE l.request_id=? AND l.kind='landing' AND l.state='indeterminate' AND r.late=0
+      AND NOT EXISTS(SELECT 1 FROM delegated_landing_corrections c WHERE c.report_id=l.report_id)`).get(requestId);
+  if(!row)return;
+  const body=JSON.parse(row.receipt);
+  if(!body||body.request_id!==requestId||body.report_id!==row.report_id||body.operation_id!==row.operation_id||
+    !Number.isSafeInteger(body.deadline_ms)||now<body.deadline_ms)return;
+  // Look only at the original W3 intent and an attributable exact branch
+  // observation recorded at or after cutoff; the protected reader still
+  // binds the current permission and exact sealed candidate/W4 proof.
+  const observation=db.prepare(`SELECT o.revision,o.at_ms,op.intent_fields
+    FROM publication_operations op JOIN publication_observations o USING(op_id)
+    WHERE op.op_id=? AND op.request_id=? AND op.repo=? AND op.branch_ref=? AND op.commit_oid=?
+      AND op.reconcile_deadline_ms=? AND op.terminal='publication_indeterminate'
+      AND op.uncertain_stage='branch' AND op.tombstone=0
+      AND o.kind='branch_head' AND o.stage='branch' AND o.at_ms>=op.terminal_ms AND o.at_ms>=? AND o.at_ms<=?
+      AND json_extract(o.data,'$.exact')=1 AND json_extract(o.data,'$.head')=op.commit_oid
+      AND o.notice IN ('enqueued','already_noticed','no_destination','undeliverable')
+    ORDER BY o.revision LIMIT 1`).get(body.operation_id,requestId,body.repo,body.branch_ref,body.head_sha,
+      body.deadline_ms,body.deadline_ms,now);
+  if(!observation)return;
+  const intent=JSON.parse(observation.intent_fields);
+  if(!Array.isArray(intent)||intent[6]!=='refs/heads/'+body.base_ref||intent[7]!==body.base_sha)return;
+  let proof;
+  try {proof=readProof(body);}catch{return;}
+  if(!proofMatches(proof,body)||proof.observation!=='confirmed'||proof.observed_ms!==observation.at_ms)return;
+  db.prepare('INSERT INTO delegated_landing_corrections VALUES(?,?,?,?)')
+    .run(row.report_id,row.operation_id,observation.revision,new Date(observation.at_ms).toISOString());
 }
 
 export function recordDelegatedResult(db,{requestId,receipt,notificationId,at,outcome,reason,implementation,evidence,sealedCandidate,materializedCandidate,replay,authority,readLandingProof}) {
@@ -379,6 +423,11 @@ export function readDelegatedResult(db,receipt) {
       (o.state==='open'||o.kind==='landing'&&o.state==='unresolved')).map(o=>o.kind);
     fields.completion=pending.length?{state:'provisional',pending}:{state:'terminal'};
     if(landing.state!=='done')fields.not_applied=[{result_id:receipt,reason:fields.landing.reason}];
+    if(landing.state==='indeterminate') {
+      const late=db.prepare('SELECT operation_id,revision,observed_at FROM delegated_landing_corrections WHERE report_id=? AND operation_id=?')
+        .get(receipt,landing.operation_id);
+      if(late)fields.landing.late_evidence={...late,disposition:'historical_exact_branch'};
+    }
   }
   const receipts = db.prepare('SELECT body FROM delegated_result_receipts WHERE report_id=? AND request_id=?').get(receipt,row.request_id);
   if(fields.candidate?.state==='materialized') {

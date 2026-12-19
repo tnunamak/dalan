@@ -89,7 +89,7 @@ import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkPro
 import {migrateProtocolDelivery} from './protocol-delivery-driver.mjs';
 import {migrateProtocolStopObserver} from './protocol-stop-observer.mjs';
 import { workGrantProblem } from './publication-authority.mjs';
-import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult, readPrivateFinishReplay, settleDelegatedLanding } from './delegated-results-store.mjs';
+import { canonicalFinishAttachments, finishReplayIdentity, migrateDelegatedResults, guardDelegatedDeliveryStates, recordDelegatedResult, readDelegatedResult, readPrivateFinishReplay, settleDelegatedLanding, linkLateDelegatedLanding } from './delegated-results-store.mjs';
 import { HOST_CHECK_EVIDENCE_SCOPE, isBridgeVerified } from './delegated-result-fields.mjs';
 import { delegatedCandidate, migrateDelegatedReceipts, recordDelegatedReceipts, recordDelegatedUse } from './delegated-receipts-store.mjs';
 import { bindFinishMaterialization, FINISH_MATERIALIZATION } from './delegated-materialized-candidate.mjs';
@@ -8805,11 +8805,15 @@ export class Store {
   settleDelegatedLanding(requestId=null) {
     const pending=requestId===null?this.db.prepare("SELECT 1 FROM delegated_result_obligations WHERE kind='landing' AND state='unresolved' LIMIT 1").get()
       :this.db.prepare("SELECT 1 FROM delegated_result_obligations WHERE request_id=? AND kind='landing' AND state='unresolved' LIMIT 1").get(requestId);
-    if(pending)this.inTransaction(()=>settleDelegatedLanding(this.db,{requestId,at:this.stamp(),
-      readProof:this.readDelegatedLandingProof?(exact=>{
+    if(pending||requestId!==null&&this.readDelegatedLandingProof)this.inTransaction(()=>{
+      const at=this.stamp();
+      const readProof=this.readDelegatedLandingProof?(exact=>{
         if(workGrantProblem(this.delegatedLandingAuthority(exact.request_id),exact.repo))return null;
         return this.readDelegatedLandingProof(exact);
-      }):null}));
+      }):null;
+      if(pending)settleDelegatedLanding(this.db,{requestId,at,readProof});
+      if(requestId!==null&&readProof)linkLateDelegatedLanding(this.db,{requestId,at,readProof});
+    });
   }
   verificationSettling(requestId) {
     this.settleDelegatedLanding(requestId);
