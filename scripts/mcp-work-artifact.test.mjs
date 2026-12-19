@@ -108,6 +108,22 @@ test('onward recipient or credential fields are refused before opening a local p
     assert.equal(r.structuredContent.code,'onward_projection_unqualified');
     assert.doesNotMatch(JSON.stringify(r),/inert-private-fixture-value/);
   }
+  // Nested, capitalized and synonym spellings name the same onward send.
+  for(const mutate of [
+    c=>{c.params.arguments.options={recipient:'inert-private-fixture-value'};},
+    c=>{c.params.arguments.options=[{forward_to:'inert-private-fixture-value'}];},
+    c=>{c.params._meta={options:{shareWith:'inert-private-fixture-value'}};},
+    c=>{c.params.arguments.Recipient='inert-private-fixture-value';},
+    c=>{c.params.arguments.to='inert-private-fixture-value';},
+    c=>{c.params.arguments.forward_to='inert-private-fixture-value';},
+    c=>{c.params.arguments.share_with='inert-private-fixture-value';},
+  ]){
+    const candidate=structuredClone(command); mutate(candidate);
+    const r=(await handleFrame(candidate,{requesterWork:()=>assert.fail('no owner call or recipient dispatch')})).result;
+    assert.equal(r.isError,true);
+    assert.equal(r.structuredContent.code,'onward_projection_unqualified');
+    assert.doesNotMatch(JSON.stringify(r),/inert-private-fixture-value/);
+  }
 });
 
 test('private HTTP joins the exact work before reading metadata; plain local read remains separate',()=>{

@@ -1242,7 +1242,7 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         }
         const workTool = workTools.find(tool=>tool.name===params.name);
         if(workTool) {
-          if(workTool.name==='dalan_work_artifact'&&[params.arguments,params._meta].some(value=>isRecord(value)&&requestsOnwardProjection(Object.keys(value)))) {
+          if(workTool.name==='dalan_work_artifact'&&[params.arguments,params._meta].some(value=>isRecord(value)&&requestsOnwardProjection(value))) {
             const refusal=artifactProjectionRefusal(ONWARD_PROJECTION_UNQUALIFIED);
             return ok(asResult({isError:true,value:{code:refusal.code,error:refusal.message}}));
           }
