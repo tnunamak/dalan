@@ -124,7 +124,7 @@ import { createSavedTools } from './saved-tools.mjs';
 import { createPinOfferReadiness } from './pin-offer-readiness.mjs';
 import { authConfig, assertPublicRouteAuth, isLoopbackBindHost, protectedResource, challenge, verifyBearer, needScope } from './auth.mjs';
 import { beginMcpOutcome, recordMcpResponse, pathShape, uaToken } from './mcp-outcome.mjs';
-import { retainLifecycle, controlScopeText, withCheckBusy, withCheckOutcome } from './lifecycle.mjs';
+import { retainLifecycle, controlScopeText, withCheckBusy, withCheckOutcome, parseRfc3339Instant } from './lifecycle.mjs';
 import { createMetricsThread } from './metrics-thread.mjs';
 import { hasLocalAttachment } from './local-attachment-result.mjs';
 import { createWorkerIdleReporter } from './worker-declared-idle.mjs';
@@ -4523,9 +4523,9 @@ const adminServer=http.createServer(async(req,res)=>{
       const time=field=>{
         const value=body[field];
         if(value==null) return value;
-        if(typeof value!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)||!Number.isFinite(Date.parse(value)))
-          throw new Error(`${field} must be an RFC 3339 time with offset`);
-        return new Date(value).toISOString();
+        const ms=parseRfc3339Instant(value);
+        if(ms===null) throw new Error(`${field} must be an RFC 3339 time with offset`);
+        return new Date(ms).toISOString();
       };
       const result=store.setBreak(str(body.reason,'reason',512),time('since'),time('until'),worker);
       log({kind:'worker_break_set',source:'owner',since:result.since,...(worker==='dot'?{}:{worker})});

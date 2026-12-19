@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
-import { lifecycleMetrics, retainLifecycle, backfillLifecycle, explainMetrics } from '../src/lifecycle.mjs';
+import { lifecycleMetrics, retainLifecycle, backfillLifecycle, explainMetrics, parseRfc3339Instant } from '../src/lifecycle.mjs';
 
 const MIN=60000, HOUR=60*MIN, DAY=24*HOUR, LEASE=HOUR, dir=mkdtempSync(join(tmpdir(),'dalan-bridge-lifecycle-'));
 let now=Date.parse('2026-10-08T00:00:00.000Z');
@@ -508,6 +508,16 @@ try {
     assert.deepEqual(old.time.working,{value:null,unknown_reason:'rolled up'}); assert.deepEqual(old.queue_latency.p50,{value:null,unknown_reason:'rolled up'});
     assert.deepEqual(old.utilization.working_over_claimed,{value:null,unknown_reason:'rolled up'});
     assert.deepEqual(old.throughput.completed,{value:1,unit:'count'},'roll-ups missing from throughput');
+    const partial=lifecycleMetrics(s,{since:'2026-01-01T06:30:00-06:00'});
+    assert.equal(partial.window.since,'2026-01-01T12:30:00.000Z');
+    assert.equal(partial.throughput.completed.value,null);
+    assert.equal(partial.throughput.completed.lower_bound,0);
+    assert.equal(partial.throughput.completed.upper_bound,1);
+    assert.deepEqual(partial.throughput.by_day.map(({day,completed,lower_bound,upper_bound})=>({day,completed,lower_bound,upper_bound})),
+      [{day:'2026-01-01',completed:null,lower_bound:0,upper_bound:1}]);
+    assert.equal(parseRfc3339Instant('2026-02-30T10:00:00-06:00'),null);
+    assert.equal(parseRfc3339Instant('2026-01-01T24:00:00Z'),null);
+    assert.equal(new Date(parseRfc3339Instant('2024-02-29T10:00:00-06:00')).toISOString(),'2024-02-29T16:00:00.000Z');
     const recent=lifecycleMetrics(s,{since:new Date(now-DAY).toISOString()});
     assert.equal(recent.window.rolled_up,false); assert.equal(recent.throughput.completed.value,0);
     s.db.close();

@@ -293,18 +293,59 @@ function laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{w
 const leaseExpiryEvent=e=>(e.type==='abandoned'&&(e.reason==='handoff_start_expired'||/^(?:lease_expired|silent)\b/.test(e.reason??'')))
   ||(e.type==='revoke_grant'&&/^stop_unproved: (?:handoff_start_expired\b|(?:lease_expired|silent)\b)/.test(e.reason??''));
 
+// Strict civil calendar validation before Date.parse can normalize an impossible day or 24:00.
+export function parseRfc3339Instant(value) {
+  const match = typeof value === 'string' && /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
+  if (!match) return null;
+  const [,y,m,d] = match;
+  const year = Number(y), month = Number(m), day = Number(d);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const lastDay = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  if (!(day >= 1 && day <= lastDay)) return null;
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? at : null;
+}
+
+const rollupBoundary = 'partial UTC day: historical rollups contain no within-day timestamps';
+const boundedCount = (lower, upper, unit='count') => upper > lower
+  ? { value:null, unknown_reason:rollupBoundary, unit, lower_bound:lower, upper_bound:upper }
+  : metric(lower,unit);
+
+export function completionThroughput(windowed, rollups, since, until, wallMs) {
+  const perDay=new Map();
+  const bucket=(day,kind)=>{
+    const key=`${day}\0${kind}`;
+    if(!perDay.has(key))perDay.set(key,{day,kind,known:0,possible:0});
+    return perDay.get(key);
+  };
+  for(const event of windowed)
+    if(event.type==='completed')bucket(event.at.slice(0,10),event.kind).known++;
+  for(const row of rollups) {
+    const item=bucket(row.day,canonicalKindLabel(row.kind));
+    const partial=since>`${row.day}T00:00:00.000Z`||until<`${row.day}T23:59:59.999Z`;
+    if(partial)item.possible+=row.count;
+    else item.known+=row.count;
+  }
+  const byKind=new Map();
+  let known=0,possible=0;
+  const by_day=[...perDay.values()].sort((a,b)=>a.day.localeCompare(b.day)||a.kind.localeCompare(b.kind))
+    .map(({day,kind,known:n,possible:p})=>{
+      known+=n; possible+=p;
+      const totals=byKind.get(kind)??{known:0,possible:0};
+      totals.known+=n; totals.possible+=p; byKind.set(kind,totals);
+      return p>0?{day,kind,completed:null,unknown_reason:rollupBoundary,lower_bound:n,upper_bound:n+p}:{day,kind,completed:n};
+    });
+  const days=Math.max(1,Math.ceil(wallMs/86400000));
+  const rate=n=>Math.round(n/days*100)/100;
+  return {completed:boundedCount(known,known+possible),per_day:boundedCount(rate(known),rate(known+possible),'count/day'),
+    by_kind:Object.fromEntries([...byKind].map(([kind,row])=>[kind,boundedCount(row.known,row.known+row.possible)])),by_day};
+}
+
 export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.laneCapacity??6}={}) {
   const db=store.db, nowMs=store.nowMs();
-  if (since !== null) {
-    const match = typeof since === 'string' && /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(since);
-    const [,y,m,d] = match || [];
-    const year = Number(y), month = Number(m), day = Number(d);
-    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-    const lastDay = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
-    if (!match || !(day >= 1 && day <= lastDay) || !Number.isFinite(Date.parse(since)))
-      throw new Error('since must be an RFC 3339 time with offset');
-  }
-  const sinceMs=since===null?nowMs-defaultWindowMs:Date.parse(since), sinceText=new Date(sinceMs).toISOString(), until=new Date(nowMs).toISOString();
+  const sinceMs=since===null?nowMs-defaultWindowMs:parseRfc3339Instant(since);
+  if(sinceMs===null) throw new Error('since must be an RFC 3339 time with offset');
+  const sinceText=new Date(sinceMs).toISOString(), until=new Date(nowMs).toISOString();
   if(sinceMs>=nowMs) throw new Error('since must be in the past');
   const rolledUpBefore=db.prepare('SELECT rolled_up_before FROM lifecycle_retention WHERE id=1').get().rolled_up_before;
   const rolledUp=!!rolledUpBefore&&sinceText<rolledUpBefore;
@@ -367,13 +408,8 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     }
   }
   const backfilled=windowed.some(e=>e.source==='backfill');
-  // Throughput: completed (terminal worker report) events per UTC day and kind, plus daily roll-ups when the window reaches them.
-  const perDay=new Map();
-  for(const e of windowed.filter(e=>e.type==='completed')) { const key=`${e.at.slice(0,10)}\0${e.kind}`; perDay.set(key,(perDay.get(key)??0)+1); }
-  if(rolledUp) for(const r of db.prepare("SELECT day,kind,count FROM lifecycle_daily WHERE type='completed' AND day BETWEEN ? AND ?").all(sinceText.slice(0,10),until.slice(0,10))) { const key=`${r.day}\0${canonicalKindLabel(r.kind)}`; perDay.set(key,(perDay.get(key)??0)+r.count); }
-  const byDay=[...perDay].map(([key,n])=>{ const [day,kind]=key.split('\0'); return {day,kind,completed:n}; }).sort((a,b)=>a.day.localeCompare(b.day)||a.kind.localeCompare(b.kind));
-  const completedTotal=byDay.reduce((sum,x)=>sum+x.completed,0), days=Math.max(1,Math.ceil(wallMs/86400000));
-  const byKind={}; for(const x of byDay) byKind[x.kind]=(byKind[x.kind]??0)+x.completed;
+  const rollups=rolledUp?db.prepare("SELECT day,kind,count FROM lifecycle_daily WHERE type='completed' AND day BETWEEN ? AND ?").all(sinceText.slice(0,10),until.slice(0,10)):[];
+  const throughput=completionThroughput(windowed,rollups,sinceText,until,wallMs);
   // Rework: an earlier submission of the same objective_key had another revision. Duplicate: an earlier one had the same
   // objective_key and revision under another request_id. Columns first, then payload fields (older hand-written payloads).
   // A row cancelled because its preparation expired was never worked: it is neither repeated nor makes its re-preparation one.
@@ -443,7 +479,7 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
     utilization:{working_over_claimed:rolledUp?unknown('rolled up'):ratio(totals.working,totals.claimed,'ratio','no claimed time in the window')},
     lane_utilization:laneUtilization(store,laneCapacity,nowMs,firstEventMs,rolledUpBefore,{workerCapacity:w=>store.limits.workerMaxClaims?.[w]??laneCapacity,futureStates}),
     worker_starvation:workerStarvationReport(store,sinceMs,nowMs),
-    throughput:{completed:metric(completedTotal,'count'),per_day:metric(Math.round(completedTotal/days*100)/100,'count/day'),by_kind:Object.fromEntries(Object.entries(byKind).map(([k,n])=>[k,metric(n,'count')])),by_day:byDay},
+    throughput,
     rework:repeated('rework'),
     duplicates:repeated('duplicates'),
     uncertain_deliveries:resultDeliveryMetrics(db,sinceText,until),
@@ -471,13 +507,14 @@ export function lifecycleMetrics(store,{since=null,laneCapacity=store.limits.lan
 }
 
 const show=(m,format=x=>x)=>m?.value==null?'unknown':format(m.value);
+const showThroughput=m=>m?.lower_bound!==undefined?`${m.lower_bound}–${m.upper_bound}`:show(m);
 const minutes=ms=>ms<60000?`${Math.round(ms/1000)}s`:`${Math.round(ms/6000)/10}m`, percent=x=>`${Math.round(x*1000)/10}%`;
 const laneText=l=>['24h','7d'].map(w=>{ const x=l[`last_${w}`], cover=x.window.covered_fraction<1?`,covered ${percent(x.window.covered_fraction)}`:''; return `util${w}=${show(x.utilization,percent)}(of ${l.lanes.value} lanes${cover}) idle_while_queued${w}=${show(x.idle_while_queued,percent)} iwq_waiting${w}=${show(x.idle_while_waiting_queued,percent)}(break:${show(x.idle_while_waiting_by_cause.owner_break,percent)},worker_inactive:${show(x.idle_while_waiting_by_cause.worker_inactive,percent)},worker_active:${show(x.idle_while_waiting_by_cause.worker_active,percent)}) idle_no_queue${w}=${show(x.queue_empty,percent)}`; }).join(' ');
 const routeShareText=r=>r?.total?Object.entries(r.by_route).map(([k,n])=>`${k}:${n}`).join(',')+'/'+Object.entries(r.by_delivery_adapter).map(([k,n])=>`${k}:${n}`).join(','):'none';
 export function explainMetrics(m) {
   const delivery=m.uncertain_deliveries?.counts;
   return `metrics(since=${m.window.since}) queue_latency=p50:${show(m.queue_latency.p50,minutes)},p90:${show(m.queue_latency.p90,minutes)},n=${show(m.queue_latency.n)} claim_to_activity=p50:${show(m.claim_to_first_activity.p50,minutes)} `+
-    `working/claimed=${show(m.utilization.working_over_claimed,percent)} ${laneText(m.lane_utilization)} completed=${show(m.throughput.completed)}(${show(m.throughput.per_day)}/day) `+
+    `working/claimed=${show(m.utilization.working_over_claimed,percent)} ${laneText(m.lane_utilization)} completed=${showThroughput(m.throughput.completed)}(${showThroughput(m.throughput.per_day)}/day) `+
     `checks=passed:${show(m.checks.passed)},failed:${show(m.checks.failed)},skipped:${show(m.checks.skipped)} acceptance=accepted:${show(m.acceptance.accepted)},rejected:${show(m.acceptance.rejected)},consumed_only:${show(m.acceptance.consumed_only)},unknown:${show(m.acceptance.unknown)} `+
     `route_share=${routeShareText(m.route_share)} `+
     `result_delivery=${delivery?`receipt:${delivery.receipt_observed},uncertain:${delivery.uncertain},missing:${delivery.evidence_missing}`:'unknown'} `+
