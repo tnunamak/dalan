@@ -230,6 +230,20 @@ test('fixture wait lint follows lexical binding for shadowed resolver names', ()
   assert.match(checkFixturePerformance({[file]: source}, {}).join(''), /3 calls, 320 ms/);
 });
 
+test('fixture wait lint sees a var hoisted from an if block in an unrelated function', () => {
+  const file = 'scripts/timer-resolver-hoisted-var-test.mjs';
+  const source = `
+    await new Promise(resolve => {
+      setTimeout(resolve, 90);
+      function unrelated() {
+        if (ready) { var resolve; }
+        resolve();
+      }
+    });
+  `;
+  assert.match(checkFixturePerformance({[file]: source}, {}).join(''), /1 calls, 90 ms/);
+});
+
 test('each optimized fixture rejects a regression to its former setup', () => {
   const cases = [
     ['dalan-try-test', "const again = startTry(['--home', home])", "const again = startTry(['--home', otherHome])", /one persisted trial home/],
