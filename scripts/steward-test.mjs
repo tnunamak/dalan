@@ -13,6 +13,8 @@ import { baseTipOrNull, buildFixCommit, changesOnBase, publisherRefusal } from '
 import { failureBrief, failureExcerpt, isStandIn, normalizeCheck, stripAbsolutePaths } from '../src/steward-github.mjs';
 import { createStewardOps, stewardCommand } from '../src/steward-cli.mjs';
 import { ownerStatuses, scanOwnerReceipts } from '../src/steward-receipts.mjs';
+import { readOwnedState } from '../src/owner-http-problems.mjs';
+import { ownerAccessError } from '../src/requester-advice.mjs';
 import { ownerReceiptFile } from '../src/paths.mjs';
 import { installFixturePublisher, ghTargetStub } from './lib/publisher-fixture.mjs';
 import { testLedger } from './lib/test-ledger.mjs';
@@ -1150,15 +1152,26 @@ test('an error the bridge gives for one receipt is written down, reported once, 
   assert.match((await stewardCommand(['status'], deps)).result, new RegExp(`${ids[1]}  owner_state_error: not_owned`));
 });
 
-test('a transient item read error does not hide an eligible job on later passes', async () => {
+test('the owner-state route distinguishes unavailability, deletion and read errors', () => {
+  const run = (owner, readRow = () => assert.fail('must not read after owner refusal')) =>
+    readOwnedState({ owner }, 'fixture', 'proof', readRow);
+  for (const error of [ownerAccessError('private refusal'), ...['TOMBSTONE', 'deleted'].map(code => Object.assign(new Error('private error'), { code }))]) {
+    assert.deepEqual(run(() => { throw error; }), { request_id: 'fixture', error: 'not_owned' });
+  }
+  assert.deepEqual(run(() => { throw new Error('private SQLite error'); }), { request_id: 'fixture', error: 'temporarily_unavailable' });
+  assert.deepEqual(run(() => {}, () => { throw new Error('private row error'); }), { request_id: 'fixture', error: 'temporarily_unavailable' });
+});
+
+test('a transient item read error from the owner-state route does not hide an eligible job on later passes', async () => {
   const w = world({ repos: { [REPO]: repoEntry() } });
   w.addJob(finishedJob('job-flaky-1'));
   w.record.note('ineligible:job-flaky-1', 'job-flaky-1', 'ineligible', JSON.stringify({ reason: 'owner_state_error: temporarily_unavailable', policy: 'policy-1' }));
   let reads = 0;
   w.ops.statuses = async (items, options) => {
     reads++;
-    if (reads === 1) { for (const item of items) options.onItemError(item.id, 'temporarily_unavailable'); return []; }
-    return items.map(item => ({ id: item.id, status: 'finished' }));
+    const store = { owner() { if (reads === 1) throw Object.assign(new Error('fixture query error'), { code: 'ERR_SQLITE_ERROR' }); } };
+    const states = items.map(item => readOwnedState(store, item.id, 'fixture', id => ({ request_id: id, status: 'finished' })));
+    return ownerStatuses(async () => ({ states }), items, options);
   };
   const first = await w.pass();
   assert.equal(reads, 1, 'the legacy transient note does not skip the job');
