@@ -127,9 +127,9 @@ export const openAt = (dirFd, name, options) => openNoFollow(`/proc/self/fd/${di
 // The run's own out/, never where a link named out/ points.
 export const openOutDir = runDir => openNoFollow(path.join(fs.realpathSync(runDir), 'out'), { directory: true });
 // SHA-256 of the first `size` bytes of an open file.
-const hashFd = (fd, size) => {
+const hashFd = (fd, size, io=fs) => {
   const hash = createHash('sha256'), buffer = Buffer.alloc(Math.max(1, Math.min(1 << 20, size)));
-  for (let at = 0, n; at < size && (n = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - at), at)) > 0; at += n) hash.update(buffer.subarray(0, n));
+  for (let at = 0, n; at < size && (n = io.readSync(fd, buffer, 0, Math.min(buffer.length, size - at), at)) > 0; at += n) hash.update(buffer.subarray(0, n));
   return hash.digest('hex');
 };
 // Size and SHA-256 (up to `cap` bytes) of the regular file at `file`: undefined when it does not exist, null when it is a link or
@@ -142,31 +142,37 @@ export function regularDigest(file, cap = RETENTION.perRunBytes) {
     return stat.isFile() ? { bytes: stat.size, sha256: stat.size <= cap ? hashFd(fd, stat.size) : null } : null;
   } finally { fs.closeSync(fd); }
 }
-// The regular files under a run's out/, sorted, at most `max`, each with its size and SHA-256 up to `hashCap` bytes. A linked out/
-// lists nothing; a link, FIFO or device inside it is left out.
-const unavailableFileInventory = () => Object.assign(new LentError('lent_file_inventory_unavailable',
-  'This platform cannot verify the retained run file inventory.'), {retryable:false});
-export function listOutFiles(runDir, { max, hashCap, platform=process.platform, io=fs, openRoot=openOutDir }) {
+// An observed missing output root has no files. Unknown reads cannot attest
+// an empty or partial inventory; this never falls back to pathname traversal.
+const unavailableFileInventory = (retryable = false) => Object.assign(new LentError('lent_file_inventory_unavailable',
+  retryable ? 'The retained run file inventory could not be verified.' : 'This platform cannot verify the retained run file inventory.'), {retryable});
+export function listOutFiles(runDir, {
+  max, hashCap, platform=process.platform, io=fs, openRoot=openOutDir, openEntry=openAt,
+}) {
   if(platform!=='linux') throw unavailableFileInventory();
-  const files = [];
   let root;
-  try { root = openRoot(runDir); } catch { return files; }
+  try { root = openRoot(runDir); }
+  catch(error) {
+    if(error?.code==='ENOENT') return [];
+    throw unavailableFileInventory(true);
+  }
+  const files = [];
   const walk = (dirFd, rel) => {
-    let entries;
-    try { entries = io.readdirSync(`/proc/self/fd/${dirFd}`, { withFileTypes: true }); } catch { return; }
+    const entries = io.readdirSync(`/proc/self/fd/${dirFd}`, { withFileTypes: true });
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (files.length >= max) return;
       if (!entry.isDirectory() && !entry.isFile()) continue;
-      let fd;
-      try { fd = openAt(dirFd, entry.name, { directory: entry.isDirectory() }); } catch { continue; }
+      const fd = openEntry(dirFd, entry.name, { directory: entry.isDirectory() });
       try {
-        const stat = fs.fstatSync(fd), p = rel ? path.join(rel, entry.name) : entry.name;
+        const stat = io.fstatSync(fd), p = rel ? path.join(rel, entry.name) : entry.name;
         if (stat.isDirectory()) walk(fd, p);
-        else if (stat.isFile()) files.push({ path: p, bytes: stat.size, sha256: stat.size <= hashCap ? hashFd(fd, stat.size) : null });
-      } finally { fs.closeSync(fd); }
+        else if (stat.isFile()) files.push({ path: p, bytes: stat.size, sha256: stat.size <= hashCap ? hashFd(fd, stat.size, io) : null });
+      } finally { io.closeSync(fd); }
     }
   };
-  try { walk(root, ''); } finally { io.closeSync(root); }
+  try {
+    try { walk(root, ''); } finally { io.closeSync(root); }
+  } catch { throw unavailableFileInventory(true); }
   return files;
 }
 // Preserve the retained run receipt even when its file inventory cannot be observed.
@@ -174,7 +180,7 @@ export function retainedLentFileInventory(runDir, options) {
   try { return {files:listOutFiles(runDir,options)}; }
   catch(error) {
     if(error?.code!=='lent_file_inventory_unavailable') throw error;
-    return {files_unavailable:{code:error.code,retryable:false}};
+    return {files_unavailable:{code:error.code,retryable:error.retryable===true}};
   }
 }
 // exit.json is written inside the unit, where the command can write too. The wrapper exits with the command's own status (128 plus

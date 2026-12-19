@@ -32,6 +32,53 @@ test('qualified Linux descriptor can attest a truly empty inventory',()=>{
   assert.deepEqual(calls,[['/proc/self/fd/7',{withFileTypes:true}],7]);
 });
 
+test('Linux inventory distinguishes a missing output root from an unobservable root',()=>{
+  const unknown={files_unavailable:{...unavailable,retryable:true}};
+  const args={platform:'linux',max:5,hashCap:20,io:{
+    readdirSync:()=>assert.fail('no root descriptor was available'),
+  }};
+  const fail=code=>()=>{throw Object.assign(new Error('synthetic root observation'),{code});};
+  assert.deepEqual(lent.retainedLentFileInventory('/synthetic-run',{...args,openRoot:fail('ENOENT')}),{files:[]});
+  for(const code of ['EIO','EMFILE','EACCES'])
+    assert.deepEqual(lent.retainedLentFileInventory('/synthetic-run',{...args,openRoot:fail(code)}),unknown);
+});
+
+test('Linux descriptor enumeration without observation is unavailable, not empty',()=>{
+  const closed=[];
+  const out=lent.retainedLentFileInventory('/synthetic-run',{platform:'linux',max:5,hashCap:20,openRoot:()=>7,io:{
+    readdirSync:()=>{throw Object.assign(new Error('synthetic enumeration observation'),{code:'ENOENT'});},
+    closeSync:id=>closed.push(id),
+  }});
+  assert.deepEqual(out,{files_unavailable:{...unavailable,retryable:true}});
+  assert.deepEqual(closed,[7]);
+});
+
+test('Linux entry observation failures do not publish a partial inventory',()=>{
+  const regular=name=>({name,isDirectory:()=>false,isFile:()=>true});
+  for(const failure of ['open','stat','read']) {
+    const closed=[];
+    const out=lent.retainedLentFileInventory('/synthetic-run',{
+      platform:'linux',max:5,hashCap:20,openRoot:()=>7,
+      openEntry:(fd,name)=>{
+        assert.equal(fd,7);
+        if(failure==='open'&&name==='b')throw Object.assign(new Error('synthetic entry observation'),{code:'ENOENT'});
+        return name==='a'?8:9;
+      },
+      io:{
+        readdirSync:()=>[regular('a'),regular('b')],
+        fstatSync:id=>{
+          if(id===9&&failure==='stat')throw Object.assign(new Error('synthetic stat observation'),{code:'EIO'});
+          return {isDirectory:()=>false,isFile:()=>true,size:id===8?0:1};
+        },
+        readSync:()=>{throw Object.assign(new Error('synthetic read observation'),{code:'EIO'});},
+        closeSync:id=>closed.push(id),
+      },
+    });
+    assert.deepEqual(out,{files_unavailable:{...unavailable,retryable:true}});
+    assert.deepEqual(closed,failure==='open'?[8,7]:[8,9,7]);
+  }
+});
+
 test('an unqualified W4 storage alias remains typed unverified and leaves the exact receipt unchanged',t=>{
   t.mock.method(fs,'lstatSync',()=>({isSymbolicLink:()=>false,isFile:()=>true,nlink:1n,size:1n}));
   t.mock.method(fs,'realpathSync',()=>'/managed-canonical/recorded');
