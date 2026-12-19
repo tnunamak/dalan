@@ -1,3 +1,4 @@
+import {assignmentAttemptsSchema,validateAssignmentAttempts} from './assignment-attempt-controls.mjs';
 import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitMaxFor,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
 import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
@@ -68,6 +69,7 @@ const submitProperties = {
     required: [], properties: { request_id: requestId, schema_version: { type: 'integer', enum: [1, 2] }, brief: { type: 'string', description: 'The job text, used exactly as written.' }, inputs: { type: 'array', description: 'Repository pins, [] for none.' },
       expected_output: { type: 'string', description: 'What the report should contain.' },
       execution_scope: { type: 'string', enum: workExecutionScopes, description: 'read-only (default) or implementation (the worker may change files).' },
+      attempts: assignmentAttemptsSchema,
       required_acceptance_checks: { type: 'array', items: { type: 'string', maxLength: 128 },
         description: 'Mandatory named acceptance checks from the repository owner verification plan; not commands.' },
       publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published. branch and draft need the repository owner check plan.' } } },
@@ -299,6 +301,10 @@ function validate(tool, args) {
     if (spec.enum && !spec.enum.includes(value)) throw fail(`argument "${key}" must be one of ${spec.enum.join(', ')}`);
     if (spec.pattern && !new RegExp(spec.pattern).test(value)) throw fail(`argument "${key}" ${patternMessages.get(spec) ?? 'is not a valid request id (8-128 letters, digits, _ or -; cannot start with a dash)'}`);
     if (spec.type === 'string' && value.startsWith('--')) throw fail(`argument "${key}" must not start with --`);
+  }
+  if (args.assignment && Object.hasOwn(args.assignment,'attempts')) {
+    try { validateAssignmentAttempts(args.assignment.attempts); }
+    catch (error) { throw fail(error.message); }
   }
   return args;
 }

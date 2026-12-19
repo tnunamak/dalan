@@ -67,3 +67,60 @@ test('writer CAS preserves original on denial and rejects delayed planning repla
   assert.equal(db.prepare('SELECT revision FROM same_job_attempt_ledgers').get().revision,2);
   db.close();
 });
+
+import fs from 'node:fs';
+const read=p=>fs.readFileSync(new URL('../'+p,import.meta.url),'utf8');
+const cli=read('bin/dot-worker.mjs'),mcp=read('src/mcp-stdio.mjs');
+const fail=message=>new Error(message);
+const slice=(s,a,b)=>s.slice(s.indexOf(a),s.indexOf(b,s.indexOf(a)));
+let controls={};
+try{controls=await import('../src/assignment-attempt-controls.mjs');}
+catch(error){if(error.code!=='ERR_MODULE_NOT_FOUND')throw error;}
+
+test('CLI validates and wires only explicit nested attempts',()=>{
+  const config=new Function(slice(cli,'const SUBMIT_FLAGS=','// One line naming')+'return {SUBMIT_FLAGS,SUBMIT_VALUES};')();
+  assert.ok(config.SUBMIT_FLAGS.includes('--attempt-opt-out'));
+  assert.ok(config.SUBMIT_VALUES.includes('--attempt-pin'));
+  assert.ok(cli.includes('applySubmitAttemptFlags(body,args)'));
+  assert.ok(cli.indexOf('applySubmitAttemptFlags(body,args)')<cli.indexOf('await pinRepositoryInputs(body.inputs)'));
+  const apply=controls.applySubmitAttemptFlags,b={brief:'fixture'};
+  assert.equal(apply(b,[]),b);
+  const provided={...b,attempts:{pin:'muse',opt_out:false}};
+  assert.equal(apply(provided,[]),provided);
+  assert.throws(()=>apply({...b,attempts:{cap:3}},[]),/assignment.attempts/);
+  assert.deepEqual(apply(b,['--attempt-opt-out']),{...b,attempts:{opt_out:true}});
+  assert.deepEqual(apply(b,['--attempt-pin','muse']),{...b,attempts:{pin:'muse'}});
+  assert.deepEqual(apply(b,['--attempt-pin','muse','--attempt-opt-out']),{...b,attempts:{pin:'muse',opt_out:true}});
+  for(const args of [['--attempt-pin'],['--attempt-pin','--attempt-opt-out'],['--attempt-pin','MUSE'],['--attempt-pin','muse','--attempt-pin','dot'],['--attempt-opt-out','--attempt-opt-out']])
+    assert.throws(()=>apply(b,args),/--attempt-/);
+  assert.throws(()=>apply({...b,attempts:{opt_out:false}},['--attempt-pin','muse']),/assignment.*attempts/);
+  assert.deepEqual(b,{brief:'fixture'});
+  assert.match(read('src/cli-help.mjs'),/--attempt-pin WORKER/);
+  assert.match(read('src/cli-help.mjs'),/--attempt-opt-out/);
+});
+
+test('MCP exposes and passes only valid nested attempts while retaining omission',()=>{
+  const props=new Function('requestId','workExecutionScopes','assignmentAttemptsSchema',slice(mcp,'const submitProperties =','// The three tools')+'return submitProperties;')({},['read-only','implementation'],controls.assignmentAttemptsSchema);
+  assert.equal(props.assignment.properties.attempts?.additionalProperties,false);
+  const tool={name:'dalan_submit',inputSchema:{properties:props}};
+  const validate=new Function('fail','shown','validateAssignmentAttempts',slice(mcp,'function validate(tool,','// Run `dalan <args>')+'return validate;')(fail,x=>x,controls.validateAssignmentAttempts);
+  const normalize=new Function('fail','taskInstructionFields',slice(mcp,'function normalizedAssignment','// A job queued')+'return normalizedAssignment;')(fail,()=>[]);
+  const attempts={pin:'muse',opt_out:false};
+  assert.deepEqual(normalize(validate(tool,{assignment:{brief:'fixture',attempts}})).attempts,attempts);
+  assert.equal(Object.hasOwn(normalize(validate(tool,{assignment:{brief:'fixture'}})),'attempts'),false);
+  for(const bad of [null,[],{pin:'--other'},{opt_out:1},{enabled:true},{worker:'muse'}])
+    assert.throws(()=>validate(tool,{assignment:{attempts:bad}}),/assignment.attempts/);
+  assert.throws(()=>validate(tool,{attempts}),/unknown argument/);
+  assert.match(mcp,/input: JSON.stringify\(assignment\)/);
+});
+
+test('OpenAPI submit advertises optional closed controls under assignment',()=>{
+  const assignment=JSON.parse(read('docs/api/owner-v1.openapi.json')).components.requestBodies.Submit.content['application/json'].schema.properties.assignment;
+  assert.ok(!assignment.required.includes('attempts'));
+  const schema=assignment.properties.attempts;
+  assert.equal(schema?.type,'object');
+  assert.equal(schema.additionalProperties,false);
+  assert.deepEqual(Object.keys(schema.properties).sort(),['opt_out','pin']);
+  assert.equal(schema.properties.opt_out.type,'boolean');
+  assert.equal(schema.properties.pin.pattern,controls.assignmentAttemptsSchema.properties.pin.pattern);
+});
