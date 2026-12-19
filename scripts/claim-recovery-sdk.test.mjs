@@ -40,6 +40,8 @@ test('failed reply after commit does not mint a second grant on exact retry',()=
   const failure=await overSdk(()=>runRecoverableClaim(mark=>{mark('grant_transaction');grant();mark('prepare_reply');throw new TypeError('fixture fault');},{acquisitionId,inspect}));
   assert.equal(failure.structuredContent.claim_state,'original_grant_observed');
   assert.equal(failure.structuredContent.boundary,'prepare_reply');
+  assert.equal(failure.structuredContent.worker_start,'unverified');
+  assert.match(failure.structuredContent.guidance,/does not confirm.*started/i);
   const held=store.get(id).claim;
   const retry=await overSdk(()=>runRecoverableClaim(()=>grant(),{acquisitionId,inspect}));
   assert.equal(retry.structuredContent.claim_id,held.claim_id);

@@ -12,6 +12,10 @@ export class ClaimRecoveryError extends Error {
       boundary,
       claim_state:state,
       retry:observed?'same_acquisition_id':'reconcile_then_same_acquisition_id',
+      ...(state==='original_grant_observed'?{
+        worker_start:'unverified',
+        guidance:'The durable grant may occupy a lane. This reply does not confirm the worker started. Persist and reuse the original acquisition ID to reconcile; do not create a replacement grant.',
+      }:{})
     };
   }
 }
