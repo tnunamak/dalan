@@ -1,6 +1,7 @@
 import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { REVIEW_MARK } from './review-cohort.mjs';
+import { requesterVerification } from './forge-verification.mjs';
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { W1Exchanges, W1_EXCHANGE_MS, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
@@ -8576,6 +8577,20 @@ export class Store {
   // Reserve a durable owner-attention delivery for a currently attached long-poll.
   // The caller must release it on socket close; only a completed response settles it.
   // A finished job whose same-leg owner check is still running has no terminal result yet (v3 Amendment 3 item 4).
+  requesterVerificationFor(requestId) {
+    // Compact owner-facing projection: no report bytes, workspace reads or forge calls.
+    const row=this.db.prepare(`SELECT a.status, json_extract(a.payload,'$.inputs[0].github_repo') repo,
+      r.receipt_id, r.claim_id, json_extract(r.workspace_evidence,'$.patch_artifact.sha256') patch
+      FROM assignments a LEFT JOIN reports r USING(request_id) WHERE a.request_id=?`).get(requestId);
+    if(row?.status!=='finished') return null;
+    const checking=this.verificationSettling(requestId);
+    const facts=row.receipt_id?readDelegatedResult(this.db,row.receipt_id):null;
+    const requirements=publicFrozenRequirements(readFrozenRequirements(this.db,requestId),null,readFrozenPlanUnavailable(this.db,requestId));
+    const worker_runs=!checking&&row.claim_id?this.db.prepare(`SELECT command,exit_code,kind FROM worker_runs
+      WHERE request_id=? AND claim_id=? ORDER BY seq LIMIT 8`).all(requestId,row.claim_id):[];
+    return requesterVerification({request_id:requestId,status:checking?'checking':'finished',assignment:{inputs:[{github_repo:row.repo}]},
+      report:{workspace_evidence:{patch_artifact:{sha256:row.patch}},delegated_result:{...facts,requirements}},worker_runs});
+  }
   verificationSettling(requestId) {
     return verificationOpen(this.db,requestId);
   }

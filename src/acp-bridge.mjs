@@ -1,4 +1,5 @@
 import { buildTestSummary } from './build-test-summary.mjs';
+import { requesterVerification, verificationLines } from './forge-verification.mjs';
 import { workerRunEvidenceLines } from './worker-runs.mjs';
 import { checkEvidenceLines } from './get-summary.mjs';
 import { adviceFromVerdict } from './requester-advice.mjs';
@@ -799,6 +800,9 @@ export async function materializeBuildResult(row, text, patch, proseCheck, {cwd,
 export function buildResultText(row, text, patch, proseCheck = null, publication = null) {
   const rid = row.request_id, ev = row.report?.workspace_evidence ?? {}, input = row.assignment?.inputs?.[0] ?? {};
   const art = ev.patch_artifact;
+  const verification=row.verification_evidence??requesterVerification({...row,status:row.status??'finished'});
+  if(row.status==='checking'||['bridge_pending','verification_pending'].includes(verification?.label))
+    return [`Job ${rid}: checking`,...verificationLines(verification)].join('\n');
   const published=publication?.published === true && /^[a-f0-9]{40}$/.test(publication.verified_head_sha ?? '');
   const lines = [];
   if (published) {
@@ -815,8 +819,9 @@ export function buildResultText(row, text, patch, proseCheck = null, publication
   const currentChecked = (ev.checks ?? []).some(c => c.applies_to_current_diff === true);
   const testSummary=buildTestSummary(row);
   if(testSummary) lines.push(testSummary);
-  else lines.push(`worker checks: ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
+  else lines.push(`Workspace checks (observations, not candidate verification): ${checks.length ? checks.join('; ') : 'none run'}${skippedReason && !currentChecked ? ` (check not run${checks.length ? ' on the current diff' : ''}: ${skippedReason})` : ''}`);
   lines.push(...workerRunEvidenceLines(row));
+  lines.push(...verificationLines(verification));
   const delegated=row.report?.delegated_result;
   if (row.status==='finished') lines.push(...checkEvidenceLines(delegated?.verification,delegated?.receipts?.e5_check_runs));
   if (!testSummary && row.host_check_availability?.cause === 'job_execution_mode')

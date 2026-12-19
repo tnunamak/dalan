@@ -137,7 +137,6 @@ import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
 import { recentOwnedJobs } from './recent-requester-jobs.mjs';
 import { createToolRegistry, createT3PostHandler, RegistryError } from './tool-registry.mjs';
-import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion } from './contract-versions.mjs';
 import { admissionConsumer as consumerAtAdmission, admissionAction, REACHABILITY_ENFORCED, reachabilityEnforcedFor, assertSameConsumer, ACTION_REQUIRED, CONSUMER_REQUIRED, CONSUMER_UNREACHABLE, CONSUMER_CHANGED, isConsumerName, shownDecision } from './consumer.mjs';
 import { assertReachableWithDisposition, selectReachabilityDisposition } from './reachability-disposition.mjs';
 import { SUPPORTED_ASSIGNMENT_VERSIONS, ASSIGNMENT_VERSION_REFUSAL, requireSupportedAssignmentVersion, workContractDiscovery } from './contract-versions.mjs';
@@ -910,11 +909,16 @@ function cancelOwner(req,requestId) {
 }
 // A finished job whose owner check is still open reads as checking to its requester, so no status read ends a
 // wait on a pending check (v3 Amendment 3 item 4). Clients treat any status other than finished or cancelled as open.
+const RESULT_CHECKING_STATUS='checking';
 const requesterStatus=(status,requestId)=>store.requesterResultStatus(requestId,status);
+function verificationFields(requestId) {
+  const evidence=store.requesterVerificationFor(requestId);
+  return evidence?{verification_evidence:evidence}:{};
+}
 function ownerStateRow(requestId) {
   const row=store.db.prepare('SELECT status,target_worker FROM assignments WHERE request_id=?').get(requestId)??(store.pullQueue.row(requestId)?store.get(requestId):null);
   const blockers=store.db.prepare('SELECT note FROM progress WHERE request_id=? ORDER BY id').all(requestId).map(p=>p.note).filter(note=>/^\s*(?:BLOCKED:|QUESTION:)/im.test(note));
-  return {request_id:requestId,status:requesterStatus(row.status,requestId),worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId)};
+  return {request_id:requestId,status:requesterStatus(row.status,requestId),worker_break:!!activeBreakWait({...row,request_id:requestId}),blocker_count:blockers.length,last_blocker:blockers.at(-1)??null,inbox:store.ownerInbox(requestId),...(row.status==='finished'?verificationFields(requestId):{})};
 }
 function adminOperator(req) { authorize(req.headers['x-operator-key'],operatorKey,'operator key'); }
 const questionPurpose=value=>{
@@ -1279,7 +1283,7 @@ function hostCheckSummary(requestId,report) {
 }
 function waitSummary(requestId, attention=null) {
   if(store.requesterRelationshipEnded?.(requestId))return publicOwnerDenial();
-  if(store.verificationSettling(requestId)) return {status:'checking',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[]};
+  if(store.verificationSettling(requestId)) return {status:'checking',request_id:requestId,report_summary:null,blocker_text:null,artifact_ids:[],...verificationFields(requestId)};
   const row=store.get(requestId);
   const body=attention?.body?JSON.parse(attention.body):null, note=body?.note??null;
   // A usage-break notice: the request stays queued; the owner may do it elsewhere or wait again.
@@ -1289,7 +1293,7 @@ function waitSummary(requestId, attention=null) {
   const refusal = report?.outcome===PROVIDER_REFUSAL ? {outcome:PROVIDER_REFUSAL,refusal_notice:report.refusal_notice} : {};
   const advice=lifecycleAdvice({...row,report,...failure,status});
   const testSummary=report?buildTestSummary(row):null;
-  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:note,artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...(status==='finished'?hostCheckSummary(requestId,report):{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
+  return {status,request_id:requestId,timing:row.timing,...store.continuingAttribution(requestId),...refusal,...(advice.length?{requester_advice:advice}:{}),owner_report_exact:true,report_summary:report?.summary??null,...(report ? {report_result:report.result,...(report.receipt_id?{receipt_id:report.receipt_id}:{})} : {}),...(report?.delegated_result?{delegated_result:report.delegated_result}:{}),...(testSummary?{test_summary:testSummary}:{}),blocker_text:note,artifact_ids:checking?[]:artifactIdsFor(requestId,row.report),...(status==='finished'?{...hostCheckSummary(requestId,report),...verificationFields(requestId)}:{}),...(status==='cancelled'&&row.cancelled_reason?{cancelled_reason:row.cancelled_reason}:{}),failure_type:failure.failure_type,failure_type_source:failure.failure_type_source,...(failure.failure_type==='expired'?{expired:true}:{})};
 }
 function notifyAttachedWaiter(requestId) {
   const waiter=waiters.get(requestId);
@@ -1508,7 +1512,7 @@ function attachTerminalWaiter(req,res,requestId,timeoutMs,consume) {
       detach();
       let workerBreak=null;
       try { workerBreak=activeBreakWait(row); } catch { /* a failed break lookup still completes this wait */ }
-      return json(res,200,workerBreak??{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId,...store.continuingAttribution(requestId)});
+      return json(res,200,workerBreak??{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[],request_id:requestId,...store.continuingAttribution(requestId),...verificationFields(requestId)});
     }
     timer=setTimeout(poll,Math.min(200,left));timer.unref?.();
   };
@@ -1570,7 +1574,7 @@ async function attachWaiter(req,res,requestId,timeoutMs,consume=true) {
       const workerBreak=!blocker&&activeBreakWait(row);
       if(workerBreak) return json(res,200,workerBreak);
     } catch { /* the request may have expired while waiting */ }
-    json(res,200,{...(blocker?{status:'blocker',report_summary:null,blocker_text:blocker.message,artifact_ids:[],queue_blocker:blocker}:{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]}),request_id:requestId,...store.continuingAttribution(requestId)});
+    json(res,200,{...(blocker?{status:'blocker',report_summary:null,blocker_text:blocker.message,artifact_ids:[],queue_blocker:blocker}:{status:'timeout',report_summary:null,blocker_text:null,artifact_ids:[]}),request_id:requestId,...store.continuingAttribution(requestId),...verificationFields(requestId)});
   },timeoutMs);
   waiter.timer.unref();
   waiters.set(requestId,waiter);
@@ -3736,12 +3740,13 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       const row=store.get(requestId);
       const checking=pendingRequesterGet(store,row,{operatorPeek,owner:req.headers['x-owner-capability'],offerFingerprint});
-      if(checking) return json(res,200,checking);
+      if(checking) return json(res,200,{...checking,...verificationFields(requestId)});
       if(!operatorPeek) noteFetch();
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=projectedOwnerRead(withAvailableChecks(row),!operatorPeek);
       got.status=requesterStatus(got.status,requestId);
+      if(got.status==='finished') Object.assign(got,verificationFields(requestId));
       if(!operatorPeek) {
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
         if(recovery) got.w2_return=recovery;

@@ -1,6 +1,6 @@
 import { workerRunEvidenceLines } from './worker-runs.mjs';
 import { formatUseStates } from './owner-use.mjs';
-import { verificationLines } from './forge-verification.mjs';
+import { verificationLines, verificationSummary } from './forge-verification.mjs';
 import { ordinaryRetentionStatement } from './ordinary-retention.mjs';
 
 // The short terminal view of `dalan get`. Report text comes from a worker, so the caller prints it through
@@ -118,11 +118,13 @@ export function formatGetEndNote(job, { id, cli, decideWords }) {
 // `dalan wait` on a terminal: one line, in place of the JSON status document.
 export function formatWaitLine(result, { id, cli, seconds }) {
   const state = result?.status ?? 'unknown';
+  if (state === 'timeout' && result.verification_evidence?.state==='pending') return `Job ${id}: ${verificationSummary(result.verification_evidence)}. Check with: ${cli} get ${id}`;
   if (state === 'timeout') return `Job ${id}: still open after ${seconds} s. Wait longer with: ${cli} wait ${id} --timeout 3600`;
   if (result?.refusal_notice) return `Job ${id}: ${result.refusal_notice} Read the report with: ${cli} get ${id}`;
   const tail = state === 'cancelled' ? '' : `. Read it with: ${cli} get ${id}`;
   const verified=result?.delegated_result?.verification;
   const label=state==='finished'&&Object.hasOwn(EVIDENCE_WORDS,verified?.evidence)
     ? ` (owner check ${verified.state}; ${verified.evidence})` : '';
-  return `Job ${id}: ${state}${label}${tail}`;
+  const evidence=verificationSummary(result?.verification_evidence);
+  return `Job ${id}: ${state}${label}${evidence?` (${evidence})`:''}${tail}`;
 }

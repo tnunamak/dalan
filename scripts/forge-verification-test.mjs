@@ -56,11 +56,11 @@ test('labels never mix: forge text stays forge_ci, worker exits never count as c
   const bridgePending = job({ report: { ...job().report, delegated_result: {
     verification: { state: 'not_run', reason: 'verification_pending', checks: [] }
   } } });
-  assert.equal(verificationEvidence(bridgePending).label, 'bridge_pending');
+  assert.equal(verificationEvidence(bridgePending).label, 'verification_pending', 'a pending state alone does not establish an exact owner plan');
   const pendingWithFailure = verificationEvidence(bridgePending, { forge: failedForge });
-  assert.equal(pendingWithFailure.label, 'forge_ci');
-  assert.equal(pendingWithFailure.state, 'failed');
-  assert.equal(pendingWithFailure.evidence[0].label, 'bridge_pending');
+  assert.equal(pendingWithFailure.label, 'verification_pending');
+  assert.equal(pendingWithFailure.state, 'pending');
+  assert.deepEqual(pendingWithFailure.evidence, [], 'the unsettled requester view exposes no terminal verification evidence');
   // A forge reply can never produce bridge_verified, whatever it contains.
   for (const conclusion of ['success', 'failure', 'neutral', null]) {
     const seen = verificationEvidence(job(), { forge: forgeVerdict(forgeReply(NEW, [run(NEW, 'x', conclusion, conclusion ? 'completed' : 'queued')]), { publication: publication(), now: NOW }) });
