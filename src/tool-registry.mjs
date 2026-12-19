@@ -2,8 +2,9 @@
 // and call what was granted to it. Registering, removing or granting never changes the MCP tools/list (this module has no
 // MCP surface). Policy lives here, not in the model-facing dispatch tool: default deny, class match, schema-checked
 // arguments, a closed set of handler kinds, redacted and capped results, and an audit log that never holds argument values.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { redactOutput, redactSecrets } from './redaction.mjs';
+import { preDispatchFailure } from './t3.mjs';
 import { execFile } from 'node:child_process';
 import { compileSchema, validateValue, SchemaError } from './schema-subset.mjs';
 
@@ -136,6 +137,16 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
   // leave an old message that a later register, grant or enable of the same tool would deliver.
   const atomically = fn => store.inTransaction(fn);
 
+  atomically(()=>{
+    // Remove legacy approvals on the same Store before a rollback can see them.
+    // Idempotent on each start; only built-in write roles, never owner command names or read grants.
+    const broad=db.prepare(`DELETE FROM tool_grants WHERE worker NOT LIKE '@%' AND tool IN (
+      SELECT name FROM registered_tools WHERE name IN ('t3_thread_create','t3_thread_send','t3_thread_set')
+        AND json_valid(handler) AND json_extract(handler,'$.kind')='t3_control') RETURNING tool,worker`).all();
+    if(broad.length) bump();
+    for(const g of broad) record({kind:'revoke',tool:g.tool,worker:g.worker,outcome:'legacy_t3_write_removed'});
+  });
+
   // Validates a spec exactly as register() does, writes nothing and returns the normalized definition.
   function prepare(spec, { allowExisting = false } = {}) {
     return prepareDefinition(spec, allowExisting, false);
@@ -233,6 +244,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
     });
   }
   function grantChange(kind, name, worker, scope, options = {}) {
+    let replaced=false;
     // --for DURATION (or an explicit expires_at) bounds an owner grant; neither keeps it open-ended.
     let expiresAt = null;
     if (kind === 'grant' && options?.for !== undefined) expiresAt = iso(now() + parseGrantDurationMs(options.for));
@@ -253,7 +265,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
         typeof args.idempotency_key!=='string'||!args.idempotency_key||args.idempotency_key.length>128||
         typeof args.message!=='string'||!args.message||expiresAt===null||Date.parse(expiresAt)-now()>T3_STANDING_MAX_MS)
         refuse('invalid_tool','T3 send requires an owner-approved exact request, thread, environment, arguments with idempotency_key and an expiry within 24h');
-      scope={version:1,request_id:scope.request_id,thread_id:scope.thread_id,environment_id:scope.environment_id,
+      scope={version:2,approval_id:randomUUID(),request_id:scope.request_id,thread_id:scope.thread_id,environment_id:scope.environment_id,
         arguments_sha256:sha256(canonical(args)),operation_key_sha256:sha256(args.idempotency_key)};
     }
     const impl = handlerFor(row);
@@ -287,8 +299,19 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
           .run(name, reserved, iso(now()), JSON.stringify(bound));
       } else {
         if(t3Write) {
-          // Older dispatchers accept worker-wide entries. Use the private worker key for a grant
-          // older binaries cannot interpret, and remove any stale broad entry.
+          const claims=db.prepare(`SELECT c.claim_id,c.epoch,a.payload_hash,a.revision FROM assignments a JOIN claims c USING(request_id)
+            WHERE a.request_id=? AND a.status='claimed' AND a.cancelled_at IS NULL AND a.delivery=? AND a.thread_id=?
+            AND a.environment_id=? AND c.worker=? AND c.state='active' LIMIT 2`)
+            .all(scope.request_id,'t3:'+scope.thread_id,scope.thread_id,scope.environment_id,worker);
+          if(claims.length!==1||typeof claims[0].payload_hash!=='string') refuse('invalid_tool','T3 send approval needs one exact active claim and its current material');
+          scope={...scope,...claims[0]};
+          const prior=readGrant(name,reserved);
+          if(prior&&!grantExpired(prior)) {
+            let old;
+            try {old=grantScope(prior);} catch {/* Report replacement of unreadable authority. */}
+            replaced=!old||['request_id','thread_id','environment_id','arguments_sha256','claim_id','epoch','payload_hash','revision'].some(field=>old[field]!==scope[field]);
+          }
+          // Older dispatchers cannot interpret the private worker key.
           remove.run(name, worker);
           db.prepare('INSERT INTO tool_grants(tool,worker,granted_at,scope,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(tool,worker) DO UPDATE SET granted_at=excluded.granted_at,scope=excluded.scope,expires_at=excluded.expires_at')
             .run(name,reserved,iso(now()),JSON.stringify(scope),expiresAt);
@@ -306,7 +329,7 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
         .run(grantID, name, restricted ? reserved : worker);
     });
     const stored = kind === 'grant' ? readGrant(name, worker) ?? readGrant(name, scopedGrantWorker(worker)) : null;
-    return { name, worker, granted: kind === 'grant', expires_at: stored?.expires_at ?? null };
+    return { name, worker, granted: kind === 'grant', expires_at: stored?.expires_at ?? null, ...(replaced?{replaced_active_approval:true}:{}) };
   }
   const grant = (name, worker, scope, options) => grantChange('grant', name, worker, scope, options);
   const revoke = (name, worker) => grantChange('revoke', name, worker);
@@ -638,35 +661,59 @@ export function createToolRegistry({ store, now = store.nowMs, handlers = {}, sa
       if(!row?.expires_at||grantExpired(row)) return unavailable();
       let scope;
       try {scope=JSON.parse(row.scope);} catch {return unavailable();}
-      if(!scope||scope.version!==1||scope.thread_id!==args?.threadId||scope.arguments_sha256!==digest||
+      if(!scope||scope.version!==2||!t3AudienceId(scope.approval_id)||scope.thread_id!==args?.threadId||scope.arguments_sha256!==digest||
         ![scope.request_id,scope.thread_id,scope.environment_id].every(t3AudienceId)||
         typeof args.idempotency_key!=='string'||scope.operation_key_sha256!==sha256(args.idempotency_key)) return unavailable();
-      const claim=db.prepare(`SELECT c.* FROM assignments a JOIN claims c USING(request_id)
+      const claim=db.prepare(`SELECT c.*,a.payload_hash,a.revision FROM assignments a JOIN claims c USING(request_id)
         WHERE a.request_id=? AND a.status='claimed' AND a.cancelled_at IS NULL AND a.delivery=? AND a.thread_id=?
         AND a.environment_id=? AND c.worker=? AND c.subject=? AND c.state='active'`)
         .get(scope.request_id,'t3:'+scope.thread_id,scope.thread_id,scope.environment_id,worker,principal.subject);
-      if(!claim||!store.liveHeldClaim(claim.request_id,claim.claim_id,principal.subject,worker)) return unavailable();
+      if(!claim||['claim_id','epoch','payload_hash','revision'].some(field=>claim[field]!==scope[field])||!store.liveHeldClaim(claim.request_id,claim.claim_id,principal.subject,worker)) return unavailable();
       try {store.assertMutationConnection(claim.request_id,claim,principal.builtin?(principal.connection_id??''):null);}
       catch {return unavailable();}
       // A known acceptance is historical only. An unresolved record has no expiry/retry edge.
       // A new approval using the same operation key never extends its original semantics.
       const key=sha256(canonical(['t3-standing-v1',scope.request_id,scope.operation_key_sha256]));
-      const past=db.prepare('SELECT state FROM tool_idempotency WHERE worker=? AND tool=? AND key=?').get(worker,tool,key);
+      const past=db.prepare('SELECT state,outcome FROM tool_idempotency WHERE worker=? AND tool=? AND key=?').get(worker,tool,key);
+      const binding={approval:scope.approval_id,digest,claim:scope.claim_id,epoch:scope.epoch,material:sha256(canonical([scope.payload_hash,scope.revision]))};
       if(past?.state==='done') refuse('already_dispatched','the original effect was already acknowledged; check its destination');
-      if(past) return uncertain();
-      db.prepare("INSERT INTO tool_idempotency(worker,tool,key,state,created_at) VALUES(?,?,?,'pending',?)")
-        .run(worker,tool,key,iso(now()));
-      store.markT3StandingExposure(claim,tool);
-      return {key,audience:{threadId:scope.thread_id,environmentId:scope.environment_id,requestId:scope.request_id}};
+      if(past) {
+        let old;
+        try {old=JSON.parse(past.outcome);} catch {/* Legacy or unknown records are never retried. */}
+        if(old?.stage!=='pre_send_refused') return uncertain();
+        if(old.approval===binding.approval||['digest','claim','epoch','material'].some(k=>old[k]!==binding[k]))
+          refuse('t3_send_not_attempted','The original T3 send was refused before dispatch. Renew exact owner approval for this same active claim and request before retrying.');
+      }
+      const pending=JSON.stringify({...binding,stage:'pending'});
+      db.prepare(`INSERT INTO tool_idempotency(worker,tool,key,state,outcome,created_at) VALUES(?,?,?,'pending',?,?)
+        ON CONFLICT(worker,tool,key) DO UPDATE SET outcome=excluded.outcome,created_at=excluded.created_at`)
+        .run(worker,tool,key,pending,iso(now()));
+      const soleExposure=store.markT3StandingExposure(claim,tool,scope.approval_id);
+      return {key,binding,pending,soleExposure,audience:{threadId:scope.thread_id,environmentId:scope.environment_id,requestId:scope.request_id}};
     });
-    // No await between the serialized approval/exposure transaction and dispatch.
     // A later revoke does not undo a send already accepted by the host.
+    let result;
+    try { result=await dispatch(bound.audience); }
+    catch(error) {
+      const knownBeforeSend=preDispatchFailure(error)||(!error?.cleanupUnconfirmed&&
+        ['T3_AUDIENCE_CHANGED','T3_USAGE','T3_TICKET','THREAD_NOT_FOUND','THREAD_DELETED','THREAD_ARCHIVED','THREAD_SETTLED'].includes(error?.t3ErrorCode??error?.code));
+      if(!knownBeforeSend) return uncertain();
+      try {
+        store.transaction(()=>{
+          if(db.prepare("UPDATE tool_idempotency SET outcome=? WHERE worker=? AND tool=? AND key=? AND state='pending' AND outcome=?")
+            .run(JSON.stringify({...bound.binding,stage:'pre_send_refused'}),worker,tool,bound.key,bound.pending).changes!==1) return uncertain();
+          if(bound.soleExposure!==null) db.prepare(`UPDATE claims SET effect_exposed_at=NULL,effect_exposed_basis=NULL
+            WHERE request_id=? AND claim_id=? AND epoch=? AND state='active' AND effect_exposed_basis=?`)
+            .run(bound.audience.requestId,bound.binding.claim,bound.binding.epoch,bound.soleExposure);
+        });
+      } catch { return uncertain(); }
+      return refuse('t3_send_not_attempted','T3 refused before sending. Renew exact owner approval before retrying the same request.');
+    }
     try {
-      const result=await dispatch(bound.audience);
-      db.prepare("UPDATE tool_idempotency SET state='done',completed_at=? WHERE worker=? AND tool=? AND key=? AND state='pending'")
-        .run(iso(now()),worker,tool,bound.key);
-      return result;
+      if(db.prepare("UPDATE tool_idempotency SET state='done',completed_at=? WHERE worker=? AND tool=? AND key=? AND state='pending' AND outcome=?")
+        .run(iso(now()),worker,tool,bound.key,bound.pending).changes!==1) return uncertain();
     } catch { return uncertain(); }
+    return result;
   }
   function t3Threads(tool, principal) {
     // The legacy local principal also resolves to a worker; it has no owner bypass.

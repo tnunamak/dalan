@@ -3974,7 +3974,7 @@ const adminServer=http.createServer(async(req,res)=>{
         const action=url.pathname.slice(7);
         if(action==='add') return json(res,200,toolRegistry.registerOwner(body.spec));
         if(action==='remove') return json(res,200,toolRegistry.remove(body.name));
-        if(action==='grant') { const granted=toolRegistry.grant(body.name,body.worker,body.scope,{for:body.for,expires_at:body.expires_at}); return json(res,200,{name:body.name,worker:body.worker,granted:true,expires_at:granted.expires_at}); }
+        if(action==='grant') { const granted=toolRegistry.grant(body.name,body.worker,body.scope,{for:body.for,expires_at:body.expires_at}); return json(res,200,{name:body.name,worker:body.worker,granted:true,expires_at:granted.expires_at,...(granted.replaced_active_approval?{replaced_active_approval:true}:{})}); }
         if(action==='revoke') { toolRegistry.revoke(body.name,body.worker); return json(res,200,{name:body.name,worker:body.worker,granted:false}); }
       } catch(error) { if(error instanceof RegistryError) throw new Error(`${error.code}: ${error.message}`); throw error; }
     }
