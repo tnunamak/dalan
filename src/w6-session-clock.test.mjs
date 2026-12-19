@@ -145,3 +145,38 @@ test('an unreadable sample survives a refused grant and restart until the exact 
     assert.ok(s.claim('spare','fixture-worker','local-principal',4).claim_id);
   } finally { try {s.db.close();} finally {rmSync(dir,{recursive:true,force:true});} }
 });
+
+test('clock incident write failure gets one rollback retry and holds authority until later recovery',()=>{
+  const c={wall:clockStart,mono:1_000};
+  const s=new Store(':memory:',{
+    now:()=>clockStart,wallNow:()=>c.wall,elapsedNow:()=>c.mono,bootId:'fixture',
+    settlement:{intervalMs:0,clockUncertaintyMs:0},
+  });
+  const prepare=s.db.prepare.bind(s.db);
+  const row=()=>prepare('SELECT * FROM settlement_clock WHERE id=1').get();
+  try {
+    s.settlement.drain();
+    add(s,'clock-write-fixture');
+    const before=row();
+    let attempts=0, fail=true;
+    s.db.prepare=sql=>{
+      if (fail && sql.startsWith('INSERT OR IGNORE INTO settlement_incidents') && ++attempts<=3)
+        throw new Error('fixture clock incident statement failed');
+      return prepare(sql);
+    };
+    c.wall=NaN;
+    assert.throws(()=>s.claim('clock-write-fixture','fixture-worker','local-principal',4),{code:'clock_unverified'});
+    assert.equal(attempts,2,'original transaction plus one independent rollback retry');
+    assert.deepEqual(row(),before,'neither failed write changes the authority anchor');
+    attempts=0;
+    c.wall=clockStart;
+    assert.equal(s.settlement.readClock().status,'unverified','plausible time cannot clear a pending incident');
+    assert.deepEqual(row(),before);
+    fail=false;
+    assert.equal(s.settlement.readClock().status,'unverified','successful persistence still requires the drain');
+    assert.equal(row().high_water_ms,before.high_water_ms);
+    assert.equal(prepare('SELECT count(*) AS n FROM settlement_incidents').get().n,1);
+    s.settlement.drain();
+    assert.ok(s.claim('clock-write-fixture','fixture-worker','local-principal',4).claim_id);
+  } finally { s.db.close(); }
+});
