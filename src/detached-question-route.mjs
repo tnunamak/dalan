@@ -1,11 +1,14 @@
 // OFF state of the detached T3 clarification question route (design section 0).
 // The route is off by default and cannot turn on in this revision: T3 external
-// admission is not shipped upstream, so the bridge cannot show it. A detached
-// clarification ask therefore gets a typed refusal the requester can read. It is
-// never silently held, never routed through the legacy message wake, never turned
-// into a remoteChild, and the running child task node is never reused as the
-// question node. Human-only purposes never elicit to the parent agent. The
-// foreground ACP question path is untouched by this module.
+// admission is not shipped upstream, so the bridge cannot show it. No production
+// caller routes asks here yet -- the server parks every ask_question normally,
+// idle requester included -- so the typed refusal below is unreachable in
+// production until a native detached admission signal exists to identify a
+// genuinely detached ask. When it is wired up, a detached clarification ask
+// gets that typed refusal: never silently held, never routed through the legacy
+// message wake, never turned into a remoteChild, and the running child task node
+// is never reused as the question node. Human-only purposes never elicit to the
+// parent agent. The foreground ACP question path is untouched by this module.
 // Left for the T3 upstream step (not built here): the binding tuple (section 1),
 // states/messages/delivery (sections 2-3), restart recovery (section 4), the new
 // upstream receipts (section 5), and the remaining refusal matrix beyond the OFF

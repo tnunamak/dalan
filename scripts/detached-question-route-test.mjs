@@ -101,10 +101,10 @@ for(const purpose of ['human_decision','authentication','tool_permission','anyth
 }
 assert.equal(touched,0,'human-only questions never touch the parent agent');
 
-// Integration through the real server route: a detached T3 ask (t3 consumer,
-// no held foreground turn) gets the typed refusal and parks nothing, the
-// foreground/owner parked baseline stays green, and startup rejects an
-// invalid detached_question_route setting.
+// Integration through the real server route: an idle requester is not a
+// detached session, so idle/waiting/human T3 and owner-digest asks all park
+// normally (no typed refusal), a human-only ask raises the owner alert, and
+// startup rejects an invalid detached_question_route setting.
 {
   const { DotBridgeAdapter } = await import('./conformance/adapter-dot-bridge.mjs');
   const adapter=new DotBridgeAdapter({serverEnv:{DOT_BRIDGE_CATALOG_PROFILE:'questions-v1'}});
@@ -135,7 +135,29 @@ assert.equal(touched,0,'human-only questions never touch the parent agent');
       assert.equal(adapter.q1('SELECT purpose FROM job_questions WHERE request_id=?',job.id).purpose,purpose);
       assert.equal(adapter.q1('SELECT count(*) n FROM question_parks WHERE request_id=?',job.id).n,1);
       if(purpose!=='clarification') {
-        assert.match(adapter.serverLog,/Dalan question for you/,'server invokes the owner attention route');
+        // The server's log() writes only to the request log file under the
+        // adapter home (stateDir/requests.jsonl), never to child stdout, so
+        // poll that file for the owner-alert entry naming this job. Fails if
+        // the alert is not written within the deadline.
+        const logFiles=['dot-bridge','dalan'].map(app=>
+          path.join(adapter.home,'.local/state',app,'requests.jsonl'));
+        const readAlert=()=>{
+          for(const file of logFiles) {
+            let text=''; try { text=fs.readFileSync(file,'utf8'); } catch { continue; }
+            for(const line of text.split('\n').filter(Boolean)) {
+              let entry; try { entry=JSON.parse(line); } catch { continue; }
+              if(entry.kind==='alert'&&entry.title==='Dalan question for you'&&
+                 String(entry.message??'').includes(job.id)) return entry;
+            }
+          }
+          return null;
+        };
+        let alert=null;
+        for(let i=0;i<100&&!alert;i++) {
+          alert=readAlert();
+          if(!alert) await new Promise(resolve=>setTimeout(resolve,100));
+        }
+        assert.ok(alert,'server writes the human-only owner alert to requests.jsonl under the adapter home');
       }
     }
     // Startup rejects an invalid setting typed, like t3ReadToolsOff.
