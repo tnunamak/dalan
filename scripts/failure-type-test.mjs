@@ -8,7 +8,7 @@ assert.ok(failureTypes.includes('usage_cap'));
 assert.ok(failureTypes.includes('provider_refusal'));
 assert.deepEqual(inferWorkerReport({outcome:'failed',failure_type:'usage_cap',summary:'adapter error, socket hang up'}),
   {type:'usage_cap',source:'worker_reported_structured'});
-assert.deepEqual(inferWorkerReport({outcome:'blocked',failureType:'provider_refusal',result:'usage limit reached'}),
+assert.deepEqual(inferWorkerReport({outcome:'blocked',failure_type:'provider_refusal',result:'usage limit reached'}),
   {type:'provider_refusal',source:'worker_reported_structured'});
 assert.deepEqual(inferWorkerReport({outcome:'refused_by_provider',result:'Policy requires additional authorization.'}),
   {type:'provider_refusal',source:'worker_reported_outcome'});
@@ -18,3 +18,64 @@ assert.deepEqual(inferWorkerReport({outcome:'failed',summary:'rate limit, try ag
   {type:'usage_break',source:'worker_text_inference'});
 assert.equal(inferWorkerReport({outcome:'completed',failure_type:'usage_cap'}),null);
 console.log('failure-type-test ok');
+
+assert.deepEqual(inferWorkerReport({outcome:'refused_by_provider',failure_type:'usage_break'}),{type:'provider_refusal',source:'worker_reported_outcome'});
+assert.equal(inferWorkerReport({outcome:'failed',summary:'quota exceeded, retry in 60s'}).type,'usage_break');
+assert.equal(inferWorkerReport({outcome:'failed',summary:'retry cap reached'}).type,'unknown');
+assert.equal(inferWorkerReport({outcome:'failed',summary:'spending limit'}).type,'unknown');
+assert.equal(inferWorkerReport({outcome:'failed',failure_type:'owner_cancelled'}).type,'unknown');
+assert.equal(inferWorkerReport({outcome:'failed',failureType:'usage_cap'}).type,'unknown');
+
+const {Store}=await import('../src/store.mjs');
+const {lifecycleAdvice}=await import('../src/requester-advice.mjs');
+const {mkdtempSync,rmSync}=await import('node:fs');
+const {join}=await import('node:path');
+const {tmpdir}=await import('node:os');
+const fixture=mkdtempSync(join(tmpdir(),'failure-type-'));
+const file=join(fixture,'bridge.db');
+let store;
+try {
+  store=new Store(file);
+  function start(id) {
+    const payload={schema_version:1,request_id:id,brief:'Inert failure report',inputs:[],execution_scope:'read-only',expected_output:'fixture'};
+    store.submit(payload,{mode:'none'},null,'fixture-owner');
+    return store.claim(id,'fixture-worker','local-principal',10).claim_id;
+  }
+  const finish=(id,claim,label,outcome='failed',s='A worker fixture')=>
+    store.finish(id,claim,outcome,s,s,'local-principal',null,'dot',null,null,null,[],label);
+  const legacy='legacy_quota_report';
+  finish(legacy,start(legacy),undefined,'failed','quota exceeded, retry in 60s');
+  // Emulate a populated schema-89 database from before the nullable column existed.
+  store.db.exec('ALTER TABLE reports DROP COLUMN failure_type');
+  store.db.close();
+  store=new Store(file);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,89);
+  assert.equal(store.get(legacy).failure_type,'usage_break');
+  assert.equal(store.get(legacy).report.failure_type,undefined);
+  assert.equal(lifecycleAdvice(store.get(legacy)).length,0);
+
+  const typed='typed_worker_failure', claim=start(typed);
+  assert.throws(()=>finish(typed,claim,'owner_cancelled'),{code:'invalid_failure_type'});
+  assert.equal(store.get(typed).report,null);
+  const receipt=finish(typed,claim,'usage_cap');
+  assert.equal(finish(typed,claim,'usage_cap').receipt_id,receipt.receipt_id);
+  assert.throws(()=>finish(typed,claim,'usage_break'),/already_accepted/);
+  assert.equal(store.get(typed).report.failure_type,'usage_cap');
+  assert.equal(store.get(typed).failure_type_source,'worker_reported_structured');
+  assert.equal(lifecycleAdvice(store.get(typed))[0].code,'usage_cap');
+
+  const refusal='provider_precedence';
+  finish(refusal,start(refusal),'usage_break','refused_by_provider');
+  assert.equal(store.get(refusal).failure_type,'provider_refusal');
+  assert.equal(store.get(refusal).failure_type_source,'worker_reported_outcome');
+  assert.equal(store.get(refusal).report.failure_type,'provider_refusal');
+  assert.deepEqual(lifecycleAdvice(store.get(refusal)).map(a=>a.code),['provider_refused']);
+
+  store.db.close();
+  store = new Store(file);
+  assert.equal(store.get(typed).failure_type,'usage_cap');
+  assert.equal(store.get(legacy).report.failure_type,undefined);
+} finally {
+  try {store?.db.close();} finally {rmSync(fixture,{recursive:true,force:true});}
+}
+console.log('failure-type: exact typed finish, old-schema migration and retained receipt pass');

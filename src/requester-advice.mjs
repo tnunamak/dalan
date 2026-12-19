@@ -40,6 +40,8 @@ const facts = new Map(Object.entries({
   continuing_worker_conflict:['admission','This continuing job already has a worker.','Keep the original subagent and work identities; use the worker already bound to this continuing job.'],
   worker_paused:['activation','The worker is paused.','Wait for the worker to resume or deliberately choose an eligible route.'],
   worker_break:['activation','The worker is on a usage break.','Keep the original job identity and wait or inspect that exact job.'],
+  usage_cap:['activation','The worker hit its usage cap.','Wait for the usage allowance to reset before starting more work.'],
+  provider_refusal:['runner','The execution provider refused the work.','Read the reported refusal. The same work should not be routed around the refusal.'],
   usage_break:['activation','The worker is on a usage break.','Keep the original job identity and wait or inspect that exact job.'],
   queue_depth:['activation','The requested admission threshold was reached.','Wait for the queue to drain before offering work.'],
   queue_full:['activation','The requested queue has no room for this submission.','Wait for capacity, then verify the original request before retrying.'],
@@ -158,8 +160,8 @@ export function lifecycleAdvice(row) {
   if(row?.status==='worker_break')codes.push('worker_break');
   if(row?.status==='blocker')codes.push('worker_blocked');
   // Text inference is not authority. Only observed transitions or the actual report classification drive advice.
-  if(row?.failure_type_source==='bridge_observed_transition'||row?.failure_type_source==='worker_reported_outcome')
-    codes.push(row.failure_type);
+  if(row?.failure_type_source==='bridge_observed_transition'||row?.failure_type_source==='worker_reported_outcome'||row?.failure_type_source==='worker_reported_structured')
+    codes.push(row.failure_type_source==='worker_reported_outcome'&&row.failure_type==='provider_refusal'?'provider_refused':row.failure_type);
   if(row?.report?.outcome==='refused_by_provider'||row?.outcome==='refused_by_provider')codes.push('provider_refused');
   if(Array.isArray(row?.delivery)) {
     const states=row.delivery.filter(x=>['result','t3','wait'].includes(x?.kind)).map(x=>x.state);

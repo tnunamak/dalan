@@ -58,6 +58,7 @@ import {resolveContinuingWorker} from './workers.mjs';
 import { parsePublishGrant } from './publication-authority.mjs';
 import { parseWorkerRuns, parseWorkerSession } from './worker-runs.mjs';
 import { boundWorkerPinChecks, workerCheckReadiness } from './worker-check-pin.mjs';
+import {validateWorkerFailureType,workerFailureTypes} from './failure-type.mjs';
 import { Store, HANDOFF_ACQUISITION_PREFIX, HANDOFF_START_MS, QUESTION_PURPOSES, PROVIDER_REFUSAL, nonterminalOutcome, validateProtocol, loadRedeliveryLimits, resumeNudge, pausedClaimMessage } from './store.mjs';
 import {createArtifactDownloadGuard,protocolArtifactChunk} from './protocol-artifact-commands.mjs';
 import { sendWebhook, validSecret, WEBHOOK_TRANSPORT_UNSUPPORTED, webhookFailureState, httpsIpLiteral, HTTPS_IP_LITERAL_REASON } from './webhooks.mjs';
@@ -991,6 +992,10 @@ if(catalogProfile==='legacy-v46') {
   delete check.inputSchema.properties.test_files;
 }
 // Opt-in compatibility catalog only; grant and lease enforcement are unchanged.
+if(catalogProfile!=='legacy-v46') {
+  tools.find(item=>item.name==='finish').inputSchema.properties.failure_type={type:'string',enum:workerFailureTypes,
+    description:'Optional worker-reported failure type for an unsuccessful finish.'};
+}
 if(catalogProfile==='legacy-v46') {
   const names=new Set(['list_pending','claim','get','ack_message','progress','finish',
     'list_files','read_file','apply_patch','run_check','workspace_result','artifact_chunk']);
@@ -1169,6 +1174,9 @@ function validate(name,args,definition=tools.find(x=>x.name===name)) { if(!defin
   if(!args||typeof args!=='object'||Array.isArray(args)) throw new Error('invalid arguments');
   const s=definition.inputSchema;
   const finishMayBeEmpty=name==='finish'&&finishAllowsEmpty(args.outcome);
+  if(name==='finish'&&Object.hasOwn(s.properties,'failure_type')&&Object.hasOwn(args,'failure_type'))
+    validateWorkerFailureType(args.failure_type,args.outcome);
+
   if(name==='finish') checkFinishResult(args.result,args.summary,{allowLegacyReplay:true,allowExplicitEmpty:finishMayBeEmpty});
   for(const field of Object.keys(args)) if(!Object.hasOwn(s.properties,field)) {
     if(name==='finish') throw finishUnknownFieldError(field);
@@ -2576,7 +2584,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         const ctx=commandContext('finish',{artifact_ids:a.artifact_ids??[]});
         const storeFinish=()=>{
           const result=a.result===''&&finishAllowsEmpty(a.outcome)?'':str(a.result,'result',256*1024);
-          return store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),result,subject,null,worker,ctx,captureEvidence,connectionId,a.artifact_ids??[]);
+          return store.finish(requestId,claimId,a.outcome,str(a.summary,'summary',4096),result,subject,null,worker,ctx,captureEvidence,connectionId,a.artifact_ids??[],a.failure_type);
         };
         let receipt;
         try { receipt=storeFinish(); }
@@ -2745,6 +2753,7 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         }
         const error={content:[{type:'text',text:publicErrorText(e,`tool ${toolNames.has(p.name)?p.name:'unknown'}`)}],isError:true};
         if(e.code==='bridge_quiescing') return quiesceRpcRefusal();
+        if(e.code==='invalid_failure_type')error.structuredContent={code:e.code};
         if(typeof e.code==='string'&&e.code.startsWith('worker_pin_'))error.structuredContent={code:e.code};
         if(e.code==='settlement_capacity_full')error.structuredContent={code:e.code,...(e.subreason!==undefined?{subreason:e.subreason}:{}),...(e.scope?{scope:e.scope}:{})};
         if(oauth&&e.message==='insufficient_scope')error._meta={'mcp/www_authenticate':[[challenge(oauth,scopeFor(p.name)),'error="insufficient_scope"','error_description="Required scope is missing"'].join(', ')]};

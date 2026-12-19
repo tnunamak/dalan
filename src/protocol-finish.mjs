@@ -1,5 +1,6 @@
 import {openSync,closeSync,fstatSync,readSync,constants} from 'node:fs';
 import {createHash} from 'node:crypto';
+import {validateWorkerFailureType} from './failure-type.mjs';
 import {checkBlockedReportReason} from './finish-result.mjs';
 import {createResultBindings} from './result-binding.mjs';
 import {canonicalFinishAttachments,finishReplayIdentity,readPrivateFinishReplay} from './delegated-results-store.mjs';
@@ -50,11 +51,12 @@ export class ProtocolFinishTurnBack extends Error {
   constructor(reply){super('protocol_finish_deferred');this.reply=reply;}
 }
 
-export function finishProtocol(store,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence=null,connectionId=null) {
+export function finishProtocol(store,id,claimId,outcome,summary,result,subject,evidence,worker,ctx,captureEvidence=null,connectionId=null,failureType=undefined) {
+  const label=validateWorkerFailureType(failureType,outcome);
   // Parent never routes cancelled native finishes back here. Native finish owns
   // its late-evidence transaction and throws only after that audit commits.
   if(store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status==='cancelled')
-    return store.finish(id,claimId,outcome,summary,result,subject,evidence,worker,null,null,connectionId);
+    return store.finish(id,claimId,outcome,summary,result,subject,evidence,worker,null,null,connectionId,[],failureType);
   const rollback=[];
   try {return store.transaction(()=>{
     const claim=store.assertFinishClaim(id,claimId,subject,worker,{finishing:true});
@@ -70,8 +72,8 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
     // The client key is advisory (v3:679,702): replay identity is the finish
     // payload alone, so a regenerated summary, a reordered artifact set, or a
     // fresh key after a lost response still recovers the stored receipt.
-    const args={outcome,summary,result,artifact_ids:ids};
-    const report=store.db.prepare('SELECT receipt_id,claim_id,worker,outcome,summary,result FROM reports WHERE request_id=?').get(id);
+    const args={outcome,summary,result,artifact_ids:ids,...(failureType===undefined?{}:{failure_type:failureType})};
+    const report=store.db.prepare('SELECT receipt_id,claim_id,worker,outcome,summary,result,failure_type FROM reports WHERE request_id=?').get(id);
     if(report) {
       const binding=store.db.prepare('SELECT identity,receipt FROM immutable_result_bindings WHERE job=?').get(id);
       if(!binding||report.claim_id!==claimId||report.worker!==worker||
@@ -93,9 +95,9 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
       // A legacy report kept no submitted outcome; compare its effective one.
       const effective=replay===undefined?store.finishPatchOutcome(id,claimId,outcome,summary):{outcome,summary};
       const submitted=finishReplayIdentity({...effective,result,attachmentSet});
-      if(submitted===null||stored!==submitted)
+      if(submitted===null||stored!==submitted||report.failure_type!==label)
         throw Object.assign(new Error(JSON.stringify({error:'already_accepted',
-          message:'This request already has a different accepted outcome, result or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
+          message:'This request already has a different accepted outcome, result, failure type or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
           request_id:id,receipt_id:report.receipt_id,
           receipt_hash:createHash('sha256').update(binding.receipt).digest('hex')})),{code:'already_accepted'});
       // R-020: read only this job's finish command receipt for this report, selected in SQL, and parse that one row.
@@ -143,7 +145,7 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
             store.assertQuestionsResolved(id,claimId,outcome);
             checkBlockedReportReason(effective.outcome,effective.summary);
             const captured=captureEvidence?captureEvidence(cleanup=>rollback.push(cleanup)):evidence;
-            const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId,ids),acceptance:'unreviewed'};
+            const native={...store.finishOnce(id,claimId,outcome,summary,result,subject,captured,worker,null,connectionId,ids,failureType),acceptance:'unreviewed'};
             // A turn-back cannot commit any part of the transactional late revive.
             if(native.deferred&&native.terminal===false)throw new ProtocolFinishTurnBack(native);
             store.protocolEventInTransaction(id,'finished',{receipt_id:native.receipt_id,outcome:effective.outcome},claim.epoch);

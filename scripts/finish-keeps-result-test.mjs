@@ -68,6 +68,52 @@ async function main() {
   let service = await startService();
   secret = (await readFile(join(home, '.config', 'dot-bridge', 'env'), 'utf8')).match(/BRIDGE_PATH_SECRET=(.+)/)[1];
 
+  // Terminal worker classifications survive the actual tool boundary and the owner get.
+  const sendTyped = (j, more) => call('finish',{
+    request_id:j.requestId,claim_id:j.claimId,outcome:'failed',result:'A fixture failure.',...more,
+  });
+  const typed = await newClaim('canonical failure type');
+  for (const bridgeOnly of ['expired','owner_cancelled','lease_expired','skipped_by_bridge','check_failed','unknown']) {
+    const refused = await sendTyped(typed,{failure_type:bridgeOnly});
+    assert.equal(refused.isError,true,bridgeOnly);
+    assert.equal(refused.structured?.code,'invalid_failure_type',bridgeOnly);
+    assert.equal((await stored(typed.requestId)).report,null);
+  }
+  assert.equal((await sendTyped(typed,{failureType:'usage_cap'})).isError,true);
+  const accepted = await sendTyped(typed,{failure_type:'usage_cap'});
+  assert.equal(accepted.isError,false,accepted.text);
+  assert.equal((await sendTyped(typed,{failure_type:'usage_cap'})).data?.receipt_id,accepted.data.receipt_id);
+  assert.match((await sendTyped(typed,{failure_type:'usage_break'})).text,/already_accepted/);
+  const cap = await stored(typed.requestId);
+  assert.equal(cap.report.failure_type,'usage_cap');
+  assert.equal(cap.failure_type_source,'worker_reported_structured');
+  assert.ok(cap.requester_advice?.some(a=>a.code==='usage_cap'&&/reset/.test(a.fix)));
+
+  const reporter = await newClaim('structured provider refusal advice');
+  const actual = await sendTyped(reporter,{failure_type:'provider_refusal'});
+  assert.equal(actual.isError,false,actual.text);
+  assert.ok((await stored(reporter.requestId)).requester_advice?.some(a=>a.code==='provider_refusal'));
+  const refusedByProvider = await newClaim('provider outcome outranks the label');
+  const refusalResult=await sendTyped(refusedByProvider,{outcome:'blocked',failure_type:'usage_break',
+    result:'The claim tool result did not pass the safety check.'});
+  assert.equal(refusalResult.isError,false,refusalResult.text);
+  const provider = await stored(refusedByProvider.requestId);
+  assert.equal(provider.failure_type,'provider_refusal');
+  assert.equal(provider.report.failure_type,'provider_refusal');
+  assert.equal(provider.failure_type_source,'worker_reported_outcome');
+  assert.ok(!provider.requester_advice?.some(a=>a.code==='usage_break'));
+
+  for(const [result,expected] of [['quota exceeded, retry in 60s','usage_break'],['retry cap reached','unknown']]){
+    const j=await newClaim('older worker fallback');
+    const accepted=await sendTyped(j,{result});
+    assert.equal(accepted.isError,false,accepted.text);
+    const old=await stored(j.requestId);
+    assert.equal(old.failure_type,expected);
+    assert.equal(old.failure_type_source,'worker_text_inference');
+    assert.equal(old.report.failure_type,undefined);
+  }
+  console.log('PASS canonical failure_type validates, persists, and reaches requester advice');
+
   // 1. No summary at all: the report is stored with a summary taken from the first non-empty line of the result.
   let job = await newClaim('missing summary');
   const result = '\n   \n  Verdict: the cache key is wrong  \nDetails follow.\n';

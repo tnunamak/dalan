@@ -298,6 +298,19 @@
         "type": "string"
        },
        "maxItems": 8
+      },
+      "failure_type": {
+       "type": "string",
+       "enum": [
+        "worker_blocked",
+        "usage_break",
+        "usage_cap",
+        "provider_refusal",
+        "guardian_denied",
+        "transport_error",
+        "adapter_error"
+       ],
+       "description": "Optional worker-reported failure type for an unsuccessful finish."
       }
      },
      "required": [
