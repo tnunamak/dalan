@@ -3,9 +3,10 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { Store, SUPPORTED_SCHEMA_VERSION as schema } from '../src/store.mjs';
 import { backupDatabase, restoreDatabase } from '../src/db-backup.mjs';
+import { openSealed, readOwnerKey, sealFile, snapshotKey } from '../src/upgrade-snapshot.mjs';
 import { revokeRoles } from '../src/service-roles.mjs';
 import { uninstallService } from '../src/service.mjs';
 import { requireRecoveryReadback, requireUpgradeCustody } from '../src/service-recovery-custody.mjs';
@@ -170,4 +171,60 @@ test('flat credential-capable and unclassified entries are verified without open
   fs.chmodSync(files[2],0o640);
   assert.equal(plan(h).witness.code,'restore_config_unverified');
   assert.deepEqual(opened,[]);
+});
+
+// Use a new backup for the witness and sealed fixture database; independently
+// reproduce the old flat framing, without calling the verifier under test.
+function legacyFixture(t) {
+  const h=make(t), s=new Store(h.db), name='limits.json', policy=path.join(h.config,name);
+  const bytes=Buffer.from('{"fixture":1}');
+  s.db.close();
+  privateFile(policy,bytes);
+  backupDatabase(h.db,{out:h.copy,configRoot:h.config,witnessRoot:h.witnessRoot});
+  const key=snapshotKey(readOwnerKey(h.db)), plain=path.join(h.home,'plain.db');
+  const header=openSealed(h.copy,key,plain);
+  assert.equal(header.config_manifest_version,3,'new backups remain v3');
+  assert.equal(plan(h).witness.ok,true);
+  const mode=file=>String(fs.statSync(file).mode&0o777);
+  const generation=createHmac('sha256',key).update('dalan-recovery-config-v2\0')
+    .update(mode(h.config)+'\0').update(JSON.stringify([name,String(bytes.length),mode(policy)])+'\0')
+    .update(bytes).digest('hex');
+  const legacy=(copy,configGeneration=generation)=>sealFile(plain,copy,key,{
+    ...header,config_manifest_version:2,config_generation:configGeneration,
+  });
+  const copy=path.join(h.home,'legacy.bak');
+  legacy(copy);
+  return {...h,copy,policy,legacy};
+}
+
+test('an unchanged flat v2 backup still restores in place after upgrade',t=>{
+  const h=legacyFixture(t);
+  const preview=plan(h);
+  assert.equal(preview.witness.ok,true,preview.witness.message);
+  const applied=restoreDatabase(h.db,h.copy,{apply:true,supported:schema,configRoot:h.config,witnessRoot:h.witnessRoot});
+  assert.equal(applied.applied,true);
+  assert.equal(applied.restore_qualification.status,'verified_in_place');
+});
+
+test('a changed v2 configuration stays archive-only with the reason and remedy',t=>{
+  const h=legacyFixture(t), original=fs.readFileSync(h.db);
+  privateFile(h.policy,'{"fixture":2}'); // Same length and mode, different bytes.
+  const preview=plan(h).witness;
+  assert.equal(preview.code,'restore_config_unverified');
+  assert.match(preview.message,/v2.*no longer matches.*archive-only.*fresh backup/i);
+  assert.throws(()=>restoreDatabase(h.db,h.copy,{apply:true,supported:schema,configRoot:h.config,witnessRoot:h.witnessRoot}),
+    {code:'restore_config_unverified',message:preview.message});
+  assert.deepEqual(fs.readFileSync(h.db),original);
+});
+
+test('v2 backups without complete flat coverage remain archive-only',t=>{
+  const h=legacyFixture(t);
+  // This tree is understood by v3, but its nested inputs were never covered by v2.
+  fs.mkdirSync(path.join(h.config,'publisher-gh'),{mode:0o700});
+  assert.match(plan(h).witness.message,/v2.*flat.*archive-only.*fresh backup/i);
+  const incomplete=path.join(h.home,'legacy-incomplete.bak');
+  h.legacy(incomplete,null);
+  const witness=plan({...h,copy:incomplete}).witness;
+  assert.equal(witness.code,'restore_config_unverified');
+  assert.match(witness.message,/v2.*complete.*archive-only.*fresh backup/i);
 });
