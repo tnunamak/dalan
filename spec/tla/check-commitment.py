@@ -7,6 +7,7 @@ import subprocess
 parser = argparse.ArgumentParser(description="Check the bounded Dalan commitment model.")
 parser.add_argument("checker", type=Path, help="Path to a verified everystate 0.4.2 binary")
 parser.add_argument("--receipts", type=Path, help="Write per-configuration evidence to this directory")
+parser.add_argument("--suite", choices=("commitment", "attempts"), default="commitment")
 args = parser.parse_args()
 checker = args.checker.resolve(strict=True)
 version = subprocess.check_output([str(checker), "--version"], text=True, timeout=10)
@@ -73,9 +74,50 @@ def check_all(root):
     run(root, "acquire", "none", None, lanes=2)
 
 
+def check_attempts(root):
+    folder = spec.parent
+    model = folder / "Attempts.tla"
+    tests = [
+        ("mixed", "Attempts.cfg", "none", 2, 0, "ok", None),
+        ("failure-only", "AttemptsFailure.cfg", "none", 2, 0, "ok", None),
+        ("two-open", "Attempts.cfg", "two-open", 2, 12, "invariant", "AtMostOneOpen"),
+        ("wrong-holder", "Attempts.cfg", "wrong-holder", 2, 12, "invariant", "ClaimHasOneAttemptAndWorker"),
+        ("over-cap", "Attempts.cfg", "over-cap", 1, 12, "invariant", "AttemptCap"),
+        ("twice", "Attempts.cfg", "twice", 2, 12, "invariant", "TerminalOnce"),
+        ("pin-drifts", "Attempts.cfg", "pin-drifts", 2, 12, "invariant", "PinStable"),
+        ("unknown-stop", "Attempts.cfg", "unknown-stop", 2, 12, "invariant", "NoUnprovedRelease"),
+        ("claim-moves", "Attempts.cfg", "claim-moves", 2, 13, "action-property", "ClaimNeverMoves"),
+        ("late-writes", "Attempts.cfg", "late-writes", 2, 13, "action-property", "LateReportNoWrite"),
+        ("no-maintenance", "AttemptsFailure.cfg", "no-maintenance", 2, 13, "liveness", None),
+    ]
+    print(f"checker={version.strip()} model=Attempts.tla")
+    for name, template, fault, cap, exit_code, expected, prop in tests:
+        config = root / f"attempts.{name}.cfg"
+        config.write_text((folder / template).read_text().replace('Fault = "none"', f'Fault = "{fault}"')
+                          .replace("Cap = 2", f"Cap = {cap}"))
+        res = subprocess.run([str(checker), "-json", "-config", str(config), str(model)], text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=root, timeout=45)
+        (root / f"attempts.{name}.out").write_text(res.stdout)
+        result = json.loads(res.stdout.splitlines()[-1])
+        observed = result.get("name")
+        if expected == "liveness":
+            # This version does not name the failed temporal formula in JSON.
+            assert (folder / template).read_text().count("FailedAttemptsTerminate") == 1
+            observed = "FailedAttemptsTerminate"
+        print(f"{name} exit={res.returncode} status={result.get('status')} "
+              f"property={observed or '-'} generated={result.get('generated')} distinct={result.get('distinct')} "
+              f"depth={result.get('depth')} trace={len(result.get('trace', []))}")
+        assert res.returncode == exit_code and result["status"] == expected, result
+        if prop is not None:
+            assert observed == prop, result
+
+
+
+run_suite = check_attempts if args.suite == "attempts" else check_all
+
 if args.receipts:
     args.receipts.mkdir(parents=True, exist_ok=True)
-    check_all(args.receipts.resolve())
+    run_suite(args.receipts.resolve())
 else:
     with tempfile.TemporaryDirectory(prefix="dalan-commitment-") as folder:
-        check_all(Path(folder))
+        run_suite(Path(folder))

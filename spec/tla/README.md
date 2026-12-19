@@ -172,3 +172,26 @@ npx -y everystate@0.4.2 -config spec/tla/W1Scan.cfg spec/tla/W1.tla   # scan gat
 The test also requires that the two checked-in configs together name all five gates and that both pass as written. With `Fault` set to a mutant name in a copy of `W1.cfg` (for example `"uncharged"` or `"over-budget"`), the checker reports the matching invariant as violated with a trace.
 
 The test runs the model per scenario and then each mutant (the `Fault` constant), and requires the named property to fail with a trace: exit 12 for an invariant, 13 for the scan property. It does not prove the code; it checks the model at these bounds (5 jobs, K = 2, scan window 2).
+
+## Attempt-aware hand-over (Amendment 13)
+
+Attempts.tla models two jobs, one pinned, two admitted workers plus an excluded
+worker, and a cap of two total attempts including the initial attempt. A model
+claim identity is the pair (job, attempt number); the model abstracts multiple
+epochs on the same worker and independently proved closure behind one action.
+The mixed config includes completion, cancellation, late reports, expiry, and
+one restart that discards capability evidence without changing durable state.
+The failure-only config checks fair expiry and maintenance after exhaustion,
+not eventual stop of an unresolved attempt. This is a bounded design check,
+not qualification of an installed bridge or a tool provider.
+
+Use the same verified Everystate 0.4.2 binary as the Commitment suite:
+
+    python3 spec/tla/check-commitment.py "$EVERYSTATE_BIN" --suite attempts
+
+The Attempts.cfg and AttemptsFailure.cfg configurations state the safety,
+action and temporal properties. The wrapper runs both configurations and
+negative controls for open attempts, worker binding, cap, terminal writes,
+pinning, unknown stop, worker movement, stale report side effects and unfair
+settlement. Add --receipts DIR to keep raw checker outputs; the committed
+summary is results/attempts-everystate-0.4.2.out.
