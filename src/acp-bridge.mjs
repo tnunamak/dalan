@@ -3,6 +3,7 @@ import { requesterVerification, verificationLines } from './forge-verification.m
 import { workerRunEvidenceLines } from './worker-runs.mjs';
 import { checkEvidenceLines } from './get-summary.mjs';
 import { adviceFromVerdict } from './requester-advice.mjs';
+import { isOwnerWorkReply } from './owner-report-return.mjs';
 export { workerRunEvidenceLines };
 import { materialize, publicationFailureText } from './patch-apply.mjs';
 import { defaultPath } from './paths.mjs';
@@ -132,6 +133,21 @@ export const attemptId = (root, n) => {
   const id = n === 1 ? root : `${root}_r${n}`;
   return idPattern.test(id) ? id : `acp-${sha256(id).slice(0, 24)}`;
 };
+
+// The caller supplies its existing owner-authenticated transport. An ACP
+// reconnect or callback cannot substitute a different request or result.
+export async function readAcpOwnerResult(call,requestId,{signal,admission=false,readers=null}={}) {
+  const receive=readers?`&receive=recover&reader=${encodeURIComponent(readers.join(','))}`:'';
+  const row=await call(`/get?id=${encodeURIComponent(requestId)}&peek=1${admission?'&admission=1':''}${receive}`,requestId,{signal});
+  return requireAcpOwnerResult(row,requestId);
+}
+
+export function requireAcpOwnerResult(row,requestId,receiptId=null) {
+  if(!isOwnerWorkReply(row,requestId,receiptId))
+    throw new Refusal('The bridge could not confirm the original work receipt. No replacement was submitted.','adapter_error',
+      {code:'work_receipt_unconfirmed',failure_type_source:'dot_acp_bridge_response'});
+  return row;
+}
 
 // ---------------------------------------------------------------- eligibility
 // failure_type is the closed vocabulary of src/failure-type.mjs; verdict/reasons come from the bridge's work-order compiler.

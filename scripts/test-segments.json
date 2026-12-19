@@ -894,5 +894,6 @@
   "node scripts/wake-resource-test.mjs",
   "timeout --kill-after=5s 60s node scripts/wake-resource-test.mjs --isolated-resource",
   "node --test scripts/host-budget-reclaim-fixture.test.mjs",
-  "timeout --kill-after=5s 110s node scripts/host-budget-reclaim-resource-test.mjs"
+  "timeout --kill-after=5s 110s node scripts/host-budget-reclaim-resource-test.mjs",
+  "node --test scripts/harness-operation-contract.test.mjs"
 ]

@@ -17,7 +17,7 @@ import { detectPresentPatches } from '../src/patch-apply.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import {
   buildExecution, paths, adminRequest, adminRequestThroughRestart, transient, sha256, parsePrompt, attemptId, ownerToken, readOrCreateSecret, bridgeRefusal, resolveAcpDefaultWorker,
-  prepareAssignmentWithContext, correctionRepositoryContext, explicitReadIntent, nativeContinuingHandle, parseNativeFollow, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
+  prepareAssignmentWithContext, correctionRepositoryContext, explicitReadIntent, nativeContinuingHandle, parseNativeFollow, sizeRefusal, withoutNote, Refusal, verdictRefusal, CONTINUE_PROMPT, promptText, isBuild, materializeBuildResult, readAcpOwnerResult, requireAcpOwnerResult, decideHint, runBuildProseCheck, adminArtifact, withExpectedWait, workerRunEvidenceLines,
 } from '../src/acp-bridge.mjs';
 
 // ACP hosts may reflow the reserved continuation command.
@@ -149,8 +149,7 @@ async function bridgeRefusesFreshIds(signal) {
 // With readers, the read also takes a finished result in for whichever of those names the job stores as its consumer.
 async function readRow(rid, signal, admission = false, matchingWorkerOnly = false, readers = null) {
   try {
-    const receive = readers ? `&receive=recover&reader=${encodeURIComponent(readers.join(','))}` : '';
-    const row = await call(`/get?id=${encodeURIComponent(rid)}&peek=1${admission ? '&admission=1' : ''}${receive}`, rid, { signal });
+    const row=await readAcpOwnerResult(call,rid,{signal,admission,readers});
     if (WORKER !== null && row.target_worker !== WORKER && matchingWorkerOnly) return null;
     if (WORKER !== null && row.target_worker !== WORKER) throw new Refusal(`request ${rid} belongs to a different worker`, 'adapter_error');
     return row;
@@ -901,6 +900,7 @@ async function waitLoop(s, ctl, say, client) {
 
 
     if (r.status === 'finished') {
+      if(r.receipt_id!=null) requireAcpOwnerResult(row,ctl.pending.rid,r.receipt_id);
       const builtReceiptId = row.report?.receipt_id ?? null;
       let advice=safeRequesterAdvice(row.requester_advice);
       let text = (await resultText(row, s, !!ctl.pending.decisionAttachment?.handle))
@@ -915,8 +915,9 @@ async function waitLoop(s, ctl, say, client) {
         await sleep(Math.min(2000, HEARTBEAT_MS), signal);
         continue;
       }
-      // takeIn re-reads the row: if the report changed since the text was built, rebuild it
-      // (advice included) so the terminal ids below identify the text actually delivered.
+      // takeIn may fill an absent legacy receipt, but cannot replace a receipt
+      // already observed for this work with some other terminal result.
+      if(builtReceiptId!==null)requireAcpOwnerResult(row,ctl.pending.rid,builtReceiptId);
       if ((row.report?.receipt_id ?? null) !== builtReceiptId) {
         advice=safeRequesterAdvice(row.requester_advice);
         text = (await resultText(row, s, !!ctl.pending.decisionAttachment?.handle))

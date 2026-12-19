@@ -2,6 +2,14 @@ import { createHash } from 'node:crypto';
 import { redactOutput } from './redaction.mjs';
 import { buildTestSummary } from './build-test-summary.mjs';
 
+// Read-only correlation, not authority: the route authenticates the original
+// owner separately. Legacy reports may omit a nested id, never contradict it.
+export function isOwnerWorkReply(row,requestId,expectedReceiptId=null) {
+  return typeof requestId==='string'&&row?.request_id===requestId&&
+    (row.report?.request_id===undefined||row.report.request_id===requestId)&&
+    (expectedReceiptId===null||(row.status==='finished'&&row.report?.receipt_id===expectedReceiptId));
+}
+
 // Call only from operations that already proved exact owner authority. The
 // server-generated marker is about this response, not data inside a report.
 export function ownerReportProjection(row, exactOwner = false) {

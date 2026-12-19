@@ -31,10 +31,11 @@ export function checkOwnerUse({ revision, receipt }) {
 // The first integrated event is the use. Returns the earlier record when there is one; a second integrate with another
 // revision is refused. Must run inside the caller's transaction.
 export function priorUse(db, id) {
+  const row = db.prepare('SELECT revision,receipt,actor,at FROM owner_use_receipts WHERE request_id=?').get(id);
+  if (row) return row;
+  // Older jobs recorded use as an event only. A modern receipt survives event rollup.
   const event = db.prepare("SELECT at,actor FROM lifecycle_events WHERE request_id=? AND type='integrated' ORDER BY id LIMIT 1").get(id);
-  if (!event) return null;
-  const row = db.prepare('SELECT revision,receipt,at FROM owner_use_receipts WHERE request_id=?').get(id);
-  return { at: event.at, actor: event.actor, revision: row?.revision ?? null, receipt: row?.receipt ?? null };
+  return event ? { at: event.at, actor: event.actor, revision: null, receipt: null } : null;
 }
 
 export function writeOwnerUse(db, id, { revision, receipt, actor, at }) {
@@ -95,10 +96,11 @@ export function useStateCounts(db, now, days = USE_COUNT_WINDOW_DAYS) {
       coalesce(sum(EXISTS(SELECT 1 FROM delegated_result_obligations o WHERE o.report_id=r.receipt_id AND o.kind='landing' AND o.state='done'
           AND json_extract(dr.fields,'$.landing.state') IS NOT 'not_requested')
         OR EXISTS(SELECT 1 FROM decisions d WHERE d.request_id=a.request_id AND d.decision='applied')),0) landed,
-      coalesce(sum(EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated')),0) used,
-      coalesce(sum(EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated')
-        AND NOT EXISTS(SELECT 1 FROM owner_use_receipts u WHERE u.request_id=a.request_id AND u.revision IS NOT NULL)),0) used_revision_unknown
+      coalesce(sum(u.request_id IS NOT NULL OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated')),0) used,
+      coalesce(sum(u.revision IS NULL AND (u.request_id IS NOT NULL
+        OR EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='integrated'))),0) used_revision_unknown
     FROM assignments a JOIN reports r ON r.request_id=a.request_id LEFT JOIN delegated_results dr ON dr.report_id=r.receipt_id
+    LEFT JOIN owner_use_receipts u ON u.request_id=a.request_id
     WHERE a.status='finished' AND r.created_at>=?
       AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='consumed' AND e.reason='deleted')`).get(since);
   // Deleted unread is its own figure: not read, not fetched, not waiting.

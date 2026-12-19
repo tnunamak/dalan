@@ -17,7 +17,7 @@ import path from 'node:path';
 import { hasSecretContent, redactLogEntry, redactOutput, redactSinkText } from './redaction.mjs';
 import { safeDiagnostic } from './diagnostic.mjs';
 import { recordClaimInternalError } from './claim-internal-error.mjs';
-import { encodeRequesterResult } from './owner-report-return.mjs';
+import { encodeRequesterResult, isOwnerWorkReply } from './owner-report-return.mjs';
 import { OWNER_REPORT_ARTIFACT_LIMIT } from './owner-report-artifact.mjs';
 import { failureTypes } from './failure-type.mjs';
 import { completeRequest, repositoryAlias } from './requester-defaults.mjs';
@@ -1021,7 +1021,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
           return asResult({value:{request_id:work,status:'not_found',request_certainty:'absent',
             requester_advice:[adviceFor('unknown_request')]}});
         }
-        if(result?.request_id!==work)throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request.');
+        if(!isOwnerWorkReply(result,work))throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request.');
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
         const notice=newSessionNotice(result.delivery_mode,readingSession());
@@ -1107,7 +1107,7 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
         // report unless the bridge confirmed the fingerprint for this handle.
         if(fingerprint!==undefined&&(result?.offer_identity_verified!==true||
           result.request_id!==work||result.subagent_id!==handle)) return unverified();
-        if(result?.request_id!==work||!matchesHandle(result,handle,holder,token))
+        if(!isOwnerWorkReply(result,work)||!matchesHandle(result,handle,holder,token))
           throw unavailable('work_receipt_unconfirmed','The owner reply did not identify the original request and subagent.');
         const advice=safeRequesterAdvice(result.requester_advice);
         const readable=advice.length?advice:lifecycleAdvice(result);
@@ -1131,8 +1131,12 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
       if(name==='dalan_work_use') {
         mutationSent=true;
         const receipt=await sendOwner(work,'/use',token,'POST',{id:work,subagent_id:handle,use:args.use,...(args.reason===undefined?{}:{reason:args.reason})},holder);
-        if(receipt?.request_id!==work||receipt.subagent_id!==handle)
-          throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching use receipt. Check the original request before retrying.');
+        const revised=receipt?.refused==='result_revised'&&typeof receipt.revised_by==='string'&&!!receipt.revised_by;
+        const exactUse=receipt?.refused===undefined&&receipt?.contract_version===WORK_CONTRACT_VERSION&&
+          receipt.use===args.use&&(receipt.reason??null)===(args.reason??null)&&
+          typeof receipt.duplicate==='boolean'&&typeof receipt.recorded_at==='string'&&Number.isFinite(Date.parse(receipt.recorded_at));
+        if(receipt?.request_id!==work||receipt.subagent_id!==handle||(!revised&&!exactUse))
+          throw unavailable('work_receipt_unconfirmed','The bridge did not return the matching use receipt. Check the original request before retrying the same use.');
         return asResult({value:receipt});
       }
       if(name==='dalan_work_withdraw') {
