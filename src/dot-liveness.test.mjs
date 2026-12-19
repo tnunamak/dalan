@@ -4,7 +4,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {dotLivenessPolicy,migrateDotLiveness,observeDotLiveness,dotLivenessInbox,settleDotLiveness} from './dot-liveness.mjs';
+import {dotLivenessPolicy,migrateDotLiveness,observeDotLiveness,dotLivenessInbox,beginDotLivenessAlert,settleDotLiveness} from './dot-liveness.mjs';
 import {Store} from './store.mjs';
 import {parseWorkers} from './workers.mjs';
 import {routingPolicy} from './pull-queue.mjs';
@@ -47,6 +47,7 @@ test('observed alternates, inbox, one alert, then recovery',t=>{
   const page=f.run(60_000);
   assert.equal(page.request_id,id);
   // Inert receiver. A lost acknowledgement is not resent and is not accepted.
+  assert.equal(beginDotLivenessAlert(f.db,page),true);
   settleDotLiveness(f.db,page.id,false);
   assert.equal(f.run(60_000),null);
   assert.equal(f.last().alert_state,'unconfirmed');
@@ -99,4 +100,63 @@ test('Store rechecks immutable alternate authority and the queued row at the run
   assert.equal(advance(60_000),null);
   assert.equal(store.db.prepare('SELECT alert_state FROM dot_liveness').get().alert_state,null);
   assert.equal(dotLivenessInbox(store.db,id),null);
+});
+
+test('a known pre-send loss of readiness or capacity closes the unsent episode',async t=>{
+  const {sendDotLivenessAlert}=await import('./alerts.mjs');
+  for(const noSlot of [false,true]){
+    const f=setup(t);
+    f.run(); f.run(60_000); f.run(60_000);
+    const first=f.run(60_000);
+    const store={db:f.db,nowMs:()=>f.now,inTransaction:fn=>fn(),deadlineEligibility:()=>null,
+      dotLivenessSnapshot:()=>({capacity:{state:'known',free_lanes:noSlot?0:1},
+        ready:new Set(noSlot?[first.request_id]:[])})};
+    const sent=[];
+    const send=async(...args)=>{sent.push(args);return {ok:false};};
+    await sendDotLivenessAlert(store,first,policy,send,()=>{});
+    assert.equal(sent.length,0);
+    assert.equal(f.last().closure,noSlot?'no_free_lane_before_alert':'not_ready_before_alert');
+    assert.equal(f.last().alert_state,'not_attempted');
+    assert.equal(dotLivenessInbox(f.db,first.request_id),null);
+    assert.equal(f.run(60_000),null);
+    assert.notEqual(f.last().id,first.id);
+    f.run(60_000); f.run(60_000);
+    const next=f.run(60_000);
+    store.dotLivenessSnapshot=()=>({capacity,ready:new Set([next.request_id])});
+    let finish;
+    const pending=sendDotLivenessAlert(store,next,policy,(...args)=>{
+      sent.push(args);return new Promise(resolve=>{finish=resolve;});
+    },()=>{});
+    await sendDotLivenessAlert(store,next,policy,send,()=>{});
+    finish({ok:false}); await pending;
+    assert.equal(sent.length,1);
+    assert.equal(f.last().alert_state,'unconfirmed');
+    assert.equal(f.run(60_000),null);
+  }
+});
+
+test('a failed pre-send observation is not an attempted delivery',async t=>{
+  const {sendDotLivenessAlert}=await import('./alerts.mjs');
+  const f=setup(t);
+  f.run(); f.run(60_000); f.run(60_000);
+  const page=f.run(60_000), logs=[];
+  const store={db:f.db,nowMs:()=>f.now,inTransaction:fn=>fn(),deadlineEligibility:()=>null,
+    dotLivenessSnapshot:()=>{throw new Error('fixture observation unavailable');}};
+  await sendDotLivenessAlert(store,page,policy,async()=>assert.fail('must not send'),entry=>logs.push(entry));
+  assert.equal(f.last().closure,'observation_failed_before_alert');
+  assert.equal(f.last().alert_state,'not_attempted');
+  assert.deepEqual(logs,[{kind:'dot_liveness_alert_recheck_failed'}]);
+});
+
+test('a delayed sample still advances at most one rung of the ladder',t=>{
+  const f=setup(t);
+  const tight=dotLivenessPolicy({alternate_ms:60_000,requester_ms:120_000,owner_ms:180_000});
+  f.run(0,{policy:tight});
+  f.run(59_000,{policy:tight}); // compatible sample just before the first rung
+  assert.equal(f.run(70_000,{policy:tight}),null); // both first and second thresholds now due
+  assert.equal(f.last().alternate_checked_ms,f.now);
+  assert.equal(f.last().requester_ms,null);
+  assert.equal(f.run(60_000,{policy:tight}),null); // requester gets its own sample, even with owner now due
+  assert.equal(f.last().requester_ms,f.now);
+  assert.equal(f.run(60_000,{policy:tight}).request_id,'req_dot_alpha');
 });
