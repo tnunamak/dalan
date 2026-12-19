@@ -1363,7 +1363,7 @@ export class Workspace {
     fs.writeFileSync(this.ignoredWrittenFile(requestId),JSON.stringify({paths:[...new Set([...before.paths,...ignored])].sort(),unavailable:failed?`git_check_ignore_failed: ${String(r.stderr||r.error?.message||'').split('\n')[0].slice(0,160)}`:before.unavailable}),{mode:0o600});
   }
   readIgnoredWritten(requestId) { try{const v=JSON.parse(fs.readFileSync(this.ignoredWrittenFile(requestId),'utf8'));return Array.isArray(v)?{paths:v,unavailable:null}:{paths:v.paths??[],unavailable:v.unavailable??null};}catch{return {paths:[],unavailable:null};} }
-  retention(requestId) {return new Date(Date.now()+ARTIFACT_RETENTION_MS).toISOString();}
+  retention(requestId) {return new Date(this.store.nowMs()+ARTIFACT_RETENTION_MS).toISOString();}
   // Single-flight: an hourly tick during a long run gets the in-flight promise instead of a second sweep.
   cleanupExpired({log=entry=>console.error(JSON.stringify(entry))}={}) { return this.cleanupRun??=this.sweepExpired(log).finally(()=>{this.cleanupRun=null;}); }
   async freeBytes() { const s=await fs.promises.statfs(root); return Number(s.bavail)*Number(s.bsize); }
@@ -1496,7 +1496,12 @@ export class Workspace {
     } finally { if(!cacheOnly) this.cleanupInFlight.delete(requestId); }
   }
   async sweepExpired(log) {
-    const now=new Date().toISOString(),summary={artifacts_removed:0,workspaces_removed:0,caches_removed:0,shared_caches_removed:0,mirrors_removed:0,pressure:false,errors:0},db=this.store.db;
+    const summary={artifacts_removed:0,workspaces_removed:0,caches_removed:0,shared_caches_removed:0,mirrors_removed:0,pressure:false,errors:0},db=this.store.db;
+    const storeNow=()=>{
+      const ms=this.store.nowMs();
+      if(!Number.isFinite(ms)) throw new Error('artifact retention clock unavailable');
+      return ms;
+    };
     const failed=(entry,error)=>{summary.errors++;log({kind:'artifact_cleanup_error',...entry,reason:error.message});};
     try { await this.sweepMaterializedOrphans(); }
     catch(error) { failed({kind:'candidate_cleanup_error'},error); }
@@ -1509,11 +1514,16 @@ export class Workspace {
         WHERE a.request_id=x.request_id AND a.status='claimed' AND held.state='active')
       AND NOT EXISTS(SELECT 1 FROM w2_return_terminal t WHERE t.artifact_id=x.id AND t.expires_ms>?)
       AND NOT EXISTS(SELECT 1 FROM job_input_bindings h WHERE h.input_id=x.id AND h.hold_until_ms>?)`);
-    const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(now).map(row=>row.id);
+    const artifactIds=db.prepare('SELECT id FROM artifacts WHERE retention_until IS NOT NULL AND retention_until<=?').all(new Date(storeNow()).toISOString()).map(row=>row.id);
     const indexed=db.prepare('SELECT 1 FROM artifacts WHERE id=? OR path=? LIMIT 1');
     const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
-    // A W2 terminal result still promises these bytes; no sweep may take them while that promise stands.
-    const promised=db.prepare('SELECT 1 FROM w2_return_terminal WHERE artifact_id=? AND expires_ms>? LIMIT 1');
+    // The W2 terminal promise and W4 input binding also protect an unindexed
+    // retirement. Recheck both under the writer before destructive authority moves.
+    const promised=db.prepare(`SELECT 1 WHERE
+      EXISTS(SELECT 1 FROM w2_return_terminal WHERE artifact_id=? AND expires_ms>?)
+      OR EXISTS(SELECT 1 FROM job_input_bindings WHERE input_id=? AND hold_until_ms>?)`);
+    const heldNow=id=>{const ms=storeNow();return promised.get(id,ms,id,ms);};
+    const eligible=id=>{const ms=storeNow();return expiredArtifact.get(id,new Date(ms).toISOString(),ms,ms);};
     const retire=db.prepare(`INSERT INTO workspace_artifact_retirements(artifact_id,path,file_identity)
       VALUES(?,?,?) ON CONFLICT DO NOTHING`);
     const chargeRetirement=db.prepare(`INSERT INTO workspace_upload_retirement_charges
@@ -1524,12 +1534,12 @@ export class Workspace {
       const id=artifactIds[i];
       try {
         this.store.transaction(()=>{
-          const row=expiredArtifact.get(id,now,Date.parse(now),Date.parse(now));
+          const row=eligible(id);
           // A historical overlap may have a different generation recorded
           // under this ID or pathname. Do not replace its charge or the current index.
           if(!row||retiring.get(id,row.path)) return;
           const snapshot=workspaceArtifactSnapshot(id,row.path);
-          if(!snapshot) return;
+          if(!snapshot||eligible(id)?.path!==row.path) return;
           // Move the index and any staging charge to the exact retirement in
           // one commit. A quarantine that may still occupy disk is not free.
           if(retire.run(id,row.path,snapshot.identity).changes!==1) throw new Error('artifact retirement was not reserved');
@@ -1548,7 +1558,7 @@ export class Workspace {
 
     // First commit any aged unindexed generation into its own bounded
     // reserve; send it through the same fenced cleanup as other retirements.
-    const orphanCutoff=BigInt(Date.parse(now)-24*60*60*1000)*1000000n;
+    const orphanCutoff=BigInt(Date.now()-24*60*60*1000)*1000000n;
     const orphanReserve=db.prepare('SELECT count(*) count,total(byte_charge) bytes FROM workspace_orphan_retirement_charges');
     const chargeOrphan=db.prepare(`INSERT INTO workspace_orphan_retirement_charges
       (artifact_id,path,file_identity,byte_charge) VALUES(?,?,?,?)`);
@@ -1573,14 +1583,14 @@ export class Workspace {
       const file=path.join(artifacts,id);
       try {
         this.store.transaction(()=>{
-          if(indexed.get(id,file)||retiring.get(id,file)||promised.get(id,Date.parse(now))) return;
+          if(indexed.get(id,file)||retiring.get(id,file)||heldNow(id)) return;
           const observed=workspaceArtifactSnapshot(id,file);
           if(!observed||observed.modifiedNs>orphanCutoff) return;
           const reserve=orphanReserve.get(),limit=BigInt(ORPHAN_RETIREMENT_RESERVE.bytes);
           // A single oversized file consumes the entire reserve. Do not
           // count it as a small file or infer ownership from its name.
           const size=Number(observed.size>limit?limit:observed.size);
-          if(reserve.count>=ORPHAN_RETIREMENT_RESERVE.count||reserve.bytes+size>ORPHAN_RETIREMENT_RESERVE.bytes) return;
+          if(reserve.count>=ORPHAN_RETIREMENT_RESERVE.count||reserve.bytes+size>ORPHAN_RETIREMENT_RESERVE.bytes||heldNow(id)) return;
           if(retire.run(id,file,observed.identity).changes!==1) throw new Error('orphan artifact retirement was not reserved');
           chargeOrphan.run(id,file,observed.identity,size);
         });
@@ -1599,7 +1609,7 @@ export class Workspace {
           const identity=workspaceArtifactIdentity(id,file);
           // The SQLite write lock fences all bridge writers through the
           // last identity check and unlink. A different generation is not ours.
-          if(identity!==null&&identity!==retiredIdentity) return false;
+          if((identity!==null&&identity!==retiredIdentity)||heldNow(id)) return false;
           if(identity!==null) {
             try {fs.unlinkSync(file);} catch(error) {if(error.code!=='ENOENT') throw error;}
           }
