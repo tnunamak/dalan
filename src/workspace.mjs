@@ -717,11 +717,20 @@ export function ownerVerificationMaskReason(mask) {
 // Tracked (and untracked, not ignored) sensitive files in the checkout, including files under a directory named like a key
 // (withheldRepoPath, the rule admission withholds by). The check sandbox lays an empty read-only file over each one,
 // including symlinks, so a check cannot read their target or print their contents.
+function inspectMaskEntry(dir, name) {
+  try { return fs.lstatSync(path.join(dir, name)); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw Object.assign(new Error('credential_isolation_unavailable: could not verify the sensitive-path inventory',
+      { cause: error }), { code: 'credential_isolation_unavailable' });
+  }
+}
+
 export function sensitiveMasks(dir,repo,copyDir) {
   const policy=sensitivePolicyPaths();
   if(policy.error) throw new Error('sensitive_policy_unavailable: restore a valid mode-0600 submission policy');
   const listed=git(['-C',dir,'ls-files','-z','--cached','--others','--exclude-standard'],{maxBuffer:64*1024*1024}).split('\0').filter(Boolean);
-  const paths=[...new Set(listed)].filter(file=>!isGenerated(file)&&withheldRepoPath(file,policy.paths)).filter(file=>{try{const st=fs.lstatSync(path.join(dir,file));return st.isFile()||st.isSymbolicLink();}catch{return false;}}).sort();
+  const paths=[...new Set(listed)].filter(file=>!isGenerated(file)&&withheldRepoPath(file,policy.paths)).filter(file=>{const st=inspectMaskEntry(dir,file);return st?.isFile()||st?.isSymbolicLink();}).sort();
   const sourceExemptions=[];
   for(const approval of policy.sourceExemptions||[]) {
     if(approval.github_repo!==repo||!isSourceExemptionPath(approval.path)||!paths.includes(approval.path)) continue;
@@ -2481,7 +2490,7 @@ export class Workspace {
     };
     const prepared=await this.prepareOwnerSetup({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,masks:maskPaths,companionMount,
       companion:verified?{repo:verified.receipt.repo,path:verified.receipt.path,digest:verified.receipt.digest}:null,
-      maskPaths:source=>maskPaths.filter(name=>{try{fs.lstatSync(path.join(source,name));return true;}catch{return false;}})});
+      maskPaths:source=>maskPaths.filter(name=>inspectMaskEntry(source,name)!==null)});
     return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...receipt(prepared),...(companion?{companion,companionMount}:{})};
   }
   async runConfined(requestId,dir,command,spec,options={}) {

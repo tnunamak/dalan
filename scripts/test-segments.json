@@ -711,6 +711,7 @@
   "timeout --kill-after=5s 120s node scripts/pickup-digest-test.mjs",
   "node --test scripts/release-crosswalk-test.mjs",
   "node --test scripts/home-storage.test.mjs",
+  "node --test scripts/probe-unknown-not-absent.test.mjs",
   "node scripts/w1-edge-inventory-test.mjs",
   "node --test scripts/w2-inbox-route-test.mjs",
   "node --test scripts/destination-route-qualification-test.mjs",
