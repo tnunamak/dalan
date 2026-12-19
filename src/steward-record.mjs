@@ -91,10 +91,14 @@ export function openRecord(dir, { now = () => new Date(), dryRun = false, readOn
     pushedFor: (repo, pr) => db.prepare('SELECT sha FROM pushed WHERE repo=? AND pr=?').all(repo.toLowerCase(), pr).map(row => row.sha),
     // Jobs the steward never needs to fetch again: published or refused for good, or found unable to ever publish. An
     // `ineligible` note that depends on the policy (the repository was not published) counts only under the policy it was made under.
-    settledPublishIds: policySha => {
+    settledPublishIds: (policySha, evidenceStillApplies = () => false) => {
       const ids = new Set();
       for (const row of db.prepare("SELECT key FROM actions WHERE key LIKE 'publish:%' AND state IN ('done','terminal')").all()) ids.add(row.key.slice('publish:'.length));
-      for (const row of db.prepare(`SELECT key FROM actions WHERE key LIKE 'ineligible:%' AND (json_extract(detail,'$.policy') IS NULL OR json_extract(detail,'$.policy')=?)`).all(policySha)) ids.add(row.key.slice('ineligible:'.length));
+      for (const row of db.prepare("SELECT key, detail FROM actions WHERE key LIKE 'ineligible:%'").iterate()) {
+        let evidence;
+        try { evidence = JSON.parse(row.detail); } catch { continue; }
+        if (evidence && (evidence.policy == null || evidence.policy === policySha || evidenceStillApplies(evidence))) ids.add(row.key.slice('ineligible:'.length));
+      }
       return ids;
     },
     stateCounts: () => Object.fromEntries(db.prepare("SELECT state, count(*) n FROM actions WHERE action<>'pr_state' GROUP BY state").all().map(row => [row.state, row.n])),

@@ -30,7 +30,7 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
   const remoteFor = (clone, repo) => remoteForRepo(clone, repo);
   return {
     // Every receipt this home holds except the jobs already settled; then their states (with finish times) from the bridge.
-    scanReceipts: ({ settled }) => scanOwnerReceipts(deps.receipts, { settled }),
+    scanReceipts: options => scanOwnerReceipts(deps.receipts, options),
     statuses: (items, options) => ownerStatuses((route, method, payload) => deps.request(route, method, payload), items, options),
     getJob,
     owns: id => fs.existsSync(ownerReceiptFile(deps.receipts, id)),

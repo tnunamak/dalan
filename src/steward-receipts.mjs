@@ -11,25 +11,36 @@ const receiptName = /^[a-f0-9]{64}\.json$/;
 export const OWNER_STATES_BATCH = 500;
 
 // Receipts whose IDs are not in `settled`, as [{id, capability}], newest submission first.
-export function scanOwnerReceipts(directory, { settled = new Set() } = {}) {
+export function scanOwnerReceipts(directory, { settled = new Set(), limit = Infinity, skipNames = new Set(), onUnreadable = () => {} } = {}) {
   const uid = process.getuid();
   let folder;
   try { folder = fs.lstatSync(directory); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   if (!folder.isDirectory() || folder.uid !== uid || (folder.mode & 0o077) !== 0) throw new Error('the steward needs a private receipt directory owned by this user');
   const skip = new Set([...settled].map(id => path.basename(ownerReceiptFile(directory, id))));
-  const found = [];
+  const headers = [];
   for (const name of fs.readdirSync(directory)) {
-    if (!receiptName.test(name) || skip.has(name)) continue;
+    if (!receiptName.test(name) || skip.has(name) || skipNames.has(name)) continue;
     const file = path.join(directory, name);
     let stat;
     try { stat = fs.lstatSync(file); }
-    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    catch (error) { if (error.code !== 'ENOENT') onUnreadable(name); continue; }
     if (!stat.isFile() || stat.uid !== uid || (stat.mode & 0o777) !== 0o600) continue;
-    const proof = readReceiptHeader(directory, file, uid);
-    if (proof) found.push({ time: stat.mtimeMs, id: proof.id, capability: proof.capability });
+    headers.push({ file, time: stat.mtimeMs, name });
   }
-  return found.sort((a, b) => b.time - a.time).map(({ id, capability }) => ({ id, capability }));
+  headers.sort((a, b) => b.time - a.time || a.name.localeCompare(b.name));
+  // Prefer newer receipts but reserve a quarter for old jobs that might just have finished.
+  const newest = Math.ceil(limit * 0.75);
+  const chosen = headers.length <= limit ? headers : [
+    ...headers.slice(0, newest), ...(newest < limit ? headers.slice(-(limit - newest)).reverse() : []),
+  ];
+  const found = [];
+  for (const { file, name } of chosen) {
+    const proof = readReceiptHeader(directory, file, uid);
+    if (proof) found.push({ id: proof.id, capability: proof.capability });
+    else onUnreadable(name);
+  }
+  return found;
 }
 
 // Status of each receipt through the owner-states route, 500 per call. A batch the bridge refuses is halved until the one

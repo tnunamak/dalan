@@ -152,6 +152,69 @@ const publishAndWatch = async (w, id, extra = {}) => {
 
 // ---------------------------------------------------------------- publish
 
+test('unparseable and missing bridge finish times fall through to the report timestamp', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  for (const id of ['unknown-finish-malformed', 'unknown-finish-missing', 'known-finish-before']) w.addJob(finishedJob(id));
+  w.ops.statuses = async items => items.map(({ id }) => ({
+    id, status: 'finished', finished_at: id === 'unknown-finish-malformed' ? 'not-a-date'
+      : id === 'known-finish-before' ? '2026-11-30T23:59:59Z' : null,
+  }));
+  const outcome = await w.pass();
+  assert.equal(outcome.counts.published, 2);
+  assert.deepEqual(w.calls.getJob, ['unknown-finish-malformed', 'unknown-finish-missing']);
+});
+
+test('a failed second status page leaves the first page settled across a restart', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  w.addJob(finishedJob('backlog-first-finish'));
+  for (let i = 0; i < 124; i++) w.addJob({ request_id: `backlog-cancelled-${i}`, status: 'cancelled' });
+  w.addJob(finishedJob('backlog-later-finish'));
+  for (let i = 0; i < 500; i++) w.addJob({ request_id: `backlog-tail-${i}`, status: 'cancelled' });
+  const statuses = w.ops.statuses;
+  const read = [];
+  w.ops.statuses = async items => {
+    read.push(items.map(({ id }) => id));
+    if (read.length === 2) throw Object.assign(new Error('bridge stopped'), { kind: 'transport' });
+    return statuses(items);
+  };
+  const first = await w.pass();
+  assert.ok(first.errors.some(entry => entry.message === 'bridge stopped'));
+  assert.deepEqual(w.calls.materialize.map(({ id }) => id), ['backlog-first-finish']);
+  w.record.close();
+  w.record = openRecord(w.dir, { now: () => w.clock });
+  read.length = 0;
+  w.ops.statuses = async items => {
+    read.push(items.map(({ id }) => id));
+    return statuses(items);
+  };
+  await w.pass();
+  assert.equal(read.flat().length, 500);
+  assert.ok(read.every(items => items.length <= 125));
+  assert.ok(!read.flat().some(id => id === 'backlog-first-finish' || id.startsWith('backlog-cancelled-')));
+  assert.deepEqual(w.calls.materialize.map(({ id }) => id), ['backlog-first-finish', 'backlog-later-finish']);
+});
+
+test('pre-cutoff evidence survives unrelated policy edits and is revisited when the cutoff moves', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  const id = 'known-old-finish';
+  w.addJob(finishedJob(id, { at: '2026-11-30T23:59:59Z' }));
+  const read = [];
+  w.ops.statuses = async items => {
+    read.push(...items.map(({ id }) => id));
+    return items.map(({ id }) => ({ id, status: 'finished', finished_at: '2026-11-30T23:59:59Z' }));
+  };
+  await w.pass();
+  w.policy = { ...w.policy, policy_sha256: 'unrelated-edit' };
+  await w.pass();
+  assert.deepEqual(read, [id]);
+  assert.equal(w.calls.materialize.length, 0);
+  w.policy = { ...w.policy, policy_sha256: 'cutoff-edit', publish_since: '2026-11-01T00:00:00Z' };
+  await w.pass();
+  assert.deepEqual(read, [id, id]);
+  assert.deepEqual(w.calls.materialize.map(({ id }) => id), [id]);
+});
+
+
 test('a finished patch is published once and never twice', async () => {
   const w = world({ repos: { [REPO]: repoEntry() } });
   w.addJob(finishedJob('job-alpha-1'));
@@ -364,22 +427,26 @@ test('a job that finishes after more than 80 newer submissions is still publishe
   const ops = { ...createStewardOps({ home: directory, receipts: directory, request, receiptFor: () => ({ token: 't' }) }, { policy }),
     materialize: async ({ id }) => { published.push(id); return { published: true, pr_url: `https://github.com/${REPO}/pull/${published.length}`, verified_head_sha: sha(id) }; } };
   const record = openRecord(scratch('record'));
-  const pass = () => runStewardPass({ policy, record, ops, now: () => new Date('2026-12-14T00:00:00Z') });
-  // Nothing has finished: one scan, one owner-states call, no job is fetched.
+  let clock = Date.parse('2026-12-14T00:00:00Z');
+  const pass = () => runStewardPass({ policy, record, ops, now: () => new Date(clock) });
+  // No finished job: bounded status pages and no full job fetches.
   await pass();
-  assert.deepEqual(batches, [130]);
+  assert.deepEqual(batches, [125, 5]);
   assert.deepEqual(fetched, []);
-  // The oldest job finishes last, after 129 newer ones were submitted.
+  // The oldest job finishes last; it is skipped during the same cooldown, not forever.
   states.set(ids[0], 'finished');
+  await pass();
+  assert.deepEqual(batches, [125, 5]);
+  assert.deepEqual(published, []);
+  clock += 15 * 60 * 1000;
   await pass();
   assert.deepEqual(published, [ids[0]]);
   assert.deepEqual(fetched, [ids[0]]);
-  // Settled, it drops out of the scan: the next pass asks about 129 receipts and fetches nothing.
-  await pass();
-  assert.deepEqual(batches, [130, 130, 129]);
-  assert.deepEqual(fetched, [ids[0]]);
-  // Many finish at once and each is fetched about once.
+  assert.deepEqual(batches, [125, 5, 125, 5]);
   for (const id of ids.slice(1, 11)) states.set(id, 'finished');
+  clock += 15 * 60 * 1000;
+  await pass();
+  assert.deepEqual(batches, [125, 5, 125, 5, 125, 4]);
   await pass();
   await pass();
   assert.deepEqual([...published].sort(), ids.slice(0, 11));
@@ -435,6 +502,19 @@ test('the receipt scan reads only what it needs', () => {
   assert.deepEqual(scanOwnerReceipts(path.join(directory, 'missing')), []);
   fs.chmodSync(directory, 0o755);
   assert.throws(() => scanOwnerReceipts(directory), /private receipt directory/);
+});
+
+test('receipt pages keep some oldest candidates and can skip an unreadable filename', () => {
+  const { directory, ids } = receiptHome(620);
+  const unreadable = [], file = ownerReceiptFile(directory, ids[619]);
+  fs.writeFileSync(file, 'invalid receipt');
+  const name = path.basename(file);
+  const first = scanOwnerReceipts(directory, { limit: 120, onUnreadable: value => unreadable.push(value) });
+  assert.deepEqual(unreadable, [name]);
+  assert.equal(first.length, 119);
+  assert.ok(first.some(item => item.id === ids[0]), 'old candidates are not crowded out by newer ones');
+  const next = scanOwnerReceipts(directory, { limit: 120, skipNames: new Set(unreadable), onUnreadable: () => assert.fail('retried unreadable file') });
+  assert.equal(next.length, 120);
 });
 
 test('owner states are read 500 at a time, and one unreadable receipt does not hide the rest', async () => {
@@ -1171,7 +1251,7 @@ test('an error the bridge gives for one receipt is written down, reported once, 
   const second = await gh.use(() => stewardCommand(['tick', '--json'], deps));
   assert.equal(second.exitCode, 0);
   assert.deepEqual(second.result.errors, []);
-  assert.deepEqual(batches, [3, 2], 'the second pass does not ask about it again');
+  assert.deepEqual(batches, [3], 'the error is settled and claimed jobs are cooling down');
   const dataDir = path.join(home, '.local/share/dot-bridge/steward');
   const record = openRecord(dataDir, { readOnly: true });
   const note = JSON.parse(record.get(`ineligible:${ids[1]}`).detail);

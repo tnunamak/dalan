@@ -86,37 +86,70 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   // ---- 1. Publish finished patches ----
   const publishing = Object.values(policy.repos).some(entry => entry.publish);
   if (publishing) await guard('publish', async () => {
-    // Every unsettled receipt, however long ago it was submitted: publish_since decides by the finish time, so a job
-    // submitted well before the cutover and finished after it is still found. The scan stays bounded because a finish
-    // before the cutover is settled below (once, without fetching the job) and drops out of later scans.
+    // Read bounded pages, and settle each one before requesting the next. A pass that dies does not lose
+    // the work already recorded. Reserve part of discovery for older receipts so new submissions cannot starve them.
+    const pageSize = 125, maxPages = 4;
+    const at = now().getTime(), publishSince = Date.parse(policy.publish_since);
+    const settled = record.settledPublishIds(policy.policy_sha256, evidence =>
+      (evidence.reason === 'finished_before_publish_since' && Number.isFinite(evidence.finishedAt) && evidence.finishedAt < publishSince) ||
+      (evidence.reason === 'repository_not_published' && typeof evidence.repo === 'string' && !repoPolicy(policy, evidence.repo)?.publish));
+    for (const row of record.byAction('publish_observation')) {
+      if (Date.parse(parse(row.detail).retry_at) > at) settled.add(row.object);
+    }
+    for (const row of record.byAction('excluded')) {
+      if (stillExcluded(row, row.object)) settled.add(row.object);
+    }
+    const deferUntilNextPass = (id, reason) => write(() => record.note(
+      `observe-publish:${id}`, id, 'publish_observation',
+      JSON.stringify({ reason, retry_at: new Date(at + 15 * 60 * 1000).toISOString() }),
+    ));
+    const skipNames = new Set(record.byAction('publish_receipt_observation')
+      .filter(row => Date.parse(parse(row.detail).retry_at) > at).map(row => row.object));
+    const onUnreadable = name => write(() => record.note(
+      `observe-publish-file:${name}`, name, 'publish_receipt_observation',
+      JSON.stringify({ retry_at: new Date(at + 15 * 60 * 1000).toISOString() }),
+    ));
     const candidates = [];
-    for (const item of await ops.scanReceipts({ settled: record.settledPublishIds(policy.policy_sha256) })) {
+    for (const item of await ops.scanReceipts({ settled, limit: pageSize * maxPages, skipNames, onUnreadable })) {
+      if (settled.has(item.id)) continue;
       if (STEWARD_JOB.test(item.id)) { ineligible(item.id, 'steward_job'); continue; }
       candidates.push(item);
+      if (candidates.length === pageSize * maxPages) break;
     }
-    const options = {
-      onUnreadable: (id, error) => errors.push({ object: id, message: `its state could not be read: ${first(error?.message)}` }),
-      // The bridge answered for this one receipt with an error. It is written down under this policy, so the job is not asked about
-      // every pass, and it is reported once, the first time.
-      onItemError: (id, message) => {
-        if (!record.get(`ineligible:${id}`)) errors.push({ object: id, message: `its owner state could not be read: ${first(message)}` });
-        ineligible(id, `owner_state_error: ${first(message)}`, { policyBound: true });
-      },
-    };
-    for (const job of await ops.statuses(candidates, options)) {
-      if (job.status === 'cancelled') { ineligible(job.id, 'cancelled'); continue; }
-      if (job.status !== 'finished') continue;
-      // The bridge's finish time is the cursor: before the cutover it can never publish, so settle it here instead of
-      // fetching it. An unknown finish time falls through to publishOne, which rechecks the report time itself.
-      if (job.finished_at && !(Date.parse(job.finished_at) >= Date.parse(policy.publish_since))) { ineligible(job.id, 'finished_before_publish_since', { policyBound: true }); continue; }
-      await guard(job.id, () => publishOne(job.id));
+    for (let i = 0; i < candidates.length; i += pageSize) {
+      const page = candidates.slice(i, i + pageSize);
+      const expected = new Set(page.map(({ id }) => id));
+      const unreadable = (id, message) => {
+        if (!expected.delete(id)) return;
+        if (!record.get(`observe-publish:${id}`)) errors.push({ object: id, message: `its owner state could not be read: ${first(message)}` });
+        deferUntilNextPass(id, 'owner_state_unreadable');
+      };
+      const jobs = await ops.statuses(page, {
+        onUnreadable: (id, error) => unreadable(id, error?.message),
+        onItemError: (id, message) => {
+          // Keep the durable, owner-visible refusal for the bridge's explicit access decision.
+          if (message !== 'not_owned') { unreadable(id, message); return; }
+          if (!expected.delete(id)) return;
+          if (!record.get(`ineligible:${id}`)) errors.push({ object: id, message: `its owner state could not be read: ${first(message)}` });
+          ineligible(id, `owner_state_error: ${first(message)}`, { policyBound: true });
+        },
+      });
+      for (const job of jobs) {
+        if (!expected.delete(job.id)) continue;
+        if (job.status === 'cancelled') { ineligible(job.id, 'cancelled'); continue; }
+        if (job.status !== 'finished') { deferUntilNextPass(job.id, 'not_finished'); continue; }
+        // Missing/malformed bridge timestamps must be checked against the report itself.
+        const finishedAt = job.finished_at == null ? NaN : Date.parse(job.finished_at);
+        if (Number.isFinite(finishedAt) && finishedAt < publishSince) { ineligible(job.id, 'finished_before_publish_since', { policyBound: true, evidence: { finishedAt } }); continue; }
+        await guard(job.id, () => publishOne(job.id));
+      }
+      for (const id of expected) unreadable(id, 'state missing from reply');
     }
   });
 
-  // A job that can never publish is written down once, so later passes do not fetch it again. `policyBound` reasons depend on
-  // the policy file and are forgotten when it changes.
-  function ineligible(id, reason, { policyBound = false } = {}) {
-    write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason, ...(policyBound ? { policy: policy.policy_sha256 } : {}) })));
+  // Keep the facts that justify a policy-dependent refusal; changing unrelated policy must not reopen it.
+  function ineligible(id, reason, { policyBound = false, evidence = {} } = {}) {
+    write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason, ...evidence, ...(policyBound ? { policy: policy.policy_sha256 } : {}) })));
   }
 
   async function publishOne(id) {
@@ -129,12 +162,13 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const input = got?.assignment?.inputs?.[0], art = got?.report?.workspace_evidence?.patch_artifact;
     const entry = input?.github_repo ? repoPolicy(policy, input.github_repo) : null;
     if (got?.status !== 'finished') return;
-    if (!entry?.publish) { ineligible(id, 'repository_not_published', { policyBound: true }); return; }
+    if (!entry?.publish) { ineligible(id, 'repository_not_published', { policyBound: true, evidence: { repo: input?.github_repo } }); return; }
     if (got.revised_by) { ineligible(id, 'revised'); return; }
     if (got.cancellation_requested === true) { ineligible(id, 'cancelled'); return; }
     if (got.assignment?.execution_scope !== 'implementation') { ineligible(id, 'not_implementation'); return; }
     if (!art?.artifact_id) { ineligible(id, 'no_patch'); return; }
-    if (!(Date.parse(got.report?.created_at) >= Date.parse(policy.publish_since))) { ineligible(id, 'finished_before_publish_since', { policyBound: true }); return; }
+    const finishedAt = Date.parse(got.report?.created_at);
+    if (!(finishedAt >= Date.parse(policy.publish_since))) { ineligible(id, 'finished_before_publish_since', { policyBound: true, evidence: Number.isFinite(finishedAt) ? { finishedAt } : {} }); return; }
     const pattern = entry.exclude.find(item => excludeMatcher([item])(id));
     if (pattern) {
       write(() => record.note(`excluded:${id}`, id, 'excluded', JSON.stringify({ pattern, repo: entry.name })));
