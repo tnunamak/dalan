@@ -44,11 +44,15 @@ export function normalizeSetup(setup) {
 const TOOLCHAIN_ROOTS = [
   /^(.*\/mise\/installs\/[^/]+\/[^/]+)\//, /^(.*\/\.rustup\/toolchains\/[^/]+)\//, /^(.*\/\.asdf\/installs\/[^/]+\/[^/]+)\//,
   /^(.*\/\.sdkman\/candidates\/[^/]+\/[^/]+)\//, /^(.*\/\.nvm\/versions\/node\/[^/]+)\//, /^(.*\/\.pyenv\/versions\/[^/]+)\//,
-  /^(.*\/\.dotnet)\//, /^(\/opt\/[^/]+)\//, /^(\/usr\/local\/go)\//,
+  /^(.*\/\.dotnet)\//, /^(.*\/\.rbenv\/versions\/[^/]+)\//, /^(\/opt\/[^/]+)\//, /^(\/usr\/local\/go)\//,
 ];
 const VISIBLE = ['/usr/', '/lib/', '/lib64/', '/bin/', '/etc/alternatives/'];
 const visibleInSandbox = file => VISIBLE.some(prefix => file.startsWith(prefix));
 const SANDBOX_PATH = ['/usr/bin', '/bin'];
+// These launchers are not standalone binaries. Binding just the outside
+// executable does not make its sibling runtime or installation available.
+const SDK_LAUNCHERS = new Set(['mvn', 'mvnDebug', 'gradle', 'java', 'javac', 'bundle', 'bundler', 'ruby', 'dotnet']);
+const PREREQUISITES = { mvn: 'java', mvnDebug: 'java', gradle: 'java', gradlew: 'java', bundle: 'ruby', bundler: 'ruby' };
 // Paths that exist only inside the sandbox, such as a virtual environment setup made in /cache.
 const SANDBOX_OWN = ['/cache/', '/workspace/', '/budget/', '/runtime/', '/tmp/', '/home/worker/'];
 // The sandbox supplies these itself: the bridge's own Node.js at /runtime, and npm, npx and a stub systemctl in /budget/bin.
@@ -101,23 +105,36 @@ let osRelease;
 const systemIdentity = () => osRelease ??= (() => { try { return hash(fs.readFileSync('/etc/os-release')); } catch { return null; } })();
 
 export function resolveToolchain(commands, { cwd = process.cwd(), env = process.env } = {}) {
-  const binds = [], pathDirs = [], identity = [], missing = [];
+  const binds = [], pathDirs = [], identity = [], missing = [], unsupported = [];
   const seenRoots = new Set(), seenNames = new Set();
-  for (const name of commands) {
+  const requested = commands.flatMap(name => {
+    if(typeof name!=='string') return [name];
+    const prerequisite=PREREQUISITES[path.basename(name)];
+    return typeof prerequisite==='string'?[name,prerequisite]:[name];
+  });
+  for (const name of requested) {
     if (typeof name !== 'string' || !name || seenNames.has(name)) continue;
     seenNames.add(name);
     let real = null;
     if (path.isAbsolute(name)) {
       if (SANDBOX_OWN.some(prefix => name.startsWith(prefix))) continue;
-      if (visibleInSandbox(name)) { if (executable(name)) identity.push(fileIdentity(name, fs.realpathSync(name))); continue; }
-      real = executable(name) ? unwrap(path.basename(name), name, cwd, env) : null;
+      if (visibleInSandbox(name)&&executable(name)) {
+        real=fs.realpathSync(name);
+        if(visibleInSandbox(real)) { identity.push(fileIdentity(name,real)); continue; }
+      } else if (executable(name)) real=unwrap(path.basename(name),name,cwd,env);
       if (!real) { missing.push(name); continue; }
     } else {
       if (name.includes('/')) continue; // ./gradlew and friends come from the repository itself
       if (GUEST_PROVIDED.has(name)) { identity.push({ name, guest: process.version }); continue; }
-      const system = SANDBOX_PATH.map(dir => path.join(dir, name)).find(executable);
-      if (system) { identity.push(fileIdentity(name, fs.realpathSync(system))); continue; }
-      for (const dir of searchDirs(env)) {
+      const sandboxDirectories = [...pathDirs, ...SANDBOX_PATH];
+      const system = sandboxDirectories.map(dir => path.join(dir, name)).find(executable);
+      if (system) {
+        real=fs.realpathSync(system);
+        if(visibleInSandbox(real)||pathDirs.includes(path.dirname(real))) {
+          identity.push(fileIdentity(name,real)); continue;
+        }
+      }
+      for (const dir of real?[]:searchDirs(env)) {
         const candidate = path.join(dir, name);
         if (!executable(candidate)) continue;
         real = unwrap(name, candidate, cwd, env);
@@ -125,16 +142,25 @@ export function resolveToolchain(commands, { cwd = process.cwd(), env = process.
       }
       if (!real) { missing.push(name); continue; }
     }
+    const root = TOOLCHAIN_ROOTS.map(pattern => pattern.exec(real)?.[1]).find(Boolean);
+    const absoluteAlias=path.isAbsolute(name)&&!visibleInSandbox(name)&&root&&!name.startsWith(root+'/');
+    if(SDK_LAUNCHERS.has(path.basename(name))&&((!visibleInSandbox(real)&&!root)||absoluteAlias)) {
+      unsupported.push(name);
+      continue;
+    }
     identity.push(fileIdentity(name, real));
     if (visibleInSandbox(real)) { if (!pathDirs.includes(path.dirname(real))) pathDirs.push(path.dirname(real)); continue; }
-    const root = TOOLCHAIN_ROOTS.map(pattern => pattern.exec(real)?.[1]).find(Boolean);
     if (root) {
       if (!seenRoots.has(root)) { seenRoots.add(root); binds.push({ host: root, dest: root }); }
       if (!pathDirs.includes(path.dirname(real))) pathDirs.push(path.dirname(real));
     } else if (!path.isAbsolute(name)) binds.push({ host: real, dest: '/budget/bin/' + name });
     else binds.push({ host: real, dest: name });
   }
-  return { binds, pathDirs, identity, missing };
+  return { binds, pathDirs, identity, missing, unsupported };
+}
+
+export function toolchainLayoutError(unsupported) {
+  return failure('toolchain_unsupported_layout', `${unsupported.join(', ')} found outside the sandbox's visible system paths and supported SDK layouts; install a supported toolchain on the bridge computer`);
 }
 
 export function toolchainMissingError(missing) {

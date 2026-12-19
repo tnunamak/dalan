@@ -142,12 +142,24 @@ function bundler(dir) {
 }
 
 function dotnet(dir) {
-  const projects = rootFiles(dir).filter(n => /\.(?:sln|csproj)$/.test(n) && isFile(dir, n)).sort();
+  const projects = rootFiles(dir).filter(n => /\.(?:slnx?|csproj|fsproj|vbproj)$/.test(n) && isFile(dir, n)).sort();
   if (!projects.length) return null;
-  return result('dotnet', ['dotnet', 'test', '--no-restore'], ['dotnet', 'restore'],
-    [...projects, ...present(dir, ['Directory.Packages.props', 'Directory.Build.props', 'packages.lock.json', 'global.json', 'NuGet.config'])],
-    isFile(dir, 'packages.lock.json') ? 'setup restores over the network from packages.lock.json; the check itself runs with --no-restore'
-      : 'no packages.lock.json, so dotnet restore is not pinned to exact package versions; enable RestorePackagesWithLockFile to pin them');
+  const [project] = projects;
+  const presentInputs = present(dir, ['Directory.Packages.props', 'Directory.Build.props', 'Directory.Build.targets', 'packages.lock.json', 'global.json',
+    'NuGet.config', 'NuGet.Config', 'nuget.config']);
+  const imported = [project, ...presentInputs.filter(n => /\.(?:props|targets)$/.test(n))]
+    .some(n => /<(?:ProjectReference|Import)\b/i.test(text(dir,n)));
+  if (projects.length !== 1 || !/^[A-Za-z0-9_.-]+\.csproj$/.test(project) ||
+      !presentInputs.includes('packages.lock.json') || imported)
+    return { ecosystem: 'dotnet', argv: [], setup: null, inputs: [],
+      refused: { reason: 'unsupported_check_layout', message: '.NET automatic checks need one root .csproj with packages.lock.json and no explicit imports or project references; pass --argv JSON, --setup JSON and --inputs for a different layout' } };
+  // Setup keeps packages, not the staged base checkout's obj files. Recreate
+  // assets in the candidate using only the prepared package source; the host
+  // check is still offline and test itself cannot initiate another restore.
+  const script = 'dotnet restore "$1" --locked-mode --source /cache/nuget -p:NuGetAudit=false && dotnet test "$1" --no-restore';
+  return result('dotnet', [SH, '-c', script, 'dalan-dotnet-check', './' + project],
+    ['dotnet', 'restore', './' + project, '--locked-mode'], [project, ...presentInputs],
+    'setup restores packages from packages.lock.json; the offline check recreates local assets from the prepared packages before testing');
 }
 
 const make = dir => /^test:/m.test(text(dir, 'Makefile')) ? result('make', ['make', 'test'], null, ['Makefile'], null) : null;
