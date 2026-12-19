@@ -315,3 +315,30 @@ test('withdrawing correction retires the original question but stop-unproved sti
   assert.equal(store.stopUnprovedHold(id, first.claim_id).epoch, first.epoch);
   assert.equal(store.get(id).compute_stopped, false);
 });
+
+test('reopened successor refuses changed answer bytes without spending or exposing a grant', () => {
+  const file=join(home,'restart-answer.db'), id='restart-exact-answer';
+  let store=new Store(file);
+  try {
+    submit(store,id);
+    const first=claim(store,id);
+    const memo='Checkpoint originally saved';
+    store.progress(id,first.claim_id,'CHECKPOINT v1: '+JSON.stringify({key:'fixture-point',summary:memo,artifact_ids:[]}));
+    const checkpoint=store.db.prepare('SELECT seq,intent FROM work_checkpoints WHERE request_id=?').get(id);
+    ask(store,id,first,'q1'); store.releaseWorkerClaim(id,first.claim_id,first.epoch);
+    answer(store,id,'q1','exact fixture answer');
+    const expected=park(store,id).answer_digest;
+    store.db.close(); store=new Store(file);
+    store.db.prepare('UPDATE question_parks SET answer_digest=? WHERE request_id=? AND question_id=?').run('changed fixture bytes',id,'q1');
+    assert.equal(code(refusal(()=>claim(store,id,'run-b'))),'parked_answer_unverified');
+    assert.equal(store.db.prepare('SELECT MAX(epoch) epoch FROM claims WHERE request_id=?').get(id).epoch,first.epoch);
+    store.db.prepare('UPDATE question_parks SET answer_digest=? WHERE request_id=? AND question_id=?').run(expected,id,'q1');
+    store.db.prepare('UPDATE work_checkpoints SET summary=? WHERE seq=?').run('changed checkpoint',checkpoint.seq);
+    assert.equal(code(refusal(()=>claim(store,id,'run-b'))),'parked_answer_unverified');
+    store.db.prepare('UPDATE work_checkpoints SET summary=? WHERE seq=?').run(memo,checkpoint.seq);
+    const next=claim(store,id,'run-b');
+    assert.equal(next.parked_answer.checkpoint_seq,checkpoint.seq);
+    assert.equal(next.parked_answer.answer,'exact fixture answer');
+    assert.equal(next.parked_answer.answer_digest,expected);
+  } finally { store.db.close(); }
+});

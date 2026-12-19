@@ -170,7 +170,8 @@ test('a signature made for one use is refused in the others: auth proof, receipt
   const key=w.keyFor('req1'), effect=w.row(key);
   assert.equal(effect.state,'uncertain');
   const {installationId,incarnation,kid}=w.installation;
-  const facts={v:1,installation_id:installationId,incarnation,kid,effect_key:key,generation:effect.generation,body_digest:effect.body_digest,stage:'turn_started'};
+  const facts={v:1,installation_id:installationId,incarnation,kid,effect_key:key,generation:effect.generation,body_digest:effect.body_digest,
+    stage:'turn_started',session_id:SESSION,acceptance_seq:w.fixtureAcceptance.get(key),execution:{kind:'host_run',run_id:'fixture-run'}};
   const receipt=signed(w.keys,kid,{...facts,session_id:SESSION,observed_at_ms:w.wall(),receipt_id:'rcpt-0000000001'});
   const answer=signed(w.keys,kid,{...facts,query_id:'qid-0000000001'});
   const nonce=randomBytes(32).toString('base64url');
@@ -591,9 +592,78 @@ test('de-pair fences native readback before invocation and local answers cannot 
     const answer=await late.talk(...args);
     w.clock.now+=60000;
     return answer;
-  }),{ok:false,reason:'query_expired'});
+  }),{ok:false,reason:'query_window_expired'});
   w.tx(()=>depairInstallation(w.db,{installationId:w.installation.installationId,now:w.wall()}));
   assert.deepEqual(await read(late.talk),{ok:false,reason:'installation_revoked'});
   assert.equal(late.calls.queries,1);
   assert.equal(w.db.prepare('SELECT count(*) n FROM w2_host_receipts').get().n,0);
+});
+
+test('a paired fixture observation must match the original session and establish more than input storage',async t=>{
+  const w=world(t);
+  const runner=fakeRunner(w,{dieAt:'after-accept'});
+  await deliver(w,runner);
+  const key=w.keyFor('req1'), effect=w.row(key);
+  const acceptance=w.db.prepare('SELECT acceptance_seq FROM w2_host_acceptances WHERE effect_key=?').get(key).acceptance_seq;
+  const {installationId,incarnation,kid}=w.installation;
+  const facts={v:1,installation_id:installationId,incarnation,kid,effect_key:key,generation:effect.generation,body_digest:effect.body_digest,
+    session_id:SESSION,acceptance_seq:acceptance,observed_at_ms:w.wall()};
+  const write=payload=>w.tx(()=>recordReceipt(w.db,w.effects,signed(w.keys,kid,payload),{now:w.clock.now,wallNow:w.wall(),expectedEffectKey:key}));
+  assert.equal(write({...facts,receipt_id:'fixture-wrong-session',session_id:'fixture-other-session',
+    stage:'turn_started',execution:{kind:'host_run',run_id:'fixture-run'}}).reason,'receipt_session_mismatch');
+  assert.equal(write({...facts,receipt_id:'fixture-input-only',stage:'turn_started'}).reason,'receipt_execution_unproven');
+  assert.equal(write({...facts,receipt_id:'fixture-storage-state',stage:'receiver_stored'}).ok,true);
+  assert.equal(w.row(key).state,'uncertain','storage says nothing about execution');
+  assert.equal(w.db.prepare('SELECT count(*) n FROM w2_resume_fetch_watch').get().n,0);
+  const observed=()=>w.effects.status('owner',w.clock.now).recent.find(x=>x.request_id==='req1').observations;
+  assert.equal(observed().receiver_input_stored_verified_ledger_ms,T0);
+  assert.equal(observed().matching_turn_verified_ledger_ms,null);
+  assert.equal(observed().explicit_owner_use_recorded,false);
+  assert.equal(write({...facts,receipt_id:'fixture-correct-run',stage:'turn_started',
+    execution:{kind:'host_run',run_id:'fixture-run'}}).state,'turn_started');
+  assert.equal(observed().matching_turn_verified_ledger_ms,T0);
+  w.tx(()=>noteResumeFetch(w.db,{requestId:'req1',now:T0+1}));
+  assert.equal(observed().owner_read_observed_ledger_ms,T0+1);
+  assert.equal(observed().explicit_owner_use_recorded,false,'owner read is not use');
+  w.tx(()=>markContinuationUsed(w.db,w.effects,{requestId:'req1'}));
+  assert.equal(observed().explicit_owner_use_recorded,true);
+});
+
+test('receipt readback keeps exact query scope and deadline, and never reroutes a weaker host observation',async t=>{
+  const w=world(t);
+  await deliver(w,fakeRunner(w,{queryStage:'host_accepted',dieAt:'after-accept'}));
+  const key=w.keyFor('req1');
+  assert.equal(w.row(key).state,'host_accepted','an exact host acceptance read is not an unknown or a started turn');
+  const row=w.row(key);
+  const fixture=fakeRunner(w,{queryStage:'turn_started'});
+  const read=(queryId,talk)=>readBack({store:w.store,effects:w.effects,command:{argv:['r'],tail:[]},row,queryId,talk,
+    now:()=>w.clock.now,wallNow:w.wall});
+  const wrong=await read('fixture-query-foreign',(_,args)=>{
+    const received=args.slice();
+    received[2]='eff_fixture_other';
+    return fixture.talk(null,received);
+  });
+  assert.equal(wrong.reason,'receipt_effect_mismatch');
+  const expired=await read('fixture-query-expired',async (...args)=>{
+    const reply=await fixture.talk(...args);
+    w.clock.now+=60_000;
+    return reply;
+  });
+  assert.equal(expired.reason,'query_window_expired');
+  assert.notEqual(w.row(key).state,'turn_started');
+  assert.equal(w.db.prepare("SELECT count(*) n FROM w2_host_receipts WHERE stage='turn_started'").get().n,0);
+});
+
+test('a changed observation cannot reuse a signed receipt ID',async t=>{
+  const w=world(t);
+  await deliver(w,fakeRunner(w,{dieAt:'after-accept'}));
+  const key=w.keyFor('req1'), row=w.row(key);
+  const {installationId,incarnation,kid}=w.installation;
+  const facts={v:1,installation_id:installationId,incarnation,kid,effect_key:key,generation:row.generation,body_digest:row.body_digest,
+    session_id:SESSION,acceptance_seq:w.fixtureAcceptance.get(key),observed_at_ms:w.wall(),receipt_id:'fixture-one-receipt'};
+  const write=value=>w.tx(()=>recordReceipt(w.db,w.effects,signed(w.keys,kid,value),{now:w.clock.now,wallNow:w.wall(),expectedEffectKey:key}));
+  assert.equal(write({...facts,stage:'receiver_stored'}).ok,true);
+  assert.equal(write({...facts,stage:'receiver_stored'}).replayed,true);
+  assert.equal(write({...facts,stage:'turn_started',execution:{kind:'host_run',run_id:'fixture-run'}}).reason,'receipt_id_conflict');
+  assert.equal(w.row(key).state,'uncertain');
 });

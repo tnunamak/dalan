@@ -16,7 +16,7 @@ import {retryBackoffMs} from './w2-effects.mjs';
 export const DELIVERY_ATTEMPTS=3;
 export const DELIVERY_WINDOW_MS=15*60*1000;
 export const W2_HOST_RECEIPT_PROTOCOL_VERSION=1;
-export const RECEIPT_STAGES=Object.freeze(['turn_started','uncertain','preaccept_rejected']);
+export const RECEIPT_STAGES=Object.freeze(['turn_started','receiver_stored','uncertain','preaccept_rejected']);
 
 const NAT=value=>Number.isSafeInteger(value)&&value>=0;
 const DIGEST=/^[0-9a-f]{64}$/;
@@ -184,7 +184,7 @@ function applyStage(effects,row,stage,reason) {
     if(row.state==='uncertain') return effects.transition(key,'uncertain','turn_started','turn_started:readback');
     return false;
   }
-  if(stage==='uncertain'||stage==='host_accepted'||stage==='not_observed')
+  if(stage==='uncertain'||stage==='not_observed')
     return row.state==='host_accepted'?effects.transition(key,'host_accepted','uncertain',`uncertain:${reason}`):false;
   return false;
 }
@@ -205,7 +205,7 @@ const sameReadback=(a,b)=>b&&['effect_key','generation','body_digest','installat
 
 /** Store a signed receipt from the installation and promote the effect. Verified against the current-incarnation key, and
  *  bound to the exact effect, generation and body: a receipt for anything else is refused and changes nothing. */
-export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',queryId=null}) {
+export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',queryId=null,expectedEffectKey=null}) {
   if(!Number.isSafeInteger(wallNow)) throw new TypeError('w2_wall_time_required');
   requireTransaction(db);
   const decoded=decodeSigned(signed??{});
@@ -213,6 +213,8 @@ export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',qu
   const {bytes,payload}=decoded;
   if(payload.v!==W2_HOST_RECEIPT_PROTOCOL_VERSION||payload.kid!==signed.kid) return {ok:false,reason:'receipt_malformed'};
   if(source==='query'&&(typeof queryId!=='string'||payload.query_id!==queryId)) return {ok:false,reason:'query_id_mismatch'};
+  if(source!=='query'&&Object.hasOwn(payload,'query_id')) return {ok:false,reason:'receipt_malformed'};
+  if(expectedEffectKey!==null&&payload.effect_key!==expectedEffectKey) return {ok:false,reason:'receipt_effect_mismatch'};
   const allowed=source==='query'?[...RECEIPT_STAGES,'host_accepted','not_observed']:RECEIPT_STAGES;
   if(!allowed.includes(payload.stage)) return {ok:false,reason:'receipt_stage_invalid'};
   const proof=verifyReceiptSignature(db,{installationId:payload.installation_id,incarnation:payload.incarnation,kid:payload.kid,
@@ -224,8 +226,16 @@ export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',qu
     row.body_digest!==payload.body_digest) return {ok:false,reason:'receipt_effect_mismatch'};
   const refused=readbackAuthority(db,row,wallNow);
   if(refused)return {ok:false,reason:refused};
-  const binding=bindingRow(db,row.binding_id);
-  if(!binding||binding.enabled!==1||binding.generation!==row.generation) return {ok:false,reason:'receipt_binding_changed'};
+  if(payload.session_id!==row.session_id) return {ok:false,reason:'receipt_session_mismatch'};
+  if(['turn_started','receiver_stored','host_accepted'].includes(payload.stage)) {
+    const accepted=db.prepare('SELECT * FROM w2_host_acceptances WHERE effect_key=?').get(row.effect_key);
+    if(!accepted||accepted.installation_id!==row.installation_id||accepted.incarnation!==row.incarnation||
+      payload.acceptance_seq!==accepted.acceptance_seq) return {ok:false,reason:'receipt_acceptance_mismatch'};
+  }
+  // An input append, transport ACK or old installer receipt cannot attest execution of a matching run.
+  if(payload.stage==='turn_started'&&(payload.execution?.kind!=='host_run'||
+    typeof payload.execution.run_id!=='string'||!/^[-A-Za-z0-9_]{8,128}$/.test(payload.execution.run_id)))
+    return {ok:false,reason:'receipt_execution_unproven'};
   const receiptId=source==='query'?`q_${queryId}`:payload.receipt_id;
   if(typeof receiptId!=='string'||!/^[A-Za-z0-9_-]{8,64}$/.test(receiptId)) return {ok:false,reason:'receipt_malformed'};
   if(source==='receipt'&&payload.session_id!==row.session_id)return {ok:false,reason:'receipt_session_mismatch'};
@@ -235,7 +245,12 @@ export function recordReceipt(db,effects,signed,{now,wallNow,source='receipt',qu
   const inserted=db.prepare(`INSERT OR IGNORE INTO w2_host_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(receiptId,row.effect_key,
     payload.installation_id,payload.incarnation,payload.kid,payload.stage,source,signed.payload_b64,signed.signature,
     NAT(payload.observed_at_ms)?payload.observed_at_ms:null,now).changes===1;
-  if(!inserted) return {ok:true,replayed:true,state:effectRow(db,row.effect_key).state};
+  if(!inserted) {
+    const prior=db.prepare('SELECT effect_key,source,payload_b64,signature FROM w2_host_receipts WHERE receipt_id=?').get(receiptId);
+    if(prior?.effect_key!==row.effect_key||prior.source!==source||prior.payload_b64!==signed.payload_b64||prior.signature!==signed.signature)
+      return {ok:false,reason:'receipt_id_conflict'};
+    return {ok:true,replayed:true,state:effectRow(db,row.effect_key).state};
+  }
   const promoted=applyStage(effects,row,payload.stage,String(payload.reason??payload.stage).slice(0,120));
   // The owner may record its use (Store.integrated) before this receipt arrives, while the effect was host_accepted or
   // uncertain and markContinuationUsed had nothing to mark. Then the turn is used now, in this transaction, with no watch.
@@ -453,7 +468,7 @@ export async function deliverContinuation({store,effects,command,installation,ex
         return {op:'accept_result',...result};
       }
       if(message.op==='receipt') {
-        const r=tx(()=>recordReceipt(db,effects,message,{now:now(),wallNow:wallNow()}));
+        const r=tx(()=>recordReceipt(db,effects,message,{now:now(),wallNow:wallNow(),expectedEffectKey:expectedKey}));
         return {op:'receipt_result',ok:r.ok,...(r.ok?{}:{reason:r.reason})};
       }
       if(message.op==='bye') return null;
@@ -509,7 +524,7 @@ export async function readBack({store,effects,command,row,queryId,talk=talkToRun
   const refused=store.transaction(gate);
   if(refused)return {ok:false,reason:refused};
   const {final}=await talk(command,['query','--effect-key',row.effect_key,'--generation',String(row.generation),
-    '--body-digest',row.body_digest,'--query-id',queryId],()=>null,{timeoutMs:30000});
+    '--body-digest',row.body_digest,'--query-id',queryId,'--session',row.session_id],()=>null,{timeoutMs:30000});
   return store.transaction(()=>{
     const refused=gate();
     if(refused)return {ok:false,reason:refused};
@@ -517,7 +532,9 @@ export async function readBack({store,effects,command,row,queryId,talk=talkToRun
     const payload=decodeSigned(final??{})?.payload;
     const exact=payload&&payload.effect_key===row.effect_key&&payload.generation===row.generation&&payload.body_digest===row.body_digest&&
       payload.installation_id===row.installation_id&&payload.incarnation===row.incarnation;
-    const answer=received<started||received-started>=60000?{ok:false,reason:'query_expired'}:exact?recordReceipt(store.db,effects,final,{now:now(),wallNow:wallNow(),source:'query',queryId}):
+    const fresh=NAT(started)&&NAT(received)&&received>=started&&received-started<60000;
+    const answer=!fresh?{ok:false,reason:'query_window_expired'}:exact?
+      recordReceipt(store.db,effects,final,{now:now(),wallNow:received,source:'query',queryId,expectedEffectKey:row.effect_key}):
       {ok:false,reason:payload?'receipt_effect_mismatch':'no_answer'};
     if(!answer.ok&&effectRow(store.db,row.effect_key)?.state==='host_accepted')
       effects.transition(row.effect_key,'host_accepted','uncertain',`uncertain:readback_${answer.reason}`);

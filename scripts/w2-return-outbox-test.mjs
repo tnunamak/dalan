@@ -19,9 +19,9 @@ const {W24_PARTS,recordW24Receipt}=await import('../src/w2-route-qualification.m
 const T0=Date.now()-60000, MIN=60000, SESSION='11111111-2222-4333-8444-555555555555';
 const limits={intervalMs:10*MIN,maxCount:3,silenceMs:20*MIN,leaseMs:60*MIN};
 let n=0;
-function harness(t) {
+function harness(t,capacity=10) {
   const w={clock:{now:T0}};
-  const store=new Store(path.join(home,`bridge-${++n}.db`),{now:()=>w.clock.now,capacity:10,limits});
+  const store=new Store(path.join(home,`bridge-${++n}.db`),{now:()=>w.clock.now,capacity,limits});
   t.after(()=>store.db.close());
   const dir=fs.mkdtempSync(path.join(home,'run-'));
   const transcript=path.join(dir,'s.jsonl');
@@ -34,7 +34,7 @@ function harness(t) {
   for(const part of W24_PARTS) recordW24Receipt(store.db,{part,evidenceRef:`fixture-w24-${part}`,now:T0});
   const submit=id=>{
     store.submit({schema_version:1,request_id:id,brief:'outbox',inputs:[],expected_output:'one',execution_scope:'read-only'},{mode:'resume',address:`claude:${SESSION}`},'','owner');
-    return store.claim(id,'worker-a','sub-a',10);
+    return store.claim(id,'worker-a','sub-a',capacity);
   };
   const finish=(id,claim)=>store.finish(id,claim.claim_id,'completed','done','ok','sub-a',{artifacts:[]},'dot');
   const route=`resume:claude:${SESSION}`;
@@ -95,4 +95,18 @@ test('W2a-18 (c): delivering the same notification twice sends once',async t=>{
   assert.equal(first.state,'delivered',JSON.stringify(first));
   assert.equal((await h.send(row)).state,'delivered','a replay is answered from the ledger');
   assert.equal(h.runner.calls.ownerTurns,1,'one notification, one send');
+});
+
+test('a committed terminal and intent release the worker without any owner delivery ACK',t=>{
+  const h=harness(t,1);
+  const id='req_ack_not_veto', grant=h.submit(id);
+  h.finish(id,grant);
+  const [notification]=notificationIds(h.store,id);
+  const original=h.store.readW2Inbox(id,'owner');
+  assert.equal(original.state,'terminal');
+  assert.equal(h.store.db.prepare('SELECT state FROM notifications WHERE id=?').get(notification).state,'pending');
+  assert.equal(h.store.db.prepare("SELECT count(*) n FROM claims c JOIN assignments a USING(request_id) WHERE c.request_id=? AND c.state='active' AND a.status='claimed'").get(id).n,0);
+  assert.ok(h.submit('req_ack_next_lane').claim_id,'a subsequent grant does not wait for the first result ACK');
+  assert.deepEqual(h.store.readW2Inbox(id,'owner'),original);
+  assert.equal(h.runner.calls.talks,0,'no receiver had to run');
 });

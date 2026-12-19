@@ -479,3 +479,16 @@ test('the owner job projection shows a durable wake hold with no invented charge
   assert.match(formatGetSummary({wake_accounting:result},{id,cli:'dalan'}),/Last wake hold: parent_stopped/);
   assert.doesNotMatch(formatGetSummary({wake_accounting:result},{id,cli:'dalan'}),/Wake cap charges/);
 });
+
+test('a T3 command ACK is transport acceptance, not an observed host start',t=>{
+  const {effects,tx,reserve,state}=ledger(t);
+  const route='t3:fixture-thread';
+  effects.bind({owner:'o',kind:'continue',route,enabled:true,maxUnitCost:1});
+  const r=reserve({requestId:'fixture-acked',route});
+  assert.equal(effects.markSending(r.effectKey),true);
+  tx(()=>effects.transition(r.effectKey,'sending','host_accepted','host_accepted:t3'));
+  const view=effects.status('o',state.now).recent[0];
+  assert.equal(view.state,'sent_unconfirmed');
+  assert.equal(view.reason,'transport_accepted:t3');
+  assert.equal(view.observations,undefined);
+});

@@ -120,7 +120,8 @@ export function markerWatcher(file,from,marker) {
 export const userRecordWith=(file,from,marker)=>markerWatcher(file,from,marker)();
 
 /** Resume the recorded session with the prompt, then print a delivered receipt only when the transcript shows a new user record
- *  carrying the effect id. Anything else prints nothing and exits non-zero: the bridge records the send as uncertain. */
+ *  carrying the effect id. This receipt means stored input only, not an observed turn or model execution.
+ *  Anything else prints nothing and exits non-zero: the bridge records the send as uncertain. */
 export async function resumeRun([harness,sessionId,effectId,prompt],{dataDir,env=process.env,timeoutMs=Math.min(Number(env.DALAN_RESUME_RUN_TIMEOUT_MS)||22000,25000),pollMs=100}) {
   if(harness!=='claude'||!sessionId||!effectId||!prompt) throw new Error('usage: dalan resume-run claude SESSION_ID EFFECT_ID PROMPT');
   const target=inspectClaudeSession({dataDir,sessionId});
