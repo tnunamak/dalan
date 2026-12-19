@@ -113,7 +113,7 @@ function world({ repos, start = '2026-12-14T00:00:00Z' }) {
   };
   w.applyImpl = async ({ expectedSha }) => ({ sha: sha(`fixed-${expectedSha}-${w.calls.applyFix.length}`), ready: true });
   w.ops = {
-    scanReceipts: async ({ sinceMs, settled }) => { w.calls.scan.push({ sinceMs, settled }); return [...w.jobs.keys()].filter(id => !settled.has(id)).map(id => ({ id, capability: 'c'.repeat(64) })); },
+    scanReceipts: async ({ settled }) => { w.calls.scan.push({ settled }); return [...w.jobs.keys()].filter(id => !settled.has(id)).map(id => ({ id, capability: 'c'.repeat(64) })); },
     statuses: async items => items.map(item => ({ id: item.id, status: w.jobs.get(item.id).status })),
     getJob: async id => { w.calls.getJob.push(id); if (!w.jobs.has(id)) throw new Error(`no job ${id}`); return structuredClone(w.jobs.get(id)); },
     getPull: async (repo, number) => (w.pulls.get(repo) ?? []).find(item => item.number === number) ?? null,
@@ -312,8 +312,8 @@ test('a job that is not eligible is fetched once, not on every pass', async () =
   for (const id of ['job-cancelled-1', 'steward-fix-9-abcdef0']) assert.equal(countOf(w.calls.getJob, id), 0, id);
   assert.deepEqual(w.calls.materialize, []);
   assert.equal(w.record.get('ineligible:job-readonly-1').action, 'ineligible');
-  // The scan asks for jobs from 48 hours before publish_since.
-  assert.equal(w.calls.scan[0].sinceMs, Date.parse('2026-12-01T00:00:00Z') - 48 * 3600 * 1000);
+  // The scan is not bounded by submission time; the finish time decides.
+  assert.equal(w.calls.scan[0].sinceMs, undefined);
   // A reason that depends on the policy is forgotten when the policy changes; the others stay.
   w.policy = { ...policyOf({ [REPO]: repoEntry(), 'acme/quiet': repoEntry() }), policy_sha256: 'policy-2' };
   await w.pass();
@@ -388,20 +388,53 @@ test('a job that finishes after more than 80 newer submissions is still publishe
   record.close();
 });
 
+test('a job submitted long before publish_since but finished inside the window publishes exactly once', async () => {
+  // Receipt mtimes are the submission times: both jobs were submitted weeks before publish_since (2026-12-01), far
+  // beyond any submission lookback. Only the finish time separates them.
+  const { directory, ids } = receiptHome(2, { base: Date.parse('2026-11-01T00:00:00Z') });
+  const [qualifying, preCutoff] = ids;
+  const policy = policyOf({ [REPO]: repoEntry() });
+  const finishedAt = new Map([[qualifying, '2026-12-10T00:00:00.000Z'], [preCutoff, '2026-11-20T00:00:00.000Z']]);
+  const jobs = new Map(ids.map(id => [id, finishedJob(id, { at: finishedAt.get(id) })]));
+  const batches = [], fetched = [], published = [];
+  const request = async (route, method, payload) => {
+    if (route === '/owner-states') {
+      batches.push(payload.items.map(item => item.id));
+      return { states: payload.items.map(item => ({ request_id: item.id, status: 'finished', inbox: { finished_at: finishedAt.get(item.id) } })) };
+    }
+    const id = new URL(route, 'http://x').searchParams.get('id');
+    fetched.push(id);
+    return jobs.get(id);
+  };
+  const ops = { ...createStewardOps({ home: directory, receipts: directory, request, receiptFor: () => ({ token: 't' }) }, { policy }),
+    materialize: async ({ id }) => { published.push(id); return { published: true, pr_url: `https://github.com/${REPO}/pull/1`, verified_head_sha: sha(id) }; } };
+  const record = openRecord(scratch('record'));
+  const pass = () => runStewardPass({ policy, record, ops, now: () => new Date('2026-12-14T00:00:00Z') });
+  await pass();
+  assert.deepEqual(published, [qualifying]);
+  assert.deepEqual(fetched, [qualifying], 'the pre-cutoff finish is rejected from its finish time, never fetched');
+  assert.equal(JSON.parse(record.get(`ineligible:${preCutoff}`).detail).reason, 'finished_before_publish_since');
+  // Both are settled by finish, so the next pass scans neither and publishes nothing again.
+  await pass();
+  assert.equal(batches.length, 1, 'no owner-states request at all on the second pass');
+  assert.deepEqual(published, [qualifying]);
+  assert.deepEqual(fetched, [qualifying]);
+  record.close();
+});
+
 test('the receipt scan reads only what it needs', () => {
   const { directory, ids } = receiptHome(20, { minutesApart: 60 * 24 });
-  const day = i => Date.parse('2026-12-10T00:00:00Z') + i * 86400000;
-  // Everything from day 5 on, and nothing the caller marks as settled.
-  const found = scanOwnerReceipts(directory, { sinceMs: day(5), settled: new Set([ids[7], ids[8]]) });
-  assert.deepEqual(found.map(item => item.id), ids.slice(5).filter(id => id !== ids[7] && id !== ids[8]).reverse());
+  // Everything however old, and nothing the caller marks as settled.
+  const found = scanOwnerReceipts(directory, { settled: new Set([ids[7], ids[8]]) });
+  assert.deepEqual(found.map(item => item.id), ids.filter(id => id !== ids[7] && id !== ids[8]).reverse());
   assert.match(found[0].capability, /^[a-f0-9]{64}$/);
   // A receipt that is not private, or not a receipt, is ignored; a missing directory is empty.
   fs.chmodSync(ownerReceiptFile(directory, ids[19]), 0o644);
   fs.writeFileSync(path.join(directory, 'notes.txt'), 'x');
-  assert.equal(scanOwnerReceipts(directory, { sinceMs: 0 }).length, 19);
-  assert.deepEqual(scanOwnerReceipts(path.join(directory, 'missing'), { sinceMs: 0 }), []);
+  assert.equal(scanOwnerReceipts(directory).length, 19);
+  assert.deepEqual(scanOwnerReceipts(path.join(directory, 'missing')), []);
   fs.chmodSync(directory, 0o755);
-  assert.throws(() => scanOwnerReceipts(directory, { sinceMs: 0 }), /private receipt directory/);
+  assert.throws(() => scanOwnerReceipts(directory), /private receipt directory/);
 });
 
 test('owner states are read 500 at a time, and one unreadable receipt does not hide the rest', async () => {

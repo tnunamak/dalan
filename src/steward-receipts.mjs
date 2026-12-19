@@ -1,6 +1,7 @@
 // Every job this bridge home owns, found from its receipt directory. A receipt file is named by the hash of its request ID, so
-// the scan can skip jobs the steward has already settled without opening their files, and its mtime (set when the job was
-// submitted) bounds how far back to look.
+// the scan can skip jobs the steward has already settled without opening their files. Submission time must not bound the scan:
+// a job submitted long before publishing was enabled can still finish inside the publish window, and the finish time (read
+// from the bridge, below) is what bounds it -- a pre-window finish is settled once and never scanned again.
 import fs from 'node:fs';
 import path from 'node:path';
 import { ownerReceiptFile } from './paths.mjs';
@@ -9,8 +10,8 @@ import { readReceiptHeader } from './recent-requester-jobs.mjs';
 const receiptName = /^[a-f0-9]{64}\.json$/;
 export const OWNER_STATES_BATCH = 500;
 
-// Receipts at or after sinceMs whose IDs are not in `settled`, as [{id, capability}], newest first.
-export function scanOwnerReceipts(directory, { sinceMs, settled = new Set() }) {
+// Receipts whose IDs are not in `settled`, as [{id, capability}], newest submission first.
+export function scanOwnerReceipts(directory, { settled = new Set() } = {}) {
   const uid = process.getuid();
   let folder;
   try { folder = fs.lstatSync(directory); }
@@ -24,7 +25,7 @@ export function scanOwnerReceipts(directory, { sinceMs, settled = new Set() }) {
     let stat;
     try { stat = fs.lstatSync(file); }
     catch (error) { if (error.code === 'ENOENT') continue; throw error; }
-    if (!stat.isFile() || stat.uid !== uid || (stat.mode & 0o777) !== 0o600 || stat.mtimeMs < sinceMs) continue;
+    if (!stat.isFile() || stat.uid !== uid || (stat.mode & 0o777) !== 0o600) continue;
     const proof = readReceiptHeader(directory, file, uid);
     if (proof) found.push({ time: stat.mtimeMs, id: proof.id, capability: proof.capability });
   }
@@ -42,7 +43,7 @@ export async function ownerStatuses(request, items, { onUnreadable = () => {}, o
       const reply = await request('/owner-states', 'POST', { items: batch.map(({ id, capability }) => ({ id, capability })) });
       for (const state of reply.states ?? []) {
         if (state.error) onItemError(state.request_id, String(state.error));
-        else if (state.request_id) out.push({ id: state.request_id, status: state.status });
+        else if (state.request_id) out.push({ id: state.request_id, status: state.status, finished_at: state.inbox?.finished_at ?? state.finished_at ?? null });
       }
     } catch (error) {
       // The bridge being away or restarting says nothing about one receipt.

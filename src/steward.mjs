@@ -15,7 +15,6 @@ const OWNER_ALERT_REASONS = new Set(['check_receipt_absent', 'check_failed']);
 const MAX_PUBLISH_ERROR_ATTEMPTS = 5;
 const NO_EVIDENCE = 'no_failure_evidence';
 const MAX_NO_EVIDENCE_PASSES = 3;
-const SUBMIT_LEAD_MS = 48 * HOUR_MS;
 const MAX_APPLY_ERROR_ATTEMPTS = 5;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
 const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
@@ -87,11 +86,11 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   // ---- 1. Publish finished patches ----
   const publishing = Object.values(policy.repos).some(entry => entry.publish);
   if (publishing) await guard('publish', async () => {
-    // Every receipt submitted since a little before the cutover, minus what is already settled. The extra 48 hours let a job
-    // submitted shortly before the cutover and finished after it publish; publish_since still decides by the finish time.
-    const sinceMs = Date.parse(policy.publish_since) - SUBMIT_LEAD_MS;
+    // Every unsettled receipt, however long ago it was submitted: publish_since decides by the finish time, so a job
+    // submitted well before the cutover and finished after it is still found. The scan stays bounded because a finish
+    // before the cutover is settled below (once, without fetching the job) and drops out of later scans.
     const candidates = [];
-    for (const item of await ops.scanReceipts({ sinceMs, settled: record.settledPublishIds(policy.policy_sha256) })) {
+    for (const item of await ops.scanReceipts({ settled: record.settledPublishIds(policy.policy_sha256) })) {
       if (STEWARD_JOB.test(item.id)) { ineligible(item.id, 'steward_job'); continue; }
       candidates.push(item);
     }
@@ -107,6 +106,9 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     for (const job of await ops.statuses(candidates, options)) {
       if (job.status === 'cancelled') { ineligible(job.id, 'cancelled'); continue; }
       if (job.status !== 'finished') continue;
+      // The bridge's finish time is the cursor: before the cutover it can never publish, so settle it here instead of
+      // fetching it. An unknown finish time falls through to publishOne, which rechecks the report time itself.
+      if (job.finished_at && !(Date.parse(job.finished_at) >= Date.parse(policy.publish_since))) { ineligible(job.id, 'finished_before_publish_since', { policyBound: true }); continue; }
       await guard(job.id, () => publishOne(job.id));
     }
   });
