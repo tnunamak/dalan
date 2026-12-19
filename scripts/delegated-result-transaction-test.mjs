@@ -372,16 +372,17 @@ test('ReadOnlyResultSaysNoChangeToCheck: a job with no change never blames a mis
   assert.deepEqual([verification.state,verification.reason,verification.plan,verification.checks],['not_run','no_change_to_check',null,[]]);
 });
 
-function landingFixture(t,{approval=true,publication='branch',observation='confirmed',qualification=true}={}) {
+function landingFixture(t,{approval=true,publication='branch',observation='confirmed',qualification=true,canonical=false}={}) {
   const dir=mkdtempSync(join(tmpdir(),'dalan-landing-ledger-'));
   const file=join(dir,'result.sqlite'), id='result-with-landing', repo='fixture/repo', base='a'.repeat(40), tree='c'.repeat(64), head='d'.repeat(40);
   let now=Date.parse('2026-12-18T06:00:00Z'), reads=0, current=observation, confirmed=null;
-  const deadline=now+30_000;
+  const deadline=now+(canonical?900_000:30_000);
+  let op, observationAt;
   const open=()=>new Store(file,{now:()=>now,...(qualification?{readDelegatedLandingProof:exact=>{
     reads++;
-    confirmed??={...exact,operation_id:id+'~1',branch_ref:'refs/heads/dalan/v1/'+head,head_sha:head,
+    confirmed??={...exact,operation_id:id+'~1',branch_ref:op?.branch_ref??('refs/heads/dalan/v1/'+head),head_sha:head,
       verification_receipt_id:'verify-exact',w4_receipt_id:'qualified-w4',deadline_ms:deadline,authority_until_ms:deadline+10_000};
-    return current===null?null:{...confirmed,qualification:'exact_w3_w4',observed_ms:now,
+    return current===null?null:{...confirmed,qualification:'exact_w3_w4',observed_ms:observationAt??now,
       observation:current==='wrong'||current==='wrong-patch'?'confirmed':current,
       ...(current==='wrong'?{operation_id:id+'~2'}:current==='wrong-patch'?{patch_sha256:'9'.repeat(64)}:{})};
   }}:{})});
@@ -395,6 +396,11 @@ function landingFixture(t,{approval=true,publication='branch',observation='confi
       VALUES('fixture-landing-grant','["requester"]','fixture','outbound_only','unknown','none',?)`).run(store.stamp());
     store.setPublishGrant('fixture-landing-grant',['repo:'+repo]);
     store.db.prepare("UPDATE assignments SET relationship_id='fixture-landing-grant' WHERE request_id=?").run(id);
+  }
+  if(canonical) {
+    const reserved=store.publication.reserve({stage:'branch',request_id:id,repo,fields:['fixture','github.com','fixture','repo','fixture','repo','refs/heads/main',base,id,1,head]});
+    assert.equal(reserved.ok,true);
+    op=reserved.op;
   }
   const grant=store.claim(id,'fixture',subject,10,null,worker,'first',120_000);
   const claim=grant.claim_id, epoch=grant.epoch, report_id='report_00000000-0000-4000-8000-000000000001';
@@ -410,7 +416,14 @@ function landingFixture(t,{approval=true,publication='branch',observation='confi
   const status=()=>store.get(id).report.delegated_result;
   return {get store(){return store;}, id,deadline,complete,status,readCount:()=>reads,
     setObservation(value){current=value;}, setTime(value){now=value;},
-    reopen(){store.db.close();store=open();}};
+    reopen(){store.db.close();store=open();},
+    recordLate(){
+      const out=store.publication.observe({op_id:op.op_id,kind:'branch_head',head});
+      assert.equal(out.op.terminal,'publication_indeterminate');
+      const observed=out.op.observations.at(-1);
+      observationAt=observed.at_ms;
+      return observed;
+    }};
 }
 
 test('E8 landing needs both branch intent and exact owner authority, without enabling a default route',t=>{
@@ -478,4 +491,47 @@ test('E8 uncertain exact operation holds the terminal outbox and settles once fr
     assert.equal(f.status().landing.state,resolution==='confirmed'?'published':'indeterminate');
     assert.equal(f.status().obligations.find(o=>o.kind==='delivery').state,'done');
   }
+});
+
+test('E8 keeps the original terminal and links one authorized late publication observation',t=>{
+  const f=landingFixture(t,{observation:'unresolved',canonical:true});
+  const first=f.complete();
+  f.setTime(f.deadline);
+  assert.equal(f.status().landing.state,'indeterminate');
+  const event=f.store.get(f.id).result_delivery.event_id;
+  assert.equal(f.store.claimWaiterDelivery(f.id,0).id,event);
+  f.store.settleWaiterDelivery(event,false);
+  const prior=f.store.continuingEvents(f.id,owner,{limit:100}).next_cursor;
+  const binding={installation:'fixture-poll-only',harness:'fixture-inbox'};
+  const read=()=>f.store.readW2InboxPage(f.id,owner,binding,{limit:32});
+  const ordinary=read();
+  assert(ordinary.events.some(e=>e.kind==='completed'));
+  assert.equal(f.store.acknowledgeW2InboxPage(f.id,owner,binding,ordinary).position,ordinary.through);
+  assert.equal(f.status().landing.late_evidence,undefined);
+  f.setTime(f.deadline+1);
+  f.setObservation('confirmed');
+  assert.equal(f.status().landing.late_evidence,undefined,'a callback alone is not a retained W3 receipt');
+  const observation=f.recordLate();
+  f.setObservation('wrong');
+  assert.equal(f.status().landing.late_evidence,undefined);
+  f.setObservation('confirmed');
+  f.reopen();
+  const result=f.status();
+  assert.equal(result.landing.state,'indeterminate');
+  assert.equal(result.completion.state,'terminal');
+  assert.deepEqual(result.landing.late_evidence,{operation_id:f.id+'~1',revision:observation.revision,
+    observed_at:new Date(f.deadline+1).toISOString(),disposition:'historical_exact_branch'});
+  assert.equal(f.complete().receipt_id,first.receipt_id);
+  f.reopen();
+  assert.deepEqual(f.status().landing.late_evidence,result.landing.late_evidence);
+  assert.equal(f.store.claimWaiterDelivery(f.id,0),null);
+  assert.throws(()=>f.store.continuingEvents(f.id,'unrelated-owner',{after:prior}),/owner|not found/i);
+  const notices=f.store.continuingEvents(f.id,owner,{after:prior}).events;
+  assert.deepEqual(notices.map(x=>[x.kind,x.operation,x.revision]),[['publication_evidence',f.id+'~1',observation.revision]]);
+  const page=read();
+  assert.deepEqual(page.events.map(x=>[x.sequence,x.kind]),[[notices[0].seq,'publication_evidence']]);
+  assert.equal(f.store.acknowledgeW2InboxPage(f.id,owner,binding,page).position,page.through);
+  assert.deepEqual(read().events,[]);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM delegated_landing_corrections').get().n,1);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM publication_observations WHERE kind=\'branch_head\'').get().n,1);
 });
