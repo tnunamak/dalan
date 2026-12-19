@@ -129,3 +129,39 @@ test('a queued command grant is rechecked after preparation without running a co
   await f.replace(command,()=>{});
   assert.equal(launchGuard(),false,'pending start may not run under the old generation');
 });
+
+for(const [operation,suffix] of [['replace','.tmp'],['replace','.previous'],['unsave','.removed']]){
+  test(`committed ${operation} withdraws old attachments despite ${suffix} cleanup failure`,async t=>{
+    const f=setup(t);
+    f.saved.save(spec());
+    f.submit(original);
+    // This attachment predates the generation fence, so it remains callable until
+    // the route performs its existing registry withdrawal.
+    const prepared=await createLentTools({store:f.s}).prepareAttach(f.registry,[spec()],{requestId:original,worker});
+    f.commit(original,{prepared,expiries:{}});
+    const c=f.claim(original),hash=f.list()[0].schema_hash;
+    assert.equal(f.registry.getTool(name).handler.saved_generation,undefined);
+    await assert.doesNotReject(()=>f.read(c,hash));
+    let cleaned=0,withdrawals=0;
+    const rm=fs.rmSync;
+    const denied=t.mock.method(fs,'rmSync',(target,opts)=>{
+      if(path.dirname(String(target))===f.saved.dir&&String(target).endsWith(suffix)){
+        cleaned++;
+        throw Object.assign(Error('fixture optional cleanup denied'),{code:'EACCES'});
+      }
+      return rm(target,opts);
+    });
+    const withdraw=n=>{assert.equal(n,name);withdrawals++;f.registry.remove(n);return [n];};
+    try{
+      const output=operation==='replace'
+        ?await f.replace(spec('new exact fixture'),withdraw)
+        :(()=>{const removed=f.saved.unsave(name);withdraw(removed.name);return removed;})();
+      assert.equal(output.name,name);
+      assert.equal(withdrawals,1);
+      assert.equal(cleaned,1);
+      assert.deepEqual(f.saved.names(),operation==='replace'?[name]:[]);
+      assert.equal(f.saved.read(name)?.handler.files[0].text,operation==='replace'?'new exact fixture':undefined);
+      await assert.rejects(()=>f.read(c,hash),{code:'tool_unavailable'});
+    }finally{denied.mock.restore();}
+  });
+}
