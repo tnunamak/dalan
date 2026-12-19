@@ -97,7 +97,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             value.code==='subagent_offer_unresolved'&&url.pathname==='/submit'&&typeof value.unresolved_request_id==='string'?{code:value.code,unresolved_request_id:value.unresolved_request_id.slice(0,128),remedies:['wait','stop','overlap']}:{},
             (['unknown_request','owner_unattributable'].includes(value.code)||
               url.pathname==='/get'&&['work_offer_conflict','work_offer_unverified'].includes(value.code)||
-              url.pathname==='/artifact'&&[ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH].includes(value.code))?{code:value.code}:{},
+              url.pathname==='/artifact'&&[ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH].includes(value.code)||
+              url.pathname==='/cancel-if-queued'&&res.statusCode===409&&value.code==='withdrawal_key_conflict')?{code:value.code}:{},
             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
         }
         else resolve(value);

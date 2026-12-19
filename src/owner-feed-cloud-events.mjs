@@ -1,6 +1,6 @@
 import { writeProblem } from './http-problems.mjs';
 import {randomUUID} from 'node:crypto';
-import {ownerWakeEnvelope} from './owner-wake-envelope.mjs';
+import {hasOwnerCloudEventType,ownerWakeEnvelope} from './owner-wake-envelope.mjs';
 
 export const ownerCloudEventsMediaType='application/cloudevents-batch+json';
 const key='owner-cloudevents-source-v1';
@@ -22,15 +22,13 @@ export function writeOwnerCloudEventsPage({store,res,requestId,owner,options}) {
     writeProblem(res,503,{error:'owner event feed unavailable'});
     return;
   }
-  const kind=options.kind;
-  // continuingPage filters on the projected kind (raw accepted -> result_accepted), so pass kind through unchanged.
+  // Store authentication, verification gate and cursor apply to every scanned row, not just
+  // the subset this negotiated format can express. Keep its cursor even on an empty batch.
   const page=store.continuingEvents(requestId,owner,options);
-  // continuingPage already projects the kind (raw claimed -> accepted, raw accepted -> result_accepted), so the event's kind is the one to send.
-  const envelopes=page.events.flatMap(event=>{
-    if(kind&&kind!==event.kind)return [];
-    return [ownerWakeEnvelope({bridge_scope:source(store.db),event})];
-  });
+  const envelopes=page.events.filter(event=>hasOwnerCloudEventType(event.kind))
+    .map(event=>ownerWakeEnvelope({bridge_scope:source(store.db),event}));
   const body=JSON.stringify(envelopes);
   res.writeHead(200,{'content-type':ownerCloudEventsMediaType,'content-length':Buffer.byteLength(body),
-    'dalan-next-cursor':String(page.next_cursor),'dalan-has-more':String(page.has_more)}).end(body);
+    'dalan-next-cursor':String(page.next_cursor),'dalan-has-more':String(page.has_more),
+    ...(page.held?.reason==='verification_pending'?{'dalan-catch-up-held':'verification_pending'}:{})}).end(body);
 }

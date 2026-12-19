@@ -78,7 +78,7 @@ test('CLI receipt recovery guidance is reserved for exact accepted work without 
 
   const refused=await offer({isError:true,structuredContent:{...ids,code:'offer_refused',
     request_certainty:'declined',cli_receipt:'unavailable'}});
-  assert.deepEqual(refused,{exitCode:1,value:{code:'offer_refused',request_certainty:'declined',
+  assert.deepEqual(refused,{exitCode:1,value:{code:'offer_refused',request_certainty:'declined',remedy:'review_refusal',
     error:'The offer was refused. No new work was created.'}});
 });
 
@@ -259,4 +259,48 @@ test('a top-level repo repeated as the only input, with no commit, is the shorth
     {repo:pin.github_repo,assignment:{inputs:[{github_repo:pin.github_repo,path:'docs'}]}},
     {assignment:{inputs:[{github_repo:pin.github_repo}]}},
   ]) assert.equal(withoutRepeatedRepository(kept),kept);
+});
+
+test('uncertain CLI offer preserves only the matching canonical recovery fingerprint',async t=>{
+  const {args}=fixture(t);
+  const {createHash}=await import('node:crypto');
+  const request_id=assignment.request_id;
+  const subagent_id='sg_'+createHash('sha256').update(request_id).digest('base64url');
+  const key={request_id,subagent_id,offer_fingerprint:'f'.repeat(64)};
+  let calls=0;
+  const offer=(recovery)=>requesterEvidenceOffer(args,{work:async name=>{
+    calls++; assert.equal(name,'dalan_work_offer');
+    return {isError:true,structuredContent:{code:'owner_result_unconfirmed',request_certainty:'unconfirmed',
+      recovery,retryable:true,fix:'resend this offer',private_body:'inert private text'}};
+  }});
+  const exact=await offer({tool:'dalan_work_recover',arguments:{...key,opaque_private:'inert private text'}});
+  assert.deepEqual(exact.value.recovery,{tool:'dalan_work_recover',arguments:key});
+  assert.equal(exact.value.remedy,'recover_exact_offer');
+  assert.equal(exact.value.request_certainty,'unconfirmed');
+  assert.doesNotMatch(JSON.stringify(exact),/retryable|resend|inert private text/);
+  const wrong=await offer({tool:'dalan_work_recover',arguments:{...key,subagent_id:'sg_'+'a'.repeat(43)}});
+  assert.equal(wrong.value.remedy,'inspect_original_id');
+  assert.equal(wrong.value.recovery.arguments.offer_fingerprint,undefined);
+  assert.equal(calls,2,'the wrapper never resubmits or recovers on its own');
+});
+
+test('a changed withdrawal key is a typed refusal, not a lost reply or a retry hint',async()=>{
+  const {ownerProblem}=await import('../src/owner-http-problems.mjs');
+  const key={request_id:'r091_fixture_key_conflict',subagent_id:'sg_'+'w'.repeat(32),command_key:'r091-wrong-fixture-key'};
+  const raw={code:'withdrawal_key_conflict',request_certainty:'declined'};
+  const route=createRequesterWorkRoute({credential:()=> 'inert-owner-capability',call:async(url,{method})=>{
+    if(url.startsWith('/get?'))return {request_id:key.request_id,subagent_id:key.subagent_id,offer:{state:'accepted'}};
+    assert.equal(url,'/cancel-if-queued'); assert.equal(method,'POST');
+    throw Object.assign(new Error('inert private error'),{kind:'http',http_status:409,...raw});
+  }});
+  const result=await route('dalan_work_withdraw',key);
+  assert.equal(result.isError,true);
+  assert.equal(result.structuredContent.code,'withdrawal_key_conflict');
+  assert.equal(result.structuredContent.remedy,'inspect_original_withdrawal');
+  assert.equal(result.structuredContent.request_certainty,'declined');
+  assert.doesNotMatch(JSON.stringify(result),/retry|recovery|inert private error|r091-wrong-fixture-key/);
+  const problem=ownerProblem(409,{...raw,error:'inert private error'});
+  assert.equal(problem.status,409);
+  assert.match(problem.type,/withdrawal-key-conflict$/);
+  assert.doesNotMatch(JSON.stringify(problem),/inert private error|retry/);
 });

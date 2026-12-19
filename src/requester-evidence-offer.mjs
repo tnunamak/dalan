@@ -1,6 +1,7 @@
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
+import {acceptabilityOf, REFUSAL_ACCEPTABILITY} from './refusal-acceptability.mjs';
 
 const maxAssignmentBytes=1024*1024;
 const valueFlags=new Set(['--file','--context-file','--worker','--execution']);
@@ -10,6 +11,22 @@ const requestId=/^[-\w]{8,128}$/;
 const cliRequestId=value=>!value.startsWith('--')&&requestId.test(value);
 const subagentId=/^sg_[A-Za-z0-9_-]{22,80}$/;
 const codeId=/^[a-z][a-z0-9_]{0,79}$/;
+const offerCodes=new Set([...Object.keys(REFUSAL_ACCEPTABILITY),'offer_refused','subagent_offer_unresolved']);
+const opaqueDigest=/^[a-f0-9]{64}$/;
+
+function unconfirmedOffer(code,original,reply){
+  // The shared local requester knows the canonical submitted intent. Forward
+  // only its exact recovery tuple; caller identities always come from the inputs.
+  const key=reply?.recovery?.arguments;
+  const fingerprint=reply?.recovery?.tool==='dalan_work_recover'&&key?.request_id===original.request_id&&
+    key?.subagent_id===original.subagent_id&&typeof key.offer_fingerprint==='string'&&opaqueDigest.test(key.offer_fingerprint)
+    ?key.offer_fingerprint:null;
+  return {exitCode:1,value:{code,...original,request_certainty:'unconfirmed',
+    remedy:fingerprint?'recover_exact_offer':'inspect_original_id',
+    error:fingerprint?'No matching receipt was returned. Recover this exact offer before considering any new submission.'
+      :'No matching receipt was returned. Inspect the original ID; that alone does not verify this offer. Do not submit it again while the outcome is unknown.',
+    recovery:{tool:'dalan_work_recover',arguments:{...original,...(fingerprint?{offer_fingerprint:fingerprint}:{})}}}};
+}
 const usage='dalan offer --file ASSIGNMENT.json --context-file RELATIVE.md --worker NAME --execution none|worker --json';
 
 export function parseEvidenceOffer(argv) {
@@ -76,22 +93,21 @@ export async function requesterEvidenceOffer(argv, {
 }={}) {
   const linked=follow||correct;
   const flags=linked?parseEvidenceFollow(argv):parseEvidenceOffer(argv);
-  if(!flags||(correct&&flags.local_context_file))return {exitCode:2,value:{code:correct?'invalid_active_correction_arguments':follow?'invalid_follow_arguments':'invalid_offer_arguments',error:correct?'dalan correct-active SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) --json':follow?followUsage:usage,request_certainty:'not_sent'}};
+  if(!flags||(correct&&flags.local_context_file))return {exitCode:2,value:{code:correct?'invalid_active_correction_arguments':follow?'invalid_follow_arguments':'invalid_offer_arguments',error:correct?'dalan correct-active SUBAGENT_ID PRIOR_REQUEST_ID (--file ASSIGNMENT.json | --request-id ID --brief TEXT) --json':follow?followUsage:usage,request_certainty:'not_sent',remedy:'correct_request'}};
   let assignment;
   try {
     assignment=flags.file?read(flags.file):{schema_version:1,request_id:flags.id,brief:flags.brief,inputs:[],execution_scope:'read-only',expected_output:'A plain-text answer.'};
     if(typeof assignment?.request_id!=='string'||!requestId.test(assignment.request_id))throw new Error('invalid request_id');
     if(linked&&assignment.request_id===flags.prior)throw new Error('same request');
     if(!linked&&flags.execution==='worker'&&assignment.execution_scope!=='implementation')
-      return {exitCode:2,value:{code:'implementation_scope_required',error:'Use --execution worker only for an explicitly authorized implementation assignment.',request_certainty:'not_sent'}};
+      return {exitCode:2,value:{code:'implementation_scope_required',error:'Use --execution worker only for an explicitly authorized implementation assignment.',request_certainty:'not_sent',remedy:'correct_request'}};
   } catch {
-    return {exitCode:2,value:{code:'invalid_work_assignment',error:'Select a readable ordinary assignment JSON file.',request_certainty:'not_sent'}};
+    return {exitCode:2,value:{code:'invalid_work_assignment',error:'Select a readable ordinary assignment JSON file.',request_certainty:'not_sent',remedy:'correct_request'}};
   }
   // These are the caller's original inputs, not IDs or instructions from an
   // unverified reply. A handle identifies work; it does not authorize a read.
   const original={request_id:assignment.request_id,
     subagent_id:linked?flags.handle:'sg_'+createHash('sha256').update(assignment.request_id).digest('base64url')};
-  const recover={...original,recovery:{tool:'dalan_work_recover',arguments:original}};
   let result;
   try {
     result=await work(correct?'dalan_work_correct':follow?'dalan_work_follow':'dalan_work_offer',{
@@ -102,24 +118,26 @@ export async function requesterEvidenceOffer(argv, {
       }:{worker:flags.worker,local_context_file:flags.local_context_file,require_local_context:true}),
     });
   } catch {
-    return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return a receipt. Look up the original request before retrying.',request_certainty:'unconfirmed',...recover}};
+    return unconfirmedOffer('work_receipt_unconfirmed',original);
   }
   const reply=result?.structuredContent;
   if(result?.isError===true){
-    const code=codeId.test(reply?.code??'')?reply.code:'offer_refused';
+    const code=offerCodes.has(reply?.code)?reply.code:'offer_refused';
     const request_certainty=['not_sent','declined'].includes(reply?.request_certainty)?reply.request_certainty:'unconfirmed';
     const refusal=linked&&code===SUCCESSOR_CAPACITY_FULL&&request_certainty==='declined'?safeSuccessorCapacityRefusal(reply.successor_refusal):null;
     if(refusal?.request_id===assignment.request_id&&refusal.original.request_id===flags.prior)
       return {exitCode:1,value:{code,request_certainty,error:'The linked job received no settlement reservation. The original remains recoverable.',successor_refusal:refusal}};
+    if(request_certainty==='unconfirmed')return unconfirmedOffer(code,original,reply);
+    const cause=offerCodes.has(reply?.cause_code)?reply.cause_code:code;
     const limitMessage=code==='context_too_large'&&/^Select Markdown or text up to [\d,]+ UTF-8 bytes\. No request was submitted\.$/.test(reply.error);
-    const error=limitMessage?reply.error:request_certainty==='unconfirmed'?
-      'The offer did not return a verified receipt. Look up the original request before retrying.':
-      'The offer was refused. No new work was created.';
-    return {exitCode:1,value:{code,request_certainty,error,...(request_certainty==='unconfirmed'?recover:{})}};
+    const remedy=cause==='subagent_offer_unresolved'?'resolve_prior_offer':
+      acceptabilityOf(cause)==='yes_after_fix'?'correct_request':'review_refusal';
+    return {exitCode:1,value:{code,...(cause===code?{}:{cause_code:cause}),request_certainty,remedy,
+      error:limitMessage?reply.error:'The offer was refused. No new work was created.'}};
   }
   if(reply?.request_id!==assignment.request_id||!subagentId.test(reply?.subagent_id??'')||(linked&&reply.subagent_id!==flags.handle)||
     (correct&&(reply.withdraw_prior!==true||reply.require_active_prior!==true||reply.prior_request_id!==flags.prior))){
-    return {exitCode:1,value:{code:'work_receipt_unconfirmed',error:'The owner route did not return matching IDs. Look up the original request before retrying.',request_certainty:'unconfirmed',...recover}};
+    return unconfirmedOffer('work_receipt_unconfirmed',original);
   }
   return {exitCode:0,value:{request_id:reply.request_id,subagent_id:reply.subagent_id,
     ...(codeId.test(reply.status??'')?{status:reply.status}:{}),
