@@ -277,6 +277,21 @@ export function w4DisclosureGate(got,{inputRepo,destinations}) {
   return ok?{label:'no W4 record',gate:'on',opt_out:false,destinations:[...destinations]}:{refusal:'w4_class_missing'};
 }
 
+// A CLI error may only render the typed gate fields, not an arbitrary error object's contents.
+export function publicationGateErrorFields(error) {
+  const code=error?.local_code, gate=error?.destination_gate;
+  if(!['w4_class_missing','approved_head_moved'].includes(code)||gate?.state!=='on'||gate.opt_out!==false||
+     !['preview','preflight','push','pr'].includes(gate.phase)||!Array.isArray(gate.destinations)||
+     (code==='w4_class_missing' ? gate.refusal!==code : gate.refusal!=null)) return {};
+  return {destination_gate:{state:'on',opt_out:false,phase:gate.phase,...(code==='w4_class_missing'?{refusal:code}:{}),
+    destinations:gate.destinations.slice(0,16).map(value=>typeof value==='string'&&value.length<=200&&materializeRepo.test(value)?value:null)}};
+}
+
+export function materializePreviewEvidence({preparedHead,moved,stale,warnings}) {
+  return {prepared_head_sha:preparedHead,operation_destination_checks:'pending_at_publication',
+    ...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(warnings.length?{warnings}:{})};
+}
+
 // An approval may name the exact head it approved. A prepared head that is not that head is a different
 // publication from the one approved: refuse before any write and require a fresh approval of the new head.
 // No named head keeps the older patch-digest approval working unchanged.
@@ -814,7 +829,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     throw phase==='pr'?Object.assign(publicationError('authority','materialize: w4_class_missing: '+detail+'; the branch was pushed, so it exists, but no draft pull request was opened'),{local_code:'w4_class_missing'})
       :grantError('w4_class_missing',detail+'; nothing pushed');
   };
-  assertW4([],preview?'preview':'push');
+  assertW4([],preview?'preview':'preflight');
   if (urls.size !== 1) {
     const seen = found.length ? found.map(({remote,values})=>remote+' '+values.join(' ')).join(', ') : 'none';
     const hosts = found.flatMap(({values})=>values.map(remoteHost)).filter(Boolean);
@@ -1021,8 +1036,8 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       }
       draft=false; stale=true;
     }
-    // The preview has run the same preparation and destination preflight, but must never enter the publication ledger or dispatch.
-    if(preview) return {prepared_head_sha:preparedHead,...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(warnings.length?{warnings}:{})};
+    // Preview observed the configured destinations, not the later operation binding and live target gates.
+    if(preview) return materializePreviewEvidence({preparedHead,moved,stale,warnings});
     // The branch is named for what it holds: this change, on this base, as this publication of the job (publication-ref).
     const [namespace,name]=repo.toLowerCase().split('/');
     let named, refFields, link=null, unresolved=null, differs=null;

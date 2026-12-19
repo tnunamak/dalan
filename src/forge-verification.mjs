@@ -33,20 +33,32 @@ export function recordPublication(grantFile, { request_id, repo, patch_sha256, b
   const log = path.join(path.dirname(grantFile), PUBLICATION_LOG);
   const previous=readLog(log).findLast(row=>row?.request_id===request_id&&row.pr_url===pr_url&&row.head_sha===head_sha);
   const gate=approval?.destination_gate;
-  const destinations=gate?.state==='on'&&gate.opt_out===false&&Array.isArray(gate.destinations)&&gate.destinations.length>0&&
-    gate.destinations.every(destination=>typeof destination==='string'&&repoPattern.test(destination))
-    ? [...new Set(gate.destinations)] : null;
+  const canonicalScope=values=>Array.isArray(values)&&values.length>0&&
+    values.every(destination=>typeof destination==='string'&&repoPattern.test(destination))
+    ? [...new Set(values.map(destination=>destination.toLowerCase()))].sort() : null;
+  const destinations=canonicalScope(gate?.destinations);
+  // Missing phase is an older receipt; a preview or preflight is never publication evidence.
+  const phaseRank=phase=>phase==null?0:phase==='push'?1:phase==='pr'?2:-1;
   const boundApproval = approval && approval.head_sha === head_sha && approval.patch_sha256 === patch_sha256 && sha40.test(approval.base_sha ?? '') &&
-    ['per_pr', 'standing'].includes(approval.kind) && (approval.approved_head_sha == null || approval.approved_head_sha === head_sha) && destinations
+    ['per_pr', 'standing'].includes(approval.kind) && (approval.approved_head_sha == null || approval.approved_head_sha === head_sha) &&
+    gate?.state==='on' && gate.opt_out===false && !gate.refusal && typeof repo==='string' &&
+    destinations?.includes(repo.toLowerCase()) && phaseRank(gate.phase)>=0
     ? { kind: approval.kind, patch_sha256, base_sha: approval.base_sha, head_sha, approved_head_sha: approval.approved_head_sha ?? null,
-        destination_gate: { state:'on', opt_out:false, destinations } }
+        destination_gate: { state:'on', opt_out:false, destinations, ...(gate.phase==null?{}:{phase:gate.phase}) } }
     : null;
-  // Append stronger evidence for the same published patch without rewriting the historical receipt.
-  // A retry with no gate, a weaker approval, or different patch/authority cannot replace it.
+  // An append can strengthen evidence for the same receipt, never change its authority, scope or operation.
   if(previous) {
     if(!boundApproval||previous.repo?.toLowerCase()!==repo?.toLowerCase()||previous.patch_sha256!==patch_sha256||
-       (previous.approval?.approved_head_sha&&!boundApproval.approved_head_sha)||
-       JSON.stringify(previous.approval)===JSON.stringify(boundApproval)) return;
+       previous.branch!==branch||(previous.generation??null)!==(generation??null)) return;
+    const prior=previous.approval;
+    if(prior) {
+      if(prior.kind!==boundApproval.kind||prior.base_sha!==boundApproval.base_sha||
+         JSON.stringify(canonicalScope(prior.destination_gate?.destinations))!==JSON.stringify(destinations)||
+         (prior.approved_head_sha&&!boundApproval.approved_head_sha)) return;
+      const priorPhase=phaseRank(prior.destination_gate?.phase);
+      const nextPhase=phaseRank(gate.phase);
+      if(nextPhase<priorPhase||nextPhase===priorPhase&&(prior.approved_head_sha??null)===boundApproval.approved_head_sha) return;
+    }
     fs.appendFileSync(log,JSON.stringify({...previous,approval:boundApproval,approval_observed_at:now.toISOString()})+'\n',{mode:0o600});
     return;
   }
