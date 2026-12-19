@@ -25,7 +25,6 @@ import { afterBridgePreparation, bridgePreparedRetentionOptions, rememberBridgeP
 import { resolvePreparedGoModules, prepareGoModulesInChild, goModulesUnsupported, preparedGoStore } from './prepared-go-modules.mjs';
 import { resolvePreparedPnpm, preparePnpmInChild, pnpmUnsupported, pnpmInputFiles } from './prepared-pnpm.mjs';
 import { verifyCompanionBinding, prepareCompanionFile, companionReceipt, ownerCheckReceipt, publicOwnerCheckReceipt } from './check-companions.mjs';
-import { normalizeSetup, resolveToolchain, toolchainMissingError, preparePreparedEnv, preparedEnvStore } from './prepared-env.mjs';
 import { normalizeSetup, resolveToolchain, toolchainMissingError, toolchainLayoutError, preparePreparedEnv, preparedEnvStore } from './prepared-env.mjs';
 import { ownerReportArtifactBytes } from './owner-report-artifact.mjs';
 import { bindFinishMaterialization, materializeDelegatedCandidateInWorker, SEALED_PATCH_MAX_BYTES, recheckDelegatedCandidate, removeDelegatedCandidate, sweepDelegatedCandidateOrphans } from './delegated-materialized-candidate.mjs';

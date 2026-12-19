@@ -525,6 +525,7 @@
   "node --test scripts/cli-forecast-preview.test.mjs",
   "node --test src/admission-accuracy.test.mjs",
   "node --test src/owner-recovery-pin.test.mjs",
+  "node --test src/material-revision.test.mjs",
   "node --test scripts/mcp-work-artifact.test.mjs",
   "node --test scripts/mcp-plain-artifact-verb-test.mjs",
   "node --test scripts/requester-evidence-offer.test.mjs",

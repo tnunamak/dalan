@@ -3148,6 +3148,20 @@ export class Store {
     return !protocol||protocol.retain_until_ms>this.nowMs()&&!!this.db.prepare('SELECT 1 FROM job_retention_policy WHERE job=?').get(id)&&!this.db.prepare('SELECT 1 FROM job_retention_tombstones WHERE job=?').get(id);
   }
   getProtocol(id) { const r=this.db.prepare('SELECT settings FROM protocol_jobs WHERE request_id=?').get(id);return r?JSON.parse(r.settings):null; }
+  // This is a read-only identity of the immutable admitted material, not a retry key,
+  // effect grant, protocol mutation revision, lease epoch, or claim that inputs remain readable.
+  ownerMaterialRevision(id, ownerToken) {
+    this.owner(id,ownerToken);
+    const row=this.db.prepare("SELECT payload FROM assignments WHERE request_id=?").get(id);
+    if(!row)return null; // Held or not yet admitted.
+    const assignment=JSON.parse(row.payload);
+    const fields=['brief','objective','stop_rule','expected_output','execution_scope','inputs','input_files',
+      'scope_text','scope_paths','read_paths','read_list','output_paths','deny_path_terms','checks','paged_read_scope','filtered_host_read'];
+    const material=Object.fromEntries(fields.filter(k=>Object.hasOwn(assignment,k)).map(k=>[k,assignment[k]]));
+    // Native source and scope name material; its policy, delivery, retention and mutable revision do not.
+    if(assignment.protocol) material.native_input={source:assignment.protocol.source,scope:assignment.protocol.scope};
+    return 'sha256:'+hash(JSON.stringify(canonical(['dalan-material-input-v1',material])));
+  }
   protocolRevision(id) { return this.db.prepare('SELECT revision FROM claim_command_revisions WHERE job=?').get(id)?.revision??null; }
   protocolFacts(id) { return this.db.prepare('SELECT seq,event_type AS type,at,epoch,revision,state,details FROM protocol_events WHERE request_id=? ORDER BY seq').all(id).map(r=>({...r,details:JSON.parse(r.details)})); }
   protocolState(id) {

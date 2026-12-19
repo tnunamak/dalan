@@ -3784,6 +3784,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(protocolServices&&store.isProtocolJob(requestId))got.protocol_stop=protocolServices.observation(requestId);
       // The owner needs the current revision to build a keyed, revision-checked command such as `dalan answer`. It is null for a job with no protocol revisions.
       got.protocol_revision=store.isProtocolJob(requestId)?store.protocolRevision(requestId):null;
+      // Do not disclose material identity through operator shortcuts or held/unadmitted projections.
+      if(!operatorPeek&&store.hasAssignment(requestId))
+        got.material_revision=store.ownerMaterialRevision(requestId,req.headers['x-owner-capability']);
       if(!workspaceEnabled||got.assignment?.execution_scope!=='implementation'||got.available_checks_error==='repository_policy_denied') return json(res,200,got);
       try { return json(res,200,{...got,check_metadata:workspace.checkMetadataFor(got.assignment,got.target_worker)}); }
       catch(error) { return json(res,200,{...got,check_metadata:null,check_metadata_error:publicErrorText(error,'check metadata')}); }
