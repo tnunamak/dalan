@@ -169,7 +169,6 @@ const deadPid = async () => {
   return c.pid;
 };
 const plant = (file, record) => fs.writeFileSync(file, JSON.stringify({ token: 'ab'.repeat(8), host: 'x', ...record }), { mode: 0o600 });
-const run = (args) => new Promise(resolve => { const c = spawn(process.execPath, [worker, ...args], { stdio: 'inherit' }); c.once('exit', code => resolve(code)); });
 
 test('busy lock names a known synthetic owner without echoing its metadata', () => {
   const error = new LockBusyError({ pid: 314, token: 'fixture-token', start_time: 'fixture-start' });
@@ -450,47 +449,81 @@ test('a crashed taker leaves a guard; the next taker uses the next guard name', 
   fs.rmSync(dir, { recursive: true });
 });
 
-test('RACE: many processes take over one stale lock at once; never two owners', async () => {
-  const dir = tmp(), file = path.join(dir, 's.lock'), log = path.join(dir, 'log');
-  const ROUNDS = 6, CHILDREN = 8;
-  let winners = 0;
-  for (let round = 0; round < ROUNDS; round++) {
-    fs.rmSync(log, { force: true });
-    plant(file, { pid: await deadPid(), start_time: 'x', token: randomToken() });
-    const startAt = Date.now() + 300;
-    const codes = await Promise.all(Array.from({ length: CHILDREN }, () => run([file, log, String(startAt), '350'])));
-    assert.ok(codes.every(c => c === 0 || c === 3), `unexpected exit codes ${codes}`);
-    // Each child tries once and holds 350 ms, longer than the spread of start times: exactly one can win.
-    const lines = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [];
-    let inside = 0;
-    for (const line of lines) {
-      inside += line.startsWith('enter') ? 1 : -1;
-      assert.ok(inside <= 1, `two owners at once in round ${round}: ${lines.join(' | ')}`);
-    }
-    const entered = lines.filter(l => l.startsWith('enter')).length;
-    assert.equal(entered, codes.filter(c => c === 0).length);
-    assert.ok(entered >= 1, `no taker won in round ${round}`);
-    winners += entered;
+async function raceWithHeldWinner(file, log, count) {
+  const failed = Promise.withResolvers();
+  const owner = Promise.withResolvers();
+  const losers = Promise.withResolvers();
+  let winner = null, busy = 0, releasing = false;
+  const children = Array.from({length:count}, () => {
+    const child = spawn(process.execPath, [worker, file, log, 'rendezvous'], {
+      stdio:['ignore','ignore','inherit','ipc'],
+    });
+    const ready = Promise.withResolvers();
+    const done = new Promise(resolve => child.once('close', resolve));
+    child.once('error', failed.reject);
+    child.on('message', message => {
+      if (message === 'ready') {
+        ready.resolve();
+      } else if (message === 'held' && winner === null) {
+        winner = child;
+        owner.resolve();
+      } else failed.reject(new Error(`unexpected lock race message: ${message}`));
+    });
+    child.once('exit', (code, signal) => {
+      if (code === 3 && child !== winner) {
+        if (++busy === count - 1) losers.resolve();
+      } else if (!(code === 0 && child === winner && releasing)) {
+        failed.reject(new Error(`unexpected lock race exit: ${code ?? signal}`));
+      }
+    });
+    return {child,ready:ready.promise,done};
+  });
+  const within = promise => Promise.race([promise, failed.promise]);
+  const deadline = setTimeout(() => failed.reject(new Error('lock race did not complete its rendezvous')), 20_000);
+  try {
+    await within(Promise.all(children.map(({ready}) => ready)));
+    const send = ({child}, event) => child.send(event, error => { if (error) failed.reject(error); });
+    // Deliberately schedule one ready process after acquisition. It must
+    // still contend with the same owner, not acquire a second sequential hold.
+    for (const contender of children.slice(0,-1)) send(contender,'start');
+    await within(owner.promise);
+    send(children.at(-1),'start');
+    await within(losers.promise);
+    assert.ok(winner.connected && fs.existsSync(file), 'all losers reported busy while the winner still holds the lock');
+    const pid = winner.pid;
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).pid, pid);
+    assert.equal(fs.readFileSync(log, 'utf8'), `enter ${pid}\n`, 'only the winner entered the critical section');
+    releasing = true;
+    send({child:winner},'release');
+    const codes = await within(Promise.all(children.map(({done}) => done)));
+    assert.deepEqual([...codes].sort(), [0,...Array(count-1).fill(3)]);
+    assert.equal(fs.readFileSync(log, 'utf8'), `enter ${pid}\nleave ${pid}\n`);
     assert.ok(!fs.existsSync(file), 'released');
+  } finally {
+    clearTimeout(deadline);
+    // A timeout/error isn't permission to release and let a second taker in.
+    // Kill and reap only the fixture processes; never turn a timeout into success.
+    for (const {child} of children)
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await Promise.all(children.map(({done}) => done));
+  }
+}
+
+test('RACE: many processes take over one stale lock at once; never two owners', async t => {
+  const dir = tmp(), file = path.join(dir, 's.lock'), log = path.join(dir, 'log');
+  t.after(() => fs.rmSync(dir, {recursive:true,force:true}));
+  for (let round = 0; round < 6; round++) {
+    fs.rmSync(log, {force:true});
+    plant(file, {pid:await deadPid(),start_time:'x',token:randomToken()});
+    await raceWithHeldWinner(file, log, 8);
     assert.deepEqual(fs.readdirSync(dir).filter(n => n.includes('takeover')), []);
   }
-  console.log(`race: ${ROUNDS} rounds x ${CHILDREN} processes, ${winners} total owners, no overlap`);
-  fs.rmSync(dir, { recursive: true });
 });
 
-test('RACE: concurrent fresh acquire (no lock file) admits exactly one', async () => {
+test('RACE: concurrent fresh acquire (no lock file) admits exactly one', async t => {
   const dir = tmp(), file = path.join(dir, 's.lock'), log = path.join(dir, 'log');
-  const startAt = Date.now() + 300, release = path.join(dir, 'release'), CHILDREN = 8;
-  // A fixed hold can end before a slow child on a loaded host even starts, and that child then legitimately wins a
-  // second, sequential lock. So the winner holds until every other child has reported busy (or 20 s pass).
-  let busy = 0;
-  const done = Array.from({ length: CHILDREN }, () => run([file, log, String(startAt), `until:${release}`]).then(code => { if (code === 3) busy++; return code; }));
-  const give = Date.now() + 20000;
-  while (busy < CHILDREN - 1 && Date.now() < give) await new Promise(r => setTimeout(r, 10));
-  fs.writeFileSync(release, '');
-  const codes = await Promise.all(done);
-  assert.equal(codes.filter(c => c === 0).length, 1, `codes ${codes}`);
-  fs.rmSync(dir, { recursive: true });
+  t.after(() => fs.rmSync(dir, {recursive:true,force:true}));
+  await raceWithHeldWinner(file, log, 8);
 });
 
 test('SIGKILL of the owner leaves a lock that the next acquirer takes over', async () => {
