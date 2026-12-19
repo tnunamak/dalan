@@ -72,6 +72,10 @@ export class AsStore {
         expires_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','approving','approved','done','failed')),
         grant_id TEXT, connection_id TEXT);
       CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY CHECK(id=1), worker TEXT NOT NULL, opened_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS setup_pairing_windows(
+        setup_id TEXT PRIMARY KEY, worker TEXT NOT NULL, pairing_ref TEXT NOT NULL UNIQUE,
+        worker_generation INTEGER NOT NULL, minutes INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+        connection_id TEXT UNIQUE) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS worker_generations(worker TEXT PRIMARY KEY, generation INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS attempt_log(kind TEXT NOT NULL, worker TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS attempt_log_at ON attempt_log(kind,at);
@@ -402,18 +406,57 @@ export class AsStore {
 
   // ---- pairing window --------------------------------------------------------------------------------------------
   // A window is never extended: the owner stops it and starts a new one, which is a new generation for the worker.
-  openWindow(worker, minutes) {
+  openWindow(worker, minutes, setupId) {
     if (!Number.isInteger(minutes) || minutes < 1) throw new Error('minutes must be a positive integer');
     if (minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(refusalText('pairing_window_too_long'));
     return this.tx(() => {
       const now = this.now(), open = this.window();
+      if (setupId!==undefined) {
+        const previous=this.setupWindowReceipt(setupId,worker);
+        if (previous.status!=='absent') {
+          if (previous.minutes!==minutes) throw new Error('setup pairing intent changed');
+          return previous;
+        }
+      }
       if (open && open.worker !== worker) throw new Error(`a pairing window for ${open.worker} is open until ${new Date(open.expires_at).toISOString()}; stop it first`);
       if (open) throw new Error(refusalText('pairing_window_open', `A pairing window for ${worker} is already open until ${new Date(open.expires_at).toISOString()} and cannot be extended.`));
+      if(setupId!==undefined)this.#purgeUnapproved();
       this.db.prepare('INSERT INTO windows(id,worker,opened_at,expires_at,registrations,generation) VALUES(1,?,?,?,0,?) ON CONFLICT(id) DO UPDATE SET worker=excluded.worker,opened_at=excluded.opened_at,expires_at=excluded.expires_at,registrations=0,generation=excluded.generation')
         .run(worker, now, now + minutes * 60000, randomUUID());
       this.#bumpGeneration(worker);
-      return this.window();
+      const window=this.window();
+      if (setupId===undefined) return window;
+      this.db.prepare('INSERT INTO setup_pairing_windows(setup_id,worker,pairing_ref,worker_generation,minutes,expires_at) VALUES(?,?,?,?,?,?)')
+        .run(setupId,worker,window.generation,this.workerGeneration(worker),minutes,window.expires_at);
+      return this.setupWindowReceipt(setupId,worker);
     });
+  }
+  setupWindowReceipt(setupId,worker) {
+    if (typeof setupId!=='string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(setupId) ||
+        typeof worker!=='string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(worker)) throw new Error('invalid setup pairing identity');
+    const row=this.db.prepare('SELECT * FROM setup_pairing_windows WHERE setup_id=?').get(setupId);
+    if (!row) return {setup_id:setupId,worker,status:'absent'};
+    if (row.worker!==worker) throw new Error('setup pairing worker does not match');
+    const window=this.window();
+    const exact=window?.generation===row.pairing_ref && window.worker===worker &&
+      this.workerGeneration(worker)===row.worker_generation;
+    const current=exact && this.db.prepare("SELECT 1 FROM pairings WHERE worker=? AND worker_generation=? AND state IN ('pending','approving') AND expires_at>? LIMIT 1")
+      .get(worker,row.worker_generation,this.now());
+    if(row.connection_id) {
+      const revoked=!this.connectionIsLive(row.connection_id);
+      return {setup_id:setupId,worker,pairing_ref:row.pairing_ref,minutes:row.minutes,expires_at:row.expires_at,
+        status:revoked?'revoked':'confirmed',owner_approved:!revoked,revoked,connection_id:row.connection_id};
+    }
+    return {setup_id:setupId,worker,pairing_ref:row.pairing_ref,minutes:row.minutes,expires_at:row.expires_at,
+      status:!exact?'expired':current?'sign_in_observed':'started'};
+  }
+  assertSetupPairing(setup,pairing) {
+    const receipt=this.setupWindowReceipt(setup.setup_id,pairing.worker);
+    if (receipt.pairing_ref!==setup.pairing_ref ||
+        (pairing.connection_id ? receipt.connection_id!==pairing.connection_id :
+          receipt.status!=='sign_in_observed' || this.workerGeneration(pairing.worker)!==pairing.worker_generation))
+      throw new Error('setup pairing does not match the exact window and approval');
+    return receipt;
   }
   // Per worker, monotonic: it grows when a window opens, and when a connection rotates or is revoked.
   workerGeneration(worker) { return this.db.prepare('SELECT generation FROM worker_generations WHERE worker=?').get(worker)?.generation ?? 0; }
@@ -524,13 +567,14 @@ export class AsStore {
   failPairing(code) { this.db.prepare("UPDATE pairings SET state='failed' WHERE code=? AND state='approving'").run(code); }
   releasePairing(code) { this.db.prepare("UPDATE pairings SET state='pending' WHERE code=? AND state='approving'").run(code); }
   // One transaction: the pairing becomes approved, the connection row appears, and (with replace) the old connection ends.
-  commitApproval({ code, worker, grantId, snapshot, replace, plan }) {
+  commitApproval({ code, worker, grantId, snapshot, replace, plan, setup }) {
     return this.tx(() => {
       const now = this.now();
       const reserved = this.db.prepare("SELECT * FROM pairings WHERE code=? AND state='approving'").get(code);
       if (!reserved) throw new Error('pairing is no longer being approved');
       if (!Number.isFinite(reserved.expires_at) || reserved.expires_at <= now) throw new Error('pairing approval expired');
       this.#assertPlan(reserved, plan);
+      if (setup!==undefined) this.assertSetupPairing(setup,reserved);
       // Removal and approval serialize here, so a delayed approval cannot recreate a connection after client removal.
       if (!this.db.prepare("SELECT 1 FROM oidc WHERE model='Client' AND id=?").get(snapshot.client_id)) throw new Error('client was removed');
       let replaced = null;
@@ -546,6 +590,11 @@ export class AsStore {
         .run(connectionId, worker, grantId, snapshot.client_id, snapshot.redirect_uri, this.#seal(snapshot.resource, `connections:${connectionId}`), snapshot.scopes, now);
       const done = this.db.prepare("UPDATE pairings SET state='approved',grant_id=?,connection_id=?,plan_digest=? WHERE code=? AND state='approving'").run(grantId, connectionId, plan.expected, code);
       if (done.changes !== 1) throw new Error('pairing is no longer being approved');
+      if(setup!==undefined) {
+        const bound=this.db.prepare('UPDATE setup_pairing_windows SET connection_id=? WHERE setup_id=? AND pairing_ref=? AND worker=? AND connection_id IS NULL')
+          .run(connectionId,setup.setup_id,setup.pairing_ref,worker);
+        if(bound.changes!==1)throw new Error('setup pairing approval was not committed');
+      }
       return { connection_id: connectionId, replaced };
     });
   }

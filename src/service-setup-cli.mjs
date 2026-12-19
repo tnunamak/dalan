@@ -1,4 +1,5 @@
 import path from 'node:path';
+import {setupPairingReadback} from './service-setup-pairing.mjs';
 import {firstJobSetupArgs,firstJobPreviewMain} from './service-setup-preview.mjs';
 
 function showResult(values, report, out) {
@@ -26,9 +27,12 @@ export async function firstJobSetupMain(argv,{out=console.log,env=process.env,op
       return showResult(values,{...summary,state:'partial',blocker:'wrong_bridge_or_worker'},out);
     const {openFirstWorkerSetup}=await import('./service-setup-journal.mjs');
     const {runFirstWorkerSetup}=await import('./service-setup-runner.mjs');
+    const api=typeof binding.pairingRequest==='function'
+      ? {...binding.api,...setupPairingReadback(binding.pairingRequest,{bridge:binding.bridge,worker:binding.worker})}
+      : binding.api;
     const journal=openFirstWorkerSetup(home,{bridge:binding.bridge,worker:values.worker});
     let row;
-    try { row=await runFirstWorkerSetup(journal,binding.api,options); } finally { journal.close(); }
+    try { row=await runFirstWorkerSetup(journal,api,options); } finally { journal.close(); }
     return showResult(values,{...summary,state:row.state,...(row.blocker?{blocker:row.blocker}:{}),
       ...(row.state==='verified'?{request_id:row.smoke_request_id}:{})},out);
   } catch {

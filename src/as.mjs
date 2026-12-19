@@ -505,16 +505,18 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       if(receipt.removed) log({kind:'selfcheck_client_removed',client_id:clientId});
       return receipt;
     },
-    start({ worker, minutes = 10 }) {
+    start({ worker, minutes = 10, setup_id:setupId }) {
       if (!known(worker)) throw new Error(`unknown worker ${JSON.stringify(untrusted(worker, 64))}; configured workers: ${workerNames().join(', ')}`);
       if (!Number.isInteger(minutes) || minutes < 1) throw new Error(`minutes must be an integer from 1 to ${PAIRING_WINDOW_MAX_MINUTES}`);
       if (minutes > PAIRING_WINDOW_MAX_MINUTES) throw new Error(refusalText('pairing_window_too_long'));
       // An owner action: attempts left over from earlier windows are dropped. A window that is already open keeps its attempts.
       assertClock('opens no pairing window'); // before the purge: a refused start changes nothing
-      if (!store.window()) store.purgeUnapproved();
-      const window = store.openWindow(worker, minutes);
+      if (setupId===undefined && !store.window()) store.purgeUnapproved();
+      const window = store.openWindow(worker, minutes, setupId);
+      if (setupId!==undefined) return window;
       return { worker, window_open: true, expires_at: new Date(window.expires_at).toISOString(), minutes };
     },
+    setupWindow({setup_id:setupId,worker}) { return store.setupWindowReceipt(setupId,worker); },
     reset() { return store.reset(); },
     stop() { return { closed: store.closeWindow() }; },
     pending() {
@@ -528,7 +530,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       if (!row?.connection_id || !['approved', 'done'].includes(row.state) || !row.plan_digest) return null;
       return { code: showCode(row.code), worker: row.worker, plan_digest: row.plan_digest, plan_digest_short: shortDigest(row.plan_digest), connection_id: row.connection_id };
     },
-    async approve({ code, worker, replace = false, confirm_redirect: confirmRedirect, expectedClientId, plan_digest: planDigest }) {
+    async approve({ code, worker, replace = false, confirm_redirect: confirmRedirect, expectedClientId, plan_digest: planDigest, setup }) {
       if (typeof code !== 'string' || normalizeCode(code).length !== PAIRING_CODE_LENGTH) throw new Error('invalid pairing code');
       if (typeof replace !== 'boolean') throw new Error('replace must be true or false');
       // The approval names the plan the owner was shown. Without it nothing is consumed.
@@ -536,10 +538,15 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
       if (typeof planDigest !== 'string' || !/^[0-9a-f]{64}$/.test(planDigest)) throw planChanged('The approval did not carry the digest of a previewed pairing.');
       const pairing = store.pairingByCode(code);
       if (!pairing) throw new Error('unknown pairing code');
+      if (setup!==undefined) {
+        if (replace || expectedClientId!==undefined) throw new Error('setup pairing cannot replace or self-check a connection');
+        store.assertSetupPairing(setup,pairing);
+      }
       if(expectedClientId!==undefined&&pairing.client_id!==expectedClientId) throw new Error('pairing is not for the registered self-check client');
       // A lost reply or a restart: the same approval, repeated for a pairing that already became a connection, gets that connection back.
       const repeated = latest => {
         if (!latest?.connection_id || !['approved', 'done'].includes(latest.state)) return null;
+        if (setup!==undefined) store.assertSetupPairing(setup,latest);
         if (worker !== latest.worker || planDigest !== latest.plan_digest) throw planChanged('This pairing was already approved with different facts.');
         const connection = store.connectionByGrant(latest.grant_id);
         log({ kind: 'connection_approval_repeated', connection_id: connection.connection_id, worker });
@@ -578,7 +585,7 @@ function createOwnedAs({ dir, resource, allowHttp = false, loopback = false, wor
         grant.addOIDCScope(wanted.join(' '));
         grant.addResourceScope(pairing.resource, wanted.filter(scope => scope !== 'openid').join(' '));
         grantId = await grant.save();
-        committed = store.commitApproval({ code: pairing.code, worker, grantId, snapshot: pairing, replace, plan });
+        committed = store.commitApproval({ code: pairing.code, worker, grantId, snapshot: pairing, replace, plan, setup });
       } catch (error) {
         // Nothing committed. A plan that changed while the grant was saved puts the pairing back as pending, so the owner can
         // read the new preview and approve that; any other failure ends this pairing.

@@ -3920,7 +3920,13 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/clients'&&req.method==='GET') return json(res,200,ops.clients());
       if(url.pathname==='/connect/remove-client'&&req.method==='POST') return json(res,200,ops.removeClient({clientId:body.client_id}));
       if(url.pathname==='/connect/cleanup-self-check'&&req.method==='POST') return json(res,200,ops.cleanupSelfCheckClient(body.client_id));
+      if(url.pathname==='/connect/setup-window'&&req.method==='GET')
+        return json(res,200,ops.setupWindow({setup_id:url.searchParams.get('setup_id'),worker:url.searchParams.get('worker')}));
       if(url.pathname==='/connect/start'&&req.method==='POST') {
+        if(body.setup_id!==undefined) {
+          if(body.mode!==undefined) throw new Error('setup pairing start does not change worker mode');
+          return json(res,200,ops.start({worker:body.worker,minutes:body.minutes,setup_id:body.setup_id}));
+        }
         const mode=parseDeclaredMode(body.mode);
         const pairing=ops.start({worker:body.worker,...(body.minutes!==undefined?{minutes:body.minutes}:{})});
         // The owner's statement of how this worker runs. It records a fact; it grants nothing.
@@ -3932,7 +3938,9 @@ const adminServer=http.createServer(async(req,res)=>{
       if(url.pathname==='/connect/pending'&&req.method==='GET') return json(res,200,ops.pending());
       if(url.pathname==='/connect/approved'&&req.method==='POST') return json(res,200,{approved:ops.approvedPairing({code:body.code})});
       if(url.pathname==='/connect/approve'&&req.method==='POST') {
-        const approval=await ops.approve({code:body.code,worker:body.worker,plan_digest:body.plan_digest,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect,expectedClientId:body.expected_client_id});
+        if((body.setup_id===undefined)!==(body.pairing_ref===undefined)) throw new Error('setup approval needs both exact references');
+        const setup=body.setup_id===undefined?undefined:{setup_id:body.setup_id,pairing_ref:body.pairing_ref};
+        const approval=await ops.approve({code:body.code,worker:body.worker,plan_digest:body.plan_digest,replace:body.replace===true?true:body.replace===undefined?false:body.replace,confirm_redirect:body.confirm_redirect,expectedClientId:body.expected_client_id,setup});
         // Only a fresh human approval starts a relationship. A repeated approval of an already used code (a lost reply) commits nothing
         // new, so it never revives a worker the owner removed after that pairing. The doctor self-check approval is synthetic, not a
         // human-confirmed pairing (M-026): its exact registered client (named by expected_client_id, already matched in approve) and
