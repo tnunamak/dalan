@@ -126,6 +126,7 @@ export function sealFile(plainFile,destFile,key,meta,{io=fs}={}) {
   const headerHash=createHash('sha256').update(raw).digest();
   return publishSnapshot(destFile,io,write=>{
     const input=io.openSync(plainFile,'r');
+    let primary;
     try {
       const before=io.fstatSync(input),size=before.size,front=Buffer.alloc(4);
       front.writeUInt32BE(raw.length);
@@ -150,7 +151,11 @@ export function sealFile(plainFile,destFile,key,meta,{io=fs}={}) {
       const after=io.fstatSync(input);
       if(!sameSnapshot(before,after))
         throw new Error(`sealFile: ${plainFile} changed during the read (size ${before.size} to ${after.size}); the sealed copy was not finished.`);
-    } finally {io.closeSync(input);}
+    } catch(error) {primary=error;throw error;}
+    finally {
+      // A failed close of the source fails an otherwise good seal, but never hides the failure that stopped it.
+      try {io.closeSync(input);} catch(error) {if(!primary)throw error;}
+    }
   },stage=>verifySealedFile(stage,key,{io}));
 }
 
