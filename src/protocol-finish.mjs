@@ -90,6 +90,15 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
           attachmentSet:boundAttachmentSet(store.db,id,binding.identity)})
         : finishReplayIdentity({outcome:replay.outcome??report.outcome,summary:report.summary,result:report.result,attachmentSet:replay.attachment_set});
       if(stored===null)fail('retained_receipt_required');
+      // R-020: read only this job's finish command receipt for this report, selected in SQL, and parse that one row.
+      // Rows of other operations, or rows that are not JSON, are never parsed or matched.
+      // Establish the retained receipt before either replaying it or offering an already-accepted conflict.
+      const savedRow=store.db.prepare(`SELECT result FROM claim_command_receipts WHERE job=?
+        AND CASE WHEN json_valid(identity) THEN json_extract(identity,'$.operation') END='finish'
+        AND CASE WHEN json_valid(result) THEN json_extract(result,'$.value.receipt_id') END=?
+        ORDER BY command_key LIMIT 1`).get(id,report.receipt_id);
+      const saved=savedRow?JSON.parse(savedRow.result):null;
+      if(!saved||saved.value?.receipt_id!==report.receipt_id)fail('retained_receipt_required');
       // A legacy report kept no submitted outcome; compare its effective one.
       const effective=replay===undefined?store.finishPatchOutcome(id,claimId,outcome,summary):{outcome,summary};
       const submitted=finishReplayIdentity({...effective,result,attachmentSet});
@@ -98,14 +107,6 @@ export function finishProtocol(store,id,claimId,outcome,summary,result,subject,e
           message:'This request already has a different accepted outcome, result or attachment set, which is kept. Do not call finish again with other text; call list_pending for your next job.',
           request_id:id,receipt_id:report.receipt_id,
           receipt_hash:createHash('sha256').update(binding.receipt).digest('hex')})),{code:'already_accepted'});
-      // R-020: read only this job's finish command receipt for this report, selected in SQL, and parse that one row.
-      // Rows of other operations, or rows that are not JSON, are never parsed or matched.
-      const savedRow=store.db.prepare(`SELECT result FROM claim_command_receipts WHERE job=?
-        AND CASE WHEN json_valid(identity) THEN json_extract(identity,'$.operation') END='finish'
-        AND CASE WHEN json_valid(result) THEN json_extract(result,'$.value.receipt_id') END=?
-        ORDER BY command_key LIMIT 1`).get(id,report.receipt_id);
-      const saved=savedRow?JSON.parse(savedRow.result):null;
-      if(!saved||saved.value?.receipt_id!==report.receipt_id)fail('retained_receipt_required');
       return {...saved.value,revision:saved.revision};
     }
     // No accepted report: a key already spent on another command still conflicts.
