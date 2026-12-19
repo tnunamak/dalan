@@ -27,7 +27,12 @@ export function scanOwnerReceipts(directory, { settled = new Set(), limit = Infi
     let stat;
     try { stat = fs.lstatSync(file); }
     catch (error) {
-      if (error.code !== 'ENOENT') headers.push({ file, name, time: -Infinity, readable: false, diagnostic: FILE_IO_ERRORS.has(error.code) ? receiptFileIO() : undefined });
+      if (error?.code === 'ENOENT') continue;
+      const localIO = FILE_IO_ERRORS.has(error?.code);
+      // As with header reads, unexpected or process-wide faults must stop
+      // discovery rather than put an otherwise valid receipt on cooldown.
+      if (!localIO && !['EACCES', 'ELOOP'].includes(error?.code)) throw error;
+      headers.push({ file, name, time: -Infinity, readable: false, diagnostic: localIO ? receiptFileIO() : undefined });
       continue;
     }
     const readable = stat.isFile() && stat.uid === uid && (stat.mode & 0o777) === 0o600;

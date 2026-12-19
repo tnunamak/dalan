@@ -2032,3 +2032,38 @@ test('directory EIO is a hard stop, not a typed receipt observation',()=>{
     }),{code:'EIO'});
   } finally {fs.readdirSync=read;}
 });
+
+test('process-wide receipt discovery and header failures stop the scan with the original error', ()=>{
+  const {directory,ids}=receiptHome(3);
+  const file=ownerReceiptFile(directory,ids.at(-1));
+  for(const operation of ['lstatSync','openSync']) {
+    for(const code of ['EMFILE','ENFILE','ENOMEM']) {
+      const original=fs[operation];
+      const failure=Object.assign(new Error('fixture process-wide error'),{code});
+      const unreadable=[];
+      fs[operation]=(candidate,...args)=>{
+        if(candidate===file)throw failure;
+        return original(candidate,...args);
+      };
+      try {
+        assert.throws(()=>scanOwnerReceipts(directory,{onUnreadable:name=>unreadable.push(name)}),
+          error=>error===failure&&error.code===code,`${operation} ${code} must stop the scan`);
+        assert.deepEqual(unreadable,[]);
+      } finally {fs[operation]=original;}
+    }
+  }
+});
+
+test('receipt discovery keeps EIO and ESTALE local and ignores a vanished receipt', ()=>{
+  const {directory,ids}=receiptHome(4);
+  const faults=new Map(ids.slice(1).map((id,index)=>[ownerReceiptFile(directory,id),['EIO','ESTALE','ENOENT'][index]]));
+  const lstat=fs.lstatSync, unreadable=new Map();
+  fs.lstatSync=(candidate,...args)=>{
+    if(faults.has(candidate))throw Object.assign(new Error('fixture receipt discovery fault'),{code:faults.get(candidate)});
+    return lstat(candidate,...args);
+  };
+  try {
+    assert.deepEqual(scanOwnerReceipts(directory,{onUnreadable:(name,diagnostic)=>unreadable.set(name,diagnostic)}).map(({id})=>id),[ids[0]]);
+    assert.deepEqual(unreadable,new Map(ids.slice(1,3).map(id=>[path.basename(ownerReceiptFile(directory,id)),{code:'receipt_unreadable',reason:'receipt_file_io'}])));
+  } finally {fs.lstatSync=lstat;}
+});
