@@ -57,7 +57,7 @@ test('old worker and omitted worker lists seed once; admissions retain only thei
   for(const worker of ['dot','worker-a','worker-b','worker-c']) {
    const home=path.join(root,worker),config=path.join(home,'.config/dot-bridge'),data=path.join(home,'.local/share/dot-bridge'),workersFile=path.join(config,'workers.json');
    fs.mkdirSync(config,{recursive:true,mode:0o700});fs.mkdirSync(data,{recursive:true});
-   const dbFile=path.join(data,'bridge.db');let store=known(dbFile,worker);history(store,worker,sha);worked(store,worker,sha);store.db.close();
+   const dbFile=path.join(data,'bridge.db');let store=known(dbFile,worker);history(store,worker,sha);worked(store,worker,sha);store.settlement.drain();store.db.close();
    if(worker!=='dot')fs.writeFileSync(workersFile,JSON.stringify({workers:{[worker]:{connections:[{issuer,subject:'fixture',client_id:'fixture-client'}],capabilities:['t3']}}}),{mode:0o600});
    fs.writeFileSync(path.join(config,'oauth.env'),`OAUTH_ISSUER=${issuer}\nOAUTH_AUDIENCE=${audience}\nOAUTH_JWKS_URI=http://127.0.0.1:${issuerServer.address().port}/jwks\nOAUTH_ALLOWED_SUBJECTS=fixture\n`,{mode:0o600});
    const settings={DALAN_AUTH_MODE:'oauth',DALAN_TEST_OAUTH:'1',NODE_ENV:'test',DALAN_GITHUB_URL_ACME_ONE:fixture,DALAN_GITHUB_URL_ACME_TWO:fixture};

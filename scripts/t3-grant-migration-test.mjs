@@ -21,6 +21,7 @@ try {
   store.submit({schema_version:1,request_id:'req_migration',brief:'retained payload',inputs:[],expected_output:'result',execution_scope:'read-only'},{mode:'none'},null,'owner');
   // Rewind only C3's scope addition, retaining unrelated later schema fields.
   // The current Store must restore scope without changing any other data or schema.
+  store.settlement.drain(); // anchor the clock so the reopened store keeps granting
   store.db.exec('ALTER TABLE tool_grants DROP COLUMN scope; PRAGMA user_version=68;');
   assert(store.db.prepare("SELECT 1 FROM pragma_table_info('assignments') WHERE name='parent_generation'").get());
   assert(store.db.prepare("SELECT 1 FROM pragma_table_info('job_questions') WHERE name='purpose'").get());
@@ -39,5 +40,5 @@ try {
   store.db.close();
   store=new Store(file);
   assert.deepEqual(snapshot(store.db),after,'reopening schema 89 must change nothing');
-  console.log(`MIGRATION: 68 -> ${after.version}; scope added; ${after.tables.tool_grants.length} existing grant preserved; reopen 89 unchanged`);
+  console.log(`MIGRATION: 68 -> ${after.version}; scope added; ${after.tables.tool_grants.length} existing grant preserved; reopen 90 unchanged`);
 } finally {store?.db.close();fs.rmSync(home,{recursive:true,force:true});}
