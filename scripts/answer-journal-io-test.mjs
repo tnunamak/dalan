@@ -15,6 +15,25 @@ function fixture(t) {
   return { receiptsDir, file: journalPath(receiptsDir, job, questionId) };
 }
 
+test('a server-confirmed parked question stays retryable when the requester clock is ahead',async t=>{
+  const {receiptsDir,file}=fixture(t);
+  const readRevision=async()=>7;
+  const original=await prepare(job,questionId,text,{receiptsDir,readRevision});
+  const parked={state:'open',park:{state:'parked',expires_at:new Date(2000).toISOString()}};
+  assert.deepEqual(await reconcile(job,questionId,{receiptsDir,readQuestion:async()=>parked}),{state:'pending'});
+  assert.equal(readJournal(file,job,questionId).text,text);
+  let posts=0;
+  const receipt=await send(original,{readQuestion:async()=>parked,post:async envelope=>{
+    posts++;
+    assert.equal(envelope.command_key,original.entry.key);
+    assert.equal(envelope.expected_revision,7);
+    assert.equal(envelope.text,text);
+    return {answered:true,request_id:job,question_id:questionId};
+  }});
+  assert.equal(posts,1);
+  assert.equal(receipt.answered,true);
+});
+
 function recordingIo(calls, overrides = {}) {
   return new Proxy(fs, {
     get(target, key) {

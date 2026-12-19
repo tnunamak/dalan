@@ -228,8 +228,9 @@ function answerable(question) {
   const park = question.park;
   if (!park) return true;
   if (ENDED_QUESTION_STATES.has(park.state)) return false;
-  const expires = park.expires_ms ?? (park.expires_at ? Date.parse(park.expires_at) : NaN);
-  return !(Number.isFinite(expires) && expires <= Date.now());
+  // These are bridge deadlines. Without its terminal observation, a local
+  // clock must not discard a possibly live answer or erase the saved text.
+  return true;
 }
 
 // Read the question back and settle the saved attempt. Used by send() after a conflict and by reconcile().
