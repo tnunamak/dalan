@@ -27,15 +27,59 @@ export function matchesStoredServiceHome(receipt, observed) {
 }
 
 const mismatch = () => Object.assign(new Error('The managed Dalan home does not match its recorded owner; refusing to serve or change enrollment.'), { code:'service_owner_binding_mismatch' });
+const unpinned = () => Object.assign(new Error('This managed Dalan service has no owner pin. Rerun the explicit dalan service install step for this home before starting it.'), {code:'service_owner_pin_required'});
+
+export function managedServiceDataPath(home, data, receipt, {create=false}={}) {
+  const configured=[path.join(home,'.local/share/dalan'),path.join(home,'.local/share/dot-bridge')];
+  if(!configured.includes(data))throw mismatch();
+  const expected=receipt?.install_data_path;
+  if(expected!==undefined && (typeof expected!=='string'||!path.isAbsolute(expected)))throw mismatch();
+  // Check the prospective location before a mkdir can create directories on an unrelated target.
+  const inspected=create?managedServiceDataPath(home,data,receipt):null;
+  try {
+    // Resolve an operator-configured directory alias to the actual directory used by the store and the lock.
+    if(create)fs.mkdirSync(data,{recursive:true,mode:0o700});
+    const canonical=fs.realpathSync(data);
+    const st=fs.statSync(canonical);
+    if(!st.isDirectory()||st.uid!==process.getuid()||(expected!==undefined&&expected!==canonical)||(create&&canonical!==inspected))throw mismatch();
+    return canonical;
+  } catch(error) {
+    // A read-only inspector must not create state in a not-yet-started install.
+    if(!create&&error.code==='ENOENT') {
+      // Resolve the existing prefix without treating a dangling link as a missing directory.
+      const missingCanonical=entry=>{
+        try { return fs.realpathSync(entry); }
+        catch(error) {
+          if(error.code!=='ENOENT')throw error;
+          try { fs.lstatSync(entry); } catch(missing) {
+            if(missing.code==='ENOENT')return path.join(missingCanonical(path.dirname(entry)),path.basename(entry));
+          }
+          throw error;
+        }
+      };
+      try {
+        const pending=missingCanonical(data);
+        if(expected===undefined||expected===pending)return pending;
+      } catch { /* convert to the same typed mismatch */ }
+    }
+    throw mismatch();
+  }
+}
+
+export function assertManagedServicePin(receipt) {
+  if(!Object.hasOwn(receipt,'install_owner_sha256'))throw unpinned();
+  if(typeof receipt.install_owner_sha256!=='string'||!/^[a-f0-9]{64}$/.test(receipt.install_owner_sha256))throw mismatch();
+}
 const ownerRecord=data=>path.join(data,'service-owner-binding');
-export const readStoredServiceOwner=data=>readPrivate(ownerRecord(data),128);
-function readPrivate(file, max) {
+export const readStoredServiceOwner=(data,options)=>readPrivate(ownerRecord(data),128,options);
+function readPrivate(file, max, {repair=true}={}) {
   let fd;
   try { fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK); }
   catch(error) { if(error.code==='ENOENT')return null; throw mismatch(); }
   try {
     const st=fs.fstatSync(fd);
-    if(!st.isFile() || st.uid!==process.getuid() || (st.mode&0o777)!==0o600 || st.size>max)throw mismatch();
+    if(!st.isFile() || st.uid!==process.getuid() || st.nlink!==1 || st.size>max)throw mismatch();
+    if(repair&&(st.mode&0o7777)!==0o600)fs.fchmodSync(fd,0o600);
     const bytes=Buffer.alloc(max+1);
     let size=0;
     while(size<bytes.length) {
@@ -47,10 +91,10 @@ function readPrivate(file, max) {
     return bytes.subarray(0,size).toString('utf8').trim();
   } finally { fs.closeSync(fd); }
 }
-export function readManagedInstallReceipt(config,data=null) {
-  const text=readPrivate(path.join(config,'service-install.json'),1024*1024);
+export function readManagedInstallReceipt(config,data=null,options) {
+  const text=readPrivate(path.join(config,'service-install.json'),1024*1024,options);
   if(text===null){
-    if(data!==null&&readStoredServiceOwner(data)!==null)throw mismatch();
+    if(options?.managedLaunch||(data!==null&&readStoredServiceOwner(data,options)!==null))throw mismatch();
     return null;
   }
   try {
@@ -58,6 +102,15 @@ export function readManagedInstallReceipt(config,data=null) {
     if(receipt.schema_version!==1 || typeof receipt.home!=='string' || typeof receipt.unit!=='string')throw mismatch();
     return receipt;
   } catch { throw mismatch(); }
+}
+// Shared read-only startup preflight. The server creates state and takes its lock only after this returns.
+export function inspectManagedServiceStartup(home, config, selectedData, {managedLaunch=false}={}) {
+  const receipt=readManagedInstallReceipt(config,selectedData,{repair:false,managedLaunch});
+  if(!receipt)return {receipt:null,data:selectedData};
+  assertManagedServicePin(receipt);
+  const scope=serviceHomeDirectoryDigest(home,config);
+  if(!scope||receipt.home!==home||!matchesStoredServiceHome(receipt,scope))throw mismatch();
+  return {receipt,data:managedServiceDataPath(home,selectedData,receipt)};
 }
 export function readServiceOperatorKey(config,{create=false}={}) {
   const file=path.join(config,'operator.key');
@@ -80,10 +133,10 @@ export function verifyManagedServiceOwner(home,config,key,receipt,data=null) {
 }
 // The serving process calls this under its existing one-Store home lock before opening the Store.
 export function bindManagedServiceOwner(home,config,data,key,receipt) {
+  assertManagedServicePin(receipt);
   const owner=verifyManagedServiceOwner(home,config,key,receipt);
-  const expected=[path.join(home,'.local/share/dalan'),path.join(home,'.local/share/dot-bridge')];
-  if(!expected.includes(data)||fs.realpathSync(data)!==data)throw mismatch();
-  const file=ownerRecord(data);
+  const canonical=managedServiceDataPath(home,data,receipt,{create:true});
+  const file=ownerRecord(canonical);
   if(readPrivate(file,128)===null) {
     try { writeAtomic(file,owner+'\n',{createOnly:true}); }
     catch(error) { if(error.code!=='EEXIST')throw error; }

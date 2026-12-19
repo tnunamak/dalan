@@ -15,9 +15,9 @@ import { systemdRecoveryCondition } from './service-recovery-exit.mjs';
 import { launchdLabels } from './service-launchd.mjs';
 import { writeAtomic } from './as-files.mjs';
 import { prepareRequesterPlugins, switchRequesterPlugins, pruneRequesterPlugins } from './requester-plugins.mjs';
-import { readServiceOperatorKey, readStoredServiceOwner, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { requireUpgradeCustody } from './service-recovery-custody.mjs';
 import { planConfigMigrations, applyConfigMigrations } from './config-migrations.mjs';
+import { managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey, readStoredServiceOwner, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { observeServiceHome, homeStorageRefusal, storageObservationRecord } from './home-storage.mjs';
 import { wakeShimPreflight } from './w2-wake-shim-preflight.mjs';
 import { compareRetainedEffects, historyState, issuerGeneration, witnessInsideHome, witnessRootFor } from './restore-witness.mjs';
@@ -49,12 +49,9 @@ const resolveHome = home => realHome(path.resolve(home ?? fail('home is required
 const sameHome = (recorded, home) => typeof recorded === 'string' && (recorded === home || realHome(recorded) === realHome(home));
 function readReceipt(home) {
   const file = path.join(defaultPath(home, '.config/dot-bridge'), 'service-install.json');
-  let st, value;
-  try { st = fs.lstatSync(file); value = JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch { fail(`service receipt is missing or invalid: ${file}`); }
-  if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o777) !== 0o600) fail(`${file} must be a private regular file`);
+  const value=readManagedInstallReceipt(path.dirname(file));
   if (!value || value.schema_version !== 1 || !sameHome(value.home, home) || !value.unit) fail(`${file} has an unsupported service receipt`);
-  const data=defaultPath(home,'.local/share/dot-bridge');
+  const data=managedServiceDataPath(home,defaultPath(home,'.local/share/dot-bridge'),value);
   if(Object.hasOwn(value,'install_owner_sha256')||readStoredServiceOwner(data)!==null) {
     const config=path.dirname(file);
     verifyManagedServiceOwner(home,config,readServiceOperatorKey(config),value,data);
@@ -83,13 +80,13 @@ function checkManagedLimitsBeforeSwitch(home) {
 function configurationDigest(home, receipt) {
   const root = defaultPath(home, '.config/dot-bridge');
   const hash = createHash('sha256');
-  const data=defaultPath(home,'.local/share/dot-bridge');
+  const data=managedServiceDataPath(home,defaultPath(home,'.local/share/dot-bridge'),receipt);
   const owner=readStoredServiceOwner(data);
   if(owner!==null||Object.hasOwn(receipt,'install_owner_sha256')) {
     const live=readReceipt(home).value;
     const pin=verifyManagedServiceOwner(home,root,readServiceOperatorKey(root),live,data);
     if(Object.hasOwn(receipt,'install_owner_sha256')&&pin!==receipt.install_owner_sha256)fail('service owner changed during update');
-    hash.update(`managed-owner:${pin}:${owner??'not-started'}`);
+    hash.update(`managed-owner:${pin}`);
   }
   hash.update(canonical({ enable_workspace: !!receipt.enable_workspace, enable_t3: !!receipt.enable_t3 }));
   for (const name of ['workers.json', 'workers-repos.json', 'limits.json', 'as.json', 'as-jwks.json', 'as-cookie-keys.json', 'as-storage.key', 'operator.key', 'env']) {

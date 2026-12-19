@@ -134,7 +134,7 @@ import { createLoopbackProbe } from './loopback-probe.mjs';
 import { logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
-import { bindManagedServiceOwner, readManagedInstallReceipt, readServiceOperatorKey } from './service-home-binding.mjs';
+import { inspectManagedServiceStartup, bindManagedServiceOwner, managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey } from './service-home-binding.mjs';
 import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
 import { adminSocketPathError, adminSocketPath, ensureAdminSocketDir } from './admin-socket.mjs';
@@ -178,9 +178,13 @@ const assertReachable=(consumer,body,delivery,disposition)=>assertReachableWithD
   subagentId:body?.subagent_id,stewardEnabled:(()=>{try{return stewardHealth({home}).enabled===true;}catch{return false;}})(),
   t3RouteQualified:reachabilityEnforcedFor(consumer,reachabilityEnforced())&&consumer?.startsWith('t3:')?t3RouteQualified():false});
 const configDir = defaultPath(home,'.config/dot-bridge');
-const dataDir = defaultPath(home,'.local/share/dot-bridge');
+const selectedDataDir = defaultPath(home,'.local/share/dot-bridge');
+const managedLaunch=path.resolve(process.argv[1]??'')===path.join(home,'current','src','server.mjs');
+// Inspect the resolved destination before the existing storage check or any writes.
+const {receipt:managedInstall,data:dataDir}=inspectManagedServiceStartup(home,configDir,selectedDataDir,{managedLaunch});
 const stateDir = defaultPath(home,'.local/state/dot-bridge');
-const socket=adminSocketPath(dataDir);
+// Clients derive short socket names from the configured path, not its symlink target.
+const socket=adminSocketPath(selectedDataDir);
 const socketPathError=adminSocketPathError(socket);
 if(socketPathError) throw socketPathError;
 const pathWarnings=rootWarnings(home); // Capture before startup creates any files.
@@ -210,6 +214,7 @@ if(externalPublicBind && readEnv('DALAN_TRUST_PROXY')!=='1' && !testHttpAllowed)
 try { checkUpdateFence({home,version:JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version}); }
 catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1); }
 const asOwner=builtinMode?acquireAsOwner(configDir):null;
+if(managedInstall)managedServiceDataPath(home,selectedDataDir,{...managedInstall,install_data_path:dataDir},{create:true});
 for (const dir of [configDir, dataDir, stateDir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 // v3 W6.1 and Amendment 4: one owner per home. The built-in authorization server's lock above covers only that mode, so every mode takes
 // this one on the data directory, where the Store lives. The kernel releases it when this process ends, however it ends. The
@@ -227,11 +232,14 @@ fs.chmodSync(envPath, 0o600);
 const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(envPath, 'utf8'))?.[1];
 if (!secret || !/^[a-f0-9]{64}$/.test(secret)) throw new Error('invalid BRIDGE_PATH_SECRET');
 const operatorFile=path.join(configDir,'operator.key');
-const managedInstall=readManagedInstallReceipt(configDir,dataDir);
 let operatorKey,managedOwner=null;
 if(managedInstall) {
-  operatorKey=readServiceOperatorKey(configDir,{create:managedInstall.install_owner_sha256===undefined});
-  managedOwner=bindManagedServiceOwner(home,configDir,dataDir,operatorKey,managedInstall);
+  const inspected=inspectManagedServiceStartup(home,configDir,selectedDataDir,{managedLaunch:true});
+  if(inspected.data!==dataDir||JSON.stringify(inspected.receipt)!==JSON.stringify(managedInstall))
+    throw Object.assign(new Error('The managed Dalan install receipt changed during startup.'),{code:'service_owner_binding_mismatch'});
+  const current=readManagedInstallReceipt(configDir,selectedDataDir);
+  operatorKey=readServiceOperatorKey(configDir);
+  managedOwner=bindManagedServiceOwner(home,configDir,selectedDataDir,operatorKey,{...current,install_data_path:dataDir});
 } else {
   if (!fs.existsSync(operatorFile)) fs.writeFileSync(operatorFile,randomBytes(32).toString('hex')+'\n',{mode:0o600,flag:'wx'});
   fs.chmodSync(operatorFile,0o600);
