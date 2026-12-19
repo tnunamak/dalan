@@ -81,21 +81,21 @@ try {
   assert.deepEqual(entries(`${log}.1`), [row(10)]);
   console.log('PASS request log restart: preexisting bytes trigger rotation and reduced retention is enforced');
 
-  const cheap = file('cheap.jsonl'), stat = fs.statSync;
+  const cheap = file('cheap.jsonl'), stat = fs.lstatSync;
   let stats = 0;
-  fs.statSync = (...args) => { stats++; return stat(...args); };
+  fs.lstatSync = (...args) => { if (args[0] === cheap) stats++; return stat(...args); };
   try {
     const write = createRequestLog(cheap, { maxBytes: 10000, keep: 4 });
     for (let i = 0; i < 20; i++) write(row(i));
     assert.equal(stats, 1, 'only stat at startup, not for each append');
-  } finally { fs.statSync = stat; }
+  } finally { fs.lstatSync = stat; }
   console.log('PASS request log size tracking: one startup stat');
 
   const history = file('history.jsonl');
-  fs.writeFileSync(`${history}.10`, 'oldest\npartial tail');
-  fs.writeFileSync(`${history}.2`, 'middle\n');
-  fs.writeFileSync(`${history}.1`, 'é'.repeat(32767) + '🙂\n');
-  fs.writeFileSync(history, 'latest\nincomplete');
+  fs.writeFileSync(`${history}.10`, 'oldest\npartial tail', { mode: 0o600 });
+  fs.writeFileSync(`${history}.2`, 'middle\n', { mode: 0o600 });
+  fs.writeFileSync(`${history}.1`, 'é'.repeat(32767) + '🙂\n', { mode: 0o600 });
+  fs.writeFileSync(history, 'latest\nincomplete', { mode: 0o600 });
   fs.writeFileSync(`${history}.bak`, 'not a generation\n');
   fs.writeFileSync(`${history}.01`, 'not a generation\n');
   assert.deepEqual([...readLines(history)], ['oldest', 'middle', 'é'.repeat(32767) + '🙂', 'latest']);
@@ -104,6 +104,19 @@ try {
   assert.deepEqual([...readLines(file('missing'), { missingOk: true })], []);
   assert.throws(() => [...readLines(file('missing'))], { code: 'ENOENT' });
   console.log('PASS request log reader: numeric order, missing active file, incomplete tails and UTF-8 chunk boundary');
+
+  const broad = file('broad.jsonl');
+  fs.writeFileSync(broad, 'fixture\n', { mode: 0o600 });
+  fs.chmodSync(broad, 0o644);
+  assert.throws(() => createRequestLog(broad), { code: 'request_log_private_path_required' });
+  assert.throws(() => [...readLines(broad)], { code: 'request_log_private_path_required' });
+  assert.equal(fs.readFileSync(broad, 'utf8'), 'fixture\n');
+  fs.chmodSync(broad, 0o600);
+  assert.deepEqual([...readLines(broad)], ['fixture']);
+  const appendBroad = createRequestLog(broad);
+  fs.chmodSync(broad, 0o644);
+  assert.throws(() => appendBroad(row(1)), { code: 'request_log_private_path_required' });
+  assert.equal(fs.readFileSync(broad, 'utf8'), 'fixture\n');
 
   const live = file('live.jsonl'), write = createRequestLog(live, { maxBytes: 1, keep: 1 });
   write(row(0)); write(row(1));
