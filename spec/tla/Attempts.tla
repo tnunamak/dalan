@@ -1,182 +1,273 @@
 ---------------------------- MODULE Attempts ----------------------------
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Cap, FailureOnly, BothJobs, Fault
-Jobs == IF BothJobs THEN {"free", "pinned"} ELSE {"free"}
+CONSTANTS Cap, Scenario, Fault
+Jobs == IF Scenario="coupled" THEN {"free","pinned"} ELSE IF Scenario="pinned" THEN {"pinned"} ELSE {"free"}
 Workers == {"alpha", "beta", "foreign"}
-Admitted(j) == IF j = "pinned" THEN {"alpha"} ELSE {"alpha", "beta"}
+Tools == {"web_search", "web_fetch"}
+Admitted(j) == {"alpha", "beta"}
+Pin(j) == IF j="pinned" THEN "alpha" ELSE "none"
+Tool(j) == IF j="pinned" THEN "web_fetch" ELSE "web_search"
 Reasons == {"tool_unavailable", "worker_dark", "handed_back"}
 Outcomes == {"open", "succeeded", "cancelled", "tool_unavailable"}
+FailureOnly == Scenario = "failure" \/ Scenario = "restart"
 
-VARIABLES attempts, outcome, writes, fresh, expired, cancelling, alternatives, late, restarted
-durable == <<attempts, outcome, writes, fresh, expired, cancelling, alternatives>>
-vars == <<attempts, outcome, writes, fresh, expired, cancelling, alternatives, late, restarted>>
+VARIABLES attempts, outcome, writes, fresh, observed, revoked, expired, alternatives, finalHistory, rejected, restarted
+durable == <<attempts,outcome,writes,fresh,observed,revoked,expired,alternatives,finalHistory,restarted>>
+vars == <<attempts,outcome,writes,fresh,observed,revoked,expired,alternatives,finalHistory,restarted,rejected>>
 Ord(j) == 1..Len(attempts[j])
 Open(j) == {n \in Ord(j): attempts[j][n].stage # "ended"}
-Used(j) == {attempts[j][n].target: n \in Ord(j)}
-Eligible(j) == Admitted(j) \cap fresh
-NextEligible(j) == Eligible(j) \ Used(j)
-Row(w) == [target |-> w, holder |-> "none", stage |-> "offered",
-           reason |-> "none", safe |-> FALSE]
+Tried(j) == {attempts[j][n].target: n \in Ord(j)}
+Allowed(j) == {w \in Admitted(j) \ revoked[j]: Pin(j)="none" \/ w=Pin(j)}
+Available(j) == (Allowed(j) \ Tried(j))
+Candidates(j) == Available(j) \cap fresh[Tool(j)]
+Eligible(j,w) == w \in Allowed(j) /\ w \in fresh[Tool(j)]
+Row(w) == [target |-> w, holder |-> "none", stage |-> "offered", reason |-> "none",
+           visible |-> FALSE, proof |-> "none", epoch |-> 0, faultTool |-> "none"]
+History(a) == [n \in 1..Len(a) |-> [attempt |-> n, worker |-> a[n].target,
+                   stage |-> a[n].stage, reason |-> a[n].reason, tool |-> a[n].faultTool]]
 
 Init ==
   /\ attempts = [j \in Jobs |-> <<>>]
   /\ outcome = [j \in Jobs |-> "open"]
   /\ writes = [j \in Jobs |-> 0]
-  /\ fresh = Workers
-  /\ expired = {}
-  /\ cancelling = {}
-  /\ alternatives = [j \in Jobs |-> {}]
-  /\ late = FALSE /\ restarted = FALSE
+  /\ fresh = [t \in Tools |-> (IF Scenario="restart" THEN {"alpha"} ELSE Workers)]
+  /\ observed = [t \in Tools |-> (IF Scenario="restart" THEN {"alpha"} ELSE Workers)]
+  /\ revoked = [j \in Jobs |-> {}] /\ expired = {}
+  /\ alternatives = [j \in Jobs |-> {}] /\ finalHistory = [j \in Jobs |-> <<>>]
+  /\ rejected = FALSE /\ restarted = FALSE
 
 Offer(j,w) ==
-  /\ outcome[j] = "open" /\ j \notin (expired \cup cancelling)
-  /\ (Open(j) = {} \/ Fault = "two-open")
-  /\ Len(attempts[j]) < (IF Fault = "over-cap" THEN Cap+1 ELSE Cap)
-  /\ w \in (IF Fault = "pin-drifts" /\ j = "pinned" THEN fresh \ Used(j) ELSE NextEligible(j))
-  /\ attempts' = [attempts EXCEPT ![j] = Append(@, Row(w))]
-  /\ late' = FALSE /\ UNCHANGED restarted
-  /\ UNCHANGED <<outcome, writes, fresh, expired, cancelling, alternatives>>
+  /\ outcome[j]="open" /\ j \notin expired
+  /\ (Open(j)={} \/ Fault="two-open")
+  /\ ~(Fault="no-reoffer" /\ restarted /\ w="beta")
+  /\ Len(attempts[j]) < (IF Fault="over-cap" THEN Cap+1 ELSE Cap)
+  /\ w \in (IF Fault="pin-drop" THEN ((Admitted(j) \ revoked[j]) \ Tried(j)) \cap fresh[Tool(j)]
+             ELSE Candidates(j))
+  /\ attempts'=[attempts EXCEPT ![j]=Append(@,Row(w))]
+  /\ rejected'=FALSE
+  /\ UNCHANGED <<outcome,writes,fresh,observed,revoked,expired,alternatives,finalHistory,restarted>>
+
+Disclose(j,n) ==
+  /\ outcome[j]="open" /\ j \notin expired /\ attempts[j][n].stage="offered"
+  /\ ~attempts[j][n].visible /\ Eligible(j,attempts[j][n].target)
+  /\ attempts'=[attempts EXCEPT ![j][n].visible=TRUE]
+  /\ rejected'=FALSE
+  /\ UNCHANGED <<outcome,writes,fresh,observed,revoked,expired,alternatives,finalHistory,restarted>>
 
 Grant(j,n) ==
-  /\ outcome[j] = "open" /\ j \notin (expired \cup cancelling)
-  /\ attempts[j][n].stage = "offered"
-  /\ attempts[j][n].target \in Eligible(j)
-  /\ attempts' = [attempts EXCEPT ![j][n].stage = "running",
-       ![j][n].holder = IF Fault = "wrong-holder" THEN "foreign" ELSE attempts[j][n].target]
-  /\ late' = FALSE /\ UNCHANGED restarted
-  /\ UNCHANGED <<outcome, writes, fresh, expired, cancelling, alternatives>>
+  /\ outcome[j]="open" /\ j \notin expired /\ attempts[j][n].stage="offered"
+  /\ Eligible(j,attempts[j][n].target)
+  /\ attempts'=[attempts EXCEPT ![j][n].stage="running",![j][n].visible=TRUE,![j][n].epoch=1,
+      ![j][n].holder=IF Fault="wrong-holder" THEN "foreign" ELSE attempts[j][n].target]
+  /\ rejected'=FALSE
+  /\ UNCHANGED <<outcome,writes,fresh,observed,revoked,expired,alternatives,finalHistory,restarted>>
 
-Fail(j,n,r) ==
-  /\ outcome[j] = "open" /\ attempts[j][n].stage = "running"
-  /\ attempts' = [attempts EXCEPT ![j][n].stage = "held", ![j][n].reason = r]
-  /\ fresh' = IF r = "tool_unavailable" THEN fresh \ {attempts[j][n].target} ELSE fresh
-  /\ late' = FALSE /\ UNCHANGED restarted
-  /\ UNCHANGED <<outcome, writes, expired, cancelling, alternatives>>
+Rotate(j,n) ==
+  /\ outcome[j]="open" /\ j \notin expired /\ attempts[j][n].stage="running" /\ attempts[j][n].epoch=1
+  /\ attempts'=[attempts EXCEPT ![j][n].epoch=2]
+  /\ rejected'=FALSE
+  /\ UNCHANGED <<outcome,writes,fresh,observed,revoked,expired,alternatives,finalHistory,restarted>>
 
-Proof(j,n) ==
-  /\ attempts[j][n].stage = "held" /\ ~attempts[j][n].safe
-  /\ attempts' = [attempts EXCEPT ![j][n].safe = TRUE]
-  /\ late' = FALSE /\ UNCHANGED restarted
-  /\ UNCHANGED <<outcome, writes, fresh, expired, cancelling, alternatives>>
+Exact(j,n,w,claim,epoch) ==
+  /\ outcome[j]="open" /\ j \notin expired
+  /\ n \in Ord(j)
+  /\ attempts[j][n].stage="running" /\ attempts[j][n].holder=w /\ w \in Allowed(j)
+  /\ claim = <<j,n>> /\ attempts[j][n].epoch=epoch
+
+Accept(j,n,reason) ==
+  IF reason="succeeded" THEN
+    /\ attempts'=[attempts EXCEPT ![j][n].stage="ended",![j][n].reason="succeeded"]
+    /\ outcome'=[outcome EXCEPT ![j]="succeeded"]
+    /\ writes'=[writes EXCEPT ![j]=@+1]
+    /\ finalHistory'=[finalHistory EXCEPT ![j]=History(attempts'[j])]
+    /\ UNCHANGED <<fresh,observed>>
+  ELSE
+    /\ attempts'=[attempts EXCEPT ![j][n].stage="held",![j][n].reason=reason,
+         ![j][n].faultTool=IF reason="tool_unavailable" THEN Tool(j) ELSE "none"]
+    /\ fresh'=IF reason#"tool_unavailable" THEN fresh
+               ELSE IF Fault="global-tool-loss" THEN [t \in Tools |-> fresh[t] \ {attempts[j][n].target}]
+               ELSE [fresh EXCEPT ![Tool(j)]=@ \ {attempts[j][n].target}]
+    /\ UNCHANGED <<outcome,writes,observed,finalHistory>>
+
+Report(j,n,w,claim,epoch,reason) ==
+  /\ reason \in Reasons \/ (~FailureOnly /\ reason="succeeded")
+  /\ IF Exact(j,n,w,claim,epoch)
+     THEN /\ Accept(j,n,reason) /\ rejected'=FALSE /\ UNCHANGED alternatives
+     ELSE /\ rejected'=TRUE
+          /\ IF n \in Ord(j) /\ outcome[j]="open" /\ attempts[j][n].stage="running" /\
+               ((Fault="stale-report" /\ w=attempts[j][n].holder /\ claim = <<j,n>> /\ epoch<attempts[j][n].epoch) \/
+                (Fault="foreign-report" /\ w#attempts[j][n].holder))
+             THEN /\ Accept(j,n,reason) /\ UNCHANGED alternatives
+             ELSE UNCHANGED <<attempts,outcome,writes,fresh,observed,alternatives,finalHistory>>
+  /\ UNCHANGED <<revoked,expired,restarted>>
+
+CloseNeeded(j,n) ==
+  attempts[j][n].stage="held" \/
+  (attempts[j][n].stage="offered" /\
+   (outcome[j]="cancelled" \/ j \in expired \/ ~Eligible(j,attempts[j][n].target)))
+ObserveProof(j,n) ==
+  /\ CloseNeeded(j,n) /\ attempts[j][n].proof="none"
+  /\ attempts'=[attempts EXCEPT ![j][n].proof=IF attempts[j][n].stage="offered" THEN "non_start" ELSE "stop"]
+  /\ rejected'=FALSE
+  /\ UNCHANGED <<outcome,writes,fresh,observed,revoked,expired,alternatives,finalHistory,restarted>>
 
 Close(j,n) ==
-  /\ outcome[j] = "open"
-  /\ \/ /\ attempts[j][n].stage = "held"
-         /\ (attempts[j][n].safe \/ Fault = "unknown-stop")
-     \/ /\ attempts[j][n].stage = "offered"
-         /\ j \in (expired \cup cancelling)
-  /\ attempts' = [attempts EXCEPT ![j][n].stage = "ended",
-       ![j][n].reason = IF attempts[j][n].reason = "none" THEN "not_started" ELSE attempts[j][n].reason]
-  /\ late' = FALSE /\ UNCHANGED restarted
-  /\ UNCHANGED <<outcome, writes, fresh, expired, cancelling, alternatives>>
+  /\ CloseNeeded(j,n)
+  /\ IF attempts[j][n].stage="offered"
+        THEN (~attempts[j][n].visible \/ attempts[j][n].proof="non_start" \/ Fault="old-offer-close")
+        ELSE (attempts[j][n].proof="stop" \/ Fault="unknown-stop")
+  /\ attempts'=[attempts EXCEPT ![j][n].stage="ended",
+       ![j][n].reason=IF @="none" THEN "not_started" ELSE @]
+  /\ rejected'=FALSE
+  /\ UNCHANGED <<outcome,writes,fresh,observed,revoked,expired,alternatives,finalHistory,restarted>>
 
-CancelIntent(j) ==
-  /\ ~FailureOnly /\ outcome[j] = "open" /\ j \notin cancelling
-  /\ cancelling' = cancelling \cup {j}
-  /\ attempts' = [attempts EXCEPT ![j] = [n \in Ord(j) |->
-       IF attempts[j][n].stage = "running" THEN
-         [attempts[j][n] EXCEPT !.stage = "held", !.reason = "cancel_requested"]
-       ELSE attempts[j][n]]]
-  /\ late' = FALSE /\ UNCHANGED restarted
-  /\ UNCHANGED <<outcome, writes, fresh, expired, alternatives>>
+Cancel(j) ==
+  /\ ~FailureOnly /\ outcome[j]="open"
+  /\ attempts'=[attempts EXCEPT ![j]=[n \in Ord(j) |->
+       IF attempts[j][n].stage="running" THEN [attempts[j][n] EXCEPT !.stage="held", !.reason="cancelled"] ELSE attempts[j][n]]]
+  /\ outcome'=[outcome EXCEPT ![j]="cancelled"]
+  /\ writes'=[writes EXCEPT ![j]=@+1] /\ finalHistory'=[finalHistory EXCEPT ![j]=History(attempts'[j])]
+  /\ rejected'=FALSE
+  /\ UNCHANGED <<fresh,observed,revoked,expired,alternatives,restarted>>
 
-Finish(j,n) ==
-  /\ ~FailureOnly /\ outcome[j] = "open" /\ j \notin cancelling
-  /\ attempts[j][n].stage = "running"
-  /\ attempts' = [attempts EXCEPT ![j][n].stage = "ended", ![j][n].reason = "succeeded"]
-  /\ outcome' = [outcome EXCEPT ![j] = "succeeded"]
-  /\ writes' = [writes EXCEPT ![j] = @ + 1]
-  /\ late' = FALSE /\ UNCHANGED restarted
-  /\ UNCHANGED <<fresh, expired, cancelling, alternatives>>
-
+NoCandidates(j) == Available(j) \subseteq observed[Tool(j)] /\ Candidates(j)={}
 Exhausted(j) ==
-  /\ outcome[j] = "open" /\ Open(j) = {}
-  /\ Len(attempts[j]) >= Cap \/ j \in expired
-
+  /\ outcome[j]="open" /\ Open(j)={}
+  /\ Len(attempts[j])>=Cap \/ j \in expired \/ NoCandidates(j)
 Settle(j) ==
-  /\ outcome[j] = "open" \/ (Fault = "twice" /\ writes[j] = 1)
-  /\ Open(j) = {}
-  /\ j \in cancelling \/ Exhausted(j) \/ (Fault = "twice" /\ writes[j] = 1)
-  /\ outcome' = [outcome EXCEPT ![j] = IF j \in cancelling THEN "cancelled" ELSE "tool_unavailable"]
-  /\ writes' = [writes EXCEPT ![j] = @ + 1]
-  /\ alternatives' = [alternatives EXCEPT ![j] = IF j \in cancelling THEN {} ELSE Eligible(j)]
-  /\ late' = FALSE /\ UNCHANGED restarted
-  /\ UNCHANGED <<attempts, fresh, expired, cancelling>>
+  /\ Exhausted(j) \/ (Fault="twice" /\ writes[j]=1 /\ Open(j)={})
+  /\ outcome'=[outcome EXCEPT ![j]="tool_unavailable"] /\ writes'=[writes EXCEPT ![j]=@+1]
+  /\ alternatives'=[alternatives EXCEPT ![j]=Candidates(j)]
+  /\ finalHistory'=[finalHistory EXCEPT ![j]=History(attempts[j])] /\ rejected'=FALSE
+  /\ UNCHANGED <<attempts,fresh,observed,revoked,expired,restarted>>
 
 Expire(j) ==
-  /\ outcome[j] = "open" /\ j \notin expired
-  /\ expired' = expired \cup {j}
-  /\ late' = FALSE /\ UNCHANGED restarted
-  /\ UNCHANGED <<attempts, outcome, writes, fresh, cancelling, alternatives>>
+  /\ outcome[j]="open" /\ j \notin expired
+  /\ Scenario#"restart"
+  /\ attempts'=[attempts EXCEPT ![j]=[n \in Ord(j) |->
+       IF attempts[j][n].stage="running" THEN [attempts[j][n] EXCEPT !.stage="held", !.reason="deadline"] ELSE attempts[j][n]]]
+  /\ expired'=expired \cup {j} /\ rejected'=FALSE
+  /\ UNCHANGED <<outcome,writes,fresh,observed,revoked,alternatives,finalHistory,restarted>>
 
-RefuseLate(j,n) ==
-  /\ attempts[j][n].stage = "ended"
-  /\ attempts[j][n].holder # "none"
-  /\ late' = TRUE /\ UNCHANGED restarted
-  /\ IF Fault = "late-writes" THEN
-       /\ alternatives' = [alternatives EXCEPT ![j] = { "foreign" }]
-       /\ UNCHANGED <<attempts, outcome, writes, fresh, expired, cancelling>>
-     ELSE UNCHANGED durable
+Revoke(j,w) ==
+  /\ Scenario#"restart" /\ w \notin revoked[j] /\ w \in Admitted(j)
+  /\ revoked'=[revoked EXCEPT ![j]=@ \cup {w}] /\ rejected'=FALSE
+  /\ UNCHANGED <<attempts,outcome,writes,fresh,observed,expired,alternatives,finalHistory,restarted>>
+Restart ==
+  /\ Scenario="restart" /\ ~restarted
+  /\ restarted'=TRUE /\ fresh'=[t \in Tools |-> {}] /\ observed'=[t \in Tools |-> {}]
+  /\ rejected'=FALSE
+  /\ UNCHANGED <<attempts,outcome,writes,revoked,expired,alternatives,finalHistory>>
+Observe(j,w) ==
+  /\ Fault#"no-refresh" /\ restarted /\ w \in Allowed(j) /\ w \notin observed[Tool(j)]
+  /\ Scenario#"restart" \/ w="beta"
+  /\ fresh'=[fresh EXCEPT ![Tool(j)]=@ \cup {w}] /\ observed'=[observed EXCEPT ![Tool(j)]=@ \cup {w}]
+  /\ rejected'=FALSE
+  /\ UNCHANGED <<attempts,outcome,writes,revoked,expired,alternatives,finalHistory,restarted>>
 
 MoveClaim(j,n) ==
-  /\ Fault = "claim-moves" /\ j = "free"
-  /\ attempts[j][n].target = "alpha" /\ attempts[j][n].holder = "alpha"
-  /\ attempts' = [attempts EXCEPT ![j][n].target = "beta", ![j][n].holder = "beta"]
-  /\ late' = FALSE /\ UNCHANGED restarted
-  /\ UNCHANGED <<outcome, writes, fresh, expired, cancelling, alternatives>>
+  /\ Fault="claim-moves" /\ j="free" /\ attempts[j][n].holder="alpha"
+  /\ attempts'=[attempts EXCEPT ![j][n].target="beta",![j][n].holder="beta"]
+  /\ rejected'=FALSE
+  /\ UNCHANGED <<outcome,writes,fresh,observed,revoked,expired,alternatives,finalHistory,restarted>>
 
-Restart ==
-  /\ ~restarted /\ restarted' = TRUE
-  /\ fresh' = {} /\ late' = FALSE
-  /\ UNCHANGED <<attempts, outcome, writes, expired, cancelling, alternatives>>
-
-Next ==
+OfferAny(j) == \E w \in Workers: Offer(j,w)
+CloseAny(j) == \E n \in Ord(j): Close(j,n)
+FullNext ==
   \/ Restart
-  \/ \E j \in Jobs, w \in Workers: Offer(j,w)
-  \/ \E j \in Jobs: CancelIntent(j) \/ Settle(j) \/ Expire(j)
-  \/ \E j \in Jobs: \E n \in Ord(j):
-       Grant(j,n) \/ Proof(j,n) \/ Close(j,n) \/ Finish(j,n) \/ RefuseLate(j,n) \/ MoveClaim(j,n)
-       \/ (\E r \in Reasons: Fail(j,n,r))
+  \/ \E j \in Jobs: OfferAny(j) \/ CloseAny(j) \/ Cancel(j) \/ Settle(j) \/ Expire(j)
+      \/ (\E w \in Workers: Observe(j,w) \/ Revoke(j,w))
+      \/ (\E n \in Ord(j): Disclose(j,n) \/ Grant(j,n) \/ Rotate(j,n) \/ ObserveProof(j,n) \/ MoveClaim(j,n))
+      \/ (\E n \in Ord(j): \E r \in Reasons \cup {"succeeded"}:
+          LET a == attempts[j][n] IN
+          \/ Report(j,n,a.holder,<<j,n>>,a.epoch,r)
+          \/ Report(j,n,a.holder,<<j,n>>,IF a.epoch=2 THEN 1 ELSE 2,r)
+          \/ Report(j,n,a.holder,<<j,0>>,a.epoch,r)
+          \/ Report(j,n,"foreign",<<j,n>>,a.epoch,r))
 
-FairClock == WF_vars(Expire("free")) /\ (IF BothJobs THEN WF_vars(Expire("pinned")) ELSE TRUE)
-FairDrain == WF_vars(Settle("free")) /\ (IF BothJobs THEN WF_vars(Settle("pinned")) ELSE TRUE)
-Spec == Init /\ [][Next]_vars /\ FairClock /\ (IF Fault = "no-maintenance" THEN TRUE ELSE FairDrain)
+\* Separate small two-job coverage for cross-job report identity and tool evidence.
+CoupledNext ==
+  \/ \E j \in Jobs: OfferAny(j) \/ CloseAny(j) \/ Settle(j)
+  \/ \E j \in Jobs: \E n \in Ord(j):
+       \/ Grant(j,n) \/ ObserveProof(j,n)
+       \/ \E other \in Jobs: Report(j,n,attempts[j][n].holder,<<other,n>>,1,"tool_unavailable")
+Next == IF Scenario="coupled" THEN CoupledNext ELSE FullNext
+
+Fairness == \A j \in Jobs:
+  /\ WF_vars(Expire(j))
+  /\ (IF Fault="no-maintenance" THEN TRUE ELSE WF_vars(Settle(j)))
+  /\ (IF Fault="no-close" THEN TRUE ELSE WF_vars(CloseAny(j)))
+  /\ WF_vars(OfferAny(j))
+  /\ (IF Scenario="restart" THEN WF_vars(Observe(j,"beta")) ELSE TRUE)
+SafetySpec == Init /\ [][Next]_vars
+Spec == SafetySpec /\ Fairness
 
 TypeOK ==
-  /\ fresh \subseteq Workers /\ expired \subseteq Jobs /\ cancelling \subseteq Jobs
+  /\ fresh \in [Tools -> SUBSET Workers] /\ observed \in [Tools -> SUBSET Workers]
+  /\ revoked \in [Jobs -> SUBSET Workers] /\ expired \subseteq Jobs
   /\ outcome \in [Jobs -> Outcomes] /\ writes \in [Jobs -> Nat]
-  /\ alternatives \in [Jobs -> SUBSET Workers] /\ late \in BOOLEAN /\ restarted \in BOOLEAN
+  /\ alternatives \in [Jobs -> SUBSET Workers] /\ rejected \in BOOLEAN /\ restarted \in BOOLEAN
   /\ \A j \in Jobs: \A n \in Ord(j):
        LET a == attempts[j][n] IN
-       /\ a.target \in Workers /\ a.holder \in Workers \cup {"none"}
-       /\ a.stage \in {"offered", "running", "held", "ended"}
-       /\ a.reason \in Reasons \cup {"none", "not_started", "succeeded", "cancel_requested"}
-       /\ a.safe \in BOOLEAN
+       /\ a.target \in Workers /\ a.holder \in Workers \cup {"none"} /\ a.epoch \in 0..2
+       /\ a.stage \in {"offered","running","held","ended"} /\ a.visible \in BOOLEAN
+       /\ a.reason \in Reasons \cup {"none","not_started","succeeded","cancelled","deadline"}
+       /\ a.proof \in {"none","non_start","stop"} /\ a.faultTool \in Tools \cup {"none"}
 
-AtMostOneOpen == \A j \in Jobs: Cardinality(Open(j)) <= 1
+AtMostOneOpen == \A j \in Jobs: Cardinality(Open(j))<=1
 ClaimHasOneAttemptAndWorker ==
   \A j \in Jobs: \A n \in Ord(j):
     LET a == attempts[j][n] IN
-    /\ a.holder # "none" => a.holder = a.target
-    /\ a.stage \in {"running", "held"} => a.holder # "none"
-AttemptCap == \A j \in Jobs: Len(attempts[j]) <= Cap
-TerminalOnce ==
-  \A j \in Jobs:
-    /\ writes[j] = (IF outcome[j] = "open" THEN 0 ELSE 1)
-    /\ outcome[j] # "open" => Open(j) = {}
-PinStable == \A j \in Jobs: Used(j) \subseteq Admitted(j)
+    /\ a.holder#"none" => (a.holder=a.target /\ a.epoch>0)
+    /\ a.stage \in {"running","held"} => a.holder#"none"
+AttemptCap == \A j \in Jobs: Len(attempts[j])<=Cap
+TerminalOnce == \A j \in Jobs:
+  /\ writes[j]=(IF outcome[j]="open" THEN 0 ELSE 1)
+  /\ outcome[j] \in {"succeeded","tool_unavailable"} => Open(j)={}
+  /\ outcome[j]="cancelled" => (\A n \in Open(j): attempts[j][n].stage#"running")
+PinStable == \A j \in Jobs:
+  /\ Tried(j) \subseteq Admitted(j)
+  /\ Pin(j)#"none" => Tried(j) \subseteq {Pin(j)}
+AlternativesWithinAdmission == \A j \in Jobs:
+  alternatives[j] \subseteq (Admitted(j) \ Tried(j))
+HistoryVisible == \A j \in Jobs:
+  outcome[j]#"open" => Len(finalHistory[j])=Len(attempts[j])
 NoUnprovedRelease ==
   \A j \in Jobs: \A n \in Ord(j):
     LET a == attempts[j][n] IN
-    a.stage = "ended" /\ a.holder # "none" /\ a.reason # "succeeded" => a.safe
-ClaimStep ==
-  \A j \in Jobs: \A n \in Ord(j):
-    /\ n \in 1..Len(attempts'[j])
-    /\ attempts'[j][n].target = attempts[j][n].target
-    /\ attempts[j][n].holder # "none" => attempts'[j][n].holder = attempts[j][n].holder
+    a.stage="ended" /\ a.reason#"succeeded" =>
+      (IF a.holder#"none" THEN a.proof="stop" ELSE (~a.visible \/ a.proof="non_start"))
+ClaimStep == \A j \in Jobs: \A n \in Ord(j):
+  /\ n \in 1..Len(attempts'[j])
+  /\ attempts'[j][n].target=attempts[j][n].target
+  /\ attempts[j][n].holder#"none" => attempts'[j][n].holder=attempts[j][n].holder
+SnapshotStep == \A j \in Jobs:
+  (outcome[j]="open" /\ outcome'[j]#"open") =>
+    /\ finalHistory'[j]=History(attempts'[j])
+    /\ outcome'[j]="tool_unavailable" => alternatives'[j]=Candidates(j)
 ClaimNeverMoves == [][ClaimStep]_vars
-LateReportNoWrite == [][late' => UNCHANGED durable]_vars
-FailedAttemptsTerminate ==
-  \A j \in Jobs: (FailureOnly /\ Exhausted(j)) ~> (outcome[j] = "tool_unavailable")
+LateReportNoWrite == [][rejected' => UNCHANGED durable]_vars
+ExactTerminalSnapshot == [][SnapshotStep]_vars
+ToolEvidenceStep == \A j \in Jobs: \A n \in Ord(j):
+  (attempts[j][n].stage="running" /\ attempts'[j][n].stage="held" /\
+   attempts'[j][n].reason="tool_unavailable") =>
+    (\A t \in Tools \ {Tool(j)}: fresh'[t]=fresh[t])
+ToolIndependence == [][ToolEvidenceStep]_vars
+
+SafeExpired(j) == outcome[j]="open" /\ j \in expired /\ Open(j)#{}
+  /\ (\A n \in Open(j): IF attempts[j][n].stage="offered"
+          THEN (~attempts[j][n].visible \/ attempts[j][n].proof="non_start") ELSE attempts[j][n].proof="stop")
+FailedAttemptsTerminate == \A j \in Jobs:
+  (FailureOnly /\ (Exhausted(j) \/ SafeExpired(j))) ~> (outcome[j]="tool_unavailable")
+RestartReady(j) == restarted /\ outcome[j]="open" /\ Open(j)={} /\ "alpha" \in Tried(j)
+  /\ "beta" \in Candidates(j) /\ Len(attempts[j])<Cap
+\* The restart scenario supplies a current-generation beta fixture and keeps the
+\* original deadline open for this bounded witness; no external proof fairness elsewhere.
+RecoveryFixtureReady(j) == Scenario="restart" /\ restarted /\ outcome[j]="open" /\ Open(j)={}
+  /\ "beta" \in Available(j) /\ Len(attempts[j])<Cap
+  /\ (\E n \in Ord(j): attempts[j][n].target="alpha" /\ attempts[j][n].reason \in Reasons)
+PostRestartProgress == \A j \in Jobs: (RestartReady(j) \/ RecoveryFixtureReady(j)) ~> ("beta" \in Tried(j))
+PostRestartHandoverUnreachable == ~ (restarted /\ "alpha" \in Tried("free") /\
+  (\E n \in Ord("free"): attempts["free"][n].holder="beta"))
 =============================================================================

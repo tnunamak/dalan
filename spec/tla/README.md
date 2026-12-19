@@ -175,23 +175,38 @@ The test runs the model per scenario and then each mutant (the `Fault` constant)
 
 ## Attempt-aware hand-over (Amendment 13)
 
-Attempts.tla models two jobs, one pinned, two admitted workers plus an excluded
-worker, and a cap of two total attempts including the initial attempt. A model
-claim identity is the pair (job, attempt number); the model abstracts multiple
-epochs on the same worker and independently proved closure behind one action.
-The mixed config includes completion, cancellation, late reports, expiry, and
-one restart that discards capability evidence without changing durable state.
-The failure-only config checks fair expiry and maintenance after exhaustion,
-not eventual stop of an unresolved attempt. This is a bounded design check,
-not qualification of an installed bridge or a tool provider.
+Use the independently verified, offline Everystate 0.4.2 executable. The
+historical Commitment checker and its byte pin are unchanged.
 
-Use the same verified Everystate 0.4.2 binary as the Commitment suite:
+    python3 spec/tla/check-attempts.py "$EVERYSTATE_BIN" --receipts EMPTY_DIR
 
-    python3 spec/tla/check-commitment.py "$EVERYSTATE_BIN" --suite attempts
+The four primary scenarios use one job each, two approved workers, one
+excluded worker and cap 2 including the initial offer: mixed safety, failure-only
+progress, pinning as an independent narrowing of a two-worker allowlist, and
+a pre-deadline restart rehearsal. A fifth case runs two jobs with cap 1 to
+check cross-job claim identity and separation of search and fetch evidence. The
+model offers and discloses separately,
+then verifies exact stop/non-start before closure. A cancelled job may retain
+a held attempt. Report cases enter the same transition with distinct claim,
+worker and epoch inputs, including old epochs of the same logical claim.
 
-The Attempts.cfg and AttemptsFailure.cfg configurations state the safety,
-action and temporal properties. The wrapper runs both configurations and
-negative controls for open attempts, worker binding, cap, terminal writes,
-pinning, unknown stop, worker movement, stale report side effects and unfair
-settlement. Add --receipts DIR to keep raw checker outputs; the committed
-summary is results/attempts-everystate-0.4.2.out.
+The failure-only property includes a safe expired attempt still open and is
+checked with fair bridge closure/settlement, not fair provider stop. The restart
+property uses a controlled valid beta observation and a pre-deadline horizon;
+two mutants remove observation or re-offer and must exhibit liveness failures.
+The deliberate PostRestartHandoverUnreachable invariant must also fail, proving
+a post-restart successor grant is reachable. This is a witness, not a safety
+failure in the clean model. The committed receipt is
+results/attempts-everystate-0.4.2.out.
+
+Falsifier scope: repository, execution class and effect eligibility are
+abstracted by the initial approved set; current grant revocation and exact tool
+observations are separate, but cryptographic or installed provider proof is
+not modeled. Stop/non-start receipt validity is an independent observation,
+never a deadline proxy; its physical production is not modeled. No claim is
+made about FIFO, cross-job lane/account arbitration, simultaneous worker pools,
+cap scales beyond the configured bounds, public response parsing, or actual
+delivery of job-view receipts. The model checks the exact terminal attempt
+snapshot and alternative set; it does not qualify implementation or display.
+The restart witness deliberately holds the horizon open and supplies the proof;
+outage, unproved stop, and real clocks are not assumed to terminate.
