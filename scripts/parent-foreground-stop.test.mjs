@@ -11,12 +11,12 @@ const row=()=>({request_id:item.request_id,status:'finished',thread_id:thread.id
   report:{summary:'Original private inbox summary',result:'Original retained bytes',outcome:'completed'}});
 
 function fixture(inspectThread) {
-  const current=row(), sent=[], retired=[], held=[], passes=[];
+  const current=row(), sent=[], retired=[], held=[], passes=[], claims=[];
   const store={get:()=>current,paused:()=>false,deliveryAttemptIsCurrent:()=>true,holdDelivery:(id,reason)=>held.push([id,reason]),
     heldDeliveries:()=>[{...item,kind:'wait',held_kind:'t3'}],retireHeld:(...args)=>retired.push(args),releaseHeld:id=>{passes.push(id);return true;}};
   const dest=createT3Destination({store,quiet:()=>null,env:{},inspectThread:()=>inspectThread(current),
-    callT3:async()=>{sent.push(item.id);},w2Wake:{claimThread:()=>({state:'sending',effectKey:'fixture-effect'}),settleThread:()=>({ok:true})}});
-  return {current,sent,retired,held,passes,dest};
+    callT3:async()=>{sent.push(item.id);},w2Wake:{claimThread:claim=>{ claims.push(claim); return {state:'sending',effectKey:'fixture-effect'}; },settleThread:()=>({ok:true})}});
+  return {current,sent,retired,held,passes,claims,dest};
 }
 
 test('an explicit stopped parent during final inspection transitions to inbox-only rather than a releasable hold',async()=>{
@@ -46,6 +46,43 @@ test('a late parent rebind never sends the original result to the replacement ge
   assert.equal(result.reason,'inbox_only:parent_binding_changed');
   assert.deepEqual(f.sent,[]);
   assert.equal(f.current.report.result,'Original retained bytes');
+});
+
+for(const bumpAt of [1,2]) {
+  test(`a revision change at inspection ${bumpAt} stays pending until an exact fresh attempt`,async()=>{
+    let reads=0;
+    const f=fixture(async current=>{
+      await Promise.resolve();
+      if(++reads===bumpAt) current.revision++;
+      return {state:'active',generation};
+    });
+    const first=await f.dest.send(item,{started:{attempt_id:'fixture-first',attempts:0}});
+    assert.deepEqual(first,{state:'pending',reason:'T3 delivery revision changed before send',sendStarted:false});
+    assert.deepEqual(f.claims,[],'no continuation may be charged from stale inspection');
+    assert.deepEqual(f.sent,[]);
+
+    const second=await f.dest.send(item,{started:{attempt_id:'fixture-second',attempts:1}});
+    assert.equal(second.state,'delivered');
+    assert.deepEqual(f.sent,[item.id]);
+    assert.equal(f.claims.length,1);
+    assert.equal(f.claims[0].revision,1,'the wake charge belongs to the fresh revision');
+    assert.equal(f.claims[0].eventId,item.id,'retry keeps the original delivery identity');
+  });
+}
+
+test('a revision bump does not retire a held wake; a fresh sweep can release it',async()=>{
+  let reads=0;
+  const f=fixture(async current=>{
+    await Promise.resolve();
+    if(++reads===1) current.revision++;
+    return {state:'active',generation};
+  });
+  assert.deepEqual(await f.dest.releaseHeld(),[]);
+  assert.deepEqual(f.retired,[]);
+  assert.deepEqual(f.passes,[]);
+  assert.deepEqual(await f.dest.releaseHeld(),[item.id]);
+  assert.deepEqual(f.passes,[item.id]);
+  assert.deepEqual(f.sent,[],'a sweep can requeue but never send');
 });
 
 test('the held-return scan retires an explicitly stopped binding and never releases the old wake',async()=>{
