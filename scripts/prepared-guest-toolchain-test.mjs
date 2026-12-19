@@ -100,3 +100,27 @@ test('cleanly absent optional npm has its own identity; required or broken npm i
   fs.unlinkSync(path.join(npm,'bin','npx-cli.js'));
   assert.throws(()=>cache(setup,resolve(['python3'])),{code:'setup_toolchain_unverified'});
 });
+
+test('a safely linked npm ancestor preserves the mounted distribution identity', t => {
+  const {dir,nodePath,npm}=fixture(t);
+  const resolve=()=>resolveToolchain(['npm'],{nodePath,preparedSetup:true});
+  const original=resolve();
+  assert.deepEqual(original.unverified,[]);
+  const ancestor=path.dirname(npm), relocated=path.join(dir,'relocated-packages');
+  fs.renameSync(ancestor,relocated);
+  fs.symlinkSync('../relocated-packages',ancestor);
+  const linked=resolve();
+  assert.deepEqual(linked.unverified,[]);
+  assert.deepEqual(linked.identity,original.identity);
+  assert.equal(linked.guestNpmMount,path.join(fs.realpathSync(relocated),'npm'));
+
+  fs.unlinkSync(ancestor);
+  for(const target of ['../missing-tree','node_modules','../../outside']){
+    fs.symlinkSync(target,ancestor);
+    assert.deepEqual(resolve().unverified,['npm']);
+    fs.unlinkSync(ancestor);
+  }
+  fs.mkdirSync(ancestor);
+  assert.equal(resolveToolchain(['node'],{nodePath,preparedSetup:true}).guestNpmMount,null);
+  assert.deepEqual(resolve().unverified,['npm']);
+});
