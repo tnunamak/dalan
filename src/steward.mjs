@@ -2,6 +2,8 @@
 // It is level-triggered and pure over `ops`: it reads the observed state, compares it with the record, and takes the next
 // step. Every external effect has a key and an intent row written first, so a repeat pass cannot repeat it.
 import { excludeMatcher, repoPolicy } from './steward-policy.mjs';
+import { OWNER_DENIAL_CLASSIFICATION } from './owner-http-problems.mjs';
+import { OWNER_STATE_INVALID_RESPONSE } from './steward-receipts.mjs';
 import { sha256 } from './steward-record.mjs';
 import { encodePublicationRef, legacyRequestId } from './publication-ref.mjs';
 
@@ -16,7 +18,11 @@ const MAX_PUBLISH_ERROR_ATTEMPTS = 5;
 const PREPARED_READBACK_GRACE_MS = 15 * 60_000; // Match the core reconciliation horizon; never retry from absence.
 const NO_EVIDENCE = 'no_failure_evidence';
 const MAX_NO_EVIDENCE_PASSES = 3;
-const SUBMIT_LEAD_MS = 48 * HOUR_MS;
+const LEGACY_OWNER_DENIALS_PER_PASS = 32;
+const LEGACY_OWNER_DENIAL_CURSOR = 'legacy-owner-denial-cursor';
+const MAX_DENIAL_OTHER_ERRORS = 5;
+const OMISSION_REPORT_INTERVAL = 5;
+const MAX_SCOPE_RETRIES = 24;
 const MAX_APPLY_ERROR_ATTEMPTS = 5;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
 const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
@@ -63,6 +69,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   const counts = { published: 0, fix_submitted: 0, fix_applied: 0, decided: 0, needs_owner: 0, waiting: 0 };
   const act = (object, action, key, result, count) => { actions.push({ object, action, key, result }); if (count) counts[count]++; };
   const guard = async (object, work) => { try { await work(); } catch (error) { errors.push({object,message:first(error?.message??error),
+    ...(error?.code === OWNER_STATE_INVALID_RESPONSE ? {code:error.code} : {}),
     ...(/^steward_preview_(?:route_unqualified|credentials_unavailable|remote_unavailable)$/.test(error?.local_code??'')?{code:error.local_code}:{})}); } };
   const write = fn => { if (!dryRun) fn(); };
   const fingerprint = sha256(policy.policy_sha256 + (ops.grantFingerprint?.() ?? ''));
@@ -70,9 +77,9 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     if (row?.state !== 'retry') return true;
     return parse(row.detail).fingerprint !== fingerprint || now().getTime() - Date.parse(row.updated_at) >= HOUR_MS;
   };
-  const settleRetry = (key, reason, extra = {}) => record.settle(key, 'retry', JSON.stringify({ reason, fingerprint, ...extra }));
-  // A refusal that waits for the grant or the policy to change. It is no failed attempt, so it starts the count again.
-  const waitRetry = (key, reason, extra = {}) => { settleRetry(key, reason, extra); record.resetAttempts(key); };
+  const settleRetry = (key, reason, extra = {}, options) => record.settle(key, 'retry', JSON.stringify({ reason, fingerprint, ...extra }), options);
+  // Reset the row's attempt counter in the same write; the independent retry budgets live in detail.
+  const waitRetry = (key, reason, extra = {}) => settleRetry(key, reason, extra, { resetAttempts:true });
   const pullsByRepo = new Map(), baseFailuresByRepo = new Map(), baseTips = new Map();
   const pullsOf = async repo => { if (!pullsByRepo.has(repo)) pullsByRepo.set(repo, await ops.listPulls(repo)); return pullsByRepo.get(repo); };
   const baseFailures = async (repo, branch) => {
@@ -95,35 +102,135 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
   for (const id of preparedIds) await guard(id, () => recoverPrepared(id));
   const publishing = Object.values(policy.repos).some(entry => entry.publish);
   if (publishing) await guard('publish', async () => {
-    // Every receipt submitted since a little before the cutover, minus what is already settled. The extra 48 hours let a job
-    // submitted shortly before the cutover and finished after it publish; publish_since still decides by the finish time.
-    const sinceMs = Date.parse(policy.publish_since) - SUBMIT_LEAD_MS;
-    const candidates = [];
-    for (const item of await ops.scanReceipts({ sinceMs, settled: record.settledPublishIds(policy.policy_sha256) })) {
-      if (preparedIds.has(item.id)) continue;
-      if (STEWARD_JOB.test(item.id)) { ineligible(item.id, 'steward_job'); continue; }
-      candidates.push(item);
+    // Stage at most four bounded pages before applying observations or publication effects.
+    const pageSize = 125, maxPages = 4;
+    const at = now().getTime(), publishSince = Date.parse(policy.publish_since);
+    const legacyIds = new Set();
+    const settled = record.settledPublishIds(policy.policy_sha256, { legacyOwnerDenials: legacyIds, evidenceStillApplies: evidence =>
+      (evidence.reason === 'finished_before_publish_since' && Number.isFinite(evidence.finishedAt) && evidence.finishedAt < publishSince) ||
+      (evidence.reason === 'repository_not_published' && typeof evidence.repo === 'string' && !repoPolicy(policy, evidence.repo)?.publish) });
+    // Recheck ambiguous denials only through the ordinary receipt path. Preselect a rotating cohort from the
+    // recorded IDs and treat the rest as settled for this scan, so the bound covers receipt-header reads as
+    // well as owner-state calls; without this every legacy header would be opened on every pass.
+    const legacy = [...legacyIds].sort();
+    const previous = record.get(LEGACY_OWNER_DENIAL_CURSOR)?.detail ?? '';
+    const next = legacy.findIndex(id => id > previous);
+    const start = next < 0 ? 0 : next;
+    const recheck = [...legacy.slice(start), ...legacy.slice(0, start)].slice(0, LEGACY_OWNER_DENIALS_PER_PASS);
+    const recheckIds = new Set(recheck);
+    for (const id of legacy) if (!recheckIds.has(id)) settled.add(id);
+    for (const row of record.byAction('publish_observation')) {
+      if (Date.parse(parse(row.detail).retry_at) > at) settled.add(row.object);
     }
+    for (const row of record.byAction('excluded')) {
+      if (stillExcluded(row, row.object)) settled.add(row.object);
+    }
+    const deferUntilNextPass = (id, reason) => write(() => record.note(
+      `observe-publish:${id}`, id, 'publish_observation',
+      JSON.stringify({ reason, retry_at: new Date(at + 15 * 60 * 1000).toISOString() }),
+    ));
+    const skipNames = new Set(record.byAction('publish_receipt_observation')
+      .filter(row => Date.parse(parse(row.detail).retry_at) > at).map(row => row.object));
+    const fileErrors = [], stewardJobs = [];
+    const finishFileError = (name,diagnostic) => {
+      errors.push({ object: name, message: 'its receipt could not be read as a private owner file', ...diagnostic });
+      write(() => record.note(
+        `observe-publish-file:${name}`, name, 'publish_receipt_observation',
+        JSON.stringify({ retry_at: new Date(at + 15 * 60 * 1000).toISOString(), ...(diagnostic?.reason ? { reason: diagnostic.reason } : {}) }),
+      ));
+    };
+    const cursor = parse(record.get('steward:receipt-scan-cursor')?.detail).name ?? null;
+    let nextCursor;
+    const candidates = [];
+    for (const item of await ops.scanReceipts({ settled, limit: pageSize * maxPages, skipNames, onUnreadable: (...args) => fileErrors.push(args), cursor,
+      onCursor: name => { nextCursor = name; },
+    })) {
+      if (settled.has(item.id)) continue;
+      if (preparedIds.has(item.id)) continue;
+      if (STEWARD_JOB.test(item.id)) { stewardJobs.push(item.id); continue; }
+      candidates.push(item);
+      if (candidates.length === pageSize * maxPages) break;
+    }
+    const observations = [];
     const options = {
-      onUnreadable: (id, error) => errors.push({ object: id, message: `its state could not be read: ${first(error?.message)}` }),
-      // The bridge answered for this one receipt with an error. It is written down under this policy, so the job is not asked about
-      // every pass, and it is reported once, the first time.
-      onItemError: (id, message) => {
-        if (!record.get(`ineligible:${id}`)) errors.push({ object: id, message: `its owner state could not be read: ${first(message)}` });
-        ineligible(id, `owner_state_error: ${first(message)}`, { policyBound: true });
+      onOmitted: id => {
+        if (!recheckIds.has(id)) { deferUntilNextPass(id, 'owner_state_unreadable'); return; }
+        // A reply that omits this receipt says nothing about ownership. Keep it in the cohort, but
+        // count this read attempt so it cannot keep later receipts from getting their turn.
+        const detail = parse(record.get(`ineligible:${id}`)?.detail);
+        const sinceReport = (detail.omissions_since_report ?? OMISSION_REPORT_INTERVAL) + 1;
+        const report = sinceReport >= OMISSION_REPORT_INTERVAL;
+        if (report) errors.push({ object: id, code: 'owner_state_omitted', message: 'the bridge omitted this receipt from its owner-state reply; it remains queued for recheck' });
+        write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ ...detail, omissions_since_report: report ? 0 : sinceReport })));
+      },
+      onUnreadable: (id, error) => { deferUntilNextPass(id, 'owner_state_unreadable'); errors.push({ object: id, message: `its state could not be read: ${first(error?.message)}` }); },
+      onItemError: (id, message, classification) => {
+        const reason = first(message);
+        // Only a recorded not_owned denial is cohort-bound; a legacy note for another error (for example
+        // temporarily_unavailable) is not a denial and must not hide the job or suppress a fresh error.
+        const detail = parse(record.get(`ineligible:${id}`)?.detail);
+        const denialRow = detail.reason === 'owner_state_error: not_owned';
+        if (reason === 'not_owned' && classification === OWNER_DENIAL_CLASSIFICATION) {
+          if (!denialRow) errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
+          ineligible(id, 'owner_state_error: not_owned', { policyBound: true, classification });
+          return;
+        }
+        if (reason === 'not_owned') {
+          // An unclassified denial is ambiguous (an old bridge, or a newer steward than the bridge): never
+          // upgrade it into a permanent refusal, but record it like a legacy denial so later passes recheck
+          // it only inside the bounded cohort instead of re-asking every pass. Report it once, when first seen.
+          if (!denialRow) errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
+          ineligible(id, 'owner_state_error: not_owned');
+          return;
+        }
+        // Any other item error (for example temporarily_unavailable during an outage) is not conclusive for
+        // a recorded denial: keep that row in its cohort rather than forgetting it into an unbounded
+        // every-pass candidate. Only a conclusive status above or a proven denial forgets or upgrades a
+        // denial row. But a permanent error misreported as temporary would then hide the job forever, so
+        // count consecutive such errors on the row and re-report after a bounded number, then start the
+        // count again. With no denial row, forget any stale note and report the error so the job is read
+        // again on a later pass.
+        if (denialRow) {
+          const otherErrors = (Number(detail.other_errors) || 0) + 1;
+          const report = otherErrors >= MAX_DENIAL_OTHER_ERRORS;
+          if (report) errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
+          write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ ...detail, other_errors: report ? 0 : otherErrors })));
+          return;
+        }
+        write(() => record.forget(`ineligible:${id}`));
+        deferUntilNextPass(id, 'owner_state_unreadable');
+        errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
       },
     };
-    for (const job of await ops.statuses(candidates, options)) {
+
+    const jobs = [];
+    const staged = Object.fromEntries(Object.entries(options).map(([name, observe]) =>
+      [name, (...args) => observations.push(() => observe(...args))]));
+    for (let i = 0; i < candidates.length; i += pageSize) {
+      jobs.push(...await ops.statuses(candidates.slice(i, i + pageSize), staged));
+    }
+    for (const args of fileErrors) finishFileError(...args);
+    for (const id of stewardJobs) ineligible(id, 'steward_job');
+    for (const observe of observations) observe();
+    for (const job of jobs) {
+      if (legacyIds.has(job.id)) write(() => record.forget(`ineligible:${job.id}`));
       if (job.status === 'cancelled') { ineligible(job.id, 'cancelled'); continue; }
-      if (job.status !== 'finished') continue;
+      if (job.status !== 'finished') { deferUntilNextPass(job.id, 'not_finished'); continue; }
+      const finishedAt = job.finished_at == null ? NaN : Date.parse(job.finished_at);
+      if (Number.isFinite(finishedAt) && finishedAt < publishSince) {
+        ineligible(job.id, 'finished_before_publish_since', { policyBound: true, evidence: { finishedAt } });
+        continue;
+      }
       await guard(job.id, () => publishOne(job.id));
     }
+    // A filtered or capped scan is not evidence that a legacy receipt vanished.
+    if (recheck.length) write(() => record.note(LEGACY_OWNER_DENIAL_CURSOR, 'owner-state', 'migration', recheck.at(-1)));
+    if (nextCursor !== undefined) write(() => record.note('steward:receipt-scan-cursor', 'state', 'publish_scan_cursor', JSON.stringify({ name: nextCursor })));
   });
+  if (errors.some(error => error.code === OWNER_STATE_INVALID_RESPONSE)) return { actions, errors, counts, refused };
 
-  // A job that can never publish is written down once, so later passes do not fetch it again. `policyBound` reasons depend on
-  // the policy file and are forgotten when it changes.
-  function ineligible(id, reason, { policyBound = false } = {}) {
-    write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason, ...(policyBound ? { policy: policy.policy_sha256 } : {}) })));
+  function ineligible(id, reason, { policyBound = false, classification, evidence = {} } = {}) {
+    write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason, ...evidence, ...(policyBound ? { policy: policy.policy_sha256 } : {}), ...(classification ? { classification } : {}) })));
   }
 
   async function recoverPrepared(id) {
@@ -214,12 +321,14 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     const input = got?.assignment?.inputs?.[0], art = got?.report?.workspace_evidence?.patch_artifact;
     const entry = input?.github_repo ? repoPolicy(policy, input.github_repo) : null;
     if (got?.status !== 'finished') return;
-    if (!entry?.publish) { ineligible(id, 'repository_not_published', { policyBound: true }); return; }
+    if (!entry?.publish) { ineligible(id, 'repository_not_published', { policyBound: true, evidence: { repo: input?.github_repo } }); return; }
     if (got.revised_by) { ineligible(id, 'revised'); return; }
     if (got.cancellation_requested === true) { ineligible(id, 'cancelled'); return; }
     if (got.assignment?.execution_scope !== 'implementation') { ineligible(id, 'not_implementation'); return; }
     if (!art?.artifact_id) { ineligible(id, 'no_patch'); return; }
-    if (!(Date.parse(got.report?.created_at) >= Date.parse(policy.publish_since))) { ineligible(id, 'finished_before_publish_since', { policyBound: true }); return; }
+    const finishedAt = Date.parse(got.report?.created_at);
+    if (!(finishedAt >= Date.parse(policy.publish_since))) { ineligible(id, 'finished_before_publish_since', { policyBound: true, evidence: Number.isFinite(finishedAt) ? { finishedAt } : {} }); return; }
+
     const pattern = entry.exclude.find(item => excludeMatcher([item])(id));
     if (pattern) {
       write(() => record.note(`excluded:${id}`, id, 'excluded', JSON.stringify({ pattern, repo: entry.name })));
@@ -419,24 +528,50 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied: the pass was interrupted ${intent.attempts - 1} times`);
         continue;
       }
+      // begin() preserves the settled budgets and captures a legacy retry's timing before replacing updated_at.
+      const prior = parse(intent.detail);
+      const scopeRetries = Number.isSafeInteger(prior.scope_retries) ? prior.scope_retries : 0;
+      const previousScopeAt = Number.isFinite(prior.scope_retry_at) ? prior.scope_retry_at :
+        // Old intents whose settlement time was already lost cannot safely charge again yet.
+        prior.reason === 'steward_fix_scope_retry' && scopeRetries > 0 ? now().getTime() : null;
+      const applyErrors = Number.isSafeInteger(prior.apply_errors) ? prior.apply_errors :
+        prior.reason === 'error' ? Math.max(0, intent.attempts - 1) : 0;
+      const retryCounts = { scope_retries: scopeRetries, scope_retry_at: previousScopeAt, apply_errors: applyErrors };
       let outcome;
       try {
-        outcome = await ops.buildFix({ clone: entry.clone, repo, branch: pull.head, expectedSha: pull.headSha, got, art, message: `Fix CI on ${pull.head} (${fixId})` });
+        outcome = await ops.buildFix({ clone: entry.clone, repo, branch: pull.head, expectedSha: pull.headSha, originalRequestId: id, got, art, message: `Fix CI on ${pull.head} (${fixId})` });
       } catch (error) {
         // One bad fix never stops the rest of this pull request. A refusal that cannot change ends here; anything else is tried
         // again, up to a cap.
         const message = first(error?.message ?? error);
-        if (APPLY_REFUSALS.has(error?.local_code)) stop(applyKey, fixId, 'apply_refused', error.local_code === 'merge_drops_changes' ? message : `fix job ${fixId} cannot be applied: ${message}`);
-        else if (OWNER_SETTING_REFUSALS.has(error?.local_code)) {
+        if (['steward_fix_outside_scope','steward_fix_scope_unverified'].includes(error?.local_code))
+          stop(applyKey, fixId, error.local_code, message);
+        else if (APPLY_REFUSALS.has(error?.local_code)) stop(applyKey, fixId, 'apply_refused', error.local_code === 'merge_drops_changes' ? message : `fix job ${fixId} cannot be applied: ${message}`);
+        else if (error?.local_code === 'steward_fix_scope_retry') {
+          // Policy changes may justify a fresh read, but cannot charge a second failure inside the same hour.
+          const at = now().getTime();
+          const charge = !Number.isFinite(previousScopeAt) || at - previousScopeAt >= HOUR_MS;
+          const counted = scopeRetries + Number(charge);
+          if (counted >= MAX_SCOPE_RETRIES) {
+            const note = `fix job ${fixId} cannot be applied: its original scope stayed unreadable after ${counted} hourly retries: ${message}. Fix: check the original job and its tree, then submit the fix again`;
+            stop(applyKey, fixId, error.local_code, note);
+            errors.push({ object: obj, message: note });
+          } else {
+            write(() => waitRetry(applyKey, error.local_code, { ...retryCounts, message, scope_retries: counted, scope_retry_at: charge ? at : previousScopeAt }));
+            act(obj, 'apply_fix', applyKey, `waiting: the original scope could not be read (retry ${counted} of ${MAX_SCOPE_RETRIES}): ${message}`, 'waiting');
+            running = held = true;
+          }
+        } else if (OWNER_SETTING_REFUSALS.has(error?.local_code)) {
           const note = `fix job ${fixId} cannot be applied: ${message}`;
-          write(() => waitRetry(applyKey, error.local_code, { message }));
+          write(() => waitRetry(applyKey, error.local_code, { ...retryCounts, message }));
           act(obj, 'needs_owner', applyKey, note, 'needs_owner');
           stopped = stopped ?? note;
-        } else if (intent.attempts >= MAX_APPLY_ERROR_ATTEMPTS) {
-          stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied after ${intent.attempts} attempts: ${message}`);
-          errors.push({ object: obj, message: `applying ${fixId} gave up after ${intent.attempts} attempts: ${message}` });
+        } else if (applyErrors + 1 >= MAX_APPLY_ERROR_ATTEMPTS || intent.attempts >= MAX_APPLY_ERROR_ATTEMPTS) {
+          const spent = Math.max(applyErrors + 1, intent.attempts);
+          stop(applyKey, fixId, 'gave_up', `fix job ${fixId} could not be applied after ${spent} attempts: ${message}`);
+          errors.push({ object: obj, message: `applying ${fixId} gave up after ${spent} attempts: ${message}` });
         } else {
-          settleRetry(applyKey, 'error', { message });
+          settleRetry(applyKey, 'error', { ...retryCounts, message, apply_errors: applyErrors + 1 });
           errors.push({ object: obj, message: `applying ${fixId}: ${message}` });
           running = true;
         }

@@ -15,7 +15,7 @@ import { inspectOwnerOffer } from './owner-offer-inspection.mjs';
 import { isProblemCandidate, problemDocument, PROBLEM_CONTENT_TYPE } from './http-problems.mjs';
 import { resolveRequesterRoute, ROUTE_UNLABELLED } from './requester-route.mjs';
 import { publicationRequestOf } from './publication-operations.mjs';
-import { bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
+import { readOwnedState, bindOwnerProblemResponse, ownerOperation, tryWriteOwnerProblem } from './owner-http-problems.mjs';
 import { createWorkerListenBoundary, isWorkerListen, writeWorkerListen } from './mcp-worker-listen.mjs';
 import { writeOwnerCloudEventsPage, ownerCloudEventsMediaType } from './owner-feed-cloud-events.mjs';
 import { ACCOUNT as builtinAccount } from './as.mjs';
@@ -4045,12 +4045,13 @@ const adminServer=http.createServer(async(req,res)=>{
       if(!Array.isArray(body.items)||body.items.length>500) throw new Error('items must be an array of at most 500');
       const states=body.items.map(item=>{
         const requestId=id(item?.id);
-        try { store.owner(requestId,item.capability); } catch { return {request_id:requestId,error:'not_owned'}; }
-        if(Object.hasOwn(body,'notice_consumer')) {
-          if(!sessionNoticeOwnsRequest(store.db,requestId,body.notice_consumer)) return {request_id:requestId,error:'not_owned'};
-          return {...ownerStateRow(requestId),notice_consumer:body.notice_consumer};
-        }
-        return ownerStateRow(requestId);
+        return readOwnedState(store,requestId,item.capability,() => {
+          if(Object.hasOwn(body,'notice_consumer')) {
+            if(!sessionNoticeOwnsRequest(store.db,requestId,body.notice_consumer)) return {request_id:requestId,error:'not_owned'};
+            return {...ownerStateRow(requestId),notice_consumer:body.notice_consumer};
+          }
+          return ownerStateRow(requestId);
+        });
       });
       // Only evidence holds refill: a pause or an owner-confirmed break. throttled stays false for older readers.
       const paused=store.paused(), dotBreak=!!store.holdingBreak();
