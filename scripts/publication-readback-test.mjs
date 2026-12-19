@@ -225,7 +225,7 @@ try {
     const unknownText = verificationLines(view(() => { throw new Error('forge_ci_unreadable: HTTP 502'); })).join('\n');
     assert.match(unknownText, /Published head: unknown/);
     assert.equal(view(() => 'c'.repeat(40)).published_head.state, 'stale');
-    assert.match(verificationLines(view(() => publication.head_sha)).join('\n'), /Published head: still b{12} \(a draft link, not a merge check\)/);
+    assert.match(verificationLines(view(() => publication.head_sha)).join('\n'), /Published head: still b{12} \(branch observation, not a merge check\)/);
     for (const text of [staleText, unknownText]) assert.doesNotMatch(text.split('Published head:')[1], /verified|mergeable/i);
     // The editor result text: a published draft is read back, not "verified" or "mergeable".
     const reply = buildResultText({ request_id: 'job_1', report: { workspace_evidence: { base_sha: base, patch_artifact: { artifact_id: 'a1', size: 1, sha256: patchSha } } }, assignment: { inputs: [{ github_repo: REPO }] } },

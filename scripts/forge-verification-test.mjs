@@ -206,7 +206,7 @@ test('dalan get --json and the terminal view show the forge result for the publi
     assert.equal(view.evidence[0].pr_url, `https://github.com/${REPO}/pull/7`);
     assert.deepEqual(verificationLines(view), [`Checked: forge_ci failed by ${REPO} CI on ${NEW.slice(0, 12)} (https://github.com/${REPO}/pull/7): 1 passed, 1 failed`,
       `  failed: test https://github.com/${REPO}/runs/2`,
-      `Published head: still ${NEW.slice(0, 12)} (a draft link, not a merge check)`]);
+      `Published head: still ${NEW.slice(0, 12)} (branch observation, not a merge check)`]);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
