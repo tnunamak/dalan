@@ -12,7 +12,7 @@ import { randomBytes, randomUUID, createHmac } from 'node:crypto';
 import { Store } from '../src/store.mjs';
 import { completeJsonLines } from './jsonl.mjs';
 import { startT3ResultFixture } from '../src/test-support/t3-result-fixture.mjs';
-import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { fixtureEnv, FIXTURE_PRELOAD_NODE_OPTIONS } from '../src/test-support/fixture-env.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 import { turnWakeOn } from './lib/wake-on-fixture.mjs';
 const repo=resolve(new URL('..',import.meta.url).pathname);
@@ -29,7 +29,7 @@ export async function harness(label,{legacyHome=false,isolatedServiceHome=false,
   if(legacyHome)await mkdir(join(home,'.config/dot-bridge'),{recursive:true});
   const dbPath=defaultPath(home,'.local/share/dot-bridge/bridge.db');
   const thread='00000000-0000-4000-8000-000000000001';
-  const inherited=cleanEnvironment?fixtureEnv(home):process.env;
+  const inherited=cleanEnvironment?fixtureEnv(home,{NODE_OPTIONS:FIXTURE_PRELOAD_NODE_OPTIONS}):process.env;
   const env={...inherited,HOME:home, DALAN_LEGACY_PROFILE: '1',DOT_BRIDGE_AUTH_MODE:'',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_ALLOW_PRIVATE_WEBHOOKS:'1',
     DOT_BRIDGE_ENABLE_WORKSPACE:'0',DOT_BRIDGE_T3_DRY_RUN:'0',DOT_BRIDGE_CRASH_AT:'',DOT_BRIDGE_CRASH_REQUEST_ID:'',
     PATH:join(home,'bin')+':'+inherited.PATH,NODE_ENV:'test',DALAN_T3CODE_BIN:join(home,'bin/t3code')};
