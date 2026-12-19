@@ -61,3 +61,119 @@ test('chooses the target each refresh and withdraws on a reference without home/
   await sleep(700); state.active = false;
   assert.equal(fs.existsSync(urlFile), false);
 });
+
+// These isolated source seams retain the exact production bodies and supply
+// only fake dependencies. Loading server.mjs or the hosted CLI would bind
+// listeners or start the real supervisor.
+function backgroundSeam(file,start,end,injected) {
+  const full=fs.readFileSync(new URL(file,import.meta.url),'utf8');
+  const at=full.indexOf(start),until=full.indexOf(end,at);
+  assert(at>=0&&until>at);
+  const symbol={
+    'export function watchServicePublication':'watchServicePublication',
+    'export function createRecoveryPointGate':'createRecoveryPointGate',
+    'let releasingFollowups=false;':'releaseFollowups',
+    '  const markRouteLost = reason => {':'markRouteLost',
+  }[start];
+  const body=full.slice(at,until+(symbol==='watchServicePublication'?2:0)).replace(/^export /,'');
+  return Function(...Object.keys(injected),body+'\nreturn '+symbol+';')(...Object.values(injected));
+}
+const backgroundFixture=async()=>{
+  // Keep the exact baseline runnable before the new helper exists.
+  const known=new URL('./background-result.mjs',import.meta.url);
+  return fs.existsSync(known)?import(known):{};
+};
+
+test('background custody handles expiry removal faults without claiming route revocation',async()=>{
+  const helpers=await backgroundFixture(), observed=[], timers=[];
+  let removalFails=true, url='handed-off';
+  const io={
+    existsSync:()=>false,
+    readFileSync(file){return file.endsWith('resource-url')?url:'{"home":"/fixture","handle":"test"}';},
+    rmSync(){if(removalFails)throw new Error('fixture removal fault');url=null;},
+  };
+  const schedule=(fn,delay)=>{const tick={fn,delay,unref:()=>{}};timers.push(tick);return tick;};
+  const readStatus=async()=>({state:'published',published:origin,verification:{validUntil:{known:false}}});
+  const fn=backgroundSeam('./route-publication.mjs','export function watchServicePublication','\n}',{
+    ...helpers,fs:io,path,setTimeout:schedule,clearTimeout:()=>{},writeAtomic:()=>{},
+    resolveGozar:async()=>({routeStatus:readStatus}),isPublished:view=>view.state==='published',
+  });
+  const watch=fn;
+  await watch({home:'/fiction',configDir:'/fiction',origin,secret:'fixture',canWrite:()=>true,
+    io,schedule,cancel:()=>{},write:()=>{},onState:value=>{observed.push(value);throw new Error('fixture log unavailable');}});
+  await Promise.resolve();await Promise.resolve();
+  const expiry=timers.find(tick=>tick.delay===1000);
+  assert(expiry);
+  await expiry.fn();
+  assert.deepEqual(observed,[{state:'unconfirmed',code:'stale_handoff'}]);
+  assert.equal(url,'handed-off');
+  removalFails=false;
+  await expiry.fn();
+  assert.equal(url,null);
+});
+
+test('background custody keeps held recovery retry scheduled when state observer throws',async()=>{
+  const helpers=await backgroundFixture(), timers=[];
+  let checks=0;
+  const create=backgroundSeam('./service-recovery-point.mjs','export function createRecoveryPointGate','\nif(process.argv', {
+    ...helpers,path,RECOVERY_POINT_REQUIRED:'recovery_point_unverified',recoveryDiskEstimate:()=>null,remedy:'fixture hold',
+  });
+  const gate=create({}, {required:true,canCheck:()=>true,check:async()=>{
+    if(++checks===1)throw new Error('fixture check fault');
+    return {state:{witness:'fixture'},file:'/fixture/copy'};
+  },confirm:()=>true,schedule:(fn,ms)=>timers.push({fn,ms}),onState(){throw new Error('fixture log fault');}});
+  await gate.attempt();
+  assert.equal(gate.status().state,'held');
+  assert.equal(timers[0].ms,15000);
+  await timers[0].fn();
+  assert.equal(checks,2);
+  assert.equal(gate.status().state,'verified');
+});
+
+test('background custody keeps held-followup scan retryable after a preflight read fault',async()=>{
+  let scans=0, ledgerScans=0;
+  const compiled=backgroundSeam('./server.mjs','let releasingFollowups=false;','\nconst runDrain=',{
+    sealing:()=>false,updateWindowOpen:()=>false,store:{db:{}},
+    anyHeld(){if(++scans===1)throw new Error('fixture scan fault');return true;},
+    dueFollowups(){ledgerScans++;return [];},
+    log:()=>{},
+  });
+  await compiled();
+  assert.equal(ledgerScans,0);
+  await compiled();
+  assert.equal(scans,2);
+  assert.equal(ledgerScans,1);
+});
+
+test('background custody resolves hosted route-loss wait when local removal fails',async()=>{
+  const helpers=await backgroundFixture(), stopResult={};
+  let signals=0;
+  const mark=backgroundSeam('./try-hosted.mjs','  const markRouteLost = reason => {','\n  // The trial', {
+    ...helpers,fs:{rmSync(){throw new Error('fixture handoff removal fault');}},path,home:'/fiction',routeDied:false,routeLossReason:null,
+    resolveRouteGone(){signals++;},stopResult,
+  });
+  mark('rotated'); mark('rotated');
+  assert.equal(signals,1);
+  assert.deepEqual(stopResult.handoffWithdrawal,{state:'unconfirmed',code:'stale_handoff'});
+});
+
+test('background custody keeps publication refresh scheduled after withdrawal and observer fault',async()=>{
+  const helpers=await backgroundFixture(), observed=[], timers=[];
+  let canWrite=false, failed=true;
+  const io={existsSync:()=>true,readFileSync:()=>'{}',
+    rmSync(){if(failed)throw new Error('fixture refresh removal fault');}};
+  const schedule=(fn,delay)=>{const tick={fn,delay,unref(){}};timers.push(tick);return tick;};
+  const watch=backgroundSeam('./route-publication.mjs','export function watchServicePublication','\n}',{
+    ...helpers,fs:io,path,setTimeout:schedule,clearTimeout:()=>{},writeAtomic:()=>{},
+  });
+  await watch({home:'/fiction',configDir:'/fiction',origin,secret:'fixture',canWrite:()=>canWrite,
+    io,schedule,cancel:()=>{},onState:async value=>{observed.push(value);throw new Error('fixture async log fault');}});
+  canWrite=true;
+  await timers.shift().fn();
+  assert.deepEqual(observed,[{state:'unconfirmed',code:'stale_handoff'}]);
+  assert.equal(timers.length,1);
+  failed=false;
+  await timers.shift().fn();
+  assert.equal(timers.length,1);
+  assert.equal(observed.length,1);
+});

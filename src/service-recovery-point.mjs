@@ -1,3 +1,4 @@
+import {observeBackground,runBackground} from './background-result.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -240,7 +241,7 @@ export function createRecoveryPointGate(options,{required,canCheck,check=isolate
 }={}) {
   let state=required?{state:'checking'}:{state:'not_required'}, flight=null, failures=0, operatorDetail=null;
   let scheduled=false;
-  const set=value=>{state=value;onState(value);};
+  const set=value=>{state=value;observeBackground(onState,value);};
   const blocked=()=>!['verified','not_required'].includes(state.state);
   const holdDetails=()=>{
     const bytes=recoveryDiskEstimate(options.dbFile);
@@ -251,20 +252,24 @@ export function createRecoveryPointGate(options,{required,canCheck,check=isolate
   const retry=(ms)=>{
     if(scheduled)return;
     scheduled=true;
-    schedule(()=>{scheduled=false;void attempt();},ms);
+    try { schedule(()=>{scheduled=false;return runBackground(attempt);},ms); }
+    catch(error) {scheduled=false;throw error;}
+  };
+  const failed=error=>{
+    operatorDetail=typeof error?.operatorDetail==='string'?error.operatorDetail:null;
+    const delay=Math.min(900_000,15_000*2**Math.min(failures++,6));
+    set({state:'held',code:RECOVERY_POINT_REQUIRED,...holdDetails(),retry_after_seconds:delay/1000});
+    retry(delay);
   };
   function attempt(){
     if(!blocked()||flight||scheduled)return flight;
-    if(!canCheck()){retry(250);return null;}
+    let ready;
+    try { ready=canCheck(); } catch(error) { failed(error);return null; }
+    if(!ready){retry(250);return null;}
     flight=Promise.resolve().then(()=>check(options)).then(proof=>{
       if(!canCheck()||!confirm(proof))throw new Error(RECOVERY_POINT_REQUIRED);
       set({state:'verified',witness_generation:proof.state.witness,backup:path.basename(proof.file)});
-    }).catch(error=>{
-      operatorDetail=typeof error?.operatorDetail==='string'?error.operatorDetail:null;
-      const delay=Math.min(900_000,15_000*2**Math.min(failures++,6));
-      set({state:'held',code:RECOVERY_POINT_REQUIRED,...holdDetails(),retry_after_seconds:delay/1000});
-      retry(delay);
-    }).finally(()=>{flight=null;});
+    }).catch(failed).finally(()=>{flight=null;});
     return flight;
   }
   const problem=()=>{const {message,...disk}=holdDetails();return {code:RECOVERY_POINT_REQUIRED,error:message,...disk,retryable:true,

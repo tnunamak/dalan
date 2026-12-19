@@ -1,3 +1,4 @@
+import {observeBackground,runBackground,withdrawLocalHandoff} from './background-result.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeAtomic } from './as-files.mjs';
@@ -5,19 +6,21 @@ import { isPublished, resolveGozar } from './gozar-routes.mjs';
 
 // A service may outlive the installer. Recheck the retained handle and withdraw
 // the private handoff whenever the SDK no longer publishes the configured origin.
-export function watchServicePublication({ home, configDir, origin, secret, canWrite }) {
+export function watchServicePublication({ home, configDir, origin, secret, canWrite, onState=()=>{},
+  io=fs, schedule=setTimeout, cancel=clearTimeout, write=writeAtomic }) {
   const urlFile = path.join(home, 'resource-url');
   const serviceFile = path.join(configDir, 'service-install.json');
   const workerFile = path.join(configDir, 'route-reference.json');
   let runtime, runtimeKey, expires, delay = 1000;
   const read = () => {
-    const target = fs.existsSync(serviceFile) ? serviceFile : workerFile;
-    const value = JSON.parse(fs.readFileSync(target, 'utf8'));
+    const target = io.existsSync(serviceFile) ? serviceFile : workerFile;
+    const value = JSON.parse(io.readFileSync(target, 'utf8'));
     return target === serviceFile ? { home: value.gozar_home, handle: value.route_handle, custody: value.route_custody } : value;
   };
   const withdraw = () => {
-    clearTimeout(expires);
-    fs.rmSync(urlFile, { force: true });
+    cancel(expires);
+    const result=withdrawLocalHandoff(()=>io.rmSync(urlFile,{force:true}));
+    if(result.code)observeBackground(onState,result);
   };
   const refresh = async () => {
     try {
@@ -37,15 +40,17 @@ export function watchServicePublication({ home, configDir, origin, secret, canWr
       if (validity?.known && !(remaining > 0)) { withdraw(); delay = 5000; return; }
       const url = `${view.published}/${secret}/mcp\n`;
       let current;
-      try { current = fs.readFileSync(urlFile, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-      if (url !== current) writeAtomic(urlFile, url);
-      clearTimeout(expires);
-      expires = setTimeout(() => { if (canWrite()) withdraw(); }, Math.max(0, remaining));
+      try { current = io.readFileSync(urlFile, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (url !== current) write(urlFile, url);
+      cancel(expires);
+      expires = schedule(() => runBackground(()=>{ if (canWrite()) withdraw(); },unconfirmed), Math.max(0, remaining));
       expires.unref();
       delay = Math.max(250, Math.min(5000, remaining / 2));
     } catch (error) {
-      if (canWrite() && (error?.code === 'ENOENT' || fs.existsSync(serviceFile) || fs.existsSync(workerFile))) withdraw();
-    } finally { setTimeout(refresh, delay).unref(); }
+      if (canWrite() && (error?.code === 'ENOENT' || io.existsSync(serviceFile) || io.existsSync(workerFile))) withdraw();
+    } finally { schedule(tick,delay).unref(); }
   };
-  void refresh();
+  const unconfirmed=()=>observeBackground(onState,{state:'unconfirmed',code:'stale_handoff'});
+  const tick=()=>runBackground(refresh,unconfirmed);
+  return tick();
 }

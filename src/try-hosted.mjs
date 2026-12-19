@@ -1,3 +1,4 @@
+import {runBackground,withdrawLocalHandoff} from './background-result.mjs';
 // `dalan try --public`: the same trial, reached by a hosted MCP client. It starts a public route, a bridge whose
 // OAuth issuer is that route's address, queues one demo job, prints the connector URL and the clicks, asks the owner to approve the
 // sign-in, and calls the trial a success only when the hosted client finishes that job. The local flow in try.mjs is unchanged.
@@ -171,8 +172,12 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     if (routeDied) return;
     routeDied = true;
     routeLossReason = reason;
-    if (reason !== 'handoff_failed') fs.rmSync(path.join(home, 'resource-url'), { force: true });
-    resolveRouteGone();
+    try {
+      if(reason!=='handoff_failed') {
+        const result=withdrawLocalHandoff(()=>fs.rmSync(path.join(home,'resource-url'),{force:true}));
+        if(result.code)stopResult.handoffWithdrawal=result;
+      }
+    } finally { resolveRouteGone(); }
   };
   // The trial's lifetime is a real timer, not a check in the polling loop, so it also ends an unanswered question or a wait after a result.
   const trialMs = durable ? null : (deps.trialMs ?? TRIAL_MS);
@@ -330,7 +335,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
       }
       throw error;
     }
-    if (route.exited) route.exited.then(() => markRouteLost(route.endedBecause() ?? 'route_lost'));
+    if(route.exited)void runBackground(async()=>{await route.exited;markRouteLost(route.endedBecause()??'route_lost');},()=>markRouteLost('route_status_unconfirmed'));
     const checkHandoff = () => {
       const error = route.handoffFailure?.();
       if (error) { error.tryKind = 'handoff'; throw error; }
@@ -393,7 +398,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
         origin, secret, identity: ready.identity, fetchImpl: deps.fetchImpl ?? fetch,
         onStatus: status => { if (status === 'retrying') say('The temporary public link is not responding; checking again.'); },
       });
-      identityWatcher.lost.then(loss => markRouteLost(loss.reason));
+      void runBackground(async()=>{const loss=await identityWatcher.lost;markRouteLost(loss.reason);},()=>markRouteLost('route_status_unconfirmed'));
       const watcherReady = await identityWatcher.ready;
       if (!watcherReady) markRouteLost('identity_changed');
       checkHandoff();
@@ -526,7 +531,9 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     if (!stopRequested()) checkHandoff();
     if (routeDied && !stopRequested()) {
       const changed = routeLossReason === 'rotated' || routeLossReason === 'identity_changed';
-      const error = new Error(`The temporary demo link ${changed ? 'changed its address' : 'stopped responding'}. The connector cannot use this URL; the trial is stopping. Its saved reports stay in the trial Home.`);
+      const error = new Error(routeLossReason==='route_status_unconfirmed'
+        ? 'The temporary demo link could not be verified. The trial is stopping; this is not proof the route was revoked.'
+        : `The temporary demo link ${changed ? 'changed its address' : 'stopped responding'}. The connector cannot use this URL; the trial is stopping. Its saved reports stay in the trial Home.`);
       error.tryKind = 'route_lost'; throw error;
     }
     if (trialOver() && !stopRequested()) { const error = new Error(`The temporary trial reached its ${timeLeft(trialMs)} shutdown limit. Route cleanup will be attempted. Start a fresh trial for a new link, or run dalan setup to choose a stable route. Setup does not install a background service.`); error.tryKind = 'route'; throw error; }
@@ -554,7 +561,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     // Withdraw handoff, revoke the trial's app credentials, then close the retained route.
     let ignoredHandoffCleanup = false;
     await cleanup('handoff cleanup', () => {
-      try { fs.rmSync(path.join(home, 'resource-url'), { force: true }); }
+      try { fs.rmSync(path.join(home, 'resource-url'), { force: true });if(stopResult.handoffWithdrawal)stopResult.handoffWithdrawal={state:'removed'}; }
       catch (error) {
         if (handoffAnnounced || !route?.handoffFailure?.()) throw error;
         ignoredHandoffCleanup = true;

@@ -1,3 +1,4 @@
+import {runBackground} from './background-result.mjs';
 import {assertManagedRestoreTreeClear,assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
@@ -4846,9 +4847,10 @@ function maintain() {
 // same admission as any submit, under today's policy. A 503 or a socket error is not a verdict: the row stays held and is retried.
 let releasingFollowups=false;
 async function releaseFollowups() {
-  if(releasingFollowups||sealing()||updateWindowOpen()||!anyHeld(store.db)) return;
+  if(releasingFollowups)return;
   releasingFollowups=true;
   try {
+    if(sealing()||updateWindowOpen()||!anyHeld(store.db))return;
     for(const held of dueFollowups(store.db)) {
       const outcome=priorOutcome(store.db,held.prior_id);
       if(!mayRun(held,outcome)) { settle(store,held.request_id,'cancelled',notCompleted(held.prior_id,outcome)); log({kind:'followup_cancelled',request_id:held.request_id,reason:'predecessor_not_completed'}); continue; }
@@ -4883,9 +4885,13 @@ let loopbackProbe=null;
 // Every background writer starts only when no update window is open, so a candidate restarted inside the window changes no state
 // the rollback snapshot would discard. Outside a window this runs at once, in the same order as before.
 function startBackground() {
-  if (verifyService && as && readEnv('DALAN_TRIAL_SSE') !== '1') void publicListening.then(() => watchServicePublication({
-    home, configDir, origin: new URL(as.publicUrl).origin, secret, canWrite: () => !sealing()&&!updateWindowOpen(),
-  }));
+  if (verifyService && as && readEnv('DALAN_TRIAL_SSE') !== '1') void runBackground(async()=>{
+    await publicListening;
+    await watchServicePublication({
+      home, configDir, origin: new URL(as.publicUrl).origin, secret, canWrite: () => !sealing()&&!updateWindowOpen(),
+      onState: state=>log({kind:'route_handoff_unconfirmed',code:state.code}),
+    });
+  },()=>log({kind:'route_publication_supervisor_error'}));
   store.recoverSends();
   // Runs lent to workers survive this process: adopt the live ones and settle the rest from kept evidence.
   try { lentTools.dropOrphans(toolRegistry,id=>store.hasAssignment(id)); } catch(error) { log({kind:'lent_orphan_sweep_failed',error:String(error?.message).slice(0,200)}); }
@@ -4912,7 +4918,7 @@ setInterval(()=>void watchQueuedPrReviews().catch(error=>log({kind:'queued_pr_re
 setInterval(maintain,500).unref(); maintain();
 setInterval(runDrain,500).unref(); runDrain();
 // The bridge's own finish and cancel paths are many; one cheap indexed check twice a second catches every ending, and a restart.
-setInterval(()=>void releaseFollowups(),500).unref();
+setInterval(()=>void runBackground(releaseFollowups,()=>log({kind:'followup_release_supervisor_error'})),500).unref();
 // A wake held because its parent was interrupted goes back to the queue once the parent runs again (see the T3 destination).
 let releasingHeld=false;
 const releaseHeldWakes=async()=>{
@@ -4965,7 +4971,7 @@ setInterval(()=>{
 }
 const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else startBackground(); };
 startWhenWindowCloses();
-void recoveryPoint.attempt();
+void runBackground(()=>recoveryPoint.attempt(),()=>log({kind:'recovery_point_supervisor_error'}));
 
 }
 
