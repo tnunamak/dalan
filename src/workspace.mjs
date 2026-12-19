@@ -1053,7 +1053,7 @@ export class Workspace {
     return removed;
   }
   // The owner deleted the job: its materialized candidate, a copy of the job's source tree, goes with the other bytes. A candidate whose
-  // check or build is still running is left for the orphan sweep, which no longer protects it once the result is gone.
+  // check or build is still running is left for record-scoped retry, not generic orphan removal.
   removeDeletedCandidate(requestId,candidate,candidatesRoot=materializedCandidates) {
     if(this.materializationInFlight?.has(requestId)||this.verificationInFlight?.has(requestId)) return false;
     try { return removeDelegatedCandidate(candidatesRoot,candidate); } catch { return false; }
@@ -1072,7 +1072,7 @@ export class Workspace {
     }
   }
   sweepMaterializedOrphans() {
-    // Recorded deletes first: the sweep would remove such a directory without completing its record.
+    // Record cleanup owns named deletes. The generic sweep leaves every recorded name alone.
     this.completeDeletedCandidates();
     const building=this.materializingCandidateNames??=new Set();
     return this.candidateSweep??=sweepDelegatedCandidateOrphans(materializedCandidates,this.store.db,building)

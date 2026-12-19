@@ -9,18 +9,21 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { Store } from '../src/store.mjs';
 import { completeDeletedCandidates, removeJobBytesInTransaction } from '../src/job-delete.mjs';
 import { materializeDelegatedCandidate, recheckDelegatedCandidate, removeDelegatedCandidate } from '../src/delegated-materialized-candidate.mjs';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'job-delete-candidate-'));
+const workspaceRoot=path.join(home,'workspace');
+process.env.DALAN_WORKSPACE_ROOT=workspaceRoot;
+const {Workspace}=await import('../src/workspace.mjs');
+const {Store}=await import('../src/store.mjs');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
 const git = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, env, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
 let store;
 try {
-  const mirror = path.join(home, 'mirror'), work = path.join(home, 'work'), root = path.join(home, 'candidates');
-  fs.mkdirSync(mirror); fs.mkdirSync(work); fs.mkdirSync(root, { mode: 0o700 }); fs.chmodSync(root, 0o700);
+  const mirror = path.join(home, 'mirror'), work = path.join(home, 'work'), root = path.join(workspaceRoot, 'materialized-candidates');
+  fs.mkdirSync(mirror); fs.mkdirSync(work); fs.mkdirSync(root, { recursive:true,mode:0o700 }); fs.chmodSync(root, 0o700);
   git(mirror, 'init', '-q'); fs.writeFileSync(path.join(mirror, 'a.txt'), 'one\n'); git(mirror, 'add', 'a.txt'); git(mirror, 'commit', '-qm', 'base');
   const base = git(mirror, 'rev-parse', 'HEAD');
   const patch = Buffer.from('diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n');
@@ -70,22 +73,34 @@ try {
   fs.writeFileSync(path.join(stale, 'a.txt'), 'not the recorded tree\n');
   const busy = finishedWithCandidate('cand-busy');
   assert.equal(store.deleteJob('cand-busy', owner).deleted, true);
+  store.db.exec('DROP INDEX job_deleted_candidates_path'); // An already-migrated schema 90 may not have the additive index.
   store.db.close(); store = null;
 
   // The next start completes the pending records, verifying each identity first.
   store = new Store(file);
-  const first = complete({ skip: requestId => requestId === 'cand-busy' });
-  assert.equal(first.removed, 1, JSON.stringify(first));
-  assert.ok(!fs.existsSync(crashed), 'the recorded directory is removed after the restart');
-  assert.deepEqual([record('cand-crash').state, record('cand-crash').outcome], ['complete', 'removed']);
-  assert.ok(fs.existsSync(stale), 'a path that no longer holds the recorded tree is never removed');
-  assert.deepEqual([record('cand-stale').state, record('cand-stale').outcome], ['complete', 'identity_changed']);
-  assert.deepEqual(first.pending, ['cand-busy'], 'a candidate whose build still runs stays pending');
-  assert.ok(fs.existsSync(busy));
-  const second = complete();
-  assert.equal(second.removed, 1, 'the retry completes the record it skipped');
-  assert.ok(!fs.existsSync(busy));
-  assert.deepEqual([record('cand-busy').state, record('cand-busy').outcome], ['complete', 'removed']);
+  assert.match(store.db.prepare(`EXPLAIN QUERY PLAN SELECT 1 FROM job_deleted_candidates
+    WHERE json_extract(candidate,'$.materialized_path')=? LIMIT 1`).get(stale).detail,/USING (?:COVERING )?INDEX job_deleted_candidates_path/);
+  const unrelated=path.join(root,'candidate-unrelated');
+  fs.mkdirSync(unrelated,{mode:0o700});
+  fs.writeFileSync(path.join(unrelated,'fixture.txt'),'unrelated orphan');
+  const workspace=Object.assign(Object.create(Workspace.prototype),{store,verificationInFlight:new Set(['cand-busy'])});
+  await workspace.sweepMaterializedOrphans();
+  assert.ok(!fs.existsSync(crashed), 'the exact recorded directory is removed after the restart');
+  assert.deepEqual([record('cand-crash').state, record('cand-crash').outcome], ['complete','removed']);
+  assert.ok(fs.existsSync(stale), 'a changed recorded path must survive the composed orphan sweep');
+  assert.deepEqual([record('cand-stale').state, record('cand-stale').outcome], ['complete','identity_changed']);
+  assert.equal(record('cand-busy').state,'pending');
+  assert.ok(fs.existsSync(busy), 'the generic sweep must not remove work skipped by record cleanup as busy');
+  assert.ok(!fs.existsSync(unrelated), 'the generic pass still removes an unrelated owned orphan');
+  workspace.verificationInFlight.clear();
+  await workspace.sweepMaterializedOrphans();
+  assert.ok(!fs.existsSync(busy), 'the exact busy candidate goes once record cleanup can check it');
+  assert.deepEqual([record('cand-busy').state, record('cand-busy').outcome], ['complete','removed']);
+  assert.ok(fs.existsSync(stale), 'a later sweep respects the same completed refusal');
+  fs.mkdirSync(crashed,{mode:0o700});
+  fs.writeFileSync(path.join(crashed,'replacement.txt'),'unrelated newer directory');
+  await workspace.sweepMaterializedOrphans();
+  assert.ok(fs.existsSync(crashed), 'the old removed tombstone does not authorize deleting a replacement directory');
   assert.deepEqual(complete(), { removed: 0, absent: 0, identity_changed: 0, pending: [] }, 'a completed record is never replayed');
   // A record whose directory another cleanup already took completes as absent.
   const gone = finishedWithCandidate('cand-gone');
@@ -107,7 +122,7 @@ try {
   assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 90);
   assert.ok(store.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='job_deleted_candidates'").get(), 'the migration creates the record table');
   assert.ok(fs.readdirSync(home).some(name => /^bridge\.db\.pre-v89-\d{8}T\d{6}Z(?:-\d+)?\.bak$/.test(name)), 'the upgrade kept a pre-upgrade copy of schema 89');
-  console.log('PASS job delete candidate record: written in the delete transaction, completed after a restart with identity verified, stale paths never removed, migration 90 keeps the pre-upgrade copy');
+  console.log('PASS durable candidate cleanup: exact and unrelated removed, changed/busy/replacement retained by the composed sweep, schema 90 index reopens, and pre-upgrade copy kept');
 } finally {
   store?.db.close();
   fs.rmSync(home, { recursive: true, force: true });
