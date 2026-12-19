@@ -182,6 +182,29 @@ test('fixture wait lint excludes readiness and rejection guards but charges reso
   assert.match(checkFixturePerformance({[file]: source}, {[file]: [2,39]}).join(''), /2 calls, 40 ms/);
 });
 
+test('fixture wait lint charges races with no independent event', () => {
+  const file = 'scripts/timer-only-test.mjs';
+  const source = `
+    import { setTimeout as pause } from 'node:timers/promises';
+    import { once } from 'node:events';
+    const short = pause(9000);
+    await Promise.race([short.then(() => 'done'), pause(10000)]);
+    await Promise.race([once(AbortSignal.timeout(25), 'abort'), pause(35)]);
+    await Promise.race([new Promise(resolve => setTimeout(resolve, 6)), pause(7)]);
+  `;
+  assert.match(checkFixturePerformance({[file]: source}, {}).join(''), /6 calls, 19073 ms/);
+});
+
+test('fixture wait lint identifies resolving and rejecting timers regardless of callback names', () => {
+  const file = 'scripts/timer-resolver-test.mjs';
+  const source = `
+    await new Promise(_ => setTimeout(_, 90));
+    await new Promise((_, fail) => setTimeout(() => fail(Error('guard')), 100));
+    await new Promise((fail, resolve) => setTimeout(fail, 110));
+  `;
+  assert.match(checkFixturePerformance({[file]: source}, {}).join(''), /2 calls, 200 ms/);
+});
+
 test('each optimized fixture rejects a regression to its former setup', () => {
   const cases = [
     ['dalan-try-test', "const again = startTry(['--home', home])", "const again = startTry(['--home', otherHome])", /one persisted trial home/],
