@@ -46,15 +46,23 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   });
   w.now+=1000;
   const sends=[], quieted=[];
-  const t3={fail:null,failSettle:0};
+  const t3={fail:null,failSettle:0,ticketCut:null,paused:false,current:true};
   const acks=new Set(), ackLedger={key:(...a)=>JSON.stringify(a),has:k=>acks.has(k),record:k=>acks.add(k)};
   // `failSettle` makes the next N W2 settle writes throw, as a transient Store failure after T3 took the command.
   const gate=withWake?{...wake,settleThread:(...a)=>{ if(t3.failSettle>0) { t3.failSettle--; throw new Error('fixture: transient W2 write failure'); } return wake.settleThread(...a); }}:null;
-  const destStore={get:id=>rows.get(id),paused:()=>false,deliveryAttemptIsCurrent:()=>true,breakNoticeMoot:()=>false,
+  const destStore={get:id=>rows.get(id),paused:()=>t3.paused,deliveryAttemptIsCurrent:()=>t3.current,breakNoticeMoot:()=>false,
     quietDelivery:(id,reason)=>quieted.push([id,reason]),holdDelivery:()=>assert.fail('not held')};
   const destination=createT3Destination({store:destStore,ackLedger,...(withWake?{w2Wake:gate}:{}),mainThreadIds:()=>[],quiet:()=>null,env:{},
     inspectThread:async()=>({state:'active',generation}),
-    callT3:async(...args)=>{ if(t3.fail) { const error=t3.fail; t3.fail=null; throw error; } sends.push(args); return {}; }});
+    callT3:async(...args)=>{
+      if(t3.fail) { const error=t3.fail; t3.fail=null; throw error; }
+      if(t3.ticketCut) {
+        const cut=t3.ticketCut; t3.ticketCut=null; await Promise.resolve(); cut();
+        if(args[2]?.resultDelivery?.transportOptions?.beforeSend?.()===false)
+          throw Object.assign(new Error('fixture: transport fence refused'),{code:'T3_DISPATCH_FENCE_REFUSED'});
+      }
+      sends.push(args); return {};
+    }});
   let n=0;
   // A finished job on the T3 route, submitted now (after wake on), and its result notification.
   const job=(kind='t3',{submittedAt=w.now}={})=>{
@@ -70,6 +78,20 @@ function fixture(t,{autoContinuationEnabled=true,wakeOn=true,clarify=false,polic
   const effect=item=>db.prepare('SELECT * FROM w2_effects WHERE event_id=?').get(item.id);
   return {db,w,wake,effects,destination,sends,quieted,t3,job,send,effect,tx,rows};
 }
+
+for(const [name,cut,reason] of [
+  ['operator pause',f=>{f.t3.paused=true;},'bridge paused before transport send'],
+  ['revoked attempt',f=>{f.t3.current=false;},'delivery attempt changed before transport send'],
+]) test('final transport gate keeps the result after '+name, async t=>{
+  const f=fixture(t);
+  const item=f.job();
+  f.t3.ticketCut=()=>cut(f);
+  const got=await f.send(item);
+  assert.deepEqual([got.state,got.reason,got.sendStarted],['pending',reason,false]);
+  assert.equal(f.sends.length,0);
+  assert.notEqual(f.effect(item).state,'host_accepted');
+  assert.equal(f.rows.get(item.request_id).report.outcome,'completed');
+});
 
 test('an allowed T3 result proceeds once, under one charged effect on the thread binding', async t => {
   const f=fixture(t);

@@ -178,11 +178,22 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                 else {
                 sendStarted=true;
                 const settle=(outcome,options)=>{ try { return claimed?w2Wake.settleThread(claimed.effectKey,outcome,options):{ok:true,retry:true}; } catch { return {ok:false,reason:'inbox_only:ledger_unavailable'}; } };
+                let deferredBeforeTransport=null;
                 try {
-                    // Results and worker questions both send under IDs derived from the job and notification, so T3 replays a repeat.
+                    // Inspect again after the asynchronous ticket/socket wait, before sending a frame.
                     const resultDelivery=['t3','blocker'].includes(item.kind)?{threadId:final.thread_id,environmentId:final.environment_id,jobId:final.request_id,effectId:item.id,
-                      ...(item.kind==='blocker'&&body.question_id!==undefined?
-                        {transportOptions:{beforeSend:()=>!store.ownerQuestionNoticeRefusal?.(item)}}:{})}:undefined;
+                      transportOptions:{beforeSend:()=>{
+                        try {
+                          if(store.paused()) deferredBeforeTransport={reason:'bridge paused before transport send',retry:true};
+                          else if(store.deliveryAttemptIsCurrent&&!store.deliveryAttemptIsCurrent(item.id,started.attempt_id))
+                            deferredBeforeTransport={reason:'delivery attempt changed before transport send',retry:false};
+                          else if(item.kind==='blocker'&&body.question_id!==undefined&&store.ownerQuestionNoticeRefusal?.(item))
+                            return false;
+                        } catch {
+                          deferredBeforeTransport={reason:'delivery authority unavailable before transport send',retry:true};
+                        }
+                        return deferredBeforeTransport===null;
+                      }}}:undefined;
                     await callT3(t3.sendArgs(final.thread_id),finalMessage,resultDelivery?{resultDelivery}:undefined);
                     // The acknowledgment is durable first: T3 has the turn, so a W2 write that fails now is repaired on replay, never resent.
                     if(ack) ackLedger.record(ack);
@@ -193,7 +204,9 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                 }
                 catch(error) {
                   if(error?.code==='T3_DISPATCH_FENCE_REFUSED'){
-                    settle('rejected',{retry:false});
+                    const rejected=settle('rejected',{retry:deferredBeforeTransport?.retry===true});
+                    if(deferredBeforeTransport) return {state:'pending',reason:deferredBeforeTransport.reason,sendStarted:false,
+                      ...(rejected.retryInMs===undefined?{}:{retryInMs:rejected.retryInMs})};
                     return {state:'suppressed',reason:'request resolved before transport send',sendStarted:false};
                   }
                   const attempt=started.attempts+1;
