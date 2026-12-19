@@ -23,6 +23,20 @@ import { acquirePrivateLock } from './service-update-lock.mjs';
 import { runWithHumanHandoff } from './human-confirmation.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Observe complete, masked child lines even when the log cannot be written.
+export function createTrialChildDiagnostics(append, onWriteError) {
+  let listening = false, portInUse = false;
+  return {
+    get listening() { return listening; },
+    get portInUse() { return portInUse; },
+    sink: () => createLineMasker(line => {
+      if (/MCP listening/.test(line)) listening = true;
+      if (/(?:^|\n)(?:Error:[ \t]*)?listen EADDRINUSE(?=[: \t\r\n]|$)/.test(line)) portInUse = true;
+      try { append(line); } catch { onWriteError(); }
+    }),
+  };
+}
 const HOSTED_WORKER = 'hosted';
 export function isTrialRevocationAbsent(error) {
   if (error?.code === 'no_active_connection' && (error.worker === undefined || error.worker === HOSTED_WORKER)) return true;
@@ -210,16 +224,20 @@ export async function runHosted({ options, env, out, input, signal, errorContext
   let logDiagnostic;
   const noteLogFailure=()=>{logDiagnostic??=Object.assign(new Error('Trial process diagnostics could not be saved.'),{code:'trial_log_failed',tryKind:'unexpected'});};
   const appendTrialLog=text=>{try {fs.appendFileSync(logFile,text);} catch {noteLogFailure();}};
+  const childDiagnostics = createTrialChildDiagnostics(text => fs.appendFileSync(logFile,text), noteLogFailure);
   const startServer = () => {
     const log = fs.openSync(logFile, 'w', 0o600); fs.fchmodSync(log, 0o600); fs.closeSync(log);
     exited = false;
     server = (deps.spawnServer ?? spawn)(process.execPath, [path.join(repo, 'src/server.mjs')], { env: { ...baseEnv, DALAN_PORT: String(bindPort) }, cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
     const forgetServer = registerChild({ registry, child: server });
-    server.once('close', forgetServer);
     const child = server;
-    const sinks = [child.stdout, child.stderr].map(stream => { const persist = createLineMasker(appendTrialLog); stream.setEncoding('utf8').on('data', chunk => persist(chunk)); return persist; });
+    const sinks = [child.stdout, child.stderr].map(stream => { const persist = childDiagnostics.sink(); stream.setEncoding('utf8').on('data', chunk => persist(chunk)); return persist; });
     stopped = waitForChildExit(child, {
-      onClose: () => { exited=true; for(const flush of sinks)try {flush('',true);} catch {noteLogFailure();} },
+      onClose: () => {
+        exited = true;
+        try { forgetServer(); } catch { noteLogFailure(); }
+        for (const flush of sinks) try { flush('',true); } catch { noteLogFailure(); }
+      },
       onDiagnosticError:noteLogFailure,
       onError: error => { appendTrialLog( `process error: ${safeDiagnostic(error.message, 1000)}\n`); },
     });
@@ -234,7 +252,7 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     const deadline = performance.now() + 20_000;
     while (!exited && performance.now() < deadline) {
       signal?.throwIfAborted();
-      if (/MCP listening/.test(fs.readFileSync(logFile, 'utf8'))) return true;
+      if (childDiagnostics.listening) return true;
       await Promise.race([stopped, sleep(100)]);
     }
     return false;
@@ -354,9 +372,8 @@ export async function runHosted({ options, env, out, input, signal, errorContext
     catch (error) { if (error.code !== 'ENOENT') throw error; }
     startServer();
     if (!await waitForListening()) {
-      const log = fs.readFileSync(logFile, 'utf8');
-      const portInUse = /(?:^|\n)(?:Error:[ \t]*)?listen EADDRINUSE(?=[: \t\r\n]|$)/.test(log);
-      const error = new Error(portInUse ? 'the bridge did not start: listen EADDRINUSE' : 'the bridge did not start; see the private server log');
+      if (logDiagnostic && !childDiagnostics.portInUse) throw logDiagnostic;
+      const error = new Error(childDiagnostics.portInUse ? 'the bridge did not start: listen EADDRINUSE' : 'the bridge did not start; see the private server log');
       error.tryKind = 'startup';
       throw error;
     }
