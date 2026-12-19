@@ -91,11 +91,54 @@ function fixtureWaitCost(source, file) {
   const insideResolver = (callback, name) => callback?.name === name ||
     (callback && /Function/.test(callback.type) &&
       calls.some(n=>n.callee.name===name && n.start>=callback.start && n.end<=callback.end));
+  const abort = n => n?.type==='CallExpression' && method(n.callee,'AbortSignal','timeout');
+  // Do not treat a race whose only possible observations are timers as a guard.
+  // Follow local aliases and promise chains so wrapping a delay in .then() or a
+  // local Promise constructor does not turn it into a readiness observation.
+  function timerOnly(n, seen = new Set()) {
+    if (!n || seen.has(n)) return false;
+    const next = new Set(seen).add(n);
+    if (n.type==='Identifier') return timerOnly(bound(n,bindings),next);
+    if (promised(n)) {
+      const executor=n.arguments[0];
+      if (!executor || !/Function/.test(executor.type)) return false;
+      const handlers=executor.params.slice(0,2).filter(p=>p.type==='Identifier');
+      const uses=nodes.filter(x=>x.type==='Identifier' && x.start>=executor.body.start &&
+        x.end<=executor.body.end && handlers.some(p=>p.name===x.name));
+      return uses.length>0 && uses.every(x=>[...ancestors(x)].some(parent=>{
+        if(parent.type!=='CallExpression')return false;
+        const callback=parent.arguments[0];
+        if (callback===x || (callback?.start<=x.start && x.end<=callback?.end)) {
+          if (parent.callee.name==='setTimeout' && !promiseTimers.has(parent.callee.name)) return true;
+        }
+        if (parent.callee.type!=='MemberExpression'||parent.callee.property.name!=='addEventListener'||
+            parent.arguments[0]?.value!=='abort') return false;
+        const listener=parent.arguments[1], signal=parent.callee.object;
+        return listener?.start<=x.start && x.end<=listener?.end && (abort(signal)||abort(bound(signal,bindings)));
+      }));
+    }
+    if (n.type!=='CallExpression') return false;
+    if (method(n.callee,'Promise','race')||method(n.callee,'Promise','all')||method(n.callee,'Promise','any')||
+        method(n.callee,'Promise','allSettled')) {
+      const arms=n.arguments[0];
+      return arms?.type==='ArrayExpression' && arms.elements.length>0 && arms.elements.every(arm=>timerOnly(arm,next));
+    }
+    if (resolveCall(n.callee,promiseTimers) ||
+        (n.callee.type==='MemberExpression' && n.callee.property.name==='setTimeout' && promiseNamespaces.has(n.callee.object.name))) return true;
+    if (resolveCall(n.callee,eventsOnce) && n.arguments[1]?.value==='abort') {
+      const signal=n.arguments[0];
+      return abort(signal)||abort(bound(signal,bindings));
+    }
+    return n.callee.type==='MemberExpression' &&
+      ['then','catch','finally','unref'].includes(n.callee.property.name) && timerOnly(n.callee.object,next);
+  }
   // These expressions bound an independent readiness/exit operation.
   const raceGuards = new Set();
   for (const n of calls) {
     if (!method(n.callee,'Promise','race') || n.arguments[0]?.type!=='ArrayExpression') continue;
-    for (const item of n.arguments[0].elements) {
+    const arms=n.arguments[0].elements.filter(Boolean);
+    if (!arms.some(arm=>!timerOnly(arm))) continue;
+    for (const item of arms) {
       raceGuards.add(item);
       const binding=bound(item,bindings);
       if (binding) raceGuards.add(binding);
@@ -108,7 +151,6 @@ function fixtureWaitCost(source, file) {
       ['then','catch','finally','unref'].includes(method.property.name) && chain?.type==='CallExpression' &&
       raceGuards.has(chain);
   };
-  const abort = n => n?.type==='CallExpression' && method(n.callee,'AbortSignal','timeout');
   const windows = new Set(), wrappers = new Map();
   const chargeAtCall = (window, delay) => {
     const f=[...ancestors(window)].find(p=>/Function/.test(p.type));
@@ -138,7 +180,7 @@ function fixtureWaitCost(source, file) {
         promiseTimers.has(n.callee.name) || parents.get(n)?.type==='AwaitExpression') continue;
     const promise=[...ancestors(n)].find(promised), callback=promise?.arguments[0];
     const resolver=callback?.params?.[0];
-    if (!resolver?.name || resolver.name==='_' || !insideResolver(n.arguments[0],resolver.name) || timedGuard(promise)) continue;
+    if (!resolver?.name || !insideResolver(n.arguments[0],resolver.name) || timedGuard(promise)) continue;
     // A resolver outside this timer is a second exit path. Other resolver
     // references inside the one timer callback (e.g. a delayed mock read) are fine.
     if (nodes.some(x => x.type==='Identifier' && x.name===resolver.name && x!==resolver &&
