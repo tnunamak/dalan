@@ -135,6 +135,7 @@ import { createLoopbackProbe } from './loopback-probe.mjs';
 import { logShutdownSignals } from './shutdown-signal.mjs';
 import { canonicalScopes, offeredScopes, legacyScopeNames, wireScope } from './scopes.mjs';
 import { acquireAsOwner, loadAsConfig, loadKeys } from './as-files.mjs';
+import { checkPrivateBridgeDirectory, checkPrivateBridgeDb, readStartupCredential } from './private-startup-files.mjs';
 import { inspectManagedServiceStartup, bindManagedServiceOwner, managedServiceDataPath, readManagedInstallReceipt, readServiceOperatorKey } from './service-home-binding.mjs';
 import { worstObservation, homeStorageRefusal } from './home-storage.mjs';
 import { createSignal } from './signal.mjs';
@@ -217,6 +218,7 @@ catch(error) { console.error(`dalan: startup: ${error.message}`); process.exit(1
 const asOwner=builtinMode?acquireAsOwner(configDir):null;
 if(managedInstall)managedServiceDataPath(home,selectedDataDir,{...managedInstall,install_data_path:dataDir},{create:true});
 for (const dir of [configDir, dataDir, stateDir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+checkPrivateBridgeDirectory(dataDir);
 // v3 W6.1 and Amendment 4: one owner per home. The built-in authorization server's lock above covers only that mode, so every mode takes
 // this one on the data directory, where the Store lives. The kernel releases it when this process ends, however it ends. The
 // exit handler below holds the only reference to the lock's database handle: without it the garbage collector closes the handle
@@ -228,9 +230,8 @@ const homeOwnerLock=(()=>{
 })();
 process.on('exit',()=>{try{homeOwnerLock();}catch{}});
 const envPath = path.join(configDir, 'env');
-if (!fs.existsSync(envPath)) fs.writeFileSync(envPath, `BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`, { mode: 0o600, flag: 'wx' });
-fs.chmodSync(envPath, 0o600);
-const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(fs.readFileSync(envPath, 'utf8'))?.[1];
+const envText=readStartupCredential(envPath,64*1024,()=>`BRIDGE_PATH_SECRET=${randomBytes(32).toString('hex')}\n`);
+const secret = /^BRIDGE_PATH_SECRET=(.+)$/m.exec(envText)?.[1];
 if (!secret || !/^[a-f0-9]{64}$/.test(secret)) throw new Error('invalid BRIDGE_PATH_SECRET');
 const operatorFile=path.join(configDir,'operator.key');
 let operatorKey,managedOwner=null;
@@ -242,9 +243,8 @@ if(managedInstall) {
   operatorKey=readServiceOperatorKey(configDir);
   managedOwner=bindManagedServiceOwner(home,configDir,selectedDataDir,operatorKey,{...current,install_data_path:dataDir});
 } else {
-  if (!fs.existsSync(operatorFile)) fs.writeFileSync(operatorFile,randomBytes(32).toString('hex')+'\n',{mode:0o600,flag:'wx'});
-  fs.chmodSync(operatorFile,0o600);
-  operatorKey=fs.readFileSync(operatorFile,'utf8').trim();
+  operatorKey=readStartupCredential(operatorFile,256,()=>randomBytes(32).toString('hex')+'\n').trim();
+  if(!operatorKey)throw new Error('operator key is empty');
 }
 // The path secret and operator key are credentials this process holds: every sink masks them by value.
 registerSecret(secret);registerSecret(operatorKey);
@@ -301,7 +301,7 @@ function ownerWorkerDestinations() {
 }
 // Owner-only log line: keep nested causes, but bound the size and never run a custom inspect hook from a loaded error.
 const CONFIG_ERROR_INSPECT={depth:6,maxStringLength:8192,maxArrayLength:50,breakLength:Infinity,customInspect:false};
-const existingInstall=hasInstalledDatabase(path.join(dataDir,'bridge.db'));
+const existingInstall=hasInstalledDatabase(checkPrivateBridgeDb(dataDir));
 const explicitLegacy=readEnv('DALAN_LEGACY_PROFILE')==='1'||fs.existsSync(legacyMarkerPath(configDir));
 // A start with no workers.json used to invent a worker named "dot". Only an install that already has a database keeps
 // that behavior; a fresh install must name its worker. `dalan init --legacy` (which writes the legacy-profile marker) or
@@ -315,7 +315,7 @@ let restartPhase='open';
 const quiescing=()=>restartPhase!=='open';
 const sealing=()=>restartPhase==='sealing'||restartPhase==='sealed';
 const pinOffers=createPinOfferReadiness();
-const bridgeDb=path.join(dataDir,'bridge.db');
+const bridgeDb=checkPrivateBridgeDb(dataDir,{create:true});
 const bridgeWitness=witnessRootFor(home,{adopt:true});
 const store = new Store(bridgeDb,{
   // The caller sees one fixed configuration error; the real one stays in this server's log.
@@ -347,7 +347,7 @@ const recoveryPoint=createRecoveryPointGate(recoveryPointHome,{
   onState:state=>log({kind:'managed_recovery_point',...state}),
 });
 
-const metricsThread=createMetricsThread({file:path.join(dataDir,'bridge.db'),clock:{
+const metricsThread=createMetricsThread({file:bridgeDb,clock:{
   offsetMs:store.nowMs()-Number(process.hrtime.bigint())/1e6,bootId:store.leaseBootId,
 }});
 const workerIdle=batchClaimProfile?createWorkerIdleReporter(store):null;
