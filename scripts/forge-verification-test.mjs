@@ -26,7 +26,7 @@ const job = (extra = {}) => ({ request_id: ID, status: 'finished', assignment: {
 const publication = (head = NEW, at = '2026-12-14T10:00:00.000Z') => ({ at, request_id: ID, repo: REPO, patch_sha256: PATCH, branch: 'dalan/' + ID,
   pr_url: `https://github.com/${REPO}/pull/7`, head_sha: head });
 const run = (head, name, conclusion, status = 'completed') => ({ head_sha: head, name, status, conclusion, html_url: `https://github.com/${REPO}/runs/1` });
-const forgeReply = (head, runs = [], statuses = []) => ({ checkRuns: { total_count: runs.length, check_runs: runs }, status: { sha: head, statuses } });
+const forgeReply = (head, runs = [], statuses = []) => ({ checkRuns: { total_count: runs.length, check_runs: runs }, status: { sha: head, total_count: statuses.length, statuses } });
 
 test('labels never mix: forge text stays forge_ci, worker exits never count as checked, bridge and forge stay separate', () => {
   // A check named like a stronger label is forge data inside a forge_ci entry.
@@ -78,13 +78,13 @@ test('the forge state follows only the checks on the bound head SHA', () => {
   assert.equal(forgeVerdict(forgeReply(NEW, [run(NEW, 'a', 'skipped'), run(NEW, 'b', 'neutral')]), { publication: pub, now: NOW }).reason, 'forge_ci_none');
   // Runs and statuses of another commit are ignored, never reused.
   const foreign = forgeReply(OLD, [run(OLD, 'a', 'success')], [{ context: 'x', state: 'success' }]);
-  assert.equal(forgeVerdict({ checkRuns: foreign.checkRuns, status: foreign.status }, { publication: pub, now: NOW }).reason, 'forge_ci_none');
+  assert.equal(forgeVerdict({ checkRuns: foreign.checkRuns, status: foreign.status }, { publication: pub, now: NOW }).reason, 'forge_ci_unreadable');
   // Nothing yet on a fresh draft is pending, not "no CI".
   const fresh = forgeVerdict(forgeReply(NEW), { publication: publication(NEW, new Date(NOW - 60_000).toISOString()), now: NOW });
   assert.equal(fresh.entry.state, 'pending');
   assert.equal(forgeVerdict(forgeReply(NEW), { publication: publication(NEW, new Date(NOW - FORGE_START_GRACE_MS).toISOString()), now: NOW }).reason, 'forge_ci_none');
   // A page Dalan did not read can hide a failure: no pass.
-  const partial = forgeVerdict({ checkRuns: { total_count: 101, check_runs: [run(NEW, 'a', 'success')] }, status: { sha: NEW, statuses: [] } }, { publication: pub, now: NOW });
+  const partial = forgeVerdict({ checkRuns: { total_count: 101, check_runs: [run(NEW, 'a', 'success')] }, status: { sha: NEW, total_count: 0, statuses: [] } }, { publication: pub, now: NOW });
   assert.equal(partial.reason, 'forge_ci_unreadable');
   // A stale (superseded) run is skipped, not a failure; alone it is not a pass.
   assert.equal(forgeVerdict(forgeReply(NEW, [run(NEW, 'a', 'stale'), run(NEW, 'b', 'success')]), { publication: pub, now: NOW }).entry.state, 'passed');
@@ -104,7 +104,7 @@ test('the head-SHA binding holds: a new push reads only the new SHA, and another
   const read = ({ repo, headSha }) => {
     asked.push([repo, headSha]);
     // The old head failed; the new head passed. Old results must not leak into the answer.
-    return headSha === OLD ? forgeReply(OLD, [run(OLD, 'ci', 'failure')]) : forgeReply(NEW, [run(NEW, 'ci', 'success'), run(OLD, 'ci', 'failure')]);
+    return headSha === OLD ? forgeReply(OLD, [run(OLD, 'ci', 'failure')]) : forgeReply(NEW, [run(NEW, 'ci', 'success')]);
   };
   const view = readJobVerification(job(), { grantFile: grant, read, now: NOW });
   assert.deepEqual(asked, [[REPO, NEW]]);
@@ -163,7 +163,7 @@ test('readForgeChecks asks gh for the exact SHA and turns a gh failure into forg
   const trace = path.join(tmp, 'gh.log'), gh = path.join(tmp, 'gh-stub');
   executable(gh, `const fs=require('node:fs');const a=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(a)+'\\n');
     if(process.env.GH_FAIL){process.stderr.write('HTTP 404: Not Found');process.exit(1);}
-    const route=a[a.length-1];console.log(JSON.stringify(route.includes('/check-runs')?{total_count:1,check_runs:[{head_sha:'${NEW}',name:'ci',status:'completed',conclusion:'success'}]}:{sha:'${NEW}',statuses:[]}));`);
+    const route=a[a.length-1];console.log(JSON.stringify(route.includes('/check-runs')?{total_count:1,check_runs:[{head_sha:'${NEW}',name:'ci',status:'completed',conclusion:'success'}]}:{sha:'${NEW}',total_count:0,statuses:[]}));`);
   const got = readForgeChecks({ repo: REPO, headSha: NEW, gh });
   assert.equal(got.checkRuns.check_runs[0].name, 'ci');
   const routes = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line).at(-1));
@@ -180,7 +180,7 @@ test('dalan get --json and the terminal view show the forge result for the publi
   fs.mkdirSync(home, { recursive: true }); fs.mkdirSync(dalanHome, { recursive: true });
   executable(gh, `const a=process.argv.slice(2),route=a[a.length-1];
     if(route.includes('/git/ref/heads/')){console.log(JSON.stringify({object:{sha:'${NEW}'}}));process.exit(0);}
-    console.log(JSON.stringify(route.includes('${NEW}/check-runs')?{total_count:2,check_runs:[{head_sha:'${NEW}',name:'test',status:'completed',conclusion:'failure',html_url:'https://github.com/${REPO}/runs/2'},{head_sha:'${NEW}',name:'lint',status:'completed',conclusion:'success'}]}:{sha:'${NEW}',statuses:[]}));`);
+    console.log(JSON.stringify(route.includes('${NEW}/check-runs')?{total_count:2,check_runs:[{head_sha:'${NEW}',name:'test',status:'completed',conclusion:'failure',html_url:'https://github.com/${REPO}/runs/2'},{head_sha:'${NEW}',name:'lint',status:'completed',conclusion:'success'}]}:{sha:'${NEW}',total_count:0,statuses:[]}));`);
   const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, HOME: home, DALAN_HOME: dalanHome, NO_COLOR: '1', DALAN_GH: gh };
   delete env.npm_command;
   const root = spawnSync(process.execPath, ['bin/dalan.mjs', 'paths', '--data-root'], { env, encoding: 'utf8' }).stdout.trim();
@@ -251,4 +251,34 @@ test('every not-run fix key is defined once; the checks.json one covers submit t
   assert.match(text, /when this job was submitted/);
   assert.match(text, /no check plan was frozen/);
   assert.match(text, /owner host/);
+});
+
+test('unreadable peer never upgrades CI to pass, while exact failures stay decisive',()=>{
+  const good=forgeReply(NEW,[run(NEW,'unit','success')]);
+  const goodStatus=forgeReply(NEW,[],[{context:'legacy',state:'success'}]).status;
+  const failStatus=forgeReply(NEW,[],[{context:'legacy',state:'failure'}]).status;
+  const score=(checkRuns,status)=>forgeVerdict({checkRuns,status},{publication:publication(),now:NOW});
+  for (const unreadable of [null,{}, {sha:OLD,total_count:0,statuses:[]}, {sha:NEW,statuses:[]}, {sha:NEW,total_count:2,statuses:[]}])
+    assert.equal(score(good.checkRuns,unreadable).reason,'forge_ci_unreadable');
+  for (const unreadable of [null,{}, {total_count:1,check_runs:[run(OLD,'foreign','success')]},
+    {total_count:1,check_runs:[run(NEW,'malformed','unexpected')]}])
+    assert.equal(score(unreadable,goodStatus).reason,'forge_ci_unreadable');
+  assert.equal(score(good.checkRuns,{...goodStatus,total_count:1}).entry.state,'passed');
+  assert.equal(score(null,{...failStatus,total_count:1}).entry.state,'failed');
+  assert.equal(score({total_count:42,check_runs:[run(NEW,'failed','failure')]},null).entry.state,'failed');
+  assert.equal(score({total_count:0,check_runs:[]},{sha:NEW,total_count:0,statuses:[]}).reason,'forge_ci_none');
+});
+
+test('a failed source read does not erase an exact peer failure',()=>{
+  for(const failing of ['check-runs','status']){
+    const gh=path.join(tmp,'one-failed-forge-'+failing);
+    fs.writeFileSync(gh,`#!/usr/bin/env node
+const isRun=process.argv.at(-1).includes('/check-runs');
+if(isRun===${failing==='check-runs'}){process.stderr.write('fixture read failure');process.exit(1);}
+const head=${JSON.stringify(NEW)};
+console.log(JSON.stringify(isRun?{total_count:1,check_runs:[{head_sha:head,name:'ci',status:'completed',conclusion:'failure'}]}:{sha:head,total_count:1,statuses:[{context:'ci',state:'failure'}]}));
+`,{mode:0o700});
+    const observed=readForgeChecks({repo:REPO,headSha:NEW,gh});
+    assert.equal(forgeVerdict(observed,{publication:publication(),now:NOW}).entry.state,'failed');
+  }
 });

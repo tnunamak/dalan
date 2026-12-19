@@ -69,8 +69,14 @@ function forgeApi(route, { gh, timeoutMs }) {
 
 // Two reads by commit SHA with the requester's own gh.
 export function readForgeChecks({ repo, headSha, gh = process.env.DALAN_GH || 'gh', timeoutMs = 10000 }) {
-  const api = route => forgeApi(route, { gh, timeoutMs });
-  return { checkRuns: api(`repos/${repo}/commits/${headSha}/check-runs?filter=latest&per_page=100`), status: api(`repos/${repo}/commits/${headSha}/status?per_page=100`) };
+  const failures = [];
+  const api = route => {
+    try { return forgeApi(route, { gh, timeoutMs }); }
+    catch (error) { failures.push(error); return null; }
+  };
+  const both = { checkRuns: api(`repos/${repo}/commits/${headSha}/check-runs?filter=latest&per_page=100`), status: api(`repos/${repo}/commits/${headSha}/status?per_page=100`) };
+  if (failures.length===2) throw failures[0];
+  return both;
 }
 
 // Where the published branch is now (v3:480: a link is today's observation, not the published candidate). Returns the head SHA.
@@ -95,25 +101,36 @@ export function headObservation(publication, readHead, now = Date.now()) {
 }
 
 const PASSED = new Set(['success']), SKIPPED = new Set(['neutral', 'skipped', 'stale']);
-// The forge's answer for one commit. Only entries that name this exact SHA count; everything else is ignored, never reused.
+const RUN_STATES = new Set(['queued','in_progress','waiting','requested','pending','completed']);
+const CONCLUSIONS = new Set(['success','neutral','skipped','stale','failure','cancelled','timed_out','action_required','startup_failure']);
+const STATUS_STATES = new Set(['pending','success','failure','error']);
+function incompletePage(payload, rows, exact, label) {
+  if (!Array.isArray(rows)||!Number.isSafeInteger(payload?.total_count)||payload.total_count<rows.length) return `malformed ${label} response`;
+  if (payload.total_count>rows.length) return `more than ${rows.length} ${label}; Dalan read only the first page`;
+  if (exact.length!==rows.length) return `malformed or wrong-head entries in ${label} response`;
+  return null;
+}
+// Success, pending and none require both complete sources on the published commit.
 export function forgeVerdict({ checkRuns, status }, { publication, now = Date.now() }) {
   const headSha = publication.head_sha;
-  const runs = Array.isArray(checkRuns?.check_runs) ? checkRuns.check_runs.filter(run => run?.head_sha === headSha) : [];
-  const statuses = status?.sha === headSha && Array.isArray(status.statuses) ? status.statuses : [];
+  const runRows = checkRuns?.check_runs, statusRows = status?.statuses;
+  const runs = Array.isArray(runRows) ? runRows.filter(run => run?.head_sha===headSha && text(run.name) &&
+    RUN_STATES.has(run.status) && (run.status==='completed'?CONCLUSIONS.has(run.conclusion):run.conclusion==null)) : [];
+  const statuses = status?.sha===headSha && Array.isArray(statusRows) ? statusRows.filter(row => row && text(row.context) &&
+    STATUS_STATES.has(row.state) && (!Object.hasOwn(row,'sha')||row.sha===headSha)) : [];
   const checks = [
     ...runs.map(run => ({ name: text(run.name), kind: 'check_run', conclusion: text(run.conclusion, 40), url: githubUrl(run.html_url),
       state: run.status !== 'completed' ? 'pending' : PASSED.has(run.conclusion) ? 'passed' : SKIPPED.has(run.conclusion) ? 'skipped' : 'failed' })),
     ...statuses.map(row => ({ name: text(row?.context), kind: 'status', conclusion: text(row?.state, 40), url: githubUrl(row?.target_url),
       state: row?.state === 'success' ? 'passed' : row?.state === 'pending' ? 'pending' : 'failed' })),
   ];
-  const incompleteRuns = Number.isSafeInteger(checkRuns?.total_count) && checkRuns.total_count > (checkRuns.check_runs?.length ?? 0);
-  const incompleteStatuses = status?.sha === headSha && Number.isSafeInteger(status?.total_count) && status.total_count > statuses.length;
-  const incomplete = incompleteRuns || incompleteStatuses;
+  const incomplete = incompletePage(checkRuns,runRows,runs,'check runs') ??
+    (status?.sha!==headSha?'the combined status did not identify the published head':incompletePage(status,statusRows,statuses,'statuses'));
   const has = state => checks.some(check => check.state === state);
   const state = has('failed') ? 'failed' : incomplete ? null : has('pending') ? 'pending' : has('passed') ? 'passed' : null;
   const base = { head_sha: headSha, pr_url: publication.pr_url, repo: publication.repo, observed_at: new Date(now).toISOString() };
   if (state) return { entry: { label: 'forge_ci', state, by: `${publication.repo} CI on ${headSha.slice(0, 12)} (${publication.pr_url})`, ...base, checks } };
-  if (incomplete) return { reason: 'forge_ci_unreadable', detail: incompleteRuns ? `more than ${checkRuns.check_runs?.length ?? 0} check runs; Dalan read only the first page` : `more than ${statuses.length} statuses; Dalan read only the first page`, ...base };
+  if (incomplete) return { reason: 'forge_ci_unreadable', detail: incomplete, ...base };
   const age = now - Date.parse(publication.at);
   // Nothing has reported yet on a fresh draft: CI may not have started. Say pending, not "no CI".
   if (!checks.length && Number.isFinite(age) && age >= 0 && age < FORGE_START_GRACE_MS)
