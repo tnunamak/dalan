@@ -282,6 +282,7 @@
   "node scripts/expiry-sweep-test.mjs",
   "node scripts/expiry-requeue-test.mjs",
   "node scripts/lease-sweep-test.mjs",
+  "node --test src/stale-sweep-bounded.test.mjs",
   "node scripts/maintenance-liveness-test.mjs",
   "node scripts/lease-authority-cleanup-grace-test.mjs",
   "node scripts/resume-wake-test.mjs",
