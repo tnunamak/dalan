@@ -307,18 +307,35 @@ for (const line of ['WorkingDirectory=-ALIAS', 'WorkingDirectory=!ALIAS', 'ExecS
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test('linux: a unit with too many possible paths to check refuses the purge quickly', () => {
-  const f = fixture('linux');
+test('linux: candidate limit refuses a crafted unit before resolving paths or removing anything', t => {
+  const f=fixture('linux');
   try {
-    const other = path.join(f.dir, 'bridge-crafted.service');
-    fs.writeFileSync(other, `[Service]\nEnvironment=X=${'/a,'.repeat(400)}\n`);
-    const started = Date.now();
-    assert.throws(() => run(['--remove', '--worker', 'fern', '--home', f.home, '--purge-home'], f.seams), error => {
-      assert(error.message.includes('bridge-crafted.service'), error.message);
-      assert.match(error.message, /could not be read/);
-      return true;
+    const other=path.join(f.dir,'bridge-crafted.service');
+    fs.writeFileSync(other,`[Service]\nEnvironment=X=${'/purge-count-fixture,'.repeat(400)}\n`);
+    const config=path.join(f.home,'.config/dot-bridge/workers.json');
+    const preserved=[f.unit,other,config].map(file=>[file,fs.readFileSync(file)]);
+    const realpath=fs.realpathSync,remove=fs.rmSync;
+    let candidateResolutions=0,stopCalls=0,protectedRemovals=0;
+    t.mock.method(fs,'realpathSync',(file,...args)=>{
+      if(String(file).startsWith('/purge-count-fixture'))candidateResolutions++;
+      return realpath(file,...args);
     });
-    assert(Date.now() - started < 5000, 'the check stays fast');
-    assert(fs.existsSync(path.join(f.home, '.config/dot-bridge/workers.json')), 'the home is kept');
-  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+    const removeMock=t.mock.method(fs,'rmSync',(file,...args)=>{
+      if(String(file)===f.home||String(file).startsWith(f.home+path.sep)||preserved.some(([name])=>name===file)){
+        protectedRemovals++;
+        assert.fail('the refusal must not remove a protected path');
+      }
+      return remove(file,...args);
+    });
+    try {
+      assert.throws(()=>run(['--remove','--worker','fern','--home',f.home,'--purge-home'],{
+        ...f.seams,spawn:()=>{stopCalls++;assert.fail('the refusal must not invoke a service manager');},
+      }),error=>{
+        assert.match(error.message,/bridge-crafted\.service.*could not be read/);
+        return true;
+      });
+    } finally { removeMock.mock.restore(); }
+    assert.deepEqual([candidateResolutions,stopCalls,protectedRemovals],[0,0,0]);
+    for(const [file,before] of preserved)assert.deepEqual(fs.readFileSync(file),before);
+  } finally { fs.rmSync(f.root,{recursive:true,force:true}); }
 });

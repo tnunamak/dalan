@@ -419,19 +419,25 @@ test('host busy exhaustion retains the admission error and records elapsed wait'
   });
 });
 
-test('host busy cancellation does not wait for the next offer or start another attempt', {skip: !linux}, async () => {
+test('host busy cancellation does not wait for the next offer or start another attempt', {skip: !linux, timeout:10_000}, async t => {
   await withFakeHostAdmission(() => ({diagnostic:busyUnitDiagnostic}), 6_000, async (run, units) => {
-    let cancelled = false;
-    const timer = setTimeout(() => { cancelled = true; },80);
-    const began = performance.now();
+    // Hold the retry sleep. Observe the busy wait's cancellation check,
+    // then cancel while its first timer is still parked.
+    t.mock.timers.enable({apis:['setTimeout']});
     try {
-      const result = await run({cancelled:() => cancelled});
+      let cancelled=false, entered;
+      const retryWait=new Promise(resolve=>{entered=resolve;});
+      const pending=run({cancelled:()=>{entered();return cancelled;}});
+      await Promise.race([retryWait,pending.then(()=>assert.fail('busy admission never entered retry wait'))]);
+      assert.equal(units.length,1,'the native busy response came from the first attempt');
+      cancelled=true;
+      t.mock.timers.tick(50);
+      const result=await pending;
       assert.equal(result.cancelled,true);
       assert.equal(result.notStarted,false,'do not upgrade stop certainty from text');
       assert.deepEqual(result.phases,[]);
-      assert.equal(units.length,1);
-      assert.ok(performance.now()-began < 1_000,'cancel before the first retry interval');
-    } finally { clearTimeout(timer); }
+      assert.equal(units.length,1,'cancelled before it spawned the second attempt');
+    } finally { t.mock.timers.reset(); }
   });
 });
 

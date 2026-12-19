@@ -26,6 +26,51 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const WAIT_MS = 1500;
 const assignment = request_id => ({ schema_version: 1, request_id, brief: `Synthetic fixture ${request_id}`, inputs: [], expected_output: 'One line', execution_scope: 'read-only' });
 
+// Test-only loader confines the held clock to runHandoff. A marker proves the
+// real empty-queue loop reached its sleep; its deadline cannot satisfy a test
+// waiting for cancellation or a new arrival instead.
+function handoffWaitFixture(home) {
+  const entered=path.join(home,'handoff-wait-entered'),release=path.join(home,'handoff-wait-release');
+  const cancelled=path.join(home,'handoff-wait-cancelled'),preload=path.join(home,'handoff-wait-fixture.mjs');
+  const original='await nap(Math.min(HANDOFF_POLL_MS,left),signal);';
+  const replacement=`if (fs.existsSync(${JSON.stringify(release)})) {
+        ${original}
+      } else {
+        fs.writeFileSync(${JSON.stringify(entered)},requestId);
+        while (!signal?.aborted && !fs.existsSync(${JSON.stringify(release)})) await nap(20,signal);
+      }
+      if (signal?.aborted) fs.writeFileSync(${JSON.stringify(cancelled)},requestId);`;
+  fs.writeFileSync(preload,`import {registerHooks} from 'node:module';
+registerHooks({load(url,context,next){
+  const result=next(url,context);
+  if(!url.endsWith('/src/server.mjs'))return result;
+  const source=Buffer.from(result.source).toString('utf8');
+  const begin=source.indexOf('async function runHandoff('),end=source.indexOf('// W1 finish exchange',begin);
+  const body=source.slice(begin,end),anchor=${JSON.stringify(original)};
+  if(begin<0||end<0||body.split(anchor).length!==2||body.split('Date.now()').length!==4)
+    throw new Error('finish handoff fixture lost its wait or deadline seam');
+  return {...result,source:source.slice(0,begin)+body.replaceAll('Date.now()','0').replace(anchor,${JSON.stringify(replacement)})+source.slice(end)};
+}});
+`);
+  const observe=async (file,id)=>{
+    const deadline=performance.now()+15_000;
+    while(performance.now()<deadline){
+      if(fs.existsSync(file)&&fs.readFileSync(file,'utf8')===id)return;
+      await sleep(20);
+    }
+    assert.fail(`handoff waiter did not reach ${path.basename(file)} for ${id}`);
+  };
+  const reply=async pending=>{
+    let timer;
+    try {
+      return await Promise.race([pending,new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(new Error('handoff fixture reply watchdog expired')),15_000);
+      })]);
+    } finally { clearTimeout(timer); }
+  };
+  return {preload,entered:id=>observe(entered,id),cancelled:id=>observe(cancelled,id),release:()=>fs.writeFileSync(release,'continue'),reply};
+}
+
 async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   const home = fs.mkdtempSync(path.join(root, `finish-handoff-${label}-`));
   const env = fixtureEnv(home, { DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', DOT_BRIDGE_RESUME_IDLE_MS: '0', ...extraEnv });
@@ -35,7 +80,8 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   fs.writeFileSync(workersFile, JSON.stringify({ workers: { dot: {
     unmediated_effects: false, connections: [{ issuer: 'https://issuer.test', subject: 'local-principal', client_id: 'fixture' }], ...workerExtra } }, default_execution: 'none' }), { mode: 0o600 });
   env.DALAN_WORKERS_FILE = workersFile;
-  const server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const handoffWait=['arrives','abort','cancel'].includes(label)?handoffWaitFixture(home):null;
+  const server = spawn(process.execPath, [...(handoffWait?['--import',handoffWait.preload]:[]),'src/server.mjs'], { cwd: repo, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '', errors = '', exited = false, port;
   const stopped = new Promise(resolve => server.once('exit', () => { exited = true; resolve(); }));
   server.stdout.on('data', b => { output += b; const m = /^MCP listening on (?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\r?\n/m.exec(output); if (m) port = Number(m[1]); });
@@ -89,7 +135,7 @@ async function startBridge(label, workerExtra, limits, extraEnv = {}) {
   };
   // A raw JSON-RPC POST, for frames the helpers above do not build (an explicit notifications/cancelled, a chosen request id).
   const post = (body, signal) => fetch(`http://127.0.0.1:${port}/${secret}/mcp`, { method: 'POST', signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-  return { rpc, ok, post, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue, home };
+  return { rpc, ok, post, submit, admin, operator, stop, claimNew, finish, queuedIds, awaitRequeue, home, handoffWait };
 }
 const pass = message => console.log(`PASS ${message}`);
 
@@ -778,19 +824,18 @@ try {
     pass(`empty queue: finish waited ${waited} ms (bound ${WAIT_MS} ms), then queue_empty`);
   }
 
-  // 3. A job that arrives during the wait is handed out. The bound is long here: only a hand-out on arrival can beat it.
+  // 3. A job that arrives at the observed wait is handed out before the held deadline.
   {
     const b = await start('arrives', { finish_handoff: { wait_ms: 20000 } });
     const job = await b.claimNew('req_handoff_arrives');
-    const started = Date.now();
     const pending = b.finish(job);
-    await sleep(500);
+    await b.handoffWait.entered(job.request_id);
     await b.submit('req_handoff_late');
-    const done = await pending;
-    const waited = Date.now() - started;
+    b.handoffWait.release();
+    const done = await b.handoffWait.reply(pending);
     assert.equal(done.next_job?.request_id, 'req_handoff_late', JSON.stringify(done));
-    assert.ok(waited < 15000, `handed out on arrival, not at the bound: ${waited} ms`);
-    pass(`a job submitted mid-wait is handed out after ${waited} ms (bound 20000 ms)`);
+    assert.ok(done.next_job?.claim_id,'arrival grants a real claim before deadline');
+    pass('a job submitted mid-wait is handed out before the held deadline');
   }
 
   // 4. Concurrent finishes receive different jobs. (The fixture serializes requests, so the race itself is fenced by the
@@ -877,11 +922,11 @@ try {
     const job = await b.claimNew('req_handoff_abort');
     const abort = new AbortController();
     const pending = b.finish(job, {}, abort.signal).catch(error => error);
-    await sleep(300);
+    await b.handoffWait.entered(job.request_id);
     abort.abort();
-    assert.ok((await pending) instanceof Error, 'the client call was aborted');
+    assert.ok((await b.handoffWait.reply(pending)) instanceof Error, 'the client call was aborted');
+    await b.handoffWait.cancelled(job.request_id);
     await b.submit('req_handoff_after_abort');
-    await sleep(WAIT_MS + 500);
     assert.ok((await b.queuedIds()).includes('req_handoff_after_abort'), 'the job that arrived after the client left is still queued');
     pass('an aborted wait claims nothing');
   }
@@ -890,15 +935,13 @@ try {
   {
     const b = await start('cancel', { finish_handoff: { wait_ms: WAIT_MS } });
     const job = await b.claimNew('req_handoff_cancel');
-    const started = Date.now();
     const pending = b.post({ jsonrpc: '2.0', id: 9001, method: 'tools/call', params: { name: 'finish', arguments: { request_id: job.request_id, claim_id: job.claim_id, outcome: 'completed', summary: 'done', result: 'done' } } });
-    await sleep(300);
+    await b.handoffWait.entered(job.request_id);
     assert.equal((await b.post({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9001 } })).status, 202);
-    const reply = await pending;
+    await b.handoffWait.cancelled(job.request_id);
+    const reply = await b.handoffWait.reply(pending);
     assert.equal(reply.status, 202, 'the cancelled call ends without a result frame');
-    assert.ok(Date.now() - started < WAIT_MS - 300, 'the cancel ended the wait instead of letting it run out');
     await b.submit('req_handoff_after_cancel');
-    await sleep(WAIT_MS + 500);
     assert.ok((await b.queuedIds()).includes('req_handoff_after_cancel'), 'the job that arrived after the cancel is still queued');
     pass('an explicit cancel ends the wait and claims nothing');
   }

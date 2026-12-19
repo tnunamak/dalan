@@ -182,9 +182,9 @@ registerCase(2, async () => fixture(async f => {
     const sid = (await a.newSession(f.cwd)).sessionId;
     const prompt = a.prompt(sid, '[dot-decision:review_slow_git]\nslow git acquisition');
     await waitFor(async () => { try { await readFile(marker); return true; } catch { return false; } }, 'git started');
-    const start = performance.now(); a.cancel(sid);
+    a.cancel(sid);
     assert.equal((await bounded(prompt, 10000)).result?.stopReason, 'cancelled');
-    assert.ok(performance.now() - start < 10000, 'cancel response must arrive while git is still held');
+    await assert.rejects(readFile(release), {code:'ENOENT'}, 'cancellation responded before opening the git barrier');
     // Keep git blocked until the cancellation response, then wait for the post-Git preview boundary.
     await writeFile(release, 'release');
     await bounded(previewEntered.promise, 5000);
