@@ -30,7 +30,7 @@ const rolePins={worker:'fixture-worker',requester:'fixture-requester'};
 const pin='sha512-'+'A'.repeat(86)+'==';
 const observed=(role)=>({...scope,at:NOW,role,authority:rolePins[role],authenticated:true,confirmedMcp:true});
 const base={now:NOW,scope,rolePins,pinnedArtifact:pin,artifact:{...scope,integrity:pin,at:NOW,independentlyVerified:true},
-  worker:observed('worker'),requester:observed('requester'),origin:{...scope,at:NOW,verified:true}};
+  worker:observed('worker'),requester:observed('requester'),origin:{...scope,at:NOW,verified:true},restore:{...scope,at:NOW,verified:true,independentlyVerified:true},independentReceipt:{...scope,at:NOW,verified:true,independentlyVerified:true}};
 const chain=(kinds)=>kinds.map((stage,i)=>({...scope,stage,at:NOW-1000+i,independentlyVerified:true,authority:rolePins.worker,
   event:'fixture-event',run:'fixture-run',reservedSlot:'fixture-seat',job:'fixture-job',claim:'fixture-claim',epoch:1}));
 
@@ -41,7 +41,7 @@ test('managed readiness requires exact current artifact, separately authorized M
   assert.equal(evalProof({}).managed_readiness,'verified');
   for(const bad of [{artifact:{...base.artifact,schema:88}},{artifact:{...base.artifact,catalog:'other'}},
     {pinnedArtifact:undefined},{requester:observed('worker')},{requester:{...base.requester,authority:rolePins.worker}},
-    {origin:{...base.origin,verified:false}},{wake:{qualified:true}},{wake:{...wake,stages:wake.stages.slice(0,4)}},
+    {origin:{...base.origin,verified:false}},{restore:undefined},{independentReceipt:{...base.independentReceipt,independentlyVerified:false}},{wake:{qualified:true}},{wake:{...wake,stages:wake.stages.slice(0,4)}},
     {wake:{...wake,stages:[...wake.stages.slice(0,4),{...wake.stages[4],claim:'wrong'}]}}]) {
     assert.equal(evalProof(bad).managed_readiness,'unqualified');
   }
@@ -49,6 +49,7 @@ test('managed readiness requires exact current artifact, separately authorized M
   assert.equal(evalProof({wake:pull}).wake,'qualified_pull_only');
   assert.deepEqual(observeWakeChain({...pull,authority:rolePins.worker,scope,now:NOW}),{qualified:true,unattended:false});
   assert.equal(evalProof({worker:{serverObserved:true}}).worker_mcp,'server_observed');
+  assert.deepEqual([evalProof({restore:undefined}).restore_witness,evalProof({independentReceipt:undefined}).independent_receipt],['not_verified','not_verified']);
 });
 
 test('bounded worker observations need successful authenticated replies on the same live connection', async()=>{
@@ -81,7 +82,8 @@ test('doctor orders observed faults and reports only redacted readiness and reme
   assert.equal(facts.setup_readiness.worker_mcp,'server_observed');
   assert.equal(facts.setup_readiness.requester_mcp,'not_observed');
   assert.doesNotMatch(JSON.stringify(facts),/fixture-private/);
-  for(const id of ['serving_release_drift','stale_plan','clock','port_not_bound','disk_low','origin_assurance','restore_witness','wake_chain'])
+  assert.deepEqual([facts.setup_readiness.restore_witness,facts.setup_readiness.independent_receipt,facts.setup_readiness.wake],['not_verified','not_verified','not_qualified']);
+  for(const id of ['serving_release_drift','stale_plan','clock','port_not_bound','disk_low','origin_assurance','restore_witness','independent_receipt','wake_chain'])
     assert.ok(facts.layers.flatMap(l=>l.findings).some(f=>f.id===id&&f.actor==='owner'&&f.remedy),id);
 });
 

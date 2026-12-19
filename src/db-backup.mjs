@@ -25,7 +25,7 @@ export function inspectDatabase(file, { integrity = false } = {}) {
   let db;
   try {
     const sealed = readSealedHeader(file);
-    if (sealed) return { schema: sealed.header.schema, has_jobs_table: true, size: fs.statSync(file).size, encrypted: true };
+    if (sealed) return { schema: Number.isSafeInteger(sealed.header.schema)&&sealed.header.schema>0?sealed.header.schema:null, has_jobs_table: true, size: fs.statSync(file).size, encrypted: true };
     db = new DatabaseSync(file, { readOnly: true });
     const schema = db.prepare('PRAGMA user_version').get().user_version;
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
@@ -112,13 +112,13 @@ export function listCopies(dbFile, supported, { extraDirs = [] } = {}) {
       const file = path.join(dir, name), stat = fs.statSync(file, { throwIfNoEntry: false });
       if (!stat?.isFile() || (anyName && (SIDECARS.some(tail => name.endsWith(tail)) || file === dbFile))) continue;
       const info = inspectDatabase(file);
-      const readable = !info.error && info.has_jobs_table && info.schema > 0;
+      const readable = !info.error && info.has_jobs_table && (info.schema > 0 || (info.encrypted && info.schema === null));
       if (anyName && !readable) continue;
       const at = match ? isoOfStamp(match[pre ? 2 : 1]) : stat.mtime.toISOString().replace(/\.\d+Z$/, 'Z');
       entries.push({ path: file, kind: pre ? 'pre-upgrade' : 'backup', at, seq: Number(match?.[pre ? 3 : 2] ?? 0),
         size: stat.size, schema: info.error ? null : info.schema, ...(info.encrypted ? { encrypted: true } : {}),
-        openable: readable && !info.archive && info.schema <= supported,
-        ...(!readable ? { problem: 'not a readable Dalan database' } : info.archive ? { problem: 'read-only archive, not restorable' } : info.schema > supported ? { problem: `schema ${info.schema} is newer than this Dalan supports (${supported})` } : {}) });
+        openable: readable && !info.archive && info.schema !== null && info.schema <= supported,
+        ...(!readable ? { problem: 'not a readable Dalan database' } : info.archive ? { problem: 'read-only archive, not restorable' } : info.schema === null ? { problem: 'sealed copy does not record its schema; opening it checks the schema inside' } : info.schema > supported ? { problem: `schema ${info.schema} is newer than this Dalan supports (${supported})` } : {}) });
     }
   }
   return entries.sort((a, b) => b.at.localeCompare(a.at) || b.seq - a.seq || b.path.localeCompare(a.path)).map(({ seq, ...rest }) => rest);
@@ -127,7 +127,7 @@ export function listCopies(dbFile, supported, { extraDirs = [] } = {}) {
 // The fix sentence for a database that is newer than this Dalan, used by the refusal in store.mjs. Never throws.
 export function schemaRefusalFix(dbFile, supported) {
   try {
-    const copies = dbFile ? listCopies(dbFile, supported).filter(entry => entry.openable) : [];
+    const copies = dbFile ? listCopies(dbFile, supported).filter(entry => entry.openable || (entry.encrypted && entry.schema === null)) : [];
     // Recommend a copy only when the plan-mode witness check `dalan restore` runs would pass for it: work committed
     // after the copy (or a copy the newest checkpoint does not record) makes that restore refuse, so naming it
     // would send the owner to a dead end.
@@ -138,12 +138,14 @@ export function schemaRefusalFix(dbFile, supported) {
       let stage = null;
       try {
         const file = isSealed(copy.path) ? (stage = stageCopy(copy.path, dbFile)).staged : copy.path;
+        const stagedSchema = inspectDatabase(file).schema;
+        if (!(stagedSchema > 0) || stagedSchema > supported) continue;
         const candidate = historyState(file), header = readSealedHeader(copy.path)?.header;
-        if (header && (header.schema!==found.schema||header.history_digest !== candidate.history_digest)) continue;
+        if (header && (header.schema!==found.schema||(header.history_digest && header.history_digest !== candidate.history_digest))) continue;
         let live = null;
         try { live = historyState(dbFile, { shape: candidate.fact_shape }); } catch { /* checkRestore refuses an unreadable live database */ }
         checkRestore({ witnessRoot: defaultWitnessRoot(dbFile), homeId: homeIdOf(dbFile), candidate, issuer, live });
-        return `Fix: stop the service, then run \`dalan restore ${copy.path}\` to go back to the copy made at ${copy.at} (schema ${copy.schema}); \`dalan restore --list\` shows every copy. Or install the Dalan version that upgraded this database, or a newer one.`;
+        return `Fix: stop the service, then run \`dalan restore ${copy.path}\` to go back to the copy made at ${copy.at} (schema ${stagedSchema}); \`dalan restore --list\` shows every copy. Or install the Dalan version that upgraded this database, or a newer one.`;
       } catch { /* not restorable in place; try the next copy */ } finally { stage?.discard(); }
     }
     if (copies.length) return `Fix: no copy this Dalan can open can be restored in place (the restore witness check would refuse it, e.g. work was committed after the copy was made). Read one read-only with \`dalan restore ${copies[0].path} --archive OUT\`, or install the Dalan version that upgraded this database, or a newer one. \`dalan restore --list\` shows every copy.`;

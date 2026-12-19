@@ -9,7 +9,7 @@ const fields=['home','issuer','release','schema','adapter','catalog'];
 const matches=(a,b,keys)=>!!a&&!!b&&keys.every(k=>a[k]!==undefined&&a[k]!==null&&a[k]===b[k]);
 const tupleOk=scope=>fields.every(k=>k==='schema'?WHOLE(scope?.[k]):valid(scope?.[k]));
 
-export function evaluateInstallReadiness({now,scope,pinnedArtifact,artifact,worker,requester,rolePins,origin,wake}={}) {
+export function evaluateInstallReadiness({now,scope,pinnedArtifact,artifact,worker,requester,rolePins,origin,wake,restore,independentReceipt}={}) {
   const verifiedArtifact=tupleOk(scope)&&typeof pinnedArtifact==='string'&&ARTIFACT.test(pinnedArtifact)&&artifact?.integrity===pinnedArtifact&&artifact.independentlyVerified===true
     &&matches(artifact,scope,fields)&&inTime(now,artifact.at);
   const verifyRole=(row,role)=>tupleOk(scope)&&row?.role===role&&row.authenticated===true&&row.confirmedMcp===true
@@ -19,13 +19,19 @@ export function evaluateInstallReadiness({now,scope,pinnedArtifact,artifact,work
   const originVerified=origin?.verified===true&&matches(origin,scope,fields)&&inTime(now,origin.at);
   const observedWake=observeWakeChain({now,scope,authority:rolePins?.worker,stages:wake?.stages,mode:wake?.mode});
   const wakeVerified=observedWake.qualified;
+  // Restore and an independent receipt are separate authoritative observations:
+  // diagnostics that cannot supply them must label readiness unqualified, never infer them.
+  const extraVerified=row=>tupleOk(scope)&&row?.verified===true&&row.independentlyVerified===true&&matches(row,scope,fields)&&inTime(now,row.at);
+  const restoreVerified=extraVerified(restore), receiptVerified=extraVerified(independentReceipt);
   return {
-    managed_readiness:verifiedArtifact&&workerVerified&&requesterVerified&&originVerified&&wakeVerified?'verified':'unqualified',
+    managed_readiness:verifiedArtifact&&workerVerified&&requesterVerified&&originVerified&&wakeVerified&&restoreVerified&&receiptVerified?'verified':'unqualified',
     artifact:verifiedArtifact?'verified':valid(pinnedArtifact)?'pin_recorded_not_verified':'pin_not_observed',
     worker_mcp:workerVerified?'confirmed':worker?.serverObserved===true?'server_observed':'not_observed',
     requester_mcp:requesterVerified?'confirmed':'not_observed',
     origin:originVerified?'verified':'not_verified',
     wake:wakeVerified?(observedWake.unattended?'qualified_push':'qualified_pull_only'):'not_qualified',
+    restore_witness:restoreVerified?'verified':'not_verified',
+    independent_receipt:receiptVerified?'verified':'not_verified',
   };
 }
 

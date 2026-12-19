@@ -10,7 +10,9 @@ import { adminSocketPath } from '../src/admin-socket.mjs';
 import { initAsFiles } from '../src/as-files.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { buildDoctorLayers, formatDoctorLayers } from '../src/doctor-layers.mjs';
-import { schemaRefusalFix } from '../src/db-backup.mjs';
+import { listCopies, schemaRefusalFix } from '../src/db-backup.mjs';
+import { sealFile, snapshotKey } from '../src/upgrade-snapshot.mjs';
+import { randomBytes } from 'node:crypto';
 import { historyState, homeIdOf, writeWitness } from '../src/restore-witness.mjs';
 
 const cli=fileURLToPath(new URL('../bin/dalan.mjs',import.meta.url));
@@ -476,4 +478,25 @@ test('schema refusal fix reads the issuer key from the home config folder',t=>{
   const fix=schemaRefusalFix(live,1);
   assert.match(fix,/^Fix: stop the service, then run `dalan restore .*bridge\.db\.backup-20260101T000000Z\.bak`/);
   assert.doesNotMatch(fix,/no copy this Dalan can open/);
+});
+
+// Sealed copy whose header records no schema must not be silently excluded from restore advice:
+// it is listed with the gap named, and the advice opens it to learn the schema inside.
+test('schema refusal fix considers a sealed copy with no recorded schema',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'d-schema-sealed-'));
+  const witness=path.join(dir,'witness');
+  const prior=process.env.DALAN_WITNESS_DIR; process.env.DALAN_WITNESS_DIR=witness;
+  t.after(()=>{ if(prior===undefined) delete process.env.DALAN_WITNESS_DIR; else process.env.DALAN_WITNESS_DIR=prior; fs.rmSync(dir,{recursive:true,force:true}); });
+  const make=(file,schema)=>{ const db=new DatabaseSync(file);
+    db.exec(`CREATE TABLE assignments (request_id TEXT, payload_hash TEXT, created_at TEXT, cancelled_at TEXT); PRAGMA user_version=${schema};`);
+    db.prepare('INSERT INTO assignments VALUES (?,?,?,NULL)').run('a','h','2026-01-01T00:00:00Z'); db.close(); };
+  const live=path.join(dir,'bridge.db'), plain=path.join(dir,'plain.db'), copy=path.join(dir,'bridge.db.backup-20260101T000000Z.bak');
+  make(plain,1); make(live,2);
+  const key=randomBytes(32), secrets=`${live}.secrets`;
+  fs.mkdirSync(secrets,{mode:0o700}); fs.writeFileSync(path.join(secrets,'storage.key'),key,{mode:0o600});
+  sealFile(plain,copy,snapshotKey(key),{kind:'backup'}); // no schema, no history_digest in header
+  const listed=listCopies(live,1).find(e=>e.path===copy);
+  assert.equal(listed.schema,null); assert.match(listed.problem,/does not record its schema/);
+  writeWitness(witness,homeIdOf(live),{kind:'backup',state:historyState(plain),issuer:null,copy:path.basename(copy)});
+  assert.match(schemaRefusalFix(live,1),/dalan restore .*bridge\.db\.backup-20260101T000000Z\.bak.*\(schema 1\)/);
 });
