@@ -8,7 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { applyPatch, materializeDecision, publicationVerificationLine, ghLoginCount, checkReceiptProblem, w4DisclosureGate } from '../src/patch-apply.mjs';
 import { readPublicationTarget, judgeTarget, patternMatches } from '../src/publication-target.mjs';
-import { publicationBase } from '../src/publication-binding.mjs';
+import { publicationBase, buildPublicationBinding } from '../src/publication-binding.mjs';
+import { publicationOperationId } from '../src/publication-operations.mjs';
 import { publisherCommitIdentity } from '../src/publisher-credential.mjs';
 import { encodePublicationRef } from '../src/publication-ref.mjs';
 import { artifactSecretRule, artifactSecretRuleEpoch, registerSecret } from '../src/redaction.mjs';
@@ -518,7 +519,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     'path', 'materializeRepo', 'spawnSync', 'process', 'publisherGhEnv', 'publisherGitEnv', 'publisherRemote', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
     'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef', 'ghLoginCount', 'refusedBeforeWrite',
-    'readPublicationTarget', 'judgeTarget', 'grantError', 'publisherCommitIdentity', 'w4DisclosureGate', 'publisherExecutable', 'publisherProcessEnv', 'NATIVE_PUBLICATION_PROVIDER',
+    'readPublicationTarget', 'judgeTarget', 'publicationDispatchCapability', 'publicationDispatchCut', 'publicationOperationId', 'buildPublicationBinding', 'MAX_PUBLICATION_GENERATION_SCAN', 'ledgerRefusal', 'grantError', 'publisherCommitIdentity', 'w4DisclosureGate', 'publisherExecutable', 'publisherProcessEnv', 'NATIVE_PUBLICATION_PROVIDER',
     source.slice(marker, end).replaceAll('export function', 'function') + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
@@ -553,6 +554,12 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     ['allow_same_ref', 'refuse'], () => '', () => Buffer.alloc(6), encodePublicationRef, ghLoginCount,
     (error, refusal) => Object.assign(error, { outcome: 'refused_before_write', refusal, patch_available: true }),
     readPublicationTarget, judgeTarget,
+    // Fixture-only dispatch proof: native publication stays disabled (provider null below);
+    // this slice tests materialize mechanics, so the cut still runs its claim/target re-reads.
+    () => null, async ({ checkClaim, readCurrent }) => { await checkClaim(); readCurrent(); return null; },
+    publicationOperationId, buildPublicationBinding, 1024,
+    (reply, stage) => Object.assign(new Error('materialize publication record refused the ' + stage + ' (' + (reply?.code ?? 'ledger_refused') + ')'),
+      { publicationCode: 'ledger_refused', local_code: reply?.code ?? 'ledger_refused', outcome: 'refused_before_write', refusal: reply?.code ?? 'ledger_refused', patch_available: true }),
     (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code, outcome: 'refused_before_write', refusal: code, patch_available: true }),
     publisherCommitIdentity, w4DisclosureGate, (value,fallback)=>value??fallback, ()=>({}), null,
   );
@@ -560,8 +567,8 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     got:{report:{delegated_result:{candidate:{git_tree:tree,base_sha:base}}}},
     publisher: { dir: '/fixture-publisher', covers: () => true, attestation: { principal: 'fixture' } }, dir: '/fixture/repo', temp: '/fixture/private', body, sha256: seal, baseSha: base, files,
     commitDate: '1700000000 +0000', repo: 'fixture/repo', branch: 'dalan/fixture-request', baseAdvance: 'allow_same_ref', title, buildDescription: () => description, prBase: 'main', draft: true,
-    introduction, budget: {
-      remaining: () => 100, git: (_dir, args, input, env, encoding) => {
+    introduction, declaredEffect: 'draft', ledger: testLedger(), budget: {
+      remaining: () => 100, read: fn => fn(), git: (_dir, args, input, env, encoding) => {
         if (args.includes('apply')) assert.deepEqual(input, body);
         return gitReply(args, input, env, encoding);
       },
