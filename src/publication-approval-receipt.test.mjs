@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import {spawnSync} from 'node:child_process';
 import { recordPublication, readPublication, PUBLICATION_LOG } from './forge-verification.mjs';
 import * as materialization from './patch-apply.mjs';
 
@@ -15,7 +16,7 @@ const fixture=t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'approval-receipt-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const file=path.join(dir,'materialize.json');
-  return {append:(changes,a)=>recordPublication(file,{...pub,...changes,approval:a}),
+  return {file,append:(changes,a)=>recordPublication(file,{...pub,...changes,approval:a}),
     read:()=>readPublication(file,id),count:()=>fs.readFileSync(path.join(dir,PUBLICATION_LOG),'utf8').trim().split('\n').length};
 };
 for(const changes of [{branch:'dalan/other'},{generation:2}]){
@@ -60,4 +61,37 @@ test('CLI gate evidence projects only typed refusal fields and recognized phases
   assert.deepEqual(project({local_code:'w4_class_missing',destination_gate:{...gate,phase:'unrecognized'}}),{});
   assert.deepEqual(project({local_code:'approved_head_moved',destination_gate:{...gate,phase:'preflight',refusal:undefined}}),
     {destination_gate:{state:'on',opt_out:false,phase:'preflight',destinations:[repo,null,null]}});
+});
+
+
+test('different processes cannot append after reading the same weaker receipt',t=>{
+  const f=fixture(t);
+  f.append({});
+  const runChild=phase=>{
+    const child=spawnSync(process.execPath,['--input-type=module','-e',`
+      import {recordPublication} from ${JSON.stringify(new URL('./forge-verification.mjs',import.meta.url).href)};
+      const [file,pub,approval]=process.argv.slice(1);
+      try { recordPublication(file,{...JSON.parse(pub),approval:JSON.parse(approval)});console.log('returned'); }
+      catch(error) { console.log(error.message); }
+    `,f.file,JSON.stringify(pub),JSON.stringify(approval(phase))],
+    {encoding:'utf8',timeout:5000});
+    assert.equal(child.status,0,child.error?.message??child.stderr);
+    return child.stdout.trim();
+  };
+  // Freeze the first process *after* reading the predecessor. The second
+  // process must not concurrently accept its own write against that predecessor.
+  const append=fs.appendFileSync;
+  let concurrent;
+  fs.appendFileSync=(file,...args)=>{
+    if(file===path.join(path.dirname(f.file),PUBLICATION_LOG)&&concurrent===undefined) concurrent=runChild('pr');
+    return append(file,...args);
+  };
+  try { f.append({},approval('push')); }
+  finally { fs.appendFileSync=append; }
+  assert.equal(concurrent,'publication audit is busy');
+  assert.equal(f.count(),2,'competing writer did not append');
+  assert.equal(runChild('pr'),'returned','retry may strengthen phase after the lock is released');
+  assert.equal(runChild('push'),'returned','late weaker evidence is a no-op');
+  assert.equal(f.read().approval.destination_gate.phase,'pr');
+  assert.equal(f.count(),3);
 });

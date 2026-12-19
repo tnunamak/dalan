@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ghEnv } from './gh-env.mjs';
 import { redactSinkText } from './redaction.mjs';
+import { acquirePrivateLock } from './service-update-lock.mjs';
 
 // Same file and line format as the materialize audit log of PR #945, so both write one record.
 export const PUBLICATION_LOG = 'materialize-audit.jsonl';
@@ -29,8 +30,16 @@ function readLog(file) {
 // One line per confirmed draft: the binding from job and sealed patch to the head SHA Dalan verified on the forge.
 // A publication on a base that moved also records where the base was, where it was at publication and how far behind (v3:479 receipt);
 // the head is still the original verified commit. archive_only marks it stale.
-export function recordPublication(grantFile, { request_id, repo, patch_sha256, branch, pr_url, head_sha, generation, visibility, base_moved, stale, approval }, now = new Date()) {
+export function recordPublication(grantFile, publication, now = new Date()) {
   const log = path.join(path.dirname(grantFile), PUBLICATION_LOG);
+  // Every writer, including the first receipt, takes the same interprocess
+  // lock before reading the predecessor. SQLite releases it on process exit.
+  const unlock=acquirePrivateLock(log+'.lock.sqlite','publication audit is busy',{busyTimeoutMs:250});
+  try { appendPublication(log,publication,now); }
+  finally { unlock(); }
+}
+
+function appendPublication(log, { request_id, repo, patch_sha256, branch, pr_url, head_sha, generation, visibility, base_moved, stale, approval }, now) {
   const previous=readLog(log).findLast(row=>row?.request_id===request_id&&row.pr_url===pr_url&&row.head_sha===head_sha);
   const gate=approval?.destination_gate;
   const canonicalScope=values=>Array.isArray(values)&&values.length>0&&
