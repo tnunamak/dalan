@@ -1,3 +1,4 @@
+import {sqliteContention} from './sqlite-contention.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,7 +16,7 @@ export function acquirePrivateLock(file, busyMessage) {
   if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o777) !== 0o600) throw new Error('service lock must be a private regular file');
   const db = new DatabaseSync(file);
   try { db.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE'); }
-  catch (error) { db.close(); if (error.errcode === 5 || error.errcode === 6) throw new Error(busyMessage); throw error; }
+  catch (error) { db.close(); if (sqliteContention(error)) throw Object.assign(new Error(busyMessage,{cause:error}),{code:'store_busy'}); throw error; }
   let held = true;
   return () => {
     if (!held) return;

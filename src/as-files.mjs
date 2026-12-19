@@ -1,3 +1,4 @@
+import {sqliteContention} from './sqlite-contention.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -253,7 +254,7 @@ export function acquireAsOwner(dir) {
   try { db.exec('PRAGMA busy_timeout=500; BEGIN EXCLUSIVE'); }
   catch (error) {
     db.close();
-    if (error.code === 'ERR_SQLITE_ERROR' && error.errcode === 5) fail('AS ownership unavailable after waiting up to 500 ms (database is locked): another bridge, key rotation or init holds it. To rotate keys: stop the bridge, rotate, start');
+    if (sqliteContention(error)) fail('AS ownership unavailable (database busy or locked): no ownership was acquired. To rotate keys: stop the bridge, rotate, start');
     throw error;
   }
   let released = false;

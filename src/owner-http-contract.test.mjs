@@ -262,3 +262,53 @@ test('OpenAPI declares the fixed no-attempt type and a closed non-identifying ce
   assert.deepEqual(def.properties.request_certainty.enum,['declined','unconfirmed']);
   assert.equal(def.additionalProperties,false);
 });
+
+test('SQLite contention preserves unknown and unconfirmed on the versioned wire',()=>{
+  const body={code:'store_busy',observation:'unknown',request_certainty:'unconfirmed',error:'internal fixture detail'};
+  const calls=[];
+  const res={writeHead:(...args)=>calls.push(args),end:data=>calls.push(JSON.parse(data))};
+  bindOwnerProblemResponse(res);
+  assert.equal(tryWriteOwnerProblem(res,503,body),true);
+  assert.equal(calls[0][0],503);
+  assert.equal(calls[1].code,'store_busy');
+  assert.equal(calls[1].observation,'unknown');
+  assert.equal(calls[1].request_certainty,'unconfirmed');
+  assert.doesNotMatch(JSON.stringify(calls[1]),/internal fixture detail/);
+  assert.equal(ownerProblem(503,{...body,request_certainty:'declined'}).request_certainty,undefined);
+  assert.equal(ownerProblem(503,{...body,observation:'absent'}).observation,undefined);
+});
+
+test('SQLite contention matches trusted primary and extended result codes, not prose',async()=>{
+  const {sqliteContention,sqliteContentionProblem}=await import('./sqlite-contention.mjs');
+  for(const [errcode,kind] of [[5,'busy'],[6,'locked'],[261,'busy'],[517,'busy'],[773,'busy'],[262,'locked'],[518,'locked']]){
+    const error=Object.assign(new Error('private fixture detail'),{code:'ERR_SQLITE_ERROR',errcode});
+    assert.equal(sqliteContention(error),kind);
+    const problem=sqliteContentionProblem(error);
+    assert.equal(problem.observation,'unknown');
+    assert.equal(problem.request_certainty,'unconfirmed');
+    assert.doesNotMatch(JSON.stringify(problem),/private fixture detail|retry/i);
+  }
+  assert.equal(sqliteContention({code:'SQLITE_BUSY_SNAPSHOT'}),'busy');
+  assert.equal(sqliteContention({code:'SQLITE_LOCKED_SHAREDCACHE'}),'locked');
+  for(const error of [new Error('database is locked SQLITE_BUSY'),{code:'ENOENT',errcode:5},
+    {code:'ERR_SQLITE_ERROR',errcode:10},{code:'ERR_SQLITE_ERROR',errcode:'5'},{code:'ERR_SQLITE_ERROR',errcode:-251}])
+    assert.equal(sqliteContentionProblem(error),null);
+});
+
+test('SQLite contention converts only exact begin failure before transaction effects',async()=>{
+  const {beginSqliteWrite,sqliteContentionProblem}=await import('./sqlite-contention.mjs');
+  const failure=Object.assign(new Error('injected'),{code:'ERR_SQLITE_ERROR',errcode:517});
+  const preEffect=Object.assign(new Error('scope-specific proof'),{code:'allocation_contended'});
+  const sql=[];let attemptedEffect=0;
+  const run=(failBeforeBegin)=>()=>{
+    beginSqliteWrite({exec(statement){sql.push(statement);if(failBeforeBegin)throw failure;}},()=>preEffect);
+    attemptedEffect++;
+    throw failure;
+  };
+  assert.throws(run(true),error=>error===preEffect);
+  assert.deepEqual(sql,['BEGIN IMMEDIATE']);
+  assert.equal(attemptedEffect,0);
+  assert.throws(run(false),error=>error===failure&&sqliteContentionProblem(error).request_certainty==='unconfirmed');
+  assert.deepEqual(sql,['BEGIN IMMEDIATE','BEGIN IMMEDIATE']);
+  assert.equal(attemptedEffect,1);
+});

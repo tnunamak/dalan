@@ -34,6 +34,7 @@ export function ownerProblem(status,raw={}){
   // no-effect from uncertainty for the same 503. Never infer it from other
   // failures, status alone, caller text, or a missing/malformed certainty.
   const metadataTimeout=status===503&&raw.code==='t3_metadata_timeout';
+  const storageBusy=status===503&&raw.code==='store_busy'&&raw.observation==='unknown'&&raw.request_certainty==='unconfirmed';
   const noEffect=metadataTimeout&&raw.request_certainty==='declined';
   const key=raw.code==='bridge_quiescing'?'bridge-quiescing':hidden||status===404?'owner-not-found':status===405?'unsupported-method':
     noEffect?'owner-work-not-attempted':status>=500?'owner-store-unavailable':status===409&&raw.code==='withdrawal_key_conflict'?'withdrawal-key-conflict':
@@ -43,7 +44,8 @@ export function ownerProblem(status,raw={}){
   const retry=key==='admission-deferred'?raw.retry_after_seconds:null;
   return {type:'urn:dalan:owner-problem:'+key,...descriptions[key],
     ...(key==='owner-work-not-attempted'?{request_certainty:'declined'}:{}),
-    ...(key==='owner-store-unavailable'&&metadataTimeout&&raw.request_certainty==='unconfirmed'?{request_certainty:'unconfirmed'}:{}),
+    ...(key==='owner-store-unavailable'&&(storageBusy||metadataTimeout&&raw.request_certainty==='unconfirmed')?{request_certainty:'unconfirmed'}:{}),
+    ...(key==='owner-store-unavailable'&&storageBusy?{code:'store_busy',observation:'unknown'}:{}),
     ...(Number.isSafeInteger(retry)&&retry>=60&&retry<=3600?{retry_after_seconds:retry}:{})};
 }
 export function tryWriteOwnerProblem(res,status,value){

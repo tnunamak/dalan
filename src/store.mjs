@@ -1,3 +1,4 @@
+import {beginSqliteWrite} from './sqlite-contention.mjs';
 import {openBridgeDatabase} from './restore-start-fence.mjs';
 import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
@@ -853,8 +854,8 @@ export class Store {
   sweepPublications() { return this.publication.sweepDue(); }
   // Join the caller's transaction (touch runs inside claim admission) or open one, so check and write share one snapshot.
   inTransaction(fn) { return this.db.isTransaction?fn():this.transaction(fn); }
-  transaction(fn) {
-    this.db.exec('BEGIN IMMEDIATE');
+  transaction(fn,{onBeginContention}={}) {
+    beginSqliteWrite(this.db,onBeginContention);
     this.afterCommitQueue=[];
     this.afterRollbackQueue=[];
     this.beforeCommitQueue=[];
@@ -7072,7 +7073,7 @@ export class Store {
   }
   claim(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,ctx=null,connectionId=null,batchMode=null,runTimeoutMs=null,handoffStartMs=null,runCap=null,exchange=null,handoffReservation=null) {
     const requestedLeaseMs=arguments[7]??null;
-    const claim=this.destinationOutcome(this.w1Contended(id,()=>this.transaction(()=>{
+    const claim=this.destinationOutcome(this.transaction(()=>{
       if(batchMode==='queued') {
         const selected=this.db.prepare('SELECT status,skipped_at FROM assignments WHERE request_id=?').get(id);
         if(selected?.status!=='queued'||(this.workers.legacy&&selected.skipped_at!==null)) throw new Error('batch assignment no longer eligible');
@@ -7110,7 +7111,7 @@ export class Store {
           throw new Error('finish_exchange_unavailable: already_disposed');
       }
       return granted;
-    })));
+    },{onBeginContention:()=>allocationContendedError(id)}));
     // The scan cursor committed above; the caller sees scan-in-progress, not "no work".
     if(claim?.w1_scan_in_progress) throw scanInProgressError(id,claim.w1_scan_in_progress);
     if(claim?.lease_expired_repeatedly) throw new Error(JSON.stringify({error:'lease_expired_repeatedly',message:`Assignment ${id} ended: its claim lease expired ${claim.lease_expired_repeatedly.count} times without a finish, so the bridge closed it as failed and kept what the worker left behind. Nothing more is needed for ${id}; your other assignments are unaffected.`,request_id:id}));
@@ -7163,15 +7164,6 @@ export class Store {
       return no('released_seat_unverified','held');
     try { this.assertTrustedClock(); } catch { return no('clock_unverified','held'); }
     return {...exact,row};
-  }
-  // A racing loser that cannot take the write lock gets allocation_contended: nothing was
-  // granted, charged or aged out, and its queue position is unchanged (v3 W1.1).
-  w1Contended(id,run) {
-    try { return run(); }
-    catch(error) {
-      if(error?.errcode===5||error?.errcode===6||/database is (locked|busy)|SQLITE_BUSY/.test(String(error?.message)))throw allocationContendedError(id);
-      throw error;
-    }
   }
   claimInTransaction(id,claimant,subject='local-principal',capacity=1,preflight=null,worker='dot',acquisitionId=null,leaseMs=this.limits.leaseMs,connectionId=null,runTimeoutMs=null,batchMode=null,handoffStartMs=null,runCap=null) {
     if(!this.db.isTransaction)protocolError('transaction_required');

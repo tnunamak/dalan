@@ -1,3 +1,4 @@
+import {sqliteContention} from './sqlite-contention.mjs';
 // Backup and restore of the bridge database file (`dalan backup`, `dalan restore`). No server, no network.
 // A copy is made with VACUUM INTO, so it is complete and consistent while the bridge runs, and a witness checkpoint of its state is recorded outside
 // the home (restore-witness.mjs). A restore stages the copy, checks it, and only then moves the current database aside under a kept name and swaps
@@ -181,9 +182,9 @@ function takeFence(dbFile, waitMs, managedHome) {
     try {live?.close();} catch { /* no live handle to hold */ }
     live=null;
     if(['restore_recovery_required','restore_managed_data_uncovered'].includes(error.code)) {storage.release();throw error;}
-    if(/locked|busy/i.test(error.message)) {
+    if(sqliteContention(error)) {
       storage.release();
-      throw fail('restore_fence_busy',`restore_fence_busy: another process is writing to ${dbFile}, so nothing was changed. Stop the Dalan service and any other program using this home, then run this command again.`);
+      throw fail('restore_fence_busy',`restore_fence_busy: the write fence for ${dbFile} was unavailable, so nothing was changed. Stop the Dalan service and any other program using this home, then run this command again.`);
     }
     // The caller will refuse unreadable live history; never mark it as pristine.
   }

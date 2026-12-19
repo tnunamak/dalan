@@ -1,3 +1,4 @@
+import {sqliteContentionProblem} from './sqlite-contention.mjs';
 import {assertManagedRestoreTreeClear,assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
@@ -3011,6 +3012,8 @@ async function dispatch(message,principal,signal,callId,onOffer,onReleaseSent) {
         return {content:[{type:'text',text:JSON.stringify(redactOutput(result))}],isError:false};
       } catch(e) {
         traceBridge('refuse',p.arguments?.request_id,p.name);
+        const contention=sqliteContentionProblem(e);
+        if(contention)return {content:[{type:'text',text:contention.error}],structuredContent:contention,isError:true};
         // v3 W1.2: a refused call from a fenced epoch is stored, so the fence can be shown from the bridge's own records.
         try { const refusal=JSON.parse(e.message); if(refusal?.request_id===p.arguments?.request_id) store.recordFencedCallRefusal({request_id:refusal.request_id,claim_id:p.arguments?.claim_id,worker:principal.worker,tool:p.name,error:refusal.error}); } catch {}
         // An actionable finish-input refusal is domain data, not a connector error.
@@ -3211,7 +3214,7 @@ const publicServer=(as?createBuiltinHttpServer:http.createServer)(async(req,res)
           const frame={jsonrpc:'2.0',id:message.id,result:workerHttpResult(message,req.headers,result)};
           if(tracksClaim)outcome.state.claim_boundary='sdk_reply_pending';
           return frame;
-        } catch(error) { if(tracksClaim&&error.code===-32603){try{return claimTraceFrame(message,error);}catch{/* keep the original frame below */}} const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
+        } catch(error) { const contention=sqliteContentionProblem(error);if(contention)return rpcError(message.id,-32000,contention.error,contention);if(tracksClaim&&error.code===-32603){try{return claimTraceFrame(message,error);}catch{/* keep the original frame below */}} const frame=rpcError(message.id,error.code||-32602,publicErrorText(error,'request'),error.data);return {...frame,error:redactOutput(frame.error)}; }
       }});
     if(as&&principal.builtin===true)res.once('finish',()=>{
       if(res.statusCode>=200&&res.statusCode<300&&!sealing()&&!clientGone.signal.aborted)
@@ -4586,6 +4589,11 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     json(res,404,{error:'not found'});
   } catch(e) {
+    const contention=sqliteContentionProblem(e);
+    if(contention) {
+      res.setHeader('Cache-Control','no-store');
+      return json(res,503,contention);
+    }
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
     if(e.code===RECOVERY_POINT_REQUIRED)return json(res,503,recoveryPoint.problem());
     if(e.destinationMetadataTimeout===true) {
