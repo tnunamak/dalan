@@ -932,5 +932,6 @@
   "node --test src/reachability-disposition.test.mjs",
   "node --test src/requester-check-refusal.test.mjs",
   "node --test src/worker-handback.test.mjs",
-  "node --test src/w1-head-of-line.test.mjs"
+  "node --test src/w1-head-of-line.test.mjs",
+  "node --test scripts/submission-policy-root-keys.test.mjs"
 ]
