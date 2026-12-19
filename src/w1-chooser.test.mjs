@@ -336,8 +336,9 @@ test('the discovery cursor persists across reopen and reaches a target beyond th
   assert.equal(claim(store, 'T').request_id, 'T');
   assert.equal(store.db.prepare('SELECT count(*) n FROM w1_scan').get().n, 0, 'a grant ends the pass');
   const status = store.w1AllocationStatus().domains.find(d => d.pool === worker);
-  // Audit ruling 12-15 R2 (refined): N is the W4 settlement capacity, so a default bridge reports a qualified bound (src/w1-discovery-bound.test.mjs).
-  assert.equal(status.discovery.qualified, true);
+  // This trace progressed, but the runtime cannot promise it on paths that revalidate or rewind.
+  assert.equal(status.discovery.qualified, false);
+  assert.equal(status.discovery.reason_code, 'cursor_progress_unproved');
   assert.equal(status.discovery.bound_source, 'w4_admission_bound');
   assert.equal(status.discovery.n_source, 'w4_settlement_capacity');
   assert.equal(status.pointer_index, 1);

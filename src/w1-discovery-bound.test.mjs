@@ -34,7 +34,7 @@ function fixture(t, capacity = 3) {
 const domain = store => store.w1AllocationStatus().domains.find(d => d.pool === 'dot');
 const code = fn => { try { fn(); return 'ok'; } catch (error) { return error.code ?? error.message; } };
 
-test('W1-12: the queued positions of a domain never exceed the settlement capacity, and discovery reports that bound as N', t => {
+test('W1-12: the queued positions of a domain never exceed the settlement capacity, and discovery reports N without promising a slice bound', t => {
   withW1(t, true);
   const f = fixture(t, 9); // M-514: each admitted job holds 3 units (itself plus 2 reserved transition slots), so 3 jobs fill 9
   for (const id of ['q1', 'q2', 'q3']) f.submit(f.store, id);
@@ -43,10 +43,10 @@ test('W1-12: the queued positions of a domain never exceed the settlement capaci
   const d = domain(f.store);
   assert.ok(d.queued <= 9);
   assert.deepEqual({ qualified: d.discovery.qualified, state: d.discovery.state, n: d.discovery.n, n_source: d.discovery.n_source, capacity: d.discovery.capacity },
-    { qualified: true, state: 'discovery_qualified', n: 9, n_source: W1_DISCOVERY_N_SOURCE, capacity: 9 });
-  // Each pass completes in at most ceil(N/M) x ceil(M/S) progressing slices; a target just beyond H waits for the rest of the pass and one more.
-  assert.equal(d.discovery.max_slices_per_pass, Math.ceil(9 / d.discovery.window_m) * Math.ceil(d.discovery.window_m / d.discovery.min_slice_s));
-  assert.equal(d.discovery.max_slices_to_target, 2 * d.discovery.max_slices_per_pass);
+    { qualified: false, state: 'discovery_unqualified', n: 9, n_source: W1_DISCOVERY_N_SOURCE, capacity: 9 });
+  assert.equal(d.discovery.reason_code, 'cursor_progress_unproved');
+  assert.equal(d.discovery.max_slices_per_pass, undefined);
+  assert.equal(d.discovery.max_slices_to_target, undefined);
 });
 
 test('W1-12: a capacity cut below the queue reports unqualified (queued_exceeds_capacity) and never inflates N', t => {
@@ -63,10 +63,10 @@ test('W1-12: a capacity cut below the queue reports unqualified (queued_exceeds_
   assert.equal(d.discovery.state, 'discovery_unqualified');
   assert.equal(d.discovery.reason_code, 'queued_exceeds_capacity');
   assert.equal(d.discovery.n, undefined, 'N is not inflated to the queue');
-  // Once the queue is back within the capacity the same domain qualifies again, with N = the capacity exactly.
+  // Back within capacity, the same domain proves N again, but not monotonic discovery.
   cut.cancel('q3');
   assert.equal(domain(cut).queued, 2);
-  assert.equal(domain(cut).discovery.qualified, true);
+  assert.equal(domain(cut).discovery.reason_code, 'cursor_progress_unproved');
   assert.equal(domain(cut).discovery.n, 2);
 });
 
@@ -85,7 +85,7 @@ test('W1-12: with no readable capacity the profile reports discovery_unqualified
 });
 
 // Review 3 P2-1: with the go-live switch off no chooser runs and no bounded scan is enforced, so /status must not promise one.
-test('W1-12: with the go-live switch off the discovery report is unqualified (w1_not_live); with it on and a readable cap it qualifies', t => {
+test('W1-12: with the go-live switch off the discovery report is unqualified (w1_not_live); with it on a readable cap only bounds positions', t => {
   const f = fixture(t, 3);
   f.submit(f.store, 'q1');
   withW1(t, false);
@@ -93,7 +93,7 @@ test('W1-12: with the go-live switch off the discovery report is unqualified (w1
   assert.deepEqual({ qualified: off.qualified, state: off.state, reason_code: off.reason_code, n: off.n }, { qualified: false, state: 'discovery_unqualified', reason_code: 'w1_not_live', n: undefined });
   withW1(t, true);
   const on = domain(f.store).discovery;
-  assert.deepEqual({ qualified: on.qualified, state: on.state, n: on.n }, { qualified: true, state: 'discovery_qualified', n: 3 });
+  assert.deepEqual({ qualified: on.qualified, state: on.state, n: on.n }, { qualified: false, state: 'discovery_unqualified', n: 3 });
   assert.equal(w1DiscoveryQualification({ capacity: 3, live: false }).qualified, false);
 });
 
@@ -104,7 +104,7 @@ test('the switch is restored to the value the file started with after a test tha
 
 // Review 3 P2-2: work-order admission (PullQueue.submit) reserves no settlement envelope and `queued` counts assignments only, so a
 // pull domain cannot prove N. It reports unqualified; no admission cap is added.
-test('W1-12: a pull (work-order) domain reports discovery_unqualified (pull_orders_unbounded) while an ordinary domain qualifies with N = capacity', t => {
+test('W1-12: a pull (work-order) domain reports discovery_unqualified (pull_orders_unbounded) while an ordinary domain reports finite N = capacity', t => {
   withW1(t, true);
   const f = fixture(t, 3);
   f.submit(f.store, 'q1');
@@ -116,7 +116,7 @@ test('W1-12: a pull (work-order) domain reports discovery_unqualified (pull_orde
   assert.ok(pulled && ordinary, 'both domains are reported');
   assert.deepEqual({ q: pulled.discovery.qualified, state: pulled.discovery.state, reason_code: pulled.discovery.reason_code, n: pulled.discovery.n },
     { q: false, state: 'discovery_unqualified', reason_code: 'pull_orders_unbounded', n: undefined });
-  assert.deepEqual({ q: ordinary.discovery.qualified, n: ordinary.discovery.n, capacity: ordinary.discovery.capacity }, { q: true, n: 3, capacity: 3 });
+  assert.deepEqual({ q: ordinary.discovery.qualified, n: ordinary.discovery.n, capacity: ordinary.discovery.capacity }, { q: false, n: 3, capacity: 3 });
 });
 
 // P3-2: /status reads the settlement once; the report reuses the snapshot it is handed.
@@ -203,6 +203,14 @@ test('P2-4: reopening does not let a cached request migrate beyond its pass high
   store = f.open(3);
   store.w1Discovery = { window: 1, slicesPerCall: 1 };
   assert.deepEqual(snapshot(), before);
+  // Position count is bounded, but the implementation can rewind when a cached
+  // head moves. Do not advertise a wall on the number of progressing slices.
+  withW1(t, true);
+  const d = store.w1AllocationStatus().domains.find(x => x.profile === 'fixture-tail-reentry');
+  assert.deepEqual([d.discovery.state, d.discovery.reason_code], ['discovery_unqualified', 'cursor_progress_unproved']);
+  assert.equal(d.discovery.n, 3, 'the finite position count is still useful and remains proved');
+  assert.equal(d.discovery.max_slices_per_pass, undefined);
+  assert.equal(d.discovery.max_slices_to_target, undefined);
   // The other old positions disappeared; their empty page still covers the old boundary.
   rows = [row('new-H', 4), row('retry', 5, 'background')];
   let result;
@@ -215,4 +223,27 @@ test('P2-4: reopening does not let a cached request migrate beyond its pass high
     'an empty page exhausts the old cohort exactly once before reading the successor');
   assert.equal(result.best.H?.request_id, 'new-H');
   assert.equal(result.best.L, null, 'the retry was not selected from its obsolete position');
+});
+
+test('a cached head requeued past the high-water cannot hide its older fallback', t => {
+  const { store, key } = discoverFixture(t, {
+    high_water: 3, cursor: 2, best_l: 'retry', pass_started_at: '2026-12-15T00:00:00.000Z#route:single',
+  });
+  // The pass cached retry at sequence 1 and skipped checking fallback at
+  // sequence 2. Retry is now sequence 4 and cannot stand in for its old spot.
+  const rows = [row('fallback', 2, 'background'), row('blocked-h', 3), row('retry', 4, 'background')];
+  const pages = [];
+  const found = store.transaction(() => store.w1DiscoverInTransaction(key, 0, {
+    one: id => rows.find(r => r.request_id === id) ?? null,
+    page: (after, high, limit) => {
+      pages.push([after, high]);
+      return rows.filter(r => r.service_sequence > after && r.service_sequence <= high).slice(0, limit);
+    },
+    highWater: () => 4,
+    selectable: r => r.request_id !== 'blocked-h',
+    routeKey: 'single',
+  }));
+  assert.deepEqual(pages, [[0, 3]], 'the current correct choice requires revisiting the already scanned prefix');
+  assert.equal(found.best.H, null);
+  assert.equal(found.best.L?.request_id, 'fallback');
 });
