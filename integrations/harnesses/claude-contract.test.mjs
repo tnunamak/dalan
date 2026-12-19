@@ -101,20 +101,24 @@ test('finished changes have the same requester handoff in Claude and Codex packa
   assert.match(agent,/return the request_id, the checks_summary[^.]*and the exact report\.result/);
   assert.match(agent,/Send action \(one line on what the consumer will do with the result\) at the top level, beside assignment, never inside it/);
   assert.match(agent,/This agent does not have dalan_publish/);
-  // Parent/requester publish flow, in the current wording: preview first,
-  // proceed only when the preview permits it, and report a typed refusal
-  // as a blocker instead of bypassing it or asking the user to publish.
+  // Snapshot this paragraph in place: separate phrase matches also accept
+  // reversed instructions, negations, and wording moved out of the flow.
+  const publicationParagraph=[
+    'An offer is not authorization to publish.',
+    'When the requester is authorized to open a pull request and the host provides `dalan_publish`, use the original `request_id` and `dir` of the local repository clone with the GitHub push remote.',
+    'Preview first (`dry_run` defaults to true); only proceed with `dry_run: false` when the preview permits it and applicable approvals are satisfied.',
+    'Report `owner_approval_required` or `not_published` as a blocker without asking the user to publish, and do not bypass the refusal or use another route.',
+    'If the tool is unavailable, report the result and request ID without claiming a pull request was opened.',
+  ].join(' ');
   for(const [name,skill] of Object.entries({
     'Claude skill':claude['skills/dalan/SKILL.md'],
     'Codex skill':codex['skills/dalan/SKILL.md'],
   })){
-    assert.match(skill,/An offer is not authorization to publish/,name);
-    assert.match(skill,/use the original `request_id` and `dir`/,name);
-    assert.match(skill,/Preview first \(`dry_run` defaults to true\)/,name);
-    assert.match(skill,/only proceed with `dry_run: false` when the preview permits it and applicable approvals are satisfied/,name);
-    assert.match(skill,/Report `owner_approval_required` or `not_published` as a blocker without asking the user to publish/,name);
-    assert.match(skill,/do not bypass the refusal or use another route/,name);
-    assert.match(skill,/If the tool is unavailable, report the result and request ID without claiming a pull request was opened/,name);
+    const paragraphs=skill.split(/\r?\n[ \t]*\r?\n/);
+    const handoff=paragraphs.findIndex(p=>p.startsWith('After a finished change,'));
+    assert.notEqual(handoff,-1,`${name}: finished change handoff paragraph`);
+    const publication=paragraphs[handoff+1]?.trim().replace(/\s+/g,' ');
+    assert.equal(publication,publicationParagraph,`${name}: requester publication paragraph`);
   }
 });
 
