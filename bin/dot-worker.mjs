@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {parsedCommandOptions,SUBMIT_OPTIONS} from '../src/cli-options.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
@@ -81,7 +82,8 @@ const jsonLine=text=>{ if(!text.startsWith('{')) return false; try { JSON.parse(
 console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?(jsonLine(part)?jsonTerminalSafe(part):terminalSafe(part)):part));
 
 let endNote=null;
-const args = process.argv.slice(2), command = args.shift(), json = args.includes('--json');
+const args = process.argv.slice(2), command = args.shift();
+const parsedArgs=parsedCommandOptions(command,args), json=parsedArgs?parsedArgs.has('--json'):args.includes('--json');
 const supportMode=command==='status'&&args.includes('--support');
 const home=os.homedir(), root=defaultPath(home,'.local/share/dot-bridge'), socket=adminSocketPath(root), receipts=path.join(root,'receipts');
 const noticeDir=path.join(root,'inbox-noticed');
@@ -208,7 +210,7 @@ function missingProfileWarning(worker,policy) {
 function bridgeOrigin() {
   try { return new URL(JSON.parse(fs.readFileSync(defaultPath(home,'.config/dot-bridge/as.json'),'utf8')).public_url).origin; } catch { return null; }
 }
-function option(name) { const i = args.indexOf(name); return i < 0 ? null : args[i + 1]; }
+function option(name) { if(parsedArgs)return parsedArgs.value(name); const i = args.indexOf(name); return i < 0 ? null : args[i + 1]; }
 const shellQuote=value=>`'${String(value).replaceAll("'","'\\''")}'`;
 // first-job.json, a complete valid job, and the full submit walk-through live in the manual setup.
 const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-result'), JOB_EXAMPLE_URL=FIRST_JOB_URL;
@@ -216,9 +218,6 @@ const FIRST_JOB_URL=docsUrl('docs/manual-setup.md','submit-finish-and-read-the-r
 // --json output keeps `dalan`, so scripts see the same text as before.
 const cli=json?'dalan':cliCommand(process.argv[1]);
 // Every option a command reads. An option it does not know is refused, so a typo is not ignored in silence.
-const SUBMIT_FLAGS=['--stdin','--json','--review','--wait','--dry-run','--queue-anyway','--refuse-defer','--allow-scope-prune','--fix-scope','--background','--caller-waiting','--consumer-waits','--native-tasks','--allow-main','--exclude-sensitive','--pass-result','--worker-push'];
-const SUBMIT_VALUES=['--publication','--base','--consumer','--action','--eligible','--policy','--file','--brief','--worker','--thread','--deliver','--timeout','--execution','--require-capability','--objective-key','--revision','--task-kind','--source','--revises','--follows','--after','--on-failure','--sensitive-scope-override','--defer-if-queued','--producer-thread','--tool','--use-tool','--w2-retain-seconds','--w2-accept-shorter-seconds'];
-const SUBMIT_OPTIONS=[...SUBMIT_FLAGS,...SUBMIT_VALUES];
 // One line naming where a job's patch would be published (M-509): the branch selected at submit, or none. A branch or draft job with
 // none was admitted on the owner's enrolled pr_base for the repository, which publication reads itself.
 const targetBranchLine=(target,publication)=>typeof target==='string'?`Target branch: ${target}`:
@@ -243,6 +242,9 @@ function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleI
     if(arg.startsWith('-')) throw new Error(`${name}: unknown option ${JSON.stringify(arg)}. See the options with: dalan ${name} --help`);
   }
   return id;
+}
+function refuseParsedUnknown(name) {
+  if(parsedArgs.unknown.length) throw new Error(`${name}: unknown option ${JSON.stringify(parsedArgs.unknown[0])}. See the options with: dalan ${name} --help`);
 }
 // Whether a bridge listens on the admin socket. Only connects; sends nothing.
 function socketListening(file) {
@@ -500,7 +502,7 @@ async function requestLogUsage(file,sinceMs) {
 const producerPattern=/^[A-Za-z0-9._:%-]{1,256}$/;
 function producerId() {
   const flag=option('--producer-thread');
-  if(flag!==null) { if(!producerPattern.test(flag)) throw new Error('invalid --producer-thread'); return flag; }
+  if(flag!==null) { if(typeof flag!=='string'||!producerPattern.test(flag)) throw new Error('invalid --producer-thread'); return flag; }
   return [process.env.CLAUDE_CODE_SESSION_ID,process.env.CODEX_THREAD_ID].find(v=>v&&producerPattern.test(v))??null;
 }
 // Who takes a job's result in. `--consumer NAME` wins, then a T3 thread, then the agent session (Claude Code or Codex), then
@@ -584,7 +586,7 @@ async function ownerStates(items,legacy,deadline=null,now=()=>performance.now())
 }
 const inboxStreamPageCap=50;
 // `--installation ID` reads the stream as that paired installation; without it the bridge picks the one active installation.
-const inboxStreamRoute=path=>args.includes('--installation')?`${path}?installation=${encodeURIComponent(option('--installation'))}`:path;
+const inboxStreamRoute=path=>parsedArgs?.has('--installation')?`${path}?installation=${encodeURIComponent(option('--installation'))}`:path;
 // Reads the owner inbox stream from its server-stored position without acknowledging it. A bridge that predates the
 // stream, or a missing operator key, leaves the receipt-based inbox as the only source and says so.
 async function readOwnerInboxStream() {
@@ -643,25 +645,25 @@ async function readRecentWindow(cutoff, deadline = null, consumer = null, offset
 // A peek at the owner's receipts: finished results nobody read, questions, and cancellations. Records no owner read.
 // With --mark-read it records the owner read, without fetching results, for the listed ids or for items older than --before.
 async function inbox() {
-  if(args.includes('--notice')) {
-    if(args.some(a=>!['inbox','--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
+  if(parsedArgs.has('--notice')) {
+    if(parsedArgs.positionals.length||parsedArgs.unknown.length||parsedArgs.controls.some(a=>!['--notice','--json'].includes(a))) throw new Error('usage: dalan inbox --notice [--json]');
     return inboxNotice();
   }
   const valued=['--producer','--since','--before','--consumer','--installation'];
-  refuseUnknownOptions('inbox',{flags:['--all','--json','--mark-read'],values:valued,requestId:true,multipleIds:true,validateValue:(flag,value)=>{
+  refuseParsedUnknown('inbox');
+  for(const flag of valued) for(const value of parsedArgs.values(flag))
     if(!value||value.startsWith('--')) throw new Error(flag==='--producer'?'invalid --producer':flag==='--consumer'?'invalid --consumer':`${flag} requires a time`);
-  }});
-  const all=args.includes('--all'), explicit=option('--producer');
-  if(args.includes('--producer')&&(explicit===null||!producerPattern.test(explicit))) throw new Error('invalid --producer');
-  const markRead=args.includes('--mark-read');
-  const ids=args.filter((a,i)=>positionalRequestId(a)&&!valued.includes(args[i-1]));
-  const before=args.includes('--before')?option('--before'):null;
-  if(args.includes('--before')&&!markRead) throw new Error('--before only applies to --mark-read');
+  const all=parsedArgs.has('--all'), explicit=option('--producer');
+  if(parsedArgs.has('--producer')&&(explicit===null||!producerPattern.test(explicit))) throw new Error('invalid --producer');
+  const markRead=parsedArgs.has('--mark-read');
+  const ids=parsedArgs.positionals;
+  const before=parsedArgs.has('--before')?option('--before'):null;
+  if(parsedArgs.has('--before')&&!markRead) throw new Error('--before only applies to --mark-read');
   if(ids.length&&!markRead) throw new Error(`unexpected argument '${ids[0]}' (request IDs go after --mark-read)`);
   if(markRead&&!ids.length&&before===null) throw new Error('--mark-read needs request IDs or --before TIME (Nh, Nd or RFC3339); it never marks everything');
   if(markRead&&ids.length&&before!==null) throw new Error('--mark-read takes request IDs or --before, not both');
   if(markRead&&before==='all') throw new Error('--before needs a time (Nh, Nd or RFC3339), not all');
-  const sinceText=args.includes('--since')?option('--since'):'72h', cutoff=parseWhen(sinceText), beforeCutoff=before===null?null:parseWhen(before);
+  const sinceText=parsedArgs.has('--since')?option('--since'):'72h', cutoff=parseWhen(sinceText), beforeCutoff=before===null?null:parseWhen(before);
   const detectedProducer=explicit??producerId();
   const scopeAll=all||(!markRead&&!detectedProducer);
   const producer=scopeAll||(markRead&&ids.length)?null:detectedProducer;
@@ -831,13 +833,13 @@ async function main() {
       break;
     }
     case 'approve': {
-      const id=args[0], usage='usage: dalan approve ID [--revision DIGEST [--decline]] [--json]';
-      if(!positionalRequestId(id)||args.slice(1).some(a=>!['--revision','--decline','--json'].includes(a)&&a!==option('--revision'))||args.includes('--decline')&&!args.includes('--revision')) throw new Error(usage);
+      const [id]=parsedArgs.positionals, usage='usage: dalan approve ID [--revision DIGEST [--decline]] [--json]';
+      if(parsedArgs.tokens[0]!==id||!positionalRequestId(id)||parsedArgs.positionals.length!==1||parsedArgs.unknown.length||parsedArgs.has('--decline')&&!parsedArgs.has('--revision')) throw new Error(usage);
       const ownerSecret=acpOwnerSecret();
       if(!ownerSecret) throw Object.assign(new Error('The authenticated home owner credential is unavailable. Use the configured owner home to review held scope; no decision was recorded.'),{code:'human_confirmation_required'});
-      const headers={'x-operator-key':operator(),...entryRouteHeader(ownerSecret,'cli',id)}, revision=args.includes('--revision')?option('--revision'):null;
-      const decision=args.includes('--decline')?'decline':'confirm';
-      if(args.includes('--revision')&&!revision) throw new Error('--revision requires a digest');
+      const headers={'x-operator-key':operator(),...entryRouteHeader(ownerSecret,'cli',id)}, revision=parsedArgs.has('--revision')?option('--revision'):null;
+      const decision=parsedArgs.has('--decline')?'decline':'confirm';
+      if(parsedArgs.has('--revision')&&(!revision||revision.startsWith('--'))) throw new Error('--revision requires a digest');
       if(revision!==null) {
         // The owner sees the exact held preview and types back its digest; a model's pipe has no terminal and is refused.
         // The digest typed is the bridge's held revision, shown with every fact it binds; a revision the bridge does not hold is refused before any prompt.
@@ -936,7 +938,7 @@ async function main() {
       break;
     }
     case 'submit': {
-      refuseUnknownOptions('submit',{flags:SUBMIT_FLAGS,values:SUBMIT_VALUES});
+      refuseParsedUnknown('submit');
       let activeW2=null;
       const request=async(path,method,payload,headers,...rest)=>{
         const envelope=w2SubmitEnvelope(path,payload,activeW2);
@@ -944,14 +946,14 @@ async function main() {
         if(activeW2&&path==='/submit')assertW2SubmitReceipt(activeW2,reply);
         return reply;
       };
-      let callerWaiting = args.includes('--caller-waiting');
-      if (callerWaiting && args.includes('--background')) throw new Error('--caller-waiting cannot be combined with --background');
+      let callerWaiting = parsedArgs.has('--caller-waiting');
+      if (callerWaiting && parsedArgs.has('--background')) throw new Error('--caller-waiting cannot be combined with --background');
       const thread = option('--thread'), requestedDelivery = option('--deliver'), file = option('--file');
       if (thread && requestedDelivery) throw new Error('submit accepts either --thread or --deliver, not both');
       let delivery = requestedDelivery ?? (thread ? `t3:${thread}` : null);
       if (delivery !== null && delivery !== 'none' && !/^t3:[A-Za-z0-9._:%-]{8,1024}$/.test(delivery) && !(delivery.startsWith('resume:')&&parseResumeAddress(delivery.slice(7)))) throw new Error('invalid delivery; expected none, t3:<thread-id> or resume:<harness>:<session-id>');
       const jobFix=(message,...fix)=>Object.assign(new Error(message),{fix});
-      const stdin=args.includes('--stdin'), briefGiven=args.includes('--brief'), briefText=option('--brief');
+      const stdin=parsedArgs.has('--stdin'), briefGiven=parsedArgs.has('--brief'), briefText=option('--brief');
       if (!file && !stdin && !briefGiven) throw jobFix('submit needs a job: pass --file PATH, --stdin or --brief TEXT', `for the first job: ${cli} submit --worker local --execution none --consumer owner-digest --file first-job.json`, `first-job.json is in ${FIRST_JOB_URL}`, `or for a text-only question: ${cli} submit --worker local --consumer owner-digest --brief "your question"`);
       if ([file,stdin,briefGiven].filter(Boolean).length>1) throw jobFix('submit reads one job: pass exactly one of --file PATH, --stdin and --brief TEXT, not several', 'run the same command again with only one of them');
       if (briefGiven&&(briefText===undefined||briefText===null||SUBMIT_OPTIONS.includes(briefText)||!briefText.trim())) throw jobFix('--brief needs the text of the job, and it is empty or missing', `pass the text after --brief, in quotes: ${cli} submit --brief "your question"`);
@@ -973,19 +975,19 @@ async function main() {
       if(!body||typeof body!=='object'||Array.isArray(body)) throw jobFix(`${source} is not a job: it must be a JSON object`, `a valid example: ${JOB_EXAMPLE_URL}`);
       if(typeof body.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.request_id)) throw jobFix('the job has no valid request_id: request_id is required and must be 8-128 letters, digits, _ or -', 'add "request_id": "req_" followed by a new UUID; make one with: node -e "console.log(require(\'node:crypto\').randomUUID())"');
       // A dry run leaves this to the bridge, which answers it with a typed verdict.
-      if(!Array.isArray(body.inputs)&&!args.includes('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
+      if(!Array.isArray(body.inputs)&&!parsedArgs.has('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
       // --base BRANCH: the branch a published patch targets, sent as the repository input's base_ref so the bridge freezes it with the
       // job at admission (M-509, v3:577). It is the requester's explicit selection; nothing here reads the repository's default branch.
-      if(args.includes('--base')) {
+      if(parsedArgs.has('--base')) {
         const target=option('--base');
         // A second --base would silently lose to the first, so a corrected value must not be appended (R-220).
-        if(args.filter(a=>a==='--base').length>1) throw jobFix('--base was given more than once, and a job has one target branch', `keep a single --base BRANCH, then run the same command again`);
+        if(parsedArgs.values('--base').length>1) throw jobFix('--base was given more than once, and a job has one target branch', `keep a single --base BRANCH, then run the same command again`);
         if(!target||target.startsWith('--')||!plainBranchName(target)) throw jobFix('--base needs one branch name, such as main (a plain name: not HEAD, a refs/ path, or a name with an empty part or a part starting with a period)', `${cli} submit --file job.json --base main`);
         // The older {kind:'repo',repo,ref} entry is a repository input too: turn it into the pin it becomes, so --base can name its branch (R-218).
         if(Array.isArray(body.inputs)) body.inputs=body.inputs.map(input=>{ const alias=repositoryAlias(input); return alias?{github_repo:alias.github_repo,...(alias.ref!==undefined?{base_sha:alias.ref}:{})}:input; });
         const pinned=Array.isArray(body.inputs)?body.inputs.filter(input=>input?.github_repo!==undefined):[];
         // A dry run leaves the job's shape to the bridge, which answers with a typed verdict (R-222).
-        if(pinned.length!==1&&!args.includes('--dry-run')) throw jobFix('--base names the target branch of the job\'s repository, and this job has '+(pinned.length?'several':'no')+' repository input', briefGiven?'a --brief job has no repository input: use --file or --stdin with a job that has exactly one inputs entry with github_repo, or drop --base':'give the job exactly one inputs entry with github_repo, then run the same command again');
+        if(pinned.length!==1&&!parsedArgs.has('--dry-run')) throw jobFix('--base names the target branch of the job\'s repository, and this job has '+(pinned.length?'several':'no')+' repository input', briefGiven?'a --brief job has no repository input: use --file or --stdin with a job that has exactly one inputs entry with github_repo, or drop --base':'give the job exactly one inputs entry with github_repo, then run the same command again');
         if(pinned.length===1) {
           if(pinned[0].base_ref!==undefined&&pinned[0].base_ref!==target) throw jobFix(`--base ${target} differs from the job's base_ref ${JSON.stringify(pinned[0].base_ref)}`, 'keep one of them, then run the same command again');
           pinned[0].base_ref=target;
@@ -1001,15 +1003,15 @@ async function main() {
         body.inputs=pinned.inputs;
         for(const line of pinned.filled) process.stderr.write(`dalan: pinned ${line}\n`);
       }
-      const id=body.request_id, review=args.includes('--review'), background=args.includes('--background'), worker=option('--worker');
-      if(args.includes('--worker')&&(!worker||worker.startsWith('--'))) throw new Error('--worker requires a name');
-      if(args.includes('--eligible')&&args.includes('--policy'))throw new Error('use either --eligible or --policy');
+      const id=body.request_id, review=parsedArgs.has('--review'), background=parsedArgs.has('--background'), worker=option('--worker');
+      if(parsedArgs.has('--worker')&&(!worker||worker.startsWith('--'))) throw new Error('--worker requires a name');
+      if(parsedArgs.has('--eligible')&&parsedArgs.has('--policy'))throw new Error('use either --eligible or --policy');
       let routing=null,destinationRevisions={};
-      if(args.includes('--eligible')) {
+      if(parsedArgs.has('--eligible')) {
         const list=option('--eligible');if(!list||list.startsWith('--'))throw new Error('--eligible requires a comma-separated worker list');
         routing={version:1,allowed_workers:list.split(','),fan_out:1,...(body.valid_until?{deadline_at:body.valid_until}:{})};
       }
-      if(args.includes('--policy')) {
+      if(parsedArgs.has('--policy')) {
         const file=option('--policy');if(!file||file.startsWith('--'))throw new Error('--policy requires a JSON file');
         const value=JSON.parse(fs.readFileSync(file,'utf8'));
         if(value?.routing&&Object.keys(value).some(key=>!['routing','destination_revisions'].includes(key)))throw new Error('unsupported policy file field');
@@ -1018,35 +1020,35 @@ async function main() {
       if(routing&&worker)throw new Error('--worker cannot be combined with --eligible or --policy');
       // Execution capability (none|worker|host) and required backend capabilities travel beside the assignment, like --worker.
       const execution=option('--execution'), requireCaps=option('--require-capability');
-      if(args.includes('--execution')) parseExecution(execution);
-      if(args.includes('--require-capability')&&(!requireCaps||requireCaps.startsWith('--'))) throw new Error('--require-capability requires a comma-separated list');
+      if(parsedArgs.has('--execution')) parseExecution(execution);
+      if(parsedArgs.has('--require-capability')&&(!requireCaps||requireCaps.startsWith('--'))) throw new Error('--require-capability requires a comma-separated list');
       const requiredCapabilities=requireCaps?parseRequiredCapabilities(requireCaps.split(',')):null;
       if(review&&body.execution_scope===undefined) body.execution_scope='implementation';
       // What Dalan may do with the checked patch; the bridge freezes it with the owner check plan (v3:551).
-      if(args.includes('--publication')) {
+      if(parsedArgs.has('--publication')) {
         if(Object.hasOwn(body,'publication')) throw new Error('--publication cannot be combined with an assignment that sets publication');
         if(!['patch_only','branch','draft'].includes(option('--publication'))) throw new Error('--publication must be patch_only, branch or draft');
         body.publication=option('--publication');
       }
-      for(const flag of ['--objective-key','--revision','--task-kind','--source']) if(args.includes(flag)&&(!option(flag)||option(flag).startsWith('--'))) throw new Error(`${flag} requires a value`);
+      for(const flag of ['--objective-key','--revision','--task-kind','--source']) if(parsedArgs.has(flag)&&(!option(flag)||option(flag).startsWith('--'))) throw new Error(`${flag} requires a value`);
       // Objective identity travels beside the assignment, never inside it; a plain dalan submit is an agent's.
       const given=normalizeMeta({objective_key:option('--objective-key'),revision:option('--revision'),task_kind:option('--task-kind'),source:option('--source')});
       // --revises PRIOR_ID: this job corrects a job this home submitted. It cancels nothing; the prior job's result can no longer be accepted.
-      if(args.includes('--revises')&&(!option('--revises')||option('--revises').startsWith('--'))) throw new Error('--revises requires the request ID of the job this one corrects');
+      if(parsedArgs.has('--revises')&&(!option('--revises')||option('--revises').startsWith('--'))) throw new Error('--revises requires the request ID of the job this one corrects');
       const revisesGiven=option('--revises')??null;
       if(revisesGiven&&routing) throw new Error('--revises needs one worker: it cannot be combined with --eligible or --policy');
       const followsGiven=option('--follows')??null;
-      if(args.includes('--follows')&&(!followsGiven||followsGiven.startsWith('--'))) throw new Error('--follows requires a finished predecessor request ID');
+      if(parsedArgs.has('--follows')&&(!followsGiven||followsGiven.startsWith('--'))) throw new Error('--follows requires a finished predecessor request ID');
       if(followsGiven&&(routing||revisesGiven)) throw new Error('--follows cannot be combined with routing or --revises');
       // --after PRIOR_ID: hold this job until a job from this home ends, then submit it (--pass-result adds that job's result to the brief).
       const afterGiven=option('--after')??null;
-      if(args.includes('--after')&&(!afterGiven||afterGiven.startsWith('--'))) throw new Error('--after requires the request ID of the job to wait for');
-      if(!afterGiven&&(args.includes('--pass-result')||args.includes('--on-failure'))) throw new Error('--pass-result and --on-failure need --after PRIOR_ID');
-      if(args.includes('--on-failure')&&!['run','cancel'].includes(option('--on-failure'))) throw new Error('--on-failure must be run or cancel');
-      if(afterGiven&&(routing||revisesGiven||followsGiven||['--tool','--allow-main','--dry-run','--eligible','--policy'].some(flag=>args.includes(flag)))) throw new Error('--after cannot be combined with --follows, --revises, routing, --tool, --allow-main or --dry-run');
-      const dryRun=args.includes('--dry-run'), queueAnyway=args.includes('--queue-anyway'), refuseDefer=args.includes('--refuse-defer');
+      if(parsedArgs.has('--after')&&(!afterGiven||afterGiven.startsWith('--'))) throw new Error('--after requires the request ID of the job to wait for');
+      if(!afterGiven&&(parsedArgs.has('--pass-result')||parsedArgs.has('--on-failure'))) throw new Error('--pass-result and --on-failure need --after PRIOR_ID');
+      if(parsedArgs.has('--on-failure')&&!['run','cancel'].includes(option('--on-failure'))) throw new Error('--on-failure must be run or cancel');
+      if(afterGiven&&(routing||revisesGiven||followsGiven||['--tool','--allow-main','--dry-run','--eligible','--policy'].some(flag=>parsedArgs.has(flag)))) throw new Error('--after cannot be combined with --follows, --revises, routing, --tool, --allow-main or --dry-run');
+      const dryRun=parsedArgs.has('--dry-run'), queueAnyway=parsedArgs.has('--queue-anyway'), refuseDefer=parsedArgs.has('--refuse-defer');
       if(dryRun&&queueAnyway) throw new Error('--dry-run stores nothing; it cannot be combined with --queue-anyway');
-      if(dryRun&&args.includes('--wait')) throw new Error('--dry-run stores nothing; it cannot be combined with --wait');
+      if(dryRun&&parsedArgs.has('--wait')) throw new Error('--dry-run stores nothing; it cannot be combined with --wait');
       // The consumer is named before anything is sent or saved. A dry run only previews, so it needs none.
       readerThread=thread??(delivery?.startsWith('t3:')?delivery.slice(3):null);
       const consumer=consumerNames()[0]??null;
@@ -1055,8 +1057,8 @@ async function main() {
       let bindingReason=null, keptReceipt=null, wakeIntent=null;
       try { keptReceipt=receipt(id); } catch {} // W2cont-R15: a dry-run retry previews the sealed disposition it would keep; reading writes nothing
       if(delivery===null) {
-        const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||keptReceipt?.caller_waiting===true||args.includes('--wait'),
-          w2Return:args.includes('--w2-retain-seconds')||args.includes('--w2-accept-shorter-seconds')});
+        const bound=defaultReturnBinding({consumer,callerWaiting:callerWaiting||keptReceipt?.caller_waiting===true||parsedArgs.has('--wait'),
+          w2Return:parsedArgs.has('--w2-retain-seconds')||parsedArgs.has('--w2-accept-shorter-seconds')});
         delivery=keptReceipt?.delivery??bound.route??'none';
         bindingReason=delivery==='none'?bound.reason??RETURN_BINDING_OPTED_OUT:null;
       } else if(delivery==='none') bindingReason=(callerWaiting||keptReceipt?.caller_waiting===true)?RETURN_BINDING_WAITING:RETURN_BINDING_OPTED_OUT; // M-257: a waiting caller (e.g. native Tasks) did not opt out
@@ -1075,7 +1077,7 @@ async function main() {
         wakeIntent=keptWake??null; delivery=keptReceipt.delivery; bindingReason=keptWake?.reason??(delivery==='none'?bindingReason:null);
       } else if((!keptReceipt||knownAdmitted===false||delivery!==keptReceipt.delivery)&&delivery.startsWith('resume:')) {
         if(!dryRun&&delivery.startsWith('resume:claude:')) try { currentSession({dataDir:root}); } catch {}
-        const decision=args.includes('--native-tasks')
+        const decision=parsedArgs.has('--native-tasks')
           ?{route:'none',mode:'native_followed',reason:'native_follower_exclusive'}
           :wakeRouteDecision(delivery,{dataDir:root});
         if(decision.route==='none') {
@@ -1092,17 +1094,17 @@ async function main() {
         process.stderr.write(`warning: this job names no consumer, so nobody is expected to take its result; from Dalan ${W1_LEGACY_ADMISSION_CUTOVER_RELEASE} this submit will be refused. To fix it, ${CONSUMER_FIX}\n`);
       // What will be done with the result. Contract version 2 refuses a job that says nothing; the bridge checks it again.
       const action=admissionAction(option('--action'),[1,2].includes(body.schema_version)?body.schema_version:1);
-      if(args.includes('--defer-if-queued')&&!(Number.isSafeInteger(Number(option('--defer-if-queued')))&&Number(option('--defer-if-queued'))>=1)) throw new Error('--defer-if-queued requires a positive integer');
+      if(parsedArgs.has('--defer-if-queued')&&!(Number.isSafeInteger(Number(option('--defer-if-queued')))&&Number(option('--defer-if-queued'))>=1)) throw new Error('--defer-if-queued requires a positive integer');
       for(const flag of ['--w2-retain-seconds','--w2-accept-shorter-seconds'])
-        if(args.filter(arg=>arg===flag).length>1)throw new Error('repeat W2 consent flags are not allowed');
+        if(parsedArgs.values(flag).length>1)throw new Error('repeat W2 consent flags are not allowed');
       const requestedW2=parseW2SubmitConsent(id,{
-        minimum:args.includes('--w2-retain-seconds')?option('--w2-retain-seconds'):undefined,
-        shorter:args.includes('--w2-accept-shorter-seconds')?option('--w2-accept-shorter-seconds'):undefined,
+        minimum:parsedArgs.has('--w2-retain-seconds')?option('--w2-retain-seconds'):undefined,
+        shorter:parsedArgs.has('--w2-accept-shorter-seconds')?option('--w2-accept-shorter-seconds'):undefined,
       });
       function checkW2Cli(intent) {
         if(!intent)return;
         if(briefGiven)throw new Error('W2 opt-in requires --file or --stdin with a stable request_id for recovery');
-        if(routing||revisesGiven||followsGiven||['--wait','--tool','--use-tool','--allow-main','--allow-scope-prune','--fix-scope'].some(flag=>args.includes(flag)))
+        if(routing||revisesGiven||followsGiven||['--wait','--tool','--use-tool','--allow-main','--allow-scope-prune','--fix-scope'].some(flag=>parsedArgs.has(flag)))
           throw new Error('W2 return requires ordinary read-only work without waiting, routing or scope changes');
         assertW2OrdinarySubmission({assignment:body,delivery,review,caller_waiting:callerWaiting});
       }
@@ -1130,7 +1132,7 @@ async function main() {
         }
       }
       const token=randomBytes(32).toString('hex');
-      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2,wakeIntent,args.includes('--worker-push'));
+      const write=()=>writeReceipt(id,token,JSON.stringify(body),delivery,review,background,{...given,source:given.source??'agent'},producerId(),routing,destinationRevisions,revisesGiven,followsGiven,callerWaiting,requestedW2,wakeIntent,parsedArgs.has('--worker-push'));
       let saved, previewHasReceipt=false;
       if(dryRun) {
         try {
@@ -1151,7 +1153,7 @@ async function main() {
       // Receipts written by earlier releases may carry the old spelling of a source; compare the normalized form.
       const savedMeta=()=>{ try { return normalizeMeta(saved.meta); } catch { return {}; } };
       const conflicts=()=>{ const savedDelivery=saved.delivery ?? (saved.thread ? `t3:${saved.thread}` : null);
-        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven||!dryRun&&args.includes('--worker-push')&&saved.worker_push!==true; };
+        return JSON.stringify(canonical(saved.routing??null))!==JSON.stringify(canonical(routing))||JSON.stringify(canonical(saved.destination_revisions??{}))!==JSON.stringify(canonical(destinationRevisions))||JSON.stringify(canonical(JSON.parse(saved.body)))!==JSON.stringify(canonical(body))||savedDelivery!==delivery||!!saved.review!==review||!!saved.background!==background||metaFields.some(k=>savedMeta()[k]!=null&&given[k]!==null&&savedMeta()[k]!==given[k])||saved.revises!=null&&revisesGiven!==null&&saved.revises!==revisesGiven||followsGiven!==null&&(saved.follows??null)!==followsGiven||!dryRun&&parsedArgs.has('--worker-push')&&saved.worker_push!==true; };
       const conflict=()=>Object.assign(new Error('request_id conflict with local receipt'),{local_code:'receipt_conflict'});
       // A refused submit stores no assignment, so its receipt guards nothing. Replace it instead of refusing a corrected retry.
       if(((dryRun&&previewHasReceipt)||(!dryRun&&activeW2))&&conflicts()) throw conflict();
@@ -1166,15 +1168,15 @@ async function main() {
       const revisesId=revisesGiven??saved.revises??null;
       const followsId=followsGiven??saved.follows??null;
       // The saved receipt keeps the push request, so a replay without the flag still sends it (R-199).
-      const workerPush=saved.worker_push===true||args.includes('--worker-push');
+      const workerPush=saved.worker_push===true||parsedArgs.has('--worker-push');
       // --tool FILE (repeatable): command tools the worker may call for this job. Reading and parsing happen here; the bridge validates.
-      const toolFiles=args.flatMap((a,i)=>a==='--tool'?[args[i+1]]:[]);
-      if(args.includes('--tool')&&toolFiles.some(f=>!f||f.startsWith('--'))) throw new Error('--tool requires the path of a tool definition file');
+      const toolFiles=parsedArgs.values('--tool');
+      if(parsedArgs.has('--tool')&&toolFiles.some(f=>!f||f.startsWith('--'))) throw new Error('--tool requires the path of a tool definition file');
       const attachTools=toolFiles.map(f=>{ let text; try { text=fs.readFileSync(f,'utf8'); } catch(e) { throw jobFix(`cannot read the tool file ${JSON.stringify(f)}: ${e.code==='ENOENT'?'no such file':e.message}`,'check the path, then run the same dalan submit command again'); } try { return JSON.parse(text); } catch(e) { throw jobFix(`the tool file ${JSON.stringify(f)} is not valid JSON: ${e.message}`,'correct the JSON, then run the same dalan submit command again'); } });
-      const useTools=args.flatMap((a,i)=>a==='--use-tool'?[args[i+1]]:[]);
-      if(args.includes('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
+      const useTools=parsedArgs.values('--use-tool');
+      if(parsedArgs.has('--use-tool')&&useTools.some(n=>!n||n.startsWith('--'))) throw new Error('--use-tool requires the name of a saved tool (list them with: dalan tool saved)');
       if((attachTools.length||useTools.length)&&!worker) throw jobFix(`${attachTools.length?'--tool':'--use-tool'} needs --worker NAME: attached tools belong to one worker`,'add --worker NAME (the worker that should run the job)');
-      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(args.includes('--wait')||args.includes('--consumer-waits')?{consumer_waits:true}:{}), ...(args.includes('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(args.includes('--pass-result')?{pass_result:true}:{}),...(args.includes('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(args.includes('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(args.includes('--allow-main')?{allow_main:true}:{}), ...(args.includes('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(workerPush?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(args.includes('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(args.includes('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
+      const send=()=>request(dryRun?'/submit-preview':'/submit', 'POST', { ...(attachTools.length?{tools:attachTools}:{}), ...(useTools.length?{tool_names:useTools}:{}), ...(worker?{worker}:{}), ...(routing?{routing,destination_revisions:destinationRevisions}:{}), delivery, ...(consumer?{consumer}:{}), ...(bindingReason?{return_binding_reason:bindingReason}:{}), ...(action?{action}:{}), assignment: body, owner_token:saved.token, review, ...(background?{background:true}:{}), ...(callerWaiting?{caller_waiting:true}:{}), ...(parsedArgs.has('--wait')||parsedArgs.has('--consumer-waits')?{consumer_waits:true}:{}), ...(parsedArgs.has('--native-tasks')?{return_mode:'native_followed',return_route:'mcp-tasks'}:wakeIntent?.mode==='native_followed'&&!routing&&!requestedW2?{return_mode:'native_followed',return_route:'claude-transcript'}:{}), meta, ...(revisesId?{revises:{prior_id:revisesId,prior_token:receipt(revisesId).token}}:{}), ...(followsId?{follows:{prior_id:followsId,prior_token:receipt(followsId).token}}:{}), ...(afterGiven?{after:{prior_id:afterGiven,prior_token:receipt(afterGiven).token,...(parsedArgs.has('--pass-result')?{pass_result:true}:{}),...(parsedArgs.has('--on-failure')?{on_failure:option('--on-failure')}:{})}}:{}), ...(parsedArgs.has('--sensitive-scope-override')?{sensitive_scope_override:option('--sensitive-scope-override')}:{}), ...(parsedArgs.has('--allow-main')?{allow_main:true}:{}), ...(parsedArgs.has('--exclude-sensitive')?{exclude_sensitive:true}:{}), ...(workerPush?{worker_push:true}:{}), ...(execution?{execution}:{}), ...(requiredCapabilities?{required_capabilities:requiredCapabilities}:{}), ...(dryRun?{dry_run:true}:{...(refuseDefer?{refuse_defer:true}:{}),...(queueAnyway?{queue_anyway:true}:{})}), ...(parsedArgs.has('--defer-if-queued')?{defer_queued:Number(option('--defer-if-queued'))}:{}) },{...entryRouteHeader(acpOwnerSecret(),process.env.DALAN_ENTRY_ROUTE==='mcp_stdio'?'mcp_stdio':'cli',id),...(parsedArgs.has('--allow-main')||attachTools.length?{'x-operator-key':operator()}:{})});
       try {
         try { result=await send(); }
         catch(error) {
@@ -1188,7 +1190,7 @@ async function main() {
           }
           const was=body.scope_paths||[], added=error.suggested_scope_paths.filter(p=>!was.includes(p)), removed=was.filter(p=>!error.suggested_scope_paths.includes(p));
           const change=`${added.length?`added ${added.join(', ')}`:''}${added.length&&removed.length?'; ':''}${removed.length?`removed ${removed.join(', ')}`:''}`;
-          if(!args.includes('--allow-scope-prune')&&!args.includes('--fix-scope')) {
+          if(!parsedArgs.has('--allow-scope-prune')&&!parsedArgs.has('--fix-scope')) {
             error.fix=[...(added.length?[`add these to scope_paths: ${added.join(', ')} (the brief names them; or remove the mentions from the brief)`]:[]),
               ...(removed.length?[`remove these from scope_paths: ${removed.join(', ')} (not in the repository tree at the pinned revision; to have the job CREATE a new file, list it in output_paths instead)`]:[]),
               `corrected scope_paths: ${JSON.stringify(error.suggested_scope_paths)}`,
@@ -1218,15 +1220,15 @@ async function main() {
       if(dryRun) { if(!json) console.error(formatVerdict(result)); process.exitCode=VERDICT_EXIT[result.verdict]??0; break; }
       // A person driving a worker by hand needs the ID while the wait runs. On a terminal the lines go to stdout; piped, they go to stderr so stdout stays the one JSON result.
       // The wait reply replaces the submit reply, so the target branch the job carries is shown here, before the wait (R-200).
-      if(args.includes('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
-      if(args.includes('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
+      if(parsedArgs.has('--wait')&&!json) { (process.stdout.isTTY?console.log:console.error)(`Request ID: ${id}\nSend your worker: ${workerPrompt(id)}${result&&Object.hasOwn(result,'target_branch')?`\n${targetBranchLine(result.target_branch,body.publication)}`:''}`); earlyId=true; }
+      if(parsedArgs.has('--wait')) { result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
       if(result?.status==='finished') { try { result.verification_evidence=await jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json) waitTimeoutNote(id,result); }
       // Discovery labels are not capabilities. Report only the persisted, validated binding.
       const producer=typeof saved.producer==='string'&&producerPattern.test(saved.producer)?saved.producer:null;
       const binding=producer===null?'missing':producer!==producerId()?'different':'saved';
       const recovery={producer,get:`${cli} get ${id}${activeW2?' --w2-inbox':''}`,...(producer?{inbox:`${cli} inbox --producer ${producer}`}:{}),
-        binding,wake:args.includes('--wait')?'wait_returned':delivery==='none'?'not_registered_by_this_submit':'delivery_destination',
+        binding,wake:parsedArgs.has('--wait')?'wait_returned':delivery==='none'?'not_registered_by_this_submit':'delivery_destination',
         ...(delivery==='none'&&w2ReturnStatement(result?.return_record)?{result_waits:w2ReturnStatement(result.return_record)}:{})};
       if(json) result={...result,recovery,route_qualification:routeQualification(parseDelivery(delivery).mode)};
       // Human mode: one plain next step on stderr, so stdout stays the JSON document. --json carries the full recovery record.
@@ -1416,12 +1418,12 @@ async function main() {
     case 'inbox': { result=await inbox();
       if('notice' in result&&!json) { if(result.notice) console.log(result.notice); return; }
       if(!json) { result='marked' in result?`marked ${result.marked} read${result.unknown?` (${result.unknown.length} not owned: ${result.unknown.join(', ')})`:''}`:formatInbox(result); plainOutput=true; } break; }
-    case 'wait': { const id=refuseUnknownOptions('wait',{flags:['--json','--drained'],values:['--consumer','--timeout','--producer-thread','--max-claimed','--max-queued'],requestId:true});
-      if(!args.includes('--drained')) {
+    case 'wait': { refuseParsedUnknown('wait'); const [id]=parsedArgs.positionals;
+      if(!parsedArgs.has('--drained')) {
         for(const flag of ['--producer-thread','--max-claimed','--max-queued'])
-          if(args.includes(flag)) throw new Error(`${flag} needs --drained`);
+          if(parsedArgs.has(flag)) throw new Error(`${flag} needs --drained`);
       }
-      if(args.includes('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; }
+      if(parsedArgs.has('--drained')) { result=await waitDrained(); waitOutput=true; process.exitCode=drainedExitCodes[result.status]; break; }
       if(!id) throw Object.assign(new Error(`wait needs a request ID: ${cli} wait REQUEST_ID (list your jobs with: ${cli} inbox --all)`),{fix:[findRecentJobs()]}); result=await waitForAssignment(id,option('--timeout')); indexArtifacts(id,result);
       // The wait reply has no assignment or patch identity; one owner read (no read marker) supplies them.
       if(result?.status==='finished') { try { result.verification_evidence=await jobVerification(await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,{'x-owner-capability':receipt(id).token})); } catch {} } waitOutput=true; process.exitCode=waitExitCode(result.status); if(!json&&process.stdout.isTTY) { result=formatWaitLine(result,{id,cli,seconds:option('--timeout')===null?300:Number(option('--timeout'))}); plainOutput=true; } else if(!json) waitTimeoutNote(id,result); break; }
@@ -1457,17 +1459,17 @@ async function main() {
       result=await request('/continuing/decline','POST',{id,question_id:questionId},{'x-owner-capability':receipt(id).token});
       break; }
     case 'tell': {
-      const worker=option('--worker'), work=option('--work'), valued=new Set(['--worker','--work']);
-      if((args.includes('--worker')&&!worker)||(args.includes('--work')&&!work)) throw new Error('tell options require a value');
-      const rest=args.filter((arg,index)=>!valued.has(arg)&&!valued.has(args[index-1])&&arg!=='--json');
-      if(rest.some(arg=>arg.startsWith('-'))) throw new Error('tell accepts --worker NAME, --work ID and --json');
+      const worker=option('--worker'), work=option('--work');
+      if((parsedArgs.has('--worker')&&!worker)||(parsedArgs.has('--work')&&!work)) throw new Error('tell options require a value');
+      const rest=parsedArgs.positionals;
+      if(parsedArgs.unknown.length||parsedArgs.has('--help')||parsedArgs.has('-h')||rest.some(arg=>arg.startsWith('-'))) throw new Error('tell accepts --worker NAME, --work ID and --json');
       const text=rest.join(' ');
       if(!text) throw new Error('tell requires text');
       const headers=work?{'x-owner-capability':receipt(work).token}:{};
       result=await request('/tell','POST',{text,...(worker?{worker}:{}),...(work?{request_id:work}:{})},headers);
       break;
     }
-    case 'untell': { const worker=option('--worker'),rest=args.filter((a,i)=>a!=='--worker'&&args[i-1]!=='--worker'&&a!=='--json');if(rest.length!==1||rest[0].startsWith('-')) throw new Error('untell requires message ID (optional --worker NAME, --json)');result=await request('/untell','POST',{message_id:rest[0],...(worker?{worker}:{})});break; }
+    case 'untell': { const worker=option('--worker'),rest=parsedArgs.positionals;if(parsedArgs.has('--worker')&&!worker)throw new Error('--worker requires a name');if(parsedArgs.unknown.length||rest.length!==1||rest[0].startsWith('-')) throw new Error('untell requires message ID (optional --worker NAME, --json)');result=await request('/untell','POST',{message_id:rest[0],...(worker?{worker}:{})});break; }
     case 'audit': { const since=option('--since'); result=await request('/audit'+(since?'?since='+encodeURIComponent(since):''),'GET',null,{'x-operator-key':operator()}); break; }
     case 'pause': { const reason=option('--reason'); if(!reason) throw new Error('pause requires --reason'); result=await request('/pause','POST',{reason},{'x-operator-key':operator()}); break; }
     case 'break': {
@@ -1583,13 +1585,15 @@ async function main() {
       break;
     }
     case 'abandon': { const id=args[0]; if(!positionalRequestId(id)) throw new Error('abandon requires request id'); if(args.includes('--reason')&&!option('--reason')) throw new Error('--reason requires text'); result=await request('/abandon','POST',{id,...(args.includes('--reason')?{reason:option('--reason')}:{})},{'x-operator-key':operator()}); break; }
-    case 'accept': case 'reject': { const id=args[0]; if(!id||!existingRequestId.test(id)) throw new Error(`${command} requires request id`); if(args.includes('--note')&&!option('--note')) throw new Error('--note requires text'); if(args.includes('--expected-result-digest')&&!option('--expected-result-digest')) throw new Error('--expected-result-digest requires a digest'); result=await request(`/${command}`,'POST',{id,...(args.includes('--note')?{note:option('--note')}:{}),...(args.includes('--actor-kind')?{actor_kind:option('--actor-kind')}:{}),...(args.includes('--expected-result-digest')?{expected_result_digest:option('--expected-result-digest')}:{})},{'x-owner-capability':receipt(id).token}); break; }
+    case 'accept': case 'reject': { refuseParsedUnknown(command); const [id]=parsedArgs.positionals; if(parsedArgs.tokens[0]!==id||parsedArgs.positionals.length!==1||!id||!existingRequestId.test(id)) throw new Error(`${command} requires request id`); if(parsedArgs.has('--note')&&!option('--note')) throw new Error('--note requires text');
+      if(parsedArgs.has('--actor-kind')&&!option('--actor-kind')) throw new Error('--actor-kind requires a value'); if(parsedArgs.has('--expected-result-digest')&&!option('--expected-result-digest')) throw new Error('--expected-result-digest requires a digest'); result=await request(`/${command}`,'POST',{id,...(parsedArgs.has('--note')?{note:option('--note')}:{}),...(parsedArgs.has('--actor-kind')?{actor_kind:option('--actor-kind')}:{}),...(parsedArgs.has('--expected-result-digest')?{expected_result_digest:option('--expected-result-digest')}:{})},{'x-owner-capability':receipt(id).token}); break; }
     case 'decide': {
-      const [id,decision]=args; if(!positionalRequestId(id)||!decision||decision.startsWith('-')) throw new Error(`decide requires ID and one of ${decideWords}`);
+      refuseParsedUnknown(command); const [id,decision]=parsedArgs.positionals; if(parsedArgs.tokens[0]!==id||parsedArgs.tokens[1]!==decision||parsedArgs.positionals.length!==2||!positionalRequestId(id)||!decision||decision.startsWith('-')) throw new Error(`decide requires ID and one of ${decideWords}`);
       if(!decideWords.split('|').includes(decision)) throw new Error(`unknown decision '${decision}': use ${decideWords}`);
-      if(args.includes('--note')&&!option('--note')) throw new Error('--note requires text');
-      if(args.includes('--expected-result-digest')&&!option('--expected-result-digest')) throw new Error('--expected-result-digest requires a digest');
-      result=await request('/decide','POST',{id,decision,...(args.includes('--note')?{note:option('--note')}:{}),...(args.includes('--actor-kind')?{actor_kind:option('--actor-kind')}:{}),...(args.includes('--expected-result-digest')?{expected_result_digest:option('--expected-result-digest')}:{})},{'x-owner-capability':receipt(id).token});
+      if(parsedArgs.has('--note')&&!option('--note')) throw new Error('--note requires text');
+      if(parsedArgs.has('--actor-kind')&&!option('--actor-kind')) throw new Error('--actor-kind requires a value');
+      if(parsedArgs.has('--expected-result-digest')&&!option('--expected-result-digest')) throw new Error('--expected-result-digest requires a digest');
+      result=await request('/decide','POST',{id,decision,...(parsedArgs.has('--note')?{note:option('--note')}:{}),...(parsedArgs.has('--actor-kind')?{actor_kind:option('--actor-kind')}:{}),...(parsedArgs.has('--expected-result-digest')?{expected_result_digest:option('--expected-result-digest')}:{})},{'x-owner-capability':receipt(id).token});
       if(!json&&process.stdout.isTTY) { result=`Recorded ${id} as ${decision}.`; plainOutput=true; }
       break;
     }
@@ -1672,11 +1676,12 @@ async function main() {
       break;
     }
     case 'wake': {
+      const action=parsedArgs.tokens.find(token=>token!=='--json');
       const {wakeCommand}=await import('../src/wake-cli.mjs');
       result=await wakeCommand(args,{dataDir:root,
         request:(route,method,body)=>request(route,method,body,{'x-operator-key':operator()})});
-      if(args[0]==='status') { try { result={...result,effects:(await request('/status')).effects}; } catch { /* the bridge may be stopped */ } }
-      if(!json&&['on','off','status'].includes(args[0])) { result=result.enabled?'wake on result: on. A finished job resumes the Claude Code session that asked for it.':'wake on result: off.'; plainOutput=true; }
+      if(action==='status') { try { result={...result,effects:(await request('/status')).effects}; } catch { /* the bridge may be stopped */ } }
+      if(!json&&['on','off','status'].includes(action)) { result=result.enabled?'wake on result: on. A finished job resumes the Claude Code session that asked for it.':'wake on result: off.'; plainOutput=true; }
       break;
     }
     case 'resume-run': {

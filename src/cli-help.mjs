@@ -1,5 +1,6 @@
 // Help text and command lookup for the `dalan` CLI. Its only I/O is reading the package version for docs links, so `bin/dalan.mjs` can answer help
 // requests before it loads the rest of the CLI.
+import {parsedCommandOptions} from './cli-options.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { requesterClientIds } from './requester-client-profile.mjs';
 
@@ -284,7 +285,8 @@ const FREE_TEXT = new Map([
 ]);
 
 function wantsHelp(command, rest, freeTextCommandHelp) {
-  if (!rest.includes('--help') && !rest.includes('-h')) return false;
+  const parsed=parsedCommandOptions(command.name,rest);
+  if (parsed ? !parsed.has('--help')&&!parsed.has('-h') : !rest.includes('--help')&&!rest.includes('-h')) return false;
   const freeText = FREE_TEXT.get(command.name);
   if (freeText && !freeTextCommandHelp) return false;
   // Ordinary commands already accept long help anywhere. Short help is also
