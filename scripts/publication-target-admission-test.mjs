@@ -136,8 +136,7 @@ try {
     const acp = async () => (await prepareAssignmentWithContext({ cwd: checkout, requestId: `acp_${randomUUID()}`, brief: '[dot-build]\nChange safe.txt to say changed',
       validUntil: new Date(Date.now() + 3600000).toISOString() }, { repoOf: url => (url === fixture ? 'test/fixture' : null) },
     { DALAN_ACP_BUILD_OWNERS: 'test', DALAN_ACP_REPO_CONFIG: producer })).assignment;
-    for (const detached of [false, true]) {
-      if (detached) git(checkout, 'checkout', '-q', '--detach');
+    {
       const assignment = await acp();
       assert.equal(assignment.publication, 'patch_only');
       assert.equal(Object.hasOwn(assignment.inputs[0], 'base_ref'), false);
@@ -146,6 +145,9 @@ try {
       assert.equal(stored(assignment.request_id), true);
       assert.equal(jobsRow(assignment.request_id).target_branch, null);
     }
+    // r091-v3-w2-portable-continuation: a build from a detached checkout stops before anything is sent; it never becomes a branch-less build.
+    git(checkout, 'checkout', '-q', '--detach');
+    await assert.rejects(acp(), error => error.failure_type === 'admission_refused' && error.code === 'build_needs_repository');
   } finally { store.db.close(); }
   console.log('publication-target-admission-test: PASS');
 } finally {
