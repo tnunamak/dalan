@@ -356,3 +356,33 @@ test('get says whether the caller\'s own live claim holds the job, and says slot
     slot_note:'Not yours; slot free. You hold no live claim on this job; it is queued. Claim it to work on it; otherwise leave it.'});
   assert.ok(live.claim_id);
 });
+
+for(const readyHead of [false,true])test('proved due scan survives reopen and keeps a tail slot: '+readyHead,t=>{
+  const dir=mkdtempSync(join(tmpdir(),'proved-due-scan-')),file=join(dir,'fixture.db');
+  let store,examined=0;
+  const open=()=>{
+    store?.db.close();
+    store=new Store(file);
+    store.workerWakeSourceReady=row=>{examined++;return row.id.startsWith('ready-');};
+  };
+  t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
+  const add=(prefix,count,key)=>{for(let i=0;i<count;i++)store.db.prepare(`INSERT INTO notifications(id,kind,state,next_at,created_at)
+    VALUES(?,'blocker','pending',0,?)`).run(prefix+String(i).padStart(3,'0'),key);};
+  open();
+  add(readyHead?'ready-head-':'held-head-',16,'2020-01-01');
+  add('held-tail-',48,'2020-01-02');
+  add('ready-tail-',1,'2020-01-03');
+  for(let round=0;round<3;round++){
+    examined=0;
+    const due=store.due();
+    assert.ok(examined<=64&&due.length<=10);
+    assert.equal(store.db.prepare("SELECT count(*) n FROM notifications WHERE state='sending'").get().n,0);
+    if(due.some(row=>row.id==='ready-tail-000'))return;
+    if(readyHead){
+      for(const {id} of due)store.db.prepare("UPDATE notifications SET state='delivered' WHERE id=?").run(id);
+      add('ready-head-new-'+round+'-',16,'2019-01-01');
+    }
+    open();
+  }
+  assert.fail('the tail must be examined despite reopen and head traffic');
+});

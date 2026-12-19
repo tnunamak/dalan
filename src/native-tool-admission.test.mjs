@@ -265,7 +265,9 @@ test('due visits bounded ordered pages, reaches ordinary work and revisits refre
   assert.equal(f.store.startAttempt(ids[0],null),null,'send-time proof check is independent of scheduling');
   await f.verify(search);
   const restored=poll();
-  assert.deepEqual(restored.map(row=>row.id),ids.slice(0,10),'new proof reopens the oldest held notices before the cursor');
+  assert.deepEqual(restored.slice(0,9).map(row=>row.id),ids.slice(0,9),'new proof reopens the oldest held notices before the cursor');
+  assert.equal(restored.length,10);
+  assert.ok(ids.indexOf(restored[9].id)>=16,'one proved tail row keeps its turn even after the head recovers');
   f.advance(100);
   assert.equal(f.store.startAttempt(restored[0].id,null),null,'a returned row does not retain proof after it expires');
   assert.deepEqual({...f.store.db.prepare('SELECT state,attempts FROM notifications WHERE id=?').get(ids[0])},{state:'pending',attempts:0});
