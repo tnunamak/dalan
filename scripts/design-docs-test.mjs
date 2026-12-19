@@ -46,6 +46,15 @@ if (!/^The store key is SHA-256 over the UTF-8 compact JSON encoding of this fix
 }
 // END companion contract assertions.
 
+// Materialization base precedence is a frozen admission contract, not current steward configuration.
+const publishHelp=readFileSync(resolve(root,'src/cli-help.mjs'),'utf8');
+const publishGuide=readFileSync(resolve(root,'docs/features/publish-pr.md'),'utf8');
+if(!publishGuide.includes('the frozen owner fallback')||!publishGuide.includes('does not redirect already-admitted work')||
+  !publishGuide.includes('target_branch displays only the requester branch')||
+  !publishHelp.includes('frozen owner fallback from admission')) {
+  fail('publish-pr.md and materialize help: distinguish the frozen fallback from requester display and later owner edits');
+}
+
 // Protect named core entry points from direct imports of owner configuration
 // and client/orchestration adapters. This is an import-direction guard, not a
 // claim that every existing transitive dependency has already been extracted.
