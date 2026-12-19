@@ -1,3 +1,4 @@
+import { executorReadinessRefusal } from './executor-readiness-boundary.mjs';
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
@@ -624,6 +625,8 @@ export class Store {
   // The claim that asked an open parked question: its own replayed ask is answered from the park.
   parkedClaim(id,claimId) { return !!this.db.prepare("SELECT 1 FROM question_parks WHERE request_id=? AND claim_id=? AND state IN ('parked','input_ready')").get(id,claimId); }
   constructor(file, options={}) {
+    // Private embedding seam only; no worker payload can configure it.
+    this.executorReadinessGate=options.executorReadinessGate??null;
     this.resumeIdleOption=options.resumeIdleMs;
     this.workers=options.workers??LEGACY_PROFILE;
     this.admitClaimCapabilities=options.admitClaimCapabilities??null;
@@ -6594,16 +6597,18 @@ export class Store {
     if(park&&takeover&&this.stopUnprovedHold(id,old.claim_id)?.reason===PARK_HOLD_REASON&&!this.expiredEpochReleasable(old)) throw parkedHolderRefusal(id,park);
     // The held run repeats its own claim (same claimant, subject and acquisition): it continues under the same epoch.
     const holderReturns=takeover&&acquisitionId!==null&&old.claimant===claimant&&old.subject===subject&&old.acquisition_id===acquisitionId;
-    if(holderReturns) this.holdExpiredForHolder(old);
-    if(holderReturns&&this.leaseExpired(old)&&this.stopUnprovedHold(id,old.claim_id)) {
+    const readinessOptedIn=this.executorReadinessGate?.enabled===true;
+    if(holderReturns&&!readinessOptedIn) this.holdExpiredForHolder(old);
+    if(holderReturns&&!readinessOptedIn&&this.leaseExpired(old)&&this.stopUnprovedHold(id,old.claim_id)) {
       this.assertRetryConnection(id,old,worker,connectionId);
       this.reviveHeldClaim(old);
     }
     if(this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id)??old,claimant,subject,acquisitionId)) {
       this.assertRetryConnection(id,old,worker,connectionId);
-      if(batchMode!=='retry') {this.touchHeldClaim(id,old.claim_id,subject,worker);this.markNotesSeen(id,subject,worker);}
+      if(batchMode!=='retry'&&!readinessOptedIn) {this.touchHeldClaim(id,old.claim_id,subject,worker);this.markNotesSeen(id,subject,worker);}
       return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationClaimFields(id)};
     }
+    if(readinessOptedIn&&old&&acquisitionId!==null&&old.acquisition_id===acquisitionId) throw new Error('stale_authority: this acquisition cannot grant a new epoch');
     if(takeover&&this.leaseExpired(old)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until));
     // W4: every new grant (claim, finish refill, policy acquire, handoff launch) checks drain health and this job's envelope.
     this.settlement.assertClaimableInTransaction(id);
@@ -6613,6 +6618,14 @@ export class Store {
     // Exact retries return above. Re-evaluate the required capabilities before granting a new epoch.
     if(a.required_capabilities) this.admitClaimCapabilities?.(worker,a.execution,JSON.parse(a.required_capabilities));
     this.assertAllocatorGrant(worker,a.execution,handoffStartMs===null?'claim':'handoff');
+    if(readinessOptedIn) {
+      // Observe within this same writer, ahead of chooser commits and capacity mutations.
+      // Actual seat checks remain the existing allocator checks below/inside rotation.
+      const facts=this.executorReadinessGate.read?.({id,worker,subject,connectionId,runCap,leaseMs,runTimeoutMs});
+      const reason=facts?.binding?.worker===worker&&facts?.binding?.connection===connectionId
+        ?executorReadinessRefusal({...facts,enabled:true}):'workspace_unavailable';
+      if(reason) protocolError(reason);
+    }
     if(old && (old.state!=='active' || this.leaseExpired(old))) this.assertRegrantReady(old);
     if(takeover&&this.leaseExpired(old)) this.assertStopProvedForTakeover(old);
     // W4 returning poll: a resume continues the held run's tuple, so only the credential it was granted under may resume it.
