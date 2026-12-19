@@ -1735,8 +1735,13 @@ function materializeFixture({ mainHasShip = false } = {}) {
     process.exit(spawnSync('git',mapped,{stdio:'inherit',env:{...process.env,...(network&&mapped.includes(${JSON.stringify(bare)})?{GIT_ALLOW_PROTOCOL:'file'}:{})}}).status??1);`);
   executable(path.join(dir, 'gh'), `
     const fs=require('node:fs'),{execFileSync}=require('node:child_process'); const args=process.argv.slice(2);${ghTargetStub('args')}
-    if(args[0]==='auth') process.exit(0);
+    if(args[0]==='auth'){ console.log('Logged in to github.com account fixture'); process.exit(0); }
     else if(args[0]==='repo'&&args[1]==='view') console.log('main');
+    else if(args[0]==='pr'&&args[1]==='list'){
+      // Honest lookup: the pull requests this fake created for the asked head, none otherwise.
+      const asked=args[args.indexOf('--head')+1];
+      let made=[]; try{ made=fs.readFileSync(${JSON.stringify(trace)},'utf8').trim().split('\\n').filter(Boolean).map(l=>JSON.parse(l)); }catch{}
+      for(const c of made) if(c[c.indexOf('--head')+1]===asked) console.log('https://github.com/${REPO}/pull/5'); }
     else if(args[0]==='pr'&&args[1]==='create'){ fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
       fs.writeFileSync(${JSON.stringify(head)},JSON.stringify({head:args[args.indexOf('--head')+1],base:args[args.indexOf('--base')+1]}));
       console.log('https://github.com/${REPO}/pull/5'); }
