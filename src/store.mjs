@@ -629,6 +629,7 @@ export class Store {
     this.resumeIdleOption=options.resumeIdleMs;
     this.workers=options.workers??LEGACY_PROFILE;
     this.admitClaimCapabilities=options.admitClaimCapabilities??null;
+    this.readPickupAttemptEvidence=options.readPickupAttemptEvidence??null;
     // W1-08: the policy work admission check list and get use (server admitPolicyWorker); a takeover of a pull child needs it to read the queued orders it must wait behind.
     this.policyAdmit=options.admitPolicyWorker??null;
     this.destinationProfile=options.destinationProfile??null;
@@ -8628,6 +8629,7 @@ export class Store {
     const eligible=this.deadlineEligibility();
     this.deadlines.sweep(this.stamp(),{pickupClosure:row=>this.pickupDeadlineClosure(row,eligible),
       claimStillActive:row=>this.deadlineClaimActive(row),allLanesStarted:worker=>this.allDeadlineLanesStarted(worker)});
+    sameJobAttempts.moveLapsedPickups(this);
     this.scanPickupNotices();
   }); }
   // Why a waiting job's pickup clock is or is not running now. Only 'eligible' can count toward a pickup notice.

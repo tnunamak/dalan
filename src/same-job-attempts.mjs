@@ -238,17 +238,84 @@ export function handOverAfterRelease(store,old,{endType}) {
       if(error.code==='attempt_route_not_approved'||error.code==='attempt_release_unproved') return null;
       throw error;
     }
-    const at=store.stamp();
-    openWorkerGate(store,id,route.worker);
-    const {changes}=db.prepare(`UPDATE assignments SET target_worker=?,reserve_hold=0,listed_count=0,last_listed_at=NULL,skipped_at=NULL,
-      passed_over=0,eligible_since=NULL WHERE request_id=? AND status='queued' AND target_worker=?`).run(route.worker,id,old.worker);
-    closeWorkerGate(store,id);
-    if(changes!==1) throw fail('attempt_revision_changed');
-    db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id);
-    store.deadlines.closePickup(id,'re_placed',at);
-    store.lifecycle(id,'attempt_ended','system',`attempt ${cur.number}: ${endType}`,old);
-    store.lifecycle(id,'queued','system',`handed_over to ${route.worker}`,null);
-    return {from:old.worker,to:route.worker};
+    return placeNextAttempt(store,id,old.worker,route.worker,cur.number,endType,old);
   }
   return null;
+}
+
+
+function placeNextAttempt(store,id,from,to,number,reason,old=null) {
+  const db=store.db,at=store.stamp();
+  openWorkerGate(store,id,to);
+  const {changes}=db.prepare(`UPDATE assignments SET target_worker=?,reserve_hold=0,listed_count=0,last_listed_at=NULL,skipped_at=NULL,
+    passed_over=0,eligible_since=NULL WHERE request_id=? AND status='queued' AND target_worker=?`).run(to,id,from);
+  closeWorkerGate(store,id);
+  if(changes!==1) throw fail('attempt_revision_changed');
+  db.prepare('DELETE FROM admission_reservations WHERE request_id=?').run(id);
+  store.deadlines.closePickup(id,'re_placed',at);
+  store.lifecycle(id,'attempt_ended','system',`attempt ${number}: ${reason}`,old);
+  store.lifecycle(id,'queued','system',`handed_over to ${to}`,null);
+  return {from,to};
+}
+
+const routeMatches=(a,b)=>!!a&&['worker','relationship','repoGrant','scope','reader','execution','capabilities'].every(key=>a?.[key]===b[key]);
+const pickupFactFields=['job','attempt','revision','pickup','wake','worker','generation','lapsedAt'];
+
+// Deadline evidence says when to check, not that an offer never escaped or the
+// owner still authorizes another route. Require the admitted ledger and an
+// exact trusted synchronous observation; the ordinary server supplies neither.
+export function moveLapsedPickups(store) {
+  if(!attemptsEnabled(store)||typeof store.readPickupAttemptEvidence!=='function'||store.paused())return;
+  const db=store.db; need(db);
+  const rows=db.prepare(`SELECT p.id,p.request_id FROM pickup_deadlines p JOIN same_job_attempt_ledgers a ON a.job=p.request_id
+    WHERE p.closed_at IS NULL AND p.lapsed_at IS NOT NULL ORDER BY p.id`).all();
+  for(const {id:pickup,request_id:id} of rows) {
+    const readPickup=()=>db.prepare(`SELECT * FROM pickup_deadlines WHERE id=? AND request_id=? AND closed_at IS NULL
+      AND lapsed_at IS NOT NULL AND capacity_state='known' AND claim_id IS NULL`).get(pickup,id);
+    const readAssignment=()=>db.prepare(`SELECT a.* FROM assignments a WHERE request_id=? AND status='queued' AND cancelled_at IS NULL
+      AND relationship_id IS NULL AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.request_id=a.request_id)
+      AND NOT EXISTS(SELECT 1 FROM lifecycle_events e WHERE e.request_id=a.request_id AND e.type='claimed')
+      AND NOT EXISTS(SELECT 1 FROM facade_withdrawals f WHERE f.request_id=a.request_id)`).get(id);
+    const p=readPickup(),a=readAssignment();
+    if(!p||!a||a.target_worker!==p.worker||store.pickupDeadlineClosure(p)||store.isProtocolJob(id)||
+      store.pullQueue.row(id)||hasLocalAttachment(db,id))continue;
+    let held,payload;
+    try { held=readRow(db,id);payload=JSON.parse(a.payload); } catch { continue; }
+    const {ledger,revision}=held??{};
+    const cur=ledger?.attempts?.at(-1), setting=store.limits.sameJobAttempts;
+    if(!cur||ledger.terminal||ledger.handOver!==true||ledger.pinned!==undefined||payload.attempts?.pin!==undefined||
+      payload.attempts?.opt_out===true||payload.execution_scope!=='read-only'||payload.output_paths?.length||
+      cur.grant||!['queued','offered'].includes(cur.stage)||!routeMatches(cur.route,routeFor(a,payload,p.worker))||
+      !Array.isArray(ledger.routes)||ledger.attempts.length>=Math.min(ledger.cap,setting.cap))continue;
+    const now=store.nowMs(),generation=`boot:${store.leaseBootId??store.startedMs}`;
+    for(const route of ledger.routes) {
+      const allowed=()=>attemptsEnabled(store)&&!store.paused()&&store.limits.sameJobAttempts.workers.includes(route?.worker)&&
+        ledger.attempts.length<store.limits.sameJobAttempts.cap;
+      if(!allowed()||ledger.attempts.some(x=>x.route.worker===route.worker)||
+        !routeMatches(route,routeFor(a,payload,route.worker)))continue;
+      const facts=Object.freeze({job:id,attempt:cur.number,revision,pickup,wake:p.wake_id,worker:p.worker,generation,
+        lapsedAt:p.lapsed_at,nextRoute:Object.freeze({...route})});
+      let proof;
+      try { proof=store.readPickupAttemptEvidence(facts); } catch { continue; }
+      if(proof?.then) { Promise.resolve(proof).catch(()=>{}); continue; }
+      if(proof?.ownerConsent!==true||pickupFactFields.some(key=>proof[key]!==facts[key])||
+        !routeMatches(proof.nextRoute,route)||proof.reason?.type!=='handed_back')continue;
+      // Re-read the selected assignment, pickup and route after obtaining evidence.
+      const current=readAssignment(), currentPickup=readPickup();
+      if(!current||!currentPickup||current.target_worker!==a.target_worker||current.payload!==a.payload||
+        currentPickup.wake_id!==p.wake_id||currentPickup.worker!==p.worker||currentPickup.lapsed_at!==p.lapsed_at||
+        store.pickupDeadlineClosure(currentPickup)||!allowed()||
+        !routeMatches(route,routeFor(current,payload,route.worker))||!routeReady(store,current,payload,route.worker))continue;
+      try {
+        moveAttemptInTransaction(db,{job:id,expectedRevision:revision,readFacts:()=>({now,consent:true,route,available:true,generation,
+          observation:{generation,ready:true,checkedAt:now,validThrough:now,route},
+          retirement:proof.retirement,reason:proof.reason})});
+      } catch(error) {
+        if(['attempt_route_not_approved','attempt_release_unproved','attempt_revision_changed','attempt_ledger_invalid'].includes(error.code))break;
+        throw error;
+      }
+      placeNextAttempt(store,id,a.target_worker,route.worker,cur.number,'handed_back');
+      break;
+    }
+  }
 }

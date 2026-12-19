@@ -7,6 +7,7 @@ import {test} from 'node:test';
 import {Store,loadRedeliveryLimits} from './store.mjs';
 import {lifecycleTypes} from './lifecycle.mjs';
 import {recordGrant} from './same-job-attempts.mjs';
+import {openAttemptLedger} from './same-job-attempt-core.mjs';
 import {formatGetSummary} from './get-summary.mjs';
 import {parseWorkers} from './workers.mjs';
 
@@ -199,12 +200,12 @@ test('upgrade: a copy of the current schema without attempts or the new event ty
 
 // Two named workers, each with a live built-in connection, so a job can be handed from dot to muse.
 const conn={dot:'conn-dot',muse:'conn-muse'};
-function pair(t,{attempts={enabled:true,cap:3,workers:['muse']},second=true}={}) {
+function pair(t,{attempts={enabled:true,cap:3,workers:['muse']},second=true,readPickupAttemptEvidence}={}) {
   let now=start;
   const workers=parseWorkers({workers:{dot:{unmediated_effects:false},...(second?{muse:{unmediated_effects:false}}:{})}},
     {builtin:true,builtinConnectionIds:()=>Object.values(conn)});
   const store=new Store(':memory:',{capacity:8,now:()=>now,elapsedNow:()=>now,bootId:'fixture-boot',workers,destinationProfile:()=>workers,
-    connectionIsLive:id=>Object.values(conn).includes(id)});
+    connectionIsLive:id=>Object.values(conn).includes(id),readPickupAttemptEvidence});
   store.limits.workerClaimSilenceMs={dot:silence,muse:silence};
   if(attempts) store.limits.sameJobAttempts=attempts;
   for(const w of second?['dot','muse']:['dot'])
@@ -276,3 +277,86 @@ test('an authenticated release hands the job back; the cap, an opt-out, a pin, a
   assert.deepEqual(held.store.sweepStaleLeases(),[]);
   assert.deepEqual([held.store.get('job_held').target_worker,held.store.get('job_held').status,held.store.get('job_held').attempts.list.length],['dot','claimed',1]);
 });
+
+
+function pickupMoveFixture(t,{condition='valid',mode='offered'}={}) {
+  const id='pickup-move';
+  let reads=0;
+  const f=pair(t,{readPickupAttemptEvidence:facts=>{
+    reads++;
+    const {job,attempt,wake}=facts;
+    if(condition==='unverified')return null;
+    if(condition==='throws')throw new Error('inert authority unavailable');
+    if(condition==='async')return Promise.resolve({});
+    return {...facts,ownerConsent:condition!=='consent',reason:{type:'handed_back'},
+      ...(condition==='wrong-revision'?{revision:facts.revision-1}:{}),
+      ...(condition==='wrong-wake'?{wake:'unrelated'}:{}),
+      ...(condition==='wrong-next'?{nextRoute:{...facts.nextRoute,execution:'host'}}:{}),
+      ...(condition==='wrong-generation'?{generation:'earlier-boot'}:{}),
+      retirement:{job,number:attempt,
+        ...(mode==='offered'?{kind:'verified_non_start',offer:condition==='wrong-offer'?'unrelated':wake}:
+          {kind:'durable_never_disclosed'})}};
+  }});
+  const {store}=f;
+  f.submit(id,condition==='pinned'?{attempts:{pin:'dot'}}:condition==='opted-out'?{attempts:{opt_out:true}}:{});
+  store.deadlineEligibleJobs=()=>[{request_id:id}]; // inert eligibility seam; actual pickup sweep owns the deadline cut
+  const wake='fixture-wake';
+  store.db.prepare("INSERT INTO pickup_deadlines(request_id,worker,wake_id,capacity_state,opened_at,bound_ms) VALUES(?,'dot',?,'known',?,1000)")
+    .run(id,wake,new Date(start).toISOString());
+  const route=worker=>({worker,relationship:'none',repoGrant:worker+'/none',scope:'read-only',reader:'owner',execution:'worker',capabilities:'none'});
+  const firstRoute=route('dot'), nextRoute=route('muse');
+  const ledger=openAttemptLedger({enabled:true,ownerConsent:true,publicReadOnly:true,externalActions:false,attachments:false,
+    job:id,revision:1,deadline:start+30_000,cap:2,routes:[firstRoute,nextRoute],firstRoute});
+  if(mode==='offered')Object.assign(ledger.attempts[0],{stage:'offered',disclosed:true,offer:wake});
+  if(condition!=='no-ledger')store.db.prepare('INSERT INTO same_job_attempt_ledgers VALUES(?,?,?)').run(id,1,JSON.stringify(ledger));
+  if(condition==='off')delete store.limits.sameJobAttempts;
+  if(condition==='no-reader')delete store.readPickupAttemptEvidence;
+  if(condition==='removed-route')store.limits.sameJobAttempts.workers=[];
+  if(condition==='missing-profile')store.workers=parseWorkers({workers:{dot:{unmediated_effects:false}}},{builtin:true});
+  if(condition==='old-claim'){
+    f.claim('dot',id,'inert-grant');
+    store.db.prepare("UPDATE assignments SET status='queued' WHERE request_id=?").run(id);
+    store.db.prepare("UPDATE pickup_deadlines SET closed_at=NULL,closed_reason=NULL WHERE request_id=?").run(id);
+  }
+  return {...f,id,reads:()=>reads,row:()=>store.db.prepare('SELECT * FROM pickup_deadlines WHERE request_id=?').get(id)};
+}
+
+test('pickup lapse moves the same never-claimed job only with exact owner authority and qualified non-start',t=>{
+  const f=pickupMoveFixture(t);
+  const before=f.store.get(f.id);
+  f.tick(750); f.store.sweepDispatchDeadlines();
+  assert.equal(f.row().lapsed_at,null);
+  assert.equal(f.reads(),0);
+  f.tick(250); f.store.sweepDispatchDeadlines();
+  const after=f.store.get(f.id);
+  assert.equal(after.target_worker,'muse');
+  assert.equal(after.status,'queued');
+  assert.equal(after.request_id,before.request_id);
+  assert.equal(after.valid_until,before.valid_until);
+  assert.equal(after.claim??null,null);
+  assert.equal(after.report,null);
+  assert.equal(f.row().closed_reason,'re_placed');
+  assert.deepEqual(after.attempts.list,[{number:1,worker:'dot',stage:'ended',end_reason:'handed_back'},{number:2,worker:'muse',stage:'queued'}]);
+  assert.equal(f.store.db.prepare('SELECT revision FROM same_job_attempt_ledgers WHERE job=?').get(f.id).revision,2);
+  f.store.sweepDispatchDeadlines();
+  assert.equal(f.reads(),1,'only the original open row can move this attempt');
+});
+
+test('pickup lapse can retire an exact never-disclosed queued attempt, but never by absence of claim alone',t=>{
+  const f=pickupMoveFixture(t,{mode:'queued'});
+  f.tick(1000); f.store.sweepDispatchDeadlines();
+  assert.equal(f.store.get(f.id).target_worker,'muse');
+});
+
+for(const condition of ['off','no-ledger','no-reader','unverified','throws','async','consent','wrong-revision','wrong-wake','wrong-next','wrong-generation','wrong-offer','pinned','opted-out','removed-route','missing-profile','old-claim']){
+  test('pickup lapse leaves placement unchanged: '+condition,t=>{
+    const f=pickupMoveFixture(t,{condition});
+    const revision=()=>f.store.db.prepare('SELECT revision FROM same_job_attempt_ledgers WHERE job=?').get(f.id)?.revision;
+    const before=revision();
+    f.tick(1000); f.store.sweepDispatchDeadlines();
+    assert.ok(f.row().lapsed_at,'deadline remains observable even when no move is authorized');
+    assert.equal(f.store.get(f.id).target_worker,'dot');
+    assert.equal(revision(),before);
+    assert.equal(f.row().closed_at,null);
+  });
+}
