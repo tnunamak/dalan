@@ -1,13 +1,12 @@
 // W1-03 route reservation width (v3 W1.1 line 104, Amendment 6 W1-03; audit ruling 12-14 option (b)).
 // One authenticated poll (a batch claim, or list_pending's claim advice) reserves at most the route's width in fresh
-// seats. A route with no record is unqualified and has width W1_UNQUALIFIED_RESERVATION_WIDTH (1). The owner may record
-// a wider route for one worker, with an evidence note; the record never exceeds the worker's live job limit, and
-// removing it returns the route to width 1 at the next poll. Reached through the admin socket (dalan pool set-width).
+// seats. The owner may record a ceiling for one worker, with an evidence note; this local record is not an installation
+// qualification. The effective width defaults to W1_UNQUALIFIED_RESERVATION_WIDTH until the exact connection is qualified.
+// Reached through the admin socket (dalan pool set-width).
 import { W1_UNQUALIFIED_RESERVATION_WIDTH } from './w1-chooser.mjs';
 import { W1_PENDING_START_POLICY, W1_LEGACY_START_POLICY } from './w1-exchange-ledger.mjs';
 
-// W1 v3-silent: v3 does not say how a route becomes qualified. v1: an owner-set record per worker with an evidence
-// note (audit ruling 12-14). The owner actor is the admin socket's operator key, as for dalan pool set-cap.
+// The owner actor for this ceiling is the admin socket's operator key, as for dalan pool set-cap.
 export const ROUTE_WIDTH_ACTOR = 'operator';
 const EVIDENCE_MAX = 1000;
 const refusal = (error, message, details = {}) => Object.assign(new Error(JSON.stringify({ error, message, ...details })), { code: error });
@@ -44,13 +43,14 @@ const record = (store, worker) => store.db.prepare('SELECT * FROM w1_route_width
 // finish_handoff without max_jobs). Only an explicit declaration narrows a route (v3 Amendment 6 W1-03, M-084).
 const declaredMaxJobs = (store, worker) => store.workers.workers.get(worker)?.finishHandoff?.declaredMaxJobs ?? null;
 
-// The width one poll of this worker's route may reserve now, and where it comes from. A record is clamped to the
-// worker's current live job limit and, when declared, its declared max_jobs, so a later lowering of either narrows it.
+// The worker-wide ceiling, not the effective width of a connection. Clamp it
+// to today's live job limit and declared max_jobs; keep exact route admission separate.
 export function routeWidth(store, worker) {
   const row = record(store, worker), limit = store.workerClaimLimit(worker), declared = declaredMaxJobs(store, worker);
   const bound = declared === null ? limit : Math.min(limit, declared);
   if (row?.width == null) return { worker, width: W1_UNQUALIFIED_RESERVATION_WIDTH, source: 'default', declared_max_jobs: declared, generation: row?.generation ?? 0 };
   return { worker, width: Math.max(W1_UNQUALIFIED_RESERVATION_WIDTH, Math.min(row.width, bound)), source: 'record', recorded_width: row.width, live_connection_required: true,
+    effective_width: W1_UNQUALIFIED_RESERVATION_WIDTH, installation_qualification: 'unqualified',
     job_limit: limit, declared_max_jobs: declared, evidence: row.evidence, set_by: row.set_by, set_at: row.set_at, generation: row.generation };
 }
 

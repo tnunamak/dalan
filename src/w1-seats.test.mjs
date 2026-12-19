@@ -55,14 +55,16 @@ test('a route with no record gets exactly one seat per poll, and the advice widt
   assert.equal(f.store.reservationWidth(worker), 1);
 });
 
-test('a route with a record of N gets at most N seats per poll; removing it returns to one at the next poll', async t => {
+test('a worker width record stays a ceiling, not a live connection qualification', async t => {
   withW1(t, true);
   const connectionId='seat-test-connection';
   const f = fixture(t,{}, {destinationProfile:()=>LEGACY_PROFILE,connectionIsLive:id=>id===connectionId});
   const set = f.store.setRouteWidth(worker, 3, { evidence: 'measured: pool-a starts 3 jobs from one poll', expectedGeneration: 0, actor: 'operator' });
   assert.deepEqual([set.width, set.source, set.generation], [3, 'record', 1]);
-  assert.equal((await f.batch(8,connectionId)).granted, 3);
-  assert.equal((await f.batch(2,connectionId)).granted, 2, 'the worker may ask for fewer');
+  assert.equal(set.effective_width,1);
+  assert.equal(set.installation_qualification,'unqualified');
+  assert.equal((await f.batch(8,connectionId)).granted, 1);
+  assert.equal((await f.batch(2,connectionId)).granted, 1, 'live connection does not inherit worker ceiling');
   f.store.setRouteWidth(worker, null, { expectedGeneration: 1, actor: 'operator' });
   assert.equal(f.store.routeWidths().find(w => w.worker === worker).source, 'default');
   assert.equal((await f.batch(8,connectionId)).granted, 1);
