@@ -1243,8 +1243,11 @@ export function awaitSubmissionScanner(worker, assignment, options = {}) {
     });
   });
 }
-if(!isMainThread&&workerData?.operation==='submission') {
+// Run after the whole module graph has evaluated. This file sits in an import cycle (projects -> host-budget -> prepared-pnpm -> here),
+// so a worker whose first import reaches the cycle through another module (a test preload, for example) would otherwise run the scan
+// while projects.mjs is still initialising, and fail with "Cannot access 'mirrorRoot' before initialization".
+if(!isMainThread&&workerData?.operation==='submission') setImmediate(()=>{
   for(const secret of workerData.secrets??[]) registerSecret(secret);
   try {const warnings=[];parentPort.postMessage({assignment:validateSubmission(workerData.assignment,{...workerData.options,warnings}),warnings});}
   catch(error) {parentPort.postMessage({error:error.message,code:error.code,suggested_scope_paths:error.suggested_scope_paths,candidates:error.candidates,sensitive_path:error.sensitive_path,sensitive_field:error.sensitive_field,expandedPayload:error.expandedPayload??null,pinnedSourceUnavailable:error.pinnedSourceUnavailable===true});}
-}
+});
