@@ -231,7 +231,19 @@ export const homeIdOf = dbFile => createHash('sha256').update(path.join(fs.realp
 const sha = text => createHash('sha256').update(text).digest('hex');
 const sign = (key, record) => createHmac('sha256', key).update(JSON.stringify(record)).digest('base64');
 const nameOf = generation => `checkpoint-${String(generation).padStart(10, '0')}.json`;
-const listNames = dir => { try { return fs.readdirSync(dir).filter(name => /^checkpoint-\d{10}\.json$/.test(name)).sort(); } catch { return []; } };
+function listNames(dir,{allowMissing=false}={}) {
+  try {
+    return fs.readdirSync(dir).filter(name => /^checkpoint-\d{10}\.json$/.test(name)).sort();
+  } catch(error) {
+    if(allowMissing&&error.code==='ENOENT') {
+      // Readdir can also say ENOENT for an existing but dangling directory
+      // entry or a concurrent change. Only a missing entry is absence.
+      try { fs.lstatSync(dir); }
+      catch(missing) { if(missing.code==='ENOENT')return []; }
+    }
+    throw error;
+  }
+}
 
 function witnessKey(dir, create) {
   const file = path.join(dir, 'witness.key');
@@ -287,9 +299,11 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
   const dir = path.join(witnessRoot, homeId), temps = [];
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Enumerate before creating a key, repairing the head or writing any checkpoint.
+    const names = listNames(dir);
     const key = witnessKey(dir, true);
     if (!key) throw new Error('the witness key is damaged or not mode 0600');
-    const names = listNames(dir), last = names.length ? readRecord(dir, names.at(-1), key) : null;
+    const last = names.length ? readRecord(dir, names.at(-1), key) : null;
     if (names.length && !last) throw new Error(`the newest checkpoint ${names.at(-1)} does not verify`);
     if (last && last.record.home_id !== homeId) throw new Error(`the newest checkpoint ${names.at(-1)} belongs to another home`);
     // The signed head names generations that no longer exist when the tail was deleted. A new checkpoint never reuses such a generation:
@@ -312,7 +326,8 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
     fs.unlinkSync(temp);
     const dirFd = fs.openSync(dir, 'r'); try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
     writeHead(dir, key, record, fs.readFileSync(file, 'utf8'));
-    for (const old of listNames(dir).slice(0, -KEEP)) fs.unlinkSync(path.join(dir, old));
+    // Prune only generations from the successful pre-write enumeration.
+    for (const old of names.slice(0, Math.max(0,names.length+1-KEEP))) fs.unlinkSync(path.join(dir, old));
     return record;
   } catch (error) {
     for (const leftover of temps) fs.rmSync(leftover, { force: true });
@@ -322,7 +337,11 @@ export function writeWitness(witnessRoot, homeId, { kind, state, issuer, copy })
 
 // The newest checkpoint, after checking its signature and its link to the one before it.
 export function latestWitness(witnessRoot, homeId) {
-  const dir = path.join(witnessRoot, homeId), names = listNames(dir);
+  const dir = path.join(witnessRoot, homeId);
+  let names;
+  try { names=listNames(dir,{allowMissing:true}); }
+  catch { throw unverifiedRestore('restore_witness_unavailable',
+    `the witness checkpoints in ${dir} cannot be enumerated; which state is latest cannot be shown. Nothing was changed. Check access to the witness directory and try again.`); }
   if (!names.length) throw unverifiedRestore('restore_witness_missing', `there is no witness checkpoint for this home in ${dir}. Without one Dalan cannot show that this copy is the latest state, so it is archive-only: nothing was changed. Open it read-only with \`dalan restore FILE --archive OUT\`, or take a new checkpoint with \`dalan backup\` while the database is healthy.`);
   const key = witnessKey(dir, false);
   const newest = key ? readRecord(dir, names.at(-1), key) : null;
