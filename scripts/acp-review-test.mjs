@@ -47,7 +47,7 @@ async function fixture(test) {
       const body = bytes ? JSON.parse(bytes) : {}, rid = url.searchParams.get('id') ?? body.id ?? body.assignment?.request_id;
       if (await hook({ req, res, url, body, rid, json })) return;
       const row = rows.get(rid);
-      if (url.pathname === '/get') return row ? json(res, {target_worker:'dot',...row}) : json(res, { error: 'assignment not found' }, 400);
+      if (url.pathname === '/get') return row ? json(res, {target_worker:'dot',request_id:rid,...row}) : json(res, { error: 'assignment not found' }, 400);
       if (url.pathname === '/status') return json(res, { default_worker: 'dot', counts: [], throttle: {} });
       if (url.pathname === '/submit-preview') return json(res, { dry_run: true, stored: false, verdict: 'admissible', reasons: [] });
       if (url.pathname === '/submit') { rows.set(rid, { assignment: body.assignment, target_worker: body.worker ?? 'dot', status: 'queued' }); return json(res, { status: 'queued' }); }
