@@ -155,6 +155,13 @@ test('the package names the commands it installs', () => {
     'qualification/mcp.json', 'qualification/protocol-v0.json', 'qualification/README.md',
     'contracts/adapter-qualification.schema.json',
     'integrations/harnesses/copilot/.github/agents/dalan.agent.md',
+    // The packaged Codex plugin is generated from these at install time:
+    // without any one of them the generated plugin loses the shared
+    // when-to-delegate skill text the Claude Code skill carries.
+    'integrations/harnesses/codex/generate.mjs',
+    'integrations/harnesses/shared/SKILL.md',
+    'integrations/harnesses/shared/contract.json',
+    'integrations/harnesses/claude/skills/dalan/SKILL.md',
     'scripts/worker-probe-canary.mjs', 'scripts/verify-worker-instruction-canary.mjs',
   ]) assert.ok(files.has(required), `${required} ships`);
 });
