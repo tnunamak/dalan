@@ -48,3 +48,43 @@ test('a nudge about a job that is cancelled no longer counts as unread',t=>{
   assert.deepEqual(store.unreadByKind(worker),{message:1});
   assert.equal(store.getMessage(nudge.message_id,worker).text,'about the doomed job','a closed message stays readable by id');
 });
+
+test('more than a page of retained closed messages neither fills the inbox page nor costs a query per row',t=>{
+  const {store,submit}=fixture(t);
+  submit('job-long-finished');
+  const claim=store.claim('job-long-finished','dot',subject,8);
+  store.finish('job-long-finished',claim.claim_id,'completed','done','done',subject,null,worker);
+  // 60 retained closed rows, every one older than anything unread: a page cut before the closed
+  // rows are excluded would show none of the unread messages, and a per-row check would prepare
+  // two queries for each of them on every poll.
+  const insert=store.db.prepare("INSERT INTO messages(message_id,text,text_sha256,preview,status,created_at,target_worker) VALUES(?,?,?,?,'pending',?,?)");
+  const bind=store.db.prepare('INSERT INTO work_messages(message_id,request_id) VALUES(?,?)');
+  for(let i=0;i<60;i++) {
+    const id=`closed-${i}`;
+    insert.run(id,'old nudge','x'.repeat(64),'old nudge',`2020-01-01T00:${String(i).padStart(2,'0')}:00.000Z`,worker);
+    bind.run(id,'job-long-finished');
+  }
+  submit('job-open');
+  const open=store.tell('about the open job',null,{requestId:'job-open',capability:'owner'});
+  const loose=[store.tell('loose one',worker),store.tell('loose two',worker)];
+  const unread=[open.message_id,...loose.map(m=>m.message_id)].sort();
+  const countPrepares=fn=>{
+    let prepares=0;
+    const prepare=store.db.prepare.bind(store.db);
+    store.db.prepare=(...args)=>{ prepares++; return prepare(...args); };
+    try { return {value:fn(),prepares}; } finally { store.db.prepare=prepare; }
+  };
+  const page=countPrepares(()=>store.listMessages(worker));
+  assert.deepEqual(page.value.map(m=>m.message_id).sort(),unread,'the page holds the unread messages, not the retained closed rows');
+  assert.equal(page.value.find(m=>m.message_id===open.message_id).bound_request_id,'job-open');
+  assert.ok(page.prepares<=2,`inbox page prepared ${page.prepares} queries; retained closed rows must not cost a query each`);
+  const count=countPrepares(()=>store.unreadByKind(worker));
+  assert.deepEqual(count.value,{message:3},'the unread count excludes every retained closed row');
+  assert.ok(count.prepares<=2,`unread count prepared ${count.prepares} queries; retained closed rows must not cost a query each`);
+  // The list_pending reply reuses the listing's own inbox projection for its unread count
+  // instead of scanning the pending messages a second time.
+  const inbox={};
+  const listed=store.listPending(worker,{inbox});
+  assert.equal(inbox.unread,3);
+  assert.deepEqual(listed.filter(x=>x.kind==='message').map(x=>x.request_id).sort(),unread);
+});
