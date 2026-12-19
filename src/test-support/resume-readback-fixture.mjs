@@ -1,11 +1,14 @@
 // Inert Store rows for route readback tests. No runner or external session is launched.
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {MASTER_ROUTE,sessionFingerprint,WAKE_HARNESS} from '../w2-wake-service.mjs';
 import {qualifySessionRoute,recordW24Receipt,W24_PARTS} from '../w2-route-qualification.mjs';
 
 export const resumeReadbackSession='595cb45e-a67f-4ec0-8c62-727ae9870028';
 export const resumeReadbackRoute="resume:claude:"+resumeReadbackSession;
 export const resumeReadbackInstallation={installationId:'fixture-readback-installation',incarnation:1,isolation:'same-uid'};
+// The wire fixture's bridge observes this edition through fixture-consumer-preload.
+export const resumeReadbackFingerprint=installation=>sessionFingerprint(installation,'fixture-supervisor-edition');
 
 export function recordedResumeFixture(db,{now,qualified=true}={}) {
   const inst=resumeReadbackInstallation,id=inst.installationId;
@@ -23,8 +26,16 @@ export function recordedResumeFixture(db,{now,qualified=true}={}) {
   return inst;
 }
 
-export function qualifyResumeReadbackFixture(db,now) {
+export function qualifyResumeReadbackFixture(db,now,{servingReleaseId=null}={}) {
   const installation=resumeReadbackInstallation;
-  for(const route of [MASTER_ROUTE,resumeReadbackRoute])
-    assert.equal(qualifySessionRoute(db,{route,installation,fingerprint:sessionFingerprint(installation),now:{status:'verified',L:now,U:now}}).ok,true);
+  const w24Fingerprint=resumeReadbackFingerprint(installation);
+  const scope={route:MASTER_ROUTE,installation,fingerprint:w24Fingerprint};
+  for(const part of W24_PARTS) recordW24Receipt(db,{part,evidenceRef:'fixture-scoped-w24-'+part,now,scope});
+  const fingerprint=servingReleaseId===null?w24Fingerprint:{...w24Fingerprint,
+    release:'catalog-bound:'+createHash('sha256').update(JSON.stringify([w24Fingerprint.release,servingReleaseId])).digest('hex')};
+  for(const route of [MASTER_ROUTE,resumeReadbackRoute]) {
+    const got=qualifySessionRoute(db,{route,installation,fingerprint,w24Fingerprint,qualificationRoute:MASTER_ROUTE,
+      now:{status:'verified',L:now,U:now}});
+    assert.equal(got.ok,true,JSON.stringify(got));
+  }
 }
