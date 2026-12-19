@@ -414,7 +414,7 @@ function confirmExistingServiceReceipt(file, bytes, expectedStat) {
 
 // The strict receipt reader requires exactly 0600. Set it on the staged inode
 // before publishing, even when the inherited umask masks owner bits.
-function writeServiceReceipt(file, text, create = false) {
+export function writeServiceReceipt(file, text, create = false) {
   const temp = `${file}.${randomBytes(8).toString('hex')}.tmp`;
   const fd = fs.openSync(temp, 'wx', 0o600);
   try {

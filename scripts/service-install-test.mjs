@@ -116,6 +116,51 @@ try {
     }), error => /systemd manager|exit 1/.test(error.message) && !error.message.includes(secret));
   });
 
+  for(const syncFailure of [null,'receipt','parent']) await test(`create-only identical receipt reconciles full durability (${syncFailure??'success'})`,t=>{
+    const file='/fixture/service-install.json',parent=path.dirname(file),text='synthetic receipt\n',bytes=Buffer.from(text);
+    const dir={dev:1,ino:2,isDirectory:()=>true,isSymbolicLink:()=>false};
+    const stat={dev:1,ino:3,isFile:()=>true,isSymbolicLink:()=>false,nlink:1,mode:0o600,
+      uid:process.getuid?.(),size:bytes.length,mtimeMs:1,ctimeMs:1};
+    const events=[],fdNames={8:'staging',9:'parent',10:'receipt'};
+    const eio=Object.assign(Error('synthetic directory or file sync failure'),{code:'EIO'});
+    const exists=()=>Object.assign(Error('synthetic identical receipt already exists'),{code:'EEXIST'});
+    t.mock.method(fs,'lstatSync',name=>name===file?stat:dir);
+    t.mock.method(fs,'realpathSync',name=>name);
+    t.mock.method(fs,'mkdirSync',()=>{});
+    t.mock.method(fs,'openSync',(name,flags)=>{
+      if(name===parent)return 9;
+      if(name===file)return 10;
+      assert.ok(name.startsWith(file+'.')&&name.endsWith('.tmp'));
+      assert.equal(flags,'wx');return 8;
+    });
+    t.mock.method(fs,'fstatSync',fd=>fd===9?dir:stat);
+    t.mock.method(fs,'closeSync',fd=>events.push('close:'+fdNames[fd]));
+    t.mock.method(fs,'fchmodSync',(fd,mode)=>{assert.equal(fd,8);assert.equal(mode,0o600);});
+    t.mock.method(fs,'writeFileSync',(fd,input,options)=>{
+      if(fd===file&&options?.flag==='wx')throw exists(); // old create-only fallback never overwrites either
+      assert.equal(fd,8);assert.equal(input,text);
+    });
+    t.mock.method(fs,'readFileSync',fd=>fd===file?text:Buffer.from(bytes));
+    t.mock.method(fs,'linkSync',(_from,to)=>{assert.equal(to,file);throw exists();});
+    t.mock.method(fs,'renameSync',()=>assert.fail('a create-only retry must not replace the existing receipt'));
+    t.mock.method(fs,'rmSync',name=>{assert.ok(name.startsWith(file+'.'));events.push('discard:staging');});
+    t.mock.method(fs,'fsyncSync',fd=>{
+      const kind=fdNames[fd];events.push('sync:'+kind);
+      if(syncFailure===kind)throw eio;
+    });
+    let outcome;
+    try { service.writeServiceReceipt(file,text,true); }
+    catch(error) { outcome=error; }
+    if(syncFailure) {
+      assert.equal(outcome?.code,'service_receipt_durability_unconfirmed');
+      assert.equal(outcome?.cause,eio);
+    } else assert.equal(outcome,undefined);
+    const expected=['sync:staging','close:staging','sync:receipt'];
+    if(syncFailure!=='receipt')expected.push('sync:parent');
+    expected.push('close:receipt','close:parent','discard:staging');
+    assert.deepEqual(events,expected);
+  });
+
   await test('uninstall help explains the saved route confirmation', async () => {
     const lines = [];
     await service.serviceMain(['help'], { out: text => lines.push(text) });
