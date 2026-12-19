@@ -71,8 +71,8 @@ const submitProperties = {
       expected_output: { type: 'string', description: 'What the report should contain.' },
       execution_scope: { type: 'string', enum: workExecutionScopes, description: 'read-only (default) or implementation (the worker may change files).' },
       required_acceptance_checks: { type: 'array', items: { type: 'string', maxLength: 128,
-          pattern: '^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_./-]{1,128}$' },
-        description: 'Check IDs listed in the repository owner’s verification_plan.acceptance_checks. Omit if you don’t need to name a check. IDs only, not commands or sentences. Put free-text acceptance wishes in assignment.brief.' },
+          pattern: '^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_./-]{1,128}$' }, examples: [['unit']],
+        description: 'Optional JSON array of exact owner check IDs (1–128 ASCII letters, digits, underscore, dot, slash or hyphen; not reserved object-property names), never free text or commands. Ask the repository owner for verification_plan.acceptance_checks. Example ["unit"] only if that plan authorizes unit. Omit if you have no authorized IDs.' },
       publication: { type: 'string', enum: ['patch_only', 'branch', 'draft'], description: 'What Dalan may do with the checked patch: patch_only (never pushed), branch (a branch, no pull request) or draft (a draft pull request). Left out, nothing is published. branch and draft need the repository owner check plan.' } } },
   task: { type: 'string', description: 'Task text; maps to assignment.brief. Omit when assignment contains brief, objective or stop_rule.' },
   priority_class: { type: 'string', enum: ['normal', 'background'], description: 'Queue priority (default normal).' },
@@ -95,7 +95,7 @@ const MCP_ARTIFACT_MAX_BYTES = 512 * 1024;
 const workArtifactId = {type:'string',pattern:'^art_[-\\w]{8,128}$'};
 export const TOOLS = [
   { name: 'dalan_submit', title: 'Submit a job',
-    description: 'Queue a bounded job for a Dalan worker (same checks as `dalan submit`). Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe.',
+    description: 'Queue a bounded job for a Dalan worker (same checks as `dalan submit`). Returns the request_id and the bridge verdict. A clarify or reject verdict comes back as an error result with the reasons; fix the assignment and submit again. Resubmitting the same assignment is safe. If supplied, required_acceptance_checks must be an array of exact repository-owner check IDs.',
     inputSchema: { type: 'object', additionalProperties: false, required: [], properties: {
       ...jobProperties,
       tools: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,63}$' }, description: 'Names of tools the owner saved with dalan tool save; requires worker. List them with dalan_tools.' },
@@ -246,7 +246,7 @@ const offerFingerprintInput = {type:'string',pattern:'^[a-f0-9]{64}$',
 patternMessages.set(submitProperties.return_to,'is not none or resume:<harness>:<session-id>');
 patternMessages.set(offerFingerprintInput,'is not the fingerprint returned for an unconfirmed offer');
 const workTools = [
-  workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks.',
+  workTool('dalan_work_offer','Offer continuing work','Submit immediately and return durable work IDs, without waiting or using native Tasks. If supplied, required_acceptance_checks must be an array of exact repository-owner check IDs.',
     {...submitProperties,...continuingDestination,assignment:continuingAssignment,subagent_id:handleId,require_native_tasks:nativePolicy,overlap:{type:'boolean',default:false,description:'Set true only to deliberately start new work on this handle while its previous offer is still open. Default: Dalan refuses with subagent_offer_unresolved.'},...localSelectionProps},['assignment']),
   workTool('dalan_work_recover','Recover work','Give subagent_id for continuing work, or request_id alone for a job sent with dalan_submit. After an unconfirmed offer, use the complete recovery arguments from its reply.',
     {...workIdProps,after:{type:'integer',minimum:0},offer_fingerprint:offerFingerprintInput,inspect_only:{type:'boolean',description:'Inspect the authorized status of the two supplied IDs without taking in a result. It does not verify an unconfirmed offer.'},consumer:{type:'string',maxLength:300,description:'Plain work only: who takes the result in, as submit names it (leave out for the current agent session; a placeholder is replaced by it). The read counts as taken in for this reader.'}},[],true),

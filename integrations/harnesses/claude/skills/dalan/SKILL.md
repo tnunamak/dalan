@@ -21,6 +21,8 @@ Save the host agent ID, one fresh stable Dalan request ID and its subagent ID on
 
 For `dalan_work_offer` and `dalan_work_follow`, send the full `assignment` object. Set the stable job ID at `assignment.request_id`; do not send a top-level `request_id` on either tool. In that assignment, include `schema_version: 1`, `brief`, `inputs` (use `[]` for no repository), `expected_output`, and the explicitly authorized `execution_scope` (`read-only` or `implementation`). A top-level `task` or an assignment `objective` with `stop_rule` can supply the instructions instead of `brief`. Execution scope is separate from tool execution capability. Automatic worker selection covers quiet read-only offers and, for workers the owner allows, quiet implementation offers; otherwise pin an approved worker. Use selected_worker from the receipt; recover and follow against that same binding. Never infer implementation permission from a brief or drop already authorized fields. If intent is missing, ask the parent before offering work.
 
+For submit or work-offer, omit the field `assignment.required_acceptance_checks` unless the repository owner supplied exact IDs from `verification_plan.acceptance_checks`. It is a JSON array of named IDs, not prose or commands: each ID uses 1–128 ASCII letters, digits, underscore, dot, slash or hyphen and cannot be a reserved object-property name. For example, `"required_acceptance_checks": ["unit"]` is valid only if the plan authorizes `unit`. On `invalid_acceptance_checks`, correct the indicated entry using authorized IDs, or omit the field; do not guess a check name or alter execution permissions.
+
 Example of a repository-free read-only offer (replace the ID with a fresh stable ID and use only the actual authorized content):
 
 ```json
