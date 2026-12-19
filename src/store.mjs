@@ -924,7 +924,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS check_jobs_pending_stop ON check_jobs(request_id,claim_id) WHERE status='running' OR stop_verified IS NOT 1;
       -- History reads use the expression explicitly, so live lane joins keep their existing access path.
       CREATE INDEX IF NOT EXISTS claims_worker_time ON claims(CAST(worker AS TEXT), claimed_at);
-      CREATE INDEX IF NOT EXISTS assignments_stranded_legacy ON assignments(status,consumer,created_at,request_id) WHERE cancelled_at IS NULL;`);
+      CREATE INDEX IF NOT EXISTS assignments_stranded_legacy ON assignments(status,consumer,created_at,request_id) WHERE cancelled_at IS NULL;
+      CREATE INDEX IF NOT EXISTS messages_unread_inbox ON messages(target_worker,status,created_at,message_id,preview);`);
   }
   migrate() {
     this.transaction(() => {
@@ -5696,21 +5697,26 @@ export class Store {
   // A message that concerns one job closes when that job ends: once the bound assignment is no longer
   // queued or claimed (finished or cancelled), the message stops counting as unread and leaves the
   // inbox list, including messages sent before this rule existed. It stays readable by id (getMessage).
-  messageClosed(id) {
-    return !!this.db.prepare(`SELECT 1 FROM work_messages m JOIN assignments a ON a.request_id=m.request_id
-      WHERE m.message_id=? AND a.status NOT IN ('queued','claimed')`).get(id);
-  }
-  unreadMessages(worker='dot') {
-    return this.db.prepare("SELECT message_id,preview,created_at,told_count,last_told_at FROM messages WHERE status='pending' ORDER BY created_at").all()
-      .filter(r=>this.mayAct(worker,r.message_id)&&!this.messageClosed(r.message_id));
+  // One indexed projection for the inbox hot path: the worker's pending messages with retained
+  // closed rows excluded in SQL, a bounded page, and the full unread total from the same query.
+  // Retained closed rows therefore cost no per-row mayAct/messageClosed/binding queries, and the
+  // page bound applies after exclusion, so closed rows cannot crowd unread messages off the page.
+  // canSee is worker===target_worker for a configured worker, so both checks fold into the query.
+  unreadInbox(worker='dot',limit=50) {
+    if(!canSee(this.workers,worker,worker)) return {messages:[],total:0};
+    const rows=this.db.prepare(`SELECT m.message_id,m.preview,m.created_at,m.told_count,m.last_told_at,w.request_id AS bound_request_id,
+        a.target_worker AS bound_target_worker,COUNT(*) OVER() AS total
+      FROM messages m
+      LEFT JOIN work_messages w ON w.message_id=m.message_id
+      LEFT JOIN assignments a ON a.request_id=w.request_id
+      WHERE m.status='pending' AND m.target_worker=? AND (a.request_id IS NULL OR a.status IN ('queued','claimed'))
+      ORDER BY m.created_at,m.message_id LIMIT ?`).all(worker,limit);
+    return {total:rows[0]?.total??0,messages:rows.map(({bound_request_id,bound_target_worker,total,told_count,last_told_at,...r})=>{const m={...r,...Store.repeatFields(told_count,last_told_at)};return bound_request_id&&bound_target_worker===worker?{...m,bound_request_id,stale:false}:m;})};
   }
   // Unread counts by message kind for the inbox (list_pending) reply: every unread message, not just
   // the first page the list shows. Inbox messages are the one kind today.
-  unreadByKind(worker='dot') { return {message:this.unreadMessages(worker).length}; }
-  listMessages(worker='dot') {
-    return this.unreadMessages(worker).slice(0,50)
-      .map(({told_count,last_told_at,...r})=>({...r,...Store.repeatFields(told_count,last_told_at),...this.messageBindingForWorker(r.message_id,worker)}));
-  }
+  unreadByKind(worker='dot') { return {message:this.unreadInbox(worker,1).total}; }
+  listMessages(worker='dot') { return this.unreadInbox(worker).messages; }
   getMessage(id,worker=null) {
     if(worker!==null&&!this.mayAct(worker,id)) throw new Error('message not found');
     const found=this.db.prepare('SELECT message_id,text,text_sha256,preview,status,created_at,acknowledged_at,told_count,last_told_at FROM messages WHERE message_id=?').get(id);
@@ -6674,7 +6680,7 @@ export class Store {
   // a reader that needs the queue's order (the pass-over count) must not read that page.
   // withMessages:false: the plain page as it is with an empty inbox (resume offers and the 50-entry cut kept, no messages), for a reader
   // that counts or suggests jobs and must not have its answer changed by how many messages are waiting. list_pending keeps the default.
-  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null,generation=undefined,assignmentsOnly=false,withMessages=true,workerPoll=false}={}) {
+  listPending(worker='dot',{batch=false,handoffExclusions=null,signalCount=false,includeDeferred=false,pickupIds=null,batchReadyLimit=null,generation=undefined,assignmentsOnly=false,withMessages=true,workerPoll=false,inbox=null}={}) {
     const blocked=this.destinationBlockRecheck();
     const reservedId=this.admissionReservation(worker)?.request_id;
     const reserveOrder=(a,b)=>Number(b.request_id===reservedId)-Number(a.request_id===reservedId);
@@ -6748,7 +6754,12 @@ export class Store {
     };
     if(batch) return offer(false,{batch:true});
     if(assignmentsOnly) return offer(false);
-    const messages=(withMessages?this.listMessages(worker):[]).map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
+    // inbox: optional sink for the unread total from this listing's own projection, so the
+    // list_pending reply does not scan the pending messages again for unread_by_kind. It stays
+    // unset on the early-return paths above, where the caller falls back to unreadByKind.
+    const inboxPage=withMessages?this.unreadInbox(worker):{messages:[],total:0};
+    if(inbox&&withMessages) inbox.unread=inboxPage.total;
+    const messages=inboxPage.messages.map(({preview,...m})=>({kind:'message',request_id:m.message_id,title:preview,...m})).sort((a,b)=>a.created_at.localeCompare(b.created_at));
     const resumes=this.pendingResumeOffers(worker,generation,blocked).filter(row=>!workerPoll||!row.blocked);
     if(handoffExclusions!==null) {
       const eligible=resumes.filter(row=>!row.blocked&&row.request_id!==reservedId&&
