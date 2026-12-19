@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
+import {resolveHelp} from '../src/cli-help.mjs';
+import {resolveOwnerJobVerification as resolveFencedOwnerVerification} from '../src/forge-verification.mjs';
+import {createPublicationOperations,migratePublicationOperations,migratePublicationBinding} from '../src/publication-operations.mjs';
 import {migrateForgeObservations, readForgeObservations, recordForgeObservationInTransaction} from '../src/forge-observation-store.mjs';
 
 const base={request_id:'f_job',repo:'acme/example',patch_sha256:'c'.repeat(64),
@@ -116,16 +119,16 @@ test('owner get/wait seam uses only the current authenticated exact binding and 
   const current=f.read().current;
   let requests=0,fallbacks=0;
   const fallback=()=>{fallbacks++;return {label:'legacy'};};
-  const readOwnerEvidence=async id=>{assert.equal(id,job.request_id);requests++;return {binding:proof,current};};
+  const readOwnerEvidence=async id=>{assert.equal(id,job.request_id);requests++;return {generation_fence:1,binding:proof,current};};
   const checked=await resolveOwnerJobVerification(job,{readOwnerEvidence,fallback});
   assert.equal(checked.label,'forge_ci');assert.equal(checked.state,'passed');
   assert.equal(requests,1);assert.equal(fallbacks,0);
   assert.equal((await resolveOwnerJobVerification(job,{fallback})).label,'legacy');
-  assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>({binding:{...proof,request_id:'other'},current}),fallback})).label,'legacy');
-  assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>({binding:{...proof,head_sha:'d'.repeat(40)},current}),fallback})).label,'legacy');
-  assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>{throw Error('fixture route off');},fallback})).label,'legacy');
+  assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>({generation_fence:1,binding:{...proof,request_id:'other'},current}),fallback})).label,'not_run');
+  assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>({generation_fence:1,binding:{...proof,head_sha:'d'.repeat(40)},current}),fallback})).label,'not_run');
+  assert.equal((await resolveOwnerJobVerification(job,{readOwnerEvidence:async()=>{throw Object.assign(Error('fixture route off'),{http_status:404});},fallback})).label,'legacy');
   assert.equal((await resolveOwnerJobVerification({...job,status:'claimed'},{readOwnerEvidence,fallback})).label,'legacy');
-  assert.equal(requests,1);assert.equal(fallbacks,5);
+  assert.equal(requests,1);assert.equal(fallbacks,3);
 });
 
 test('bounded fleet counters keep forge, bridge, and not-run distinct',async t=>{
@@ -152,7 +155,7 @@ test('owner workflow opts into exactly the sealed draft; records, reads, and fol
     report:{workspace_evidence:{patch_artifact:{sha256:base.patch_sha256}}}};
   let active=proof, version=1, running='pending', at=clock, checked=[], posts=[], fakeClock=0;
   const workflow=ownerForgeWorkflow({job,now:()=>at,
-    get:async id=>{assert.equal(id,base.request_id);return {generation_fence:version,binding:active,current:f.read(active).current};},
+    get:async id=>{assert.equal(id,base.request_id);return {...(version===undefined?{}:{generation_fence:version}),binding:active,current:f.read(active).current};},
     post:async (id,value,{expectedBinding,signal})=>{
       signal?.throwIfAborted();assert.equal(id,base.request_id);
       if(expectedBinding.generation!==active.generation||expectedBinding.branch!==active.branch)
@@ -188,5 +191,66 @@ test('owner workflow opts into exactly the sealed draft; records, reads, and fol
   assert.equal((await workflow.recordDraft(draft)).observation_not_recorded,true);
   version=undefined;
   assert.equal((await workflow.follow()).reason,'forge_observation_route_unavailable');
+  version=2;
+  await assert.rejects(workflow.record(),{code:'forge_observation_version_unsupported'});
+  assert.equal((await workflow.follow()).reason,'forge_observation_version_unsupported');
   assert.equal(posts.length,before);
+});
+
+test('public Forge commands reach dispatch rather than unknown-command help',()=>{
+  for(const args of [['forge','record','fixture-job','--rerun','--json'],['forge','status','--json']])
+    assert.equal(resolveHelp(args,{freeTextCommandHelp:true}),null);
+  assert.match(resolveHelp(['forge','--help']).text,/forge record ID \[--rerun\]/);
+});
+
+test('owner write requires the current branch and generation in the Store transaction',t=>{
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  migratePublicationOperations(db);migratePublicationBinding(db);
+  const requestId='fixture-job', repo='fixture/repo', generation=7, op=requestId+'~'+generation, head='a'.repeat(40),
+    branch='dalan/v1/'+'b'.repeat(40), patch='c'.repeat(64), pr='https://github.com/fixture/repo/pull/7', now=1_800_000_000_000;
+  db.prepare(`INSERT INTO publication_operations(op_id,request_id,generation,repo,intent_sha256,intent_fields,branch_ref,commit_oid,
+    stage,terminal,terminal_ms,terminal_detail,issue_deadline_ms,reconcile_deadline_ms,created_ms,pr_url)
+    VALUES(?,?,?,?,?,?,?,?,'observed_draft','published',?,?,?,?,?,?)`)
+    .run(op,requestId,generation,repo,'d'.repeat(64),'[]','refs/heads/'+branch,head,now-1000,
+      '{"forge_observation_cut":2}',now+3000,now+4000,now-2000,pr);
+  db.prepare('INSERT INTO forge_publication_links VALUES(?,?)').run(op,patch);
+  const observe=db.prepare('INSERT INTO publication_observations(op_id,revision,at_ms,kind,data) VALUES(?,?,?,?,?)');
+  observe.run(op,1,now-1400,'draft',JSON.stringify({exact:true,attributable:true,epoch:1,state:'open',head,pr_url:pr}));
+  observe.run(op,2,now-1300,'branch_head',JSON.stringify({exact:true,head}));
+  const transaction=fn=>{db.exec('BEGIN IMMEDIATE');try{const out=fn();db.exec('COMMIT');return out;}catch(error){db.exec('ROLLBACK');throw error;}};
+  const publication=createPublicationOperations({db,clock:()=>now,transaction,readSealedPatch:()=>({repo,patch_sha256:patch}),
+    verifyOwner:(id,token)=>{assert.equal(db.isTransaction,true);assert.equal(id,requestId);if(token!=='fixture-owner')throw Error('fixture denied');}});
+  const body={contract_version:1,request_id:requestId,patch_sha256:patch,repo,head_sha:head,pr_url:pr,
+    state:'passed',checks:[{kind:'check_run',name:'fixture',conclusion:'success',url:null,state:'passed'}],observed_at:new Date(now).toISOString()};
+  const append=(fence,token='fixture-owner')=>publication.recordOwnerForgeObservation(requestId,token,body,fence);
+  assert.equal(publication.ownerForgeEvidence(requestId,'fixture-owner').generation_fence,1);
+  assert.throws(()=>append(undefined,'stranger'),/fixture denied/);
+  assert.throws(()=>append(undefined),{code:'forge_observation_fence_required'});
+  assert.throws(()=>append({branch}),{code:'forge_observation_fence_required'});
+  assert.throws(()=>append({branch,generation:generation-1}),{code:'forge_observation_binding_mismatch'});
+  assert.throws(()=>append({branch:'dalan/v1/'+'e'.repeat(40),generation}),{code:'forge_observation_binding_mismatch'});
+  const count=()=>db.prepare('SELECT count(*) n FROM forge_observations').get().n;
+  assert.equal(count(),0);
+  assert.equal(append({branch,generation}).state,'passed');
+  assert.equal(append({branch,generation}).duplicate,true);
+  assert.equal(count(),1);
+});
+
+test('fenced empty or denied reads never select legacy local evidence',async()=>{
+  const job={request_id:'fixture-job',status:'finished',assignment:{inputs:[{github_repo:'fixture/repo'}]},
+    report:{workspace_evidence:{patch_artifact:{sha256:'a'.repeat(64)}}}};
+  let fallbackCalls=0;
+  const fallback=()=>{fallbackCalls++;return {label:'fixture-legacy'};};
+  const read=readOwnerEvidence=>resolveFencedOwnerVerification(job,{readOwnerEvidence,fallback});
+  const empty=await read(async()=>({generation_fence:1,binding:null,current:null}));
+  assert.equal(empty.label,'not_run');
+  assert.ok(empty.reasons.some(reason=>reason.reason==='not_published'));
+  assert.equal((await read(async()=>{throw Object.assign(new Error('denied'),{http_status:403});})).label,'not_run');
+  assert.equal((await read(async()=>({generation_fence:2,binding:null,current:null}))).label,'not_run');
+  assert.equal(fallbackCalls,0);
+  assert.equal((await read(undefined)).label,'fixture-legacy');
+  assert.equal((await read(async()=>({binding:null,current:null}))).label,'fixture-legacy');
+  assert.equal((await read(async()=>{throw Object.assign(new Error('route unavailable'),{http_status:404});})).label,'fixture-legacy');
+  assert.equal(fallbackCalls,3);
 });

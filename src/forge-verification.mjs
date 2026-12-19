@@ -289,18 +289,28 @@ export function verificationEvidence(job, { forge = null, repo = jobRepo(job), p
     evidence };
 }
 
-// A guarded owner read is optional. Never treat evidence from the job report
-// itself as persisted forge evidence, and never require a new route for old bridges.
+// Legacy local evidence is permitted only when the bridge lacks this read
+// capability. A negotiated negative answer or a denied/uncertain read is not
+// permission to use an unrelated local publication as the current one.
+export function forgeObservationRouteMissing(error) {
+  return error?.http_status===404||error?.code==='forge_observation_route_unavailable';
+}
 export async function resolveOwnerJobVerification(job,{readOwnerEvidence, fallback=readJobVerification}={}) {
-  if(job?.status==='finished'&&jobPatchSha256(job)&&jobRepo(job)&&typeof readOwnerEvidence==='function') {
-    try {
-      const {binding,current}=await readOwnerEvidence(job.request_id)??{};
-      if(binding?.job_status==='finished'&&binding.request_id===job.request_id&&current&&
-         ['repo','patch_sha256','head_sha','pr_url'].every(key=>binding[key]===current[key])&&storedForgeEntry(current,job))
-        return verificationEvidence(job,{recordedForge:current});
-    } catch { /* A disabled, inaccessible, or old route cannot cost the requester its result. */ }
+  if(job?.status!=='finished'||!jobPatchSha256(job)||!jobRepo(job)||typeof readOwnerEvidence!=='function')return fallback(job);
+  let reply;
+  try {reply=await readOwnerEvidence(job.request_id);}
+  catch(error) {
+    if(forgeObservationRouteMissing(error))return fallback(job);
+    return verificationEvidence(job,{forge:{reason:'forge_ci_unreadable'}});
   }
-  return fallback(job);
+  if(!reply||!Object.hasOwn(reply,'generation_fence'))return fallback(job);
+  if(reply.generation_fence!==1)return verificationEvidence(job,{forge:{reason:'forge_ci_unreadable'}});
+  const {binding,current}=reply;
+  if(!binding)return verificationEvidence(job,{forge:{reason:'not_published'}});
+  if(binding.job_status==='finished'&&binding.request_id===job.request_id&&current&&
+     ['repo','patch_sha256','head_sha','pr_url'].every(key=>binding[key]===current[key])&&storedForgeEntry(current,job))
+    return verificationEvidence(job,{recordedForge:current});
+  return verificationEvidence(job);
 }
 
 /** CLI entry: bind to the local publication record, read the forge for that SHA, and answer. Never throws. */

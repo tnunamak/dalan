@@ -46,7 +46,7 @@ export async function followForgeChecks({
     if(now()>=deadline)return active?view('pending',timeout):view('not_run','not_published');
     let publication;
     try{publication=await bounded(s=>readPublication({signal:s}),active?deadline:publicationDeadline);}
-    catch(error){check();if(error?.code==='forge_observation_route_unavailable')return view('not_run',error.code);publication=null;}
+    catch(error){check();if(['forge_observation_route_unavailable','forge_observation_version_unsupported'].includes(error?.code))return view('not_run',error.code);publication=null;}
     if(!active&&!publication&&now()>=publicationDeadline)return view('not_run','not_published');
     if(publication&&!isSame(active,publication)){
       superseded ||= Boolean(active);

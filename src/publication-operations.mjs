@@ -301,7 +301,13 @@ export function createPublicationOperations({ db, clock, transaction, readSealed
       assertForgeOwner(requestId,ownerCapability);
       const binding=currentForgeBinding(requestId);
       if(!binding) throw Object.assign(new Error('forge_observation_unqualified'),{code:'forge_observation_unqualified'});
-      if(expectedBinding!==undefined && (expectedBinding?.branch!==binding.branch||expectedBinding?.generation!==binding.generation))
+      // The owner must echo the qualified read's fence. A legacy writer with
+      // no fence cannot attribute a same-head observation to a new generation.
+      if(!expectedBinding||typeof expectedBinding!=='object'||Array.isArray(expectedBinding)||
+         Object.keys(expectedBinding).length!==2||typeof expectedBinding.branch!=='string'||
+         !Number.isSafeInteger(expectedBinding.generation)||expectedBinding.generation<1)
+        throw Object.assign(new Error('forge_observation_fence_required'),{code:'forge_observation_fence_required'});
+      if(expectedBinding.branch!==binding.branch||expectedBinding.generation!==binding.generation)
         throw Object.assign(new Error('forge_observation_binding_mismatch'),{code:'forge_observation_binding_mismatch'});
       return recordForgeObservationInTransaction(db,observation,{
         binding,observer:{kind:'owner',subject:'job-owner'},now:clock(),

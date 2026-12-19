@@ -51,7 +51,7 @@ import { stoppedTrialFix } from '../src/try-command.mjs';
 import { formatGetSummary, formatGetEndNote, formatWaitLine } from '../src/get-summary.mjs';
 import { ownerForgeWorkflow } from '../src/forge-owner-workflow.mjs';
 import { FORGE_FOLLOW_MAX_MS } from '../src/forge-follow.mjs';
-import { readForgeChecksBounded, readJobVerification, resolveOwnerJobVerification, verificationEvidence } from '../src/forge-verification.mjs';
+import { forgeObservationRouteMissing, readForgeChecksBounded, readJobVerification, resolveOwnerJobVerification, verificationEvidence } from '../src/forge-verification.mjs';
 import {readW2InboxViaOwner,readW2ReportViaOwner,readW2AdmissionViaOwner,formatW2Inbox,formatW2Admission} from '../src/w2-owner-inbox.mjs';
 import {adminRequest} from '../src/admin-http-client.mjs';
 import {entryRouteHeader} from '../src/requester-route.mjs';
@@ -444,7 +444,12 @@ async function jobVerification(job,headers,{recordForge=false}={}) {
       try {
         const observation=await workflow.record();
         if(observation.state!=='not_run'||observation.evidence)return observation;
-      } catch { /* The old/disabled bridge must not make get fail. */ }
+        return {...verificationEvidence(job,{forge:{reason:observation.reason}}),observation_not_recorded:true};
+      } catch(error) {
+        if(!forgeObservationRouteMissing(error))
+          return {...verificationEvidence(job,{forge:{reason:'forge_ci_unreadable'}}),observation_not_recorded:true};
+        // Only an old or disabled route can use the legacy read below.
+      }
     }
     return {...readJobVerification(job,{grantFile:defaultPath(home,'.config/dot-bridge/materialize.json')}),
       observation_not_recorded:true};
