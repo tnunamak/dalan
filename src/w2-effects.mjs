@@ -139,6 +139,8 @@ export function migrateW2Effects(db) {
     CREATE INDEX IF NOT EXISTS w2_attempts_route ON w2_attempts(binding_id,started_ms);
     CREATE INDEX IF NOT EXISTS w2_effects_window ON w2_effects(owner_ref,action_kind,reserved_ms);
     CREATE INDEX IF NOT EXISTS w2_effects_root ON w2_effects(owner_ref,action_kind,root_ref);
+    -- The status view's newest effects of one owner: walked backwards from the end of this index, it stops after its LIMIT without sorting the ledger.
+    CREATE INDEX IF NOT EXISTS w2_effects_recent ON w2_effects(owner_ref,updated_ms);
     CREATE TABLE IF NOT EXISTS w2_job_chain(
       request_id TEXT PRIMARY KEY, root_id TEXT NOT NULL, depth INTEGER NOT NULL CHECK(depth>=0), parent_id TEXT, at_ms INTEGER NOT NULL);
     CREATE TRIGGER IF NOT EXISTS w2_job_chain_no_update BEFORE UPDATE ON w2_job_chain BEGIN SELECT RAISE(ABORT,'w2_job_chain_immutable'); END;
