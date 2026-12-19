@@ -23,7 +23,7 @@
 //       "none" (no journal) | "committed" | "stale" (grant ended; the answer was not applied) | "confirmed" (the server holds our text; the journal is now committed) |
 //       "pending" (the server has no answer and the question is still answerable; the saved envelope can still be sent) |
 //       "conflict" (the server holds a different answer) | "unknown" (the server cannot be asked).
-//   deps: {receiptsDir, io (fs, injectable for tests), readRevision() -> integer|null, post(envelope) -> reply, readQuestion() -> {answer,state?,disposition?,park?:{state,expires_at?}}|undefined,
+//   deps: {receiptsDir, io (fs, injectable for tests), readRevision() -> integer|null, post(envelope) -> reply, readQuestion() -> {answer,state?,disposition?,bridge_time?,park?:{state,expires_at?}}|undefined,
 //          attempts=3, retryDelayMs=200, sleep}. Only the members a function uses are needed.
 //   answerThroughJournal(...) is prepare() then send(), for the CLI.
 //
@@ -180,7 +180,7 @@ function setState(file, entry, state, io = fs) {
 
 function classify(error) {
   const message = String(error?.message ?? '');
-  if (error?.local_code === 'unknown_request' || STATE_LOST.test(message)) return 'unknown';
+  if (error?.code === 'answer_readback_unavailable' || error?.local_code === 'unknown_request' || STATE_LOST.test(message)) return 'unknown';
   if (error?.kind === 'transport' || error?.kind === 'http' && error.http_status >= 500) return 'transport';
   if (error?.kind === 'http' && READBACK.test(message)) return 'readback';
   return 'refused';
@@ -223,13 +223,27 @@ export async function prepare(job, questionId, text, { receiptsDir, readRevision
 // A question the server no longer accepts answers for: its park ended (expired, declined, retired, consumed,
 // no successor) or its own state/disposition says so. A parked or timed-out question is still answerable.
 const ENDED_QUESTION_STATES = new Set(['stale', 'expired', 'declined', 'closed', 'superseded', 'retired', 'no_successor', 'consumed']);
+export function questionFromBridgeReadback(listing, job, questionId) {
+  if (listing?.request_id !== job || !Array.isArray(listing.questions))
+    throw new AnswerJournalError('answer_readback_unavailable', 'the server did not return the matching question list');
+  const question = listing.questions.find(row => row?.question_id === questionId);
+  return question && { ...question, bridge_time: listing.bridge_time };
+}
+
+function parseBridgeStamp(value) {
+  const ms = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value ? ms : NaN;
+}
+
 function answerable(question) {
   if (ENDED_QUESTION_STATES.has(question.state) || ENDED_QUESTION_STATES.has(question.disposition)) return false;
   const park = question.park;
   if (!park) return true;
   if (ENDED_QUESTION_STATES.has(park.state)) return false;
-  const expires = park.expires_ms ?? (park.expires_at ? Date.parse(park.expires_at) : NaN);
-  return !(Number.isFinite(expires) && expires <= Date.now());
+  const expires = park.expires_ms ?? parseBridgeStamp(park.expires_at);
+  const observed = parseBridgeStamp(question.bridge_time);
+  if (!Number.isSafeInteger(expires) || !Number.isFinite(observed)) return null;
+  return expires > observed;
 }
 
 // Read the question back and settle the saved attempt. Used by send() after a conflict and by reconcile().
@@ -242,7 +256,14 @@ async function settle(prepared, readQuestion, cause, io = fs) {
   }
   if (question && question.answer === entry.text) { setState(file, entry, 'committed', io); return { state: 'confirmed' }; }
   if (question && typeof question.answer === 'string') return { state: 'conflict', cause };
-  if (question && !answerable(question)) { setState(file, entry, 'stale', io); return { state: 'stale', cause }; }
+  if (question) {
+    const open = answerable(question);
+    if (open === false) { setState(file, entry, 'stale', io); return { state: 'stale', cause }; }
+    if (open === null) {
+      setState(file, entry, 'unknown', io);
+      throw unknownError(job, questionId, file, new Error('the server did not return a usable clock observation for the parked question'));
+    }
+  }
   return { state: 'pending', cause };
 }
 

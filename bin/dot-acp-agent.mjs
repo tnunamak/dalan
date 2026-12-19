@@ -8,7 +8,7 @@ import { liveClaimQuestions } from '../src/live-claim-questions.mjs';
 import { Readable, Writable } from 'node:stream';
 import fs from 'node:fs';
 import path from 'node:path';
-import { answerThroughJournal, journalPath, readJournal } from '../src/answer-journal.mjs';
+import { answerThroughJournal, journalPath, readJournal, questionFromBridgeReadback } from '../src/answer-journal.mjs';
 import { randomUUID } from 'node:crypto';
 import * as acp from '@agentclientprotocol/sdk';
 import { sessionPath, readJsonPrivate, writeJsonPrivate } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -1055,7 +1055,7 @@ async function handleQuestions(s, ctl, say, client, notice, { savedOnly = false 
     await answerThroughJournal({receiptsDir, job:rid, questionId:q.question_id, text,
       readRevision:async () => (await readRowOrThrow(rid)).protocol_revision ?? null,
       post:payload => call('/answer',rid,{method:'POST',payload}),
-      readQuestion:async () => (await call(`/questions?id=${encodeURIComponent(rid)}`,rid)).questions.find(item => item.question_id === q.question_id)});
+      readQuestion:async () => questionFromBridgeReadback(await call(`/questions?id=${encodeURIComponent(rid)}`,rid),rid,q.question_id)});
     if (ctl.cancelled) return;
     await say('agent_message_chunk', `Answer recorded for work ${rid}, question ${q.question_id}.\n\n`);
   }

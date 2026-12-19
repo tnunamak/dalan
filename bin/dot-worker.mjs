@@ -67,7 +67,7 @@ import { applyPatch, listPatchFiles, materialize, newOperationNote, publicationR
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
-import { answerThroughJournal, MAX_ANSWER_BYTES } from '../src/answer-journal.mjs';
+import { answerThroughJournal, MAX_ANSWER_BYTES, questionFromBridgeReadback } from '../src/answer-journal.mjs';
 import { admissionAction, admissionConsumer, consumerCandidates, sessionNoticeConsumer, isConsumerName, CONSUMER_FIX, UNNAMED_LEGACY } from '../src/consumer.mjs';
 import { W1_LEGACY_ADMISSION_CUTOVER_RELEASE, w1LegacyAdmissionClosed } from '../src/w1-chooser.mjs';
 import { SESSION_ID, readJsonPrivate, sessionPath } from '../integrations/t3/acp-kit/src/session-store.mjs';
@@ -1452,7 +1452,7 @@ async function main() {
         post:envelope=>request('/answer','POST',process.env.DALAN_ANSWERED_BY==='model'
           ?{...envelope,answered_by:'model',authority:{request_id:id,question_id:questionId,epoch:listing.questions.find(q=>q.question_id===questionId).epoch,
             answer_digest:createHash('sha256').update(text).digest('hex')}}:envelope,owner(),ANSWER_TIMEOUT_MS),
-        readQuestion:async()=>(await request(questionPath,'GET',null,owner())).questions.find(q=>q.question_id===questionId)});
+        readQuestion:async()=>questionFromBridgeReadback(await request(questionPath,'GET',null,owner()),id,questionId)});
       break; }
     case 'decline': {
       const usage='usage: dalan decline ID QUESTION_ID [--json]', rest=args.filter(a=>a!=='--json');
