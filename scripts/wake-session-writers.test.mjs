@@ -146,3 +146,72 @@ test('environment-only positive evidence does not transfer to a reused PID', t=>
   assert.equal(readRecords(f.dataDir)[0].proc_start,'101');
   assert.equal(readRecords(f.dataDir)[0].transcript_seen,false);
 });
+
+test('separate hook events in the same clock tick cannot inherit each other’s transcript evidence',t=>{
+  const f=fixture(t);
+  const first=f.hook(f.old,1000);
+  fs.writeFileSync(f.transcript(f.old),'{}\n');
+  assert.equal(f.refresh(f.old,1500).transcript_seen,true);
+  fs.unlinkSync(f.transcript(f.old));
+  const second=f.hook(f.old,1000);
+  assert.equal(second.written_at,first.written_at);
+  assert.equal(second.transcript_seen,false);
+  assert.equal(readRecords(f.dataDir)[0].transcript_seen,false);
+  assert.equal(inspectClaudeSession({dataDir:f.dataDir,sessionId:SESSION,observe:()=> 'stopped'}).state,'unknown');
+});
+
+test('legacy explicit and current transcript facts remain usable without inherited historical promotion',t=>{
+  const f=fixture(t);
+  const original=f.hook(f.old,1000);
+  delete original.hook_generation;
+  fs.writeFileSync(f.file,JSON.stringify(original)+'\n');
+  fs.writeFileSync(f.transcript(f.old),'{}\n');
+  assert.equal(f.refresh(f.old,1500).transcript_seen,true,'live evidence still works for legacy records');
+  fs.unlinkSync(f.transcript(f.old));
+  assert.equal(inspectClaudeSession({dataDir:f.dataDir,sessionId:SESSION,observe:()=> 'stopped'}).state,'unknown');
+  fs.writeFileSync(f.file,JSON.stringify({...original,transcript_seen:true})+'\n');
+  assert.equal(inspectClaudeSession({dataDir:f.dataDir,sessionId:SESSION,observe:()=> 'stopped'}).state,'deleted','explicit hook proof survives');
+});
+
+test('a witness write fault returns typed uncertainty and does not publish a transcript promotion',t=>{
+  const f=fixture(t);
+  const hook=f.hook(f.old,1000);
+  fs.writeFileSync(f.transcript(f.old),'{}\n');
+  const write=fs.writeFileSync;
+  fs.writeFileSync=(filename,...args)=>{
+    if(String(filename).includes('/transcript-evidence/'))throw Object.assign(new Error('fixture write failure'),{code:'EIO'});
+    return write(filename,...args);
+  };
+  try {
+    const result=f.refresh(f.old,1500);
+    assert.equal(result.transcript_evidence,'unknown');
+    assert.equal(result.transcript_seen,false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(f.file,'utf8')),hook);
+  } finally { fs.writeFileSync=write; }
+  fs.unlinkSync(f.transcript(f.old));
+  assert.equal(inspectClaudeSession({dataDir:f.dataDir,sessionId:SESSION,observe:()=> 'stopped'}).state,'unknown');
+});
+
+test('a retained witness read fault holds deletion and preserves the witness for recovery',t=>{
+  const f=fixture(t);
+  f.hook(f.old,1000);
+  fs.writeFileSync(f.transcript(f.old),'{}\n');
+  assert.equal(f.refresh(f.old,1500).transcript_seen,true);
+  fs.unlinkSync(f.transcript(f.old));
+  const stat=fs.lstatSync;
+  const inspect=()=>inspectClaudeSession({dataDir:f.dataDir,sessionId:SESSION,observe:()=> 'stopped'});
+  fs.lstatSync=(filename,...args)=>{
+    if(String(filename).includes('/transcript-evidence/'))throw Object.assign(new Error('fixture read failure'),{code:'EIO'});
+    return stat(filename,...args);
+  };
+  try {
+    assert.equal(readRecords(f.dataDir)[0].transcript_evidence,'unknown');
+    assert.equal(f.refresh(f.old,1800).transcript_evidence,'unknown');
+    assert.equal(inspect().state,'unknown');
+    fs.writeFileSync(f.transcript(f.old),'{"timestamp":"2026-01-01T00:00:00Z"}\n');
+    assert.equal(inspect().state,'unknown','a witness fault cannot promote a stopped session');
+    assert.equal(inspectClaudeSession({dataDir:f.dataDir,sessionId:SESSION,observe:()=> 'running'}).state,'running');
+    fs.unlinkSync(f.transcript(f.old));
+  } finally { fs.lstatSync=stat; }
+  assert.equal(inspect().state,'deleted');
+});

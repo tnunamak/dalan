@@ -111,37 +111,53 @@ function readHookSnapshot(dataDir,pid) {
 // Keep positive transcript observations separate from the replaceable refresh.
 // The exact filename binds the observation to its process, session, config and
 // hook bytes. Superseded evidence cannot shadow or be adopted by a newer hook.
+const hasHookGeneration=record=>typeof record?.hook_generation==='string'&&/^[a-f0-9]{32}$/.test(record.hook_generation);
 function transcriptEvidenceFile(dataDir,hook,record) {
   if(hook.key===undefined||!record||!knownStart(record.proc_start)||!record.config_dir)return null;
-  if(hook.key!==null&&(!hook.record||hook.record.session_id!==record.session_id||
+  if(hook.key!==null&&(!hasHookGeneration(hook.record)||hook.record.session_id!==record.session_id||
     processRecordState(hook.record.proc_start,record.proc_start)!=='running'))return null;
   const key=createHash('sha256').update(JSON.stringify([
     record.pid,String(record.proc_start),record.session_id,record.config_dir,hook.key,
   ])).digest('hex');
   return path.join(sessionsDir(dataDir),'transcript-evidence',key);
 }
+const unknownTranscriptEvidence=record=>({...record,transcript_seen:false,transcript_evidence:'unknown'});
+function transcriptMarkerState(evidence) {
+  try {
+    const stat=fs.lstatSync(evidence);
+    return stat.isFile()&&stat.size===0?'present':'unknown';
+  } catch(error) { return error.code==='ENOENT'?'absent':'unknown'; }
+}
 function withTranscriptEvidence(dataDir,hook,record) {
   if(!record||record.transcript_seen)return record;
   const evidence=transcriptEvidenceFile(dataDir,hook,record);
   if(!evidence)return record;
-  try {
-    const stat=fs.lstatSync(evidence);
-    if(stat.isFile()&&stat.size===0)return {...record,transcript_seen:true};
-  } catch { /* missing or unreadable evidence cannot prove a transcript was present */ }
-  return record;
+  const state=transcriptMarkerState(evidence);
+  return state==='present'?{...record,transcript_seen:true}:state==='unknown'?unknownTranscriptEvidence(record):record;
 }
 function rememberTranscript(evidence) {
-  fs.mkdirSync(path.dirname(evidence),{recursive:true,mode:0o700});
   // Creation of this empty, private marker is the only transition; a stale
   // writer cannot replace positive evidence with a negative observation.
-  try { fs.writeFileSync(evidence,'',{flag:'wx',mode:0o600}); }
-  catch(error) { if(error.code!=='EEXIST')throw error; }
+  try {
+    fs.mkdirSync(path.dirname(evidence),{recursive:true,mode:0o700});
+    fs.writeFileSync(evidence,'',{flag:'wx',mode:0o600});
+  } catch(error) { if(error.code!=='EEXIST')return false; }
+  return transcriptMarkerState(evidence)==='present';
 }
 function readRecordSnapshot(dataDir,pid) {
   // Reading the hook second makes any already-committed replacement invalidate old derived data.
   const derived=readJson(derivedFile(dataDir,pid)), hook=readHookSnapshot(dataDir,pid);
-  const record=hook.key!==undefined&&derived?.from===hook.key&&validRecord(derived.record,pid)
+  let record=hook.key!==undefined&&derived?.from===hook.key&&validRecord(derived.record,pid)
     ?derived.record:hook.record;
+  if(record&&record!==hook.record) {
+    const primary=hook.record?.session_id===record.session_id&&hook.record.config_dir===record.config_dir
+      &&processRecordState(hook.record.proc_start,record.proc_start)==='running'?hook.record:null;
+    // A projection is not historical proof. Pre-generation marker names could
+    // have bound two byte-identical hooks, and even modern derived booleans
+    // must not hide an unreadable witness. The original hook can attest itself.
+    record={...record,transcript_seen:!!primary?.transcript_seen};
+    if(hook.record&&!hasHookGeneration(hook.record))record.transcript_path=primary?.transcript_path??null;
+  }
   return {key:hook.key,authority:hook.record,record:withTranscriptEvidence(dataDir,hook,record)};
 }
 export function readRecords(dataDir) {
@@ -222,7 +238,8 @@ export function recordSession(dataDir,{pid,sessionId,transcriptPath=null,cwd=nul
   const transcript=(insideProjects?named:null)??found?.file??null;
   return saveRecord(dataDir,{harness:'claude',session_id:sessionId,pid,proc_start:processStart(pid),cwd:absolute(cwd)&&isDir(cwd)?cwd:null,
     config_dir:absolute(config),config_explicit:explicit,home:absolute(callerHome(env)),
-    transcript_path:transcript,transcript_seen:!!(transcript&&fs.existsSync(transcript)),source:'hook',written_at:now});
+    transcript_path:transcript,transcript_seen:!!(transcript&&fs.existsSync(transcript)),source:'hook',written_at:now,
+    hook_generation:randomBytes(16).toString('hex')});
 }
 
 /** The session this MCP server runs under, or null. CLAUDE_CODE_SESSION_ID comes first (the sibling consumer uses the same
@@ -259,13 +276,19 @@ export function currentSession({dataDir,env=process.env,cwd=process.cwd(),now=Da
     transcript_path:primaryConfig?.transcript_path??found?.file??sameConfig?.transcript_path??null,transcript_seen:!!(found||primaryConfig?.transcript_seen||sameConfig?.transcript_seen),
     source:same?same.source:fromEnv?'env':'hook',written_at:now};
   const hookSnapshot={key,record:authority};
-  if(derived.transcript_seen) {
-    const evidence=transcriptEvidenceFile(dataDir,hookSnapshot,derived);
-    if(evidence&&processRecordState(procStart,processStart(pid))==='running')rememberTranscript(evidence);
+  const evidence=transcriptEvidenceFile(dataDir,hookSnapshot,derived);
+  let result=derived;
+  if(evidence&&!primaryConfig?.transcript_seen) {
+    const state=transcriptMarkerState(evidence);
+    if(state==='unknown'||(state==='absent'&&found&&
+        processRecordState(procStart,processStart(pid))==='running'&&!rememberTranscript(evidence))) {
+      result=unknownTranscriptEvidence(derived);
+    }
   }
-  if(key!==undefined) writePrivate(derivedFile(dataDir,pid),JSON.stringify({from:key,record:derived})+'\n');
+  if(key!==undefined&&result.transcript_evidence!=='unknown')
+    writePrivate(derivedFile(dataDir,pid),JSON.stringify({from:key,record:derived})+'\n');
   const latest=readHookSnapshot(dataDir,pid);
-  if(latest.key===key) return withTranscriptEvidence(dataDir,latest,derived);
+  if(latest.key===key) return withTranscriptEvidence(dataDir,latest,result);
   // Do not return the stale projection if SessionStart committed during this refresh.
   return latest.record&&processRecordState(latest.record.proc_start,procStart)==='running'
     ?withTranscriptEvidence(dataDir,latest,latest.record):null;
@@ -406,7 +429,7 @@ export function inspectClaudeSession({dataDir,sessionId,sessionRecords=readRecor
   const processes=records.map(r=>observe(r.pid,r.proc_start));
   if(processes.includes('running')) return {state:'running',sessionClass,nativeFollower};
   // Missing proof is neither a running session nor permission to start one.
-  if(processes.includes('unknown')) return {state:'unknown',sessionClass,nativeFollower};
+  if(processes.includes('unknown')||record.transcript_evidence==='unknown') return {state:'unknown',sessionClass,nativeFollower};
   if(!found) return {state:record.transcript_seen&&transcriptAbsenceKnown(record.config_dir,sessionId)?'deleted':'unknown',sessionClass,nativeFollower};
   if(found.compressed) return {state:'unknown',sessionClass,nativeFollower};
   const createdAt=firstRecordTime(found.file);
