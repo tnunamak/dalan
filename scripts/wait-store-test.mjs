@@ -16,8 +16,11 @@ try {
   const reserved=store.claimWaiterDelivery(requestId,cursor);
   assert.equal(reserved.kind,'t3','waiter claimed a pre-attach blocker');
   assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(reserved.id).state,'waiting');
+  assert.deepEqual({...store.waitingDeliveryReservations()},{count:1,oldest_reserved_at:
+    store.db.prepare('SELECT attempt_started_at FROM notifications WHERE id=?').get(reserved.id).attempt_started_at});
   store.releaseWaiterDelivery(reserved.id);
   assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(reserved.id).state,'pending');
+  assert.deepEqual({...store.waitingDeliveryReservations()},{count:0,oldest_reserved_at:null});
   store.claimWaiterDelivery(requestId,cursor); store.recoverSends();
   assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(reserved.id).state,'waiting','live owner still has a response channel');
   store.releaseWaiterDelivery(reserved.id);
