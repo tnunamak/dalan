@@ -56,6 +56,7 @@ export const ERROR_MAP = [
   [/^stale_authority$/, 'STALE_EPOCH'],
   [/^claim_busy$/, 'BUSY'],
   [/^invalid_sealed_artifact$/, 'UNSEALED'],
+  [/^finish_attachment_unavailable$/, 'UNSEALED'],
   [/^invalid_input$/, 'INVALID'],
   [/^unauthorized$/, 'FORBIDDEN'],
   [/^DELIVERY_UNKNOWN$/, 'DELIVERY_UNKNOWN'],
@@ -202,6 +203,10 @@ export class DotBridgeAdapter {
     if (j.error) return this.note({ kind: 'mcp', name, args, error: j.error.message }, { error: j.error.message });
     if (j.result.isError) return this.note({ kind: 'mcp', name, args, error: j.result.content[0].text }, { error: j.result.content[0].text });
     const value = JSON.parse(j.result.content[0].text);
+    // A finish naming an upload that cannot be verified (never sealed, missing, replaced) is refused with this typed reply and stores no report
+    // (row r091-v3-w5-intake-crash-matrix); it is the refusal the profile calls UNSEALED. No other typed refusal is reinterpreted.
+    if (value?.ok === false && value.status === 'refused' && value.error_code === 'finish_attachment_unavailable')
+      return this.note({ kind: 'mcp', name, args, result: trim(value) }, { error: 'finish_attachment_unavailable' });
     return this.note({ kind: 'mcp', name, args, result: trim(value) }, { value });
   }
   async admin(method, pathName, body, capability, { signal,serviceRole } = {}) {

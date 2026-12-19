@@ -133,8 +133,7 @@ variant('V04-T23-T24-crash-barriers', ['T23', 'T24'], 'persistence-restart (SIGK
   const obs = {};
   const art = 'art_fixture_A'; const bytes = Buffer.from('abc'); const digest = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
   const chunk = (job, k, extra) => ({ request_id: a.maps.job.get(job), claim_id: k, artifact_id: art, epoch: 1, expected_revision: a.rev(job), ...extra });
-  // kill after upload (staged, unsealed), restart, finish referencing unsealed must be rejected (a thrown error, or since row r091-bp-w5-intake-matrix
-  // the typed refusal finish_attachment_unavailable with no report stored); then seal and finish without re-upload
+  // kill after upload (staged, unsealed), restart, finish referencing unsealed must be rejected; then seal and finish without re-upload
   await a.reset(); await setup(a, 'crash1'); let c = await claim(a, 'W1', 'crash1'); let cid = a.nativeClaim(c.reply.value.claim);
   const up = await a.mcp('W1', 'artifact_chunk', chunk('crash1', cid, { command_key: 'ku', offset: 0, data_base64: bytes.toString('base64'), final: false }));
   await a.control({ op: 'restart' });
@@ -142,7 +141,7 @@ variant('V04-T23-T24-crash-barriers', ['T23', 'T24'], 'persistence-restart (SIGK
   const sealed = await a.mcp('W1', 'artifact_chunk', chunk('crash1', cid, { command_key: 'ks', offset: 3, data_base64: '', final: true, sha256: digest, size: 3 }));
   await a.control({ op: 'restart' });
   const fin = await a.mcp('W1', 'finish', finishArgs(a, 'crash1', cid, 'kf-sealed', { artifact_ids: [art] }));
-  obs.afterUpload = { uploadOk: !up.error, uploadError: up.error ?? null, unsealedFinishRejected: rejected.error ?? (rejected.value?.ok === false && rejected.value.status === 'refused' && rejected.value.error_code === 'finish_attachment_unavailable' ? rejected.value.error_code : null), sealOk: !sealed.error, sealError: sealed.error ?? null, finishAfterSealRestartOk: !fin.error, finishError: fin.error ?? null, reuploadNeeded: false };
+  obs.afterUpload = { uploadOk: !up.error, uploadError: up.error ?? null, unsealedFinishRejected: rejected.error ?? null, sealOk: !sealed.error, sealError: sealed.error ?? null, finishAfterSealRestartOk: !fin.error, finishError: fin.error ?? null, reuploadNeeded: false };
   // SIGKILL racing finish: either no report or a complete report, never a half state
   const states = {}; await a.reset();
   for (let i = 0; i < 24; i++) {

@@ -2825,7 +2825,10 @@ export class Workspace {
       return {row,identity,binding:JSON.stringify([row.id,row.request_id,row.claim_id,row.kind,row.client_artifact_id,
         row.path,row.size,row.sha256,row.origin_claim_id,row.origin_epoch,row.retention_until])};
     });
-    return {authority:JSON.stringify(authority),items};
+    // A protocol job's own finish moves its command revision before the evidence is captured; the transaction that owns that
+    // move compares the revision itself, so the pinned authority here keeps every other fact.
+    const {revision,...withoutRevision}=authority;
+    return {authority:JSON.stringify(strict?withoutRevision:authority),items};
   }
 
   verifyFinishAttachments(plan,{bytes=true}={}) {
