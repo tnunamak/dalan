@@ -7060,8 +7060,10 @@ export class Store {
     if (this.paused()&&batchMode!=='retry') throw new Error(pausedClaimMessage);
     const a=this.db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
     if(a.cancelled_at) throw new Error(a.cancelled_reason==='expired'?expiredError(a.valid_until,{cancelled:true}):'assignment cancelled'); if(a.status==='finished') throw new Error('assignment finished');
-    if(a.status==='queued'&&!Number.isFinite(this.nowMs()))
+    if(a.status==='queued'&&!Number.isFinite(this.nowMs())) {
+      this.settlement.readClock(); // Record an unreadable armed authority clock even on this earlier refusal.
       throw Object.assign(new Error('clock_unverified: the Store cannot date a fresh grant'),{code:'clock_unverified'});
+    }
     if(a.status==='queued'&&!openPark(this.db,id)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until,{requeue:a.valid_until_source==='queue_p90'&&(a.expiry_requeues??0)<2}));
     const old=this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id);
     if(old&&old.worker!==worker) throw new Error('invalid claim');

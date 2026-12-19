@@ -568,13 +568,19 @@ export function createSettlement(store, options = {}) {
           const m = meta();
           // Freeze both clocks and the bounded cohort. The authority cutoff
           // never expands while a round is in progress.
-          const cutoff = Math.max(Math.floor(clock.advanceInTransaction().L), m.cutoff_ms);
+          const interval = clock.advanceInTransaction();
+          if (interval.reason === 'clock_sample_unreadable') return { clockUnreadable:true };
+          const cutoff = Math.max(Math.floor(interval.L), m.cutoff_ms);
           const now = store.nowMs();
           const oldestDue = db.prepare("SELECT min(due_ms) due FROM settlement_envelopes WHERE tenant=? AND state='open' AND due_ms<=?").get(LOCAL_TENANT, cutoff).due;
           const due = db.prepare(`SELECT seq,integrity FROM settlement_envelopes WHERE ${READY} ORDER BY due_ms,seq LIMIT ?`)
             .all(LOCAL_TENANT, cutoff, now, cfg.budget);
           return { incarnation: m.incarnation, step: m.opportunity_seq + 1, cutoff, now, due, oldestDue };
         });
+        if (round.clockUnreadable) {
+          lastError = 'clock_sample_unreadable';
+          return { status:'unverified', reason:lastError, ended:[] };
+        }
         const { incarnation, step, cutoff, now, due, oldestDue } = round;
         const assertRound = () => {
           const m = meta();
