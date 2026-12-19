@@ -9,6 +9,23 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 const home=fs.mkdtempSync(path.join(os.tmpdir(),'dalan-bridge-read-window-'));process.env.HOME=home;process.env.DALAN_WORKSPACE_ROOT=path.join(home,'work');
 const {Store}=await import('../src/store.mjs'),{Workspace}=await import('../src/workspace.mjs');
+
+{
+ const {requireScopedRealSpelling}=await import('../src/workspace.mjs');
+ const assert=(ok,message)=>{if(!ok)throw Error(message);};
+ const requested='café.txt', normalized='cafe\u0301.txt';
+ const scope={files:new Set([requested]),excluded:new Set(),outputs:new Set()};
+ const didRefuse=(actual,code)=>{
+   let failure;try {requireScopedRealSpelling(requested,actual,scope);}catch(e){failure=e;}
+   assert(failure && (code?failure.code===code:!failure.code),'wrong scope refusal for fixture spelling');
+ };
+ requireScopedRealSpelling(requested,requested,scope);
+ didRefuse(normalized,'workspace_path_spelling_unverified');
+ didRefuse('Café.txt',null);
+ const withheld={...scope,excluded:new Set([requested.normalize('NFC').toLowerCase()])};
+ let denied;try{requireScopedRealSpelling(requested,normalized,withheld);}catch(e){denied=e;}
+ assert(denied && !denied.code,'an excluded path gets no alias exception or special hint');
+}
 const run=(cmd,args,cwd)=>{const x=spawnSync(cmd,args,{cwd,encoding:'utf8'});if(x.status!==0)throw new Error(x.stderr||x.stdout);return x.stdout.trim();};
 const assert=(x,m)=>{if(!x)throw new Error(m);};
 try {

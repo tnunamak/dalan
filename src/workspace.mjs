@@ -361,6 +361,18 @@ function outputDirectoryHint(file,outputs) {
 // scope and exclusion checks see the real path as well as the requested one.
 function realRelative(dir,file,fallback) { try { const rel=path.relative(fs.realpathSync.native(dir),fs.realpathSync.native(file)); return rel&&!rel.startsWith('..')&&!path.isAbsolute(rel)?rel.split(path.sep).join('/'):fallback; } catch { return fallback; } }
 function requireScope(p,scope) { if(!inScope(p,scope)) throw new Error(`path outside scope_paths: ${p}${outputDirectoryHint(p,scope?.outputs??[])}`); }
+
+export function requireScopedRealSpelling(requested,actual,scope,{directory=false}={}) {
+  const permitted=p=>directory?leadsToScope(p,scope):inScope(p,scope);
+  if(!permitted(requested))throw new Error(`path outside scope_paths: ${requested}${outputDirectoryHint(requested,scope?.outputs??[])}`);
+  if(permitted(actual))return;
+  // Explain a normalization-only mismatch without authorizing an alias or
+  // disclosing its platform spelling. Case and exclusion fences stay exact.
+  if(scope&&actual!==requested&&actual.normalize('NFC')===requested.normalize('NFC')&&
+    !isExcludedPath(actual,scope.excluded)&&!isExcludedPath(requested,scope.excluded))
+    throw Object.assign(new Error(`workspace_path_spelling_unverified: the filesystem does not preserve the pinned spelling of ${requested}. Use a checkout that preserves that spelling. No file was read.`),{code:'workspace_path_spelling_unverified'});
+  throw new Error(`path outside scope_paths: ${requested}${outputDirectoryHint(requested,scope?.outputs??[])}`);
+}
 // Walk from `start` and stop at `max` files. Large repos used to throw 'file tree limit' on every call,
 // so the worker could not list anything; now it gets the first `max` files and truncated:true.
 export function guardedFiles(dir,start='',max=2000,scope=null,after='') { const out=[];let truncated=false,passed=!after; function walk(base,depth) { if(out.length>=max) { truncated=true; return; } if(depth>16) { truncated=true; return; } const entries=fs.readdirSync(path.join(dir,base),{withFileTypes:true}).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0); for(const ent of entries) { if(out.length>=max) { truncated=true; return; } if(ent.name.toLowerCase()==='.git') continue; const rel=base?`${base}/${ent.name}`:ent.name; if(ent.isSymbolicLink()) continue; if(ent.isDirectory()) { if(leadsToScope(rel,scope)) walk(rel,depth+1); } else if(ent.isFile()&&inScope(rel,scope)) { if(!passed) { if(rel===after) passed=true; } else out.push(rel); } } } if(start&&!fs.lstatSync(path.join(dir,start)).isDirectory()) return {files:inScope(start,scope)?[start]:[],truncated:false}; walk(start,0); if(!passed) throw new Error('cursor not found: list again from the start'); return {files:out,truncated}; }
@@ -1182,7 +1194,7 @@ export class Workspace {
     relative(p,true);
     if(p&&!leadsToScope(p,scope)) throw new Error(`path outside scope_paths: ${p}`);
     const start=p?safePath(dir,p):null;
-    if(start&&!leadsToScope(realRelative(dir,start,p),scope)) throw new Error(`path outside scope_paths: ${p}`);
+    if(start)requireScopedRealSpelling(p,realRelative(dir,start,p),scope,{directory:true});
     const missing=start&&!fs.lstatSync(start,{throwIfNoEntry:false});
     const outputs=outputsOf(a.assignment);
     const creatable=(!cursor||missing)&&outputs.size?[...outputs].filter(output=>{
@@ -1200,7 +1212,7 @@ export class Workspace {
     if(creatable) reply.creatable=creatable;
     return reply;
   }
-  read(requestId,claimId,subject,p,start=1,max=200,worker='dot') { const {dir,a}=this.ensure(requestId,claimId,subject,false,worker);relative(p);requireScope(p,scopeOf(a.assignment,trackedAtHead(dir)));const file=safePath(dir,p,true);requireScope(realRelative(dir,file,p),scopeOf(a.assignment,trackedAtHead(dir)));const st=fs.statSync(file);if(!st.isFile()||st.size>1024*1024) throw new Error('file not readable');const whole=fs.readFileSync(file,'utf8');
+  read(requestId,claimId,subject,p,start=1,max=200,worker='dot') { const {dir,a}=this.ensure(requestId,claimId,subject,false,worker);relative(p);requireScope(p,scopeOf(a.assignment,trackedAtHead(dir)));const file=safePath(dir,p,true);requireScopedRealSpelling(p,realRelative(dir,file,p),scopeOf(a.assignment,trackedAtHead(dir)));const st=fs.statSync(file);if(!st.isFile()||st.size>1024*1024) throw new Error('file not readable');const whole=fs.readFileSync(file,'utf8');
     // Names no longer gate code files (submission-policy codeFile), so content does: every secret value is replaced before the line window and the 32 KiB cut, so no fragment of one reaches the worker. `redacted` tells the worker a value was masked.
     const {text:clean,redacted}=redactSecrets(whole);
     const lines=clean.split('\n'),window=lines.slice(start-1,start-1+max);
