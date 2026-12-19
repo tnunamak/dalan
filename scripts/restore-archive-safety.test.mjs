@@ -150,6 +150,7 @@ test('dalan restore refuses an archive file as input, in every mode, and changes
 test('restore --yes makes no grants: grant tables equal the copy and the authorization store is byte-identical', async () => {
   const { home, config, db } = makeHome();
   seed(db);
+  const as = writeAsStore(config), asBefore = sha(as);
   const copy = JSON.parse((await cli(home, 'backup', '--json')).stdout).path;
   // A backup is sealed to the owner's storage key; read its rows from an opened scratch copy.
   const opened = path.join(fs.mkdtempSync(path.join(scratch, 'ras-open-')), 'copy.db');
@@ -158,7 +159,6 @@ test('restore --yes makes no grants: grant tables equal the copy and the authori
   assert.equal(copyRows.tool_grants.length, 1);
   assert.equal(copyRows.relationships.length, 1);
   // Going back to a copy must not invent a grant: with no record added since the copy, the restore leaves the grant tables equal to it.
-  const as = writeAsStore(config), asBefore = sha(as);
   const done = await cli(home, 'restore', copy, '--yes');
   assert.equal(done.status, 0, done.stderr + done.stdout);
   assert.deepEqual(rows(db), copyRows, 'tool_grants, relationships and tool tables are row-identical to the copy');

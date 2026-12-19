@@ -15,6 +15,7 @@ import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
 import { backupDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
 import { isSealed, openSealed, readOwnerKey, snapshotKey } from '../src/upgrade-snapshot.mjs';
+import { readOrCreateSecret,ownerToken } from '../src/owner-capability.mjs';
 import { historyState, homeIdOf, latestWitness, writeWitness } from '../src/restore-witness.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
@@ -31,9 +32,20 @@ function makeHome() {
   return { home, data, db: path.join(data, 'bridge.db') };
 }
 const job = id => ({ schema_version: 1, request_id: id, brief: 'fixture job', inputs: [], expected_output: 'text', execution_scope: 'read-only' });
-function openStore(file) { return new Store(file, { allowDefaultHomeMigration: true }); }
+const configFor = file => path.resolve(path.dirname(file),'../../../.config/dalan');
+function openStore(file,options={}) { return new Store(file,{allowDefaultHomeMigration:true,upgradeSnapshot:{configDir:configFor(file)},...options}); }
+function qualifyFixtureClock(store) {
+  // Use the real qualification gate for these synthetic stores. Never
+  // rewrite a stale anchor or an unrelated clock fault as verified.
+  const first=store.settlement.drain();
+  if(first.status==='unverified'&&store.settlement.readClock().reason==='anchor_missing') {
+    assert.equal(store.settlement.attestClock('isolated restore fixture').status,'draining');
+    assert.equal(store.settlement.drain().status,'verified');
+  }
+}
 function addJobs(file, ids) {
   const store = openStore(file);
+  qualifyFixtureClock(store);
   for (const id of ids) store.submit(job(id), { mode: 'none' }, null, 'fixture owner');
   store.db.close();
 }
@@ -240,10 +252,6 @@ test('restore needs a matching witness checkpoint: stale, missing, forged and fo
   assert.notEqual(first, second);
   // The older copy is not the state the newest checkpoint recorded.
   await restoreFail(home, first, 'restore_witness_mismatch');
-  // The newest copy matches, but a different issuer generation does not carry the old authority forward.
-  fs.writeFileSync(path.join(config, 'as-jwks.json'), JSON.stringify({ signing_kid: 'issuer-gen-2' }));
-  await restoreFail(home, second, 'restore_issuer_mismatch');
-  fs.writeFileSync(path.join(config, 'as-jwks.json'), JSON.stringify({ signing_kid: 'issuer-gen-1' }));
   // A checkpoint that is changed, or has no key, is not trusted.
   const dir = homeWitness(home);
   const newest = path.join(dir, 'checkpoint-0000000002.json'), text = fs.readFileSync(newest, 'utf8');
@@ -277,6 +285,14 @@ test('restore needs a matching witness checkpoint: stale, missing, forged and fo
   assert.match(ok.stdout, /"restore_qualification":\{"status":"verified_in_place","witness_generation":2/);
   assert.doesNotMatch(ok.stdout, /archive-only/);
   assert.deepEqual(jobIds(db), ['w-1', 'w-2']);
+  // Run the issuer-change negative last. V3 also binds configuration file
+  // identity, so writing the old text back is not the original checkpoint.
+  const before=fs.readFileSync(db);
+  fs.writeFileSync(path.join(config, 'as-jwks.json'), JSON.stringify({ signing_kid: 'issuer-gen-2' }));
+  const changed=await cli(home,'restore',second,'--yes');
+  assert.notEqual(changed.status,0,changed.stdout);
+  assert.match(changed.stderr,/exact saved owner configuration.*current Store was not changed.*archive-only/);
+  assert.deepEqual(fs.readFileSync(db),before);
   void data;
 });
 
@@ -284,11 +300,11 @@ test('the check runs on the staged copy first: a failing check leaves the curren
   const { home, data, db } = makeHome();
   const config = path.join(home, '.config/dalan');
   addJobs(db, ['v-1']);
-  const copy = JSON.parse((await cli(home, 'backup', '--json')).stdout).path;
   // An authorization store that needs a key the home does not have fails the restore check.
   const as = new DatabaseSync(path.join(config, 'as.sqlite'));
   as.exec('CREATE TABLE as_storage_meta(id INTEGER PRIMARY KEY, verifier TEXT)');
   as.close();
+  const copy = JSON.parse((await cli(home, 'backup', '--json')).stdout).path;
   const before = fs.readFileSync(db);
   const run = await restoreFail(home, copy, 'restore_check_failed');
   assert.match(run.stderr, /authorization storage key is missing/);
@@ -297,7 +313,9 @@ test('the check runs on the staged copy first: a failing check leaves the curren
   assert.deepEqual(asideFiles(data), []);
   assert.deepEqual(stageDirs(data), []);
   fs.rmSync(path.join(config, 'as.sqlite'));
-  assert.equal((await cli(home, 'restore', copy, '--yes')).status, 0);
+  const repaired=await cli(home,'backup','--out',path.join(data,'repaired-fixture.bak'),'--json');
+  assert.equal(repaired.status,0,repaired.stderr);
+  assert.equal((await cli(home, 'restore', JSON.parse(repaired.stdout).path, '--yes')).status, 0);
 });
 
 test('while a restore compares and swaps, a writer that holds the Store makes it stop', () => {
@@ -320,6 +338,7 @@ test('backup copies a live database consistently, mode 0600, never overwrites, a
   const { home, data, db } = makeHome();
   addJobs(db, ['live-1']);
   const open = openStore(db); // the bridge keeps the database open while the copy is taken
+  qualifyFixtureClock(open);
   open.submit(job('live-2'), { mode: 'none' }, null, 'fixture owner');
   const made = JSON.parse((await cli(home, 'backup', '--json')).stdout);
   assert.match(path.basename(made.path), /^bridge\.db\.backup-\d{8}T\d{6}Z\.bak$/);
@@ -503,8 +522,8 @@ test('a restore still works when the stopped service left -wal and -shm beside i
   const { home, data, db } = makeHome();
   addJobs(db, ['job-1', 'job-2']);
   const copy = path.join(scratch, `left-sidecars-${process.pid}.bak`);
-  backupDatabase(db, { out: copy, witnessRoot: witnessDir(home), configRoot: path.join(home, '.config/dalan') });
   addAuthStore(home, { sidecars: ['-wal', '-shm'] });
+  backupDatabase(db, { out: copy, witnessRoot: witnessDir(home), configRoot: path.join(home, '.config/dalan') });
   const done = await cli(home, 'restore', copy, '--yes');
   assert.equal(done.status, 0, done.stderr + done.stdout);
   assert.match(done.stdout, /restore-check \(run on the copy before it replaced anything\): ok/);
@@ -516,8 +535,8 @@ test('an unfinished write beside a store (-journal) still stops a restore, and n
   const { home, data, db } = makeHome();
   addJobs(db, ['job-1']);
   const copy = path.join(scratch, `left-journal-${process.pid}.bak`);
-  backupDatabase(db, { out: copy, witnessRoot: witnessDir(home), configRoot: path.join(home, '.config/dalan') });
   addAuthStore(home, { sidecars: ['-journal'] });
+  backupDatabase(db, { out: copy, witnessRoot: witnessDir(home), configRoot: path.join(home, '.config/dalan') });
   const before = fs.readFileSync(db);
   await restoreFail(home, copy, 'restore_check_failed');
   assert.ok(before.equals(fs.readFileSync(db)));
@@ -532,12 +551,15 @@ test('a restore never brings back a revoked relationship or a deleted result, an
   const backup = () => backupDatabase(db, { out: path.join(data, `facts-${++n}.bak`), witnessRoot }).path;
   const restore = file => restoreDatabase(db, file, { supported: SUPPORTED_SCHEMA_VERSION, apply: true, witnessRoot });
   const store = openStore(db);
+  qualifyFixtureClock(store);
   store.db.prepare("INSERT INTO relationships(relationship_id,my_roles,counterpart_ref,pattern,continuity,onward,created_at) VALUES('rel_restore','[\"requester\"]','dot','outbound_only','unknown','none',?)").run(new Date().toISOString());
   for (const id of ['facts-kept', 'facts-decided']) {
     store.submit(job(id), { mode: 'none' }, null, 'fixture owner');
     const claim = store.claim(id, 'dot', 'subject_a', 6);
     store.finish(id, claim.claim_id, 'completed', 'done', 'the result text', 'subject_a');
   }
+  // These unrelated owner jobs remain independently authorized after the fixture relationship is ended.
+  store.db.prepare("UPDATE assignments SET relationship_id=NULL WHERE request_id IN ('facts-kept','facts-decided')").run();
   store.db.close();
   // Each change is made by the Store code the CLI runs, after a fresh backup; none of them touches a job, claim or receipt id.
   for (const [what, change, table] of [
@@ -564,7 +586,9 @@ test('RestoreDoesNotExtendDeadlineOrResurrectRights', () => {
   const witnessRoot = witnessDir(home);
   let now = Date.UTC(2026, 0, 1);
   const until = new Date(now + 10_000).toISOString();
-  const open = () => new Store(db, { allowDefaultHomeMigration: true, now: () => now });
+  const secretFile=path.join(home,'.config/dalan','fixture-owner-key');
+  const secret=readOrCreateSecret(secretFile);
+  const open = () => openStore(db,{now:()=>now,ownerSecretFile:secretFile});
   const copy = name => backupDatabase(db, { out: path.join(data, name + '.bak'), witnessRoot }).path;
   const restore = file => restoreDatabase(db, file, { supported: SUPPORTED_SCHEMA_VERSION, apply: true, witnessRoot, now });
   const relationship = 'rel_explicitly_ended';
@@ -572,6 +596,7 @@ test('RestoreDoesNotExtendDeadlineOrResurrectRights', () => {
   const resultText = 'original retained report';
   const expiredId = 'expired-original';
   const completedId = 'owner-retained';
+  const independentOwner=ownerToken(secret,completedId);
   const revokedId = 'revoked-original';
   const old = open();
   try {
@@ -588,7 +613,8 @@ test('RestoreDoesNotExtendDeadlineOrResurrectRights', () => {
   const ending = open();
   try {
     endedAt = ending.endRelationship(relationship).relationship.ended_at;
-    ending.owner(completedId, owner);
+    assert.throws(()=>ending.owner(completedId,owner),/assignment not found/);
+    ending.owner(completedId,independentOwner,{w2Readback:true});
     retained = ending.get(completedId).report;
     assert.equal(retained.result, resultText);
     assert.equal(ending.get(expiredId).valid_until, until);
@@ -606,8 +632,9 @@ test('RestoreDoesNotExtendDeadlineOrResurrectRights', () => {
     assert.equal(restored.get(revokedId).cancelled_reason, 'requester_authority_revoked');
     assert.equal(restored.db.prepare('SELECT ended_at FROM relationships WHERE relationship_id=?').get(relationship).ended_at, endedAt);
     assert.throws(() => restored.claim(revokedId, 'fixture runner'));
-    restored.owner(completedId, owner);
-    assert.throws(() => restored.owner(completedId, 'other-inert-reader'), /invalid owner capability/);
+    assert.throws(()=>restored.owner(completedId,owner,{w2Readback:true}),/assignment not found/);
+    restored.owner(completedId,independentOwner,{w2Readback:true});
+    assert.throws(()=>restored.owner(completedId,'other-inert-reader',{w2Readback:true}),/assignment not found/);
     assert.deepEqual(restored.get(completedId).report, retained);
   } finally { restored.db.close(); }
 });
@@ -639,7 +666,7 @@ test('M-507: a backup warns when DALAN_WITNESS_DIR points inside the bridge home
   assert.match(plain.stdout, new RegExp(`recorded in ${inside.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} `), 'the note names the real witness folder');
   const json = await run(inside, '--json');
   assert.equal(JSON.parse(json.stdout).warnings.length, 1);
-  const outside = await run(witnessDir(home), '--json');
+  const outside = await run(witnessDir(home), '--out', path.join(scratch,'external-witness-'+path.basename(home)+'.bak'), '--json');
   assert.equal(outside.status, 0, outside.stderr);
   assert.equal(JSON.parse(outside.stdout).warnings, undefined);
 });
