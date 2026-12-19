@@ -4,6 +4,7 @@
 import { excludeMatcher, repoPolicy } from './steward-policy.mjs';
 import { sha256 } from './steward-record.mjs';
 import { legacyRequestId } from './publication-ref.mjs';
+import { OWNER_DENIAL_CLASSIFICATION } from './owner-http-problems.mjs';
 
 const HOUR_MS = 3600 * 1000;
 const STEWARD_JOB = /^steward-(?:fix|merge)-/;
@@ -16,6 +17,8 @@ const MAX_PUBLISH_ERROR_ATTEMPTS = 5;
 const NO_EVIDENCE = 'no_failure_evidence';
 const MAX_NO_EVIDENCE_PASSES = 3;
 const SUBMIT_LEAD_MS = 48 * HOUR_MS;
+const LEGACY_OWNER_DENIALS_PER_PASS = 32;
+const LEGACY_OWNER_DENIAL_CURSOR = 'legacy-owner-denial-cursor';
 const MAX_APPLY_ERROR_ATTEMPTS = 5;
 // Refusals that change when the owner or the world changes, so they are tried again: never final, never a failed attempt.
 const WAITING_CODES = new Set(['base_not_on_pr_base', 'base_commit_unavailable']);
@@ -90,24 +93,38 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     // Every receipt submitted since a little before the cutover, minus what is already settled. The extra 48 hours let a job
     // submitted shortly before the cutover and finished after it publish; publish_since still decides by the finish time.
     const sinceMs = Date.parse(policy.publish_since) - SUBMIT_LEAD_MS;
-    const candidates = [];
-    for (const item of await ops.scanReceipts({ sinceMs, settled: record.settledPublishIds(policy.policy_sha256) })) {
+    const candidates = [], legacy = [];
+    const legacyIds = new Set();
+    const settled = record.settledPublishIds(policy.policy_sha256, { legacyOwnerDenials: legacyIds });
+    for (const item of await ops.scanReceipts({ sinceMs, settled })) {
       if (STEWARD_JOB.test(item.id)) { ineligible(item.id, 'steward_job'); continue; }
-      candidates.push(item);
+      (legacyIds.has(item.id) ? legacy : candidates).push(item);
     }
+    // Recheck old ambiguous denials only through the ordinary receipt path. Rotate a small cohort so one
+    // unreadable receipt cannot keep the same jobs at the front. A conclusive item result migrates the row.
+    legacy.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const previous = record.get(LEGACY_OWNER_DENIAL_CURSOR)?.detail ?? '';
+    const next = legacy.findIndex(item => item.id > previous);
+    const start = next < 0 ? 0 : next;
+    const recheck = [...legacy.slice(start), ...legacy.slice(0, start)].slice(0, LEGACY_OWNER_DENIALS_PER_PASS);
+    for (const item of recheck) candidates.push(item);
+    if (recheck.length) write(() => record.note(LEGACY_OWNER_DENIAL_CURSOR, 'owner-state', 'migration', recheck.at(-1).id));
     const options = {
       onUnreadable: (id, error) => errors.push({ object: id, message: `its state could not be read: ${first(error?.message)}` }),
-      // The bridge answered for this one receipt with an error. Only the typed permanent refusal (`not_owned`: the receipt
-      // does not prove ownership, which no later pass can change) is written down under this policy and reported once.
-      // Any other read error may be transient, so it is reported and left unsettled: the next pass asks again instead of
-      // hiding an eligible job for as long as the policy stays the same.
-      onItemError: (id, message) => {
-        if (first(message) !== 'not_owned') { write(() => record.forget(`ineligible:${id}`)); errors.push({ object: id, message: `its owner state could not be read: ${first(message)}` }); return; }
-        if (!record.get(`ineligible:${id}`)) errors.push({ object: id, message: `its owner state could not be read: ${first(message)}` });
-        ineligible(id, `owner_state_error: ${first(message)}`, { policyBound: true });
+      onItemError: (id, message, classification) => {
+        const reason = first(message);
+        if (reason === 'not_owned' && classification === OWNER_DENIAL_CLASSIFICATION) {
+          if (!record.get(`ineligible:${id}`)) errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
+          ineligible(id, 'owner_state_error: not_owned', { policyBound: true, classification });
+          return;
+        }
+        // An old bridge's unclassified denial is ambiguous; never upgrade it into a permanent refusal.
+        if (reason !== 'not_owned') write(() => record.forget(`ineligible:${id}`));
+        errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
       },
     };
     for (const job of await ops.statuses(candidates, options)) {
+      if (legacyIds.has(job.id)) write(() => record.forget(`ineligible:${job.id}`));
       if (job.status === 'cancelled') { ineligible(job.id, 'cancelled'); continue; }
       if (job.status !== 'finished') continue;
       await guard(job.id, () => publishOne(job.id));
@@ -116,8 +133,8 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
 
   // A job that can never publish is written down once, so later passes do not fetch it again. `policyBound` reasons depend on
   // the policy file and are forgotten when it changes.
-  function ineligible(id, reason, { policyBound = false } = {}) {
-    write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason, ...(policyBound ? { policy: policy.policy_sha256 } : {}) })));
+  function ineligible(id, reason, { policyBound = false, classification } = {}) {
+    write(() => record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason, ...(policyBound ? { policy: policy.policy_sha256 } : {}), ...(classification ? { classification } : {}) })));
   }
 
   async function publishOne(id) {

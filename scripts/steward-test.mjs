@@ -1129,7 +1129,7 @@ test('an error the bridge gives for one receipt is written down, reported once, 
   const batches = [];
   const request = async (route, method, payload) => {
     batches.push(payload.items.length);
-    return { states: payload.items.map(item => item.id === ids[1] ? { request_id: item.id, error: 'not_owned' } : { request_id: item.id, status: 'claimed' }) };
+    return { states: payload.items.map(item => item.id === ids[1] ? { request_id: item.id, error: 'not_owned', classification: 'owner_denial_v1' } : { request_id: item.id, status: 'claimed' }) };
   };
   const deps = { home, root: home, receipts: directory, request, receiptFor: () => ({ token: 't' }) };
   const gh = fakeGh([{ match: [], stdout: [] }]);
@@ -1146,6 +1146,7 @@ test('an error the bridge gives for one receipt is written down, reported once, 
   const note = JSON.parse(record.get(`ineligible:${ids[1]}`).detail);
   record.close();
   assert.equal(note.reason, 'owner_state_error: not_owned');
+  assert.equal(note.classification, 'owner_denial_v1');
   assert.match(note.policy, /^[a-f0-9]{64}$/);
   const status = await stewardCommand(['status', '--json'], deps);
   assert.deepEqual(status.result.owner_state_errors.map(item => [item.job, item.reason]), [[ids[1], 'owner_state_error: not_owned']]);
@@ -1156,7 +1157,7 @@ test('the owner-state route distinguishes unavailability, deletion and read erro
   const run = (owner, readRow = () => assert.fail('must not read after owner refusal')) =>
     readOwnedState({ owner }, 'fixture', 'proof', readRow);
   for (const error of [ownerAccessError('private refusal'), ...['TOMBSTONE', 'deleted'].map(code => Object.assign(new Error('private error'), { code }))]) {
-    assert.deepEqual(run(() => { throw error; }), { request_id: 'fixture', error: 'not_owned' });
+    assert.deepEqual(run(() => { throw error; }), { request_id: 'fixture', error: 'not_owned', classification: 'owner_denial_v1' });
   }
   assert.deepEqual(run(() => { throw new Error('private SQLite error'); }), { request_id: 'fixture', error: 'temporarily_unavailable' });
   assert.deepEqual(run(() => {}, () => { throw new Error('private row error'); }), { request_id: 'fixture', error: 'temporarily_unavailable' });
@@ -1180,6 +1181,35 @@ test('a transient item read error from the owner-state route does not hide an el
   const second = await w.pass();
   assert.deepEqual(second.errors, []);
   assert.deepEqual(w.calls.materialize.map(call => call.id), ['job-flaky-1'], 'the next pass reads it again and publishes');
+});
+
+test('the steward rechecks legacy owner refusals in bounded cohorts, but never reopens a proven denial', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  const ids = Array.from({ length: 34 }, (_, i) => `legacy-${String(i).padStart(2, '0')}`);
+  for (const id of [...ids, 'proven-denial']) {
+    w.addJob(finishedJob(id));
+    const denial = { reason: 'owner_state_error: not_owned', policy: 'policy-1' };
+    if (id === 'proven-denial') denial.classification = 'owner_denial_v1';
+    w.record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify(denial));
+  }
+  const batches = [];
+  w.ops.statuses = async (items) => {
+    batches.push(items.map(item => item.id));
+    return items.map(item => ({ id: item.id, status: 'finished' }));
+  };
+  await w.pass();
+  assert.deepEqual(batches[0], ids.slice(0, 32));
+  assert.deepEqual(w.calls.materialize.map(call => call.id), ids.slice(0, 32));
+  w.record.close();
+  w.record = openRecord(w.dir, { now: () => w.clock });
+  w.policy.policy_sha256 = 'changed-policy';
+  await w.pass();
+  assert.deepEqual(batches[1], ids.slice(32));
+  assert.deepEqual(w.calls.materialize.map(call => call.id), ids);
+  assert.equal(w.record.get('ineligible:legacy-00'), null);
+  assert.equal(JSON.parse(w.record.get('ineligible:proven-denial').detail).classification, 'owner_denial_v1');
+  await w.pass();
+  assert.deepEqual(batches[2], []);
 });
 
 test('a read-only open refuses a symlinked directory or record, and an empty record reads as empty', () => {

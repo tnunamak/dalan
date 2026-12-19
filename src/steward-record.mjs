@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { writeAtomic } from './as-files.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { defaultPath } from './paths.mjs';
+import { OWNER_DENIAL_CLASSIFICATION } from './owner-http-problems.mjs';
 
 export const PASS_PERIOD_SECONDS = 300;
 export const stewardDir = home => defaultPath(home, '.local/share/dot-bridge', 'steward');
@@ -91,12 +92,19 @@ export function openRecord(dir, { now = () => new Date(), dryRun = false, readOn
     pushedFor: (repo, pr) => db.prepare('SELECT sha FROM pushed WHERE repo=? AND pr=?').all(repo.toLowerCase(), pr).map(row => row.sha),
     // Jobs the steward never needs to fetch again: published or refused for good, or found unable to ever publish. An
     // `ineligible` note that depends on the policy (the repository was not published) counts only under the policy it was made under.
-    settledPublishIds: policySha => {
+    settledPublishIds: (policySha, { legacyOwnerDenials } = {}) => {
       const ids = new Set();
       for (const row of db.prepare("SELECT key FROM actions WHERE key LIKE 'publish:%' AND state IN ('done','terminal')").all()) ids.add(row.key.slice('publish:'.length));
-      // An `owner_state_error` note settles only the typed permanent refusal; a note an older pass left for any other
-      // (possibly transient) read error must not keep hiding the job.
-      for (const row of db.prepare(`SELECT key FROM actions WHERE key LIKE 'ineligible:%' AND (json_extract(detail,'$.policy') IS NULL OR json_extract(detail,'$.policy')=?) AND (json_extract(detail,'$.reason') IS NULL OR json_extract(detail,'$.reason') NOT LIKE 'owner_state_error:%' OR json_extract(detail,'$.reason')='owner_state_error: not_owned')`).all(policySha)) ids.add(row.key.slice('ineligible:'.length));
+      const rows = db.prepare(`SELECT key, json_extract(detail,'$.reason') reason, json_extract(detail,'$.policy') policy,
+        json_extract(detail,'$.classification') classification FROM actions WHERE key LIKE 'ineligible:%'`).all();
+      for (const { key, reason, policy, classification } of rows) {
+        const id = key.slice('ineligible:'.length);
+        if (reason === 'owner_state_error: not_owned') {
+          if (classification === OWNER_DENIAL_CLASSIFICATION) ids.add(id);
+          else if (legacyOwnerDenials && !ids.has(id)) legacyOwnerDenials.add(id);
+          else if (!legacyOwnerDenials && (policy == null || policy === policySha)) ids.add(id);
+        } else if (!String(reason ?? '').startsWith('owner_state_error:') && (policy == null || policy === policySha)) ids.add(id);
+      }
       return ids;
     },
     stateCounts: () => Object.fromEntries(db.prepare("SELECT state, count(*) n FROM actions WHERE action<>'pr_state' GROUP BY state").all().map(row => [row.state, row.n])),

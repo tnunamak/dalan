@@ -48,12 +48,15 @@ export function tryWriteOwnerProblem(res,status,value){
 // Per-item projection for the private /owner-states route. Preserve the
 // uniform refusal for unavailable/deleted owner records; internal failures
 // must not tell a polling steward to stop looking for this job permanently.
+export const OWNER_DENIAL_CLASSIFICATION = 'owner_denial_v1';
 export function readOwnedState(store, requestId, capability, readRow) {
   try {
     store.owner(requestId, capability);
   } catch (error) {
     const unavailable = error?.owner_access_unavailable === true || error?.code === 'TOMBSTONE' || error?.code === 'deleted';
-    return { request_id: requestId, error: unavailable ? 'not_owned' : 'temporarily_unavailable' };
+    return unavailable
+      ? { request_id: requestId, error: 'not_owned', classification: OWNER_DENIAL_CLASSIFICATION }
+      : { request_id: requestId, error: 'temporarily_unavailable' };
   }
   try { return readRow(requestId); }
   catch { return { request_id: requestId, error: 'temporarily_unavailable' }; }
