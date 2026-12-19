@@ -43,7 +43,7 @@ import { readEnv } from './env.mjs';
 import { checkUpdateFence } from './update-fence.mjs';
 import { acquirePrivateLock } from './service-update-lock.mjs';
 import { issuerGeneration } from './restore-witness.mjs';
-import { pollGeneration, hintGeneration, grantCredential } from './w4-returning-poll.mjs';
+import { pollGeneration, requirePollGeneration, hintGeneration, grantCredential } from './w4-returning-poll.mjs';
 import { boundedArchiveRead, BOUNDED_ARCHIVE_READ, ARCHIVE_LIMITS } from './w4-archive-read.mjs';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -2476,6 +2476,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       catch(e) { if(e instanceof RegistryError) throw new Error(e.message.startsWith(e.code)?e.message:`${e.code}: ${e.message}`); throw e; }
     }
     case 'list_pending': {
+      const generation=requirePollGeneration(pollGeneration(principal));
       const waited_ms=await waitForPending(principal,a,signal);
       // R-33d: a caller whose connection dropped during the wait is gone; it is not credited with a poll.
       const handoff=w1Live()?handOffOnPoll(principal,connectionId,signal):await handOffOnPollLegacy(principal,connectionId,a.free_slots,signal),handed=handoff?.grant;
@@ -2485,8 +2486,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       const pickup=batchClaimProfile?batchRoom(principal,a.free_slots,handed||handoff?.replay?1:0):null;
       const pickupIds=pickup?new Set(pickup.ready.slice(0,maxBatchPull).map(row=>row.request_id)):null;
       const inbox={};
-      const generation=pollGeneration(principal);
-      const assignments=store.listPending(worker,{pickupIds,generation,workerPoll:true});
+      const assignments=store.listPending(worker,{pickupIds,generation,workerPoll:true,inbox});
       const resumable=new Set(assignments.filter(item=>item.resume).map(item=>item.request_id));
       const policy_work=policyPage(worker);
       if(!departed) {

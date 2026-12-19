@@ -398,3 +398,27 @@ test('ReturningPollDeadlineProjectionTracksTransactionalRekey', t => {
   db.prepare("UPDATE assignments SET status='finished' WHERE request_id='later'").run();
   assert.equal(lookup('later'),undefined,'terminal history is not in the held search index');
 });
+
+test('owner-note attention is scoped to the exact credential even under one subject', t => {
+  const f = fixture(t, {builtin:false});
+  const generation = client => pollGeneration({subject:SUBJECT, client_id:client});
+  for(const client of ['note-client-a','note-client-b']){
+    f.submit(client);
+    grantCredential.run(generation(client),()=>f.claim(client,null));
+    f.store.db.prepare('INSERT INTO owner_notes(id,request_id,at,text) VALUES(?,?,?,?)')
+      .run(`fixture-note-${client}`,client,new Date(f.now()).toISOString(),'Fixture private note');
+  }
+  for(const client of ['note-client-a','note-client-b'])
+    assert.deepEqual(f.store.attention(SUBJECT,'dot',generation(client)),[{request_id:client,note_count:1}]);
+  assert.deepEqual(f.store.attention(SUBJECT,'dot',generation('wrong')),[]);
+  assert.deepEqual(f.store.attention('other-subject','dot',generation('note-client-a')),[]);
+  assert.deepEqual(f.store.attention(SUBJECT,'dot',pollGeneration({subject:SUBJECT})),[]);
+});
+
+test('unattributed owner-note attention is typed before consulting any claim row', () => {
+  const unopened = {db:{prepare:()=>assert.fail('must not read owner-note claims without a generation')}};
+  for (const generation of [null,undefined,false,'']) {
+    assert.throws(() => Store.prototype.attention.call(unopened,SUBJECT,'dot',generation),
+      {code:'principal_unverified',message:/^principal_unverified:/});
+  }
+});

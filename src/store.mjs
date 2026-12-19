@@ -79,7 +79,7 @@ import { migrateW5Admission, recordW5AdmissionInTransaction, admittedW5 } from '
 import {createInputs,migrateInputs} from './w4-inputs.mjs';
 import {defaultInputRepoObject} from './input-repo-default.mjs';
 import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.mjs';
-import {createReturningPoll,migrateReturningPoll,claimGeneration,commitGeneration,grantedCredentialGeneration} from './w4-returning-poll.mjs';
+import {createReturningPoll,migrateReturningPoll,claimGeneration,commitGeneration,grantedCredentialGeneration,requirePollGeneration} from './w4-returning-poll.mjs';
 import {backfillObligationKindsInTransaction,migrateObligationKinds,noticeReasonForKind,openNoticeReconcile,terminalizeUncertainNotice,wireObligationKinds} from './w4-obligation-kinds.mjs';
 import {admitWholeRoute,admitInputKinds} from './w4-route.mjs';
 import {finishProtocol,ProtocolFinishTurnBack} from './protocol-finish.mjs';
@@ -4723,11 +4723,12 @@ export class Store {
   }
   // Claimed assignments of this subject with owner notes the claimant has not yet read through get or claim.
   attention(subject,worker,generation,resumable=new Set()) {
+    requirePollGeneration(generation);
     return this.db.prepare(`SELECT c.*,count(n.sequence) note_count FROM claims c JOIN assignments a USING(request_id) JOIN owner_notes n ON n.request_id=c.request_id AND n.sequence>c.last_seen_note_seq
       WHERE c.subject=? AND c.worker=? AND a.status='claimed' AND c.state='active' GROUP BY c.request_id ORDER BY min(n.sequence)`).all(subject,worker)
       // Poll hints cannot name a claim from another credential or an expired
       // claim that this very poll cannot offer for continuation.
-      .filter(claim=>generation&&claimGeneration(claim)===generation&&
+      .filter(claim=>claimGeneration(claim)===generation&&
         (!this.leaseExpired(claim)||resumable.has(claim.request_id))&&this.mayAct(worker,claim.request_id))
       .map(({request_id,note_count})=>({request_id,note_count:Number(note_count)}));
   }
