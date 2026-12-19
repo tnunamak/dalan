@@ -18,6 +18,63 @@ import { fixtureListening } from '../src/test-support/port.mjs';
 import { defaultPath } from '../src/paths.mjs';
 import { markTestHuman } from '../src/human-confirmation.mjs';
 
+
+test('route custody writes all bytes and refuses to publish an incomplete transfer record',()=>{
+  const code=fs.readFileSync(new URL('../src/route-setting.mjs',import.meta.url),'utf8');
+  const slice=code.slice(code.indexOf('function syncRouteDirectory(')>=0?code.indexOf('function syncRouteDirectory('):code.indexOf('function writePrivateAtomic('),code.indexOf('export function writeRouteSetting'));
+  for(const stalled of [false,true]){
+    const events=[],bytes=[];
+    const fake={
+      mkdirSync(){events.push('mkdir');},
+      openSync(file,flags){events.push(flags==='wx'?'create':'open:'+file);return flags==='wx'?1:2;},
+      writeSync(fd,buffer,offset,length){assert.equal(fd,1);if(typeof buffer==='string'){bytes.push(...Buffer.from(buffer).subarray(0,2));return 2;}
+        if(stalled&&offset>0)return 0;
+        const n=Math.min(length,2);bytes.push(...buffer.subarray(offset,offset+n));return n;},
+      fsyncSync(fd){events.push('sync:'+fd);},
+      closeSync(){},
+      renameSync(){events.push('publish');},
+      rmSync(){events.push('dispose-temp');},
+    };
+    const write=Function('fs','path','randomBytes',slice+'\nreturn writePrivateAtomic;')(fake,path,()=>Buffer.alloc(6));
+    const attempt=()=>write('/fixture/settings/dalan/route-migration.json','synthetic transfer ✓\n');
+    if(stalled){
+      assert.throws(attempt);
+      assert(!events.includes('publish'));
+      assert(events.includes('dispose-temp'));
+    } else {
+      attempt();
+      assert.equal(Buffer.from(bytes).toString(),'synthetic transfer ✓\n');
+      assert(events.indexOf('sync:1')<events.indexOf('publish'));
+      assert(events.includes('open:/fixture/settings'));
+      assert(events.lastIndexOf('sync:2')>events.indexOf('publish'));
+    }
+  }
+});
+
+test('hand-back holds without a durable transfer and a persisted transfer resumes without another release',async()=>{
+  const code=fs.readFileSync(new URL('../src/gozar-routes.mjs',import.meta.url),'utf8');
+  const slice=code.slice(code.indexOf('export async function migrateLegacyRoute('),code.indexOf('// The fence for the files a 0.6 install wrote')).replace('export async','async');
+  let journal={phase:'gozar-adopted',routeId:'fixture',origin:'https://fixture.invalid'},failTransfer=true;
+  const steps=[];
+  const migrate=Function('OWNER','buildQuery','readJournal','writeJournal','removeJournal','readRouteSetting','writeRouteSetting',
+    slice+'\nreturn migrateLegacyRoute;')('fixture',x=>x,()=>journal,
+      value=>{if(value.transfer&&failTransfer)throw new Error('fixture persistence fault');journal=value;steps.push(value.transfer?'synced-transfer':value.handBackDispatched?'synced-intent':'journal');},
+      ()=>{journal=null;steps.push('retired');},()=>assert.fail('read setting'),()=>assert.fail('write setting'));
+  const fixture={routeId:'fixture',origin:'https://fixture.invalid',generation:1,
+    gozar:{ensureRoute:async()=>({origin:'https://fixture.invalid'}),
+      releaseRoute:async()=>{steps.push('release');return {transfer:'fixture-transfer'};},
+      confirmHandBack:async()=>{steps.push('confirm');}},
+    restart:async()=>{},authenticatedCheck:async()=>false,unfence:async()=>{steps.push('unfence');}};
+  await assert.rejects(migrate(fixture),{code:'migration_handback_unknown'});
+  assert.deepEqual(steps,['journal','synced-intent','release']);
+  await assert.rejects(migrate(fixture),{code:'migration_handback_unknown'});
+  assert.deepEqual(steps,['journal','synced-intent','release']);
+  journal={...journal,transfer:'fixture-transfer'};
+  failTransfer=false;
+  assert.equal((await migrate(fixture)).migrated,false);
+  assert.deepEqual(steps,['journal','synced-intent','release','synced-transfer','unfence','confirm','retired']);
+});
+
 const repo = path.resolve(import.meta.dirname, '..');
 const tempRoot = process.env.DOT_BRIDGE_TEST_TMP ?? path.join(os.homedir(), '.tmp');
 fs.mkdirSync(tempRoot, { recursive: true });

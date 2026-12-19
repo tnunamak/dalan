@@ -435,6 +435,7 @@ export async function migrateLegacyRoute({
   const q = (extra = {}) => buildQuery({ home: gozarHome, target, usage: { kind: 'durable', routeId }, route: routeName, origin, address: 'stable', ...extra });
   const journal = (phase, extra = {}) => writeJournal({ phase, generation, origin, routeId, ...extra }, env);
   const adoptionUnknown = () => Object.assign(new Error('Route adoption outcome is unknown. The old route remains fenced and the recovery journal was kept. Rerun migration to reconcile the existing route; do not start a new adoption until the provider confirms its state.'), { code: 'migration_adoption_unknown' });
+  const handBackUnknown = () => Object.assign(new Error('Route hand-back could not be confirmed. Keep the old route fenced and the recovery journal unchanged until the provider confirms the transfer.'), { code: 'migration_handback_unknown' });
   // Before adoption, lifting the fence leaves the old ingress and sign-in state as found.
   const rollback = async () => {
     try { await unfence(); }
@@ -456,11 +457,15 @@ export async function migrateLegacyRoute({
   }
   if (existing?.phase === 'dalan-committed') { removeJournal(env); return { migrated: true, resumed: true }; }
   if (existing?.transfer) {
+    // A prior rename may be visible after an unconfirmed parent sync. Rewrite
+    // the same transfer durably before allowing the old owner to act.
+    try { writeJournal(existing, env); } catch { throw handBackUnknown(); }
     await unfence();
     await gozar.confirmHandBack({ routeId, transfer: existing.transfer, home: gozarHome });
     removeJournal(env);
     return { migrated: false, reason: 'the existing sign-in did not work through the new route; the old route was handed back' };
   }
+  if (existing?.handBackDispatched === true) throw handBackUnknown();
   if (!existing) { journal('prepared'); crash('after-prepared'); }
 
   // Already adopted by an earlier, interrupted run? An ensure without approval returns an existing pin and can never create one.
@@ -509,10 +514,16 @@ export async function migrateLegacyRoute({
   try { await restart(); crash('after-restart'); ok = await authenticatedCheck(); } catch (error) { if (error?.simulatedCrash) throw error; ok = false; }
   if (!ok) {
     // Two-phase hand-back: persist Gozar's opaque transfer, let the previous owner take over, then confirm. Never two mutators.
-    const back = await gozar.releaseRoute({ routeId, mode: 'hand-back', home: gozarHome });
-    writeJournal({ phase: 'gozar-adopted', generation, origin, routeId, transfer: back.transfer }, env);
+    journal('gozar-adopted', { handBackDispatched: true });
+    let transfer;
+    try {
+      const back = await gozar.releaseRoute({ routeId, mode: 'hand-back', home: gozarHome });
+      transfer = back?.transfer;
+      if (!transfer) throw handBackUnknown();
+      journal('gozar-adopted', { handBackDispatched: true, transfer });
+    } catch { throw handBackUnknown(); }
     await unfence();
-    await gozar.confirmHandBack({ routeId, transfer: back.transfer, home: gozarHome });
+    await gozar.confirmHandBack({ routeId, transfer, home: gozarHome });
     removeJournal(env);
     return { migrated: false, reason: 'the existing sign-in did not work through the new route; the old route was handed back' };
   }

@@ -49,14 +49,44 @@ export function readRouteSetting(env = process.env) {
   return found.state === 'current' ? found.setting : null;
 }
 
+function syncRouteDirectory(dir) {
+  const fd = fs.openSync(dir, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
 function writePrivateAtomic(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const parent = path.resolve(path.dirname(file));
+  fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+  // A visible namespace from an earlier failed attempt is not evidence its
+  // creation reached disk. Confirm the chain before publishing a new record.
+  for (let dir = parent; ; ) {
+    const ancestor = path.dirname(dir);
+    if (ancestor === dir) break;
+    syncRouteDirectory(ancestor);
+    dir = ancestor;
+  }
   const temporary = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const fd = fs.openSync(temporary, 'wx', 0o600);
-  try { fs.writeSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  fs.renameSync(temporary, file);
-  const dirFd = fs.openSync(path.dirname(file), 'r');
-  try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+  let published = false;
+  try {
+    try {
+      const bytes = Buffer.from(text);
+      for (let offset = 0; offset < bytes.length; ) {
+        const count = fs.writeSync(fd, bytes, offset, bytes.length - offset, null);
+        if (!Number.isInteger(count) || count < 1 || count > bytes.length - offset)
+          throw new Error('Could not write the complete route record.');
+        offset += count;
+      }
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    fs.renameSync(temporary, file);
+    published = true;
+    syncRouteDirectory(parent);
+  } finally {
+    // A failed post-rename sync may have published the new record: never
+    // remove or roll back the destination based on that uncertain outcome.
+    if (!published) { try { fs.rmSync(temporary, { force: true }); } catch { /* keep original error */ } }
+  }
 }
 
 export function writeRouteSetting(setting, env = process.env) {
