@@ -11,7 +11,7 @@ const receiptName = /^[a-f0-9]{64}\.json$/;
 export const OWNER_STATES_BATCH = 500;
 
 // Receipts whose IDs are not in `settled`, as [{id, capability}], newest submission first.
-export function scanOwnerReceipts(directory, { settled = new Set(), limit = Infinity, skipNames = new Set(), onUnreadable = () => {} } = {}) {
+export function scanOwnerReceipts(directory, { settled = new Set(), limit = Infinity, skipNames = new Set(), onUnreadable = () => {}, cursor, onCursor = () => {} } = {}) {
   const uid = process.getuid();
   let folder;
   try { folder = fs.lstatSync(directory); }
@@ -24,18 +24,34 @@ export function scanOwnerReceipts(directory, { settled = new Set(), limit = Infi
     const file = path.join(directory, name);
     let stat;
     try { stat = fs.lstatSync(file); }
-    catch (error) { if (error.code !== 'ENOENT') onUnreadable(name); continue; }
-    if (!stat.isFile() || stat.uid !== uid || (stat.mode & 0o777) !== 0o600) continue;
-    headers.push({ file, time: stat.mtimeMs, name });
+    catch (error) {
+      if (error.code !== 'ENOENT') headers.push({ file, name, time: -Infinity, readable: false });
+      continue;
+    }
+    const readable = stat.isFile() && stat.uid === uid && (stat.mode & 0o777) === 0o600;
+    headers.push({ file, time: stat.mtimeMs, name, readable });
   }
   headers.sort((a, b) => b.time - a.time || a.name.localeCompare(b.name));
   // Prefer newer receipts but reserve a quarter for old jobs that might just have finished.
   const newest = Math.ceil(limit * 0.75);
-  const chosen = headers.length <= limit ? headers : [
-    ...headers.slice(0, newest), ...(newest < limit ? headers.slice(-(limit - newest)).reverse() : []),
-  ];
+  let chosen = headers;
+  if (headers.length > limit) {
+    const latest = headers.slice(0, newest);
+    const spill = limit - latest.length;
+    if (cursor === undefined) chosen = [...latest, ...(spill > 0 ? headers.slice(-spill).reverse() : [])];
+    else {
+      // Stable receipt filenames, not mtime or cooldown, determine the rotating part of the scan.
+      const rest = headers.slice(newest).sort((a, b) => a.name.localeCompare(b.name));
+      const index = rest.findIndex(entry => cursor == null || entry.name > cursor);
+      const start = index < 0 ? 0 : index;
+      const turn = [...rest.slice(start), ...rest.slice(0, start)].slice(0, spill);
+      chosen = [...latest, ...turn];
+      if (turn.length) onCursor(turn.at(-1).name);
+    }
+  }
   const found = [];
-  for (const { file, name } of chosen) {
+  for (const { file, name, readable } of chosen) {
+    if (!readable) { onUnreadable(name); continue; }
     const proof = readReceiptHeader(directory, file, uid);
     if (proof) found.push({ id: proof.id, capability: proof.capability });
     else onUnreadable(name);

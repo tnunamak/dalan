@@ -517,6 +517,45 @@ test('receipt pages keep some oldest candidates and can skip an unreadable filen
   assert.equal(next.length, 120);
 });
 
+test('receipt rotation does not depend on ticks arriving within the cooldown', async () => {
+  const {directory,ids}=receiptHome(780);
+  const middle=ids[300], policy=policyOf({[REPO]:repoEntry()});
+  const record=openRecord(scratch('cursor'));
+  const reports=[];
+  const ops=createStewardOps({home:directory,receipts:directory,receiptFor:()=>({token:'fixture'}),request:async (route,method,payload)=>{
+    if(route==='/owner-states') return {states:payload.items.map(({id})=>({request_id:id,status:id===middle?'finished':'claimed'}))};
+    const id=new URL(route,'http://fixture').searchParams.get('id');
+    return finishedJob(id);
+  }},{policy});
+  ops.listPulls=async()=>[];
+  ops.materialize=async ({id})=>{reports.push(id);return {published:true,pr_url:`https://github.com/${REPO}/pull/1`,verified_head_sha:sha(id)};};
+  for(let i=0;i<6;i++)await runStewardPass({policy,record,ops,now:()=>new Date(Date.parse('2026-12-14T00:00:00Z')+i*20*60*1000)});
+  assert.deepEqual(reports,[middle]);
+  record.close();
+});
+
+test('receipt type and mode refusal use the unreadable path', () => {
+  const {directory,ids}=receiptHome(3);
+  const first=ownerReceiptFile(directory,ids[0]), second=ownerReceiptFile(directory,ids[1]);
+  fs.chmodSync(first,0o644);
+  fs.unlinkSync(second);
+  fs.mkdirSync(second);
+  const unreadable=[];
+  assert.deepEqual(scanOwnerReceipts(directory,{onUnreadable:name=>unreadable.push(name)}).map(x=>x.id),[ids[2]]);
+  assert.deepEqual(unreadable.sort(),[path.basename(first),path.basename(second)].sort());
+});
+
+test('a recurring owner-state read error is reported again after cooldown', async () => {
+  const w=world({repos:{[REPO]:repoEntry()}});
+  const id='recurring-owner-state-error';
+  w.addJob({request_id:id,status:'claimed'});
+  w.ops.statuses=async (items,options)=>{for(const item of items)options.onUnreadable(item.id,new Error('temporary fixture error'));return [];};
+  assert.equal((await w.pass()).errors.filter(x=>x.object===id).length,1);
+  assert.equal((await w.pass()).errors.filter(x=>x.object===id).length,0);
+  w.advance(16*60*1000);
+  assert.equal((await w.pass()).errors.filter(x=>x.object===id).length,1);
+});
+
 test('owner states are read 500 at a time, and one unreadable receipt does not hide the rest', async () => {
   const items = Array.from({ length: 1200 }, (_, i) => ({ id: `job-states-${i}`, capability: 'a'.repeat(64) }));
   const sizes = [];

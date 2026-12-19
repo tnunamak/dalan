@@ -105,12 +105,19 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     ));
     const skipNames = new Set(record.byAction('publish_receipt_observation')
       .filter(row => Date.parse(parse(row.detail).retry_at) > at).map(row => row.object));
-    const onUnreadable = name => write(() => record.note(
-      `observe-publish-file:${name}`, name, 'publish_receipt_observation',
-      JSON.stringify({ retry_at: new Date(at + 15 * 60 * 1000).toISOString() }),
-    ));
+    const onUnreadable = name => {
+      errors.push({ object: name, message: 'its receipt could not be read as a private owner file' });
+      write(() => record.note(
+        `observe-publish-file:${name}`, name, 'publish_receipt_observation',
+        JSON.stringify({ retry_at: new Date(at + 15 * 60 * 1000).toISOString() }),
+      ));
+    };
+    const cursor = parse(record.get('steward:receipt-scan-cursor')?.detail).name ?? null;
+    let nextCursor;
     const candidates = [];
-    for (const item of await ops.scanReceipts({ settled, limit: pageSize * maxPages, skipNames, onUnreadable })) {
+    for (const item of await ops.scanReceipts({ settled, limit: pageSize * maxPages, skipNames, onUnreadable, cursor,
+      onCursor: name => { nextCursor = name; },
+    })) {
       if (settled.has(item.id)) continue;
       if (STEWARD_JOB.test(item.id)) { ineligible(item.id, 'steward_job'); continue; }
       candidates.push(item);
@@ -121,7 +128,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       const expected = new Set(page.map(({ id }) => id));
       const unreadable = (id, message) => {
         if (!expected.delete(id)) return;
-        if (!record.get(`observe-publish:${id}`)) errors.push({ object: id, message: `its owner state could not be read: ${first(message)}` });
+        errors.push({ object: id, message: `its owner state could not be read: ${first(message)}` });
         deferUntilNextPass(id, 'owner_state_unreadable');
       };
       const jobs = await ops.statuses(page, {
@@ -145,6 +152,7 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
       }
       for (const id of expected) unreadable(id, 'state missing from reply');
     }
+    if (nextCursor !== undefined) write(() => record.note('steward:receipt-scan-cursor', 'state', 'publish_scan_cursor', JSON.stringify({ name: nextCursor })));
   });
 
   // Keep the facts that justify a policy-dependent refusal; changing unrelated policy must not reopen it.
