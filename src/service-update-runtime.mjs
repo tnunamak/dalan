@@ -247,9 +247,9 @@ export async function probeService(home, _receipt, options = {}) {
   const timeout = options.timeout ?? TIMEOUT;
   if (!Number.isFinite(timeout) || timeout <= 0) fail('service probe timeout must be positive');
   const deadline = performance.now() + timeout;
-  const expected = expectedProbe(home, _receipt);
+  // Observation still authenticates and validates the live reply, but does not require selected files.
+  const validation = options.observeVersion === true ? {} : expectedProbe(home, _receipt);
   let value;
-  const validation = options.observeVersion === true ? {} : expected;
   try { value = validateProbe(await requestJson('http://localhost/service-check', { socketPath, headers: { 'x-operator-key': operator }, timeout }), validation); }
   catch (error) {
     // A 0.6.0 or 0.6.1 server answers on its admin socket but has no /service-check. That is a running legacy server with no update gate:
@@ -258,7 +258,7 @@ export async function probeService(home, _receipt, options = {}) {
     const left = deadline - performance.now();
     if (left <= 0) throw timedOut('service probe timed out');
     await checkLoopback(_receipt.port, left);
-    return { legacy: true, version: expected.expectedVersion, update_protocol: 0, port: _receipt.port, self_check: false, catalogs: null };
+    return { legacy: true, version: validation.expectedVersion ?? null, update_protocol: 0, port: _receipt.port, self_check: false, catalogs: null };
   }
   const remaining = deadline - performance.now();
   if (remaining <= 0) throw timedOut('service probe timed out');

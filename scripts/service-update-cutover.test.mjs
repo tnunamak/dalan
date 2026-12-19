@@ -55,6 +55,50 @@ test('selected package and observed serving version are distinct, including lega
   assert.deepEqual((await check()).serving_observation,{state:'unobserved',version:null});
 });
 
+test('the authenticated observation probe does not depend on the selected files', async () => {
+  const source = fs.readFileSync(new URL('../src/service-update-runtime.mjs', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf('function validateProbe('), source.indexOf('export async function sealServiceRestart('))
+    .replace('export async function probeService', 'async function probeService');
+  const reads = [], requests = [], loopbacks = [];
+  let diskReadable = false, legacy = false;
+  const response = { version:'1.0.0', update_protocol:1, port:7070, self_check:true,
+    catalogs:{ dot:[{ name:'sample', description:'fixture', inputSchema:{} }] } };
+  const io = { readFileSync(file) {
+    reads.push(path.basename(file));
+    if (file.endsWith('/operator.key')) return 'fixture operator';
+    if (!diskReadable) throw new Error('selected files are unavailable');
+    return file.endsWith('/workers.json') ? '{"workers":{"dot":{}}}' : '{"version":"1.1.0"}';
+  } };
+  const request = async (url, options) => {
+    requests.push({ url, ...options });
+    if (legacy) throw Object.assign(new Error('no self-check endpoint'), { statusCode:404 });
+    return response;
+  };
+  const probe = new Function('fs', 'path', 'defaultPath', 'adminSocketPath', 'performance', 'fail',
+    'requestJson', 'checkLoopback', 'timedOut', code + '\nreturn probeService;')(
+    io, path, (...parts) => path.join(...parts), dir => path.join(dir, 'admin.sock'), { now:() => 0 },
+    message => { throw new Error(message); }, request, async (port, remaining) => loopbacks.push([port, remaining]),
+    message => new Error(message));
+  const receipt = { repo:'/fixture/selected', port:7070 };
+  assert.equal((await probe('/fixture', receipt, { timeout:1500, observeVersion:true })).version, '1.0.0');
+  assert.deepEqual(reads, ['operator.key']);
+  assert.deepEqual(requests, [{ url:'http://localhost/service-check',
+    socketPath:'/fixture/.local/share/dot-bridge/admin.sock', headers:{ 'x-operator-key':'fixture operator' }, timeout:1500 }]);
+  assert.deepEqual(loopbacks, [[7070, 1500]]);
+  await assert.rejects(probe('/fixture', receipt, { timeout:1500 }), /selected files are unavailable/);
+  assert.equal(requests.length, 1, 'strict verification still needs the selected files before probing');
+  diskReadable = true;
+  await assert.rejects(probe('/fixture', receipt, { timeout:1500 }), /version does not match selected package/);
+  response.self_check = false;
+  await assert.rejects(probe('/fixture', receipt, { timeout:1500, observeVersion:true }), /response is incomplete/);
+  legacy = true;
+  assert.equal((await probe('/fixture', receipt, { timeout:1500 })).version, '1.1.0');
+  diskReadable = false;
+  const observed = await probe('/fixture', receipt, { timeout:1500, observeVersion:true });
+  assert.equal(observed.legacy, true);
+  assert.equal(observed.version, null, 'legacy reachability is not version evidence');
+});
+
 test('an invalid update journal makes `service recover` exit nonzero, so the unit does not serve', t => {
   const home = mk(t);
   fs.writeFileSync(path.join(home, 'update-transaction.json'), '{not json', { mode: 0o600 });
