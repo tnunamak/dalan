@@ -349,6 +349,25 @@ test('a row the old service committed after the rehearsal copy and before it sto
   try { assert.equal(db.prepare("SELECT COUNT(*) AS n FROM owner_decisions WHERE decision_id='decision-drain'").get().n, 1, 'the row the saved copy holds is back'); } finally { db.close(); }
 });
 
+// A rehearsal that succeeded but could not report the candidate's effect leaves only the version-1 history digest, which does not
+// cover owner decisions. A grant revoked during the health window must still refuse the rollback rather than be undone by it.
+test('an owner decision committed after the snapshot refuses the rollback when the rehearsal reported no effect', async () => {
+  const f = fixture(execOn("UPDATE owner_decisions SET decision='revoked' WHERE decision_id='decision-1'"),
+    { rehearseMigration: async () => ({ schema_from: 1, schema_to: 1, ok: true, migration_ms: 1 }) });
+  await assert.rejects(updateService({ home: f.home }, f.seams), /rollback_past_new_commit: the update could not be undone/);
+  assert.equal(outcomeOf(f.home), 'rollback_past_new_commit');
+  const db = openDb(f.dbFile);
+  try { assert.equal(db.prepare("SELECT decision FROM owner_decisions WHERE decision_id='decision-1'").get().decision, 'revoked', 'the revocation is kept'); } finally { db.close(); }
+  assertForwardRepair(f);
+});
+
+test('with no reported effect and no new owner facts, the rollback still happens', async () => {
+  const f = fixture(undefined, { rehearseMigration: async () => ({ schema_from: 1, schema_to: 1, ok: true, migration_ms: 1 }) });
+  await assert.rejects(updateService({ home: f.home }, f.seams), /candidate restart failed/);
+  assert.equal(outcomeOf(f.home), 'rolled_back');
+  assert.equal(fs.realpathSync(path.join(f.home, 'current')), f.repo);
+});
+
 test('a managed store without exact rehearsal evidence refuses before stopping or switching', async () => {
   const f = fixture(undefined,{rehearseMigration:async()=>null});
   const before=rows(f.dbFile);
