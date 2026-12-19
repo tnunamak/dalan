@@ -922,7 +922,6 @@
   "node --test scripts/short-acceptance.test.mjs",
   "node --test scripts/t3-result-live-proof.test.mjs",
   "node --test scripts/w2-wake-shim-test.mjs",
-  "node --test scripts/w3-dispatch-enforcement.test.mjs",
   "node --test src/config-migrations.test.mjs",
   "node --test src/db-backup-retention.test.mjs",
   "node --test src/inbox-session-notice.test.mjs",

@@ -14,7 +14,7 @@ import { adviceFor } from './requester-advice.mjs';
 import { writableScope, patchEditedFiles } from './workspace.mjs';
 import { selectUploadedPatch } from './uploaded-apply-patch.mjs';
 import { PUBLICATION_LOG, recordPublication } from './forge-verification.mjs';
-import { readPublicationTarget, judgeTarget, publicationDispatchCapability, publicationDispatchCut } from './publication-target.mjs';
+import { readPublicationTarget, judgeTarget } from './publication-target.mjs';
 import { hasDraftDispatchEvidence, hasLegacyTerminalDraftHistory, publicationOperationId } from './publication-operations.mjs';
 import { encodePublicationRef } from './publication-ref.mjs';
 import { publicationRouteQualified, publicationRouteReceipt } from '../qualification/publication-routes.mjs';
@@ -101,15 +101,9 @@ export function readMaterializeGrant(file) {
   } finally { fs.closeSync(fd); }
 }
 
-// This build has no native transport capable of enforcing the exact destination
-// and outgoing content. A historical receipt or a configured grant is not a transport.
-const NATIVE_PUBLICATION_PROVIDER = null;
-export function materializeDecision(grant, repo, requestId, authority, routeQualified = draftRouteQualified, intent) {
+export function materializeDecision(grant, repo, requestId, authority, routeQualified = draftRouteQualified) {
   if (typeof repo !== 'string' || !materializeRepo.test(repo) || !/^[-\w]{8,128}$/.test(requestId)) {
     throw grantError('materialize_result_invalid', 'expected one exact repository and a valid request ID');
-  }
-  if ((intent === 'branch' || intent === 'draft') && !NATIVE_PUBLICATION_PROVIDER) {
-    return {push:false,draft_pr:false,needs_approval:false,branch:null,reason:'publication_dispatch_unenforced'};
   }
   const [org] = repo.toLowerCase().split('/');
   const ownerPolicyCoversRepo = !!grant?.grant.some(entry => ['org:' + org, 'repo:' + repo.toLowerCase()].includes(entry.toLowerCase()));
@@ -128,7 +122,6 @@ export function materializeDecision(grant, repo, requestId, authority, routeQual
 }
 
 // What each closed reason code of a refused decision means and what to do. Wording follows docs/features/publish-pr.md.
-const keepLocalPatch = id => 'keep the patch and review it in an authorized checkout with dalan apply '+id+' --dir DIR';
 const reasonHelp = {
   per_pr_approval_required: ['this job needs your approval to publish', id => 'if you approve this patch, run: dalan materialize ' + id + ' --dir DIR --approve'],
   no_standing_grant: ['the owner policy is absent or does not cover this repository', () => 'add {"mode":"per_pr","grant":["repo:OWNER/REPO"],"policy_revision":"2026-12-15-1"} to materialize.json in the bridge config folder (a regular file you own, mode 0600)'],
@@ -140,15 +133,14 @@ const reasonHelp = {
   report_not_completed: ['the worker did not report a completed result', id => 'read the result with dalan result ' + id],
   check_receipt_absent: ['no passed owner host check is recorded for this result, so nothing was pushed', id => 'turn on owner checks for the repository with dalan checks enable OWNER/REPO, then submit the work again; or apply it yourself with dalan apply ' + id + ' --dir DIR'],
   check_failed: ['the owner host checks of this result failed, so nothing was pushed', id => 'read the failure with dalan get ' + id + ', then apply and fix it yourself with dalan apply ' + id + ' --dir DIR'],
-  draft_route_unfenced: ['no publication route is qualified for this draft; branch-only does not make this transport safe', keepLocalPatch],
-  publication_dispatch_unenforced: ['new branch or draft publication is unavailable on this build because the transport cannot enforce the exact destination and outgoing data; nothing was written', keepLocalPatch],
+  draft_route_unfenced: ['no publication route is qualified for draft pull requests yet, so a request that needs a draft is refused before any write', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
   publication_audience_unenforced: ['the provider cannot enforce this repository’s audience at dispatch; nothing was pushed', id => 'keep the patch and review it in an authorized checkout with dalan apply '+id],
   verified_candidate_tree_mismatch: ['the isolated tree does not match what the owner checked', id => 'get the exact candidate checked again before publishing '+id],
   verified_candidate_parent_mismatch: ['the isolated commit parent does not match what the owner checked', id => 'get the exact candidate checked again before publishing '+id],
   w4_class_missing: ['this job has no qualified W4 publication class for this exact source and destination, so nothing was pushed', id => 'recover or apply the sealed patch locally with dalan apply ' + id + ' --dir DIR; copying it to the input repository does not grant publication authority'],
-  publication_intent_not_declared: ['the requester did not declare publication at submission, so nothing was pushed', keepLocalPatch],
+  publication_intent_not_declared: ['the requester did not say at submit what to do with this patch, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR, or submit the work again with dalan submit --publication branch (or draft), or with "publication": "branch" (or "draft") in the assignment or the dalan_submit tool'],
   publication_not_requested: ['the requester asked for the patch only, so nothing was pushed', id => 'apply it yourself with dalan apply ' + id + ' --dir DIR'],
-  draft_not_requested: ['the requester asked for a branch only, not a draft pull request', keepLocalPatch],
+  draft_not_requested: ['the requester asked for a branch only, not a draft pull request', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only'],
   publisher_credential_missing: ['the owner has no dedicated publisher login installed in single custody, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner installs the publisher login in the publisher-gh folder beside materialize.json with GH_CONFIG_DIR=<that folder> gh auth login --insecure-storage --with-token < TOKEN_FILE (folder 0700, hosts.yml 0600 holding the token) and records it in publisher.json'],
   publisher_attestation_invalid: ['publisher.json does not hold every field this version requires (the decision names the first field that fails), so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; the owner corrects publisher.json: schema, service, custody, principal, credential_kind, credential_id, generation, repositories, permissions and reserved_namespace are required, commit_email is optional, and nothing else is allowed'],
   publisher_credential_scope: ['the dedicated publisher login does not cover this repository, so nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR; to publish here, the owner adds the repository to the publisher token and to the repositories in publisher.json'],
@@ -162,7 +154,7 @@ const reasonHelp = {
   earlier_publication_differs: ['an earlier publication of this job holds another commit on the same base, so no second branch was started and nothing was pushed', id => 'to publish a separate branch anyway, run dalan materialize ' + id + ' --dir DIR --new-operation; or apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
   earlier_publication_unresolved: ['an earlier publication of this job is still running, ended without a confirmed result, or ended in a conflict, so a later selection was not started and nothing was pushed', id => 'read it with dalan publication show ' + id + '~N (N is the generation the refusal names); settle an unconfirmed one with dalan publication resolve ' + id + '~N accept_observed|proved_nonapplication|abandon_with_tombstone --reason TEXT; then run dalan materialize ' + id + ' --dir DIR --new-operation for a separate branch'],
   earlier_publication_scan_exceeded: ['this job already has more earlier publication generations than one materialize run may scan, so the next free generation was not looked for and nothing was pushed', id => 'apply the patch yourself with dalan apply ' + id + ' --dir DIR'],
-  base_moved_archive_only: ['the branch moved after this change and the archive-only policy cannot open a draft', keepLocalPatch],
+  base_moved_archive_only: ['the branch moved after the worker made this change and this repository\'s base_advance is archive_only, which never opens a draft', id => 'publish the branch only with dalan materialize ' + id + ' --dir DIR --branch-only, or set base_advance to allow_same_ref'],
 };
 // One line: the meaning and the fix for a closed reason code, or '' for a code with no entry.
 export function publicationReasonHelp(reason, requestId, dir = 'DIR') {
@@ -358,14 +350,8 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   // A result built on a sealed local attachment never reaches the forge from here, with or without --approve (v2 §15.3 D3/D15).
   const attached=got.report?.workspace_evidence?.local_attachment?{publish_restriction:'attachment_standing_publication_forbidden'}:null;
   const draftRoute=routeQualified??(r=>draftRouteQualified(r,{recordFile:routeRecordFile}));
-  // Use the frozen requested effect, not CLI narrowing, to decide whether this
-  // caller is asking for native publication. Neither --approve nor --branch-only
-  // can turn a provider refusal into an offer or silently substitute a patch.
-  const frozen=got.report?.delegated_result?.requirements;
-  const intent=frozen?.publication;
-  const decision=materializeDecision(grant,repo,id,attached??got.publication_authority,draftRoute,intent);
+  const decision=materializeDecision(grant,repo,id,attached??got.publication_authority,draftRoute);
   const result={request_id:id,repo,base_sha,files:[],decision,published:false,branch:decision.branch,reason:decision.reason};
-  if(decision.reason==='publication_dispatch_unenforced') return refused(result,decision,decision.reason);
   if(standingOnly && !decision.push) return decision.needs_approval ? result : refused(result,decision,decision.reason);
   // Judged for any decision that could write, approved or not, so a preview names the real blocker before the owner approves.
   const couldWrite=decision.push || decision.needs_approval;
@@ -378,6 +364,8 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(couldWrite && checkReceiptProblem(got,{id,sha256:art.sha256,baseSha:base_sha})) return refused(result,decision,'check_receipt_absent');
   // W3-09: publish only what the requester declared at admission and the bridge froze with the check plan (v3:551).
   // Nothing declared publishes nothing; patch_only never pushes; branch never opens a pull request; draft needs a draft.
+  const frozen=got.report?.delegated_result?.requirements;
+  const intent=frozen?.publication;
   if(couldWrite && intent===undefined) return refused(result,decision,'publication_intent_not_declared');
   if(couldWrite && intent==='patch_only') return refused(result,decision,'publication_not_requested');
   if(couldWrite && intent==='branch' && requireDraft && !branchOnly) return refused(result,decision,'draft_not_requested');
@@ -396,8 +384,8 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   if(couldWrite && !publicationRouteQualified(repo,{recordFile:routeRecordFile}).qualified) return refused(result,decision,'route_unqualified');
   // A request that needs a draft pull request and cannot get one stops here, before any write, unless the owner chose branch-only.
   if(requireDraft && !branchOnly && (decision.push || decision.needs_approval && approve) && !decision.draft_pr) {
-    if(decision.draft_refused) throw grantError('draft_route_unfenced','this request needs a draft pull request, and no publication route is qualified for drafts; keep the sealed patch');
-    throw grantError('draft_not_allowed','this request needs a draft pull request, and the owner grant does not allow one; keep the sealed patch');
+    if(decision.draft_refused) throw grantError('draft_route_unfenced','this request needs a draft pull request, and no publication route is qualified for drafts yet (publish the branch only)');
+    throw grantError('draft_not_allowed','this request needs a draft pull request, and the owner grant does not allow one (add "draft": true to materialize.json, or publish the branch only)');
   }
   // W3-31 (v3 Amendment 8): the ledger is mandatory. A write without one refuses here, before any temp file, push or pull request.
   if(!ledger && !dryRun && (decision.push || decision.needs_approval && approve)) return refused(result,decision,'ledger_missing');
@@ -851,7 +839,7 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     // v3:476 amendment: a draft needs one owner service and ONE gh login. Without that proof, publish the branch only (or refuse a required draft).
     if(draft && loginCount!==1) {
       if(requireDraft) throw prerequisiteError('draft_route_unfenced','gh did not prove exactly one github.com login, so the draft route is not fenced (v3:476); nothing pushed',
-        'a draft requires exactly one GitHub login; keep the sealed patch for local apply');
+        'verify the dedicated gh configuration reports only the owner\'s github.com account, or publish the branch only');
       draft=false; draftRefused='draft_route_unfenced';
     }
     publisherIdentity();
@@ -1151,44 +1139,16 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
     assertW4([...(intent?[intent.binding?.repo_name_at_reserve]:[]),refFields[2]+'/'+refFields[3],refFields[4]+'/'+refFields[5]]);
     checkTarget('push');
     requireCurrentScan();
-    // Git push and gh pr create are named routes with no conditional repository/owner/audience
-    // and outgoing-data enforcement. They cannot acquire an effect claim on this build. Enrolling
-    // a future provider requires replacing those writes with that provider's conditional transport.
-    const provider=NATIVE_PUBLICATION_PROVIDER;
-    const dispatchTuple=(stage,seen=target)=>({stage,repo_id:seen.repo_id,owner_id:seen.owner_id,visibility:seen.visibility,
-      ref,base_ref:'refs/heads/'+targetBase,tree:preparedTree,commit:preparedHead,parent:baseSha,closure:closure_sha256,
-      scope:intent?.binding?.outgoing?.scope_sha256,scan_rules:intent?.binding?.scan?.rules_version,
-      scan_epoch:String(artifactSecretRuleEpoch()),route:qualification?.receipt_id,
-      draft_body:stage==='draft'?createHash('sha256').update(JSON.stringify([title,description])).digest('hex'):null});
-    const refuseDispatch=(problem,stage)=>{
-      if(!problem) return;
-      if(stage==='draft') throw Object.assign(
-        publicationError('authority','materialize: '+problem.code+': '+problem.detail+'; no draft pull request was opened'),
-        {local_code:problem.code});
-      throw grantError(problem.code,problem.detail+'; nothing pushed');
-    };
-    const checkDispatch=async(stage,expected,claim)=>{
-      const phase=stage==='draft'?'pr':'push';
-      const problem=await publicationDispatchCut({expected,provider,checkClaim:()=>ledger?recheckClaim(stage,claim):undefined,
-        readCurrent:()=>{
-          const seen=checkTarget(phase);
-          recheckOutgoing();
-          if(stage==='draft') scanPublicationText(Buffer.from(description),budget);
-          return dispatchTuple(stage,seen);
-        }});
-      refuseDispatch(problem,stage);
-    };
     // Expect absence at the server, even if another publisher races this push.
     const headOf=out=>{ const [h,r,...more]=String(out).split(/\s+/); return r===ref&&more.length===0&&/^[a-f0-9]{40}$/.test(h)?h:null; };
     if(recordPrepared) await recordPrepared({operation,repo,branch,head:preparedHead,base:targetBase,base_oid:baseSha,
       patch_sha256:sha256,generation:refFields[9],intent_sha256:named.sha256,selected_effect:selectedEffect});
     if (!tip) {
       // The record is reserved, and answered positively, before the first byte leaves. A lost or refused reply sends nothing.
-      const expected=dispatchTuple('branch');
-      refuseDispatch(publicationDispatchCapability(expected,provider),'branch');
       const claim=ledger?await reserveWrite('branch'):null;
       if(ledger&&ownerNarrowing) await evidence('observe',{kind:'owner_consent',consent:'branch_only',declared:'draft',published:'branch',note:ownerNarrowing});
-      await checkDispatch('branch',expected,claim);
+      recheckOutgoing();
+      if(ledger) await recheckClaim('branch',claim);
       branchState = 'push_unconfirmed';
       try { gitCmd(worktree,['push','--no-follow-tags','--force-with-lease='+ref+':',remote,preparedHead+':'+ref],'create scoped remote branch',undefined,true); }
       catch(error) {
@@ -1277,10 +1237,10 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
           if(current!==expectedHead) throw refused('draft_head_changed','the draft branch no longer names the approved commit');
         };
         requireExactDraftHead();
-        const expected=dispatchTuple('draft');
-        refuseDispatch(publicationDispatchCapability(expected,provider),'draft');
         const claim=ledger?await reserveWrite('draft'):null;
-        await checkDispatch('draft',expected,claim);
+        recheckOutgoing();
+        scanPublicationText(Buffer.from(description),budget);
+        if(ledger) await recheckClaim('draft',claim);
         // Ledger awaits can outlive the first observation. No await between
         // this independent check and create (not an atomic provider fence).
         // The first claim check can outlive the first head observation, and

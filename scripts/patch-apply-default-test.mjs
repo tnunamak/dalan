@@ -160,10 +160,7 @@ function materializeFenceProbe(changes = [], initial = {}, gates = null) {
     source.slice(start, end).replace('export ', '') + '\nreturn materialize;',
   )(
     () => gates ? (gates.policy ? { ...gates.policy, revision: { id: 'fixture-1', digest: 'fixture' } } : gates.policy) : ({}),
-    // This source-slice fixture exercises downstream authorization with an inert
-    // modeled writer. Real native publication is covered separately and remains closed.
-    gates ? (grant, repo, id, authority, route) => materializeDecision(grant, repo, id, authority, route)
-      : (_grant, _repo, _id, authority) => ({ push: authority?.eligible === true, branch: 'dalan/materialize_fixture' }),
+    gates ? materializeDecision : (_grant, _repo, _id, authority) => ({ push: authority?.eligible === true, branch: 'dalan/materialize_fixture' }),
     () => ({ read: fn => fn() }), 64 * 1024 * 1024,
     {
       mkdtempSync: () => { events.push('scratch'); return '/fixture'; },
@@ -536,7 +533,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     'path', 'materializeRepo', 'spawnSync', 'process', 'publisherGhEnv', 'publisherGitEnv', 'publisherRemote', 'gitEnv', 'fs', 'publicationError',
     'applyPatch', 'createHash', 'decodePatchPathOutput', 'artifactSecretRule', 'artifactSecretRuleEpoch',
     'redactSinkText', 'shellWord', 'prerequisiteError', 'BASE_ADVANCE', 'movedBaseLine', 'randomBytes', 'encodePublicationRef', 'ghLoginCount', 'refusedBeforeWrite',
-    'readPublicationTarget', 'judgeTarget', 'grantError', 'publisherCommitIdentity', 'w4DisclosureGate', 'publisherExecutable', 'publisherProcessEnv', 'NATIVE_PUBLICATION_PROVIDER', 'publicationDispatchCapability', 'publicationDispatchCut',
+    'readPublicationTarget', 'judgeTarget', 'grantError', 'publisherCommitIdentity', 'w4DisclosureGate', 'publisherExecutable', 'publisherProcessEnv',
     source.slice(marker, end).replaceAll('export function', 'function') + '\nreturn materializePatch;',
   )(
     path, /^[a-z]+\/[a-z]+$/u,
@@ -573,9 +570,7 @@ function preparedCommitProbe({ changedParent = false, changedTree = false, wrong
     readPublicationTarget, judgeTarget,
     (code, message) => Object.assign(new Error(code + ': ' + message), { local_code: code, outcome: 'refused_before_write', refusal: code, patch_available: true }),
     publisherCommitIdentity, (_got,{inputRepo,destinations})=>destinations.every(repo=>repo===inputRepo)?
-      {label:'exact inert fixture class'}:{refusal:'w4_class_missing'}, (value,fallback)=>value??fallback, ()=>({}), null,
-    // An inert enforced-provider fixture: the dispatch cut runs the claim and current-state reads, then permits the effect.
-    ()=>null, async({checkClaim,readCurrent})=>{ await checkClaim(); readCurrent(); return null; },
+      {label:'exact inert fixture class'}:{refusal:'w4_class_missing'}, (value,fallback)=>value??fallback, ()=>({}),
   );
   const run = () => producer({
     got:{report:{delegated_result:{candidate:{git_tree:tree,base_sha:base}}}},
