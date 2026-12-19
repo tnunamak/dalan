@@ -127,6 +127,9 @@ function waiterProcessIdentity(pid=process.pid) {
   } catch {}
   return identity;
 }
+const WAITER_RESERVED = 'attached waiter reserved before response';
+const WAITER_UNCONFIRMED = 'attached waiter response acceptance unconfirmed';
+
 function waiterOwnerGone(attemptId) {
   if(typeof attemptId!=='string'||!attemptId.startsWith('wait:')) return false;
   let owner;try{owner=JSON.parse(attemptId.slice(5));}catch{return false;}
@@ -8999,12 +9002,16 @@ export class Store {
     const row=this.db.prepare(`SELECT * FROM notifications WHERE request_id=? AND kind IN ('t3','blocker','wait') AND state='pending' AND (rowid>? OR kind='wait') AND ${RESULT_SETTLED} ORDER BY rowid LIMIT 1`).get(requestId,cursor);
     if(!row||this.suppressStaleQuestion(row)) return null;
     const attemptId='wait:'+JSON.stringify({...waiterProcessIdentity(),nonce:randomUUID()});
-    const changed=this.db.prepare("UPDATE notifications SET state='waiting',attempt_started_at=?,attempt_id=? WHERE id=? AND state='pending'").run(this.stamp(),attemptId,row.id);
+    const changed=this.db.prepare("UPDATE notifications SET state='waiting',attempt_started_at=?,attempt_id=?,uncertain_reason=? WHERE id=? AND state='pending'").run(this.stamp(),attemptId,WAITER_RESERVED,row.id);
     return changed.changes===1?{...row,state:'waiting',attempt_id:attemptId}:null;
   }); }
-  settleWaiterDelivery(id, consume=true, readers=[]) { return this.transaction(() => {
+  beginWaiterResponse(id,attemptId) {
+    return this.db.prepare("UPDATE notifications SET uncertain_reason=? WHERE id=? AND attempt_id=? AND state='waiting' AND uncertain_reason=?")
+      .run(WAITER_UNCONFIRMED,id,attemptId,WAITER_RESERVED).changes===1;
+  }
+  settleWaiterDelivery(id, consume=true, readers=[], attemptId=null) { return this.transaction(() => {
     const row=this.db.prepare('SELECT kind,request_id,body FROM notifications WHERE id=?').get(id);
-    const changed=this.db.prepare("UPDATE notifications SET state='delivered',last_error='',uncertain_reason=NULL WHERE id=? AND state='waiting'").run(id).changes;
+    const changed=this.db.prepare("UPDATE notifications SET state='delivered',last_error='',uncertain_reason=NULL WHERE id=? AND attempt_id=? AND state='waiting' AND uncertain_reason=?").run(id,attemptId,WAITER_UNCONFIRMED).changes;
     // A result notification has no body; blocker attention carries the note.
     if(consume&&changed&&row?.request_id&&row.body===null) { this.consumeOnce(row.request_id,'wait'); this.receiveInTransaction(row.request_id,readers,'wait'); }
   }); }
@@ -9423,11 +9430,22 @@ export class Store {
     markContinuationUsed(this.db,this.w2Effects,{requestId:id});
     return {request_id:id,integrated_at:at,duplicate:false,revision:given.revision,receipt:given.receipt};
   }); }
-  releaseWaiterDelivery(id, reason='waiter disconnected') { return this.transaction(()=>{
+  releaseWaiterReservation(row,reason) {
+    if(row.uncertain_reason===WAITER_RESERVED) {
+      if(this.suppressStaleQuestion(row)) return;
+      this.db.prepare("UPDATE notifications SET state='pending',next_at=0,last_error=?,uncertain_reason=NULL WHERE id=? AND state='waiting' AND attempt_id IS ?")
+        .run(reason,row.id,row.attempt_id);
+      this.suppressFinishedQuestions(row.request_id??null);
+      return;
+    }
+    // A lost response channel does not prove that it never delivered the notice.
+    const changed=this.db.prepare("UPDATE notifications SET state='uncertain',next_at=0,last_error=?,uncertain_reason=? WHERE id=? AND state='waiting' AND attempt_id IS ?")
+      .run(WAITER_UNCONFIRMED,WAITER_UNCONFIRMED,row.id,row.attempt_id).changes;
+    if(changed) openNoticeReconcile(this,row.id);
+  }
+  releaseWaiterDelivery(id, reason='waiter disconnected', attemptId=null) { return this.transaction(()=>{
     const row=this.db.prepare('SELECT * FROM notifications WHERE id=?').get(id);
-    if(this.suppressStaleQuestion(row)) return;
-    this.db.prepare("UPDATE notifications SET state='pending',next_at=0,last_error=? WHERE id=? AND state='waiting'").run(reason,id);
-    this.suppressFinishedQuestions(row?.request_id??null);
+    if(row?.state==='waiting'&&(attemptId===null||attemptId===row.attempt_id)) this.releaseWaiterReservation(row,reason);
   }); }
   // `retryInMs`: a destination's own earliest next try (the W2 ledger's backoff for a T3 start); the row waits at least that long.
   finishAttempt(id,attemptId,state,reason='',{retryInMs=0}={}) { return this.transaction(() => {
@@ -9455,7 +9473,7 @@ export class Store {
     for(const row of this.db.prepare("SELECT * FROM notifications WHERE state='waiting'").all()) {
       // Absence of a local waiter Map is not evidence that another process died.
       if(!waiterOwnerGone(row.attempt_id)) continue;
-      if(!this.suppressStaleQuestion(row)) this.db.prepare("UPDATE notifications SET state='pending',next_at=0,last_error='waiter owner exited' WHERE id=? AND state='waiting'").run(row.id);
+      this.releaseWaiterReservation(row,'waiter owner exited');
     }
     this.suppressFinishedQuestions();
     return rows;

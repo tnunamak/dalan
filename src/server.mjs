@@ -1386,7 +1386,7 @@ function notifyAttachedWaiter(requestId) {
     if(settled) return;
     settled=true;
     try {
-      store.releaseWaiterDelivery(attention.id);
+      store.releaseWaiterDelivery(attention.id,undefined,attention.attempt_id);
       runDrain();
     } finally { admittedInFlight--; }
   };
@@ -1398,10 +1398,10 @@ function notifyAttachedWaiter(requestId) {
     try {
       if(ownerWaitResponses.current(waiter.res,requestId)) {
         store.recordFetched(requestId);
-        store.settleWaiterDelivery(attention.id,waiter.consume,waiter.res.dalanReaders??[]);
-      } else { store.releaseWaiterDelivery(attention.id);runDrain(); }
+        store.settleWaiterDelivery(attention.id,waiter.consume,waiter.res.dalanReaders??[],attention.attempt_id);
+      } else { store.releaseWaiterDelivery(attention.id,undefined,attention.attempt_id);runDrain(); }
     } catch {
-      try { store.releaseWaiterDelivery(attention.id);runDrain(); } catch { /* Recovery owns a failed requeue. */ }
+      try { store.releaseWaiterDelivery(attention.id,undefined,attention.attempt_id);runDrain(); } catch { /* Recovery owns an unsettled response reservation. */ }
       log({kind:'wait_delivery_settlement_failed',request_id:requestId});
     } finally { admittedInFlight--; }
   });
@@ -1418,6 +1418,13 @@ function notifyAttachedWaiter(requestId) {
     if(summary.status==='timeout') {
       release(); // Checking is not a fetch or consumption of the held result or old attention.
       return json(waiter.res,200,summary);
+    }
+    try {
+      if(!store.beginWaiterResponse(attention.id,attention.attempt_id)) { release();return json(waiter.res,503,{code:'wait_delivery_unavailable',error:'Delivery reservation is no longer available.'}); }
+    } catch {
+      try { release(); } catch { /* Keep the reservation for recovery if storage is unavailable. */ }
+      log({kind:'wait_delivery_reservation_failed',request_id:requestId});
+      return json(waiter.res,503,{code:'wait_delivery_unavailable',error:'Delivery reservation could not be recorded.'});
     }
     return json(waiter.res,200,summary);
   };

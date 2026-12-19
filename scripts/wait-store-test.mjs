@@ -21,6 +21,14 @@ try {
   store.claimWaiterDelivery(requestId,cursor); store.recoverSends();
   assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(reserved.id).state,'waiting','live owner still has a response channel');
   store.releaseWaiterDelivery(reserved.id);
+  const dispatched=store.claimWaiterDelivery(requestId,cursor);
+  assert.equal(store.beginWaiterResponse(dispatched.id,'different-attempt'),false);
+  assert.equal(store.beginWaiterResponse(dispatched.id,dispatched.attempt_id),true);
+  store.releaseWaiterDelivery(dispatched.id,'fixture response settlement failed',dispatched.attempt_id);
+  const uncertain=store.db.prepare('SELECT state,uncertain_reason FROM notifications WHERE id=?').get(dispatched.id);
+  assert.equal(uncertain.state,'uncertain');
+  assert.match(uncertain.uncertain_reason,/response acceptance unconfirmed/);
+  assert.equal(store.claimWaiterDelivery(requestId,cursor),null,'an uncertain notice must not be reserved again');
   store.db.prepare('INSERT INTO assignment_delivery_mutes(request_id,muted_at) VALUES(?,?)').run(requestId,store.stamp()); // legacy row: mute has no writer, the reader stays
   assert.equal(store.get(requestId).delivery_mode,'t3:thread','mute preserves destination');
   assert.equal(store.get(requestId).t3_muted,true);
