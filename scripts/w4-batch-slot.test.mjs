@@ -17,9 +17,10 @@ test.after(() => rmSync(root, { recursive: true, force: true }));
 let n = 0;
 function fixture(ids, settlement = {}) {
   const file = path.join(root, `b${++n}.db`), clock = { now: start };
-  const open = (more = settlement) => new Store(file, { now: () => clock.now, settlement: { intervalMs: 0, ...more } });
+  const open = (more = settlement) => new Store(file, { now: () => clock.now, w1QualifiedReservationWidth: 3, settlement: { intervalMs: 0, ...more } });
   const store = open();
-  // v3 W1-03: an unqualified route starts one job per poll. These tests are about multi-job batches, so the owner records width 3.
+  // v3 W1-03: an unqualified route starts one job per poll, and with fair claim order on an owner's recorded width is only a ceiling.
+  // These tests are about multi-job batches, so the fixture models a qualified route of width 3 (as src/batch-acquisition.test.mjs does) and the owner also records 3.
   store.setRouteWidth(worker, 3, { evidence: 'fixture: the batch slot tests start up to 3 jobs from one poll', expectedGeneration: 0, actor: 'operator' });
   for (const request_id of ids) store.submit({ schema_version: 1, request_id, brief: 'Batch slot fixture.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
   return { store, open, clock };
