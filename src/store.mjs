@@ -6016,7 +6016,7 @@ export class Store {
     const blocked=this.destinationBlockRecheck(), legacyClosed=w1LegacyAdmissionClosed(this.w1Release);
     // W1-19: after the legacy cutover a queued legacy job is never granted, so it never wakes a worker (as listPending).
     return this.db.prepare(`SELECT request_id,consumer,payload,target_worker,execution,delivery FROM assignments WHERE status='queued' AND cancelled_at IS NULL AND ${live(this.nowMs())} AND ${claimable('assignments')} AND target_worker IN (${workerNames.map(()=>'?').join(',')})`)
-      .iterate(...workerNames).some(row=>!(legacyClosed&&w1IsLegacyRow(row))&&!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
+      .iterate(...workerNames).some(row=>!(legacyClosed&&w1IsLegacyRow(row))&&!isReleaseProbeRow(row)&&!blocked(row.request_id,row)&&!this.inputAuthority.isBlocked(row.request_id)&&this.repositoryOfferReady(JSON.parse(row.payload),row.target_worker));
   }
   // Wake bit: queued work, or an expired own claim ready for regrant.
   hasWakeFor(worker) {
@@ -6025,7 +6025,7 @@ export class Store {
     const assignment=this.db.prepare('SELECT request_id,payload,target_worker,execution,delivery FROM assignments WHERE request_id=?');
     return this.idleClaims(worker).some(c=>{
       const row=assignment.get(c.request_id);
-      return !isReleaseProbeRow(row)&&!blocked(c.request_id,row)&&this.repositoryOfferReady(JSON.parse(row.payload),worker)&&this.w1MayRotate(c,worker);
+      return !isReleaseProbeRow(row)&&!blocked(c.request_id,row)&&!this.inputAuthority.isBlocked(c.request_id)&&this.repositoryOfferReady(JSON.parse(row.payload),worker)&&this.w1MayRotate(c,worker);
     });
   }
   signalPendingCount(worker) {
@@ -6834,7 +6834,7 @@ export class Store {
     return this.returningPoll.scan(generation===undefined?this.idleClaims(worker):null,{worker,generation}).offered.filter(c=>this.protocolListingLive(c.request_id)&&this.w1MayRotate(c,worker)&&
       !isReleaseProbeRow(resumeAssignment.get(c.request_id))&&this.repositoryOfferReady(JSON.parse(resumeAssignment.get(c.request_id).payload),worker)).map(c=>({kind:'assignment',request_id:c.request_id,resume:true,idle_seconds:Math.floor(this.claimIdleMs(c)/1000),previous_epoch:c.epoch,
       ...(hasLocalAttachment(this.db,c.request_id)?{blocked:true,block_reason:'attachment_recipient_unavailable'}:
-        blocked(c.request_id)?{blocked:true}:{}),
+        blocked(c.request_id)||this.inputAuthority.isBlocked(c.request_id)?{blocked:true}:{}),
       note:'The prior lease expired. Call claim(request_id, claimant, acquisition_id) to request a new epoch after old host work has verifiably stopped. Read progress and owner notes with get first.'}));
   }
   // rel91 (0.9.91 row 1): the one offer check. A queued job is offered (list_pending in every form, the batch ready prefix
