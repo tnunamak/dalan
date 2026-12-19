@@ -6494,7 +6494,8 @@ export class Store {
     // null for their own rules to decide: no requested row (parked, withdrawn, expired, another
     // profile); a release probe, never listed yet claimable by exact ID; and a row held by a
     // destination block, whose own refusal (destination_changed, destination_approval_required) must not be masked.
-    if(!requested||isReleaseProbeRow(requested)||blocked(requested.request_id,requested))return null;
+    // A row whose named input is blocked (revoked or changed) is likewise left to its own refusal (input_scope_revoked and kin).
+    if(!requested||isReleaseProbeRow(requested)||blocked(requested.request_id,requested)||this.inputAuthority.isBlocked(requested.request_id))return null;
     if(!selectable(requested))throw allocationOrderError(a.request_id);
     const page=this.db.prepare(`SELECT ${PENDING_COLUMNS} FROM assignments WHERE ${inDomain}
       AND service_sequence>? AND service_sequence<=? ORDER BY service_sequence,request_id LIMIT ?`);
