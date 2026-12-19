@@ -137,7 +137,7 @@ test('aged-only inventory errors mark the complete pass incomplete and retain ob
   assert.equal(observed.deferred[0].code,'lent_retention_inventory_unavailable');
 });
 
-import {verifyServiceRecoveryPoint} from './service-recovery-point.mjs';
+import * as recovery from './service-recovery-point.mjs';
 test('unqualified managed stage is kept even when witness inventory looks empty',t=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'no-stage-removal-'));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
@@ -146,7 +146,7 @@ test('unqualified managed stage is kept even when witness inventory looks empty'
   fs.mkdirSync(stage,{recursive:true,mode:0o700});
   const file=path.join(stage,'bridge.db.backup-20261219T120000Z.bak');
   fs.writeFileSync(file,'synthetic unresolved bytes');
-  assert.throws(()=>verifyServiceRecoveryPoint({dbFile,witnessRoot,supported:90},{
+  assert.throws(()=>recovery.verifyServiceRecoveryPoint({dbFile,witnessRoot,supported:90},{
     backup:()=>assert.fail('must not start another backup'),preview:()=>assert.fail('not an archive'),
   }),/retained.*witness/i);
   assert.equal(fs.readFileSync(file,'utf8'),'synthetic unresolved bytes');
@@ -176,4 +176,52 @@ test('pre-migration backup keeps committed prune warning nonfatal and typed',()=
   assert.equal(seals,1);
   assert.deepEqual(notifications,[{code:'witness_prune_pending',
     message:'The pre-migration checkpoint (generation 7) was recorded; older checkpoint cleanup is pending.'}]);
+});
+
+test('managed retained stage has an exact repeatable owner-only reconciliation receipt without replacement authority',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'retained-reconcile-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const dbFile=path.join(root,'bridge.db');
+  const stage=path.join(root,'.service-recovery-work','candidate');
+  fs.mkdirSync(stage,{recursive:true,mode:0o700});
+  const file=path.join(stage,'bridge.db.backup-20261219T120000Z.bak');
+  fs.writeFileSync(file,'unverified fixture bytes');
+  const options={dbFile,witnessRoot:path.join(root,'witness'),supported:90};
+  const examine=()=>{
+    try {
+      recovery.verifyServiceRecoveryPoint(options,{
+        backup:()=>assert.fail('replacement backup cannot run while unresolved'),preview:()=>assert.fail('not a qualified archive'),
+      });
+    } catch(error) {
+      assert.equal(error.code,'recovery_point_unverified');
+      assert.equal(error.retainedStage?.state,'awaiting_qualified_recovery_point');
+      assert.match(error.retainedStage.receipt_id,/^[a-f0-9]{64}$/);
+      return error;
+    }
+    assert.fail('unqualified stage cannot open admission');
+  };
+  const error=examine();
+  assert.deepEqual(examine().retainedStage,error.retainedStage);
+  const workerWire=recovery.encodeRecoveryCheckFailure(error);
+  const gate=recovery.createRecoveryPointGate(options,{required:true,canCheck:()=>true,schedule:()=>{},
+    check:()=>{throw recovery.decodeRecoveryCheckFailure(workerWire);}});
+  await gate.attempt();
+  assert.equal(gate.blocked(),true);
+  const server=fs.readFileSync(new URL("./server.mjs",import.meta.url),"utf8");
+  assert.match(server,/pathname==='\/service-check'[\s\S]{0,80}adminOperator\(req\)/);
+  assert.equal((server.match(/recoveryPoint\.status\(\{owner:true\}\)/g)??[]).length,1);
+  assert.equal(gate.status({owner:true}).retained_stage.receipt_id,error.retainedStage.receipt_id);
+  assert.equal(gate.status({owner:true}).retained_stage.next_action,'provide_qualified_recovery_point_or_confirmed_custody_repair_then_retry');
+  for(const plain of [gate.status(),gate.problem()]) {
+    assert.doesNotMatch(JSON.stringify(plain),new RegExp(error.retainedStage.receipt_id));
+    assert.doesNotMatch(plain.message??plain.error,/run .dalan backup|discard|remove/i);
+  }
+  assert.equal(fs.readFileSync(file,'utf8'),'unverified fixture bytes');
+  fs.renameSync(file,path.join(root,'kept-original'));
+  fs.writeFileSync(file,'another fixture object');
+  assert.notEqual(examine().retainedStage.receipt_id,error.retainedStage.receipt_id);
+  assert.equal(fs.readFileSync(path.join(root,'kept-original'),'utf8'),'unverified fixture bytes');
+  const malformed=recovery.decodeRecoveryCheckFailure('{"code":"recovery_point_unverified","retained_stage":{"state":"verified","receipt_id":"fake"}}');
+  assert.equal(malformed.retainedStage,undefined);
+  assert.equal(fs.existsSync(dbFile),false);
 });

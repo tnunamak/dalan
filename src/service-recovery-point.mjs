@@ -73,6 +73,51 @@ export function recoveryPointState({dbFile,configRoot,witnessRoot},file,version)
 function operatorError(detail) {
   return Object.assign(new Error(detail),{code:RECOVERY_POINT_REQUIRED,operatorDetail:detail});
 }
+const RETAINED_STAGE_STATE='awaiting_qualified_recovery_point';
+const retentionRemedy='The staged backup was retained because its witness ownership cannot be ruled out. New work stays on hold until an independently qualifying retained point is verified or custody is positively reconciled through authorized tooling and the check verifies again.';
+const observedStage=file=>{
+  const st=fs.lstatSync(file,{bigint:true});
+  if(!st.isFile())throw new Error(RECOVERY_POINT_REQUIRED);
+  return [st.dev,st.ino,st.size,st.ctimeNs,st.mtimeNs].map(String);
+};
+const typedStage=value=>value?.state===RETAINED_STAGE_STATE&&
+    typeof value.receipt_id==='string'&&/^[a-f0-9]{64}$/.test(value.receipt_id)&&
+    typeof value.candidate==='string'&&value.candidate.length<=255&&
+    !/[\x00-\x1f\x7f/\\]/.test(value.candidate)&&value.candidate.endsWith('.bak')
+  ?{state:RETAINED_STAGE_STATE,receipt_id:value.receipt_id,candidate:value.candidate,
+    next_action:'provide_qualified_recovery_point_or_confirmed_custody_repair_then_retry'}:null;
+
+function retainedStage(file,before) {
+  let receipt=null;
+  try {
+    const observed=observedStage(file);
+    // Bind a repeatable diagnostic to the same observed object, not to a
+    // pathname reused mid-verification. This is not proof of file contents,
+    // witness ownership, or permission to restore, replace, or delete.
+    if(equal(before,observed))receipt=typedStage({state:RETAINED_STAGE_STATE,candidate:path.basename(file),
+      receipt_id:createHash('sha256').update(JSON.stringify(['managed-retained-stage-v1',file,observed])).digest('hex')});
+  } catch { /* no stable file identity: preserve the hold, not a stale receipt */ }
+  return Object.assign(operatorError(retentionRemedy),receipt&&{retainedStage:receipt});
+}
+
+export function encodeRecoveryCheckFailure(error) {
+  const stage=typedStage(error?.retainedStage);
+  return stage?JSON.stringify({code:RECOVERY_POINT_REQUIRED,retained_stage:stage})
+    :typeof error?.operatorDetail==='string'?error.operatorDetail:'';
+}
+
+export function decodeRecoveryCheckFailure(raw) {
+  const detail=typeof raw==='string'?raw.trim().slice(0,1024):'';
+  if(!detail)return new Error(RECOVERY_POINT_REQUIRED);
+  if(!detail.startsWith('{'))return operatorError(detail);
+  try {
+    const parsed=JSON.parse(detail);
+    const stage=parsed?.code===RECOVERY_POINT_REQUIRED?typedStage(parsed.retained_stage):null;
+    if(stage)return Object.assign(operatorError(retentionRemedy),{retainedStage:stage});
+  } catch { /* malformed worker output is not evidence */ }
+  return new Error(RECOVERY_POINT_REQUIRED);
+}
+
 function privateDirectory(directory) {
   try { fs.mkdirSync(directory,{mode:0o700}); } catch(error) { if(error.code!=='EEXIST') throw error; }
   let info=fs.lstatSync(directory);
@@ -169,8 +214,6 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       }
       return finalProof;
     };
-    const retainedStage=file=>operatorError(
-      `The exact staged backup ${file} was retained because its witness ownership cannot be ruled out. Reconcile the retained copy and witness before discarding or replacing it.`);
     const checkCandidate=file=>{
       let proof;
       try { proof=certify(file); }
@@ -191,21 +234,24 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
       if(!name.startsWith(`${path.basename(dbFile)}.backup-`)||!name.endsWith('.bak')||!stat.isFile()||stat.isSymbolicLink())
         throw operatorError(`The private recovery staging folder holds an entry Dalan did not write: ${file}. Remove that entry, then let the recovery check run again.`);
     }
+    let firstRetained=null;
     for(const name of names){
-      const proof=checkCandidate(path.join(staged,name));
+      const file=path.join(staged,name), before=observedStage(file);
+      const proof=checkCandidate(file);
       if(proof)return proof; // Other staged copies remain untouched.
+      firstRetained??={file,before};
     }
     for(const copy of listCopies(dbFile,supported)) {
       if(!copy.openable||!copy.encrypted)continue;
       try { const proof=certify(copy.path); if(proof)return proof; } catch { /* leave all retained copies untouched */ }
     }
-    if(names.length)throw retainedStage(path.join(staged,names[0]));
+    if(firstRetained)throw retainedStage(firstRetained.file,firstRetained.before);
     const name=`${path.basename(dbFile)}.backup-${stampOf(Date.now())}.bak`;
     const out=path.join(staged,name);
     const copy=backup(dbFile,{out,configRoot,witnessRoot,scratchDirectory:scratch});
     if(copy.path!==out)throw new Error(RECOVERY_POINT_REQUIRED);
-    const proof=checkCandidate(out);
-    if(!proof)throw retainedStage(out);
+    const before=observedStage(out), proof=checkCandidate(out);
+    if(!proof)throw retainedStage(out,before);
     return proof;
   } finally {
     try { if(fs.lstatSync(scratch,{throwIfNoEntry:false})?.isDirectory()) fs.rmSync(scratch,{recursive:true,force:true}); }
@@ -216,10 +262,7 @@ export function verifyServiceRecoveryPoint(options,{backup=backupDatabase,previe
 function isolatedCheck(options) {
   return new Promise((resolve,reject)=>execFile(process.execPath,[fileURLToPath(import.meta.url),JSON.stringify(options)],
     {timeout:120_000,killSignal:'SIGKILL',maxBuffer:16_384},(error,stdout,stderr)=>{
-      if(error){
-        const detail=typeof stderr==='string'?stderr.trim().slice(0,1024):'';
-        return reject(detail?operatorError(detail):new Error(RECOVERY_POINT_REQUIRED));
-      }
+      if(error)return reject(decodeRecoveryCheckFailure(stderr));
       try { resolve(JSON.parse(stdout)); } catch(err) { reject(err); }
     }));
 }
@@ -232,13 +275,13 @@ export function createRecoveryPointGate(options,{required,canCheck,check=isolate
   confirm=proof=>confirmServiceRecoveryPoint(options,proof),
   schedule=(fn,ms)=>setTimeout(fn,ms).unref(),onState=()=>{},
 }={}) {
-  let state=required?{state:'checking'}:{state:'not_required'}, flight=null, failures=0, operatorDetail=null;
+  let state=required?{state:'checking'}:{state:'not_required'}, flight=null, failures=0, operatorDetail=null, retainedStageReceipt=null;
   let scheduled=false;
   const set=value=>{state=value;onState(value);};
   const blocked=()=>!['verified','not_required'].includes(state.state);
   const holdDetails=()=>{
     const bytes=recoveryDiskEstimate(options.dbFile);
-    const base=operatorDetail?`${operatorDetail} ${remedy}`:remedy;
+    const base=operatorDetail===retentionRemedy?retentionRemedy:operatorDetail?`${operatorDetail} ${remedy}`:remedy;
     const message=bytes===null?base:`${base} Allow at least ${bytes.toLocaleString('en-US')} bytes of free disk for the backup and scratch copy; this estimate comes from the current Store and WAL files and does not include filesystem overhead.`;
     return {message,...(bytes===null?{}:{backup_minimum_free_bytes:bytes})};
   };
@@ -252,8 +295,10 @@ export function createRecoveryPointGate(options,{required,canCheck,check=isolate
     if(!canCheck()){retry(250);return null;}
     flight=Promise.resolve().then(()=>check(options)).then(proof=>{
       if(!canCheck()||!confirm(proof))throw new Error(RECOVERY_POINT_REQUIRED);
+      retainedStageReceipt=null;
       set({state:'verified',witness_generation:proof.state.witness,backup:path.basename(proof.file)});
     }).catch(error=>{
+      retainedStageReceipt=typedStage(error?.retainedStage);
       operatorDetail=typeof error?.operatorDetail==='string'?error.operatorDetail:null;
       const delay=Math.min(900_000,15_000*2**Math.min(failures++,6));
       set({state:'held',code:RECOVERY_POINT_REQUIRED,...holdDetails(),retry_after_seconds:delay/1000});
@@ -263,14 +308,16 @@ export function createRecoveryPointGate(options,{required,canCheck,check=isolate
   }
   const problem=()=>{const {message,...disk}=holdDetails();return {code:RECOVERY_POINT_REQUIRED,error:message,...disk,retryable:true,
     retry_after_seconds:state.retry_after_seconds??1,request_certainty:'declined'};};
-  return {blocked,problem,status:()=>blocked()?{...state,code:RECOVERY_POINT_REQUIRED,...holdDetails()}:state,attempt,
+  return {blocked,problem,status:({owner=false}={})=>blocked()?{...state,code:RECOVERY_POINT_REQUIRED,...holdDetails(),
+    ...(owner&&retainedStageReceipt?{retained_stage:retainedStageReceipt}:{})}:state,attempt,
     assertOpen(){if(blocked())throw Object.assign(new Error(holdDetails().message),{code:RECOVERY_POINT_REQUIRED});}};
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
   try { process.stdout.write(JSON.stringify(verifyServiceRecoveryPoint(JSON.parse(process.argv[2])))); }
   catch(error) {
-    if(typeof error?.operatorDetail==='string')process.stderr.write(error.operatorDetail);
+    const detail=encodeRecoveryCheckFailure(error);
+    if(detail)process.stderr.write(detail);
     process.exitCode=1;
   }
 }

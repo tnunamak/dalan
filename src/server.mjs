@@ -3285,7 +3285,7 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       // Identity the updater compares across a switch: the schema this server opened, its signing key, and its workspace gate.
       const schema_version=store.db.prepare('PRAGMA user_version').get().user_version;
-      return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1,restart_drain:true,recovery_point:recoveryPoint.status(),schema_version,issuer_generation:issuerGeneration(configDir),enable_workspace:workspaceEnabled,enable_t3:t3ToolsEnabled});
+      return json(res,200,{version:packageVersion,catalogs,port:publicServer.address()?.port,self_check:true,update_protocol:1,restart_drain:true,recovery_point:recoveryPoint.status({owner:true}),schema_version,issuer_generation:issuerGeneration(configDir),enable_workspace:workspaceEnabled,enable_t3:t3ToolsEnabled});
     }
     if(req.method==='GET'&&url.pathname==='/doctor/snapshot') {
       adminOperator(req);
