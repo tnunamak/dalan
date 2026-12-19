@@ -2422,7 +2422,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             store.assertWorkerEnrollment(principal.worker);
             return toolRegistry.t3Threads(name,principal);
           },{
-            environment:async({signal})=> (await transport.runtime(transport.t3Home(),{signal})).environmentId,
+            environment:async({signal})=> (await transport.runtime(transport.t3Home(),{signal,refuseRedirects:true})).environmentId,
             callT3:t3.callT3,
             deny:()=>{
               blockedByThreadGrant=true;
@@ -2766,7 +2766,11 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             finishFence();
             const current=store.get(requestId);
             if(current.status!=='claimed'||current.cancelled_at||findExisting()||store.heldNativeEpoch(requestId,claimId))return false;
-            store.assertClaim(requestId,claimId,subject,worker,{revive:false});
+            const liveClaim=store.assertClaim(requestId,claimId,subject,worker,{revive:false});
+            // Native report custody is not permission to reclaim space. Check
+            // the exact command authority even when no attachment was supplied.
+            // A passive/stale finish still goes through the normal Store path.
+            if(ctx&&(!Number.isSafeInteger(ctx.epoch)||ctx.epoch!==liveClaim.epoch||ctx.revision!==store.protocolRevision(requestId)))return false;
             workspaceScopeFence(requestId);
             return true;
           });

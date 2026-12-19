@@ -39,15 +39,15 @@ export function t3Home() {
 
 const boundedSignal=(ms,signal)=>signal?AbortSignal.any([signal,AbortSignal.timeout(ms)]):AbortSignal.timeout(ms);
 
-export async function runtime(home,{signal}={}) {
+export async function runtime(home,{signal,refuseRedirects=false}={}) {
   for (const name of ['userdata', 'dev']) {
     try {
       signal?.throwIfAborted();
       const value = JSON.parse(await readFile(path.join(home,name,'server-runtime.json'), {encoding:'utf8',signal}));
       if (value.version === 1 && typeof value.origin === 'string' && typeof value.serverVersion === 'string') {
         const origin = loopbackOrigin(value.origin);
-        const response = await fetch(`${origin}/.well-known/t3/environment`, { signal: boundedSignal(2500,signal) });
-        if (!response.ok) continue;
+        const response = await fetch(`${origin}/.well-known/t3/environment`, { signal: boundedSignal(2500,signal), ...(refuseRedirects?{redirect:'error'}:{}) });
+        if (!response.ok||refuseRedirects&&response.redirected) continue;
         const descriptor = await response.json();
         if (descriptor.orchestrationProtocolVersion !== protocolVersion || descriptor.serverVersion !== value.serverVersion || typeof descriptor.environmentId !== 'string') continue;
         return { origin, serverVersion: value.serverVersion, environmentId: descriptor.environmentId, baseDir: home };
@@ -83,7 +83,7 @@ export async function revokeSession(command, baseDir, sessionId) {
   await execFileAsync(command, ['auth', 'session', 'revoke', sessionId, '--base-dir', baseDir], { timeout: 10000 }).catch(() => {});
 }
 
-export async function authenticatedRequest(origin, token, pathname, method = 'GET', {signal}={}) {
+export async function authenticatedRequest(origin, token, pathname, method = 'GET', {signal,refuseRedirects=false}={}) {
   // The thread read and the ticket request both come before dispatch, so a timeout or disconnect here, with no response at all or
   // with a body that never arrives, sent nothing and is typed as such (R-083). Loss after dispatch starts is rpcRequest's, and stays uncertain.
   let response;
@@ -92,10 +92,12 @@ export async function authenticatedRequest(origin, token, pathname, method = 'GE
       method,
       headers: { authorization: `Bearer ${token}`, 'x-t3-orchestration-protocol': String(protocolVersion) },
       signal: boundedSignal(10000,signal),
+      ...(refuseRedirects?{redirect:'error'}:{}),
     });
   } catch (error) {
     throw new T3PreDispatchError(`T3 request failed before message dispatch (${error?.name === 'TimeoutError' ? 'timed out' : 'connection failed'})`, { cause: error });
   }
+  if(refuseRedirects&&response.redirected)throw new T3PreDispatchError('T3 qualified read refused a redirect');
   if(response.status===401) throw new T3PreDispatchAuthError('T3 rejected authentication before message dispatch');
   if (!response.ok) {
     let reason = null;

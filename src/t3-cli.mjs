@@ -51,7 +51,7 @@ export function assertT3Environment(actual, expected) {
 
 // One T3 session per command: issued for this call, revoked when it ends, never printed.
 async function withSession(fn, expectedEnvironment, {qualifiedRead=false,signal}={}) {
-  const target = await runtime(t3Home(),{signal});
+  const target = await runtime(t3Home(),{signal,refuseRedirects:qualifiedRead&&expectedEnvironment!==undefined});
   assertT3Environment(target.environmentId,expectedEnvironment);
   const command = await cliCommand(target.serverVersion);
   const session = await issueSession(command, target.baseDir);
@@ -65,7 +65,7 @@ export async function qualifiedT3Read(target,expected,path,{readRuntime=runtime,
   const check=async()=>{
     signal?.throwIfAborted();
     let observed;
-    try { observed=await readRuntime(target.baseDir,{signal}); }
+    try { observed=await readRuntime(target.baseDir,{signal,refuseRedirects:true}); }
     catch(error) { signal?.throwIfAborted();throw new T3CliError('T3_AUDIENCE_CHANGED','T3 read refused: local session target could not be verified'); }
     assertT3Environment(observed?.environmentId,expected);
     if(observed.origin!==target.origin||observed.serverVersion!==target.serverVersion||observed.baseDir!==target.baseDir)
@@ -74,7 +74,7 @@ export async function qualifiedT3Read(target,expected,path,{readRuntime=runtime,
   };
   await check();
   let result;
-  try { result=await request(target.origin,target.token,path,'GET',{signal}); }
+  try { result=await request(target.origin,target.token,path,'GET',{signal,refuseRedirects:true}); }
   catch(error) { await check();throw error; }
   await check();
   return result;

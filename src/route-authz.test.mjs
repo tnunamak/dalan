@@ -140,3 +140,63 @@ test('a qualified request uses one pinned origin and verifies its descriptor aft
   assert.deepEqual(receipt,{inert:true});
   assert.deepEqual(observed,['descriptor',target.origin,'descriptor']);
 });
+
+test('native finish pressure requires the exact epoch and revision even without attachments',async()=>{
+  const {readFileSync}=await import('node:fs');
+  const source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
+  const marker='await workspace.makeRoomForFinish(requestId,()=>{';
+  const first=source.indexOf(marker);
+  assert.ok(first>=0);
+  const start=first+marker.length,end=source.indexOf('\n          });',start);
+  assert.ok(end>start);
+  const authority=new Function('ctx','store','requestId','claimId','subject','worker','finishFence','findExisting','workspaceScopeFence',source.slice(start,end));
+  let currentEpoch=3,currentRevision=7,held=false,settled=false,free=0,cleanups=0,afterProbe=null;
+  const store={get:()=>({status:'claimed',assignment:{execution_scope:'implementation'}}),heldNativeEpoch:()=>held,
+    assertClaim:()=>({epoch:currentEpoch}),protocolRevision:()=>currentRevision};
+  const workspace={store:{db:{prepare:()=>({get:()=>null})}},freeBytes:async()=>{free++;afterProbe?.();return 0;},
+    cleanupExpired:async()=>{cleanups++;},makeRoom:Workspace.prototype.makeRoom};
+  const prep=ctx=>Workspace.prototype.makeRoomForFinish.call(workspace,'job',()=>authority(ctx,store,'job','claim','subject','worker',()=>{},()=>settled,()=>{}));
+  for(const ctx of [{epoch:2,revision:7},{epoch:3,revision:6},{revision:7}]) await prep(ctx);
+  assert.deepEqual([free,cleanups],[0,0]);
+  for(const flip of [()=>{currentRevision++;},()=>{currentEpoch++;},()=>{held=true;},()=>{settled=true;},null]) {
+    currentEpoch=3;currentRevision=7;held=false;settled=false;afterProbe=flip;
+    await prep({epoch:3,revision:7});
+  }
+  assert.deepEqual([free,cleanups],[5,1]);
+  afterProbe=null;
+  await prep(undefined);
+  assert.deepEqual([free,cleanups],[6,2],'legacy live completion remains eligible');
+});
+
+test('qualified T3 descriptor and read seams mandate refusing redirects',async()=>{
+  const target={environmentId:'env-a',origin:'http://fixture.example',baseDir:'/fixture',serverVersion:'v1'};
+  const options=[];
+  await qualifiedT3Read(target,'env-a','/fixture',{
+    readRuntime:async(_home,opts)=>{options.push(opts.refuseRedirects);return target;},
+    request:async(_origin,_token,_path,_method,opts)=>{options.push(opts.refuseRedirects);return {inert:true};},
+  });
+  assert.deepEqual(options,[true,true,true]);
+});
+
+test('the T3 transport requests no redirects only in the qualified mode',async t=>{
+  const fs=await import('node:fs'), path=await import('node:path'), os=await import('node:os');
+  const {runtime,authenticatedRequest}=await import('./t3-transport.mjs');
+  const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'inert-t3-redirect-'));
+  t.after(()=>fs.rmSync(scratch,{recursive:true,force:true}));
+  fs.mkdirSync(path.join(scratch,'userdata'));
+  const origin='http://127.0.0.1:43268';
+  fs.writeFileSync(path.join(scratch,'userdata','server-runtime.json'),JSON.stringify({version:1,origin,serverVersion:'v1'}));
+  const modes=[];
+  t.mock.method(globalThis,'fetch',async(target,options)=>{
+    const pathname=new URL(target).pathname;
+    modes.push(options.redirect);
+    if(options.redirect==='error')throw new TypeError('synthetic redirect refused by fetch');
+    return {ok:true,status:200,json:async()=>pathname.includes('environment')?
+      {orchestrationProtocolVersion:2,serverVersion:'v1',environmentId:'env-a'}:{inert:true}};
+  });
+  assert.equal((await runtime(scratch)).environmentId,'env-a');
+  assert.deepEqual(await authenticatedRequest(origin,'fixture','/fixture'),{inert:true});
+  await assert.rejects(runtime(scratch,{refuseRedirects:true}),/orchestrator V2 is unavailable/);
+  await assert.rejects(authenticatedRequest(origin,'fixture','/fixture','GET',{refuseRedirects:true}),/failed before message dispatch/);
+  assert.deepEqual(modes,[undefined,undefined,'error','error']);
+});
