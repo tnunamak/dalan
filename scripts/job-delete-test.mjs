@@ -121,8 +121,8 @@ try {
   assert.equal(shown.code, 'deleted', JSON.stringify(shown));
   assert.equal(shown.http_status, 410);
 
-  // W2a-61 review 4: a crash between the commit and the unlinks leaves tombstoned files; the retry removes those inside the
-  // artifact directory and never touches a path outside it.
+  // A migrated legacy tombstone retains its pathname as a locator, but without
+  // recorded generation evidence it cannot authorize deletion, even inside the root.
   const root = fs.mkdtempSync(path.join(os.homedir(), '.tmp', 'job-delete-root-'));
   const inside = path.join(root, 'art_crashleftover01'), outside = path.join(dir, 'outside-file'), linked = path.join(root, 'link');
   fs.writeFileSync(inside, 'left behind'); fs.writeFileSync(outside, 'not ours');
@@ -135,12 +135,12 @@ try {
       s.db.prepare('INSERT INTO job_deleted_artifacts(artifact_id,request_id,path) VALUES(?,?,?)').run(id, crashed.id, p);
   });
   const retried = h.inspect(s => s.retryDeletedFileUnlinks(root));
-  assert.ok(!fs.existsSync(inside), 'the leftover file inside the root is removed');
+  assert.ok(fs.existsSync(inside), 'a legacy locator cannot authorize deleting the file');
   assert.ok(fs.existsSync(outside), 'a tombstone path outside the root is never touched');
-  assert.equal(retried.removed, 1);
-  assert.deepEqual(retried.refused.sort(), [outside, viaLink].sort());
-  assert.equal(row('SELECT path FROM job_deleted_artifacts WHERE artifact_id=?', 'art_crashleftover01').path, null, 'a removed file is not retried');
-  assert.equal(h.inspect(s => s.retryDeletedFileUnlinks(root)).removed, 0, 'a second retry has nothing to do');
+  assert.equal(retried.removed, 0);
+  assert.deepEqual(retried.refused.sort(), [inside, outside, viaLink].sort());
+  assert.equal(row('SELECT path FROM job_deleted_artifacts WHERE artifact_id=?', 'art_crashleftover01').path, inside);
+  assert.equal(h.inspect(s => s.retryDeletedFileUnlinks(root)).removed, 0, 'a retry cannot infer a generation');
   fs.rmSync(root, { recursive: true, force: true });
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('PASS job delete: bytes removed at once, typed deleted refusal on get, artifact and inbox, non-owner refused');

@@ -909,6 +909,7 @@
   "node --test scripts/foreground-cli-reconnect.test.mjs",
   "node --test scripts/forge-requester-projection.test.mjs",
   "node scripts/job-delete-candidate-record-test.mjs",
+  "node --test scripts/job-delete-file-identity.test.mjs",
   "node --test scripts/owner-use-rollup.test.mjs",
   "node --test scripts/parent-foreground-stop.test.mjs",
   "node --test scripts/prepared-guest-toolchain-test.mjs",
