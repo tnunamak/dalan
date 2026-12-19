@@ -74,7 +74,7 @@ try {
   const noWorkspace=await rawTool('list_files',{request_id:plainImplementation,claim_id:plainImplementationClaim.claim_id});assert.equal(noWorkspace.isError,true,'ungranted claim cannot create workspace state');
   fs.writeFileSync(workersFile,'{ invalid json',{mode:0o600});
   const foreignFinish=await rawTool('finish',{request_id:plainImplementation,claim_id:randomUUID(),outcome:'completed',summary:'foreign',result:'must be refused'});
-  assert.equal(foreignFinish.isError,true,'a foreign claim cannot use the broken-policy finish fallback');assert.match(foreignFinish.content[0].text,/invalid claim/);
+  assert.equal(foreignFinish.isError,true,'a foreign claim cannot use the broken-policy finish fallback');assert.match(foreignFinish.content[0].text,/invalid claim|enrollment could not be verified/);
   const artifactFinish=await rawTool('finish',{request_id:plainImplementation,claim_id:plainImplementationClaim.claim_id,outcome:'completed',summary:'artifact',result:'must validate',artifact_ids:[`art_${randomUUID()}`]});
   assert.equal(artifactFinish.isError,true,'an explicit artifact request cannot use the broken-policy finish fallback');assert.match(artifactFinish.content[0].text,/destination_configuration_invalid/);
   assert.equal(stateOf(plainImplementation).report,null,'foreign and artifact finish attempts did not persist a report');

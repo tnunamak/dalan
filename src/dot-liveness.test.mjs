@@ -24,7 +24,7 @@ const setup=(t,path=':memory:')=>{
       ready:new Set(['req_dot_alpha']),recheck:()=>({ready:fixture.ready,alternate:fixture.alternate}),...options});}
     finally{db.exec('COMMIT');}
   };
-  fixture.last=()=>db.prepare('SELECT * FROM dot_liveness ORDER BY id DESC LIMIT 1').get();
+  fixture.last=()=>db.prepare('SELECT * FROM worker_liveness ORDER BY id DESC LIMIT 1').get();
   return fixture;
 };
 test('owner must opt in with three spaced thresholds',()=>{
@@ -99,7 +99,7 @@ test('Store rechecks immutable alternate authority and the queued row at the run
     return recheck(candidate,ordinary);
   };
   assert.equal(advance(60_000),null);
-  assert.equal(store.db.prepare('SELECT alert_state FROM dot_liveness').get().alert_state,null);
+  assert.equal(store.db.prepare('SELECT alert_state FROM worker_liveness').get().alert_state,null);
   assert.equal(dotLivenessInbox(store.db,id),null);
 });
 

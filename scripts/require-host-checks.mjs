@@ -14,7 +14,7 @@ if(reason) {
   try {
     Object.assign(process.env,env);
     const { Workspace }=await import('../src/workspace.mjs');
-    const receiver={store:{get:()=>({assignment:{}})}};
+    const receiver={store:{get:()=>({assignment:{}})},runAdmittedCheck:(...args)=>Workspace.prototype.runAdmittedCheck.apply(receiver,args)};
     for(const network of [false,true]) {
       await assert.rejects(Workspace.prototype.runConfined.call(receiver,'fixture','/unused',['/must-not-run'],{network}),/resource_limits_unavailable/);
     }

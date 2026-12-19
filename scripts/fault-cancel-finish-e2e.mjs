@@ -197,8 +197,8 @@ async function main() {
     },'authorized sends',30000);
     await sleep(600);
     const sends=await h.sends();
-    for(const id of cancelledIds)assert.equal(sends.filter(s=>s.includes('Request '+id+':')).length,0,'late evidence woke owner');
-    for(const id of finishedIds)assert.equal(sends.filter(s=>s.includes('Request '+id+':')).length,1,'finish wake count');
+    for(const id of cancelledIds)assert.equal(sends.filter(s=>s.includes('Result ready for request '+id+'.')).length,0,'late evidence woke owner');
+    for(const id of finishedIds)assert.equal(sends.filter(s=>s.includes('Result ready for request '+id+'.')).length,1,'finish wake count');
     console.log('PASS both serialized controls, late evidence, terminal authority, duplicate receipts and actual owner-send counts');
     passed=true;
   } finally {if(passed)h.beginPassedTeardown();await h.close();}

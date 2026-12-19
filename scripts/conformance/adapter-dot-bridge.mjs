@@ -154,6 +154,8 @@ export class DotBridgeAdapter {
       // T3 route records qualified for this checkout's facade, written by the test preload (src/test-support/fixture-consumer-preload.mjs).
       ...(process.env.DALAN_TEST_ROUTE_RECORDS_DIR ? {DALAN_TEST_ROUTE_RECORDS_DIR:process.env.DALAN_TEST_ROUTE_RECORDS_DIR} : {}),
       // The W1 go-live switch (docs/w1-go-live.md) passes through, so the suite can be run with W1 both off and on.
+      // The test preload (route records, wake service defaults) loads in this child the same way as in every other test server.
+      ...(process.env.NODE_OPTIONS ? {NODE_OPTIONS:process.env.NODE_OPTIONS} : {}),
       ...(process.env.DALAN_W1_LIVE ? {DALAN_W1_LIVE:process.env.DALAN_W1_LIVE} : {}),
       DOT_BRIDGE_CATALOG_PROFILE: 'protocol-v0',
       DOT_BRIDGE_PORT: '0', DOT_BRIDGE_AUTH_MODE: 'oauth', DOT_BRIDGE_TEST_OAUTH: '1', DOT_BRIDGE_ENABLE_WORKSPACE: '1', DOT_BRIDGE_T3_DRY_RUN: '1',
