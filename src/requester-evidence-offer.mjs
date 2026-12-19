@@ -26,7 +26,7 @@ function unconfirmedOffer(code,original,reply){
     remedy:fingerprint?'recover_exact_offer':'inspect_original_id',
     error:fingerprint?'No matching receipt was returned. Recover this exact offer before considering any new submission.'
       :'No matching receipt was returned. Inspect the original ID; that alone does not verify this offer. Do not submit it again while the outcome is unknown.',
-    recovery:{tool:'dalan_work_recover',arguments:{...original,...(fingerprint?{offer_fingerprint:fingerprint}:{})}}}};
+    recovery:{tool:'dalan_work_recover',arguments:{...original,...(fingerprint?{offer_fingerprint:fingerprint}:{inspect_only:true})}}}};
 }
 const usage='dalan offer --file ASSIGNMENT.json --context-file RELATIVE.md --worker NAME --execution none|worker --json';
 

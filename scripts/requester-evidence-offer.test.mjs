@@ -3,8 +3,9 @@ import { test } from 'node:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { inspectOwnerOffer } from '../src/owner-offer-inspection.mjs';
 import { requesterEvidenceOffer } from '../src/requester-evidence-offer.mjs';
-import {createRequesterWorkRoute, withoutRepeatedRepository, workOfferRepositoryRefusal} from '../src/mcp-stdio.mjs';
+import {createRequesterWorkRoute, handleFrame, withoutRepeatedRepository, workOfferRepositoryRefusal} from '../src/mcp-stdio.mjs';
 
 const assignment={schema_version:1,request_id:'fixture_offer_1206',brief:'Read a selected fixture.',inputs:[],execution_scope:'read-only',expected_output:'report'};
 const subagent_id='sg_'+'a'.repeat(24);
@@ -396,4 +397,68 @@ test('only the explicitly selected repo-less document crosses the inert owner ro
   assert.equal(result.exitCode,0,JSON.stringify(result));
   assert.equal(sent,1);
   assert.deepEqual(selections,['evidence.md']);
+});
+
+test('fingerprintless advice is status only and never takes in an earlier result',async t=>{
+  const {args}=fixture(t);
+  const inconclusive=await requesterEvidenceOffer(args,{work:async()=>{throw new Error('discarded response');}});
+  const original=inconclusive.value.recovery;
+  assert.equal(original.tool,'dalan_work_recover');
+  assert.equal(original.arguments.inspect_only,true,'unbound advice must be explicitly non-consuming');
+  const calls=[],marked=[];
+  const route=createRequesterWorkRoute({credential:()=> 'inert-owner',remember:(...args)=>marked.push(args),call:async(url,{method})=>{
+    calls.push([url,method]);
+    const parsed=new URL(url,'http://fixture.invalid');
+    if(parsed.searchParams.get('receive'))marked.push('consumed');
+    return {request_id:original.arguments.request_id,subagent_id:original.arguments.subagent_id,
+      status:'finished',inspection:'status_only',report:{result:'earlier fixture prose'},consumption:[{body:'not ours'}]};
+  }});
+  const frame=await handleFrame({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:original.tool,arguments:original.arguments}},
+    {requesterWork:route});
+  assert.equal(frame.error,undefined);
+  const result=frame.result;
+  assert.deepEqual(result.structuredContent,{request_id:original.arguments.request_id,subagent_id:original.arguments.subagent_id,
+    status:'finished',inspection:'status_only',request_certainty:'unconfirmed',offer_identity_verified:false});
+  assert.match(calls[0][0],/^\/owner-offer-inspect\?/);
+  assert.doesNotMatch(calls[0][0],/receive|reader|fingerprint/);
+  assert.deepEqual(marked,[]);
+  assert.doesNotMatch(JSON.stringify(result),/earlier fixture prose|not ours/);
+});
+
+test('status-only inspection never falls back to a legacy consuming read; exact recovery remains consuming',async()=>{
+  const inner={request_id:'fixture_exact_offer',subagent_id:'sg_'+'s'.repeat(32)},calls=[];
+  const route=createRequesterWorkRoute({credential:()=> 'inert-owner',call:async(url)=>{
+    calls.push(url);
+    if(url.startsWith('/owner-offer-inspect?'))throw Object.assign(new Error('unknown endpoint'),{http_status:404,kind:'http'});
+    const parsed=new URL(url,'http://fixture.invalid');
+    assert.equal(parsed.searchParams.get('receive'),'recover');
+    assert.equal(parsed.searchParams.get('offer_fingerprint'),'f'.repeat(64));
+    return {...inner,offer_identity_verified:true,status:'finished',report:{result:'matching original result'}};
+  }});
+  const inspected=await route('dalan_work_recover',{...inner,inspect_only:true});
+  assert.equal(inspected.isError,true);
+  assert.equal(inspected.structuredContent.code,'offer_inspection_unavailable');
+  assert.equal(calls.length,1);
+  const exact=await route('dalan_work_recover',{...inner,offer_fingerprint:'f'.repeat(64)});
+  assert.equal(exact.structuredContent.report.result,'matching original result');
+  assert.equal(calls.length,2);
+});
+
+test('owner inspection authenticates first and reads only matching membership status',()=>{
+  const requestId='earlier_fixture_work',subagentId='sg_'+'o'.repeat(32),calls=[];
+  const store={
+    owner(id,token){calls.push('owner');assert.equal(id,requestId);if(token!=='fixture-owner')throw Error('denied');},
+    db:{prepare(sql){calls.push('query');assert.match(sql,/SELECT a.status/);assert.doesNotMatch(sql,/report|artifact|prose|assignment\.payload/);
+      return {get(id,handle){assert.equal(id,requestId);return handle===subagentId?{status:'finished',private:'unselected'}:undefined;}};}},
+    get(){assert.fail('no full result projection');},
+    recordFetched(){assert.fail('no fetch');},
+    receiveResult(){assert.fail('no result consumption');},
+    settlement:{settleDueOriginal(){assert.fail('no lazy settlement');}},
+  };
+  assert.throws(()=>inspectOwnerOffer(store,{requestId,subagentId,token:'another-owner'}),/denied/);
+  assert.deepEqual(calls,['owner']);
+  assert.throws(()=>inspectOwnerOffer(store,{requestId,subagentId:'sg_'+'x'.repeat(32),token:'fixture-owner'}),/assignment not found/);
+  assert.deepEqual(inspectOwnerOffer(store,{requestId,subagentId,token:'fixture-owner'}),
+    {request_id:requestId,subagent_id:subagentId,status:'finished',inspection:'status_only'});
+  assert.deepEqual(calls,['owner','owner','query','owner','query']);
 });
