@@ -127,6 +127,8 @@ test('a new named wake reaches the worker while an old job is in backoff',t=>{
   const waiting=f.list(fresh)[0], started=f.store.startAttempt(waiting.id,null);
   assert.ok(started,'available lane accepts the first wake for a newly eligible job');
   assert.equal(JSON.parse(started.body).data.request_id,fresh,'a named callback routes to the new job, not the old one');
+  assert.match(JSON.parse(started.body).data.title,/oldest/,'named wake tells the worker to claim oldest first');
+  assert.ok(JSON.parse(started.body).data.title.length<=160);
   f.store.finishAttempt(waiting.id,started.attempt_id,'delivered');
   assert.equal(f.store.get(fresh).status,'queued','callback acceptance is not provider activation or a claim');
   assert.equal(f.store.get(request).status,'queued');
@@ -135,6 +137,15 @@ test('a new named wake reaches the worker while an old job is in backoff',t=>{
   assert.equal(f.tick(),0,'the 90-second re-wake cadence remains in force');
   assert.equal(f.list().length,2,'new arrival does not re-wake the older job early');
   assert.equal(f.list(fresh).length,1,'new arrival is not re-woken early either');
+});
+
+test('a named wake for newer work still tells the worker to claim oldest first',t=>{
+  const f=fixture(t), fresh='fixture_newer_named_job';
+  f.advance(1);
+  f.submit(fresh);
+  const event=JSON.parse(f.list(fresh)[0].body);
+  assert.equal(event.data.request_id,fresh,'exact-job routing is preserved');
+  assert.match(event.data.title,/claim oldest first via list_pending/);
 });
 
 test('eight distinct callbacks fill eight lanes for a worker that claims one job per callback',t=>{
