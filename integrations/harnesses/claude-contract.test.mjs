@@ -168,3 +168,33 @@ test('acceptance checks give repairable refusal and exact requester guidance on 
     assert.match(skill,/omit the field/i);
   }
 });
+
+test('continuing requester keeps a closed malformed acceptance check verdict',async()=>{
+  const {freezeRequirements}=await import('../../src/delegated-frozen-requirements.mjs');
+  const {reasonsFromError}=await import('../../src/work-order.mjs');
+  const {requesterErrorFields}=await import('../../src/requester-advice.mjs');
+  const repo='fixture/project';
+  let admission;
+  try {
+    freezeRequirements({execution_scope:'implementation',inputs:[{github_repo:repo,base_sha:'a'.repeat(40)}],
+      required_acceptance_checks:['unit','untrusted prose']},{
+      [repo]:{verification_plan:{id:'owner-plan',version:1,checks:['unit'],acceptance_checks:['unit']},checks:{unit:{argv:['node','--version']}}}
+    });
+  } catch(e){ admission=e; }
+  assert.equal(admission?.code,'invalid_acceptance_checks');
+  const [reason]=reasonsFromError(admission);
+  const error={kind:'http',http_status:400,request_certainty:'declined',reasons:[{...reason,message:'backend sentinel'}]};
+  for(const action of ['offer','follow','correct','submit']){
+    const out=requesterErrorFields(error,{mutationSent:true,action});
+    assert.equal(out.code,'invalid_acceptance_checks');
+    assert.equal(out.request_certainty,'declined');
+    assert.deepEqual(out.acceptance_check,{index:1,allowed_ids:['unit']});
+    assert.match(out.requester_advice[0].fix,/omit/i);
+    assert.doesNotMatch(JSON.stringify(out),/backend sentinel|untrusted prose|dalan get/);
+  }
+  const unsafe=requesterErrorFields({...error,reasons:[{...reason,acceptance_check:{index:-1,allowed_ids:['bad id']}}]},{mutationSent:true});
+  assert.deepEqual(unsafe.acceptance_check,{index:null,allowed_ids:null});
+  const unknown=requesterErrorFields({...error,http_status:503,request_certainty:'unconfirmed'},{mutationSent:true});
+  assert.equal(unknown.request_certainty,'unconfirmed');
+  assert.equal(unknown.acceptance_check,undefined);
+});

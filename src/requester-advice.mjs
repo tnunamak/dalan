@@ -11,6 +11,7 @@ const facts = new Map(Object.entries({
   pinned_source_unavailable:['admission','The exact pinned revision is unavailable to this worker.','No job was created. Pin a base_sha that exists in the repository and is available to the approved worker. Do not substitute another revision.'],
   invalid_acceptance_checks:['admission','required_acceptance_checks must be a list of named owner check IDs.','Remove required_acceptance_checks or use only check IDs listed in the repository owner\'s verification_plan.acceptance_checks. Put free-text acceptance wishes in the brief.'],
   invalid_field:['admission','An assignment field has the wrong type.','Use the documented field type and revalidate the assignment.'],
+  invalid_acceptance_checks:['admission','The request contains malformed acceptance checks.','Replace the indicated field with IDs authorized by the repository owner, or omit it.'],
   invalid_schema:['admission','The submission has invalid fields.','Correct the assignment fields and validate the same intended work before offering it again.'],
   invalid_path:['admission','A scope path is not repository-relative.','Use explicit repository-relative file or directory paths.'],
   invalid_output_paths:['admission','The requested output paths are invalid.','Name only the permitted new repository-relative files.'],
@@ -194,7 +195,27 @@ const isPinnedInputRefusal=error=>error?.message===pinnedInputRefusal||
 // The refusal's class comes from its cause when the bridge named one; an unconfirmed send is unknown whatever its cause.
 const classOf=fields=>['owner_result_unconfirmed','owner_response_unavailable'].includes(fields.code)?fields.code:(fields.cause_code??fields.code);
 export const requesterErrorFields=(error,options)=>{const fields=requesterErrorFieldsUnclassed(error,options);return withAcceptability(fields,classOf(fields));};
+export function safeAcceptanceCheckDetail(value) {
+  const index=Number.isSafeInteger(value?.index)&&value.index>=0&&value.index<=65535?value.index:null;
+  const ids=value?.allowed_ids;
+  const safeId=id=>typeof id==='string'&&/^[A-Za-z0-9_.\/-]{1,128}$/.test(id)&&
+    !['__proto__','constructor','prototype'].includes(id)&&!secretContentRule(id);
+  const allowed_ids=Array.isArray(ids)&&ids.length<=16&&Array.from(ids).every(safeId)&&new Set(ids).size===ids.length?[...ids]:null;
+  return {index,allowed_ids};
+}
+export function definiteAcceptanceCheckError(error) {
+  if(error?.kind!=='http'||![400,422].includes(error.http_status)||error.request_certainty!=='declined') return null;
+  const reason=Array.isArray(error.reasons)?error.reasons.find(r=>r?.code==='invalid_acceptance_checks'):undefined;
+  if(!reason&&error.code!=='invalid_acceptance_checks') return null;
+  const detail=safeAcceptanceCheckDetail(reason?.acceptance_check??error.acceptance_check);
+  const field=detail.index===null?'required_acceptance_checks':`required_acceptance_checks[${detail.index}]`;
+  const item=adviceFor('invalid_acceptance_checks');
+  return {code:item.code,cause_code:item.code,field,request_certainty:'declined',acceptance_check:detail,
+    error:`${field} must contain named owner check IDs, not commands or free text.`,requester_advice:[item]};
+}
 function requesterErrorFieldsUnclassed(error,{mutationSent=false, action}={}) {
+  const acceptanceCheck=definiteAcceptanceCheckError(error);
+  if(acceptanceCheck) return acceptanceCheck;
   if(error?.kind==='http'&&error.http_status===400&&error.request_certainty==='declined'&&isContinuingSelectionCode(error.code)) {
     const item=adviceFor(error.code);
     return {code:error.code,request_certainty:'declined',selected_worker:null,error:continuingSelectionMessages[error.code],...(typeof error.detail==='string'&&error.detail?{detail:error.detail}:{}),
