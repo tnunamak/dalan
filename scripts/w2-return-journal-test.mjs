@@ -1120,3 +1120,70 @@ test('W2 archive bytes require the retained directory descriptors before reading
   assert.equal(read(),null);
   assert.equal(openCalls,before,'the persisted path does not select an alternate leaf');
 });
+
+test('exact W2 archive refuses an unsupported platform before any byte open and gives owner-only guidance',async t=>{
+  const fs=(await import('node:fs')).default;
+  const {readAnchoredOwnerArchive,proveW2WakeArchive}=await import('../src/w2-artifact-retention.mjs');
+  const {serveW2ReportProjection,readW2ReportViaOwner}=await import('../src/w2-owner-inbox.mjs');
+  const {ownerAccessError}=await import('../src/requester-advice.mjs');
+  const http=(await import('node:http')).default;
+  const {EventEmitter}=await import('node:events');
+  const {adminRequest,transient}=await import('../src/admin-http-client.mjs');
+  const root='/fixture-w2-archive-root', prior=process.env.DALAN_WORKSPACE_ROOT;
+  process.env.DALAN_WORKSPACE_ROOT=root;
+  t.after(()=>{if(prior===undefined)delete process.env.DALAN_WORKSPACE_ROOT;else process.env.DALAN_WORKSPACE_ROOT=prior;});
+  const f=setup(t);
+  f.tx(()=>{f.insertJob();f.bind();f.insertArtifact();f.record();});
+  f.db.prepare('UPDATE artifacts SET path=? WHERE id=?').run(root+'/artifacts/'+artifact.artifact_id,artifact.artifact_id);
+  const open=t.mock.method(fs,'openSync',()=>{throw new Error('only a fake descriptor seam may be used');});
+  const read=t.mock.method(fs,'readSync',()=>{throw new Error('fixture bytes must not be read');});
+  const exact={receiptId:receipt,artifactId:artifact.artifact_id,size:artifact.size,sha256:artifact.sha256};
+  const code='w2_archive_platform_unsupported';
+  const load=(ref=exact)=>journal.readW2Archive(f.db,job,ref,{at:now,
+    reader:row=>readAnchoredOwnerArchive(row,{platform:'darwin'})});
+  assert.equal(load({...exact,receiptId:'different-fixture-receipt'}),null);
+  assert.equal(load({...exact,artifactId:'art_different_fixture'}),null);
+  assert.throws(()=>load(),{code});
+  const headers=[], replies=[];
+  const res={writeHead:(...args)=>headers.push(args),end:reply=>replies.push(reply)};
+  const params=new URLSearchParams({id:exact.artifactId,w2_job:job,w2_receipt:receipt,
+    w2_size:String(exact.size),w2_sha256:exact.sha256,w2_offset:'0'});
+  const store={readW2Report(id,owner,ref){
+    assert.equal(id,job);
+    if(owner!=='fixture-owner') throw ownerAccessError('fixture owner access');
+    return load(ref);
+  }};
+  const serve=(owner,parameters=params)=>serveW2ReportProjection({store,owner,method:'GET',parameters,res});
+  assert.throws(()=>serve('other-fixture-owner'),error=>error.owner_access_unavailable===true);
+  assert.throws(()=>serve('fixture-owner',new URLSearchParams({...Object.fromEntries(params),w2_receipt:'incorrect'})),
+    error=>error.owner_access_unavailable===true);
+  assert.equal(headers.length,0,'wrong owner or reference gets no platform detail');
+  assert.equal(serve('fixture-owner'),true);
+  assert.equal(headers[0][0],501);
+  const refused=JSON.parse(replies[0]);
+  assert.equal(refused.code,code);
+  assert.match(refused.error,/anchored|descriptor/);
+  assert(!refused.error.includes(root));
+  const transport=t.mock.method(http,'request',(options,reply)=>{
+    assert.equal(options.path,'/artifact?'+params);
+    assert.equal(options.headers['x-owner-capability'],'fixture-owner');
+    const request=new EventEmitter();
+    request.end=()=>queueMicrotask(()=>{
+      const response=Object.assign(new EventEmitter(),{statusCode:501,headers:{}});
+      reply(response);
+      response.emit('data',Buffer.from(replies[0]));
+      response.emit('end');
+    });
+    return request;
+  });
+  const w2_return=journal.readW2Return(f.db,job,{at:now,reader:()=>body});
+  await assert.rejects(readW2ReportViaOwner(async()=>({kind:'w2-owner-inbox',request_id:job,w2_return}),
+    (route,options)=>adminRequest('/fixture-socket',route,options),job,'fixture-owner'),
+    error=>error.code===code&&error.http_status===501&&error.message===refused.error&&!transient(error));
+  assert.equal(transport.mock.callCount(),1,'no fallback transport or retry');
+  assert.deepEqual(proveW2WakeArchive({w2WakeArtifactRead:()=>load()},{
+    request_id:job,status:'finished',report:{receipt_id:receipt,workspace_evidence:{owner_report_artifact:artifact}},
+  },{request_id:job,kind:'t3'},{}),{ok:false,reason:'inbox_only:'+code});
+  assert.equal(open.mock.callCount(),0);
+  assert.equal(read.mock.callCount(),0);
+});
