@@ -90,7 +90,13 @@ export async function runFirstWorkerSetup(journal, api, options={}) {
       case 'smoke_submitted': move('waiting_for_worker',{request_id:row.smoke_request_id});break;
       case 'waiting_for_worker': {
         if(row.pairing_approval_observed!==true)return pause('pairing_not_confirmed');
-        const result=await observe('readSmoke');
+        let result=await observe('readSmoke');
+        if(exact(result)&&(result.status==='queued'||result.status==='claimed')&&api.waitForSmoke) {
+          // Wait is only a hint. A lost or stale wait reply must not change
+          // the job or count as its completion; read the exact result again.
+          try { await api.waitForSmoke({...target(),request_id:row.smoke_request_id,timeout_seconds:4}); } catch {}
+          result=await observe('readSmoke');
+        }
         if(!exact(result))return pause('wrong_bridge_or_worker');
         if(result.status==='cancelled')return pause('smoke_inconclusive','cancelled');
         if(result.status==='queued')return pause(result.nudge_required===true?'worker_nudge_required':'worker_not_observed','timed_out');

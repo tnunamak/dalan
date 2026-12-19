@@ -104,7 +104,8 @@ test('injected setup survives each lost reply, with one separately approved pair
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'setup-runner-fixture-'));
   let installed=false,started=false,approved=false,submitted=false,visible=true,routeAllowed=false;
   let independent=false,explicit=false,wrongProof=false,foreignDecision=false,foreignStart=false,unsolicitedConfirm=false;
-  const writes=[];
+  const writes=[], waits=[];
+  let queuedProof=false;
   const reply=(target,status,extra={})=>({...binding,setup_id:target.setup_id,status,...extra});
   const pairingRef='fixture-pairing';
   const installReceipt='fixture-install';
@@ -118,8 +119,9 @@ test('injected setup survives each lost reply, with one separately approved pair
     readOwnerDecision:t=>reply(t,'observed',{pairing_ref:foreignDecision?'other-pairing':pairingRef,independent_match:independent,
       explicit_approval:explicit,display_code:'private-fixture-code'}),
     approvePairing:t=>{assert.equal(t.pairing_ref,pairingRef);assert.equal(Object.hasOwn(t,'display_code'),false);writes.push('approve');approved=true;throw Error('lost approval reply');},
-    readSmoke:t=>reply(t,submitted&&visible?'completed':'absent',{request_id:t.request_id,
+    readSmoke:t=>reply(t,submitted&&visible?(queuedProof?'queued':'completed'):'absent',{request_id:t.request_id,
       claim_worker:wrongProof?'other-worker':binding.worker,claim_receipt:'fixture-claim',result_receipt:'fixture-report',authoritative:true}),
+    waitForSmoke:t=>{assert.equal(t.timeout_seconds,4);waits.push(t.request_id);throw Error('synthetic lost wait reply');},
     submitSmoke:t=>{
       writes.push(t.request_id);
       assert.equal(t.job.execution,'none');assert.equal(t.job.consumer,'owner-digest');assert.deepEqual(t.job.inputs,[]);
@@ -147,10 +149,41 @@ test('injected setup survives each lost reply, with one separately approved pair
     assert.equal(unknown.pending_write,'submit_smoke');
     assert.deepEqual(writes,['install','begin','approve',unknown.smoke_request_id]);
     visible=false;assert.equal((await run()).pending_write,'submit_smoke');
-    visible=true;wrongProof=true;assert.equal((await run()).blocker,'smoke_inconclusive');
+    visible=true;queuedProof=true;
+    assert.equal((await run()).blocker,'worker_not_observed');
+    assert.deepEqual(waits,[unknown.smoke_request_id]);
+    assert.deepEqual(writes,['install','begin','approve',unknown.smoke_request_id]);
+    queuedProof=false;wrongProof=true;assert.equal((await run()).blocker,'smoke_inconclusive');
     wrongProof=false;
     const verified=await run();assert.equal(verified.state,'verified');
     assert.deepEqual(writes,['install','begin','approve',verified.smoke_request_id]);
     assert.doesNotMatch(fs.readFileSync(path.join(dir,'first-worker-setup.json'),'utf8'),/secret|private-fixture-code|https?:/);
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('setup CLI dispatcher preserves read-only preview and never invents a production adapter', async()=>{
+  const {firstJobSetupMain}=await import('../src/service-setup-cli.mjs');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'setup-dispatch-fixture-'));
+  const argv=['--worker',binding.worker,'--first-job','--home',dir,'--json'];
+  const output=[], calls=[];
+  const out=text=>output.push(JSON.parse(text));
+  const openAdapters=async target=>{
+    assert.deepEqual(target,{home:dir,worker:binding.worker});
+    calls.push('open');
+    return {...binding,home:dir,api:{
+      readRoute:()=>{calls.push('readRoute');return {...binding,status:'not_approved'};},
+      install:()=>{throw Error('route must not be installed');},
+    }};
+  };
+  try {
+    assert.equal((await firstJobSetupMain([...argv,'--plan'],{out,openAdapters})).state,'plan');
+    assert.deepEqual(calls,[]);
+    assert.deepEqual(fs.readdirSync(dir),[]);
+    assert.equal((await firstJobSetupMain(argv,{out})).blocker,'setup_adapter_unavailable');
+    assert.deepEqual(fs.readdirSync(dir),[]);
+    assert.equal((await firstJobSetupMain(argv,{out,openAdapters,options})).blocker,'route_approval_required');
+    assert.deepEqual(calls,['open','readRoute']);
+    assert.equal(output.at(-1).state,'partial');
+    assert.doesNotMatch(JSON.stringify(output.at(-1)),/fixture-bridge|http/);
   } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
