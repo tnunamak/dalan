@@ -1150,6 +1150,25 @@ test('an error the bridge gives for one receipt is written down, reported once, 
   assert.match((await stewardCommand(['status'], deps)).result, new RegExp(`${ids[1]}  owner_state_error: not_owned`));
 });
 
+test('a transient item read error does not hide an eligible job on later passes', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  w.addJob(finishedJob('job-flaky-1'));
+  w.record.note('ineligible:job-flaky-1', 'job-flaky-1', 'ineligible', JSON.stringify({ reason: 'owner_state_error: temporarily_unavailable', policy: 'policy-1' }));
+  let reads = 0;
+  w.ops.statuses = async (items, options) => {
+    reads++;
+    if (reads === 1) { for (const item of items) options.onItemError(item.id, 'temporarily_unavailable'); return []; }
+    return items.map(item => ({ id: item.id, status: 'finished' }));
+  };
+  const first = await w.pass();
+  assert.equal(reads, 1, 'the legacy transient note does not skip the job');
+  assert.deepEqual(first.errors.map(error => error.object), ['job-flaky-1']);
+  assert.deepEqual(w.calls.materialize, []);
+  const second = await w.pass();
+  assert.deepEqual(second.errors, []);
+  assert.deepEqual(w.calls.materialize.map(call => call.id), ['job-flaky-1'], 'the next pass reads it again and publishes');
+});
+
 test('a read-only open refuses a symlinked directory or record, and an empty record reads as empty', () => {
   const real = scratch('ro-real'), link = path.join(scratch('ro-links'), 'steward');
   fs.symlinkSync(real, link);

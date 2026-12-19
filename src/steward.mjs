@@ -97,9 +97,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     }
     const options = {
       onUnreadable: (id, error) => errors.push({ object: id, message: `its state could not be read: ${first(error?.message)}` }),
-      // The bridge answered for this one receipt with an error. It is written down under this policy, so the job is not asked about
-      // every pass, and it is reported once, the first time.
+      // The bridge answered for this one receipt with an error. Only the typed permanent refusal (`not_owned`: the receipt
+      // does not prove ownership, which no later pass can change) is written down under this policy and reported once.
+      // Any other read error may be transient, so it is reported and left unsettled: the next pass asks again instead of
+      // hiding an eligible job for as long as the policy stays the same.
       onItemError: (id, message) => {
+        if (first(message) !== 'not_owned') { write(() => record.forget(`ineligible:${id}`)); errors.push({ object: id, message: `its owner state could not be read: ${first(message)}` }); return; }
         if (!record.get(`ineligible:${id}`)) errors.push({ object: id, message: `its owner state could not be read: ${first(message)}` });
         ineligible(id, `owner_state_error: ${first(message)}`, { policyBound: true });
       },

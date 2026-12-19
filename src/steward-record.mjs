@@ -94,7 +94,9 @@ export function openRecord(dir, { now = () => new Date(), dryRun = false, readOn
     settledPublishIds: policySha => {
       const ids = new Set();
       for (const row of db.prepare("SELECT key FROM actions WHERE key LIKE 'publish:%' AND state IN ('done','terminal')").all()) ids.add(row.key.slice('publish:'.length));
-      for (const row of db.prepare(`SELECT key FROM actions WHERE key LIKE 'ineligible:%' AND (json_extract(detail,'$.policy') IS NULL OR json_extract(detail,'$.policy')=?)`).all(policySha)) ids.add(row.key.slice('ineligible:'.length));
+      // An `owner_state_error` note settles only the typed permanent refusal; a note an older pass left for any other
+      // (possibly transient) read error must not keep hiding the job.
+      for (const row of db.prepare(`SELECT key FROM actions WHERE key LIKE 'ineligible:%' AND (json_extract(detail,'$.policy') IS NULL OR json_extract(detail,'$.policy')=?) AND (json_extract(detail,'$.reason') IS NULL OR json_extract(detail,'$.reason') NOT LIKE 'owner_state_error:%' OR json_extract(detail,'$.reason')='owner_state_error: not_owned')`).all(policySha)) ids.add(row.key.slice('ineligible:'.length));
       return ids;
     },
     stateCounts: () => Object.fromEntries(db.prepare("SELECT state, count(*) n FROM actions WHERE action<>'pr_state' GROUP BY state").all().map(row => [row.state, row.n])),
