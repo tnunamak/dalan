@@ -24,9 +24,23 @@ From a source checkout installed with `npm ci`, run `node scripts/t3-result-deli
 
 ## Owner-run live proof
 
-Use a source checkout and an explicitly prepared empty scratch thread in the same running T3 profile as the supplied receiver database. The harness does not create a thread or start a provider. By default it opens only the supplied SQLite database read-only, verifies the explicit project and exact workspace root, checks the scratch thread is empty (or has the one exact deferred result on `--resume`), and prints the plan. A preview does not resolve a CLI, issue auth, or prove acceptance. Execution uses the supported local protocol and an explicitly named, matching `t3` auth executable.
+Fail-closed interim: `--execute` is currently refused unconditionally
+(`trusted_runtime_binding_unavailable`), so the live proof cannot pass yet. A
+supplied SQLite projection cannot establish owner authority, accepted delivery,
+or which receiver incarnation the installed runtime will address. Tracked
+follow-up: re-add an execute path only once it accepts an independently bound
+trusted receiver; do not restore dispatch against an unbound supplied target.
 
-Each of two result sends uses the real `dispatchT3Result` path, which creates a fresh auth and WebSocket session. Before and after each send, the harness opens the supplied database read-only and checks command receipt, stable message, thread run, and outbox counts. It requires one persisted receipt, message, and held run after the first send; no `provider-turn.start` outbox effect or running/starting run before or after either send; and identical scoped counts after the retry. The scratch thread is left held for owner review. The harness does not archive it or release the run.
+What remains available is an unverified dry-run against a source checkout and
+an explicitly prepared empty scratch thread. The harness does not create a
+thread or start a provider. It opens only the supplied SQLite database
+read-only, verifies the explicit project and exact workspace root, checks the
+scratch thread is empty (or has the one exact deferred result on `--resume`),
+and prints the supplied snapshot labelled
+`supplied_snapshot_matches_unverified`, including the resolved `t3Home`
+(`t3HomeVerified: false`), `wouldDispatchTwiceWithDeferStart: false`, and
+`executeAvailable: false`. A preview does not resolve a CLI, issue auth,
+dispatch, or prove acceptance.
 
 ```sh
 T3CODE_HOME=/absolute/path/to/profile node scripts/t3-result-live-proof.mjs \
@@ -35,17 +49,10 @@ T3CODE_HOME=/absolute/path/to/profile node scripts/t3-result-live-proof.mjs \
   --database /absolute/path/to/statev2.sqlite \
   --thread-id SCRATCH_THREAD_ID \
   --repo-root /absolute/path/to/repository
-
-T3CODE_HOME=/absolute/path/to/profile node scripts/t3-result-live-proof.mjs \
-  --project-id PROJECT_ID \
-  --environment-id ENVIRONMENT_ID \
-  --database /absolute/path/to/statev2.sqlite \
-  --thread-id SCRATCH_THREAD_ID \
-  --repo-root /absolute/path/to/repository \
-  --t3-command /absolute/path/to/t3 \
-  --execute
 ```
 
-The explicit `--t3-command` path prevents CLI fallback to `npx` or external network access. On failure, the script prints the current phase and scratch thread ID without printing credentials. Leave that thread held and inspect only its scoped receiver rows before any cleanup or release. This proof does not simulate a dropped response or restart the receiver. Receiver acceptance is not provider execution, a Codex idle wake, or proof of either route's installed qualification.
-
-The running T3 server and auth command must match versions. A desktop server may differ from the standalone command on PATH; supply a matching local command wrapper when necessary. The proof reads the actual durable `orchestration_command_receipts` store (thread binding is its `aggregate_id`), alongside the V2 message/run/effect projections. Add `--resume` to the same scratch ID only after verifying that exactly one accepted effect with the same deterministic proof identity exists; the harness then proves replay without creating new messages or runs. It still requires zero provider-start effects.
+The proof reads the actual durable `orchestration_command_receipts` store
+(thread binding is its `aggregate_id`), alongside the V2 message/run/effect
+projections. Receiver acceptance is not provider execution, a Codex idle wake,
+or proof of either route's installed qualification; the dry-run proves none of
+those either.

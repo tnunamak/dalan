@@ -3,14 +3,19 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
-import { resultDeliveryIds } from '../src/t3-transport.mjs';
+import { resultDeliveryIds, t3Home } from '../src/t3-transport.mjs';
 
 const args = process.argv.slice(2);
-// A supplied SQLite projection cannot establish owner authority, accepted delivery,
-// or which receiver incarnation the installed runtime will address.
+// Fail-closed interim: a supplied SQLite projection cannot establish owner authority,
+// accepted delivery, or which receiver incarnation the installed runtime will address,
+// so --execute is refused unconditionally and this proof cannot pass yet. Tracked
+// follow-up: re-add an execute path only once it accepts an independently bound
+// trusted receiver; do not restore dispatch against an unbound supplied target.
 if (args.includes('--execute')) {
   console.error(JSON.stringify({ status:'refused', code:'trusted_runtime_binding_unavailable',
-    phase:'preflight', dispatched:false, authIssued:false, acceptanceProved:false }));
+    phase:'preflight', interim:true, executeAvailable:false,
+    nextStep:'Re-add --execute only with an independently bound trusted receiver; until then this proof cannot pass.',
+    dispatched:false, authIssued:false, acceptanceProved:false }));
   process.exit(2);
 }
 const value = name => {
@@ -86,7 +91,9 @@ try {
   verifyInitial(readState(scratchThreadId,ids));
   console.log(JSON.stringify({ mode:'dry-run', status:'supplied_snapshot_matches_unverified',
     projectId,environmentId,database:dbPath,repoRoot:expectedRepo,scratchThreadId,
-    resumeRequested:resume, runtimeBindingVerified:false, dispatched:false,
+    resumeRequested:resume, t3Home:t3Home(), t3HomeVerified:false,
+    wouldDispatchTwiceWithDeferStart:false, executeAvailable:false,
+    runtimeBindingVerified:false, dispatched:false,
     authIssued:false,acceptanceProved:false },null,2));
 } catch {
   console.error(JSON.stringify({ status:'failed', phase:'snapshot-check', scratchThreadId,

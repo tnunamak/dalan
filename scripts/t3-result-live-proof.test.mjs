@@ -32,7 +32,10 @@ test('T3 dry-run uses only a scoped scratch database and no legacy CLI', t=>{
   assert.equal(result.status,'supplied_snapshot_matches_unverified');
   assert.equal(result.runtimeBindingVerified,false);
   assert.equal(result.dispatched,false);
-  assert.equal(Object.hasOwn(result,'wouldDispatchTwiceWithDeferStart'),false);
+  assert.equal(result.t3Home,join(root,'missing-profile'));
+  assert.equal(result.t3HomeVerified,false);
+  assert.equal(result.wouldDispatchTwiceWithDeferStart,false);
+  assert.equal(result.executeAvailable,false);
   assert.equal(result.scratchThreadId,'fixture-scratch');
   assert.equal(result.authIssued,false);
   assert.equal(result.acceptanceProved,false);
@@ -50,6 +53,8 @@ test('T3 live proof refuses before inspecting any supplied runtime target', () =
   assert.equal(refused.status,2,refused.stderr);
   assert.deepEqual(JSON.parse(refused.stderr.trim().split('\n').find(line=>line.startsWith('{')) ?? '{}'),{
     status:'refused',code:'trusted_runtime_binding_unavailable',phase:'preflight',
+    interim:true,executeAvailable:false,
+    nextStep:'Re-add --execute only with an independently bound trusted receiver; until then this proof cannot pass.',
     dispatched:false,authIssued:false,acceptanceProved:false,
   });
   assert.equal(refused.stdout,'');
