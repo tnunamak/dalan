@@ -77,3 +77,61 @@ test('only a matching delivered event and matching owner plan run prove those st
   assert.equal(read().verification.runs[0].result,'failed');
   assert.equal(read().verification.reason,'bridge_check_failed');
 }));
+
+test('strict result stages ignore a later unbound patch and retain the original text receipt',()=>fixture((s,id,receipt)=>{
+  const original=s.get(id).outcome_stages.result_digest, patch='b'.repeat(64);
+  const claim=s.get(id).claim;
+  s.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,'patch','fixture-only',10,?,1,?)")
+    .run('fixture-unrelated-patch-1218',id,claim.claim_id,patch,s.stamp());
+  assert.equal(s.get(id).outcome_stages.result_digest,original);
+  s.recordConsumed(id,'get',['owner-digest']);
+  assert.equal(s.get(id).outcome_stages.owner_fetched.value,true);
+  assert.equal(s.consumptionFor(id)[0].result_digest,original);
+  const use={revision:'a'.repeat(40),receipt:'fixture/repo@used',reportReceiptId:receipt,resultDigest:original};
+  assert.throws(()=>s.integrated(id,null,{...use,resultDigest:patch}),/outcome_receipt_mismatch/);
+  s.integrated(id,null,use);
+  assert.equal(s.get(id).outcome_stages.used.value,true);
+}));
+
+test('strict result stages keep the finish-bound sealed patch after later artifacts and retirement',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'dalan-outcome-exact-patch-'));
+  const file=join(dir,'fixture.db');
+  let s=new Store(file);
+  t.after(()=>{s.db.close();rmSync(dir,{recursive:true,force:true});});
+  const id='req_outcome_exact_patch_1218', subject='fixture-subject', original='d'.repeat(64), later='e'.repeat(64);
+  s.submit({schema_version:1,request_id:id,brief:'inert patch binding',inputs:[],expected_output:'fixture',execution_scope:'read-only'},
+    {mode:'none'},null,'owner');
+  const claim=s.claim(id,'dot',subject,6);
+  const put=(name,digest)=>s.db.prepare(`INSERT INTO artifacts(id,request_id,claim_id,origin_claim_id,origin_epoch,kind,path,size,sha256,sealed,created_at)
+    VALUES(?,?,?,?,?,'patch',?,10,?,1,?)`).run(name,id,claim.claim_id,claim.claim_id,claim.epoch,'fixture-only-'+name,digest,s.stamp());
+  put('art_bound_fixture_1218',original);
+  s.finish(id,claim.claim_id,'completed','done','result',subject);
+  const receipt=s.get(id).report.receipt_id;
+  const read=()=>s.get(id).outcome_stages;
+  assert.equal(read().result_digest,original);
+  s.recordConsumed(id,'get',['owner-digest']);
+  assert.equal(read().owner_fetched.value,true);
+  put('art_later_fixture_1218',later);
+  assert.equal(read().result_digest,original);
+  assert.equal(read().owner_fetched.value,true);
+  const use={revision:'a'.repeat(40),receipt:'fixture/repo@used',reportReceiptId:receipt,resultDigest:original};
+  assert.throws(()=>s.integrated(id,null,{...use,resultDigest:later}),/outcome_receipt_mismatch/);
+  s.integrated(id,null,use);
+  s.db.prepare('DELETE FROM artifacts WHERE id=?').run('art_bound_fixture_1218');
+  s.db.close();
+  s=new Store(file);
+  assert.equal(read().result_digest,original);
+  assert.equal(read().owner_fetched.value,true);
+  assert.equal(read().used.value,true);
+  s.integrated(id,null,use);
+  const reportEvidence=s.db.prepare('SELECT workspace_evidence FROM reports WHERE request_id=?').get(id).workspace_evidence;
+  s.db.prepare("UPDATE reports SET workspace_evidence=json_set(workspace_evidence,'$.patch_artifact.sha256',?) WHERE request_id=?")
+    .run(later,id);
+  assert.equal(read().result_digest,null,'a contradictory report binding fails closed');
+  assert.equal(read().owner_fetched.value,false);
+  assert.equal(read().used.value,false);
+  assert.throws(()=>s.integrated(id,null,{...use,resultDigest:null}),/outcome_receipt_mismatch/);
+  s.db.prepare('UPDATE reports SET workspace_evidence=? WHERE request_id=?').run(reportEvidence,id);
+  assert.equal(read().used.value,true,'existing valid receipts were retained');
+  assert.equal(s.db.prepare('SELECT count(*) n FROM outcome_owner_use WHERE request_id=?').get(id).n,1);
+});
