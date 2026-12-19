@@ -5,6 +5,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { encodePublicationRef } from './publication-ref.mjs';
 import { ghEnv } from './gh-env.mjs';
 import { redactSinkText } from './redaction.mjs';
 
@@ -270,11 +271,59 @@ export function readJobVerification(job, options = {}) {
   try { return answerJob(job, options); }
   catch { return null; } // A malformed record must not cost the requester the result it is reading.
 }
-function answerJob(job, { grantFile, read = readForgeChecks, readHead = readPublishedHead, now = Date.now() }) {
+// On an audit miss only, read the owner's latest operation, then prove the exact current
+// PR. This path never appends the audit, reserves a publication, or sends to the forge.
+export async function readJobVerificationWithRecovery(job, options={}) {
+  const {grantFile,readOperation,readPull=readPublicationPull}=options;
+  const repo=jobRepo(job), patch=jobPatchSha256(job);
+  if(job?.status!=='finished'||!grantFile||!repo||!patch||!readOperation||
+     readPublication(grantFile,job.request_id,{repo,patchSha256:patch})) return readJobVerification(job,options);
+  if(job.revised_by||job.cancellation_requested||job.authority_revoked||
+     job.report?.outcome!=='completed'||job.report?.late===true||job.report?.result_authority===false)
+    return readJobVerification(job,options);
+  try {
+    const op=await readOperation(job.request_id);
+    const receipt=await recoveryReceipt(job,repo,patch,op,readPull);
+    if(receipt) return answerJob(job,{...options,recovered:receipt});
+  } catch { /* No exact readback. Leave the ordinary result available. */ }
+  return readJobVerification(job,options);
+}
+
+function readPublicationPull({repo,number,gh=process.env.DALAN_GH||'gh',timeoutMs=2500}) {
+  return forgeApi(`repos/${repo}/pulls/${number}`,{gh,timeoutMs});
+}
+
+async function recoveryReceipt(job,repo,patch,op,readPull) {
+  if(!op||op.request_id!==job.request_id||op.repo?.toLowerCase()!==repo.toLowerCase()||
+     op.op_id!==job.request_id+'~'+op.generation||op.tombstone||
+     op.stage!=='observed_draft'||(op.terminal!==null&&op.terminal!=='published')) return null;
+  const binding=op.binding, fields=op.intent_fields;
+  const number=prNumber(op.pr_url,repo);
+  if(!number||binding?.schema!=='dalan.publication_binding.v1'||binding.sealed_patch_sha256!==patch||
+     binding.repo_name_at_reserve?.toLowerCase()!==repo.toLowerCase()||
+     binding.effect?.declared!=='draft'||binding.effect?.selected!=='draft') return null;
+  const expected=encodePublicationRef(fields);
+  if(fields[1]!=='github.com'||fields[8]!==job.request_id||fields[9]!==op.generation||
+     fields[10]!==op.commit_oid||fields[2]+'/'+fields[3]!==repo.toLowerCase()||fields[4]+'/'+fields[5]!==repo.toLowerCase()||
+     expected.ref!==op.branch_ref||expected.sha256!==op.intent_sha256||
+     binding.base?.ref!==fields[6]||binding.base?.oid!==fields[7]) return null;
+  const branch=op.branch_ref.slice('refs/heads/'.length);
+  const pr=await readPull({repo,number});
+  const exactRepo=(actual,wanted)=>typeof actual?.full_name==='string'&&actual.full_name.toLowerCase()===repo.toLowerCase()&&
+    Number.isSafeInteger(wanted?.repo_id)&&actual.id===wanted.repo_id&&
+    Number.isSafeInteger(wanted?.owner_id)&&actual.owner?.id===wanted.owner_id;
+  if(pr?.number!==number||pr.html_url!==op.pr_url||pr.head?.sha!==op.commit_oid||
+     pr.head.ref!==branch||pr.base?.ref!==fields[6].slice('refs/heads/'.length)||
+     !exactRepo(pr.head.repo,binding.head)||!exactRepo(pr.base.repo,binding.base)) return null;
+  return {request_id:job.request_id,repo,patch_sha256:patch,head_sha:op.commit_oid,pr_url:op.pr_url,branch,
+    ...(typeof pr.created_at==='string'&&Number.isFinite(Date.parse(pr.created_at))?{at:pr.created_at}:{})};
+}
+
+function answerJob(job, { grantFile, read = readForgeChecks, readHead = readPublishedHead, now = Date.now(), recovered = null }) {
   if (job?.status !== 'finished') return null;
   const patch = jobPatchSha256(job), repo = jobRepo(job);
   if (!patch) return verificationEvidence(job, { repo });
-  const publication = grantFile ? readPublication(grantFile, job.request_id, { repo, patchSha256: patch }) : null;
+  const publication = recovered ?? (grantFile ? readPublication(grantFile, job.request_id, { repo, patchSha256: patch }) : null);
   if (!publication) return verificationEvidence(job, { forge: { reason: 'not_published' }, repo });
   let forge;
   try { forge = forgeVerdict(read({ repo: publication.repo, headSha: publication.head_sha }), { publication, now }); }

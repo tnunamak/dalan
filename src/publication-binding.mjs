@@ -68,6 +68,7 @@ export function buildPublicationBinding({ repo, baseRef, baseOid, target, policy
 export function bindingMismatch(stored, fresh) {
   const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
   return [
+    ['sealed_patch_sha256', stored.sealed_patch_sha256, stored.sealed_patch_sha256===undefined?undefined:fresh.sealed_patch_sha256],
     ['forge', stored.forge, fresh.forge], ['base', stored.base, fresh.base], ['head', stored.head, fresh.head],
     ['policy_revision', stored.policy_revision, fresh.policy_revision], ['base_advance', stored.base_advance, fresh.base_advance],
     ['publisher', stored.publisher?.principal?.toLowerCase(), fresh.publisher?.principal?.toLowerCase()],

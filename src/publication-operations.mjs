@@ -238,6 +238,8 @@ export function createPublicationOperations({ db, clock, transaction }) {
       for (const { op_id } of due) if (sweep(get(op_id)).terminal === 'publication_indeterminate') ended++;
       return ended;
     }),
+    latestForRequest: requestId => view(db.prepare(
+      'SELECT * FROM publication_operations WHERE request_id=? ORDER BY generation DESC LIMIT 1').get(requestId)),
     forRequest: requestId => db.prepare('SELECT op_id FROM publication_operations WHERE request_id=? ORDER BY generation').all(requestId)
       .map(row => get(row.op_id)).map(view),
 
