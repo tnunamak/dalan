@@ -89,6 +89,14 @@ BEGIN
       ELSE COALESCE((SELECT outcome FROM reports WHERE request_id=NEW.request_id AND late=0
         AND outcome IN ('completed','failed','blocked') ORDER BY created_at DESC LIMIT 1),'finished') END
   WHERE kind='job' AND request_id=NEW.request_id AND state='open';
+  -- A batch slot for this job was its claim, paid by the base unit that just settled: an undecided
+  -- slot (a crash between planning and sealing) ends here, in the same transaction, instead of
+  -- turning into a whole unit once the job envelope is settled. A claim under the slot's token
+  -- proves the grant committed; without one the slot never granted.
+  UPDATE settlement_envelopes SET state='settled', settled_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+    outcome=CASE WHEN EXISTS(SELECT 1 FROM claims WHERE request_id=NEW.request_id
+      AND acquisition_id='batch_'||settlement_envelopes.obligation_id) THEN 'finished' ELSE 'cancelled' END
+  WHERE kind='batch_slot' AND request_id=NEW.request_id AND state IN ('open','isolated');
 END;
 -- No foreign key: with foreign_keys=ON, a table-rebuild migration's DROP TABLE assignments would cascade-delete every
 -- envelope. A purged job (retention) removes its envelopes through this trigger instead.
@@ -106,6 +114,22 @@ END;`;
 // and its terminal writes still settle envelopes through the trigger.
 export function migrateSettlement(db) {
   db.exec(schema);
+  // A database made before the terminal trigger also ended undecided batch slots keeps the old
+  // trigger under CREATE TRIGGER IF NOT EXISTS; replace it once, atomically, so a job settling
+  // there ends its slots in the same transaction too.
+  const terminal = db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='settlement_terminal'").get();
+  if (terminal && !terminal.sql.includes('batch_slot')) {
+    db.exec('SAVEPOINT migrate_settlement_terminal');
+    try {
+      db.exec('DROP TRIGGER settlement_terminal');
+      db.exec(schema.match(/CREATE TRIGGER IF NOT EXISTS settlement_terminal[\s\S]*?\nEND;/)[0]);
+      db.exec('RELEASE migrate_settlement_terminal');
+    } catch (err) {
+      db.exec('ROLLBACK TO migrate_settlement_terminal');
+      db.exec('RELEASE migrate_settlement_terminal');
+      throw err;
+    }
+  }
   // Columns added after the first release. Envelopes and receipts written before them keep NULL here.
   for (const [table, column] of [['settlement_envelopes', 'payload_digest'], ['settlement_repair_receipts', 'proof']])
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
@@ -283,19 +307,29 @@ export function createSettlement(store, options = {}) {
     const a = db.prepare('SELECT request_id,status,payload,cancelled_reason FROM assignments WHERE request_id=?').get(e.request_id);
     if (!a) throw new Error('job record missing');
     JSON.parse(a.payload);
+    // The job envelope settling ends its undecided batch slots in the same transaction (the
+    // terminal trigger does this on a status change; these paths settle the envelope without
+    // one, or before one). A slot paid by the job's base unit must not become a whole unit.
+    const settleSlots = () => db.prepare(`UPDATE settlement_envelopes SET state='settled',settled_at=?,
+      outcome=CASE WHEN EXISTS(SELECT 1 FROM claims WHERE request_id=? AND acquisition_id='batch_'||settlement_envelopes.obligation_id)
+        THEN 'finished' ELSE 'cancelled' END
+      WHERE kind='batch_slot' AND request_id=? AND state IN ('open','isolated')`).run(store.stamp(), e.request_id, e.request_id);
     const custom = (a.status === 'queued' || a.status === 'claimed') ? jobDeadlineHooks.map(h => h(e, a)).find(Boolean) : null;
     if (custom) {
       settle(custom.outcome);
       custom.end();
+      settleSlots();
       ended.push(e.request_id);
     } else if (a.status === 'queued' || a.status === 'claimed') {
       // Mark the typed end first; the cancel's own terminal trigger then finds nothing open to overwrite.
       settle(a.status === 'queued' ? 'capacity_timeout' : 'execution_unknown');
       store.cancelInTransaction(e.request_id, 'settlement_deadline', 'system');
+      settleSlots();
       ended.push(e.request_id);
     } else if (a.status === 'finished' || a.status === 'cancelled') {
       // Already ended under another path: a reread, not a fault.
       settle(a.status === 'cancelled' ? (a.cancelled_reason === 'expired' ? 'expired' : 'cancelled') : 'finished');
+      settleSlots();
     } else throw new Error(`unknown job state ${a.status}`);
   }
   // One due envelope through its normal, retry or fault transition, in the caller's transaction. Pushes ended job ids.
@@ -456,6 +490,13 @@ export function createSettlement(store, options = {}) {
         // job uses room reserved at admission; only excess obligations charge anew. A slot for a
         // job not yet admitted (no open/isolated job envelope) charges normally.
         const admittedSlot = kind === 'batch_slot' && job && (job.state === 'open' || job.state === 'isolated');
+        // One exempt slot per admitted job: a job can be claimed once, so a second open slot
+        // would be an unbounded exempt envelope. Refuse it; the open slot's plan sealing or
+        // drain deadline ends it, and a later batch can then reserve its own.
+        if (admittedSlot && db.prepare("SELECT 1 FROM settlement_envelopes WHERE kind='batch_slot' AND request_id=? AND state IN ('open','isolated') AND obligation_id<>?").get(requestId, obligationId)) {
+          throw typed('settlement_capacity_full', `Job ${requestId} already has an open batch slot, so no second slot was reserved for it.`,
+            { subreason: 'batch_slot_already_open', data: { code: 'settlement_capacity_full', subreason: 'batch_slot_already_open' } });
+        }
         const reservedUsed = job && (kind === 'clarification' || kind === 'effect_reconcile')
           ? db.prepare(`SELECT count(*) n FROM settlement_envelopes WHERE request_id=? AND kind IN ${RESERVED_TRANSITION_KINDS} AND state IN ('open','isolated')`).get(requestId).n : Infinity;
         if (!admittedSlot && reservedUsed >= RESERVED_TRANSITIONS_PER_JOB) charge(job?.relationship ?? relationship, 1);

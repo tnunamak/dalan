@@ -2,7 +2,7 @@
 // slot is proved uncommitted only with its actual fence, otherwise batch_slot_unreconciled").
 //
 // A batch claim writes its slot plan (bridge_state claim_batch_v1_<digest>) in one transaction, then grants the planned jobs one by one
-// and seals the plan. Each planned (pending) slot is an undecided obligation, so:
+// and seals the plan. Each planned (pending) slot is an undecided obligation, at most one exempt slot per admitted job, so:
 //   - reserveBatchSlotsInTransaction, in the planning transaction, checks that the bridge and each worker relationship have room for the
 //     whole count, then reserves one 'batch_slot' envelope per pending slot. A refusal throws out of that transaction, so no plan, slot,
 //     envelope or grant is left behind.
@@ -32,13 +32,24 @@ export function reserveBatchSlotsInTransaction(store, digest, slots) {
   const capR = store.settlement.relationshipCapacity(), wanted = new Map();
   const relationships = new Map();
   let admitted = 0;
+  const exemptJobs = new Set();
   for (const slot of pending) {
     const job = db.prepare("SELECT relationship,state FROM settlement_envelopes WHERE kind='job' AND request_id=?").get(slot.request_id);
     const relationship = job?.relationship
       ?? db.prepare('SELECT relationship_id FROM assignments WHERE request_id=?').get(slot.request_id)?.relationship_id ?? 'direct';
     relationships.set(slot.slot, relationship);
     const isAdmitted = job?.state === 'open' || job?.state === 'isolated';
-    if (isAdmitted) admitted++;
+    if (isAdmitted) {
+      admitted++;
+      // At most one exempt slot per admitted job (a job can be claimed once): a second slot
+      // in this plan, or one still open from an earlier plan, refuses the whole batch in this
+      // transaction, so no plan, slot, claim or grant is left behind.
+      const open = db.prepare("SELECT 1 FROM settlement_envelopes WHERE kind='batch_slot' AND request_id=? AND state IN ('open','isolated')").get(slot.request_id);
+      if (exemptJobs.has(slot.request_id) || open) {
+        throw refuseFull(`Job ${slot.request_id} already has an open batch slot, so this batch reserved no slot.`, { scope: 'tenant', subreason: 'batch_slot_already_open' });
+      }
+      exemptJobs.add(slot.request_id);
+    }
     // An admitted job's slot is its claim, paid by its base unit; a slot for a job not yet
     // admitted (legacy row without an open envelope) still pays the relationship charge.
     if (relationship !== 'direct' && !isAdmitted) wanted.set(relationship, (wanted.get(relationship) ?? 0) + 1);

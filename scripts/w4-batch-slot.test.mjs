@@ -331,14 +331,12 @@ test('a batch claim of the one admitted job succeeds at settlement_capacity 3', 
 
 test('batch slots for an admitted job take neither occupancy nor reserved room at capacity 3', () => {
   // Rule: an admitted job weighs 1 base unit plus 2 reserved for its clarification and
-  // effect-reconcile transitions. A batch slot for that job is its claim, paid by the base
-  // unit, so any number of open slots leave both reserved units for the transitions.
+  // effect-reconcile transitions. Its one batch slot is its claim, paid by the base
+  // unit, so the open slot leaves both reserved units for the transitions.
   const { store } = fixture(['only-concurrent'], { capacity: 3 });
   try {
-    for (const digest of ['concurrent-a', 'concurrent-b', 'concurrent-c']) {
-      store.transaction(() => reserveBatchSlotsInTransaction(store, digest, [{ slot: 0, request_id: 'only-concurrent', status: 'pending' }]));
-      assert.equal(store.settlement.weightedOccupancy(), 3, 'each open slot is paid by the base unit');
-    }
+    store.transaction(() => reserveBatchSlotsInTransaction(store, 'concurrent-a', [{ slot: 0, request_id: 'only-concurrent', status: 'pending' }]));
+    assert.equal(store.settlement.weightedOccupancy(), 3, 'the open slot is paid by the base unit');
     const dueMs = store.nowMs() + 30 * 60_000;
     const clarification = store.transaction(() => store.settlement.reserveObligationInTransaction(
       { kind: 'clarification', obligationId: 'only-concurrent:q1', requestId: 'only-concurrent', dueMs }));
@@ -359,9 +357,8 @@ test('batch slots for one relationship do not use another relationship reserve',
     admitRelationship(store, 'rel-b-job', 'relation_b');
     assert.equal(store.settlement.weightedOccupancy('relation_a'), 3);
     assert.equal(store.settlement.weightedOccupancy('relation_b'), 3);
-    for (const digest of ['rel-a-slot-1', 'rel-a-slot-2'])
-      store.transaction(() => reserveBatchSlotsInTransaction(store, digest, [{ slot: 0, request_id: 'rel-a-job', status: 'pending' }]));
-    assert.equal(store.settlement.weightedOccupancy('relation_a'), 3, 'slots are paid by the base unit');
+    store.transaction(() => reserveBatchSlotsInTransaction(store, 'rel-a-slot-1', [{ slot: 0, request_id: 'rel-a-job', status: 'pending' }]));
+    assert.equal(store.settlement.weightedOccupancy('relation_a'), 3, 'the slot is paid by the base unit');
     assert.equal(store.settlement.weightedOccupancy('relation_b'), 3, "the other relationship's reserve is untouched");
     assert.equal(store.settlement.weightedOccupancy(), 6);
     const dueMs = store.nowMs() + 30 * 60_000;
@@ -369,5 +366,61 @@ test('batch slots for one relationship do not use another relationship reserve',
       assert.equal(store.transaction(() => store.settlement.reserveObligationInTransaction(
         { kind, obligationId, requestId: 'rel-b-job', dueMs })).state, 'open');
     assert.equal(store.settlement.weightedOccupancy(), 6);
+  } finally { store.db.close(); }
+});
+
+test('crash-then-finish at capacity 3: a job settling with an undecided slot never exceeds capacity', () => {
+  const { store } = fixture(['crash-finish'], { capacity: 3 });
+  try {
+    // Crash between planning and sealing: the slot stays open and undecided.
+    store.transaction(() => reserveBatchSlotsInTransaction(store, 'crash-plan', [{ slot: 0, request_id: 'crash-finish', status: 'pending' }]));
+    const dueMs = store.nowMs() + 30 * 60_000;
+    for (const [kind, obligationId] of [['clarification', 'crash-finish:q1'], ['effect_reconcile', 'crash-finish:r1']])
+      store.transaction(() => store.settlement.reserveObligationInTransaction({ kind, obligationId, requestId: 'crash-finish', dueMs }));
+    assert.equal(store.settlement.weightedOccupancy(), 3);
+    // The job finishes (terminal write settles its envelope) while the slot is still undecided.
+    store.db.prepare("UPDATE assignments SET status='finished' WHERE request_id='crash-finish'").run();
+    assert.deepEqual(slots(store).map(row => [row.state, row.outcome]), [['settled', 'cancelled']],
+      'the undecided slot ends in the same transaction, never turning into a whole unit');
+    assert.ok(store.settlement.weightedOccupancy() <= 3, `weighted ${store.settlement.weightedOccupancy()} of 3`);
+    assert.equal(Object.hasOwn(store.settlement.status(), 'over_capacity'), false);
+  } finally { store.db.close(); }
+});
+
+test('at most one exempt slot per admitted job: a second slot is refused and leaves nothing', () => {
+  const { store } = fixture(['one-slot'], { capacity: 3 });
+  try {
+    store.transaction(() => reserveBatchSlotsInTransaction(store, 'first-plan', [{ slot: 0, request_id: 'one-slot', status: 'pending' }]));
+    assert.throws(
+      () => store.transaction(() => reserveBatchSlotsInTransaction(store, 'second-plan', [{ slot: 0, request_id: 'one-slot', status: 'pending' }])),
+      error => error.code === 'settlement_capacity_full' && error.subreason === 'batch_slot_already_open');
+    assert.throws(
+      () => store.transaction(() => reserveBatchSlotsInTransaction(store, 'dup-plan',
+        [{ slot: 0, request_id: 'one-slot', status: 'pending' }, { slot: 1, request_id: 'one-slot', status: 'pending' }])),
+      error => error.code === 'settlement_capacity_full' && error.subreason === 'batch_slot_already_open');
+    assert.deepEqual(slots(store).map(row => [row.state, row.outcome]), [['open', null]], 'only the first slot exists');
+    assert.equal(store.settlement.weightedOccupancy(), 3);
+  } finally { store.db.close(); }
+});
+
+test('a refused claimBatch for unadmitted/legacy slots leaves no plan, slot, claim or grant', async () => {
+  const { store } = fixture(['legacy-1', 'legacy-2', 'legacy-3'], { capacity: 9 });
+  try {
+    // Legacy rows: queued assignments with no job envelope, so their slots pay full units.
+    store.db.exec("DELETE FROM settlement_envelopes WHERE kind='job'");
+    // Three admitted jobs then fill the whole capacity (3 weighted units each).
+    for (const request_id of ['filler-1', 'filler-2', 'filler-3']) {
+      const args = [{ schema_version: 1, request_id, brief: 'Batch slot fixture.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner'];
+      args[28] = 'owner-digest';
+      store.submit(...args);
+    }
+    assert.equal(store.settlement.weightedOccupancy(), 9);
+    let grants = 0;
+    await assert.rejects(store.claimBatch(batch('legacy-refused'), () => { grants++; }),
+      error => error.code === 'settlement_capacity_full');
+    assert.equal(grants, 0, 'no grant was attempted');
+    assert.deepEqual(plans(store), [], 'no plan left behind');
+    assert.deepEqual(slots(store), [], 'no slot left behind');
+    assert.deepEqual(claims(store), [], 'no claim left behind');
   } finally { store.db.close(); }
 });
