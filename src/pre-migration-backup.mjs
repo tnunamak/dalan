@@ -81,9 +81,11 @@ export function backupBeforeMigration(db, filename, oldVersion, { now = Date.now
     const check = new DatabaseSync(scratch, { readOnly: true });
     try { const result = check.prepare('PRAGMA integrity_check').get().integrity_check; if (result !== 'ok') throw new Error(`the copy failed integrity_check (${result})`); } finally { check.close(); }
     // created_by_release is this upgrading release, which sealed the copy; schema_release is the release
-    // recorded in the database as the writer of the old schema inside it (null when none was recorded).
+    // recorded in the database as the writer of the old schema inside it (null when none was recorded,
+    // with the unreadable marker when a record was present but could not be read).
     // Only the second names a release that can run the restored copy.
-    sealFile(scratch, dest, key, { kind: 'pre-upgrade', schema: oldVersion, created_by_release: createdByRelease(), schema_release: readSchemaRelease(db).value, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
+    const writer = readSchemaRelease(db);
+    sealFile(scratch, dest, key, { kind: 'pre-upgrade', schema: oldVersion, created_by_release: createdByRelease(), schema_release: writer.value, ...(writer.unreadable ? { schema_release_unreadable: true } : {}), created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest });
     writeWitness(witnessRoot ?? defaultWitnessRoot(filename, { adopt: true }), homeIdOf(filename), { kind: 'pre-upgrade', state, issuer, copy: path.basename(dest) });
   } catch (error) {
     try { fs.unlinkSync(dest); } catch { /* nothing was created */ }

@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { PRE_UPGRADE_SUFFIX, discardScratch, stampOf } from './pre-migration-backup.mjs';
-import { createdByRelease, isSealed, openSealed, readOwnerKey, readSchemaRelease, readSealedHeader, releaseField, sealFile, snapshotKey } from './upgrade-snapshot.mjs';
+import { createdByRelease, isSealed, openSealed, readOwnerKey, readSchemaRelease, readSealedHeader, releaseField, schemaField, sealFile, snapshotKey } from './upgrade-snapshot.mjs';
 import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGeneration, writeWitness } from './restore-witness.mjs';
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
@@ -42,7 +42,7 @@ export function inspectDatabase(file, { integrity = false } = {}) {
   let db;
   try {
     const sealed = readSealedHeader(file);
-    if (sealed) return { schema: sealed.header.schema, ...headerReleaseFields(sealed.header), has_jobs_table: true, size: fs.statSync(file).size, encrypted: true };
+    if (sealed) { const schema = schemaField(sealed.header); return { schema: schema.value, ...(schema.unreadable ? { schema_unreadable: true } : {}), ...headerReleaseFields(sealed.header), has_jobs_table: true, size: fs.statSync(file).size, encrypted: true }; }
     db = new DatabaseSync(file, { readOnly: true });
     const schema = db.prepare('PRAGMA user_version').get().user_version;
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
@@ -94,7 +94,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     if (info.error || info.integrity !== 'ok') throw fail('backup_failed', `the copy for ${dest} did not pass its own check (${info.error ?? info.integrity}); nothing was kept. Try again.`);
     state = historyState(scratch);
     issuer = issuerGeneration(configRoot);
-    try { sealFile(scratch, dest, key, { kind: 'backup', schema: info.schema, created_by_release: createdByRelease(), schema_release: info.schema_release, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
+    try { sealFile(scratch, dest, key, { kind: 'backup', schema: info.schema, created_by_release: createdByRelease(), schema_release: info.schema_release, ...(info.schema_release_unreadable ? { schema_release_unreadable: true } : {}), created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
     catch (error) {
       // sealFile creates `dest` exclusively: EEXIST means another file (another backup made at the same moment) took the name, and it is not ours to remove.
       if (error.code !== 'EEXIST') { try { fs.unlinkSync(dest); } catch { /* nothing was created */ } }
@@ -130,7 +130,7 @@ export function listCopies(dbFile, supported, { extraDirs = [] } = {}) {
       if (anyName && !readable) continue;
       const at = match ? isoOfStamp(match[pre ? 2 : 1]) : stat.mtime.toISOString().replace(/\.\d+Z$/, 'Z');
       entries.push({ path: file, kind: pre ? 'pre-upgrade' : 'backup', at, seq: Number(match?.[pre ? 3 : 2] ?? 0),
-        size: stat.size, schema: info.error ? null : info.schema, ...(info.error ? releaseFields({ value: null }, { value: null }) : releaseFields({ value: info.created_by_release, ...(info.created_by_release_unreadable ? { unreadable: true } : {}) }, { value: info.schema_release, ...(info.schema_release_unreadable ? { unreadable: true } : {}) })), ...(info.encrypted ? { encrypted: true } : {}),
+        size: stat.size, schema: info.error ? null : info.schema, ...(info.schema_unreadable ? { schema_unreadable: true } : {}), ...(info.error ? releaseFields({ value: null }, { value: null }) : releaseFields({ value: info.created_by_release, ...(info.created_by_release_unreadable ? { unreadable: true } : {}) }, { value: info.schema_release, ...(info.schema_release_unreadable ? { unreadable: true } : {}) })), ...(info.encrypted ? { encrypted: true } : {}),
         openable: readable && !info.archive && info.schema <= supported,
         ...(!readable ? { problem: 'not a readable Dalan database' } : info.archive ? { problem: 'read-only archive, not restorable' } : info.schema > supported ? { problem: `schema ${info.schema} is newer than this Dalan supports (${supported})` } : {}) });
     }
@@ -229,7 +229,7 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
     const header = readSealedHeader(file)?.header;
     const releases = header ? headerReleaseFields(header)
       : releaseFields({ value: null }, { value: found.schema_release, ...(found.schema_release_unreadable ? { unreadable: true } : {}) });
-    if (found.schema > supported) throw fail('restore_too_new', `${file} is schema ${found.schema}, newer than this Dalan supports (${supported}); nothing was changed. Install ${releases.schema_release ? `Dalan ${releases.schema_release}, the release that wrote schema ${found.schema}` : 'the Dalan version that wrote that schema (its writer is not recorded in this copy)'}, or pick an older copy: dalan restore --list`);
+    if (found.schema > supported) throw fail('restore_too_new', `${file} is schema ${found.schema}, newer than this Dalan supports (${supported}); nothing was changed. Install ${releases.schema_release ? `Dalan ${releases.schema_release}, the release that wrote schema ${found.schema}` : releases.schema_release_unreadable ? 'the Dalan version that wrote that schema (its writer record in this copy is unreadable)' : 'the Dalan version that wrote that schema (its writer is not recorded in this copy)'}, or pick an older copy: dalan restore --list`);
     const candidate = historyState(stage.staged);
     if (header && header.history_digest !== candidate.history_digest) throw fail('restore_unreadable', `${file} does not hold the history its header records; nothing was changed. Try an older copy: dalan restore --list`);
     const backup = { path: file, schema: found.schema, ...releases, size: fs.statSync(file).size, encrypted: !!header, jobs: candidate.high_water.assignments, newest: candidate.high_water.newest_created_at };

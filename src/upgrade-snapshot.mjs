@@ -43,11 +43,24 @@ const RELEASE_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/;
 export const validRelease = value => typeof value === 'string' && RELEASE_PATTERN.test(value) ? value : null;
 // One release field of a header (or any record): { value } for a valid version, { value: null } when
 // absent/null (not recorded), { value: null, unreadable: true } when present but not a valid version.
+// A sealed copy whose schema-writer record was present in the database but unreadable is sealed with
+// `schema_release: null` plus the marker `schema_release_unreadable: true`, so the header and every
+// list or refusal built from it keep unreadable distinct from not recorded; the marker is honoured
+// here, and only the exact boolean true counts.
 export function releaseField(record, name) {
   const raw = record?.[name];
-  if (raw === undefined || raw === null) return { value: null };
+  if (raw === undefined || raw === null) return record?.[`${name}_unreadable`] === true ? { value: null, unreadable: true } : { value: null };
   const value = validRelease(raw);
   return value ? { value } : { value: null, unreadable: true };
+}
+// The schema number in a sealed header, validated like the release fields before it is shown to the
+// owner: a non-negative integer in the range a database `user_version` can hold, or null when absent,
+// with unreadable when a value was present but was not such an integer. A raw header value (a crafted
+// string with newlines, say) never reaches any output.
+export function schemaField(record) {
+  const raw = record?.schema;
+  if (raw === undefined || raw === null) return { value: null };
+  return Number.isInteger(raw) && raw >= 0 && raw <= 2147483647 ? { value: raw } : { value: null, unreadable: true };
 }
 // The release that made a sealed copy, from this install's package.json. Null when the version cannot
 // be read (a copy is still made; its maker is then not recorded).

@@ -50,7 +50,7 @@ export function dbBackupCommand(command, args, { dbFile, configRoot, bridgeHome,
     if (opts.positional.length || opts.flags.has('--yes') || opts.values['--archive']) throw new Error(usage.restore);
     const copies = listCopies(dbFile, SUPPORTED_SCHEMA_VERSION, { extraDirs: opts.values['--dir'] ? [path.resolve(opts.values['--dir'])] : [] });
     if (json) return { result: { supported_schema: SUPPORTED_SCHEMA_VERSION, copies }, plain: false };
-    const lines = copies.map(copy => `${copy.openable ? 'ok  ' : 'NO  '} ${copy.at}  schema ${copy.schema ?? '?'} (${releaseSummary(copy)})  ${mb(copy.size).padStart(9)}  ${copy.kind}${copy.encrypted ? ' (encrypted)' : ''}  ${copy.path}${copy.problem ? `  (${copy.problem})` : ''}`);
+    const lines = copies.map(copy => `${copy.openable ? 'ok  ' : 'NO  '} ${copy.at}  schema ${copy.schema ?? (copy.schema_unreadable ? 'unreadable' : '?')} (${releaseSummary(copy)})  ${mb(copy.size).padStart(9)}  ${copy.kind}${copy.encrypted ? ' (encrypted)' : ''}  ${copy.path}${copy.problem ? `  (${copy.problem})` : ''}`);
     return { result: copies.length ? [`This Dalan opens schema ${SUPPORTED_SCHEMA_VERSION} and older. Newest first; "ok" means this Dalan can open the schema; restore also checks integrity. Restore with: dalan restore FILE`, ...lines].join('\n')
       : `no pre-upgrade copies or backups beside ${dbFile}. Make one with: dalan backup`, plain: true };
   }

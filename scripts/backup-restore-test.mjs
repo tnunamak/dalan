@@ -13,7 +13,8 @@ import { Worker } from 'node:worker_threads';
 import { createHash, createHmac } from 'node:crypto';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { adminSocketPath, ensureAdminSocketDir } from '../src/admin-socket.mjs';
-import { backupDatabase, inspectDatabase, listCopies, restoreDatabase } from '../src/db-backup.mjs';
+import { backupDatabase, inspectDatabase, listCopies, releaseSummary, restoreDatabase } from '../src/db-backup.mjs';
+import { dbBackupCommand } from '../src/db-backup-cli.mjs';
 import { isSealed, openSealed, readOwnerKey, readSealedHeader, sealFile, snapshotKey } from '../src/upgrade-snapshot.mjs';
 import { historyState, homeIdOf, latestWitness, writeWitness } from '../src/restore-witness.mjs';
 
@@ -261,6 +262,28 @@ test('manual backup, list, restore and archive show maker and schema writer apar
   assert.equal(craftedPlan.backup.created_by_release, null);
   assert.equal(craftedPlan.backup.created_by_release_unreadable, true);
   assert.equal(craftedPlan.backup.schema_release_unreadable, true);
+  // A crafted header schema is validated like the release fields: shown as unreadable, never raw,
+  // and it adds no line to the plain list.
+  const badSchema = sealCrafted('bridge.db.backup-20990105T000000Z.bak', { schema: '70\nok  FAKE-LINE' });
+  const badSchemaInfo = inspectDatabase(badSchema);
+  assert.equal(badSchemaInfo.schema, null);
+  assert.equal(badSchemaInfo.schema_unreadable, true);
+  const badSchemaListed = listCopies(db, SUPPORTED_SCHEMA_VERSION).find(entry => entry.path === badSchema);
+  assert.equal(badSchemaListed.schema, null);
+  assert.equal(badSchemaListed.schema_unreadable, true);
+  assert.equal(badSchemaListed.openable, false);
+  const badSchemaList = await cli(home, 'restore', '--list');
+  assert.ok(!badSchemaList.stdout.includes('FAKE-LINE'), 'crafted schema not printed raw');
+  assert.equal(badSchemaList.stdout.split('\n').filter(line => line.includes('20990105')).length, 1, 'crafted schema adds no list line');
+  assert.match(badSchemaList.stdout, /schema unreadable/);
+  const badSchemaJson = JSON.parse((await cli(home, 'restore', '--list', '--json')).stdout);
+  assert.equal(badSchemaJson.copies.find(entry => entry.path === badSchema).schema_unreadable, true);
+  for (const [name, schema, unreadable] of [['negative', -1, true], ['fraction', 1.5, true], ['toobig', 2147483648, true], ['string', '70', true], ['object', {}, true], ['nullschema', null, false]]) {
+    const file = sealCrafted(`bridge.db.backup-20990106T00000${name.length}Z.bak`, { schema });
+    const info = inspectDatabase(file);
+    assert.equal(info.schema, null, name);
+    assert.equal(info.schema_unreadable ?? false, unreadable, name);
+  }
   // Absent and null are "not recorded" (an older copy); non-string and malformed are unreadable.
   for (const [name, fields, unreadable] of [
     ['absent', {}, false],
@@ -283,6 +306,64 @@ test('manual backup, list, restore and archive show maker and schema writer apar
   const olderArchive = await cli(home, 'restore', older, '--archive', path.join(elsewhere, 'older.db'));
   assert.equal(olderArchive.status, 0, olderArchive.stderr);
   assert.match(olderArchive.stdout, /maker not recorded; schema writer not recorded/);
+});
+
+test('an unreadable schema-writer record stays unreadable in backup, header, list and the too-new refusal', async () => {
+  const { home, data, db } = makeHome();
+  addJobs(db, ['unreadable-writer-1']);
+  const setStamp = value => { const d = new DatabaseSync(db); d.prepare("INSERT INTO bridge_state(key,value) VALUES('schema_written_by_release',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(value); d.close(); };
+  setStamp('not-a-release\nok  FAKE-LINE');
+  const made = backupDatabase(db, { out: path.join(data, 'bridge.db.backup-20990107T000000Z.bak'), witnessRoot: witnessDir(home) });
+  assert.equal(made.schema_release, null);
+  assert.equal(made.schema_release_unreadable, true, 'backup return says unreadable');
+  const header = readSealedHeader(made.path).header;
+  assert.equal(header.schema_release, null);
+  assert.equal(header.schema_release_unreadable, true, 'sealed header carries the unreadable marker');
+  const inspected = inspectDatabase(made.path);
+  assert.equal(inspected.schema_release, null);
+  assert.equal(inspected.schema_release_unreadable, true);
+  const listed = listCopies(db, SUPPORTED_SCHEMA_VERSION).find(entry => entry.path === made.path);
+  assert.equal(listed.schema_release, null);
+  assert.equal(listed.schema_release_unreadable, true, 'list says unreadable, not not-recorded');
+  assert.ok(!JSON.stringify(listed).includes('FAKE-LINE'));
+  assert.match(releaseSummary(listed), /schema writer unreadable in the copy header/);
+  // The too-new refusal keeps the same distinction, for the sealed copy and for a plain database.
+  assert.throws(() => restoreDatabase(db, made.path, { supported: SUPPORTED_SCHEMA_VERSION - 1, witnessRoot: witnessDir(home) }), error => {
+    assert.equal(error.code, 'restore_too_new');
+    assert.match(error.message, /writer record in this copy is unreadable/);
+    assert.doesNotMatch(error.message, /not recorded/);
+    return true;
+  });
+  const plain = path.join(data, 'plain-too-new.db');
+  const vacuum = new DatabaseSync(db); vacuum.prepare('VACUUM INTO ?').run(plain); vacuum.close();
+  assert.throws(() => restoreDatabase(db, plain, { supported: SUPPORTED_SCHEMA_VERSION - 1, witnessRoot: witnessDir(home) }), error => {
+    assert.equal(error.code, 'restore_too_new');
+    assert.match(error.message, /writer record in this copy is unreadable/);
+    assert.doesNotMatch(error.message, /not recorded/);
+    return true;
+  });
+  // A crafted header schema adds no line to the plain list and is shown as unreadable there.
+  const craftedSchema = path.join(data, 'bridge.db.backup-20990108T000000Z.bak');
+  sealFile(plain, craftedSchema, snapshotKey(readOwnerKey(db)), { kind: 'backup', schema: '70\nok  FAKE-LINE', created_by_release: null, schema_release: null, created_at: new Date().toISOString() });
+  assert.equal(inspectDatabase(craftedSchema).schema, null);
+  assert.equal(inspectDatabase(craftedSchema).schema_unreadable, true);
+  const plainList = dbBackupCommand('restore', ['--list'], { dbFile: db, configRoot: null, bridgeHome: home, json: false, isRunning: () => false, witnessRoot: witnessDir(home) }).result;
+  assert.ok(!plainList.includes('FAKE-LINE'), 'crafted schema not printed raw in list');
+  assert.equal(plainList.split('\n').filter(line => line.includes('20990108')).length, 1, 'crafted schema adds no list line');
+  assert.match(plainList, /schema unreadable/);
+  // A pre-upgrade copy of a database whose writer record is unreadable carries the marker too.
+  const second = makeHome();
+  addJobs(second.db, ['unreadable-writer-2']);
+  const stamp2 = new DatabaseSync(second.db);
+  stamp2.prepare("INSERT INTO bridge_state(key,value) VALUES('schema_written_by_release','bogus') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+  stamp2.close();
+  setVersion(second.db, 70);
+  openStore(second.db).db.close();
+  const preCopy = path.join(second.data, fs.readdirSync(second.data).find(name => /\.pre-v70-.*\.bak$/.test(name)));
+  assert.equal(readSealedHeader(preCopy).header.schema_release, null);
+  assert.equal(readSealedHeader(preCopy).header.schema_release_unreadable, true, 'pre-upgrade header carries the marker');
+  const preListed = listCopies(second.db, SUPPORTED_SCHEMA_VERSION).find(entry => entry.path === preCopy);
+  assert.equal(preListed.schema_release_unreadable, true);
 });
 
 test('a pre-upgrade copy of a database with no recorded schema writer says so, and the upgrade stamps the new writer', async () => {
