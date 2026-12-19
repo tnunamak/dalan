@@ -1,4 +1,4 @@
-import {assertPatchEvidenceBinding} from './patch-evidence-binding.mjs';
+import {assertNamedFinishPatch,assertPatchEvidenceBinding} from './patch-evidence-binding.mjs';
 import { dotLivenessPolicy, migrateDotLiveness, observeDotLiveness, dotLivenessInbox, dotLivenessStatus } from './dot-liveness.mjs';
 import {migrateSuccessorCapacity,recordSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { REVIEW_MARK } from './review-cohort.mjs';
@@ -83,7 +83,7 @@ import {createInputAuthority,migrateInputAuthority} from './w4-input-authority.m
 import {createReturningPoll,migrateReturningPoll,claimGeneration,commitGeneration,grantedCredentialGeneration,requirePollGeneration} from './w4-returning-poll.mjs';
 import {backfillObligationKindsInTransaction,migrateObligationKinds,noticeReasonForKind,openNoticeReconcile,terminalizeUncertainNotice,wireObligationKinds} from './w4-obligation-kinds.mjs';
 import {admitWholeRoute,admitInputKinds} from './w4-route.mjs';
-import {finishProtocol,ProtocolFinishTurnBack} from './protocol-finish.mjs';
+import {assertRetainedNativeFinishPatch,finishProtocol,ProtocolFinishTurnBack} from './protocol-finish.mjs';
 import {answerProtocolQuestion,cancelProtocolJob} from './protocol-owner-mutations.mjs';
 import {migrateJobDeletion,migrateDeletedCandidateCleanup,jobDeletion,deletedError,removeJobBytesInTransaction,unlinkTombstonedFiles} from './job-delete.mjs';
 import {defineProtocolRetentionInTransaction,assertProtocolAvailable as checkProtocolAvailable} from './protocol-retention.mjs';
@@ -7876,7 +7876,7 @@ export class Store {
     return runFencedRefusal(id,claimId,this.db.prepare('SELECT question_id,state FROM question_parks WHERE request_id=? AND claim_id=? ORDER BY rowid DESC LIMIT 1').get(id,claimId)??{question_id:null});
   }
   // revive:false is for owner-side checks (answering a question): only the worker's own call shows its run came back.
-  assertClaim(id,claimId,subject='local-principal',worker='dot',{release=false,revive=true,finishing=false}={}) {
+  assertClaim(id,claimId,subject='local-principal',worker='dot',{release=false,revive=true,finishing=false,preterminal=false}={}) {
     const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     if(!c||c.subject!==subject||c.worker!==worker||!this.mayAct(worker,id)) throw this.refuseClaim(id,claimId,subject,worker);
     this.assertProtocolAvailable(id);
@@ -7894,7 +7894,8 @@ export class Store {
       // A held epoch is still the job's only run: its release is stop evidence, and any other call brings it back.
       if(release) return c;
       // A finish precheck outside the finish transaction changes nothing; the finish transaction ends the epoch.
-      if(finishing&&this.isProtocolJob(id)&&!this.db.isTransaction) return c;
+      if(finishing&&this.isProtocolJob(id)&&(preterminal||!this.db.isTransaction)&&
+        !this.stopUnprovedHold(id,claimId)?.reason?.startsWith(`${OWNER_ABANDON_HOLD}:`)) return c;
       if(revive&&this.reviveHeldClaim(c,{finishing})) return this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     }
     if(this.leaseExpired(c)) {
@@ -8158,14 +8159,14 @@ export class Store {
     return claim;
   }
   // finishing: this call is the terminal finish (or its precheck). Only a finish may end a held native epoch.
-  assertFinishClaim(id,claimId,subject='local-principal',worker='dot',{finishing=false}={}) {
+  assertFinishClaim(id,claimId,subject='local-principal',worker='dot',{finishing=false,preterminal=false}={}) {
     const report=this.db.prepare('SELECT claim_id,worker FROM reports WHERE request_id=?').get(id);
     if(!report&&this.db.prepare(`SELECT 1 FROM assignments a WHERE a.request_id=? AND ${Store.EXECUTION_UNKNOWN_JOB}`).get(id)) {
       // v3:108 (W1-23): the held epoch of an execution_unknown job may still finish. finishOnce keeps it as late evidence only.
       const c=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
       if(c&&c.subject===subject&&c.worker===worker&&this.stopUnprovedHold(id,claimId)&&this.mayAct(worker,id)) return c;
     }
-    if(!report) return this.assertClaim(id,claimId,subject,worker,{finishing});
+    if(!report) return this.assertClaim(id,claimId,subject,worker,{finishing,preterminal});
     const claim=this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND state='active'").get(id,claimId);
     if(!claim||claim.subject!==subject||claim.worker!==worker||report.claim_id!==claimId||report.worker!==worker||!this.mayAct(worker,id)) throw this.refuseClaim(id,claimId,subject,worker);
     this.assertProtocolAvailable(id);
@@ -8219,7 +8220,7 @@ export class Store {
     }
     throw new Error('invalid claim');
   }
-  finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null,replayArtifactIds=[]) {
+  finishOnce(id,claimId,outcome,summary,result,subject,evidence,worker,captureEvidence=null,connectionId=null,replayArtifactIds=[],namedFinishPatchDigests=null) {
     this.assertWorkerFinishNotRevoked(id,claimId,subject,worker,connectionId);
     const claim=this.assertFinishConnection(id,claimId,subject,worker,connectionId);
     // A bound job finishes only through the bridge-built envelope below. Nothing wires
@@ -8342,6 +8343,10 @@ export class Store {
     if(completionWarning)evidence={...evidence,implementation_completion_warning:completionWarning};
     this.recordClaimDenials(id,`${summary}\n${result}`,worker);
     evidence=associateFinishPatch(evidence,this.db,id,claimId,claim.epoch);
+    if(namedFinishPatchDigests!==null) {
+      assertNamedFinishPatch(evidence,namedFinishPatchDigests);
+      if(evidence) evidence={...evidence,named_finish_patch_digests:namedFinishPatchDigests};
+    }
     const paths=this.db.prepare("SELECT json_extract(payload,'$.scope_paths') paths FROM assignments WHERE request_id=?").get(id)?.paths;
     const sealedCandidate=delegatedCandidate(this.db,{requestId:id,claimId,epoch:claim.epoch,evidence,
       scopePaths:scopePathsOrNull(paths)});
@@ -9213,6 +9218,16 @@ export class Store {
       assertOrdinaryLocalAttachmentBoundary(this.db,id);
       const a=this.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id); if(!a) throw new Error('assignment not found');
       if(a.status!=='finished') throw new Error('only a finished assignment can be decided');
+      const report=this.db.prepare('SELECT receipt_id,claim_id,workspace_evidence FROM reports WHERE request_id=? AND late=0').get(id);
+      if(report) {
+        const workspace_evidence=JSON.parse(report.workspace_evidence??'null');
+        const delegated_result=readDelegatedResult(this.db,report.receipt_id);
+        assertPatchEvidenceBinding({workspace_evidence,delegated_result});
+        const heldFinish=this.db.prepare(`SELECT 1 FROM stop_unproved_holds
+          WHERE request_id=? AND claim_id=? AND resolution='holder_returned' AND substr(resolved_by,1,12)='late_finish:'`).get(id,report.claim_id);
+        if(heldFinish||delegated_result?.verification?.reason==='grant_ended_before_finish')
+          assertRetainedNativeFinishPatch(this,id,report,workspace_evidence);
+      }
       const open=this.db.prepare("SELECT reserved_at FROM apply_reservations WHERE request_id=? AND state='applying'").get(id);
       const refusal=this.staleRefusal(id,{record:!open}); if(refusal) return {request_id:id,stale_refusal:refusal};
       if(!open&&this.latestDecision(id)?.decision==='applied') return {request_id:id,state:'applied',resumed:false};

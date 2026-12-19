@@ -5,6 +5,18 @@ export function patchEvidenceMismatch(detail) {
   });
 }
 
+export function patchEvidenceHttpFields(status,body) {
+  return status===409&&body?.code==='patch_artifact_mismatch'?{local_code:body.code}:{};
+}
+
+export function assertNamedFinishPatch(evidence,digests) {
+  const artifact=evidence?.patch_artifact;
+  // An attachment set alone does not manufacture a workspace candidate.
+  if(!artifact?.artifact_id||!Number.isSafeInteger(artifact.size)||artifact.size<=0)return;
+  if(!Array.isArray(digests)||digests.some(value=>!digest(value)||value!==artifact.sha256))
+    throw patchEvidenceMismatch('the captured patch differs from a sealed patch named at finish');
+}
+
 // Only bridge-produced structured fields identify a patch. Report prose may
 // still help find a genuinely legacy upload, but cannot override these pins.
 export function assertPatchEvidenceBinding(report) {
@@ -12,6 +24,8 @@ export function assertPatchEvidenceBinding(report) {
   const candidate=report?.delegated_result?.candidate;
   if(evidence?.patch_association_note?.code==='ambiguous_sealed_patches')
     throw patchEvidenceMismatch('the report does not designate one sealed patch');
+  if(evidence&&Object.hasOwn(evidence,'named_finish_patch_digests'))
+    assertNamedFinishPatch(evidence,evidence.named_finish_patch_digests);
   const cited=[evidence?.diff_sha256,candidate?.patch_sha256].filter(value=>value!=null);
   if(!cited.length)return;
   if(!artifact?.artifact_id||!Number.isSafeInteger(artifact.size)||artifact.size<=0||

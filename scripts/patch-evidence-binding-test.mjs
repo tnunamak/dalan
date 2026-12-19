@@ -118,3 +118,134 @@ test('dirty finish refuses a different named sealed patch before any check or re
   assert.deepEqual(ws.adoptUploadedPatch(id,c.claim_id,subject,worker,[patch]),{adopted:true,artifact_id:patch});
   assert.equal(writes.length,1,'clean named adoption is unchanged');
 });
+
+
+function heldPatchFixture(t,tag) {
+  const dir=fs.mkdtempSync(process.env.TMPDIR+'/held-named-');
+  let now=1_800_000_000_000,store=new Store(dir+'/store.sqlite',{now:()=>now});
+  t.after(()=>{store.db.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const id='fixture-held-'+tag,subject='fixture-subject',worker='dot';
+  const assignment={schema_version:1,request_id:id,brief:'Inert finish fixture',inputs:[],
+    execution_scope:'implementation',expected_output:'fixture evidence',
+    protocol:{profile:'job-v0',source:'source',scope:'scope',policy:'policy',destination:'owner',retain_until_ms:now+100000}};
+  store.submit(assignment,{mode:'none'},null,'fixture-owner',false,null,'normal',null,assignment,null,worker,'worker');
+  const claim=store.claim(id,'fixture',subject,20,null,worker,'acq-'+id,1000,
+    {key:'claim',revision:store.protocolRevision(id),epoch:0});
+  const seal=(kind,name,body)=>{
+    const bytes=Buffer.from(body),path=dir+'/'+name,sha256=createHash('sha256').update(bytes).digest('hex');
+    fs.writeFileSync(path,bytes);
+    store.db.prepare("INSERT INTO artifacts(id,request_id,claim_id,origin_claim_id,origin_epoch,kind,path,size,sha256,sealed,created_at) VALUES(?,?,?,?,?,?,?,?,?,1,?)")
+      .run(name,id,claim.claim_id,claim.claim_id,claim.epoch,kind,path,bytes.length,sha256,store.stamp());
+    return {artifact_id:name,sha256,size:bytes.length,kind,sealed:true};
+  };
+  const diff=letter=>'diff --git a/fixture.txt b/fixture.txt\n--- a/fixture.txt\n+++ b/fixture.txt\n@@ -1 +1 @@\n-old\n+'+letter+'\n';
+  const a=seal('patch','captured-A',diff('A')),b=seal('upload','named-B',diff('B'));
+  const matching=seal('upload','named-A',diff('A')),notes=seal('upload','plain-notes','not a patch');
+  now+=1001;
+  assert.ok(store.sweepStaleLeases().held.includes(id));
+  assert.equal(store.heldNativeEpoch(id,claim.claim_id),true);
+  const state=()=>JSON.stringify({
+    claim:store.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id),
+    hold:store.stopUnprovedHold(id,claim.claim_id),revision:store.protocolRevision(id),
+    progress:store.db.prepare('SELECT * FROM progress WHERE request_id=?').all(id),
+    report:store.get(id).report,
+  });
+  const finish=(names,{capture=true,patch=a}={})=>store.finish(id,claim.claim_id,'completed','Fixture held finish',
+    JSON.stringify({source:'source',policy:'policy'}),subject,
+    !capture&&patch?{base_sha:'a'.repeat(40),diff_bytes:patch.size,diff_sha256:patch.sha256,patch_artifact:patch}:null,worker,
+    {key:'finish-'+names.join('-'),revision:store.protocolRevision(id),epoch:claim.epoch,args:{artifact_ids:names}},
+    capture?()=>patch?{base_sha:'a'.repeat(40),diff_bytes:patch.size,diff_sha256:patch.sha256,patch_artifact:patch}:null:null);
+  return {store,id,claim,seal,a,b,matching,notes,state,finish};
+}
+
+test('held native finish refuses captured A behind explicitly named, sealed B and leaves the expired hold unchanged',t=>{
+  const f=heldPatchFixture(t,'different');
+  const before=f.state();
+  assert.throws(()=>f.finish([f.b.artifact_id]),{code:'patch_artifact_mismatch'});
+  assert.equal(f.state(),before);
+  assert.equal(f.store.heldNativeEpoch(f.id,f.claim.claim_id),true);
+  assert.equal(f.store.get(f.id).report,null);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM claim_command_receipts WHERE job=? AND command_key LIKE 'finish-%'").get(f.id).n,0);
+  const corrected=f.finish([f.matching.artifact_id,f.notes.artifact_id]);
+  assert.equal(corrected.result_authority,true);
+  const report=f.store.get(f.id).report;
+  assert.deepEqual(report.workspace_evidence.named_finish_patch_digests,[f.a.sha256]);
+  assert.equal(report.delegated_result.verification.reason,'grant_ended_before_finish');
+  assert.doesNotThrow(()=>assertPatchEvidenceBinding(report));
+  assert.equal(f.store.reserveApply(f.id).state,'applying');
+});
+
+test('held named attachment integrity is checked before any terminal-only lease shim',t=>{
+  const f=heldPatchFixture(t,'before-shim');
+  const row=f.store.db.prepare('SELECT path FROM artifacts WHERE id=?').get(f.b.artifact_id);
+  fs.writeFileSync(row.path,'fixture changed after seal');
+  const before=f.state(),restore=f.store.reviveHeldClaim;
+  let entered=0;
+  f.store.reviveHeldClaim=function(...args){entered++;return restore.apply(this,args);};
+  assert.throws(()=>f.finish([f.b.artifact_id]),{code:'finish_attachment_unavailable'});
+  assert.equal(entered,0,'inspect attachment while the grant is still expired');
+  assert.equal(f.state(),before);
+});
+
+test('held finish with pre-existing exact evidence rejects ambiguity without entering the lease shim',t=>{
+  const f=heldPatchFixture(t,'preexisting');
+  const before=f.state(),restore=f.store.reviveHeldClaim;
+  let entered=0;
+  f.store.reviveHeldClaim=function(...args){entered++;return restore.apply(this,args);};
+  assert.throws(()=>f.finish([f.b.artifact_id],{capture:false}),{code:'patch_artifact_mismatch'});
+  assert.equal(entered,0);
+  assert.equal(f.state(),before);
+});
+
+test('legacy held native report with exact captured A vs retained named B refuses owner reserve',t=>{
+  const f=heldPatchFixture(t,'legacy-conflict');
+  // Build real held report, receipt and immutable binding, then model
+  // the pre-guard historical association using only disposable SQLite rows.
+  f.finish([f.notes.artifact_id]);
+  const existing=f.store.db.prepare('SELECT identity FROM immutable_result_bindings WHERE job=?').get(f.id);
+  const binding=JSON.parse(existing.identity);
+  binding.artifacts=[{id:f.b.artifact_id,origin_claim:f.claim.claim_id,origin_epoch:f.claim.epoch,
+    sha256:f.b.sha256,size:f.b.size}];
+  f.store.db.prepare('UPDATE immutable_result_bindings SET identity=? WHERE job=?').run(JSON.stringify(binding),f.id);
+  const report=f.store.get(f.id).report, workspace={...report.workspace_evidence};
+  delete workspace.named_finish_patch_digests;
+  f.store.db.prepare('UPDATE reports SET workspace_evidence=? WHERE request_id=?').run(JSON.stringify(workspace),f.id);
+  assert.equal(f.store.get(f.id).report.workspace_evidence.patch_artifact.sha256,f.a.sha256);
+  assert.equal(f.store.get(f.id).report.delegated_result.verification.reason,'grant_ended_before_finish');
+  assert.throws(()=>f.store.reserveApply(f.id),{code:'patch_artifact_mismatch'});
+  assert.equal(f.store.applyState(f.id),null);
+  assert.equal(f.store.latestDecision(f.id),null);
+});
+
+test('held unbound report keeps exact authoritative readback without inventing a patch',t=>{
+  const f=heldPatchFixture(t,'unbound');
+  // This assignment has no captured patch or workspace: remove the spare
+  // test helper's sealed workspace candidate, not the declared upload.
+  f.store.db.prepare('DELETE FROM artifacts WHERE id=?').run(f.a.artifact_id);
+  const terminal=f.finish([f.b.artifact_id],{patch:null});
+  const report=f.store.get(f.id).report;
+  assert.equal(terminal.result_authority,true);
+  assert.ok(!report.workspace_evidence?.patch_artifact);
+  assert.doesNotThrow(()=>assertPatchEvidenceBinding(report));
+});
+
+test('CLI guard recognizes the structured named-patch mismatch and typed reserve refusal',async()=>{
+  const report={workspace_evidence:{patch_artifact:{artifact_id:'A',sha256:initial,size:5},
+    diff_sha256:initial,named_finish_patch_digests:[later]}};
+  assert.throws(()=>assertPatchEvidenceBinding(report),{local_code:'patch_artifact_mismatch'});
+  const {patchEvidenceHttpFields}=await import('../src/patch-evidence-binding.mjs');
+  const body={code:'patch_artifact_mismatch'};
+  assert.deepEqual(patchEvidenceHttpFields(409,body),{local_code:'patch_artifact_mismatch'});
+  assert.deepEqual(patchEvidenceHttpFields(400,body),{});
+  assert.deepEqual(patchEvidenceHttpFields(409,{error:body.code}),{});
+  const cli=fs.readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const server=fs.readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  assert.match(cli,/\.\.\.patchEvidenceHttpFields\(res\.statusCode,value\)/);
+  assert.match(cli,/if\(e\.local_code==='patch_artifact_mismatch'\|\|.*\) throw e/);
+  assert.match(server,/if\(e\.code==='patch_artifact_mismatch'\)return json\(res,409,/);
+  const beforeSnapshot=server.split("case 'finish':")[1].split('// A job bound to a local attachment always snapshots')[0];
+  const heldGate=beforeSnapshot.indexOf('!store.heldNativeEpoch(requestId,claimId)');
+  assert.ok(heldGate>=0);
+  for(const effect of ['workspace.adoptUploadedPatch(','workspace.checkBeforeFinish('])
+    assert.ok(beforeSnapshot.indexOf(effect)>heldGate,effect);
+});
