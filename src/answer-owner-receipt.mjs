@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 
 // This is only a correlation stamp on an already authenticated owner response.
-// It grants no authority, and neither the command key nor the answer is echoed.
+// It binds the expected_revision supplied on the wire, not a Store revision
+// claim. An ordinary Store answer receipt is revision-agnostic; only the
+// native command ledger verifies its expected revision. The stamp confers no
+// authority, and neither the command key nor the answer is echoed.
 export function answerReceiptProof({id,question_id:questionId,command_key:key,expected_revision:revision,text}={}) {
   if(typeof id!=='string'||typeof questionId!=='string'||typeof key!=='string'||!key||key.length>512||
       typeof text!=='string'||(revision!=null&&(!Number.isSafeInteger(revision)||revision<0)))return null;
@@ -9,7 +12,9 @@ export function answerReceiptProof({id,question_id:questionId,command_key:key,ex
 }
 
 // Called only after the owner-authenticated Store command has returned a
-// committed or exactly replayed result. Unkeyed replies keep their old shape.
+// committed, exactly replayed, or stale result. Ordinary replay matches the
+// Store's request/question/key/text identity; this stamp binds the current
+// envelope, not a historical ordinary revision. Unkeyed replies are unchanged.
 export function withAnswerReceipt(result,envelope) {
   if(result?.request_id!==envelope.id||result?.question_id!==envelope.question_id||
     !(result.answered===true&&result.disposition===undefined||result.answered!==true&&result.disposition==='stale')) return result;

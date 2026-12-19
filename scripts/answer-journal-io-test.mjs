@@ -206,3 +206,39 @@ test('a receipt for different frozen command cannot seal this attempt',async t=>
     assert.equal(readJournal(journalPath(receiptsDir,job,q),job,q).state,'receipt_unconfirmed');
   }
 });
+
+test('scheduled and manual ACP bridge fixtures record before replying and expose exact readback',async()=>{
+  const helperUrl=new URL('../src/test-support/answer-owner-fixture.mjs',import.meta.url);
+  const {fixtureOwnerAnswers}=fs.existsSync(helperUrl)?await import(helperUrl):{};
+  const envelope={id:job,question_id:'format',command_key:'answer:format',expected_revision:7,text};
+  const row={status:'claimed'};
+  const make=()=>{
+    let handler;
+    const bridge={rows:new Map([[job,row]]),hook:fn=>{handler=fn;}};
+    return {bridge,call:async(pathname,body)=>{
+      let result;
+      assert.equal(await handler({url:{pathname},body,json:(_response,value)=>{result=value;}}),true);
+      return result;
+    }};
+  };
+  const review=fs.readFileSync(new URL('./acp-review-test.mjs',import.meta.url),'utf8');
+  const reviewStart=review.indexOf('const questionFixture = '),reviewEnd=review.indexOf('\n// Muse',reviewStart);
+  assert.ok(reviewStart>=0&&reviewEnd>reviewStart);
+  const setupReview=new Function('fixtureOwnerAnswers','withQuestionClaim',review.slice(reviewStart,reviewEnd)+'\nreturn questionFixture;')
+    (fixtureOwnerAnswers,q=>q);
+  const manual=fs.readFileSync(new URL('./acp-elicitation-probe.mjs',import.meta.url),'utf8');
+  const manualStart=manual.indexOf('    let answer;'),manualEnd=manual.indexOf('\n    await api.launchThread',manualStart);
+  assert.ok(manualStart>=0&&manualEnd>manualStart);
+  const setupManual=new Function('f','rid','questionGrant','claim','fixtureOwnerAnswers',manual.slice(manualStart,manualEnd));
+  for(const setup of [f=>setupReview(f,job,()=>[{question_id:'format',text:'Which format?',purpose:'clarification'}]),
+    f=>setupManual(f,job,{},null,fixtureOwnerAnswers)]) {
+    const f=make(); setup(f.bridge);
+    assert.equal((await f.call('/questions')).request_id,job);
+    const receipt=await f.call('/answer',envelope);
+    assert.deepEqual(receipt,exactAnswer(envelope));
+    assert.equal(ownerQuestionReadback(await f.call('/questions'),job,'format')?.answer,text);
+    assert.deepEqual(await f.call('/answer',envelope),receipt);
+    await assert.rejects(f.call('/answer',{...envelope,text:'different synthetic answer'}),/fixture answer conflict/);
+    assert.equal(ownerQuestionReadback(await f.call('/questions'),job,'format')?.answer,text);
+  }
+});

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // P5: the real T3 runtime projects facade elicitation into a pending user_input.
 // Requires t3 and the old @bvdm/t3code-cli 0.3.0 (T3_PROBE_CLI), which T3's desktop install replaced; out of date until ported.
+import { fixtureOwnerAnswers } from '../src/test-support/answer-owner-fixture.mjs';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { realpath, mkdir, writeFile } from 'node:fs/promises';
@@ -41,9 +42,10 @@ await fixture(async f => {
     const questionGrant = { epoch: 1, claim_id: 'probe-claim' };
     const claim = { ...questionGrant, state: 'active', lease_expires_at: '2099-01-01T00:00:00Z' };
     let answer;
+    const owner = fixtureOwnerAnswers(rid);
     f.hook(async ({ url, body, res, json }) => {
-      if (url.pathname === '/questions') { json(res, { questions: answer ? [] : [{ ...questionGrant, question_id: 'format', text: 'Which format?', purpose: 'clarification' }] }); return true; }
-      if (url.pathname === '/answer') { answer = body; json(res, { answered: true }); return true; }
+      if (url.pathname === '/questions') { json(res, owner.listing([{ ...questionGrant, question_id: 'format', text: 'Which format?', purpose: 'clarification' }])); return true; }
+      if (url.pathname === '/answer') { const receipt = owner.record(body); answer = body; json(res, receipt); return true; }
       if (url.pathname === '/wait' && !answer) { Object.assign(f.rows.get(rid), { status: 'claimed', claim }); json(res, { status: 'question' }); return true; }
       return false;
     });

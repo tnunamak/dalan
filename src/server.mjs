@@ -4211,6 +4211,7 @@ const adminServer=http.createServer(async(req,res)=>{
         body.answered_by==='model'?{answered_by:'model',authority:body.authority}:undefined);
       // A conflict is an already committed receipt, not a Store exception that would roll it back.
       const conflict=result.disposition==='conflict';
+      // Correlate the frozen HTTP envelope; the ordinary Store receipt does not attest expected_revision.
       return json(res,conflict?409:200,{...withAnswerReceipt(result,{id:requestId,question_id:questionId,
         text:answerText,command_key:body.command_key,expected_revision:body.expected_revision}),...(conflict?{code:'answer_conflict',error:'answer_conflict: the same command key recorded a different answer'}:{}),
         ...store.continuingAttribution(requestId)});

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Deterministic review reproductions: isolated adapters and a controllable admin socket, never the live service.
+import { fixtureOwnerAnswers } from '../src/test-support/answer-owner-fixture.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
@@ -438,12 +439,12 @@ registerCase(11, async () => fixture(async f => {
   const rid = 'review_question';
   let answer, answered = false;
   questionFixture(f, rid, () => answered ? [] : [{question_id:'format',text:'Which format?',purpose:'clarification'}], {
-    onAnswer: async ({res, json, body}) => {
+    onAnswer: async ({res, json, body, commitAnswer}) => {
       answer = body; answered = true;
       const journal = JSON.parse(await readFile(join(f.home,'state','answers',`${rid}.answers`,'format.json'),'utf8'));
       assert.equal(journal.state,'prepared');
       assert.equal(body.command_key,'answer:format');
-      json(res,{answered:true}); return true;
+      json(res,commitAnswer()); return true;
     },
   });
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
@@ -617,12 +618,17 @@ registerCase(18, async () => fixture(async f => {
 }));
 // Worker questions must never end the child turn, and an answer must reach only a live, unanswered question.
 const questionFixture = (f, rid, questions, { onAnswer, onSubmit, onWait, waitStatus = 'question' } = {}) => {
-  const answers = [];
+  const answers = [], owner = fixtureOwnerAnswers(rid);
   f.hook(async ({ url, res, json, body }) => {
     const row = f.rows.get(rid);
     if (url.pathname === '/submit') { onSubmit?.(body); return false; }
-    if (url.pathname === '/questions') { json(res, { questions: questions().map(withQuestionClaim) }); return true; }
-    if (url.pathname === '/answer') { answers.push(body); if (onAnswer) return onAnswer({ res, json, body }); json(res, { answered: true }); return true; }
+    if (url.pathname === '/questions') { json(res, owner.listing(questions().map(withQuestionClaim))); return true; }
+    if (url.pathname === '/answer') {
+      answers.push(body);
+      const commitAnswer = () => owner.record(body);
+      if (onAnswer) return onAnswer({ res, json, body, commitAnswer });
+      json(res, commitAnswer()); return true;
+    }
     if (url.pathname === '/wait' && row && row.status !== 'finished') {
       if (row.status === 'queued') Object.assign(row, { status: 'claimed', claim: activeQuestionClaim });
       const status = onWait ? await onWait() : (await sleep(20), waitStatus);
@@ -691,7 +697,7 @@ registerCase(22, async () => fixture(async f => {
   await writeFile(join(dir, 'kept.json'), JSON.stringify({ v: 1, job: rid, question_id: 'kept', key: 'answer:kept', text: 'SAVED', expected_revision: null, state: 'prepared' }) + '\n', { mode: 0o600 });
   let done = false;
   const answers = questionFixture(f, rid, () => done ? [] : [{ question_id: 'kept', text: 'Kept?', purpose: 'clarification' }],
-    { onAnswer: ({ res, json }) => { done = true; json(res, { answered: true }); return true; } });
+    { onAnswer: ({ res, json, commitAnswer }) => { done = true; json(res, commitAnswer()); return true; } });
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   const p = a.prompt(sid, `[dot-decision:${rid}]\nResume saved`);
   await waitFor(() => answers.length, 'saved answer re-sent');
@@ -992,7 +998,7 @@ registerCase(45, async () => {
   for (const [reason, claim] of invalidClaims) await fixture(async f => {
     const rid = 'review_q_stale_claim';
     let waits = 0;
-    const answers = [];
+    const answers = [], owner = fixtureOwnerAnswers(rid);
     f.hook(async ({ url, body, res, json }) => {
       const row = f.rows.get(rid);
       if (url.pathname === '/wait' && row && row.status !== 'finished') {
@@ -1004,12 +1010,12 @@ registerCase(45, async () => {
       }
       if (url.pathname === '/questions') {
         const question_id = waits === 1 ? 'stale' : 'current';
-        json(res, { questions: [withQuestionClaim({ question_id, text: 'Which format?', purpose: 'clarification' })] });
+        json(res, owner.listing([withQuestionClaim({ question_id, text: 'Which format?', purpose: 'clarification' })]));
         return true;
       }
       if (url.pathname === '/answer') {
         answers.push(body);
-        json(res, { answered: true });
+        json(res, owner.record(body));
         return true;
       }
       return false;
@@ -1297,7 +1303,7 @@ registerCase(48, async () => fixture(async f => {
   const answers = questionFixture(f, rid, () => answerBody ? [{ question_id: 'format', text: 'Which format?', purpose: 'clarification', answer: answerBody.text, answered_at: 'fixture' }] :
     [{ question_id: 'format', text: 'Which format?', purpose: 'clarification' }], {
     onSubmit: () => { submissions++; },
-    onAnswer: ({ res, json, body }) => { answerBody = body; json(res, { answered: true }); return true; },
+    onAnswer: ({ res, json, body, commitAnswer }) => { answerBody = body; json(res, commitAnswer()); return true; },
   });
   const a = await f.adapter(), sid = (await a.newSession(f.cwd)).sessionId;
   const original = a.send('session/prompt', { sessionId: sid, _meta: { delegatedTaskId: 'host-task-d4' },
@@ -1343,14 +1349,14 @@ registerCase(49, async () => fixture(async f => {
   questionFixture(f, rid, () => answer ? [{ question_id: 'format', text: 'Which format?', purpose: 'clarification', answer, answered_at: 'fixture' }] :
     [{ question_id: 'format', text: 'Which format?', purpose: 'clarification' }], {
     onSubmit: () => { submissions++; },
-    onAnswer: async ({ res, json, body }) => {
+    onAnswer: async ({ res, json, body, commitAnswer }) => {
       envelopes.push(body);
       if (envelopes.length === 1) {
         firstArrivedResolve();
         await new Promise(resolve => { releaseFirst = () => { json(res, { error: 'simulated lost receipt' }, 503); resolve(); }; });
       } else {
         answer = body.text;
-        json(res, { answered: true });
+        json(res, commitAnswer());
       }
       return true;
     },
@@ -1842,7 +1848,7 @@ registerCase(111, async () => fixture(async f => {
   ], {
     waitStatus: 'timeout',
     // The fresh question may be asked later in the turn; the saved answer must go out before anything is asked.
-    onAnswer: ({ res, json }) => { asksBeforeSaved ??= a.requests.length; confirmed = true; json(res, { answered: true }); return true; },
+    onAnswer: ({ res, json, commitAnswer }) => { asksBeforeSaved ??= a.requests.length; confirmed = true; json(res, commitAnswer()); return true; },
   });
   a = await f.adapter(); const sid = (await a.newSession(f.cwd)).sessionId;
   const pending = a.prompt(sid, '[dot-decision:' + rid + ']\nRecover a saved answer during a quiet wait.');
