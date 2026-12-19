@@ -34,6 +34,8 @@ if (process.argv[2] === '--contender') {
     // uses the chooser, keyed by worker, execution and required capabilities). Each is first in its own line, so only the
     // shared worker lane decides the race, with or without the fair claim order.
     submit('race-a'); submit('race-b', 'dot', 'none'); submit('other-worker', 'lark');
+    // Each contender opens this database with open work, so it needs the clock anchor a running bridge keeps.
+    store.settlement.drain();
     for (const [request, subject] of [['race-a', 'subject-a'], ['race-b', 'subject-b']]) {
       const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--contender', file, request, subject], { env: { ...process.env, HOME: home }, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
       children.push(child);
