@@ -38,7 +38,7 @@ import { w2ReturnStatement } from './w2-return-journal.mjs';
 import { ownerToken, readOrCreateSecret, workOfferFingerprint } from './owner-capability.mjs';
 import { assertPortableRequesterMetadata, assertRequesterContextSelector, captureRequesterLocalContext, requesterAdvertisedContextLimit, requesterLocalContextSelection, withRequesterLocalContext } from './requester-local-context.mjs';
 import { isLiteralScopePath, sensitivePolicyPaths, submissionLimits } from './submission-policy.mjs';
-import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, workContractVersionRefusal } from './contract-versions.mjs';
+import { SUPPORTED_ASSIGNMENT_VERSIONS, assignmentVersionRefusal, isSupportedAssignmentVersion, WORK_CONTRACT_VERSION, contractDiscovery, workContractVersionRefusal } from './contract-versions.mjs';
 import { consumerCandidates, resolveExplicitConsumer, CONSUMER_CONTRACT_VERSION } from './consumer.mjs';
 import { createTaskRoute, TaskError, TASKS_CAPABILITIES, TASKS_EXTENSION } from './mcp-tasks.mjs';
 
@@ -1332,7 +1332,12 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         const waitCap=params.name==='dalan_wait'&&isRecord(params.arguments)&&Number.isInteger(params.arguments.timeout_seconds)?requesterWaitMaxFor(clientProfile):WAIT_MAX;
         const callArgs=waitCap<params.arguments?.timeout_seconds?{...params.arguments,timeout_seconds:waitCap}:params.arguments;
         const result = await callTool(params.name, callArgs,{signal});
-        return result ? ok(result) : rpcError(id, -32602, `unknown tool "${params.name}"`);
+        if(result)return ok(result);
+        const detail=/^dalan_[a-z0-9_]{1,96}$/.test(params.name)
+          ?{code:'dalan_tool_unavailable',...contractDiscovery(),
+            recovery:{method:'tools/list',message:'Refresh the Dalan tool list before retrying. If the tool is still absent, update the older client or bridge to a compatible release.'}}
+          :undefined;
+        return rpcError(id,-32602,`unknown tool "${params.name}"`,detail);
       }
       default: return rpcError(id, -32601, `method not found: ${method}`);
     }

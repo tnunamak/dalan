@@ -12,6 +12,19 @@ import {test} from 'node:test';
 import {TOOLS,cliError,handleFrame} from './mcp-stdio.mjs';
 import {adminRequestContext,requesterTransportFields} from './requester-advice.mjs';
 
+test('missing Dalan tools return a versioned rediscovery hint without changing other unknown tool errors',async()=>{
+  const request=name=>({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:{}}});
+  const missing=await handleFrame(request('dalan_fixture_new_tool'));
+  assert.equal(missing.error.code,-32602);
+  assert.equal(missing.error.data?.code,'dalan_tool_unavailable');
+  assert.match(missing.error.data.version,/^\d+\.\d+\.\d+/);
+  assert.ok(Number.isInteger(missing.error.data.work_contract_version));
+  assert.equal(missing.error.data.recovery.method,'tools/list');
+  const unrelated=await handleFrame(request('fixture_unknown_tool'));
+  assert.equal(unrelated.error.code,-32602);
+  assert.equal(unrelated.error.data,undefined);
+});
+
 function startWait(t,{seconds=1,signal}={}) {
   const child = new EventEmitter();
   child.stdin = new EventEmitter();
