@@ -67,6 +67,12 @@ export function pollGeneration(principal) {
   if (credential) return typeof principal.subject === 'string' && principal.subject ? `subject:${principal.subject}:credential:${credential}` : `credential:${credential}`;
   return generationOf(null, principal.subject);
 }
+// Explicit polls and owner-note attention cannot silently fall back to another credential.
+export function requirePollGeneration(generation) {
+  if (typeof generation !== 'string' || !generation.trim())
+    throw typed('principal_unverified', 'This poll does not name one verified worker credential, so the bridge cannot scope work or owner-note attention to it.');
+  return generation;
+}
 // For a reply that follows a committed call (a claim or finish hint), never a refusal: an unattributed caller is
 // offered no held claim (false) rather than refused after its call already committed.
 export const hintGeneration = principal => pollGeneration(principal) ?? false;
@@ -134,7 +140,7 @@ export function createReturningPoll(store, options = {}) {
     scan(heldClaims, { worker, generation }) {
       if (generation === undefined) return { offered: heldClaims, findings: [], excess: 0 };
       if (generation === false) return { offered: [], findings: [], excess: 0 };
-      if (generation === null) throw typed('principal_unverified', 'This poll does not name one verified worker credential, so the bridge cannot scope work to it.');
+      requirePollGeneration(generation);
       const started = elapsed();
       const lead = store.settlement.config.clockUncertaintyMs + cfg.scanBudgetMs;
       const now = store.nowMs();
