@@ -459,9 +459,7 @@ test('default delivery: spawn failure and timeout keep the message; sender name 
   await assert.rejects(() => t({ command: 'no-such-t3-post-cmd' }).run(callArgs()));
   const fake = fakeT3Post();
   fs.writeFileSync(path.join(fake.dir, 't3-post'), '#!/bin/sh\nsleep 5\n', { mode: 0o755 });
-  const started = Date.now();
-  await withPath(fake.dir, () => assert.rejects(() => t({ timeoutMs: 200 }).run(callArgs())));
-  assert(Date.now() - started < 3000, 'killed on timeout');
+  await withPath(fake.dir, () => assert.rejects(() => t({ timeoutMs: 200 }).run(callArgs()), error => error.message === 'delivery failed' && /timed out/.test(error.cause?.message), 'killed on timeout'));
   assert.equal(store.db.prepare('SELECT count(*) n FROM tool_outbox WHERE sent_at IS NULL').get().n, 2);
   const ok = fakeT3Post();
   await withPath(ok.dir, () => t({}).run(callArgs('Do.T Worker/é!')));

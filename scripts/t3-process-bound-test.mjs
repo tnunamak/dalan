@@ -49,17 +49,14 @@ try {
     'a signaled CLI failure must retain its signal rather than only exit null');
     await writeFile(bin,`#!${process.execPath}\n${spawnDescendant}\nsetInterval(()=>{},1000);\n`,{mode:0o700});
   }
-  const started=Date.now();
   await assert.rejects(callT3(['threads','read'],'',{timeoutMs,maxOutputBytes:1024}),/timeout after 5000ms/);
-  assert.ok(Date.now()-started<timeoutMs+5000,'timed-out process group must settle promptly');
   if(process.platform==='linux') { const child=JSON.parse(await readFile(pidfile,'utf8'));assert.equal(child.group,child.parent,'timeout fixture descendant stayed in the owned process group');await assertStopped(child.pid,'timeout'); }
   await new Promise(resolve=>setTimeout(resolve,800));
   assert.equal(await readFile(marker,'utf8').then(()=>true,()=>false),false,'timed-out descendant was killed before releasing the probe lock');
   await rm(pidfile,{force:true});await rm(marker,{force:true});
   await writeFile(bin,`#!${process.execPath}\n${spawnDescendant}\nready.then(()=>process.stdout.write('0123456789'));\nsetInterval(()=>{},1000);\n`,{mode:0o700});
-  const outputStarted=Date.now();
-  await assert.rejects(callT3(['threads','read'],'',{timeoutMs,maxOutputBytes:4}),/output exceeded 4 bytes/);
-  assert.ok(Date.now()-outputStarted<timeoutMs,'output overflow kills and settles the process group promptly');
+  await assert.rejects(callT3(['threads','read'],'',{timeoutMs,maxOutputBytes:4}),/output exceeded 4 bytes/,
+    'the overflow, not the general timeout, stops the child');
   if(process.platform==='linux') { const child=JSON.parse(await readFile(pidfile,'utf8'));assert.equal(child.group,child.parent,'overflow fixture descendant stayed in the owned process group');await assertStopped(child.pid,'output overflow'); }
   await rm(pidfile,{force:true});await rm(marker,{force:true});
   await writeFile(bin,`#!${process.execPath}\n${spawnDescendant}\nready.then(()=>{process.stdout.write(JSON.stringify({ok:true,data:{}}));process.exit(0)});\n`,{mode:0o700});

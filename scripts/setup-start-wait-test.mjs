@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { waitForAdminSocket, run } from './worker-bridge-setup.mjs';
 
 // `--start` must not report success until the bridge answers on its admin socket. These tests use a fake socket
@@ -19,20 +18,26 @@ test('returns true once something accepts connections on the socket', async () =
   finally { server.close(); }
 });
 
-test('waits for a socket that appears after a delay', async () => {
+test('waits for a socket that appears after a delay', () => {
   const socketPath = path.join(dir, 'late.sock');
-  const late = spawn(process.execPath, ['-e', `setTimeout(()=>require('node:net').createServer().listen(${JSON.stringify(socketPath)}),700);setTimeout(()=>process.exit(0),8000)`], { stdio: 'ignore' });
-  try {
-    const started = Date.now();
-    assert.equal(waitForAdminSocket({ socketPath, timeoutMs: 6000, intervalMs: 50 }), true);
-    assert.ok(Date.now() - started >= 500, 'it polled until the socket existed');
-  } finally { late.kill(); }
+  let time = 0;
+  const probes = [];
+  assert.equal(waitForAdminSocket({ socketPath, timeoutMs: 6000, intervalMs: 50,
+    now: () => time, sleep: ms => { time += ms; if (time > 700) assert.fail('missed ready socket'); },
+    probe: (socket, remaining) => { assert.equal(socket, socketPath); probes.push(remaining); return time === 700; },
+  }), true);
+  assert.deepEqual(probes, Array.from({length: 15}, (_, index) => 6000 - index * 50));
 });
 
 test('gives up after the timeout when nothing listens', () => {
-  const started = Date.now();
-  assert.equal(waitForAdminSocket({ socketPath: path.join(dir, 'none.sock'), timeoutMs: 400, intervalMs: 50 }), false);
-  assert.ok(Date.now() - started < 3000);
+  let time = 0;
+  const probes = [];
+  assert.equal(waitForAdminSocket({ socketPath: path.join(dir, 'none.sock'), timeoutMs: 425, intervalMs: 50,
+    now: () => time, sleep: ms => { time += ms; if (time > 425) assert.fail('sleep beyond budget'); },
+    probe: (_, remaining) => { probes.push(remaining); return false; },
+  }), false);
+  assert.deepEqual(probes, Array.from({length: 9}, (_, index) => 425 - index * 50));
+  assert.equal(time, 425, 'the final sleep uses only the remaining time');
 });
 
 test('--start fails with the socket path and log command when the bridge never answers', () => {

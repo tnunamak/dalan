@@ -436,10 +436,13 @@ test('the self-check refuses a malformed URL with a fixed message, and a failing
   assert.equal(leaky.ok, false);
   assert.ok(!JSON.stringify(leaky).includes(secret) && !text.join().includes(secret), 'neither the lines nor the returned detail carry the secret');
   // A server that never finishes answering ends at the request deadline, not at the approval wait.
-  const started = Date.now();
-  const hung = await runSelfCheck({ url, requestMs: 100, fetchImpl: (u, init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason))), say() {} });
+  let aborted = false;
+  const hung = await withHostedDeadline(runSelfCheck({ url, requestMs: 100, fetchImpl: (u, init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => {
+    aborted = true;
+    reject(init.signal.reason);
+  }, {once: true})), say() {} }), 10_000, 'the fixture did not reach its request deadline');
   assert.equal(hung.ok, false);
-  assert.ok(Date.now() - started < 3000, 'bounded');
+  assert.equal(aborted, true, 'the request deadline aborts the hanging fetch');
   // The CLI prints a fixed line for a malformed credential and never the credential.
   const cli = spawnSync(process.execPath, [path.join(repo, 'scripts/dalan-try-selfcheck.mjs'), '--client', 'claude'], { env: { PATH: process.env.PATH, DALAN_TRY_URL: `https://exa mple.test/${malformedSecret}/mcp` }, encoding: 'utf8' });
   assert.equal(cli.status, 1);
@@ -1140,15 +1143,16 @@ test('retained route stays recorded when removal still shows a published address
 });
 
 test('hosted elapsed time ignores wall-clock changes', async t => {
-  let wallTime = 1800000000000;
+  let wallTime = 1800000000000, elapsedTime = 800;
   t.mock.method(Date, 'now', () => wallTime);
+  t.mock.method(performance, 'now', () => elapsedTime);
   await runTry({
     argv: ['--public'], input: new PassThrough(), out: { write() {} },
     hosted: { interactive: true, async runHosted({ clock }) {
       const start = clock.now();
       wallTime += 3600_000;
-      const elapsed = clock.now() - start;
-      assert.ok(elapsed >= 0 && elapsed < 1000);
+      elapsedTime += 123;
+      assert.equal(clock.now() - start, 123, 'the default hosted clock uses monotonic elapsed time');
     } },
   });
 });
