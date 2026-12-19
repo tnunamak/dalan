@@ -305,7 +305,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
   const manifestOf = r => {
     if (!r.manifest_sha256) return null;
     let fd;
-    try { fd = openNoFollow(path.join(r.dir, 'manifest.json')); } catch { return null; }
+    try { fd = lent.openRunManifest(r); } catch { return null; }
     try {
       const stat = fs.fstatSync(fd);
       if (!stat.isFile() || stat.size > MANIFEST_BYTES) return null;
@@ -314,9 +314,11 @@ export function createLentTools({ store, lent, environments, source, claimSource
       return JSON.parse(bytes.toString('utf8'));
     } catch { return null; } finally { fs.closeSync(fd); }
   };
+  const manifestStatus = (r, manifest) => TERMINAL.has(r.state)
+    ? { manifest_status: manifest ? 'available' : r.manifest_pending != null ? 'pending' : 'unavailable' } : {};
   const owner = {
     list: () => ({ runs: db.prepare('SELECT * FROM lent_runs ORDER BY created_at DESC LIMIT 50').all().map(r => ({ ...view(r), worker: r.worker, request_id: r.request_id })) }),
-    get: id => { const r = ownRun(undefined, id); return { ...view(r), worker: r.worker, request_id: r.request_id, environment: r.env_name, unit: r.unit, sources: JSON.parse(r.sources), manifest: manifestOf(r) }; },
+    get: id => { const r = ownRun(undefined, id), manifest = manifestOf(r); return { ...view(r), worker: r.worker, request_id: r.request_id, environment: r.env_name, unit: r.unit, sources: JSON.parse(r.sources), manifest, ...manifestStatus(r, manifest) }; },
     tail: (id, args) => follow(ownRun(undefined, id), args, { owner: true }),
     files: (id, args) => files(ownRun(undefined, id), args, { owner: true }),
     cancel: async id => view(await lent.cancel(id)),
@@ -335,7 +337,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
       }
       return { run_id: r.id, tool: r.tool, isolation: r.isolation ? JSON.parse(r.isolation) : { home: 'visible', network: 'on' }, state: TERMINAL.has(r.state) ? r.state : 'in_flight', ...(TERMINAL.has(r.state) ? {} : { run_state: r.state }),
         exit: exitOf(r), started_at: r.started_at, ended_at: r.ended_at, argv_digest: sha256(r.argv), out_log_sha256: manifest?.out_log_sha256 ?? null, files: fileList, ...(withheld ? { files_withheld: true } : {}),
-        ...(r.cause ? { cause: r.cause } : {}) };
+        ...(r.cause ? { cause: r.cause } : {}), ...manifestStatus(r, manifest) };
     });
   }
 
