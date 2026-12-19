@@ -2,12 +2,43 @@ import {executeProtocolOwnerCommand} from './protocol-owner-command.mjs';
 import {redactSinkText} from './redaction.mjs';
 
 export const REQUESTER_CANCEL_REASON_MAX_BYTES=512;
-export function requesterCancelReason(value) {
+const invalidCancelReason=()=>Object.assign(
+  new Error(`invalid reason: provide a short cancellation note of 1 to ${REQUESTER_CANCEL_REASON_MAX_BYTES} UTF-8 bytes, or omit reason`),
+  {code:'invalid_cancel_reason',local_code:'invalid_cancel_reason'});
+export function validateRequesterCancelReason(value) {
   if(value===undefined||value===null)return null;
-  if(typeof value!=='string'||!value||Buffer.byteLength(value)>REQUESTER_CANCEL_REASON_MAX_BYTES)
-    throw new Error(`invalid reason: provide a short cancellation note of 1 to ${REQUESTER_CANCEL_REASON_MAX_BYTES} UTF-8 bytes, or omit reason`);
+  if(typeof value!=='string'||!value||value.includes('\u0000')||Buffer.byteLength(value)>REQUESTER_CANCEL_REASON_MAX_BYTES)
+    throw invalidCancelReason();
+  return value;
+}
+export function requesterCancelReason(value) {
+  const text=validateRequesterCancelReason(value);
   // Cancellation reasons are retained in job and lifecycle records.
-  return redactSinkText(value);
+  return text===null?null:redactSinkText(text);
+}
+export function cancelJsonRequested(args) {
+  for(let i=0;i<args.length;i++) {
+    if(args[i]==='--reason') i++;
+    else if(args[i]==='--json') return true;
+  }
+  return false;
+}
+export function localCancelArguments(args) {
+  let id,reason,hasReason=false;
+  for(let i=0;i<args.length;i++) {
+    const token=args[i];
+    if(token==='--json') continue;
+    if(token==='--reason') {
+      if(hasReason||i+1>=args.length) throw invalidCancelReason();
+      hasReason=true;
+      reason=validateRequesterCancelReason(args[++i]);
+    } else {
+      if(id!==undefined||token.startsWith('--')) throw new Error('usage: dalan cancel ID [--reason TEXT] [--json]');
+      id=token;
+    }
+  }
+  if(!id) throw new Error('cancel requires request id');
+  return {id,reason};
 }
 
 const flatten=receipt=>({...receipt.value,revision:receipt.revision});

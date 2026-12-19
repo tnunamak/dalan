@@ -4599,6 +4599,7 @@ const adminServer=http.createServer(async(req,res)=>{
     }
     if(rejected) log({kind:'submit_rejected',...rejected,status:infrastructure?503:400,reason:e.message.slice(0,300),...(reasons?{verdict,reason_codes:reasons.map(r=>r.code)}:{}),bytes:e.bytes??null,attempt_latency_ms:Date.now()-requestStartedAt,...(e.suggested_scope_paths?{suggested_scope_count:e.suggested_scope_paths.length}:{})});
     if(infrastructure&&!rejected) log({kind:'admin_infrastructure_error',route:String(req.url).split('?')[0],code:e.code??null,reason:e.message.slice(0,300)});
+    if(e.code==='invalid_cancel_reason') return json(res,400,{code:e.code,error:e.message,request_certainty:'declined'});
     const shown=publicErrorText(e,'admin request');
     const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
     json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(Number.isFinite(e.retry_after_seconds)&&reasons?{retry_after_seconds:e.retry_after_seconds}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),

@@ -25,7 +25,7 @@ import { statusVerdict } from './status-summary.mjs';
 import { docsUrl } from './docs-url.mjs';
 import { adviceFor, definiteAcceptanceCheckError, requesterErrorFields, lifecycleAdvice, safeRequesterAdvice } from './requester-advice.mjs';
 import { MAX_ANSWER_BYTES } from './answer-journal.mjs';
-import { REQUESTER_CANCEL_REASON_MAX_BYTES } from './protocol-owner-mutations.mjs';
+import { REQUESTER_CANCEL_REASON_MAX_BYTES, validateRequesterCancelReason } from './protocol-owner-mutations.mjs';
 import { adminRequest } from './admin-http-client.mjs';
 import { publicationReasonHelp, shellWord } from './patch-apply.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
@@ -297,6 +297,7 @@ function validate(tool, args) {
   for (const key of Object.keys(args)) if (!(key in properties)) throw fail(`unknown argument ${shown(key)} for ${tool.name}`);
   for (const key of required) if (args[key] === undefined) throw fail(`missing required argument "${key}"`);
   for (const [key, value] of Object.entries(args)) {
+    if(tool.name==='dalan_cancel'&&key==='reason') { validateRequesterCancelReason(value); continue; }
     const spec = properties[key];
     if (spec.type === 'object' ? !value || typeof value !== 'object' || Array.isArray(value)
       : spec.type === 'integer' ? !Number.isInteger(value) : spec.type === 'array' ? !Array.isArray(value) : typeof value !== spec.type) throw fail(`argument "${key}" must be ${spec.type === 'object' ? 'an object' : `a ${spec.type}`}`);
@@ -549,8 +550,8 @@ async function cliMutation(command, args, requestId) {
 }
 
 function ownerTransition(command, id, flag, text) {
-  if (text?.startsWith('-') || text?.includes('\u0000')) throw fail(flag.slice(2) + ' text must not start with a dash or contain NUL');
-  return cliMutation(command, [id, ...(text === undefined ? [] : [flag, text])], id);
+  const reason=validateRequesterCancelReason(text);
+  return cliMutation(command, [id, ...(reason===null ? [] : [flag, reason])], id);
 }
 
 // The CLI does not have a literal-argument delimiter for these commands.
@@ -1231,6 +1232,7 @@ async function invokeTool(tool, rawArgs, call) {
   }
   catch (error) {
     if (error instanceof TaskError) throw error;
+    if (error?.code==='invalid_cancel_reason') return asResult({isError:true,value:{code:error.code,error:error.message,request_certainty:'not_sent'}});
     if (error instanceof SafeError) return asResult({ message: error.message });
     // Python MCP SDK pattern: the client gets the tool name and an error id; the redacted detail goes to the local log.
     const id = randomUUID().slice(0, 8);

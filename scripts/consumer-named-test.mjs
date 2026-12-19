@@ -715,3 +715,30 @@ test('the CLI sends --action, and refuses a version 2 job with none before anyth
     assert.equal(b.seen.length, before, 'nothing was sent');
   } finally { await b.close(); }
 });
+
+test('owner cancel text uses the shared UTF-8 validation and preserves literal token data', async () => {
+  const {requesterCancelReason,localCancelArguments,cancelJsonRequested}=await import('../src/protocol-owner-mutations.mjs');
+  const data='--'+'json';
+  assert.deepEqual(localCancelArguments(['fixture_job_1','--reason',data]),{id:'fixture_job_1',reason:data});
+  assert.equal(cancelJsonRequested(['fixture_job_1','--reason',data]),false);
+  assert.equal(cancelJsonRequested(['fixture_job_1','--reason',data,'--json']),true);
+  assert.equal(requesterCancelReason(data),data);
+  assert.equal(requesterCancelReason(undefined),null);
+  for(const bad of [true,'','a'.repeat(513),'one'+String.fromCharCode(0)+'two']) {
+    assert.throws(()=>requesterCancelReason(bad),{code:'invalid_cancel_reason'});
+  }
+  assert.throws(()=>localCancelArguments(['fixture_job_1','--reason']),{code:'invalid_cancel_reason'});
+});
+
+test('owner cancel surfaces use the same reason validator without reclassifying option data', async () => {
+  const {readFileSync}=await import('node:fs');
+  const {localCancelArguments,validateRequesterCancelReason}=await import('../src/protocol-owner-mutations.mjs');
+  const cli=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const mcp=readFileSync(new URL('../src/mcp-stdio.mjs',import.meta.url),'utf8');
+  const server=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  assert.match(cli,/case 'cancel': \{ const \{id,reason\}=localCancelArguments\(args\)/);
+  assert.match(mcp,/if\(tool\.name==='dalan_cancel'&&key==='reason'\) \{ validateRequesterCancelReason\(value\); continue; \}/);
+  assert.match(server,/if\(e\.code==='invalid_cancel_reason'\) return json\(res,400,/);
+  assert.throws(()=>localCancelArguments(['fixture_job_1','--reason','one','--reason','two']),{code:'invalid_cancel_reason'});
+  assert.equal(validateRequesterCancelReason(' - ordinary note'),' - ordinary note');
+});

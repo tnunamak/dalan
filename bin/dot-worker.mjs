@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {cancelJsonRequested,localCancelArguments} from '../src/protocol-owner-mutations.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
@@ -81,7 +82,7 @@ const jsonLine=text=>{ if(!text.startsWith('{')) return false; try { JSON.parse(
 console.error=(...parts)=>writeStderr(...parts.map(part=>typeof part==='string'?(jsonLine(part)?jsonTerminalSafe(part):terminalSafe(part)):part));
 
 let endNote=null;
-const args = process.argv.slice(2), command = args.shift(), json = args.includes('--json');
+const args = process.argv.slice(2), command = args.shift(), json = command==='cancel'?cancelJsonRequested(args):args.includes('--json');
 const supportMode=command==='status'&&args.includes('--support');
 const home=os.homedir(), root=defaultPath(home,'.local/share/dot-bridge'), socket=adminSocketPath(root), receipts=path.join(root,'receipts');
 const noticeDir=path.join(root,'inbox-noticed');
@@ -1319,7 +1320,7 @@ async function main() {
     }
     case 'artifact': { const artifactId=args[0],output=option('--output');if(!artifactId||!output) throw new Error('artifact requires ID --output PATH');result=await download(artifactId,output);break; }
     case 'delete': { const id=args[0]; if(!id) throw new Error('delete requires request id'); result=await request('/delete','POST',{id},{'x-owner-capability':receipt(id).token}); break; }
-    case 'cancel': { const id=args[0]; if(!id) throw new Error('cancel requires request id'); result=await request('/cancel','POST',{id,reason:option('--reason')},{'x-owner-capability':receipt(id).token}); break; }
+    case 'cancel': { const {id,reason}=localCancelArguments(args); result=await request('/cancel','POST',{id,reason},{'x-owner-capability':receipt(id).token}); break; }
     case 'status': {
       if(supportMode) {
         if(!json||args.length!==2) throw new Error('usage: dalan status --support --json');
