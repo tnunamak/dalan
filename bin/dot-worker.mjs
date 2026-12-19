@@ -62,7 +62,7 @@ import { parseDelivery, routeQualification } from '../src/destinations/index.mjs
 import { cliCommand } from '../src/cli-name.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
-import { applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
+import { REFUSED_BEFORE_WRITE, applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
@@ -1654,6 +1654,8 @@ async function main() {
           try { await download(art.artifact_id,file,headers); return fs.readFileSync(file); }
           finally { fs.rmSync(temp,{recursive:true,force:true}); }
         }});
+      // Keep the typed receipt, but make an explicit publication refusal fail for scripts.
+      if(!parsed.has('--dry-run')&&result.outcome===REFUSED_BEFORE_WRITE) process.exitCode=1;
       // A refusal names its own reason (for example check_failed); a publication without a draft still names its branch.
       const newOperationNoEffect=newOperationNote(parsed.has('--new-operation'),result);
       const published=result.published, refused=!published&&result.reason&&result.reason!==result.decision.reason?result.reason:null;

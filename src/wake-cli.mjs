@@ -34,6 +34,15 @@ const W24_USAGE='usage: dalan wake w24 record host_receipt|installation|quiet_ho
 /** `dalan wake policy` cap flags and the policy cap each sets (src/w2-owner-policy.mjs POLICY_CAP_FIELDS). */
 const CAP_FLAGS=Object.freeze({'--max-per-chain':'chain','--max-per-binding-24h':'binding24h','--max-per-owner-24h':'owner24h'});
 const POLICY_USAGE='usage: dalan wake policy [--zone IANA_ZONE] [--quiet HH:MM-HH:MM[,...]] [--presence-required | --no-presence-required] [--max-per-chain N] [--max-per-binding-24h N] [--max-per-owner-24h N]';
+function requireWakeChange(result, action) {
+  if(result?.ok===true) return result;
+  const code=typeof result?.reason==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(result.reason)
+    ?result.reason:'bridge_refused';
+  const message=action==='policy'&&code==='invalid_time_zone'?POLICY_USAGE
+    :action==='policy'&&code==='invalid_cap'?'wake policy cap must be a positive whole number'
+    :`wake ${action} was refused (${code})`;
+  throw Object.assign(new Error(message),{code,local_code:code});
+}
 // "HH:MM-HH:MM,HH:MM-HH:MM" -> [{start,end}]
 const quietIntervals=text=>text===undefined||text===''?[]:text.split(',').map(part=>{ const [start,end]=part.split('-'); return {start,end}; });
 
@@ -54,7 +63,7 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
       note:action==='on'?'Each wake is a model turn on your own plan. Results stay in the inbox either way.':'Results stay in the inbox.'};
   }
   if(action==='status'&&!rest.length) return wakeStatus(await ask('status','GET'));
-  if(action==='pair') return ask('pair','POST',{isolation:value('--isolation')??'isolated-account'});
+  if(action==='pair') return requireWakeChange(await ask('pair','POST',{isolation:value('--isolation')??'isolated-account'}),'pair');
   if(action==='depair') return ask('depair');
   if(action==='policy') {
     const zone=value('--zone');
@@ -66,15 +75,13 @@ export async function wakeCommand(args,{dataDir,env=process.env,request}) {
       if(!rest.includes(flag)) continue;
       const text=value(flag);
       if(typeof text!=='string'||!/^[1-9][0-9]{0,8}$/.test(text))
-        throw Object.assign(new Error(`invalid_cap: ${flag} needs a positive whole number, got ${text===undefined?'nothing':JSON.stringify(text)}`),{code:'invalid_cap',fix:POLICY_USAGE});
+        throw Object.assign(new Error(`invalid_cap: ${flag} needs a positive whole number, got ${text===undefined?'nothing':JSON.stringify(text)}`),{code:'invalid_cap',local_code:'invalid_cap',fix:[POLICY_USAGE]});
       caps[cap]=Number(text);
     }
     if(!zone&&!hasQuiet&&!requirePresence&&!noPresence&&!Object.keys(caps).length) throw new Error(POLICY_USAGE);
     const result=await ask('policy','POST',{...(zone?{time_zone:zone}:{}),...(hasQuiet?{quiet:quietIntervals(value('--quiet'))}:{}),
       ...(requirePresence||noPresence?{presence_required:requirePresence}:{}),...(Object.keys(caps).length?{caps}:{})});
-    if(result?.ok===false&&result.reason==='invalid_time_zone') throw new Error(POLICY_USAGE);
-    if(result?.ok===false&&result.reason==='invalid_cap') throw Object.assign(new Error(`invalid_cap: ${result.cap??'cap'} must be a positive whole number`),{code:'invalid_cap',fix:POLICY_USAGE});
-    return result;
+    return requireWakeChange(result,'policy');
   }
   if(action==='w24') {
     // The owner records a passing W2.4 run for one part; the bridge binds it to its running release and host-receipt protocol.
