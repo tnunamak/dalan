@@ -366,3 +366,39 @@ test('status distinguishes configured pickup from proof and never recommends sub
   assert.doesNotMatch(statusVerdict(status,{now}).next,/submit/);
   assert.doesNotMatch(formatStatusSummary(status,{home:'/fixture/bridge',now}).split('\n').find(line=>line.startsWith('Next:')),/submit/);
 });
+
+test('pickup status distinguishes production push projection from verified receipt evidence', async () => {
+  const { workerPushStatus } = await import('../src/worker-push-status.mjs');
+  const { statusVerdict } = await import('../src/status-summary.mjs');
+  const now = Date.parse('2026-12-18T10:00:00.000Z');
+  const at = new Date(now - 1_000).toISOString();
+  const common = { eligible:1, oldestEligibleAt:at, lastPoll:at, now, routeManaged:true };
+  const webhook = workerPushStatus({ ...common, liveCount:1,
+    last:{ verified_at:at, last_event_2xx_at:at, state:'active' } });
+  const signal = workerPushStatus({ ...common, liveCount:0, signalPoll:true });
+  assert.equal(webhook.state, 'live_verified');
+  assert.equal(webhook.last_callback_2xx_at, at);
+  assert.equal(signal.pickup_poll.state, 'observed');
+  const by_worker = {
+    webhook:{ subscriptions_active:1, last_call_at:at, event_subscription:webhook },
+    signal:{ subscriptions_active:0, last_call_at:at, event_subscription:signal },
+  };
+  const current = statusVerdict({ by_worker }, { now });
+  assert.equal(current.healthy, false);
+  assert.deepEqual(current.pickup_configured, ['signal','webhook']);
+  assert.deepEqual(current.pickup_verified, []);
+  assert.doesNotMatch(current.next, /submit/);
+
+  // Hypothetical only: the current producer has no authenticated event-to-claim receipt.
+  const hypothetical = { ...by_worker, webhook:{ ...by_worker.webhook,
+    event_subscription:{ ...webhook, pickup_qualification:'verified' } } };
+  const verified = statusVerdict({ by_worker:hypothetical }, { now });
+  assert.equal(verified.healthy, true);
+  assert.deepEqual(verified.pickup_verified, ['webhook']);
+  assert.match(verified.next, /submit/);
+  for (const gate of [{ paused:true }, { recovery_point:{ state:'checking' } }]) {
+    const held = statusVerdict({ by_worker:hypothetical, ...gate }, { now });
+    assert.equal(held.healthy, false);
+    assert.doesNotMatch(held.next, /submit/);
+  }
+});
