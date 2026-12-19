@@ -147,7 +147,7 @@ export const TOOLS = [
       expected_result_digest: { type: 'string', pattern: '^[a-fA-F0-9]{64}$', description: 'Optional digest of the exact result you judged; the verdict is refused with result_changed if the current result differs.' } } },
     annotations: { title: 'Accept or reject a job result', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_correct', title: 'Correct an earlier job',
-    description: 'Submit a new job to correct an earlier job you submitted. This cancels nothing; the earlier job’s result can no longer be accepted. A running worker on the earlier job is sent a note: read dalan_result owner_notes[].receipt to see queued, delivered (with time and claim epoch) or superseded. Returns the new request_id and verdict.',
+    description: 'Submit a new job to correct an earlier job you submitted. This cancels nothing; the earlier job’s result can no longer be accepted. A running worker on the earlier job is sent a note: read dalan_result owner_notes[].receipt to see queued, delivered, seen, applied, not_applied (with reason), or superseded. Acknowledgment names the exact claim and epoch. Returns the new request_id and verdict.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['revises'], properties: {
       revises: existingRequestId, ...jobProperties } },
     annotations: { title: 'Correct an earlier job', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
@@ -178,7 +178,7 @@ export const TOOLS = [
       text: { type: 'string', description: `Nonblank answer, at most ${MAX_ANSWER_BYTES} UTF-8 bytes. Text beginning with a dash is not supported by the CLI.` } } },
     annotations: { title: 'Answer a job question', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
   { name: 'dalan_note', title: 'Add an owner note to a job',
-    description: 'Add context to a job you submitted using its saved owner receipt in this bridge home. The reply carries a receipt (state queued). dalan_result shows owner_notes[].receipt turn delivered, with time and claim epoch, once the worker’s response carried it, or superseded if the job ended first. A note on a finished or cancelled job is refused; use dalan_correct. A note is not an answer to an identified question; use dalan_answer for that.',
+    description: 'Add context to a job you submitted using its saved owner receipt in this bridge home. The reply carries a receipt (state queued). dalan_result shows owner_notes[].receipt turn delivered, with time and claim epoch, once the worker’s response carried it, or superseded if the job ended first; a worker can mark seen, applied, or not_applied (with reason) on its exact claim and epoch. A note on a finished or cancelled job is refused; use dalan_correct. A note is not an answer to an identified question; use dalan_answer for that.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['request_id', 'text'], properties: {
       request_id: existingRequestId,
       text: { type: 'string', minLength: 1, maxLength: submissionLimits.note,

@@ -1,3 +1,4 @@
+import { createOwnerWithdrawal, ownerA2aCancellationView } from './a2a-owner-withdrawal.mjs';
 const noteAckList={type:'array',maxItems:16,items:{type:'object'},description:'Optional note acknowledgments: note_id, revision_seq, disposition (seen/applied/not_applied), reason_code when not_applied; see ack_results.'};
 import { validateNoteAckBatch } from './note-ack-core.mjs';
 import {checkFinishResult,finishResultWorkerReply,finishUnknownFieldError} from './finish-result.mjs';
@@ -698,6 +699,7 @@ if(a2aRouteFile){
     },
   });
 }
+const withdrawOwnerAssignment=createOwnerWithdrawal({store,getWorker:()=>a2aOwnerWorker,log});
 const workspaceEnabled=!!oauth && readEnv('DALAN_ENABLE_WORKSPACE')==='1';
 const workspace=workspaceEnabled?new Workspace(store,true,{requirePreparedMirror:true}):null;
 const protocolServices=catalogProfile==='protocol-v0'?createProtocolServices(store,{
@@ -932,12 +934,12 @@ const tools = [
   { name:'claim',description:'Claim one immutable assignment and see available_checks before choosing run_check.check_id. lease_ms sets this grant’s duration, up to the owner-configured maximum. An exact live retry retains the grant and its stored duration.',inputSchema:schema({request_id:string,claimant:string,acquisition_id:{type:'string',minLength:1,maxLength:128,pattern:'^[A-Za-z0-9_-]+$'},lease_ms:{type:'integer',minimum:1,maximum:store.limits.leaseMs}},['request_id','claimant']) },
   { name:'get',description:'Read assignment, available_checks, cancellation, progress, report and delivery facts.',inputSchema:schema({request_id:string},['request_id']) },
   { name:'ack_message',description:'Acknowledge a lightweight message after reading it; no claim or finish is needed.',inputSchema:schema({message_id:string},['message_id']) },
-  { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool,note_acks:noteAckList},['request_id','claim_id','note']) },
+  { name:'progress',description:'Append progress. Set blocker:true or start note with BLOCKED: or QUESTION: to forward a question to the owner thread. A note over 4096 bytes is cut. Send up to 16 note_acks from exact get; malformed list shape rejects the entire call.',inputSchema:schema({request_id:string,claim_id:string,note:message,blocker:bool,note_acks:noteAckList},['request_id','claim_id','note']) },
   ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[{name:'release',description:"Give back a live claim when your run is ending without a result. Requires the exact claim and epoch. Save a checkpoint first: the next claim of this job receives it as recovery.checkpoint. Do not use for a provider safety refusal.",inputSchema:schema({request_id:string,claim_id:string,epoch:{type:'integer',minimum:1},note:{type:'string',maxLength:4096}},['request_id','claim_id','epoch'])}]),
   // v3:392: the explicit checkpoint is offered directly wherever release is, so a worker whose run ends can leave one.
   ...(catalogProfile==='legacy-v46'||catalogProfile==='protocol-v0'?[]:[checkpointDefinition]),
   ...questionDefinitions,
-  { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut.',inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},note_acks:noteAckList,artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}},['request_id','claim_id','outcome','result']) },
+  { name:'finish',description:'Store a terminal worker report; completion is not owner acceptance. summary is optional: when absent it is the first line of result, and one over 4096 bytes is cut. Send up to 16 note_acks from exact get; malformed list shape rejects the entire call.',inputSchema:schema({request_id:string,claim_id:string,outcome:{type:'string',enum:['completed','blocked','failed']},summary:message,result:{type:'string',maxLength:262144},note_acks:noteAckList,artifact_ids:{type:'array',items:string,maxItems:8},runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},session:{type:'object'},run_limit:{type:'string',maxLength:1024}},['request_id','claim_id','outcome','result']) },
   { name:'list_files',description:"List files in this assignment's checked-out repository workspace. Read-only; scoped to the assignment. When truncated is true, pass next_cursor as cursor to get the next page.",inputSchema:schema({request_id:string,claim_id:string,path:string,limit:{type:'integer',minimum:1,maximum:200},cursor:{type:'string',maxLength:1024}},['request_id','claim_id']) },
   { name:'read_file',description:"Read a file from this assignment's checked-out repository workspace. Read-only; scoped to the assignment. The result has end_line (the last line included) and truncated (true when the 32 KiB cap cut the requested window).",inputSchema:schema({request_id:string,claim_id:string,path:string,start_line:{type:'integer',minimum:1},max_lines:{type:'integer',minimum:1,maximum:200}},['request_id','claim_id','path']) },
   { name:'apply_patch',description:"Apply a unified diff to this assignment's private workspace copy. Changes stay local until the owner reviews them; nothing is pushed.",inputSchema:schema({request_id:string,claim_id:string,patch:{type:'string',maxLength:262144}},['request_id','claim_id','patch']) },
@@ -3539,7 +3541,8 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
-      const got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorPeek);
+      let got=projectedOwnerRead(withAvailableChecks(store.get(requestId)),!operatorPeek);
+      if(!operatorPeek)got=ownerA2aCancellationView(got,a2aOwnerWorker,requestId);
       got.status=requesterStatus(got.status,requestId);
       if(!operatorPeek) {
         const recovery=store.readW2Inbox(requestId,req.headers['x-owner-capability']);
@@ -4082,7 +4085,7 @@ const adminServer=http.createServer(async(req,res)=>{
       const requestId=id(body.id); cancelOwner(req,requestId);
       // Read before the cancel: the scope text depends on whether a worker held the job.
       const wasClaimed=store.db.prepare("SELECT 1 FROM assignments WHERE request_id=? AND status='claimed'").get(requestId)!==undefined;
-      const result=store.cancel(requestId,requesterCancelReason(body.reason),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability']); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed}),...store.continuingAttribution(requestId)});
+      const result=await withdrawOwnerAssignment(requestId,requesterCancelReason(body.reason),{key:body.command_key,revision:body.expected_revision},req.headers['x-owner-capability'],()=>cancelOwner(req,requestId)); const waiter=waiters.get(requestId); if(waiter) { waiters.delete(requestId); clearTimeout(waiter.timer); json(waiter.res,200,waitSummary(requestId)); } return json(res,200,{...result,scope:controlScopeText('withdraw_work',{ref:`job:${requestId}`,claimed:wasClaimed}),...store.continuingAttribution(requestId)});
     }
     if(url.pathname==='/delete'&&req.method==='POST') {
       const requestId=id(body.id);

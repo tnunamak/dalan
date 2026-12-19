@@ -53,7 +53,7 @@ test('retry only reads acknowledged nonterminal cancellation',async()=>{
       await flow.offer(c,'offer','fixture work');
       assert.equal((await flow.cancel(c)).compute_stop.state,'stop_requested');
       const read=await flow.cancel(c);
-      assert.equal(read.compute_stop.state,next===W?'stop_requested':'stopped_verified');
+      assert.equal(read.compute_stop.state,next===W?'stop_requested':'already_terminal');
       assert.equal(read.compute_stopped,null,'legacy stop evidence is unchanged');
       assert.equal((await flow.cancel(c)).state,next===W?'working':'canceled');
       assert.equal(reads,next===W?2:1);
@@ -170,4 +170,24 @@ test('A2A qualification requires every exact lifecycle receipt including indepen
       .problems.includes('invalid_or_nonindependent_case_binding'),key);
   }
   assert.equal(evaluateA2aAdapterEvidence({...whole,protocol:'0.3.0'},pin).qualified,false);
+});
+
+test('automatic withdrawal replay never inspects; terminal cancellation is not compute stop',async t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  let remote=task(Q),reads=0,writes=0,finishes=0;
+  const W=TaskState.TASK_STATE_WORKING;
+  const adapter=createA2aWorkerAdapter({db,route:{id:'approved',qualified:true},now:()=>1000,authorize:()=>true,
+    client:{async sendMessage(){return {task:task(Q)};},async getTask(){reads++;return remote;},async cancelTask(){writes++;return task(W);}},
+    question(){},finish(){finishes++;}});
+  await adapter.offer(ctx,'offer','inert');
+  assert.equal((await adapter.cancel(ctx,{inspectReplay:false})).state,'working');
+  assert.equal((await adapter.cancel(ctx,{inspectReplay:false})).state,'working');
+  assert.equal(writes,1);assert.equal(reads,0);
+  remote=task(I);
+  assert.equal((await adapter.inspect(ctx)).state,'working','a stale non-terminal task state does not move it backward');
+  remote=task(F,{artifacts:[{parts:[part('would otherwise be a result')]}]});
+  const result=await adapter.inspect(ctx);
+  assert.equal(result.compute_stop.state,'already_terminal');
+  assert.equal(result.compute_stopped,null);
+  assert.equal(finishes,0,'cancel intent explicitly forfeits the result');
 });

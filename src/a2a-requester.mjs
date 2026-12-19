@@ -70,13 +70,9 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,admi
     if(got.request_id!==row.task_id||got.subagent_id!==row.context_id)throw new TaskNotFoundError();
     if(!row.submitted)db.prepare('UPDATE inbound_a2a_tasks SET submitted=1 WHERE task_id=?').run(row.task_id);
     const events=Array.isArray(got.lifecycle_events)?got.lifecycle_events:[];
-    const sandbox=got.sandbox_stop&&typeof got.sandbox_stop==='object'?got.sandbox_stop:null;
-    // /get's compute_stopped is always false, so derive it: a cancelled task with no host
-    // sandboxes left, none unverified, and either a sandbox-stop reason other than
-    // 'not_cancelled' or no active claim has no compute running.
-    const computeStopped=got.compute_stopped===true||(got.status==='cancelled'&&sandbox?.host_sandboxes===0&&
-      (!Array.isArray(sandbox.unverified)||sandbox.unverified.length===0)&&
-      (sandbox.reason!=='not_cancelled'||!got.claim||got.claim.state!=='active'));
+    // An empty sandbox list, inactive claim, and a cancel acknowledgment do
+    // not observe a worker's process. Only the bridge's verified stop can.
+    const computeStopped=got.compute_stopped===true;
     if(got.status==='cancelled')return view(row,TaskState.TASK_STATE_CANCELED,null,{
       compute_stopped:computeStopped,cancellation_reason:got.cancelled_reason==='expired'?'expired':'cancelled'});
     if(got.status==='finished'){

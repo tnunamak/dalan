@@ -57,9 +57,14 @@ test('legacy SDK preserves task, context and result across lost reply and restar
     assert.equal(follow.result.contextId,contextId);
     assert.notEqual(follow.result.id,id);
     assert.equal(f.jobs.get(follow.result.id).payload.follows.prior_id,id);
+    const followRow=f.jobs.get(follow.result.id);
+    Object.assign(followRow,{compute_stopped:false,sandbox_stop:{reason:'no_host_sandbox_ran',host_sandboxes:0,unverified:[]},claim:{state:'abandoned'}});
     const cancel=await entry.dispatch(e('tasks/cancel',{id:follow.result.id}),a);
     assert.equal(cancel.result.status.state,'canceled');
     assert.equal(cancel.result.metadata.compute_stopped,false);
+    followRow.compute_stopped=true;
+    assert.equal((await entry.dispatch(e('tasks/get',{id:follow.result.id}),a)).result.metadata.compute_stopped,true);
+
     f.revoke();
     await assert.rejects(entry.dispatch(e('tasks/get',{id}),a));
   }finally{f.db.close();}

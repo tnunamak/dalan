@@ -4,13 +4,14 @@ import { mkdtempSync,rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.mjs';
+import {withConsumer} from '../src/test-support/fixture-consumer.mjs';
 
 const world = t => {
   const dir=mkdtempSync(join(tmpdir(),'note-ack-fixture-'));
   const file=join(dir,'store.db'), id='example-note-job', worker='dot', subject='fixture-worker';
   const store=new Store(file);
   t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true});});
-  store.submit({schema_version:1,request_id:id,brief:'inert acknowledgment fixture',inputs:[],execution_scope:'read-only'}, {mode:'none'},null,'fixture-owner',false);
+  store.submit(...withConsumer(Store,[{schema_version:1,request_id:id,brief:'inert acknowledgment fixture',inputs:[],execution_scope:'read-only'}, {mode:'none'},null,'fixture-owner',false],'owner-digest'));
   const note=store.note(id,'Use the current fixture'), claim=store.claim(id,'fixture',subject,10,null,worker,'fixture-acquisition',60_000);
   const revision=claim.owner_notes.find(x=>x.id===note.id).revision_seq;
   const ack=(disposition) => [{note_id:note.id,revision_seq:revision,disposition}];
@@ -43,4 +44,13 @@ test('report failure rolls back and invalid revision leaves ordinary progress in
   assert.throws(f.finish,/injected report failure/);
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM reports WHERE request_id=?').get(f.id).n,0);
   assert.equal(f.store.ownerNoteReceipts(f.id)[0].receipt.state,'delivered');
+});
+
+test('deferred finish requires exact get before trying to acknowledge the uncarried note',t=>{
+  const f=world(t), newNote=f.store.note(f.id,'New fixture direction');
+  const deferred=f.finish();
+  assert.equal(deferred.deferred,true);
+  assert.match(deferred.guidance,/Call get with this exact claim_id/);
+  assert.match(deferred.guidance,/revision_seq and kind/);
+  assert.equal(f.store.ownerNoteReceipts(f.id).find(row=>row.id===newNote.id).receipt.state,'queued');
 });

@@ -33,6 +33,34 @@ export function createApprovedA2aClient(card,{endpoint,authenticatedFetch}){
   return factory.createFromAgentCard({...card,supportedInterfaces:interfaces});
 }
 
+const terminalCancel=new Set(['completed','failed','rejected','canceled']);
+const outboundBindingKey=(routeId,ctx)=>digest(JSON.stringify([routeId,ctx.request_id,ctx.claim_id,ctx.epoch]));
+const schemaHas=(db,name)=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+
+function cancelView(status,detail) {
+  const terminal=terminalCancel.has(status), unknown=status==='cancel_unresolved'||status==='acceptance_unresolved';
+  return {state:status,...(detail?.acknowledged===1?{cancel_request_acknowledged:true}:{}),compute_stopped:null,
+    compute_stop:{state:terminal?'already_terminal':unknown?'stop_unknown':'stop_requested',
+      adapter:'a2a',attempted_at:detail?.attempted_at??null,evidence:terminal?'a2a_task_terminal:'+status:null,
+      reason_code:terminal?'adapter_task_terminal':unknown?(detail?.reason_code??'adapter_cancel_unresolved'):null}};
+}
+
+export function hasBoundA2aTask(db,routeId,ctx) {
+  return schemaHas(db,'outbound_a2a_bindings')&&!!db.prepare('SELECT 1 FROM outbound_a2a_bindings WHERE binding=?').get(outboundBindingKey(routeId,ctx));
+}
+
+function savedCancel(db,b) {
+  const row=db.prepare('SELECT state FROM outbound_a2a_cancellations WHERE binding=?').get(b);
+  if(!row)return null;
+  const detail=db.prepare('SELECT * FROM outbound_a2a_cancel_details WHERE binding=?').get(b);
+  return cancelView(row.state,detail??{acknowledged:Number(row.state!=='cancel_unresolved')});
+}
+
+export function readBoundA2aCancel(db,routeId,ctx) {
+  if(!hasBoundA2aTask(db,routeId,ctx)||!schemaHas(db,'outbound_a2a_cancellations')||!schemaHas(db,'outbound_a2a_cancel_details'))return null;
+  return savedCancel(db,outboundBindingKey(routeId,ctx));
+}
+
 // The owner config supplies the authenticated client, approved destination and
 // qualification, never the remote card/message. Existing claim authority is rechecked
 // before external effects, after awaits, and by the supplied Store write callbacks.
@@ -58,7 +86,7 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     if(!validId(ctx?.request_id)||!validId(ctx.claim_id)||!Number.isSafeInteger(ctx.epoch)||ctx.epoch<1||
        !Number.isFinite(ctx.deadline_ms)||ctx.deadline_ms<=now()||ctx.destination_id!==route.id||
        authorize(ctx,route)!==true)fail('a2a_claim_or_destination_unavailable');
-    return digest(JSON.stringify([route.id,ctx.request_id,ctx.claim_id,ctx.epoch]));
+    return outboundBindingKey(route.id,ctx);
   };
   const current=b=>db.prepare('SELECT * FROM outbound_a2a_bindings WHERE binding=?').get(b);
   const taskOf=reply=>reply?.task??(reply?.id&&reply?.status?reply:null);
@@ -124,23 +152,11 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     if(old.question_id)await consumeAnswer(ctx,old.question_id);
     return {state:'accepted',operation_id:op,task_id:task.id,context_id:task.contextId,replayed:true};
   }
-  const terminalCancel=new Set(['completed','failed','rejected','canceled']);
-  const finishCancel=new Set(['failed','rejected','canceled']);
-  function cancelView(status,detail) {
-    const stopped=finishCancel.has(status), unknown=status==='cancel_unresolved'||status==='acceptance_unresolved';
-    const reason=stopped||status==='completed'?'adapter_task_terminal':unknown?(detail?.reason_code??'adapter_cancel_unresolved'):null;
-    return {state:status,...(detail?.acknowledged===1?{cancel_request_acknowledged:true}:{}),compute_stopped:null,
-      compute_stop:{state:stopped?'stopped_verified':status==='completed'?'already_terminal':unknown?'stop_unknown':'stop_requested',
-        adapter:'a2a',attempted_at:detail?.attempted_at??null,evidence:terminalCancel.has(status)?'a2a_task_terminal:'+status:null,reason_code:reason}};
-  }
-  function savedCancel(b) {
-    const row=db.prepare('SELECT state FROM outbound_a2a_cancellations WHERE binding=?').get(b);
-    if(!row)return null;
-    const detail=db.prepare('SELECT * FROM outbound_a2a_cancel_details WHERE binding=?').get(b);
-    return cancelView(row.state,detail??{acknowledged:Number(row.state!=='cancel_unresolved')});
-  }
+  // Preserve the first acknowledged non-terminal observation; only an
+  // exact terminal receipt may advance it. It still does not prove compute stopped.
   function advanceCancel(b,status) {
-    db.prepare("UPDATE outbound_a2a_cancellations SET state=? WHERE binding=? AND state NOT IN ('completed','failed','rejected','canceled')").run(status,b);
+    if(terminalCancel.has(status))db.prepare("UPDATE outbound_a2a_cancellations SET state=? WHERE binding=? AND state NOT IN ('completed','failed','rejected','canceled')").run(status,b);
+    else db.prepare("UPDATE outbound_a2a_cancellations SET state=? WHERE binding=? AND state='cancel_unresolved'").run(status,b);
   }
   async function cancellationIO(ctx,call) {
     const controller=new AbortController();
@@ -154,7 +170,7 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     } finally {clearTimeout(timer);}
   }
   async function observeCancel(ctx,b,bound) {
-    const before=savedCancel(b);
+    const before=savedCancel(db,b);
     if(terminalCancel.has(before.state))return before;
     db.prepare('INSERT OR IGNORE INTO outbound_a2a_cancel_details(binding,acknowledged) VALUES(?,?)').run(b,Number(before.cancel_request_acknowledged===true));
     try {
@@ -165,12 +181,15 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
     } catch(error) {
       if(error?.code?.startsWith('a2a_'))throw error;
     }
-    return savedCancel(b);
+    return savedCancel(db,b);
   }
   async function inspect(ctx){
     const b=check(ctx),bound=current(b);
     if(!bound)return {state:'acceptance_unresolved'};
-    if(savedCancel(b))return observeCancel(ctx,b,bound);
+    // A cancellation intent forfeits a later remote result through this
+    // binding. Inspect may record its exact terminal status but does not finish
+    // the assignment after the owner has withdrawn that result's authority.
+    if(savedCancel(db,b))return observeCancel(ctx,b,bound);
     if(bound.finish_receipt)return {state:'completed',receipt_id:bound.finish_receipt,replayed:true};
     const task=await client.getTask({tenant:'',id:bound.task_id,historyLength:0},{signal:signalFor(ctx)});
     check(ctx);taskBinding(b,task);
@@ -204,11 +223,11 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
       return send(ctx,'answer',key,text,questionId);
     },
     recover,inspect,
-    async cancel(ctx){
+    async cancel(ctx,{inspectReplay=true}={}){
       const b=check(ctx), bound=current(b);
       if(!bound)return cancelView('acceptance_unresolved',null);
       const start=db.prepare("INSERT OR IGNORE INTO outbound_a2a_cancellations(binding,state) VALUES(?,'cancel_unresolved')").run(b);
-      if(!start.changes)return observeCancel(ctx,b,bound);
+      if(!start.changes)return inspectReplay?observeCancel(ctx,b,bound):savedCancel(db,b);
       db.prepare('INSERT INTO outbound_a2a_cancel_details(binding,attempted_at) VALUES(?,?) ON CONFLICT(binding) DO UPDATE SET attempted_at=COALESCE(outbound_a2a_cancel_details.attempted_at,excluded.attempted_at)').run(b,new Date(now()).toISOString());
       try {
         const task=await cancellationIO(ctx,signal=>client.cancelTask({tenant:'',id:bound.task_id},{signal}));
@@ -220,7 +239,7 @@ export function createA2aWorkerAdapter({db,client,route,authorize,finish,questio
         const reason=error?.name==='TimeoutError'?'adapter_cancel_timeout':'adapter_cancel_unresolved';
         db.prepare('UPDATE outbound_a2a_cancel_details SET reason_code=? WHERE binding=?').run(reason,b);
       }
-      return savedCancel(b);
+      return savedCancel(db,b);
     }
   };
 }
