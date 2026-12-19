@@ -9,7 +9,7 @@ import { setImmediate } from 'node:timers/promises';
 import { createLentRuns } from './lent-run.mjs';
 import { createLentTools } from './lent-tools.mjs';
 import { createLentEnvironments } from './lent-env.mjs';
-import { authorizeLentResumeReview, reviewLentResume } from '../scripts/qualify-lent-resume.mjs';
+import { assertUnverifiedReviewTarget, checkSuppliedLentResume, checkSuppliedLentResumeArgs } from '../scripts/qualify-lent-resume.mjs';
 
 const worker = 'fixture-installed', requestId = 'req_lent_original_fixture', tool = 'fixture_harmless';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -99,7 +99,7 @@ test('later bridge follows one original lent run through timeout and exact manag
 function supplied() {
   const run = '0123456789abcdef';
   const target = { installedWorker:worker, requestId, runId:run, tool,
-    consent:`review-lent-resume/${worker}/${requestId}/${run}/${tool}` };
+    assertion:`unverified-lent-resume/${worker}/${requestId}/${run}/${tool}` };
   const identity = { worker, request_id:requestId, run_id:run };
   const manifest = Buffer.from(JSON.stringify({ ...identity, tool, state:'succeeded', exit_code:0,
     signal:null, cause:null, started_at:stamp(0), ended_at:stamp(30) }));
@@ -114,14 +114,16 @@ function supplied() {
   return {target,inputs,manifest};
 }
 
-test('offline review requires the exact installed target and separate consent', () => {
+test('offline review binds a caller assertion without claiming consent or authority', () => {
   const {target,inputs,manifest} = supplied();
-  assert.throws(() => authorizeLentResumeReview({ ...target, installedWorker:undefined }), /name the exact/);
-  assert.throws(() => reviewLentResume({...target,consent:'yes'},inputs,manifest), /separate exact/);
-  assert.throws(() => reviewLentResume({...target,runId:'1234567890abcdef'},inputs,manifest), /separate exact/);
-  const record = reviewLentResume(target,inputs,manifest);
-  assert.equal(record.state,'owner_supplied_receipts_consistent');
+  assert.throws(() => assertUnverifiedReviewTarget({ ...target, installedWorker:undefined }), /name the worker/);
+  assert.throws(() => checkSuppliedLentResume({...target,assertion:'yes'},inputs,manifest), /unverified caller assertion/);
+  assert.throws(() => checkSuppliedLentResume({...target,runId:'1234567890abcdef'},inputs,manifest), /unverified caller assertion/);
+  const record = checkSuppliedLentResume(target,inputs,manifest);
+  assert.equal(record.state,'caller_assertions_consistent_unverified');
   assert.equal(record.worker,worker);
+  assert.equal(record.owner_consent,'unverified');
+  assert.equal(record.authorizes_run,false);
   assert.match(record.limitation,/no installed worker was contacted/);
 });
 
@@ -138,6 +140,35 @@ test('offline review refuses missing turn proof, a replayed observation, verifie
   ]) {
     const {target,inputs,manifest} = supplied();
     change(inputs);
-    assert.throws(() => reviewLentResume(target,inputs,manifest));
+    assert.throws(() => checkSuppliedLentResume(target,inputs,manifest));
   }
+});
+
+
+test('offline CLI rejects malformed options or missing assertion before either evidence read',()=>{
+  const {target,inputs,manifest}=supplied();
+  const from=Object.freeze({'fixture-observations.json':Buffer.from(JSON.stringify(inputs)),'fixture-manifest.json':manifest});
+  const files=['--observations','fixture-observations.json','--manifest','fixture-manifest.json'];
+  const selectors=['--installed-worker',worker,'--request',requestId,'--run',target.runId,'--tool',tool];
+  const assertion=['--assert-unverified',target.assertion];
+  const reads=[];
+  const read=path=>{reads.push(path);assert(Object.hasOwn(from,path));return from[path];};
+  for(const [args,reason] of [
+    [[...selectors,...files],/unverified caller assertion/],
+    [[...selectors,...files,'--assert-unverified','unverified-lent-resume/wrong'],/unverified caller assertion/],
+    [[...selectors,...files,'--consent','old-label'],/invalid or repeated option/],
+    [[...selectors,...files,...assertion,...assertion],/invalid or repeated option/],
+    [[...selectors,...files,...assertion,'--tool'],/invalid or repeated option/],
+    [[...selectors,...files,...assertion,'--unknown','value'],/invalid or repeated option/],
+    [[...selectors,...files,...assertion,'--unknown','--other'],/invalid or repeated option/],
+    [[...selectors,...assertion,'--manifest','fixture-manifest.json'],/both explicit evidence files/],
+  ]) {
+    assert.throws(()=>checkSuppliedLentResumeArgs(args,{read}),reason);
+    assert.deepEqual(reads,[]);
+  }
+  const checked=checkSuppliedLentResumeArgs([...files,...assertion,...selectors],{read});
+  assert.deepEqual(reads,['fixture-observations.json','fixture-manifest.json']);
+  assert.equal(checked.state,'caller_assertions_consistent_unverified');
+  assert.equal(checked.owner_consent,'unverified');
+  assert.equal(checked.authorizes_run,false);
 });
