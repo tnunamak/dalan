@@ -105,6 +105,14 @@ try {
   assert.throws(() => [...readLines(file('missing'))], { code: 'ENOENT' });
   console.log('PASS request log reader: numeric order, missing active file, incomplete tails and UTF-8 chunk boundary');
 
+  const bounded = file('bounded.jsonl');
+  fs.writeFileSync(bounded,'éé\nlast\n');
+  assert.deepEqual([...readLines(bounded,{maxLineBytes:4})],['éé','last']);
+  fs.writeFileSync(bounded,'ééé\n');
+  assert.throws(()=>[...readLines(bounded,{maxLineBytes:4})],{code:'request_log_record_too_large'});
+  fs.writeFileSync(bounded,'x'.repeat(65536)+'y');
+  assert.throws(()=>[...readLines(bounded,{maxLineBytes:65536})],{code:'request_log_record_too_large'});
+
   const live = file('live.jsonl'), write = createRequestLog(live, { maxBytes: 1, keep: 1 });
   write(row(0)); write(row(1));
   const reader = readLines(live);

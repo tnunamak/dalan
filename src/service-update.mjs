@@ -344,13 +344,36 @@ async function probeReady(probe, home, receipt, healthTimeoutMs = HEALTH_TIMEOUT
   }
   throw new Error(`service health check timed out after ${healthTimeoutMs}ms${error ? `: ${error.message}` : ''}`);
 }
+const UPDATE_JOURNAL_MAX_BYTES = 8 * 1024 * 1024;
+function readUpdateJournalBytes(file, expected, io = fs) {
+  const same = stat => stat.isFile() && !stat.isSymbolicLink() && (stat.mode & 0o7777) === 0o600 &&
+    (typeof process.getuid !== 'function' || stat.uid === process.getuid()) &&
+    stat.dev === expected.dev && stat.ino === expected.ino && stat.size === expected.size &&
+    stat.ctimeMs === expected.ctimeMs && stat.mtimeMs === expected.mtimeMs;
+  if(!Number.isSafeInteger(expected.size) || expected.size < 0 || expected.size > UPDATE_JOURNAL_MAX_BYTES)
+    fail('update transaction exceeds the recovery read limit');
+  const fd = io.openSync(file, io.constants.O_RDONLY | io.constants.O_NOFOLLOW | io.constants.O_NONBLOCK);
+  try {
+    if(!same(io.fstatSync(fd))) fail('update transaction must be the same private regular file');
+    const bytes=Buffer.alloc(expected.size);
+    for(let offset=0;offset<bytes.length;) {
+      const count=io.readSync(fd,bytes,offset,bytes.length-offset,offset);
+      if(count<=0) fail('update transaction changed while being read');
+      offset+=count;
+    }
+    if(!same(io.fstatSync(fd))||!same(io.lstatSync(file))) fail('update transaction changed while being read');
+    return new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+  } finally {io.closeSync(fd);}
+}
+
 function readJournal(home) {
   const file = path.join(home, 'update-transaction.json');
   let txStat;
   try { txStat = fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   if (!txStat.isFile() || txStat.isSymbolicLink() || (txStat.mode & 0o777) !== 0o600) fail('update transaction must be a private regular file');
   let tx;
-  try { tx = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { fail('update transaction is invalid JSON'); }
+  const text = readUpdateJournalBytes(file, txStat);
+  try { tx = JSON.parse(text); } catch { fail('update transaction is invalid JSON'); }
   const oldReceipt = tx?.oldReceipt;
   if (!sameHome(tx.home, home) || !oldReceipt || !sameHome(oldReceipt.home, home) || oldReceipt.schema_version !== 1 || !oldReceipt.unit ||
       !tx.oldRepo || !tx.oldVersion || !tx.snapshot || !['prepared', 'switched', 'committed', 'forward_retaining'].includes(tx.phase)) fail('invalid interrupted update transaction');

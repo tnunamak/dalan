@@ -82,17 +82,26 @@ function openSnapshot(file, missingOk) {
 
 // Oldest first, complete lines only. Bound memory to a chunk plus one line and never
 // join an incomplete tail in one generation to the first line of the next.
-export function* readLines(file, { missingOk = false } = {}) {
+export function* readLines(file, { missingOk = false, maxLineBytes = 8 * 1024 * 1024 } = {}) {
+  maxLineBytes = positiveInteger(maxLineBytes,'maxLineBytes');
   const opened = openSnapshot(file, missingOk);
   try {
     const buffer = Buffer.alloc(64 * 1024);
     for (const { fd, stat } of opened) {
       const decoder = new StringDecoder('utf8');
-      let rest = '', position = 0;
+      let rest = '', position = 0, lineBytes = 0;
       while (position < stat.size) {
         const n = fs.readSync(fd, buffer, 0, Math.min(buffer.length, stat.size - position), position);
         if (!n) break;
         position += n;
+        // Meter raw bytes before decoding to bound even an unfinished legacy record.
+        for(let start=0;start<n;) {
+          const found=buffer.subarray(start,n).indexOf(0x0a);
+          lineBytes+=found<0?n-start:found;
+          if(lineBytes>maxLineBytes) throw Object.assign(new Error('request log record exceeds the read limit; history could not be fully read'),{code:'request_log_record_too_large'});
+          if(found<0)break;
+          lineBytes=0;start+=found+1;
+        }
         const lines = (rest + decoder.write(buffer.subarray(0, n))).split('\n');
         rest = lines.pop();
         yield* lines;
