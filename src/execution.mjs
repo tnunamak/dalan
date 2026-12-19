@@ -22,8 +22,20 @@ export const CAPABILITY_NAMES = Object.freeze([
   'offline_transition_revokes_connections', 'artifact_export_no_follow', 'runner_observed_evidence', 'native_darwin_execution', 'immutable_input_snapshot']);
 export const CAPABILITY_STATES = Object.freeze(['verified', 'unsupported', 'unknown']);
 
+export const SANDBOX_CAPABILITY_NAMES = Object.freeze([
+  'sandbox_unix_listen', 'sandbox_loopback_tcp', 'sandbox_forge_access', 'sandbox_registry_access',
+]);
+
+// No shipped adapter or backend currently provides trusted, epoch-bound
+// verification for these opt-in capabilities. A declaration, existing negative
+// network isolation claim, or generic network access is not equivalent proof.
+export function requireQualifiedSandboxCapabilities(required) {
+  const capability = required?.find(name => SANDBOX_CAPABILITY_NAMES.includes(name));
+  if (capability) throw capabilityError(capability, 'no trusted current sandbox qualification');
+}
+
 export const ADAPTER_CAPABILITY_NAMES = Object.freeze(['identified_questions']);
-const REQUIRED_CAPABILITY_NAMES = Object.freeze([...CAPABILITY_NAMES, ...ADAPTER_CAPABILITY_NAMES]);
+const REQUIRED_CAPABILITY_NAMES = Object.freeze([...CAPABILITY_NAMES, ...ADAPTER_CAPABILITY_NAMES, ...SANDBOX_CAPABILITY_NAMES]);
 
 export function parseRequiredCapabilities(value) {
   if (value === undefined || value === null) return null;
@@ -105,6 +117,7 @@ const capabilityError = (capability, detail) => Object.assign(new Error(`capabil
 
 // Throws capability_not_available naming the first thing a host job cannot get.
 export function admitHostExecution(required, { readiness = hostReadiness(), backend = hostBackend(readiness) } = {}) {
+  requireQualifiedSandboxCapabilities(required);
   if (!readiness.ready) throw capabilityError('host_execution', readiness.reason);
   for (const capability of required || []) {
     const state = backend.capabilities[capability] ?? 'unknown';
@@ -134,6 +147,7 @@ export const ADAPTER_QUALIFICATIONS = Object.freeze({
 });
 
 export function admitAdapterCapabilities(adapter, required, catalogProfile, {registryQuestions=false}={}) {
+  requireQualifiedSandboxCapabilities(required);
   const qualification = Object.hasOwn(ADAPTER_QUALIFICATIONS, adapter) ? ADAPTER_QUALIFICATIONS[adapter] : null;
   const profileMatches = adapter === 'protocol-v0' ? catalogProfile === 'protocol-v0'
     : adapter === 'registry-questions-v1' ? catalogProfile === 'batch-claim-v1' && registryQuestions

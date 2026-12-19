@@ -29,7 +29,7 @@ import { lifecycleSchema, backfillLifecycle, progressType, addControlColumns, co
 import { objectiveSources, metaFields, normalizeMeta, toStoredSource, fromStoredSource, canonicalMetaValue, canonicalKindSql, canonicalKindLabel, storedObjectiveKey, storedTaskKind, verifyObjective } from './objectives.mjs';
 import { legacyFixLoopName } from './legacy-names.mjs';
 import { LEGACY_PROFILE, canSee, resolveWorker, destinationDisclosure, destinationDifferences, destinationError, connectionsDigest } from './workers.mjs';
-import { TRUST, EXECUTIONS } from './execution.mjs';
+import { TRUST, EXECUTIONS, requireQualifiedSandboxCapabilities } from './execution.mjs';
 import { inferWorkerReport, observeTransition } from './failure-type.mjs';
 import { backupBeforeMigration, sweepStaleScratch } from './pre-migration-backup.mjs';
 import { ownerKeyRequired, snapshotKey } from './upgrade-snapshot.mjs';
@@ -6639,7 +6639,11 @@ export class Store {
     runCap??=this.acquireWorkerRunCap(worker,subject,acquisitionId);
     this.requireOpenWorkerRunCap(runCap);
     // Exact retries return above. Re-evaluate the required capabilities before granting a new epoch.
-    if(a.required_capabilities) this.admitClaimCapabilities?.(worker,a.execution,JSON.parse(a.required_capabilities));
+    if(a.required_capabilities) {
+      const required=JSON.parse(a.required_capabilities);
+      requireQualifiedSandboxCapabilities(required);
+      this.admitClaimCapabilities?.(worker,a.execution,required);
+    }
     this.assertAllocatorGrant(worker,a.execution,handoffStartMs===null?'claim':'handoff');
     // Observe within this same writer, ahead of chooser commits and capacity mutations.
     // Actual seat checks remain the existing allocator checks below/inside rotation.
