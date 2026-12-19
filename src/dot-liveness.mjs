@@ -51,6 +51,8 @@ export function observeDotLiveness(store,{policy,ready,capacity,recheck}) {
   }
   const age=now-row.opened_ms;
   const [first,second,third]=policy;
+  // Advance at most one rung per independent periodic sample. A delayed pass
+  // does not collapse the alternate, requester and owner observations into one.
   if(age>=first&&row.alternate_checked_ms===null) {
     db.prepare('UPDATE dot_liveness SET sampled_ms=?,alternate=?,alternate_checked_ms=? WHERE id=? AND closed_ms IS NULL')
       .run(now,current.alternate??null,now,row.id);
@@ -77,8 +79,19 @@ export function dotLivenessInbox(db,id) {
     alternate_offer:row.alternate??null};
 }
 
+export function skipDotLivenessAlert(store,{id,request_id},reason) {
+  store.db.prepare(`UPDATE dot_liveness SET alert_state='not_attempted',closed_ms=?,closure=?
+    WHERE id=? AND request_id=? AND closed_ms IS NULL AND alert_state='reserved'`).run(store.nowMs(),reason,id,request_id);
+}
+
+export function beginDotLivenessAlert(db,{id,request_id}) {
+  // Once permitted to call the sink, never retry an ambiguous outcome or process loss.
+  return db.prepare(`UPDATE dot_liveness SET alert_state='unconfirmed'
+    WHERE id=? AND request_id=? AND closed_ms IS NULL AND alert_state='reserved'`).run(id,request_id).changes===1;
+}
+
 export function settleDotLiveness(db,id,ok) {
-  db.prepare("UPDATE dot_liveness SET alert_state=? WHERE id=? AND alert_state='reserved'").run(ok?'accepted':'unconfirmed',id);
+  if(ok)db.prepare("UPDATE dot_liveness SET alert_state='accepted' WHERE id=? AND alert_state='unconfirmed'").run(id);
 }
 
 // Operator readback; an observed recovery closes the current episode without an
