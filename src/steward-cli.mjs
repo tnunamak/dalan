@@ -64,9 +64,15 @@ export function createStewardOps(deps, { policy, grantFile = defaultPath(deps.ho
       if (source?.request_id !== originalRequestId || typeof source.status !== 'string') {
         throw Object.assign(new Error('the original job’s owner response could not be verified'), { local_code: 'steward_fix_scope_retry' });
       }
-      if (source.status !== 'finished' || source.authority_revoked || source.revised_by ||
-          !Array.isArray(source.assignment?.inputs) ||
-          !source.assignment.inputs.some(input => input?.github_repo === repo && /^[a-f0-9]{40}$/.test(input.base_sha))) {
+      if (source.status !== 'finished' || source.authority_revoked || source.revised_by) {
+        throw Object.assign(new Error('the original job’s writable scope could not be verified'), { local_code: 'steward_fix_scope_unverified' });
+      }
+      // An identified, finished reply whose assignment did not survive the read is the same could-not-be-read
+      // class as a null reply: retry it. Only a well-formed inputs array with no matching proof is terminal.
+      if (!Array.isArray(source.assignment?.inputs)) {
+        throw Object.assign(new Error('the original job’s writable scope could not be read'), { local_code: 'steward_fix_scope_retry' });
+      }
+      if (!source.assignment.inputs.some(input => input?.github_repo === repo && /^[a-f0-9]{40}$/.test(input.base_sha))) {
         throw Object.assign(new Error('the original job’s writable scope could not be verified'), { local_code: 'steward_fix_scope_unverified' });
       }
       const bytes = await deps.downloadBytes(art.artifact_id, headers(got.request_id));

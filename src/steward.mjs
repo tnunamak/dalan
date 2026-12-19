@@ -277,7 +277,12 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
         if (['steward_fix_outside_scope','steward_fix_scope_unverified'].includes(error?.local_code))
           stop(applyKey, fixId, error.local_code, message);
         else if (APPLY_REFUSALS.has(error?.local_code)) stop(applyKey, fixId, 'apply_refused', error.local_code === 'merge_drops_changes' ? message : `fix job ${fixId} cannot be applied: ${message}`);
-        else if (OWNER_SETTING_REFUSALS.has(error?.local_code)) {
+        else if (error?.local_code === 'steward_fix_scope_retry') {
+          // A temporary scope read failure (a bridge or remote outage) waits and retries; it spends no part of the
+          // apply attempt budget, so an outage of several hours cannot end the fix for this head.
+          write(() => waitRetry(applyKey, error.local_code, { message }));
+          running = true;
+        } else if (OWNER_SETTING_REFUSALS.has(error?.local_code)) {
           const note = `fix job ${fixId} cannot be applied: ${message}`;
           write(() => waitRetry(applyKey, error.local_code, { message }));
           act(obj, 'needs_owner', applyKey, note, 'needs_owner');

@@ -633,6 +633,29 @@ test('a temporary scope read is retried; a proven refusal is terminal for that h
   }
 });
 
+test('a temporary scope failure waits past the apply attempt cap and then applies', async () => {
+  const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
+  const head = await publishAndWatch(w, 'job-scope-outage', { checks: [check('unit')] });
+  await w.pass();
+  const fixId = jobId('fix', head);
+  w.finishFix(fixId, head);
+  let tries = 0;
+  const build = w.ops.buildFix;
+  w.ops.buildFix = async args => {
+    if (++tries <= 7) throw Object.assign(new Error('scope fixture'), { local_code: 'steward_fix_scope_retry' });
+    return build(args);
+  };
+  // Seven hourly failures cross MAX_APPLY_ERROR_ATTEMPTS (5): none may end the fix for this head.
+  for (let i = 0; i < 7; i++) {
+    await w.pass();
+    assert.equal(w.record.get(`apply:${fixId}`).state, 'retry', `failure ${i + 1} waits`);
+    w.advance(3600001);
+  }
+  await w.pass();
+  assert.equal(tries, 8);
+  assert.equal(JSON.parse(w.record.get(`apply:${fixId}`).detail).reason, 'fix_ready');
+});
+
 test('a finished fix is built and kept for the owner, never pushed', async () => {
   const w = world({ repos: { [REPO]: repoEntry({ repair: repair() }) } });
   const head = await publishAndWatch(w, 'job-apply-1', { checks: [check('unit')] });
@@ -1587,6 +1610,8 @@ test('steward fetches the original scope tree once from the approved remote when
     assert.equal(git(shallow,'show',`${ready.sha}:a.txt`),'one\nfixed');
     const fetches=()=>fs.readFileSync(commands,'utf8').split('\n').flatMap(line=>line.match(/(?:^|\s)(fetch --no-tags --no-write-fetch-head .*)$/)?.slice(1)??[]);
     assert.deepEqual(fetches(),[`fetch --no-tags --no-write-fetch-head origin ${original}`]);
+    assert.match(buildFixCommit({...input,originalAssignment:{...originalAssignment,inputs:[null,{github_repo:REPO,base_sha:'not-a-sha'},{github_repo:REPO,base_sha:original}]}}).sha,/^[a-f0-9]{40}$/,
+      'null and invalid duplicate inputs do not hide the valid proof');
     const missing='f'.repeat(40), tree=base_sha=>[{github_repo:REPO,base_sha}];
     assert.throws(()=>buildFixCommit({...input,originalAssignment:{...originalAssignment,inputs:tree(missing)}}),
       {local_code:'steward_fix_scope_retry'});
@@ -1910,11 +1935,15 @@ test('steward buildFix distinguishes a missing read from a proven denial before 
   await assert.rejects(ops.buildFix(fix),{local_code:'steward_fix_scope_retry'});
   readError=false;reply=null;
   await assert.rejects(ops.buildFix(fix),{local_code:'steward_fix_scope_retry'});
+  for(const partial of [{assignment:undefined},{assignment:{}},{assignment:{inputs:'partial'}}]){
+    reply={...original,...partial};
+    await assert.rejects(ops.buildFix(fix),{local_code:'steward_fix_scope_retry'});
+  }
   for(const denied of [{authority_revoked:true},{revised_by:'new-job'},{status:'queued'},{assignment:{inputs:[{github_repo:'other/repo',base_sha:sha('scope')}]}}]){
     reply={...original,...denied};
     await assert.rejects(ops.buildFix(fix),{local_code:'steward_fix_scope_unverified'});
   }
-  assert.equal(gets,6);
+  assert.equal(gets,9);
   assert.equal(downloads,0);
   reply=original;
   await assert.rejects(ops.buildFix(fix),/fixture reached download/);
