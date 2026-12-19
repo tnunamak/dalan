@@ -94,7 +94,13 @@ export function queuedPrReviewWithdrawalReason(assignment,evidence,now) {
      !fullSha.test(evidence.observed_base??'')||!['open','closed'].includes(evidence.state)||
      !Number.isFinite(checked)||checked<Date.parse(assignment.prepared_at)||checked>now||now-checked>15000) return null;
   if(evidence.merged===true||evidence.state==='closed') return 'pr_closed';
-  return evidence.merged===false&&(evidence.observed_head!==input.head_sha||evidence.observed_base!==input.base_sha)?'pr_head_mismatch':null;
+  if(evidence.merged!==false) return null;
+  // Name the side that moved, as claim-time preflight does: a base move with
+  // an unmoved head is pr_base_mismatch, not pr_head_mismatch. cancelled_reason
+  // is free text end to end (store column, lifecycle event, protocol event),
+  // so no enumeration needs the new value added.
+  if(evidence.observed_head!==input.head_sha) return 'pr_head_mismatch';
+  return evidence.observed_base!==input.base_sha?'pr_base_mismatch':null;
 }
 
 // One bounded read batch in flight, off the claim / offer path. Advancing
@@ -115,7 +121,17 @@ export function createQueuedPrReviewWatch(store,{now=Date.now,read=readPullReque
         let evidence;
         try { evidence=await observeQueuedPrReview(JSON.parse(snapshot.payload),{now,read}); }
         catch { return null; } // Unknown / stale observations are not evidence.
-        if(!evidence||!canCheck()||!store.withdrawQueuedPrReview(snapshot,evidence)) return null;
+        if(!evidence||!canCheck()) return null;
+        // Re-observe immediately before withdrawing: evidence up to 15s old
+        // must not withdraw a review whose PR was closed (or base moved) and
+        // then reopened (or restored) inside that window, which claim-time
+        // preflight would now accept. Only stale candidates pay the second
+        // read; a restored, unknown or incomplete re-observation (null)
+        // withdraws nothing, and withdrawal uses the fresh evidence/reason.
+        let fresh;
+        try { fresh=await observeQueuedPrReview(JSON.parse(snapshot.payload),{now,read}); }
+        catch { return null; }
+        if(!fresh||!canCheck()||!store.withdrawQueuedPrReview(snapshot,fresh)) return null;
         onWithdraw(snapshot.request_id);
         return snapshot.request_id;
       }));

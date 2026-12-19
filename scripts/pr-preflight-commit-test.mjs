@@ -76,7 +76,7 @@ try {
     return row;
   }});
   assert.deepEqual((await check()).sort(),[merged.candidate.request_id,moved.candidate.request_id].sort());
-  assert.deepEqual(reads.sort(),[11,12,13],'do not poll queued builds or earlier expired/terminal rows');
+  assert.deepEqual(reads.sort(),[11,11,12,12,13],'do not poll queued builds or earlier expired/terminal rows; a stale candidate is re-observed once before withdrawal');
   assert.deepEqual(notices.sort(),[merged.candidate.request_id,moved.candidate.request_id].sort());
   assert.equal(store.get(moved.candidate.request_id).cancelled_reason,'pr_head_mismatch');
   assert.equal(store.get(merged.candidate.request_id).cancelled_reason,'pr_closed');
@@ -90,21 +90,38 @@ try {
   // neither moves the pinned head.
   const closedSameHead=await submitReview('req_pr_watch_closed_same_head',17);
   const baseMoved=await submitReview('req_pr_watch_base_moved',18);
+  // A PR closed / base-moved at first observation but reopened / restored by
+  // the re-observation immediately before withdrawal stays queued: claim-time
+  // preflight would accept it now, so the stale evidence must not withdraw it.
+  const flapClosed=await submitReview('req_pr_watch_flap_closed',19);
+  const flapBase=await submitReview('req_pr_watch_flap_base',20);
+  const seen=new Map();
   const checkStale=pr.createQueuedPrReviewWatch(store,{now:()=>now,read:async input=>{
     const row=verified(input);
+    const nth=(seen.get(input.pr_number)??0)+1; seen.set(input.pr_number,nth);
     if(input.pr_number===17)row.state='closed';
     if(input.pr_number===18)row.base.sha='c'.repeat(40);
+    if(input.pr_number===19&&nth===1)row.state='closed';
+    if(input.pr_number===20&&nth===1)row.base.sha='c'.repeat(40);
     return row;
   }});
   assert.deepEqual((await checkStale()).sort(),[baseMoved.candidate.request_id,closedSameHead.candidate.request_id].sort());
   assert.equal(store.get(closedSameHead.candidate.request_id).cancelled_reason,'pr_closed');
-  assert.equal(store.get(baseMoved.candidate.request_id).cancelled_reason,'pr_head_mismatch');
+  assert.equal(store.get(baseMoved.candidate.request_id).cancelled_reason,'pr_base_mismatch','a moved base is named as such, not as a moved head');
+  for(const {candidate} of [flapClosed,flapBase]){
+    assert.equal(store.get(candidate.request_id).status,'queued','restored before withdrawal: not withdrawn on stale evidence');
+    assert.equal(store.get(candidate.request_id).cancelled_reason,null);
+  }
+  assert.equal(seen.get(19),2,'stale candidate re-observed before withdrawal');
+  assert.equal(seen.get(20),2,'stale candidate re-observed before withdrawal');
 
   const race=await submitReview('req_pr_watch_claim_race',15);
   let resolveRead,markRead;
   const started=new Promise(resolve=>{markRead=resolve;});
+  let raceReads=0;
   const raceWatch=pr.createQueuedPrReviewWatch(store,{now:()=>now,read:input=>{
     if(input.pr_number!==15)return Promise.resolve(verified(input));
+    if(++raceReads>1)return Promise.resolve({...verified(input),head:{sha:'c'.repeat(40),repo:{full_name:input.github_repo}}});
     markRead();
     return new Promise(resolve=>{resolveRead=()=>resolve({...verified(input),head:{sha:'c'.repeat(40),repo:{full_name:input.github_repo}}});});
   },onWithdraw:()=>assert.fail('a claimed review was withdrawn')});
