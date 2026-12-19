@@ -40,3 +40,34 @@ test('the final publication cut reads after the awaited claim and refuses any dr
       'a completely injected inert capability only validates the exact fixture tuple');
   }
 });
+
+test('native publication refuses an explicit write before offering it or touching fixture I/O',async()=>{
+  const { materialize, materializeDecision, publicationReasonHelp }=await import('../src/patch-apply.mjs');
+  const id='fixture_publication',repo='example/fixture',base_sha='a'.repeat(40);
+  const unexpected=()=>assert.fail('native refusal must not inspect the forge or prepare a patch');
+  const grant={mode:'standing',grant:['repo:'+repo],draft:true};
+  const authority={relationship_id:'fixture',publish_grant:['repo:'+repo]};
+  for(const publication of ['branch','draft']) {
+    const got={request_id:id,status:'finished',publication_authority:authority,
+      assignment:{inputs:[{github_repo:repo,base_sha}]},
+      report:{outcome:'completed',delegated_result:{requirements:{publication}},
+        workspace_evidence:{patch_artifact:{artifact_id:'fixture_patch',size:1,sha256:'b'.repeat(64)}}}};
+    for(const options of [{dryRun:true},{approve:true},{standingOnly:true},{branchOnly:true},{requireDraft:true}]) {
+      const result=await materialize({id,got,dir:'/unused',grantFile:'/unused',download:unexpected,
+        recheck:unexpected,routeQualified:unexpected,...options});
+      assert.equal(result.outcome,'refused_before_write');
+      assert.equal(result.refusal,'publication_dispatch_unenforced');
+      assert.equal(result.decision.push,false);
+      assert.equal(result.decision.draft_pr,false);
+      assert.equal(result.decision.needs_approval,false);
+      assert.equal(result.patch_available,true);
+      assert.equal(result.published,false);
+    }
+    assert.equal(materializeDecision(grant,repo,id,authority,unexpected,publication).reason,'publication_dispatch_unenforced');
+  }
+  for(const reason of ['publication_dispatch_unenforced','draft_route_unfenced','draft_not_requested','base_moved_archive_only']) {
+    const help=publicationReasonHelp(reason,id);
+    assert.match(help,/dalan apply/);
+    assert.doesNotMatch(help,/--branch-only|dalan materialize/);
+  }
+});
