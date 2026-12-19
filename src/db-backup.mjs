@@ -38,6 +38,35 @@ export function inspectDatabase(file, { integrity = false } = {}) {
   } finally { db?.close(); }
 }
 
+// The backup name must survive before a witness is allowed to name it.
+export function witnessManualBackup(dest, record, io=fs) {
+  let owned, attempted=false;
+  const syncParent=()=>{
+    const fd=io.openSync(path.dirname(dest),'r');
+    try {io.fsyncSync(fd);} finally {io.closeSync(fd);}
+  };
+  try {
+    owned=io.lstatSync(dest);
+    if(!owned.isFile())throw new Error('the sealed copy is not a regular file');
+    syncParent();
+    attempted=true;
+    return record({syncNamespace:true});
+  } catch(error) {
+    if(attempted&&error.checkpointPublicationUnconfirmed!==false) {
+      throw Object.assign(fail(error.code??'backup_failed',`${error.message} The sealed copy at ${dest} was left in place because witness publication could not be confirmed. This is not a verified backup.`),
+        {checkpointPublicationUnconfirmed:true});
+    }
+    let removed=false;
+    try {
+      const current=io.lstatSync(dest);
+      if(owned?.isFile()&&current.isFile()&&current.dev===owned.dev&&current.ino===owned.ino){
+        io.unlinkSync(dest);syncParent();removed=true;
+      }
+    } catch { /* Do not claim an unconfirmed cleanup. */ }
+    throw fail(error.code??'backup_failed',`${error.message} ${removed?`The copy at ${dest} was removed.`:`Cleanup at ${dest} was not confirmed; inspect the pathname before retrying.`}`);
+  }
+}
+
 // `dalan backup`: a consistent copy of the live database at `out`, mode 0600, sealed to the owner's storage key like a pre-upgrade copy
 // (v3: an owner-encrypted snapshot, key custody with the owner). With no usable key it refuses with `owner_key_required` and writes nothing,
 // never a plain copy. The plain copy exists only as a scratch file beside the live database, which already holds the same bytes; it is
@@ -90,10 +119,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
   } finally {
     if (scratchMade) discardScratch(scratch);
   }
-  // A copy with no checkpoint could never be restored, so a checkpoint that cannot be recorded removes the copy.
-  let witness;
-  try { witness = writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile, { adopt: true }), homeIdOf(dbFile), { kind: 'backup', state, issuer, copy: path.basename(dest) }); }
-  catch (error) { try { fs.unlinkSync(dest); } catch { /* ignore */ } throw fail(error.code ?? 'backup_failed', `${error.message} The copy at ${dest} was removed.`); }
+  const witness = witnessManualBackup(dest,options=>writeWitness(witnessRoot ?? defaultWitnessRoot(dbFile, { adopt: true }), homeIdOf(dbFile), { kind: 'backup', state, issuer, copy: path.basename(dest), ...options }));
   return { path: dest, size: fs.statSync(dest).size, schema: info.schema, encrypted: true, witness_generation: witness.witness_generation };
 }
 

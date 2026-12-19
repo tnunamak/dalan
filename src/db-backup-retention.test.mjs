@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {Store,SUPPORTED_SCHEMA_VERSION} from './store.mjs';
-import {backupDatabase,listCopies} from './db-backup.mjs';
+import {backupDatabase,listCopies,witnessManualBackup} from './db-backup.mjs';
 import {dbBackupCommand} from './db-backup-cli.mjs';
 import {backupBeforeMigration} from './pre-migration-backup.mjs';
 import {snapshotKey} from './upgrade-snapshot.mjs';
@@ -151,4 +151,25 @@ test('an aged-out backup checkpoint leaves the candidate untouched and reports i
   const fresh=makeManagedBackup(file,{witnessRoot,keep:1});
   assert.ok(fs.existsSync(old.path));
   assert.ok(fresh.backup_retention.refusals.some(row=>row.code==='managed_backup_provenance_unavailable'&&row.path===old.path));
+});
+
+
+test('manual backup confirms its parent before witness and holds an uncertain copy',()=>{
+  const file='/fixture/manual-copy', calls=[], identity={isFile:()=>true,ino:2,dev:1};
+  const io={lstatSync:()=>identity,openSync:p=>{calls.push('open:'+p);return 3;},
+    fsyncSync:()=>calls.push('sync'),closeSync:()=>calls.push('close'),unlinkSync:()=>calls.push('unlink')};
+  const record=options=>{calls.push('witness');assert.equal(options.syncNamespace,true);return 'confirmed';};
+  assert.equal(witnessManualBackup(file,record,io),'confirmed');
+  assert.deepEqual(calls,['open:/fixture','sync','close','witness']);
+  calls.length=0;
+  assert.throws(()=>witnessManualBackup(file,()=>{throw Object.assign(Error('fixture uncertain'),{code:'witness_unavailable',checkpointPublicationUnconfirmed:true});},io),
+    e=>e.checkpointPublicationUnconfirmed===true&&e.message.includes('left in place'));
+  assert.ok(!calls.includes('unlink'));
+  calls.length=0;
+  assert.throws(()=>witnessManualBackup(file,()=>{throw Object.assign(Error('fixture refused before publish'),{code:'witness_unavailable',checkpointPublicationUnconfirmed:false});},io),/was removed/);
+  assert.ok(calls.includes('unlink'));
+  calls.length=0;
+  assert.throws(()=>witnessManualBackup(file,()=>assert.fail('witness ran without a confirmed parent'),
+    {...io,fsyncSync:()=>{throw Error('fixture sync refused');}}),/Cleanup .* not confirmed/);
+  assert.ok(calls.includes('unlink'));
 });
