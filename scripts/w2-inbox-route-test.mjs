@@ -26,7 +26,7 @@ async function fixture(t) {
   };
   const add=(s,jobId,kind)=>Number(s.db.prepare("INSERT INTO continuing_events(request_id,kind,at,source) VALUES(?,?,?,'inert-fixture')")
     .run(jobId,kind,new Date().toISOString()).lastInsertRowid);
-  h.inspect(s=>{seed(s,id);poison=add(s,id,'unknown-detached-v0');add(s,id,'accepted');add(s,id,'accepted');});
+  h.inspect(s=>{seed(s,id);poison=add(s,id,'unknown-detached-v0');add(s,id,'accepted');add(s,id,'accepted');s.settlement.drain();}); // the seeded database carries the clock anchor a bridge that ran before keeps
   await h.start();
   const hdr={'x-owner-capability':owner};
   const page=(installation,extra={})=>h.admin(seal+'?'+q({id,installation_ref:installation,harness:'fixture-harness',limit:'1',...extra}),null,hdr);
