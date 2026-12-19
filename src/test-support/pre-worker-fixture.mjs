@@ -92,6 +92,8 @@ export function preWorkerFixture(store) {
     db.prepare('UPDATE claims SET lease_deadline_monotonic_ms=NULL,lease_boot_id=NULL').run();
   dropEmptyPost54FixtureState(db);
   db.prepare("DELETE FROM bridge_state WHERE key='continuing-events-backfill-v1'").run();
+  // The old-schema database predates the legacy T3 readback pass, whose marker the current open wrote.
+  db.prepare("DELETE FROM bridge_state WHERE key='w2:legacy-t3-readback-v1'").run();
   db.exec('DROP TRIGGER IF EXISTS subscriptions_encrypted_insert; DROP TRIGGER IF EXISTS subscriptions_encrypted_update');
   for(const row of db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND (name LIKE '%_immutable' OR name='claims_lane_key_epoch' OR name LIKE 'w1\\_claims\\_%' ESCAPE '\\' OR name LIKE 'w1\\_witness\\_claims\\_%' ESCAPE '\\')").all()) db.exec(`DROP TRIGGER ${row.name}`);
   db.exec(`DROP INDEX artifacts_alias;
