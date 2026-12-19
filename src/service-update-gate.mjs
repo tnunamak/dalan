@@ -7,7 +7,7 @@ import { acquireUpdateLock } from './service-update-lock.mjs';
 
 const JOURNAL = 'update-transaction.json';
 const ATTEMPT = 'recovery-attempt';
-const PHASES = new Set(['prepared', 'switched', 'committed']);
+const PHASES = new Set(['prepared', 'switched', 'committed', 'forward_retaining']);
 // What a refused rollback leaves (src/service-update.mjs `keepForward`); the same names src/service.mjs `isServiceHomeEntry` accepts.
 const KEPT = /^update-backup\.kept-[0-9TZ]+-[0-9]+$/;
 const real = dir => { try { return fs.realpathSync(dir); } catch { return path.resolve(dir); } };

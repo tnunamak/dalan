@@ -250,7 +250,8 @@ const privateKeptDirectory=(stat,uid)=>stat.isDirectory()&&(stat.mode&0o077n)===
 
 // Caller serializes this with the existing update lock. A missing active
 // directory is not evidence of archival: find one exact journal-linked copy.
-export function retainCommittedUpdateFallback(home,{io=fs,name,verify,uid=BigInt(process.getuid())}) {
+export const UPDATE_CLEANUP_UNCONFIRMED='update_cleanup_unconfirmed';
+export function retainUpdateFallback(home,{io=fs,name,verify,uid=BigInt(process.getuid())}) {
   const active=path.join(home,'update-backup'), journal=path.join(home,'update-transaction.json');
   try {
     const journalIdentity=statNamed(journal,io);
@@ -297,8 +298,18 @@ export function retainCommittedUpdateFallback(home,{io=fs,name,verify,uid=BigInt
     if(present(active,io)||!sameInode(expected,statNamed(retained,io))||
         !sameInode(journalIdentity,statNamed(saved,io))||!sameInode(journalIdentity,statNamed(journal,io)))
       throw restoreRecoveryRequired();
-    io.unlinkSync(journal);
-    syncNamedDirectory(home,io);
+    // At this point the exact fallback and its marker are durably retained.
+    // An unconfirmed retirement cannot authorize rollback or disposal.
+    let journalUnlinked=false;
+    try { io.unlinkSync(journal);journalUnlinked=true;syncNamedDirectory(home,io); }
+    catch(cause) {
+      throw Object.assign(new Error('The fallback is retained, but retirement of the active update journal was not confirmed.',{cause}),
+        {code:UPDATE_CLEANUP_UNCONFIRMED,kept,fallback_retained:true,journalUnlinked});
+    }
     return kept;
-  } catch(error) {if(error.code==='restore_recovery_required')throw error;throw restoreRecoveryRequired(error);}
+  } catch(error) {
+    if(error.code==='restore_recovery_required'||error.code===UPDATE_CLEANUP_UNCONFIRMED)throw error;
+    throw restoreRecoveryRequired(error);
+  }
 }
+export const retainCommittedUpdateFallback=retainUpdateFallback;
