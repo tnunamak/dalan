@@ -115,7 +115,7 @@ export function createPublicationOperations({ db, clock, transaction }) {
     const claimed = op.claim_id ? op.claim_expires_ms - PUBLICATION_CLAIM_MS : 0;
     return clock() < Math.max(op.created_ms, seen, claimed);
   };
-  // A claim that was never settled, or an uncertain stage past its bound, is resolved here by the Store clock, on any touch of the row.
+  // Resolve an unsettled claim or expired reconciliation bound on a writer or scheduled sweep, never on a passive read.
   function sweep(op) {
     const now = clock();
     if (op.terminal) return get(op.op_id);
@@ -205,8 +205,8 @@ export function createPublicationOperations({ db, clock, transaction }) {
 
   return {
     // The stored operation for the caller that must check an old fact against it (who the publisher was when the branch was sent).
-    peek: input => transaction(() => { const op = get(input?.op_id); return { ok: true, op: op ? view(sweep(op)) : null }; }),
-    show: opId => transaction(() => { const op = get(opId); return view(op && sweep(op)); }),
+    peek: input => ({ ok: true, op: view(get(input?.op_id)) }),
+    show: opId => view(get(opId)),
     // The bridge's periodic maintenance (v3:495): an unresolved operation reaches its bound without any caller touching it.
     // M-024: any row past its reconciliation bound is due, in every stage, not only an uncertain one; sweep gives it its one terminal.
     // Returns how many operations ended as publication_indeterminate in this pass; an operation that ends published is not counted (R-018).

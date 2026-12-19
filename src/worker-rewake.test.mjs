@@ -415,3 +415,18 @@ for(const legacyCursor of [false,true])test('notice discovery alone leaves an ea
   assert.throws(()=>checkRestore({witnessRoot,homeId,candidate,issuer,live:historyState(file)}),
     {reason:'rollback_past_new_commit'});
 });
+
+test('dry-run T3 notices do not spend dispatch slots or hide a webhook for their own job',t=>{
+  const {store}=fixture(t);
+  const previous=process.env.DALAN_T3_DRY_RUN;
+  t.after(()=>{if(previous===undefined)delete process.env.DALAN_T3_DRY_RUN;else process.env.DALAN_T3_DRY_RUN=previous;});
+  process.env.DALAN_T3_DRY_RUN='1';
+  store.db.prepare("UPDATE assignments SET delivery='t3:fixture-thread',delivery_adapter='t3' WHERE request_id=?").run(request);
+  store.db.prepare("UPDATE notifications SET next_at=1 WHERE kind='event'").run();
+  const add=store.db.prepare("INSERT INTO notifications(id,request_id,kind,state,next_at,created_at) VALUES(?,?,'blocker','pending',0,'2020-01-01')");
+  for(let i=0;i<10;i++)add.run('fixture-held-'+i,request);
+  const due=store.due();
+  assert.deepEqual(due.map(row=>[row.kind,row.request_id]),[['event',request]]);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM notifications WHERE kind='blocker' AND state='pending' AND attempts=0").get().n,10);
+  assert.ok(store.startAttempt(due[0].id,null),'the webhook still passes its separate writer proof');
+});

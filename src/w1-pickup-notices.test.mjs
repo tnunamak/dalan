@@ -198,7 +198,7 @@ test('terminal settlement closes open episodes without a healthy mark',t=>{
   assert.equal(h.episodes()[0].closed_reason,'cancelled');
 });
 
-test('Store: the due scan, the lazy owner read and the alert path share one episode',async t=>{
+test('Store: passive status never opens an episode; scheduled due scan and alerts share one',async t=>{
   const root=mkdtempSync(join(tmpdir(),'dalan-pickup-notice-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
   let now=origin;
   const store=new Store(join(root,'bridge.db'),{now:()=>now});t.after(()=>store.db.close());
@@ -211,6 +211,8 @@ test('Store: the due scan, the lazy owner read and the alert path share one epis
   now+=PICKUP_NOTICE_THRESHOLDS_MS['180s']+S;
   store.deadlineCapacity=()=>({state:'known',free_lanes:2});
   store.allDeadlineLanesStarted=()=>false;
+  store.status();
+  assert.equal(store.db.prepare('SELECT count(*) n FROM pickup_notice_episodes').get().n,0);
   store.sweepDispatchDeadlines();
   const status=store.status();
   const item=status.by_worker['dot'].pickup.items[0];

@@ -340,6 +340,11 @@ test('W3-40 the deadlines are persisted at reservation, never reset, and at most
     clock.t += PUBLICATION_RECONCILE_MS - 1;
     assert.equal(store.publication.show(id2).terminal, null);
     clock.t += 2;
+    const changes = store.db.prepare('SELECT total_changes() n').get().n;
+    assert.equal(store.publication.show(id2).terminal, null);
+    assert.equal(store.publication.peek({op_id:id2}).op.terminal, null);
+    assert.equal(store.db.prepare('SELECT total_changes() n').get().n, changes);
+    store.sweepPublications();
     const ended = store.publication.show(id2);
     assert.equal(ended.terminal, 'publication_indeterminate');
     const at = ended.terminal_detail;
@@ -381,6 +386,7 @@ test('W3-43 a dispatch with no settle is uncertain and is read back read-only, n
     assert.equal(held.stage, 'reserved_branch');
     // The claim lapses: the stage is uncertain, and the next run only reads the remote.
     clock.t += PUBLICATION_CLAIM_MS + 1000;
+    store.sweepPublications();
     assert.equal(store.publication.show(held.op_id).stage, 'dispatch_uncertain');
     assert.equal(store.publication.show(held.op_id).uncertain_stage, 'branch');
     await f.publish(f.makeRow('ledger_crash_1'), { ledger: ledgerOver(store, { trace: f.trace }) });
@@ -446,6 +452,7 @@ test('W3-44 an uncertain stage ends once as indeterminate, and late evidence is 
     admitJob(store, 'ledger_note_1');
     const opId = uncertain(store, 'ledger_note_1');
     clock.t += PUBLICATION_RECONCILE_MS + 1;
+    store.sweepPublications();
     const ended = store.publication.show(opId);
     assert.equal(ended.terminal, 'publication_indeterminate');
     assert.deepEqual(ended.terminal_detail, { stage: 'branch', target: ended.branch_ref, prior_effect: 'none', fence: 'retained' });
@@ -468,7 +475,7 @@ test('W3-44 an uncertain stage ends once as indeterminate, and late evidence is 
     // A job with no return binding: the evidence is kept and says the notice had nowhere to go.
     const bare = uncertain(store, 'ledger_note_2');
     clock.t += PUBLICATION_RECONCILE_MS + 1;
-    store.publication.show(bare);
+    store.sweepPublications();
     const none = store.publication.observe({ op_id: bare, kind: 'branch_head', head: sha(2) });
     assert.equal(none.op.observations.at(-1).notice, 'no_destination');
     assert.equal(none.op.terminal, 'publication_indeterminate');
@@ -614,6 +621,7 @@ test('M-064 a branch whose draft was claimed before is only read back on the nex
     await refused(f.publish(row, { ledger: killed }));
     assert.equal(f.pushes(), 1); assert.equal(f.creates(), 0);
     clock.t += PUBLICATION_CLAIM_MS + 1000;
+    store.sweepPublications();
     const [held] = store.publication.forRequest('m064_claimed_1');
     assert.equal(store.publication.show(held.op_id).stage, 'dispatch_uncertain');
     await refused(f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) }));
@@ -716,6 +724,7 @@ test('W3-18 a retry of an uncertain linked run adopts its number, and a selectio
     await f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }) });
     await f.publish(row, { ledger: dyingAfterReserve(), prBase: 'release', branchOnly: true }).catch(() => {});
     clock.t += PUBLICATION_CLAIM_MS + 1000;
+    store.sweepPublications();
     assert.equal(store.publication.show('ledger_adopt_1~2').stage, 'dispatch_uncertain');
     const pushes = f.pushes();
     // Run 3 asks for the same thing: it adopts generation 2 (the ledger's own rules apply), and mints no generation 3.
@@ -999,6 +1008,7 @@ test('W3-45 accept_observed takes only a draft read back under the current draft
     const d = P.reserve({ stage: 'draft', ...intent('ledger_acc_1') }); assert.equal(d.ok, true);
     assert.equal(P.settle({ op_id: op.op_id, claim: d.claim, outcome: 'unknown' }).ok, true);
     clock.t = op.reconcile_deadline_ms + 1;
+    store.sweepPublications();
     assert.equal(P.show(op.op_id).terminal, 'publication_indeterminate');
     const early = P.resolve({ op_id: op.op_id, action: 'accept_observed', reason: 'owner saw a pull request' });
     assert.equal(early.ok, false); assert.equal(early.code, 'observation_does_not_match');
@@ -1150,6 +1160,7 @@ test('M-218 after abandon_with_tombstone the owner can publish the same job agai
     const row = f.makeRow('ledger_tomb_1');
     await f.publish(row, { ledger: dying }).catch(() => {});
     clock.t += PUBLICATION_CLAIM_MS + 1000;
+    store.sweepPublications();
     assert.equal(store.publication.show('ledger_tomb_1~1').stage, 'dispatch_uncertain');
     // While generation 1 is unsettled, a new operation is refused by the caller and by the Store.
     const early = await refused(f.publish(row, { ledger: ledgerOver(store, { trace: f.trace }), newOperation: true }));

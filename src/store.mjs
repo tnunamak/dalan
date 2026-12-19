@@ -8552,6 +8552,9 @@ export class Store {
   }
   due() { return this.inTransaction(()=>{
     const sendCap=10, oldestSize=16, tailSize=48, now=Date.now();
+    const t3DryRun=readEnv('DALAN_T3_DRY_RUN')==='1';
+    const isT3Assignment=t3DryRun?this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND
+      (delivery='t3' OR delivery GLOB 't3:?*')`):null;
     const blocked=this.destinationBlockRecheck();
     const compare=(a,b)=>a[0]-b[0] || (a[1]===b[1]?0:a[1]<b[1]?-1:1) || (a[2]===b[2]?0:a[2]<b[2]?-1:1);
     const key=row=>[row.next_at,row.created_at,row.id];
@@ -8567,6 +8570,8 @@ export class Store {
     const ready=[];
     const consider=({result_ready,...row})=>{
       if(!result_ready)return;
+      // A dry-run owner send consumes no dispatch credit. Webhook events are not owner sends.
+      if(isT3Assignment&&row.kind!=='event'&&row.request_id&&isT3Assignment.get(row.request_id))return;
       if(row.kind==='event'&&['submit','rewake'].includes(row.wake_kind)&&!this.workerWakeProofReady(row,this.workerWakeNamedRequest(row)))return;
       if(this.workerWakeSourceReady(row,blocked)) ready.push(row);
     };
@@ -8914,8 +8919,6 @@ export class Store {
   status({limits=this.limits,capacity=this.capacity}={}) {
     // Queued counts are live: rows past valid_until are reported as queued_expired, and protocol jobs past retention are
     // left out, never counted as queue, cap or throttle room.
-    // An authorized owner read also runs the due scan, so a notice does not wait for the periodic sweep.
-    try { this.scanPickupNotices(); } catch { /* a read still answers */ }
     const queuedExpired=this.queuedExpired(), queuedExpiredRequeued=this.queuedExpiredRequeued();
     const counts=this.db.prepare(`SELECT status,count(*) count FROM assignments WHERE status<>'queued' OR (${live(this.nowMs())} AND ${claimable('assignments')}) GROUP BY status`).all().filter(x=>x.count>0);
     const sub=this.db.prepare("SELECT * FROM subscriptions WHERE worker='dot' ORDER BY verified_at DESC LIMIT 1").get();
