@@ -46,6 +46,7 @@ export class AckLedger {
       if((fs.statSync(file).mode&0o777)!==0o600) throw new Error('acknowledgment ledger must be mode 0600');
       this.db.exec(`PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS acknowledgments(${TABLE}) WITHOUT ROWID;`);
       migrateIdentity(this.db);
+      this.db.exec('CREATE TABLE IF NOT EXISTS acceptance_effects(event_id TEXT NOT NULL,binding_sha256 TEXT NOT NULL,effect_key TEXT NOT NULL,PRIMARY KEY(event_id,binding_sha256)) WITHOUT ROWID');
       if(this.db.prepare('PRAGMA integrity_check').get().integrity_check!=='ok') throw new Error('acknowledgment ledger integrity check failed');
     } catch(error) { this.db.close(); throw new Error(`acknowledgment ledger unavailable: ${error.message}`,{cause:error}); }
   }
@@ -64,10 +65,17 @@ export class AckLedger {
       WHERE event_id=? AND binding_sha256=? AND body_sha256=?`)
       .get(key.eventId,key.bindingSha256,key.bodySha256)?.acknowledged_at??null;
   }
-  record(key,at=new Date().toISOString()) {
+  exactEffect(key) {
+    return this.db.prepare(`SELECT e.effect_key FROM acceptance_effects e JOIN acknowledgments a USING(event_id,binding_sha256)
+      WHERE a.event_id=? AND a.binding_sha256=? AND a.body_sha256=?`)
+      .get(key.eventId,key.bindingSha256,key.bodySha256)?.effect_key??null;
+  }
+  record(key,at=new Date().toISOString(),effectKey=null) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare('INSERT INTO acknowledgments(event_id,body_sha256,binding_sha256,acknowledged_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING').run(key.eventId,key.bodySha256,key.bindingSha256,at);
+      const added=this.db.prepare('INSERT INTO acknowledgments(event_id,body_sha256,binding_sha256,acknowledged_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING')
+        .run(key.eventId,key.bodySha256,key.bindingSha256,at).changes===1;
+      if(added&&effectKey) this.db.prepare('INSERT INTO acceptance_effects VALUES(?,?,?)').run(key.eventId,key.bindingSha256,effectKey);
       this.db.exec('COMMIT');
     } catch(error) { this.db.exec('ROLLBACK'); throw new Error(`acknowledgment ledger write failed: ${error.message}`,{cause:error}); }
   }

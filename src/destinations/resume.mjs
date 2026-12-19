@@ -217,14 +217,27 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
     return null;
   }
   const uncertain=sendStarted=>answer('uncertain','resume send unconfirmed; recover the original work from the inbox',sendStarted);
+  function hasVerifiedResumeStart(item,row,prompt) {
+    const revision=Number.isSafeInteger(row.revision)&&row.revision>=0?row.revision:0;
+    try { return !!store.db?.prepare(`SELECT 1 FROM w2_effects e JOIN w2_bindings b ON b.binding_id=e.binding_id
+      JOIN w2_installations i ON i.installation_id=e.installation_id AND i.incarnation=e.incarnation
+      JOIN w2_host_receipts r ON r.effect_key=e.effect_key AND r.installation_id=i.installation_id AND r.incarnation=i.incarnation
+      WHERE e.owner_ref=? AND e.request_id=? AND e.event_id=? AND e.revision=? AND e.body_digest=?
+        AND e.action_kind='continue' AND e.caller='receiver' AND e.state IN ('turn_started','used')
+        AND b.route=? AND b.enabled=1 AND b.generation=e.generation AND i.state='active' AND r.stage='turn_started'`)
+      .get(W2_OWNER,row.request_id,item.id,revision,createHash('sha256').update(prompt).digest('hex'),`resume:${resumeRouteOf(row)}`); }
+    catch { return false; }
+  }
   async function reconcile(item,row) {
     try {
       const latest=store.get(item.request_id), prompt=recoverPrompt(item,latest);
       // Match acknowledgements made before the no-shell instruction or the typed recover call.
       const previous=prompt?.replace('Only dalan_work_recover reads the result. Shell commands are not available in this turn.\n','');
       const legacy=legacyPromptFor(item,latest);
-      if(ledger&&prompt&&sameRow(row,latest)&&binding(latest).ok&&
-        [prompt,previous,legacy].some(text=>text&&ledger.has(ackKey(item,latest,text)))) return {state:'confirmed'};
+      if(prompt&&sameRow(row,latest)&&binding(latest).ok) {
+        if(ledger&&[prompt,previous,legacy].some(text=>text&&ledger.has(ackKey(item,latest,text)))) return {state:'confirmed'};
+        if(hasVerifiedResumeStart(item,latest,prompt)) return {state:'confirmed',reason:'recovered from exact signed resume receipt'};
+      }
     } catch {}
     return {state:'ambiguous',reason:'no matching durable resume acknowledgment; recover the original work from the inbox'};
   }
@@ -276,7 +289,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         if(!ledger) return hold(item,'durable resume acknowledgment ledger unavailable');
         const ack=ackKey(item,row,prompt), attempt=attemptKey(item,row);
         if(ledger.has(ack)) return answer('delivered','recovered from durable resume acknowledgment');
-        if(ledger.has(attempt)) return uncertain(false);
+        if(ledger.has(attempt)) return hasVerifiedResumeStart(item,row,prompt)?answer('delivered','recovered from exact signed resume receipt'):uncertain(false);
         const initial=await inspect(row); if(!initial.ok) return hold(item,initial.reason);
         const latest=await inspect(row);
         const current=store.get(item.request_id);
@@ -286,7 +299,7 @@ export function createResumeDestination({store,ackLedger,resumeBridgeHome,resume
         if(!latest.ok) return hold(item,latest.reason);
         if(initial.createdAt!==latest.createdAt) return hold(item,'resume binding changed before send');
         if(ledger.has(ack)) return answer('delivered','recovered from durable resume acknowledgment');
-        if(ledger.has(attempt)) return uncertain(false);
+        if(ledger.has(attempt)) return hasVerifiedResumeStart(item,row,prompt)?answer('delivered','recovered from exact signed resume receipt'):uncertain(false);
 
         // The Store's action ledger decides whether this wake may start (v3:347, 356, 358, 360): one reserve in one transaction,
         // then `sending` made durable before anything can start a turn. A refusal is a typed `inbox_only:` reason, never a retry.
