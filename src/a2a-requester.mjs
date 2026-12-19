@@ -9,10 +9,44 @@ const allowedId=/^[A-Za-z0-9_.:-]{1,128}$/;
 const invalid=()=>new RequestMalformedError('A single bounded text message and stable message ID are required.');
 const unsupported=()=>new UnsupportedOperationError('Only text submission, task status, and cancellation are supported.');
 
-// Startup rule for the inbound face, shared by the server and the offline pre-restart check.
-export function assertA2aRequesterConfig({builtin,worker,connection,target,workers}) {
-  if(!builtin||!worker||!connection||!target||worker===target||!workers.workers.has(worker)||!workers.workers.has(target))
-    throw Error('A2A requester requires built-in auth, one pinned requester connection and a separate configured worker');
+// Operator-selected startup approval for the optional requester-only route.
+const exact = (x,max=256) => typeof x==='string'&&x.length>0&&x.length<=max&&
+  x.trim()===x&&!/[\x00-\x1f\x7f]/.test(x);
+export function assertA2aRequesterConfig({builtin,worker,connection,target,workers,origin,installedOrigin,
+  issuer,subject,clientId,expiresAt,now=Date.now(),allowExpired=false}) {
+  const refuse=()=>{throw Error('A2A requester requires separate exact HTTPS origin, principal, connection and unexpired approval, and a different configured worker');};
+  let serving,authority;
+  try { serving=new URL(origin);authority=new URL(issuer); } catch { refuse(); }
+  const deadline=typeof expiresAt==='string'?Date.parse(expiresAt):NaN;
+  if(!builtin||!exact(worker)||!exact(connection)||!exact(target)||worker===target||
+    !workers?.workers?.has(worker)||!workers.workers.has(target)||!exact(subject)||!exact(clientId)||
+    serving.protocol!=='https:'||origin!==serving.origin||origin!==installedOrigin||
+    authority.origin!==origin||authority.username||authority.password||authority.search||authority.hash||
+    !Number.isFinite(now)||!Number.isFinite(deadline)||(!allowExpired&&deadline<=now)||new Date(deadline).toISOString()!==expiresAt)refuse();
+  return Object.freeze({worker,connection,target,origin,issuer,subject,clientId,expiresAt,deadline});
+}
+
+// Use only verified builtin principal facts, never a client/declaration name,
+// the request body or an operator header. The approval cannot outlive its deadline.
+export function permitsA2aRequester(profile,principal,{now,connectionIsLive}={}) {
+  if(!profile||!Number.isFinite(now)||now>=profile.deadline||principal?.builtin!==true||
+    principal.issuer!==profile.issuer||principal.subject!==profile.subject||principal.client_id!==profile.clientId||
+    principal.connection?.worker!==profile.worker||principal.connection_id!==profile.connection||
+    typeof principal.scopes?.has!=='function'||!principal.scopes.has('dalan.read')||!principal.scopes.has('dalan.work'))return false;
+  try { return connectionIsLive(profile.connection)===true; } catch { return false; }
+}
+
+// A previously paired requester connection must not become a performer if
+// its requester feature is later disabled. A distinct fresh worker pairing
+// has its own connection ID and is still checked normally.
+export function loadRequesterOnlyConnections(db,profile=null) {
+  if(profile){
+    db.exec('CREATE TABLE IF NOT EXISTS a2a_requester_only_connections(connection_id TEXT PRIMARY KEY) STRICT');
+    db.prepare('INSERT OR IGNORE INTO a2a_requester_only_connections VALUES(?)').run(profile.connection);
+  }
+  return new Set(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='a2a_requester_only_connections'").get()
+    ? db.prepare('SELECT connection_id FROM a2a_requester_only_connections').all().map(row=>row.connection_id)
+    : []);
 }
 
 export function createA2aRequester({db,endpoint,worker,authorize,credential,admin,redact=x=>x}) {
@@ -119,6 +153,7 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,admi
     return view(row,got.status==='claimed'?TaskState.TASK_STATE_WORKING:TaskState.TASK_STATE_SUBMITTED);
   }
   async function inspectFor(ctx,row){
+    if(!allowed(actor(ctx)))throw new TaskNotFoundError();
     const result=await inspect(row);
     if(!allowed(actor(ctx)))throw new TaskNotFoundError();
     return result;
@@ -155,6 +190,7 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,admi
         if(existing.intent_hash!==digest||!allowed(actor(ctx)))throw invalid();
       }
       if(!existing.submitted){
+        if(!allowed(actor(ctx)))throw new TaskNotFoundError();
         const owner=token(existing);
         let admitted;
         try { admitted=await admin('/submit',{method:'POST',token:owner,payload:{owner_token:owner,subagent_id:existing.context_id,consumer:`subagent:${existing.context_id}`,action:'return the result to the A2A client that sent the task',
@@ -166,6 +202,7 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,admi
           if(e.kind==='http'&&e.request_certainty==='declined')throw invalid();
           // A lost reply may have been a commit. Verify the exact original
           // receipt/handle before selecting a state; never create another task.
+          if(!allowed(actor(ctx)))throw new TaskNotFoundError();
           try { admitted=await admin('/get?id='+encodeURIComponent(existing.task_id)+'&peek=1',{token:owner}); } catch {}
         }
         if(!allowed(actor(ctx)))throw new TaskNotFoundError();
