@@ -10,14 +10,15 @@ import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { adminSocketPath } from '../src/admin-socket.mjs';
 import { defaultPath } from '../src/paths.mjs';
-import { fixtureEnv } from '../src/test-support/fixture-env.mjs';
+import { fixtureEnv, FIXTURE_PRELOAD_NODE_OPTIONS } from '../src/test-support/fixture-env.mjs';
 import { qualifyResumeReadbackFixture, recordedResumeFixture } from '../src/test-support/resume-readback-fixture.mjs';
 
 const repo = path.resolve(new URL('..', import.meta.url).pathname);
 const root = process.env.DOT_BRIDGE_TEST_TMP || path.join(os.homedir(), '.tmp');
 fs.mkdirSync(root, { recursive: true });
 const home = fs.mkdtempSync(path.join(root, 'status-resume-readback-'));
-const env = fixtureEnv(home, { DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1' });
+// The bridge needs the fixture supervisor edition (the fixture preload) for the current turn receipt to qualify.
+const env = fixtureEnv(home, { DOT_BRIDGE_PORT: '0', DOT_BRIDGE_ALLOW_INSECURE_PUBLIC: '1', DOT_BRIDGE_BIND_HOST: '127.0.0.1', NODE_OPTIONS: FIXTURE_PRELOAD_NODE_OPTIONS });
 const server = spawn(process.execPath, ['src/server.mjs'], { cwd: repo, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
 let output = '', errors = '', exited = false, port;
 const stopped = new Promise(resolve => server.once('exit', () => { exited = true; resolve(); }));
