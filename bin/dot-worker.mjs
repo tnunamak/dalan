@@ -3,7 +3,7 @@ import {assertBridgeDatabaseOpen,openBridgeDatabaseIfPresent,provisionEmptyBridg
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
-import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile } from '../src/paths.mjs';
+import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile,workerRepoDenialFile } from '../src/paths.mjs';
 import { readEnv } from '../src/env.mjs';
 import { parseResumeAddress } from '../src/destinations/index.mjs';
 import { metricsClientTimeoutMs } from '../src/metrics-deadline.mjs';
@@ -935,7 +935,8 @@ async function main() {
           }
         } finally { db?.close(); }
       }
-      result=updateWorkerRepoPolicy(file,name,action,repo);
+      const policyFile=action==='deny'?workerRepoDenialFile(file,defaultPath(home,'.config/dot-bridge/workers.json')):file;
+      result=updateWorkerRepoPolicy(policyFile,name,action,repo);
       if(!json) { result=`${name}: ${result.mode}${result.repos?.length?` (${result.repos.join(', ')})`:''}${result.denied?.length?` except ${result.denied.join(', ')}`:''}${result.reset_to_audited?.length?`\nthe audit log failed its checkpoint, so workers.json was reset to the audited grants; allow again: ${result.reset_to_audited.map(item=>`${item.worker}${item.repos.length?` (${item.repos.join(', ')})`:''}`).join('; ')}`:''}`; plainOutput=true; }
       break;
     }
