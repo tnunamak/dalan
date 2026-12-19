@@ -14,7 +14,7 @@ import { publisherCredentialDirs } from './publisher-credential.mjs';
 export const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'lost']);
 const ACTIVE = ['preparing', 'starting', 'working', 'stopping'];
 export const CAPS = Object.freeze({ perWorker: 3, perBridge: 6, queueDepth: 8 });
-export const RETENTION = Object.freeze({ logMs: 3 * 86_400_000, rowMs: 30 * 86_400_000, perRunBytes: 256 * 1024 ** 2, totalBytes: 5 * 1024 ** 3 });
+export const RETENTION = Object.freeze({ logMs: 3 * 86_400_000, rowMs: 30 * 86_400_000, manifestRetryMs: 7 * 86_400_000, perRunBytes: 256 * 1024 ** 2, totalBytes: 5 * 1024 ** 3 });
 const WRAPPER = fileURLToPath(new URL('./lent-wrapper.mjs', import.meta.url));
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const canonical = value => {
@@ -251,7 +251,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
         const identity = directoryIdentity(fd);
         if (r.manifest_dir_identity !== null && r.manifest_dir_identity !== undefined && r.manifest_dir_identity !== identity)
           throw new Error('run directory was replaced');
-        return use(fd, identity);
+        return use(fd, identity, rootFd);
       } finally { fs.closeSync(fd); }
     } finally { fs.closeSync(rootFd); }
   }
@@ -549,7 +549,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     }
   }
   async function reconcileAll() {
-    for (const r of db.prepare('SELECT * FROM lent_runs WHERE manifest_pending IS NOT NULL AND manifest_sha256 IS NULL').all()) publishManifest(r);
+    for (const r of db.prepare('SELECT * FROM lent_runs WHERE manifest_pending IS NOT NULL AND manifest_sha256 IS NULL').all()) publishManifest(expireManifest(r, now()));
     reconcileUnstarted();
     for (const r of db.prepare(`SELECT id FROM lent_runs WHERE state IN ('starting','working','stopping')`).all()) {
       try { await reconcile(r.id); } catch (error) { log({ kind: 'lent_reconcile_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
@@ -581,32 +581,68 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   }
 
   // ---- retention ---------------------------------------------------------------------------------------------------------
-  const dirBytes = dir => { let n = 0; const walk = d => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.isFile()) n += fs.statSync(p).size; } }; try { walk(dir); } catch { /* gone */ } return n; };
+  const dirBytes = dir => {
+    let bytes = 0;
+    const walk = d => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name), info = fs.lstatSync(p, { throwIfNoEntry: false });
+        if (info?.isDirectory()) walk(p);
+        else if (info?.isFile()) bytes += info.size;
+      }
+    };
+    try { walk(dir); } catch { /* count what remains readable */ }
+    return bytes;
+  };
+  function expireManifest(r, t) {
+    if (r.manifest_pending !== null && r.manifest_sha256 === null && t - Date.parse(r.ended_at) >= RETENTION.manifestRetryMs) {
+      // An abandoned publication has no committed digest. Never promote a file
+      // or publish different bytes; the owner read already says unavailable.
+      db.prepare(`UPDATE lent_runs SET manifest_pending=NULL
+        WHERE id=? AND manifest_pending=? AND manifest_sha256 IS NULL`).run(r.id, r.manifest_pending);
+      return row(r.id);
+    }
+    return r;
+  }
+  function cleanRun(r, removeDirectory) {
+    return withRunDirectory(r, (fd, identity, rootFd) => {
+      const dir = `/proc/self/fd/${fd}`;
+      for (const name of fs.readdirSync(dir)) {
+        if (removeDirectory || r.manifest_sha256 === null || name !== 'manifest.json')
+          fs.rmSync(heldPath(fd, name), { recursive: true, force: true });
+      }
+      if (removeDirectory) {
+        const linked = openAt(rootFd, r.id, { directory: true });
+        try {
+          // The run parent is bridge-owned; only remove this same, now-empty directory.
+          if (directoryIdentity(linked) === identity) fs.rmdirSync(heldPath(rootFd, r.id));
+        } finally { fs.closeSync(linked); }
+      }
+    });
+  }
   function purge({ force = false } = {}) {
     const t = now(), purged = [];
-    const terminal = db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL AND manifest_pending IS NULL AND (manifest_sha256 IS NOT NULL OR manifest_dir_identity IS NULL) ORDER BY ended_at").all();
-    let total = terminal.reduce((n, r) => n + dirBytes(r.dir), 0);
-    for (const r of terminal) {
-      const size = dirBytes(r.dir);
+    const terminal = db.prepare("SELECT * FROM lent_runs WHERE state IN ('succeeded','failed','cancelled','timed_out','lost') AND purged_at IS NULL ORDER BY ended_at").all();
+    const measured = terminal.map(original => {
+      const r = expireManifest(original, t);
+      let size = 0;
+      try { size = withRunDirectory(r, fd => dirBytes(`/proc/self/fd/${fd}`)); } catch { /* missing or replaced */ }
+      return { r, size };
+    });
+    let total = measured.reduce((n, {size}) => n + size, 0);
+    for (const { r, size } of measured) {
+      if (r.manifest_pending !== null) continue;
       if (force || t - Date.parse(r.ended_at) > RETENTION.logMs || size > RETENTION.perRunBytes || total > RETENTION.totalBytes) {
-        for (const name of fs.existsSync(r.dir) ? fs.readdirSync(r.dir) : []) if (name !== 'manifest.json') fs.rmSync(path.join(r.dir, name), { recursive: true, force: true });
+        try { cleanRun(r, false); } catch { continue; }
         db.prepare('UPDATE lent_runs SET purged_at=? WHERE id=?').run(iso(t), r.id);
         total -= size; purged.push(r.id);
       }
     }
     for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_sha256 FROM lent_runs WHERE ended_at IS NOT NULL AND ended_at < ?").all(iso(t - RETENTION.rowMs))) {
-      if (r.manifest_pending === null) {
-        // A bound row with no captured evidence may point to a replaced or
-        // unreadable directory. Expire the row, but leave those files alone.
-        if (r.manifest_sha256 !== null || r.manifest_dir_identity === null) fs.rmSync(r.dir, { recursive: true, force: true });
-      } else {
-        // Expire the pending receipt only at the existing row deadline. Never clean a path we could not open and bind.
-        try {
-          withRunDirectory(r, fd => {
-            for (const name of fs.readdirSync(`/proc/self/fd/${fd}`)) fs.rmSync(heldPath(fd, name), { recursive: true, force: true });
-          });
-        } catch { /* A missing or replaced directory is not ours to purge. */ }
-      }
+      try {
+        // A legacy row without a bound directory or published evidence cannot
+        // authorize deletion of today's contents at that name.
+        if (r.manifest_dir_identity !== null || r.manifest_sha256 !== null) cleanRun(r, true);
+      } catch { /* A missing or replaced directory is not ours to purge. */ }
       db.prepare('DELETE FROM lent_runs WHERE id=?').run(r.id);
     }
     return purged;

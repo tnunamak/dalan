@@ -187,3 +187,47 @@ test('restart preserves pre-capture cancellation and isolates a failed terminal 
   f.lent.purge({ force:true });
   assert.equal(fs.readFileSync(sentinel,'utf8'),'unchanged');
 });
+
+test('pending bytes count toward cap, then unavailable evidence and its directory expire', async t => {
+  const f = fixture(t), available = f.start('available');
+  await f.lent.cancel(available);
+  const pending = f.start('pending'), dir = f.lent.runDir(pending);
+  const file = path.join(dir, 'out', 'sparse-fixture');
+  fs.closeSync(fs.openSync(file, 'w'));
+  fs.truncateSync(file, RETENTION.totalBytes);
+  f.db.exec(`CREATE TRIGGER fixture_never_publish BEFORE UPDATE OF manifest_sha256 ON lent_runs
+    WHEN NEW.manifest_sha256 IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture unavailable storage'); END;`);
+  await f.lent.cancel(pending);
+  assert.equal(f.tools.owner.get(pending).manifest_status, 'pending');
+  assert.deepEqual(f.lent.purge(), [available], 'pending owned bytes count while pending run cannot yet be purged');
+  assert.equal(fs.statSync(file).size, RETENTION.totalBytes);
+
+  f.time(8 * 86_400_000);
+  assert.deepEqual(f.lent.purge(), [pending]);
+  assert.equal(f.tools.owner.get(pending).manifest_status, 'unavailable');
+  assert.equal(f.lent.row(pending).manifest_sha256, null);
+  assert.equal(fs.existsSync(file), false);
+  await f.reopen();
+  assert.equal(f.tools.owner.get(pending).manifest_status, 'unavailable');
+  f.time(RETENTION.rowMs);
+  f.lent.purge();
+  assert.equal(f.lent.row(pending), undefined);
+  assert.equal(fs.existsSync(dir), false);
+});
+
+test('queued replacement never launches and a working run without its directory releases capacity', async t => {
+  const f = fixture(t);
+  const queued = f.start('replace-queued'), queuedDir = f.lent.runDir(queued);
+  fs.renameSync(queuedDir, path.join(f.area, 'original-queued'));
+  fs.mkdirSync(queuedDir);
+  const cancelled = await f.lent.cancel(queued);
+  assert.equal(cancelled.state, 'cancelled');
+  assert.equal(f.tools.owner.get(queued).manifest_status, 'unavailable');
+  const working = f.start('remove-working');
+  f.db.prepare("UPDATE lent_runs SET state='working', cancel_requested_at=created_at WHERE id=?").run(working);
+  fs.rmSync(f.lent.runDir(working), { recursive: true });
+  await f.lent.recover();
+  assert.equal(f.lent.row(working).state, 'cancelled');
+  assert.equal(f.tools.owner.get(working).manifest_status, 'unavailable');
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM lent_runs WHERE state IN ('queued','preparing','starting','working','stopping')").get().n, 0);
+});
