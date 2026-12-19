@@ -1,3 +1,4 @@
+import {recordNonstoredAdmission,readAdmissionRecord} from './admission-accuracy.mjs';
 import {assertBridgeDatabaseOpen,provisionEmptyBridgeDatabase} from './restore-start-fence.mjs';
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
@@ -100,7 +101,7 @@ import { AckLedger, observeDeliveryAcceptance } from './ack-ledger.mjs';
 import { NotifyLedger, notifyKey } from './notify-ledger.mjs';
 import { createDrainRunner } from './drain-runner.mjs';
 import { renderAssignment, validateSubmissionAsync, canonicalGithubRepo } from './submission-policy.mjs';
-import { compileWorkOrder, reasonsFromError, strongest } from './work-order.mjs';
+import { compileWorkOrder, projectWorkOrderPreview, reasonsFromError, strongest } from './work-order.mjs';
 import { parseWorkerPushAsk, checkWorkerPushAsk, previewWorkerPushAsk, workerPushAsker } from './worker-self-push.mjs';
 import { requesterLocalContextMaxBytes, withholdRequesterText } from './requester-local-context.mjs';
 import { anyHeld, dueFollowups, followCarry, hasHeldFollowup, heldView, mayRun, notCompleted, priorOutcome, releaseBody, settle, submitAfter } from './held-followups.mjs';
@@ -2683,7 +2684,17 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
         try { store.assertWorkerConnection(requestId,a.claim_id,subject,worker,connectionId); guidanceClaim=a.claim_id; }
         catch { /* Ordinary status still reads; no publication guidance for an unverified holder. */ }
       }
-      return {...withheldFromOtherConnection(publicWorkerGet(withAvailableChecks(visible,true,worker,subject,null,connectionId)),otherConnection),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...(activeGrant&&!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
+      // The accepted witness is private to the current exact holder, not to a
+      // worker name, a rotated connection or a historical/status-only read.
+      const visibleAdmission=()=>{
+        if(!inputClaim||!activeGrant||row.cancellation_requested||otherConnection||store.parkedClaim(requestId,inputClaim))return {};
+        const grant=store.liveHeldClaim(requestId,inputClaim,subject,worker);
+        if(!grant||store.workerRunCapEnded(grant))return {};
+        try { store.assertWorkerConnection(requestId,inputClaim,subject,worker,connectionId); }
+        catch { return {}; }
+        return {admission_record:readAdmissionRecord(store.db,requestId,{worker:true})};
+      };
+      return {...withheldFromOtherConnection(publicWorkerGet(withAvailableChecks(visible,true,worker,subject,null,connectionId)),otherConnection),...visibleAdmission(),holds_your_slot:slot.holds_your_slot,uses_your_lane:slot.uses_your_lane,...(recovery?{recovery}:{}),...(activeGrant&&!store.isProtocolJob(requestId)?{question_limit:store.questionLimit(requestId)}:{}),...store.workerGetHeartbeat(row,worker,subject,a.claim_id),
         ...store.workerGetLease(requestId,worker,subject,a.claim_id,connectionId,touchedLease),
         checks_pending:!!pendingCheck,...(pendingCheck?{check_run_id:pendingCheck.id,reason:'checks_running'}:{}),
         ...pinnedSourceReply(row,principal,connectionId,a),guidance:(slot.slot_note?`${slot.slot_note} `:'')+store.guidanceFor(worker,row.assignment,guidanceClaim)+checkpointHint(strictJob||!activeGrant)+questionHint(strictJob||!activeGrant)+(pendingCheck?
@@ -3676,7 +3687,7 @@ const adminServer=http.createServer(async(req,res)=>{
             // No usable executor, or a required capability the backend does not declare verified: never degraded to a run without it.
             if(r.jobExecution==='host'&&(p.execution_scope==='implementation'||r.requiredCapabilities)) admitHostExecution(r.requiredCapabilities?.filter(name=>!ADAPTER_CAPABILITY_NAMES.includes(name)));
           },
-          validate:(p,{warnings})=>validateSubmissionAsync(p,{sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
+          validate:(p,{warnings,onPolicy})=>validateSubmissionAsync(p,{onPolicy,sensitiveScopeOverride:body.sensitive_scope_override??null,warnings,excludeSensitive:body.exclude_sensitive===true,review:body.review===true,worker:storedTarget??target??'dot',inheritedExclusions,
             privateOwnerProse,
             filteredHostRead:privateOwnerProse&&jobExecution==='host'&&body.exclude_sensitive===true,
             admittedNonRepoNames,
@@ -3698,7 +3709,10 @@ const adminServer=http.createServer(async(req,res)=>{
           retryAfterSeconds:r=>{const w=store.queueWaitsMs(r.target,r.meta?.task_kind??(r.review?'review':'unknown'));return w.length?Math.min(3600,Math.max(60,Math.round(w[Math.floor(w.length/2)]/1000))):300;},
           deferQueued:envDeferQueued});
         // A refusal keeps the message the old path threw; the typed reasons ride along on it. A dry run reports every verdict as a 200.
-        if(!dryRun&&(order.verdict==='reject'||order.verdict==='clarify'||order.blocking)) throw Object.assign(order.refusal,{verdict:order.verdict,reasons:order.reasons,bytes:order.bytes});
+        if(!dryRun&&(order.verdict==='reject'||order.verdict==='clarify'||order.blocking)) {
+          if(operatorPresented||homeOwnerPresented)recordNonstoredAdmission(store.db,submitted.request_id,order.admission);
+          throw Object.assign(order.refusal,{verdict:order.verdict,reasons:order.reasons,bytes:order.bytes});
+        }
         payload=order.payload;
       }
       const {environmentId,generation}=(dryRun&&order&&order.verdict!=='admissible')?{}:await destination.validate(delivery);
@@ -3733,10 +3747,11 @@ const adminServer=http.createServer(async(req,res)=>{
         }
         log({kind:'submit_dry_run',request_id:submitted.request_id,task_kind:meta.task_kind??null,source:meta.source??null,verdict:order?.verdict??'admissible',reason_codes:(order?.reasons??[]).map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
         const scope=!order||order.verdict==='admissible'?repositoryReadScope(existingRequest?.assignment??payload):{};
-        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{execution:jobExecution,admission:{...admission(),...(forecastW5?{w5:forecastW5}:{})}}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...scope,...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
+        return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{execution:jobExecution}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...projectWorkOrderPreview(order,payload?{...admission(),...(forecastW5?{w5:forecastW5}:{})}:null,operatorPresented||homeOwnerPresented?'owner':'requester'),...scope,...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
       }
       // Defer refuses only for a requester that opts in; both the CLI and HTTP API queue by default.
       if(order?.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true) {
+        if(operatorPresented||homeOwnerPresented)recordNonstoredAdmission(store.db,submitted.request_id,order.admission);
         log({kind:'submit_deferred',...rejected,reason_codes:order.reasons.map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
         return json(res,409,{error:`deferred: ${order.reasons.map(r=>r.message).join('; ')}`,verdict:'defer',reasons:order.reasons,bytes:order.bytes,retry_after_seconds:order.retry_after_seconds,
           request_certainty:'declined',requester_advice:adviceFromVerdict(order)});
@@ -3789,7 +3804,7 @@ const adminServer=http.createServer(async(req,res)=>{
       let result;
       try {
             if(!store.hasAssignment(payload.request_id)&&!continuesRecoveryIntent())recoveryPoint.assertOpen();
-            result=submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions});
+            result=submit(payload,delivery,environmentId,owner,body.review===true,preflight,body.background===true?'background':'normal',meta,(()=>{const r=renderAssignment(submitted);return payload.brief!==r.brief||JSON.stringify(payload.scope_paths)!==JSON.stringify(r.scope_paths);})()?submitted:payload,body.max_queued??null,commitTarget,explicitExecution,jobExecution,requiredCapabilities,defaultValidity?.valid_until??null,commandKey,supersedes,destinationRevision,null,generation??null,body.relationship_id??null,revises,follows,body.caller_waiting,subagentOptions,true,undefined,w2Horizon,consumer,action,resolveRequesterRoute({headers:req.headers,body,secret:readOwnerSecret(store.ownerSecretFile)}),returnRequest,scopeApproval,{observation:order?.check_readiness?.host_check_observation,definitions:preparedCheckDefinitions},order?.admission??null);
       } catch(error) {
         if(!store.hasAssignment(payload.request_id)) for(const spec of attachPrepared??[]) { try { if(toolRegistry.getTool(spec.name)?.handler.attached_request===payload.request_id) toolRegistry.remove(spec.name); } catch {} }
         // store.submit is one transaction: when it threw and this request has no row, nothing was queued, so the refusal is definite.
@@ -3909,6 +3924,7 @@ const adminServer=http.createServer(async(req,res)=>{
       store.recordFetched(requestId);
       // Read before recording consumption: the response then matches a peek read, which records no consumption.
       const got=projectedOwnerRead(withAvailableChecks(row),!operatorPeek);
+      got.admission_record=readAdmissionRecord(store.db,requestId,{worker:operatorPeek});
       if(!operatorPeek)got.progress_history=ownerProgressContinuation(got,requestId).progress_history;
       else if(got.progress_history)delete got.progress_history.next_before;
       got.status=requesterStatus(got.status,requestId);
