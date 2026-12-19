@@ -143,9 +143,20 @@ try {
   box=await inbox('--all'); assert.deepEqual(ids(box,'finished_unread'),[a.request_id,b.request_id,foreign.request_id].sort());
   // The start-of-session window: the bridge names the requests that changed since a time, newest first, behind the operator key.
   { const key=(await readFile(join(home,'.config','dot-bridge','operator.key'),'utf8')).trim();
-    const recent=since=>new Promise((resolve,reject)=>{const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:'/owner-inbox/recent?since='+since,method:'GET',headers:{'x-operator-key':key}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end();});
-    const inWindow=await recent(Date.now()-3600000); assert.equal(inWindow.status,200);
+    const recent=(since,options={})=>new Promise((resolve,reject)=>{const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path:'/owner-inbox/recent?'+new URLSearchParams({since,...options}),method:'GET',headers:{'x-operator-key':key}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end();});
+    const since=Date.now()-3600000;
+    const inWindow=await recent(since); assert.equal(inWindow.status,200);
     for(const id of [a.request_id,b.request_id,foreign.request_id]) assert.ok(inWindow.body.ids.includes(id),'a result finished in the window is named');
+    const consumer='session:codex:inbox-pagination-fixture';
+    const firstScoped=await recent(since,{consumer,offset:'0'});
+    assert.equal(firstScoped.status,200);
+    assert.equal(firstScoped.body.consumer,consumer,'fixture must reach the valid scoped handler');
+    const legacyScoped=await recent(since,{consumer,offset:'1'});
+    assert.equal(legacyScoped.status,409);
+    assert.equal(legacyScoped.body.code,'inbox_pagination_restart_required');
+    assert.match(legacyScoped.body.error,/restart scoped inbox paging/i);
+    assert.equal(legacyScoped.body.ids,undefined,'refusal does not certify partial results');
+    assert.deepEqual(await recent(since,{offset:'1'}),inWindow,'an unscoped request still returns the owner window');
     assert.deepEqual((await recent(Date.now()+3600000)).body,{ids:[],more:false,more_questions:false},'nothing changed after a future time');
     // The owner stream route pages and acknowledges per installation: an unpaired installation, and a receipt for another one, are refused.
     const stream=(method,path,body)=>new Promise((resolve,reject)=>{const bytes=body?JSON.stringify(body):'';const req=http.request({socketPath:join(home,'.local/share/dot-bridge/admin.sock'),path,method,headers:{'x-operator-key':key,'content-type':'application/json','content-length':Buffer.byteLength(bytes)}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(b)}));});req.on('error',reject);req.end(bytes);});

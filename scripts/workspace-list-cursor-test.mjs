@@ -42,5 +42,10 @@ try {
   assert.deepEqual(nested,{files:[deep+'/leaf.txt'],truncated:false});
   fs.writeFileSync(path.join(dir,'only-deep','shallow.txt'),'inert depth fixture');
   assert.deepEqual(list('only-deep'),{files:['only-deep/shallow.txt'],truncated:true,depth_limited:true});
+  // Both cutoffs can apply: the shallow cursor does not clear the depth limit.
+  fs.writeFileSync(path.join(dir,'only-deep','tail.txt'),'inert second shallow file');
+  const mixed=(cursor='')=>Workspace.prototype.list.call(workspace,'fixture','claim','owner','only-deep',1,'worker',cursor);
+  assert.deepEqual(mixed(),{files:['only-deep/shallow.txt'],truncated:true,next_cursor:'only-deep/shallow.txt',depth_limited:true});
+  assert.deepEqual(mixed('only-deep/shallow.txt'),{files:['only-deep/tail.txt'],truncated:true,depth_limited:true});
   console.log('PASS list_files pages through a 251-file directory with a cursor');
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }
