@@ -41,31 +41,33 @@ export function assertPrivateDir(dir) {
 // Publish a complete file (0600 by default). A create-only writer keeps any existing file.
 export function writeAtomic(file, text, {createOnly=false,mode=0o600}={}) {
   const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  const fd = fs.openSync(temp, 'wx', mode);
+  let fd, dirFd, ownsTemp=false, published=false;
+  const closeQuietly=descriptor=>{if(descriptor!==undefined)try {fs.closeSync(descriptor);} catch {/* preserve the original failure */}};
+  const removeTemp=()=>{if(ownsTemp)try {fs.rmSync(temp,{force:true});} catch {/* keep the primary failure */}};
   try {
-    if (mode !== 0o600) fs.fchmodSync(fd, mode);
-    fs.writeFileSync(fd, text);
+    fd=fs.openSync(temp,'wx',mode);ownsTemp=true;
+    if(mode!==0o600)fs.fchmodSync(fd,mode);
+    fs.writeFileSync(fd,text);
     fs.fsyncSync(fd);
-  } catch (error) {
-    fs.closeSync(fd);
-    fs.rmSync(temp, { force: true });
-    throw error;
+    const stagedFd=fd;fd=undefined;
+    fs.closeSync(stagedFd);
+    if(createOnly)fs.linkSync(temp,file);
+    else fs.renameSync(temp,file);
+    published=true;
+    if(createOnly)fs.rmSync(temp,{force:true});
+    ownsTemp=false;
+    dirFd=fs.openSync(path.dirname(file),'r');
+    fs.fsyncSync(dirFd);
+    const parentFd=dirFd;dirFd=undefined;
+    fs.closeSync(parentFd);
+  } catch(error) {
+    closeQuietly(fd);
+    closeQuietly(dirFd);
+    removeTemp();
+    if(!published)throw error;
+    throw Object.assign(new Error('The destination may already have changed, but publication was not confirmed. Read it back before retrying.',{cause:error}),
+      {code:'atomic_publication_unconfirmed'});
   }
-  fs.closeSync(fd);
-  if(createOnly) {
-    try { fs.linkSync(temp, file); }
-    finally { fs.rmSync(temp, { force: true }); }
-  } else {
-    try { fs.renameSync(temp, file); }
-    catch (error) {
-      // Publication failed: remove only our unpublished sibling, without
-      // replacing the original file or masking the rename failure.
-      try { fs.rmSync(temp, { force: true }); } catch { /* best effort */ }
-      throw error;
-    }
-  }
-  const dirFd = fs.openSync(path.dirname(file), 'r');
-  try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
 }
 
 function readPrivateJson(file, what) {
