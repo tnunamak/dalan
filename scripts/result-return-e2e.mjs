@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// A result submitted in one agent session reaches a later session of the same bridge home: `dalan inbox --notice` announces
-// it once (also under concurrent session starts and through the Claude Code hook script), `dalan_inbox` over MCP stdio lists
-// it unread, `dalan_result` reads it, and after that nothing lists or announces it again. A real bridge in an isolated HOME.
+// A result submitted in one agent session is announced when that same session starts again (r091-g1-startup-notice-own-jobs: a session never
+// hears about another session's jobs): `dalan inbox --notice` announces it once (also under concurrent starts and through the Claude Code hook
+// script), a later MCP stdio session of the same bridge home lists every unread result with `dalan_inbox`, `dalan_result` reads it, and after
+// that nothing lists or announces it again. A real bridge in an isolated HOME.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -15,7 +16,8 @@ const repo=resolve(new URL('..',import.meta.url).pathname);
 const home=await mkdtemp(join(tmpdir(),'dalan-result-return-'));
 const env={...process.env,HOME:home,DALAN_LEGACY_PROFILE:'1',DOT_BRIDGE_ALLOW_INSECURE_PUBLIC:'1',DOT_BRIDGE_BIND_HOST:'127.0.0.1',DOT_BRIDGE_PORT:'0',PATH:`${join(home,'bin')}:${process.env.PATH}`};
 for(const k of ['CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','DALAN_HOME']) delete env[k];
-const sessionA={CLAUDE_CODE_SESSION_ID:'session-aaaa'}, sessionB={CLAUDE_CODE_SESSION_ID:'session-bbbb'};
+// A startup notice needs the harness's own session identity, which is a UUID (src/consumer.mjs).
+const sessionA={CLAUDE_CODE_SESSION_ID:'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa'}, sessionB={CLAUDE_CODE_SESSION_ID:'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb'};
 function run(argv,{input='',extra={}}={}) { return new Promise(r=>{const child=spawn(argv[0],argv.slice(1),{cwd:repo,env:{...env,...extra},stdio:['pipe','pipe','pipe']});let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('close',code=>r({code,stdout,stderr}));child.stdin.end(input);}); }
 const cli=(extra,...a)=>run([process.execPath,'bin/dalan.mjs',...a],{extra});
 await mkdir(join(home,'.config','dot-bridge'),{recursive:true}); await mkdir(join(home,'bin'),{recursive:true});
@@ -34,19 +36,21 @@ try {
   // Submit from session A and finish it as the worker.
   async function finished(brief='result return fixture') {
     const request_id=`req_${randomUUID()}`;
-    const r=await run([process.execPath,'bin/dalan.mjs','submit','--deliver','none','--consumer-waits','--stdin','--json'],{extra:sessionA,input:JSON.stringify({schema_version:1,request_id,brief,inputs:[],expected_output:'x',execution_scope:'read-only'})});
+    const r=await run([process.execPath,'bin/dalan.mjs','submit','--deliver','none','--consumer','session:claude:'+sessionA.CLAUDE_CODE_SESSION_ID,'--consumer-waits','--stdin','--json'],{extra:sessionA,input:JSON.stringify({schema_version:1,request_id,brief,inputs:[],expected_output:'x',execution_scope:'read-only'})});
     assert.equal(r.code,0,r.stderr);
     const {claim_id}=await rpc('claim',{request_id,claimant:'result-return-test'});
     await rpc('finish',{request_id,claim_id,outcome:'completed',summary:'done',result:'the finished answer'});
     return request_id;
   }
-  const notice=async(extra=sessionB)=>{ const r=await cli(extra,'inbox','--notice','--json'); assert.equal(r.code,0,r.stderr); return JSON.parse(r.stdout); };
+  const notice=async(extra=sessionA)=>{ const r=await cli(extra,'inbox','--notice','--json'); assert.equal(r.code,0,r.stderr); return JSON.parse(r.stdout); };
   const ids=n=>n.items.map(i=>i.request_id).sort();
 
-  // 1. The gap: session B's own inbox does not show session A's job. The notice does, once, in one line.
+  // 1. Session B's own inbox does not show session A's job, and neither does its startup notice: only session A is told, once, in one line.
   const first=await finished('First fixture job\nsecond line');
   const own=await cli(sessionB,'inbox','--json'); assert.equal(own.code,0,own.stderr);
   assert.equal(JSON.parse(own.stdout).items.length,0,'a session-scoped inbox hides the earlier session');
+  const sessionC={CLAUDE_CODE_SESSION_ID:'cccccccc-3333-4333-8333-cccccccccccc'};
+  for(const foreign of [sessionB,sessionC,{}]) assert.deepEqual(await notice(foreign),{notice:null,items:[]},'a session with no result of its own hears nothing about another session\'s job');
   const announced=await notice();
   assert.deepEqual(ids(announced),[first]);
   assert.equal(announced.notice.split('\n').length,1);
@@ -58,8 +62,8 @@ try {
 
   // 3. Concurrent session starts announce each job exactly once; several jobs share one line.
   const pair=[await finished('Pair one'),await finished('Pair two')].sort();
-  const racing=await Promise.all([notice(),notice({CLAUDE_CODE_SESSION_ID:'session-cccc'}),notice({})]);
-  assert.deepEqual(racing.flatMap(ids).sort(),pair,'each job in exactly one notice');
+  const racing=await Promise.all([notice(),notice(),notice(),notice(sessionB),notice(sessionC),notice({})]);
+  assert.deepEqual(racing.flatMap(ids).sort(),pair,'each job in exactly one notice, and only the owning session is told');
   for(const n of racing) if(n.items.length) assert.match(n.notice,new RegExp(`^Dalan: ${n.items.length} finished jobs? you have not read`));
   const batch=[await finished('Batch one'),await finished('Batch two'),await finished('Batch three')].sort();
   const batched=await notice();
@@ -77,7 +81,9 @@ try {
 
   // 5. The Claude Code SessionStart hook shows the line to the person and to Claude, once.
   const hooked=await finished('Hook fixture');
-  const hookRun=()=>run([process.execPath,'integrations/harnesses/claude/session-start-inbox.mjs'],{extra:sessionB});
+  // Claude Code hands the hook its own session identity on stdin; the hook announces only that session's jobs.
+  const hookRun=(session=sessionA)=>run([process.execPath,'integrations/harnesses/claude/session-start-inbox.mjs'],{extra:{},input:JSON.stringify({session_id:session.CLAUDE_CODE_SESSION_ID})});
+  const foreignHook=await hookRun(sessionB); assert.equal(foreignHook.code,0,foreignHook.stderr); assert.equal(foreignHook.stdout,'','a session with no result of its own stays quiet');
   const hook=await hookRun(); assert.equal(hook.code,0,hook.stderr);
   const out=JSON.parse(hook.stdout);
   assert.match(out.systemMessage,new RegExp(`^Dalan: 1 finished job you have not read: ${hooked}`));
