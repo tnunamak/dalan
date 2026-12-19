@@ -102,3 +102,32 @@ test('W1.cfg and W1Scan.cfg together name all five gates, and both pass as check
     assert.equal(result.status, 'ok');
   }
 });
+
+// W2 migration must use the already verified offline checker; never install
+// a checker to turn a missing qualification receipt into a pass.
+const migrationSpec = join(dirname(spec), 'W2Migration.tla');
+const migrationConfig = join(dirname(spec), 'W2Migration.cfg');
+for (const [fault, expected] of [
+  ['none', null],
+  ['GiveLegacyEffectNewKey', 'LegacyKeyStable'],
+  ['DropUnresolvedLegacyAttention', 'PendingAttentionRetained'],
+  ['AckBlocksReleasedWorker', 'ReleasedCreditIndependent'],
+]) {
+  test(`W2 migration ${fault}: ${expected ?? 'all gates hold'}`, {
+    skip: process.env.EVERYSTATE_BIN ? false : 'requires pre-staged verified Everystate 0.4.2',
+  }, () => {
+    const cfg = join(dir, `W2Migration.${fault}.cfg`);
+    writeFileSync(cfg, readFileSync(migrationConfig, 'utf8').replace('Fault = "none"', `Fault = "${fault}"`));
+    const {status, stdout, stderr} = spawnSync(process.env.EVERYSTATE_BIN, ['-json', '-config', cfg, migrationSpec],
+      { cwd: dir, encoding: 'utf8', timeout: 45000 });
+    const result = JSON.parse(stdout.trim().split('\n').at(-1));
+    assert.equal(status, expected ? 12 : 0, `${stdout}\n${stderr}`);
+    assert.equal(result.status, expected ? 'invariant' : 'ok');
+    if (expected) {
+      assert.equal(result.name, expected);
+      assert.ok(result.trace?.length, 'named invariant requires a counterexample');
+    } else {
+      assert.ok(result.distinct > 0);
+    }
+  });
+}
