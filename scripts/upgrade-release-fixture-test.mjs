@@ -209,7 +209,8 @@ test('repository migration boots the v0.3.0 release fixture and preserves its li
     if(clockState()?.reason==='anchor_missing'){
       run(process.execPath,['bin/dalan.mjs','settlement','attest-clock','--json'],{cwd:repo,env,timeout:30000});
       const until=Date.now()+30000;
-      while(clockState()?.state!=='verified'&&Date.now()<until) await new Promise(resolve=>setTimeout(resolve,100));
+      // Each round asks the running bridge for its status, so the loop waits on the bridge's own drain, not on a fixed delay.
+      while(clockState()?.state!=='verified'&&Date.now()<until) spawnSync(process.execPath,['bin/dalan.mjs','status','--json'],{cwd:repo,env,stdio:'ignore',timeout:10000});
       assert.equal(clockState()?.state,'verified','the attested clock is verified by the bridge drain');
     }
     const inflight=await call('get',{request_id:inflightId});
