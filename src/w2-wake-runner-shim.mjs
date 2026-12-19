@@ -17,20 +17,22 @@ const EXIT={refused:3,usage:64,internal:70};
 const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
 const refuse=reason=>{ process.stdout.write(JSON.stringify({op:'error',error:'wake_runner_shim_refused',reason})+'\n'); process.exitCode=EXIT.refused; };
 
-/** Read and validate the allowlist: {interface:1, logic:"/abs/path.mjs", sha256:["<hex>",...]}.
- *  It must be root-written (owner uid 0 unless a test names another expected owner) and not
- *  group/world writable, so the owner account whose code it gates cannot rewrite it. */
-export function readAllowlist(file=process.env.DALAN_WAKE_SHIM_ALLOWLIST??ALLOWLIST_PATH,
-  expectedOwnerUid=Number(process.env.DALAN_WAKE_SHIM_ALLOWLIST_OWNER_UID??0)) {
-  const stat=fs.lstatSync(file);
-  if(!stat.isFile()||stat.isSymbolicLink()) throw new Error('allowlist_not_regular_file');
-  if(stat.uid!==expectedOwnerUid) throw new Error('allowlist_not_root_written');
-  if((stat.mode&0o022)!==0) throw new Error('allowlist_writable_by_others');
-  const value=JSON.parse(fs.readFileSync(file,'utf8'));
+/** Validate the format independently of its trusted on-disk location. */
+export function parseAllowlist(text) {
+  const value=JSON.parse(text);
   if(value?.interface!==SHIM_INTERFACE||typeof value.logic!=='string'||!path.isAbsolute(value.logic)||
     !Array.isArray(value.sha256)||value.sha256.length===0||
     !value.sha256.every(h=>/^[0-9a-f]{64}$/.test(h))) throw new Error('allowlist_invalid');
   return value;
+}
+
+/** The installed trust root is fixed, never selected by the spawn environment. */
+export function readAllowlist() {
+  const stat=fs.lstatSync(ALLOWLIST_PATH);
+  if(!stat.isFile()||stat.isSymbolicLink()) throw new Error('allowlist_not_regular_file');
+  if(stat.uid!==0) throw new Error('allowlist_not_root_written');
+  if((stat.mode&0o022)!==0) throw new Error('allowlist_writable_by_others');
+  return parseAllowlist(fs.readFileSync(ALLOWLIST_PATH,'utf8'));
 }
 
 /** The verified logic bytes, or a refusal reason. Never returns unverified code. */
