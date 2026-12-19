@@ -60,3 +60,31 @@ export function t3ReadToolsOff(file=limitsFile(), ownerUid) {
   if(value!=='on'&&value!=='off') throw new Error('invalid t3_read_tools');
   return value==='off';
 }
+
+
+const detachedQuestionOff = reason => ({
+  setting:'detached_question_route', enabled:false, available:false, route_state:'off', reason,
+});
+
+// The installed bridge has no verified detached parent ingress. A stored
+// request to enable the route is not authority and never affects other limits.
+export function detachedQuestionRouteStatus(file=limitsFile(), ownerUid) {
+  let policy;
+  try { policy=readLimitsPolicy(file,ownerUid); }
+  catch { return detachedQuestionOff('limits_policy_unreadable'); }
+  const enabled=policy?.detached_question_route;
+  return detachedQuestionOff(enabled===undefined||enabled===false?'route_disabled':
+    enabled===true?'stored_enable_ignored':'invalid_setting_ignored');
+}
+
+export function detachedQuestionRouteChange(enabled) {
+  if(typeof enabled!=='boolean') return {status:400,body:{
+    ...detachedQuestionOff('invalid_setting'),code:'detached_question_route_invalid',
+    error:'detached_question_route_invalid: enabled must be true or false',
+  }};
+  if(enabled) return {status:409,body:{
+    ...detachedQuestionOff('t3_external_admission_unavailable'),code:'detached_question_route_unavailable',
+    error:'detached_question_route_unavailable: this bridge cannot verify detached parent admission; the route remains off',
+  }};
+  return {status:200,body:{...detachedQuestionOff('route_disabled'),persisted:false}};
+}

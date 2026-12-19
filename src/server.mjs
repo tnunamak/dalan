@@ -89,7 +89,7 @@ import {assertW2OrdinarySubmission,assertW2PrivateSubmission} from './w2-submit-
 import {serveW2InboxProjection,serveW2ReportProjection,recentOwnerRequestIds,sessionNoticeOwnsRequest,ensureRecentOwnerInboxIndexes} from './w2-owner-inbox.mjs';
 import {workArtifactProjection,bindWorkArtifact,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
 import {ownerInboxStream} from './w2-owner-inbox-stream.mjs';
-import { loadMainThreadIds, t3ReadToolsOff } from './limits.mjs';
+import { loadMainThreadIds, t3ReadToolsOff, detachedQuestionRouteStatus, detachedQuestionRouteChange } from './limits.mjs';
 import { backfillOrdinaryRetention } from './ordinary-retention.mjs';
 import { assertRequesterAllowance, describeRequesterAllowance, isTextJob, loadRequesterAllowance } from './requester-allowance.mjs';
 import { currentConfirmation, repoConfirmed, requireConfirmation, reviewConfirmation, scopeConfirmationActor, scopeSnapshot, settleConfirmation } from './scope-confirmation.mjs';
@@ -4238,6 +4238,12 @@ const adminServer=http.createServer(async(req,res)=>{
       const conflict=result.disposition==='conflict';
       return json(res,conflict?409:200,{...result,...(conflict?{code:'answer_conflict',error:'answer_conflict: the same command key recorded a different answer'}:{}),
         ...store.continuingAttribution(requestId)});
+    }
+    if(url.pathname==='/detached-question-route'&&(req.method==='GET'||req.method==='POST')) {
+      adminOperator(req);
+      if(req.method==='GET') return json(res,200,detachedQuestionRouteStatus(defaultPath(home,'.config/dot-bridge/limits.json')));
+      const change=detachedQuestionRouteChange(body.enabled);
+      return json(res,change.status,change.body);
     }
     // v3 W2.3: the owner's opt-in for a model to answer ordinary clarifications. Default off; the operator key sets it.
     if(url.pathname==='/clarification-optin'&&req.method==='GET') { adminOperator(req); return json(res,200,{model_may_answer_clarifications:store.modelAnswerOptIn()}); }
