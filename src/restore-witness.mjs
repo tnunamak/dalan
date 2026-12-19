@@ -163,16 +163,16 @@ function retainedEffectEvidence(db,shape) {
     shape:createHash('sha256').update(JSON.stringify(columns)).digest('hex'),facts:tables[table],
   }]));
 }
+// Null when the retained ledgers agree; otherwise the refusal code and the differing table names, so an operator
+// stranded on the new release can judge which ledger moved instead of seeing only the code.
 export function compareRetainedEffects(before,current) {
   const old=before?.retained_effects??{}, live=current?.retained_effects??{};
-  const names=new Set([...Object.keys(old),...Object.keys(live)]);
-  for(const table of names) {
-    const a=old[table],b=live[table];
-    if((a?.nonempty||b?.nonempty)&&(!a||!b||a.shape!==b.shape))return 'retained_effect_evidence_incomparable';
-  }
-  for(const table of names)if((old[table]?.nonempty||live[table]?.nonempty)&&old[table]?.facts!==live[table]?.facts)
-    return 'rollback_past_new_commit';
-  return null;
+  const names=[...new Set([...Object.keys(old),...Object.keys(live)])].sort();
+  const nonempty=table=>old[table]?.nonempty||live[table]?.nonempty;
+  const incomparable=names.filter(table=>nonempty(table)&&(!old[table]||!live[table]||old[table].shape!==live[table].shape));
+  if(incomparable.length)return {code:'retained_effect_evidence_incomparable',tables:incomparable};
+  const changed=names.filter(table=>nonempty(table)&&old[table]?.facts!==live[table]?.facts);
+  return changed.length?{code:'rollback_past_new_commit',tables:changed}:null;
 }
 
 // What a database file holds, read without changing it. `history_digest` (version 1) changes if any row it covers is added, removed or changed;
@@ -369,13 +369,13 @@ export function checkRestore({ witnessRoot, homeId, candidate, issuer, live }) {
     throw unverifiedRestore('rollback_past_new_commit', `the live database holds history newer than this copy (${live.high_water.assignments} jobs, ${live.high_water.claims} claims, ${live.high_water.reports} reports, ${live.high_water.settlement_envelopes ?? 0} settlement records now; ${witness.high_water.assignments}, ${witness.high_water.claims}, ${witness.high_water.reports}, ${witness.high_water.settlement_envelopes ?? 0} in the copy). Going back would discard accepted rows or bring back settled ones, which Dalan never does. Nothing was changed. Keep the new version and repair forward, or read the old copy with \`dalan restore FILE --archive OUT\`.`);
   }
   const effectRefusal=compareRetainedEffects(candidate,live);
-  if(effectRefusal==='retained_effect_evidence_incomparable')
-    throw unverifiedRestore(effectRefusal, 'Local effect evidence cannot be compared to this copy. Missing or unrecognized evidence does not prove that an effect did not happen. Nothing was changed.');
+  if(effectRefusal?.code==='retained_effect_evidence_incomparable')
+    throw Object.assign(unverifiedRestore(effectRefusal.code, `Local effect evidence cannot be compared to this copy (differing table(s): ${effectRefusal.tables.join(', ')}). Missing or unrecognized evidence does not prove that an effect did not happen. Nothing was changed.`), { tables: effectRefusal.tables });
   if (typeof live.fact_digest !== 'string' || live.fact_digest !== candidate.fact_digest) {
     const changed = Object.keys(candidate.fact_tables ?? {}).filter(table => live.fact_tables?.[table] !== candidate.fact_tables[table]);
     throw unverifiedRestore('rollback_past_new_commit', `the live database holds records that differ from this copy${changed.length ? ` (${changed.slice(0, 8).join(', ')}${changed.length > 8 ? `, and ${changed.length - 8} more` : ''})` : ''}: decisions, revocations, deletions, effects or results were committed after it was made. Going back would discard them or bring back what was revoked or deleted, which Dalan never does. Nothing was changed. Keep the new version and repair forward, or read the old copy with \`dalan restore FILE --archive OUT\`.`);
   }
   if(effectRefusal)
-    throw unverifiedRestore(effectRefusal, 'The retained local effect evidence differs from the copy. Nothing was changed.');
+    throw Object.assign(unverifiedRestore(effectRefusal.code, `The retained local effect evidence differs from the copy (differing table(s): ${effectRefusal.tables.join(', ')}). Nothing was changed.`), { tables: effectRefusal.tables });
   return witness;
 }

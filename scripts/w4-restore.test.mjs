@@ -205,7 +205,8 @@ test('F32/R30: readable retained effect evidence outside the older shape is not 
   writeWitness(h.witnessRoot,homeIdOf(h.file),{kind:'backup',state:candidate,issuer:null,copy:path.basename(old)});
   const before=sha(h.file);
   assert.throws(()=>checkRestore({witnessRoot:h.witnessRoot,homeId:homeIdOf(h.file),candidate,issuer:null,live}),
-    {code:'restore_unverified',reason:'retained_effect_evidence_incomparable'});
+    error=>error.code==='restore_unverified'&&error.reason==='retained_effect_evidence_incomparable'
+      &&error.message.includes('outbound_a2a_operations')&&JSON.stringify(error.tables)===JSON.stringify(['outbound_a2a_operations']));
   assert.equal(sha(h.file),before,'the read-only verdict never mutates the retained state');
   assert.equal(read(h.file,"SELECT status FROM outbound_a2a_operations WHERE op_id='fixture-only'").status,'uncertain');
 });
@@ -221,7 +222,7 @@ test('F32/R30: comparable retained evidence observes an effect without convertin
   }
   const candidate=historyState(old), current=historyState(h.file);
   assert.equal(compareRetainedEffects(candidate,candidate),null);
-  assert.equal(compareRetainedEffects(candidate,current),'rollback_past_new_commit');
+  assert.deepEqual(compareRetainedEffects(candidate,current),{code:'rollback_past_new_commit',tables:['outbound_a2a_operations']});
   assert.equal(read(old,'SELECT status FROM outbound_a2a_operations').status,'uncertain');
   assert.equal(read(h.file,'SELECT status FROM outbound_a2a_operations').status,'bound');
 });
