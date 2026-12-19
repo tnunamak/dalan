@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
+import {metaFields,normalizeMeta} from '../src/objectives.mjs';
 import { parsedCommandOptions } from '../src/cli-options.mjs';
 
 test('a required submit value cannot consume the preview switch', () => {
@@ -72,4 +75,38 @@ test('explicit submit timeouts are checked before either dispatch mode', () => {
   assert.deepEqual(accepted,['submit','wait','preview']);
   assert.doesNotThrow(()=>parsedCommandOptions('wait',['--drained','--timeout','86400']).assertRequiredValues());
   assert.throws(()=>parsedCommandOptions('wait',['--timeout','86400']).assertRequiredValues(),{local_code:'invalid_timeout'});
+});
+
+test('opaque submit metadata preserves only explicit switch-looking values through to the fake request sink',()=>{
+  const source=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const fragment=(start,end)=>{
+    const a=source.indexOf(start),b=source.indexOf(end,a);
+    assert(a>=0&&b>a);
+    return source.slice(a,b);
+  };
+  const worker=fragment("      if(parsedArgs.has('--worker')", '\n');
+  const metadata=fragment("      for(const flag of ['--objective-key'",'      // --revises');
+  const outgoing=fragment('      const meta=Object.fromEntries(metaFields.map', '\n');
+  const observed=[];
+  const run=argv=>{
+    const parsedArgs=parsedCommandOptions('submit',argv);
+    parsedArgs.assertRequiredValues();
+    const option=flag=>parsedArgs.value(flag);
+    return runInNewContext([worker,metadata,outgoing,"sink({meta,preview:parsedArgs.has('--dry-run'),push:parsedArgs.has('--worker-push')})"].join('\n'),
+      {parsedArgs,option,worker:option('--worker'),normalizeMeta,metaFields,savedMeta:()=>({}),
+        sink:payload=>observed.push(JSON.parse(JSON.stringify(payload)))});
+  };
+  for(const args of [
+    ['--objective-key','--dry-run'],['--revision','--worker-push'],['--revision','--unrecognized'],
+    ['--objective-key','--unrecognized','--objective-key=--dry-run'],
+    ['--objective-key='],['--revision='],['--revision=--'+'x'.repeat(511)],
+    ['--task-kind=--worker-push'],['--source=--json'],['--source=fixture'],['--worker=--json'],
+  ]) assert.throws(()=>run(args),undefined,args.join(' '));
+  assert.deepEqual(observed,[]);
+  run(['--objective-key=--dry-run','--revision=--worker-push','--source=agent','--json']);
+  run(['--objective-key=--unrecognized','--revision','fixture','--dry-run']);
+  assert.deepEqual(observed,[
+    {meta:{objective_key:'--dry-run',revision:'--worker-push',task_kind:null,source:'agent'},preview:false,push:false},
+    {meta:{objective_key:'--unrecognized',revision:'fixture',task_kind:null,source:'agent'},preview:true,push:false},
+  ]);
 });

@@ -20,7 +20,7 @@ const positionalId=/^-[\w-]{7,127}$/;
 
 export function parsedCommandOptions(command, argv) {
   if(!Object.hasOwn(commands,command)) return null;
-  const [flags,valued]=commands[command], seen=new Map(), positionals=[], unknown=[], controls=[], tokens=[];
+  const [flags,valued]=commands[command], seen=new Map(), explicitFirst=new Set(), positionals=[], unknown=[], controls=[], tokens=[];
   let missingValue=null;
   const switches=new Set([...flags,...valued,'--json','--help','-h']);
   const split=word=>{
@@ -37,6 +37,7 @@ export function parsedCommandOptions(command, argv) {
         missingValue??=token;
         continue;
       }
+      if(explicit!==undefined&&entries.length===0) explicitFirst.add(token);
       entries.push(value?(explicit??argv[++i]):true);
       seen.set(token,entries);
       controls.push(token);
@@ -44,7 +45,7 @@ export function parsedCommandOptions(command, argv) {
     else positionals.push(token);
   }
   return {has:key=>seen.has(key), value:key=>seen.has(key)?seen.get(key)[0]:null,
-    values:key=>seen.get(key)??[], positionals, unknown, controls, tokens,
+    valueWasExplicit:key=>explicitFirst.has(key), values:key=>seen.get(key)??[], positionals, unknown, controls, tokens,
     assertRequiredValues() {
       if(missingValue!==null)
         throw Object.assign(new Error(`${command}: ${missingValue} requires a value. Use ${missingValue}=VALUE for a literal switch. See: dalan ${command} --help`),

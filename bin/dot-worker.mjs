@@ -1031,7 +1031,12 @@ async function main() {
         if(!['patch_only','branch','draft'].includes(option('--publication'))) throw new Error('--publication must be patch_only, branch or draft');
         body.publication=option('--publication');
       }
-      for(const flag of ['--objective-key','--revision','--task-kind','--source']) if(parsedArgs.has(flag)&&(!option(flag)||option(flag).startsWith('--'))) throw new Error(`${flag} requires a value`);
+      for(const flag of ['--objective-key','--revision','--task-kind','--source']) if(parsedArgs.has(flag)) {
+        const value=option(flag);
+        // Only the two opaque identity fields accept a switch-looking value, and only with explicit '='.
+        const literal=(flag==='--objective-key'||flag==='--revision')&&parsedArgs.valueWasExplicit(flag);
+        if(!value||value.startsWith('--')&&!literal) throw new Error(`${flag} requires a value`);
+      }
       // Objective identity travels beside the assignment, never inside it; a plain dalan submit is an agent's.
       const given=normalizeMeta({objective_key:option('--objective-key'),revision:option('--revision'),task_kind:option('--task-kind'),source:option('--source')});
       // --revises PRIOR_ID: this job corrects a job this home submitted. It cancels nothing; the prior job's result can no longer be accepted.
