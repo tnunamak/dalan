@@ -62,22 +62,32 @@ test('invalid pins, closed PRs, conflicts and missing human release evidence cau
   assert.deepEqual(writes,[]);
 });
 
-test('candidate snapshot cuts exact versions, notes and honest evidence without executing candidate scripts',()=>{
+test('candidate snapshot cuts exact versions, notes and honest evidence without executing candidate scripts',t=>{
   const read=(name,optional=false)=>{
     try { return readFileSync(new URL('../'+name,import.meta.url),'utf8'); }
     catch(error) { if (!optional||error.code!=='ENOENT') throw error; }
   };
-  const files=releaseFiles(input,read);
-  assert.equal(JSON.parse(files.get('package.json')).version,input.version);
-  assert.equal(JSON.parse(files.get('package-lock.json')).packages[''].version,input.version);
-  // The cut moves the whole live Unreleased section under the new version heading and leaves nothing else changed, whatever its first entry is.
   const changelog=read('CHANGELOG.md');
-  assert.match(changelog,/^## Unreleased\n\n- /m,'the checked-in changelog has unreleased entries to cut');
-  assert.equal(files.get('CHANGELOG.md'),changelog.replace('## Unreleased\n','## Unreleased\n\n## 0.9.91\n'));
-  assert.match(files.get('CHANGELOG.md'),/^## Unreleased\n\n## 0\.9\.91\n\n- /m);
-  assert.match(files.get('docs/releases/0.9.91-evidence.md'),/dalan-release-candidate: a{40}/);
-  assert.match(files.get('docs/client-release-evidence.md'),/Dalan package under review: `0\.9\.91`/);
-  const crosswalk=JSON.parse(files.get('qualification/crosswalk/0.9.91.json'));
+  const heading=/^## .*$/m.exec(changelog);
+  // Only the first H2 is live. An empty Unreleased heading on a cut tree is still valid.
+  if(heading?.[0]!=='## Unreleased') return t.skip('no live Unreleased changelog section');
+
+  const current=JSON.parse(read('package.json')).version;
+  const parts=/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(current);
+  assert.ok(parts,'the checked-in package has a stable numeric version');
+  const [,major,minor,patch]=parts;
+  const version=`${major}.${minor}.${BigInt(patch)+1n}`;
+  const files=releaseFiles({version,candidate},read);
+  assert.equal(JSON.parse(files.get('package.json')).version,version);
+  const lock=JSON.parse(files.get('package-lock.json'));
+  assert.equal(lock.version,version);
+  assert.equal(lock.packages[''].version,version);
+  // The cut moves the whole live section under the new heading and leaves everything else unchanged.
+  const insert=heading.index+heading[0].length;
+  assert.equal(files.get('CHANGELOG.md'),changelog.slice(0,insert)+'\n\n## '+version+changelog.slice(insert));
+  assert.ok(files.get(`docs/releases/${version}-evidence.md`).includes(`<!-- dalan-release-candidate: ${candidate} -->`));
+  assert.ok(files.get('docs/client-release-evidence.md').split('\n').includes('Dalan package under review: `'+version+'`.'));
+  const crosswalk=JSON.parse(files.get(`qualification/crosswalk/${version}.json`));
   assert.equal(crosswalk.items.length,34);
   assert.ok(crosswalk.items.every(row=>row.status==='not_observed'));
   assert.equal(crosswalk.reviewer_verdict.p1_count,null,'never invent a reviewer verdict');
