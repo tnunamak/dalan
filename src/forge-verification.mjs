@@ -60,7 +60,7 @@ function forgeApi(route, { gh, timeoutMs }) {
   const r = spawnSync(gh, ['api', '-H', 'Accept: application/vnd.github+json', route], { env: { ...ghEnv(), GH_HOST: 'github.com' },
     encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
   if (r.error || r.status !== 0) {
-    const said = redactSinkText(String(r.stderr || r.error?.message || '').trim()).replace(/\s+/g, ' ').slice(-300);
+    const said = redactSinkText(String(r.stderr || r.error?.message || '').trim()).replace(/\s+/g, ' ').slice(0, 300);
     throw Object.assign(new Error('forge_ci_unreadable: gh api ' + route + ' failed' + (said ? ': ' + said : '')), { code: 'forge_ci_unreadable' });
   }
   try { return JSON.parse(r.stdout); }
@@ -68,6 +68,8 @@ function forgeApi(route, { gh, timeoutMs }) {
 }
 
 // Two reads by commit SHA with the requester's own gh.
+// Keep route diagnostics out of the evidence payload.
+const forgeReadFailures = new WeakMap();
 export function readForgeChecks({ repo, headSha, gh = process.env.DALAN_GH || 'gh', timeoutMs = 10000 }) {
   const failures = [];
   const api = route => {
@@ -76,6 +78,7 @@ export function readForgeChecks({ repo, headSha, gh = process.env.DALAN_GH || 'g
   };
   const both = { checkRuns: api(`repos/${repo}/commits/${headSha}/check-runs?filter=latest&per_page=100`), status: api(`repos/${repo}/commits/${headSha}/status?per_page=100`) };
   if (failures.length===2) throw failures[0];
+  if (failures.length===1) forgeReadFailures.set(both,text(redactSinkText(failures[0].message),450));
   return both;
 }
 
@@ -104,28 +107,32 @@ const PASSED = new Set(['success']), SKIPPED = new Set(['neutral', 'skipped', 's
 const RUN_STATES = new Set(['queued','in_progress','waiting','requested','pending','completed']);
 const CONCLUSIONS = new Set(['success','neutral','skipped','stale','failure','cancelled','timed_out','action_required','startup_failure']);
 const STATUS_STATES = new Set(['pending','success','failure','error']);
-function incompletePage(payload, rows, exact, label) {
+function incompletePage(payload, rows, valid, exact, label) {
   if (!Array.isArray(rows)||!Number.isSafeInteger(payload?.total_count)||payload.total_count<rows.length) return `malformed ${label} response`;
   if (payload.total_count>rows.length) return `more than ${rows.length} ${label}; Dalan read only the first page`;
-  if (exact.length!==rows.length) return `malformed or wrong-head entries in ${label} response`;
+  if (valid.length!==rows.length) return `malformed entries in ${label} response`;
+  if (!exact.length && valid.length) return `the ${label} response contained no rows for the published head`;
   return null;
 }
 // Success, pending and none require both complete sources on the published commit.
-export function forgeVerdict({ checkRuns, status }, { publication, now = Date.now() }) {
+export function forgeVerdict(sources, { publication, now = Date.now() }) {
+  const { checkRuns, status } = sources;
   const headSha = publication.head_sha;
   const runRows = checkRuns?.check_runs, statusRows = status?.statuses;
-  const runs = Array.isArray(runRows) ? runRows.filter(run => run?.head_sha===headSha && text(run.name) &&
+  const validRuns = Array.isArray(runRows) ? runRows.filter(run => typeof run?.head_sha==='string' && sha40.test(run.head_sha) && text(run.name) &&
     RUN_STATES.has(run.status) && (run.status==='completed'?CONCLUSIONS.has(run.conclusion):run.conclusion==null)) : [];
-  const statuses = status?.sha===headSha && Array.isArray(statusRows) ? statusRows.filter(row => row && text(row.context) &&
-    STATUS_STATES.has(row.state) && (!Object.hasOwn(row,'sha')||row.sha===headSha)) : [];
+  const validStatuses = Array.isArray(statusRows) ? statusRows.filter(row => row && text(row.context) &&
+    STATUS_STATES.has(row.state) && (!Object.hasOwn(row,'sha')||typeof row.sha==='string'&&sha40.test(row.sha))) : [];
+  const runs = validRuns.filter(run => run.head_sha===headSha);
+  const statuses = status?.sha===headSha ? validStatuses.filter(row=>!Object.hasOwn(row,'sha')||row.sha===headSha) : [];
   const checks = [
     ...runs.map(run => ({ name: text(run.name), kind: 'check_run', conclusion: text(run.conclusion, 40), url: githubUrl(run.html_url),
       state: run.status !== 'completed' ? 'pending' : PASSED.has(run.conclusion) ? 'passed' : SKIPPED.has(run.conclusion) ? 'skipped' : 'failed' })),
     ...statuses.map(row => ({ name: text(row?.context), kind: 'status', conclusion: text(row?.state, 40), url: githubUrl(row?.target_url),
       state: row?.state === 'success' ? 'passed' : row?.state === 'pending' ? 'pending' : 'failed' })),
   ];
-  const incomplete = incompletePage(checkRuns,runRows,runs,'check runs') ??
-    (status?.sha!==headSha?'the combined status did not identify the published head':incompletePage(status,statusRows,statuses,'statuses'));
+  const incomplete = forgeReadFailures.get(sources) ?? incompletePage(checkRuns,runRows,validRuns,runs,'check runs') ??
+    (status?.sha!==headSha?'the combined status did not identify the published head':incompletePage(status,statusRows,validStatuses,statuses,'statuses'));
   const has = state => checks.some(check => check.state === state);
   const state = has('failed') ? 'failed' : incomplete ? null : has('pending') ? 'pending' : has('passed') ? 'passed' : null;
   const base = { head_sha: headSha, pr_url: publication.pr_url, repo: publication.repo, observed_at: new Date(now).toISOString() };

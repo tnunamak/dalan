@@ -282,3 +282,32 @@ console.log(JSON.stringify(isRun?{total_count:1,check_runs:[{head_sha:head,name:
     assert.equal(forgeVerdict(observed,{publication:publication(),now:NOW}).entry.state,'failed');
   }
 });
+
+test('incomplete peer reads retain the bounded route diagnostic without turning green',()=>{
+  for (const failed of ['check-runs','status']) {
+    const gh=path.join(tmp,'route-diagnostic-'+failed);
+    executable(gh,`const isRun=process.argv.at(-1).includes('/check-runs');
+      if(isRun===${failed==='check-runs'}){process.stderr.write('HTTP 404: fixture route unavailable '+'.'.repeat(500));process.exit(1);}
+      const head=${JSON.stringify(NEW)};
+      console.log(JSON.stringify(isRun?{total_count:1,check_runs:[{head_sha:head,name:'ci',status:'completed',conclusion:'success'}]}:{sha:head,total_count:1,statuses:[{context:'ci',state:'success'}]}));`);
+    const reply=forgeVerdict(readForgeChecks({repo:REPO,headSha:NEW,gh}),{publication:publication(),now:NOW});
+    assert.equal(reply.reason,'forge_ci_unreadable');
+    assert.match(reply.detail,new RegExp('/'+failed+'\\?'));
+    assert.match(reply.detail,/HTTP 404: fixture route unavailable/);
+    assert.ok(Buffer.byteLength(reply.detail)<=800);
+  }
+});
+
+test('complete mixed forge pages ignore foreign rows and never borrow their result',()=>{
+  const mixed=forgeReply(NEW,[run(NEW,'exact','success'),run(OLD,'foreign','failure')],[
+    {sha:NEW,context:'exact-status',state:'success'},{sha:OLD,context:'foreign-status',state:'failure'}]);
+  const score=(source=mixed)=>forgeVerdict(source,{publication:publication(),now:NOW});
+  assert.deepEqual(score().entry.checks.map(x=>x.name),['exact','exact-status']);
+  assert.equal(score().entry.state,'passed');
+  assert.equal(score({...mixed,checkRuns:{total_count:2,check_runs:[run(NEW,'exact','success'),{...run(OLD,'foreign','failure'),status:'invalid'}]}}).reason,'forge_ci_unreadable');
+  assert.equal(score({...mixed,checkRuns:{total_count:2,check_runs:[run(NEW,'exact','success')]}}).reason,'forge_ci_unreadable');
+  assert.equal(score({...mixed,checkRuns:{total_count:2,check_runs:[run(NEW,'exact','success'),{...run(OLD,'foreign','failure'),head_sha:[OLD]}]}}).reason,'forge_ci_unreadable');
+  assert.equal(score({...mixed,checkRuns:{total_count:1,check_runs:[run(OLD,'only-foreign','success')]}}).reason,'forge_ci_unreadable');
+  assert.equal(score({...mixed,status:{sha:NEW,total_count:1,statuses:[{sha:OLD,context:'only-foreign',state:'success'}]}}).reason,'forge_ci_unreadable');
+  assert.equal(score({...mixed,checkRuns:{total_count:2,check_runs:[run(NEW,'pending',null,'queued'),run(OLD,'foreign','success')]},status:{sha:NEW,total_count:0,statuses:[]}}).entry.state,'pending');
+});
