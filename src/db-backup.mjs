@@ -141,7 +141,7 @@ export function schemaRefusalFix(dbFile, supported) {
         const stagedSchema = inspectDatabase(file).schema;
         if (!(stagedSchema > 0) || stagedSchema > supported) continue;
         const candidate = historyState(file), header = readSealedHeader(copy.path)?.header;
-        if (header && (header.schema!==found.schema||(header.history_digest && header.history_digest !== candidate.history_digest))) continue;
+        if (header && ((header.schema!==undefined&&header.schema!==stagedSchema)||(header.history_digest && header.history_digest !== candidate.history_digest))) continue;
         let live = null;
         try { live = historyState(dbFile, { shape: candidate.fact_shape }); } catch { /* checkRestore refuses an unreadable live database */ }
         checkRestore({ witnessRoot: defaultWitnessRoot(dbFile), homeId: homeIdOf(dbFile), candidate, issuer, live });

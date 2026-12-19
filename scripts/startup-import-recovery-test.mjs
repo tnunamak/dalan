@@ -9,18 +9,23 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { initAsFiles, asFiles } from '../src/as-files.mjs';
 import { stopChild } from '../src/test-support/process.mjs';
+import { until, childOutput } from '../src/test-support/until.mjs';
+import { SUPPORTED_SCHEMA_VERSION as SCHEMA } from '../src/store.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const node=process.execPath;
 const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'bridge-import-guard-'));
 const homes=[];
 const makeHome=()=>{const home=fs.mkdtempSync(path.join(scratch,'home-'));homes.push(home);return home;};
-const run=(args,env)=>new Promise((resolve,reject)=>{
+const spawnRun=(args,env)=>new Promise((resolve,reject)=>{
   const child=spawn(node,args,{cwd:root,env:{...process.env,...env},stdio:['ignore','pipe','pipe']});
-  const timer=setTimeout(()=>child.kill('SIGKILL'),10000);
+  // Only a guard against a hung child; a loaded runner may need far longer than 10 s to start node and a migration.
+  const timer=setTimeout(()=>child.kill('SIGKILL'),120000);
   let stdout='',stderr='';child.stdout.setEncoding('utf8').on('data',s=>stdout+=s);child.stderr.setEncoding('utf8').on('data',s=>stderr+=s);
   child.once('error',error=>{clearTimeout(timer);reject(error);});child.once('close',(code,signal)=>{clearTimeout(timer);resolve({code,signal,stdout,stderr});});
 });
+// A child killed by the guard (or any signal) has code null, which notEqual(code,0) would accept as a refusal without proving one.
+const run=async(args,env)=>{const result=await spawnRun(args,env);assert.equal(result.signal,null,`child was killed by ${result.signal}: ${result.stderr}`);return result;};
 const dbFixture=(file,version=53)=>{fs.mkdirSync(path.dirname(file),{recursive:true});const db=new DatabaseSync(file);db.exec(`CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('preserve'); PRAGMA user_version=${version};`);db.close();};
 const version=file=>{const db=new DatabaseSync(file,{readOnly:true});try{return db.prepare('PRAGMA user_version').get().user_version;}finally{db.close();}};
 const digest=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -64,7 +69,7 @@ try {
   assert.equal(fs.existsSync(path.join(guardHome,'.config')),false,'refusal created key/config files');
   const nondefault=path.join(guardHome,'fixtures/nondefault.db');dbFixture(nondefault,0);
   const migrate=await run(['--input-type=module','-e',`import {Store} from ${JSON.stringify(path.join(root,'src/store.mjs'))}; new Store(${JSON.stringify(nondefault)}).db.close();`],{HOME:guardHome});
-  assert.equal(migrate.code,0,migrate.stderr);assert.equal(version(nondefault),89);
+  assert.equal(migrate.code,0,migrate.stderr);assert.equal(version(nondefault),SCHEMA);
   for(const defaultIsSymlink of [true,false]) {
     const linkedHome=makeHome(),relocated=path.join(linkedHome,'relocated'),defaultLink=path.join(linkedHome,'.local/share/dot-bridge');
     fs.mkdirSync(path.dirname(defaultLink),{recursive:true});
@@ -81,7 +86,7 @@ try {
   const currentHome=makeHome(),currentDb=path.join(currentHome,'.local/share/dot-bridge/bridge.db');
   fs.mkdirSync(path.dirname(currentDb),{recursive:true});
   const current=await run(['--input-type=module','-e',`import {Store} from ${JSON.stringify(path.join(root,'src/store.mjs'))}; new Store(${JSON.stringify(currentDb)},{allowDefaultHomeMigration:true}).db.close(); new Store(${JSON.stringify(currentDb)}).db.close(); new Store(':memory:').db.close();`],{HOME:currentHome});
-  assert.equal(current.code,0,current.stderr);assert.equal(version(currentDb),89);
+  assert.equal(current.code,0,current.stderr);assert.equal(version(currentDb),SCHEMA);
 
   const badKeysHome=makeHome(),badKeysConfig=path.join(badKeysHome,'.config/dot-bridge');
   initAsFiles(badKeysConfig,{publicUrl:'http://127.0.0.1:9',allowHttp:true});fs.chmodSync(asFiles(badKeysConfig).jwks,0o644);
@@ -96,8 +101,10 @@ try {
   const service=spawn(node,['src/server.mjs'],{cwd:root,env:{...process.env,HOME:serviceHome,DALAN_LEGACY_PROFILE:'1',DOT_BRIDGE_AUTH_MODE:'builtin',DOT_BRIDGE_TEST_OAUTH:'1',DOT_BRIDGE_PORT:'0'},stdio:['ignore','pipe','pipe']});
   let serviceOut='',serviceErr='';service.stdout.setEncoding('utf8').on('data',s=>serviceOut+=s);service.stderr.setEncoding('utf8').on('data',s=>serviceErr+=s);
   try {
-    const started=await new Promise(resolve=>{const timer=setTimeout(()=>resolve(false),8000);service.stdout.on('data',()=>{if(serviceOut.includes('MCP listening')){clearTimeout(timer);resolve(true);}});service.once('exit',()=>{clearTimeout(timer);resolve(false);});});
-    assert.equal(started,true,serviceErr||serviceOut);assert.equal(version(serviceDb),89);
+    // Wait for the banner itself: an exit before it fails at once, and the guard only stops a start that hangs.
+    await until(()=>{if(serviceOut.includes('MCP listening'))return true;if(service.exitCode!==null||service.signalCode!==null)throw new Error(`service exited before listening: ${serviceErr||serviceOut}`);return false;},
+      childOutput(service),{timeoutMs:120000,label:'the MCP listening banner'});
+    assert.equal(version(serviceDb),SCHEMA);
   } finally {await stopChild(service);}
   console.log('PASS import is inert; invalid auth preserves schema 53; default-home guard refuses; current, nondefault and authorized migrations work');
 } finally {clean();}

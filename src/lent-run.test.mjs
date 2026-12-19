@@ -34,7 +34,8 @@ function fixture({ envFile } = {}) {
 }
 const begin = (lent, over = {}) => lent.start({ worker: 'dot', requestId: 'req_00000001', tool: 'live', schemaHash: 'h1', key: randomUUID(), argsDigest: 'a', envName: 'default',
   argv: [nodeBin, '-e', 'console.log("hello"); require("fs").writeFileSync(process.env.DALAN_RUN_OUT+"/r.txt","ok")'], ...over });
-const until = async (lent, id, pred, ms = 20000) => {
+// The deadline is only a guard; the runs that must still be working when it is checked wait on release() below.
+const until = async (lent, id, pred, ms = 60000) => {
   const end = Date.now() + ms;
   for (;;) {
     await lent.reconcile(id);
@@ -45,6 +46,13 @@ const until = async (lent, id, pred, ms = 20000) => {
   }
 };
 const terminal = (lent, id, ms) => until(lent, id, r => TERMINAL.has(r.state), ms);
+// A child that keeps working until the test releases it, then runs `then`. A child lifetime of a few seconds used as a "still
+// working" window raced the 150 ms poll on a loaded runner; this one cannot end before open() is called.
+function release() {
+  const dir = scratch(), file = path.join(dir, 'go');
+  const argv = (then = '') => [nodeBin, '-e', `const fs=require("fs");const t=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(t);${then}}},20)`, file];
+  return { argv, open: () => fs.writeFileSync(file, ''), cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
 
 test('a normal exit succeeds, writes output, and leaves an immutable manifest', { skip }, async () => {
   const f = fixture(), lent = f.make();
@@ -115,18 +123,20 @@ const execFileP = (file, args, cb) => execFileP0(file, args, () => cb());
 function readOnlyExitRemoved(dir) { fs.rmSync(path.join(dir, 'exit.json'), { force: true }); return !fs.existsSync(path.join(dir, 'exit.json')); }
 
 test('a run survives the bridge: a second instance on the same database follows it to the end', { skip }, async () => {
-  const f = fixture(), first = f.make();
+  const f = fixture(), first = f.make(), gate = release();
   try {
-    const { run_id } = begin(first, { argv: [nodeBin, '-e', 'setTimeout(()=>require("fs").writeFileSync(process.env.DALAN_RUN_OUT+"/late.txt","x"),2500)'] });
+    const { run_id } = begin(first, { argv: gate.argv('fs.writeFileSync(process.env.DALAN_RUN_OUT+"/late.txt","x")') });
     await until(first, run_id, r => r.state === 'working');
     first.stopTimer();
     const second = f.make();
     await second.recover();
     assert.equal(second.row(run_id).state, 'working', 'recovery adopts and does not relaunch');
+    gate.open();
     const r = await terminal(second, run_id);
     assert.equal(r.state, 'succeeded');
     assert.ok(fs.existsSync(path.join(r.dir, 'manifest.json')));
-  } finally { f.cleanup(); }
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(r.dir, 'manifest.json'), 'utf8')).files.map(x => x.path), ['late.txt'], 'the adopted run worked on after the handover');
+  } finally { gate.cleanup(); f.cleanup(); }
 });
 
 test('recovery never relaunches: a starting row whose unit does not exist is lost with launch_unconfirmed', async () => {
@@ -159,30 +169,31 @@ test('same key and inputs replay the stored run; the same key with other inputs 
 });
 
 test('two starts on one resource: one works, the other queues and starts when the first ends; a queued run can be cancelled', { skip }, async () => {
-  const f = fixture(), lent = f.make();
+  const f = fixture(), lent = f.make(), gate = release();
   try {
-    const first = begin(lent, { resources: ['pco-hosts'], argv: [nodeBin, '-e', 'setTimeout(()=>{},2500)'] });
+    const first = begin(lent, { resources: ['pco-hosts'], argv: gate.argv() });
     const second = begin(lent, { resources: ['pco-hosts'], argv: [nodeBin, '-e', '0'] });
     const third = begin(lent, { resources: ['pco-hosts'], argv: [nodeBin, '-e', '0'] });
     await until(lent, first.run_id, r => r.state === 'working');
     assert.equal(lent.row(second.run_id).state, 'queued');
     assert.equal((await lent.cancel(third.run_id)).state, 'cancelled');
     assert.equal(lent.row(third.run_id).cause, 'cancelled_while_queued');
+    gate.open();
     await terminal(lent, first.run_id);
     const r = await terminal(lent, second.run_id);
     assert.equal(r.state, 'succeeded');
-  } finally { f.cleanup(); }
+  } finally { gate.cleanup(); f.cleanup(); }
 });
 
 test('caps: a fourth active run for one worker is refused as busy', { skip }, async () => {
-  const f = fixture(), lent = f.make();
+  const f = fixture(), lent = f.make(), gate = release();
   try {
-    const ids = [1, 2, 3].map(() => begin(lent, { argv: [nodeBin, '-e', 'setTimeout(()=>{},4000)'] }).run_id);
+    const ids = [1, 2, 3].map(() => begin(lent, { argv: gate.argv() }).run_id);
     await Promise.all(ids.map(id => until(lent, id, r => r.state === 'working')));
     assert.throws(() => begin(lent, {}), /busy|too many runs/);
     for (const id of ids) await lent.cancel(id);
     for (const id of ids) await terminal(lent, id);
-  } finally { f.cleanup(); }
+  } finally { gate.cleanup(); f.cleanup(); }
 });
 
 test('retention: a purge keeps the manifest and marks bytes purged', { skip }, async () => {

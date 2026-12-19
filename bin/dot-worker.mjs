@@ -1996,8 +1996,11 @@ async function main() {
       repoWarnings.push(...grantAudit.unaudited.map(({worker,repos})=>`worker "${worker}" has repository grants with no audit record (${repos.join(', ')}), probably from editing workers.json by hand. The bridge records them when it next loads the file and applies them only if that record is written. Use dalan worker allow/deny to change grants.`),
         ...grantAudit.recorded.map(({worker,repos,at})=>`worker "${worker}": the bridge recorded ${repos.join(', ')} at ${at} because the grant had no audit record (workers.json edited by hand, or a list that predates the audit). Confirm you intended it.`));
       let snapshot=null, snapshotReason=running?'snapshot_unavailable':'service_not_running';
+      // The snapshot's answer budget. DALAN_DOCTOR_SNAPSHOT_TIMEOUT_MS overrides the default 1500 ms, so a test can make a hang
+      // quick and a healthy answer on a loaded machine is not mistaken for one.
+      const snapshotMs=(value=>Number.isSafeInteger(value)&&value>0?value:1500)(Number(readEnv('DALAN_DOCTOR_SNAPSHOT_TIMEOUT_MS')));
       if(running) try {
-        const reply=await request('/doctor/snapshot','GET',undefined,{'x-operator-key':operator()},1500,true);
+        const reply=await request('/doctor/snapshot','GET',undefined,{'x-operator-key':operator()},snapshotMs,true);
         const age=Date.now()-reply?.captured_at_ms;
         if(reply?.schema_version===1&&Number.isSafeInteger(reply.captured_at_ms)&&age>=0&&age<=30000) snapshot=reply;
         else snapshotReason='snapshot_stale_or_unsupported';
