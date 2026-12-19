@@ -120,6 +120,7 @@ export function attentionStatus(db,threadId,available=true,effects=null,statusRe
   // Counters only: the owner thread id and route stay out of status.
   const raw=effects?.status?.(ATTENTION_OWNER,Date.now())?.attention;
   const budget=raw?{owner_24h:raw.owner_24h,binding_limit_24h:raw.binding_limit_24h,chain_limit_24h:raw.chain_limit_24h,
+    interrupts_24h:raw.interrupts_24h??null,cap_suppressed_24h:raw.cap_suppressed_24h??null,
     bindings:raw.bindings.map(({route,...rest})=>({binding:digest(route).slice(0,12),...rest}))}:null;
   const channel=threadId?'t3':'none';
   return {channel,state:!threadId||!available?'unresolved':statusItem?.state??'ready',
