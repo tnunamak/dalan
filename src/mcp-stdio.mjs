@@ -404,6 +404,8 @@ const recordProjection = record => ({ ...pick(record, ['worker', 'kind', 'window
     evidence:pick(record.could_not_check.evidence,['bridge_verified','worker_attested']),
   } } : {}),
   ...(record.session_length ? { session_length: sessionLengthProjection(record.session_length) } : {}),
+  ...(isRecord(record.cost_per_accepted) ? { cost_per_accepted: pick(record.cost_per_accepted,
+    ['source', 'finished', 'reported', 'accepted_reported', 'totals', 'per_accepted', 'models']) } : {}),
   ...(isRecord(record.unable_to_run_reasons) ? { unable_to_run_reasons: pick(record.unable_to_run_reasons, failureTypes) } : {}),
   ...(record.outcomes ? { outcomes: pick(record.outcomes, ['landed', 'check_passed', 'checks_failed', 'refused_by_provider', 'unable_to_run', 'owner_cancelled', 'finished_unchecked']) } : {}) });
 export function projectAdmission(admission) {

@@ -1778,7 +1778,8 @@ export class Store {
       recordDefaultPools(this);
       // W1-03 owner route-width records (src/w1-route-width.mjs). Additive; an older binary ignores them.
       migrateW1RouteWidths(this.db);
-      // Worker run receipts (D9), hosted-session lifetimes (D14) and the publication grant on a relationship (D10).
+      // Worker run receipts (D9), hosted-session lifetimes (D14), the worker's reported cost of a job (worker_usage)
+      // and the publication grant on a relationship (D10).
       // Additive and idempotent, so it needs no schema number: older code ignores these tables and column.
       {
         this.db.exec(`CREATE TABLE IF NOT EXISTS worker_runs(
@@ -1789,7 +1790,11 @@ export class Store {
           CREATE TABLE IF NOT EXISTS worker_sessions(
             id INTEGER PRIMARY KEY AUTOINCREMENT, worker TEXT NOT NULL, subject TEXT NOT NULL,
             started_at TEXT NOT NULL, ended_at TEXT NOT NULL, duration_ms INTEGER NOT NULL CHECK(duration_ms>=0), recorded_at TEXT NOT NULL,
-            UNIQUE(worker,subject,started_at));`);
+            UNIQUE(worker,subject,started_at));
+          CREATE TABLE IF NOT EXISTS worker_usage(request_id TEXT NOT NULL REFERENCES assignments(request_id), claim_id TEXT NOT NULL,
+            model TEXT, input_tokens INTEGER CHECK(input_tokens>=0), output_tokens INTEGER CHECK(output_tokens>=0),
+            cost_usd REAL CHECK(cost_usd>=0), wall_ms INTEGER CHECK(wall_ms>=0), created_at TEXT NOT NULL,
+            PRIMARY KEY(request_id,claim_id));`);
         // Existing receipts have no typed intent. Keep the rows but do not backfill intent from their command text.
         if(!this.db.prepare("SELECT 1 FROM pragma_table_info('worker_runs') WHERE name='kind'").get())
           this.db.exec("ALTER TABLE worker_runs ADD COLUMN kind TEXT CHECK(kind IN ('check','source_validation'))");
@@ -2227,8 +2232,42 @@ export class Store {
     const claim_to_report={source:'final_claim_to_report',n:durations.length,min_samples,
       p50_ms:durations.length<min_samples?null:durations[Math.ceil(durations.length/2)-1]};
     const couldNotCheck=this.couldNotCheckRecord(worker,kind,days);
+    const cost=this.costPerAccepted(rows);
     return {worker,kind,window_days:days,n:rows.length,accepted,accepted_by_actor_kind,decisions_by_actor_kind,check_passed,outcomes,unable_to_run_reasons,claim_to_report,session_length:this.sessionLength(worker,days),
-      ...(kind==='implementation'||couldNotCheck.n ? {could_not_check:couldNotCheck} : {})};
+      ...(kind==='implementation'||couldNotCheck.n ? {could_not_check:couldNotCheck} : {}),
+      ...(cost ? {cost_per_accepted:cost} : {})};
+  }
+  // Cost per accepted result, from what workers reported at finish (worker_usage). Each figure is the workers' own statement.
+  // A result nobody accepted still counts toward the spend, since it was spent getting the accepted ones; a job that did not
+  // report a figure counts toward neither side of that figure. null when no finished job in the window reported usage, so a
+  // track record without reports keeps its old shape.
+  costPerAccepted(rows) {
+    const read=this.db.prepare(`SELECT u.model,u.input_tokens,u.output_tokens,u.cost_usd,u.wall_ms FROM worker_usage u
+      JOIN reports r ON r.request_id=u.request_id AND r.claim_id=u.claim_id WHERE u.request_id=?`);
+    const keys=['tokens','cost_usd','wall_ms'],sum={},n={},acceptedWith={},models={},seen=new Set();
+    for(const key of keys){sum[key]=0;n[key]=0;acceptedWith[key]=0;}
+    let finished=0,reported=0,accepted_reported=0;
+    for(const row of rows) {
+      if(row.status!=='finished'||seen.has(row.request_id)) continue;
+      seen.add(row.request_id);finished++;
+      const usage=read.get(row.request_id);
+      if(!usage) continue;
+      reported++;
+      if(row.accepted) accepted_reported++;
+      const values={tokens:usage.input_tokens===null&&usage.output_tokens===null?null:(usage.input_tokens??0)+(usage.output_tokens??0),
+        cost_usd:usage.cost_usd,wall_ms:usage.wall_ms};
+      for(const key of keys) {
+        if(values[key]===null) continue;
+        sum[key]+=values[key];n[key]++;
+        if(row.accepted) acceptedWith[key]++;
+      }
+      if(usage.model) models[usage.model]=(models[usage.model]??0)+1;
+    }
+    if(!reported) return null;
+    const round=(key,value)=>key==='cost_usd'?Math.round(value*1e6)/1e6:Math.round(value);
+    const totals=Object.fromEntries(keys.map(key=>[key,n[key]?round(key,sum[key]):null]));
+    const per_accepted=Object.fromEntries(keys.map(key=>[key,acceptedWith[key]?round(key,sum[key]/acceptedWith[key]):null]));
+    return {source:'worker_reported',finished,reported,accepted_reported,totals,per_accepted,models};
   }
   // One authoritative finished report per request. Exists checks avoid multiplying a job by retries, runs, or duplicate events.
   couldNotCheckRecord(worker,kind,days=7) {
@@ -4811,6 +4850,17 @@ export class Store {
       if(run_limit!==null) this.db.prepare('INSERT INTO worker_run_limits(request_id,claim_id,limit_text,created_at) VALUES(?,?,?,?)').run(id,claimId,run_limit,at);
     });
   }
+  // The worker's reported cost of this job, stored with its report like its run receipts. Never replaced after the report.
+  recordWorkerUsage(id,claimId,usage) {
+    if(!usage) return;
+    this.inTransaction(()=>{
+      if(this.db.prepare('SELECT 1 FROM reports WHERE request_id=?').get(id)) return;
+      this.db.prepare(`INSERT INTO worker_usage(request_id,claim_id,model,input_tokens,output_tokens,cost_usd,wall_ms,created_at) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(request_id,claim_id) DO UPDATE SET model=excluded.model,input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,
+        cost_usd=excluded.cost_usd,wall_ms=excluded.wall_ms,created_at=excluded.created_at`)
+        .run(id,claimId,usage.model,usage.input_tokens,usage.output_tokens,usage.cost_usd,usage.wall_ms,this.stamp());
+    });
+  }
   // v3 Amendment 12: store what the worker reported it published, in the same transaction as its report.
   insertWorkerPublished(id,claimId,entries) {
     const at=this.stamp();
@@ -4831,8 +4881,11 @@ export class Store {
   workerRunsFor(id) {
     const claim=this.db.prepare('SELECT claim_id FROM reports WHERE request_id=?').get(id)?.claim_id??this.db.prepare('SELECT claim_id FROM claims WHERE request_id=?').get(id)?.claim_id;
     if(!claim) return {worker_runs:[],worker_run_limit:null};
+    const usage=this.db.prepare('SELECT model,input_tokens,output_tokens,cost_usd,wall_ms,created_at FROM worker_usage WHERE request_id=? AND claim_id=?').get(id,claim);
     return {worker_runs:this.db.prepare('SELECT command,exit_code,output_tail,created_at,kind FROM worker_runs WHERE request_id=? AND claim_id=? ORDER BY seq').all(id,claim).map(({kind,...row})=>({...row,source:'worker_reported',...(kind?{kind}:{})})),
-      worker_run_limit:this.db.prepare('SELECT limit_text FROM worker_run_limits WHERE request_id=? AND claim_id=?').get(id,claim)?.limit_text??null};
+      worker_run_limit:this.db.prepare('SELECT limit_text FROM worker_run_limits WHERE request_id=? AND claim_id=?').get(id,claim)?.limit_text??null,
+      // Present only when the worker reported it, so a record without one reads as before.
+      ...(usage?{worker_usage:{...usage,source:'worker_reported'}}:{})};
   }
   // D10: the work's current publication authority, read fresh at each effect. null when the work has no relationship.
   publicationAuthority(id) {

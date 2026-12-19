@@ -11,7 +11,7 @@ const post54Tables = [
   'protocol_delivery_receipts', 'protocol_delivery_attempts',
   'protocol_stop_receipts', 'protocol_stop_observations', 'protocol_stop_enrollments',
   'durable_waiter_deliveries', 'durable_waiters',
-  'worker_runs', 'worker_run_limits', 'worker_sessions',
+  'worker_runs', 'worker_run_limits', 'worker_sessions', 'worker_usage',
 ];
 
 function validateEmptyPost54State(db) {

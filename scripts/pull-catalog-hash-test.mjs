@@ -37,6 +37,7 @@ for(const key of observedKey===undefined?Object.keys(hashes):[observedKey]) {
         runs:{type:'array',maxItems:8,items:{type:'object'},description:'Worker run receipts: command, exit_code, optional output_tail and source_pin. Set kind to check for an actual verification command, or source_validation for checkout validation alone.'},
         session:{type:'object'},
         run_limit:{type:'string',maxLength:1024},
+        usage:{type:'object',description:'Optional: what this job cost you, as you measured it: model, input_tokens, output_tokens, cost_usd, wall_ms. Lets the owner compare cost per accepted result.'},
       })) {
         assert.deepEqual(properties[field],schema,`${profile} finish evidence ${field}`);
         assert(!required.includes(field),`${profile} finish evidence ${field} must be optional`);
