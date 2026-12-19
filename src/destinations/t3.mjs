@@ -68,6 +68,20 @@ const STARTS_TURN=['t3','blocker','watch','break'];
 const noContinuation={claimThread:()=>({state:'refused',reason:'inbox_only:continuation_unavailable'}),settleThread:()=>({ok:false})};
 // Every dependency is injectable so the transition table can be driven without T3 or process state.
 // `w2Wake` is the W2 wake service (src/w2-wake-service.mjs): its claimThread/settleThread gate every turn this destination starts.
+// A retry needs a positive ledger reply, not just a transport refusal.
+// Terminal non-dispatch additionally needs the exact durable rejection.
+function rejectedT3Delivery(settlement,attempt,max,preAccept) {
+  if(attempt<max&&settlement.ok===true&&settlement.retry===true) {
+    const label=preAccept?'pre-accept auth rejection':'T3 failed before dispatch';
+    return {state:'pending',reason:`${label} (attempt ${attempt}/${max}), will retry`,retryInMs:settlement.retryInMs};
+  }
+  if(settlement.rejectionSettled===true) {
+    return {state:'suppressed',reason:settlement.reason??
+      'T3 did not accept delivery; retry exhausted. The result remains in the inbox.'};
+  }
+  return {state:'uncertain',reason:'T3 send unconfirmed'};
+}
+
 export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT3,inspectThread=t3.inspectThread,reconcileMarker=t3.reconcileMarker,ackLedger=null,mainThreadIds=loadMainThreadIds,quiet=row=>quietReason(row,mainThreadIds),notify=()=>{},log=()=>{},crashAt=()=>false,exit=code=>process.exit(code),env=process.env,authRetryMax=t3.authRetryMax}={}) {
   const quietItem=(item,reason)=>{ store.quietDelivery(item.id,reason); notify(item.request_id); };
   // A held parent keeps the wake in Dalan's durable wait queue, where dalan inbox and dalan wait still show it. releaseHeld
@@ -226,19 +240,8 @@ export function createT3Destination({store,w2Wake=noContinuation,callT3=t3.callT
                   const preAccept=resultDelivery&&t3.preAcceptAuthRejection(error);
                   const preDispatch=resultDelivery&&!preAccept&&t3.preDispatchFailure(error);
                   if(preAccept||preDispatch) {
-                    const again=settle('rejected',{retry:attempt<authRetryMax()});
-                    // The next try waits for the ledger's backoff, so an early try does not spend one of this destination's attempts.
-                    retryInMs=again.retryInMs;
-                    if(attempt<authRetryMax()&&!again.ok) { state='suppressed'; reason=again.reason; }
-                    else if(preAccept) {
-                      if(attempt<authRetryMax()) { state='pending'; reason=`pre-accept auth rejection (attempt ${attempt}/${authRetryMax()}), will retry`; }
-                      else { state='uncertain'; reason=`pre-accept auth rejection persisted for ${attempt} attempts`; }
-                    } else {
-                      // A typed failure before dispatch sent nothing, and the delivery ids are stable, so a retry is safe. After the
-                      // bound it ends uncertain, as any unconfirmed send does.
-                      if(attempt<authRetryMax()) { state='pending'; reason=`T3 failed before dispatch (attempt ${attempt}/${authRetryMax()}), will retry`; }
-                      else { state='uncertain'; reason=`T3 failed before dispatch for ${attempt} attempts`; }
-                    }
+                    const max=authRetryMax(),again=settle('rejected',{retry:attempt<max});
+                    ({state,reason,retryInMs}=rejectedT3Delivery(again,attempt,max,preAccept));
                   } else { settle('unknown'); state='uncertain'; reason='T3 send unconfirmed'; }
                 }
                 }

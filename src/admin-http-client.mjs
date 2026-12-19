@@ -2,7 +2,7 @@ import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-success
 import {ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
 import http from 'node:http';
 import { adminSocketPathError } from './admin-socket.mjs';
-import { safeRequesterAdvice, isContinuingSelectionCode } from './requester-advice.mjs';
+import { safeRequesterAdvice, isContinuingSelectionCode, safeDeferHint } from './requester-advice.mjs';
 
 export class BridgeError extends Error {
   constructor(message, kind, httpStatus) { super(message); this.kind = kind; this.http_status = httpStatus ?? null; }
@@ -24,6 +24,18 @@ function validAdminVerdict(value) {
       isReplyRecord(reason) && typeof reason.message === 'string' && typeof reason.fix === 'string' &&
       (reason.candidates === undefined || (Array.isArray(reason.candidates) &&
         reason.candidates.every(candidate => typeof candidate === 'string'))));
+}
+
+// Closed evidence for this exact write attempt. This supplies presentation
+// and certainty, not permission to resend an ambiguous earlier attempt.
+export function admissionRefusalEvidence(route,status,value,method='POST') {
+  if(method!=='POST'||route!=='/submit'||value?.request_certainty!=='declined')return {};
+  if(status===503&&value.code==='t3_metadata_timeout')return {code:value.code,action:'submit'};
+  if(status===409&&value.code==='admission_deferred'&&value.verdict==='defer') {
+    const hint=safeDeferHint(value.retry_after_seconds);
+    return {code:value.code,action:'submit',...(hint===undefined?{}:{retry_after_seconds:hint})};
+  }
+  return {};
 }
 
 export function adminRequest(socket, route, { method = 'GET', payload, token, subagentOwner, signal, timeoutMs, maxResponseBytes, responseType, acceptedRecoveryReplay } = {}) {
@@ -116,13 +128,14 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
           const quiescingRead = method === 'GET' && quiescingReply(res.statusCode, value);
           const recoveryDeclined = url.pathname==='/submit' && res.statusCode===503 &&
             value.code==='recovery_point_unverified' && value.request_certainty==='declined';
+          const admissionRefusal=admissionRefusalEvidence(url.pathname,res.statusCode,value,method);
           // Unknown 5xx outcomes may follow a committed mutation. A diagnostic
           // or a generic certainty string cannot authorize another send.
-          const certainty = res.statusCode >= 500 && !quiescing && !recoveryDeclined
+          const certainty = res.statusCode >= 500 && !quiescing && !recoveryDeclined && admissionRefusal.code!=='t3_metadata_timeout'
             ? 'unconfirmed' : value.request_certainty;
           reject(Object.assign(new BridgeError(value?.error || `HTTP ${res.statusCode}`, 'http', res.statusCode),
             successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{},
-            value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,retry_after_seconds:value.retry_after_seconds } : {},
+            value?.verdict ? { verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.verdict==='defer'?{}:{retry_after_seconds:value.retry_after_seconds}) } : {},
             ['unconfirmed','declined'].includes(certainty)?{request_certainty:certainty}:{},
             quiescing||quiescingRead?{code:'bridge_quiescing',...(value.retryable===false?{retryable:false}:{})}:{},
             isContinuingSelectionCode(value.code)?{code:value.code,...(typeof value.detail==='string'?{detail:value.detail.slice(0,400)}:{}),...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
@@ -133,6 +146,7 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
               url.pathname==='/cancel-if-queued'&&res.statusCode===409&&value.code==='withdrawal_key_conflict')?{code:value.code}:{},
             value.code==='recovery_point_unverified'&&url.pathname==='/submit'&&res.statusCode===503
               ?{code:value.code,retry_after_seconds:value.retry_after_seconds}:{},
+            admissionRefusal,
             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
         }
         else resolve(value);

@@ -136,17 +136,15 @@ test('an explicit hard scope rejection without a verdict array keeps the reason 
   assert.doesNotMatch(JSON.stringify(info),/untrusted-backend-detail/);
 });
 
-test('an unavailable exact revision uses closed advice without changing an unconfirmed offer',async()=>{
+test('an unconfirmed offer does not surface a revision change or other mutation advice',async()=>{
   const {requesterErrorFields}=await import('./requester-advice.mjs');
   const value=requesterErrorFields(http(503,{verdict:'defer',reasons:[
     {code:'pinned_source_unavailable',cause:'synthetic diagnostic',fix:'a different revision'},
     {code:'unknown_pin_code'},
   ]}),{mutationSent:true});
   assert.equal(value.request_certainty,'unconfirmed');
-  const advice=value.requester_advice.find(item=>item.code==='pinned_source_unavailable');
-  assert.equal(advice?.stage,'admission');
-  assert.match(advice?.fix??'',/Do not substitute another revision/);
-  assert.doesNotMatch(JSON.stringify(value),/synthetic diagnostic|different revision|unknown_pin_code/);
+  assert.deepEqual(value.requester_advice.map(item=>item.code),['owner_result_unconfirmed']);
+  assert.doesNotMatch(JSON.stringify(value),/synthetic diagnostic|different revision|unknown_pin_code|pinned_source_unavailable/);
 });
 
 test('definitive continuing selection refusals carry actionable advice and create no work',async()=>{
@@ -209,7 +207,7 @@ test('pinned-input refusal maps to closed inputs advice with declined certainty 
   const {requesterErrorFields}=await import('./requester-advice.mjs');
   const exact='github_repo and full base_sha required';
   for(const status of [400,422]) {
-    const error=Object.assign(new Error(exact),{kind:'http',http_status:status,verdict:'reject',
+    const error=Object.assign(new Error(exact),{kind:'http',http_status:status,request_certainty:'declined',verdict:'reject',
       reasons:[{code:'refused',field:'assignment',message:exact,fix:'private fix'}]});
     const s=requesterErrorFields(error,{mutationSent:true,action:'submit'});
     assert.equal(s.code,'owner_request_refused');
@@ -236,11 +234,16 @@ test('pinned-input refusal maps to closed inputs advice with declined certainty 
     assert.equal(s.request_certainty,'unconfirmed');
     assert.doesNotMatch(JSON.stringify(s),/github_repo and full base_sha required|private/);
   }
-  // Typed 409 defer advice keeps its existing definite handling.
+  // A generic defer verdict does not prove refusal for an in-flight mutation.
   const defer=requesterErrorFields(http(409,{verdict:'defer',reasons:[{code:'queue_depth'}]}),{mutationSent:true});
-  assert.equal(defer.code,'owner_request_refused');
-  assert.equal(defer.request_certainty,'declined');
-  assert.equal(defer.cause_code,'queue_depth');
+  assert.equal(defer.code,'owner_result_unconfirmed');
+  assert.equal(defer.request_certainty,'unconfirmed');
+  assert.deepEqual(defer.requester_advice.map(item=>item.code),['owner_result_unconfirmed']);
+  const proved=requesterErrorFields(http(409,{verdict:'defer',request_certainty:'declined',action:'submit',
+    code:'admission_deferred',retry_after_seconds:120}),{mutationSent:true});
+  assert.equal(proved.code,'admission_deferred');
+  assert.equal(proved.request_certainty,'declined');
+  assert.equal(proved.retry_after_seconds,120);
 });
 
 test('pinned-input refusal reaches MCP as a declined clarify on inputs, with no mirrored text',async()=>{
