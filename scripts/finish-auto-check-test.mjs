@@ -428,11 +428,19 @@ try {
   assert.equal(turned.deferred,true,JSON.stringify(turned));
   assert.equal(turned.reason,'sealed_patch_is_completed');
   assert.equal(rows('SELECT 1 FROM reports WHERE request_id=?',sp).length,0);
-  assert.equal(rows("SELECT 1 FROM artifacts WHERE request_id=? AND kind='patch'",sp).length,0,'the turned-back finish keeps no patch artifact');
+  // A tested patch is retained as one exact sealed artifact for recovery (row r091-g11-failed-with-good-patch); the turned-back
+  // finish still stores no report, leaves the job claimed and names no result artifact.
+  const retainedPatches=rows("SELECT id,sealed,size,sha256 FROM artifacts WHERE request_id=? AND kind='patch'",sp);
+  assert.equal(retainedPatches.length,1,'the turned-back finish retains exactly the one checked patch: '+JSON.stringify(retainedPatches));
+  assert.equal(retainedPatches[0].sealed,1);
+  assert.equal(retainedPatches[0].sha256,rows("SELECT diff_sha256 FROM check_jobs WHERE request_id=? AND status='completed'",sp)[0]?.diff_sha256,'the retained patch is byte-identical to the diff the check observed');
+  assert.equal(rows("SELECT status FROM assignments WHERE request_id=?",sp)[0]?.status,'claimed','the turned-back finish leaves the job claimed');
   await call('finish',{request_id:sp,claim_id:spClaim,outcome:'completed',summary:'Patch sealed; typecheck not run',result:'Patch sealed.\nNot run: typecheck.'});
   const spReport=rows('SELECT outcome,workspace_evidence FROM reports WHERE request_id=?',sp)[0];
   assert.equal(spReport.outcome,'completed');
-  assert(JSON.parse(spReport.workspace_evidence).patch_artifact?.size>0,'the completed report keeps the sealed patch');
+  const stored=JSON.parse(spReport.workspace_evidence).patch_artifact;
+  assert(stored?.size>0,'the completed report keeps the sealed patch');
+  assert.equal(stored.sha256,retainedPatches[0].sha256,'the stored patch is byte-identical to the one the check observed');
   console.log('PASS a sealed patch finished blocked for a caveat is turned back once and then stored as completed');
 
   // Owner selection and the real check receipt, not a worker's narrative, are
