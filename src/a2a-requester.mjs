@@ -96,9 +96,14 @@ export function configureA2aRequester({db,settings,config,build}) {
 }
 
 export function createA2aRequester({db,endpoint,worker,authorize,credential,existingCredential,contextCredential,admin,redact=x=>x,recoveryRefusal=()=>null,continueAccepted=(_payload,_stillPending,send)=>send()}) {
-  const recoveryError=refusal=>new A2AError({message:refusal.error,metadata:{
-    code:refusal.code,retry_after_seconds:String(refusal.retry_after_seconds??1),request_certainty:'declined',
-  }});
+  const recoveryError=refusal=>{
+    const retry=refusal.retry_after_seconds;
+    return new A2AError({message:'Dalan has temporarily paused new work while it verifies recovery. Retry the same request after the suggested delay.',metadata:{
+      code:'recovery_point_unverified',
+      retry_after_seconds:String(Number.isInteger(retry)&&retry>=1&&retry<=900?retry:1),
+      request_certainty:'declined',
+    }});
+  };
   const uri=new URL(endpoint);
   if(uri.protocol!=='https:'||uri.username||uri.password||uri.search||uri.hash)throw Error('A2A requester endpoint must be canonical HTTPS');
   const cardFields={name:'Dalan',description:'Offer scoped text work and retrieve its original durable result.',version:'1',
@@ -270,8 +275,8 @@ export function createA2aRequester({db,endpoint,worker,authorize,credential,exis
           admitted=await continueAccepted(payload,stillPending,acceptedRecoveryReplay=>
             admin('/submit',{method:'POST',token:owner,subagentOwner,payload,acceptedRecoveryReplay}));
         } catch(e){
-          if(e.kind==='http'&&e.code==='recovery_point_unverified')
-            throw recoveryError({error:e.message,code:e.code,retry_after_seconds:e.retry_after_seconds});
+          if(e.kind==='http'&&e.code==='recovery_point_unverified'&&e.request_certainty==='declined')
+            throw recoveryError(e);
           if(e.kind==='http'&&e.request_certainty==='declined')throw invalid();
           // A lost reply may have been a commit. Verify the exact original
           // receipt/handle before selecting a state; never create another task.

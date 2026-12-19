@@ -269,7 +269,8 @@ export function createRecoveryPointGate(options,{required,canCheck,check=isolate
   }
   const problem=()=>{const {message,...disk}=holdDetails();return {code:RECOVERY_POINT_REQUIRED,error:message,...disk,retryable:true,
     retry_after_seconds:state.retry_after_seconds??1,request_certainty:'declined'};};
-  return {blocked,problem,status:()=>blocked()?{...state,code:RECOVERY_POINT_REQUIRED,...holdDetails()}:state,attempt,
+  const requesterRefusal=()=>blocked()?{retry_after_seconds:state.retry_after_seconds??1}:null;
+  return {blocked,problem,requesterRefusal,status:()=>blocked()?{...state,code:RECOVERY_POINT_REQUIRED,...holdDetails()}:state,attempt,
     assertOpen(){if(blocked())throw Object.assign(new Error(holdDetails().message),{code:RECOVERY_POINT_REQUIRED});}};
 }
 

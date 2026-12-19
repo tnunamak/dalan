@@ -170,7 +170,7 @@ async function t3Json(command, args, input) {
     pending.child.stdin.end(input ?? '');
     ({ stdout } = await pending);
   }
-  catch (error) { throw new T3CliError('T3_COMMAND', `t3 ${args.slice(0, 2).join(' ')} failed: ${(error.stderr || error.message || '').toString().slice(0, 500)}`); }
+  catch { throw new T3CliError('T3_COMMAND', 'The T3 command failed'); }
   try { return JSON.parse(stdout); } catch { throw new T3CliError('T3_COMMAND', `t3 ${args.slice(0, 2).join(' ')} printed invalid JSON`); }
 }
 

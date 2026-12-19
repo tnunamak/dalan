@@ -94,11 +94,8 @@ export async function authenticatedRequest(origin, token, pathname, method = 'GE
     throw new T3PreDispatchError(`T3 request failed before message dispatch (${error?.name === 'TimeoutError' ? 'timed out' : 'connection failed'})`, { cause: error });
   }
   if(response.status===401) throw new T3PreDispatchAuthError('T3 rejected authentication before message dispatch');
-  if (!response.ok) {
-    let reason = null;
-    try { reason = (await response.json())?.reason ?? null; } catch {}
-    throw new T3PreDispatchError(`T3 read failed with HTTP ${response.status}${reason ? ` (${reason})` : ''}`, { status: response.status, reason });
-  }
+  if (!response.ok)
+    throw new T3PreDispatchError('T3 read was refused before message dispatch', { status: response.status });
   try { return await response.json(); }
   catch (error) { throw new T3PreDispatchError(`T3 response did not arrive intact before message dispatch (${error?.name === 'TimeoutError' ? 'timed out' : 'unreadable'})`, { cause: error }); }
 }

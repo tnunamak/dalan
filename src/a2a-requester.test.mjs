@@ -392,7 +392,8 @@ test('A2A holds before inserting a new task but existing task reads and retries 
     const admitted=(await opened.dispatch(send('old-recovery-op','Existing inert work'),a)).result;
     const held=f.make(()=>({code:'recovery_point_unverified',error:'Run dalan backup',retry_after_seconds:15}));
     const refusal=await held.dispatch(send('new-recovery-op','New inert work'),a);
-    assert.match(JSON.stringify(refusal.error),/recovery_point_unverified|Run dalan backup/);
+    assert.match(JSON.stringify(refusal.error),/recovery_point_unverified/);
+    assert.doesNotMatch(JSON.stringify(refusal.error),/Run dalan backup/);
     assert.equal(f.db.prepare('SELECT count(*) n FROM inbound_a2a_tasks').get().n,1);
     assert.equal(f.offers.length,1);
     assert.equal((await held.dispatch(e('tasks/get',{id:admitted.id}),a)).result.id,admitted.id);
@@ -433,7 +434,8 @@ test('persisted task resumes across the recovery hold; a typed recovery response
     assert.ok(fresh.error,'new work stays on hold');
     assert.equal(cuts,1);
     const held=await entry.dispatch(original,a);
-    assert.match(JSON.stringify(held.error),/recovery_point_unverified|Run dalan backup/);
+    assert.match(JSON.stringify(held.error),/recovery_point_unverified/);
+    assert.doesNotMatch(JSON.stringify(held.error),/Run dalan backup/);
     assert.doesNotMatch(JSON.stringify(held.error),/A single bounded text message/);
     const retried=await entry.dispatch(original,a);
     assert.equal(retried.error,undefined);

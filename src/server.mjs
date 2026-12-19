@@ -3074,7 +3074,7 @@ const requesterRoute=configureA2aRequester({db:store.db,settings:requesterSettin
       authorize:(p,operation)=>permitsA2aRequester(approval,p,{operation,now:store.nowMs(),connectionIsLive:id=>as.store.connectionIsLive(id)}),
       ...credentials,admin:(route,options)=>adminRequest(socket,route,options),redact:redactSinkText,
       continueAccepted:(payload,stillPending,send)=>acceptedRecoveryReplay.send(payload,stillPending,send),
-      recoveryRefusal:()=>recoveryPoint.blocked()?recoveryPoint.problem():null});
+      recoveryRefusal:recoveryPoint.requesterRefusal});
   },
 });
 const {requester:a2aRequester,requesterOnly,requesterConnections}=requesterRoute;

@@ -73,7 +73,8 @@ await row('M-077: the transport types its failures before dispatch (no runtime, 
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   try {
     const origin=`http://127.0.0.1:${server.address().port}`;
-    await assert.rejects(transport.authenticatedRequest(origin,'token','/read'),error=>error.code==='T3_PRE_DISPATCH'&&error.status===500&&error.reason==='fixture');
+    await assert.rejects(transport.authenticatedRequest(origin,'token','/read'),error=>error.code==='T3_PRE_DISPATCH'&&error.status===500&&
+      error.reason===undefined&&error.message==='T3 read was refused before message dispatch');
     // M-231: the pre-dispatch transport creates its own typed 401 error.
     await assert.rejects(transport.authenticatedRequest(origin,'token','/auth'),error=>error.code==='T3_PRE_DISPATCH_AUTH'&&t3.preAcceptAuthRejection(error));
   } finally { server.close(); }
