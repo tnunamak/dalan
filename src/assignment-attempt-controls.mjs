@@ -10,27 +10,42 @@ export const assignmentAttemptsSchema = {
   },
 };
 
-export function validateAssignmentAttempts(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value) ||
-      Object.keys(value).some(key=>!Object.hasOwn(assignmentAttemptsSchema.properties,key)))
-    throw new Error('assignment.attempts must be an object containing only pin and opt_out');
-  if (Object.hasOwn(value,'pin') && (typeof value.pin !== 'string' || !workerName.test(value.pin)))
-    throw new Error('assignment.attempts.pin must be a valid worker name');
-  if (Object.hasOwn(value,'opt_out') && typeof value.opt_out !== 'boolean')
-    throw new Error('assignment.attempts.opt_out must be a boolean');
+export const INVALID_ATTEMPT_CONTROLS = 'invalid_attempt_controls';
+const fix = 'omit assignment.attempts or provide only pin (a worker name) and opt_out (a boolean)';
+function refusal(field, message) {
+  return Object.assign(new Error(message), {code:INVALID_ATTEMPT_CONTROLS,local_code:INVALID_ATTEMPT_CONTROLS,
+    verdict:'reject',reasons:[{code:INVALID_ATTEMPT_CONTROLS,field,message,fix}]});
 }
 
-export function applySubmitAttemptFlags(assignment,args) {
-  const pinFlag='--attempt-pin', optFlag='--attempt-opt-out';
-  const pinCount=args.filter(arg=>arg===pinFlag).length, optCount=args.filter(arg=>arg===optFlag).length;
-  if (!pinCount && !optCount) {
-    if (Object.hasOwn(assignment,'attempts')) validateAssignmentAttempts(assignment.attempts);
+export function validateAssignmentAttempts(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      ![Object.prototype,null].includes(Object.getPrototypeOf(value)) ||
+      Object.keys(value).some(key=>!Object.hasOwn(assignmentAttemptsSchema.properties,key)))
+    throw refusal('assignment.attempts','assignment.attempts must be an object containing only pin and opt_out');
+  if (Object.hasOwn(value,'pin') && (typeof value.pin !== 'string' || !workerName.test(value.pin)))
+    throw refusal('assignment.attempts.pin','assignment.attempts.pin must be a valid worker name');
+  if (Object.hasOwn(value,'opt_out') && typeof value.opt_out !== 'boolean')
+    throw refusal('assignment.attempts.opt_out','assignment.attempts.opt_out must be a boolean');
+}
+
+export function validateAssignmentAttemptControls(assignment) {
+  if (assignment && Object.hasOwn(assignment,'attempts')) validateAssignmentAttempts(assignment.attempts);
+}
+
+// Consume only tokens recognized as options by the CLI parser. An option's
+// value is not an option even when the string happens to have the same spelling.
+export function applySubmitAttemptFlags(assignment, options) {
+  const pins=options.filter(([arg])=>arg==='--attempt-pin');
+  const optOut=options.filter(([arg])=>arg==='--attempt-opt-out');
+  if (!pins.length && !optOut.length) {
+    validateAssignmentAttemptControls(assignment);
     return assignment;
   }
   if (Object.hasOwn(assignment,'attempts'))
-    throw new Error('--attempt-pin and --attempt-opt-out cannot be combined with assignment.attempts');
-  if (pinCount>1 || optCount>1) throw new Error('use --attempt-pin and --attempt-opt-out at most once each');
-  const pin=pinCount ? args[args.indexOf(pinFlag)+1] : undefined;
-  if (pinCount && (typeof pin !== 'string' || !workerName.test(pin))) throw new Error('--attempt-pin requires a valid worker name');
-  return {...assignment,attempts:{...(pinCount?{pin}:{}),...(optCount?{opt_out:true}:{})}};
+    throw refusal('assignment.attempts','--attempt-pin and --attempt-opt-out cannot be combined with assignment.attempts');
+  if (pins.length>1 || optOut.length>1)
+    throw refusal('assignment.attempts','use --attempt-pin and --attempt-opt-out at most once each');
+  const attempts={...(pins.length?{pin:pins[0][1]}:{}),...(optOut.length?{opt_out:true}:{})};
+  validateAssignmentAttempts(attempts);
+  return {...assignment,attempts};
 }

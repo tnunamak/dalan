@@ -1,3 +1,4 @@
+import {validateAssignmentAttemptControls} from './assignment-attempt-controls.mjs';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { instructionBytes, submissionLimits } from './submission-policy.mjs';
 import { requesterLocalContextMarker } from './requester-local-context.mjs';
@@ -143,6 +144,7 @@ export function submitAfter(store, body) {
     const a = old.state === 'released' ? db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id) : null;
     return { request_id: id, status: a?.status ?? (old.state === 'held' ? 'held' : 'cancelled'), after: priorId, duplicate: true, ...(old.state === 'cancelled' ? { cancelled_reason: old.reason } : {}) };
   }
+  validateAssignmentAttemptControls(body.assignment);
   if (chainDepth(db, priorId) + 1 > MAX_CHAIN_DEPTH) throw new Error(`chain_too_deep: a chain holds at most ${MAX_CHAIN_DEPTH} jobs after the first`);
   const follows = { prior_id: priorId, prior_token: body.after.prior_token };
   const outcome = priorOutcome(db, priorId);

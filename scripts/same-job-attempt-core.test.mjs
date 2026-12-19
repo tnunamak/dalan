@@ -71,7 +71,7 @@ test('writer CAS preserves original on denial and rejects delayed planning repla
 import fs from 'node:fs';
 const read=p=>fs.readFileSync(new URL('../'+p,import.meta.url),'utf8');
 const cli=read('bin/dot-worker.mjs'),mcp=read('src/mcp-stdio.mjs');
-const fail=message=>new Error(message);
+const fail=(message,detail)=>Object.assign(new Error(message),{detail});
 const slice=(s,a,b)=>s.slice(s.indexOf(a),s.indexOf(b,s.indexOf(a)));
 let controls={};
 try{controls=await import('../src/assignment-attempt-controls.mjs');}
@@ -81,9 +81,14 @@ test('CLI validates and wires only explicit nested attempts',()=>{
   const config=new Function(slice(cli,'const SUBMIT_FLAGS=','// One line naming')+'return {SUBMIT_FLAGS,SUBMIT_VALUES};')();
   assert.ok(config.SUBMIT_FLAGS.includes('--attempt-opt-out'));
   assert.ok(config.SUBMIT_VALUES.includes('--attempt-pin'));
-  assert.ok(cli.includes('applySubmitAttemptFlags(body,args)'));
-  assert.ok(cli.indexOf('applySubmitAttemptFlags(body,args)')<cli.indexOf('await pinRepositoryInputs(body.inputs)'));
-  const apply=controls.applySubmitAttemptFlags,b={brief:'fixture'};
+  assert.ok(cli.includes('applySubmitAttemptFlags(body,parsedOptions)'));
+  assert.ok(cli.indexOf('applySubmitAttemptFlags(body,parsedOptions)')<cli.indexOf('await pinRepositoryInputs(body.inputs)'));
+  const apply=(b,args)=>{
+    const options=[];
+    new Function('args',slice(cli,'function refuseUnknownOptions','// Whether a bridge listens')+'return refuseUnknownOptions;')(args)
+      ('submit',{flags:config.SUBMIT_FLAGS,values:config.SUBMIT_VALUES,onOption:(...entry)=>options.push(entry)});
+    return controls.applySubmitAttemptFlags(b,options);
+  },b={brief:'fixture'};
   assert.equal(apply(b,[]),b);
   const provided={...b,attempts:{pin:'muse',opt_out:false}};
   assert.equal(apply(provided,[]),provided);
@@ -92,7 +97,7 @@ test('CLI validates and wires only explicit nested attempts',()=>{
   assert.deepEqual(apply(b,['--attempt-pin','muse']),{...b,attempts:{pin:'muse'}});
   assert.deepEqual(apply(b,['--attempt-pin','muse','--attempt-opt-out']),{...b,attempts:{pin:'muse',opt_out:true}});
   for(const args of [['--attempt-pin'],['--attempt-pin','--attempt-opt-out'],['--attempt-pin','MUSE'],['--attempt-pin','muse','--attempt-pin','dot'],['--attempt-opt-out','--attempt-opt-out']])
-    assert.throws(()=>apply(b,args),/--attempt-/);
+    assert.throws(()=>apply(b,args),{code:'invalid_attempt_controls'});
   assert.throws(()=>apply({...b,attempts:{opt_out:false}},['--attempt-pin','muse']),/assignment.*attempts/);
   assert.deepEqual(b,{brief:'fixture'});
   assert.match(read('src/cli-help.mjs'),/--attempt-pin WORKER/);
@@ -109,8 +114,9 @@ test('MCP exposes and passes only valid nested attempts while retaining omission
   assert.deepEqual(normalize(validate(tool,{assignment:{brief:'fixture',attempts}})).attempts,attempts);
   assert.equal(Object.hasOwn(normalize(validate(tool,{assignment:{brief:'fixture'}})),'attempts'),false);
   for(const bad of [null,[],{pin:'--other'},{opt_out:1},{enabled:true},{worker:'muse'}])
-    assert.throws(()=>validate(tool,{assignment:{attempts:bad}}),/assignment.attempts/);
+    assert.throws(()=>validate(tool,{assignment:{attempts:bad}}),error=>error.detail?.code==='invalid_attempt_controls'&&error.detail.verdict==='reject');
   assert.throws(()=>validate(tool,{attempts}),/unknown argument/);
+  assert.match(mcp,/error.detail\?\.code===INVALID_ATTEMPT_CONTROLS/);
   assert.match(mcp,/input: JSON.stringify\(assignment\)/);
 });
 
@@ -123,4 +129,41 @@ test('OpenAPI submit advertises optional closed controls under assignment',()=>{
   assert.deepEqual(Object.keys(schema.properties).sort(),['opt_out','pin']);
   assert.equal(schema.properties.opt_out.type,'boolean');
   assert.equal(schema.properties.pin.pattern,controls.assignmentAttemptsSchema.properties.pin.pattern);
+});
+
+test('attempt admission produces a shared typed refusal and parses option tokens only',()=>{
+  const config=new Function(slice(cli,'const SUBMIT_FLAGS=','// One line naming')+'return {SUBMIT_FLAGS,SUBMIT_VALUES};')();
+  const parse=args=>new Function('args',slice(cli,'function refuseUnknownOptions','// Whether a bridge listens')+'return refuseUnknownOptions;')(args);
+  const options=[];
+  parse(['--file','--attempt-opt-out','--attempt-pin','muse'])('submit',{flags:config.SUBMIT_FLAGS,values:config.SUBMIT_VALUES,onOption:(...entry)=>options.push(entry)});
+  assert.deepEqual(controls.applySubmitAttemptFlags({},options),{attempts:{pin:'muse'}});
+  for(const [attempts,field] of [[null,'assignment.attempts'],[{pin:15},'assignment.attempts.pin'],[{opt_out:'true'},'assignment.attempts.opt_out'],[{enabled:true},'assignment.attempts']]) {
+    assert.throws(()=>controls.validateAssignmentAttempts(attempts),error=>error.code==='invalid_attempt_controls'&&
+      error.verdict==='reject'&&error.reasons[0].field===field);
+  }
+});
+
+test('HTTP admission uses the same validator for new submit and preview, and preserves existing replay checks',()=>{
+  const http=read('src/server.mjs');
+  const gate=slice(http,"      const retry=typeof body.assignment?.request_id", "      let delivery=parseDelivery");
+  const admit=new Function('store','body','validateAssignmentAttemptControls',gate+'return retry;');
+  const malformed={request_id:'known-request',attempts:{opt_out:1}};
+  const store={hasAssignment:()=>false};
+  assert.throws(()=>admit(store,{assignment:malformed},controls.validateAssignmentAttemptControls),{code:'invalid_attempt_controls'});
+  assert.equal(admit({hasAssignment:()=>true},{assignment:malformed},controls.validateAssignmentAttemptControls),true);
+  assert.equal(admit(store,{assignment:{request_id:'ordinary-request'}},controls.validateAssignmentAttemptControls),false);
+  const project=new Function('e','INVALID_ATTEMPT_CONTROLS','dryRequested','json','res','rejected',
+    slice(http,'    if(e.code===INVALID_ATTEMPT_CONTROLS)',"    if(e.code==='unknown_request')"));
+  let refusal;
+  try { controls.validateAssignmentAttemptControls(malformed); } catch(error) { refusal=error; }
+  const reply=(_,status,value)=>({status,value});
+  for(const preview of [false,true]) {
+    const out=project(refusal,refusal.code,preview,reply,null,{request_id:malformed.request_id});
+    assert.equal(out.status,preview?200:400);
+    assert.deepEqual(out.value.reasons,refusal.reasons);
+    assert.equal(out.value.code,refusal.code);
+    if(preview) assert.equal(out.value.stored,false);
+  }
+  assert.match(http,/if\(!old\)validateAssignmentAttemptControls\(body.assignment\)/);
+  assert.match(read('src/held-followups.mjs'),/validateAssignmentAttemptControls\(body.assignment\)/);
 });

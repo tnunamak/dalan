@@ -1,3 +1,4 @@
+import {validateAssignmentAttemptControls} from './assignment-attempt-controls.mjs';
 import {recordSubmitAdmission,setupAdmissionAccuracy} from './admission-accuracy.mjs';
 import { W1Exchanges, migrateW1Exchanges, pendingStartBound } from './w1-exchange-ledger.mjs';
 import { DispatchDeadlines, migrateDispatchDeadlines, pickupAge } from './dispatch-deadlines.mjs';
@@ -2818,6 +2819,7 @@ export class Store {
       if(was&&action!=null&&(was.action??null)!==action) throw Object.assign(new Error('action_changed: this request ID was admitted with a different action; send a new request ID for changed intent'),{code:'action_changed'});
       return subagent?{...retry,subagent_id:subagent.id}:retry;
     }
+    validateAssignmentAttemptControls(payload);
     // W1-19 (Amendment 5, v3 lines 35 and 178) + R-13 backstop: from the legacy cutover a new job must name its consumer.
     // Any NEW row whose final consumer would be null or unnamed-legacy is refused here, whoever the caller is: a pull child
     // (inheritedOwnerHash) must carry its order's consumer, with no exemption, so no path creates a row no claim can grant.

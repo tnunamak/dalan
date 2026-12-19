@@ -1,4 +1,4 @@
-import {assignmentAttemptsSchema,validateAssignmentAttempts} from './assignment-attempt-controls.mjs';
+import {assignmentAttemptsSchema,validateAssignmentAttempts,INVALID_ATTEMPT_CONTROLS} from './assignment-attempt-controls.mjs';
 import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitMaxFor,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
 import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
@@ -304,7 +304,7 @@ function validate(tool, args) {
   }
   if (args.assignment && Object.hasOwn(args.assignment,'attempts')) {
     try { validateAssignmentAttempts(args.assignment.attempts); }
-    catch (error) { throw fail(error.message); }
+    catch (error) { throw fail(error.message,{code:error.code,verdict:error.verdict,reasons:error.reasons}); }
   }
   return args;
 }
@@ -1163,6 +1163,8 @@ async function invokeTool(tool, rawArgs, call) {
   }
   catch (error) {
     if (error instanceof TaskError) throw error;
+    if (error instanceof SafeError && error.detail?.code===INVALID_ATTEMPT_CONTROLS)
+      return asResult({isError:true,value:{error:error.message,...error.detail,request_certainty:'not_sent'}});
     if (error instanceof SafeError) return asResult({ message: error.message });
     // Python MCP SDK pattern: the client gets the tool name and an error id; the redacted detail goes to the local log.
     const id = randomUUID().slice(0, 8);

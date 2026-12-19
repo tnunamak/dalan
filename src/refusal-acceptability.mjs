@@ -20,7 +20,7 @@ const classes = {
     'worker_authority_revoked','confirmation_required','confirmation_stale','recipient_not_registered','settlement_capacity_full','settlement_service_unverified','clock_unverified','settlement_version_unverified','principal_unverified',
     'human_confirmation_required','pairing_plan_changed','pairing_window_too_long','pairing_window_open',
     'action_required','invalid_action','consumer_required','invalid_consumer','consumer_changed','action_changed','consumer_unreachable',
-    'publication_binding_unavailable','invalid_arguments'],
+    'publication_binding_unavailable','invalid_arguments','invalid_attempt_controls'],
   no: ['sensitive_path_hard','secret_content','output_path_sensitive','provider_refused','owner_access_unavailable','owner_cancelled',
     'input_scope_revoked','input_bytes_unavailable',
     'context_sensitive_content_withheld','context_path_withheld','context_local_requester_required',

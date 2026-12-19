@@ -220,12 +220,12 @@ const publicationOpShape=op=>!!op&&typeof op==='object'&&!Array.isArray(op)&&typ
 const existingRequestId=/^[-\w]{8,128}$/;
 // A single-dash request ID is positional; double-dash words are still options.
 const positionalRequestId=id=>id&&(!id.startsWith('-')||(!id.startsWith('--')&&existingRequestId.test(id)));
-function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleIds=false,strictPositionals=false,validateValue}) {
+function refuseUnknownOptions(name,{flags=[],values=[],requestId=false,multipleIds=false,strictPositionals=false,validateValue,onOption}) {
   let id;
   for(let i=0;i<args.length;i++) {
     const arg=args[i];
-    if(values.includes(arg)) { i++; validateValue?.(arg,args[i]); continue; }
-    if(flags.includes(arg)) continue;
+    if(values.includes(arg)) { i++; validateValue?.(arg,args[i]); onOption?.(arg,args[i]); continue; }
+    if(flags.includes(arg)) { onOption?.(arg); continue; }
     if(requestId&&positionalRequestId(arg)) {
       if(id===undefined) { id=arg; continue; }
       if(multipleIds) continue;
@@ -941,7 +941,8 @@ async function main() {
       break;
     }
     case 'submit': {
-      refuseUnknownOptions('submit',{flags:SUBMIT_FLAGS,values:SUBMIT_VALUES});
+      const parsedOptions=[];
+      refuseUnknownOptions('submit',{flags:SUBMIT_FLAGS,values:SUBMIT_VALUES,onOption:(...entry)=>parsedOptions.push(entry)});
       let activeW2=null;
       const request=async(path,method,payload,headers,...rest)=>{
         const envelope=w2SubmitEnvelope(path,payload,activeW2);
@@ -979,7 +980,7 @@ async function main() {
       if(typeof body.request_id!=='string'||!/^[-\w]{8,128}$/.test(body.request_id)) throw jobFix('the job has no valid request_id: request_id is required and must be 8-128 letters, digits, _ or -', 'add "request_id": "req_" followed by a new UUID; make one with: node -e "console.log(require(\'node:crypto\').randomUUID())"');
       // A dry run leaves this to the bridge, which answers it with a typed verdict.
       if(!Array.isArray(body.inputs)&&!args.includes('--dry-run')) throw jobFix('the job has no inputs array: inputs must be an array', 'add "inputs": [] when the job has no repository input');
-      body=applySubmitAttemptFlags(body,args);
+      body=applySubmitAttemptFlags(body,parsedOptions);
       // --base BRANCH: the branch a published patch targets, sent as the repository input's base_ref so the bridge freezes it with the
       // job at admission (M-509, v3:577). It is the requester's explicit selection; nothing here reads the repository's default branch.
       if(args.includes('--base')) {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -275,4 +276,20 @@ test('an authenticated release hands the job back; the cap, an opt-out, a pin, a
   held.submit('job_held'); held.claim('dot','job_held','a'); held.tick(silence+60_000);
   assert.deepEqual(held.store.sweepStaleLeases(),[]);
   assert.deepEqual([held.store.get('job_held').target_worker,held.store.get('job_held').status,held.store.get('job_held').attempts.list.length],['dot','claimed',1]);
+});
+
+test('fresh admission closes attempt controls even with feature off; malformed old rows stay legacy',t=>{
+  const off=fixture(t,{attempts:null});
+  refusal(()=>off.submit('job_invalid_attempts',{attempts:{enabled:true}}),'invalid_attempt_controls');
+  assert.equal(off.store.hasAssignment('job_invalid_attempts'),false);
+  const on=fixture(t);
+  on.submit('job_old_attempts');
+  const legacy={...on.store.get('job_old_attempts').assignment,attempts:{opt_out:'false'}};
+  const canonical=Object.fromEntries(Object.entries(legacy).sort(([a],[b])=>a<b?-1:a>b?1:0));
+  on.store.db.prepare("UPDATE assignments SET payload=?,payload_hash=? WHERE request_id=?")
+    .run(JSON.stringify(legacy),createHash('sha256').update(JSON.stringify(canonical)).digest('hex'),'job_old_attempts');
+  assert.equal(on.submit('job_old_attempts',{attempts:legacy.attempts}).duplicate,true);
+  assert.throws(()=>on.submit('job_old_attempts',{attempts:{opt_out:false}}),/EXISTS|conflict/);
+  assert.ok(on.claim('job_old_attempts').claim_id,'ordinary legacy claim remains usable');
+  assert.equal(on.ledger('job_old_attempts'),undefined,'an old malformed record must not open a new hand-over ledger');
 });

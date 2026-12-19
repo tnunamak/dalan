@@ -6,6 +6,7 @@
 // transaction and compares the ledger revision, so a grant, an expiry fence, a report check and a terminal
 // outcome each see and change one exact ledger state. Expiry here only records that the grant is no longer
 // authoritative: it proves no stop and frees no lane (Store holds the lane through stop_unproved_holds).
+import {validateAssignmentAttemptControls} from './assignment-attempt-controls.mjs';
 import {openAttemptLedger,assertCurrentAttemptGrant,fenceAttemptExpiry,settleAttemptLedger,moveAttemptInTransaction} from './same-job-attempt-core.mjs';
 import {canSee} from './workers.mjs';
 import {hasLocalAttachment} from './local-attachment-result.mjs';
@@ -91,7 +92,10 @@ export function recordGrant(store,id,{claim_id,epoch,worker}) {
   }
   const a=db.prepare('SELECT * FROM assignments WHERE request_id=?').get(id);
   if(!a) return;
-  const payload=JSON.parse(a.payload), policy=payload.attempts&&typeof payload.attempts==='object'?payload.attempts:{};
+  const payload=JSON.parse(a.payload);
+  // Legacy rows can replay and use ordinary claims, but cannot gain a new attempt ledger.
+  try { validateAssignmentAttemptControls(payload); } catch { return; }
+  const policy=payload.attempts??{};
   // Read-only work with no output paths and no local attachment: the scope the core accepts. Anything else stays a legacy job.
   if(payload.execution_scope!=='read-only'||payload.output_paths?.length||hasLocalAttachment(db,id)) return;
   const pinned=typeof policy.pin==='string'?policy.pin:undefined;
@@ -226,7 +230,9 @@ export function handOverAfterRelease(store,old,{endType}) {
   if(basis===null) return null;
   const a=db.prepare("SELECT * FROM assignments WHERE request_id=? AND status='queued'").get(id);
   if(!a) return null;
-  const payload=JSON.parse(a.payload), now=store.nowMs(), generation=`boot:${store.leaseBootId??store.startedMs}`;
+  const payload=JSON.parse(a.payload);
+  try { validateAssignmentAttemptControls(payload); } catch { return null; }
+  const now=store.nowMs(), generation=`boot:${store.leaseBootId??store.startedMs}`;
   for(const route of ledger.routes) {
     if(ledger.attempts.some(x=>x.route.worker===route.worker)||!routeReady(store,a,payload,route.worker)) continue;
     try {
