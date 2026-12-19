@@ -101,11 +101,47 @@ for(const purpose of ['human_decision','authentication','tool_permission','anyth
 }
 assert.equal(touched,0,'human-only questions never touch the parent agent');
 
+function exactQuestionAlerts(jsonl, {requestId,questionId,purpose}) {
+  const rows=[];
+  for(const line of jsonl.split('\n').filter(Boolean)) {
+    let entry; try {entry=JSON.parse(line);} catch {continue;}
+    if(entry?.kind!=='alert'||entry.title!=='Dalan question for you'||typeof entry.message!=='string') continue;
+    // JSONL does not carry a structured request ID for this alert. Require
+    // the fixed envelope's exact job and answer command; free text is not evidence.
+    const start=/^Job ([-\w]+) has a ([a-z ]+) question that only you can answer: /.exec(entry.message);
+    const end=/\. Answer it with the operator key: dalan answer ([-\w]+) ([^\s"]+) "\.\.\."$/.exec(entry.message);
+    if(start?.[1]===requestId&&end?.[1]===requestId&&end[2]===questionId&&
+      (purpose===undefined||start[2]===purpose)) rows.push(entry);
+  }
+  return rows;
+}
+
+{
+  const row=(requestId,questionId,purpose,text='Which option?')=>({kind:'alert',title:'Dalan question for you',
+    message:`Job ${requestId} has a ${purpose} question that only you can answer: ${text}. Answer it with the operator key: dalan answer ${requestId} ${questionId} "..."`});
+  const jsonl=(...rows)=>rows.map(value=>JSON.stringify(value)).join('\n')+'\n{"partial":';
+  const human={requestId:'fixture-human',questionId:'Q',purpose:'human decision'};
+  const exact=row(human.requestId,human.questionId,human.purpose);
+  const decoys=[row('other-fixture','Q','human decision','Mentions fixture-human'),
+    row('fixture-human-extra','Q','human decision'),row(human.requestId,'Q2','human decision'),
+    row(human.requestId,'Q','tool permission'),
+    {...exact,message:exact.message.replace('dalan answer fixture-human','dalan answer another-fixture')},
+    {...exact,kind:'status'},null];
+  assert.equal(exactQuestionAlerts(jsonl(...decoys),human).length,0,'lookalike rows are not the exact alert');
+  assert.deepEqual(exactQuestionAlerts(jsonl(...decoys,exact),human),[exact]);
+  for(const requestId of ['fixture-idle','fixture-waiting','fixture-foreground']) {
+    const clarification={requestId,questionId:'Q'};
+    assert.deepEqual(exactQuestionAlerts(jsonl(exact),clarification),[]);
+    assert.equal(exactQuestionAlerts(jsonl(exact,row(requestId,'Q','clarification')),clarification).length,1,
+      'a planted clarification alert is visible to the negative oracle');
+  }
+}
+
 // Integration through the real server route: an idle requester is not a
 // detached session, so idle/waiting/human T3 and owner-digest asks all park
 // normally (no typed refusal), a human-only ask raises the owner alert, and
 // startup rejects an invalid detached_question_route setting.
-{
+if(!process.argv.includes('--fixture-only')) {
   const { DotBridgeAdapter } = await import('./conformance/adapter-dot-bridge.mjs');
   const adapter=new DotBridgeAdapter({serverEnv:{DOT_BRIDGE_CATALOG_PROFILE:'questions-v1'}});
   try {
@@ -121,45 +157,44 @@ assert.equal(touched,0,'human-only questions never touch the parent agent');
     };
     // An idle requester is not evidence of a detached session. No submitted job
     // or session schema on this pin declares the future detached ask mode.
+    const clarifications=[];
+    let expectedAlert;
+    // Run the human-only positive last. Its log record is a progress marker
+    // after the three earlier operations; the negatives do not pass on an empty log.
     for(const [name,consumer,waiting,purpose] of [
       ['idle_t3','t3:thread-idle1234',false,'clarification'],
       ['waiting_t3','t3:thread-wait1234',true,'clarification'],
-      ['human_t3','t3:thread-human1234',false,'human_decision'],
       ['foreground_owner','owner-digest',false,'clarification'],
+      ['human_t3','t3:thread-human1234',false,'human_decision'],
     ]) {
       const job=await submit(name,consumer,waiting);
+      const questionId='Q';
       const asked=await adapter.mcp('W1','ask_question',{request_id:job.id,claim_id:job.grant.claim_id,
-        question_id:'Q',text:'Which fixture option?',purpose});
+        question_id:questionId,text:'Which fixture option?',purpose});
       assert.notEqual(asked.value?.code,DETACHED_QUESTION_ROUTE_UNAVAILABLE,JSON.stringify(asked));
-      assert.equal(asked.value?.question_id,'Q',JSON.stringify(asked));
+      assert.equal(asked.value?.question_id,questionId,JSON.stringify(asked));
       assert.equal(adapter.q1('SELECT purpose FROM job_questions WHERE request_id=?',job.id).purpose,purpose);
       assert.equal(adapter.q1('SELECT count(*) n FROM question_parks WHERE request_id=?',job.id).n,1);
-      if(purpose!=='clarification') {
-        // The server's log() writes only to the request log file under the
-        // adapter home (stateDir/requests.jsonl), never to child stdout, so
-        // poll that file for the owner-alert entry naming this job. Fails if
-        // the alert is not written within the deadline.
-        const logFiles=['dot-bridge','dalan'].map(app=>
-          path.join(adapter.home,'.local/state',app,'requests.jsonl'));
-        const readAlert=()=>{
-          for(const file of logFiles) {
-            let text=''; try { text=fs.readFileSync(file,'utf8'); } catch { continue; }
-            for(const line of text.split('\n').filter(Boolean)) {
-              let entry; try { entry=JSON.parse(line); } catch { continue; }
-              if(entry.kind==='alert'&&entry.title==='Dalan question for you'&&
-                 String(entry.message??'').includes(job.id)) return entry;
-            }
-          }
-          return null;
-        };
-        let alert=null;
-        for(let i=0;i<100&&!alert;i++) {
-          alert=readAlert();
-          if(!alert) await new Promise(resolve=>setTimeout(resolve,100));
-        }
-        assert.ok(alert,'server writes the human-only owner alert to requests.jsonl under the adapter home');
-      }
+      if(purpose==='clarification') clarifications.push({name,requestId:job.id,questionId});
+      else expectedAlert={requestId:job.id,questionId,purpose:purpose.replace(/_/g,' ')};
     }
+    const logFiles=['dot-bridge','dalan'].map(app=>path.join(adapter.home,'.local/state',app,'requests.jsonl'));
+    const readSnapshot=()=>logFiles.map(file=>{
+      try {return fs.readFileSync(file,'utf8');} catch(error) {
+        if(error.code==='ENOENT') return '';
+        throw error;
+      }
+    }).join('\n');
+    let snapshot='', alerts=[];
+    for(let i=0;i<100&&!alerts.length;i++) {
+      snapshot=readSnapshot();
+      alerts=exactQuestionAlerts(snapshot,expectedAlert);
+      if(!alerts.length) await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    assert.equal(alerts.length,1,'the human-only question writes one exact alert to requests.jsonl');
+    assert.equal(clarifications.length,3);
+    for(const question of clarifications)
+      assert.equal(exactQuestionAlerts(snapshot,question).length,0,`${question.name} parks without a human-only alert`);
     // Startup rejects an invalid setting typed, like t3ReadToolsOff.
     const limitsFile=path.join(adapter.home,'.config/dot-bridge/limits.json');
     const limits=JSON.parse(fs.readFileSync(limitsFile,'utf8'));
@@ -173,4 +208,6 @@ assert.equal(touched,0,'human-only questions never touch the parent agent');
   } finally { await adapter.close(); }
 }
 
-console.log('PASS detached question route off: typed policy refusals, normal questions still park, and owner setting stays closed without T3 external admission');
+console.log(process.argv.includes('--fixture-only')
+  ?'PASS isolated detached question policy and exact JSONL alert oracle; server integration not run'
+  :'PASS detached question route off: typed policy refusals, normal questions still park, and owner setting stays closed without T3 external admission');
