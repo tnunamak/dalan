@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fs from 'node:fs';
@@ -102,6 +103,69 @@ test('the offline private-delivery adapter must name the exact invite and is rec
 });
 
 
+test('a provable legacy startup records one pin without installing, and observes it unchanged on restart',t=>{
+  const {home}=fixture(t),a=home('startup-adopt'),file=path.join(a.config,'service-install.json');
+  const key=path.join(a.config,'operator.key');
+  const old={schema_version:1,home:a.home,unit:'fixture'};
+  const original=JSON.stringify(old);
+  fs.writeFileSync(key,keyA,{mode:0o600});fs.writeFileSync(file,original,{mode:0o600});
+  const start=()=>binding.inspectManagedServiceStartup(a.home,a.config,a.data,{managedLaunch:true});
+  const inspected=start();
+  assert.equal(inspected.owner_pin_pending,true);
+  assert.equal(fs.readFileSync(file,'utf8'),original,'a read-only inspection never pins');
+  assert.equal(binding.readStoredServiceOwner(a.data),null);
+  const recorded=binding.pinManagedServiceOwnerOnStart(a.home,a.config,a.data,inspected.receipt);
+  const owner=binding.bindManagedServiceOwner(a.home,a.config,a.data,keyA,recorded);
+  assert.equal(recorded.install_owner_sha256,owner);
+  assert.equal(recorded.install_home_sha256,binding.serviceHomeDirectoryDigest(a.home,a.config));
+  assert.equal(binding.readStoredServiceOwner(a.data),owner);
+  const bytes=fs.readFileSync(file,'utf8');
+  const restarted=start();
+  assert.equal(restarted.owner_pin_pending,undefined);
+  assert.equal(binding.bindManagedServiceOwner(a.home,a.config,a.data,keyA,restarted.receipt),owner);
+  assert.equal(fs.readFileSync(file,'utf8'),bytes);
+});
+
+test('a start re-records a pin that an older updater dropped from the receipt, but never one for a different owner',t=>{
+  const {home}=fixture(t),a=home('startup-dropped'),file=path.join(a.config,'service-install.json');
+  fs.writeFileSync(path.join(a.config,'operator.key'),keyA,{mode:0o600});
+  const old={schema_version:1,home:a.home,unit:'fixture'};
+  fs.writeFileSync(file,JSON.stringify(old),{mode:0o600});
+  const start=()=>binding.inspectManagedServiceStartup(a.home,a.config,a.data,{managedLaunch:true});
+  const first=binding.pinManagedServiceOwnerOnStart(a.home,a.config,a.data,start().receipt);
+  const owner=binding.bindManagedServiceOwner(a.home,a.config,a.data,keyA,first);
+  // The 0.9.90 updater writes its pre-switch receipt back after the health check.
+  fs.writeFileSync(file,JSON.stringify(old),{mode:0o600});
+  const again=start();
+  assert.equal(again.owner_pin_pending,true);
+  const repinned=binding.pinManagedServiceOwnerOnStart(a.home,a.config,a.data,again.receipt);
+  assert.equal(repinned.install_owner_sha256,owner);
+  assert.equal(binding.bindManagedServiceOwner(a.home,a.config,a.data,keyA,repinned),owner);
+  const text=JSON.stringify(old);
+  fs.writeFileSync(file,text,{mode:0o600});
+  fs.writeFileSync(path.join(a.data,'service-owner-binding'),'0'.repeat(64)+'\n',{mode:0o600});
+  assert.throws(start,{code:'service_owner_pin_required'});
+  assert.equal(fs.readFileSync(file,'utf8'),text);
+});
+
+test('legacy startup cannot establish new ownership if the old home proof is absent or differs',t=>{
+  const {home}=fixture(t),a=home('startup-refuse'),other=home('startup-other');
+  const file=path.join(a.config,'service-install.json'),key=path.join(a.config,'operator.key');
+  const legacy={schema_version:1,home:a.home,unit:'fixture'};
+  function verifyRefusal(receipt) {
+    const text=JSON.stringify(receipt);
+    fs.writeFileSync(file,text,{mode:0o600});
+    assert.throws(()=>binding.inspectManagedServiceStartup(a.home,a.config,a.data,{managedLaunch:true}),{code:'service_owner_pin_required'});
+    assert.equal(fs.readFileSync(file,'utf8'),text);
+    assert.equal(binding.readStoredServiceOwner(a.data),null);
+  }
+  verifyRefusal(legacy);
+  assert.equal(fs.existsSync(key),false);
+  fs.writeFileSync(key,keyA,{mode:0o600});
+  verifyRefusal({...legacy,home:other.home});
+  verifyRefusal({...legacy,install_home_sha256:binding.serviceHomeDirectoryDigest(other.home,other.config)});
+});
+
 test('managed startup requires the receipt pin before creating a binding and will not repin a swapped identity',t=>{
   const {home}=fixture(t), a=home('legacy');
   const legacy={schema_version:1,home:a.home,unit:'fixture'};
@@ -175,11 +239,19 @@ test('the explicit installer publishes a legacy owner pin before starting the se
   await installService(options,seams);
   const config=defaultPath(home,'.config/dot-bridge'), file=path.join(config,'service-install.json');
   const original=binding.readManagedInstallReceipt(config);
+  const generated=fs.readFileSync(path.join(original.unit_dir,original.unit+'.service'),'utf8');
+  assert.match(generated,/^TimeoutStartSec=20min$/m);
   const legacy={...original};
   delete legacy.install_owner_sha256; delete legacy.install_data_path;
+  // A unit written by 0.9.91 or earlier has no start timeout; rerunning install upgrades it in place instead of refusing.
+  const unitFile=path.join(original.unit_dir,original.unit+'.service');
+  const older=generated.replace('TimeoutStartSec=20min\n','');
+  fs.writeFileSync(unitFile,older);
+  legacy.managed_entries=legacy.managed_entries.map(entry=>entry.path===unitFile?{...entry,sha256:createHash('sha256').update(older).digest('hex')}:entry);
   fs.writeFileSync(file,JSON.stringify(legacy));
   resuming=true;
   await installService(options,seams);
   assert.equal(restarted,true);
   assert.equal(binding.readManagedInstallReceipt(config).install_owner_sha256,original.install_owner_sha256);
+  assert.equal(fs.readFileSync(unitFile,'utf8'),generated);
 });

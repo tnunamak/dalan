@@ -202,6 +202,7 @@ function unitFiles(o, { home, repo = REPO, node = nodePath(process.execPath), pr
   const base = {
     [`${name}.service`]: [
       '[Unit]', 'Description=Dalan worker bridge', 'After=network-online.target', '', '[Service]',
+      'TimeoutStartSec=20min',
       `WorkingDirectory=${repo}`, `ExecStart=${node} ${path.join(repo, 'src/server.mjs')}`,
       ...(recover === 'legacy-pre' ? [systemdRecoveryCondition(node, repo, home).replace('ExecCondition=', 'ExecStartPre=')]
         : recover ? [systemdRecoveryCondition(node, repo, home)] : []),
@@ -659,13 +660,19 @@ async function installServiceLocked(o, seams) {
       const oldRepo = actual.match(/^WorkingDirectory=(.+)$/m)?.[1];
       const oldNode = actual.match(/^ExecStart=(\S+) /m)?.[1];
       const generated = filename === `${name}.service` && previous && oldRepo && oldNode && SAFE_PATH.test(oldRepo) && SAFE_PATH.test(oldNode);
-      const expected = generated && [false, 'legacy-pre'].some(recover =>
-        actual === unitFiles(o, { home: o.home, repo: oldRepo, node: oldNode, proxy, recover }).files[filename]);
+      // Units generated before 0.9.92 have no start timeout line; they are the same generated unit.
+      const withoutStartTimeout = unit => unit.replace('TimeoutStartSec=20min\n', '');
+      const expected = generated && [false, 'legacy-pre'].some(recover => {
+        const former = unitFiles(o, { home: o.home, repo: oldRepo, node: oldNode, proxy, recover }).files[filename];
+        return actual === former || actual === withoutStartTimeout(former);
+      });
       // Only the exact former generated unit can be enrolled or retried after interruption.
       if (expected) replaceLegacyUnit = true;
       // M-503: the exact update unit the previous release generated (old TimeoutStartSec) upgrades in place; any
       // other differing text, including a hand edit of that older unit, is still refused.
       else if (actual === previousAutoUpdateFiles({ home: o.home, unit: name, node })[filename]) replaceableUnits[filename] = actual;
+      // The exact unit this release generates, as 0.9.91 and earlier wrote it without the start timeout, upgrades in place.
+      else if (filename === `${name}.service` && actual === text.replace('TimeoutStartSec=20min\n', '')) replaceableUnits[filename] = actual;
       else fail(`${file} already exists with different contents; refusing to overwrite it`);
     }
   }
