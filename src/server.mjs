@@ -4582,7 +4582,10 @@ const adminServer=http.createServer(async(req,res)=>{
     const ownerAction=req.method==='POST'&&ownerActionPath!==null?ownerActionProblem(e.code,{path:ownerActionPath}):null;
     if(ownerAction) {
       const advice=adviceFor(ownerAction.code);
-      return json(res,ownerAction.status,{code:ownerAction.code,error:ownerAction.detail,fix:[ownerAction.fix],
+      // Legacy waiter clients also read the stable code in the error text. Both
+      // pieces are from the closed owner-action table, never the thrown message.
+      const detail=ownerActionPath==='/protocol/wait'?`${ownerAction.code}: ${ownerAction.detail}`:ownerAction.detail;
+      return json(res,ownerAction.status,{code:ownerAction.code,error:detail,fix:[ownerAction.fix],
         ...(advice?{requester_advice:[advice]}:{}),
         // Existing authenticated confirmation previews remain available to legacy callers only.
         ...(ownerAction.code.startsWith('confirmation_')&&e.confirmation!==undefined?{confirmation:e.confirmation}:{}),

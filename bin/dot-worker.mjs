@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from '../src/w4-successor-capacity.mjs';
+import { ownerAccessConcealed, ownerActionProblem } from '../src/owner-http-problems.mjs';
 import { safeRequesterAdvice, adminRequestContext, requesterTransportFields, refusalText as adviceRefusal } from '../src/requester-advice.mjs';
 import { requesterWaitExitCodes } from '../src/requester-wait-budget.mjs';
 import { defaultPath,workspaceRoot,rootWarnings,ownerReceiptFile } from '../src/paths.mjs';
@@ -304,6 +305,15 @@ function request(route, method = 'GET', payload, headers={}, timeoutMs=30000, wa
         catch { return transportFailure(new Error('invalid admin response')); }
         const successorRefusal=res.statusCode===409&&value?.code===SUCCESSOR_CAPACITY_FULL&&value.request_certainty==='declined'?
           safeSuccessorCapacityRefusal(value.successor_refusal):null;
+        const ownerAction=method==='POST'&&['/answer','/continuing/decline','/confirmation'].includes(route)&&!ownerAccessConcealed(value)
+          ? ownerActionProblem(value?.code,{path:route,status:res.statusCode}) : null;
+        if(ownerAction) {
+          const certainty=['declined','unconfirmed'].includes(value.request_certainty)?value.request_certainty:undefined;
+          return reject(Object.assign(new Error(ownerAction.detail),{kind:'http',http_status:res.statusCode,
+            code:ownerAction.code,local_code:ownerAction.code,ownerActionRefusal:true,
+            ...(certainty===undefined?{}:{request_certainty:certainty}),
+            fix:[certainty==='declined'?ownerAction.fix:'Read the original request and its current state before trying again.']}));
+        }
         if(res.statusCode<200||res.statusCode>=300) reject(Object.assign(new Error(value?.error||`HTTP ${res.statusCode}`),{kind:'http',http_status:res.statusCode,...(successorRefusal?{code:SUCCESSOR_CAPACITY_FULL,successor_refusal:successorRefusal}:{}),requester_advice:safeRequesterAdvice(value?.requester_advice),...(['unconfirmed','declined'].includes(value?.request_certainty)?{request_certainty:value.request_certainty}:{}),...(res.statusCode>=500&&value?.reason?{code:value.code??null,reason:value.reason}:{}),...(value?.code==='deleted'?{code:value.code}:{}),...(value?.code==='settlement_capacity_full'?{code:value.code,...(value.subreason?{subreason:value.subreason}:{}),...(value.scope?{scope:value.scope}:{})}:{}),...(Array.isArray(value?.suggested_scope_paths)?{suggested_scope_paths:value.suggested_scope_paths}:{}),...(['consumer_required','consumer_unreachable'].includes(value?.code)&&Array.isArray(value?.fix)?{code:value.code,fix:value.fix}:{}),...(value?.code==='assignment_version_unsupported'?{local_code:value.code,version_refusal:{supported_versions:value.supported_versions,sent_version:value.sent_version,dalan_version:value.dalan_version},fix:[value.fix]}:{}),...(value?.verdict?{verdict:value.verdict,reasons:value.reasons,bytes:value.bytes,...(value.retry_after_seconds?{retry_after_seconds:value.retry_after_seconds}:{})}:{})}));
         else resolve(value);
       });
@@ -2108,6 +2118,7 @@ async function main() {
 // Human error text. A refused assignment that only failed the schema check reads like any other error: the cause, one
 // fix with the example, and "nothing was queued". Byte counts are shown only when the bridge measured the brief.
 function humanError(e) {
+  if(e.ownerActionRefusal) return `dalan: ${e.message}\ndalan: fix: ${e.fix[0]}`;
   if(e.kind==='http'&&e.request_certainty==='unconfirmed'&&e.unconfirmedSubmit) {
     const {id,recovery}=e.unconfirmedSubmit;
     const httpStatus=Number.isInteger(e.http_status)?` (HTTP ${e.http_status})`:'';

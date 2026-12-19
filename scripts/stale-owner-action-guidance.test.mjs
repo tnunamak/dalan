@@ -97,3 +97,59 @@ test('requester MCP work answer projects stale refusal instead of a receipt',asy
   assert.doesNotMatch(JSON.stringify(rpc),new RegExp(marker));
   assert.deepEqual(calls,['/questions','/answer']);
 });
+
+test('legacy protocol wait keeps the fixed typed token in error text without backend prose',async()=>{
+  const { readFileSync }=await import('node:fs');
+  const { ownerActionProblem }=await import('../src/owner-http-problems.mjs');
+  const server=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const start=server.indexOf('    const ownerAction=req.method');
+  const end=server.indexOf("    if(!rejected&&typeof e.code",start);
+  const project=new Function('req','res','ownerActionPath','e','mutationMayHaveCommitted','ownerActionProblem','adviceFor','json',server.slice(start,end));
+  const reply=project({method:'POST'},null,'/protocol/wait',{code:'revision_conflict',message:marker},false,ownerActionProblem,()=>null,(_,status,value)=>({status,value}));
+  assert.equal(reply.status,409);
+  assert.equal(reply.value.code,'revision_conflict');
+  assert.equal(reply.value.error,'revision_conflict: The requested revision is no longer current.');
+  assert.equal(reply.value.request_certainty,'declined');
+  assert.doesNotMatch(JSON.stringify(reply),new RegExp(marker));
+});
+
+test('owner CLI scopes typed stale guidance to exact POST route/status and avoids false certainty in prose',async()=>{
+  const { readFileSync }=await import('node:fs');
+  const { ownerActionProblem,ownerAccessConcealed }=await import('../src/owner-http-problems.mjs');
+  const cli=readFileSync(new URL('../bin/dot-worker.mjs',import.meta.url),'utf8');
+  const start=cli.indexOf('        const successorRefusal='),end=cli.indexOf('        else resolve(value);',start);
+  const adapt=new Function('value','route','method','res','reject','resolve','SUCCESSOR_CAPACITY_FULL','safeSuccessorCapacityRefusal','safeRequesterAdvice','ownerActionProblem','ownerAccessConcealed',cli.slice(start,end)+'else resolve(value);');
+  const first=cli.indexOf('function humanError(e) {'),last=cli.indexOf('main().catch',first);
+  const human=new Function(cli.slice(first,last)+'return humanError;')();
+  const response=(route,status,code,{method='POST',certainty='declined',error=marker}={})=>{
+    let result;
+    const done=value=>{result=value;};
+    adapt({code,error,fix:[marker],request_certainty:certainty},route,method,{statusCode:status},done,done,'fixture_capacity',()=>null,()=>[],ownerActionProblem,ownerAccessConcealed);
+    return result;
+  };
+  for(const [route,status,code,next] of [
+    ['/answer',400,'stale_question',/active question/],
+    ['/continuing/decline',400,'stale_question',/active question/],
+    ['/confirmation',409,'confirmation_stale',/current preview/],
+  ]) {
+    const result=response(route,status,code);
+    assert.equal(result.local_code,code);
+    assert.equal(result.code,code);
+    assert.equal(result.request_certainty,'declined');
+    assert.match(human(result),next);
+    assert.doesNotMatch(human(result),new RegExp(marker+'|nothing was queued or changed'));
+  }
+  const uncertain=response('/answer',400,'stale_question',{certainty:'unconfirmed'});
+  assert.equal(uncertain.request_certainty,'unconfirmed');
+  assert.match(human(uncertain),/Read the original request/);
+  assert.doesNotMatch(human(uncertain),/nothing was queued or changed|answer the active question/);
+  for(const result of [
+    response('/unrelated',400,'stale_question'),response('/answer',409,'stale_question'),
+    response('/answer',400,'stale_question',{method:'GET'}),response('/answer',400,'arbitrary_fixture'),
+    response('/answer',400,'stale_question',{error:'assignment not found'}),
+    response('/answer',400,'stale_question',{error:'invalid owner capability'}),
+  ]) {
+    assert.equal(result.local_code,undefined);
+    assert.equal(result.fix,undefined);
+  }
+});
