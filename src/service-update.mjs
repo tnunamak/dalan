@@ -626,7 +626,7 @@ function outOfTime(leftMs, neededMs, after) {
   return Object.assign(new Error(detail), { updateOutcome: 'update_deadline_reached', cutoverOutcome: 'update_deadline_reached', detail });
 }
 // Typed outcomes of an update that stopped before switching. They do not mark the release as failed.
-const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached']);
+const NOT_STARTED = new Set(['live_service_unresponsive', 'update_deadline_reached', 'migration_health_window_exceeded']);
 async function probeLive(probe, home, receipt) {
   try { return await probe(home, receipt, { timeout: LIVE_PROBE_TIMEOUT_MS }); }
   catch (error) {
@@ -765,6 +765,12 @@ export async function updateService({ home, check = false, yes = false, retry = 
     phase = 'switch';
     // Refuse to begin the switch, with nothing changed, unless the time left covers the drain, the stop and the switch's own reserve.
     const healthWindow = switchHealthWindow(healthTimeoutMs, rehearsal);
+    const migrationMs = rehearsal?.migration_ms;
+    if (Number.isSafeInteger(migrationMs) && migrationMs > 0 &&
+        migrationMs > Math.floor((healthWindow - healthTimeoutMs) / MIGRATION_HEALTH_FACTOR)) {
+      const detail = `The successful migration rehearsal took ${migrationMs} ms, but its live startup allowance does not fit the ${MAX_SWITCH_HEALTH_WINDOW_MS} ms health limit. The running service was not stopped or switched. A longer rehearsal timeout will not raise the live limit; retry when a faster rehearsal is possible or ask the service owner to arrange the upgrade.`;
+      throw Object.assign(new Error(detail), { updateOutcome: 'migration_health_window_exceeded', detail });
+    }
     const beforeDrain = (liveAgain.restart_drain === true ? drainCapMs() : 0) + CONTROL_STEP_MS + switchReserve(healthWindow, healthTimeoutMs);
     if (deadline - now() < beforeDrain) throw outOfTime(deadline - now(), beforeDrain, 'Nothing was changed.');
     // A macOS agent runs the package through the home's `current` link, so a switch needs no plist rewrite.
@@ -920,7 +926,7 @@ const UPDATE_RESULT_OUTCOMES = new Set([
   'update_available', 'up_to_date', 'skipped_failed_release', 'connector_refresh_required',
   'updated', 'failed', 'rolled_back', 'rollback_failed', 'commit_uncertain', 'managed_entry_drift',
   'candidate_migration_failed', 'candidate_schema_mismatch', 'candidate_issuer_mismatch', 'candidate_workspace_mismatch',
-  'live_service_unresponsive', 'update_deadline_reached', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
+  'live_service_unresponsive', 'update_deadline_reached', 'migration_health_window_exceeded', 'rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root',
 ]);
 
 // Persisted fields written by updateService; do not publish arbitrary file keys.
