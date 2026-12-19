@@ -2,6 +2,7 @@
 // startup hook or service adapter is installed here. Adapters must provide
 // pinned-directory identity checks, durable CAS renames and a common storage
 // lock covering this operation AND service startup.
+import {isDeepStrictEqual} from 'node:util';
 import {BACKUP_STORES} from './backup-complete-payload.mjs';
 
 const slots=Object.freeze(['active','staged','escrow']);
@@ -67,7 +68,8 @@ function write(adapter,fence,check,row,phase){
 export function applyStagedCompleteRestore(adapter,{instance,transaction,stores}){
   return fenced(adapter,instance,(fence,check)=>{
     const row=validate({version:1,instance,transaction,stores,phase:'pending'});
-    if(adapter.readJournal(fence)!==null)
+    if(adapter.readJournal(fence)!==null||
+       (typeof adapter.readStartupRetirement==='function'&&adapter.readStartupRetirement(fence)!==null))
       fail('restore_transaction_exists','recover the existing install transaction first');
     finalState(adapter,fence,check,row,'old');
     write(adapter,fence,check,row,'pending');
@@ -80,32 +82,67 @@ export function applyStagedCompleteRestore(adapter,{instance,transaction,stores}
   });
 }
 
-// Startup must use this entry under the same special lock, before opening the
-// installation. A verified terminal receipt still needs to be durably retired
-// by the future startup adapter before opening the service and allowing changes.
-// This standalone slice does not clear or delete audit evidence. Pending always rolls back, including a crash after the last
-// swap but before commit; committed is never guessed from file presence.
+function recoverFenced(adapter,instance,fence,check){
+  const existing=adapter.readJournal(fence);
+  if(existing===null)return null;
+  const row=validate(existing);
+  if(row.instance!==instance)fail('restore_transaction_quarantined','journal belongs to another installation');
+  if(terminal.has(row.phase)){
+    finalState(adapter,fence,check,row,row.phase==='committed'?'new':'old');
+    return row;
+  }
+  // Refuse before any recovery move if even one store cannot be identified.
+  for(const e of row.stores)arrangement(adapter,fence,check,e);
+  for(const e of row.stores.slice().reverse()){
+    let found=arrangement(adapter,fence,check,e);
+    if(found==='new'){
+      move(adapter,fence,check,e,'active','staged',e.next);
+      found=arrangement(adapter,fence,check,e);
+    }
+    if(found==='saved') move(adapter,fence,check,e,'escrow','active',e.old);
+  }
+  finalState(adapter,fence,check,row,'old');
+  return write(adapter,fence,check,row,'rolled_back');
+}
+
+// Read back the exact terminal state without retiring audit evidence or authorizing a writer.
 export function recoverCompleteRestoreBeforeStartup(adapter,instance){
+  return fenced(adapter,instance,(fence,check)=>recoverFenced(adapter,instance,fence,check));
+}
+
+// The unmounted startup boundary. Nothing here starts a service. The eventual installed
+// adapter must share the lock with every writer and restore path, and keep a reservation
+// exclusive beyond this callback. All adapter methods are synchronous durable operations.
+export function reserveWriterAfterCompleteRestore(adapter,instance){
+  if(typeof adapter?.retireJournalDurably!=='function'||typeof adapter?.readStartupRetirement!=='function'||
+     typeof adapter?.reserveStoppedWriter!=='function')
+    fail('restore_fence_unverified','startup reservation and durable journal retirement are required');
   return fenced(adapter,instance,(fence,check)=>{
-    const existing=adapter.readJournal(fence);
-    if(existing===null)return null;
-    const row=validate(existing);
-    if(row.instance!==instance)fail('restore_transaction_quarantined','journal belongs to another installation');
-    if(terminal.has(row.phase)){
-      finalState(adapter,fence,check,row,row.phase==='committed'?'new':'old');
-      return row;
+    const row=recoverFenced(adapter,instance,fence,check);
+    const expected=row===null?null:structuredClone(row);
+    if(expected!==null){
+      check();
+      // CAS the exact terminal journal into durable audit retention and an
+      // outstanding startup obligation as one adapter transaction. A lost
+      // reply aborts this attempt; the next startup must read that obligation.
+      adapter.retireJournalDurably(fence,structuredClone(expected));
     }
-    // Refuse before any recovery move if even one store cannot be identified.
-    for(const e of row.stores)arrangement(adapter,fence,check,e);
-    for(const e of row.stores.slice().reverse()){
-      let found=arrangement(adapter,fence,check,e);
-      if(found==='new'){
-        move(adapter,fence,check,e,'active','staged',e.next);
-        found=arrangement(adapter,fence,check,e);
-      }
-      if(found==='saved') move(adapter,fence,check,e,'escrow','active',e.old);
+    check();
+    const retirement=adapter.readStartupRetirement(fence);
+    if(adapter.readJournal(fence)!==null||(expected!==null&&!isDeepStrictEqual(retirement,expected)))
+      fail('restore_transaction_quarantined','terminal retirement was not verified');
+    if(retirement!==null){
+      const retained=validate(retirement);
+      if(retained.instance!==instance||!terminal.has(retained.phase))
+        fail('restore_transaction_quarantined','startup retirement has the wrong installation or phase');
+      finalState(adapter,fence,check,retained,retained.phase==='committed'?'new':'old');
     }
-    finalState(adapter,fence,check,row,'old');
-    return write(adapter,fence,check,row,'rolled_back');
+    check();
+    // The adapter consumes this exact outstanding obligation and binds the
+    // writer atomically; audit retention survives the consumed obligation.
+    const reservation=adapter.reserveStoppedWriter(fence,instance,retirement?.transaction??null);
+    if(reservation?.instance!==instance||reservation.exclusive!==true||!key(reservation.reservation))
+      fail('restore_fence_unverified','exact startup writer reservation was not verified');
+    return {reservation:reservation.reservation,instance,recovery:retirement?.phase??null};
   });
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {BACKUP_STORES} from '../src/backup-complete-payload.mjs';
-import {applyStagedCompleteRestore,recoverCompleteRestoreBeforeStartup} from '../src/backup-restore-transaction.mjs';
+import {applyStagedCompleteRestore,recoverCompleteRestoreBeforeStartup,reserveWriterAfterCompleteRestore} from '../src/backup-restore-transaction.mjs';
 
 const instance='fixture-instance';
 const plan={instance,transaction:'fixture-txn',stores:BACKUP_STORES.map((name,i)=>({name,old:i===2?null:'old-'+i,next:'new-'+i}))};
@@ -108,4 +108,104 @@ test('actual staged fixture trees roll back after an interrupted rename under th
     for(const {name} of stores){assert.equal(fs.readFileSync(path.join(slot(name,'active'),'fixture'),'utf8'),'old');
       assert.equal(fs.readFileSync(path.join(slot(name,'staged'),'fixture'),'utf8'),'new');}
   }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+function startupFixture(){
+  const f=fixture(), {api,rows}=f;
+  let retired=null, reserved=0, retireMode=null, attemptedUnderRestore=false;
+  let retiredActive=false, pendingRetirement=null;
+  const read=api.readJournal, write=api.writeJournalDurably;
+  api.readJournal=fence=>{
+    const row=read(fence);
+    return retiredActive?null:row;
+  };
+  api.writeJournalDurably=(fence,next)=>{
+    // Attempt startup while an active restore owns this very lock.
+    if(next.phase==='pending'&&!attemptedUnderRestore){
+      attemptedUnderRestore=true;
+      assert.throws(()=>reserveWriterAfterCompleteRestore(api,instance));
+    }
+    return write(fence,next);
+  };
+  api.retireJournalDurably=(fence,row)=>{
+    assert.deepEqual(read(fence),row);
+    if(retireMode==='before') throw new Error('fixture lost retirement');
+    retired=clone(row); pendingRetirement=clone(row); retiredActive=true;
+    if(retireMode==='after') throw new Error('fixture lost retirement');
+  };
+  api.readStartupRetirement=fence=>{
+    assert.equal(api.readJournal(fence),null);
+    return retireMode==='mismatch'?{...pendingRetirement,instance:'wrong-install'}:clone(pendingRetirement);
+  };
+  api.reserveStoppedWriter=(fence,id,txn)=>{
+    assert.equal(id,instance);
+    assert.equal(api.readJournal(fence),null);
+    assert.equal(reserved,0);
+    assert.equal(txn,pendingRetirement?.transaction??null);
+    pendingRetirement=null;
+    reserved++;
+    f.startService(); // Only a simulation: the reservation now blocks restore and further startup.
+    return {instance:id,exclusive:true,reservation:'fixture-writer'};
+  };
+  return {...f,rows,reserved:()=>reserved,attempted:()=>attemptedUnderRestore,retireMode:mode=>{retireMode=mode;},
+    retired:()=>clone(retired)};
+}
+
+test('restore and startup share one fence; the exact committed set is read back and retired before the writer binds',()=>{
+  const f=startupFixture();
+  assert.equal(applyStagedCompleteRestore(f.api,plan).phase,'committed');
+  assert.equal(f.attempted(),true);
+  assert.equal(f.reserved(),0);
+  assert.deepEqual(reserveWriterAfterCompleteRestore(f.api,instance),{instance,reservation:'fixture-writer',recovery:'committed'});
+  assert.equal(f.retired().instance,instance);
+  f.expectNew();
+  assert.throws(()=>reserveWriterAfterCompleteRestore(f.api,instance),{code:'restore_fence_unverified'});
+  assert.throws(()=>applyStagedCompleteRestore(f.api,plan),{code:'restore_fence_unverified'});
+});
+
+test('ambiguous or interrupted recovery cannot authorize startup; exact retried rollback can',()=>{
+  const f=startupFixture();
+  f.inject(3,'after'); assert.throws(()=>applyStagedCompleteRestore(f.api,plan),/fixture crash/);
+  const saved=f.rows.database.active;
+  f.rows.database.active='unknown-object';
+  assert.throws(()=>reserveWriterAfterCompleteRestore(f.api,instance),{code:'restore_transaction_quarantined'});
+  assert.equal(f.reserved(),0); assert.equal(f.events(),3);
+  f.rows.database.active=saved;
+  f.inject(4,'after');
+  assert.throws(()=>reserveWriterAfterCompleteRestore(f.api,instance),/fixture crash/);
+  assert.equal(f.reserved(),0);
+  assert.equal(reserveWriterAfterCompleteRestore(f.api,instance).recovery,'rolled_back');
+  f.expectOld();
+});
+
+test('wrong instance and lost or mismatched journal retirement send no startup reservation',()=>{
+  for(const mode of ['before','after','mismatch']){
+    const f=startupFixture();
+    applyStagedCompleteRestore(f.api,plan);
+    assert.throws(()=>reserveWriterAfterCompleteRestore(f.api,'bad-install'),{code:'restore_fence_unverified'});
+    f.retireMode(mode);
+    assert.throws(()=>reserveWriterAfterCompleteRestore(f.api,instance),
+      mode==='mismatch'?{code:'restore_transaction_quarantined'}:/fixture lost retirement/);
+    assert.equal(f.reserved(),0);
+    f.expectNew();
+  }
+});
+
+test('a restart after a lost retirement reply must re-read old obligation and all five active stores',()=>{
+  const f=startupFixture();
+  applyStagedCompleteRestore(f.api,plan);
+  f.retireMode('after');
+  assert.throws(()=>reserveWriterAfterCompleteRestore(f.api,instance),/fixture lost retirement/);
+  f.retireMode(null);
+  const unchanged=f.events();
+  assert.throws(()=>applyStagedCompleteRestore(f.api,plan),{code:'restore_transaction_exists'});
+  assert.equal(f.events(),unchanged,'no new restore can eclipse the outstanding retirement');
+  const active=f.rows.artifacts.active;
+  f.rows.artifacts.active='unknown-object';
+  assert.throws(()=>reserveWriterAfterCompleteRestore(f.api,instance),{code:'restore_transaction_quarantined'});
+  assert.equal(f.reserved(),0);
+  f.rows.artifacts.active=active;
+  assert.equal(reserveWriterAfterCompleteRestore(f.api,instance).recovery,'committed');
+  assert.equal(f.retired().phase,'committed','audit receipt survives the writer reservation');
+  f.expectNew();
 });
