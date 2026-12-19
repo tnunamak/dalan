@@ -27,9 +27,11 @@ export function normalizeW2Horizon(input) {
   return {kind:'owner-report',seconds:accepted??minimum,minimum_seconds:minimum};
 }
 
+// A report file Dalan writes has exactly one link. A second link could name a file outside the archive tree
+// under the confined path, so any other count is refused on every platform.
 function readReportDescriptor(row,fd) {
   const stat=fs.fstatSync(fd);
-  if(!stat.isFile()||stat.size!==row.size)return null;
+  if(!stat.isFile()||stat.nlink!==1||stat.size!==row.size)return null;
   const bytes=Buffer.alloc(row.size);let offset=0;
   while(offset<bytes.length) {
     const n=fs.readSync(fd,bytes,offset,bytes.length-offset,offset);
@@ -46,17 +48,54 @@ function protectedRead(row) {
   finally {fs.closeSync(fd);}
 }
 
+// macOS has no descriptor-relative open in Node, so the opened file is proved instead of the walk trusted.
+// Threat model: an attacker can create, rename, link or swap entries only inside the archive tree. One who can
+// rename or link files from outside it already holds the owner's account. The order of the checks is what
+// makes them sound:
+// 1. open the leaf with O_NOFOLLOW (O_NONBLOCK so a FIFO cannot hang) and fstat it: a regular file; keep dev/ino.
+// 2. after the open, lstat every directory from the filesystem root down to the archive folder: each is a real
+//    directory, never a link, so the confined path names no link.
+// 3. lstat the leaf path: not a link, and the same dev/ino as the descriptor. A swap made before or during the
+//    open leaves a different inode at the confined path and is refused.
+// 4. fstat the descriptor again, last: same dev/ino and exactly one link. A hard link planted between 1 and 3
+//    shows up here as a second link.
+// Bytes are read only from that descriptor. Any failure refuses (the caller maps a throw to no bytes).
+function verifiedPathRead(row,directory,anchor,{afterOpen}={}) {
+  const {O_RDONLY,O_NOFOLLOW,O_NONBLOCK}=fs.constants;
+  const steps=[anchor];
+  for(const segment of directory.slice(anchor.length).split(path.sep).filter(Boolean))
+    steps.push(path.join(steps.at(-1),segment));
+  const fd=fs.openSync(row.path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+  try {
+    const opened=fs.fstatSync(fd,{bigint:true});
+    if(!opened.isFile())return null;
+    afterOpen?.();
+    for(const step of steps) {
+      const stat=fs.lstatSync(step,{bigint:true});
+      if(!stat.isDirectory()||stat.isSymbolicLink())return null;
+    }
+    const leaf=fs.lstatSync(row.path,{bigint:true});
+    if(leaf.isSymbolicLink()||!leaf.isFile()||leaf.dev!==opened.dev||leaf.ino!==opened.ino)return null;
+    const last=fs.fstatSync(fd,{bigint:true});
+    if(last.dev!==opened.dev||last.ino!==opened.ino||last.nlink!==1n)return null;
+    return readReportDescriptor(row,fd);
+  } finally {fs.closeSync(fd);}
+}
+
 // Receipt-authorized byte egress uses the Workspace-managed artifacts/<id>
-// layout, never a pathname selected by the artifact row. No path-based
-// fallback when directory descriptors or no-follow opens are unavailable.
-export function readAnchoredOwnerArchive(row,{platform=process.platform}={}) {
+// layout, never a pathname selected by the artifact row. Linux reads through
+// retained directory descriptors; macOS proves the opened file (above). Any
+// other platform, or missing no-follow flags, is refused with no path fallback.
+export function readAnchoredOwnerArchive(row,{platform=process.platform,afterOpen}={}) {
   const {O_DIRECTORY,O_NOFOLLOW,O_NONBLOCK}=fs.constants;
   const root=workspaceRoot();
   if(!path.isAbsolute(root)||!/^art_[a-zA-Z0-9_-]{8,128}$/.test(row.id)||
     row.path!==path.join(root,'artifacts',row.id))return null;
+  const directory=path.join(root,'artifacts'), anchor=path.parse(directory).root;
+  if(platform==='darwin'&&[O_NOFOLLOW,O_NONBLOCK].every(positive))
+    return verifiedPathRead(row,directory,anchor,{afterOpen});
   if(platform!=='linux'||![O_DIRECTORY,O_NOFOLLOW,O_NONBLOCK].every(positive))
     throw Object.assign(new Error(W2_ARCHIVE_PLATFORM_MESSAGE),{code:W2_ARCHIVE_PLATFORM_UNSUPPORTED});
-  const directory=path.join(root,'artifacts'), anchor=path.parse(directory).root;
   const held=[];
   const hold=fd=>{held.push(fd);return fd;};
   const isDirectory=fd=>{const stat=fs.fstatSync(fd);return stat.isDirectory()&&!stat.isSymbolicLink?.();};
