@@ -42,7 +42,11 @@ jobs:
       - run: node scripts/check-test-performance.mjs
       - run: node --test scripts/test-performance.test.mjs
       - name: Short disposable requester acceptance
-        timeout-minutes: 3
+        # Must outlast the harness's 180 s submit-to-claim failure threshold
+        # (CLAIM_LATENCY_LIMIT_MS) plus this test file, bridge startup, the
+        # other variants and teardown, or a slow claim is killed by the step
+        # timeout with no acceptance table instead of the harness's FAIL row.
+        timeout-minutes: 6
         env:
           DALAN_CONSUMER: owner-digest
           DALAN_HOST_CHECK_UNIT_SUFFIX: accept-${{ github.run_id }}-${{ github.run_attempt }}
