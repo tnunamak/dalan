@@ -110,11 +110,10 @@ const bindingRow=(db,id)=>db.prepare('SELECT * FROM w2_bindings WHERE binding_id
  *  the effect is still `sending` for exactly this installation, generation, body, session and stop generation, that the binding
  *  is still enabled at the same generation (a revoke bumps it), the 15-minute window, and quiet hours and presence now.
  *  A refusal of a `sending` effect is final: it becomes rejected_before_accept and releases its credit.
- *  Route qualification is not re-checked here: the claim transaction in createW2Wake (src/w2-wake-service.mjs) is where it is decided,
- *  in the same transaction that moves the effect to `sending`. A drift after that claim (a certificate lost between the claim and this
- *  accept) is not re-fenced by this function (review P3-1; listed in the W2b-48 report). */
+ *  The wake service also rechecks the route here inside the acceptance transaction. Reserving a start is not permission
+ *  to accept it after a catalog, qualification or owner-switch change. */
 export function hostAccept(db,effects,{installationId,incarnation,credential,effectKey,generation,bodyDigest,sessionId,stopGeneration,
-  currentStopGeneration,protectedWork=false,authorizeStart=null,now,wallNow}) {
+  currentStopGeneration,protectedWork=false,authorizeStart=null,now,wallNow,checkRoute}) {
   if(!Number.isSafeInteger(wallNow)) throw new TypeError('w2_wall_time_required');
   requireTransaction(db);
   const row=typeof effectKey==='string'?effectRow(db,effectKey):null;
@@ -145,6 +144,11 @@ export function hostAccept(db,effects,{installationId,incarnation,credential,eff
   }
   const policy=continuationPolicyGate(db,{owner:row.owner_ref,now:wallNow});
   if(!policy.ok) return refuse(policy.reason.replace(/^inbox_only:/,''));
+  if(checkRoute) {
+    let qualification;
+    try { qualification=checkRoute(); } catch { /* no verified current route */ }
+    if(qualification?.ok!==true) return refuse(qualification?.reason??'route_unqualified');
+  }
   if(!effects.transition(effectKey,'sending','host_accepted','host_accepted')) return {ok:false,stage:'preaccept_rejected',reason:'effect_changed'};
   const seq=db.prepare('INSERT INTO w2_host_acceptances(effect_key,installation_id,incarnation,accepted_ms) VALUES(?,?,?,?)')
     .run(effectKey,installationId,incarnation,now).lastInsertRowid;
@@ -345,7 +349,7 @@ export function talkToRunner(command,args,handle,{spawnImpl=spawn,timeoutMs=1200
  *  `sending`, returning {state:'sending', effectKey} or a refusal {state, reason}.
  *  Returns {state:'delivered'} only when the Store shows turn_started; else {state:'held'|'uncertain', reason}. */
 export async function deliverContinuation({store,effects,command,installation,expectedKey,generation,bodyDigest,sessionId,
-  stopGeneration,prompt,claim,currentStopGeneration,protectedWork=false,authorizeStart=null,now,wallNow,talk=talkToRunner,queryId=()=>randomBytes(16).toString('base64url')}) {
+  stopGeneration,prompt,claim,currentStopGeneration,protectedWork=false,authorizeStart=null,checkRoute,now,wallNow,talk=talkToRunner,queryId=()=>randomBytes(16).toString('base64url')}) {
   if(typeof now!=='function'||typeof wallNow!=='function')throw new TypeError('w2_clocks_required');
   const tx=fn=>store.transaction(fn);
   const db=store.db;
@@ -405,7 +409,7 @@ export async function deliverContinuation({store,effects,command,installation,ex
         return {op:'accept_result',...tx(()=>hostAccept(db,effects,{installationId:installation.installationId,
           incarnation:installation.incarnation,credential:message.credential,effectKey:message.effect_key,generation:message.generation,
           bodyDigest:message.body_digest,sessionId:message.session_id,stopGeneration:message.stop_generation,currentStopGeneration:current,
-          protectedWork,authorizeStart,now:now(),wallNow:wallNow()}))};
+          protectedWork,authorizeStart,now:now(),wallNow:wallNow(),checkRoute}))};
       }
       if(message.op==='receipt') {
         const r=tx(()=>recordReceipt(db,effects,message,{now:now(),wallNow:wallNow()}));

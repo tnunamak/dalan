@@ -164,6 +164,32 @@ function factDigest(db, shape) {
   return { digest: hash.digest('hex'), digestV2: hashV2.digest('hex'), digestV3: hashV3.digest('hex'), tables };
 }
 
+// Local ledgers that can hold the only durable observation of an external
+// effect. Empty/absent tables carry no evidence; a nonempty table is compared
+// in its actual format, never projected into the older schema or exempted as
+// a migration rewrite. This does not establish what a remote never reported.
+const RETAINED_EFFECT_TABLES=['claim_command_receipts','outbound_a2a_bindings','outbound_a2a_cancellations','outbound_a2a_operations',
+  'publication_observations','publication_operations','w2_effects','w2_host_acceptances','w2_host_receipts'];
+function retainedEffectEvidence(db,shape) {
+  const included=Object.fromEntries(RETAINED_EFFECT_TABLES.filter(table=>Object.hasOwn(shape,table)).map(table=>[table,shape[table]]));
+  const {tables}=factDigest(db,included);
+  return Object.fromEntries(Object.entries(included).map(([table,columns])=>[table,{
+    nonempty:!!db.prepare(`SELECT 1 FROM ${quote(table)} LIMIT 1`).get(),
+    shape:createHash('sha256').update(JSON.stringify(columns)).digest('hex'),facts:tables[table],
+  }]));
+}
+export function compareRetainedEffects(before,current) {
+  const old=before?.retained_effects??{}, live=current?.retained_effects??{};
+  const names=new Set([...Object.keys(old),...Object.keys(live)]);
+  for(const table of names) {
+    const a=old[table],b=live[table];
+    if((a?.nonempty||b?.nonempty)&&(!a||!b||a.shape!==b.shape))return 'retained_effect_evidence_incomparable';
+  }
+  for(const table of names)if((old[table]?.nonempty||live[table]?.nonempty)&&old[table]?.facts!==live[table]?.facts)
+    return 'rollback_past_new_commit';
+  return null;
+}
+
 // What a database file holds, read without changing it. `history_digest` (version 1) changes if any row it covers is added, removed or changed;
 // `fact_digest` (version 2) if any row of a covered table is. With `shape` (another state's `fact_shape`) the version 2 digest is taken over that shape.
 export function historyState(file, { shape = null } = {}) {
@@ -180,9 +206,9 @@ export function historyState(file, { shape = null } = {}) {
         if (table === 'assignments' && (newest === null || row.c2 > newest)) newest = row.c2;
       }
     }
-    const factShapeUsed = shape ?? factShape(db), facts = factDigest(db, factShapeUsed);
+    const actualShape=factShape(db), factShapeUsed=shape??actualShape, facts=factDigest(db,factShapeUsed);
     return { schema: db.prepare('PRAGMA user_version').get().user_version, high_water: { ...counts, newest_created_at: newest }, history_digest: hash.digest('hex'),
-      digest_version: DIGEST_VERSION, fact_digest: facts.digest, fact_digest_v2: facts.digestV2, fact_digest_v3: facts.digestV3, fact_tables: facts.tables, fact_shape: factShapeUsed };
+      digest_version: DIGEST_VERSION, fact_digest: facts.digest, fact_digest_v2: facts.digestV2, fact_digest_v3: facts.digestV3, fact_tables: facts.tables, fact_shape: factShapeUsed, retained_effects:retainedEffectEvidence(db,actualShape) };
   } finally { db.close(); }
 }
 
@@ -372,7 +398,7 @@ export function latestBackupWitness(witnessRoot, homeId) {
 // that records every commit (deferred to W6 by v3 Amendment 2), so the copy is archive-only (v3 W6.4: verify against the exact retained Store).
 // The live database is compared with the copy over every covered table (version 2) whatever version the checkpoint has, so an old checkpoint
 // still cannot let a restore bring back a revoked relationship or a deleted result, or drop a decision, effect or publication record.
-// Limit: a table that only the live database has (added by an upgrade after the copy) is not compared, because the copy's Dalan cannot hold it.
+// The retained effect ledgers are compared separately in their actual shape, not the older copy's projection.
 export function checkRestore({ witnessRoot, homeId, candidate, issuer, live }) {
   const witness = latestWitness(witnessRoot, homeId);
   const version = witness.digest_version ?? 1;
@@ -388,9 +414,14 @@ export function checkRestore({ witnessRoot, homeId, candidate, issuer, live }) {
   if (live.history_digest !== witness.history_digest) {
     throw unverifiedRestore('rollback_past_new_commit', `the live database holds history newer than this copy (${live.high_water.assignments} jobs, ${live.high_water.claims} claims, ${live.high_water.reports} reports, ${live.high_water.settlement_envelopes ?? 0} settlement records now; ${witness.high_water.assignments}, ${witness.high_water.claims}, ${witness.high_water.reports}, ${witness.high_water.settlement_envelopes ?? 0} in the copy). Going back would discard accepted rows or bring back settled ones, which Dalan never does. Nothing was changed. Keep the new version and repair forward, or read the old copy with \`dalan restore FILE --archive OUT\`.`);
   }
+  const effectRefusal=compareRetainedEffects(candidate,live);
+  if(effectRefusal==='retained_effect_evidence_incomparable')
+    throw unverifiedRestore(effectRefusal, 'Local effect evidence cannot be compared to this copy. Missing or unrecognized evidence does not prove that an effect did not happen. Nothing was changed.');
   if (typeof live.fact_digest !== 'string' || live.fact_digest !== candidate.fact_digest) {
     const changed = Object.keys(candidate.fact_tables ?? {}).filter(table => live.fact_tables?.[table] !== candidate.fact_tables[table]);
     throw unverifiedRestore('rollback_past_new_commit', `the live database holds records that differ from this copy${changed.length ? ` (${changed.slice(0, 8).join(', ')}${changed.length > 8 ? `, and ${changed.length - 8} more` : ''})` : ''}: decisions, revocations, deletions, effects or results were committed after it was made. Going back would discard them or bring back what was revoked or deleted, which Dalan never does. Nothing was changed. Keep the new version and repair forward, or read the old copy with \`dalan restore FILE --archive OUT\`.`);
   }
+  if(effectRefusal)
+    throw unverifiedRestore(effectRefusal, 'The retained local effect evidence differs from the copy. Nothing was changed.');
   return witness;
 }

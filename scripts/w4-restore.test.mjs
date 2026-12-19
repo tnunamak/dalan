@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Store, SUPPORTED_SCHEMA_VERSION } from '../src/store.mjs';
 import { backupDatabase, inspectDatabase, restoreDatabase } from '../src/db-backup.mjs';
 import { createRecoveryCatchup } from '../src/w4-restore.mjs';
-import { homeIdOf, latestWitness } from '../src/restore-witness.mjs';
+import { checkRestore, compareRetainedEffects, historyState, homeIdOf, latestWitness, writeWitness } from '../src/restore-witness.mjs';
 
 const MIN = 60_000;
 const scratch = process.env.TMPDIR ?? path.join(process.env.HOME, '.tmp');
@@ -363,4 +363,42 @@ test('W4 restored authority preserves the original deadline and boot witness bef
     assert.deepEqual(again.settlement.drain().ended,['restored-clock']);
     assert.deepEqual({...row()},{due_ms:due,state:'settled'});
   } finally { again.db.close(); }
+});
+
+test('F32/R30: readable retained effect evidence outside the older shape is not comparable',()=>{
+  const h=home();
+  // Independent synthetic files: no migration, rollback, remote effect or service.
+  const old=path.join(h.backups,'before.sqlite');
+  const candidateDb=new DatabaseSync(old);
+  candidateDb.exec('CREATE TABLE fixture_marker(id INTEGER PRIMARY KEY)');
+  candidateDb.close();
+  const newer=new DatabaseSync(h.file);
+  newer.exec(`CREATE TABLE fixture_marker(id INTEGER PRIMARY KEY);
+    CREATE TABLE outbound_a2a_operations(op_id TEXT PRIMARY KEY,status TEXT);
+    INSERT INTO outbound_a2a_operations VALUES('fixture-only','uncertain');`);
+  newer.close();
+  const candidate=historyState(old), live=historyState(h.file,{shape:candidate.fact_shape});
+  assert.equal(candidate.fact_digest,live.fact_digest,'the old projection misses this evidence');
+  writeWitness(h.witnessRoot,homeIdOf(h.file),{kind:'backup',state:candidate,issuer:null,copy:path.basename(old)});
+  const before=sha(h.file);
+  assert.throws(()=>checkRestore({witnessRoot:h.witnessRoot,homeId:homeIdOf(h.file),candidate,issuer:null,live}),
+    {code:'restore_unverified',reason:'retained_effect_evidence_incomparable'});
+  assert.equal(sha(h.file),before,'the read-only verdict never mutates the retained state');
+  assert.equal(read(h.file,"SELECT status FROM outbound_a2a_operations WHERE op_id='fixture-only'").status,'uncertain');
+});
+
+test('F32/R30: comparable retained evidence observes an effect without converting uncertainty into a stop',()=>{
+  const h=home(), old=path.join(h.backups,'before-ack.sqlite');
+  const sql='CREATE TABLE outbound_a2a_operations(op_id TEXT PRIMARY KEY,status TEXT);';
+  for(const [file,status] of [[old,'uncertain'],[h.file,'bound']]) {
+    const db=new DatabaseSync(file);
+    db.exec(sql);
+    db.prepare('INSERT INTO outbound_a2a_operations VALUES (?,?)').run('fixture-only',status);
+    db.close();
+  }
+  const candidate=historyState(old), current=historyState(h.file);
+  assert.equal(compareRetainedEffects(candidate,candidate),null);
+  assert.equal(compareRetainedEffects(candidate,current),'rollback_past_new_commit');
+  assert.equal(read(old,'SELECT status FROM outbound_a2a_operations').status,'uncertain');
+  assert.equal(read(h.file,'SELECT status FROM outbound_a2a_operations').status,'bound');
 });

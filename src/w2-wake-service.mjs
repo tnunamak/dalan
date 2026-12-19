@@ -86,7 +86,17 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     // Do not manufacture a fingerprint or substitute wall time for the Store's one authority clock.
     let now, fingerprint;
     const session=isSessionBinding(route);
-    try { now=store.settlement?.readClock?.(); fingerprint=inst?(session?observeSessionFingerprint:observeRouteFingerprint)(inst,route):null; }
+    try {
+      now=store.settlement?.readClock?.();
+      fingerprint=inst?(session?observeSessionFingerprint:observeRouteFingerprint)(inst,route):null;
+      if(session&&fingerprint&&servingReleaseId!==null) {
+        const catalog=releaseId();
+        // A host-receipt certificate cannot qualify a different serving catalog.
+        // Include the observed catalog in the existing release dimension, not in the pairing credential.
+        fingerprint={...fingerprint,release:catalog==='unknown'||!fingerprint.release||fingerprint.release==='unknown'
+          ?'unknown':'catalog-bound:'+sha(JSON.stringify([fingerprint.release,catalog]))};
+      }
+    }
     catch { now=null; fingerprint=null; }
     const clockFields=()=>({current_time_source:now?.status==='verified'?'settlement.clock':'wall_clock_unverified',
       clock_state:now?.status??'unavailable',...(now?.reason?{clock_reason:now.reason}:{})});
@@ -103,7 +113,7 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       if(!record) return {ok:false,reason:'route_unqualified',detail:'no_route_record'};
       // One certificate per wake route and worker: the pairing is the record's, so a worker never borrows another's.
       const input={route:`${route}@${name}`,installation:inst,paired_route:record.paired_route,serving_release_id:releaseId(),fingerprint,now};
-      if(!describe) return qualifyRoute(db,{...input,decide:routeDecide});
+      if(!describe) return observeOnly?routeQualification(db,input):qualifyRoute(db,{...input,decide:routeDecide});
       const status=describeRouteQualification(db,input);
       return status.ok?status:{...status,decision:(({qualified,reasons})=>({qualified,reasons}))(decideRoute({route_id:record.route_id,paired_route:record.paired_route,serving_release_id:releaseId()},routeDecide))};
     };
@@ -322,10 +332,12 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
     const qualificationRoute=kind==='blocker'?CLARIFY_ROUTE:MASTER_ROUTE;
     // The owner's switches and this session's binding are session routes (host receipt); any other route is a worker route (route record).
     const requiredRoutes=new Set([MASTER_ROUTE,qualificationRoute,route]);
-    const jobWorker=targetWorkerOf(requestId)??'';
+    const catalogAtStart=releaseId();
+    const jobWorker=targetWorkerOf(requestId)??'', certificates=new Map();
     for(const checked of requiredRoutes) {
       const qualified=qualification(checked,l.installation,false,jobWorker);
       if(!qualified.ok) return {state:'held',reason:'inbox_only:route_unqualified',detail:qualified.detail};
+      certificates.set(checked,qualified.certificate.certificate_id);
     }
     // The claim binds the route enabled at unit cost 1; the key names the generation that bind leaves.
     const b=binding(route);
@@ -336,6 +348,22 @@ export function createW2Wake({store,clock=Date.now,inspectSession,runnerFile,res
       currentStopGeneration:()=>readStopGeneration(sessionId,transcript),
       authorizeStart:()=>enabled(MASTER_ROUTE)&&(kind!=='blocker'||enabled(CLARIFY_ROUTE))&&
         (targetWorkerOf(requestId)??'')===jobWorker&&authorizeStart?.()===true,
+      checkRoute:()=>{
+        if(!switchOn||!enabled(MASTER_ROUTE))return {ok:false,reason:'wake_off'};
+        if(kind==='blocker'&&!enabled(CLARIFY_ROUTE))return {ok:false,reason:'clarify_off'};
+        // Optional fixture/legacy bindings may not expose a catalog marker. Never
+        // treat a formerly known marker that disappeared as a matching catalog.
+        if(catalogAtStart!==releaseId())return {ok:false,reason:'route_catalog_changed'};
+        const current=installation();
+        if(!current||current.installationId!==l.installation.installationId||current.incarnation!==l.installation.incarnation)
+          return {ok:false,reason:'route_unqualified'};
+        if(installationHold(db,current.installationId)||targetWorkerOf(requestId)!==jobWorker)
+          return {ok:false,reason:'route_unqualified'};
+        return {ok:[...requiredRoutes].every(checked=>{
+          const observed=qualification(checked,current,false,jobWorker,true);
+          return observed.ok&&observed.certificate.certificate_id===certificates.get(checked);
+        })};
+      },
       // Read the owner's switches in the claim's own transaction, so `dalan wake off` cannot race past this start.
       claim:ctx=>{
         if(!switchOn) return {state:'refused',reason:`inbox_only:${AUTO_CONTINUATION_REFUSAL}`};

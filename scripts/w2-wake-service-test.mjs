@@ -1003,3 +1003,36 @@ test('R-160 startSending names why a start was refused: window_expired is not re
   assert.equal(effects.markSending(r.effectKey,{fence:r.fence}),false);
   assert.deepEqual(effects.startSending(r.effectKey,{fence:r.fence}),{ok:false,reason:'not_reserved'},'the row was retired by the first refusal');
 });
+
+test('F31: rotation and catalog drift between reservation and host acceptance keep the original turn unstarted',async t=>{
+  let b, rotation;
+  b=bridge(t,{before:{accept(){
+    rotation=rotateRunnerKey(b);
+    b.w.releaseId='different-fixture-catalog';
+  }}});
+  assert.equal(b.wake.policy({timeZone:'America/Chicago',quiet:[]}).ok,true);
+  assert.equal((await b.wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(b.wake.on().ok,true);
+  const attempt=await b.deliver('fixture-f31-old-result','fixture-f31-notice');
+  assert.equal(rotation?.ok,true);
+  assert.equal(attempt.state,'held');
+  assert.match(attempt.reason,/route_catalog_changed/);
+  assert.equal(b.runner.calls.ownerTurns,0);
+  assert.equal(b.db.prepare('SELECT count(*) n FROM w2_host_acceptances').get().n,0);
+  const next=await b.deliver('fixture-f31-next-result','fixture-f31-next-notice');
+  assert.deepEqual(next,{state:'held',reason:'inbox_only:route_unqualified',detail:'release_drift'});
+  assert.equal(b.runner.calls.ownerTurns,0);
+});
+
+test('F31: missing qualification at host acceptance cannot be reissued by a reserved attempt',async t=>{
+  let b;
+  b=bridge(t,{before:{accept(){b.db.prepare('DELETE FROM w2_route_certificates WHERE route=?').run(MASTER_ROUTE);}}});
+  assert.equal(b.wake.policy({timeZone:'America/Chicago',quiet:[]}).ok,true);
+  assert.equal((await b.wake.pair({isolation:'isolated-account'})).ok,true);
+  assert.equal(b.wake.on().ok,true);
+  const attempt=await b.deliver('fixture-f31-missing-cert','fixture-f31-missing-notice');
+  assert.equal(attempt.state,'held');
+  assert.match(attempt.reason,/route_unqualified/);
+  assert.equal(b.runner.calls.ownerTurns,0);
+  assert.equal(b.db.prepare('SELECT count(*) n FROM w2_route_certificates WHERE route=?').get(MASTER_ROUTE).n,0);
+});
