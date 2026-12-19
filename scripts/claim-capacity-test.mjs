@@ -136,10 +136,13 @@ try {
 
   {
     const file=join(dir,'named-cap.json');
-    for(const invalid of [null,[],{dot:0},{dot:11},{dot:1.5},{dot:'1'},{'Bad Worker':1}]) {
+    for(const invalid of [null,[],{dot:-1},{dot:11},{dot:1.5},{dot:'1'},{'Bad Worker':1}]) {
       writeFileSync(file,JSON.stringify({worker_max_claims:invalid}),{mode:0o600}); chmodSync(file,0o600);
       assert.throws(()=>loadRedeliveryLimits(file),/invalid worker_max_claims/);
     }
+    // Row fxl-f3-config-migrations-v2: explicit claim caps including zero stay enforced; a negative one is still refused.
+    writeFileSync(file,JSON.stringify({worker_max_claims:{dot:0}}),{mode:0o600}); chmodSync(file,0o600);
+    assert.deepEqual(loadRedeliveryLimits(file).workerMaxClaims,{dot:0});
     writeFileSync(file,JSON.stringify({worker_max_claims:{dot:1}}),{mode:0o600}); chmodSync(file,0o600);
     const workerMaxClaims=loadRedeliveryLimits(file).workerMaxClaims;
     assert.deepEqual(workerMaxClaims,{dot:1});
