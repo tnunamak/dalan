@@ -115,17 +115,40 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           node scripts/hosted-test-lanes.mjs --plan "$RUNNER_PLAN" --manifest-sha256 "$MANIFEST_SHA256"
 
+  cleanup-latency:
+    name: Cleanup latency gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --prefer-offline
+      - name: Run cleanup latency fixture alone
+        env:
+          DALAN_CLEANUP_LATENCY_GATE: '1'
+          DALAN_CONSUMER: owner-digest
+          NODE_OPTIONS: --import=./src/test-support/fixture-consumer-preload.mjs
+          DALAN_TEST_UNIT_SUFFIX: cleanup-test-${{ github.run_id }}-${{ github.run_attempt }}
+          DALAN_HOST_CHECK_UNIT_SUFFIX: cleanup-host-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node scripts/cleanup-nonblocking-e2e.mjs
+
   test:
     if: always()
-    needs: [performance-policy, test-plan, test-shard]
+    needs: [performance-policy, test-plan, test-shard, cleanup-latency]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every test shard and the performance policy
+      - name: Require every test shard and both performance jobs
         env:
           POLICY_RESULT: ${{ needs.performance-policy.result }}
           PLAN_RESULT: ${{ needs.test-plan.result }}
           SHARD_RESULT: ${{ needs.test-shard.result }}
+          CLEANUP_RESULT: ${{ needs.cleanup-latency.result }}
         run: |
           test "$POLICY_RESULT" = success
           test "$PLAN_RESULT" = success
           test "$SHARD_RESULT" = success
+          test "$CLEANUP_RESULT" = success
