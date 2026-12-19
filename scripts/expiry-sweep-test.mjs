@@ -4,7 +4,7 @@ import { preWorkerFixture } from '../src/test-support/pre-worker-fixture.mjs';
 // (queued only, claimed and valid_until-less rows untouched, lifecycle/notifications/watches, pause-independent), live queue
 // counts for list_pending, status, the throttle and the explicit owner queue cap, queued_expired and the 'expired' liveness class,
 // assignment_expired on claim, /admission-style lookups, re-preparation identities and truthful duplicate metrics, and
-// tool_error_message in the mcp_outcome log line.
+// tool_error_class in the mcp_outcome log line.
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -195,7 +195,7 @@ try {
     log('re-preparation ids (-r<n>) verify and derive; an expired-cancelled row neither counts as nor makes its re-preparation a duplicate; real duplicates still count');
   }
 
-  // tool_error_message
+  // tool_error_class
   {
     const lines=[], req=new EventEmitter(), res=new EventEmitter();
     req.method='POST';req.headers={};res.headersSent=true;res.statusCode=200;
@@ -205,13 +205,13 @@ try {
     recordMcpResponse(res,{jsonrpc:'2.0',id:1,result:{content:[{type:'text',text:message}],isError:true}},194);
     res.emit('finish');
     const line=lines.find(l=>l.kind==='mcp_outcome');
-    assert(line.tool_error===true&&line.tool_error_message.startsWith('assignment_expired: its prepared inputs were valid until 2026-10-09T16:17:00.000Z;'),'message: '+line.tool_error_message);
-    assert(line.tool_error_message.length<=300&&!/A1b2C3d4|ABCDEF123456/.test(line.tool_error_message),'not redacted or truncated: '+line.tool_error_message);
+    assert(line.tool_error===true&&line.tool_error_class==='assignment_expired','expiry class missing');
+    assert(!JSON.stringify(line).includes(message),'an error response must not be copied into telemetry');
     const ok=[], res2=new EventEmitter();res2.headersSent=true;res2.statusCode=200;
     beginMcpOutcome(req,res2,l=>ok.push(l),new Set(['claim']),false);
     recordMcpResponse(res2,{jsonrpc:'2.0',id:2,result:{content:[{type:'text',text:'{"secret":"assignment text"}'}],isError:false}},30);res2.emit('finish');
-    assert(ok.find(l=>l.kind==='mcp_outcome').tool_error_message===null,'a successful call logged its content');
-    log('mcp_outcome carries tool_error_message (redacted, at most 300 chars) for a failed tool call and null otherwise');
+    assert(ok.find(l=>l.kind==='mcp_outcome').tool_error_class===null,'a successful call logged its content');
+    log('mcp_outcome carries tool_error_class (a closed category) for a failed tool call and null otherwise');
   }
   console.log('PASS expiry sweep test');
 } finally { await rm(home,{recursive:true,force:true}); }

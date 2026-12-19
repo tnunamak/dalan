@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
-import {attentionStatus} from '../src/owner-attention.mjs';
+import {attentionStatus,bindOwnerAttention} from '../src/owner-attention.mjs';
 import {migrateW2Effects,createW2Effects} from '../src/w2-effects.mjs';
 import {ownerAttention as realOwnerAttention,backfillAttentionReceipts} from '../src/owner-attention.mjs';
 const ledgerFor=(db,clock)=>{
@@ -149,4 +149,51 @@ test('a pending receipt on the current route exposes only an already-visible loc
   settle({state:'written'});
   await pending;
   assert.deepEqual(owner.status().recovery,{state:'reader_unverified',next_step:'read_queue'});
+});
+
+test('local attention emits only a closed class; the explicitly addressed owner send keeps its content',async t=>{
+  const fixture=notice(t),entries=[],messages=[];
+  const sentinel='synthetic private prose for this fixture';
+  bindOwnerAttention(fixture.db,fixture.effects,'fixture-approved');
+  const configured=ownerAttention({...fixture,threadId:'fixture-approved',log:entry=>entries.push(entry),
+    ledger:{send:async(_scope,_text,_key,deliver)=>deliver()},
+    send:async({message})=>{messages.push(message);return {state:'accepted'};}});
+  assert.equal(await configured.alert('synthetic title','uncertain_delivery: '+sentinel,'fixture-notice'),true);
+  assert.deepEqual(entries,[{kind:'alert',alert_class:'uncertain_delivery'}]);
+  assert.equal(messages[0],'synthetic title\nuncertain_delivery: '+sentinel);
+  assert.equal(await configured.notify('dot',sentinel,'fixture-owner-note'),true);
+  assert.deepEqual(messages,['synthetic title\nuncertain_delivery: '+sentinel,'Dalan message\n'+sentinel]);
+  assert.deepEqual(entries,[{kind:'alert',alert_class:'uncertain_delivery'}]);
+});
+
+test('MCP diagnostics report a fixed class rather than tool error text or a path',async()=>{
+  const {EventEmitter}=await import('node:events');
+  const {beginMcpOutcome,recordMcpResponse}=await import('../src/mcp-outcome.mjs');
+  const res=Object.assign(new EventEmitter(),{statusCode:200,headersSent:true}), logs=[];
+  const trace=beginMcpOutcome({method:'POST',headers:{}},res,e=>logs.push(e),new Set(['read_file']),false);
+  trace.identify({method:'tools/call',params:{name:'read_file',arguments:{request_id:'fixture-request',path:'synthetic-private/path'}}});
+  recordMcpResponse(res,{jsonrpc:'2.0',result:{isError:true,content:[{type:'text',text:'file not found: synthetic-private/path'}]}},220);
+  res.emit('finish');
+  assert.equal(logs.at(-1).tool_error_class,'file_not_found');
+  assert.doesNotMatch(JSON.stringify(logs),/synthetic-private/);
+});
+
+test('submit telemetry keeps only closed labels and numeric size telemetry',async()=>{
+  const {submissionLogLabels,logReasonCodes,logSubmissionBytes,t3AuditFailure}=await import('../src/diagnostic-events.mjs');
+  const prose='synthetic private metadata fixture';
+  const unknown=submissionLogLabels({assignment:{request_id:prose},meta:{source:{nested:prose},task_kind:prose,objective_key:prose,revision:prose}});
+  assert.equal(unknown.request_id,null);
+  assert.equal(unknown.source,null);
+  assert.equal(unknown.task_kind,null);
+  assert.match(unknown.objective_key_sha256,/^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(unknown),/synthetic private/);
+  const known=submissionLogLabels({assignment:{request_id:'fixture-request'},meta:{source:'agent',task_kind:'review'}});
+  assert.equal(known.request_id,'fixture-request');
+  assert.equal(known.source,'agent');
+  assert.equal(known.task_kind,'review');
+  assert.deepEqual(logReasonCodes([{code:'sensitive_path_hard',message:prose},{code:prose}]),['sensitive_path_hard','refused']);
+  assert.deepEqual(logSubmissionBytes({brief:12,after_expansion:{brief:20,other:prose},over_by:{instructions:3,other:prose}}),
+    {brief:12,after_expansion:{brief:20},over_by:{instructions:3}});
+  assert.equal(t3AuditFailure({code:'THREAD_NOT_FOUND',message:prose}),'error: THREAD_NOT_FOUND');
+  assert.equal(t3AuditFailure({code:prose,message:prose}),'error: unavailable');
 });

@@ -689,7 +689,7 @@ try {
   const receiptFor = rid => join(root, 'receipts', createHash('sha256').update(rid).digest('hex') + '.json');
   assert.ok(!fs.existsSync(receiptFor(id)), 'a refused submit kept its local receipt');
   const logLines = () => fs.readFileSync(join(home, '.local/state/dalan/requests.jsonl'), 'utf8').split('\n').filter(l => l.includes('"submit_rejected"')).map(l => JSON.parse(l));
-  assert.ok(logLines().some(l => l.request_id === id && /hard sensitive path exclusion: web\/credentials\.json/.test(l.reason) && l.status === 400), 'refusal not logged: ' + JSON.stringify(logLines()));
+  assert.ok(logLines().some(l => l.request_id === id && l.reason_codes?.includes('sensitive_path_hard')&&!JSON.stringify(l).includes('web/credentials.json') && l.status === 400), 'refusal not logged: ' + JSON.stringify(logLines()));
   // a corrected retry under the same request ID is accepted even when an old receipt survives (written by an older CLI)
   { const rid = `req_${randomUUID()}`, bad = { ...JSON.parse(body), request_id: rid, brief: 'Read the web app and docs/missing-dir/x.md.' };
     fs.mkdirSync(join(root, 'receipts'), { recursive: true });

@@ -103,7 +103,7 @@ try {
       const logical=[];
       await checkTestAlerts(store,event=>logical.push(event));await checkTestAlerts(store,event=>logical.push(event));
       assert.equal(store.db.prepare('SELECT published_at FROM uncertain_delivery_alerts').get().published_at,null,'missing external publisher must not count as external acceptance');
-      assert.equal(logical.filter(event=>event.message?.startsWith('uncertain_delivery:')).length,1,'one local logical alert episode while publisher is absent');
+      assert.equal(logical.filter(event=>event.alert_class==='uncertain_delivery').length,1,'one local logical alert episode while publisher is absent');
       store.settlement.drain();store.db.close();store=new Store(h.dbPath);
       await writeFile(config,`NTFY_URL=http://127.0.0.1:${publisher.address().port}/alerts\n`,{mode:0o600});
       await assert.rejects(checkTestAlerts(store,()=>{}),/ntfy HTTP 503/,'the configured publisher never received this alert');

@@ -1,3 +1,4 @@
+import { localAlertEvent } from './diagnostic-events.mjs';
 // An alert is not delivered until the one approved transport returns a receipt.
 import { createHash } from 'node:crypto';
 import { OWNER_UNSEEN_CACHE_KEY,unseenCounts,unseenView } from './owner-unseen.mjs';
@@ -202,7 +203,7 @@ export function ownerAttention({db,threadId,send,available=()=>true,ledger,log,s
   /** `requestId` names the job an alert is about, so the Store's chain root applies and the per-chain cap (2) can bind. */
   async function alertResult(title,text,idempotencyKey,{logged=false,requestId=''}={}) {
     const fields=sanitize(title,text);
-    if(!logged)log({kind:'alert',...fields});
+    if(!logged)log(localAlertEvent(text));
     // No destination or no transport is a definite non-send: nothing is reserved, so nothing is counted.
     if(!threadId||!available()) return {ok:false,disposition:'no_channel'};
     return effect(idempotencyKey,`${fields.title}\n${fields.message}`,attentionRoute(threadId),requestId);

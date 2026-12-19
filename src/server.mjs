@@ -1,3 +1,4 @@
+import { submissionLogLabels, logReasonCodes, logSubmissionBytes, t3AuditFailure } from './diagnostic-events.mjs';
 import { requesterPluginStatus } from './requester-plugins.mjs';
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
 import { publicOwnerCheckReceipt } from './check-companions.mjs';
@@ -408,7 +409,7 @@ for(const item of bootRevokedHeld) log({kind:'worker_authority_revoked_held',...
 if(bootRevokedHeld.length) {
   const lines=bootRevokedHeld.map(h=>`${h.request_id??'(scan)'}${h.worker?` (worker ${h.worker})`:''}${h.status?` [${h.status}]`:''}: ${h.error}`);
   void ownerNotices.alert('Dalan attention',`${bootRevokedHeld.length} job(s) for a removed worker could not be settled at startup and stay as they were. A queued one cannot be claimed; a claimed one is still the removed worker's. Cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,
-    `worker_authority_revoked_held:${bootRevokedHeld.map(h=>h.request_id??'scan').join(',')}`).catch(error=>log({kind:'worker_authority_revoked_alert_failed',error:String(error?.message??error).slice(0,200)}));
+    `worker_authority_revoked_held:${bootRevokedHeld.map(h=>h.request_id??'scan').join(',')}`).catch(error=>log({kind:'worker_authority_revoked_alert_failed',error_class:'attention_unconfirmed'}));
 }
 const guardArtifactDownload = createArtifactDownloadGuard({log});
 // Hosted claim credentials currently attest claim identity, not an independently
@@ -2447,7 +2448,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
       if(result && typeof result==='object' && Object.hasOwn(result,'_audit_ids')) { const {_audit_ids,...publicResult}=result; return publicResult; }
       return result;
     } catch(error) {
-      t3Audit.appendT3Audit(store.db,audit,principal.subject,blockedByThreadGrant?'blocked: thread not granted':`error: ${redactSinkText(error.message).slice(0,300)}`);
+      t3Audit.appendT3Audit(store.db,audit,principal.subject,blockedByThreadGrant?'blocked: thread not granted':t3AuditFailure(error));
       throw error;
     }
   }
@@ -3356,9 +3357,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(url.pathname==='/submit'||url.pathname==='/submit-preview') {
       if(typeof body.assignment?.request_id==='string'&&store.pullQueue.row(body.assignment.request_id))throw new Error('request_id reserved for policy work; retry with routing');
       // Set before any check below, so every refusal carries typed reasons, answers a dry run with a verdict and is logged.
-      // Cohort labels can contain private values; logs need equality, not their contents.
-      const labelDigest=value=>typeof value==='string'&&value.trim()?createHash('sha256').update(value.trim()).digest('hex'):null;
-      rejected={request_id:typeof body.assignment?.request_id==='string'?body.assignment.request_id.slice(0,128):null,task_kind:body.meta?.task_kind??null,source:body.meta?.source??null,objective_key_sha256:labelDigest(body.meta?.objective_key),revision_sha256:labelDigest(body.meta?.revision)};
+      rejected=submissionLogLabels(body);
       if(body.assignment?.request_id===absentId) throw new Error('invalid assignment');
       const commandKey=body.command_key===undefined?null:body.command_key;
       const w2Horizon=normalizeW2Horizon(body.w2_return);
@@ -3707,17 +3706,17 @@ const adminServer=http.createServer(async(req,res)=>{
           const reasons=[{code:'worker_push_changed',field:'worker_push',
             message:'This is a preview only; the saved worker-push preference did not change.',
             fix:'Use a new request ID to submit with the requested preference. It does not grant permission to push.'}];
-          log({kind:'submit_dry_run',request_id:submitted.request_id,verdict:'clarify',reason_codes:['worker_push_changed'],attempt_latency_ms:Date.now()-requestStartedAt});
+          log({kind:'submit_dry_run',...rejected,verdict:'clarify',reason_codes:['worker_push_changed'],attempt_latency_ms:Date.now()-requestStartedAt});
           return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,
             verdict:'clarify',reasons,worker_push_preview:workerPushPreview});
         }
-        log({kind:'submit_dry_run',request_id:submitted.request_id,task_kind:meta.task_kind??null,source:meta.source??null,verdict:order?.verdict??'admissible',reason_codes:(order?.reasons??[]).map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
+        log({kind:'submit_dry_run',...rejected,verdict:order?.verdict??'admissible',reason_codes:logReasonCodes(order?.reasons),attempt_latency_ms:Date.now()-requestStartedAt});
         const scope=!order||order.verdict==='admissible'?repositoryReadScope(existingRequest?.assignment??payload):{};
         return json(res,200,{dry_run:true,request_id:submitted.request_id,stored:false,...(payload?{execution:jobExecution,admission:{...admission(),...(forecastW5?{w5:forecastW5}:{})}}:{}),...(disclosure?{destination_disclosure:disclosure}:{}),...(order??{verdict:'admissible',reasons:[],duplicate:true}),...scope,...(submissionWarnings.length?{submission_warnings:submissionWarnings}:{}),...(pickupWarning?{pickup_warning:pickupWarning}:{})});
       }
       // Defer refuses only for a requester that opts in; both the CLI and HTTP API queue by default.
       if(order?.verdict==='defer'&&body.refuse_defer===true&&body.queue_anyway!==true) {
-        log({kind:'submit_deferred',...rejected,reason_codes:order.reasons.map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
+        log({kind:'submit_deferred',...rejected,reason_codes:logReasonCodes(order.reasons),attempt_latency_ms:Date.now()-requestStartedAt});
         return json(res,409,{error:`deferred: ${order.reasons.map(r=>r.message).join('; ')}`,verdict:'defer',reasons:order.reasons,bytes:order.bytes,retry_after_seconds:order.retry_after_seconds,
           request_certainty:'declined',requester_advice:adviceFromVerdict(order)});
       }
@@ -3783,10 +3782,10 @@ const adminServer=http.createServer(async(req,res)=>{
       }
       if(workerPushAsk&&!result.duplicate&&!dryRequested) store.recordWorkerPushAsk(payload.request_id,workerPushAsk.asked_by); // same synchronous step as the admission
       if(attachPrepared) log({kind:'tools_attached',request_id:payload.request_id,tools:attachPrepared.map(t=>t.name)});
-      log({kind:'submit_admitted',...rejected,duplicate:result.duplicate,attempt_latency_ms:Date.now()-requestStartedAt,bytes:order?.bytes??null});
+      log({kind:'submit_admitted',...rejected,duplicate:result.duplicate,attempt_latency_ms:Date.now()-requestStartedAt,bytes:logSubmissionBytes(order?.bytes)});
       // A retry validates nothing, so the narrowing it reports comes from the stored assignment.
       const stored=result.duplicate?JSON.parse(store.db.prepare('SELECT payload FROM assignments WHERE request_id=?').get(payload.request_id).payload):payload;
-      if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded:stored.scope_excluded});
+      if(stored.scope_excluded?.length&&!result.duplicate) log({kind:'scope_excluded',request_id:payload.request_id,excluded_count:stored.scope_excluded.length});
       const observedAdmission=result.admission??store.admissionForQueuedRequest(payload.request_id)??admission();
       const storedExecution=store.db.prepare('SELECT execution FROM assignments WHERE request_id=?').get(payload.request_id).execution;
       const stamped=store.db.prepare('SELECT delivery,consumer FROM assignments WHERE request_id=?').get(payload.request_id);
@@ -4256,7 +4255,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(ended.held.length) {
         const lines=ended.held.map(h=>`${h.request_id}: ${h.reason==='uncertain_delivery'?'reconcile its delivery, then run dalan relationships end again':h.reason==='protocol_keyed_cancel_required'?'cancel it with its keyed protocol cancel':'run dalan relationships end again'}`);
         try { await ownerNotices.alert('Relationship ended; '+ended.held.length+' job(s) still pending',`${relationshipId} is ended and its requester can no longer submit. These jobs could not be stopped yet:\n${lines.join('\n')}`,`relationship_end_held:${relationshipId}:${ended.held.map(h=>h.request_id).join(',')}`); }
-        catch(error) { log({kind:'relationship_end_alert_failed',relationship_id:relationshipId,error:String(error?.message??error).slice(0,200)}); }
+        catch(error) { log({kind:'relationship_end_alert_failed',relationship_id:relationshipId,error_class:'attention_unconfirmed'}); }
       }
       return json(res,200,ended);
     }
@@ -4293,7 +4292,7 @@ const adminServer=http.createServer(async(req,res)=>{
       if(outcome.held.length) {
         const lines=outcome.held.map(h=>`${h.request_id} [${h.status}]: ${h.error}`);
         try { await ownerNotices.alert('Worker removed; '+outcome.held.length+' job(s) still pending',`${body.worker} is removed. These jobs could not be settled yet; a service restart retries them, or cancel each with \`dalan cancel <id>\`:\n${lines.join('\n')}`,`worker_removed_held:${body.worker}:${outcome.held.map(h=>h.request_id).join(',')}`); }
-        catch(error) { log({kind:'worker_authority_revoked_alert_failed',error:String(error?.message??error).slice(0,200)}); }
+        catch(error) { log({kind:'worker_authority_revoked_alert_failed',error_class:'attention_unconfirmed'}); }
       }
       return json(res,200,{worker:body.worker,fence_status:'recorded',...outcome});
     }
@@ -4560,7 +4559,7 @@ const adminServer=http.createServer(async(req,res)=>{
     if(e.code==='bridge_quiescing')return json(res,503,{...quiesceProblem(),request_certainty:'declined'});
     if(e.code===RECOVERY_POINT_REQUIRED)return json(res,503,recoveryPoint.problem());
     if(e.destinationMetadataTimeout===true) {
-      if(rejected) log({kind:'submit_rejected',...rejected,status:503,reason:e.code,attempt_latency_ms:Date.now()-requestStartedAt});
+      if(rejected) log({kind:'submit_rejected',...rejected,status:503,reason:'t3_metadata_timeout',reason_codes:['t3_metadata_timeout'],attempt_latency_ms:Date.now()-requestStartedAt});
       return json(res,503,{code:e.code,error:e.message,request_certainty:mutationMayHaveCommitted?'unconfirmed':'declined'});
     }
     if(e.code===ASSIGNMENT_VERSION_REFUSAL&&e.refusal)return json(res,400,{...e.refusal,request_certainty:'declined'});
@@ -4594,11 +4593,11 @@ const adminServer=http.createServer(async(req,res)=>{
       if(previewMayReportAdmission&&admission) {
         try { advice=admission(); } catch { /* Advice must not hide the original refusal. */ }
       }
-      log({kind:'submit_dry_run',...rejected,verdict,reason_codes:reasons.map(r=>r.code),attempt_latency_ms:Date.now()-requestStartedAt});
+      log({kind:'submit_dry_run',...rejected,verdict,reason_codes:logReasonCodes(reasons),attempt_latency_ms:Date.now()-requestStartedAt});
       return json(res,200,{dry_run:true,stored:false,request_id:rejected?.request_id??null,verdict,reasons,bytes:e.bytes??null,warnings:[],...(advice?{admission:advice}:{})});
     }
-    if(rejected) log({kind:'submit_rejected',...rejected,status:infrastructure?503:400,reason:e.message.slice(0,300),...(reasons?{verdict,reason_codes:reasons.map(r=>r.code)}:{}),bytes:e.bytes??null,attempt_latency_ms:Date.now()-requestStartedAt,...(e.suggested_scope_paths?{suggested_scope_count:e.suggested_scope_paths.length}:{})});
-    if(infrastructure&&!rejected) log({kind:'admin_infrastructure_error',route:String(req.url).split('?')[0],code:e.code??null,reason:e.message.slice(0,300)});
+    if(rejected) log({kind:'submit_rejected',...rejected,status:infrastructure?503:400,reason:infrastructure?'service_unavailable':logReasonCodes(reasons)[0]??'refused',...(reasons?{verdict,reason_codes:logReasonCodes(reasons)}:{}),bytes:logSubmissionBytes(e.bytes),attempt_latency_ms:Date.now()-requestStartedAt,...(e.suggested_scope_paths?{suggested_scope_count:e.suggested_scope_paths.length}:{})});
+    if(infrastructure&&!rejected) log({kind:'admin_infrastructure_error',error_class:'service_unavailable'});
     const shown=publicErrorText(e,'admin request');
     const advice=e.owner_access_unavailable===true?[adviceFor('owner_access_unavailable')]:adviceFromVerdict({verdict,reasons});
     json(res,infrastructure?503:400,{...(advice.length?{requester_advice:advice}:{}),...(Number.isFinite(e.retry_after_seconds)&&reasons?{retry_after_seconds:e.retry_after_seconds}:{}),...(e.continuing_selection_code?{code:e.continuing_selection_code,selected_worker:null,...(e.continuing_selection_detail?{detail:e.continuing_selection_detail}:{})}:{}),
@@ -4909,7 +4908,7 @@ sweepW2Notices(); setInterval(sweepW2Notices,3600000).unref();
 // A crash between a delete's commit and its unlinks leaves tombstoned files; retry at start and hourly, inside the artifact directory only.
 const retryDeletedFiles=()=>{if(sealing())return;try{const r=store.retryDeletedFileUnlinks(path.join(workspaceRoot(home),'artifacts'));if(r.removed||r.refused.length||r.failed.length)log({kind:'deleted_file_retry',removed:r.removed,refused:r.refused.length,failed:r.failed.length});}catch(error){log({kind:'deleted_file_retry_error',reason:error.message});}};
 retryDeletedFiles(); setInterval(retryDeletedFiles,3600000).unref();
-setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log,ownerNotices)).catch(e=>log({kind:'alert_error',reason:e.message}));},60000).unref();
+setInterval(()=>{if(!sealing())void trackRestartEffect(()=>checkAlerts(store,log,ownerNotices)).catch(e=>log({kind:'alert_error',error_class:'attention_unconfirmed'}));},60000).unref();
 setInterval(()=>{
   if(sealing())return;
   try {
@@ -4927,10 +4926,10 @@ setInterval(()=>{
         `claim-offer-stalled:${worker}:${call_id}`)
         .then(delivered=>phaseTrace.offerAlertResult(stall,delivered),error=>{
           phaseTrace.offerAlertResult(stall,false);
-          log({kind:'claim_offer_alert_error',worker,reason:redactNote(error.message)});
+          log({kind:'claim_offer_alert_error',worker,error_class:'attention_unconfirmed'});
         }));
     }
-  } catch(error) { log({kind:'claim_offer_alert_error',reason:redactNote(error.message)}); }
+  } catch(error) { log({kind:'claim_offer_alert_error',error_class:'attention_unconfirmed'}); }
 },60000).unref();
 }
 const startWhenWindowCloses=()=>{ if(updateWindowOpen()) setTimeout(startWhenWindowCloses,250).unref(); else startBackground(); };

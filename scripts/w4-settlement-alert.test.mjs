@@ -81,8 +81,20 @@ test('without an attention publisher the alert is logged but not marked', async 
   const { store, fault } = fixture(t, 'fault_logged');
   const logs = [];
   await checkAlerts(store, entry => logs.push(entry));
-  const notices = logs.filter(x => x.kind === 'alert' && x.message?.startsWith('settlement_fault:'));
+  const notices = logs.filter(x => x.kind === 'alert' && x.alert_class==='settlement_fault');
   assert.equal(notices.length, 1);
-  hasSafeMessage(notices[0].message, fault);
+  assert.deepEqual(notices[0],{kind:'alert',alert_class:'settlement_fault'});
   assert.equal(store.settlement.unalertedFaults()[0]?.incident_id, fault.incident_id);
+});
+
+test('worker denial is journal-only and records the count rather than the note',async t=>{
+  const {store}=fixture(t,'fault_denial_log');
+  const logs=[], seen=[], messages=[];
+  const denials={matches:['synthetic-private-note one','synthetic-private-note two'],progressMax:20};
+  store.denialNotes=()=>denials;
+  store.ackDenialNotes=value=>seen.push(value);
+  await checkAlerts(store,entry=>logs.push(entry),{alert:async(_title,message)=>{messages.push(message);return true;}});
+  assert.deepEqual(logs.find(e=>e.alert_class==='denial_mentioned'),{kind:'alert',alert_class:'denial_mentioned',matched_count:2});
+  assert.doesNotMatch(JSON.stringify({logs,messages}),/synthetic-private-note/);
+  assert.deepEqual(seen,[denials]);
 });

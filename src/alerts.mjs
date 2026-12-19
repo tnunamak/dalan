@@ -1,3 +1,4 @@
+import { localAlertEvent } from './diagnostic-events.mjs';
 import { beginDotLivenessAlert, skipDotLivenessAlert, settleDotLiveness } from './dot-liveness.mjs';
 import { defaultPath } from './paths.mjs';
 import { terminalSafeLine } from './terminal-safe.mjs';
@@ -71,7 +72,7 @@ function logAlert(log,fields,key,hasPublisher) {
     loggedWithoutPublisher.add(key);
     if(loggedWithoutPublisher.size>1024) loggedWithoutPublisher.delete(loggedWithoutPublisher.values().next().value);
   }
-  log({kind:'alert',...fields});
+  log(localAlertEvent(fields.message));
 }
 async function emit(rawTitle,rawMessage,log,settings,options={}) {
   // A local log is useful evidence but never proof of owner delivery.
@@ -269,7 +270,7 @@ async function checkAlertsNow(store,log,ownerAttention) {
   const sendResult=ownerAttention?.alertResult??(ownerAttention?.alert
     ?async(...args)=>{const ok=await ownerAttention.alert(...args);return {ok,disposition:ok?'host_accepted':'unconfirmed'};}
     :async(title,message,key)=>{logAlert(log,sanitizeAlertFields(title,message),key,false);return {ok:false,disposition:'no_channel'};});
-  try { await pickupNoticeAlerts(store,sendResult,log); } catch(error) { log({kind:'pickup_digest_error',reason:String(error?.message??error)}); }
+  try { await pickupNoticeAlerts(store,sendResult,log); } catch(error) { log({kind:'pickup_digest_error',error_class:'attention_unconfirmed'}); }
   if(liveness)await sendDotLivenessAlert(store,liveness,limits.dotLivenessLadder,sendResult,log);
   // W4: a settlement fault holds one job for repair; tell the operator once per fault (incident id, repair class, no job content).
   const faults=store.settlement.unalertedFaults();
@@ -317,7 +318,7 @@ async function checkAlertsNow(store,log,ownerAttention) {
   for(const alert of store.pendingDeliveryAlerts()) {
     const message=`uncertain_delivery: ${alert.request_id?`request ${alert.request_id}`:`message ${alert.message_id??alert.notification_id}`}, notification ${alert.notification_id}: ${redactNote(alert.reason)}. This notice will not be resent automatically. No action is required.`;
     if(!alert.logged_at) {
-      log({kind:'alert',...sanitizeAlertFields('Dalan attention',message)});
+      log({kind:'alert',alert_class:'uncertain_delivery'});
       store.deliveryAlertLogged(alert.notification_id);
     }
     if(await send('Dalan attention',message,`alert:uncertain:${alert.notification_id}`,{logged:true}))
@@ -375,9 +376,8 @@ async function checkAlertsNow(store,log,ownerAttention) {
   await stewardRefusedAlerts(store,steward,send);
   const denials=store.denialNotes();
   if(denials.matches.length) {
-    const quote=redactNote(denials.matches[0]).slice(0,80), more=denials.matches.length>1?` (+${denials.matches.length-1} more)`:'';
-    // Logged, not paged: a per-task auto-review block is the worker's own business; a real pause pages as pause_suspected or worker_break.
-    await emit('Dalan attention',`denial_mentioned: a worker note mentions a denial or pause: "${quote}"${more}. Likely pause cause; no action taken.`,log,settings,{logOnly:true});
+    // This diagnostic is journal-only; content remains on the original authenticated job read.
+    log({kind:'alert',alert_class:'denial_mentioned',matched_count:denials.matches.length});
   }
   store.ackDenialNotes(denials);
 }

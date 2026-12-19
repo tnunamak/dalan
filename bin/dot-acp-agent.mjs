@@ -526,7 +526,7 @@ async function reportPresentPatches(s, queue) {
   const builds = (s.builds ?? []).map(build => ({ ...build }));
   const observed = await detectPresentPatches(builds, s.cwd, {
     fetchPatch: b => adminArtifact(P.socket, b.artifact_id, tokenFor(b.rid)),
-    onError: (b, e) => log(`patch observation for ${b.rid} failed: ${e.message}`),
+    onError: () => log('patch_observation_failed'),
   });
   if (!observed.length) return;
   const noticed = builds.filter(build => observed.includes(build.rid));
@@ -1173,7 +1173,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       catch (error) {
         if (!readOnly)
           throw refuse(`The saved cancellation record ${cancellationFile(s.id)} could not be read (${error.message}). No new work was submitted. Rename that file aside to quarantine it (do not delete it: it may be the only record naming the cancelled work) or restore its 0600 mode, then send the message again; the cancelled work may still be running.`,{failure_type:'adapter_error',failure_type_source:'dot_acp_adapter'});
-        log(`saved cancellation record ${cancellationFile(s.id)} could not be read (${error.message}); allowing read-only prompt past it, record left in place`);
+        log('cancellation_record_unreadable');
       }
       if (intent?.not_before && intent.rid === ctl.pending?.rid) {
         const followUp = !isContinuation(text);
@@ -1197,7 +1197,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
           const shown = await say('agent_message_chunk', completed.terminal.text + (completed.notes ?? []).map(n => `\n\nnot sent to the worker: ${n}`).join('') + unsent);
           if (!shown) return { stopReason: 'end_turn', _meta: { dalan: { result_delivery_confirmed: false, work_id: completed.rid } } };
           try { await takeIn(s, completed.rid, ctl.abort.signal, !!completed.decisionAttachment?.handle); }
-          catch (error) { log(`result of ${completed.rid} was shown but not taken in: ${error.message}`); }
+          catch { log('result_display_readback_failed'); }
           return { stopReason: 'end_turn' };
         }
         if ((!ctl.pending && isContinuation(text)) || ctl.pending?.cancel_requested) {
@@ -1265,7 +1265,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
         // A result kept after a withdrawal, or built by Recover, is consumed only now that its text is shown. Without this read the
         // bridge keeps listing the job as unread. A failed read leaves it listed; the next Recover or Continue repeats it.
         try { await takeIn(s, replay.rid, ctl.abort.signal, !!replay.decisionAttachment?.handle); }
-        catch (error) { log(`result of ${replay.rid} was shown but not taken in: ${error.message}`); }
+        catch { log('result_replay_readback_failed'); }
         return { stopReason: 'end_turn' };
       }
       ctl.observations = [];
@@ -1304,7 +1304,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
       if (ctl.cancelled) {
         // Log the original error first, so a non-cancel programming error (e.g. in the replay
         // rebuild above) is not masked as a clean cancellation; the outcome is unchanged.
-        try { log(`prompt error under cancel (${e?.constructor?.name ?? typeof e}): ${e?.message ?? String(e)}`); } catch {}
+        try { log('prompt_failed_during_cancel'); } catch {}
         try { return await cancelledOutcome(); } catch { return { stopReason: 'cancelled' }; }
       }
       if (e instanceof acp.RequestError) throw e;
@@ -1336,7 +1336,7 @@ const agent = acp.agent({ name: 'dot-acp', version: '0.1.0' })
     const observed=ctl?.pending??s.pending??readSession(s.id)?.pending;
     const waitOnly=!!observed?.decisionAttachment?.handle;
     const grace = !waitOnly&&!explicitControl&&withdrawalRid
-      ? armWithdrawalGrace(s, withdrawalRid, ctl).catch(error => log(`grace withdrawal failed for ${withdrawalRid}: ${error.message}`)) : null;
+      ? armWithdrawalGrace(s, withdrawalRid, ctl).catch(() => log('grace_withdrawal_failed')) : null;
     if (!ctl) { if (!waitOnly&&explicitControl&&withdrawalRid) void cancelYieldedSession(s, withdrawalRid); return; }
     ctl.cancelled = true;
     ctl.withdrawWork = !waitOnly&&explicitControl && !!withdrawalRid && withdrawalRid === ctl.pending?.rid;
@@ -1396,7 +1396,7 @@ async function armWithdrawalGrace(s, rid, ctl) {
     if (!recorded || writeBlocked || retryWouldActEarly) {
       // The cancellation record could not be read or first written, so nothing durable names this job and no retry is
       // scheduled. The prompt handler must not claim a background retry is running (R-103, R-206, R-207).
-      log(`grace withdrawal was not recorded for ${rid}: ${error.message}`);
+      log('grace_withdrawal_unrecorded');
       if (ctl) { ctl.graceUnconfirmed=false; ctl.graceNotRecorded={file,reason:error.message}; }
       return;
     }
@@ -1407,14 +1407,14 @@ async function armWithdrawalGrace(s, rid, ctl) {
         // Even if the rewrite fails, retries must not keep asking a bridge that has no such route (R-214). The marker is
         // per job and lives in the session record, apart from the intent file, so it survives a failed rewrite and a restart.
         s.graceWithoutBridge = [...new Set([...(s.graceWithoutBridge ?? []), rid])].slice(-16);
-        try { saveSession(s); } catch (saveError) { log(`grace fallback marker for ${rid} was not saved: ${saveError.message}`); }
+        try { saveSession(s); } catch { log('grace_fallback_marker_unrecorded'); }
         persist();
         if (ctl) ctl.graceUnconfirmed=false;
       } else {
-        log(`grace withdrawal was not confirmed for ${rid}: ${error.message}`);
+        log('grace_withdrawal_unconfirmed');
       }
     } catch (writeError) {
-      log(`grace withdrawal was not recorded for ${rid}: ${writeError.message}`);
+      log('grace_withdrawal_unrecorded');
       // Same rule as above for the compatibility rewrite: a mode/permission failure, or a
       // stale on-disk not_before under an unpersisted extension, is surfaced, not retried silently.
       if (['EACCES','EPERM','EROFS'].includes(writeError.code)
@@ -1467,7 +1467,7 @@ function retryWithdrawal(s, rid, failures = 0, waits = 0) {
         // cancel_requested state is the failure signal here: count it toward the same
         // bounded backoff as a thrown state-read failure instead of resetting to 500ms (R-210/R-214).
         if (failures + 1 >= MAX_WITHDRAWAL_STATE_FAILURES) {
-          log(`background withdrawal of ${rid} stopped after ${failures + 1} failures: cancellation still pending`);
+          log('background_withdrawal_pending');
           return;
         }
         retryWithdrawal(s,rid,failures+1);
@@ -1475,10 +1475,10 @@ function retryWithdrawal(s, rid, failures = 0, waits = 0) {
     } catch (error) {
       if (failures + 1 >= MAX_WITHDRAWAL_STATE_FAILURES) {
         // Still unreadable after the bounded retries: the next prompt in this session reports it.
-        log(`background withdrawal of ${rid} stopped after ${failures + 1} failures: ${error.message}`);
+        log('background_withdrawal_stopped');
         return;
       }
-      log(`background withdrawal of ${rid} will retry after: ${error.message}`);
+      log('background_withdrawal_retry');
       retryWithdrawal(s, rid, failures + 1, waits);
     }
   }, Math.min(500 * 2 ** Math.max(failures, waits), 8000));
@@ -1507,7 +1507,7 @@ async function cancelYieldedSession(s, rid) {
     s.builds = saved.builds ?? [];
     await withdrawSavedCancellation(s, ctl);
   } catch (error) {
-    log(`ERROR: could not withdraw paused work; will retry before continuing: ${error.message}`);
+    log('paused_work_withdrawal_retry');
   } finally {
     if (currentTurn(s, ctl)) s.ctl = null;
     lock?.release();
@@ -1625,7 +1625,7 @@ async function cancelPending(s, ctl) {
       publishPending(s, ctl);
       clearIntent();
     }
-  } catch (e) { ctl.workerState = 'still_running'; log(`cancel failed for ${pending.rid}: ${e.message}`); }
+  } catch { ctl.workerState = 'still_running'; log('cancel_unconfirmed'); }
   if (ctl.pending === pending && pending.cancel_requested) retryWithdrawal(s, pending.rid);
 }
 
@@ -1639,6 +1639,6 @@ const buildExecutionSetting = process.env.DALAN_ACP_BUILD_EXECUTION || process.e
 if (buildExecutionSetting === 'host') {
   log('builds: host mode is configured; bridge check availability is determined per build. A build can still be refused or left unchecked.');
 } else {
-  log(`builds: DALAN_ACP_BUILD_EXECUTION is ${buildExecutionSetting ? `${JSON.stringify(buildExecutionSetting.slice(0, 20))}, not host` : 'unset'}, so delegated builds may run without the bridge's checks; set it to host where the bridge runs host checks (docs/t3-integration.md)`);
+  log('builds: DALAN_ACP_BUILD_EXECUTION is not host, so delegated builds may run without bridge checks; configure host on the bridge that runs them.');
 }
 log('ready');
