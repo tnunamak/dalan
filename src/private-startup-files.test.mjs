@@ -226,3 +226,15 @@ test('serving owner binding applies the existing descriptor size fence without r
   assert.throws(()=>binding.bindManagedServiceOwner(f.home,f.config,f.data,f.key,f.receipt),held);
   assert.deepEqual(fs.readFileSync(file),original);
 });
+
+test('first serving owner binding publishes mode 0600 under a restrictive owner umask',t=>{
+  const f=managedFixture(t);
+  const file=path.join(f.data,'service-owner-binding');
+  const bind=()=>binding.bindManagedServiceOwner(f.home,f.config,f.data,f.key,f.receipt);
+  assert.equal(fs.existsSync(file),false);
+  const previousMask=process.umask(0o200);
+  try { assert.equal(bind(),f.receipt.install_owner_sha256); }
+  finally { process.umask(previousMask); }
+  assert.equal(mode(file),0o600);
+  assert.equal(bind(),f.receipt.install_owner_sha256);
+});
