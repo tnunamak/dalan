@@ -70,6 +70,15 @@ export function migrateDelegatedResults(db) {
 }
 
 // A durable dispatch fence, separate from the owner's final disposition.
+// Additive tables on the current schema version, installed on every open so
+// a pre-existing database gains the fence without a version step; a schema
+// bump is coordinated at merge (it renumbers SUPPORTED_SCHEMA_VERSION and
+// every hardcoded expectation), and until then an older binary opening this
+// database ignores these tables, so downgrading past a reserved attempt is
+// not a supported way to re-dispatch its verification. Attempt rows are
+// pruned at terminal settlement (see delegated-verification-followup.mjs
+// and settleVerificationWithoutRun), so the frozen binding they carry is
+// retained only while the obligation is open, never past its settlement.
 export function migrateDelegatedVerificationAttempts(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS delegated_verification_attempts (
@@ -241,6 +250,10 @@ export function settleVerificationWithoutRun(db,requestId,reportId,reason,at,dis
     WHERE request_id=? AND report_id=? AND kind='verification' AND state='open'`)
     .run(disposition,receipt,at,requestId,reportId).changes;
   if(!changed) return false;
+  // Terminal settlement prunes the dispatch fence and its frozen binding;
+  // the obligation receipt above is the retained record.
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegated_verification_attempts'").get())
+    db.prepare('DELETE FROM delegated_verification_attempts WHERE request_id=? AND report_id=?').run(requestId,reportId);
   if(db.prepare(`UPDATE delegated_results SET fields=json_set(fields,'$.verification.state','not_run','$.verification.reason',?)
     WHERE request_id=? AND report_id=?`).run(reason,requestId,reportId).changes!==1)
     throw new Error('verification result missing from settlement');

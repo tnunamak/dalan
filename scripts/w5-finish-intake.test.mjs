@@ -127,6 +127,85 @@ test('one durable verification launch across two real Store connections and inte
 });
 
 
+// One materialized candidate with an open verification obligation, ready to schedule.
+function verificationFixture(t,suffix) {
+  const tmp=fs.mkdtempSync(join(os.tmpdir(),'w5-attempt-'+suffix+'-'));
+  const requestId='fixture-'+suffix+'-job', reportId='fixture-'+suffix+'-report';
+  const sha='8'.repeat(64), input='7'.repeat(64);
+  const store=new Store(join(tmp,'work.sqlite'),{now:()=>Date.parse(STAMP)});
+  t.after(()=>{store.db.close();fs.rmSync(tmp,{recursive:true,force:true});});
+  store.db.prepare(`INSERT INTO assignments(request_id,payload,payload_hash,thread_id,environment_id,status,created_at,consumer)
+    VALUES(?,'{}','fixture','','','finished',?,'owner-digest')`).run(requestId,STAMP);
+  store.db.prepare(`INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at)
+    VALUES(?,'fixture-claim','completed','fixture','fixture',?,?)`).run(requestId,reportId,STAMP);
+  const candidate={state:'materialized',request_id:requestId,report_id:reportId,base_sha:BASE,
+    patch_sha256:DIFF,tree_digest:sha,execution_input_sha256:input,materialized_path:'/fixture/w5-immutable-candidate'};
+  store.db.prepare('INSERT INTO delegated_results(report_id,request_id,fields) VALUES(?,?,?)')
+    .run(reportId,requestId,JSON.stringify({candidate,verification:{state:'not_run',reason:'verification_pending'}}));
+  store.db.prepare(`INSERT INTO delegated_result_obligations(report_id,request_id,kind,state,operation_id,created_at,updated_at)
+    VALUES(?,?,'verification','open',?,?,?)`).run(reportId,requestId,reportId+':verification',STAMP,STAMP);
+  const frozen={plan:{id:'fixture-plan',version:1,checks:['unit']},acceptance:[]};
+  const count=table=>store.db.prepare('SELECT count(*) n FROM '+table).get().n;
+  return {store,requestId,reportId,input,
+    options:{requestId,reportId,readRequirements:()=>frozen,stillPermitted:()=>true,readTreeDigest:()=>sha},
+    exited:{state:'exited',exit_code:0,execution_input_sha256:input,output:'\u2139 tests 1\n\u2139 pass 1\n\u2139 fail 0'},
+    obligation:()=>store.db.prepare("SELECT state,receipt FROM delegated_result_obligations WHERE report_id=? AND kind='verification'").get(reportId),
+    attempts:()=>count('delegated_verification_attempts'), attemptRuns:()=>count('delegated_verification_attempt_runs')};
+}
+
+test('a pre-dispatch throw releases the attempt so verification retries in-process and prunes on settlement', async t => {
+  const f=verificationFixture(t,'predispatch');
+  let runs=0, stamps=0;
+  // The second stamp is taken inside reserveRunId's transaction, before any
+  // run id is reserved or the runner invoked (the SQLITE_BUSY shape).
+  const now=()=>{ if(++stamps===2) throw new Error('synthetic pre-dispatch failure'); return STAMP; };
+  await assert.rejects(scheduleCommittedVerification(f.store,{...f.options,now,
+    runCheck:async ()=>{ runs++; return f.exited; }}),/synthetic pre-dispatch failure/);
+  assert.equal(runs,0,'no check was dispatched');
+  assert.equal(f.attempts(),0,'the seized attempt is released, not held until a restart');
+  assert.equal(f.obligation().state,'open');
+  const result=await scheduleCommittedVerification(f.store,{...f.options,now:()=>STAMP,
+    runCheck:async ()=>{ runs++; return f.exited; }});
+  assert.equal(runs,1,'the retry dispatches in the same process');
+  assert.equal(result.verification.state,'passed');
+  assert.equal(f.obligation().state,'done');
+  assert.equal(f.attempts(),0,'settlement prunes the attempt row and its frozen binding');
+  assert.equal(f.attemptRuns(),0,'run rows cascade with the pruned attempt');
+  assert.match(f.obligation().receipt,/unit/,'the retained receipt still names the settled check');
+});
+
+test('a throw after a run id is reserved still never starts verification again', async t => {
+  const f=verificationFixture(t,'postreserve');
+  let runs=0, stamps=0;
+  // Stamps: seize, reserve, then settlement -- the throw lands after dispatch.
+  const now=()=>{ if(++stamps===3) throw new Error('synthetic settlement failure'); return STAMP; };
+  await assert.rejects(scheduleCommittedVerification(f.store,{...f.options,now,
+    runCheck:async ()=>{ runs++; return f.exited; }}),/synthetic settlement failure/);
+  assert.equal(runs,1);
+  assert.equal(f.attempts(),1,'the fence stays seized once dispatch may have happened');
+  assert.equal(f.attemptRuns(),1);
+  assert.equal(f.obligation().state,'open');
+  assert.equal(await scheduleCommittedVerification(f.store,{...f.options,now:()=>STAMP,
+    runCheck:async ()=>{ runs++; return f.exited; }}),null);
+  assert.equal(runs,1,'a retry never starts a second verification');
+});
+
+test('the attempt fence installs on a pre-existing schema-89 database', async t => {
+  const tmp=fs.mkdtempSync(join(os.tmpdir(),'w5-attempt-migration-'));
+  t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
+  const file=join(tmp,'work.sqlite'), opts={now:()=>Date.parse(STAMP)};
+  const before=new Store(file,opts);
+  before.db.exec(`DROP TABLE delegated_verification_attempt_runs;
+    DROP TABLE delegated_verification_attempts; PRAGMA user_version=89;`);
+  before.db.close();
+  const after=new Store(file,opts);
+  t.after(()=>after.db.close());
+  assert.equal(after.db.prepare('PRAGMA user_version').get().user_version,89);
+  for(const table of ['delegated_verification_attempts','delegated_verification_attempt_runs'])
+    assert.ok(after.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table),table+' is created on open');
+});
+
+
 test('SealGcPowerCut: a sealed snapshot row follows the file and directory barriers',t=>{
   const f=storage(t);
   assert.equal(f.save().artifact_id,id);

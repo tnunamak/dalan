@@ -57,20 +57,37 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
     const ownsAttempt=()=>Boolean(db.prepare(`SELECT 1 FROM delegated_verification_attempts
       WHERE report_id=? AND request_id=? AND operation_id=? AND attempt_id=? AND binding=?`)
       .get(reportId,requestId,operationId,attemptId,binding));
-    const reserveRunId=checkId=>store.transaction(()=>{
-      if(!ownsAttempt()||!pending()||!sameCandidate()) return null;
-      const runId=randomUUID();
-      const added=db.prepare(`INSERT INTO delegated_verification_attempt_runs
-        (attempt_id,check_id,run_id,reserved_at) VALUES(?,?,?,?)
-        ON CONFLICT(attempt_id,check_id) DO NOTHING`).run(attemptId,checkId,runId,now()).changes;
-      return added===1?runId:null;
-    });
+    // Set once a run id is reserved or the runner is invoked: from then on a
+    // check may have started, so the attempt stays seized whatever throws.
+    let dispatched=false;
+    const reserveRunId=checkId=>{
+      const runId=store.transaction(()=>{
+        if(!ownsAttempt()||!pending()||!sameCandidate()) return null;
+        const reserved=randomUUID();
+        const added=db.prepare(`INSERT INTO delegated_verification_attempt_runs
+          (attempt_id,check_id,run_id,reserved_at) VALUES(?,?,?,?)
+          ON CONFLICT(attempt_id,check_id) DO NOTHING`).run(attemptId,checkId,reserved,now()).changes;
+        return added===1?reserved:null;
+      });
+      if(runId) dispatched=true;
+      return runId;
+    };
+    // Terminal settlement ends the fence's work: the obligation row keeps the
+    // receipt (with its run ids) and its non-open state refuses any later
+    // dispatch, so the attempt row and its frozen binding are not retained
+    // past settlement. Run rows cascade with it.
+    const pruneAttempt=()=>db.prepare('DELETE FROM delegated_verification_attempts WHERE attempt_id=?').run(attemptId);
+    const obligationSettled=()=>db.prepare(`SELECT state FROM delegated_result_obligations
+      WHERE report_id=? AND request_id=? AND kind='verification' AND operation_id=?`)
+      .get(reportId,requestId,operationId)?.state!=='open';
+    try {
 
     const absent=new Map();
     // A process crash leaves the attempt and each reserved run ID intact.
     // All runner observations are bound by the existing verifier.
     const result=await verifyMaterializedCandidate({frozen,candidate,stillPermitted,readTreeDigest,reserveRunId,
       runCheck:async spec=>{
+        dispatched=true;
         const answer=await runCheck(spec);
         if(answer?.state==='not_run'&&typedReasons.has(answer.reason)) absent.set(spec.check_id,answer.reason);
         return answer;
@@ -107,7 +124,7 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
       if(authorized!==true) {
         // Only settle this exact still-pending obligation. A lawful earlier
         // commit remains historical, and no new host effect is started.
-        if(!pending()) return null;
+        if(!pending()) { if(obligationSettled()) pruneAttempt(); return null; }
         const reason=authorized===false?'verification_permission_changed':'verification_permission_unavailable';
         const leg={...verification,state:'not_run',reason};
         // Record the owner leg on its own obligation row; never rewrite the
@@ -116,6 +133,7 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
           WHERE report_id=? AND request_id=? AND kind='verification' AND operation_id=? AND state='open'`)
           .run(authorized===false?'refused':'unresolved',
             JSON.stringify({state:'not_run',reason,verification:leg,receipts}),now(),reportId,requestId,operationId).changes;
+        if(settled) pruneAttempt();
         return settled?{verification:leg,receipts}:null;
       }
       // A busy/unavailable host is not a failed worker: map by state, then reason (one mapping with intake).
@@ -127,8 +145,28 @@ export function scheduleCommittedVerification(store,{requestId,reportId,readRequ
         WHERE report_id=? AND request_id=? AND kind='verification' AND operation_id=? AND state='open'`)
         .run(disposition,JSON.stringify({state:verification.state,reason:verification.reason,verification,receipts}),
           now(),reportId,requestId,operationId).changes;
+      // Settled, or already settled by recovery: either way the obligation is
+      // terminal and the attempt row has no retention left to serve.
+      if(settled||obligationSettled()) pruneAttempt();
       if(!settled) return null;
       return result;
     });
+    } catch(error) {
+      // A throw before any dispatch (no run id reserved, runner never
+      // invoked) must not seize the candidate until a restart: release the
+      // attempt in one transaction, rechecking the durable facts there, so
+      // an in-process retry can dispatch. Once dispatch may have happened
+      // the fence stays for the interrupted/indeterminate recovery path.
+      if(!dispatched) {
+        try {
+          store.transaction(()=>{
+            if(ownsAttempt()&&pending()&&!db.prepare(
+              'SELECT 1 FROM delegated_verification_attempt_runs WHERE attempt_id=?').get(attemptId))
+              pruneAttempt();
+          });
+        } catch { /* the release itself failed; the original error stands */ }
+      }
+      throw error;
+    }
   }).finally(()=>active.delete(reportId));
 }
