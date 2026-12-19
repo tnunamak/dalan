@@ -15,6 +15,7 @@ export const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'timed_out'
 const ACTIVE = ['preparing', 'starting', 'working', 'stopping'];
 export const CAPS = Object.freeze({ perWorker: 3, perBridge: 6, queueDepth: 8 });
 export const RETENTION = Object.freeze({ logMs: 3 * 86_400_000, rowMs: 30 * 86_400_000, manifestRetryMs: 7 * 86_400_000, perRunBytes: 256 * 1024 ** 2, totalBytes: 5 * 1024 ** 3 });
+const GENERATION_MARKER = '.run-generation';
 const CAPTURE_RETRY_BASE_MS = 30_000;
 const CAPTURE_RETRY_MAX_MS = 15 * 60_000;
 const CAPTURE_RETRY_LIMIT = 10;
@@ -218,7 +219,7 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     CREATE INDEX IF NOT EXISTS lent_runs_state ON lent_runs(state);
     CREATE INDEX IF NOT EXISTS lent_runs_request ON lent_runs(request_id);`);
   // Existing runs retain their receipts and can still be followed. Do not guess which epoch started one.
-  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0'], ['claim_live_seen_ms', 'INTEGER'], ['isolation', 'TEXT'], ['manifest_pending', 'TEXT'], ['manifest_dir_identity', 'TEXT'], ['manifest_retry_started_ms', 'INTEGER'], ['manifest_retry_next_ms', 'INTEGER'], ['manifest_retry_attempts', 'INTEGER NOT NULL DEFAULT 0']]) {
+  for (const [name, type] of [['claim_id', 'TEXT'], ['claim_epoch', 'INTEGER'], ['claim_wall_until_ms', 'INTEGER'], ['claim_output_bytes', 'INTEGER NOT NULL DEFAULT 0'], ['claim_live_seen_ms', 'INTEGER'], ['isolation', 'TEXT'], ['manifest_pending', 'TEXT'], ['manifest_dir_identity', 'TEXT'], ['manifest_dir_generation','TEXT'], ['manifest_evidence_ms','INTEGER'], ['manifest_retry_started_ms', 'INTEGER'], ['manifest_retry_next_ms', 'INTEGER'], ['manifest_retry_attempts', 'INTEGER NOT NULL DEFAULT 0']]) {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('lent_runs') WHERE name=?").get(name)) db.exec(`ALTER TABLE lent_runs ADD COLUMN ${name} ${type}`);
   }
   const row = id => db.prepare('SELECT * FROM lent_runs WHERE id=?').get(id);
@@ -273,10 +274,25 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
       } finally { fs.closeSync(fd); }
     } finally { fs.closeSync(rootFd); }
   }
-  const hasDirectoryIdentity = r => typeof r?.manifest_dir_identity === 'string' && /^\d+:\d+$/.test(r.manifest_dir_identity);
+  const hasDirectoryIdentity = r => typeof r?.manifest_dir_identity === 'string' && /^\d+:\d+$/.test(r.manifest_dir_identity)
+    && typeof r.manifest_dir_generation === 'string' && /^[a-f0-9]{64}$/.test(r.manifest_dir_generation);
+  function requireGeneration(fd, expected) {
+    const marker = openAt(fd, GENERATION_MARKER);
+    try {
+      const stat = fs.fstatSync(marker);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size !== 64 || (stat.mode & 0o777) !== 0o400 ||
+          (process.getuid && stat.uid !== process.getuid())) throw new Error('run directory generation unavailable');
+      const bytes = Buffer.alloc(64);
+      if (fs.readSync(marker, bytes, 0, bytes.length, 0) !== bytes.length || bytes.toString('latin1') !== expected)
+        throw new Error('run directory generation changed');
+    } finally { fs.closeSync(marker); }
+  }
   function withBoundRunDirectory(r, use) {
     if (!hasDirectoryIdentity(r)) throw new Error('run directory has no recorded identity');
-    return withRunDirectory(r, use);
+    return withRunDirectory(r, (fd, identity, rootFd) => {
+      requireGeneration(fd, r.manifest_dir_generation);
+      return use(fd, identity, rootFd);
+    });
   }
   // Do not expose a run's path to output readers. Resolve files only below a
   // held exact-directory descriptor, and never return an OS path in a refusal.
@@ -334,13 +350,30 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     // The run id is deterministic. A directory without its row means the database was restored from before this start: the command
     // may already have run, so fail closed and never launch it again under the same key.
     if (fs.existsSync(dir)) throw new LentError('launch_unconfirmed', 'a run with this key left files here but has no record (a restored database?); the owner can look in the runs directory under the bridge data directory, and a new key is safe only after the owner confirms it did not run');
-    fs.mkdirSync(path.join(dir, 'out'), { recursive: true, mode: 0o700 });
-    for (const [name, frozen] of Object.entries(sources)) if (frozen.patch !== undefined) { fs.mkdirSync(path.join(dir, 'inputs'), { recursive: true, mode: 0o700 }); fs.writeFileSync(path.join(dir, 'inputs', `${name}.patch`), frozen.patch, { mode: 0o600 }); }
-    const identity = withRunDirectory({ id, dir }, (_fd, identity) => identity);
+    const newRoot = fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(dir, { mode: 0o700 });
+    const generation = randomBytes(32).toString('hex');
+    const identity = withRunDirectory({ id, dir }, (fd, identity, rootFd) => {
+      const marker = fs.openSync(heldPath(fd, GENERATION_MARKER), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW, 0o400);
+      try { fs.fchmodSync(marker, 0o400); fs.writeFileSync(marker, generation); fs.fsyncSync(marker); } finally { fs.closeSync(marker); }
+      fs.mkdirSync(heldPath(fd, 'out'), { mode: 0o700 });
+      for (const [name, frozen] of Object.entries(sources)) if (frozen.patch !== undefined) {
+        fs.mkdirSync(heldPath(fd, 'inputs'), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(heldPath(fd, `inputs/${name}.patch`), frozen.patch, { mode: 0o600 });
+      }
+      // Never publish a row bound to a generation that was not durable first.
+      fs.fsyncSync(fd);
+      fs.fsyncSync(rootFd);
+      if (newRoot !== undefined) {
+        const parent = openNoFollow(path.dirname(root), { directory:true });
+        try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+      }
+      return identity;
+    });
     const frozenRecord = Object.fromEntries(Object.entries(sources).map(([name, frozen]) => [name, source.record(frozen)]));
-    db.prepare(`INSERT INTO lent_runs(id,worker,request_id,tool,schema_hash,idempotency_key,inputs_digest,args_digest,argv,env_name,env_version,dir,state,resources,wall_ms,sources,plan,created_at,claim_id,claim_epoch,isolation,manifest_dir_identity)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)`)
-      .run(id, worker, requestId, tool, schemaHash, key, inputs, argsDigest, JSON.stringify(argv), envName, env.version, dir, JSON.stringify(resources), wallMs ?? env.limits.wall_ms, JSON.stringify(frozenRecord), JSON.stringify({ argv }), iso(now()), claim?.claim_id ?? null, claim?.epoch ?? null, JSON.stringify({ ...DEFAULT_ISOLATION, ...(env.isolation ?? {}) }), identity);
+    db.prepare(`INSERT INTO lent_runs(id,worker,request_id,tool,schema_hash,idempotency_key,inputs_digest,args_digest,argv,env_name,env_version,dir,state,resources,wall_ms,sources,plan,created_at,claim_id,claim_epoch,isolation,manifest_dir_identity,manifest_dir_generation)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?)`)
+      .run(id, worker, requestId, tool, schemaHash, key, inputs, argsDigest, JSON.stringify(argv), envName, env.version, dir, JSON.stringify(resources), wallMs ?? env.limits.wall_ms, JSON.stringify(frozenRecord), JSON.stringify({ argv }), iso(now()), claim?.claim_id ?? null, claim?.epoch ?? null, JSON.stringify({ ...DEFAULT_ISOLATION, ...(env.isolation ?? {}) }), identity, generation);
     pending.set(id, { sources, stillCurrent });
     setImmediate(() => advance().catch(error => log({ kind: 'lent_advance_failed', error: String(error.message).slice(0, 200) })));
     return { run_id: id, state: 'queued' };
@@ -467,8 +500,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
         } finally { fs.closeSync(manifest); }
         fs.fsyncSync(fd);
         db.prepare(`UPDATE lent_runs SET manifest_sha256=?, manifest_pending=NULL
-          WHERE id=? AND state=? AND manifest_pending=? AND manifest_dir_identity=? AND manifest_sha256 IS NULL`)
-          .run(digest, r.id, r.state, text, r.manifest_dir_identity);
+          WHERE id=? AND state=? AND manifest_pending=? AND manifest_dir_identity=? AND manifest_dir_generation=? AND manifest_sha256 IS NULL`)
+          .run(digest, r.id, r.state, text, r.manifest_dir_identity, r.manifest_dir_generation);
       });
     } catch (error) { log({ kind: 'lent_manifest_failed', run_id: r.id, error: String(error.message).slice(0, 200) }); }
   }
@@ -490,8 +523,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   };
   const retryableCapture = error => TRANSIENT_CAPTURE.has(error?.code);
   const captureDelay = attempts => Math.min(CAPTURE_RETRY_MAX_MS, CAPTURE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
-  // Both time and attempt expiry settle through this path. A legacy marker
-  // without a persisted retry clock starts a fresh (bounded) clock once.
+  // Both time and attempt expiry settle through this path. Legacy evidence
+  // without a committed generation and clock may not be recaptured.
   function settleCapture(r) {
     const settled = db.prepare("UPDATE lent_runs SET manifest_pending=NULL WHERE id=? AND manifest_pending='' AND manifest_sha256 IS NULL").run(r.id);
     if (settled.changes) cleanCheckout(r);
@@ -500,7 +533,8 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   function retryCapture(r) {
     if (!r || r.manifest_pending !== '' || r.manifest_sha256 !== null) return r;
     if (!hasDirectoryIdentity(r)) return settleCapture(r);
-    const t = now(), started = r.manifest_retry_started_ms ?? t;
+    const t = now(), started = r.manifest_evidence_ms;
+    if (!Number.isSafeInteger(started)) return settleCapture(r);
     if (t - started >= RETENTION.manifestRetryMs || r.manifest_retry_attempts >= CAPTURE_RETRY_LIMIT) return settleCapture(r);
     if (t < (r.manifest_retry_next_ms ?? t)) return r;
     let frozen;
@@ -512,14 +546,15 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
         .run(started, t + captureDelay(attempts), attempts, r.id);
       return row(r.id);
     }
-    const written = db.prepare("UPDATE lent_runs SET manifest_pending=? WHERE id=? AND manifest_pending='' AND manifest_sha256 IS NULL AND manifest_dir_identity=?")
-      .run(frozen.text, r.id, r.manifest_dir_identity);
+    const written = db.prepare("UPDATE lent_runs SET manifest_pending=? WHERE id=? AND manifest_pending='' AND manifest_sha256 IS NULL AND manifest_dir_identity=? AND manifest_dir_generation=?")
+      .run(frozen.text, r.id, r.manifest_dir_identity, r.manifest_dir_generation);
     if (written.changes) cleanCheckout(r);
     return row(r.id);
   }
   function finish(id, state, fields) {
     const current = row(id);
     if (!current || TERMINAL.has(current.state)) return;
+    const evidenceAt = now();
     const done = { ...current, ...fields };
     let frozen = null, retry = false;
     try { frozen = captureManifest(done, state); }
@@ -530,10 +565,10 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     // A proven terminal state must not depend on file availability. A failed
     // SQL commit is different: it may be retried, and was not terminal.
     const keys = Object.keys(fields);
-    const retryStarted = retry ? now() : null;
-    const written = db.prepare(`UPDATE lent_runs SET state=?,manifest_pending=?,manifest_retry_started_ms=?,manifest_retry_next_ms=?,manifest_retry_attempts=?${keys.map(k => `,${k}=?`).join('')}
+    const retryStarted = retry ? evidenceAt : null;
+    const written = db.prepare(`UPDATE lent_runs SET state=?,manifest_pending=?,manifest_evidence_ms=?,manifest_retry_started_ms=?,manifest_retry_next_ms=?,manifest_retry_attempts=?${keys.map(k => `,${k}=?`).join('')}
       WHERE id=? AND state=? AND manifest_pending IS NULL AND manifest_sha256 IS NULL`)
-      .run(state, frozen?.text ?? (retry ? '' : null), retryStarted, retry ? retryStarted + captureDelay(1) : null, retry ? 1 : 0,
+      .run(state, frozen?.text ?? (retry ? '' : null), evidenceAt, retryStarted, retry ? retryStarted + captureDelay(1) : null, retry ? 1 : 0,
         ...keys.map(k => fields[k]), id, current.state);
     if (!written.changes) return;
     // Post-commit bookkeeping must not mask the committed terminal state or block publication/advance.
@@ -684,12 +719,12 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
   };
   function expireManifest(r, t) {
     if (r.manifest_pending === '' && r.manifest_sha256 === null) {
-      if (!hasDirectoryIdentity(r) || (r.manifest_retry_started_ms !== null && t - r.manifest_retry_started_ms >= RETENTION.manifestRetryMs))
+      if (!hasDirectoryIdentity(r) || !Number.isSafeInteger(r.manifest_evidence_ms) || t - r.manifest_evidence_ms >= RETENTION.manifestRetryMs)
         return settleCapture(r);
       return r;
     }
     if (r.manifest_pending !== null && r.manifest_sha256 === null &&
-        (!hasDirectoryIdentity(r) || t - (r.manifest_retry_started_ms ?? Date.parse(r.ended_at)) >= RETENTION.manifestRetryMs)) {
+        (!hasDirectoryIdentity(r) || !Number.isSafeInteger(r.manifest_evidence_ms) || t - r.manifest_evidence_ms >= RETENTION.manifestRetryMs)) {
       // An abandoned publication has no committed digest. Never promote a file
       // or publish different bytes; the owner read already says unavailable.
       db.prepare(`UPDATE lent_runs SET manifest_pending=NULL
@@ -702,14 +737,18 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     return withBoundRunDirectory(r, (fd, identity, rootFd) => {
       const dir = `/proc/self/fd/${fd}`;
       for (const name of fs.readdirSync(dir)) {
-        if (removeDirectory || r.manifest_sha256 === null || name !== 'manifest.json')
+        if (name !== GENERATION_MARKER && (removeDirectory || r.manifest_sha256 === null || name !== 'manifest.json'))
           fs.rmSync(heldPath(fd, name), { recursive: true, force: true });
       }
       if (removeDirectory) {
         const linked = openAt(rootFd, r.id, { directory: true });
         try {
           // The run parent is bridge-owned; only remove this same, now-empty directory.
-          if (directoryIdentity(linked) === identity) fs.rmdirSync(heldPath(rootFd, r.id));
+          if (directoryIdentity(linked) === identity) {
+            requireGeneration(linked, r.manifest_dir_generation);
+            fs.unlinkSync(heldPath(linked, GENERATION_MARKER));
+            fs.rmdirSync(heldPath(rootFd, r.id));
+          }
         } finally { fs.closeSync(linked); }
       }
     });
@@ -729,13 +768,13 @@ export function createLentRuns({ store, root, environments, source, systemd = cr
     let total = measured.reduce((n, {size}) => n + size, 0);
     for (const { r, size } of measured) {
       if (r.manifest_pending !== null) continue;
-      if (force || t - Date.parse(r.ended_at) > RETENTION.logMs || size > RETENTION.perRunBytes || total > RETENTION.totalBytes) {
+      if (force || (Number.isSafeInteger(r.manifest_evidence_ms) && t - r.manifest_evidence_ms > RETENTION.logMs) || size > RETENTION.perRunBytes || total > RETENTION.totalBytes) {
         try { cleanRun(r, false); } catch { continue; }
         db.prepare('UPDATE lent_runs SET purged_at=? WHERE id=?').run(iso(t), r.id);
         total -= size; purged.push(r.id);
       }
     }
-    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_sha256 FROM lent_runs WHERE manifest_pending IS NULL AND ended_at IS NOT NULL AND ended_at < ?").all(iso(t - RETENTION.rowMs))) {
+    for (const r of db.prepare("SELECT id,dir,manifest_pending,manifest_dir_identity,manifest_dir_generation,manifest_sha256 FROM lent_runs WHERE manifest_pending IS NULL AND ended_at IS NOT NULL AND COALESCE(manifest_evidence_ms, unixepoch(ended_at)*1000) < ?").all(t - RETENTION.rowMs)) {
       try {
         // A legacy row without bound directory identity cannot authorize deletion at today's path.
         if (hasDirectoryIdentity(r)) cleanRun(r, true);

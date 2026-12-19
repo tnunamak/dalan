@@ -520,3 +520,70 @@ test('retention isolates an expiry-row refusal without removing unbound fixture 
   assert.deepEqual(paths.map(file=>fs.readFileSync(file,'utf8')),contents);
   assert.ok(f.logs.some(log=>log.kind==='lent_manifest_expiry_failed' && log.run_id===blocked));
 });
+
+test('durable directory generation, not matching device and inode alone, binds observations', async t => {
+  const f=fixture(t), id=f.start(), dir=f.lent.runDir(id);
+  const log=path.join(dir,'out.log');
+  fs.writeFileSync(log,'harmless fixture\n');
+  await f.lent.cancel(id);
+  const original=f.lent.row(id);
+  assert.match(original.manifest_dir_generation,/^[a-f0-9]{64}$/);
+  assert.equal((await f.tools.owner.tail(id,{})).chunk,'harmless fixture\n');
+  await f.reopen();
+  assert.equal(f.lent.row(id).manifest_dir_generation,original.manifest_dir_generation);
+  assert.equal(f.tools.owner.get(id).manifest_status,'available');
+  const update=f.db.prepare('UPDATE lent_runs SET manifest_dir_generation=? WHERE id=?');
+  for (const value of [null,original.manifest_dir_generation==='0'.repeat(64)?'1'.repeat(64):'0'.repeat(64)]) {
+    update.run(value,id); // same actual descriptor; fixture oracle varies only the recorded generation
+    assert.equal(f.lent.row(id).manifest_dir_identity,original.manifest_dir_identity);
+    assert.equal(f.tools.owner.get(id).manifest,null);
+    assert.equal(f.tools.owner.get(id).output_bytes,0);
+    await assert.rejects(f.tools.handlers.lent_follow.run({worker:'fixture-worker',args:{run_id:id}}),{code:'output_unavailable'});
+    assert.throws(()=>f.tools.owner.files(id,{}),{code:'output_unavailable'});
+    assert.deepEqual(f.lent.purge({force:true}),[]);
+    assert.equal(fs.readFileSync(log,'utf8'),'harmless fixture\n');
+  }
+  update.run(original.manifest_dir_generation,id);
+  const marker=path.join(dir,'.run-generation');
+  fs.renameSync(marker,marker+'.fixture');
+  try { assert.equal(f.tools.owner.get(id).manifest,null); }
+  finally { fs.renameSync(marker+'.fixture',marker); }
+  fs.chmodSync(marker,0o600);
+  fs.writeFileSync(marker,'z'.repeat(64));
+  fs.chmodSync(marker,0o400);
+  assert.equal(f.tools.owner.get(id).manifest,null);
+  fs.chmodSync(marker,0o600);
+  fs.writeFileSync(marker,original.manifest_dir_generation);
+  fs.chmodSync(marker,0o400);
+  assert.equal(f.tools.owner.get(id).manifest_status,'available');
+});
+
+for (const branch of ['succeeded','failed','cancelled','timed_out','lost']) {
+  test('terminal evidence clock belongs to bridge for '+branch, async t => {
+    const f=fixture(t), id=f.start(), dir=f.lent.runDir(id);
+    const stale=new Date(f.now()-RETENTION.manifestRetryMs-1234).toISOString();
+    // Pin publication after terminal SQL, so restart must use the stored bridge clock rather than a wrapper time.
+    f.db.exec(`CREATE TRIGGER fixture_evidence_before_publish BEFORE UPDATE OF manifest_sha256 ON lent_runs
+      WHEN NEW.manifest_sha256 IS NOT NULL BEGIN SELECT RAISE(ABORT,'fixture cut'); END;`);
+    if (branch==='cancelled') await f.lent.cancel(id);
+    else {
+      f.db.prepare("UPDATE lent_runs SET state='working', manager_result=? WHERE id=?").run(branch==='timed_out'?'timeout':null,id);
+      if (branch==='succeeded'||branch==='failed')
+        fs.writeFileSync(path.join(dir,'exit.json'),JSON.stringify({code:branch==='succeeded'?0:1,ended_at:stale}));
+      await f.lent.reconcile(id);
+    }
+    const ended=f.lent.row(id);
+    assert.equal(ended.state,branch);
+    assert.equal(ended.manifest_evidence_ms,f.now());
+    if (branch==='succeeded'||branch==='failed') assert.equal(ended.ended_at,stale);
+    assert.ok(ended.manifest_pending);
+    assert.equal(ended.manifest_sha256,null);
+    f.db.exec('DROP TRIGGER fixture_evidence_before_publish');
+    f.time(1);
+    await f.reopen();
+    const restarted=f.lent.row(id);
+    assert.equal(restarted.manifest_evidence_ms,ended.manifest_evidence_ms);
+    assert.ok(restarted.manifest_sha256);
+    assert.equal(f.tools.owner.get(id).manifest_status,'available');
+  });
+}
