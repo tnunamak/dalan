@@ -13,7 +13,7 @@ import { checkRestore, defaultWitnessRoot, historyState, homeIdOf, issuerGenerat
 import { archiveRefusal, isArchive, markArchive } from './archive-marker.mjs';
 import { acquireSubscriptionStorage } from './subscription-storage.mjs';
 import { carryLiveHighWater } from './w4-restore.mjs';
-import { recoveryConfigGeneration, verifyRecoveryArtifacts } from './service-recovery-custody.mjs';
+import { RECOVERY_CONFIG_MANIFEST_VERSION, recoveryConfigGeneration, verifyRecoveryArtifacts } from './service-recovery-custody.mjs';
 
 const MANUAL_SUFFIX = /\.backup-(\d{8}T\d{6}Z)(?:-(\d+))?\.bak$/;
 const SIDECARS = ['-wal', '-shm', '-journal'];
@@ -79,7 +79,7 @@ export function backupDatabase(dbFile, { out, now = Date.now(), witnessRoot, con
     state = historyState(scratch);
     issuer = issuerGeneration(configRoot);
     if(recoveryConfigGeneration(configRoot,key)!==config_generation)throw fail('restore_config_unverified','Owner configuration changed during backup; no backup was published.');
-    try { sealFile(scratch, dest, key, { kind: 'backup', backup_scope:'database_only', config_generation, schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
+    try { sealFile(scratch, dest, key, { kind: 'backup', backup_scope:'database_only', config_manifest_version: RECOVERY_CONFIG_MANIFEST_VERSION, config_generation, schema: info.schema, created_at: new Date(now).toISOString(), issuer_generation: issuer, high_water: state.high_water, history_digest: state.history_digest }); }
     catch (error) {
       // sealFile creates `dest` exclusively: EEXIST means another file (another backup made at the same moment) took the name, and it is not ours to remove.
       if (error.code !== 'EEXIST') { try { fs.unlinkSync(dest); } catch { /* nothing was created */ } }
@@ -223,7 +223,8 @@ export function restoreDatabase(dbFile, source, { supported, apply = false, arch
     const overCopy = live => { if (!live) return null; try { const facts = historyState(dbFile, { shape: candidate.fact_shape }); return { ...live, fact_digest: facts.fact_digest, fact_tables: facts.fact_tables }; } catch { return null; } };
     const assertConfig=()=>{
       if(!configRoot)return;
-      if(!header?.config_generation||header.issuer_generation!==issuerGeneration(configRoot)
+      if(header?.config_manifest_version!==RECOVERY_CONFIG_MANIFEST_VERSION||!header.config_generation
+        ||header.issuer_generation!==issuerGeneration(configRoot)
         ||recoveryConfigGeneration(configRoot,snapshotKey(readOwnerKey(dbFile)))!==header.config_generation)
         throw fail('restore_config_unverified','The exact saved owner configuration cannot be proved. The current Store was not changed. This copy is archive-only.');
       verifyRecoveryArtifacts(stage.staged,dbFile);
