@@ -11,6 +11,50 @@ const {Store}=await import('../src/store.mjs'),{Workspace}=await import('../src/
 const run=(cmd,args,cwd)=>{const x=spawnSync(cmd,args,{cwd,encoding:'utf8'});if(x.status!==0)throw new Error(x.stderr||x.stdout);return x.stdout.trim();};
 const assert=(x,m)=>{if(!x)throw new Error(m);};
 const denied=(fn,label)=>{try{fn();}catch(e){assert(/outside scope_paths/.test(e.message),`${label}: wrong error ${e.message}`);return;}throw new Error(`${label}: out-of-scope access accepted`);};
+
+function verifyPositivelyBoundedWorkspaceRead() {
+  const source=fs.readFileSync(new URL('../src/workspace.mjs',import.meta.url),'utf8');
+  const head=source.indexOf('function readWorkspaceFileBounded(');
+  const helper=head<0?'':source.slice(head,source.indexOf('\nfunction ',head+1));
+  const start=source.indexOf('  read(requestId,claimId,subject,p,');
+  const body=source.slice(start,source.indexOf('\n  // `only`',start)).replace('  read(','function read(');
+  const bytes=Buffer.from('ordinary fixture\n');
+  for(const kind of ['regular','over-limit','short','unverified']){
+    let opened=0,closed=0,decoded=0,readBytes=0,unbounded=0;
+    const metadata={dev:1n,ino:2n,size:kind==='over-limit'?1048577n:BigInt(bytes.length),
+      mtimeNs:3n,ctimeNs:4n,isFile:()=>true};
+    const io={constants:{O_RDONLY:0,O_NOFOLLOW:1,O_NONBLOCK:2},
+      statSync:()=>({size:Number(metadata.size),isFile:()=>true}),lstatSync:()=>metadata,
+      openSync(_f, flags){assert(flags===3,'ordinary bounded FD uses both protective flags');opened++;return 8;},
+      fstatSync(){return kind==='unverified'?{...metadata,isFile:()=>false}:metadata;},
+      closeSync(){closed++;},readFileSync(){unbounded++;return bytes.toString();},
+      readSync(fd,out,offset,count,position){
+        assert(fd===8&&count<=bytes.length&&position===offset,'read is bounded to the verified FD extent');
+        if(kind==='short')return 0;
+        const n=Math.min(count,3);
+        readBytes+=n;return bytes.copy(out,offset,position,position+n);
+      }};
+    const read=Function('fs','relative','scopeOf','trackedAtHead','requireScope','safePath','realRelative','redactSecrets','coded',
+      helper+'\n'+body+'\nreturn read;')(io,()=>{},()=>new Set(),()=>[],()=>{},()=>'/fixture/file',()=> 'file',
+        whole=>{decoded++;assert(whole===bytes.toString(),'whole bounded input is passed to masking');
+          return {text:'masked fixture\n',redacted:true};},
+        code=>Object.assign(new Error('fixed fixture error'),{code}));
+    let result,error;
+    try {result=read.call({ensure:()=>({dir:'/fixture',a:{assignment:{}}})},'job','claim','worker','file');}
+    catch(cause){error=cause;}
+    assert(!unbounded,'workspace read must not call path readFileSync');
+    if(kind==='regular'){
+      assert(result?.text==='masked fixture\n'&&result.redacted&&decoded===1,'mask before returning');
+      assert(opened===1&&closed===1&&readBytes===bytes.length,'ordinary short reads fill one bounded fd');
+    } else {
+      assert(error&&decoded===0&&readBytes===0,'no incomplete bytes reach masking');
+      assert(opened===closed,'refusal closes any descriptor');
+      if(kind==='short'||kind==='unverified')assert(error.code==='workspace_read_incomplete','typed uncertain read refusal');
+    }
+  }
+}
+verifyPositivelyBoundedWorkspaceRead();
+
 try {
  const repo=path.join(home,'repo');fs.mkdirSync(repo);run('git',['init','-q'],repo);run('git',['config','user.email','test@example.com'],repo);run('git',['config','user.name','Test'],repo);
  for(const [file,text] of [['allowed.txt','ok\n'],['src/a.txt','a\n'],['srcother/b.txt','b\n'],['private/outside.txt','secret\n'],['other.txt','other\n'],['retired/keep.txt','keep\n']]) {fs.mkdirSync(path.dirname(path.join(repo,file)),{recursive:true});fs.writeFileSync(path.join(repo,file),text);}

@@ -221,6 +221,30 @@ function closedWorkspace(a,requestId,claimId,claimEpoch,currentEpoch) {
 const CHECK_GUIDANCE='run_check runs a listed check in the bridge sandbox on this claim\'s workspace, with your applied patches. It does not run on your machine. Call run_check with check_id (not check or name) after apply_patch and before finish. If run_check or workspace_result shows check_busy, no test ran; wait briefly and retry the same check. Its receipt is bridge-observed evidence about this workspace and counts over a test you ran yourself, but it is not independent verification: the owner plan checks your sealed result separately after finish. available_check_details says what each id runs. For a patch without a matching check, finish starts the configured check and waits briefly. Finish never waits on a busy host: it stores your report once, and a check still running then is recorded as not run. An earlier check whose stop is not verified (stop_verified null or false, host_stop_unverified) is not a reason to withhold finish or run_check: the bridge starts only a check it can safely start, records any check it does not run as not run, and holds the slot until every stop is verified. Finish with your patch and name the unverified stop in the report. To have a slow check in your report, run it with run_check and wait in workspace_result before finish. Do not edit package manifests, lockfiles, pnpm-workspace.yaml, go.mod, or go.sum in a job; checks prepare dependencies from the base commit only. If a test you would run yourself cannot run because it imports or needs files you were not given, run it with run_check instead: it runs in a bridge copy that has every file except those the owner withheld as sensitive. If you have a usable patch, finish completed even if no allowed check can run. Give the implementation result and name the reason the test could not run, for example inputs_withheld or no_tests_selected. Do not replace the implementation report with a blocked analysis.';
 function git(args,opts={}) { const r=spawnSync('git',args,{encoding:'utf8',timeout:10000,maxBuffer:12*1024*1024,...opts,env:gitEnv(opts.env)}); if(r.error||r.status!==0) throw new Error(`git failed: ${(r.stderr||r.error?.message||'').slice(0,300)}`); return r.stdout; }
 function relative(p,allowDot=false) { if (allowDot && (p===undefined||p==='')) return ''; if(typeof p!=='string'||!p||Buffer.byteLength(p)>1024||p.includes('\0')||path.isAbsolute(p)||p.split('/').some(x=>!x||x==='.'||x==='..'||x.toLowerCase()==='.git'||x.includes('\\'))) throw new Error('invalid project-relative path'); return p; }
+function readWorkspaceFileBounded(file, io=fs) {
+  const MAX_SOURCE_BYTES=1024*1024;
+  const incomplete=()=>coded('workspace_read_incomplete','The source file could not be read completely as one verified version. Retry the workspace read.');
+  const same=(before,after)=>after.isFile()&&['dev','ino','size','mtimeNs','ctimeNs'].every(key=>before[key]===after[key]);
+  let named;
+  try { named=io.lstatSync(file,{bigint:true}); } catch { throw incomplete(); }
+  if(!named.isFile()||named.size<0n||named.size>BigInt(MAX_SOURCE_BYTES))throw new Error('file not readable');
+  if(io.constants.O_NOFOLLOW===undefined||io.constants.O_NONBLOCK===undefined)throw incomplete();
+  try {
+    const fd=io.openSync(file,io.constants.O_RDONLY|io.constants.O_NOFOLLOW|io.constants.O_NONBLOCK);
+    try {
+      if(!same(named,io.fstatSync(fd,{bigint:true}))) throw incomplete();
+      const bytes=Buffer.alloc(Number(named.size));
+      for(let offset=0;offset<bytes.length;) {
+        const count=io.readSync(fd,bytes,offset,bytes.length-offset,offset);
+        if(!Number.isInteger(count)||count<1||count>bytes.length-offset)throw incomplete();
+        offset+=count;
+      }
+      if(!same(named,io.fstatSync(fd,{bigint:true}))||!same(named,io.lstatSync(file,{bigint:true}))) throw incomplete();
+      return bytes.toString('utf8');
+    } finally { io.closeSync(fd); }
+  } catch { throw incomplete(); }
+}
+
 function safePath(dir,p,existing=false) { p=relative(p); let cursor=dir; for(const part of p.split('/')) { cursor=path.join(cursor,part); try { if(fs.lstatSync(cursor).isSymbolicLink()) throw new Error('symlink traversal denied'); } catch(e) { if(e.code!=='ENOENT') throw e; if(existing) throw new Error('file not found'); } } return cursor; }
 // Dependency inputs are compared without asking Git to clean a worktree file. diff and hash-object --path can invoke filter drivers.
 const TEXT_DEPENDENCY_NAMES=new Set(['package.json','package-lock.json','pnpm-lock.yaml','pnpm-workspace.yaml','go.mod','go.sum']);
@@ -1200,7 +1224,7 @@ export class Workspace {
     if(creatable) reply.creatable=creatable;
     return reply;
   }
-  read(requestId,claimId,subject,p,start=1,max=200,worker='dot') { const {dir,a}=this.ensure(requestId,claimId,subject,false,worker);relative(p);requireScope(p,scopeOf(a.assignment,trackedAtHead(dir)));const file=safePath(dir,p,true);requireScope(realRelative(dir,file,p),scopeOf(a.assignment,trackedAtHead(dir)));const st=fs.statSync(file);if(!st.isFile()||st.size>1024*1024) throw new Error('file not readable');const whole=fs.readFileSync(file,'utf8');
+  read(requestId,claimId,subject,p,start=1,max=200,worker='dot') { const {dir,a}=this.ensure(requestId,claimId,subject,false,worker);relative(p);requireScope(p,scopeOf(a.assignment,trackedAtHead(dir)));const file=safePath(dir,p,true);requireScope(realRelative(dir,file,p),scopeOf(a.assignment,trackedAtHead(dir)));const whole=readWorkspaceFileBounded(file);
     // Names no longer gate code files (submission-policy codeFile), so content does: every secret value is replaced before the line window and the 32 KiB cut, so no fragment of one reaches the worker. `redacted` tells the worker a value was masked.
     const {text:clean,redacted}=redactSecrets(whole);
     const lines=clean.split('\n'),window=lines.slice(start-1,start-1+max);
