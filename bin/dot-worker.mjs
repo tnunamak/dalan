@@ -59,7 +59,7 @@ import { parseDelivery, routeQualification } from '../src/destinations/index.mjs
 import { cliCommand } from '../src/cli-name.mjs';
 import { publicationLedgerOver } from '../src/publication-operations-client.mjs';
 import { PUBLICATION_RESOLUTIONS, publicationRequestOf } from '../src/publication-operations.mjs';
-import { applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch } from '../src/patch-apply.mjs';
+import { applyPatch, listPatchFiles, materialize, newOperationNote, publicationReasonHelp, readMaterializeGrant, patchMatchesWorktree, worktreeRoot, resolveUploadedApplyPatch, parseMaterializeCommand } from '../src/patch-apply.mjs';
 import { terminalSafe, jsonTerminalSafe } from '../src/terminal-safe.mjs';
 import { hasInstalledDatabase, legacyMarkerPath, loadOwnerWorkers, parseWorkers, submitTarget, submitFreshExplicitTarget, updateWorkerRepoPolicy, setWorkerSelfPush, addWorker, removeWorker, writeGenericProfile, writeLegacyMarker, readWorkerRepoHistory, seedWorkerRepos, inspectGrantAudit, ensureWorkerRelationship, AUDIT_INTEGRITY_HINT, LEGACY_PROFILE } from '../src/workers.mjs';
 import { adminSocketPathError, adminSocketPath } from '../src/admin-socket.mjs';
@@ -1630,19 +1630,7 @@ async function main() {
       break;
     }
     case 'materialize': {
-      const id=args[0], flags=args.slice(1), parsed=new Map();
-      const usage='usage: dalan materialize ID [--dir PATH] [--base BRANCH] [--approve [--approve-head HEAD_SHA] | --standing-only] [--require-draft | --branch-only] [--new-operation] [--dry-run] [--json]';
-      for(let i=0;i<flags.length;i++) {
-        const flag=flags[i];
-        if(!['--dir','--base','--approve','--approve-head','--standing-only','--require-draft','--branch-only','--new-operation','--dry-run','--json'].includes(flag) || parsed.has(flag)) throw new Error(usage);
-        const value=['--dir','--base','--approve-head'].includes(flag) ? flags[++i] : true;
-        if(!value || (['--dir','--base','--approve-head'].includes(flag) && value.startsWith('--'))) throw new Error(usage);
-        parsed.set(flag,value);
-      }
-      // A dry run publishes nothing, so it never starts the new operation this flag asks for (R-205).
-      if(parsed.has('--new-operation')&&parsed.has('--dry-run')) throw Object.assign(new Error('--new-operation cannot be combined with --dry-run: a dry run publishes nothing, so it cannot start a new operation'),{fix:['run the dry run without --new-operation to preview, then run the real command with --new-operation']});
-      if(!/^[-\w]{8,128}$/.test(id??'') || (parsed.has('--dry-run') || parsed.has('--standing-only')) && parsed.has('--approve') ||
-         parsed.has('--require-draft') && parsed.has('--branch-only') || parsed.has('--approve-head') && (!parsed.has('--approve') || !/^[a-f0-9]{40}$/.test(parsed.get('--approve-head')))) throw new Error(usage);
+      const {id,parsed}=parseMaterializeCommand(args);
       readMaterializeGrant(defaultPath(home,'.config/dot-bridge/materialize.json'));
       const headers={'x-owner-capability':receipt(id).token};
       result=await materialize({id, got:await request('/get?id='+encodeURIComponent(id)+'&peek=1','GET',null,headers), grantFile:defaultPath(home,'.config/dot-bridge/materialize.json'),
@@ -1667,7 +1655,8 @@ async function main() {
           : published ? 'Branch published, no pull request: '+result.branch+(result.draft_refused||result.decision.draft_refused?' ('+(result.draft_refused??result.decision.draft_refused)+')':'')+(result.stale?' (stale: base advanced, archive only)':'')+(result.owner_narrowing?' ('+result.owner_narrowing+')':'')
           : (parsed.has('--dry-run')?'Dry run only: ':'Not published: ')+reason+(result.decision.branch ? '; branch '+result.decision.branch : '')+(help?' ('+help+')':'')+
             '';
-        result=[result.repo+' at '+result.base_sha, message+(newOperationNoEffect?' ('+newOperationNoEffect+')':''), ...result.files.map(file=>'  '+file)].join('\n');
+        result=[result.repo+' at '+result.base_sha, message+(newOperationNoEffect?' ('+newOperationNoEffect+')':''),
+          ...(result.prepared_head_sha?['Prepared head: '+result.prepared_head_sha]:[]), ...result.files.map(file=>'  '+file)].join('\n');
         plainOutput=true;
       }
       break;

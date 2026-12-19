@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { materialize, publicationBudget, publicationReasonHelp, REFUSED_BEFORE_WRITE, verifyDisclosedObjects, w4DisclosureGate, approvedHeadProblem } from '../src/patch-apply.mjs';
+import { materialize, publicationBudget, publicationReasonHelp, REFUSED_BEFORE_WRITE, verifyDisclosedObjects, w4DisclosureGate, approvedHeadProblem, validateMaterializeApproval, parseMaterializeCommand } from '../src/patch-apply.mjs';
 import { gitEnv } from '../src/git-env.mjs';
 import { evaluateFrozenAdmission, freezePublication, publicFrozenRequirements, requirePublicationTarget } from '../src/delegated-frozen-requirements.mjs';
 import { publicationBase } from '../src/publication-binding.mjs';
@@ -194,7 +194,41 @@ try {
   assert.equal(approvedHeadProblem(null, 'a'.repeat(40)), null);
   assert.equal(approvedHeadProblem('a'.repeat(40), 'a'.repeat(40)), null);
   assert.equal(approvedHeadProblem('a'.repeat(40), 'b'.repeat(40)), 'approved_head_moved');
-  assert.equal(approvedHeadProblem('main', 'a'.repeat(40)), 'approved_head_invalid');
+  assert.throws(() => validateMaterializeApproval({approve:true,approvedHeadSha:'main'}), /40-character head SHA/);
+  assert.throws(() => validateMaterializeApproval({approvedHeadSha:'a'.repeat(40)}), /requires --approve/);
+  {
+    const id = 'fixture_cli_approval', exact = 'a'.repeat(40);
+    assert.throws(() => parseMaterializeCommand([id,'--approve-head',exact]), /requires --approve/);
+    assert.throws(() => parseMaterializeCommand([id,'--approve','--approve-head','main']), /40-character head SHA/);
+    assert.throws(() => parseMaterializeCommand([id,'--approve','--dry-run']), /cannot be combined/);
+    const requested = parseMaterializeCommand([id,'--approve','--approve-head',exact]);
+    assert.equal(requested.id,id);
+    assert.equal(requested.parsed.get('--approve'),true);
+    assert.equal(requested.parsed.get('--approve-head'),exact);
+  }
+  {
+    const row = makeRow('per_pr_exact_approval_fixture', regular), before = writes();
+    fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'per_pr', grant: ['org:example-owner'] }), { mode: 0o600 });
+    const preview = await publish(row, regular, { dryRun:true, ledger:{reserve:()=>assert.fail('preview reserved a publication')} });
+    assert.match(preview.prepared_head_sha,/^[a-f0-9]{40}$/);
+    assert.equal(preview.published,false);
+    assert.equal(preview.destination_gate.phase,'preview');
+    assert.equal(writes(),before);
+    await assert.rejects(publish(row,regular,{approvedHeadSha:preview.prepared_head_sha}), /requires --approve/);
+    const wrong=(preview.prepared_head_sha[0]==='a'?'b':'a')+preview.prepared_head_sha.slice(1);
+    await assert.rejects(publish(row,regular,{approve:true,approvedHeadSha:wrong,ledger:{reserve:()=>assert.fail('mismatch reserved a publication')}}), error=>{
+      assert.equal(error.local_code,'approved_head_moved');
+      assert.equal(error.destination_gate.state,'on');
+      return true;
+    });
+    assert.equal(writes(),before);
+    const matched = await publish(row,regular,{approve:true,approvedHeadSha:preview.prepared_head_sha});
+    assert.equal(matched.verified_head_sha,preview.prepared_head_sha);
+    assert.equal(matched.approval.kind,'per_pr');
+    assert.equal(matched.approval.destination_gate.opt_out,false);
+    assert.equal(writes(),before+1);
+    fs.writeFileSync(grantFile, JSON.stringify({ policy_revision: 'fixture-1', mode: 'standing', grant: ['org:example-owner'] }), { mode: 0o600 });
+  }
   for (const destinations of [[], ['someone-else/example-repo'], ['example-owner/example-repo', 'example-owner/other-repo'], [undefined]]) {
     assert.deepEqual(w4DisclosureGate({}, { inputRepo: 'example-owner/example-repo', destinations }), { refusal: 'w4_class_missing' }, JSON.stringify(destinations));
   }

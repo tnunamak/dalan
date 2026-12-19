@@ -94,6 +94,23 @@ test('the forge state follows only the checks on the bound head SHA', () => {
   assert.equal(partialStatuses.reason, 'forge_ci_unreadable');
 });
 
+test('a repeated publication records a later head binding only with actual gated destinations', () => {
+  const grant=grantDir('head-approval-replay');
+  const pub=publication(NEW);
+  const approval={kind:'per_pr',patch_sha256:pub.patch_sha256,base_sha:OLD,head_sha:NEW,approved_head_sha:NEW};
+  recordPublication(grant,{...pub,approval},new Date(NOW-2000));
+  assert.equal(readPublication(grant,pub.request_id).approval,undefined);
+  recordPublication(grant,{...pub,approval:{...approval,destination_gate:{state:'on',opt_out:false,destinations:[]}}});
+  assert.equal(readPublication(grant,pub.request_id).approval,undefined);
+  const gate={state:'on',opt_out:false,destinations:[REPO]};
+  recordPublication(grant,{...pub,approval:{...approval,destination_gate:gate}},new Date(NOW-1000));
+  assert.deepEqual(readPublication(grant,pub.request_id).approval,{...approval,destination_gate:gate});
+  recordPublication(grant,{...pub,approval:{...approval,approved_head_sha:null,destination_gate:gate}});
+  recordPublication(grant,{...pub,approval:{...approval,destination_gate:gate}});
+  assert.equal(fs.readFileSync(path.join(path.dirname(grant),'materialize-audit.jsonl'),'utf8').trim().split('\n').length,2);
+  assert.equal(readPublication(grant,pub.request_id).approval.approved_head_sha,NEW);
+});
+
 test('the head-SHA binding holds: a new push reads only the new SHA, and another patch is not this result', () => {
   const grant = grantDir('binding');
   recordPublication(grant, publication(OLD), new Date(NOW - 3_600_000));

@@ -282,8 +282,32 @@ export function w4DisclosureGate(got,{inputRepo,destinations}) {
 // No named head keeps the older patch-digest approval working unchanged.
 export function approvedHeadProblem(approvedHeadSha,preparedHeadSha) {
   if(approvedHeadSha==null) return null;
-  if(!/^[a-f0-9]{40}$/.test(approvedHeadSha)) return 'approved_head_invalid';
   return approvedHeadSha===preparedHeadSha?null:'approved_head_moved';
+}
+
+export function validateMaterializeApproval({approve=false,approvedHeadSha=null,standingOnly=false,dryRun=false}={}) {
+  if(approve&&(standingOnly||dryRun)) throw new TypeError('materialize: --approve cannot be combined with --standing-only or --dry-run');
+  if(approvedHeadSha===null) return;
+  if(!approve) throw new TypeError('materialize: --approve-head requires --approve');
+  if(typeof approvedHeadSha!=='string'||!/^[a-f0-9]{40}$/.test(approvedHeadSha)) throw new TypeError('materialize: --approve-head must be a 40-character head SHA');
+}
+
+export function parseMaterializeCommand(args) {
+  const id=args[0], flags=args.slice(1), parsed=new Map();
+  const usage='usage: dalan materialize ID [--dir PATH] [--base BRANCH] [--approve [--approve-head HEAD_SHA] | --standing-only] [--require-draft | --branch-only] [--new-operation] [--dry-run] [--json]';
+  for(let i=0;i<flags.length;i++) {
+    const flag=flags[i];
+    if(!['--dir','--base','--approve','--approve-head','--standing-only','--require-draft','--branch-only','--new-operation','--dry-run','--json'].includes(flag) || parsed.has(flag)) throw new Error(usage);
+    const value=['--dir','--base','--approve-head'].includes(flag) ? flags[++i] : true;
+    if(!value || (['--dir','--base','--approve-head'].includes(flag) && value.startsWith('--'))) throw new Error(usage);
+    parsed.set(flag,value);
+  }
+  // A dry run publishes nothing, so it never starts the new operation this flag asks for (R-205).
+  if(parsed.has('--new-operation')&&parsed.has('--dry-run')) throw Object.assign(new Error('--new-operation cannot be combined with --dry-run: a dry run publishes nothing, so it cannot start a new operation'),{fix:['run the dry run without --new-operation to preview, then run the real command with --new-operation']});
+  if(!/^[-\w]{8,128}$/.test(id??'') || parsed.has('--require-draft') && parsed.has('--branch-only')) throw new Error(usage);
+  validateMaterializeApproval({dryRun:parsed.has('--dry-run'),approve:parsed.has('--approve'),
+    approvedHeadSha:parsed.get('--approve-head')??null,standingOnly:parsed.has('--standing-only')});
+  return {id,parsed};
 }
 
 // Shared owner-side publication path. Approval and formatting belong to the caller.
@@ -294,7 +318,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   // checkout's FETCH_HEAD). A caller that still passes one must hear that it does nothing, not have it silently ignored.
   if(fetchBase!==undefined||quietFetch!==undefined) throw new TypeError('materialize: fetchBase and quietFetch are no longer options; the base is always fetched into the private repository and the checkout is left alone');
   if(got?.request_id!==id) throw new Error('materialize result does not match the requested work');
-  if(approvedHeadSha!==null&&!/^[a-f0-9]{40}$/.test(approvedHeadSha)) throw new TypeError('materialize: approvedHeadSha must be one 40-character head SHA');
+  validateMaterializeApproval({approve,approvedHeadSha,standingOnly,dryRun});
   if(prBase!==null&&!validPrBase(prBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   if(defaultPrBase!==null&&!validPrBase(defaultPrBase)) throw new Error('materialize: the pull request base must be one branch name such as main');
   const grant=readMaterializeGrant(grantFile);
@@ -393,9 +417,9 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
   // before any write and again in the recheck before the push and before the draft (R-05).
   const w4=couldWrite?w4DisclosureGate(got,{inputRepo:repo,destinations:[repo]}):null;
   if(w4?.refusal) return refused(result,decision,w4.refusal);
-  if(w4) { result.disclosure=w4.label; result.destination_gate={state:w4.gate,opt_out:w4.opt_out,destinations:w4.destinations,label:w4.label}; }
+  if(w4) result.disclosure=w4.label; // Policy label only: no real destination has been read here.
   // A request that needs a draft pull request and cannot get one stops here, before any write, unless the owner chose branch-only.
-  if(requireDraft && !branchOnly && (decision.push || decision.needs_approval && approve) && !decision.draft_pr) {
+  if(requireDraft && !branchOnly && (decision.push || decision.needs_approval && (approve || dryRun)) && !decision.draft_pr) {
     if(decision.draft_refused) throw grantError('draft_route_unfenced','this request needs a draft pull request, and no publication route is qualified for drafts yet (publish the branch only)');
     throw grantError('draft_not_allowed','this request needs a draft pull request, and the owner grant does not allow one (add "draft": true to materialize.json, or publish the branch only)');
   }
@@ -420,7 +444,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     // Judged for a preview and an unapproved decision too (R-003), so the owner sees this blocker before approving, not after.
     const effectiveBase=publicationBase({prBase,frozen,defaultPrBase});
     if(couldWrite && !effectiveBase) return refused(result,decision,'publication_binding_unavailable');
-    if(!dryRun && (decision.push || decision.needs_approval && approve)) {
+    if((dryRun && couldWrite) || decision.push || decision.needs_approval && approve) {
       // The title is the requester's own assignment title, bounded. Worker text never reaches a title or a body.
       const title=String(got.assignment?.title ?? '').split(/\r?\n/,1)[0].trim().slice(0,120) || 'Dalan patch '+id;
       const introduction='The requester can review the changes a worker made and decide whether to merge them.';
@@ -447,7 +471,8 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
       const startRoute=publicationRouteReceipt(repo,{recordFile:routeRecordFile});
       Object.assign(result,await materializePatch({got,publisher,dir,temp,body,sha256:art.sha256,baseSha:base_sha,files:result.files,commitDate,
         repo,branch:decision.branch,ownerNarrowing,declaredEffect:intent,draft:decision.draft_pr&&!branchOnly,requireDraft:requireDraft&&!branchOnly,ledger,title,buildDescription,introduction,prBase:effectiveBase,baseAdvance,policyRevision:grant?.revision,
-        qualification:startRoute,newOperation,budget,approvedHeadSha,
+        qualification:startRoute,newOperation,budget,approvedHeadSha,preview:dryRun,
+        captureDestinationGate:gate=>{result.destination_gate=gate;},
         rememberCleanup:()=>{ cleanupPending=true; },recheck:async(phase='push')=>{
           const current=await budget.read(signal=>recheck({signal}));
           const after=phase==='pr' ? 'the branch was pushed, so it exists, but no draft pull request was opened' : 'nothing pushed';
@@ -485,7 +510,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
         }}));
     }
     result.published=!!(result.pr_url||result.verified_head_sha);
-    if(result.verified_head_sha) result.approval={kind:approve?'per_pr':'standing',patch_sha256:art.sha256,base_sha,head_sha:result.verified_head_sha,approved_head_sha:approvedHeadSha,destination_gate:result.destination_gate??null};
+    if(result.verified_head_sha) result.approval={kind:decision.needs_approval&&approve?'per_pr':'standing',patch_sha256:art.sha256,base_sha,head_sha:result.verified_head_sha,approved_head_sha:approvedHeadSha,...(result.destination_gate?{destination_gate:result.destination_gate}:{})};
     if(result.verified_head_sha) {
       // The binding later reads of the forge's checks use: this job's sealed patch became this exact head SHA.
       // A failed write is reported, never hidden, and never undoes the draft.
@@ -496,6 +521,7 @@ export async function materialize({id, got, dir, grantFile, download, recheck,
     return result;
   } catch(error) {
     failure=error;
+    if(result.destination_gate) error.destination_gate=result.destination_gate;
     throw error;
   } finally {
     if(!cleanupPending) {
@@ -694,7 +720,7 @@ function verifyPreparedCommit(worktree,{head,tree,parent,title,introduction,env,
   return createHash('sha256').update(read.stdout).digest('hex');
 }
 
-async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, prBase, baseAdvance, policyRevision=null, qualification=null, newOperation=false, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup, approvedHeadSha=null}) {
+async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=null, publisher, dir, temp, body, sha256, baseSha, files, commitDate, repo, branch, title, buildDescription, introduction, recheck, prBase, baseAdvance, policyRevision=null, qualification=null, newOperation=false, draft=false, requireDraft=false, ledger=null, budget, rememberCleanup, approvedHeadSha=null, preview=false, captureDestinationGate=()=>{}}) {
   if(typeof dir!=='string' || !path.isAbsolute(dir)) throw new Error('materialize requires a checkout directory');
   // `branch` arrives as the legacy name dalan/<request id>; the branch published is named below, once the commit it holds exists.
   const legacyBranch = branch;
@@ -778,12 +804,17 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
   // read only to check one push URL matches this repository, so they keep their prerequisite errors below.
   const destinations=[githubPushRepo(publisherRemote(repo)), ghRepo.slice('github.com/'.length)];
   const assertW4=(extra=[],phase='push')=>{
-    if(!w4DisclosureGate(got,{inputRepo:repo,destinations:[...destinations,...extra]}).refusal) return;
+    const checked=[...destinations,...extra];
+    const gate=w4DisclosureGate(got,{inputRepo:repo,destinations:checked});
+    captureDestinationGate(gate.refusal
+      ? {state:'on',opt_out:false,destinations:checked.map(destination=>typeof destination==='string'&&materializeRepo.test(destination)?destination:null),phase,refusal:gate.refusal}
+      : {state:gate.gate,opt_out:gate.opt_out,destinations:gate.destinations,label:gate.label,phase});
+    if(!gate.refusal) return;
     const detail='this job has no W4 disclosure record, so it may be published only to '+repo+'; a destination here is another repository';
     throw phase==='pr'?Object.assign(publicationError('authority','materialize: w4_class_missing: '+detail+'; the branch was pushed, so it exists, but no draft pull request was opened'),{local_code:'w4_class_missing'})
       :grantError('w4_class_missing',detail+'; nothing pushed');
   };
-  assertW4();
+  assertW4([],preview?'preview':'push');
   if (urls.size !== 1) {
     const seen = found.length ? found.map(({remote,values})=>remote+' '+values.join(' ')).join(', ') : 'none';
     const hosts = found.flatMap(({values})=>values.map(remoteHost)).filter(Boolean);
@@ -990,6 +1021,8 @@ async function materializePatch({got=null, ownerNarrowing=null, declaredEffect=n
       }
       draft=false; stale=true;
     }
+    // The preview has run the same preparation and destination preflight, but must never enter the publication ledger or dispatch.
+    if(preview) return {prepared_head_sha:preparedHead,...(moved?{base_moved:moved}:{}),...(stale?{stale:true}:{}),...(warnings.length?{warnings}:{})};
     // The branch is named for what it holds: this change, on this base, as this publication of the job (publication-ref).
     const [namespace,name]=repo.toLowerCase().split('/');
     let named, refFields, link=null, unresolved=null, differs=null;
