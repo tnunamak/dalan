@@ -10,6 +10,24 @@ const sameRoute = (a,b) => !!a && !!b &&
   ['worker','relationship','repoGrant','scope','reader','execution','capabilities'].every(k => str(a[k]) && a[k]===b[k]);
 const samePlacementScope = (a,b) => ['relationship','scope','reader','execution','capabilities'].every(k => a[k]===b[k]);
 const current = s => s.attempts.at(-1);
+// One end reason per attempt (Amendment 13 item 3). None of them proves a stop.
+export const ATTEMPT_END_REASONS = ['tool_unavailable','worker_dark','handed_back'];
+const endReasonOf = r => {
+  if(r===undefined) return {};
+  if(!r||!ATTEMPT_END_REASONS.includes(r.type)||(r.type==='tool_unavailable'&&!str(r.tool))) throw fail('attempt_end_reason_invalid');
+  return {endReason:r.type,...(r.type==='tool_unavailable'?{endTool:r.tool}:{})};
+};
+// The old attempt may end only with durable never-disclosed evidence, exact non-start evidence, or an accepted release basis.
+function assertOldAttemptReleased(old,job,retirement) {
+  if(!retirement||retirement.job!==job||retirement.number!==old.number)throw fail('attempt_release_unproved');
+  const neverDisclosed=old.stage==='queued'&&!old.disclosed&&retirement.kind==='durable_never_disclosed';
+  const offeredNonStart=old.stage==='offered'&&retirement.kind==='verified_non_start'&&
+    str(old.offer)&&old.offer===retirement.offer;
+  const grantedRelease=['claimed','running','held'].includes(old.stage)&&
+    sameGrant(old.grant,retirement.grant)&&retirement.kind==='accepted_release'&&
+    ['verified_stop','verified_non_start','qualified_no_outside_effect'].includes(retirement.basis);
+  if(!neverDisclosed&&!offeredNonStart&&!grantedRelease)throw fail('attempt_release_unproved');
+}
 
 export function openAttemptLedger({enabled=false,job,revision,deadline,cap,routes,publicReadOnly=false,ownerConsent=false,externalActions,attachments,pinned,handOver=true,firstRoute}={}) {
   if(enabled!==true||ownerConsent!==true||publicReadOnly!==true||externalActions!==false||attachments!==false||
@@ -22,7 +40,7 @@ export function openAttemptLedger({enabled=false,job,revision,deadline,cap,route
 // A move creates the next attempt at queue tail, never a claim or authority.
 // Old offered work is retired only by durable never-disclosed or exact non-start evidence.
 // Held/granted work takes a separate, already accepted qualified release basis.
-export function planNextAttempt(s,{job,revision,now,consent,route,available,generation,observation,retirement}={}) {
+export function planNextAttempt(s,{job,revision,now,consent,route,available,generation,observation,retirement,reason}={}) {
   if(!s||job!==s.job||revision!==s.revision||consent!==true||!nat(now)||now>=s.deadline||
       s.terminal||s.pinned!==undefined||s.handOver!==true||s.attempts.length>=s.cap||available!==true||
       !str(generation)||generation!==observation?.generation||observation.ready!==true||
@@ -30,17 +48,30 @@ export function planNextAttempt(s,{job,revision,now,consent,route,available,gene
       !sameRoute(route,observation.route)||!s.routes.some(r=>sameRoute(route,r))||
       s.attempts.some(a=>a.route.worker===route.worker)) throw fail('attempt_route_not_approved');
   const old=current(s);
-  if(!retirement||retirement.job!==job||retirement.number!==old.number)throw fail('attempt_release_unproved');
-  const neverDisclosed=old.stage==='queued'&&!old.disclosed&&retirement.kind==='durable_never_disclosed';
-  const offeredNonStart=old.stage==='offered'&&retirement.kind==='verified_non_start'&&
-    str(old.offer)&&old.offer===retirement.offer;
-  const grantedRelease=['claimed','running','held'].includes(old.stage)&&
-    sameGrant(old.grant,retirement.grant)&&retirement.kind==='accepted_release'&&
-    ['verified_stop','verified_non_start','qualified_no_outside_effect'].includes(retirement.basis);
-  if(!neverDisclosed&&!offeredNonStart&&!grantedRelease)throw fail('attempt_release_unproved');
+  const ended=endReasonOf(reason);
+  assertOldAttemptReleased(old,job,retirement);
   if(!nat(s.revision+1))throw fail('attempt_revision_exhausted');
   const next={number:old.number+1,route,stage:'queued'};
-  return structuredClone({...s,revision:s.revision+1,attempts:[...s.attempts.slice(0,-1),{...old,stage:'ended',retirement},next]});
+  return structuredClone({...s,revision:s.revision+1,attempts:[...s.attempts.slice(0,-1),{...old,stage:'ended',retirement,...ended},next]});
+}
+
+// The cap is spent or no verified untried worker is left: the job ends once as tool_unavailable and names the verified workers.
+// Like a move, it needs an accepted release of the old attempt; the deadline and an expiry alone never end it.
+export function exhaustAttempts(s,{job,revision,tool,verifiedWorkers,retirement}={}) {
+  if(!s||job!==s.job||revision!==s.revision||s.terminal||!str(tool)||!Array.isArray(verifiedWorkers)||verifiedWorkers.some(w=>!str(w)))
+    throw fail('attempt_route_not_approved');
+  const old=current(s);
+  assertOldAttemptReleased(old,job,retirement);
+  if(!nat(s.revision+1))throw fail('attempt_revision_exhausted');
+  return structuredClone({...s,revision:s.revision+1,terminal:true,outcome:'tool_unavailable',tool,verifiedWorkers,
+    attempts:[...s.attempts.slice(0,-1),{...old,stage:'ended',retirement,endReason:'tool_unavailable',endTool:tool}]});
+}
+
+// A terminal job outcome (result or cancel) closes the ledger: nothing moves and no later report is authoritative.
+export function settleAttemptLedger(s) {
+  if(s.terminal)return s;
+  if(!nat(s.revision+1))throw fail('attempt_revision_exhausted');
+  return structuredClone({...s,revision:s.revision+1,terminal:true});
 }
 
 export function assertCurrentAttemptGrant(s,{job,attempt,grant,revision,now,currentAuthority}={}) {

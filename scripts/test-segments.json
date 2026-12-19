@@ -860,5 +860,7 @@
   "node --test scripts/service-upgrade-preflight-test.mjs",
   "node --test scripts/w5-stuck-check-test.mjs",
   "node --test src/offer-claim-agree.test.mjs",
-  "node --test src/worker-stall-nudge.test.mjs"
+  "node --test src/worker-stall-nudge.test.mjs",
+  "node --test scripts/same-job-attempt-core.test.mjs",
+  "node --test src/same-job-attempts.test.mjs"
 ]

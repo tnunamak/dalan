@@ -14,7 +14,7 @@ import { resultDeliveryMetrics } from './result-delivery-metrics.mjs';
 // until an observation says otherwise; 'done' means the store itself made the change in the same transaction.
 export const controlTypes=['detach','interrupt_foreground','withdraw_work','revoke_grant'];
 export const controlOutcomes=['done','confirmed','unknown'];
-export const lifecycleTypes=['queued','claimed','work_started','working','waiting','blocked','completed','consumed','accepted','integrated','abandoned','cancelled','delivery_sent','delivery_uncertain','reconciled','check_started','check_passed','check_failed','check_skipped','wake_held',...controlTypes];
+export const lifecycleTypes=['queued','claimed','work_started','working','waiting','blocked','completed','consumed','accepted','integrated','abandoned','cancelled','delivery_sent','delivery_uncertain','reconciled','check_started','check_passed','check_failed','check_skipped','wake_held','attempt_opened','attempt_expired','attempt_ended',...controlTypes];
 export const retentionDays=90;
 // Two consecutive claim activity events no more than this far apart count as working time (see docs/usage.md, "Metrics").
 export const activeGapMs=20*60000;
