@@ -22,13 +22,24 @@ const EVIDENCE_TABLE = name => `CREATE TABLE ${name}(
     queued_start_p50_ms INTEGER CHECK(queued_start_p50_ms >= 0)${RECORD_DDL}
   )`;
 function migrateAdmissionRecord(db) {
-  const cols=new Set(db.prepare('PRAGMA table_info(submit_admission_evidence)').all().map(c=>c.name));
-  for(const [name,type] of Object.entries(ADMISSION_RECORD_COLUMNS))
-    if(!cols.has(name)) db.exec(`ALTER TABLE submit_admission_evidence ADD COLUMN ${name} ${type}`);
-  // Backfill pre-record jobs as unknown with NULL diff; idempotent, never rewrites an existing record.
-  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments'").get())
-    db.exec(`INSERT OR IGNORE INTO submit_admission_evidence(request_id,at,start,queued_start_p50_ms,record_version,verdict)
-      SELECT request_id,COALESCE(created_at,''),'unknown',NULL,${ADMISSION_RECORD_VERSION},'unknown' FROM assignments`);
+  db.exec('SAVEPOINT admission_record_v1');
+  try{
+    const cols=new Set(db.prepare('PRAGMA table_info(submit_admission_evidence)').all().map(c=>c.name));
+    for(const [name,type] of Object.entries(ADMISSION_RECORD_COLUMNS))
+      if(!cols.has(name)) db.exec(`ALTER TABLE submit_admission_evidence ADD COLUMN ${name} ${type}`);
+    db.exec(`CREATE TABLE IF NOT EXISTS admission_record_migrations(version INTEGER PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS submit_admission_attempts(
+        request_id TEXT NOT NULL, verdict TEXT NOT NULL, reason_codes TEXT NOT NULL,
+        policy_version INTEGER, policy_digest TEXT, evaluated_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS submit_admission_attempt_lookup ON submit_admission_attempts(request_id);`);
+    const migration=db.prepare('INSERT OR IGNORE INTO admission_record_migrations(version) VALUES(1)').run();
+    if(migration.changes&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments'").get())
+      db.exec(`INSERT OR IGNORE INTO submit_admission_evidence(request_id,at,start,queued_start_p50_ms,record_version,verdict)
+        SELECT request_id,COALESCE(created_at,''),'unknown',NULL,${ADMISSION_RECORD_VERSION},'unknown' FROM assignments`);
+  }catch(error){
+    db.exec('ROLLBACK TO admission_record_v1; RELEASE admission_record_v1');throw error;
+  }
+  db.exec('RELEASE admission_record_v1');
 }
 export function setupAdmissionAccuracy(db) {
   const existing = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='submit_admission_evidence'").get();
@@ -68,13 +79,18 @@ export function recordSubmitAdmission(db, requestId, forecast, admission=null) {
   const info=db.prepare(`INSERT INTO submit_admission_evidence(request_id,at,start,queued_start_p50_ms,record_version,verdict,
       disposition,reasons_json,policy_version,policy_digest,dalan_version,assignment_schema_version,evaluated_at,scope_diff_json)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(request_id) DO UPDATE SET at=excluded.at,start=excluded.start,
-      queued_start_p50_ms=excluded.queued_start_p50_ms,record_version=excluded.record_version,
-      verdict=excluded.verdict,disposition=excluded.disposition,reasons_json=excluded.reasons_json,
+    ON CONFLICT(request_id) DO UPDATE SET
+      at=CASE WHEN submit_admission_evidence.verdict='unknown' AND submit_admission_evidence.start='unknown' AND excluded.start<>'unknown' THEN excluded.at ELSE submit_admission_evidence.at END,
+      start=CASE WHEN submit_admission_evidence.verdict='unknown' AND submit_admission_evidence.start='unknown' AND excluded.start<>'unknown' THEN excluded.start ELSE submit_admission_evidence.start END,
+      queued_start_p50_ms=CASE WHEN submit_admission_evidence.verdict='unknown' AND submit_admission_evidence.start='unknown' AND excluded.start<>'unknown' THEN excluded.queued_start_p50_ms ELSE submit_admission_evidence.queued_start_p50_ms END,
+      record_version=COALESCE(excluded.record_version,submit_admission_evidence.record_version),
+      verdict=COALESCE(excluded.verdict,submit_admission_evidence.verdict),disposition=excluded.disposition,reasons_json=excluded.reasons_json,
       policy_version=excluded.policy_version,policy_digest=excluded.policy_digest,
       dalan_version=excluded.dalan_version,assignment_schema_version=excluded.assignment_schema_version,
       evaluated_at=excluded.evaluated_at,scope_diff_json=excluded.scope_diff_json
-    WHERE submit_admission_evidence.verdict IS NULL OR submit_admission_evidence.verdict='unknown'`)
+    WHERE (excluded.verdict IS NOT NULL AND
+      (submit_admission_evidence.verdict IS NULL OR submit_admission_evidence.verdict='unknown'))
+      OR (submit_admission_evidence.verdict='unknown' AND submit_admission_evidence.start='unknown' AND excluded.start<>'unknown')`)
     .run(requestId,forecast?.at??a.evaluated_at??new Date().toISOString(),
       typeof forecast?.start==='string'&&forecast.start?forecast.start:'unknown',
       forecast?.start==='queued' && forecast.latency?.started?.insufficient_history===false &&
@@ -85,6 +101,16 @@ export function recordSubmitAdmission(db, requestId, forecast, admission=null) {
       a.scope_diff==null?null:JSON.stringify(a.scope_diff));
   if(!info.changes) throw Object.assign(new Error('admission record already recorded for '+requestId),{code:'admission_record_exists'});
 }
+// Non-stored attempts never occupy the accepted job evidence key. Caller must
+// already have verified local operator/home-owner authority. Keep only typed
+// reason codes here, not submitted prose, credentials, or potentially sensitive paths.
+export function recordNonstoredAdmission(db,requestId,draft) {
+  if(!draft||!['reject','clarify','defer'].includes(draft.verdict))return;
+  const codes=[...new Set((draft.reasons??[]).map(r=>r.code).filter(c=>typeof c==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(c)))].slice(0,50);
+  db.prepare(`INSERT INTO submit_admission_attempts(request_id,verdict,reason_codes,policy_version,policy_digest,evaluated_at)
+    VALUES(?,?,?,?,?,?)`).run(requestId,draft.verdict,JSON.stringify(codes),draft.policy_version??null,
+    draft.policy_digest??null,draft.evaluated_at);
+}
 // Owner view is the full record; worker view omits removed paths, reasons and the policy digest.
 export function readAdmissionRecord(db, requestId, {worker=false}={}) {
   const has=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='submit_admission_evidence'").get();
@@ -92,7 +118,7 @@ export function readAdmissionRecord(db, requestId, {worker=false}={}) {
   if(!row||row.verdict==null||row.verdict==='unknown')
     return {record_version:ADMISSION_RECORD_VERSION,verdict:'unknown',disposition:row?.disposition??null,
       reasons:[{verdict:'unknown',code:'unknown_pre_record',field:null,
-        message:'admission was not recorded for this job (submitted before the admission record)',fix:null}],
+        message:'admission evidence was not recorded for this job',fix:null}],
       policy_version:null,policy_digest:null,dalan_version:null,assignment_schema_version:null,
       evaluated_at:null,scope_diff:null};
   const parse=(v,f)=>{try{return v==null?f:JSON.parse(v);}catch{return f;}};

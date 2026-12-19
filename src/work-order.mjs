@@ -271,8 +271,9 @@ export async function compileWorkOrder(request, deps) {
   if (payload && !reasons.length) {
     try { deps.admitExecution(payload, request); } catch (error) { fail(error); }
   }
+  let policy = null;
   if (payload && !reasons.some(r => r.verdict === 'reject' || r.verdict === 'clarify')) {
-    try { expanded = await deps.validate(payload, { warnings }); } catch (error) { expanded=error.expandedPayload??null; fail(error); }
+    try { expanded = await deps.validate(payload, { warnings, onPolicy: value => { policy = value; } }); } catch (error) { expanded=error.expandedPayload??null; fail(error); }
   }
   // The input rule admission applies (Store.submitInTransaction), so a preview cannot disagree with it. It runs after the
   // checks above, so a secret, a missing pin or a short SHA keeps its own more specific refusal.
@@ -322,7 +323,7 @@ export async function compileWorkOrder(request, deps) {
     warnings,
     // Pure admission draft: only the submit route persists it (dry-run writes nothing). Requested scope is
     // the pre-render assignment; effective is expanded ?? payload, shaped like normalized_scope.
-    admission: admissionDraft(request, payload, effective, verdict, reasons, deps, now),
+    admission: admissionDraft(request, payload, effective, verdict, reasons, policy, now),
     ...(readiness ? { check_readiness: readiness } : {}),
     ...(verdict === 'defer' ? { retry_after_seconds: retryAfter ?? 300 } : {}),
   };
@@ -336,30 +337,33 @@ export async function compileWorkOrder(request, deps) {
   return result;
 }
 
-const REWRITE_RULES = Object.freeze(['path_normalized','sensitive_excluded','scope_defaulted_to_repository','scope_narrowed','brief_allowlist_appended']);
-function admissionDraft(request, payload, effective, verdict, reasons, deps, now) {
+const REWRITE_RULES = Object.freeze(['path_normalized','sensitive_excluded','scope_defaulted_to_repository','scope_narrowed','scope_added','brief_allowlist_appended']);
+function admissionDraft(request, payload, effective, verdict, reasons, policy, now) {
   const req=request.assignment??{};
   const shaped=v=>safeRepositoryPaths(v);
   const requested={scope_paths:shaped(req.scope_paths).paths,output_paths:shaped(req.output_paths).paths,read_paths:shaped(req.read_paths).paths};
-  const eff={scope_paths:shaped(effective?.scope_paths).paths,output_paths:shaped(effective?.output_paths).paths,scope_excluded:shaped(effective?.scope_excluded).paths};
-  const reqSet=new Set([...requested.scope_paths,...requested.output_paths]);
-  const effSet=new Set([...eff.scope_paths,...eff.output_paths]);
+  const eff={scope_paths:shaped(effective?.scope_paths).paths,output_paths:shaped(effective?.output_paths).paths,read_paths:shaped(effective?.read_paths).paths,scope_excluded:shaped(effective?.scope_excluded).paths};
+  const reqSet=new Set([...requested.scope_paths,...requested.output_paths,...requested.read_paths]);
+  const effSet=new Set([...eff.scope_paths,...eff.output_paths,...eff.read_paths]);
   const excluded=new Set(eff.scope_excluded);
-  const added=[...effSet].filter(p=>!reqSet.has(p)).slice(0,100);
-  const removed=[...reqSet].filter(p=>!effSet.has(p)).slice(0,100)
+  const allAdded=[...effSet].filter(p=>!reqSet.has(p));
+  const allRemoved=[...reqSet].filter(p=>!effSet.has(p));
+  const added=allAdded.slice(0,100);
+  const removed=allRemoved.slice(0,100)
     .map(p=>({path:p,rule:excluded.has(p)?'sensitive_excluded':'scope_narrowed'}));
   const rewritten=[];
   if(req.scope_paths===undefined&&req.read_paths===undefined&&eff.scope_paths.length)
     rewritten.push({from:null,to:eff.scope_paths[0],rule:'scope_defaulted_to_repository'});
-  for(const p of added) if(!rewritten.some(r=>r.to===p)) rewritten.push({from:null,to:p,rule:'scope_narrowed'});
-  const policy=deps.policy??null;
-  return {verdict,disposition:['admissible','defer'].includes(verdict)?'stored':'not_stored',
+  for(const p of added) if(!rewritten.some(r=>r.to===p)) rewritten.push({from:null,to:p,rule:'scope_added'});
+  for(const p of removed) rewritten.push({from:p.path,to:null,rule:p.rule});
+  return {verdict,disposition:'not_stored',
     reasons:reasons.map(r=>({verdict:r.verdict,...publicReason(r)})),
     requested_scope:requested,effective_scope:eff,
     scope_diff:{requested,effective:eff,added,removed:removed.map(r=>r.path),rewritten,
       unchanged_count:[...reqSet].filter(p=>effSet.has(p)).length,
-      omitted:{requested:shaped(req.scope_paths).omitted+shaped(req.output_paths).omitted,
-        effective:shaped(effective?.scope_paths).omitted+shaped(effective?.output_paths).omitted}},
+      omitted:{requested:shaped(req.scope_paths).omitted+shaped(req.output_paths).omitted+shaped(req.read_paths).omitted,
+        effective:shaped(effective?.scope_paths).omitted+shaped(effective?.output_paths).omitted+shaped(effective?.read_paths).omitted,
+        added:allAdded.length-added.length,removed:allRemoved.length-removed.length}},
     policy_version:policy?.version??null,policy_digest:policy?.digest??null,
     assignment_schema_version:Number.isSafeInteger(req.schema_version)?req.schema_version:null,
     evaluated_at:new Date(now()).toISOString()};

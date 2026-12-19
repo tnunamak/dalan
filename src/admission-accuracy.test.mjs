@@ -204,3 +204,48 @@ test('admission record: backfill unknown, attempt row, owner/worker read, digest
   assert.equal(worker.policy_digest,undefined); assert.equal(JSON.stringify(worker).includes('secret/x'),false);
   assert.throws(()=>recordSubmitAdmission(db,'attempt1',null,{verdict:'admissible',disposition:'stored',reasons:[]}));
 });
+
+test('an admission-record upgrade preserves the immutable original forecast', async () => {
+  const { readAdmissionRecord } = await import('./admission-accuracy.mjs');
+  const db=new DatabaseSync(':memory:');
+  try {
+    setupAdmissionAccuracy(db);
+    const at='2026-12-18T01:00:00.000Z';
+    const forecast={at,start:'queued',latency:{started:{p50_ms:120,insufficient_history:false}}};
+    recordSubmitAdmission(db,'fixed',forecast);
+    const changed={...forecast,at:'2026-12-18T02:00:00.000Z',start:'now'};
+    assert.throws(()=>recordSubmitAdmission(db,'fixed',changed),{code:'admission_record_exists'});
+    recordSubmitAdmission(db,'fixed',changed,{verdict:'admissible',disposition:'stored',reasons:[]});
+    const recorded=db.prepare('SELECT at,start,queued_start_p50_ms FROM submit_admission_evidence WHERE request_id=?').get('fixed');
+    assert.deepEqual({...recorded},{at,start:'queued',queued_start_p50_ms:120});
+    assert.equal(readAdmissionRecord(db,'fixed').verdict,'admissible');
+  } finally { db.close(); }
+});
+
+test('owner nonstored attempts cannot occupy or mutate the admitted evidence key; backfill is one-time',async()=>{
+  const {readAdmissionRecord,recordNonstoredAdmission}=await import('./admission-accuracy.mjs');
+  const db=new DatabaseSync(':memory:');
+  try{
+    db.exec('CREATE TABLE assignments(request_id TEXT PRIMARY KEY,created_at TEXT)');
+    db.prepare('INSERT INTO assignments VALUES(?,?)').run('legacy','2026-12-18T01:00:00.000Z');
+    setupAdmissionAccuracy(db);
+    const id='corrected-attempt';
+    const common={evaluated_at:'2026-12-18T02:00:00.000Z',policy_version:1,policy_digest:'sha256:'+'a'.repeat(64)};
+    for(const verdict of ['clarify','reject','defer'])recordNonstoredAdmission(db,id,{...common,verdict,
+      reasons:[{code:'missing_inputs',message:'never store the submitted fixture prose'}]});
+    const condensed=db.prepare('SELECT * FROM submit_admission_attempts WHERE request_id=? ORDER BY rowid').all(id);
+    assert.deepEqual(condensed.map(a=>a.verdict),['clarify','reject','defer']);
+    assert.ok(condensed.every(a=>a.reason_codes==='["missing_inputs"]'));
+    assert.ok(!JSON.stringify(condensed).includes('fixture prose'));
+    assert.equal(readAdmissionRecord(db,id).verdict,'unknown');
+    recordSubmitAdmission(db,id,{at:common.evaluated_at,start:'now'},{...common,verdict:'admissible',disposition:'stored'});
+    assert.equal(readAdmissionRecord(db,id).policy_digest,common.policy_digest);
+    assert.equal(readAdmissionRecord(db,id,{worker:true}).policy_digest,undefined);
+    recordNonstoredAdmission(db,id,{...common,verdict:'reject',policy_digest:null});
+    assert.equal(readAdmissionRecord(db,id).policy_digest,common.policy_digest);
+    db.prepare('INSERT INTO assignments VALUES(?,?)').run('not-captured-after-upgrade',common.evaluated_at);
+    setupAdmissionAccuracy(db);
+    assert.equal(db.prepare('SELECT verdict FROM submit_admission_evidence WHERE request_id=?').get('not-captured-after-upgrade'),undefined);
+    assert.equal(readAdmissionRecord(db,'legacy').verdict,'unknown');
+  }finally{db.close();}
+});
