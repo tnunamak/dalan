@@ -11,7 +11,7 @@ import { defaultPath } from './paths.mjs';
 import { managedServiceDataPath, matchesStoredServiceHome, serviceHomeDirectoryDigest, readServiceOperatorKey, readStoredServiceOwner, verifyManagedServiceOwner } from './service-home-binding.mjs';
 import { installPlanBindingMatches, installPlanFields, serviceInstallPlanDigest } from './service-plan-binding.mjs';
 import { adminSocketPath } from './admin-socket.mjs';
-import { redactSinkText } from './redaction.mjs';
+import { redactOutput, redactSinkText } from './redaction.mjs';
 import { initAsFiles, writeAtomic } from './as-files.mjs';
 import { parseWorkers, addWorker, validWorkerName } from './workers.mjs';
 import { loadCapacity } from './projects.mjs';
@@ -1047,7 +1047,7 @@ export async function serviceMain(argv, seams = {}) {
       const updater = await import('./service-update.mjs');
       result = await updater[action === 'status' ? 'serviceStatus' : 'updateService']({ home, check: !!parsed['--check'], yes: !!parsed['--yes'], retry: !!parsed['--retry'], rehearsalTimeoutSeconds: rehearsalTimeout === undefined ? undefined : Number(rehearsalTimeout) }, seams);
     }
-    (seams.out ?? console.log)(parsed['--json'] ? JSON.stringify(result) : JSON.stringify(result, null, 2));
+    (seams.out ?? console.log)(formatServiceResult(result, !!parsed['--json']));
     if (action === 'status' && !parsed['--json']) for (const line of trustLines(result.trust)) (seams.out ?? console.log)(line);
     return result;
   }
@@ -1156,3 +1156,8 @@ export async function serviceMain(argv, seams = {}) {
 }
 
 export { parseOrigin, parseTarget, unitFiles };
+
+// Keep both CLI formats on the same redaction path as the persisted result.
+export function formatServiceResult(result, json = false) {
+  return JSON.stringify(redactOutput(result), null, json ? undefined : 2);
+}

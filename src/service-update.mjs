@@ -702,7 +702,7 @@ async function recover(home, control, probe, healthTimeoutMs, outcome = {}) {
     atomic(path.join(home, 'update-transaction.json'), JSON.stringify({ ...tx, fence_release: tx.oldVersion }));
     try { restoreFiles(home, tx); }
     catch (error) {
-      outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: null, restoreNote: `restoring the saved copy failed part way (${String(error.message).slice(0, 200)}); the state of the database is unknown` });
+      outcome.receipt = rollbackReceipt({ home, repo: tx.oldRepo, receipt: oldReceipt, live: null, databaseRestored: null, restoreNote: `restoring the saved copy failed part way (${safeDiagnostic(error.message, 200)}); the state of the database is unknown` });
       throw error;
     }
     await control(oldReceipt, 'daemon-reload'); await control(oldReceipt, 'restart');
@@ -1154,7 +1154,7 @@ export async function updateService({ home, check = false, yes = false, retry = 
               try { await control(receipt, 'restart'); } catch { /* the state sentence says whether it runs */ }
               throw keepForward(home, tx, restoreError, await serviceStateSentence(probe, home, { ...receipt, repo: candidate }));
             }
-            restoreNote = `restoring the saved copy failed part way (${String(restoreError.message).slice(0, 200)}); the state of the database is unknown`; throw restoreError;
+            restoreNote = `restoring the saved copy failed part way (${safeDiagnostic(restoreError.message, 200)}); the state of the database is unknown`; throw restoreError;
           }
           databaseRestored = true;
         }
