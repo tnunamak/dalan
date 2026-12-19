@@ -320,7 +320,7 @@ try {
     const before=snapshot();
     dropReturningPollObjects(s.db);s.db.exec('DROP TRIGGER IF EXISTS w1_assignments_service_sequence_forward; DROP TABLE policy_work_orders; DROP TABLE destination_blocks; DROP TABLE destination_approvals; ALTER TABLE claims DROP COLUMN connection_id; ALTER TABLE claims DROP COLUMN destination_revision; ALTER TABLE assignments DROP COLUMN expiry_requeues; PRAGMA user_version=58;');s.settlement.drain();s.db.close();
     s=new Store(file,{now:()=>now,limits});
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===89,'F6 expected schema 90');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===90,'F6 expected schema 90');
     deepStrictEqual(snapshot(),before);
     assert(s.db.prepare('SELECT expiry_requeues FROM assignments').all().every(r=>r.expiry_requeues===0),'F6 existing rows not initialized');
     s.progress('mg_claimed',c.claim_id,'claim survived migration','local-principal');s.settlement.drain();s.db.close();
@@ -331,7 +331,7 @@ try {
   // migration 59 on a fresh database: column present, existing rows default to 0.
   {
     const s=fresh('migration');
-    assert(s.db.prepare('PRAGMA user_version').get().user_version===89,'schema 90 after migration 59');
+    assert(s.db.prepare('PRAGMA user_version').get().user_version===90,'schema 90 after migration 59');
     assert(s.db.prepare("SELECT name FROM pragma_table_info('assignments') WHERE name='expiry_requeues'").get(),'expiry_requeues column missing');
     s.submit(payload('mg_job',iso(now+HOUR)),{mode:'none'},'','owner');
     assert(s.get('mg_job').expiry_requeues===0,'fresh row default: '+s.get('mg_job').expiry_requeues);
