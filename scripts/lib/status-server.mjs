@@ -93,7 +93,8 @@ export function timedGet(socket, route, { cold = false } = {}) {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', chunk => { body += chunk; });
-      res.on('end', () => resolve({ status: res.statusCode, ms: Number(process.hrtime.bigint() - started) / 1e6, body }));
+      res.on('end', () => resolve({ status: res.statusCode, ms: Number(process.hrtime.bigint() - started) / 1e6,
+        cpuUs: Number(res.headers['x-status-spy-cpu-us']), body }));
     });
     req.on('error', reject);
     req.setTimeout(120000, () => req.destroy(new Error(`${route} timed out`)));

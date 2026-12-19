@@ -34,6 +34,14 @@ http.Server.prototype.emit = function (event, req, ...rest) {
     resolveIdleObservation();
     return true;
   }
+  if (process.env.STATUS_SPY_RESPONSE_CPU === '1' && req.url === '/status') {
+    const res = rest[0], writeHead = res.writeHead, started = process.threadCpuUsage();
+    res.writeHead = function (...args) {
+      const cpu = process.threadCpuUsage(started);
+      this.setHeader('x-status-spy-cpu-us', String(cpu.user + cpu.system));
+      return writeHead.apply(this, args);
+    };
+  }
   if (req.headers['x-status-spy-cold']) for (const store of stores) store.statusReads?.clear();
   return request.run({ id: ++next, path: new URL(req.url, 'http://spy').pathname }, () => emit.call(this, event, req, ...rest));
 };
