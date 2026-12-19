@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { DotBridgeAdapter } from './conformance/adapter-dot-bridge.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 import { publicOwnerDenial } from '../src/requester-advice.mjs';
+import { problemDocument } from '../src/http-problems.mjs';
 import { openWitnessedDb } from '../src/test-support/witnessed-db.mjs';
 
 const a=new DotBridgeAdapter();
@@ -79,7 +80,7 @@ try {
   assert.notEqual(preview.value?.verdict,'admissible');assert.match(JSON.stringify(preview),/relationship_ended/);
   const endedRetry=await submitReply(running,cap);
   assert.equal(endedRetry.status,400);
-  assert.deepEqual(endedRetry.body,publicOwnerDenial(),'the old owner capability cannot replay the receipt after revocation');
+  assert.deepEqual(endedRetry.body,problemDocument(400,publicOwnerDenial()),'the old owner capability cannot replay the receipt after revocation');
   assert.equal(receipts(),afterEnd);
   await a.control({op:'restart'});
   assert.match((await submit(a.requestId('rel_restart'),a.ownerToken('rel_restart'))).error,/relationship_ended/);

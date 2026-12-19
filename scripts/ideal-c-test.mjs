@@ -12,6 +12,7 @@ import { workspaceRoot } from '../src/paths.mjs';
 import { boundWorkerPinChecks, workerCheckPin } from '../src/worker-check-pin.mjs';
 import { updateWorkerRepoPolicy } from '../src/workers.mjs';
 import { publicOwnerDenial, requesterErrorFields } from '../src/requester-advice.mjs';
+import { problemDocument } from '../src/http-problems.mjs';
 import { withConsumer } from './lib/test-consumer.mjs';
 
 test('worker pin requires the tracked blobs in a clean checkout', t => {
@@ -383,7 +384,7 @@ test('ideal Dalan group c: run receipts, publication grant, session length', asy
     assert.equal((await admin('/relationships/end',{relationship_id:rel.relationship_id})).status,200);
     const revoked=await admin(`/get?id=${request_id}&peek=1`);
     assert.equal(revoked.status,400);
-    assert.deepEqual(revoked.value,publicOwnerDenial(),'the ended requester cannot read its former publication grant');
+    assert.deepEqual(revoked.value,problemDocument(400,publicOwnerDenial()),'the ended requester cannot read its former publication grant');
   });
 
 });
