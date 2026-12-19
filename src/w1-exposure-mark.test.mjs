@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
+import { ownerIssuerFingerprint } from './w1-retirement.mjs';
 import { LEGACY_PROFILE } from './workers.mjs';
 import { scratchDir } from './test-support/scratch.mjs';
 
@@ -18,7 +19,7 @@ function fixture() {
   const clock = { now: Date.parse('2026-12-15T00:00:00.000Z') };
   // The worker declares it cannot act outside Dalan, so only the mark can hold a quiet job here.
   const workers = { ...LEGACY_PROFILE, workers: new Map([['dot', { ...LEGACY_PROFILE.workers.get('dot'), unmediatedEffects: false }]]) };
-  const s = new Store(join(home, `s${n++}.db`), { now: () => clock.now, capacity: 2, limits, workers });
+  const s = new Store(join(home, `s${n++}.db`), { now: () => clock.now, capacity: 2, limits, workers, ownerIssuer: ownerIssuerFingerprint('fixture-operator-key') });
   s.startedMs = clock.now - HOUR;
   return { s, clock };
 }

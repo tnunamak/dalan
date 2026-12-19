@@ -51,7 +51,7 @@ import {DALAN_VERSION} from './contract-versions.mjs';
 import {suspendInclusiveClock} from './suspend-clock.mjs';
 import {w1DiscoveryQualification,w1Live,w1Status,migrateW1Chooser,w1Domain,w1ClassOf,w1ClassCompare,w1RingPick,w1ServiceOrder,allocationOrderError,allocationContendedError,scanInProgressError,legacyAdmissionClosedError,w1LegacyAdmissionClosed,w1IsLegacyRow,w1ReservationWidth,W1_SERVICE_RING,W1_DISCOVERY_WINDOW_M,W1_DISCOVERY_MIN_SLICE_S,W1_DISCOVERY_SLICES_PER_CALL,W1_DISCOVERY_BOUND_SOURCE} from './w1-chooser.mjs';
 import {declareOrdinaryRetentionInTransaction,readOrdinaryRetention} from './ordinary-retention.mjs';
-import {migrateRequesterAllowance} from './requester-allowance.mjs';
+import {assertRequesterAllowance,migrateRequesterAllowance,recordRequesterJob} from './requester-allowance.mjs';
 import {migrateScopeConfirmations,consumeConfirmation,repoConfirmed} from './scope-confirmation.mjs';
 import {migrateLentSnapshotRetention} from './lent-snapshot.mjs';
 import {migrateProtocolOwnerWaiters,materializeProtocolWaiters} from './protocol-owner-waiters.mjs';
@@ -2790,6 +2790,26 @@ export class Store {
       onWarning:code=>{if(warn) {try {this.onVerificationConfigWarning(payload.request_id,code);}catch{}}}});
   }
   submit(...args) { return this.transaction(()=>this.submitInTransaction(...args)); }
+  // The same live allowance object gates admission and is witnessed with the
+  // new request in one commit. Dry runs and exact retries add no evidence.
+  submitWithRequesterAllowance(allowance,...args) {
+    const id=args[0].request_id;
+    return this.transaction(()=>{
+      if(this.hasAssignment(id))return this.submitInTransaction(...args);
+      if(!this.ownerIssuer)throw Object.assign(new Error('requester allowance configuration is unverified'),{code:'w1_configuration_unverified'});
+      const now=this.nowMs();
+      assertRequesterAllowance(this.db,allowance,now);
+      const result=this.submitInTransaction(...args);
+      if(result.duplicate||!this.hasAssignment(id))return result;
+      recordRequesterJob(this.db,id,now);
+      const config=this.w1ConfigWitness.observe('requester_allowance','bridge',this.ownerIssuer,allowance);
+      // Admission predates any claim; the empty claim_id is reserved here
+      // for the typed request-level edge, not a fabricated grant.
+      this.w1ConfigWitness.bind(config,id,'','requester_admission');
+      return result;
+    });
+  }
+
   submitInTransaction(payload, deliveryOrThreadId, environmentId, ownerToken, review=false, preflight=null, priority='normal', meta=null, identity=payload, maxQueued=null, targetWorker=undefined, execution=null, defaultExecution='host', requiredCapabilities=null, defaultValidUntil=null, commandKey=null, supersedes=null, destinationRevision=null, inheritedOwnerHash=null, parentGeneration=null, relationshipId=null, revises=null, follows=null, callerWaiting=undefined, subagentOptions=undefined, captureAdmission=false,acceptedFrozenRequirements=undefined,w2Horizon=null,consumer=null,action=null,requesterRoute=null,returnRequest=null) {
     if(!this.db.isTransaction) throw new Error('transaction_required');
     if(callerWaiting!==undefined&&typeof callerWaiting!=='boolean') throw new Error('invalid caller_waiting');
@@ -4146,7 +4166,12 @@ export class Store {
     if(!this.db.isTransaction) throw new Error('exposure stamp requires a transaction');
     this.db.prepare('UPDATE claims SET exposed_at=?,exposed_edge=?,effect_exposed_at=NULL,effect_exposed_basis=NULL WHERE request_id=? AND claim_id=?')
       .run(this.stamp(),edge,id,claimId);
-    if(this.w1StartupConfig)this.w1ConfigWitness.bind(this.w1StartupConfig,id,claimId,'grant_exposure');
+    // Owner-backed Stores can be used without the server bootstrap (for example, a future adapter).
+    // Observe their actual local projection in this transaction rather than silently omitting an edge.
+    if(this.ownerIssuer) {
+      const config=this.observeW1LocalConfig();
+      this.w1ConfigWitness.bind(config,id,claimId,'grant_exposure');
+    }
   }
   // Tool edges (list_tools, call_tool_*) disclose or use effect-capable authority with no claim write of their own. Before the reply or
   // the dispatch, every active claim of the worker takes the mark, with the tools in force at that moment (a later tool joins the set).
@@ -4174,15 +4199,18 @@ export class Store {
       const tools=this.outsideEffectTools(claim);
       if(!tools.length) return [];
       const had=this.exposureMark(claim),union=[...new Set([...(had?.basis.tools??[]),...tools])].sort(),{kinds,changed}=merge(had,tools);
-      return had&&union.length===had.basis.tools.length&&!changed?[]:[{claim,had,union,kinds}];
+      const witnessed=this.db.prepare("SELECT 1 FROM w1_config_effect_edges WHERE scope=? AND request_id=? AND claim_id=? AND kind='tool_exposure'").get(worker,claim.request_id,claim.claim_id);
+      return had&&union.length===had.basis.tools.length&&!changed&&witnessed?[]:[{claim,had,union,kinds,tools}];
     });
     if(!pending().length) return 0;
     return this.transaction(()=>{
       const rows=pending(),at=this.stamp();
-      for(const {claim,had,union,kinds} of rows) {
+      if(!this.ownerIssuer)throw Object.assign(new Error('effect-capable tool configuration is unverified'),{code:'w1_configuration_unverified'});
+      for(const {claim,had,union,kinds,tools} of rows) {
+        const config=this.w1ConfigWitness.observe('tools',worker,this.ownerIssuer,[tools,tools.map(name=>[name,this.registeredToolKind(name)])]);
+        this.w1ConfigWitness.bind(config,claim.request_id,claim.claim_id,'tool_exposure');
         this.db.prepare('UPDATE claims SET effect_exposed_at=?,effect_exposed_basis=? WHERE request_id=? AND claim_id=?')
           .run(had?.at??at,JSON.stringify({edge:had?.basis.edge??edge,tools:union,kinds}),claim.request_id,claim.claim_id);
-        if(this.w1StartupConfig)this.w1ConfigWitness.bind(this.w1StartupConfig,claim.request_id,claim.claim_id,'tool_exposure');
       }
       return rows.length;
     });
@@ -5446,13 +5474,13 @@ export class Store {
     if(this.workerHeartbeatMs(worker)===null||!claimId) return {};
     return this.workerHeartbeatFields(worker,this.db.prepare("SELECT * FROM claims WHERE request_id=? AND claim_id=? AND worker=? AND state='active'").get(id,claimId,worker));
   }
-  guidanceFor(worker,assignment) {
+  guidanceFor(worker,assignment,claimId=null) {
     const settings=this.workers.workers.get(worker);
     const base=settings?.guidance==='resume'?`${workerGuidance} ${resumeNudge(this.resumeIdleMs()||defaultResumeIdleMs)}`:workerGuidance;
     const gap=this.workerClaimGapMs(worker)?`${base} Work this claim and report it before you claim another.`:base;
     const heartbeat=this.workerHeartbeatMs(worker);
     return implementationGuidance(heartbeat===null?gap:`${gap} Call progress with a short note at least every ${heartbeat/1000} seconds while you work, even when nothing changed.`,assignment,
-      {workspaceReads:this.workspaceReadsAvailable(worker,assignment?.request_id),...this.publicationGuidanceOptions(worker,assignment)});
+      {workspaceReads:this.workspaceReadsAvailable(worker,assignment?.request_id),...this.publicationGuidanceOptions(worker,assignment,claimId)});
   }
   // v3 Amendment 12 item 3a: push guidance only when the worker's setting is on, this job asked, its repository is on that
   // worker's allowlist and (for a requester who is not the owner) the owner's relationship grant covers it. Every other job,
@@ -5496,7 +5524,7 @@ export class Store {
   recordWorkerPushAsk(id,askedBy) {
     this.db.prepare('INSERT OR IGNORE INTO worker_push_jobs(request_id,asked_by,asked_at) VALUES(?,?,?)').run(id,askedBy,this.stamp());
   }
-  publicationGuidanceOptions(worker,assignment) {
+  publicationGuidanceOptions(worker,assignment,claimId=null) {
     const id=assignment?.request_id;
     if(assignment?.execution_scope!=='implementation'||!id) return {};
     try {
@@ -5512,17 +5540,18 @@ export class Store {
       const setting=profile?.workers?.get(worker)?.workerSelfPush;
       const allowed=typeof repo==='string'&&profile?.allowsRepo?.(worker,repo)===true;
       const decision=workerPushDecision({worker,assignment,setting,ask,allowed,authority:this.workerPushAuthority(id)});
-      if(!decision&&(!this.w1StartupConfig||!ask))return {};
+      if(!this.ownerIssuer||!ask||!claimId)return {};
       return this.inTransaction(()=>{
         // Record effective, successfully loaded configuration even when a live toggle turns push off.
         // Repository lists stay behind the keyed digest, and a failed reload never gets a generation.
         const policy=profile?.repoPolicy?.(worker);
-        const config=this.w1StartupConfig&&ask?this.w1ConfigWitness.observe('worker_push',worker,this.ownerIssuer,
-          [setting??null,policy?.mode??null,[...(policy?.repos??[])].sort()]):null;
+        const config=this.w1ConfigWitness.observe('worker_push',worker,this.ownerIssuer,
+          [setting??null,policy?.mode??null,[...(policy?.repos??[])].sort()]);
         if(!decision)return {};
+        const claim=this.db.prepare("SELECT c.* FROM claims c JOIN assignments a USING(request_id) WHERE request_id=? AND c.claim_id=? AND c.worker=? AND c.state='active' AND a.status='claimed' AND a.cancelled_at IS NULL").get(id,claimId,worker);
+        if(!claim||this.leaseExpired(claim)||this.workerRunCapEnded(claim))return {};
+        this.w1ConfigWitness.bind(config,id,claim.claim_id,'worker_push_guidance');
         this.db.prepare('UPDATE worker_push_jobs SET guided_at=COALESCE(guided_at,?),guided_worker=?,guided_branch=? WHERE request_id=?').run(this.stamp(),worker,decision.branch,id);
-        const claim=config&&this.db.prepare("SELECT claim_id FROM claims WHERE request_id=? AND worker=? AND state='active'").get(id,worker);
-        if(claim)this.w1ConfigWitness.bind(config,id,claim.claim_id,'worker_push_guidance');
         return {workerPush:{branch:decision.branch}};
       });
     } catch { return {}; } // An unreadable fact means patch only.
@@ -6525,7 +6554,7 @@ export class Store {
     if(this.isExactClaimRetry(this.db.prepare('SELECT * FROM claims WHERE request_id=?').get(id)??old,claimant,subject,acquisitionId)) {
       this.assertRetryConnection(id,old,worker,connectionId);
       if(batchMode!=='retry') {this.touchHeldClaim(id,old.claim_id,subject,worker);this.markNotesSeen(id,subject,worker);}
-      return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationClaimFields(id)};
+      return {request_id:id,claim_id:old.claim_id,epoch:old.epoch,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:true,guidance:this.guidanceFor(worker,JSON.parse(a.payload),old.claim_id),...this.destinationClaimFields(id)};
     }
     if(takeover&&this.leaseExpired(old)&&this.db.prepare(`SELECT 1 FROM assignments WHERE request_id=? AND ${expired(this.nowMs())}`).get(id)) throw new Error(expiredError(a.valid_until));
     // W4: every new grant (claim, finish refill, policy acquire, handoff launch) checks drain health and this job's envelope.
@@ -6615,7 +6644,7 @@ export class Store {
     this.w1CommitInTransaction(w1Choice,id);
     this.lifecycle(id,'claimed',`worker:${subject}`,takeover?'takeover':old?'reclaim':'new',{claim_id:claimId,epoch:old?old.epoch+1:1,worker});
     this.db.prepare('DELETE FROM claim_denials WHERE request_id=?').run(id);
-    return {...(old?this.takePreviousRunNotice(id,claimId):{}),request_id:id,claim_id:claimId,epoch:old?old.epoch+1:1,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
+    return {...(old?this.takePreviousRunNotice(id,claimId):{}),request_id:id,claim_id:claimId,epoch:old?old.epoch+1:1,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload),claimId),...this.destinationGrantedInTransaction(id)};
   }
   // Resume wake: the same worker and subject claims its own idle claim. The claim moves to a new claim_id and the next epoch in one
   // transaction, so a run still alive under the old claim_id is refused on its next call (claim_superseded). Worktree and sealed
@@ -6635,7 +6664,7 @@ export class Store {
     this.db.prepare('INSERT INTO progress(request_id,note,created_at,worker) VALUES(?,?,?,?)').run(id,`[bridge] run resumed: epoch ${old.epoch} lease expired after ${idleS}s without activity; epoch ${epoch} continues under a new claim`,at,worker);
     this.markBatchGrant(id,acquisitionId,batchMode);
     this.lifecycle(id,'claimed',`worker:${subject}`,'resume',{claim_id:claimId,epoch,worker});
-    return {...this.takePreviousRunNotice(id,claimId),request_id:id,claim_id:claimId,epoch,previous_epoch:old.epoch,resumed:true,idle_seconds:idleS,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload)),...this.destinationGrantedInTransaction(id)};
+    return {...this.takePreviousRunNotice(id,claimId),request_id:id,claim_id:claimId,epoch,previous_epoch:old.epoch,resumed:true,idle_seconds:idleS,assignment:JSON.parse(a.payload),owner_notes:this.ownerNotes(id),duplicate:false,guidance:this.guidanceFor(worker,JSON.parse(a.payload),claimId),...this.destinationGrantedInTransaction(id)};
   }
   // The one re-grant of an existing claim row: new claim_id and epoch, and every old-epoch field (progress, tool counters, acquisition, lease) reset.
   // rotateIdleClaim (claim wake) and resume both call it, so the two paths cannot drift.
@@ -6708,7 +6737,7 @@ export class Store {
       this.protocolEventInTransaction(id,'claimed',{claim_id:claimId,resumed:true},old.epoch+1);
     }
     const assignment=JSON.parse(a.payload);
-    return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment,owner_notes:this.ownerNotes(id),guidance:implementationGuidance(workerGuidance,assignment,this.publicationGuidanceOptions(old.worker,assignment)),...this.destinationGrantedInTransaction(id)};
+    return {request_id:id,claim_id:claimId,epoch:old.epoch+1,previous_epoch:old.epoch,assignment,owner_notes:this.ownerNotes(id),guidance:implementationGuidance(workerGuidance,assignment,this.publicationGuidanceOptions(old.worker,assignment,claimId)),...this.destinationGrantedInTransaction(id)};
   })); }
   // Withdraw the active claim and requeue the assignment, never while a delivery for it may be in flight or already delivered.
   // A refused retirement (an owner abandon of a held run) rolls back; its typed disposition is then journaled on the review.
@@ -7008,19 +7037,23 @@ export class Store {
   liveWorkerClaims(worker,exceptId=null) { return this.liveWorkerClaimRows(worker,exceptId).length; }
   // W1 pool cap (src/w1-pool.mjs). Every grant of a new charge calls assertPoolCapacity in its admission transaction.
   assertPoolCapacity(id,worker,subject,capacity) { if(!w1Live()){ assertTenantGate(this,id,worker); return; } assertPoolCapacity(this,id,worker,subject,capacity); } // M-410: tenant gate regardless of switch; K stays switch-gated
-  // Called when the server has finished loading its actual capacity, limits and worker profile.
-  bindW1StartupConfig({requesterAllowance}={}) {
-    if(!this.ownerIssuer)throw new Error('W1 configuration needs the current owner issuer');
-    const sorted=object=>Object.entries(object??{}).sort(([a],[b])=>a.localeCompare(b));
-    const config={
-      capacity:this.capacity,laneScope:this.workers.laneScope,
-      laneCapacity:this.limits.laneCapacity??null,workerMaxClaims:sorted(this.limits.workerMaxClaims),
-      retirement:sorted(this.limits.heldRunRetirement),providerCeiling:sorted(this.limits.providerPhysicalCeiling),
-      requesterAllowance, // startup read only; the admission path still loads its current policy independently
+  // This witnesses only the Store's local configuration. It is NOT proof of
+  // independently reloaded requester allowance, route or repository policy.
+  observeW1LocalConfig() {
+    return this.w1ConfigWitness.observe('startup','bridge',this.ownerIssuer,{
+      scope:'store_local_only',capacity:this.capacity,laneScope:this.workers.laneScope,limits:this.limits,
       workers:[...this.workers.workers].sort(([a],[b])=>a.localeCompare(b)).map(([worker,item])=>
         [worker,this.workerClaimLimit(worker),item.unmediatedEffects??null,[...(item.capabilities??[])].sort()]),
-    };
-    return this.w1StartupConfig=this.inTransaction(()=>this.w1ConfigWitness.observe('startup','bridge',this.ownerIssuer,config));
+    });
+  }
+  // The server calls this after startup registrations. Legacy/offline Stores
+  // with no issuer can retain ordinary operations but cannot attest or disclose
+  // effect-capable tool/worker-push authority.
+  bindW1StartupConfig() {
+    if(!this.ownerIssuer)return null;
+    const snapshot=this.inTransaction(()=>this.observeW1LocalConfig());
+    this.w1StartupPoolLimits=new Map([...this.workers.workers.keys()].map(worker=>[worker,this.workerClaimLimit(worker)]));
+    return this.w1StartupConfig=snapshot;
   }
   withPoolWitness(write) { this.poolWitnessDepth=(this.poolWitnessDepth??0)+1; try { return write(); } finally { this.poolWitnessDepth--; } }
   pools() { return poolsView(this); }
