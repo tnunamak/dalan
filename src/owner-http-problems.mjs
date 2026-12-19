@@ -16,6 +16,12 @@ export function ownerOperation(path,method){
   if(!row)return {status:404};
   return method===row.method?{...row,path}:{status:405,allow:row.method};
 }
+// One owner-v1 compatibility window. Do not revive the old name in the ledger or other status routes.
+export function projectOwnerStatusAttention(attention,operation) {
+  if(operation?.path!=='/owner/v1/status'||!attention?.budget)return attention;
+  const budget=attention.budget;
+  return {...attention,budget:{...budget,interrupts_24h:budget.accepted_alerts_24h}};
+}
 export const bindOwnerProblemResponse=res=>versioned.add(res);
 export const isOwnerProblemResponse=(res,status)=>versioned.has(res)&&status>=400;
 const descriptions={

@@ -5,6 +5,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {DAY_MS,createW2Effects,migrateW2Effects} from '../src/w2-effects.mjs';
 import {attentionStatus} from '../src/owner-attention.mjs';
+import * as ownerHttp from '../src/owner-http-problems.mjs';
 
 const digest=text=>createHash('sha256').update(text).digest('hex');
 
@@ -121,4 +122,29 @@ test('owner status accepts old effects producers without exposing the old metric
   assert.equal(view.bindings[0].accepted_alerts_24h,null,'older producers did not measure per binding');
   assert.equal(capture({...old,accepted_alerts_24h:0}).accepted_alerts_24h,0,'a new explicit zero wins');
   assert.equal(capture({...old,interrupts_24h:undefined}).accepted_alerts_24h,null,'unknown does not mean zero');
+});
+
+test('owner-v1 only includes the deprecated interrupts alias with exact counter equality', t => {
+  const {db}=ledger(t);
+  const operation=ownerHttp.ownerOperation('/owner/v1/status','GET');
+  const legacy=ownerHttp.ownerOperation('/status','GET');
+  const project=ownerHttp.projectOwnerStatusAttention??(attention=>attention);
+  const input={owner_24h:{used:2,limit:12,remaining:10},binding_limit_24h:6,chain_limit_24h:2,
+    cap_suppressed_24h:1,bindings:[]};
+  for(const [raw,expected] of [
+    [{...input,accepted_alerts_24h:8},8],
+    [{...input,accepted_alerts_24h:0,interrupts_24h:9},0],
+    [{...input},null],
+    [{...input,accepted_alerts_24h:null},null],
+    [{...input,interrupts_24h:2},2],
+  ]) {
+    const attention=attentionStatus(db,'owner-thread',true,{status:()=>({attention:raw})});
+    const view=project(attention,operation);
+    assert.ok(Object.hasOwn(view.budget,'interrupts_24h'));
+    assert.equal(view.budget.accepted_alerts_24h,expected);
+    assert.equal(view.budget.interrupts_24h,view.budget.accepted_alerts_24h);
+    assert.ok(!Object.hasOwn(attention.budget,'interrupts_24h'),'original projection remains unchanged');
+    assert.ok(!Object.hasOwn(project(attention,legacy).budget,'interrupts_24h'));
+  }
+  assert.equal(project({budget:null},operation).budget,null);
 });
