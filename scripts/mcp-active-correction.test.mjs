@@ -462,3 +462,66 @@ test('a receipt confirming this text at the current epoch settles a mismatched j
   assert.equal(savedModelState(dir,other),'stale','the different-text entry is settled, not left prepared');
   assert.equal(otherPosts,1);
 });
+
+test('a timed-out model answer holds its exact saved envelope until the late durable receipt',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-inflight-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-late-receipt',question='fixture:q',posts=[];
+  let receipt, releaseFirst;
+  const pending=new Promise(resolve=>{releaseFirst=resolve;});
+  const opts={receiptsDir:dir,job:work,handle,questionId:question,
+    readQuestion:async()=>modelView(work,question,receipt?{model_receipt:receipt}:{})};
+  const reply={request_id:work,question_id:question,answered:true};
+  try{
+    await assert.rejects(answerContinuingModel({...opts,text:'Cedar',lockHoldTimeoutMs:50,
+      post:async envelope=>{posts.push(envelope);await pending;
+        receipt={epoch:envelope.expected_revision,answer_digest:envelope.authority.answer_digest};return reply;}}),
+      {code:'answer_state_unknown'});
+    assert.equal(savedModelState(dir,work),'prepared');
+    const savedDir=path.join(dir,work+'.answers'), savedName=fs.readdirSync(savedDir).find(name=>name.startsWith('+model+'));
+    const journal=()=>fs.readFileSync(path.join(savedDir,savedName),'utf8'), original=journal();
+    const rejectTransport=async envelope=>{posts.push(envelope);throw Object.assign(new Error('fixture dropped reply'),{kind:'transport'});};
+    const different=await answerContinuingModel({...opts,text:'Birch',post:rejectTransport}).catch(e=>e);
+    assert.equal(posts.length,1,'no second POST with a differing digest while the first is possible');
+    assert.equal(different.code,'answer_state_unknown');
+    assert.match(different.message,/same text|original text/);
+    assert.equal(journal(),original,'different input cannot replace the prepared journal');
+    await assert.rejects(answerContinuingModel({...opts,text:'Cedar',post:rejectTransport}),{kind:'transport'});
+    assert.deepEqual(posts[1],posts[0],'same-text retry reuses the full exact envelope and idempotency key');
+    assert.equal(journal(),original);
+    releaseFirst(); await pending;
+    const readOnly={...opts,post:()=>assert.fail('a durable receipt must not repost')};
+    assert.deepEqual(await answerContinuingModel({...readOnly,text:'Cedar'}),{...reply,confirmed:true});
+    assert.equal(savedModelState(dir,work),'committed');
+    await assert.rejects(answerContinuingModel({...readOnly,text:'Birch'}),{code:'answer_text_mismatch'});
+    assert.equal(posts.length,2);
+  }finally{releaseFirst();}
+});
+
+test('a refusal of the same-key retry cannot retire the possible first model answer',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-answer-retry-refused-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const work='fixture-retry-refusal',question='fixture:q',sent=[];
+  let releaseFirst,receipt;
+  const pending=new Promise(resolve=>{releaseFirst=resolve;});
+  const opts={receiptsDir:dir,job:work,handle,questionId:question,text:'Cedar',
+    readQuestion:async()=>modelView(work,question,receipt?{model_receipt:receipt}:{})};
+  const reply={request_id:work,question_id:question,answered:true};
+  try{
+    await assert.rejects(answerContinuingModel({...opts,lockHoldTimeoutMs:50,post:async envelope=>{
+      sent.push(envelope);await pending;receipt={epoch:1,answer_digest:envelope.authority.answer_digest};return reply;
+    }}),{code:'answer_state_unknown'});
+    await assert.rejects(answerContinuingModel({...opts,post:async envelope=>{
+      sent.push(envelope);
+      throw Object.assign(new Error('model_answer_not_opted_in: fixture denied this replay'),
+        {kind:'http',code:'model_answer_not_opted_in'});
+    }}),{code:'model_answer_not_opted_in'});
+    assert.deepEqual(sent[1],sent[0]);
+    assert.equal(savedModelState(dir,work),'prepared','the other request could still have committed');
+    await assert.rejects(answerContinuingModel({...opts,text:'Birch',post:()=>assert.fail('different text must not post')}),
+      {code:'answer_state_unknown'});
+    releaseFirst(); await pending;
+    assert.deepEqual(await answerContinuingModel({...opts,post:()=>assert.fail('readback must not post')}),{...reply,confirmed:true});
+    assert.equal(savedModelState(dir,work),'committed');
+  }finally{releaseFirst();}
+});

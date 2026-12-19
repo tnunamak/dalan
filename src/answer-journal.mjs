@@ -411,6 +411,7 @@ async function answerContinuingModelLocked({file,digest,job,handle,questionId,te
     } finally { io.closeSync(fd); }
   };
   let entry=read();
+  let priorUnresolved=entry?.state==='prepared';
   // Even a local committed receipt cannot substitute for current owner scope,
   // and readback decides whether a different text may supersede the journal.
   const view=await readQuestion();
@@ -451,14 +452,20 @@ async function answerContinuingModelLocked({file,digest,job,handle,questionId,te
   }
   if(!['open','parked'].includes(view.state)||view.purpose!=='clarification')
     throw new AnswerJournalError('answer_state_unknown','The saved answer is not confirmed and the exact question is not proved answerable. Nothing was sent.');
-  // No model receipt and the question is still answerable: any saved attempt
-  // was definitively refused or never landed, so this text may supersede it.
-  if(!entry||entry.state==='stale'||entry.text_sha256!==digest){
+  // An answerable question with no receipt does not prove that a prior
+  // POST won't land. A prepared attempt owns its exact text/key until a
+  // definitive disposition; only its same-text replay may leave this lock.
+  if(priorUnresolved&&entry.text_sha256!==digest)
+    throw new AnswerJournalError('answer_state_unknown',
+      'A saved answer with different text is still unconfirmed. Nothing new was sent. Retry with the original text to recover that attempt.',
+      ['use the original text again to check or resume the saved answer; do not revise it while its outcome is unknown']);
+  if(!entry||entry.state==='stale'){
     const fresh={v:1,kind:'continuing_model',job,handle,question_id:questionId,expected_revision:view.epoch,
       text_sha256:digest,key:modelKey(handle,questionId,view.epoch),state:'prepared'};
     if(entry) entry=replaceJournal(file,fresh,io);
     else {
-      entry=createJournal(file,fresh,io)?fresh:read();
+      if(createJournal(file,fresh,io)) entry=fresh;
+      else { entry=read(); priorUnresolved=true; }
       if(!entry) throw corruptJournal(file);
       if(entry.text_sha256!==digest||entry.state!=='prepared'||entry.expected_revision!==view.epoch)
         throw new AnswerJournalError('answer_state_unknown','The saved attempt changed during readback. Nothing was sent.');
@@ -468,12 +475,12 @@ async function answerContinuingModelLocked({file,digest,job,handle,questionId,te
     authority:{request_id:job,question_id:questionId,epoch:entry.expected_revision,answer_digest:digest}};
   // Each call may send once and only on freshly verified pending evidence.
   // A lost reply leaves the exact envelope recoverable by the next call; a
-  // definitive refusal committed nothing, so the journal is marked stale and
-  // a revised answer can supersede it after readback.
+  // definitive refusal of a fresh send may settle it. Refusing a replay
+  // doesn't settle the earlier request, which may still be in flight.
   let observed;
   try { observed=await post(exact); }
   catch(error){
-    if(error?.kind!=='transport'&&DEFINITIVE_REFUSAL.test(`${error?.code??''} ${error?.message??''}`))
+    if(!priorUnresolved&&error?.kind!=='transport'&&DEFINITIVE_REFUSAL.test(`${error?.code??''} ${error?.message??''}`))
       setState(file,entry,'stale',io);
     throw error;
   }
