@@ -2787,7 +2787,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             finishFence();
             workspaceScopeFence(requestId);
             // The wait for a check is bounded for every job. Host readiness never holds intake (v3 W5.3 item 2).
-            const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true});
+            const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true,connectionId});
             finishFence();
             workspaceScopeFence(requestId);
             if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
@@ -4624,9 +4624,11 @@ async function reconcileRequest(requestId) {
       if(!Number.isFinite(last)||!Number.isFinite(now)||!Number.isFinite(new Date(now).getTime())||now<last+60000)
         return [{id:item.id,state:'deferred',reason:'minimum observation interval is 60 seconds; clock or prior observation is invalid'}];
     }
-    const row=store.get(item.request_id),destination=await destinations.for(row.delivery_mode);
+    const row=store.get(item.request_id),fence=reconciliationFence(item,row);
+    const destination=await destinations.for(row.delivery_mode);
     const outcome=await destination.reconcile(item,row);
-    store.reconciled(item.id,outcome.state==='confirmed'?'delivered':'uncertain',outcome.reason||'marker found',reconciliationFence(item,row));
+    if(!store.reconciled(item.id,outcome.state==='confirmed'?'delivered':'uncertain',outcome.reason||'marker found',fence))
+      return [{id:item.id,state:'superseded',reason:'delivery changed before the observation was recorded'}];
     return [{id:item.id,state:outcome.state,reason:outcome.reason||null}];
   });
 }

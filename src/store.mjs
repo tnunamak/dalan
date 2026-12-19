@@ -7850,11 +7850,11 @@ export class Store {
     return new Error('invalid claim');
   }
   // Commit-time authority only: never re-admit the grant against destination/repository policy.
-  assertMutationConnection(id,claim,connectionId=null) {
-    this.assertGrantConnectionLiveness(id,claim,connectionId);
+  assertMutationConnection(id,claim,connectionId=null,options) {
+    this.assertGrantConnectionLiveness(id,claim,connectionId,options);
     this.assertWorkerEnrollment(claim.worker);
   }
-  assertGrantConnectionLiveness(id,claim,connectionId=null) {
+  assertGrantConnectionLiveness(id,claim,connectionId=null,{observeRevocation=true}={}) {
     if(connectionId==null&&claim.connection_id==null&&typeof this.connectionIsLive!=='function')return;
     const refuse=()=>destinationError({error:'connection_not_live',request_id:id,
       message:'Claim mutation refused: the granting connection is not live or does not match.'});
@@ -7864,7 +7864,7 @@ export class Store {
     try { live=this.connectionIsLive(connectionId)===true; } catch { /* Fail closed without disclosing auth internals. */ }
     if(!live) {
       // The claim holder's own connection was revoked or closed while it holds the claim: record that as its own fact.
-      if(claim.connection_id===connectionId&&claim.claim_id)this.afterRollback(()=>this.recordClaimFact(id,claim,'credential_revoked','connection_not_live'));
+      if(observeRevocation&&claim.connection_id===connectionId&&claim.claim_id)this.afterRollback(()=>this.recordClaimFact(id,claim,'credential_revoked','connection_not_live'));
       throw refuse();
     }
   }

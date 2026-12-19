@@ -1023,6 +1023,18 @@ export function verificationHostedReason(hosted,phase) {
   if(!phase||hosted.error||!Number.isInteger(phase.exit?.code)) return 'host_execution_unavailable';
   return null;
 }
+// Recheck only the exact running authority; a phase check may never revive or
+// credit an expired claim. Undefined connection is reserved for internal paths.
+export function assertHostCheckAuthority(store,{requestId,claimId,subject,worker,epoch,connectionId,authorizeOperation}) {
+  const row=store.get(requestId);
+  const current=store.assertClaim(requestId,claimId,subject,worker,{revive:false});
+  if(row.status!=='claimed'||row.cancelled_at||epoch!==undefined&&current.epoch!==epoch)
+    throw closedWorkspace(row,requestId,claimId,epoch,current.epoch);
+  if(connectionId!==undefined) store.assertMutationConnection(requestId,current,connectionId,{observeRevocation:false});
+  authorizeOperation?.();
+  return row;
+}
+
 export class Workspace {
   constructor(store,recover=true,{freeBytes,checkResponseOptions,stopReverify,requirePreparedMirror=false}={}) { this.requirePreparedMirror=requirePreparedMirror;this.checkResponseOptions=checkResponseOptions;this.stopReverify=stopReverify; if(freeBytes) this.freeBytes=freeBytes; this.store=store;this.activeChecks=new Set();this.autoChecked=new Map();this.checkEffects=new Map();this.pendingChecks=new Map();this.activeCheckSelections=new Map();this.cleanupInFlight=new Set();fs.mkdirSync(worktrees,{recursive:true,mode:0o700});fs.mkdirSync(artifacts,{recursive:true,mode:0o700});fs.mkdirSync(caches,{recursive:true,mode:0o700});if(recover) this.sweepDigestScratch();if(recover) store.transaction(()=>{ for(const job of store.db.prepare("SELECT id,request_id,claim_id,check_id,status FROM check_jobs WHERE status IN ('running','queued')").all()) { store.db.prepare("UPDATE check_jobs SET status='interrupted',stop_verified=?,finished_at=? WHERE id=?").run(job.status==='queued'?1:null,new Date().toISOString(),job.id); store.lifecycle(job.request_id,'check_failed','system',checkOutcome({...job,status:'interrupted'})[1],{claim_id:job.claim_id}); } });if(recover) { this.reconcileHostStops();this.recoverUnmaterializedVerification();void this.sweepMaterializedOrphans().catch(error=>console.error(JSON.stringify({kind:'candidate_cleanup_error',reason:error.message}))); } }
   // Only called after expiry/revocation: the host supervisor observes loss of
@@ -1954,7 +1966,17 @@ export class Workspace {
     });
     return {check_run_id:queuedId,check_id:checkId,status:'queued',deduplicated:false,workspace_changed:workspaceChanged,selection_changed:!sameSelection,running_check_run_id:row.id,guidance};
   }
+  workerCheckOperation(requestId,worker,connectionId) {
+    if(connectionId===undefined||typeof this.store.workspaceReads!=='function') return undefined;
+    return ()=>{
+      if(!this.store.workspaceReadsAvailable(worker,requestId))
+        throw coded('capability_not_enabled','The current worker profile does not grant workspace access for this job.');
+    };
+  }
   async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined,initiatedByFinish=false,finishDiff=null,queuedCheckRunId=null) {
+    const authority={requestId,claimId,subject,worker,connectionId,authorizeOperation:this.workerCheckOperation(requestId,worker,connectionId)};
+    // Deferred worker checks re-enter here before touching the workspace.
+    if(connectionId!==undefined) assertHostCheckAuthority(this.store,authority);
     const context=this.context(requestId,claimId,subject,false,worker);
     const filtered=isFilteredHostRead(context.a.assignment);
     if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
@@ -1986,6 +2008,7 @@ export class Workspace {
       throw new Error('check already running; poll workspace_result');
     }
     const {dir,input,claim,a}=this.ensure(requestId,claimId,subject,false,worker);
+    authority.epoch=claim.epoch;
     const resolved=this.resolveWorkspaceCheck({dir,input,a},checkId,testFiles);
     if(Object.hasOwn(resolved,'refusal')) return refuse(resolved.refusal);
     if(resolved.unconfigured) { this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};no_check_configured`,{claim_id:claimId})); return {check_id:checkId,skipped:true,reason:'no_check_configured',available_checks:availableChecks(input.github_repo,dir)}; }
@@ -2006,7 +2029,7 @@ export class Workspace {
     const commonDir=resolveFrom(dir,git(['-C',dir,'rev-parse','--git-common-dir']).trim());
     this.store.transaction(()=>{
       // No wait or host work is started until validation and the current-claim fence pass.
-      this.store.assertClaim(requestId,claimId,subject,worker);
+      assertHostCheckAuthority(this.store,authority);
       if(connectionId!==undefined)this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
       if(queuedCheckRunId) {
         const started=this.store.db.prepare("UPDATE check_jobs SET diff_sha256=?,status='running',started_at=?,stop_verified=NULL,stop_evidence=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='queued'").run(diffSha,new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null}),checkRunId,requestId,claimId,checkId);
@@ -2019,35 +2042,39 @@ export class Workspace {
     // An ordinary host check can later satisfy finish; keep observed preparation either way.
     const finishFacts={preparation:null,environment:null,host_invoked:false};
     const work=(async()=>{ let scratch=null,hostInvoked=false; try {
-      const assertCurrentAuthority=()=>{
-        const assignment=this.store.get(requestId),currentClaim=this.store.assertClaim(requestId,claimId,subject,worker);
-        if(assignment.status!=='claimed'||assignment.cancelled_at||currentClaim.epoch!==claim.epoch) throw closedWorkspace(assignment,requestId,claimId,claim.epoch,currentClaim.epoch);
+      const assertCurrentAuthority=()=>assertHostCheckAuthority(this.store,authority);
+      const assertPhaseAuthority=()=>{
+        const current=assertCurrentAuthority();
+        if(current.execution!=='host') throw new Error('host execution authority changed');
+        const refusal=hostCheckRefusal(current.assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,current.assignment));
+        if(refusal) throw new Error(refusal);
       };
+      const cancelled=()=>{try { assertCurrentAuthority(); return false; } catch { return true; }};
       // Observe the host candidate once. The execution copy is private and
       // deliberately not exported back into the host worktree.
       const backend=hostBackend();let evidenceMs=0;
       const timed=async fn=>{const t=Date.now();try{return await fn();}finally{evidenceMs+=Date.now()-t;}};
       fs.mkdirSync(path.join(root,'run'),{recursive:true,mode:0o700});scratch=fs.mkdtempSync(path.join(root,'run','digest-'));
       const firstSnap=await timed(()=>treeDigest(dir,scratch,a.assignment.scope_excluded?.map(entry=>entry.path)));
+      assertPhaseAuthority();
       const sourceCopyDir=path.join(scratch,'source-exemptions');fs.mkdirSync(sourceCopyDir,{mode:0o700});
       const masked=sensitiveMasks(dir,input.github_repo,sourceCopyDir);
       if(filtered&&(masked.policyError||masked.paths.length||masked.sourceExemptions.length))
         throw new Error('scope_paths_read_isolation_unavailable: a filtered check must not mount any sensitive source');
       // One service reservation and one cumulative envelope cover preparation,
       // install and check. Mutations stay in the private tmpfs execution copy.
-      assertCurrentAuthority();
-      const launchRefusal=hostCheckRefusal(this.store.get(requestId).assignment,input.github_repo,checkId,template,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
-      if(launchRefusal) throw new Error(launchRefusal);
+      assertPhaseAuthority();
       const preparationStarted=Date.now();
       let environment={state:'none',toolchain:null,preparedEnv:null};
       try {
         // The companion refusal comes before any setup (v3 Amendment 3 item 2), and host dependency preparation is setup too.
         // prepareEnvironment verifies it again and builds the receipt.
         verifyCompanionBinding({approved:ownerAuthorization.spec?.companion??null,baseSha:input.base_sha,readBlob:name=>baseBlob(dir,input.base_sha,name)});
-        const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId});
+        const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId,assertAuthority:assertPhaseAuthority});
+        assertPhaseAuthority();
         // The owner's setup command (Design 1 of docs/design/any-client-any-repo.md) and the toolchains outside /usr.
         environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
-          cancelled:()=>{try{assertCurrentAuthority();return false;}catch{return true;}}});
+          cancelled,assertAuthority:assertPhaseAuthority});
         const combined=environment.state!=='none'?environment.state:state;
         if(finishFacts&&combined!=='none') finishFacts.preparation={state:combined,duration_ms:Math.max(0,Date.now()-preparationStarted)};
         if(finishFacts&&environment.companion) finishFacts.companion=environment.companion;
@@ -2058,13 +2085,12 @@ export class Workspace {
         if(finishFacts) finishFacts.preparation={state:'failed',duration_ms:Math.max(0,Date.now()-preparationStarted)};
         throw error;
       }
-      assertCurrentAuthority();
+      assertPhaseAuthority();
       const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
+        assertAuthority:assertPhaseAuthority,cancelled,
         onStarted:phase=>{
-          if(phase==='check') try { this.store.recordCheckLaunchForDeadline(requestId,claimId,worker,checkRunId); }
+          if(phase==='check') try { assertCurrentAuthority(); this.store.recordCheckLaunchForDeadline(requestId,claimId,worker,checkRunId); }
           catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
-        },cancelled:()=>{
-          try { assertCurrentAuthority(); return false; } catch { return true; }
         }});
       hostInvoked=!hosted.notStarted;
       if(finishFacts) {
@@ -2072,7 +2098,7 @@ export class Workspace {
         finishFacts.environment=hosted.dependencies?{lock_sha256:hosted.dependencies.lock_sha256}:null;
       }
       this.store.recordSandboxStop(checkRunId,'host',{...(hosted.notStarted?{verified:true,reason:'host_supervisor_not_started'}:hosted.stop),receipt_protocol:1});
-      assertCurrentAuthority(); // Discard output if authority expired while the host ran.
+      assertPhaseAuthority(); // Accept stop evidence above even if the operation lost authority.
       const busy=this.recordHostBudgetBusy(hosted,{requestId,claimId,checkId,checkRunId,finishFacts});
       if(busy) {
         this.reconcileHostStops(requestId);
@@ -2120,7 +2146,7 @@ export class Workspace {
         installChanged=installInput&&checkInput?await treePathsChanged(dir,scratch,commonDir,installInput.sha256,checkInput.sha256):null;
         mutatedPaths=await treePathsChanged(dir,scratch,commonDir,inputSnap.sha256,(rawPost??post).sha256);
       });
-      assertCurrentAuthority();
+      assertPhaseAuthority();
       const artifact=this.saveArtifact(requestId,claimId,'check-output',output);
       const workerIgnored=this.readIgnoredWritten(requestId);
       // A worker's own run_check is observed by the bridge on the worker's tree; bridge_verified stays the token of the bridge's finish check.
@@ -2138,7 +2164,7 @@ export class Workspace {
       const result={id:checkRunId,check_run_id:checkRunId,status:blocker?'failed':'completed',...(blocker?{blocker,error:blocker}:{}),request_id:requestId,claim_id:claimId,check_id:checkId,test_paths:evidence.test_paths,
         phase,exit_code:receipt.exit.code,timed_out:receipt.timedOut,cancelled:receipt.cancelled,output_artifact_id:artifact.artifact_id,
         output_sha256:artifact.sha256,diff_sha256:checkedDiff??diffSha,output_preview:previewHeadTail(redactSecrets(output.toString('utf8')).text),duration_ms:hosted.duration_ms,evidence_ms:evidenceMs,trust:evidence.trust,evidence};
-      const saved=this.recordCheckResult(result,rawCombined,checkedDiff,connectionId,finishFacts);
+      const saved=this.recordCheckResult(result,rawCombined,checkedDiff,connectionId,finishFacts,assertCurrentAuthority);
       this.reconcileHostStops(requestId);
       // Keep one byte-exact, owner-only patch for this observed check. A
       // copy/seal failure must not change what the test actually reported.
@@ -2245,15 +2271,21 @@ export class Workspace {
     // Unusable selection metadata cannot justify substituting the default for a changed test.
     return unknownTestScope??(ids.includes(CHECK_BEFORE_FINISH)||invalidOwnerChecks.has(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null);
   }
-  async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed',deferPending=false}={}) {
+  async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed',deferPending=false,connectionId}={}) {
     const a=this.store.get(requestId);
     if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
     // A blocked report is checked only when the worker left a change in the workspace; it never creates one.
     if(outcome!=='completed'&&!this.store.db.prepare('SELECT 1 FROM workspaces WHERE request_id=?').get(requestId)) return null;
+    const authorizeOperation=this.workerCheckOperation(requestId,worker,connectionId);
+    const assertWorkerPhase=()=>{
+      if(connectionId!==undefined) assertHostCheckAuthority(this.store,{requestId,claimId,subject,worker,connectionId,authorizeOperation});
+    };
+    assertWorkerPhase();
     let diffSha=null;
     const covered=()=>this.store.db.prepare("SELECT 1 FROM check_jobs j JOIN check_runs r ON r.id=j.id WHERE j.request_id=? AND j.claim_id=? AND j.diff_sha256=? AND j.status='completed' AND r.phase='check' LIMIT 1").get(requestId,claimId,diffSha);
     const skipped=reason=>{
       this.store.transaction(()=>{
+        assertWorkerPhase();
         this.store.assertClaim(requestId,claimId,subject,worker);
         const detail=redactOutput(String(reason)).slice(0,200);
         const scope=/^[a-f0-9]{64}$/.test(diffSha??'')?'check-input:'+diffSha:null;
@@ -2271,8 +2303,8 @@ export class Workspace {
       const began=Date.now(), replyBudget=deferPending?Math.min(waitMs,CHECK_RESPONSE_MS):waitMs;
       const remaining=()=>Math.max(0,replyBudget-(Date.now()-began));
       const start=checkId=>deferPending
-        ?this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,remaining(),true,diffSha)
-        :this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,undefined,true,diffSha);
+        ?this.check(requestId,claimId,subject,checkId,worker,undefined,connectionId,remaining(),true,diffSha)
+        :this.check(requestId,claimId,subject,checkId,worker,undefined,connectionId,undefined,true,diffSha);
       const settle=async()=>{
         const work=this.checkEffects.get(requestId);
         if(!work||!this.activeChecks.has(requestId)) return;
@@ -2283,6 +2315,7 @@ export class Workspace {
       // A check the worker started (any check id) must end first, whether or not the bridge would start one itself: the snapshot
       // below cannot be taken while any check runs.
       await settle();
+      assertWorkerPhase();
       // Only host jobs get a bridge check; say so before materializing a worktree whose errors would hide this reason.
       if(a.execution!=='host') return skipped('execution_not_host');
       const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
@@ -2314,9 +2347,11 @@ export class Workspace {
         return reply;
       };
       const busyAfter=async result=>{
+        assertWorkerPhase();
         observed.checkRunId=result?.check_run_id??null;
         if(result?.status==='busy') return deferBusy();
         await settle();
+        assertWorkerPhase();
         // A bounded reply may have returned "running" even though its own row
         // reached busy before this finish could take a snapshot.
         return result?.status==='running'&&recordedBusy(observed.checkRunId)?deferBusy():null;
@@ -2366,7 +2401,7 @@ export class Workspace {
   }
   // Classify original output before redacting metadata and storing the row atomically;
   // preview truncation must not discard skipped-segment metadata.
-  recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined,finishFacts=null) {
+  recordCheckResult(result,output,checkedDiff=result.diff_sha256,connectionId=undefined,finishFacts=null,assertAuthority) {
     // Full plan/mount provenance exists only when this exact check phase ran, not for an install or busy host.
     // Named checks store no owner plan receipt (see check()); the projection
     // also fails closed when the result cannot name its expected base.
@@ -2375,6 +2410,7 @@ export class Workspace {
     const observed=ownerCheck?{...result,evidence:{...result.evidence,owner_check:ownerCheck}}:result;
     const saved=redactOutput(withCheckCoverage({...observed,outcome:checkRunOutcome(observed)},output.toString('utf8')));
     this.store.transaction(()=>{
+      assertAuthority?.();
       const grant=this.store.db.prepare('SELECT subject,worker,connection_id FROM claims WHERE request_id=? AND claim_id=?').get(saved.request_id,saved.claim_id);if(!grant) throw new Error('invalid claim');this.store.assertClaim(saved.request_id,saved.claim_id,grant.subject,grant.worker);const current=this.store.get(saved.request_id);if(current.status!=='claimed'||current.cancelled_at) throw closedWorkspace(current,saved.request_id,saved.claim_id);
       this.store.db.prepare('INSERT INTO check_runs(id,request_id,claim_id,check_id,exit_code,timed_out,output_artifact_id,output_sha256,duration_ms,created_at,diff_sha256,phase,evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(saved.id,saved.request_id,saved.claim_id,saved.check_id,saved.exit_code,Number(saved.timed_out),saved.output_artifact_id,saved.output_sha256,saved.duration_ms,new Date().toISOString(),checkedDiff,saved.phase,JSON.stringify(saved.evidence));
@@ -2394,7 +2430,7 @@ export class Workspace {
   // pinned base commit's package.json and lockfile (the owner's trust decision: the repository and check are allowlisted),
   // an absent entry is built once here instead of failing every check with an owner-only recovery command. A changed
   // manifest or lock is the worker's own input, so it is never installed here: the check fails as before.
-  async prepareDependencies(dir,baseSha,{repo=null,checkRunId=null}={}) {
+  async prepareDependencies(dir,baseSha,{repo=null,checkRunId=null,assertAuthority}={}) {
     const changedByJob=file=>{
       const code='dependencies_changed_by_job';
       throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use dependencies prepared from the base commit's manifests and lock only`),{code});
@@ -2429,7 +2465,9 @@ export class Workspace {
       } catch(error) {return error.code==='dependencies_unprepared';}
     };
     const prepare=async fn=>{
+      assertAuthority?.();
       const entry=await fn(dir);
+      assertAuthority?.();
       prepared=true;
       try {afterBridgePreparation(entry,repo,{...retention,mayEvict});}
       catch { /* a failed best-effort sweep must not fail a prepared check */ }
@@ -2456,7 +2494,7 @@ export class Workspace {
   // A job that changed a setup input is refused: the environment would not match the files the check runs on.
   prepareOwnerSetup(options) { return preparePreparedEnv(options); }
   async prepareEnvironment(dir,baseSha,ownerSpec,spec,options={}) {
-    const {repo=null,budgets,maskPaths=[],cancelled}=options;
+    const {repo=null,budgets,maskPaths=[],cancelled,assertAuthority}=options;
     // Recheck the digest before touching the base or preparing anything.
     // planDigest audit: the only caller passing a frozen digest is owner verification, with
     // frozen.checkDigests[check_id] -- fingerprint(normalizeOwnerCheck(spec) minus
@@ -2488,7 +2526,7 @@ export class Workspace {
       const run=spawnSync('/bin/sh',['-c','git -C "$1" archive --format=tar "$2" | tar -x -C "$3"','sh',dir,baseSha,destination],{env:gitEnv(),stdio:['ignore','ignore','pipe'],timeout:300000});
       if(run.status!==0) throw Object.assign(new Error(`dependencies_install_failed: could not copy the base commit for setup (${String(run.stderr??'').trim().slice(0,300)||run.error?.message||'exit '+run.status})`),{code:'dependencies_install_failed'});
     };
-    const prepared=await this.prepareOwnerSetup({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:runHostBudget,cancelled,masks:maskPaths,companionMount,
+    const prepared=await this.prepareOwnerSetup({dir,setup,toolchain,repo,read:name=>baseBlob(dir,baseSha,name),budgets,exportBase,run:options=>{assertAuthority?.();return runHostBudget(options);},cancelled,masks:maskPaths,companionMount,
       companion:verified?{repo:verified.receipt.repo,path:verified.receipt.path,digest:verified.receipt.digest}:null,
       maskPaths:source=>maskPaths.filter(name=>inspectMaskEntry(source,name)!==null)});
     return {state:prepared.state,toolchain:bound,preparedEnv:{treePath:prepared.treePath},...receipt(prepared),...(companion?{companion,companionMount}:{})};
@@ -2507,7 +2545,8 @@ export class Workspace {
     });
   }
 
-  async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted,singleAttempt=false}={}) {
+  async runAdmittedCheck(requestId,dir,command,spec,{cancelled,checkRunId,repo=null,checkId=null,expectedSpec=null,executionInputSha256=null,onStarted,singleAttempt=false,assertAuthority}={}) {
+    assertAuthority?.();
     // Policy is rechecked at the only launch boundary; repository metadata
     // cannot opt the operator in or bypass the whole-repository read grant.
     const refusal=hostCheckRefusal(this.store.get(requestId).assignment,repo,checkId,expectedSpec,excludedPathsAbsent(dir,this.store.get(requestId).assignment));
