@@ -1,4 +1,5 @@
 import {SUCCESSOR_CAPACITY_FULL,safeSuccessorCapacityRefusal} from './w4-successor-capacity.mjs';
+import {ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
 import http from 'node:http';
 import { adminSocketPathError } from './admin-socket.mjs';
 import { safeRequesterAdvice, isContinuingSelectionCode } from './requester-advice.mjs';
@@ -73,7 +74,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             requestId:res.headers['x-dalan-w2-request'],receiptId:res.headers['x-dalan-w2-receipt'],offset:res.headers['x-dalan-w2-offset']});
         }
         if (responseType==='artifact' && res.statusCode===200) {
-          return resolve({bytes:data,sha256:res.headers['x-artifact-sha256']});
+          return resolve({bytes:data,sha256:res.headers['x-artifact-sha256'],
+            requestId:res.headers['x-dalan-artifact-work'],artifactId:res.headers['x-dalan-artifact-id']});
         }
         const out = data.toString('utf8');
         let value;
@@ -94,7 +96,8 @@ export function adminRequest(socket, route, { method = 'GET', payload, token, su
             isContinuingSelectionCode(value.code)?{code:value.code,...(typeof value.detail==='string'?{detail:value.detail.slice(0,400)}:{}),...(url.pathname==='/submit'?{action:'submit'}:{})}:{},
             value.code==='subagent_offer_unresolved'&&url.pathname==='/submit'&&typeof value.unresolved_request_id==='string'?{code:value.code,unresolved_request_id:value.unresolved_request_id.slice(0,128),remedies:['wait','stop','overlap']}:{},
             (['unknown_request','owner_unattributable'].includes(value.code)||
-              url.pathname==='/get'&&['work_offer_conflict','work_offer_unverified'].includes(value.code))?{code:value.code}:{},
+              url.pathname==='/get'&&['work_offer_conflict','work_offer_unverified'].includes(value.code)||
+              url.pathname==='/artifact'&&[ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH].includes(value.code))?{code:value.code}:{},
             advice.length?{requester_advice:advice,owner_access_unavailable:advice.some(item=>item.code==='owner_access_unavailable')}:{}));
         }
         else resolve(value);

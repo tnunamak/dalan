@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {test} from 'node:test';
+import {workArtifactProjection,bindWorkArtifact} from '../src/scoped-artifact-projection.mjs';
 import {createRequesterWorkRoute,handleFrame} from '../src/mcp-stdio.mjs';
 
 const handle='sg_'+'h'.repeat(43), work='fixture_artifact_job', art='art_fixture_sealed';
 const bytes=Buffer.from('B7-PARITY-1545\n'),sha256=createHash('sha256').update(bytes).digest('hex');
 const command={jsonrpc:'2.0',id:7,method:'tools/call',params:{name:'dalan_work_artifact',
   arguments:{subagent_id:handle,request_id:work,artifact_id:art}}};
-function fixture({wrongWork=false,wrongHandle=false,foreign=false,mismatch=false,wrongHeader=false,wrongSize=false,missing=false,large=false,badDigest=false,legacyOwner=false}={}){
+function fixture({wrongWork=false,wrongHandle=false,foreign=false,mismatch=false,wrongHeader=false,wrongSize=false,missing=false,large=false,badDigest=false,legacyOwner=false,httpWork=work,httpArtifact=art,omitIdentity=false}={}){
   const calls=[];
   const alternateOwnerAccess=()=> 'fixture-home-authority';
   const run=createRequesterWorkRoute({credential:value=>value===handle?'fixture-authority':'no authority',
@@ -19,10 +20,10 @@ function fixture({wrongWork=false,wrongHandle=false,foreign=false,mismatch=false
     if(route==='/get?id='+work+'&peek=1')return {request_id:wrongWork?'other_fixture_artifact_job':work,
       ...(legacyOwner?{}:{subagent_id:wrongHandle?'sg_'+'f'.repeat(43):handle}),status:'claimed',
       artifacts:missing?[]:[{id:art,size:large?512*1024+1:wrongSize?14:15,sha256:badDigest?'fixture-not-a-digest':sha256}]};
-    assert.equal(route,'/artifact?id='+art);
+    assert.ok(['/artifact?id='+art,'/artifact?id='+art+'&work='+work].includes(route));
     assert.equal(options.responseType,'artifact');
     assert.equal(options.maxResponseBytes,512*1024);
-    return {bytes:mismatch?Buffer.from('B7-PARITY-xxxx\n'):bytes,sha256:wrongHeader?'0'.repeat(64):sha256};
+    return {bytes:mismatch?Buffer.from('B7-PARITY-xxxx\n'):bytes,sha256:wrongHeader?'0'.repeat(64):sha256,...(omitIdentity?{}:{requestId:httpWork,artifactId:httpArtifact})};
   }});
   return {calls,dispatch:()=>handleFrame(command,{requesterWork:run})};
 }
@@ -38,7 +39,7 @@ test('MCP requester advertises exact work artifact and returns original sealed b
   assert.equal(v.type,'resource');
   assert.equal(v.resource.mimeType,'application/octet-stream');
   assert.deepEqual(Buffer.from(v.resource.blob,'base64'),bytes);
-  assert.equal(f.calls.length,2);
+  assert.deepEqual(f.calls.map(x=>x.route),['/get?id='+work+'&peek=1','/artifact?id='+art+'&work='+work]);
 });
 test('foreign, wrong work or handle, unlisted and invalid metadata have one opaque error',async()=>{
   let opaque;
@@ -73,7 +74,7 @@ test('legacy work-bound owner reads keep small-byte behavior without receiving o
   const small=fixture({legacyOwner:true}),smallReply=(await small.dispatch()).result;
   assert.equal(smallReply.isError,undefined);
   assert.deepEqual(Buffer.from(smallReply.content[0].resource.blob,'base64'),bytes);
-  assert.deepEqual(small.calls.map(x=>x.route),['/get?id='+work+'&peek=1','/get?id='+work+'&peek=1','/artifact?id='+art]);
+  assert.deepEqual(small.calls.map(x=>x.route),['/get?id='+work+'&peek=1','/get?id='+work+'&peek=1','/artifact?id='+art+'&work='+work]);
 
   const large=fixture({legacyOwner:true,large:true}),largeReply=(await large.dispatch()).result;
   const opaque=(await fixture({missing:true}).dispatch()).result;
@@ -87,4 +88,44 @@ test('incorrect digest, missing hash agreement or wrong byte size returns no byt
     assert.ok(!r.content.some(x=>x.type==='resource'));
     assert.equal(f.calls.length,2,mode);
   }
+});
+
+test('native artifact response requires the exact work and artifact identity from HTTP, even for equal bytes',async()=>{
+  for(const flags of [{httpWork:'different_fixture_work'},{httpArtifact:'art_other_fixture'},{omitIdentity:true}]){
+    const f=fixture(flags),r=(await f.dispatch()).result;
+    assert.equal(r.isError,true);
+    assert.equal(r.structuredContent.code,'native_http_identity_mismatch');
+    assert.ok(!r.content.some(x=>x.type==='resource'));
+    assert.equal(f.calls.length,2,'never retry via an unbound artifact read');
+  }
+});
+test('onward recipient or credential fields are refused before opening a local proof or receiver',async()=>{
+  for(const key of ['recipient','onward_credential','destination','credential']){
+    const candidate=structuredClone(command);
+    candidate.params.arguments[key]='inert-private-fixture-value';
+    const r=(await handleFrame(candidate,{requesterWork:()=>assert.fail('no owner call or recipient dispatch')})).result;
+    assert.equal(r.isError,true);
+    assert.equal(r.structuredContent.code,'onward_projection_unqualified');
+    assert.doesNotMatch(JSON.stringify(r),/inert-private-fixture-value/);
+  }
+});
+
+test('private HTTP joins the exact work before reading metadata; plain local read remains separate',()=>{
+  assert.equal(workArtifactProjection(new URLSearchParams({id:art}),'GET'),null);
+  for(const [query,method,code] of [
+    ['id='+art+'&work='+work+'&work=second_work','GET','native_http_identity_mismatch'],
+    ['id='+art+'&work='+work,'POST','native_http_identity_mismatch'],
+    ['id='+art+'&work='+work+'&credential=fictional','GET','onward_projection_unqualified'],
+    ['id='+art+'&recipient=fictional','GET','onward_projection_unqualified'],
+    ['id='+art+'&work='+work+'&w2_offset=0','GET','native_http_identity_mismatch'],
+  ]) assert.throws(()=>workArtifactProjection(new URLSearchParams(query),method),{code});
+  const projection=workArtifactProjection(new URLSearchParams({id:art,work}),'GET');
+  const trace=[];
+  const authenticate=id=>trace.push(['auth',id]);
+  assert.throws(()=>bindWorkArtifact({projection,authenticate(){throw new Error('fixture denied');},
+    find(){assert.fail('not authorized to find any artifact');}}),/fixture denied/);
+  for(const row of [undefined,{request_id:'other_fixture_work'}])
+    assert.throws(()=>bindWorkArtifact({projection,authenticate,find(){return row;}}),{code:'native_http_identity_mismatch'});
+  assert.deepEqual(bindWorkArtifact({projection,authenticate,find:id=>{trace.push(['find',id]);return {request_id:work};}}),{request_id:work});
+  assert.deepEqual(trace,[['auth',work],['auth',work],['auth',work],['find',art]]);
 });

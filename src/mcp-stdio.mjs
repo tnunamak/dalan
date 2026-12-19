@@ -1,3 +1,4 @@
+import {artifactProjectionRefusal,matchesArtifactProjection,requestsOnwardProjection,ONWARD_PROJECTION_UNQUALIFIED,NATIVE_HTTP_IDENTITY_MISMATCH} from './scoped-artifact-projection.mjs';
 import {requesterWaitDefaultSec as WAIT_DEFAULT,requesterWaitMaxSec as WAIT_MAX,requesterWaitSeconds,requesterWaitMaxFor,requesterWaitChildMs,requesterWaitExitCodes} from './requester-wait-budget.mjs';
 import {PassThrough, Writable} from 'node:stream';
 import {StdioServerTransport} from '@modelcontextprotocol/server/stdio';
@@ -848,9 +849,11 @@ export function createRequesterWorkRoute({call, credential, homeCredential,saved
     if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||
       !Number.isSafeInteger(size)||size<0||size>MCP_ARTIFACT_MAX_BYTES)throw reject();
     let body;
-    try {body=await call('/artifact?id='+esc(id),{method:'GET',token:holder.token,
+    const wrongIdentity=()=>unavailable(NATIVE_HTTP_IDENTITY_MISMATCH,artifactProjectionRefusal(NATIVE_HTTP_IDENTITY_MISMATCH).message);
+    try {body=await call('/artifact?id='+esc(id)+'&work='+esc(work),{method:'GET',token:holder.token,
       responseType:'artifact',maxResponseBytes:MCP_ARTIFACT_MAX_BYTES});}
-    catch {throw reject();}
+    catch(error) {throw error?.code===NATIVE_HTTP_IDENTITY_MISMATCH?wrongIdentity():reject();}
+    if(!matchesArtifactProjection(body,work,id))throw wrongIdentity();
     if(!Buffer.isBuffer(body?.bytes)||body.bytes.length!==size||body.sha256!==sha256||
       createHash('sha256').update(body.bytes).digest('hex')!==sha256)throw reject();
     const structuredContent={subagent_id:handle,request_id:work,artifact_id:id,sha256,size};
@@ -1240,6 +1243,10 @@ export async function handleFrame(message, {requesterWork=localRequesterWork,sig
         }
         const workTool = workTools.find(tool=>tool.name===params.name);
         if(workTool) {
+          if(workTool.name==='dalan_work_artifact'&&[params.arguments,params._meta].some(value=>isRecord(value)&&requestsOnwardProjection(Object.keys(value)))) {
+            const refusal=artifactProjectionRefusal(ONWARD_PROJECTION_UNQUALIFIED);
+            return ok(asResult({isError:true,value:{code:refusal.code,error:refusal.message}}));
+          }
           if(isRecord(params.arguments)&&params.arguments.require_native_tasks===true) {
             if(!hasTasks)return missingTasks();
             return rpcError(id,-32602,'This ordinary application tool does not use native Tasks; call dalan_delegate explicitly.');
