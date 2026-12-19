@@ -234,6 +234,11 @@ import { currentTransportSession, migrateTransportSessions } from './transport-s
 import { createPublicationOperations, migratePublicationBinding, migratePublicationOperations } from './publication-operations.mjs';
 // v3 Amendment 3 item 4: every route receives a terminal result with its verification leg settled or
 // typed not run. A result's delivery waits while its same-leg verification obligation is still open.
+// Webhook events are not T3 sends, even if their job uses a T3 owner route.
+const EXCLUDE_T3_RECOVERY=` AND (kind='event' OR NOT EXISTS (
+  SELECT 1 FROM assignments a WHERE a.request_id=notifications.request_id
+  AND (a.delivery_adapter='t3' OR (a.delivery_adapter IS NULL AND (a.delivery='t3' OR a.delivery GLOB 't3:*')))
+))`;
 const RESULT_SETTLED="NOT EXISTS(SELECT 1 FROM delegated_result_obligations d JOIN delegated_result_obligations v ON v.report_id=d.report_id AND v.kind='verification' AND v.state='open' WHERE d.kind='delivery' AND d.operation_id=notifications.id)";
 
 function canonical(value) {
@@ -8035,11 +8040,11 @@ export class Store {
     return {count:row.n,oldest_valid_until:row.oldest??null};
   }
   deliveryMuted(id) { return !!this.db.prepare('SELECT 1 FROM assignment_delivery_mutes WHERE request_id=?').get(id); }
-  suppressFinishedQuestions(requestId=null) {
+  suppressFinishedQuestions(requestId=null,{keepT3=false}={}) {
     // One job, or every finished job. The two statements are not merged with `? IS NULL OR`: that form defeats the request_id index
     // and scanned every pending row on each finish.
     const supersede="UPDATE notifications SET state='suppressed',last_error='result superseded question' WHERE (kind='blocker' OR kind='wait' AND body IS NOT NULL) AND state IN ('pending','failed')";
-    if(requestId===null) this.db.prepare(`${supersede} AND request_id IN (SELECT request_id FROM assignments WHERE status='finished')`).run();
+    if(requestId===null) this.db.prepare(`${supersede}${keepT3?EXCLUDE_T3_RECOVERY:''} AND request_id IN (SELECT request_id FROM assignments WHERE status='finished')`).run();
     else this.db.prepare(`${supersede} AND request_id=? AND request_id IN (SELECT request_id FROM assignments WHERE status='finished' AND request_id=?)`).run(requestId,requestId);
   }
   quietDelivery(id,reason) {
@@ -8523,7 +8528,9 @@ export class Store {
     });
   }
   recoverSends() { return this.transaction(() => {
-    const rows=this.db.prepare("SELECT id,kind,request_id,subscription_id,wake_kind FROM notifications WHERE state='sending'").all();
+    const keepT3=readEnv('DALAN_T3_DRY_RUN')==='1';
+    const recoveryFilter=keepT3?EXCLUDE_T3_RECOVERY:'';
+    const rows=this.db.prepare(`SELECT id,kind,request_id,subscription_id,wake_kind FROM notifications WHERE state='sending'${recoveryFilter}`).all();
     for (const row of rows) {
       const ordinary=row.kind==='event'&&['submit','rewake'].includes(row.wake_kind)&&this.ordinaryRewake(
         this.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(row.subscription_id),row.request_id);
@@ -8532,12 +8539,12 @@ export class Store {
       openNoticeReconcile(this,row.id);
       if(row.request_id&&['t3','blocker','watch'].includes(row.kind)) this.lifecycle(row.request_id,'delivery_uncertain','system',`${row.kind}: interrupted send`);
     }
-    for(const row of this.db.prepare("SELECT * FROM notifications WHERE state='waiting'").all()) {
+    for(const row of this.db.prepare(`SELECT * FROM notifications WHERE state='waiting'${recoveryFilter}`).all()) {
       // Absence of a local waiter Map is not evidence that another process died.
       if(!waiterOwnerGone(row.attempt_id)) continue;
       if(!this.suppressStaleQuestion(row)) this.db.prepare("UPDATE notifications SET state='pending',next_at=0,last_error='waiter owner exited' WHERE id=? AND state='waiting'").run(row.id);
     }
-    this.suppressFinishedQuestions();
+    this.suppressFinishedQuestions(null,{keepT3});
     return rows;
   }); }
   workerWakeSourceReady(row,blocked=this.destinationBlockRecheck()) {

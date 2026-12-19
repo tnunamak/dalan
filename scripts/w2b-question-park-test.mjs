@@ -652,3 +652,69 @@ test('T3 dry-run cannot reserve or settle a durable notice, and it stays recover
   assert.deepEqual(await destination.releaseHeld(),[]);
   assert.deepEqual(persisted(),held,'held delivery is not retired or promoted during dry run');
 });
+
+function submitRecoveryFixture(store,id,mode='t3') {
+  const delivery=mode==='t3'?{mode,threadId:TRACE_THREAD}:{mode,address:'claude:'+TRACE_THREAD};
+  store.submit(payload(id),delivery,TRACE_ENV,'owner',...Array(24).fill(undefined),'owner-digest');
+}
+
+test('T3 dry-run startup recovery leaves notice and lifecycle intact without skipping other routes',t=>{
+  const {store}=open(); t.after(()=>store.db.close());
+  submitRecoveryFixture(store,'dry-startup');
+  ask(store,'dry-startup',claim(store,'dry-startup'),'dry-startup-q');
+  const item=noticeFor(store,'dry-startup','blocker');
+  assert.ok(store.startAttempt(item.id));
+  const other='startup-resume';
+  submitRecoveryFixture(store,other,'resume');
+  ask(store,other,claim(store,other),'startup-resume-q');
+  const otherItem=noticeFor(store,other,'blocker');
+  assert.ok(store.startAttempt(otherItem.id));
+  const snapshot=()=>({
+    row:store.db.prepare('SELECT * FROM notifications WHERE id=?').get(item.id),
+    lifecycle:store.get(item.request_id).lifecycle_events,
+  });
+  const before=snapshot();
+  const previous=process.env.DALAN_T3_DRY_RUN;
+  t.after(()=>{ if(previous===undefined) delete process.env.DALAN_T3_DRY_RUN; else process.env.DALAN_T3_DRY_RUN=previous; });
+  process.env.DALAN_T3_DRY_RUN='1';
+  store.recoverSends();
+  assert.deepEqual(snapshot(),before);
+  assert.equal(noticeState(store,otherItem.id),'uncertain');
+  process.env.DALAN_T3_DRY_RUN='0';
+  store.recoverSends();
+  assert.equal(noticeState(store,item.id),'uncertain');
+  assert.notDeepEqual(snapshot().lifecycle,before.lifecycle);
+});
+
+test('T3 dry-run explicit operator reconcile does not read transcript or settle a notice',async t=>{
+  const {store}=open(); t.after(()=>store.db.close());
+  submitRecoveryFixture(store,'dry-explicit');
+  ask(store,'dry-explicit',claim(store,'dry-explicit'),'dry-explicit-q');
+  const item=noticeFor(store,'dry-explicit','blocker');
+  const started=store.startAttempt(item.id,null);
+  store.finishAttempt(item.id,started.attempt_id,'uncertain','fixture interrupted');
+  // Compile only the actual reconciler and its fence; importing server.mjs would bind real listeners.
+  const {readFileSync}=await import('node:fs');
+  const server=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
+  const source=server.slice(server.indexOf('const reconciliationFence='),server.indexOf('async function reconcileTick()'));
+  assert.ok(source.startsWith('const reconciliationFence='));
+  let reads=0,dry=true;
+  const destinations={for:async mode=>{
+    assert.match(mode,/^t3:/);
+    return {isDryRun:()=>dry,reconcile:async()=>{reads++;return {state:'confirmed',reason:'fake transcript marker'};}};
+  }};
+  const reconcile=Function('store','destinations','withReconcileLock',source+'\nreturn reconcileRequest;')(store,destinations,fn=>fn());
+  const snapshot=()=>({
+    row:store.db.prepare('SELECT * FROM notifications WHERE id=?').get(item.id),
+    lifecycle:store.get(item.request_id).lifecycle_events,
+  });
+  const before=snapshot();
+  const dryRun=await reconcile(item.request_id);
+  assert.equal(reads,0,'dry run may not even request transcript evidence');
+  assert.equal(dryRun[0]?.state,'dry_run');
+  assert.deepEqual(snapshot(),before);
+  dry=false;
+  assert.equal((await reconcile(item.request_id))[0]?.state,'confirmed');
+  assert.equal(reads,1);
+  assert.equal(noticeState(store,item.id),'delivered');
+});

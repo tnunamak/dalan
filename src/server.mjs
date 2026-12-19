@@ -4224,6 +4224,7 @@ async function reconcileRequest(requestId) {
         return [{id:item.id,state:'deferred',reason:'minimum observation interval is 60 seconds; clock or prior observation is invalid'}];
     }
     const row=store.get(item.request_id),destination=await destinations.for(row.delivery_mode);
+    if(destination?.isDryRun?.()) return [{id:item.id,state:'dry_run',reason:'T3 dry run; no reconciliation attempted'}];
     const outcome=await destination.reconcile(item,row);
     store.reconciled(item.id,outcome.state==='confirmed'?'delivered':'uncertain',outcome.reason||'marker found',reconciliationFence(item,row));
     return [{id:item.id,state:outcome.state,reason:outcome.reason||null}];
