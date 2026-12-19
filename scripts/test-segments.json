@@ -606,7 +606,6 @@
   "node --test src/lent-tools.test.mjs",
   "node --test src/lent-attach.test.mjs",
   "node --test src/lent-claim-activity.test.mjs",
-  "node --test src/lent-run-qualification.test.mjs",
   "node --test src/worker-run-cap.test.mjs",
   "node --test scripts/w2-inbox-question-test.mjs",
   "node --test scripts/w2-return-journal-test.mjs",
@@ -900,5 +899,6 @@
   "timeout --kill-after=5s 60s node scripts/wake-resource-test.mjs --isolated-resource",
   "node --test scripts/host-budget-reclaim-fixture.test.mjs",
   "timeout --kill-after=5s 110s node scripts/host-budget-reclaim-resource-test.mjs",
-  "node --test scripts/harness-operation-contract.test.mjs"
+  "node --test scripts/harness-operation-contract.test.mjs",
+  "node --test src/lent-run-qualification.test.mjs"
 ]
