@@ -2,6 +2,7 @@
 // suspend and reboot treated as ambiguity, requalification with drain-before-reopen, the protected high-water, the
 // incident service (acknowledgement, reminder, backup escalation, missing monitor), the version-skew pause, lazy
 // settle on read, and a capacity cut that keeps every existing obligation.
+import './w4-darwin-boot-clock.test.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
