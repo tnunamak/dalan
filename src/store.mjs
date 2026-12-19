@@ -8408,6 +8408,11 @@ export class Store {
     // Authorize and timestamp the report at the insert, after evidence capture.
     const recordedAt=this.nowMs();
     if(this.facadeWithdrawalDue(id,recordedAt)) throw new FacadeFinishCutoff(recordedAt);
+    // Revalidate the ordinary grant after all evidence capture, even if the
+    // request did not name an uploaded attachment. Accepted replays and
+    // cancelled audit-only reports already took their separate exits above.
+    const grantAtInsert=this.assertFinishClaim(id,claimId,subject,worker);
+    this.assertMutationConnection(id,grantAtInsert,connectionId);
     this.db.prepare('INSERT INTO reports(request_id,claim_id,outcome,summary,result,receipt_id,created_at,late,workspace_evidence,worker) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,claimId,outcome,summary,result,receipt,iso(recordedAt),0,encodedEvidence,worker);
     this.insertWorkerPublished(id,claimId,workerPublished);
     // completed means the worker filed its terminal report; acceptance is only ever the owner's accept event.

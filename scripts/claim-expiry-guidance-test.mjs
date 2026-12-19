@@ -19,6 +19,19 @@ function refusal(fn) {
   try{return JSON.parse(error.message);}catch{return {error:error.code,message:error.message};}
 }
 try {
+  const atCutoff=make('finish-capture-cutoff');
+  let captured=false;
+  const late=refusal(()=>store.finish('finish-capture-cutoff',atCutoff.claim_id,'completed','fixture','fixture result',
+    'subject',null,'dot',null,()=>{captured=true;now+=100;return null;}));
+  assert.ok(captured);
+  assert.equal(late.error,'lease_expired');
+  assert.equal(store.db.prepare("SELECT count(*) n FROM reports WHERE request_id='finish-capture-cutoff'").get().n,0);
+  store.cancel('finish-capture-cutoff');
+  const within=make('finish-capture-in-time');
+  const accepted=store.finish('finish-capture-in-time',within.claim_id,'completed','fixture','fixture result',
+    'subject',null,'dot',null,()=>{now+=99;return null;});
+  assert.equal(accepted.status,'finished');
+
   const a=make('expired-question');
   store.askQuestion('expired-question',a.claim_id,'Q','Which?','subject');
   now+=100;
