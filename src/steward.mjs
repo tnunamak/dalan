@@ -93,37 +93,58 @@ export async function runStewardPass({ policy, record, ops, now = () => new Date
     // Every receipt submitted since a little before the cutover, minus what is already settled. The extra 48 hours let a job
     // submitted shortly before the cutover and finished after it publish; publish_since still decides by the finish time.
     const sinceMs = Date.parse(policy.publish_since) - SUBMIT_LEAD_MS;
-    const candidates = [], legacy = [];
+    const candidates = [];
     const legacyIds = new Set();
     const settled = record.settledPublishIds(policy.policy_sha256, { legacyOwnerDenials: legacyIds });
-    for (const item of await ops.scanReceipts({ sinceMs, settled })) {
-      if (STEWARD_JOB.test(item.id)) { ineligible(item.id, 'steward_job'); continue; }
-      (legacyIds.has(item.id) ? legacy : candidates).push(item);
-    }
-    // Recheck old ambiguous denials only through the ordinary receipt path. Rotate a small cohort so one
-    // unreadable receipt cannot keep the same jobs at the front. A conclusive item result migrates the row.
-    legacy.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    // Recheck ambiguous denials only through the ordinary receipt path. Preselect a rotating cohort from the
+    // recorded IDs and treat the rest as settled for this scan, so the bound covers receipt-header reads as
+    // well as owner-state calls; without this every legacy header would be opened on every pass.
+    const legacy = [...legacyIds].sort();
     const previous = record.get(LEGACY_OWNER_DENIAL_CURSOR)?.detail ?? '';
-    const next = legacy.findIndex(item => item.id > previous);
+    const next = legacy.findIndex(id => id > previous);
     const start = next < 0 ? 0 : next;
     const recheck = [...legacy.slice(start), ...legacy.slice(0, start)].slice(0, LEGACY_OWNER_DENIALS_PER_PASS);
-    for (const item of recheck) candidates.push(item);
-    if (recheck.length) write(() => record.note(LEGACY_OWNER_DENIAL_CURSOR, 'owner-state', 'migration', recheck.at(-1).id));
+    const recheckIds = new Set(recheck);
+    for (const id of legacy) if (!recheckIds.has(id)) settled.add(id);
+    for (const item of await ops.scanReceipts({ sinceMs, settled })) {
+      if (STEWARD_JOB.test(item.id)) { ineligible(item.id, 'steward_job'); continue; }
+      candidates.push(item);
+    }
     const options = {
       onUnreadable: (id, error) => errors.push({ object: id, message: `its state could not be read: ${first(error?.message)}` }),
       onItemError: (id, message, classification) => {
         const reason = first(message);
+        // Only a recorded not_owned denial is cohort-bound; a legacy note for another error (for example
+        // temporarily_unavailable) is not a denial and must not hide the job or suppress a fresh error.
+        const denialRow = parse(record.get(`ineligible:${id}`)?.detail).reason === 'owner_state_error: not_owned';
         if (reason === 'not_owned' && classification === OWNER_DENIAL_CLASSIFICATION) {
-          if (!record.get(`ineligible:${id}`)) errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
+          if (!denialRow) errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
           ineligible(id, 'owner_state_error: not_owned', { policyBound: true, classification });
           return;
         }
-        // An old bridge's unclassified denial is ambiguous; never upgrade it into a permanent refusal.
-        if (reason !== 'not_owned') write(() => record.forget(`ineligible:${id}`));
+        if (reason === 'not_owned') {
+          // An unclassified denial is ambiguous (an old bridge, or a newer steward than the bridge): never
+          // upgrade it into a permanent refusal, but record it like a legacy denial so later passes recheck
+          // it only inside the bounded cohort instead of re-asking every pass. Report it once, when first seen.
+          if (!denialRow) errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
+          ineligible(id, 'owner_state_error: not_owned');
+          return;
+        }
+        // Any other item error (for example temporarily_unavailable during an outage) is not conclusive for
+        // a recorded denial: keep that row in its cohort rather than forgetting it into an unbounded
+        // every-pass candidate, and do not re-report it. Only a conclusive status above or a proven denial
+        // forgets or upgrades a denial row. With no denial row, forget any stale note and report the error
+        // so the job is read again on a later pass.
+        if (denialRow) return;
+        write(() => record.forget(`ineligible:${id}`));
         errors.push({ object: id, message: `its owner state could not be read: ${reason}` });
       },
     };
-    for (const job of await ops.statuses(candidates, options)) {
+    const jobs = await ops.statuses(candidates, options);
+    // Advance the cohort cursor only after the read completes: a crash or transport failure before this
+    // point leaves the cursor where it was, so the same cohort is retried instead of skipped until wrap.
+    if (recheck.length) write(() => record.note(LEGACY_OWNER_DENIAL_CURSOR, 'owner-state', 'migration', recheck.at(-1)));
+    for (const job of jobs) {
       if (legacyIds.has(job.id)) write(() => record.forget(`ineligible:${job.id}`));
       if (job.status === 'cancelled') { ineligible(job.id, 'cancelled'); continue; }
       if (job.status !== 'finished') continue;

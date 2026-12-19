@@ -1212,6 +1212,81 @@ test('the steward rechecks legacy owner refusals in bounded cohorts, but never r
   assert.deepEqual(batches[2], []);
 });
 
+test('a fresh unclassified denial is recorded, rechecked in the cohort, reported once, and upgraded when proven', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  w.addJob(finishedJob('fresh-denial'));
+  const batches = [];
+  let classification;
+  w.ops.statuses = async (items, options) => {
+    batches.push(items.map(item => item.id));
+    for (const item of items) options.onItemError(item.id, 'not_owned', classification);
+    return [];
+  };
+  const first = await w.pass();
+  assert.deepEqual(first.errors.map(error => error.object), ['fresh-denial']);
+  const row = JSON.parse(w.record.get('ineligible:fresh-denial').detail);
+  assert.equal(row.reason, 'owner_state_error: not_owned');
+  assert.equal(row.classification, undefined, 'an unclassified denial is not upgraded');
+  const second = await w.pass();
+  assert.deepEqual(batches[1], ['fresh-denial'], 'the recorded denial is rechecked through the cohort');
+  assert.deepEqual(second.errors, [], 'a repeat unclassified denial is not reported again');
+  classification = 'owner_denial_v1';
+  const third = await w.pass();
+  assert.deepEqual(third.errors, []);
+  assert.equal(JSON.parse(w.record.get('ineligible:fresh-denial').detail).classification, 'owner_denial_v1', 'a proven denial migrates the row');
+  await w.pass();
+  assert.deepEqual(batches[3], [], 'a proven denial is never re-asked');
+});
+
+test('many legacy denials during an outage stay in the cohort and keep their rows', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  const ids = Array.from({ length: 70 }, (_, i) => `outage-${String(i).padStart(2, '0')}`);
+  for (const id of ids) {
+    w.addJob(finishedJob(id));
+    w.record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason: 'owner_state_error: not_owned', policy: 'policy-1' }));
+  }
+  const batches = [];
+  w.ops.statuses = async (items, options) => {
+    batches.push(items.map(item => item.id));
+    for (const item of items) options.onItemError(item.id, 'temporarily_unavailable');
+    return [];
+  };
+  for (let pass = 0; pass < 3; pass++) {
+    const result = await w.pass();
+    assert.deepEqual(result.errors, [], 'known denials do not re-report during the outage');
+  }
+  assert.deepEqual(batches.map(batch => batch.length), [32, 32, 32], 'each pass stays within the per-pass bound');
+  assert.deepEqual(batches[0], ids.slice(0, 32));
+  assert.deepEqual(batches[1], ids.slice(32, 64));
+  for (const id of ids) assert.ok(w.record.get(`ineligible:${id}`), `${id} keeps its legacy row`);
+  assert.ok(w.calls.scan[0].settled.has(ids[69]), 'non-cohort legacy receipts are skipped by the scan, bounding header reads');
+});
+
+test('the legacy cohort cursor advances only after the status read completes', async () => {
+  const w = world({ repos: { [REPO]: repoEntry() } });
+  const ids = Array.from({ length: 34 }, (_, i) => `cursor-${String(i).padStart(2, '0')}`);
+  for (const id of ids) {
+    w.addJob(finishedJob(id));
+    w.record.note(`ineligible:${id}`, id, 'ineligible', JSON.stringify({ reason: 'owner_state_error: not_owned', policy: 'policy-1' }));
+  }
+  const batches = [];
+  let fail = true;
+  w.ops.statuses = async (items) => {
+    batches.push(items.map(item => item.id));
+    if (fail) throw new Error('transport down');
+    return items.map(item => ({ id: item.id, status: 'finished' }));
+  };
+  const failed = await w.pass();
+  assert.equal(failed.errors.length, 1);
+  assert.equal(w.record.get('legacy-owner-denial-cursor'), null, 'a failed read does not advance the cursor');
+  fail = false;
+  await w.pass();
+  assert.deepEqual(batches[1], ids.slice(0, 32), 'the same cohort is retried after the failure');
+  assert.equal(w.record.get('legacy-owner-denial-cursor').detail, ids[31]);
+  await w.pass();
+  assert.deepEqual(batches[2], ids.slice(32));
+});
+
 test('a read-only open refuses a symlinked directory or record, and an empty record reads as empty', () => {
   const real = scratch('ro-real'), link = path.join(scratch('ro-links'), 'steward');
   fs.symlinkSync(real, link);
