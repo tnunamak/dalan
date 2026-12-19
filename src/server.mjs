@@ -4606,16 +4606,18 @@ const adminServer=http.createServer(async(req,res)=>{
   } finally { if(tracked)admittedInFlight--; }
 });
 
-let reconciliationFlight=null;
-async function withReconcileLock(work) {
-  while(reconciliationFlight) await reconciliationFlight.catch(()=>{});
-  const flight=Promise.resolve().then(work); reconciliationFlight=flight;
-  try { return await flight; } finally { if(reconciliationFlight===flight) reconciliationFlight=null; }
+let activeTickObservations=0;
+const reconciliationObservers=new Set();
+async function observeNotification(id,onBusy,work) {
+  if(reconciliationObservers.has(id)) return onBusy;
+  reconciliationObservers.add(id);
+  try { return await work(); }
+  finally { reconciliationObservers.delete(id); }
 }
-const reconciliationFence=(item,row)=>({attemptId:item.attempt_id,attemptStartedAt:item.attempt_started_at,body:item.body,argv:item.argv,threadId:row?.thread_id??null,environmentId:row?.environment_id??null,targetWorker:row?.target_worker??null,assignmentStatus:row?.status??null,deliveryMode:row?.delivery_mode??null,reportSnapshot:JSON.stringify(row?.report?{outcome:row.report.outcome,summary:row.report.summary,result:row.report.result}:null)});
+const reconciliationFence=(item,row)=>({observedState:item.state,lastReconciledAt:item.last_reconciled_at,nextAt:item.next_at,attemptId:item.attempt_id,attemptStartedAt:item.attempt_started_at,body:item.body,argv:item.argv,threadId:row?.thread_id??null,environmentId:row?.environment_id??null,targetWorker:row?.target_worker??null,assignmentStatus:row?.status??null,deliveryMode:row?.delivery_mode??null,reportSnapshot:JSON.stringify(row?.report?{outcome:row.report.outcome,summary:row.report.summary,result:row.report.result}:null)});
 async function reconcileRequest(requestId) {
-  return withReconcileLock(async()=>{
-    const item=store.uncertainOne(requestId); if(!item) return [];
+  const item=store.uncertainOne(requestId); if(!item) return [];
+  return observeNotification(item.id,[{id:item.id,state:'deferred',reason:'an observation for this notification is already in progress'}],async()=>{
     const now=store.nowMs();
     if(!Number.isFinite(now)||!Number.isInteger(now)||!Number.isFinite(new Date(now).getTime()))
       return [{id:item.id,state:'deferred',reason:'clock is invalid; reconciliation remains conservative'}];
@@ -4633,12 +4635,16 @@ async function reconcileRequest(requestId) {
   });
 }
 async function reconcileTick() {
-  return withReconcileLock(async()=>{
-    const unknown=[];
-    // These probes read only the local ACK ledger; no transcript/network lookup.
-    // Check positive evidence for every candidate before applying its age policy.
-    for(const item of store.uncertainBatch()) {
+  // Bound periodic observation concurrency without making a stuck adapter
+  // prevent later ticks from visiting other rows.
+  const room=25-activeTickObservations;
+  if(room<=0) return;
+  // These probes read only the local ACK ledger; no transcript/network lookup.
+  const observations=store.uncertainBatch(undefined,room,reconciliationObservers).map(item=>observeNotification(item.id,null,async()=>{
+    activeTickObservations++;
+    try {
       const row=item.request_id?store.get(item.request_id):null;
+      const fence=reconciliationFence(item,row);
       let outcome={state:'ambiguous',reason:'bounded positive observation unsupported'};
       if(item.kind==='event') {
         const sub=store.db.prepare('SELECT * FROM subscriptions WHERE id=?').get(item.subscription_id);
@@ -4652,11 +4658,16 @@ async function reconcileTick() {
         const destination=row&&await destinations.for(row.delivery_mode);
         if(typeof destination?.reconcilePositiveAck==='function') outcome=await destination.reconcilePositiveAck(item,row);
       }
-      const changed=store.reconciled(item.id,outcome.state==='confirmed'?'delivered':'uncertain',outcome.reason||'positive acknowledgment found',reconciliationFence(item,row));
-      if(changed&&outcome.state!=='confirmed') unknown.push(item.id);
-    }
-    for(const item of store.releaseAgedUncertain(unknown)) log({kind:'uncertain_delivery_terminal',...item,policy:'uncertain_delivery_age_limit'});
-  });
+      const released=store.inTransaction(()=>{
+        const confirmed=outcome.state==='confirmed';
+        const changed=store.reconciled(item.id,confirmed?'delivered':'uncertain',outcome.reason||'positive acknowledgment found',fence);
+        return changed&&!confirmed?store.releaseAgedUncertain([item.id]):[];
+      });
+      for(const item of released) log({kind:'uncertain_delivery_terminal',...item,policy:'uncertain_delivery_age_limit'});
+    } finally { activeTickObservations--; }
+  }));
+  const failed=(await Promise.allSettled(observations)).find(result=>result.status==='rejected');
+  if(failed) throw failed.reason;
 }
 let delivering=false;
 async function drain() {

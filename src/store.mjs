@@ -9428,15 +9428,20 @@ export class Store {
   uncertain(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND (? IS NULL OR request_id=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC").all(id??null,id??null); }
   uncertainOne(id) { return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','break') AND request_id=? ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC LIMIT 1").get(id)??null; }
   uncertainDue(now=this.nowMs()) { return this.uncertainBatch(now,1)[0]??null; }
-  uncertainBatch(now=this.nowMs(),limit=25) {
+  uncertainBatch(now=this.nowMs(),limit=25,excluding=null) {
     if(!Number.isFinite(now)||!Number.isInteger(now)||!Number.isFinite(new Date(now-60000).getTime())) return [];
     if(!Number.isInteger(limit)||limit<1||limit>25) throw new Error('invalid reconciliation batch limit');
-    return this.db.prepare("SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','event') AND next_at<=? AND (last_reconciled_at IS NULL OR last_reconciled_at<=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC,id ASC LIMIT ?").all(now,iso(now-60000),limit);
+    const sql="SELECT * FROM notifications WHERE state IN ('uncertain','uncertain_terminal') AND kind IN ('t3','watch','blocker','event') AND next_at<=? AND (last_reconciled_at IS NULL OR last_reconciled_at<=?) ORDER BY COALESCE(last_reconciled_at,'') ASC,created_at ASC,id ASC";
+    const cutoff=iso(now-60000);
+    if(!excluding?.size) return this.db.prepare(sql+" LIMIT ?").all(now,cutoff,limit);
+    return this.db.prepare(sql).iterate(now,cutoff).filter(row=>!excluding.has(row.id)).take(limit).toArray();
   }
-  reconciled(id,state,reason,{attemptId,threadId,environmentId,targetWorker,attemptStartedAt,body,argv,assignmentStatus,deliveryMode,reportSnapshot}={}) { return this.transaction(() => {
+  reconciled(id,state,reason,{attemptId,threadId,environmentId,targetWorker,attemptStartedAt,body,argv,assignmentStatus,deliveryMode,reportSnapshot,observedState,lastReconciledAt,nextAt}={}) { return this.inTransaction(() => {
     const row=this.db.prepare('SELECT n.*,a.thread_id,a.environment_id,a.target_worker FROM notifications n LEFT JOIN assignments a USING(request_id) WHERE n.id=?').get(id);
     // get() projects legacy empty thread/environment strings as null in the captured snapshot.
     if(!row||!['uncertain','uncertain_terminal'].includes(row.state)||row.attempt_id!==attemptId||row.attempt_started_at!==attemptStartedAt||row.body!==body||row.argv!==argv||(row.thread_id||null)!==threadId||(row.environment_id||null)!==environmentId||row.target_worker!==targetWorker) return false;
+    if((observedState!==undefined&&row.state!==observedState)||
+      (lastReconciledAt!==undefined&&row.last_reconciled_at!==lastReconciledAt)||(nextAt!==undefined&&row.next_at!==nextAt)) return false;
     const assignment=this.db.prepare('SELECT status,delivery delivery_mode FROM assignments WHERE request_id=?').get(row.request_id);
     if((assignment?.status??null)!==assignmentStatus||(assignment?.delivery_mode??null)!==deliveryMode) return false;
     const report=this.db.prepare('SELECT outcome,summary,result FROM reports WHERE request_id=?').get(row.request_id)??null;
@@ -9447,7 +9452,7 @@ export class Store {
     if(changed&&state==='delivered'&&row.request_id&&!['break','event'].includes(row.kind)) this.lifecycle(row.request_id,'reconciled','system',row.kind);
     return changed===1;
   }); }
-  releaseAgedUncertain(observedIds=null) { return this.transaction(()=>{
+  releaseAgedUncertain(observedIds=null) { return this.inTransaction(()=>{
     const now=this.nowMs(); if(!Number.isFinite(now)||!Number.isInteger(now)||!Number.isFinite(new Date(now).getTime())) return [];
     if(observedIds!==null&&(!Array.isArray(observedIds)||observedIds.length>25||observedIds.some(id=>typeof id!=='string'))) throw new Error('invalid observed reconciliation IDs');
     if(observedIds?.length===0) return [];

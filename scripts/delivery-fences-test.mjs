@@ -153,8 +153,8 @@ for(const state of ['uncertain','uncertain_terminal']) {
 }
 
 const server=readFileSync(new URL('../src/server.mjs',import.meta.url),'utf8');
-const reconcile=new Function('store','destinations','withReconcileLock',
-  server.slice(server.indexOf('const reconciliationFence='),server.indexOf('async function reconcileTick()'))+'\nreturn reconcileRequest;');
+const reconciliation=new Function('store','destinations','log',
+  server.slice(server.indexOf('let activeTickObservations=')>=0?server.indexOf('let activeTickObservations='):server.indexOf('let reconciliationFlight='),server.indexOf('let delivering=false;'))+'\nreturn {reconcileRequest,reconcileTick};');
 const barrier=()=>{let done;return {promise:new Promise(r=>{done=r;}),done};};
 
 test('manual reconcile only confirms after the real Store CAS accepts the observed row',async t=>{
@@ -163,7 +163,7 @@ test('manual reconcile only confirms after the real Store CAS accepts the observ
   submit('awaited_manual_reconcile');
   const notice=unknown(store,'awaited_manual_reconcile');
   const entered=barrier(),release=barrier();
-  const run=reconcile(store,{for:async()=>({reconcile:async()=>{entered.done();await release.promise;return {state:'confirmed',reason:'proof for the observed attempt'};}})},fn=>fn());
+  const {reconcileRequest:run}=reconciliation(store,{for:async()=>({reconcile:async()=>{entered.done();await release.promise;return {state:'confirmed',reason:'proof for the observed attempt'};}})},()=>{});
   const pending=run('awaited_manual_reconcile');
   await entered.promise;
   store.db.prepare('UPDATE notifications SET attempt_id=? WHERE id=?').run('successor',notice);
@@ -209,4 +209,74 @@ test('a worker check revalidates claim, granting connection and operation after 
   epoch=3;assert.equal(check(),row);
   connection=null;
   assert.equal(workspace.assertHostCheckAuthority(store,{...expected,connectionId:undefined,authorizeOperation:undefined}),row,'internal owner route requires no worker connection');
+});
+
+test('manual and tick observation share only the exact notification slot',async t=>{
+  const {store,submit}=fixture();
+  t.after(()=>store.db.close());
+  submit('manual_row'); submit('tick_row');
+  const manualNotice=unknown(store,'manual_row'), tickNotice=unknown(store,'tick_row');
+  const entered=barrier(), release=barrier(), observed=[], logs=[];
+  const {reconcileRequest,reconcileTick}=reconciliation(store,{for:async()=>({
+    reconcile:async item=>{
+      observed.push('manual:'+item.id);
+      if(item.id===manualNotice) {entered.done(); await release.promise;}
+      return {state:'confirmed',reason:'fake manual readback'};
+    },
+    reconcilePositiveAck:async item=>{observed.push('tick:'+item.id);return {state:'ambiguous',reason:'fake tick readback'};},
+  })},event=>logs.push(event));
+  const manual=reconcileRequest('manual_row'); await entered.promise;
+  const tick=reconcileTick(), duplicate=reconcileRequest('manual_row');
+  let duplicateResult; duplicate.then(value=>{duplicateResult=value;});
+  await new Promise(setImmediate);
+  const concurrent=[...observed], dropped=duplicateResult;
+  release.done();
+  await Promise.all([manual,tick,duplicate]);
+  assert.deepEqual(concurrent,['manual:'+manualNotice,'tick:'+tickNotice]);
+  assert.equal(dropped?.[0]?.state,'deferred');
+  assert.deepEqual(observed,concurrent,'no adapter observes the same notification twice');
+  assert.equal(store.db.prepare('SELECT state FROM notifications WHERE id=?').get(tickNotice).state,'uncertain_terminal');
+  assert.equal(logs.filter(event=>event.kind==='uncertain_delivery_terminal').length,1);
+});
+
+test('tick loses the observation if its pending attempt or cadence changed before settlement',async t=>{
+  for(const column of ['attempt_id','last_reconciled_at']) {
+    const {store,submit}=fixture(); t.after(()=>store.db.close());
+    const id='tick_changed_'+column;
+    submit(id);
+    const notice=unknown(store,id), entered=barrier(), release=barrier(), logs=[];
+    const {reconcileTick}=reconciliation(store,{for:async()=>({
+      reconcilePositiveAck:async()=>{entered.done(); await release.promise;return {state:'ambiguous',reason:'old fake observation'};},
+    })},event=>logs.push(event));
+    const tick=reconcileTick(); await entered.promise;
+    const changed=column==='attempt_id'?'synthetic-successor':new Date(store.nowMs()-5000).toISOString();
+    store.db.prepare('UPDATE notifications SET '+column+'=? WHERE id=?').run(changed,notice);
+    release.done(); await tick;
+    const row=store.db.prepare('SELECT * FROM notifications WHERE id=?').get(notice);
+    assert.equal(row[column],changed);
+    assert.equal(row.state,'uncertain');
+    assert.deepEqual(logs,[]);
+    assert.equal(store.db.prepare('SELECT 1 FROM uncertain_delivery_alerts WHERE notification_id=?').get(notice),undefined);
+  }
+});
+
+test('a later tick can observe a newly due row while another notification stays in flight',async t=>{
+  const {store,submit}=fixture(); t.after(()=>store.db.close());
+  submit('tick_blocked'); submit('tick_independent');
+  const first=unknown(store,'tick_blocked'), entered=barrier(), release=barrier(), seen=[];
+  const {reconcileTick}=reconciliation(store,{for:async()=>({
+    reconcilePositiveAck:async item=>{
+      seen.push(item.id);
+      if(item.id===first) {entered.done(); await release.promise;}
+      return {state:'confirmed',reason:'fake local receipt'};
+    },
+  })},()=>{});
+  const oldTick=reconcileTick(); await entered.promise;
+  const independent=unknown(store,'tick_independent'), laterTick=reconcileTick();
+  await new Promise(setImmediate);
+  const beforeRelease=[...seen];
+  release.done();
+  await Promise.all([oldTick,laterTick]);
+  assert.deepEqual(beforeRelease,[first,independent]);
+  assert.deepEqual(seen,[first,independent]);
 });

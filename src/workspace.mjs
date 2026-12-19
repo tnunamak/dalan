@@ -2088,6 +2088,8 @@ export class Workspace {
       assertPhaseAuthority();
       const hosted=await this.runConfined(requestId,dir,spec.argv,{...spec,host_budget:jobBudget,maskPaths:masked.paths,sourceExemptions:masked.sourceExemptions,toolchain:environment.toolchain,preparedEnv:environment.preparedEnv,companionMount:environment.companionMount??null},{checkRunId,repo:input.github_repo,checkId,expectedSpec:template,
         assertAuthority:assertPhaseAuthority,cancelled,
+        // This callback observes a supervisor start; the supervisor launches
+        // its own internal phases. It is not a bridge-side prelaunch fence.
         onStarted:phase=>{
           if(phase==='check') try { assertCurrentAuthority(); this.store.recordCheckLaunchForDeadline(requestId,claimId,worker,checkRunId); }
           catch { /* A diagnostics update cannot stop an otherwise allowed check. */ }
