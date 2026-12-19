@@ -50,3 +50,23 @@ test('incomplete mounted npm evidence prevents a prepared environment lookup', t
   fs.symlinkSync('../../../bin/node', cli);
   assert.throws(resolve, { code: 'setup_toolchain_unverified' });
 });
+
+test('prepared shell commands track mounted npm even without a direct npm command', t => {
+  const { dir, nodePath, dep, npm } = fixture(t);
+  const setup = normalizeSetup({ argv: ['bash', '-c', 'npm --version'], inputs: ['package-lock.json'] });
+  const resolve = preparedSetup => resolveToolchain([setup.argv[0]], { nodePath, preparedSetup });
+  const time = new Date('2024-01-01T00:00:00Z');
+  fs.utimesSync(dep, time, time);
+  const prepared = resolve(true);
+  const plain = resolve(false);
+  assert.deepEqual(prepared.unverified, []);
+  assert.ok(prepared.identity.some(row => row.name === 'bash'));
+  fs.writeFileSync(dep, 'implementation B');
+  fs.utimesSync(dep, time, time);
+  assert.notDeepEqual(resolve(true).identity, prepared.identity);
+  assert.deepEqual(resolve(false), plain);
+  fs.unlinkSync(path.join(npm, 'bin', 'npm-cli.js'));
+  assert.throws(() => resolvePreparedEnv(dir, setup, resolve(true), {
+    cacheDir: path.join(dir, 'inert-cache'), read: () => Buffer.from('fixture')
+  }), { code: 'setup_toolchain_unverified' });
+});
