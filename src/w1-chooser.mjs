@@ -38,11 +38,13 @@ export function w1DiscoveryQualification({ capacity, queued = 0, pull = false, l
     return unqualified('no_settlement_capacity', 'no W4 settlement capacity is readable for this profile, so no finite bound N is proved and no bounded claim is made');
   if (queued > capacity)
     return { ...unqualified('queued_exceeds_capacity', `this domain holds ${queued} queued positions, more than the settlement capacity ${capacity} (a capacity cut discards nothing), so N is not proved`), capacity, queued };
-  const n = capacity;
-  // v3 W1.1: each pass completes in at most ceil(N/M) x ceil(M/S) progressing slices; a continuously eligible target just beyond the
-  // current H waits at most the rest of that pass and one complete successor.
-  const perPass = Math.ceil(n / m) * Math.ceil(m / s);
-  return { qualified: true, state: 'discovery_qualified', ...base, n, n_source: W1_DISCOVERY_N_SOURCE, capacity, max_slices_per_pass: perPass, max_slices_to_target: 2 * perPass };
+  // The finite position count is not a bound on calls. To preserve order,
+  // discovery can rewind under the same high-water after a cached head moves
+  // to the tail or a route changes. Do not advertise a slice/target bound until
+  // the implementation proves forward progress across those changes.
+  return { ...unqualified('cursor_progress_unproved',
+    'Settlement capacity bounds queued positions, but revalidation can revisit a scanned prefix; no slice bound is proved'),
+    n: capacity, n_source: W1_DISCOVERY_N_SOURCE, capacity };
 }
 // v3 W1.1 legacy sunset: rows queued before the chooser existed get sequences in their old order
 // and count like any other grant; there is no separate pointer or priority jump. The one
