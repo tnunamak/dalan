@@ -14,9 +14,10 @@ import {recentOwnerRequestIds} from './w2-owner-inbox.mjs';
 const policy=dotLivenessPolicy({alternate_ms:60_000,requester_ms:120_000,owner_ms:180_000});
 const start=Date.parse('2026-12-15T12:00:00Z');
 const capacity={state:'known',free_lanes:1};
-const setup=t=>{
-  const db=new DatabaseSync(':memory:');migrateDotLiveness(db);t.after(()=>db.close());
+const setup=(t,path=':memory:')=>{
+  let db=new DatabaseSync(path);migrateDotLiveness(db);t.after(()=>db.close());
   const fixture={db,now:start,ready:true,alternate:'muse',capacity};
+  fixture.restart=()=>{db.close(); fixture.db=db=new DatabaseSync(path);};
   fixture.run=(ms=0,options={})=>{
     fixture.now+=ms; db.exec('BEGIN IMMEDIATE');
     try{return observeDotLiveness({db,nowMs:()=>fixture.now},{policy,capacity:fixture.capacity,
@@ -159,4 +160,39 @@ test('a delayed sample still advances at most one rung of the ladder',t=>{
   assert.equal(f.run(60_000,{policy:tight}),null); // requester gets its own sample, even with owner now due
   assert.equal(f.last().requester_ms,f.now);
   assert.equal(f.run(60_000,{policy:tight}).request_id,'req_dot_alpha');
+});
+
+test('restart recovers the exact unsent reservation but never replays an ambiguous send',async t=>{
+  const {sendDotLivenessAlert}=await import('./alerts.mjs');
+  const root=mkdtempSync(join(tmpdir(),'dalan-dot-reservation-'));
+  const f=setup(t,join(root,'bridge.db'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  f.run(); f.run(60_000); f.run(60_000);
+  const first=f.run(60_000);
+  f.restart();
+  const recovered=f.run(60_000);
+  assert.deepEqual(recovered,{...first,observed_ms:240_000});
+  let sends=0;
+  const store={db:f.db,nowMs:()=>f.now,inTransaction:fn=>{
+    f.db.exec('BEGIN IMMEDIATE');try{return fn();}finally{f.db.exec('COMMIT');}
+  },deadlineEligibility:()=>null,
+    dotLivenessSnapshot:()=>({capacity,ready:new Set([first.request_id])})};
+  const send=async()=>{sends++;return {ok:false};};
+  await sendDotLivenessAlert(store,recovered,policy,send,()=>{});
+  await sendDotLivenessAlert(store,first,policy,send,()=>{});
+  f.restart();
+  assert.equal(f.last().alert_state,'unconfirmed');
+  assert.equal(f.run(60_000),null);
+  assert.equal(sends,1);
+});
+
+test('an invalid fresh observation closes an unsent reservation without changing its generation',t=>{
+  const f=setup(t);
+  f.run(); f.run(60_000); f.run(60_000);
+  const page=f.run(60_000);
+  f.ready=false;
+  assert.equal(f.run(60_000),null);
+  assert.equal(f.last().id,page.id);
+  assert.equal(f.last().alert_state,'not_attempted');
+  assert.equal(f.last().closure,'queue_changed_before_rung');
 });

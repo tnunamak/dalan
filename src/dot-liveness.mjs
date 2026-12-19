@@ -27,7 +27,9 @@ export function observeDotLiveness(store,{policy,ready,capacity,recheck}) {
   let row=db.prepare('SELECT * FROM dot_liveness WHERE closed_ms IS NULL').get();
   if(!policy&&!row)return null;
   const close=reason=>{
-    db.prepare('UPDATE dot_liveness SET closed_ms=?,closure=? WHERE id=? AND closed_ms IS NULL').run(now,reason,row.id);
+    db.prepare(`UPDATE dot_liveness SET closed_ms=?,closure=?,
+      alert_state=CASE WHEN alert_state='reserved' THEN 'not_attempted' ELSE alert_state END
+      WHERE id=? AND closed_ms IS NULL`).run(now,reason,row.id);
     row=null;
   };
   if(!policy){close('disabled');return null;}
@@ -62,13 +64,16 @@ export function observeDotLiveness(store,{policy,ready,capacity,recheck}) {
     db.prepare('UPDATE dot_liveness SET sampled_ms=?,requester_ms=? WHERE id=? AND closed_ms IS NULL').run(now,now,row.id);
     return null;
   }
-  if(age>=third&&row.requester_ms!==null&&row.alert_state===null) {
-    // Reserve once before leaving the transaction. An interrupted/unconfirmed attempt is not a delivery
-    // receipt and is not retried automatically. The requester inbox stays available.
-    db.prepare("UPDATE dot_liveness SET sampled_ms=?,alert_state='reserved' WHERE id=? AND closed_ms IS NULL").run(now,row.id);
-    return {id:row.id,request_id:rid,observed_ms:age};
-  }
   db.prepare('UPDATE dot_liveness SET sampled_ms=? WHERE id=? AND closed_ms IS NULL').run(now,row.id);
+  if(age>=third&&row.requester_ms!==null) {
+    if(row.alert_state===null) {
+      db.prepare("UPDATE dot_liveness SET alert_state='reserved' WHERE id=? AND closed_ms IS NULL").run(row.id);
+    }
+    // A compatible sample can recover a reservation left before any attempt.
+    // The send path must still win the exact episode's reserved-to-unconfirmed transition.
+    // Unconfirmed means the sink may already have been called, so never replay it.
+    if(row.alert_state===null||row.alert_state==='reserved')return {id:row.id,request_id:rid,observed_ms:age};
+  }
   return null;
 }
 
