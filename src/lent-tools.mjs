@@ -476,6 +476,7 @@ export function createLentTools({ store, lent, environments, source, claimSource
     lent_files: { effectClass: 'read', configKeys: [], run: async ({ worker, args }) => {
       try { return args.run_id === undefined ? list(worker) : files(ownRun(worker, args.run_id), args); } catch (error) { throw asRegistryError(error); } } },
     lent_cancel: { effectClass: 'write', configKeys: [], run: async ({ worker, args }) => {
+      requireRecovery();
       try { ownRun(worker, args.run_id); return view(await lent.cancel(args.run_id, { worker })); } catch (error) { throw asRegistryError(error); } } },
   };
 

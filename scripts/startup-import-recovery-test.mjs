@@ -12,6 +12,29 @@ import { stopChild } from '../src/test-support/process.mjs';
 import { until, childOutput } from '../src/test-support/until.mjs';
 import { SUPPORTED_SCHEMA_VERSION as SCHEMA } from '../src/store.mjs';
 
+import { createLentTools } from '../src/lent-tools.mjs';
+
+// Inert handler fixture: no manager, subprocess, service, or output files.
+{
+  let ready=false, lookups=0, cancelled=0;
+  const runId='0000000000000001', worker='fixture-worker';
+  const row={id:runId,worker,state:'cancelled',exit_code:null,signal:null};
+  const lent={
+    row(id) { lookups++; assert.equal(id,runId); return row; },
+    async cancel(id,opts) { cancelled++; assert.equal(id,runId); assert.deepEqual(opts,{worker}); return row; },
+  };
+  const {handlers}=createLentTools({store:{db:{}},lent,recoveryReady:()=>ready});
+  const args={run_id:runId};
+  await assert.rejects(handlers.lent_cancel.run({worker,args}),{code:'lent_recovery_pending'});
+  assert.deepEqual([lookups,cancelled],[0,0]);
+  ready=true;
+  await assert.rejects(handlers.lent_cancel.run({worker:'other-worker',args}),{code:'run_not_found'});
+  assert.equal(cancelled,0);
+  const result=await handlers.lent_cancel.run({worker,args});
+  assert.equal(result.state,'cancelled');
+  assert.deepEqual([lookups,cancelled],[2,1]);
+}
+
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const node=process.execPath;
 const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'bridge-import-guard-'));
