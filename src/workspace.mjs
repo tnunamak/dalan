@@ -1975,7 +1975,11 @@ export class Workspace {
     });
     return {check_run_id:queuedId,check_id:checkId,status:'queued',deduplicated:false,workspace_changed:workspaceChanged,selection_changed:!sameSelection,running_check_run_id:row.id,guidance};
   }
-  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined,initiatedByFinish=false,finishDiff=null,queuedCheckRunId=null) {
+  async check(requestId,claimId,subject,checkId,worker='dot',testFiles,connectionId=undefined,responseMs=undefined,initiatedByFinish=false,finishDiff=null,queuedCheckRunId=null,finishEffectCurrent=null) {
+    const assertFinishEffect=()=>{
+      if(finishEffectCurrent&&!finishEffectCurrent()) throw coded('finish_effect_authority_changed','The finish no longer authorizes automatic check preparation.');
+    };
+    assertFinishEffect();
     const context=this.context(requestId,claimId,subject,false,worker);
     const filtered=isFilteredHostRead(context.a.assignment);
     if(!filtered&&context.a.assignment.execution_scope!=='implementation') this.context(requestId,claimId,subject,true,worker);
@@ -1985,8 +1989,10 @@ export class Workspace {
       const result=capabilityNotAvailable(execution,reason);
       const exact=initiatedByFinish&&/^[a-f0-9]{64}$/.test(finishDiff??'');
       const scope=exact?'check-input:'+finishDiff:null;
-      this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,
-        `check_id=${checkId};${result.reason}`,{claim_id:claimId},{scope}));
+      this.store.transaction(()=>{
+        assertFinishEffect();
+        this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};${result.reason}`,{claim_id:claimId},{scope});
+      });
       return result;
     };
     if(execution!=='host') return refuse();
@@ -2002,18 +2008,18 @@ export class Workspace {
       let currentDiffSha='unavailable';
       try{ if(workspace) currentDiffSha=this.diff(workspace.path,workspace.base_sha).sha256; }catch{}
       const reply=this.activeCheckReply(requestId,claimId,subject,worker,checkId,testFiles,currentDiffSha,
-        queuedId=>this.check(requestId,claimId,subject,checkId,worker,testFiles,connectionId,responseMs,initiatedByFinish,finishDiff,queuedId));
+        queuedId=>this.check(requestId,claimId,subject,checkId,worker,testFiles,connectionId,responseMs,initiatedByFinish,finishDiff,queuedId,finishEffectCurrent));
       if(reply) return reply;
       throw new Error('check already running; poll workspace_result');
     }
     const {dir,input,claim,a}=this.ensure(requestId,claimId,subject,false,worker);
     const resolved=this.resolveWorkspaceCheck({dir,input,a},checkId,testFiles);
     if(Object.hasOwn(resolved,'refusal')) return refuse(resolved.refusal);
-    if(resolved.unconfigured) { this.store.transaction(()=>this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};no_check_configured`,{claim_id:claimId})); return {check_id:checkId,skipped:true,reason:'no_check_configured',available_checks:availableChecks(input.github_repo,dir)}; }
+    if(resolved.unconfigured) { this.store.transaction(()=>{assertFinishEffect();this.store.lifecycle(requestId,'check_skipped',`worker:${subject}`,`check_id=${checkId};no_check_configured`,{claim_id:claimId});}); return {check_id:checkId,skipped:true,reason:'no_check_configured',available_checks:availableChecks(input.github_repo,dir)}; }
     const {missingTestPath,missingBudget,spec,template,named,origin,ownerAuthorization,preDiff,preDiffError,jobBudget}=resolved;
     if(missingTestPath) {
       const error=`check_test_path_missing: ${missingTestPath}`;
-      this.store.transaction(()=>this.store.lifecycle(requestId,'check_failed','system',`check_id=${checkId};blocker=${error}`,{claim_id:claimId}));
+      this.store.transaction(()=>{assertFinishEffect();this.store.lifecycle(requestId,'check_failed','system',`check_id=${checkId};blocker=${error}`,{claim_id:claimId});});
       return {check_id:checkId,status:'failed',blocker:'check_test_path_missing',error,test_paths:spec.test_paths};
     }
     if(missingBudget) return capabilityNotAvailable(execution,missingBudget);
@@ -2027,6 +2033,7 @@ export class Workspace {
     const commonDir=resolveFrom(dir,git(['-C',dir,'rev-parse','--git-common-dir']).trim());
     this.store.transaction(()=>{
       // No wait or host work is started until validation and the current-claim fence pass.
+      assertFinishEffect();
       this.store.assertClaim(requestId,claimId,subject,worker);
       if(connectionId!==undefined)this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
       if(queuedCheckRunId) {
@@ -2041,6 +2048,7 @@ export class Workspace {
     const finishFacts={preparation:null,environment:null,host_invoked:false};
     const work=(async()=>{ let scratch=null,hostInvoked=false; try {
       const assertCurrentAuthority=()=>{
+        assertFinishEffect();
         const assignment=this.store.get(requestId),currentClaim=this.store.assertClaim(requestId,claimId,subject,worker);
         if(assignment.status!=='claimed'||assignment.cancelled_at||currentClaim.epoch!==claim.epoch) throw closedWorkspace(assignment,requestId,claimId,claim.epoch,currentClaim.epoch);
       };
@@ -2048,8 +2056,10 @@ export class Workspace {
       // deliberately not exported back into the host worktree.
       const backend=hostBackend();let evidenceMs=0;
       const timed=async fn=>{const t=Date.now();try{return await fn();}finally{evidenceMs+=Date.now()-t;}};
+      assertFinishEffect();
       fs.mkdirSync(path.join(root,'run'),{recursive:true,mode:0o700});scratch=fs.mkdtempSync(path.join(root,'run','digest-'));
       const firstSnap=await timed(()=>treeDigest(dir,scratch,a.assignment.scope_excluded?.map(entry=>entry.path)));
+      assertFinishEffect();
       const sourceCopyDir=path.join(scratch,'source-exemptions');fs.mkdirSync(sourceCopyDir,{mode:0o700});
       const masked=sensitiveMasks(dir,input.github_repo,sourceCopyDir);
       if(filtered&&(masked.policyError||masked.paths.length||masked.sourceExemptions.length))
@@ -2065,7 +2075,10 @@ export class Workspace {
         // The companion refusal comes before any setup (v3 Amendment 3 item 2), and host dependency preparation is setup too.
         // prepareEnvironment verifies it again and builds the receipt.
         verifyCompanionBinding({approved:ownerAuthorization.spec?.companion??null,baseSha:input.base_sha,readBlob:name=>baseBlob(dir,input.base_sha,name)});
-        const state=await this.prepareDependencies(dir,input.base_sha,{repo:input.github_repo,checkRunId});
+        const state=await this.prepareDependencies(dir,input.base_sha,{
+          repo:input.github_repo,checkRunId,...(finishEffectCurrent?{assertAuthority:assertFinishEffect}:{}),
+        });
+        if(finishEffectCurrent) assertCurrentAuthority();
         // The owner's setup command (Design 1 of docs/design/any-client-any-repo.md) and the toolchains outside /usr.
         environment=await this.prepareEnvironment(dir,input.base_sha,ownerAuthorization.spec,spec,{repo:input.github_repo,budgets:jobBudget,maskPaths:masked.paths,
           cancelled:()=>{try{assertCurrentAuthority();return false;}catch{return true;}}});
@@ -2266,7 +2279,9 @@ export class Workspace {
     // Unusable selection metadata cannot justify substituting the default for a changed test.
     return unknownTestScope??(ids.includes(CHECK_BEFORE_FINISH)||invalidOwnerChecks.has(CHECK_BEFORE_FINISH)?CHECK_BEFORE_FINISH:null);
   }
-  async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed',deferPending=false}={}) {
+  async checkBeforeFinish(requestId,claimId,subject,worker='dot',{waitMs=CHECK_BEFORE_FINISH_WAIT_MS,outcome='completed',deferPending=false,finishEffectCurrent=null}={}) {
+    const allowed=()=>!finishEffectCurrent||finishEffectCurrent();
+    if(!allowed()) return null;
     const a=this.store.get(requestId);
     if(a.status!=='claimed'||a.assignment.execution_scope!=='implementation'||!a.assignment.inputs?.some(input=>input.github_repo)) return null;
     // A blocked report is checked only when the worker left a change in the workspace; it never creates one.
@@ -2275,6 +2290,7 @@ export class Workspace {
     const covered=()=>this.store.db.prepare("SELECT 1 FROM check_jobs j JOIN check_runs r ON r.id=j.id WHERE j.request_id=? AND j.claim_id=? AND j.diff_sha256=? AND j.status='completed' AND r.phase='check' LIMIT 1").get(requestId,claimId,diffSha);
     const skipped=reason=>{
       this.store.transaction(()=>{
+        if(!allowed()) return;
         this.store.assertClaim(requestId,claimId,subject,worker);
         const detail=redactOutput(String(reason)).slice(0,200);
         const scope=/^[a-f0-9]{64}$/.test(diffSha??'')?'check-input:'+diffSha:null;
@@ -2291,9 +2307,9 @@ export class Workspace {
       // Bound only the reply wait, not the check or its host budgets. A pending reply must never reach the snapshot.
       const began=Date.now(), replyBudget=deferPending?Math.min(waitMs,CHECK_RESPONSE_MS):waitMs;
       const remaining=()=>Math.max(0,replyBudget-(Date.now()-began));
-      const start=checkId=>deferPending
-        ?this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,remaining(),true,diffSha)
-        :this.check(requestId,claimId,subject,checkId,worker,undefined,undefined,undefined,true,diffSha);
+      const start=checkId=>allowed()?this.check(
+        requestId,claimId,subject,checkId,worker,undefined,undefined,deferPending?remaining():undefined,true,diffSha,null,finishEffectCurrent,
+      ):null;
       const settle=async()=>{
         const work=this.checkEffects.get(requestId);
         if(!work||!this.activeChecks.has(requestId)) return;
@@ -2304,6 +2320,7 @@ export class Workspace {
       // A check the worker started (any check id) must end first, whether or not the bridge would start one itself: the snapshot
       // below cannot be taken while any check runs.
       await settle();
+      if(!allowed()) return null;
       // Only host jobs get a bridge check; say so before materializing a worktree whose errors would hide this reason.
       if(a.execution!=='host') return skipped('execution_not_host');
       const {dir,input}=this.ensure(requestId,claimId,subject,true,worker);
@@ -2347,19 +2364,24 @@ export class Workspace {
         // A test-file check that cannot run falls back to the default once. Busy is not a refusal.
         try { started=await start(checkId); }
         catch(error) { if(checkId===CHECK_BEFORE_FINISH) throw error; started={skipped:true,reason:checkSkipReason(error)}; }
+        if(!allowed()) return null;
         let deferred=await busyAfter(started);
+        if(!allowed()) return null;
         if(deferred) return deferred;
         // Earlier host refusals can mask the invalid-definition reason. The catalog still forbids replacement.
         if(unusable(started)&&!invalidOwnerChecks.has(checkId)&&!started?.reason?.startsWith('owner_check_invalid:')&&checkId!==CHECK_BEFORE_FINISH&&availableChecks(input.github_repo,dir).includes(CHECK_BEFORE_FINISH)&&!covered()) {
           ran=CHECK_BEFORE_FINISH;
           started=await start(CHECK_BEFORE_FINISH);
+          if(!allowed()) return null;
           deferred=await busyAfter(started);
+          if(!allowed()) return null;
           if(deferred) return deferred;
         }
         if(unusable(started)) return skipped(`${ran}: ${started.reason??'refused'}`);
         return {check_id:ran,started:started?.check_run_id??null};
       } finally { observed.inFlight=false; }
     } catch(error) {
+      if(!allowed()) return null;
       if(error instanceof FinishCheckPending) {
         if(!deferPending) throw error;
         const pending=this.store.db.prepare("SELECT id FROM check_jobs WHERE request_id=? AND claim_id=? AND status IN ('running','queued') ORDER BY started_at DESC LIMIT 1").get(requestId,claimId);
@@ -2415,7 +2437,7 @@ export class Workspace {
   // pinned base commit's package.json and lockfile (the owner's trust decision: the repository and check are allowlisted),
   // an absent entry is built once here instead of failing every check with an owner-only recovery command. A changed
   // manifest or lock is the worker's own input, so it is never installed here: the check fails as before.
-  async prepareDependencies(dir,baseSha,{repo=null,checkRunId=null}={}) {
+  async prepareDependencies(dir,baseSha,{repo=null,checkRunId=null,assertAuthority}={}) {
     const changedByJob=file=>{
       const code='dependencies_changed_by_job';
       throw Object.assign(new Error(`${code}: ${file} differs from the base commit; checks use dependencies prepared from the base commit's manifests and lock only`),{code});
@@ -2450,7 +2472,9 @@ export class Workspace {
       } catch(error) {return error.code==='dependencies_unprepared';}
     };
     const prepare=async fn=>{
+      assertAuthority?.();
       const entry=await fn(dir);
+      assertAuthority?.();
       prepared=true;
       try {afterBridgePreparation(entry,repo,{...retention,mayEvict});}
       catch { /* a failed best-effort sweep must not fail a prepared check */ }

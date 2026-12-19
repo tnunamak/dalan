@@ -2762,7 +2762,7 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
               catch { throw finishAttachmentUnavailable(); }
             }
           }
-          if(workerWorkspaceEnabled&&(a.outcome==='completed'||a.outcome==='blocked')) await workspace.makeRoomForFinish(requestId,()=>{
+          const mayPrepareFinish=()=>{
             finishFence();
             const current=store.get(requestId);
             if(current.status!=='claimed'||current.cancelled_at||findExisting()||store.heldNativeEpoch(requestId,claimId))return false;
@@ -2773,14 +2773,17 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             if(ctx&&(!Number.isSafeInteger(ctx.epoch)||ctx.epoch!==liveClaim.epoch||ctx.revision!==store.protocolRevision(requestId)))return false;
             workspaceScopeFence(requestId);
             return true;
-          });
+          };
+          if(workerWorkspaceEnabled&&(a.outcome==='completed'||a.outcome==='blocked'))
+            await workspace.makeRoomForFinish(requestId,mayPrepareFinish);
           // Recheck after the last await. The evidence capture below runs inside the finish transaction, after finishOnce's own
           // connection check, so a patch artifact is never committed for a holder that lost the connection.
           finishFence();
           if(workerWorkspaceEnabled) workspaceScopeFence(requestId);
           // A held native epoch past its deadline only reports: no check runs and no uploaded patch is applied, since either
           // would act under a grant that ended at the deadline (v3:195). The finish transaction still snapshots the worktree.
-          if(workerWorkspaceEnabled&&request.status==='claimed'&&(a.outcome==='completed'||a.outcome==='blocked')&&!store.heldNativeEpoch(requestId,claimId)) {
+          if(workerWorkspaceEnabled&&request.status==='claimed'&&(a.outcome==='completed'||a.outcome==='blocked')&&!store.heldNativeEpoch(requestId,claimId)&&
+             (!ctx||mayPrepareFinish())) {
             // A worker that sent its change as an uploaded file gets it applied here, so checks and the stored patch see it.
             let adoption=null,adoptionError=null;
             if(attachments) workspace.verifyFinishAttachments(attachments,{bytes:false});
@@ -2796,10 +2799,12 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
             finishFence();
             workspaceScopeFence(requestId);
             // The wait for a check is bounded for every job. Host readiness never holds intake (v3 W5.3 item 2).
-            const pending=await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{outcome:a.outcome,deferPending:true});
+            const pending=ctx&&!mayPrepareFinish()?null:await workspace.checkBeforeFinish(requestId,claimId,subject,worker,{
+              outcome:a.outcome,deferPending:true,...(ctx?{finishEffectCurrent:mayPrepareFinish}:{}),
+            });
             finishFence();
             workspaceScopeFence(requestId);
-            if(pending?.checks_pending&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
+            if(pending?.checks_pending&&(!ctx||mayPrepareFinish())&&store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(requestId)?.status==='claimed') {
               store.assertFinishClaim(requestId,claimId,subject,worker,{finishing:true});
               // A busy host or a check still running is not a failed worker: store the report now, once.
               // A proved busy no-start keeps its exact host_busy label; otherwise the Store's own check
@@ -2807,6 +2812,10 @@ async function dispatchTool(name,a,principal,notifyMeta,signal,batchMode=null,re
               pendingIntake={busy:workspace.busyFinishAttempt(pending)};
             }
           }
+          // Report-only custody can still use the existing safe passive snapshot
+          // of an already running check, without starting or crediting a check.
+          if(ctx&&workerWorkspaceEnabled&&!pendingIntake&&workspace.activeChecks.has(requestId))
+            pendingIntake={busy:null};
           // A job bound to a local attachment always snapshots: the bridge builds its result envelope from the workspace.
           if(workerWorkspaceEnabled&&request.status==='claimed'&&(request.assignment.execution_scope==='implementation'||request.assignment.output_paths?.length||hasLocalAttachment(store.db,requestId))) {
             captureEvidence=onRollback=>pendingIntake?.busy

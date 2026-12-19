@@ -144,10 +144,10 @@ test('a qualified request uses one pinned origin and verifies its descriptor aft
 test('native finish pressure requires the exact epoch and revision even without attachments',async()=>{
   const {readFileSync}=await import('node:fs');
   const source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
-  const marker='await workspace.makeRoomForFinish(requestId,()=>{';
+  const marker=source.includes('const mayPrepareFinish=()=>{')?'const mayPrepareFinish=()=>{':'await workspace.makeRoomForFinish(requestId,()=>{';
   const first=source.indexOf(marker);
   assert.ok(first>=0);
-  const start=first+marker.length,end=source.indexOf('\n          });',start);
+  const start=first+marker.length,end=source.indexOf(marker.startsWith('const')?'\n          };':'\n          });',start);
   assert.ok(end>start);
   const authority=new Function('ctx','store','requestId','claimId','subject','worker','finishFence','findExisting','workspaceScopeFence',source.slice(start,end));
   let currentEpoch=3,currentRevision=7,held=false,settled=false,free=0,cleanups=0,afterProbe=null;
@@ -199,4 +199,42 @@ test('the T3 transport requests no redirects only in the qualified mode',async t
   await assert.rejects(runtime(scratch,{refuseRedirects:true}),/orchestrator V2 is unavailable/);
   await assert.rejects(authenticatedRequest(origin,'fixture','/fixture','GET',{refuseRedirects:true}),/failed before message dispatch/);
   assert.deepEqual(modes,[undefined,undefined,'error','error']);
+});
+
+
+test('native automatic finish effects recheck before preparation and after the check wait',async()=>{
+  const {readFileSync}=await import('node:fs');
+  const source=readFileSync(new URL('./server.mjs',import.meta.url),'utf8');
+  assert.match(source,/!ctx\|\|mayPrepareFinish\(\)\)\) \{[\s\S]*?adoptUploadedPatch/);
+  assert.match(source,/ctx&&!mayPrepareFinish\(\)\?null:await workspace\.checkBeforeFinish/);
+  assert.match(source,/pending\?\.checks_pending&&\(!ctx\|\|mayPrepareFinish\(\)\)/);
+  assert.match(source,/ctx&&workerWorkspaceEnabled&&!pendingIntake&&workspace\.activeChecks\.has\(requestId\)/);
+  assert.match(source,/const storeFinish=\(\)=>\{[\s\S]*?return store\.finish/);
+});
+
+test('native automatic check stops before skipped writes after an awaited authority change; ordinary check is unchanged',async()=>{
+  let allowed=true, effects=0;
+  const fixture={
+    activeChecks:new Set(['job']), pendingChecks:new Map(), checkEffects:new Map(),
+    store:{
+      get:()=>({status:'claimed',execution:'worker',assignment:{execution_scope:'implementation',inputs:[{github_repo:'fixture/repo'}]}}),
+      db:{prepare:()=>({get:()=>null})},transaction:fn=>fn(),assertClaim:()=>{},
+      lifecycle:()=>{effects++;},
+    },
+  };
+  const call=()=>Workspace.prototype.checkBeforeFinish.call(fixture,'job','claim','subject','worker',{
+    finishEffectCurrent:()=>allowed,
+  });
+  fixture.checkEffects.set('job',Promise.resolve().then(()=>{
+    allowed=false;fixture.activeChecks.clear();
+  }));
+  assert.equal(await call(),null);
+  assert.equal(effects,0);
+  await assert.rejects(Workspace.prototype.check.call(fixture,'job','claim','subject','default','worker',undefined,undefined,undefined,true,null,null,()=>false),
+    /finish_effect_authority_changed/);
+  allowed=true;
+  await call();
+  assert.equal(effects,1);
+  await Workspace.prototype.checkBeforeFinish.call(fixture,'job','claim','subject','worker');
+  assert.equal(effects,2);
 });
