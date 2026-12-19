@@ -1136,7 +1136,9 @@ export class Workspace {
       // Amendment 14: with the reclaim opt-in on, name this directory's generation so only this exact directory can ever be reclaimed.
       if(this.store.workspaceReclaimGate?.enabled===true) {
         const epoch=this.store.db.prepare('SELECT epoch FROM claims WHERE request_id=? AND claim_id=?').get(requestId,claimId)?.epoch;
-        if(Number.isInteger(epoch)) registerWorkspaceDirectory(this.store.db,{worker,root:worktrees,name:requestId,requestId,claimId,epoch,now:this.store.nowMs()});
+        if(Number.isInteger(epoch)) this.store.transaction(()=>registerWorkspaceDirectory(this.store.db,{
+          worker,root:worktrees,name:requestId,requestId,claimId,epoch,now:this.store.nowMs(),mirrorRoot:mirrors,mirror:ctx.mirror,
+        }));
       }
     }
     if(row.claim_id!==claimId||row.base_sha!==ctx.input.base_sha||row.path!==dir||git(['-C',dir,'rev-parse','HEAD']).trim()!==checkoutSha) throw new Error('workspace binding mismatch');
@@ -1379,7 +1381,7 @@ export class Workspace {
   // row to the hourly sweep; a tampered path is an integrity error (cleanup_integrity) that aborts the sweep.
   // Amendment 14 reclaim of one registered directory generation. Off unless the opt-in is on; nothing calls it on a timer or a route.
   workspaceReclaimer() {
-    return new WorkspaceReclaimer(this.store,{enabled:this.store.workspaceReclaimGate?.enabled===true,root:worktrees,
+    return new WorkspaceReclaimer(this.store,{enabled:this.store.workspaceReclaimGate?.enabled===true,root:worktrees,mirrorRoot:mirrors,
       inFlight:id=>this.activeChecks.has(id)||this.cleanupInFlight.has(id)||!!this.materializationInFlight?.has(id)||!!this.verificationInFlight?.has(id)});
   }
   async removeTerminalWorkspace(requestId,{cacheOnly=false}={}) {

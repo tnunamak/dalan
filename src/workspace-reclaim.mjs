@@ -16,6 +16,9 @@ export function migrateWorkspaceReclaim(db) {
       request_id TEXT NOT NULL, claim_id TEXT NOT NULL, epoch INTEGER NOT NULL, directory_generation TEXT NOT NULL,
       worker TEXT NOT NULL, root TEXT NOT NULL, name TEXT NOT NULL, dev TEXT NOT NULL, ino TEXT NOT NULL, birth_ms INTEGER NOT NULL, registered_at INTEGER NOT NULL,
       PRIMARY KEY(request_id,claim_id,epoch,directory_generation));
+    CREATE TABLE IF NOT EXISTS workspace_mirror_generations(
+      directory_generation TEXT PRIMARY KEY, entry_path TEXT NOT NULL,
+      dev TEXT NOT NULL, ino TEXT NOT NULL, birth_ms INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS workspace_reclaims(
       request_id TEXT NOT NULL, claim_id TEXT NOT NULL, epoch INTEGER NOT NULL, directory_generation TEXT NOT NULL,
       state TEXT NOT NULL CHECK(state IN ('removing','acked','blocked')), proof TEXT NOT NULL, reason TEXT, updated_at INTEGER NOT NULL,
@@ -25,13 +28,47 @@ export function migrateWorkspaceReclaim(db) {
 const identityOf = stat => ({ dev: String(stat.dev), ino: String(stat.ino), birth_ms: Math.trunc(stat.birthtimeMs) });
 const lstatOrNull = file => { try { return fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
 
+// Only the exact Git administrative row belonging to the registered
+// directory may be removed. No invocation of repository-wide Git prune.
+function smallPointer(file) {
+  const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+  try {
+    const stat=fs.fstatSync(fd);
+    if(!stat.isFile()||stat.size<1||stat.size>8192) return null;
+    const bytes=Buffer.alloc(stat.size+1);
+    if(fs.readSync(fd,bytes)!==stat.size) return null;
+    return bytes.subarray(0,stat.size).toString('utf8').trim();
+  } finally {fs.closeSync(fd);}
+}
+function observeMirrorEntry(mirrorRoot,entry,checkout,name) {
+  try {
+    const parent=path.dirname(entry), mirror=path.dirname(parent);
+    if(!path.isAbsolute(mirrorRoot)||!mirror.startsWith(mirrorRoot+path.sep)||
+       parent!==path.join(mirror,'worktrees')||entry!==path.join(parent,name)||
+       fs.realpathSync(parent)!==parent) return null;
+    const stat=lstatOrNull(entry);
+    if(!stat?.isDirectory()||fs.realpathSync(entry)!==entry||
+       smallPointer(path.join(entry,'gitdir'))!==path.join(checkout,'.git')) return null;
+    return identityOf(stat);
+  } catch {return null;}
+}
+const matchesIdentity=(a,b)=>!!a&&a.dev===b.dev&&a.ino===b.ino&&a.birth_ms===b.birth_ms;
+
 // Record the directory just created for this claim. Returns its generation, or null when the directory is not a plain directory
 // directly under the root (a symlink or a nested name is never registered, so it can never be reclaimed).
-export function registerWorkspaceDirectory(db, { worker, root, name, requestId, claimId, epoch, now }) {
+export function registerWorkspaceDirectory(db, { worker, root, name, requestId, claimId, epoch, now, mirrorRoot, mirror }) {
   if (!name || name.includes(path.sep) || name === '.' || name === '..') return null;
   const stat = lstatOrNull(path.join(root, name));
   if (!stat?.isDirectory()) return null;
   const generation = `dir_${randomUUID()}`, id = identityOf(stat);
+  if(mirrorRoot!==undefined) {
+    const checkout=path.join(root,name), entry=mirror&&path.join(mirror,'worktrees',name);
+    const admin=entry&&observeMirrorEntry(mirrorRoot,entry,checkout,name);
+    try {if(!admin||smallPointer(path.join(checkout,'.git'))!=='gitdir: '+entry)return null;}
+    catch {return null;}
+    db.prepare('INSERT INTO workspace_mirror_generations(directory_generation,entry_path,dev,ino,birth_ms) VALUES(?,?,?,?,?)')
+      .run(generation,entry,admin.dev,admin.ino,admin.birth_ms);
+  }
   db.prepare('INSERT INTO workspace_directory_generations(request_id,claim_id,epoch,directory_generation,worker,root,name,dev,ino,birth_ms,registered_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
     .run(requestId, claimId, epoch, generation, worker, root, name, id.dev, id.ino, id.birth_ms, now);
   return generation;
@@ -47,8 +84,8 @@ export function bridgeInstanceId(db) {
 
 export class WorkspaceReclaimer {
   // inFlight(requestId): true while this process runs a check, materialization, cleanup or verification on the request.
-  constructor(store, { enabled = false, root, inFlight = () => false, now = () => store.nowMs() } = {}) {
-    Object.assign(this, { store, enabled: enabled === true, root, inFlight, now });
+  constructor(store, { enabled = false, root, mirrorRoot, inFlight = () => false, now = () => store.nowMs() } = {}) {
+    Object.assign(this, { store, enabled: enabled === true, root, mirrorRoot, inFlight, now });
   }
 
   // Everything below is read from bridge records and the directory itself, never from the caller.
@@ -112,12 +149,45 @@ export class WorkspaceReclaimer {
   // Reclaim, or resume a reclaim that an earlier process left in progress. Every call re-evaluates every gate.
   reclaim(exact) {
     const db = this.store.db, key = [exact.request, exact.claim, Number(exact.epoch), exact.directoryGeneration];
-    const prior = db.prepare('SELECT state FROM workspace_reclaims WHERE request_id=? AND claim_id=? AND epoch=? AND directory_generation=?').get(...key);
+    const prior = db.prepare('SELECT state,proof FROM workspace_reclaims WHERE request_id=? AND claim_id=? AND epoch=? AND directory_generation=?').get(...key);
     if (prior?.state === 'acked') return { reclaimed: true, acked: true, replay: true };
     const verdict = this.evaluate(exact);
     const registered = verdict.registered;
     const target = registered && path.join(registered.root, registered.name);
     const quarantine = registered && path.join(registered.root, `.reclaim-${exact.directoryGeneration}`);
+    const needsMirror=this.mirrorRoot!==undefined;
+    const mirror=registered&&needsMirror&&db.prepare('SELECT * FROM workspace_mirror_generations WHERE directory_generation=?').get(exact.directoryGeneration);
+    let absenceRecorded=false;
+    try {absenceRecorded=JSON.parse(prior?.proof??'null')?.checkout_absent===true;} catch {}
+    const exactMirror=()=>mirror&&matchesIdentity(observeMirrorEntry(this.mirrorRoot,mirror.entry_path,target,registered.name),mirror);
+    const commitAck=()=>{
+      if(!needsMirror)return this.ack(exact,registered);
+      if(lstatOrNull(target)!==null||lstatOrNull(quarantine)!==null||!this.gatesHold(exact))
+        return this.block(exact,'mirror_prune_not_qualified');
+      // A deleted admin row is resumable only after exact checkout absence
+      // was witnessed while that exact row was still linked and present.
+      if(absenceRecorded&&lstatOrNull(mirror.entry_path)===null)return this.ack(exact,registered);
+      if(!exactMirror())return this.block(exact,'mirror_binding_unproved');
+      const witnessed=db.prepare(`UPDATE workspace_reclaims SET proof=json_set(proof,'$.checkout_absent',json('true'))
+        WHERE request_id=? AND claim_id=? AND epoch=? AND directory_generation=? AND state='removing'`).run(...key);
+      if(witnessed.changes!==1)return this.block(exact,'mirror_prune_not_qualified');
+      if(lstatOrNull(target)!==null||lstatOrNull(quarantine)!==null||!exactMirror())
+        return this.block(exact,'mirror_prune_not_qualified');
+      try {fs.rmSync(mirror.entry_path,{recursive:true,force:false});}
+      catch {return this.block(exact,'mirror_prune_failed');}
+      return lstatOrNull(mirror.entry_path)===null&&lstatOrNull(target)===null&&lstatOrNull(quarantine)===null
+        ?this.ack(exact,registered):this.block(exact,'mirror_prune_not_qualified');
+    };
+    if(registered&&needsMirror){
+      const row=db.prepare('SELECT path,claim_id FROM workspaces WHERE request_id=?').get(exact.request);
+      if(!mirror||row?.path!==target||row.claim_id!==exact.claim||
+         (!exactMirror()&&!(absenceRecorded&&verdict.reason==='directory_absent'&&lstatOrNull(quarantine)===null&&lstatOrNull(mirror.entry_path)===null)))
+        return {reclaimed:false,reason:'mirror_binding_unproved'};
+      if(verdict.reason===null){
+        try {if(smallPointer(path.join(target,'.git'))!=='gitdir: '+mirror.entry_path)return {reclaimed:false,reason:'mirror_binding_unproved'};}
+        catch {return {reclaimed:false,reason:'mirror_binding_unproved'};}
+      }
+    }
     if (verdict.reason === 'directory_absent') {
       // Absence may be acknowledged only for an exact reclaim that this ledger started, with the quarantine name absent too, and
       // only once the gates that justified starting still hold (so a directory that never was reclaimed is never "acknowledged").
@@ -130,7 +200,7 @@ export class WorkspaceReclaimer {
         try { fs.rmSync(quarantine, { recursive: true, force: true }); } catch (error) { return this.block(exact, `removal_failed:${error.code ?? error.message}`); }
         if (lstatOrNull(quarantine) !== null) return this.block(exact, 'not_absent_after_removal');
       }
-      return this.ack(exact, registered);
+      return commitAck();
     }
     if (verdict.reason !== null) return { reclaimed: false, reason: verdict.reason };
     // Record progress before the first removal step, so a crash is recoverable and never silent.
@@ -155,7 +225,7 @@ export class WorkspaceReclaimer {
       return this.block(exact, `removal_failed:${error.code ?? error.message}`);
     }
     if (lstatOrNull(target) !== null || lstatOrNull(quarantine) !== null) return this.block(exact, 'not_absent_after_removal');
-    return this.ack(exact, registered);
+    return commitAck();
   }
 
   gatesHold(exact) {

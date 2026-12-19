@@ -13,7 +13,7 @@ mkdirSync(base, { recursive: true });
 const start = Date.parse('2026-12-19T00:00:00Z');
 const worker = 'dot', subject = 'local-principal', id = 'job-1';
 
-function fixture(t, { gate = { enabled: true }, enabled = true, qualified = true } = {}) {
+function fixture(t, { gate = { enabled: true }, enabled = true, qualified = true, linkedMirror = false } = {}) {
   const root = mkdtempSync(path.join(base, 'dalan-reclaim-'));
   const worktrees = path.join(root, 'worktrees');
   mkdirSync(worktrees);
@@ -27,17 +27,28 @@ function fixture(t, { gate = { enabled: true }, enabled = true, qualified = true
   };
   const store = open();
   t.after(() => { for (const s of stores) if (s.db.isOpen) s.db.close(); try { chmodSync(worktrees, 0o700); } catch { /* removed */ } rmSync(root, { recursive: true, force: true }); });
-  store.submit({ schema_version: 1, request_id: id, brief: 'Reclaim fixture.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner');
+  store.submit({ schema_version: 1, request_id: id, brief: 'Reclaim fixture.', inputs: [], expected_output: 'Result', execution_scope: 'read-only' }, { mode: 'none' }, null, 'owner', ...Array(24).fill(undefined), 'owner-digest');
   const grant = store.claim(id, 'run', subject, 8, null, worker, 'acq-1', 60_000);
   store.finish(id, grant.claim_id, 'completed', 'done', 'The fixture finished and reports a concrete result.');
   const dir = path.join(worktrees, id);
   mkdirSync(dir);
   writeFileSync(path.join(dir, 'work.txt'), 'local work');
-  const generation = registerWorkspaceDirectory(store.db, { worker, root: worktrees, name: id, requestId: id, claimId: grant.claim_id, epoch: grant.epoch, now: start });
+  const mirrorRoot = path.join(root, 'mirrors');
+  const mirror = path.join(mirrorRoot, 'owner-repo.git');
+  const entry = path.join(mirror, 'worktrees', id);
+  const neighbor = path.join(mirror, 'worktrees', 'unrelated-fixture');
+  if (linkedMirror) {
+    mkdirSync(entry, { recursive: true });
+    mkdirSync(neighbor);
+    writeFileSync(path.join(dir, '.git'), 'gitdir: '+entry+'\n');
+    writeFileSync(path.join(entry, 'gitdir'), path.join(dir,'.git')+'\n');
+    writeFileSync(path.join(neighbor,'gitdir'), path.join(worktrees,'unrelated-fixture','.git')+'\n');
+  }
+  const generation = registerWorkspaceDirectory(store.db, { worker, root: worktrees, name: id, requestId: id, claimId: grant.claim_id, epoch: grant.epoch, now: start, ...(linkedMirror ? { mirrorRoot, mirror } : {}) });
   store.db.prepare('INSERT INTO workspaces(request_id,claim_id,base_sha,path,created_at) VALUES(?,?,?,?,?)').run(id, grant.claim_id, 'a'.repeat(40), dir, 'x');
   if (qualified) store.db.prepare("INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,finished_at,stop_verified) VALUES('run-1',?,?,'unit','d','finished','s','f',1)").run(id, grant.claim_id);
-  const reclaimerFor = s => new WorkspaceReclaimer(s, { enabled, root: worktrees, inFlight: () => inFlight });
-  return { store, open, worktrees, dir, grant, generation, reclaimerFor, quarantine: path.join(worktrees, `.reclaim-${generation}`),
+  const reclaimerFor = s => new WorkspaceReclaimer(s, { enabled, root: worktrees, ...(linkedMirror ? { mirrorRoot } : {}), inFlight: () => inFlight });
+  return { store, open, worktrees, dir, entry, neighbor, grant, generation, reclaimerFor, quarantine: path.join(worktrees, `.reclaim-${generation}`),
     exactOf: s => reclaimerFor(s).exactFor(id, grant.claim_id, grant.epoch, generation), setInFlight: v => { inFlight = v; },
     ledger: s => s.db.prepare('SELECT state,reason FROM workspace_reclaims').all().map(r => ({ ...r })), registeredRow: () => store.db.prepare('SELECT count(*) n FROM workspaces').get().n };
 }
@@ -203,4 +214,50 @@ test('a failed removal fails closed: the directory stays, the reason is recorded
   assert.equal(f.ledger(f.store)[0].state, 'blocked');
   assert.deepEqual(f.reclaimerFor(f.store).reclaim(f.exactOf(f.store)), { reclaimed: true, acked: true });
   assert.equal(lstatSync(f.worktrees).isDirectory(), true);
+});
+
+test('exact linked-mirror reclaim prunes just the registered row after both checkout names are absent', t => {
+  const f=fixture(t,{linkedMirror:true});
+  const r=f.reclaimerFor(f.store), exact=f.exactOf(f.store);
+  assert.deepEqual(r.reclaim(exact),{reclaimed:true,acked:true});
+  assert.equal(existsSync(f.dir),false);
+  assert.equal(existsSync(f.quarantine),false);
+  assert.equal(existsSync(f.entry),false);
+  assert.equal(existsSync(path.join(f.neighbor,'gitdir')),true,'an unrelated missing checkout is not globally pruned');
+  assert.equal(f.registeredRow(),0);
+});
+
+test('a mirror row with another checkout path or generation cannot authorize any removal', t => {
+  for (const changes of ['path','generation']) {
+    const f=fixture(t,{linkedMirror:true});
+    if(changes==='path') writeFileSync(path.join(f.entry,'gitdir'),path.join(f.worktrees,'unrelated-fixture','.git')+'\n');
+    else {
+      renameSync(f.entry,f.entry+'.original');
+      mkdirSync(f.entry);
+      writeFileSync(path.join(f.entry,'gitdir'),path.join(f.dir,'.git')+'\n');
+    }
+    assert.equal(f.reclaimerFor(f.store).reclaim(f.exactOf(f.store)).reason,'mirror_binding_unproved');
+    assert.equal(existsSync(path.join(f.dir,'work.txt')),true);
+    assert.equal(existsSync(path.join(f.entry,'gitdir')),true);
+    assert.equal(f.registeredRow(),1);
+  }
+});
+
+test('linked mirror recovery keeps admin evidence until the exact quarantined folder is removed', t => {
+  const f=fixture(t,{linkedMirror:true});
+  const exact=f.exactOf(f.store);
+  f.store.db.prepare(`INSERT INTO workspace_reclaims(request_id,claim_id,epoch,directory_generation,state,proof,updated_at)
+    VALUES(?,?,?,?,'removing',?,?)`).run(exact.request,exact.claim,Number(exact.epoch),exact.directoryGeneration,'{}',start);
+  renameSync(f.dir,f.quarantine);
+  f.store.db.close();
+  const reopened=f.open(), reclaim=f.reclaimerFor(reopened);
+  f.setInFlight(true);
+  assert.equal(reclaim.reclaim(exact).reason,'directory_absent');
+  assert.equal(existsSync(f.quarantine),true);
+  assert.equal(existsSync(f.entry),true);
+  f.setInFlight(false);
+  assert.deepEqual(reclaim.reclaim(exact),{reclaimed:true,acked:true});
+  assert.equal(existsSync(f.quarantine),false);
+  assert.equal(existsSync(f.entry),false);
+  assert.equal(existsSync(f.neighbor),true);
 });
