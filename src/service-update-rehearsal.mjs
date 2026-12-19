@@ -67,24 +67,37 @@ function runChild(node, args, timeout, dir, copyBytes, cappedByDeadline) {
   });
 }
 
+// Accept only the current complete durable owner-fact format; older history is diagnostic.
+export function rollbackOwnerFacts(state) {
+  if (state?.digest_version !== 4 || !Number.isSafeInteger(state.schema) || state.schema < 0 ||
+    !/^[a-f0-9]{64}$/.test(state.fact_digest ?? '') || typeof state.fact_digest !== 'string' ||
+    !state.fact_shape || typeof state.fact_shape !== 'object' || Array.isArray(state.fact_shape)) return null;
+  const entries = Object.entries(state.fact_shape);
+  if (!entries.length || entries.some(([table, columns]) => !table || !Array.isArray(columns) || !columns.length ||
+    columns.some(col => typeof col !== 'string' || !col) || new Set(columns).size !== columns.length)) return null;
+  const { schema, digest_version, fact_digest } = state;
+  return { schema, digest_version, fact_digest, fact_shape: Object.fromEntries(entries) };
+}
+
 // What the candidate's open of a database (its migrations and anything its Store writes when it opens) does to the rows the rollback guard
 // compares (M-506). `before` is historyState of the copy before the candidate opened it, `after` historyState of the same copy afterwards, taken
-// over before.fact_shape. rewritten_tables names every fact table whose rows the open changed, so a later rollback does not read those changes as
+// over its native shape. rewritten_tables names every fact table whose rows the open changed, so a later rollback does not read those changes as
 // owner facts; history_changed says the version-1 history digest moved (a migration rewrote a value it covers), and counts_changed that the row
 // counts it keeps moved as well.
 export function migrationEffect(before, after) {
   const rewritten_tables = Object.keys(before.fact_shape).filter(table => before.fact_tables[table] !== after.fact_tables[table]).sort();
   const counts = state => Object.entries(state.high_water).filter(([, n]) => typeof n === 'number');
   const counts_changed = counts(before).some(([table, n]) => after.high_water[table] !== n);
-  return { history_changed: before.history_digest !== after.history_digest, counts_changed, rewritten_tables };
+  const oldFacts = rollbackOwnerFacts(before), newFacts = rollbackOwnerFacts(after);
+  return { history_changed: before.history_digest !== after.history_digest, counts_changed, rewritten_tables,
+    ...(oldFacts && newFacts ? { expected_owner_facts: { version: 2, before: oldFacts, after: newFacts } } : {}) };
 }
 
 // Offline migration rehearsal. Copies the live database with VACUUM INTO into a private folder under the home's update-backup/,
 // has the candidate package migrate and check that copy, then deletes it. The live database and its folder are only read.
 // Returns null when there is no database to rehearse on; otherwise { schema_from, schema_to, ok: true, migration_ms, migrated }, or throws.
 // `migrated` is the migrationEffect of the candidate's open on the copy, so a rollback can compare the live database with the saved copy taken
-// after the old service stopped without counting the migration's own rewrites as new owner facts (M-506). It is best effort: without it the
-// rollback keeps its version-1 decision. The copy itself is never the reference: it is taken before the drain and the stop, so the old service
+// after the old service stopped without counting the migration's own rewrites as new owner facts (M-506). It is best effort: without it a rollback can only prove identical owner facts. The copy itself is never the reference: it is taken before the drain and the stop, so the old service
 // may still commit rows after it.
 export async function rehearseMigration({ home, candidate, node = process.execPath, timeout, minimumSeconds, remainingMs = () => Infinity }) {
   rehearsalTimeoutMs(0, minimumSeconds); // Validate the option even when no database exists.
@@ -113,7 +126,7 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
     const schema_from = userVersion(copy);
     if(schema_from!==sourceVersion)throw new Error('the Store schema changed during rehearsal; no update was selected');
     let premigration;
-    try { premigration = historyState(copy); } catch { /* version-1 fallback */ }
+    try { premigration = historyState(copy); } catch { /* no exact migration proof */ }
     // The time the candidate took to open and migrate the copy: the switch gives the live start at least this long (MIGRATION_HEALTH_FACTOR).
     const copyBytes = fs.statSync(copy).size;
     const requestedTimeout = timeout ?? rehearsalTimeoutMs(copyBytes, minimumSeconds);
@@ -128,7 +141,7 @@ export async function rehearseMigration({ home, candidate, node = process.execPa
     if (out.integrity !== 'ok') throw new Error(`the migrated copy failed its integrity check (${String(out.integrity).slice(0, 200)})`);
     if (!Number.isInteger(out.schema_to)) throw new Error('the candidate did not report a schema version');
     let migrated;
-    try { if (premigration) migrated = migrationEffect(premigration, historyState(copy, { shape: premigration.fact_shape })); } catch { /* version-1 fallback */ }
+    try { if (premigration) migrated = migrationEffect(premigration, historyState(copy)); } catch { /* no exact migration proof */ }
     return { schema_from, schema_to: out.schema_to, ok: true, migration_ms, ...(migrated ? { migrated } : {}) };
   } finally { liveKey?.fill(0);fs.rmSync(dir, { recursive: true, force: true }); }
 }

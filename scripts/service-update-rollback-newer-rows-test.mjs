@@ -394,3 +394,69 @@ test('a saved copy with a live -wal and -shm is rolled back, and reading it leav
   assert.equal(fs.realpathSync(path.join(f.home, 'current')), fs.realpathSync(f.repo), 'the old release is selected again');
   assert.ok(!fs.existsSync(path.join(f.home, 'update-transaction.json')));
 });
+
+for (const [change, write] of [
+  ['grant', "INSERT INTO owner_decisions VALUES('decision-new','relationship-new','granted')"],
+  ['revocation', "UPDATE owner_decisions SET decision='revoked' WHERE decision_id='decision-1'"],
+  ['limit', "UPDATE owner_limits SET value=3 WHERE name='max_pending'"],
+]) {
+  test(`a legacy interrupted rollback keeps the newer owner ${change} through the existing forward repair`, () => {
+    const f = fixture();
+    execOn("CREATE TABLE owner_limits(name TEXT PRIMARY KEY,value INTEGER); INSERT INTO owner_limits VALUES('max_pending',1)")(f.dbFile);
+    const snapshot = path.join(f.home, 'update-backup', 'snapshot');
+    fs.mkdirSync(snapshot, { recursive: true, mode: 0o700 });
+    fs.chmodSync(path.dirname(snapshot), 0o700);
+    for (const root of ['.config','.local']) fs.cpSync(path.join(f.home, root), path.join(snapshot, root), { recursive: true });
+    fs.writeFileSync(path.join(snapshot, '.snapshot-complete.json'), JSON.stringify(snapshotMarker(snapshot, { '.config': true, '.local': true })));
+    const candidate = path.join(f.home, 'versions', '0.7.0', 'node_modules', '@tnunamak', 'dalan');
+    fs.mkdirSync(candidate, { recursive: true });
+    fs.writeFileSync(path.join(candidate, 'package.json'), JSON.stringify({ name: '@tnunamak/dalan', version: '0.7.0' }));
+    const oldReceipt = JSON.parse(fs.readFileSync(path.join(f.config, 'service-install.json'), 'utf8'));
+    fs.unlinkSync(path.join(f.home, 'current'));
+    fs.symlinkSync(path.relative(f.home, candidate), path.join(f.home, 'current'));
+    const unitFile = path.join(f.home, 'units', 'dalan-unit.service');
+    fs.writeFileSync(path.join(f.home, 'update-transaction.json'), JSON.stringify({ home: f.home, oldRepo: f.repo, candidate,
+      snapshot, unitFile, oldUnit: fs.readFileSync(unitFile, 'utf8'), oldCatalogs: catalogs, oldVersion: '0.6.0', oldReceipt, phase: 'switched' }), { mode: 0o600 });
+    execOn(write)(f.dbFile);
+    const newer = historyState(f.dbFile).fact_digest;
+    const result = recoverService({ home: f.home });
+    assert.equal(result.outcome, 'rolled_forward');
+    assert.equal(result.code, 'rollback_past_new_commit');
+    assert.match(result.message, /the update could not be undone[\s\S]*--archive OUT/);
+    assert.ok(fs.existsSync(path.join(result.kept, 'update-backup', 'snapshot')));
+    assert.equal(historyState(f.dbFile).fact_digest, newer);
+    assert.equal(fs.realpathSync(path.join(f.home, 'current')), candidate);
+  });
+}
+
+test('an exact update-written install receipt and newer witness checkpoint do not refuse rollback', async t => {
+  const f = fixture();
+  const witness = path.join(f.home,'.config','witness');
+  fs.mkdirSync(witness);
+  const saved = process.env.DALAN_WITNESS_DIR;
+  process.env.DALAN_WITNESS_DIR = witness;
+  try {
+    const receipt = path.join(f.config, 'service-install.json');
+    const original = fs.readFileSync(receipt, 'utf8');
+    const remove = fs.rmSync;
+    const catalog = path.join(f.config, 'service-catalog.json');
+    let hit = false;
+    t.mock.method(fs, 'rmSync', function(file, ...args) {
+      if (!hit && file === catalog && fs.readFileSync(receipt, 'utf8') !== original) {
+        hit = true;
+        fs.writeFileSync(path.join(witness, 'new-checkpoint'), 'newer witness');
+        throw new Error('synthetic cut after install receipt publication');
+      }
+      return remove.call(this, file, ...args);
+    });
+    f.seams.controlService = async (_receipt, action) => { f.actions.push(action); };
+    await assert.rejects(updateService({ home: f.home }, f.seams), /synthetic cut after install receipt publication/);
+    assert.equal(hit, true);
+    assert.equal(outcomeOf(f.home), 'rolled_back');
+    assert.equal(fs.readFileSync(receipt, 'utf8'), original);
+    assert.equal(fs.readFileSync(path.join(witness, 'new-checkpoint'), 'utf8'), 'newer witness');
+  } finally {
+    if (saved === undefined) delete process.env.DALAN_WITNESS_DIR;
+    else process.env.DALAN_WITNESS_DIR = saved;
+  }
+});

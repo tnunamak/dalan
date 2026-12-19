@@ -1,4 +1,4 @@
-import {assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,retainUpdateFallback,restoreRecoveryRequired,UPDATE_CLEANUP_UNCONFIRMED,withRestoreTreeNamespace} from './restore-start-fence.mjs';
+import {assertBridgeDatabaseOpen,assertManagedRestoreCoverage,activateRestoredTree,assertRestoreTreeClear,present,retainUpdateFallback,restoreRecoveryRequired,UPDATE_CLEANUP_UNCONFIRMED,withRestoreTreeNamespace} from './restore-start-fence.mjs';
 import fs from 'node:fs';
 import { retainVerifiedUpdateBackup } from './db-backup-retention.mjs';
 import path from 'node:path';
@@ -6,7 +6,7 @@ import os from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import { defaultPath } from './paths.mjs';
 import { loadRedeliveryLimits } from './store.mjs';
-import { rehearseMigration as defaultRehearse, rehearsalTimeoutMs, carriedUncertain as defaultCarried, removeStaleRehearsals } from './service-update-rehearsal.mjs';
+import { rehearseMigration as defaultRehearse, rollbackOwnerFacts, rehearsalTimeoutMs, carriedUncertain as defaultCarried, removeStaleRehearsals } from './service-update-rehearsal.mjs';
 import { trustFromReceipt } from './service-trust.mjs';
 import { acquireUpdateLock } from './service-update-lock.mjs';
 import { MANIFEST_SCHEMA, managedEntries, mergeManagedEntries, verifyManagedEntries, handEdited, driftRefusal } from './service-manifest.mjs';
@@ -169,9 +169,10 @@ function replaceTreeUnderNamespace(src,dst,copy) {
   if(activateRestoredTree({destination:dst,aside,staging}))fs.rmSync(aside,{recursive:true,force:true});
 }
 const SNAPSHOT_ROOTS = ['.config', '.local'];
-function snapshotInventory(root, roots) {
+function snapshotInventory(root, roots, selected = SNAPSHOT_ROOTS, omit = null) {
   const entries = [], buffer = Buffer.alloc(128 * 1024);
   const visit = rel => {
+    if (rel === omit) return;
     const file = path.join(root, rel), stat = fs.lstatSync(file), mode = stat.mode & 0o777;
     if (stat.isSymbolicLink()) { entries.push({ path: rel, type: 'link', target: fs.readlinkSync(file) }); return; }
     if (stat.isDirectory()) {
@@ -195,7 +196,7 @@ function snapshotInventory(root, roots) {
       entries.push({ path: rel, type: 'file', mode, bytes, sha256: hash.digest('hex') });
     } finally { fs.closeSync(fd); }
   };
-  for (const item of SNAPSHOT_ROOTS) {
+  for (const item of selected) {
     const info = fs.lstatSync(path.join(root, item), { throwIfNoEntry: false });
     if (!!info !== roots[item] || (info && !info.isDirectory())) fail(`transaction snapshot root is missing or invalid: ${item}`);
     if (info) visit(item);
@@ -361,13 +362,8 @@ function readJournal(home) {
   return { file, tx };
 }
 // Going back to the saved state must not drop jobs, claims, results or other owner facts committed since the snapshot (docs/design/target-architecture-v3.md,
-// `RollbackPastNewCommit`). The saved copy is taken after the old service stopped, so it is the reference. When the migration rehearsal reported what the
-// candidate's open does to a copy (M-506, rehearseMigration's `migrated`), the live database is compared with the saved copy over both digests `dalan restore`
-// uses: every table of the saved copy's fact_shape that the candidate's open did not rewrite must hold the same rows (fact_digest per table, over that
-// shape), and the version-1 history digest must match (or, when the migration rewrote a value it covers, the row counts it keeps). So an owner decision or a
-// revoked relationship committed during the health window refuses the rollback, while the migration's own rewrites do not. A table the open rewrites is
-// covered by the version-1 history only. With no such report (no rehearsal, or it could not be read) the version-1 history_digest decision stands, so a
-// missing rehearsal never blocks a rollback. When the live database cannot be inspected, nothing proves what a rollback would discard.
+// RollbackPastNewCommit: compare durable facts against the sealed copy taken after
+// stop, or against an exact rehearsal transition from that same fact state.
 const validMigrationEffect = m => !!m && typeof m === 'object' && typeof m.history_changed === 'boolean' && typeof m.counts_changed === 'boolean' &&
   Array.isArray(m.rewritten_tables) && m.rewritten_tables.every(table => typeof table === 'string');
 // Reading the saved copy must leave the sealed snapshot as it was. SQLite opens a WAL-mode file, even read-only, by creating its -shm and -wal
@@ -394,9 +390,17 @@ function savedHistoryState(saved, scratchRoot) {
   fs.mkdirSync(scratchRoot, { recursive: true, mode: 0o700 });
   const scratch = fs.mkdtempSync(path.join(scratchRoot, 'saved-read-'));
   try {
-    for (const suffix of ['', '-wal', '-shm']) {
-      if (fs.existsSync(saved + suffix)) fs.copyFileSync(saved + suffix, path.join(scratch, 'bridge.db' + suffix));
+    const parts = ['', '-wal', '-shm'];
+    const identity = entry => entry && JSON.stringify([entry.dev, entry.ino, entry.size, entry.mtimeMs, entry.ctimeMs]);
+    const observed = parts.map(suffix => present(saved + suffix));
+    if (!observed[0]?.isFile()) throw new Error('database is unavailable');
+    for (const [i, suffix] of parts.entries()) {
+      if (!observed[i]) continue;
+      if (!observed[i].isFile()) throw new Error('database sidecar is not regular');
+      fs.copyFileSync(saved + suffix, path.join(scratch, 'bridge.db' + suffix));
     }
+    if (parts.some((suffix, i) => identity(present(saved + suffix)) !== identity(observed[i])))
+      throw new Error('database changed while reading rollback evidence');
     return historyState(path.join(scratch, 'bridge.db'));
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }
@@ -415,40 +419,61 @@ function assertRollbackDataCovered(home,tx) {
   const selectedSaved=defaultPath(tx.snapshot,'.local/share/dot-bridge/bridge.db');
   if(selectedSaved!==saved)assertManagedRestoreCoverage(selectedSaved,{managedHome:tx.snapshot});
 }
+const rollbackConfigImage = text => ({ type: 'file', mode: 0o600, bytes: Buffer.byteLength(text), sha256: createHash('sha256').update(text).digest('hex') });
+function rollbackConfigEqual(home, tx) {
+  const root = canonicalPath(path.join(home, '.config'));
+  const configuredWitness = path.resolve(witnessRootFor(home));
+  const witness = canonicalPath(configuredWitness);
+  // Only a real proper subdirectory that restoreFiles will park is omitted.
+  const relative = path.relative(root, witness);
+  const omit = relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative) &&
+    configuredWitness === witness && present(witness)?.isDirectory() ? path.join('.config', relative) : null;
+  const entries = dir => snapshotInventory(dir, { '.config': !!present(path.join(dir, '.config')) }, ['.config'], omit);
+  const before = new Map(entries(tx.snapshot).map(({ path, ...entry }) => [path, entry]));
+  const current = new Map(entries(home).map(({ path, ...entry }) => [path, entry]));
+  const catalog = path.relative(home, defaultPath(home, '.config/dot-bridge', 'service-catalog.json'));
+  const receipt = path.relative(home, defaultPath(home, '.config/dot-bridge', 'service-install.json'));
+  const same = (a, b) => canonical(a ?? null) === canonical(b ?? null);
+  // Compare exact durable writer postimages; a different file, mode or content
+  // is not excused merely because it uses an update-owned filename.
+  return [...new Set([...before.keys(), ...current.keys()])].every(file =>
+    same(before.get(file), current.get(file)) ||
+    file === catalog && tx.rollback_catalog && same(tx.rollback_catalog, current.get(file)) ||
+    file === receipt && tx.rollback_install_receipt && same(tx.rollback_install_receipt, current.get(file)));
+}
 function refuseRollbackPastNewRows(home, tx) {
   assertRollbackDataCovered(home,tx);
   const relative = path.relative(home, defaultPath(home, '.local/share/dot-bridge/bridge.db'));
   const live = path.join(home, relative), saved = path.join(tx.snapshot, relative);
   const cannotVerify = () => Object.assign(new Error('rollback_unverified: the live database could not be read. Its history is unknown, so the update was not rolled back.'), { code: 'rollback_unverified' });
-  let stat;
-  try { stat = fs.lstatSync(live); } catch (error) {
-    if (error.code === 'ENOENT') return;
-    throw cannotVerify();
-  }
-  if (!stat.isFile()) throw cannotVerify();
-  let now;
-  try { now = historyState(live); } catch { throw cannotVerify(); }
-  let before = null;
-  if (fs.existsSync(saved)) { try { before = savedHistoryState(saved, path.dirname(tx.snapshot)); } catch { before = undefined; } }
+  let now, before, absent, configEqual;
+  try {
+    const oldEntry = present(saved), currentEntry = present(live);
+    if ((oldEntry && !oldEntry.isFile()) || (currentEntry && !currentEntry.isFile())) throw cannotVerify();
+    if (!currentEntry || !oldEntry) {
+      if (currentEntry || oldEntry || tx.rollback_store_absent !== true) throw cannotVerify();
+      absent = !assertBridgeDatabaseOpen(live, { managedHome: home, allowPristine: true }) &&
+        !assertBridgeDatabaseOpen(saved, { managedHome: tx.snapshot, allowPristine: true });
+      if (!absent) throw cannotVerify();
+    } else {
+      now = savedHistoryState(live, path.dirname(tx.snapshot));
+      before = savedHistoryState(saved, path.dirname(tx.snapshot));
+    }
+    configEqual = rollbackConfigEqual(home, tx);
+  } catch { throw cannotVerify(); }
   const effectRefusal=compareRetainedEffects(before,now);
   if(effectRefusal?.code==='retained_effect_evidence_incomparable')
     throw Object.assign(new Error(`rollback_unverified: retained local effect evidence cannot be compared to the saved copy (differing table(s): ${effectRefusal.tables.join(', ')}). The update was not rolled back.`),
       {code:'rollback_unverified',reason:effectRefusal.code,tables:effectRefusal.tables});
-  const rows = state => Object.values(state.high_water).reduce((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
-  if (before&&!effectRefusal) {
-    const effect = validMigrationEffect(tx.migration_effect) ? tx.migration_effect : null;
-    if (!effect) { if (before.history_digest === now.history_digest) return; } // no rehearsal report: the version-1 decision
-    else {
-      let shaped;
-      try { shaped = historyState(live, { shape: before.fact_shape }); } catch { throw cannotVerify(); }
-      const rewritten = new Set(effect.rewritten_tables);
-      const sameCounts = Object.entries(before.high_water).every(([table, n]) => typeof n !== 'number' || now.high_water[table] === n);
-      const sameHistory = effect.history_changed ? effect.counts_changed || sameCounts : before.history_digest === now.history_digest;
-      const sameFacts = Object.keys(before.fact_shape).every(table => rewritten.has(table) || shaped.fact_tables[table] === before.fact_tables[table]);
-      if (sameHistory && sameFacts) return;
-    }
+  const oldFacts = rollbackOwnerFacts(before), liveFacts = rollbackOwnerFacts(now);
+  const same = (a,b) => !!a && !!b && canonical(a) === canonical(b);
+  const effect = tx.migration_effect?.expected_owner_facts;
+  const expected = effect?.version === 2 && same(oldFacts, rollbackOwnerFacts(effect.before)) ? rollbackOwnerFacts(effect.after) : null;
+  if (!effectRefusal && configEqual) {
+    if (absent || same(oldFacts, liveFacts) || same(expected, liveFacts)) return;
+    if (!oldFacts || !liveFacts || (!expected && (oldFacts.schema !== liveFacts.schema || !same(oldFacts.fact_shape, liveFacts.fact_shape))))
+      throw cannotVerify();
   }
-  if (before === null && !effectRefusal && rows(now) === 0) return;
   throw Object.assign(new Error(`rollback_past_new_commit: the update could not be undone because ${before === undefined ? 'the copy of your data saved before it cannot be read' : 'your data holds jobs, claims or results newer than the copy saved before it'}${effectRefusal ? `. Retained effect table(s) that changed since the saved copy: ${effectRefusal.tables.join(', ')}` : ''}. The earlier release cannot take over newer data, so going on means fixing forward: run \`dalan service update\` again once a corrected release is out, or read the saved copy without replacing anything with \`dalan restore ${saved} --archive OUT\`, where OUT is a new file path outside the bridge data folder. Your current data is ${live}.`), { code: 'rollback_past_new_commit', ...(effectRefusal ? { reason: effectRefusal.code, tables: effectRefusal.tables } : {}) });
 }
 // A witness that IS a replaced root cannot be parked: parking moves the whole current root aside, the snapshot root is put back,
@@ -476,7 +501,7 @@ function refuseWitnessAtReplacedRoot(home, witness = witnessRootFor(home)) {
 // again as it was, the fence is left naming the release that was running, and the pending update is closed as a forward repair: the journal and the
 // saved copy move to update-backup.kept-<time> (never deleted), so no later start or update retries the rollback.
 function rollbackRefusal(home, tx) {
-  try { refuseRollbackPastNewRows(home, tx); refuseWitnessAtReplacedRoot(home); return null; } catch (error) { if (['rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root'].includes(error.code)) return error; throw error; }
+  try { refuseWitnessAtReplacedRoot(home); refuseRollbackPastNewRows(home, tx); return null; } catch (error) { if (['rollback_past_new_commit', 'rollback_unverified', 'rollback_witness_is_replaced_root'].includes(error.code)) return error; throw error; }
 }
 // What is true now, read from the service itself: it answers its health probe or it does not. `running` is the receipt of the release that should be
 // answering (the candidate, since a refused rollback leaves it selected). With `restartIfDown`, a service that does not answer is started once before the
@@ -1023,11 +1048,16 @@ export async function updateService({ home, check = false, yes = false, retry = 
       // The copy has no bound. Switch only if the switch, its health window and a rollback that copies as much back still fit.
       const afterSnapshot = switchReserve(healthWindow, healthTimeoutMs, now() - snapshotStarted);
       if (deadline - now() < afterSnapshot) throw outOfTime(deadline - now(), afterSnapshot, `Release ${oldVersion} is started again; nothing was switched.`);
+      if (!present(backupDb)) try {
+        tx.rollback_store_absent = !assertBridgeDatabaseOpen(backupDb, { managedHome: home, allowPristine: true });
+      } catch { /* an unavailable namespace never attests absence */ }
+      const catalogText = JSON.stringify({ version: r.version, catalogs: tested.catalogs });
+      tx.rollback_catalog = rollbackConfigImage(catalogText);
       tx.phase = 'switched'; tx.fence_release = r.version; atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
       // The old service has stopped and the saved copy holds the files as they were, so a rollback puts them back too.
       let configMigrations = [];
       if (configPlan.length) { phase = 'config_migrations'; configMigrations = applyConfigMigrations({ home, fromVersion: oldVersion, toVersion: r.version, now: now() }); phase = 'switch'; }
-      atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), JSON.stringify({ version: r.version, catalogs: tested.catalogs }));
+      atomic(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), catalogText);
       select(home, candidate);
       // The selection and rollback plan are durable. Repoint before the one candidate restart; a rollback restores them
       // without touching unrelated harness settings. Do not move the final update commit before health verification.
@@ -1044,7 +1074,10 @@ export async function updateService({ home, check = false, yes = false, retry = 
       receipt.repo = candidate; receipt.version = r.version; receipt.release_integrity = r.dist.integrity;
       recordManifest(receipt, unitFile, home);
       receipt.storage_observation = storageObservationRecord(storage); // storage_class is the owner's declaration; only install writes it
-      atomic(receiptFile, JSON.stringify(receipt));
+      const receiptText = JSON.stringify(receipt);
+      tx.rollback_install_receipt = rollbackConfigImage(receiptText);
+      atomic(path.join(home, 'update-transaction.json'), JSON.stringify(tx));
+      atomic(receiptFile, receiptText);
       fs.rmSync(defaultPath(home, '.config/dot-bridge', 'service-catalog.json'), { force: true });
       const committedTx = { ...tx, phase: 'committed' };
       try { atomic(path.join(home, 'update-transaction.json'), JSON.stringify(committedTx)); }
