@@ -225,7 +225,7 @@ fs.writeFileSync(path.join(receipts, createHash('sha256').update(RID).digest('he
 let evidenceSha = sha(PATCH), served = PATCH, decided = [], getStatus = 'finished', reportOutcome = 'completed', correctionLandsDuringDownload = false, corrected = false;
 // The fake bridge's apply reservation: null, 'applying', 'applied' or 'released'. dropConfirm loses the confirm; the other flags break one step.
 let reservation = null, dropConfirm = false, correctionAfterReserve = false, releaseReasons = [], attemptNo = 0, currentAttempt = null, takeoverAfterReserve = false, artifactGate = null, artifactSeen = null;
-const readFixture=peek=>bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { execution_scope:'implementation',scope_paths:['.'],inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && (reservation !== 'applying' || peek === '1') ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } },{tree:candidateTree});
+const readFixture=peek=>bindCheckReceipts({ request_id: RID, status: getStatus, publication_authority: { relationship_id: 'rel_fixture', ended: false, publish_grant: ['org:example-owner'] }, assignment: { execution_scope:'implementation',scope_paths:['.'],inputs: [{ base_sha: CLI_BASE, github_repo: 'example-owner/example-repo' }] }, ...(reservation ? { apply: { state: reservation === 'applying' ? 'applying' : reservation, uncertain: reservation === 'applying' } } : {}), ...(corrected && (reservation !== 'applying' || peek === '1') ? { revised_by: { request_id: 'req_correction1' } } : {}), report: { outcome: reportOutcome, receipt_id: 'receipt_' + RID, delegated_result: { requirements:{publication:'draft',pr_base:'main'}, verification: { state: 'passed', checks: [{ check_id: 'unit', state: 'passed' }] } }, workspace_evidence: { base_sha: CLI_BASE, patch_artifact: { artifact_id: ART, size: PATCH.length, sha256: evidenceSha } } } },{tree:candidateTree});
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/status') { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({default_worker:'dot'})); }
@@ -299,12 +299,15 @@ try {
     assert.equal(result.base_sha, CLI_BASE);
     assert.equal(result.decision.branch, 'dalan/' + RID);
     assert.equal(result.decision.push,false);
-    if(key==='org:EXAMPLE-OWNER'||key==='repo:example-owner/EXAMPLE-REPO')assert.equal(result.reason,'w4_class_missing');
+    // A refusal before any write is reported as the typed refusal, with the patch kept (r091-v3-w3-publication-source).
+    if(key==='org:EXAMPLE-OWNER'||key==='repo:example-owner/EXAMPLE-REPO')
+      assert.deepEqual([result.outcome,result.refusal,result.decision.reason,result.patch_available],['refused_before_write','w4_class_missing','w4_class_missing',true]);
   }
   grantFile(JSON.stringify({grant:['repo:example-owner/example-repo'],policy_revision: 'fixture-1', mode: 'per_pr'}));
   const prompted = await preview();
   assert.equal(prompted.code, 0, prompted.stderr);
-  assert.equal(JSON.parse(prompted.stdout).reason,'w4_class_missing');
+  const promptedResult=JSON.parse(prompted.stdout);
+  assert.deepEqual([promptedResult.outcome,promptedResult.refusal,promptedResult.decision.reason,promptedResult.patch_available],['refused_before_write','w4_class_missing','w4_class_missing',true]);
   // The hook points only at a local bare fixture. No GitHub API or push is used.
   const bare = path.join(base, 'materialize-remote.git');
   git(base,'init','--quiet','--bare',bare);
@@ -330,7 +333,7 @@ try {
   executable(ghBin,`
     const fs=require('node:fs'),{execFileSync}=require('node:child_process');
     const args=process.argv.slice(2);${ghTargetStub('args')}
-    if(args[0]==='auth') process.exit(0);
+    if(args[0]==='auth') { console.log('Logged in to github.com account fixture'); process.exit(0); }
     if(args[0]==='repo' && args[1]==='view') console.log('main');
     else if(args[0]==='pr' && args[1]==='create') {
       fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify(args)+'\\n');
@@ -338,8 +341,10 @@ try {
       // The draft is created, but the create call itself reports failure.
       if(fs.existsSync(${JSON.stringify(createFails)})) process.exit(1);
       console.log('https://github.com/example-owner/example-repo/pull/1');
-    } else if(args[0]==='pr' && args[1]==='list' && fs.existsSync(${JSON.stringify(createFails)})) {
-      console.log('https://github.com/example-owner/example-repo/pull/1');
+    } else if(args[0]==='pr' && args[1]==='list') {
+      // Honest lookup: the draft this fake already created for the asked head, none before that.
+      const made=fs.existsSync(${JSON.stringify(pull)})?JSON.parse(fs.readFileSync(${JSON.stringify(pull)},'utf8')):null;
+      if(made&&made.head===args[args.indexOf('--head')+1]) console.log('https://github.com/example-owner/example-repo/pull/1');
     } else if(args[0]==='api' && args[1]==='repos/example-owner/example-repo/pulls/1') {
       const pull=JSON.parse(fs.readFileSync(${JSON.stringify(pull)},'utf8'));
       const sha=execFileSync('git',['--git-dir',${JSON.stringify(bare)},'rev-parse','refs/heads/'+pull.head],{encoding:'utf8'}).trim();
