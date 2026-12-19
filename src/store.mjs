@@ -4235,7 +4235,11 @@ export class Store {
       .all(claim.request_id,claim.claim_id);
     return rows.some(r=>{let e;try{e=JSON.parse(r.stop_evidence??'null')}catch{return false}
       const timeout=Number.isFinite(e?.timeout_ms)&&e.timeout_ms>0?e.timeout_ms:1800000;
-      return Number.isFinite(Date.parse(e?.admitted_at))&&e?.host?.reason!=='durable_host_admission_pending'&&this.nowMs()<=Date.parse(r.started_at)+timeout;});
+      // Legacy rows have no Store-domain start. New rows keep this distinct
+      // from started_at, which workspace cleanup compares with filesystem mtime.
+      const started=e&&Object.hasOwn(e,'supervised_started_ms')?e.supervised_started_ms:Date.parse(r.started_at);
+      return Number.isSafeInteger(started)&&Number.isFinite(Date.parse(e?.admitted_at))&&
+        e?.host?.reason!=='durable_host_admission_pending'&&this.nowMs()<=started+timeout;});
   }
   hasWorkingLentClaim(claim) {
     if(!this.lentRunHoldingClaim?.(claim)||this.handoffAwaitingStart(claim)||this.isProtocolJob(claim.request_id))return false;

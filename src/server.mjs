@@ -2923,7 +2923,7 @@ async function subscribe(p,principal) {
     log({kind:'verification_failed',subscription_id:sub,reason:error.message});
     const e=new Error('CallbackEndpointError'); e.code=-32015; e.data={reason:error.code===WEBHOOK_TRANSPORT_UNSUPPORTED?'unsupported':error.message==='challenge_failed'?'challenge_failed':error.message==='timeout'?'timeout':'callback_error'}; throw e;
   }
-  const ttl=Math.min(Number.isFinite(p.ttlMs)?Math.max(60000,p.ttlMs):7*86400000,7*86400000),expires=new Date(Date.now()+ttl).toISOString();
+  const ttl=Math.min(Number.isFinite(p.ttlMs)?Math.max(60000,p.ttlMs):7*86400000,7*86400000),expires=new Date(store.nowMs()+ttl).toISOString();
   const connection=principal.builtin
     ? {issuer:principal.issuer,connection_id:principal.connection_id,builtin:true,connection:principal.connection}
     : {issuer:principal.issuer,subject:principal.subject,client_id:principal.client_id,connection_id:principal.connection_id,local:principal.local};

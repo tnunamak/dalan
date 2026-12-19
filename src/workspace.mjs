@@ -1363,7 +1363,7 @@ export class Workspace {
     fs.writeFileSync(this.ignoredWrittenFile(requestId),JSON.stringify({paths:[...new Set([...before.paths,...ignored])].sort(),unavailable:failed?`git_check_ignore_failed: ${String(r.stderr||r.error?.message||'').split('\n')[0].slice(0,160)}`:before.unavailable}),{mode:0o600});
   }
   readIgnoredWritten(requestId) { try{const v=JSON.parse(fs.readFileSync(this.ignoredWrittenFile(requestId),'utf8'));return Array.isArray(v)?{paths:v,unavailable:null}:{paths:v.paths??[],unavailable:v.unavailable??null};}catch{return {paths:[],unavailable:null};} }
-  retention(requestId) {return new Date(Date.now()+ARTIFACT_RETENTION_MS).toISOString();}
+  retention(requestId) {return new Date(this.store.nowMs()+ARTIFACT_RETENTION_MS).toISOString();}
   // Single-flight: an hourly tick during a long run gets the in-flight promise instead of a second sweep.
   cleanupExpired({log=entry=>console.error(JSON.stringify(entry))}={}) { return this.cleanupRun??=this.sweepExpired(log).finally(()=>{this.cleanupRun=null;}); }
   async freeBytes() { const s=await fs.promises.statfs(root); return Number(s.bavail)*Number(s.bsize); }
@@ -1496,7 +1496,7 @@ export class Workspace {
     } finally { if(!cacheOnly) this.cleanupInFlight.delete(requestId); }
   }
   async sweepExpired(log) {
-    const now=new Date().toISOString(),summary={artifacts_removed:0,workspaces_removed:0,caches_removed:0,shared_caches_removed:0,mirrors_removed:0,pressure:false,errors:0},db=this.store.db;
+    const now=this.store.stamp(),summary={artifacts_removed:0,workspaces_removed:0,caches_removed:0,shared_caches_removed:0,mirrors_removed:0,pressure:false,errors:0},db=this.store.db;
     const failed=(entry,error)=>{summary.errors++;log({kind:'artifact_cleanup_error',...entry,reason:error.message});};
     try { await this.sweepMaterializedOrphans(); }
     catch(error) { failed({kind:'candidate_cleanup_error'},error); }
@@ -1514,6 +1514,7 @@ export class Workspace {
     const retiring=db.prepare('SELECT 1 FROM workspace_artifact_retirements WHERE artifact_id=? OR path=? LIMIT 1');
     // A W2 terminal result still promises these bytes; no sweep may take them while that promise stands.
     const promised=db.prepare('SELECT 1 FROM w2_return_terminal WHERE artifact_id=? AND expires_ms>? LIMIT 1');
+    const heldInput=db.prepare('SELECT 1 FROM job_input_bindings WHERE input_id=? AND hold_until_ms>? LIMIT 1');
     const retire=db.prepare(`INSERT INTO workspace_artifact_retirements(artifact_id,path,file_identity)
       VALUES(?,?,?) ON CONFLICT DO NOTHING`);
     const chargeRetirement=db.prepare(`INSERT INTO workspace_upload_retirement_charges
@@ -1524,7 +1525,8 @@ export class Workspace {
       const id=artifactIds[i];
       try {
         this.store.transaction(()=>{
-          const row=expiredArtifact.get(id,now,Date.parse(now),Date.parse(now));
+          const at=this.store.nowMs();
+          const row=expiredArtifact.get(id,new Date(at).toISOString(),at,at);
           // A historical overlap may have a different generation recorded
           // under this ID or pathname. Do not replace its charge or the current index.
           if(!row||retiring.get(id,row.path)) return;
@@ -1548,7 +1550,8 @@ export class Workspace {
 
     // First commit any aged unindexed generation into its own bounded
     // reserve; send it through the same fenced cleanup as other retirements.
-    const orphanCutoff=BigInt(Date.parse(now)-24*60*60*1000)*1000000n;
+    // Filesystem mtime uses host wall time; durable W2 and input holds use Store time.
+    const orphanCutoff=BigInt(Date.now()-24*60*60*1000)*1000000n;
     const orphanReserve=db.prepare('SELECT count(*) count,total(byte_charge) bytes FROM workspace_orphan_retirement_charges');
     const chargeOrphan=db.prepare(`INSERT INTO workspace_orphan_retirement_charges
       (artifact_id,path,file_identity,byte_charge) VALUES(?,?,?,?)`);
@@ -1573,7 +1576,8 @@ export class Workspace {
       const file=path.join(artifacts,id);
       try {
         this.store.transaction(()=>{
-          if(indexed.get(id,file)||retiring.get(id,file)||promised.get(id,Date.parse(now))) return;
+          const at=this.store.nowMs();
+          if(indexed.get(id,file)||retiring.get(id,file)||promised.get(id,at)||heldInput.get(id,at)) return;
           const observed=workspaceArtifactSnapshot(id,file);
           if(!observed||observed.modifiedNs>orphanCutoff) return;
           const reserve=orphanReserve.get(),limit=BigInt(ORPHAN_RETIREMENT_RESERVE.bytes);
@@ -1630,7 +1634,7 @@ export class Workspace {
         // 14 days can consume disk. Keep it 6 h, or less once the owner fetched the result (any read, peek included) or disk is
         // low. The finish path removes a tree at the moment its finish commits, so a row still here is one that call could not take.
         const terminalAt=terminalTime(row);
-        const expired=terminalAt&&terminalAt+WORKSPACE_RETENTION_MS<=Date.now();
+        const expired=terminalAt&&terminalAt+WORKSPACE_RETENTION_MS<=this.store.nowMs();
         // The dependency cache serves only a claimed assignment's checks. Remove it as soon as the assignment is terminal,
         // even when the checkout remains available for the owner to fetch its result.
         if((await this.removeTerminalWorkspace(requestId,{cacheOnly:true}))==='cache') summary.caches_removed++;
@@ -2008,10 +2012,12 @@ export class Workspace {
       // No wait or host work is started until validation and the current-claim fence pass.
       this.store.assertClaim(requestId,claimId,subject,worker);
       if(connectionId!==undefined)this.store.startHeldHandoff(requestId,claimId,subject,worker,connectionId);
+      // started_at is also used with host filesystem rename time. Record a separate
+      // Store-clock start for the supervised-lease window, before any host admission.
       if(queuedCheckRunId) {
-        const started=this.store.db.prepare("UPDATE check_jobs SET diff_sha256=?,status='running',started_at=?,stop_verified=NULL,stop_evidence=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='queued'").run(diffSha,new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null}),checkRunId,requestId,claimId,checkId);
+        const started=this.store.db.prepare("UPDATE check_jobs SET diff_sha256=?,status='running',started_at=?,stop_verified=NULL,stop_evidence=? WHERE id=? AND request_id=? AND claim_id=? AND check_id=? AND status='queued'").run(diffSha,new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null,supervised_started_ms:this.store.nowMs()}),checkRunId,requestId,claimId,checkId);
         if(!started.changes) throw new Error('queued check is no longer pending');
-      } else this.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?)').run(checkRunId,requestId,claimId,checkId,diffSha,'running',new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null}));
+      } else this.store.db.prepare('INSERT INTO check_jobs(id,request_id,claim_id,check_id,diff_sha256,status,started_at,stop_evidence) VALUES(?,?,?,?,?,?,?,?)').run(checkRunId,requestId,claimId,checkId,diffSha,'running',new Date().toISOString(),JSON.stringify({host:{verified:false,receipt_protocol:1,reason:'durable_host_admission_pending'},timeout_ms:spec.timeout_ms??null,supervised_started_ms:this.store.nowMs()}));
       this.store.lifecycle(requestId,'check_started',`worker:${subject}`,`check_id=${checkId};check_run_id=${checkRunId}`,{claim_id:claimId});
     });
     // From here every mutation (apply_patch, a second check) is refused until the check ends, so the digest below is of the tree the command starts on.
