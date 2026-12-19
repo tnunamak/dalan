@@ -39,13 +39,13 @@ function classify(store,row) {
   if(!store.hasAssignment(id)&&!store.pullQueue.row(id)) return {...base,kind,visible:false,gap:'job_expired'};
   // The owner's check is still open: the result is not terminal. Hold the event: it is recorded as held and listed.
   if(store.verificationSettling(id)) return {...base,kind,visible:false,held:OWNER_INBOX_HELD};
-  const askPrefix='question:ask:';
-  if (row.reason?.startsWith(askPrefix) &&
-    !store.waitingOnOwnerAnswer(id,row.reason.slice(askPrefix.length))) return {...base,kind,visible:false};
   if (row.reason?.startsWith('question:reminder:') &&
     !store.questionReminderCurrent(id,row.reason.slice('question:reminder:'.length))) return {...base,kind,visible:false};
   let item;
   try {
+    const askPrefix='question:ask:';
+    if (row.reason?.startsWith(askPrefix) &&
+      !store.waitingOnOwnerAnswer(id,row.reason.slice(askPrefix.length))) return {...base,kind,visible:false};
     const w2=readW2Return(store.db,id,{at:store.nowMs(),now:()=>store.nowMs()});
     if(w2?.state==='gap') return {...base,kind,visible:false,gap:w2.reason};
     item=inboxItem({request_id:id,status:store.db.prepare('SELECT status FROM assignments WHERE request_id=?').get(id)?.status??'queued',inbox:store.ownerInbox(id)});

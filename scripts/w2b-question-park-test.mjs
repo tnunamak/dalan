@@ -444,3 +444,25 @@ test('worker-break deadline reads exact ordinary plural fields without deliverin
   assert.equal(getNoticeCount(),count);
   store.db.close();
 });
+
+test('unreadable exact ask produces one typed gap without hiding healthy asks', () => {
+  const {store}=open(), bad='bad-question-lookup', good='healthy-question-lookup';
+  try {
+    submit(store,bad); ask(store,bad,claim(store,bad),'q-bad');
+    submit(store,good); ask(store,good,claim(store,good),'q-good');
+    store.sweepStaleLeases(20);
+    const seq=id=>store.db.prepare("SELECT seq FROM continuing_events WHERE request_id=? AND reason GLOB 'question:ask:*'").get(id).seq;
+    const snapshot=()=>store.db.prepare("SELECT count(*) AS n FROM notifications").get().n;
+    const count=snapshot(), real=store.waitingOnOwnerAnswer.bind(store), calls=[];
+    store.waitingOnOwnerAnswer=(id,q)=>{
+      calls.push([id,q]);
+      if(id===bad) throw new Error('fixture: exact lookup unreadable');
+      return real(id,q);
+    };
+    const page=ownerInboxStream(store).read();
+    assert.deepEqual(calls,[[bad,'q-bad'],[good,'q-good']]);
+    assert.deepEqual(page.events.map(e=>e.sequence),[seq(good)]);
+    assert.deepEqual(page.gaps.map(g=>[g.sequence,g.reason]),[[seq(bad),'state_unreadable']]);
+    assert.equal(snapshot(),count,'projection must not emit another notification');
+  } finally { store.db.close(); }
+});
