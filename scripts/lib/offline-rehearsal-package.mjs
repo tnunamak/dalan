@@ -111,15 +111,16 @@ function makeWritable(dir) {
   }
 }
 
-export function installRehearsalPackage({repo, root, previous, prepareCandidate = false, candidateVersion}) {
+export function installRehearsalPackage({repo, root, previous, prepareCandidate = false, candidateVersion, previousLockFile, previousModuleRoot, npmExecutable = 'npm'}) {
     assert.ok(!previous || !prepareCandidate, 'candidate input is packed from the prepared checkout');
+    assert.ok(previous || (!previousLockFile && !previousModuleRoot), 'previous dependency inputs require a previous release archive');
     const base = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8'));
     const pkg = previous ? JSON.parse(execFileSync('tar', ['-xOzf', previous, 'package/package.json'], {
       encoding: 'utf8', timeout: 10_000, maxBuffer: 1024 * 1024,
     })) : base;
     assert.equal(pkg.name, base.name, 'the previous archive must be Dalan');
-    assert.deepEqual(pkg.dependencies, base.dependencies,
-      'previous dependencies differ; prepare the previous release with its own exact runtime lock first');
+    if(!previousLockFile)assert.deepEqual(pkg.dependencies, base.dependencies,
+      'previous dependencies differ; supply the previous exact lock and prepared node_modules');
     const home = path.join(root, 'home');
     const prefix = path.join(root, 'prefix');
     const archives = path.join(prefix, 'archives');
@@ -136,34 +137,40 @@ export function installRehearsalPackage({repo, root, previous, prepareCandidate 
       npm_config_userconfig: userconfig, npm_config_globalconfig: globalconfig,
       npm_config_registry: 'http://127.0.0.1:9/',
     };
-    const npm = args => execFileSync('npm', [...args, '--offline', '--ignore-scripts', '--no-audit', '--no-fund'], {
+    const npm = args => execFileSync(npmExecutable, [...args, '--offline', '--ignore-scripts', '--no-audit', '--no-fund'], {
       cwd: prefix, env: nodeFirstNpmEnv(npmEnv), encoding: 'utf8', timeout: 75_000, maxBuffer: 24 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
     // npm ci has already prepared these exact dependency versions for CI. Pack only those runtime inputs for
     // the scratch lock; neither the user's npm cache/config nor registry metadata is needed inside the smoke.
-    const lock = JSON.parse(fs.readFileSync(path.join(repo, 'package-lock.json'), 'utf8'));
+    const lock = JSON.parse(fs.readFileSync(previousLockFile ?? path.join(repo, 'package-lock.json'), 'utf8'));
+    if (previousLockFile) {
+      assert.equal(lock.packages?.['']?.name, pkg.name, 'previous lock belongs to this package');
+      assert.equal(lock.packages?.['']?.version, pkg.version, 'previous lock belongs to this exact released version');
+    }
     assert.equal(lock.lockfileVersion, 3);
     assert.deepEqual(lock.packages[''].dependencies, pkg.dependencies);
-    const moduleRoot = fs.realpathSync(path.join(repo, 'node_modules'));
+    const moduleRoot = fs.realpathSync(previousModuleRoot ?? path.join(repo, 'node_modules'));
     const locations = new Map();
     for (const [key, entry] of Object.entries(lock.packages)) {
       if (!key || entry.dev) continue;
       assert.ok(key.startsWith('node_modules/') && path.posix.normalize(key) === key && !entry.link, 'smoke requires locked runtime packages, not workspace links');
       const directory = path.join(moduleRoot, key.slice('node_modules/'.length));
+      const expectedName = entry.name ?? key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length);
+      const identity = expectedName + '@' + entry.version;
       let info;
       try { info = preparedPathStat(moduleRoot, directory); }
       catch (error) { if (error.code !== 'ENOENT') throw error; }
       if (!info) {
-        assert.ok(entry.optional, 'missing prepared runtime package: ' + key);
+        assert.ok(entry.optional, 'missing prepared runtime package: ' + identity + ' (' + key + ')');
         locations.set(key, null);
         continue;
       }
       assert.ok(info.isDirectory(), 'runtime input must be a directory within the prepared dependencies');
       const metadata = readPreparedManifest(directory, moduleRoot);
-      assert.equal(metadata.version, entry.version, 'prepared runtime version: ' + key);
-      assert.equal(metadata.name, entry.name ?? key.split('node_modules/').at(-1), 'prepared runtime identity: ' + key);
+      assert.equal(metadata.version, entry.version, 'prepared runtime version for ' + identity + ' (' + key + ')');
+      assert.equal(metadata.name, expectedName, 'prepared runtime identity: ' + identity + ' (' + key + ')');
       locations.set(key, { directory, id: metadata.name + '@' + metadata.version });
     }
     const inputs = new Map(previous ? [] : [[pkg.name + '@' + pkg.version, repo]]);
@@ -175,14 +182,28 @@ export function installRehearsalPackage({repo, root, previous, prepareCandidate 
     // separate lock entries and are not copied. This package itself has no pack lifecycle and packs from the checkout as-is.
     const staging = path.join(root, 'staging');
     fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
-    const staged = [...inputs.entries()].map(([id, directory], index) =>
-      directory === repo ? directory : stageDependency(directory, path.join(staging, String(index)), moduleRoot));
-    const artifacts = new Map(packEntries(npm(['pack', '--json', '--pack-destination', archives, ...staged]))
-      .map(item => [item.name + '@' + item.version, item]));
+    // npm variants may return metadata keyed by package name for a multi-pack,
+    // silently dropping one version. Each distinct locked identity gets exactly one
+    // source, command and output directory; lock entries sharing an identity reuse it.
+    const artifacts = new Map();
+    for (const [index, [identity, directory]] of [...inputs.entries()].entries()) {
+      const source = directory === repo ? repo : stageDependency(directory, path.join(staging, String(index)), moduleRoot);
+      const output = path.join(archives, String(index));
+      fs.mkdirSync(output, { mode: 0o700 });
+      const entries = packEntries(npm(['pack', '--json', '--pack-destination', output, source]));
+      assert.equal(entries.length, 1, 'expected exactly one archive for ' + identity);
+      const item = entries[0];
+      assert.equal(item.name + '@' + item.version, identity, 'npm packed the wrong locked input');
+      assert.equal(path.basename(item.filename), item.filename, 'npm returned an invalid archive name for ' + identity);
+      assert.match(item.integrity ?? '', /^sha512-/, 'npm omitted archive integrity for ' + identity);
+      assert.ok(fs.lstatSync(path.join(output,item.filename),{throwIfNoEntry:false})?.isFile(),
+        'npm did not write the archive for ' + identity);
+      artifacts.set(identity, {resolved:'file:archives/'+index+'/'+item.filename,integrity:item.integrity});
+    }
     const packedLock = id => {
       const item = artifacts.get(id);
-      assert.ok(item && path.basename(item.filename) === item.filename && item.integrity.startsWith('sha512-'), 'missing packed fixture: ' + id);
-      return { resolved: 'file:archives/' + item.filename, integrity: item.integrity };
+      assert.ok(item, 'no archive was produced for prepared locked input: ' + id);
+      return item;
     };
     const packed = previous ? (() => {
       const bytes = fs.readFileSync(previous);

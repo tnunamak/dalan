@@ -158,7 +158,8 @@ test('isolated two-worker bridge stages, switches with consent, and restores dat
   }
   try {
     const previousPackage = previousTarball ? installRehearsalPackage({ repo, root: path.join(root, 'previous-package'),
-      previous: path.resolve(previousTarball) }) : null;
+      previous: path.resolve(previousTarball), previousLockFile: process.env.DALAN_RELEASE_PREVIOUS_LOCK,
+      previousModuleRoot: process.env.DALAN_RELEASE_PREVIOUS_NODE_MODULES }) : null;
     const oldRepo = previousPackage?.installed ?? repo;
     await installService(installOptions, { env, platform: 'linux', repo: oldRepo, node: process.execPath, gozar, consent, spawn: (command) => ({ status: 0, stdout: command === 'gozar' ? JSON.stringify({ schemaVersion: 1, route: { origin: installOptions.origin, target: installOptions.target, verification: { status: 'verified' } } }) : '' }), waitForSocket: async () => true });
     assert.equal(reviewed.length, 1, 'the initial install asks for consent');
